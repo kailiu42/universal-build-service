@@ -1,0 +1,11 @@
+[package]
+name = "ubs-buildrecipe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only OR GPL-3.0-only"
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

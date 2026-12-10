@@ -1,0 +1,138 @@
+[crates.ubs-model]
+domain = "ubs-data-db"
+allowed-dependencies = []
+
+[crates.ubs-config]
+domain = "ubs-data-db"
+allowed-dependencies = ["ubs-model"]
+
+[crates.ubs-db]
+domain = "ubs-data-db"
+allowed-dependencies = ["ubs-model", "ubs-config"]
+
+[crates.ubs-telemetry]
+domain = "ubs-data-db"
+allowed-dependencies = []
+
+[crates.ubs-admin]
+domain = "ubs-data-db"
+allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-telemetry"]
+
+[crates.xtask]
+domain = "ubs-data-db"
+allowed-dependencies = []
+
+[crates.ubs-proto]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-model"]
+
+[crates.ubs-solv-sys]
+domain = "ubs-backend-core"
+allow-unsafe = true
+allowed-dependencies = []
+
+[crates.ubs-solv]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-solv-sys", "ubs-model"]
+
+[crates.ubs-buildrecipe]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-model"]
+
+[crates.ubs-filestore]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-model"]
+
+[crates.ubs-source]
+domain = "ubs-backend-core"
+allowed-dependencies = [
+    "ubs-model",
+    "ubs-config",
+    "ubs-db",
+    "ubs-filestore",
+    "ubs-buildrecipe",
+    "ubs-proto",
+]
+
+[crates.ubs-repostore]
+domain = "ubs-backend-core"
+allowed-dependencies = [
+    "ubs-model",
+    "ubs-config",
+    "ubs-db",
+    "ubs-filestore",
+    "ubs-proto",
+    "ubs-solv",
+]
+
+[crates.ubs-scheduler]
+domain = "ubs-backend-core"
+allowed-dependencies = [
+    "ubs-model",
+    "ubs-config",
+    "ubs-db",
+    "ubs-solv",
+    "ubs-buildrecipe",
+]
+
+[crates.ubs-dispatcher]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-proto"]
+
+[crates.ubs-signer]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db"]
+
+[crates.ubs-publisher]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-filestore"]
+
+[crates.ubs-backend]
+domain = "ubs-backend-core"
+allowed-dependencies = [
+    "ubs-model",
+    "ubs-config",
+    "ubs-db",
+    "ubs-telemetry",
+    "ubs-proto",
+    "ubs-solv-sys",
+    "ubs-solv",
+    "ubs-buildrecipe",
+    "ubs-filestore",
+    "ubs-source",
+    "ubs-repostore",
+    "ubs-scheduler",
+    "ubs-dispatcher",
+    "ubs-signer",
+    "ubs-publisher",
+]
+
+[crates.ubs-worker]
+domain = "ubs-worker"
+allowed-dependencies = ["ubs-proto", "ubs-model", "ubs-telemetry"]
+
+[crates.ubs-service-runner]
+domain = "ubs-worker"
+allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-telemetry"]
+
+[crates.ubs-api]
+domain = "ubs-api"
+allowed-dependencies = [
+    "ubs-backend",
+    "ubs-model",
+    "ubs-config",
+    "ubs-db",
+    "ubs-telemetry",
+]
+
+[crates.ubs-cli-core]
+domain = "ubs-cli"
+allowed-dependencies = ["ubs-model"]
+
+[crates.ubs-cli]
+domain = "ubs-cli"
+allowed-dependencies = ["ubs-cli-core", "ubs-model"]
+
+[crates.ubs-qa]
+domain = "ubs-qa"
+allowed-dependencies = []

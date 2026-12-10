@@ -1,0 +1,64 @@
+[workspace]
+members = ["crates/*", "xtask"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/kailiu42/ubs"
+
+[workspace.dependencies]
+ubs-admin = { path = "crates/ubs-admin" }
+ubs-api = { path = "crates/ubs-api" }
+ubs-backend = { path = "crates/ubs-backend" }
+ubs-buildrecipe = { path = "crates/ubs-buildrecipe" }
+ubs-qa = { path = "crates/ubs-qa" }
+ubs-config = { path = "crates/ubs-config" }
+ubs-db = { path = "crates/ubs-db" }
+ubs-dispatcher = { path = "crates/ubs-dispatcher" }
+ubs-filestore = { path = "crates/ubs-filestore" }
+ubs-model = { path = "crates/ubs-model" }
+ubs-cli = { path = "crates/ubs-cli" }
+ubs-cli-core = { path = "crates/ubs-cli-core" }
+ubs-proto = { path = "crates/ubs-proto" }
+ubs-publisher = { path = "crates/ubs-publisher" }
+ubs-repostore = { path = "crates/ubs-repostore" }
+ubs-scheduler = { path = "crates/ubs-scheduler" }
+ubs-service-runner = { path = "crates/ubs-service-runner" }
+ubs-signer = { path = "crates/ubs-signer" }
+ubs-solv = { path = "crates/ubs-solv" }
+ubs-solv-sys = { path = "crates/ubs-solv-sys" }
+ubs-source = { path = "crates/ubs-source" }
+ubs-telemetry = { path = "crates/ubs-telemetry" }
+ubs-worker = { path = "crates/ubs-worker" }
+
+anyhow = "1"
+axum = "0.8.9"
+cargo_metadata = "0.23"
+clap = { version = "4.6", features = ["derive"] }
+http-body-util = "0.1"
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1.54", features = ["macros", "net", "rt-multi-thread", "time"] }
+toml = "1"
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[workspace.lints.cargo]
+# Internal paths are intentionally declared before their first consumers.
+unused_workspace_dependencies = "allow"

@@ -1,0 +1,229 @@
+use super::*;
+
+const SOLV_SYS_MANIFEST: &str = r#"
+    [lints.rust]
+    rust_2018_idioms = "warn"
+
+    [lints.clippy]
+    dbg_macro = "warn"
+    todo = "warn"
+    unwrap_used = "warn"
+    undocumented_unsafe_blocks = "deny"
+"#;
+
+fn fixture() -> Result<(Architecture, Workspace)> {
+    let architecture: Architecture = toml::from_str(include_str!("../../../architecture.toml"))?;
+    let mut crates = BTreeMap::new();
+    for name in architecture.crates.keys() {
+        let lints = if name == UNSAFE_EXCEPTION {
+            toml::from_str::<Manifest>(SOLV_SYS_MANIFEST)?.lints
+        } else {
+            Lints {
+                workspace: true,
+                ..Lints::default()
+            }
+        };
+        crates.insert(
+            name.clone(),
+            CrateInfo {
+                license: Some(LICENSE.into()),
+                publish_disabled: true,
+                lints,
+                dependencies: Vec::new(),
+            },
+        );
+    }
+    Ok((
+        architecture,
+        Workspace {
+            forbids_unsafe: true,
+            crates,
+        },
+    ))
+}
+
+fn krate<'a>(workspace: &'a mut Workspace, name: &str) -> Result<&'a mut CrateInfo> {
+    workspace
+        .crates
+        .get_mut(name)
+        .with_context(|| format!("missing test fixture crate {name}"))
+}
+
+fn normal_dependency(name: &str) -> DepEdge {
+    DepEdge {
+        package: name.into(),
+        alias: None,
+        kind: "normal",
+        optional: false,
+        target: None,
+    }
+}
+
+fn assert_diagnostic(violations: &[String], expected: &str) {
+    assert!(
+        violations.iter().any(|message| message.contains(expected)),
+        "missing {expected:?} in {violations:#?}"
+    );
+}
+
+#[test]
+fn forbidden_normal_edges() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    let forbidden = [
+        ("ubs-worker", "ubs-db"),
+        ("ubs-api", "ubs-scheduler"),
+        ("ubs-qa", "ubs-model"),
+    ];
+    for (from, to) in forbidden {
+        krate(&mut workspace, from)?
+            .dependencies
+            .push(normal_dependency(to));
+    }
+    let violations = validate(&architecture, &workspace);
+    for (from, to) in forbidden {
+        assert_diagnostic(&violations, &format!("{from} -> {to} is not allowed"));
+    }
+    assert!(
+        violations
+            .iter()
+            .all(|message| message.contains("RFC-0001 §4"))
+    );
+    Ok(())
+}
+
+#[test]
+fn renamed_dev_edge_uses_package_name() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    let dependency: Dependency = toml::from_str(
+        r#"
+        name = "ubs-db"
+        rename = "ubs-model"
+        req = "*"
+        kind = "dev"
+        optional = false
+        uses_default_features = true
+        features = []
+        "#,
+    )?;
+    krate(&mut workspace, "ubs-worker")?
+        .dependencies
+        .push(dependency.into());
+
+    let violations = validate(&architecture, &workspace);
+    assert_diagnostic(&violations, "ubs-worker -> ubs-db is not allowed");
+    assert_diagnostic(&violations, "dev dependency, renamed to ubs-model");
+    Ok(())
+}
+
+#[test]
+fn target_specific_optional_build_edge_is_checked() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    let dependency: Dependency = toml::from_str(
+        r#"
+        name = "ubs-db"
+        req = "*"
+        kind = "build"
+        optional = true
+        uses_default_features = true
+        target = "cfg(windows)"
+        features = []
+        "#,
+    )?;
+    krate(&mut workspace, "ubs-worker")?
+        .dependencies
+        .push(dependency.into());
+
+    let violations = validate(&architecture, &workspace);
+    assert_diagnostic(&violations, "ubs-worker -> ubs-db is not allowed");
+    assert_diagnostic(
+        &violations,
+        "build dependency, optional, target cfg(windows)",
+    );
+    Ok(())
+}
+
+#[test]
+fn workspace_and_policy_membership_must_match() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    let model = workspace
+        .crates
+        .remove("ubs-model")
+        .context("missing test fixture crate ubs-model")?;
+    workspace.crates.insert("ubs-unreviewed".into(), model);
+
+    let violations = validate(&architecture, &workspace);
+    assert_diagnostic(
+        &violations,
+        "ubs-model is listed in architecture.toml but missing from the workspace",
+    );
+    assert_diagnostic(
+        &violations,
+        "ubs-unreviewed is a workspace member not listed in architecture.toml",
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_lint_inheritance_is_rejected() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    krate(&mut workspace, "ubs-model")?.lints = Lints::default();
+
+    assert_diagnostic(
+        &validate(&architecture, &workspace),
+        "ubs-model must inherit workspace lints with [lints] workspace = true",
+    );
+    Ok(())
+}
+
+#[test]
+fn unsafe_exception_requires_local_guard() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    krate(&mut workspace, UNSAFE_EXCEPTION)?
+        .lints
+        .clippy
+        .remove("undocumented_unsafe_blocks");
+
+    assert_diagnostic(
+        &validate(&architecture, &workspace),
+        r#"ubs-solv-sys must set [lints.clippy] undocumented_unsafe_blocks = "deny""#,
+    );
+    Ok(())
+}
+
+#[test]
+fn wrong_license_and_enabled_publish_are_rejected() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    let model = krate(&mut workspace, "ubs-model")?;
+    model.license = Some("MIT".into());
+    model.publish_disabled = false;
+
+    let violations = validate(&architecture, &workspace);
+    assert_diagnostic(&violations, r#"ubs-model must have license = "Apache-2.0""#);
+    assert_diagnostic(&violations, "ubs-model must have publish = false");
+    Ok(())
+}
+
+#[test]
+fn legal_edges_and_external_dependencies_are_allowed() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    for (from, to) in [
+        ("ubs-api", "ubs-backend"),
+        ("ubs-backend", "ubs-scheduler"),
+        ("ubs-service-runner", "ubs-db"),
+        ("ubs-worker", "ubs-proto"),
+        ("xtask", "cargo_metadata"),
+    ] {
+        krate(&mut workspace, from)?
+            .dependencies
+            .push(normal_dependency(to));
+    }
+
+    let violations = validate(&architecture, &workspace);
+    assert!(violations.is_empty(), "{violations:#?}");
+    Ok(())
+}
+
+#[test]
+fn real_workspace_passes_policy() -> Result<()> {
+    check()
+}

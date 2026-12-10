@@ -1,0 +1,20 @@
+Universal Build Service (UBS)
+Copyright 2026 Kai Liu.
+
+Unless explicitly stated otherwise in a crate or subdirectory, source code
+and assets in this repository are licensed under the Apache License,
+Version 2.0 (see LICENSE).
+
+Exceptions (GPL-licensed components and fixtures):
+- crates/ubs-solv (GPL-2.0-or-later; see crates/ubs-solv/LICENSE)
+- crates/ubs-solv-sys (GPL-2.0-or-later AND BSD-3-Clause; vendored libsolv
+  is BSD-3-Clause; see crates/ubs-solv-sys/LICENSE)
+- crates/ubs-buildrecipe (GPL-2.0-only OR GPL-3.0-only; see crates/ubs-buildrecipe/LICENSE)
+- images/yocto-executor (GPL-2.0-only; standalone BitBake subprocess runner)
+- crates/ubs-qa/fixtures/pesign (GPL-2.0-only; Linux kernel module test fixture)
+- deploy/worker/obs-build-podman-dsc.patch (GPL-2.0-only OR GPL-3.0-only; upstream obs-build patch)
+
+Compiled binaries that statically link any of the GPL-licensed crates above
+(ubs-backend, ubs-api, ubs-worker) are distributed under the terms of
+GPL-3.0-only. All other workspace binaries do not link those crates and
+are distributed under Apache-2.0.

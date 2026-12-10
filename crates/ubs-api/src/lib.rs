@@ -1,0 +1,6 @@
+//! Domain: `ubs-api`.
+//!
+//! Owns the OBS-compatible XML API, `/ui-api/v1` JSON API, authentication and
+//! authorization, request and review workflows, background tasks, and SSE.
+//!
+//! RFC-0001 §§4, 12–13; UBS-11 and UBS-24 through UBS-28.
