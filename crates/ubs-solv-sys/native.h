@@ -1,6 +1,7 @@
 #ifndef UBS_SOLV_NATIVE_H
 #define UBS_SOLV_NATIVE_H
 
+#include "evr.h"
 #include "pool.h"
 #include "poolarch.h"
 #include "repo.h"

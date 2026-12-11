@@ -20,6 +20,7 @@ ubs-config.workspace = true
 ubs-db.workspace = true
 ubs-filestore.workspace = true
 ubs-proto.workspace = true
+ubs-repostore.workspace = true
 ubs-source.workspace = true
 ubs-storage-client = { workspace = true, features = ["server"] }
 ubs-telemetry.workspace = true

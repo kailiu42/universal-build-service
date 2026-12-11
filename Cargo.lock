@@ -5083,6 +5083,21 @@ dependencies = [
 [[package]]
 name = "ubs-backend"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "httpdate",
+ "reqwest",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "ubs-db",
+ "ubs-model",
+ "ubs-source",
+ "ubs-storage-client",
+ "wiremock",
+]
 
 [[package]]
 name = "ubs-backend-server"
@@ -5104,6 +5119,7 @@ dependencies = [
  "ubs-db",
  "ubs-filestore",
  "ubs-proto",
+ "ubs-repostore",
  "ubs-source",
  "ubs-storage-client",
  "ubs-telemetry",
@@ -5228,6 +5244,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "ubs-model",
 ]
 
 [[package]]
@@ -5304,6 +5321,32 @@ dependencies = [
 [[package]]
 name = "ubs-repostore"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "httpdate",
+ "md-5",
+ "metrics",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "ubs-db",
+ "ubs-filestore",
+ "ubs-model",
+ "ubs-proto",
+ "ubs-solv",
+ "ubs-storage-client",
+]
 
 [[package]]
 name = "ubs-scheduler"
