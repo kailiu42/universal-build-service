@@ -3,6 +3,7 @@ use std::fmt::Display;
 use reqwest::StatusCode;
 use thiserror::Error;
 use ubs_db::source::meta::MetaError;
+use ubs_db::source::meta_revisions::MetaRevisionError;
 use ubs_db::source::packages::PackageError;
 use ubs_db::source::prjconf::ProjectConfigError;
 use ubs_db::source::projects::ProjectError;
@@ -170,6 +171,30 @@ impl From<MetaError> for SourceServiceError {
                 Self::new(Conflict, "repository_in_use", error.to_string())
             }
             MetaError::Database(error) => error.into(),
+            _ => Self::internal(error),
+        }
+    }
+}
+
+impl From<MetaRevisionError> for SourceServiceError {
+    fn from(error: MetaRevisionError) -> Self {
+        match error {
+            MetaRevisionError::NotFound => {
+                Self::new(SourceErrorKind::NotFound, "unknown_meta", error.to_string())
+            }
+            MetaRevisionError::RevisionConflict | MetaRevisionError::RevisionExhausted => {
+                Self::new(
+                    SourceErrorKind::Conflict,
+                    "revision_conflict",
+                    error.to_string(),
+                )
+            }
+            MetaRevisionError::NumberOutOfRange(_) => Self::new(
+                SourceErrorKind::BadRequest,
+                "invalid_revision",
+                error.to_string(),
+            ),
+            MetaRevisionError::Database(error) => error.into(),
             _ => Self::internal(error),
         }
     }
