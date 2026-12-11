@@ -1,0 +1,8 @@
+base_url = "${UBS_COMPAT_UBS_URL}"
+
+[identities.anonymous]
+auth = "anonymous"
+
+[identities.admin]
+auth = "bearer"
+token_env = "UBS_COMPAT_UBS_TOKEN"
