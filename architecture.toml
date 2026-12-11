@@ -33,6 +33,7 @@ allowed-dependencies = ["ubs-model", "ubs-proto"]
 [crates.ubs-solv-sys]
 domain = "ubs-backend-core"
 allow-unsafe = true
+unsafe-lints = "strict"
 allowed-dependencies = []
 
 [crates.ubs-solv]
