@@ -108,6 +108,7 @@ allowed-dependencies = [
 
 [crates.ubs-backend]
 domain = "ubs-backend-core"
+allowed-reexports = ["ubs-model", "ubs-db"]
 allowed-dependencies = [
     "ubs-model",
     "ubs-config",
@@ -140,6 +141,7 @@ allowed-dependencies = [
 [crates.ubs-worker]
 domain = "ubs-worker"
 allowed-dependencies = ["ubs-proto", "ubs-model", "ubs-telemetry", "ubs-storage-client"]
+allowed-closure = ["ubs-model", "ubs-proto", "ubs-storage-client", "ubs-telemetry"]
 
 [crates.ubs-service-runner]
 domain = "ubs-worker"
@@ -172,3 +174,4 @@ allowed-dependencies = ["ubs-cli-core", "ubs-model"]
 [crates.ubs-qa]
 domain = "ubs-qa"
 allowed-dependencies = []
+allowed-closure = []

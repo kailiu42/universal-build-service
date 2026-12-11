@@ -30,6 +30,8 @@ fn fixture() -> Result<(Architecture, Workspace)> {
                 publish_disabled: true,
                 lints,
                 dependencies: Vec::new(),
+                lib_name: Some(name.replace('-', "_")),
+                sources: BTreeMap::new(),
             },
         );
     }
@@ -231,4 +233,109 @@ fn legal_edges_and_external_dependencies_are_allowed() -> Result<()> {
 #[test]
 fn real_workspace_passes_policy() -> Result<()> {
     check()
+}
+
+fn rule<'a>(architecture: &'a mut Architecture, name: &str) -> Result<&'a mut CrateRule> {
+    architecture
+        .crates
+        .get_mut(name)
+        .with_context(|| format!("missing test policy for {name}"))
+}
+
+#[test]
+fn closure_detects_policy_only_transitive_dependencies() -> Result<()> {
+    let (mut architecture, workspace) = fixture()?;
+    rule(&mut architecture, "ubs-proto")?
+        .allowed_dependencies
+        .insert("ubs-config".into());
+    rule(&mut architecture, "ubs-storage-client")?
+        .allowed_dependencies
+        .insert("ubs-db".into());
+
+    let violations = validate(&architecture, &workspace);
+    assert_diagnostic(
+        &violations,
+        "ubs-worker's dependency closure reaches ubs-config via ubs-worker -> ubs-proto -> ubs-config",
+    );
+    assert_diagnostic(
+        &violations,
+        "ubs-worker's dependency closure reaches ubs-db via ubs-worker -> ubs-storage-client -> ubs-db",
+    );
+    Ok(())
+}
+
+#[test]
+fn closure_policy_requires_known_crates_and_all_direct_dependencies() -> Result<()> {
+    let (mut architecture, workspace) = fixture()?;
+    let closure = rule(&mut architecture, "ubs-worker")?
+        .allowed_closure
+        .as_mut()
+        .context("worker fixture has no allowed-closure")?;
+    closure.remove("ubs-telemetry");
+    closure.insert("ubs-typo".into());
+
+    let violations = validate(&architecture, &workspace);
+    assert_diagnostic(
+        &violations,
+        "ubs-worker's allowed-closure omits direct dependency ubs-telemetry",
+    );
+    assert_diagnostic(
+        &violations,
+        "ubs-worker's allowed-closure names unknown crate ubs-typo",
+    );
+    Ok(())
+}
+
+#[test]
+fn closure_handles_cycles_in_the_policy_graph() -> Result<()> {
+    let (mut architecture, workspace) = fixture()?;
+    rule(&mut architecture, "ubs-proto")?
+        .allowed_dependencies
+        .insert("ubs-storage-client".into());
+
+    let violations = validate(&architecture, &workspace);
+    assert!(violations.is_empty(), "{violations:#?}");
+    Ok(())
+}
+
+#[test]
+fn facade_allowlist_cannot_expand_dependency_access() -> Result<()> {
+    let (mut architecture, workspace) = fixture()?;
+    rule(&mut architecture, "ubs-backend")?
+        .allowed_reexports
+        .as_mut()
+        .context("backend fixture has no allowed-reexports")?
+        .extend(["ubs-source".into(), "ubs-solv".into()]);
+
+    let violations = validate(&architecture, &workspace);
+    assert_diagnostic(
+        &violations,
+        "ubs-backend's allowed-reexports includes ubs-source, which is not an allowed dependency of ubs-api",
+    );
+    assert_diagnostic(
+        &violations,
+        "ubs-backend's allowed-reexports includes ubs-solv, which is not an allowed dependency of ubs-backend",
+    );
+    Ok(())
+}
+
+#[test]
+fn facade_checks_library_target_names_and_cargo_aliases() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    krate(&mut workspace, "ubs-source")?.lib_name = Some("source_lib".into());
+    let facade = krate(&mut workspace, "ubs-backend")?;
+    let mut source = normal_dependency("ubs-source");
+    source.alias = Some("source-renamed".into());
+    facade.dependencies.push(source);
+    facade.sources.insert(
+        "crates/ubs-backend/src/lib.rs".into(),
+        "pub use source_lib::Item; pub use source_renamed::Other; pub use ubs_model::Allowed;"
+            .into(),
+    );
+
+    let violations = validate(&architecture, &workspace);
+    assert_eq!(violations.len(), 2, "{violations:#?}");
+    assert_diagnostic(&violations, "source_lib");
+    assert_diagnostic(&violations, "source_renamed");
+    Ok(())
 }
