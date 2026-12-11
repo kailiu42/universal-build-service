@@ -88,6 +88,7 @@ allowed-dependencies = [
     "ubs-model",
     "ubs-config",
     "ubs-db",
+    "ubs-oidc",
     "ubs-proto",
     "ubs-storage-client",
 ]
@@ -153,6 +154,10 @@ allowed-dependencies = [
     "ubs-storage-client",
 ]
 
+[crates.ubs-oidc]
+domain = "ubs-api"
+allowed-dependencies = []
+
 [crates.ubs-api]
 domain = "ubs-api"
 allowed-dependencies = [
@@ -160,6 +165,7 @@ allowed-dependencies = [
     "ubs-model",
     "ubs-config",
     "ubs-db",
+    "ubs-oidc",
     "ubs-telemetry",
 ]
 

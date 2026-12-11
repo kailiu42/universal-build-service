@@ -1,0 +1,58 @@
+{{- if .Values.api.enabled -}}
+{{- $context := dict "root" . "component" "api" "dependencies" (list "database" "redis" "oidc") -}}
+{{- $api := .Values.api -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ubs.componentFullname" $context }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+spec:
+  replicas: {{ $api.replicas }}
+  selector:
+    matchLabels:
+      {{- include "ubs.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ubs.labels" $context | nindent 8 }}
+      annotations:
+        {{- include "ubs.podAnnotations" $context | nindent 8 }}
+    spec:
+      {{- include "ubs.podSecurity" $context | nindent 6 }}
+      containers:
+        - name: api
+          image: {{ include "ubs.image" $context | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $api.image.pullPolicy }}
+          command: [ubs-api]
+          args: [serve, --config, /etc/ubs/api.yaml]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            {{- include "ubs.adminContainerPort" $context | nindent 12 }}
+          {{- include "ubs.containerSecurity" $context | nindent 10 }}
+          {{- include "ubs.adminProbes" $context | nindent 10 }}
+          {{- include "ubs.volumeMounts" $context | nindent 10 }}
+          {{- with $api.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $api.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- include "ubs.volumes" $context | nindent 6 }}
+      {{- with $api.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $api.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $api.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end -}}

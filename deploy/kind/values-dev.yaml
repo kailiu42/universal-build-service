@@ -3,6 +3,7 @@ global:
   trustedCA: ubs-dev-ca
 
 routing:
+  publicPort: 8443
   gateway:
     parentRefs:
       - name: ubs
@@ -25,11 +26,13 @@ redis:
   existingSecret: ubs-valkey
 
 api:
+  enabled: true
   config:
     oidc:
       issuer: https://id.ubs.localhost:8443/realms/ubs
       web_client:
         client_id: ubs-webui
+        scopes: [openid, profile]
 
 oidc:
   existingSecret: ubs-oidc

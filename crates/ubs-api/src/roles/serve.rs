@@ -1,8 +1,92 @@
 //! HTTP API process entry point (RFC-0001 §12; UBS-11).
 
-#[derive(clap::Args)]
-pub struct Args {}
+use std::path::PathBuf;
 
-pub async fn run(_args: Args) -> anyhow::Result<()> {
-    anyhow::bail!("ubs-api serve: not implemented yet")
+use anyhow::Context;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use ubs_config::{FileSource, LoadOptions, components::ApiConfig};
+use ubs_db::pool::{Db, DbOptions};
+use ubs_telemetry::{LogFormat, LogOptions};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// YAML layer (defaults to /etc/ubs/api.yaml).
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+}
+
+pub async fn run(args: Args) -> anyhow::Result<()> {
+    let config = ubs_config::load::<ApiConfig>(&LoadOptions {
+        file: args.config.map_or(FileSource::Default, FileSource::Path),
+        ..LoadOptions::default()
+    })
+    .context("load API configuration")?;
+    let _logging = ubs_telemetry::init_logging(&LogOptions {
+        service: "ubs-api",
+        format: match config.log.format {
+            ubs_config::sections::LogFormat::Json => LogFormat::Json,
+            ubs_config::sections::LogFormat::Pretty => LogFormat::Pretty,
+            _ => LogFormat::Auto,
+        },
+        filter: config.log.filter.clone(),
+    })?;
+    let metrics = ubs_telemetry::install_metrics()?;
+    let db = Db::connect(&DbOptions::from(&config.database).application_name("ubs-api")).await?;
+    let api = ubs_api::Api::new(&config, db.pool().clone())?;
+    let (listener, admin_listener) = tokio::try_join!(
+        TcpListener::bind(config.api.listen),
+        TcpListener::bind(config.probes.listen),
+    )
+    .context("bind API and admin listeners")?;
+
+    let shutdown = CancellationToken::new();
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let signals = {
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "could not listen for interrupt");
+                    }
+                }
+                _ = terminate.recv() => {}
+            }
+            #[cfg(not(unix))]
+            if let Err(error) = tokio::signal::ctrl_c().await {
+                tracing::error!(%error, "could not listen for interrupt");
+            }
+            shutdown.cancel();
+        })
+    };
+    let cleanup = tokio::spawn({
+        let api = api.clone();
+        let shutdown = shutdown.clone();
+        async move { api.rate_limit_cleanup(shutdown).await }
+    });
+    let result = tokio::try_join!(
+        async {
+            axum::serve(
+                listener,
+                api.router()
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+            .await
+            .context("serve API")
+        },
+        async {
+            axum::serve(admin_listener, api.admin_router(metrics))
+                .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+                .await
+                .context("serve API probes")
+        },
+    );
+    shutdown.cancel();
+    signals.abort();
+    cleanup.await.context("join rate limit cleanup")?;
+    result.map(|_| ())
 }
