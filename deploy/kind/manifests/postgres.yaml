@@ -1,0 +1,16 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: ubs-pg
+  namespace: ubs-deps
+spec:
+  instances: 1
+  imageName: "@@POSTGRES_IMAGE@@"
+  enableSuperuserAccess: false
+  bootstrap:
+    initdb:
+      database: ubs
+      owner: ubs
+  storage:
+    storageClass: standard
+    size: 2Gi

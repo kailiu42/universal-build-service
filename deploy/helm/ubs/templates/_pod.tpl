@@ -1,0 +1,157 @@
+{{/*
+Pod/config helpers accept root, component, and a dependencies list (database,
+redis, oidc) chosen by the role. For component=migrate the runtime role is admin.
+*/}}
+{{- define "ubs.podSecurity" -}}
+automountServiceAccountToken: false
+securityContext:
+  runAsNonRoot: true
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+{{- end -}}
+
+{{- define "ubs.containerSecurity" -}}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+{{- end -}}
+
+{{- define "ubs.adminPort" -}}9464{{- end -}}
+
+{{- define "ubs.adminContainerPort" -}}
+- name: admin
+  containerPort: {{ include "ubs.adminPort" . }}
+  protocol: TCP
+{{- end -}}
+
+{{- define "ubs.adminProbes" -}}
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: admin
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: admin
+{{- end -}}
+
+{{- define "ubs.configFilename" -}}
+{{- if eq .component "migrate" -}}admin.yaml
+{{- else -}}{{ include "ubs.componentName" . }}.yaml
+{{- end -}}
+{{- end -}}
+
+{{- define "ubs.configName" -}}
+{{- include "ubs.suffixedName" (dict "root" .root "suffix" (printf "%s-config" (include "ubs.componentName" .))) -}}
+{{- end -}}
+
+{{- define "ubs.configData" -}}
+{{- $config := dict -}}
+{{- range $dependency := .dependencies -}}
+  {{- $values := get $.root.Values $dependency -}}
+  {{- if $values.existingSecret -}}
+    {{- $config = mustMergeOverwrite $config (deepCopy $values.config) -}}
+  {{- end -}}
+  {{- if and (eq $dependency "database") $values.tls.caSecret -}}
+    {{- $config = mustMergeOverwrite $config (deepCopy $values.tls.config) -}}
+  {{- end -}}
+{{- end -}}
+{{- $values := get .root.Values (include "ubs.valuesKey" .) | default dict -}}
+{{- mustMergeOverwrite $config (deepCopy .root.Values.global.config) ($values.config | default dict) | toYaml -}}
+{{- end -}}
+
+{{- define "ubs.configMap" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ubs.configName" . }}
+  labels:
+    {{- include "ubs.labels" . | nindent 4 }}
+  {{- with .annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  {{ include "ubs.configFilename" . }}: |
+    {{- include "ubs.configData" . | nindent 4 }}
+{{- end -}}
+
+{{- define "ubs.podAnnotations" -}}
+{{- $values := get .root.Values (include "ubs.valuesKey" .) | default dict -}}
+{{- $annotations := deepCopy ($values.podAnnotations | default dict) -}}
+{{- $_ := set $annotations "checksum/config" (include "ubs.configData" . | sha256sum) -}}
+{{- toYaml $annotations -}}
+{{- end -}}
+
+{{/*
+Projection keys are normalized so operators can use Secrets with different
+key names without changing the in-container paths or the runtime mappings.
+*/}}
+{{- define "ubs.secretFiles" -}}
+{{- $refs := dict -}}
+{{- $dependencies := default list .dependencies -}}
+{{- $values := .root.Values -}}
+{{- if has "database" $dependencies -}}
+  {{- with $values.database -}}
+    {{- if .existingSecret -}}
+      {{- $_ := set $refs "database" (dict "name" .existingSecret "key" .uriKey "file" "uri") -}}
+    {{- end -}}
+    {{- if .tls.caSecret -}}
+      {{- $_ := set $refs "database-ca" (dict "name" .tls.caSecret "key" .tls.caKey "file" "ca.crt") -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (has "redis" $dependencies) $values.redis.existingSecret -}}
+  {{- $_ := set $refs "redis" (dict "name" $values.redis.existingSecret "key" $values.redis.uriKey "file" "uri") -}}
+{{- end -}}
+{{- if and (has "oidc" $dependencies) $values.oidc.existingSecret -}}
+  {{- $_ := set $refs "oidc" (dict "name" $values.oidc.existingSecret "key" $values.oidc.clientSecretKey "file" "client-secret") -}}
+{{- end -}}
+{{- toYaml $refs -}}
+{{- end -}}
+
+{{- define "ubs.volumeMounts" -}}
+volumeMounts:
+  - name: config
+    mountPath: /etc/ubs/{{ include "ubs.configFilename" . }}
+    subPath: {{ include "ubs.configFilename" . }}
+    readOnly: true
+  {{- range $type, $_ := include "ubs.secretFiles" . | fromYaml }}
+  - name: {{ $type }}
+    mountPath: /etc/ubs/secrets/{{ $type }}
+    readOnly: true
+  {{- end }}
+  {{- if and (ne .component "migrate") .root.Values.global.trustedCA }}
+  - name: trusted-ca
+    mountPath: /etc/ubs/ca
+    readOnly: true
+  {{- end }}
+{{- end -}}
+
+{{- define "ubs.volumes" -}}
+volumes:
+  - name: config
+    configMap:
+      name: {{ include "ubs.configName" . }}
+  {{- range $type, $ref := include "ubs.secretFiles" . | fromYaml }}
+  - name: {{ $type }}
+    secret:
+      secretName: {{ $ref.name | quote }}
+      defaultMode: 288 # 0440: root and the pod's fsGroup
+      items:
+        - key: {{ $ref.key | quote }}
+          path: {{ $ref.file }}
+  {{- end }}
+  {{- if and (ne .component "migrate") .root.Values.global.trustedCA }}
+  - name: trusted-ca
+    configMap:
+      name: {{ .root.Values.global.trustedCA | quote }}
+      items:
+        - key: ca.crt
+          path: ca.crt
+  {{- end }}
+{{- end -}}
+

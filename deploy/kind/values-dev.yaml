@@ -1,0 +1,37 @@
+global:
+  domain: ubs.localhost
+  trustedCA: ubs-dev-ca
+
+routing:
+  gateway:
+    parentRefs:
+      - name: ubs
+        namespace: kube-system
+        sectionName: ubs-web
+    grpcParentRefs:
+      - name: ubs
+        namespace: kube-system
+        sectionName: ubs-worker
+
+database:
+  existingSecret: ubs-pg-app
+  uriKey: fqdn-uri
+  tls:
+    caSecret: ubs-pg-ca
+
+redis:
+  existingSecret: ubs-valkey
+
+api:
+  config:
+    oidc:
+      issuer: https://id.ubs.localhost:8443/realms/ubs
+      web_client:
+        client_id: ubs-webui
+
+oidc:
+  existingSecret: ubs-oidc
+  clientSecretKey: client-secret
+
+migrations:
+  enabled: false
