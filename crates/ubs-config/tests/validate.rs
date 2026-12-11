@@ -46,8 +46,12 @@ public:
 const STORAGE: &str = "\
 storage:
   listen: '[::]:9100'
-  shard: 1
+  shard: storage-1
   data_dir: /var/lib/ubs/storage
+  internal_url: http://storage.ubs.svc:9100/
+  external_url: https://storage.example.test/
+  service_auth:
+    allowed_service_accounts: [system:serviceaccount:ubs:api]
 ";
 
 fn write_config(yaml: &str) -> (NamedTempFile, LoadOptions) {
