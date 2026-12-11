@@ -61,6 +61,12 @@ the values schema and the render matrix in step with any new values.
 Run the [kind smoke checks](deploy/kind/) separately; the PR CI job does not
 start a cluster.
 
+For protobuf changes, use Buf 1.76.0 and run `buf lint crates/ubs-proto` and
+`buf format --diff --exit-code crates/ubs-proto`. CI checks compatibility
+against the base commit. Follow the
+[worker protocol versioning rules](crates/ubs-proto/proto/ubs/worker/v1/README.md)
+when evolving an existing schema.
+
 ## Observability
 
 Initialize stderr logging once per process through `ubs-telemetry`. Explicit
