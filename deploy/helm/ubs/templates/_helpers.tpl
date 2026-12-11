@@ -59,10 +59,11 @@ Name overrides replace the suffix of ubs-<name>, not the registry.
 {{- define "ubs.image" -}}
 {{- $values := get .root.Values (include "ubs.valuesKey" .) | default dict -}}
 {{- $image := $values.image | default dict -}}
-{{- $name := default (ternary "admin" (include "ubs.componentName" .) (eq .component "migrate")) .imageName -}}
+{{- $name := default (include "ubs.componentName" .) .imageName -}}
 {{- $repository := printf "ubs-%s" (default $name $image.name) -}}
 {{- with .root.Values.global.image.registry -}}
 {{- $repository = printf "%s/%s" . $repository -}}
 {{- end -}}
 {{- printf "%s:%s" $repository (default .root.Chart.AppVersion $image.tag) -}}
+{{- with $image.digest -}}{{ printf "@%s" . }}{{- end -}}
 {{- end -}}
