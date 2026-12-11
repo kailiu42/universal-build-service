@@ -4765,8 +4765,24 @@ name = "ubs-backend-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "serde_json",
+ "sqlx",
+ "tempfile",
  "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "ubs-config",
+ "ubs-db",
+ "ubs-filestore",
+ "ubs-proto",
+ "ubs-source",
+ "ubs-storage-client",
+ "ubs-telemetry",
 ]
 
 [[package]]

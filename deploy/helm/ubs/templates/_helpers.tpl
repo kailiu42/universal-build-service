@@ -9,8 +9,9 @@
 
 {{- define "ubs.suffixedName" -}}
 {{- $name := printf "%s-%s" (include "ubs.fullname" .root) .suffix -}}
-{{- if gt (len $name) 63 -}}
-{{- printf "%s-%s" ($name | trunc 54 | trimSuffix "-") (sha256sum $name | trunc 8) -}}
+{{- $maxLength := int (default 63 .maxLength) -}}
+{{- if gt (len $name) $maxLength -}}
+{{- printf "%s-%s" ($name | trunc (int (sub $maxLength 9)) | trimSuffix "-") (sha256sum $name | trunc 8) -}}
 {{- else -}}
 {{- $name -}}
 {{- end -}}
@@ -42,6 +43,9 @@ app.kubernetes.io/part-of: ubs
 {{- define "ubs.selectorLabels" -}}
 {{ include "ubs.releaseSelectorLabels" .root }}
 app.kubernetes.io/component: {{ include "ubs.componentName" . | quote }}
+{{- with .shard }}
+ubs.io/storage-shard: {{ .name | quote }}
+{{- end }}
 {{- end -}}
 
 {{- define "ubs.labels" -}}

@@ -45,7 +45,11 @@ readinessProbe:
 {{- end -}}
 
 {{- define "ubs.configName" -}}
-{{- include "ubs.suffixedName" (dict "root" .root "suffix" (printf "%s-config" (include "ubs.componentName" .))) -}}
+{{- $suffix := include "ubs.componentName" . -}}
+{{- with .shard -}}
+  {{- $suffix = printf "%s-%s" $suffix .name -}}
+{{- end -}}
+{{- include "ubs.suffixedName" (dict "root" .root "suffix" (printf "%s-config" $suffix)) -}}
 {{- end -}}
 
 {{- define "ubs.configData" -}}
@@ -67,7 +71,15 @@ readinessProbe:
   {{- end -}}
 {{- end -}}
 {{- $values := get .root.Values (include "ubs.valuesKey" .) | default dict -}}
-{{- mustMergeOverwrite $config (deepCopy .root.Values.global.config) ($values.config | default dict) | toYaml -}}
+{{- mustMergeOverwrite $config (deepCopy .root.Values.global.config) (deepCopy ($values.config | default dict)) | toYaml -}}
+{{- end -}}
+
+{{- define "ubs.renderedConfig" -}}
+{{- if .configData -}}
+{{- .configData -}}
+{{- else -}}
+{{- include "ubs.configData" . -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "ubs.configMap" -}}
@@ -83,13 +95,13 @@ metadata:
   {{- end }}
 data:
   {{ include "ubs.configFilename" . }}: |
-    {{- include "ubs.configData" . | nindent 4 }}
+    {{- include "ubs.renderedConfig" . | nindent 4 }}
 {{- end -}}
 
 {{- define "ubs.podAnnotations" -}}
 {{- $values := get .root.Values (include "ubs.valuesKey" .) | default dict -}}
 {{- $annotations := deepCopy ($values.podAnnotations | default dict) -}}
-{{- $_ := set $annotations "checksum/config" (include "ubs.configData" . | sha256sum) -}}
+{{- $_ := set $annotations "checksum/config" (include "ubs.renderedConfig" . | sha256sum) -}}
 {{- toYaml $annotations -}}
 {{- end -}}
 

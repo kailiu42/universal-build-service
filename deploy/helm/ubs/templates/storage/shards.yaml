@@ -1,0 +1,116 @@
+{{- $root := . -}}
+{{- range $component := list "srcstore" "repostore" -}}
+{{- $role := get $root.Values $component -}}
+{{- $seen := dict -}}
+{{- range $shard := $role.shards -}}
+{{- if hasKey $seen $shard.name -}}
+  {{- fail (printf "%s.shards repeats shard name %q" $component $shard.name) -}}
+{{- end -}}
+{{- $_ := set $seen $shard.name true -}}
+{{- if $role.enabled -}}
+{{- $context := dict "root" $root "component" $component "shard" $shard "imageName" "backend" "dependencies" (list "database") -}}
+{{- $_ := set $context "configData" (include "ubs.storageConfigData" $context) -}}
+{{- $name := include "ubs.storageName" $context -}}
+{{- $governing := include "ubs.storageGoverningService" $context }}
+---
+{{ include "ubs.configMap" $context }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "ubs.selectorLabels" $context | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ include "ubs.storagePort" $context }}
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $governing }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "ubs.selectorLabels" $context | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ include "ubs.storagePort" $context }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ $governing }}
+  selector:
+    matchLabels:
+      {{- include "ubs.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ubs.labels" $context | nindent 8 }}
+      annotations:
+        {{- include "ubs.podAnnotations" $context | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "ubs.componentFullname" $context }}
+      {{- include "ubs.podSecurity" $context | nindent 6 }}
+      {{- with $role.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $role.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $role.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: {{ $component }}
+          image: {{ include "ubs.image" $context | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" ($role.image | default dict).pullPolicy }}
+          command: [ubs-backend]
+          args: [{{ $component }}, --config, /etc/ubs/{{ include "ubs.configFilename" $context }}]
+          {{- include "ubs.containerSecurity" $context | nindent 10 }}
+          ports:
+            - name: http
+              containerPort: {{ include "ubs.storagePort" $context }}
+            {{- include "ubs.adminContainerPort" $context | nindent 12 }}
+          {{- include "ubs.adminProbes" $context | nindent 10 }}
+          {{- include "ubs.storageVolumeMounts" $context | nindent 10 }}
+          {{- with $role.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with ($shard.resources | default $role.resources) }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- include "ubs.storageVolumes" $context | nindent 6 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- if hasKey $shard.persistence "storageClassName" }}
+        storageClassName: {{ $shard.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $shard.persistence.size | quote }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
