@@ -8,10 +8,20 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ubs_model::types::{BuildOutcome, LeaseId, Md5, Sha256};
+use ubs_proto::dataplane::MAX_RESULT_NAME_BYTES;
 use url::Url;
 
 /// Maximum number of request-body bytes in one result upload PATCH.
 pub const MAX_UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of files in a staged attempt or a commit manifest.
+pub const MAX_RESULT_FILES: usize = 4096;
+
+// A mismatch can contain the union of two disjoint sets: missing manifest
+// entries and unlisted staged files. Valid names need no JSON escapes.
+pub(crate) const MAX_COMMIT_RESPONSE_BYTES: usize = br#"{"status":"mismatch","mismatched":[]}"#
+    .len()
+    + 2 * MAX_RESULT_FILES * (MAX_RESULT_NAME_BYTES + 3); // two quotes and a comma
 
 /// Current `:full` index generation on a solver cache response.
 pub const UBS_FULL_GENERATION: &str = "ubs-full-generation";
