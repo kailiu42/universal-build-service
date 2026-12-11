@@ -5,5 +5,10 @@
 //!
 //! RFC-0001 §§4, 6; UBS-10 and UBS-17.
 
+mod link;
+pub mod manifest;
 pub mod placement;
+mod revision;
 pub mod srcstore;
+#[cfg(feature = "testing")]
+pub mod testing;

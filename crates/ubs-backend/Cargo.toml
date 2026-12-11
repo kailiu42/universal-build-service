@@ -11,18 +11,23 @@ repository.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 httpdate = "1"
+md-5.workspace = true
 ubs-db.workspace = true
 ubs-model.workspace = true
+ubs-source.workspace = true
 ubs-storage-client.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
+serde_json.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
 
 [dev-dependencies]
 ubs-db = { workspace = true, features = ["testing"] }
-ubs-source.workspace = true
+ubs-source = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 time.workspace = true
-tokio.workspace = true
 wiremock.workspace = true
 
 [lints]
