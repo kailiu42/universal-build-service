@@ -4,3 +4,12 @@
 //! version comparison.
 //!
 //! RFC-0001 §§4, 7; UBS-13, UBS-14, and UBS-15.
+
+pub mod deps;
+pub mod expand;
+pub mod expr;
+pub mod macros;
+mod perl;
+pub mod preprocess;
+pub mod prjconf;
+pub mod version;
