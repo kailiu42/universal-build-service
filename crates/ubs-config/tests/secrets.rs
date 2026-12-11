@@ -3,6 +3,7 @@ use std::path::Path;
 
 use tempfile::tempdir;
 use ubs_config::components::{AdminConfig, KeyBackend, SignerConfig};
+use ubs_config::sections::DatabaseSslMode;
 use ubs_config::{
     Component, ConfigSource, EnvSource, FileSource, LoadOptions, SecretFiles, check, load,
 };
@@ -34,8 +35,17 @@ fn secret_file_strips_only_one_line_ending_and_formats_redacted() {
     let dir = tempdir().expect("temporary secret directory");
     let path = dir.path().join("password");
     fs::write(&path, "secret-file-marker\n\n").expect("write secret");
-    let yaml = format!("{DATABASE}  password_file: '{}'\n", path.display());
+    let yaml = format!(
+        "database:\n  url: postgres://ubs@localhost/ubs\n  password_file: '{}'\n  \
+         ssl_mode: verify-full\n  ssl_root_cert_file: /example/ca.crt\n",
+        path.display()
+    );
     let config = load::<AdminConfig>(&options(dir.path(), &yaml, &[])).expect("valid secret file");
+    assert_eq!(config.database.ssl_mode, DatabaseSslMode::VerifyFull);
+    assert_eq!(
+        config.database.ssl_root_cert_file.as_deref(),
+        Some(Path::new("/example/ca.crt"))
+    );
     let secret = config.database.password.expect("loaded file password");
     assert_eq!(secret.expose(), "secret-file-marker\n");
     assert_eq!(format!("{secret}"), "***");

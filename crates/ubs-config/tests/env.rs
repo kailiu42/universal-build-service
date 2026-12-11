@@ -1,7 +1,9 @@
 use std::fs;
+use std::path::Path;
 
 use tempfile::tempdir;
 use ubs_config::components::ApiConfig;
+use ubs_config::sections::DatabaseSslMode;
 use ubs_config::{ConfigError, ConfigSource, EnvSource, FileSource, LoadOptions, load};
 
 const API: &str = "\
@@ -45,7 +47,7 @@ fn typed_numbers_booleans_and_raw_numeric_looking_strings() {
         ],
     )
     .expect("typed env overrides");
-    assert_eq!(config.database.max_connections, 21);
+    assert_eq!(config.database.max_connections.get(), 21);
     assert!(config.oidc.insecure_allow_http_issuer);
     assert_eq!(config.redis.username.as_deref(), Some("0007"));
     let introspection = config
@@ -54,6 +56,29 @@ fn typed_numbers_booleans_and_raw_numeric_looking_strings() {
         .expect("configured fallback client");
     assert_eq!(introspection.client_id, "00123");
     assert_eq!(introspection.client_secret.expose(), "[literal");
+}
+
+#[test]
+fn database_tls_overrides_and_removed_url_file_use_config_paths() {
+    let config = load_api(
+        API,
+        &[
+            ("UBS__DATABASE__SSL_MODE", "verify-ca"),
+            ("UBS__DATABASE__SSL_ROOT_CERT_FILE", "/example/ca.crt"),
+        ],
+    )
+    .expect("load database TLS overrides");
+    assert_eq!(config.database.ssl_mode, DatabaseSslMode::VerifyCa);
+    assert_eq!(
+        config.database.ssl_root_cert_file.as_deref(),
+        Some(Path::new("/example/ca.crt"))
+    );
+
+    let error = load_api(API, &[("UBS__DATABASE__URL_FILE", "not-echoed")])
+        .expect_err("legacy URL_FILE is no longer supported");
+    assert_eq!(error.issues()[0].path(), "database.url_file");
+    assert!(error.issues()[0].reason().contains("unknown field"));
+    assert!(!error.to_string().contains("not-echoed"));
 }
 
 #[test]

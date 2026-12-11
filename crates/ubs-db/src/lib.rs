@@ -3,6 +3,10 @@
 //! Owns PostgreSQL schema, migrations, and SQL, and exposes repositories, queues,
 //! leases, advisory locks, and outbox primitives.
 //!
+//! Build a service's [`pool::DbOptions`] from its
+//! [`ubs_config::sections::DatabaseConfig`] to configure pool limits and share
+//! credentials and TLS policy between pooled and dedicated connections.
+//!
 //! RFC-0001 §§4–5; UBS-5, UBS-9, and UBS-12.
 
 pub mod advisory;

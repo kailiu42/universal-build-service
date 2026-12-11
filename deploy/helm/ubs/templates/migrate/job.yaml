@@ -28,7 +28,7 @@ spec:
           image: {{ include "ubs.image" $context | quote }}
           imagePullPolicy: {{ default "IfNotPresent" .Values.migrations.image.pullPolicy }}
           command: [ubs-admin]
-          args: [migrate]
+          args: [migrate, --config, /etc/ubs/admin.yaml]
           {{- include "ubs.containerSecurity" $context | nindent 10 }}
           {{- include "ubs.volumeMounts" $context | nindent 10 }}
           {{- with .Values.migrations.resources }}

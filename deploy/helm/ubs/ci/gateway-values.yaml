@@ -7,8 +7,9 @@ webui:
 dispatcher:
   enabled: true
 database:
+  url: postgresql://ubs@ci-postgres.ubs.svc.cluster.local/ubs
   existingSecret: ci-database
-  uriKey: dsn
+  passwordKey: pg-password
   tls:
     caSecret: ci-db-ca
     caKey: bundle.pem

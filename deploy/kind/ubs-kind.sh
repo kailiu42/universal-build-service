@@ -107,20 +107,6 @@ copy_secret() {
         jq '{apiVersion, kind, type, data, metadata: {name: .metadata.name, namespace: "ubs"}}' |
         secret_stream
 }
-copy_postgres_secret() {
-    # Keep CNPG's fully qualified Service DNS name, but require verification
-    # of both the certificate chain and hostname.
-    k -n ubs-deps get secret ubs-pg-app -o json |
-        jq '{
-            apiVersion, kind, type, data,
-            metadata: {name: .metadata.name, namespace: "ubs"}
-        } | .data["fqdn-uri"] |= (
-            @base64d
-            | split("?")[0]
-            | . + "?sslmode=verify-full&sslrootcert=/etc/ubs/secrets/database-ca/ca.crt"
-            | @base64
-        )' | secret_stream
-}
 ensure_cluster() {
     local clusters
     clusters=$(kind get clusters)
@@ -211,7 +197,7 @@ up() {
     k -n cnpg-system rollout status deployment/cnpg-controller-manager --timeout=600s
     render "$here/manifests/postgres.yaml" | k apply -f -
     k -n ubs-deps wait --for=condition=Ready cluster/ubs-pg --timeout=600s
-    copy_postgres_secret
+    copy_secret ubs-pg-app
     copy_secret ubs-pg-ca
 
     stage 'Start authenticated Valkey and import the Keycloak realm'
