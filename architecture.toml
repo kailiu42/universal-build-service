@@ -39,6 +39,10 @@ allowed-dependencies = []
 domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-solv-sys", "ubs-model"]
 
+[crates.ubs-solv.verification]
+level = "advisory"
+fuzz-runner = "dedicated"
+
 [crates.ubs-buildrecipe]
 domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-model"]
