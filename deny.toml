@@ -23,6 +23,10 @@ allow = [
 unused-allowed-license = "allow"
 
 [[licenses.exceptions]]
+name = "borrow-or-share"
+allow = ["MIT-0"]
+
+[[licenses.exceptions]]
 # Retained under GPL-2.0-or-later (ported from perl-BSSolv).
 name = "ubs-solv"
 allow = ["GPL-2.0-or-later"]

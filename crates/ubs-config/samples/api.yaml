@@ -1,0 +1,42 @@
+log:
+  format: json
+  filter: info
+probes:
+  listen: "0.0.0.0:9464"
+database:
+  url: postgres://ubs@postgres.example.test/ubs
+  password_file: /run/secrets/ubs/database-password
+  max_connections: 16
+  min_connections: 1
+  acquire_timeout: "5s"
+redis:
+  url: redis://valkey.example.test:6379
+  username: ubs
+  password_file: /run/secrets/ubs/redis-password
+public:
+  domain_mode: split
+  api_url: https://api.ubs.example.test
+  ui_url: https://ui.ubs.example.test
+api:
+  listen: "0.0.0.0:8080"
+oidc:
+  issuer: https://idp.example.test/realms/ubs
+  audiences: [ubs-api]
+  clock_skew: "30s"
+  jwks_cache_ttl: "10m"
+  claims:
+    login: preferred_username
+    groups: groups
+  global_roles:
+    admin: [ubs-admins]
+    staff: [ubs-staff]
+    moderator: [ubs-moderators]
+  client_logins:
+    ubs-ci: ci-automation
+  introspection:
+    client_id: ubs-introspection
+    client_secret_file: /run/secrets/ubs/introspection-client-secret
+  web_client:
+    client_id: ubs-web
+    client_secret_file: /run/secrets/ubs/web-client-secret
+    scopes: [openid, profile]
