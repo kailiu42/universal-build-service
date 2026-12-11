@@ -4877,6 +4877,18 @@ version = "0.1.0"
 [[package]]
 name = "ubs-filestore"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "md-5",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
 
 [[package]]
 name = "ubs-model"
@@ -4959,10 +4971,44 @@ version = "0.1.0"
 [[package]]
 name = "ubs-source"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "ubs-db",
+ "ubs-filestore",
+ "ubs-model",
+ "ubs-proto",
+ "ubs-storage-client",
+]
 
 [[package]]
 name = "ubs-storage-client"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "ubs-model",
+ "ubs-proto",
+ "url",
+ "wiremock",
+]
 
 [[package]]
 name = "ubs-telemetry"

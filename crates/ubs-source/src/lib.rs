@@ -4,3 +4,6 @@
 //! output persistence, and the `srcstore` service.
 //!
 //! RFC-0001 §§4, 6; UBS-10 and UBS-17.
+
+pub mod placement;
+pub mod srcstore;
