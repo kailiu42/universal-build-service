@@ -55,7 +55,9 @@ passwordless URL `postgresql://ubs@ubs-pg-rw.ubs-deps.svc.cluster.local/ubs`
 and reads the password and CA from the copied `ubs-pg-app` and `ubs-pg-ca`
 Secrets. For local `psql` with `verify-full`, use the same Service DNS name
 in `host`, the loopback address in `hostaddr`, and `ca.crt` from Secret
-`ubs-pg-ca` as `sslrootcert`. Valkey requires the generated password.
+`ubs-pg-ca` as `sslrootcert`. Valkey uses a plaintext `redis://` connection
+in kind only. It requires the generated password for the default user;
+the chart reads it from the copied `ubs-valkey` Secret's `password` key.
 
 ## Smoke-test the admin image
 

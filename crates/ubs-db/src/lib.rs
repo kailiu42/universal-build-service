@@ -7,6 +7,9 @@
 //! [`ubs_config::sections::DatabaseConfig`] to configure pool limits and share
 //! credentials and TLS policy between pooled and dedicated connections.
 //!
+//! With the `redis` feature, use `redis::RedisConnection` to configure Valkey
+//! credentials and TLS trust from the service's Redis configuration.
+//!
 //! RFC-0001 §§4–5; UBS-5, UBS-9, and UBS-12.
 
 pub mod advisory;

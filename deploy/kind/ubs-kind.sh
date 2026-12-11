@@ -204,8 +204,7 @@ up() {
     jq -n --rawfile env "$state/credentials.env" '
         ($env | split("\n") | map(select(length > 0) | split("=") | {key: .[0], value: .[1]}) | from_entries) as $creds
         | {apiVersion: "v1", kind: "Secret", metadata: {name: "ubs-valkey", namespace: "ubs-deps"},
-           data: {password: ($creds.UBS_VALKEY_PASSWORD | @base64),
-                  uri: ("redis://:" + $creds.UBS_VALKEY_PASSWORD + "@ubs-valkey.ubs-deps.svc.cluster.local:6379/0" | @base64)}},
+           data: {password: ($creds.UBS_VALKEY_PASSWORD | @base64)}},
           {apiVersion: "v1", kind: "Secret", metadata: {name: "ubs-oidc", namespace: "ubs"},
            data: {"client-secret": ($creds.UBS_WEBUI_SECRET | @base64)}}
     ' | secret_stream

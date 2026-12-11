@@ -1,0 +1,16 @@
+{{- $root := .Subcharts.ubs -}}
+{{- if $root.Values.scheduler.enabled -}}
+{{- $context := dict "root" $root "component" "scheduler" "dependencies" (list "database" "redis") -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "ubs.componentFullname" $context }}
+spec:
+  {{- include "ubs.podSecurity" $context | nindent 2 }}
+  containers:
+    - name: scheduler
+      image: {{ include "ubs.image" $context | quote }}
+      {{- include "ubs.containerSecurity" $context | nindent 6 }}
+      {{- include "ubs.volumeMounts" $context | nindent 6 }}
+  {{- include "ubs.volumes" $context | nindent 2 }}
+{{- end -}}

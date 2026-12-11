@@ -1,0 +1,4 @@
+ubs:
+  redis:
+    url: redis://valkey.example.test:6379/0
+    existingSecret: ci-redis

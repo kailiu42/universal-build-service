@@ -12,9 +12,10 @@ database:
   min_connections: 1
   acquire_timeout: "5s"
 redis:
-  url: redis://valkey.example.test:6379
+  url: rediss://valkey.example.test:6379
   username: ubs
   password_file: /run/secrets/ubs/redis-password
+  tls_ca_cert_file: /etc/ubs/ca/redis-ca.crt
 public:
   domain_mode: split
   api_url: https://api.ubs.example.test

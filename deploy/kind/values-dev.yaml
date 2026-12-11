@@ -21,6 +21,7 @@ database:
     caSecret: ubs-pg-ca
 
 redis:
+  url: redis://ubs-valkey.ubs-deps.svc.cluster.local:6379/0
   existingSecret: ubs-valkey
 
 api:

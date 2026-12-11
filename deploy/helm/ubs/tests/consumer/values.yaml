@@ -1,0 +1,12 @@
+ubs:
+  database:
+    url: postgres://ubs@postgres.example.test/ubs
+    existingSecret: ci-database
+  migrations:
+    enabled: false
+  scheduler:
+    enabled: true
+    config:
+      scheduler:
+        arch: x86_64
+        solv_cache_dir: /var/cache/ubs/solv

@@ -1,0 +1,5 @@
+{{- $root := .Subcharts.ubs -}}
+{{- if $root.Values.scheduler.enabled -}}
+{{- $context := dict "root" $root "component" "scheduler" "dependencies" (list "database" "redis") -}}
+{{ include "ubs.configMap" $context }}
+{{- end -}}
