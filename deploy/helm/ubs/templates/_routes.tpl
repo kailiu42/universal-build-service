@@ -1,5 +1,6 @@
 {{- define "ubs.routeName" -}}
-{{- $name := printf "%s-%s" (include "ubs.fullname" .root) .name -}}
+{{- $suffix := ternary "ui-api" .name (eq .name "uiApi") -}}
+{{- $name := printf "%s-%s" (include "ubs.fullname" .root) $suffix -}}
 {{- if gt (len $name) 63 -}}
 {{- printf "%s-%s" ($name | trunc 54 | trimSuffix "-") ($name | sha256sum | trunc 8) -}}
 {{- else -}}

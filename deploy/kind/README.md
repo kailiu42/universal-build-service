@@ -40,6 +40,15 @@ client. `ubs-webui` uses Authorization Code with PKCE S256;
 `ubs-worker-default` and `ubs-ci` use client credentials. Do not publish
 the output, the kubeconfig or any `.state/` files.
 
+`up` creates the browser session encryption key in `ubs-api-session`
+and reuses it from local state on later runs. To try browser login after
+deploying the API and applying database migrations, open
+`https://build.ubs.localhost:8443/ui-api/v1/auth/login` and sign in as
+`alice` or `bob`. Visit
+`https://build.ubs.localhost:8443/ui-api/v1/session` in the same browser
+to check the signed-in user. Replace `ubs.localhost` if you chose a
+different domain.
+
 The script writes its own kubeconfig and never changes the current context
 in your usual kubeconfig. To access dependencies from the host:
 

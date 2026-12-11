@@ -160,6 +160,10 @@ up() {
         done >"$state/credentials.env.next"
         mv "$state/credentials.env.next" "$state/credentials.env"
     fi
+    if [[ ! -s $state/api-session.keys ]]; then
+        openssl rand -base64 32 >"$state/api-session.keys.next"
+        mv "$state/api-session.keys.next" "$state/api-session.keys"
+    fi
     credentials
 
     stage 'Create the kind cluster and development namespaces'
@@ -208,15 +212,22 @@ up() {
           {apiVersion: "v1", kind: "Secret", metadata: {name: "ubs-oidc", namespace: "ubs"},
            data: {"client-secret": ($creds.UBS_WEBUI_SECRET | @base64)}}
     ' | secret_stream
+    k -n ubs create secret generic ubs-api-session --from-file="keys=$state/api-session.keys" \
+        --dry-run=client -o yaml | secret_stream
     copy_secret ubs-valkey
     grep -v '^UBS_VALKEY_PASSWORD=' "$state/credentials.env" |
         k -n ubs-deps create secret generic ubs-keycloak \
             --from-env-file=/dev/stdin --dry-run=client -o yaml | secret_stream
-    render "$here/keycloak/ubs-realm.json" |
+    # Keycloak imports the realm only at startup.
+    local realm realm_hash
+    realm=$(render "$here/keycloak/ubs-realm.json")
+    realm_hash=$(sha256sum <<<"$realm")
+    printf '%s\n' "$realm" |
         k -n ubs-deps create configmap ubs-keycloak-realm \
             --from-file=ubs-realm.json=/dev/stdin --dry-run=client -o yaml | k apply -f -
     render "$here/manifests/valkey.yaml" | k apply -f -
-    render "$here/manifests/keycloak.yaml" | k apply -f -
+    render "$here/manifests/keycloak.yaml" |
+        sed "s|@@REALM_SHA256@@|${realm_hash%% *}|g" | k apply -f -
     render "$here/manifests/keycloak-route.yaml" | k apply -f -
     local app
     for app in ubs-valkey ubs-keycloak; do

@@ -27,12 +27,14 @@ redis:
 
 api:
   enabled: true
+  session:
+    existingSecret: ubs-api-session
   config:
     oidc:
       issuer: https://id.ubs.localhost:8443/realms/ubs
       web_client:
         client_id: ubs-webui
-        scopes: [openid, profile]
+        scopes: [openid, profile, email]
 
 oidc:
   existingSecret: ubs-oidc

@@ -20,6 +20,21 @@ oidc:
   {{- end }}
 {{- end -}}
 
+{{- define "ubs.api.setWebClientSecrets" -}}
+{{- with .config.oidc.web_client -}}
+  {{- if .client_id -}}
+    {{- $session := $.root.Values.api.session | default dict -}}
+    {{- if not $session.existingSecret -}}
+      {{- fail "api.session.existingSecret is required when oidc.web_client.client_id is configured" -}}
+    {{- end -}}
+    {{- $_ := set . "session_keys_file" "/etc/ubs/secrets/api-session/keys" -}}
+    {{- if and $.root.Values.oidc.existingSecret (not (hasKey . "client_secret_file")) (not (hasKey . "client_secret")) -}}
+      {{- $_ := set . "client_secret_file" "/etc/ubs/secrets/oidc/client-secret" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "ubs.api.publicURL" -}}
 {{- $route := get (.root.Values.routing.routes | default dict) .route | default dict -}}
 {{- $host := include "ubs.routeHostname" (dict "root" .root "host" (default .host $route.host) "name" .route) -}}
@@ -39,6 +54,7 @@ https://{{ $host }}
   {{- $_ := set $public "api_url" (include "ubs.api.publicURL" (dict "root" .root "route" "api" "host" "api" "key" "api_url")) -}}
 {{- end -}}
 {{- if and (eq $public.domain_mode "split") (not (hasKey $public "ui_url")) -}}
-  {{- $_ := set $public "ui_url" (include "ubs.api.publicURL" (dict "root" .root "route" "ui" "host" "build" "key" "ui_url")) -}}
+  {{- $route := ternary "uiApi" "ui" (hasKey (.root.Values.routing.routes | default dict) "uiApi") -}}
+  {{- $_ := set $public "ui_url" (include "ubs.api.publicURL" (dict "root" .root "route" $route "host" "build" "key" "ui_url")) -}}
 {{- end -}}
 {{- end -}}
