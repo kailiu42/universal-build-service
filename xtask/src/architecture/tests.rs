@@ -72,6 +72,9 @@ fn forbidden_normal_edges() -> Result<()> {
     let forbidden = [
         ("ubs-worker", "ubs-db"),
         ("ubs-api", "ubs-scheduler"),
+        ("ubs-backend", "ubs-scheduler"),
+        ("ubs-api", "ubs-backend-server"),
+        ("ubs-storage-client", "ubs-config"),
         ("ubs-qa", "ubs-model"),
     ];
     for (from, to) in forbidden {
@@ -208,9 +211,11 @@ fn legal_edges_and_external_dependencies_are_allowed() -> Result<()> {
     let (architecture, mut workspace) = fixture()?;
     for (from, to) in [
         ("ubs-api", "ubs-backend"),
-        ("ubs-backend", "ubs-scheduler"),
+        ("ubs-backend", "ubs-storage-client"),
+        ("ubs-backend-server", "ubs-scheduler"),
+        ("ubs-storage-client", "ubs-proto"),
         ("ubs-service-runner", "ubs-db"),
-        ("ubs-worker", "ubs-proto"),
+        ("ubs-worker", "ubs-storage-client"),
         ("xtask", "cargo_metadata"),
     ] {
         krate(&mut workspace, from)?

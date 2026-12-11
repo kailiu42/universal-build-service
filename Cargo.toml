@@ -14,6 +14,7 @@ repository = "https://github.com/kailiu42/ubs"
 ubs-admin = { path = "crates/ubs-admin" }
 ubs-api = { path = "crates/ubs-api" }
 ubs-backend = { path = "crates/ubs-backend" }
+ubs-backend-server = { path = "crates/ubs-backend-server" }
 ubs-buildrecipe = { path = "crates/ubs-buildrecipe" }
 ubs-qa = { path = "crates/ubs-qa" }
 ubs-config = { path = "crates/ubs-config" }
@@ -32,6 +33,7 @@ ubs-signer = { path = "crates/ubs-signer" }
 ubs-solv = { path = "crates/ubs-solv" }
 ubs-solv-sys = { path = "crates/ubs-solv-sys" }
 ubs-source = { path = "crates/ubs-source" }
+ubs-storage-client = { path = "crates/ubs-storage-client" }
 ubs-telemetry = { path = "crates/ubs-telemetry" }
 ubs-worker = { path = "crates/ubs-worker" }
 

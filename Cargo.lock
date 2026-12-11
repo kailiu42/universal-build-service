@@ -1126,6 +1126,10 @@ dependencies = [
 [[package]]
 name = "ubs-backend"
 version = "0.1.0"
+
+[[package]]
+name = "ubs-backend-server"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1208,6 +1212,10 @@ version = "0.1.0"
 
 [[package]]
 name = "ubs-source"
+version = "0.1.0"
+
+[[package]]
+name = "ubs-storage-client"
 version = "0.1.0"
 
 [[package]]

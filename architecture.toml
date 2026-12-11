@@ -26,6 +26,10 @@ allowed-dependencies = []
 domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-model"]
 
+[crates.ubs-storage-client]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-model", "ubs-proto"]
+
 [crates.ubs-solv-sys]
 domain = "ubs-backend-core"
 allow-unsafe = true
@@ -52,6 +56,7 @@ allowed-dependencies = [
     "ubs-filestore",
     "ubs-buildrecipe",
     "ubs-proto",
+    "ubs-storage-client",
 ]
 
 [crates.ubs-repostore]
@@ -63,6 +68,7 @@ allowed-dependencies = [
     "ubs-filestore",
     "ubs-proto",
     "ubs-solv",
+    "ubs-storage-client",
 ]
 
 [crates.ubs-scheduler]
@@ -73,21 +79,44 @@ allowed-dependencies = [
     "ubs-db",
     "ubs-solv",
     "ubs-buildrecipe",
+    "ubs-storage-client",
 ]
 
 [crates.ubs-dispatcher]
 domain = "ubs-backend-core"
-allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-proto"]
+allowed-dependencies = [
+    "ubs-model",
+    "ubs-config",
+    "ubs-db",
+    "ubs-proto",
+    "ubs-storage-client",
+]
 
 [crates.ubs-signer]
 domain = "ubs-backend-core"
-allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db"]
+allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-storage-client"]
 
 [crates.ubs-publisher]
 domain = "ubs-backend-core"
-allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-filestore"]
+allowed-dependencies = [
+    "ubs-model",
+    "ubs-config",
+    "ubs-db",
+    "ubs-filestore",
+    "ubs-storage-client",
+]
 
 [crates.ubs-backend]
+domain = "ubs-backend-core"
+allowed-dependencies = [
+    "ubs-model",
+    "ubs-config",
+    "ubs-db",
+    "ubs-source",
+    "ubs-storage-client",
+]
+
+[crates.ubs-backend-server]
 domain = "ubs-backend-core"
 allowed-dependencies = [
     "ubs-model",
@@ -105,15 +134,22 @@ allowed-dependencies = [
     "ubs-dispatcher",
     "ubs-signer",
     "ubs-publisher",
+    "ubs-storage-client",
 ]
 
 [crates.ubs-worker]
 domain = "ubs-worker"
-allowed-dependencies = ["ubs-proto", "ubs-model", "ubs-telemetry"]
+allowed-dependencies = ["ubs-proto", "ubs-model", "ubs-telemetry", "ubs-storage-client"]
 
 [crates.ubs-service-runner]
 domain = "ubs-worker"
-allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-telemetry"]
+allowed-dependencies = [
+    "ubs-model",
+    "ubs-config",
+    "ubs-db",
+    "ubs-telemetry",
+    "ubs-storage-client",
+]
 
 [crates.ubs-api]
 domain = "ubs-api"
