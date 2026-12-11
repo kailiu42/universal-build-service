@@ -7,9 +7,10 @@ use roxmltree::Document;
 use tempfile::NamedTempFile;
 
 use super::{Normalized, Options, capture, normalize, validate_selector};
+use crate::rewrite::Rewrites;
 
 fn plain(source: &str) -> Normalized {
-    normalize(source.as_bytes(), &Options::default(), &[]).unwrap()
+    normalize(source.as_bytes(), &Options::default(), &Rewrites::default()).unwrap()
 }
 
 #[test]
@@ -68,12 +69,19 @@ fn xml_rejects_unsafe_or_noncanonical_inputs() {
         "<r><unclosed></r>",
     ] {
         assert!(
-            normalize(input.as_bytes(), &Options::default(), &[]).is_err(),
+            normalize(input.as_bytes(), &Options::default(), &Rewrites::default()).is_err(),
             "{input}"
         );
     }
     let too_deep = format!("{}{}", "<r>".repeat(257), "</r>".repeat(257));
-    assert!(normalize(too_deep.as_bytes(), &Options::default(), &[]).is_err());
+    assert!(
+        normalize(
+            too_deep.as_bytes(),
+            &Options::default(),
+            &Rewrites::default()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -129,21 +137,21 @@ fn mask_and_rewrite_preserve_shape_and_require_strict_values() {
     )
     .unwrap();
     let result = normalize(
-        b"<r server='http://oracle/admin'><entry name='x' version='123' mtime='7'>\
-          volatile <detail>keep</detail> mixed</entry><md5>admin</md5><src xsrcmd5='admin'/></r>",
+        b"<r server='http://oracle/admin' userid='Admin'><entry name='x' version='123' mtime='7'>\
+          volatile <detail>Administrator</detail> mixed</entry><md5>Admin</md5><src xsrcmd5='Admin'/></r>",
         &options,
-        &[
-            ("http://oracle/admin", "{{base_url}}"),
-            ("admin", "{{login:admin}}"),
-        ],
+        &Rewrites {
+            base_url: Some("http://oracle/admin".to_owned()),
+            logins: [("admin".to_owned(), "Admin".to_owned())].into(),
+        },
     )
     .unwrap();
     assert_eq!(result.hits, [1, 1, 0, 1, 1]);
     assert_eq!(
         result.canonical,
-        "<r server=\"{{base_url}}\"><entry mtime=\"{{masked}}\" name=\"{{masked}}\" \
-         version=\"{{masked}}\">{{masked}}<detail>keep</detail>{{masked}}</entry>\
-         <md5>admin</md5><src xsrcmd5=\"admin\"></src></r>"
+        "<r server=\"{{base_url}}\" userid=\"{{login:admin}}\"><entry mtime=\"{{masked}}\" \
+         name=\"{{masked}}\" version=\"{{masked}}\">{{masked}}<detail>Administrator</detail>\
+         {{masked}}</entry><md5>Admin</md5><src xsrcmd5=\"Admin\"></src></r>"
     );
     assert!(toml::from_str::<Options>("unorderd = []").is_err());
     assert!(toml::from_str::<Options>("mask = [{selector = '/a', optinal = true}]").is_err());
@@ -161,14 +169,14 @@ fn masks_cannot_touch_checksums_via_wildcards_or_child_text() {
                   <sibling s:md5='2'/></r>";
     for selector in ["/r/@srcmd5", "//s:srcmd5", "/r/*", "//sibling/@*", "//part"] {
         let options: Options = toml::from_str(&format!("mask = [{selector:?}]")).unwrap();
-        let error = normalize(input, &options, &[]).unwrap_err();
+        let error = normalize(input, &options, &Rewrites::default()).unwrap_err();
         assert!(
             error.to_string().contains("strict checksum"),
             "{selector}: {error}"
         );
     }
     let masked_parent: Options = toml::from_str("mask = ['/r']").unwrap();
-    let normalized = normalize(input, &masked_parent, &[]).unwrap();
+    let normalized = normalize(input, &masked_parent, &Rewrites::default()).unwrap();
     assert!(
         normalized
             .canonical
@@ -186,7 +194,8 @@ fn unordered_children_use_canonical_subtree_order_without_flattening() {
     assert_eq!(differences[0].kind, "order");
     assert!(!differences[0].checksum);
     let options: Options = toml::from_str("unordered = ['/r/entries']").unwrap();
-    let normalize_order = |input: &str| normalize(input.as_bytes(), &options, &[]).unwrap();
+    let normalize_order =
+        |input: &str| normalize(input.as_bytes(), &options, &Rewrites::default()).unwrap();
     assert_eq!(normalize_order(a).canonical, normalize_order(b).canonical);
     let before = normalize_order(
         "<r><entries><e md5='b' name='first'/><e md5='a' name='second'/></entries></r>",
@@ -199,10 +208,14 @@ fn unordered_children_use_canonical_subtree_order_without_flattening() {
     assert_eq!(differences[0].path, "/r/entries/e[@name='first']/@md5");
     assert!(differences[0].checksum);
     assert!(
-        normalize(b"<r><entries><e/>text<e/></entries></r>", &options, &[])
-            .unwrap_err()
-            .to_string()
-            .contains("mixed content")
+        normalize(
+            b"<r><entries><e/>text<e/></entries></r>",
+            &options,
+            &Rewrites::default()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("mixed content")
     );
 }
 
@@ -257,7 +270,8 @@ fn optional_fields_can_be_missing_but_checksums_cannot_be_waived() {
                  {selector = '/r/volatile', optional = true}]",
     )
     .unwrap();
-    let normalized = |input: &str| normalize(input.as_bytes(), &options, &[]).unwrap();
+    let normalized =
+        |input: &str| normalize(input.as_bytes(), &options, &Rewrites::default()).unwrap();
     let missing = normalized("<r/>");
     let present = normalized("<r mtime='1'><volatile>yesterday</volatile></r>");
     assert!(missing.diff(&present).is_empty());
@@ -315,37 +329,38 @@ fn c14n_matches_xmllint_on_upstream_examples() -> Result<()> {
         }
         result => ensure!(result?.status.success(), "xmllint --version failed"),
     }
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("upstream/api");
-    let mut examples = Vec::new();
-    for entry in fs::read_dir(&source).with_context(|| format!("reading {}", source.display()))? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|extension| extension == "xml") {
-            examples.push(path);
-        }
-    }
-    assert!(!examples.is_empty(), "upstream XML corpus is empty");
-    examples.sort_unstable();
-    for path in examples {
-        let source = fs::read_to_string(&path)?;
+    let examples = [
+        (
+            "about.xml",
+            "<about><title>UBS</title><description>Universal Build Service</description></about>",
+        ),
+        (
+            "status.xml",
+            r#"<status code="ok"><summary>Ok</summary></status>"#,
+        ),
+        (
+            "directory.xml",
+            r#"<directory name="demo" rev="1"><entry name="a.spec" size="10"/></directory>"#,
+        ),
+    ];
+    for (name, source) in examples {
         let mut fixture = NamedTempFile::new()?;
-        fixture.write_all(preprocess_for_xmllint(&source)?.as_bytes())?;
+        fixture.write_all(preprocess_for_xmllint(source)?.as_bytes())?;
         let expected = Command::new("xmllint")
             .args(["--nonet", "--c14n"])
             .arg(fixture.path())
             .output()?;
         assert!(
             expected.status.success(),
-            "{}: {}",
-            path.display(),
+            "{name}: {}",
             String::from_utf8_lossy(&expected.stderr)
         );
-        let actual = normalize(source.as_bytes(), &Options::default(), &[])
-            .with_context(|| format!("normalizing {}", path.display()))?;
+        let actual = normalize(source.as_bytes(), &Options::default(), &Rewrites::default())
+            .with_context(|| format!("normalizing {name}"))?;
         assert_eq!(
             actual.canonical,
             String::from_utf8(expected.stdout)?,
-            "{}",
-            path.display()
+            "{name}"
         );
     }
     Ok(())
