@@ -13,6 +13,8 @@ oidc:
   audiences: [ubs-dispatcher]
   clock_skew: "30s"
   jwks_cache_ttl: "10m"
+  # Set only if the IdP requires a private CA.
+  # ca_file: /etc/ubs/ca/ca.crt
   worker_role: ubs-worker
   roles_claim: roles
 dispatcher:
