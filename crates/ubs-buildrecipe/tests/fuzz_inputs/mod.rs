@@ -5,14 +5,15 @@ use ubs_buildrecipe::deps::parse_rich_dep;
 use ubs_buildrecipe::expand::{BuildExpander, ExpandRequest, IntrepoOptions, MemRepo};
 use ubs_buildrecipe::expr::evaluate;
 use ubs_buildrecipe::macros::{ExpansionBudget, IncludeResolver, MacroTable};
-use ubs_buildrecipe::prjconf::{combine_configs, read_config};
-use ubs_buildrecipe::recipe::RecipeContext;
+use ubs_buildrecipe::prjconf::{BuildConfig, combine_configs, read_config};
+use ubs_buildrecipe::recipe::{RecipeContext, RecipeError, RecipeInfo, apk, arch, deb};
 use ubs_buildrecipe::spec::{SpecOptions, SpecParser};
 use ubs_buildrecipe::version::{VersionMode, apk, deb, rpm};
 
 // Bound input work separately from the parser's expanded-document limits.
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
 const MAX_SPEC_INPUT_BYTES: usize = 64 * 1024;
+const MAX_RECIPE_INPUT_BYTES: usize = 64 * 1024;
 
 pub(crate) fn run(target: &str, input: &[u8]) {
     match target {
@@ -60,7 +61,30 @@ pub(crate) fn run(target: &str, input: &[u8]) {
             let _ = BuildExpander::new(&config, &repo).expand(&request);
         }
         "spec" => run_spec(input),
+        "recipe_dsc" => run_recipe(deb::parse, input),
+        "recipe_pkgbuild" => run_recipe(arch::parse, input),
+        "recipe_apkbuild" => run_recipe(apk::parse, input),
         _ => panic!("unknown fuzz target {target:?}"),
+    }
+}
+
+/// Parses `recipe NUL prjconf` for two architectures and checks determinism.
+fn run_recipe(parse: fn(&BuildConfig, &[u8]) -> Result<RecipeInfo, RecipeError>, input: &[u8]) {
+    if input.len() > MAX_RECIPE_INPUT_BYTES {
+        return;
+    }
+    let (recipe, prjconf) = split(input, b'\0');
+    if prjconf.len() > MAX_CONFIG_BYTES {
+        return;
+    }
+    for arch in [&b"x86_64"[..], b"i586"] {
+        let config = read_config(arch, prjconf);
+        let first = parse(&config, recipe);
+        assert_eq!(
+            first,
+            parse(&config, recipe),
+            "recipe parsing must be deterministic"
+        );
     }
 }
 
