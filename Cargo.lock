@@ -4972,6 +4972,7 @@ dependencies = [
  "ubs-oidc",
  "ubs-telemetry",
  "url",
+ "uuid",
  "wiremock",
 ]
 
