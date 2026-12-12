@@ -201,6 +201,47 @@ mod tests {
         Ok(bytes)
     }
 
+    // Minimal v4 binary RSA/SHA-256 packet for testing serialization, not verification.
+    const SIGNATURE: &[u8] = &[
+        0xc2, 29, 4, 0, 1, 8, 0, 6, 5, 2, 0x65, 0, 0, 0, 0, 10, 9, 16, 1, 2, 3, 4, 5, 6, 7, 8, 0,
+        0, 0, 1, 1,
+    ];
+
+    fn fixture(name: &str) -> anyhow::Result<RpmFile> {
+        let file = File::open(format!(
+            "{}/tests/data/{name}.rpm",
+            env!("CARGO_MANIFEST_DIR")
+        ))?;
+        let len = file.metadata()?.len();
+        Ok(RpmFile::read(file, len)?)
+    }
+
+    #[test]
+    fn matches_rpm_rs_signed_prefix() -> anyhow::Result<()> {
+        use sha2::{Digest as _, Sha256};
+
+        for (name, expected) in [
+            (
+                "fixture-1",
+                [
+                    106, 5, 196, 50, 60, 136, 211, 161, 246, 174, 36, 229, 107, 250, 132, 0, 13,
+                    80, 69, 13, 185, 172, 71, 137, 252, 99, 222, 81, 205, 248, 117, 225,
+                ],
+            ),
+            (
+                "fixture-2",
+                [
+                    47, 111, 169, 43, 187, 189, 199, 223, 123, 56, 109, 161, 29, 206, 160, 212, 5,
+                    212, 154, 160, 123, 236, 177, 197, 25, 182, 131, 129, 126, 5, 97, 76,
+                ],
+            ),
+        ] {
+            let prefix = fixture(name)?.signed_prefix(SIGNATURE.to_vec())?;
+            assert_eq!(Sha256::digest(prefix).as_slice(), expected, "{name}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn rpm_materializes_strings_only_for_lossy_legacy_headers() -> anyhow::Result<()> {
         let marker = "marker-name";
