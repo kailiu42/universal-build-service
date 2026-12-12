@@ -110,6 +110,7 @@ allowed-dependencies = [
 [crates.ubs-dispatcher]
 domain = "ubs-backend-core"
 allowed-dependencies = [
+    "ubs-buildrecipe",
     "ubs-model",
     "ubs-config",
     "ubs-db",
@@ -117,6 +118,10 @@ allowed-dependencies = [
     "ubs-proto",
     "ubs-storage-client",
 ]
+
+[crates.ubs-dispatcher.verification]
+level = "required"
+modules = ["src/lease", "src/matching"]
 
 [crates.ubs-signer]
 domain = "ubs-backend-core"
