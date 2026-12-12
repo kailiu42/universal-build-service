@@ -8,6 +8,10 @@
 mod download;
 mod full;
 mod importer;
+#[cfg(not(feature = "testing"))]
+mod signing;
+#[cfg(feature = "testing")]
+pub mod signing;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -27,6 +31,7 @@ use ubs_db::pool::Db;
 use ubs_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
 use ubs_filestore::Volume;
 use ubs_storage_client::server::auth::CallerAuthenticator;
+use ubs_storage_client::sign::SignClient;
 use ubs_storage_client::{ShardDescription, ShardEndpoint, ShardKind};
 
 use crate::state::{RepostoreHandle, RepostoreState};
@@ -118,6 +123,19 @@ impl Repostore {
             router = router.nest(&self.external_prefix, worker);
         }
         router.with_state(self.state.clone())
+    }
+
+    /// Signs sealed results for this shard until shutdown, draining active claims before exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the process cannot identify itself as the lease owner.
+    pub async fn run_signing(
+        &self,
+        client: &SignClient,
+        shutdown: &CancellationToken,
+    ) -> Result<()> {
+        signing::run(self, client, shutdown).await
     }
 
     /// Processes queued imports until shutdown, finishing in-flight work before returning.
