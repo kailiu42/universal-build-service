@@ -87,23 +87,37 @@ RUN zypper --non-interactive install --no-recommends findutils \
        fi
 COPY --from=licenses /out/ /target/usr/share/licenses/ubs/
 
+FROM rootfs AS publisher-rootfs
+RUN zypper --non-interactive --installroot /target install --no-recommends createrepo_c \
+    && zypper --installroot /target clean --all \
+    && find /target -type f -perm /6000 -exec chmod a-s {} + \
+    && test "$(cat /builder-glibc-version)" = "$(rpm --root /target -q --qf '%{VERSION}\n' glibc)"
+
 FROM scratch AS runtime
 LABEL org.opencontainers.image.licenses="Apache-2.0"
-COPY --from=rootfs /target/ /
 ENV HOME=/nonexistent PATH=/usr/bin:/bin
 USER 10001:10001
 
 FROM runtime AS admin
+COPY --from=rootfs /target/ /
 COPY --from=binaries /out/ubs-admin /usr/bin/
 ENTRYPOINT ["/usr/bin/ubs-admin"]
 
 FROM runtime AS backend
 LABEL org.opencontainers.image.licenses="GPL-3.0-only"
+COPY --from=rootfs /target/ /
+COPY --from=binaries /out/ubs-backend /usr/bin/
+ENTRYPOINT ["/usr/bin/ubs-backend"]
+
+FROM runtime AS publisher
+LABEL org.opencontainers.image.licenses="GPL-3.0-only"
+COPY --from=publisher-rootfs /target/ /
 COPY --from=binaries /out/ubs-backend /usr/bin/
 ENTRYPOINT ["/usr/bin/ubs-backend"]
 
 FROM runtime AS api
 LABEL org.opencontainers.image.licenses="GPL-3.0-only"
+COPY --from=rootfs /target/ /
 COPY --from=binaries /out/ubs-api /usr/bin/
 ENTRYPOINT ["/usr/bin/ubs-api"]
 
@@ -152,6 +166,7 @@ USER 0:0
 ENTRYPOINT ["/usr/bin/ubs-worker"]
 
 FROM runtime AS webui
+COPY --from=rootfs /target/ /
 COPY --from=webui-binary /out/ubs-webui /usr/bin/
 COPY --from=webui-assets /src/webui/dist/ /usr/share/ubs/webui/
 COPY --from=webui-assets /src/webui/THIRD-PARTY-NOTICES.txt /usr/share/licenses/ubs/

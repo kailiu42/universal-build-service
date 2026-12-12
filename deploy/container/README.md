@@ -9,7 +9,7 @@ are needed.
 
 ```sh
 tag=dev-$(git rev-parse --short=12 HEAD)
-for target in admin backend api webui; do
+for target in admin backend publisher api webui; do
   image=${UBS_IMAGE_REGISTRY:?set image registry (see deploy/helm/ubs/values.yaml)}/ubs-$target:$tag
   docker buildx build --load -f deploy/container/Containerfile \
     --target "$target" -t "$image" .
@@ -76,8 +76,10 @@ the same origin; `ubs-webui` only serves static content.
   `ubs-api`, `ubs-webui`, and `ubs-worker`. Entrypoints are
   `/usr/bin/ubs-<name>` with no default arguments. The migrate hook uses
   `admin`; backend role templates pass `imageName: backend` to the chart's
-  image helper.
-- The `admin`, `backend`, `api`, and `webui` images declare numeric
+  image helper. The `ubs-publisher` image runs `/usr/bin/ubs-backend`
+  with the `publisher` subcommand supplied by the chart. Only this
+  backend variant adds `createrepo_c` and its runtime libraries.
+- The `admin`, `backend`, `publisher`, `api`, and `webui` images declare numeric
   `USER 10001:10001` and contain no setuid files.
   They support a read-only root filesystem and dropped capabilities. Mount
   an `emptyDir` at `/tmp` in the workload if it requires temporary writes.

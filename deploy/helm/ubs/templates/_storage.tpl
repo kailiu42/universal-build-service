@@ -37,7 +37,7 @@
   {{- $hostname := "" -}}
   {{- if ne .root.Values.routing.mode "none" -}}
     {{- range $name, $route := .root.Values.routing.routes -}}
-      {{- if eq $route.component $.component -}}
+      {{- if and (ne $name "download") (eq $route.component $.component) -}}
         {{- $target := include "ubs.storageRouteShard" (dict "shards" (get $.root.Values $.component).shards "requested" $route.shard "component" $.component "route" $name) -}}
         {{- if eq $target $.shard.name -}}
           {{- $host := include "ubs.routeHostname" (dict "root" $.root "host" $route.host "name" $name) -}}
@@ -151,6 +151,13 @@
 {{- if eq .component "repostore" }}
 {{- include "ubs.signer.tokenVolume" . | nindent 2 }}
 {{- end }}
+  {{- with .publisher }}
+  - name: {{ .configVolume }}
+    configMap:
+      name: {{ include "ubs.configName" . }}
+  - name: publisher-tmp
+    emptyDir: {}
+  {{- end }}
   {{- with (get .root.Values .component).capabilityKeys }}
   {{- include "ubs.capabilityKeyVolume" . | nindent 2 }}
   {{- end }}
@@ -160,13 +167,31 @@
 {{- include "ubs.volumeMounts" . }}
   - name: data
     mountPath: {{ include "ubs.storageDataDir" . }}
+  {{- if eq .component "publisher" }}
+  - name: publisher-tmp
+    mountPath: /tmp
+  {{- else }}
   {{- include "ubs.tokenReviewMount" . | nindent 2 }}
-  {{- if eq .component "repostore" }}
-  {{- include "ubs.signer.tokenMount" . | nindent 2 }}
-  {{- end }}
   {{- if (get .root.Values .component).capabilityKeys }}
   {{- include "ubs.capabilityKeyMount" . | nindent 2 }}
   {{- end }}
+  {{- end }}
+  {{- if or (eq .component "repostore") (eq .component "publisher") }}
+  {{- include "ubs.signer.tokenMount" . | nindent 2 }}
+  {{- end }}
+{{- end -}}
+
+{{- define "ubs.publisher.configData" -}}
+{{- $config := include "ubs.configData" . | fromYaml -}}
+{{- if not ($config.database | default dict).url -}}
+  {{- fail "publisher requires database.url or a database URL in its runtime config" -}}
+{{- end -}}
+{{- $settings := dict "createrepo_c" "/usr/bin/createrepo_c" "modifyrepo_c" "/usr/bin/modifyrepo_c" "max_concurrency" 4 "signer_endpoint" .signerEndpoint -}}
+{{- $settings = mustMergeOverwrite $settings ($config.publisher | default dict) -}}
+{{- $_ := set $settings "data_dir" (include "ubs.storageDataDir" .) -}}
+{{- $_ := set $config "publisher" $settings -}}
+{{- $_ := set $config "probes" (dict "listen" (printf "0.0.0.0:%s" (include "ubs.adminPort" .))) -}}
+{{- toYaml $config -}}
 {{- end -}}
 
 {{/*

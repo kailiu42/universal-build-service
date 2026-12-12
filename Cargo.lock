@@ -6763,6 +6763,7 @@ dependencies = [
  "ubs-filestore",
  "ubs-model",
  "ubs-proto",
+ "ubs-publisher",
  "ubs-repostore",
  "ubs-scheduler",
  "ubs-signer",
@@ -6917,6 +6918,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "md-5 0.11.0",
+ "proptest",
  "rustix",
  "sha2 0.11.3",
  "tempfile",
@@ -6925,6 +6927,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "ubs-model",
+ "uuid",
 ]
 
 [[package]]
@@ -6977,6 +6980,30 @@ dependencies = [
 [[package]]
 name = "ubs-publisher"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "pgp 0.22.1",
+ "proptest",
+ "quint-connect",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "ubs-config",
+ "ubs-db",
+ "ubs-filestore",
+ "ubs-model",
+ "ubs-storage-client",
+ "url",
+ "uuid",
+]
 
 [[package]]
 name = "ubs-qa"
@@ -7010,8 +7037,10 @@ dependencies = [
  "httpdate",
  "md-5 0.11.0",
  "metrics",
+ "percent-encoding",
  "pgp 0.22.1",
  "proptest",
+ "quint-connect",
  "rpm",
  "serde",
  "serde_json",

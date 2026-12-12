@@ -6,6 +6,10 @@ redis, oidc) chosen by the role. For component=migrate the runtime role is admin
 automountServiceAccountToken: false
 securityContext:
   runAsNonRoot: true
+  {{- if .publisher }}
+  runAsUser: 10001
+  runAsGroup: 10001
+  {{- end }}
   fsGroup: 10001
   seccompProfile:
     type: RuntimeDefault
@@ -19,10 +23,11 @@ securityContext:
     drop: [ALL]
 {{- end -}}
 
-{{- define "ubs.adminPort" -}}9464{{- end -}}
+{{- define "ubs.adminPort" -}}{{ ternary "9465" "9464" (eq .component "publisher") }}{{- end -}}
+{{- define "ubs.adminPortName" -}}{{ ternary "publisher-admin" "admin" (eq .component "publisher") }}{{- end -}}
 
 {{- define "ubs.adminContainerPort" -}}
-- name: admin
+- name: {{ include "ubs.adminPortName" . }}
   containerPort: {{ include "ubs.adminPort" . }}
   protocol: TCP
 {{- end -}}
@@ -31,11 +36,11 @@ securityContext:
 livenessProbe:
   httpGet:
     path: /livez
-    port: admin
+    port: {{ include "ubs.adminPortName" . }}
 readinessProbe:
   httpGet:
     path: /readyz
-    port: admin
+    port: {{ include "ubs.adminPortName" . }}
 {{- end -}}
 
 {{- define "ubs.tokenReviewDirectory" -}}/var/run/secrets/ubs/kubernetes{{- end -}}
@@ -143,6 +148,9 @@ data:
 {{- $values := get .root.Values (include "ubs.valuesKey" .) | default dict -}}
 {{- $annotations := deepCopy ($values.podAnnotations | default dict) -}}
 {{- $_ := set $annotations "checksum/config" (include "ubs.renderedConfig" . | sha256sum) -}}
+{{- with .publisher -}}
+  {{- $_ := set $annotations "checksum/publisher-config" (include "ubs.renderedConfig" . | sha256sum) -}}
+{{- end -}}
 {{- toYaml $annotations -}}
 {{- end -}}
 
@@ -186,7 +194,7 @@ key names without changing the in-container paths or the runtime mappings.
 
 {{- define "ubs.volumeMounts" -}}
 volumeMounts:
-  - name: config
+  - name: {{ default "config" .configVolume }}
     mountPath: /etc/ubs/{{ include "ubs.configFilename" . }}
     subPath: {{ include "ubs.configFilename" . }}
     readOnly: true

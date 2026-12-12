@@ -4,8 +4,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use common::{ARCH, Fixture, REPO, binary};
-use serde_json::json;
+use common::{ARCH, Fixture, binary};
 use ubs_db::build::{
     binaries::{BinaryRepository, PgBinaries},
     meta::{BuildMetaRepository, PgBuildMeta},
@@ -69,7 +68,7 @@ async fn local_import_during_check_defers_completion_until_a_clean_check() -> Re
     f.check(project).await?;
     assert_eq!(
         f.events("repo.finished").await?,
-        [json!({ "project": project, "repository": REPO, "arch": ARCH })]
+        [f.finished_event(project, None)]
     );
     f.close().await;
     Ok(())
@@ -133,7 +132,7 @@ async fn repeated_imports_during_checks_never_block_job_creation() -> Result<()>
     f.assert_expected(BUSY, "finished").await?;
     assert_eq!(
         f.events("repo.finished").await?,
-        [json!({ "project": BUSY, "repository": REPO, "arch": ARCH })]
+        [f.finished_event(BUSY, None)]
     );
     f.check(BUSY).await?;
     assert_eq!(f.events("repo.finished").await?.len(), 1);

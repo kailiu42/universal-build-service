@@ -22,6 +22,7 @@ ubs-dispatcher.workspace = true
 ubs-filestore.workspace = true
 ubs-model.workspace = true
 ubs-proto.workspace = true
+ubs-publisher.workspace = true
 ubs-repostore.workspace = true
 ubs-scheduler.workspace = true
 ubs-signer.workspace = true

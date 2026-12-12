@@ -1,3 +1,7 @@
+{{- define "ubs.downloadEnabled" -}}
+{{- if and .Values.publisher.enabled (ne .Values.routing.mode "none") (get (.Values.routing.routes | default dict) "download") -}}true{{- end -}}
+{{- end -}}
+
 {{- define "ubs.routeName" -}}
 {{- $suffix := ternary "ui-api" .name (eq .name "uiApi") -}}
 {{- $name := printf "%s-%s" (include "ubs.fullname" .root) $suffix -}}
