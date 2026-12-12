@@ -11,6 +11,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tonic::transport::Channel;
+use ubs_config::components::DispatcherSettings;
 use ubs_db::build::ReaperEpoch;
 use ubs_db::build::jobs::{BuildJobRepository, CancelMode, JobLease, JobLocation, PgBuildJobs};
 use ubs_db::leader::{LeaderElector, Leadership};
@@ -61,11 +62,25 @@ impl Fixture {
     }
 
     pub async fn replica(&self, redis: Option<Redis>) -> Replica {
+        self.start_replica(self.db().clone(), settings(), redis)
+            .await
+    }
+
+    pub async fn replica_with(&self, db: Db, settings: DispatcherSettings) -> Replica {
+        self.start_replica(db, settings, None).await
+    }
+
+    async fn start_replica(
+        &self,
+        db: Db,
+        settings: DispatcherSettings,
+        redis: Option<Redis>,
+    ) -> Replica {
         let live = Arc::new(RedisLiveness::new(redis.clone()));
         let gateway = gateway(
-            self.db().clone(),
+            db,
             redis,
-            settings(),
+            settings,
             self.clock.clone(),
             live,
             CancellationToken::new(),
