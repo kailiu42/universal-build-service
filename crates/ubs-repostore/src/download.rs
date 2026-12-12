@@ -8,12 +8,13 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response, Result};
 use axum::routing::get;
 use serde::Deserialize;
+use sqlx::PgConnection;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
-use ubs_db::build::binaries::{BinaryRepository, PgBinaries};
+use ubs_db::build::binaries::{Binary, BinaryRepository, PgBinaries};
 use ubs_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
 use ubs_db::build::meta::{BuildMetaContents, BuildMetaRepository, PgBuildMeta};
 use ubs_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository};
-use ubs_db::build::{Target, describe_target, resolve_target};
+use ubs_db::build::{BuildError, Target, describe_target, resolve_target};
 use ubs_db::source::projects::{PgProjects, ProjectRepository};
 use ubs_filestore::layout::RepoLayout;
 use ubs_filestore::{ObjectReader, StoreError, VolumePath};
@@ -123,6 +124,26 @@ enum BinaryView {
     Full,
 }
 
+/// Builds take precedence at their canonical names. Uploads remain accessible
+/// by their original filenames even when absent from the `:full` selection.
+async fn repository_binary(
+    conn: &mut PgConnection,
+    target: &Target,
+    name: &FileName,
+) -> Result<Option<Binary>, BuildError> {
+    let selected = PgBinaries
+        .resolve_full(conn, target, std::slice::from_ref(name))
+        .await?;
+    if let Some(entry) = selected.into_iter().next()
+        && entry.listed_name() == name
+    {
+        return Ok(Some(entry.binary));
+    }
+    PgBinaries
+        .find_file(conn, target, &Producer::Volatile, name)
+        .await
+}
+
 async fn indexed_binary(
     state: &RepostoreState,
     prpa: &Prpa,
@@ -136,24 +157,15 @@ async fn indexed_binary(
         let _guard = read_view(state, &target).await?;
         let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
         let binary = match view {
-            BinaryView::Package(producer) => PgBinaries
-                .list_package(&mut conn, &target, &producer)
-                .await
-                .map_err(internal_error)?
-                .into_iter()
-                .find(|binary| binary.file.filename == name)
-                .ok_or_else(not_found)?,
-            BinaryView::Full => {
+            BinaryView::Package(producer) => {
                 PgBinaries
-                    .resolve_full(&mut conn, &target, std::slice::from_ref(&name))
+                    .find_file(&mut conn, &target, &producer, &name)
                     .await
-                    .map_err(internal_error)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(not_found)?
-                    .binary
             }
-        };
+            BinaryView::Full => repository_binary(&mut conn, &target, &name).await,
+        }
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
         drop(conn);
         // The :full link is only a projection. Open its producer directly.
         let path = RepoLayout::producer(target.repository_id, &target.arch, &binary.package)
