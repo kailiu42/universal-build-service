@@ -36,6 +36,9 @@ api:
         client_id: ubs-webui
         scopes: [openid, profile, email]
 
+webui:
+  enabled: true
+
 oidc:
   existingSecret: ubs-oidc
   clientSecretKey: client-secret
