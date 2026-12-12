@@ -17,7 +17,8 @@ axum.workspace = true
 clap.workspace = true
 metrics.workspace = true
 ubs-config.workspace = true
-ubs-db.workspace = true
+ubs-db = { workspace = true, features = ["redis"] }
+ubs-dispatcher.workspace = true
 ubs-filestore.workspace = true
 ubs-proto.workspace = true
 ubs-repostore.workspace = true
