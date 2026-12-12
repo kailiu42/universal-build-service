@@ -10,6 +10,9 @@ use tower::ServiceExt;
 use ubs_api::Api;
 use ubs_backend::{source::BackendSourceService, testing::TestSourceStore};
 use ubs_config::{EnvSource, FileSource, LoadOptions, components::ApiConfig};
+use ubs_db::storage::{
+    NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
+};
 use ubs_db::{pool::Db, testing::TestDb};
 use ubs_model::xml::{self as model_xml, ApiStatus};
 use wiremock::{
@@ -36,7 +39,31 @@ pub struct SourceApi {
 
 impl SourceApi {
     pub async fn start() -> Self {
+        Self::configured(None, |api, _| api).await
+    }
+
+    pub async fn configured(
+        repo_url: Option<&str>,
+        configure: impl FnOnce(Api, &Db) -> Api,
+    ) -> Self {
         let db = TestDb::start().await;
+        if let Some(url) = repo_url {
+            let mut tx = db.db().pool().begin().await.expect("begin shard setup");
+            PgStorageShards
+                .register_shard(
+                    &mut tx,
+                    NewStorageShard {
+                        kind: ShardKind::Repo,
+                        name: "test-repo",
+                        internal_url: url,
+                        external_url: url,
+                        default: ShardDefault::Promote,
+                    },
+                )
+                .await
+                .expect("register test repository shard");
+            tx.commit().await.expect("commit shard setup");
+        }
         let store = TestSourceStore::start(db.db()).await;
         let sources = BackendSourceService::connect(db.db().clone(), store.token_path())
             .expect("connect to the real source store");
@@ -69,14 +96,14 @@ impl SourceApi {
                 .await;
         }
 
-        let router = Api::new(
+        let api = Api::new(
             &config(&issuer),
             db.db().pool().clone(),
             None,
             Arc::new(sources),
         )
-        .expect("assemble source API with test services")
-        .router();
+        .expect("assemble source API with test services");
+        let router = configure(api, db.db()).router();
         Self {
             router,
             idp,
