@@ -9,9 +9,7 @@ use ubs_db::source::packages::{PackageRepository, PgPackages};
 use ubs_db::source::projects::{PgProjects, ProjectRepository};
 use ubs_db::source::revisions::{PgSources, SourceRepository, TreeEntry};
 use ubs_db::storage::{PgStorageShards, ShardKind, StorageShard, StorageShardRepository};
-use ubs_model::types::{
-    Arch, FileName, Md5, MultibuildName, PackageName, Producer, Prp, Prpa, Sha256,
-};
+use ubs_model::types::{Arch, FileName, Md5, PackageName, Producer, Prp, Prpa, Sha256};
 use ubs_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
 use ubs_proto::worker::v1::{BinaryInput, ResolveInputsResponse, SourceInput};
 use ubs_storage_client::routes::{worker_binary_url, worker_source_url};
@@ -135,7 +133,7 @@ impl<'info> Dependency<'info> {
                 self.info
                     .package
                     .as_ref()
-                    .is_some_and(|package| *package != candidate.package),
+                    .is_some_and(|package| candidate.package.as_package() != Some(package)),
             )
         })
     }
@@ -150,7 +148,7 @@ impl<'info> Dependency<'info> {
 }
 
 struct Candidate {
-    package: MultibuildName,
+    package: Producer,
     filename: FileName,
     hdrmd5: Md5,
     sha256: Sha256,
@@ -272,14 +270,8 @@ async fn load_repository<'info>(
         if let BinaryKind::Package(header) = binary.file.kind
             && let Some(&name) = names.get(header.name.as_str())
         {
-            // UBS-123: Worker input URLs do not yet support repository uploads.
-            let Producer::Package(package) = binary.package else {
-                return Err(Status::internal(
-                    "repository-uploaded build dependencies are not supported",
-                ));
-            };
             by_name.entry(name).or_default().push(Candidate {
-                package,
+                package: binary.package,
                 filename: binary.file.filename,
                 hdrmd5: header.hdrmd5,
                 sha256: binary.file.sha256,

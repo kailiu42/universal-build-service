@@ -11,6 +11,7 @@ use ubs_db::build::jobs::{BuildImport, BuildJobRepository as _, FailureStage, Pg
 use ubs_db::build::meta::{BuildMetaRepository as _, PgBuildMeta};
 use ubs_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository as _};
 use ubs_db::build::{BuildError, Target};
+use ubs_model::types::Producer;
 
 use crate::full;
 use crate::state::RepostoreState;
@@ -208,7 +209,10 @@ async fn write_settlement(
         full::replace_many(
             tx,
             &import.target,
-            &[(&import.package_name, Some(&prepared.binaries))],
+            &[(
+                &Producer::from(import.package_name.clone()),
+                Some(&prepared.binaries),
+            )],
         )
         .await?
     } else {
