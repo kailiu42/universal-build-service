@@ -3,6 +3,7 @@ use reqwest::header::HeaderName;
 use thiserror::Error;
 use ubs_db::build::BuildError;
 use ubs_db::pool::Db;
+use ubs_db::redis::Redis;
 use ubs_storage_client::v1::ContentRange;
 use ubs_storage_client::{ClientError, RoutingError, StorageClient};
 
@@ -11,13 +12,25 @@ use ubs_storage_client::{ClientError, RoutingError, StorageClient};
 pub struct Backend {
     pub(crate) db: Db,
     pub(crate) storage: StorageClient,
+    pub(crate) redis: Option<Redis>,
 }
 
 impl Backend {
     /// Uses the supplied database and service-authenticated storage client.
     #[must_use]
     pub fn new(db: Db, storage: StorageClient) -> Self {
-        Self { db, storage }
+        Self {
+            db,
+            storage,
+            redis: None,
+        }
+    }
+
+    /// Enables best-effort live log reads and worker heartbeat lookups.
+    #[must_use]
+    pub fn with_redis(mut self, redis: Redis) -> Self {
+        self.redis = Some(redis);
+        self
     }
 }
 

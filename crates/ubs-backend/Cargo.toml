@@ -16,7 +16,7 @@ bytes.workspace = true
 futures-util.workspace = true
 httpdate = "1"
 md-5.workspace = true
-ubs-db.workspace = true
+ubs-db = { workspace = true, features = ["redis"] }
 ubs-model.workspace = true
 ubs-source.workspace = true
 ubs-storage-client.workspace = true
