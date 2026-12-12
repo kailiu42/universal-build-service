@@ -1,0 +1,30 @@
+global:
+  image:
+    registry: ""
+  trustedCA: ubs-dev-ca
+
+migrations:
+  enabled: false
+routing:
+  mode: none
+
+worker:
+  enabled: true
+  privileged: true
+  nodeSelector:
+    ubs.dev/worker: "true"
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  oidc:
+    existingSecret: ubs-worker-oidc
+  config:
+    gateway:
+      url: https://worker.ubs.localhost:9443
+    oidc:
+      issuer: https://id.ubs.localhost:8443/realms/ubs
+    storage:
+      trusted_origins: [https://storage.ubs.localhost:8443]
+    build:
+      vm_type: podman

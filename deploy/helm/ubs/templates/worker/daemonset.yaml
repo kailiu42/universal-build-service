@@ -1,0 +1,143 @@
+{{- if .Values.worker.enabled }}
+{{- $worker := .Values.worker }}
+{{- $ctx := dict "root" . "component" "worker" "configData" (include "ubs.workerConfig" .) }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "ubs.componentFullname" $ctx }}
+  labels:
+    {{- include "ubs.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "ubs.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ubs.selectorLabels" $ctx | nindent 8 }}
+      annotations:
+        {{- include "ubs.podAnnotations" $ctx | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $worker.terminationGracePeriodSeconds }}
+      nodeSelector:
+        {{- toYaml $worker.nodeSelector | nindent 8 }}
+      {{- with $worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: worker
+          image: {{ include "ubs.image" $ctx | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $worker.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              install -d -m 0755 /var/lib/ubs-worker /var/lib/ubs-worker/roots
+              install -d -m 0700 /var/lib/ubs-worker/cache
+              exec /usr/bin/ubs-worker run --config /etc/ubs/worker.yaml
+          env:
+            - name: UBS_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+          ports:
+            {{- include "ubs.adminContainerPort" $ctx | nindent 12 }}
+          {{- include "ubs.adminProbes" $ctx | nindent 10 }}
+          {{- with $worker.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ubs/worker.yaml
+              subPath: worker.yaml
+              readOnly: true
+            - name: oidc
+              mountPath: /etc/ubs/secrets/oidc
+              readOnly: true
+            {{- if $worker.gatewayMtls.existingSecret }}
+            - name: gateway-mtls
+              mountPath: /etc/ubs/secrets/gateway
+              readOnly: true
+            {{- end }}
+            {{- if $worker.storageMtls.existingSecret }}
+            - name: storage-mtls
+              mountPath: /etc/ubs/secrets/storage
+              readOnly: true
+            {{- end }}
+            {{- if .Values.global.trustedCA }}
+            - name: trusted-ca
+              mountPath: /etc/ubs/ca
+              readOnly: true
+            {{- end }}
+            - name: workspace
+              mountPath: /var/lib/ubs-worker
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq $worker.config.build.vm_type "podman" }}
+            - name: podman
+              mountPath: /var/lib/containers/storage
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "ubs.configName" $ctx }}
+        - name: oidc
+          secret:
+            secretName: {{ $worker.oidc.existingSecret | quote }}
+            defaultMode: 384 # 0600
+            items:
+              - key: {{ $worker.oidc.key | quote }}
+                path: client-secret
+        {{- if $worker.gatewayMtls.existingSecret }}
+        - name: gateway-mtls
+          secret:
+            secretName: {{ $worker.gatewayMtls.existingSecret | quote }}
+            defaultMode: 384 # 0600
+            items:
+              - key: {{ $worker.gatewayMtls.certKey | quote }}
+                path: tls.crt
+              - key: {{ $worker.gatewayMtls.keyKey | quote }}
+                path: tls.key
+        {{- end }}
+        {{- if $worker.storageMtls.existingSecret }}
+        - name: storage-mtls
+          secret:
+            secretName: {{ $worker.storageMtls.existingSecret | quote }}
+            defaultMode: 384 # 0600
+            items:
+              - key: {{ $worker.storageMtls.identityKey | quote }}
+                path: identity.pem
+        {{- end }}
+        {{- if .Values.global.trustedCA }}
+        - name: trusted-ca
+          configMap:
+            name: {{ .Values.global.trustedCA | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        - name: workspace
+          {{- with $worker.workspace.hostPath }}
+          hostPath:
+            path: {{ . | quote }}
+            type: Directory
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if eq $worker.config.build.vm_type "podman" }}
+        - name: podman
+          emptyDir: {}
+        {{- end }}
+{{- end }}

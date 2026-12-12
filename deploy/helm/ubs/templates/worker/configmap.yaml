@@ -1,0 +1,4 @@
+{{- if .Values.worker.enabled }}
+{{- $ctx := dict "root" . "component" "worker" "configData" (include "ubs.workerConfig" .) -}}
+{{- include "ubs.configMap" $ctx }}
+{{- end }}

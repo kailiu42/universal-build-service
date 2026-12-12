@@ -1,0 +1,21 @@
+[Unit]
+Description=UBS build worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=root
+StateDirectory=ubs-worker
+CacheDirectory=ubs-worker
+ExecStartPre=/usr/bin/ubs-worker config validate --config /etc/ubs/worker.yaml
+ExecStart=/usr/bin/ubs-worker run --config /etc/ubs/worker.yaml
+Restart=on-failure
+RestartSec=5s
+# Signal the daemon first so it can drain, then reap any remaining children.
+KillMode=mixed
+TimeoutStopSec=12min
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
