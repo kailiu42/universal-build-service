@@ -1,6 +1,3 @@
-migrations:
-  enabled: true
-
 srcstore:
   enabled: true
   capabilityKeys:
@@ -24,8 +21,6 @@ repostore:
     - kid: kind
       existingSecret: ubs-dispatcher-public-key
       publicKeyKey: public.pem
-  config:
-    signer_endpoint: http://ubs-signer.ubs.svc.cluster.local:8080/
   serviceAuth:
     allowedServiceAccounts:
       - system:serviceaccount:ubs:ubs-storage-smoke

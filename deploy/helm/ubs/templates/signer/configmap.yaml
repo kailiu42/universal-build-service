@@ -1,0 +1,5 @@
+{{- if .Values.signer.enabled -}}
+{{- $context := dict "root" . "component" "signer" "dependencies" (list "database") -}}
+{{- $_ := set $context "configData" (include "ubs.signer.configData" $context) -}}
+{{- include "ubs.configMap" $context }}
+{{- end -}}

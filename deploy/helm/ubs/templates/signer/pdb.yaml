@@ -1,0 +1,14 @@
+{{- if and .Values.signer.enabled (ge (int .Values.signer.replicas) 2) -}}
+{{- $context := dict "root" . "component" "signer" -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "ubs.componentFullname" $context }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "ubs.selectorLabels" $context | nindent 6 }}
+{{- end -}}
