@@ -24,8 +24,9 @@ ubs-model.workspace = true
 ubs-proto.workspace = true
 ubs-repostore.workspace = true
 ubs-scheduler.workspace = true
+ubs-signer.workspace = true
 ubs-source.workspace = true
-ubs-storage-client = { workspace = true, features = ["server"] }
+ubs-storage-client = { workspace = true, features = ["server", "sign"] }
 ubs-telemetry.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs", "signal"] }
@@ -33,9 +34,18 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+md-5.workspace = true
 metrics-exporter-prometheus.workspace = true
+ubs-db = { workspace = true, features = ["testing"] }
+rcgen.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
+testcontainers-modules.workspace = true
+tokio-rustls.workspace = true
+tonic.workspace = true
 tower.workspace = true
 
 [lints]
