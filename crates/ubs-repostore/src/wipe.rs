@@ -11,7 +11,7 @@ use ubs_db::build::meta::{BuildMetaRepository, PgBuildMeta};
 use ubs_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository};
 use ubs_db::build::{BuildError, Target};
 use ubs_filestore::{StoreError, VolumePath, layout::RepoLayout};
-use ubs_model::types::{Arch, MultibuildName, ProjectName, Prpa, RepoName};
+use ubs_model::types::{Arch, MultibuildName, Producer, ProjectName, Prpa, RepoName};
 use ubs_storage_client::routes::WIPE_PATH;
 use ubs_storage_client::server::auth::ServiceCaller;
 use ubs_storage_client::server::response::ApiError;
@@ -185,7 +185,7 @@ pub(crate) async fn replay(
             if !last.contains_key(package)
                 && !success.contains_key(package)
                 && PgBinaries
-                    .list_package(&mut conn, target, package)
+                    .list_package(&mut conn, target, &Producer::from(package.clone()))
                     .await?
                     .is_empty()
             {

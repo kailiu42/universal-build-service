@@ -8,7 +8,7 @@ use sqlx::PgTransaction;
 use ubs_db::build::Target;
 use ubs_db::build::binaries::{BinaryRepository, FullBinary, PgBinaries};
 use ubs_filestore::{ObjectReader, StoreError, Volume, VolumePath, layout::RepoLayout};
-use ubs_model::types::{FileName, MultibuildName};
+use ubs_model::types::{FileName, Producer};
 use ubs_solv::{BinRef, Pool, SolvError};
 
 use super::Delta;
@@ -181,11 +181,15 @@ async fn link(
     target: &Target,
     directory: &VolumePath,
     name: &FileName,
-    producer: &MultibuildName,
+    producer: &Producer,
     filename: &FileName,
     size: u64,
 ) -> Result<()> {
-    let source = RepoLayout::package(target.repository_id, &target.arch, producer)?
+    // UBS-123: Uploaded binaries need a volume path outside the package view.
+    let package = producer
+        .as_package()
+        .with_context(|| format!("cannot materialize :full entry {name} from _volatile"))?;
+    let source = RepoLayout::package(target.repository_id, &target.arch, package)?
         .join(filename.as_str())?;
     let reader = volume
         .open_object(&source)

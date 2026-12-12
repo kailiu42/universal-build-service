@@ -10,7 +10,9 @@ use ubs_backend::{
     Backend, BackendErrorKind, BuildResults, ByteRange, ContentRange, Download, LogSelect,
     LogService, WorkerStatusService,
 };
-use ubs_db::build::binaries::{BinaryFile, BinaryKind, BinaryRepository, FullEntry, PgBinaries};
+use ubs_db::build::binaries::{
+    BinaryFile, BinaryKind, BinaryOrigin, BinaryRepository, FullEntry, PgBinaries,
+};
 use ubs_db::build::jobs::{
     BuildJobRepository, BuildJobSelector, JobAttempt, JobLease, NewBuildJob, PgBuildJobQueue,
     PgBuildJobs,
@@ -26,7 +28,7 @@ use ubs_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
 use ubs_db::testing::{TestDb, TestRedis};
-use ubs_model::types::{Attempt, BuildOutcome, FileName, JobId, MultibuildName, Prpa};
+use ubs_model::types::{Attempt, BuildOutcome, FileName, JobId, MultibuildName, Producer, Prpa};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -60,22 +62,25 @@ async fn lists_pg_results_and_streams_package_ranges_and_full_repository_files()
             .expect("valid checksum"),
         size: 6,
         mtime: OffsetDateTime::UNIX_EPOCH,
-        job_id: JobId::new(3),
-        job_attempt: Attempt::new(1),
+        origin: BinaryOrigin::Job {
+            id: JobId::new(3),
+            attempt: Attempt::new(1),
+        },
     };
+    let producer = Producer::Package(fixture.package.clone());
     let mut tx = fixture.db.db().pool().begin().await.expect("index write");
     let generation = PgBinaries
         .replace_package_results(
             &mut tx,
             &fixture.target,
-            &fixture.package,
+            &producer,
             std::slice::from_ref(&file),
             Some(0),
         )
         .await
         .expect("index artifact");
     let stored = PgBinaries
-        .list_package(&mut tx, &fixture.target, &fixture.package)
+        .list_package(&mut tx, &fixture.target, &producer)
         .await
         .expect("read staged index");
     PgBinaries

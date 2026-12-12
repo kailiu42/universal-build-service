@@ -3,13 +3,15 @@
 use std::collections::{BTreeSet, HashMap};
 
 use tonic::Status;
-use ubs_db::build::binaries::{Binary, BinaryKind, BinaryRepository, PgBinaries};
+use ubs_db::build::binaries::{BinaryKind, BinaryRepository, PgBinaries};
 use ubs_db::build::resolve_target;
 use ubs_db::source::packages::{PackageRepository, PgPackages};
 use ubs_db::source::projects::{PgProjects, ProjectRepository};
 use ubs_db::source::revisions::{PgSources, SourceRepository, TreeEntry};
 use ubs_db::storage::{PgStorageShards, ShardKind, StorageShard, StorageShardRepository};
-use ubs_model::types::{Arch, FileName, Md5, MultibuildName, PackageName, Prp, Prpa, Sha256};
+use ubs_model::types::{
+    Arch, FileName, Md5, MultibuildName, PackageName, Producer, Prp, Prpa, Sha256,
+};
 use ubs_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
 use ubs_proto::worker::v1::{BinaryInput, ResolveInputsResponse, SourceInput};
 use ubs_storage_client::routes::{worker_binary_url, worker_source_url};
@@ -156,25 +158,6 @@ struct Candidate {
     selected: bool,
 }
 
-impl Candidate {
-    fn from_binary(binary: Binary, selected: bool) -> Option<(String, Self)> {
-        let BinaryKind::Package(header) = binary.file.kind else {
-            return None;
-        };
-        Some((
-            header.name,
-            Self {
-                package: binary.package,
-                filename: binary.file.filename,
-                hdrmd5: header.hdrmd5,
-                sha256: binary.file.sha256,
-                size: binary.file.size,
-                selected,
-            },
-        ))
-    }
-}
-
 struct Repository<'info> {
     target: Prpa,
     external_url: Url,
@@ -286,10 +269,23 @@ async fn load_repository<'info>(
         .map(|entry| (entry.binary, true))
         .chain(binaries.into_iter().map(|binary| (binary, false)))
     {
-        if let Some((header_name, candidate)) = Candidate::from_binary(binary, selected)
-            && let Some(&name) = names.get(header_name.as_str())
+        if let BinaryKind::Package(header) = binary.file.kind
+            && let Some(&name) = names.get(header.name.as_str())
         {
-            by_name.entry(name).or_default().push(candidate);
+            // UBS-123: Worker input URLs do not yet support repository uploads.
+            let Producer::Package(package) = binary.package else {
+                return Err(Status::internal(
+                    "repository-uploaded build dependencies are not supported",
+                ));
+            };
+            by_name.entry(name).or_default().push(Candidate {
+                package,
+                filename: binary.file.filename,
+                hdrmd5: header.hdrmd5,
+                sha256: binary.file.sha256,
+                size: binary.file.size,
+                selected,
+            });
         }
     }
     if by_name.is_empty() {
