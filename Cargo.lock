@@ -6983,6 +6983,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "metrics",
  "pgp 0.22.1",
  "proptest",
  "quint-connect",
