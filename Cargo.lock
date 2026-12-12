@@ -5335,6 +5335,7 @@ dependencies = [
  "futures-util",
  "httpdate",
  "md-5",
+ "redis",
  "reqwest",
  "serde_json",
  "sqlx",
