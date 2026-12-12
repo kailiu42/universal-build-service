@@ -5276,6 +5276,7 @@ dependencies = [
  "bstr",
  "clap",
  "proptest",
+ "regex",
  "serde",
  "serde_json",
  "thiserror",
