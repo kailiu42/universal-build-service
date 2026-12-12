@@ -4,16 +4,40 @@
 //!
 //! RFC-0001 §§3–4, 8–9; UBS-23.
 
-use std::process::ExitCode;
+use std::path::PathBuf;
 
 use clap::Parser;
 
 #[derive(Parser)]
 #[command(about = "Run the UBS build worker", version)]
-struct Cli {}
+enum Cli {
+    /// Start the outbound worker session.
+    Run {
+        #[arg(long, default_value = "/etc/ubs/worker.yaml")]
+        config: PathBuf,
+    },
+    /// Inspect or validate worker configuration.
+    #[command(subcommand)]
+    Config(Config),
+}
 
-fn main() -> ExitCode {
-    Cli::parse();
-    eprintln!("ubs-worker: not implemented yet");
-    ExitCode::FAILURE
+#[derive(clap::Subcommand)]
+enum Config {
+    Schema,
+    Validate {
+        #[arg(long, default_value = "/etc/ubs/worker.yaml")]
+        config: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    match Cli::parse() {
+        Cli::Run { config } => ubs_worker::run(&config).await,
+        Cli::Config(Config::Validate { config }) => ubs_worker::validate(&config).await,
+        Cli::Config(Config::Schema) => {
+            println!("{}", serde_json::to_string_pretty(&ubs_worker::schema())?);
+            Ok(())
+        }
+    }
 }
