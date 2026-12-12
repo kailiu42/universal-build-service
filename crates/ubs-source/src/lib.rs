@@ -5,6 +5,9 @@
 //!
 //! RFC-0001 §§4, 6; UBS-10 and UBS-17.
 
+mod commitinfo;
+#[cfg(test)]
+mod commitinfo_pg;
 mod link;
 pub mod manifest;
 pub mod placement;

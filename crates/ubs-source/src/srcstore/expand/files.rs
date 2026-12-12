@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use axum::http::StatusCode;
 use futures_util::StreamExt as _;
 use sha2::{Digest as _, Sha256 as Sha256Hasher};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
 use ubs_db::source::revisions::{PseudoEntry, TreeEntry};
 use ubs_filestore::ObjectInfo;
 use ubs_model::types::{FileName, Md5, PackageName, Sha256};
@@ -17,24 +17,13 @@ use crate::link::{self, patch, patchspec, spec};
 
 pub(super) const MAX_TEXT_BYTES: u64 = patch::MAX_BYTES as u64;
 
-static WORKSPACES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    Arc::new(Semaphore::new(threads))
-});
-
 // Hold one permit across both CPU and I/O for a worktree. The spawned closure
 // also retains the permit so cancellation cannot admit extra CPU jobs.
 pub(super) struct Workspace(Arc<OwnedSemaphorePermit>);
 
 impl Workspace {
     pub(super) async fn acquire() -> Self {
-        Self(Arc::new(
-            WORKSPACES
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("source link semaphore is never closed"),
-        ))
+        Self(Arc::new(crate::srcstore::cpu::acquire().await))
     }
 
     pub(super) async fn compute<T: Send + 'static>(
