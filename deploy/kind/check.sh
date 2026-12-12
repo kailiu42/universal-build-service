@@ -6,6 +6,7 @@ check_environment() (
     : "${domain:?}" "${issuer:?}" "${state:?}" "${here:?}"
     : "${POSTGRES_IMAGE:?}" "${VALKEY_IMAGE:?}" "${CHECK_CURL_IMAGE:?}" "${CHECK_FS_IMAGE:?}"
     : "${UBS_WORKER_SECRET:?}" "${UBS_CI_SECRET:?}"
+    : "${UBS_WEBUI_SECRET:?}" "${UBS_ADMIN_PASSWORD:?}" "${UBS_ALICE_PASSWORD:?}" "${UBS_BOB_PASSWORD:?}"
 
     local namespace='' probe='' claim=''
     local issuer_host=${issuer#https://}
@@ -13,7 +14,8 @@ check_environment() (
     local gateway_host=rke2-traefik.kube-system.svc.cluster.local
     local gateway_ip discovery="$issuer/.well-known/openid-configuration"
     local oidc="$issuer/protocol/openid-connect"
-    local callback="https://build.$domain:8443/ui-api/v1/auth/callback"
+    local ui="https://build.$domain:8443/ui-api/v1" source_url="https://api.$domain:8443/source"
+    local callback="$ui/auth/callback" tmp='' deployed
     local tool
 
     check_fail() {
@@ -26,6 +28,9 @@ check_environment() (
     check_cleanup() {
         local status=$?
         trap - EXIT
+        if [[ -n $tmp ]]; then
+            rm -rf -- "$tmp" || status=1
+        fi
         if [[ -n $probe ]]; then
             k -n ubs-deps delete "$probe" --ignore-not-found --timeout=30s >/dev/null || status=1
         fi
@@ -41,7 +46,104 @@ check_environment() (
     check_host_curl() {
         curl --disable --noproxy '*' --silent --show-error --fail \
             --connect-timeout 5 --max-time 15 --cacert "$state/ca.crt" \
-            --connect-to "$issuer_host:8443:127.0.0.1:8443" "$@"
+            --connect-to "$issuer_host:8443:127.0.0.1:8443" \
+            --connect-to "api.$domain:8443:127.0.0.1:8443" \
+            --connect-to "build.$domain:8443:127.0.0.1:8443" "$@"
+    }
+
+    # Keep redirect URLs (including authorization codes) out of argv.
+    login_curl() {
+        local url=$1
+        shift
+        [[ $url != *[[:space:]\"\\]* ]] || return 1
+        printf 'url = "%s"\n' "$url" |
+            check_host_curl --globoff --config - --cookie "$jar" --cookie-jar "$jar" "$@" 2>/dev/null
+    }
+
+    login_form() {
+        local page=$1 action
+        action=$(sed -n '/id="kc-form-login"/s/.* action="\([^"]*\)".*/\1/p' <<<"$page")
+        action=${action//&amp;/\&}
+        [[ $action == "$issuer/login-actions/authenticate?"* && $action != *[[:space:]\"\\]* ]] ||
+            check_fail "unexpected login form for $user"
+        printf 'url = "%s"\n' "$action" >"$tmp/action"
+        location=$(printf '%s' "$password" |
+            check_host_curl --globoff --config "$tmp/action" --cookie "$jar" --cookie-jar "$jar" \
+                --data "username=$user" --data-urlencode 'password@-' \
+                --output /dev/null --write-out '%{redirect_url}' 2>/dev/null) ||
+            check_fail "login failed for $user"
+        [[ $location == "$callback?"* && $location != *error=* ]] ||
+            check_fail "unexpected login redirect for $user"
+    }
+
+    check_session() {
+        local user=$1 password=$2 jar="$tmp/session-$1" location page
+        location=$(login_curl "$ui/auth/login" -o /dev/null -w '%{redirect_url}') ||
+            check_fail "could not start browser login for $user"
+        [[ $location == "$oidc/auth?"* ]] || check_fail 'unexpected browser authorization endpoint'
+        page=$(login_curl "$location") || check_fail 'could not load browser login form'
+        login_form "$page"
+        location=$(login_curl "$location" -o /dev/null -w '%{redirect_url}') ||
+            check_fail "browser callback failed for $user"
+        [[ -n $location && $location != *login_error* ]] || check_fail "browser login failed for $user"
+        login_curl "$ui/session" | jq -e --arg user "$user" '
+            .user.login == $user and
+            (.user.global_roles | arrays | (index("Admin") != null) == ($user == "admin"))
+        ' >/dev/null 2>&1 || check_fail "unexpected browser session or roles for $user"
+        printf '  ok browser session and global roles for %s\n' "$user"
+    }
+
+    check_user() {
+        local user=$1 password=$2 jar="$tmp/oidc-$1" location page
+        local verifier challenge request_state nonce code tokens status
+        verifier=$(openssl rand -hex 32)
+        challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary |
+            openssl base64 -A | tr '/+' '_-' | tr -d '=')
+        request_state=$(openssl rand -hex 32)
+        nonce=$(openssl rand -hex 32)
+        page=$(login_curl "$oidc/auth" "${auth[@]}" --data "state=$request_state" \
+            --data "nonce=$nonce" --data "code_challenge=$challenge") ||
+            check_fail "authorization failed for $user"
+        login_form "$page"
+        local query="&${location#*\?}&"
+        [[ $query == *"&state=$request_state&"* && $query == *"&iss=$encoded_issuer&"* &&
+            $UBS_WEBUI_SECRET =~ ^[[:xdigit:]]+$ && $query =~ \&code=([a-zA-Z0-9._~-]+)\& ]] ||
+            check_fail "invalid authorization response or client configuration for $user"
+        code=${BASH_REMATCH[1]}
+        tokens=$(printf 'data = "client_secret=%s&code=%s&code_verifier=%s"\n' \
+            "$UBS_WEBUI_SECRET" "$code" "$verifier" |
+            check_host_curl --config - --data grant_type=authorization_code --data client_id=ubs-webui \
+                --data-urlencode "redirect_uri=$callback" "$oidc/token" 2>/dev/null) ||
+            check_fail "code exchange failed for $user"
+        jq -e --arg issuer "$issuer" --arg user "$user" --arg nonce "$nonce" '
+            def claims:
+                split(".") | select(length == 3) | .[1]
+                | gsub("-"; "+") | gsub("_"; "/")
+                | . + ("=" * ((4 - (length % 4)) % 4)) | @base64d | fromjson;
+            def audience($a): [.aud] | flatten | index($a) != null;
+            (.id_token | claims) as $id | .access_token | claims
+            | .iss == $issuer and (.sub | strings | length > 0)
+              and .azp == "ubs-webui" and audience("ubs-api")
+              and .preferred_username == $user and (.name | strings | length > 0)
+              and .email == ($user + "@example.test") and .email_verified == true
+              and (.groups | arrays | index(if $user == "admin" then "ubs-admins" else "ubs-users" end) != null)
+              and (.scope | split(" ") | contains(["openid", "profile", "email"]))
+              and .sub == $id.sub and ($id | audience("ubs-webui")) and $id.nonce == $nonce
+        ' <<<"$tokens" >/dev/null 2>&1 || check_fail "unexpected token claims for $user"
+        printf '  ok S256 login and token claims for %s\n' "$user"
+        if [[ -n $deployed ]]; then
+            status=$(jq -er '.access_token | select(test("^[A-Za-z0-9._-]+$"))
+                | "header = \"Authorization: Bearer \(.)\""' <<<"$tokens" 2>/dev/null |
+                check_host_curl --config - -o "$tmp/source" -w '%{http_code}' "$source_url" 2>/dev/null) ||
+                check_fail "authenticated /source failed for $user ($status)"
+            [[ $status == 200 ]] || check_fail "unexpected /source status for $user ($status)"
+            awk '/^[[:space:]]*$/ {next}
+                {sub(/^[[:space:]]*<\?xml[^>]*>/, ""); if (/^[[:space:]]*$/) next
+                 directory = /^[[:space:]]*<directory([[:space:]\/>]|$)/; exit}
+                END {exit !directory}' "$tmp/source" ||
+                check_fail "expected /source directory for $user"
+            printf '  ok /source 200 for %s\n' "$user"
+        fi
     }
 
     check_client_claim() {
@@ -89,6 +191,13 @@ check_environment() (
     trap check_cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    tmp=$(mktemp -d "$state/check.XXXXXX")
+    k -n ubs-deps logs deployment/ubs-keycloak >"$tmp/keycloak.log" ||
+        check_fail 'cannot read Keycloak logs'
+    if grep -q 'Referenced client scope' "$tmp/keycloak.log"; then
+        check_fail 'Keycloak ignored a referenced client scope'
+    fi
+    printf '  ok Keycloak imported client scopes\n'
     namespace=$(k create -f - -o jsonpath='{.metadata.name}' <<'YAML'
 apiVersion: v1
 kind: Namespace
@@ -235,31 +344,45 @@ SH
         check_fail 'worker client credentials failed or access token lacks the UBS audience and worker role'
     check_client_claim ubs-ci "$UBS_CI_SECRET" groups ubs-bots ||
         check_fail 'CI client credentials failed or access token lacks the UBS audience and bots group'
-    check_host_curl --data client_id=ubs-cli "$oidc/auth/device" |
+    check_host_curl --data client_id=ubs-cli --data-urlencode 'scope=openid profile email' "$oidc/auth/device" |
         jq -e '[.user_code, .device_code] | all(type == "string" and length > 0)' >/dev/null 2>&1 ||
         check_fail 'osc device authorization did not issue device and user codes'
     printf '  ok worker and CI token claims and osc device authorization\n'
 
-    local verifier challenge page rejected
+    local rejected encoded_issuer status
+    encoded_issuer=$(jq -nr --arg issuer "$issuer" '$issuer | @uri')
     local -a auth=(
-        --get --data client_id=ubs-webui --data response_type=code --data scope=openid
+        --get --data client_id=ubs-webui --data response_type=code --data-urlencode 'scope=openid profile email'
         --data-urlencode "redirect_uri=$callback" --data code_challenge_method=S256
     )
-    verifier=$(openssl rand -hex 32) || check_fail 'could not generate PKCE verifier'
-    challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary |
-        openssl base64 -A | tr '/+' '_-' | tr -d '=') ||
-        check_fail 'could not derive S256 PKCE challenge'
-    page=$(check_host_curl "${auth[@]}" --data-urlencode "code_challenge=$challenge" "$oidc/auth") ||
-        check_fail 'Web UI authorization request with S256 failed'
-    [[ $page == *'id="kc-form-login"'* ]] ||
-        check_fail 'Web UI authorization with S256 did not reach the login page'
     # At the authorization endpoint, the challenge is required. The verifier
     # is presented only after interactive login at the token endpoint.
     rejected=$(check_host_curl "${auth[@]}" --output /dev/null --write-out '%{redirect_url}' "$oidc/auth") ||
         check_fail 'could not check rejection of authorization without a PKCE challenge'
     [[ $rejected == "$callback?"*error=invalid_request* && $rejected == *code_challenge* ]] ||
         check_fail 'Web UI authorization without a PKCE challenge was not rejected'
-    printf '  ok Web UI authorization requires PKCE and accepts S256\n'
+    printf '  ok Web UI authorization requires PKCE\n'
+
+    deployed=$(k -n ubs get deployment/ubs-api --ignore-not-found -o name) ||
+        check_fail 'cannot determine API deployment status'
+    if [[ -n $deployed ]]; then
+        k -n ubs rollout status deployment/ubs-api --timeout=180s || check_fail 'API is not ready'
+        status=$(check_host_curl --no-fail -D "$tmp/headers" -o /dev/null -w '%{http_code}' "$source_url") ||
+            check_fail 'anonymous /source request failed'
+        [[ $status == 401 ]] || check_fail "expected anonymous /source 401, got $status"
+        grep -Eiq '^www-authenticate:[[:space:]]+Bearer .*resource_metadata=' "$tmp/headers" ||
+            check_fail 'expected /source 401 with Bearer resource metadata'
+        printf '  ok anonymous /source 401 with Bearer challenge\n'
+    else
+        printf '  skip authenticated API smoke: ubs/ubs-api is not deployed (run deploy first)\n'
+    fi
+    check_user admin "$UBS_ADMIN_PASSWORD"
+    check_user alice "$UBS_ALICE_PASSWORD"
+    check_user bob "$UBS_BOB_PASSWORD"
+    if [[ -n $deployed ]]; then
+        check_session admin "$UBS_ADMIN_PASSWORD"
+        check_session alice "$UBS_ALICE_PASSWORD"
+    fi
 
     local policy_host="$namespace.$domain"
     k label namespace "$namespace" ubs.dev/gateway-access=true >/dev/null

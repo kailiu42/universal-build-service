@@ -2,6 +2,9 @@
   "realm": "ubs",
   "enabled": true,
   "sslRequired": "all",
+  "attributes": {
+    "CreateDefaultClientScopes": "true"
+  },
   "roles": {
     "realm": [
       { "name": "ubs-worker" }
@@ -78,7 +81,7 @@
         "pkce.code.challenge.method": "S256",
         "post.logout.redirect.uris": "+"
       },
-      "defaultClientScopes": ["profile", "email", "ubs-token"]
+      "defaultClientScopes": ["basic", "profile", "email", "ubs-token"]
     },
     {
       "clientId": "ubs-cli",
@@ -92,7 +95,7 @@
       "attributes": {
         "oauth2.device.authorization.grant.enabled": "true"
       },
-      "defaultClientScopes": ["profile", "email", "ubs-token"]
+      "defaultClientScopes": ["basic", "profile", "email", "ubs-token"]
     },
     {
       "clientId": "ubs-worker-default",
@@ -104,7 +107,7 @@
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true,
-      "defaultClientScopes": ["ubs-token"]
+      "defaultClientScopes": ["basic", "ubs-token"]
     },
     {
       "clientId": "ubs-ci",
@@ -116,11 +119,12 @@
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true,
-      "defaultClientScopes": ["ubs-token"]
+      "defaultClientScopes": ["basic", "ubs-token"]
     }
   ],
   "users": [
     {
+      "id": "e1b45019-ce00-4f1b-b1f2-e4549baeae43",
       "username": "admin",
       "enabled": true,
       "firstName": "UBS",
@@ -133,6 +137,7 @@
       "groups": ["/ubs-admins"]
     },
     {
+      "id": "7aafc0db-2a00-4ae8-a3a2-1f0c5f58ad2c",
       "username": "alice",
       "enabled": true,
       "firstName": "Alice",
@@ -145,6 +150,7 @@
       "groups": ["/ubs-users"]
     },
     {
+      "id": "67c6fe4f-668e-4e00-80d2-ef8335046be8",
       "username": "bob",
       "enabled": true,
       "firstName": "Bob",
@@ -157,12 +163,14 @@
       "groups": ["/ubs-users"]
     },
     {
+      "id": "30147f19-c618-4013-b37d-88306f102dd4",
       "username": "service-account-ubs-worker-default",
       "enabled": true,
       "serviceAccountClientId": "ubs-worker-default",
       "realmRoles": ["ubs-worker"]
     },
     {
+      "id": "1af048af-a510-459b-92a5-2aa4cef8601e",
       "username": "service-account-ubs-ci",
       "enabled": true,
       "serviceAccountClientId": "ubs-ci",

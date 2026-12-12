@@ -32,6 +32,7 @@ api:
   config:
     oidc:
       issuer: https://id.ubs.localhost:8443/realms/ubs
+      global_roles: {admin: [ubs-admins]}
       web_client:
         client_id: ubs-webui
         scopes: [openid, profile, email]
