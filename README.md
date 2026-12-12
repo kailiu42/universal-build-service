@@ -18,6 +18,23 @@ With [rustup](https://rustup.rs/), run `cargo build --workspace --locked` and
 `cargo test --workspace --locked`. See [CONTRIBUTING.md](CONTRIBUTING.md) for
 the other checks and contribution guidelines.
 
-Unless explicitly stated otherwise, UBS source code is licensed under Apache-2.0 (see LICENSE and NOTICE). See [LICENSE](LICENSE).
-Because the dependency graph includes Apache-2.0 components, distributed
-binaries are provided under GPL-3.0-or-later.
+Unless explicitly stated otherwise, UBS source code is licensed under the
+Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Exceptions:
+- [`crates/ubs-solv`](crates/ubs-solv) and
+  [`crates/ubs-solv-sys`](crates/ubs-solv-sys) remain under
+  GPL-2.0-or-later (see each crate's `LICENSE`).
+- [`crates/ubs-buildrecipe`](crates/ubs-buildrecipe) remains under
+  GPL-2.0-only OR GPL-3.0-only (see its `LICENSE`).
+- [`images/yocto-executor`](images/yocto-executor) remains under
+  GPL-2.0-only (standalone BitBake subprocess runner).
+- Vendored third-party source keeps its own license, including libsolv in
+  [`crates/ubs-solv-sys/vendor/libsolv`](crates/ubs-solv-sys/vendor/libsolv)
+  (BSD-3-Clause).
+
+Distributed binaries that link the GPL-licensed crates (`ubs-backend`,
+`ubs-api`, and `ubs-worker`) are provided under GPL-3.0-only. All other
+workspace binaries (`ubsc`, `ubs-webui`, `ubs-mcp`, `ubs-builder-runner`,
+`ubs-guest-agent`, `ubs-admin`, `ubs-planner`, `ubs-service-runner`, etc.)
+are provided under Apache-2.0.
