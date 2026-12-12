@@ -26,6 +26,7 @@ ubs-db = { workspace = true, features = ["redis"] }
 ubs-model.workspace = true
 ubs-oidc.workspace = true
 ubs-telemetry.workspace = true
+quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
