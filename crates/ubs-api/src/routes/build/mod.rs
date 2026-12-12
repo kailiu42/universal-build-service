@@ -1,4 +1,5 @@
 pub(crate) mod binaries;
+mod buildinfo;
 mod command;
 mod history;
 mod listing;
@@ -9,8 +10,8 @@ mod results;
 
 use axum::{
     Router,
-    extract::{Path, rejection::PathRejection},
-    routing::{get, put},
+    extract::{DefaultBodyLimit, Path, rejection::PathRejection},
+    routing::{get, post, put},
 };
 use serde::Deserialize;
 use ubs_model::types::{Arch, FileName, MultibuildName, ProjectName, Prpa, RepoName};
@@ -18,6 +19,7 @@ use ubs_model::types::{Arch, FileName, MultibuildName, ProjectName, Prpa, RepoNa
 use crate::{app::AppState, error::ApiError, routes::files::file_name, source::invalid};
 
 const FILE: &str = "/build/{project}/{repository}/{arch}/{package}/{file}";
+const BUILDINFO: &str = "/build/{project}/{repository}/{arch}/{package}/_buildinfo";
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -49,15 +51,17 @@ pub(crate) fn router() -> Router<AppState> {
             "/build/{project}/{repository}/{arch}/{package}/_history",
             get(history::package),
         )
-        .route(
-            "/build/{project}/{repository}/{arch}/{package}/_buildinfo",
-            get(binaries::buildinfo).post(binaries::buildinfo),
-        )
+        .route(BUILDINFO, get(buildinfo::get))
         .route(FILE, get(binaries::download).delete(repository::delete))
 }
 
 pub(crate) fn uploads() -> Router<AppState> {
-    Router::new().route(FILE, put(repository::put))
+    Router::new().route(FILE, put(repository::put)).route(
+        BUILDINFO,
+        post(buildinfo::post).layer(DefaultBodyLimit::max(
+            ubs_backend::MAX_BUILDINFO_UPLOAD_BYTES,
+        )),
+    )
 }
 
 #[derive(Deserialize)]
