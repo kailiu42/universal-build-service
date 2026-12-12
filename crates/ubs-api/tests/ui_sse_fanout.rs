@@ -1,12 +1,12 @@
 #[path = "support/ui_builds.rs"]
 pub mod support;
+#[path = "support/ui_session.rs"]
+pub mod ui_session;
 
 use std::{net::Ipv4Addr, time::Duration};
 
 use axum::http::{Request, StatusCode, header};
-use support::{
-    EVENTS, Events, Fixture, LOG, RESULTS, from_ip, options, problem, snapshot, ui_session,
-};
+use support::{EVENTS, Events, Fixture, LOG, RESULTS, from_ip, options, problem, snapshot};
 use time::OffsetDateTime;
 use tokio::{
     net::{TcpListener, TcpStream},
