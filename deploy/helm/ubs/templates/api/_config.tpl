@@ -5,6 +5,10 @@ probes:
   listen: "0.0.0.0:{{ include "ubs.adminPort" . }}"
 public:
   domain_mode: {{ .root.Values.routing.layout }}
+{{- if .root.Values.signer.enabled }}
+signer:
+  endpoint: {{ include "ubs.signer.endpoint" . | quote }}
+{{- end }}
 oidc:
   audiences: [ubs-api]
   clock_skew: 30s

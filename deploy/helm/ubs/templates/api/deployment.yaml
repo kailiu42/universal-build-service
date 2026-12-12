@@ -1,5 +1,7 @@
 {{- if .Values.api.enabled -}}
 {{- $context := dict "root" . "component" "api" "dependencies" (list "database" "redis" "oidc") -}}
+{{- $_ := set $context "configData" (include "ubs.configData" $context) -}}
+{{- $hasSigner := hasKey ($context.configData | fromYaml) "signer" -}}
 {{- $api := .Values.api -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -36,6 +38,9 @@ spec:
           {{- include "ubs.adminProbes" $context | nindent 10 }}
           {{- include "ubs.volumeMounts" $context | nindent 10 }}
           {{- include "ubs.storageClientTokenMount" $context | nindent 12 }}
+          {{- if $hasSigner }}
+          {{- include "ubs.signer.tokenMount" $context | nindent 12 }}
+          {{- end }}
           {{- with $api.extraEnv }}
           env:
             {{- toYaml . | nindent 12 }}
@@ -46,6 +51,9 @@ spec:
           {{- end }}
       {{- include "ubs.volumes" $context | nindent 6 }}
       {{- include "ubs.storageClientTokenVolume" $context | nindent 8 }}
+      {{- if $hasSigner }}
+      {{- include "ubs.signer.tokenVolume" $context | nindent 8 }}
+      {{- end }}
       {{- with $api.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

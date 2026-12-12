@@ -5,13 +5,14 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use anyhow::Context;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use ubs_backend::source::BackendSourceService;
+use ubs_backend::{SigningKeys, source::BackendSourceService};
 use ubs_config::{FileSource, LoadOptions, components::ApiConfig};
 use ubs_db::pool::{Db, DbOptions};
 use ubs_db::redis::{Redis, RedisConnection, RedisOptions};
 use ubs_telemetry::{LogFormat, LogOptions};
 
 const STORAGE_CLIENT_TOKEN: &str = "/var/run/secrets/ubs/storage/token";
+const SIGNER_CLIENT_TOKEN: &str = "/var/run/secrets/ubs/signer/token";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -56,7 +57,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         builds = builds.with_redis(redis.clone());
     }
     let builds = Arc::new(builds);
-    let api = ubs_api::Api::new(&config, db.pool().clone(), cache, Arc::new(sources))?
+    let pool = db.pool().clone();
+    let keys = match &config.signer {
+        Some(signer) => SigningKeys::new(db, signer.endpoint.as_str(), SIGNER_CLIENT_TOKEN.into())?,
+        None => SigningKeys::read_only(db),
+    };
+    let api = ubs_api::Api::new(&config, pool, cache, Arc::new(sources))?
+        .with_signing_keys(Arc::new(keys))
         .with_build_reads(builds.clone())
         .with_build_control(builds.clone())
         .with_published(builds.clone())
