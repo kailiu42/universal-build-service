@@ -5646,6 +5646,7 @@ dependencies = [
  "futures-util",
  "md-5",
  "metrics",
+ "metrics-exporter-prometheus",
  "moka",
  "proptest",
  "reqwest",
