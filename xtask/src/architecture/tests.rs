@@ -21,7 +21,7 @@ fn fixture() -> Result<(Architecture, Workspace)> {
         crates.insert(
             name.clone(),
             CrateInfo {
-                license: Some(LICENSE.into()),
+                license: Some(expected_license(name).into()),
                 publish_disabled: true,
                 lints,
                 dependencies: Vec::new(),
@@ -226,6 +226,38 @@ fn wrong_license_and_enabled_publish_are_rejected() -> Result<()> {
     let violations = validate(&architecture, &workspace);
     assert_diagnostic(&violations, r#"ubs-model must have license = "Apache-2.0""#);
     assert_diagnostic(&violations, "ubs-model must have publish = false");
+    Ok(())
+}
+
+#[test]
+fn license_exception_matches_exactly() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    let violations = validate(&architecture, &workspace);
+    assert!(
+        !violations.iter().any(|message| message.contains("license")),
+        "{violations:#?}"
+    );
+
+    krate(&mut workspace, "ubs-solv-sys")?.license = Some(LICENSE.into());
+    krate(&mut workspace, "ubs-model")?.license = Some("GPL-2.0-or-later AND BSD-3-Clause".into());
+    let violations = validate(&architecture, &workspace);
+    assert_diagnostic(
+        &violations,
+        r#"ubs-solv-sys must have license = "GPL-2.0-or-later AND BSD-3-Clause""#,
+    );
+    assert_diagnostic(&violations, r#"ubs-model must have license = "Apache-2.0""#);
+
+    for variant in [
+        "BSD-3-Clause AND GPL-2.0-or-later",
+        "gpl-2.0-or-later and bsd-3-clause",
+        "GPL-2.0-or-later OR BSD-3-Clause",
+    ] {
+        krate(&mut workspace, "ubs-solv-sys")?.license = Some(variant.into());
+        assert_diagnostic(
+            &validate(&architecture, &workspace),
+            r#"ubs-solv-sys must have license = "GPL-2.0-or-later AND BSD-3-Clause""#,
+        );
+    }
     Ok(())
 }
 
