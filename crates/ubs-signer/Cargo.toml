@@ -17,7 +17,7 @@ num-bigint-dig.workspace = true
 ubs-config.workspace = true
 ubs-db.workspace = true
 ubs-model.workspace = true
-ubs-storage-client = { workspace = true, features = ["server", "sign"] }
+ubs-storage-client = { workspace = true, features = ["grpc-server", "sign"] }
 pgp.workspace = true
 rsa.workspace = true
 sqlx.workspace = true

@@ -1,0 +1,21 @@
+{{- if and .Values.scheduler.enabled .Values.scheduler.buildinfo.enabled -}}
+{{- range $arch := .Values.scheduler.arches -}}
+{{- $context := dict "root" $ "component" "scheduler" "arch" $arch }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ubs.scheduler.name" $context }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "ubs.selectorLabels" $context | nindent 4 }}
+  ports:
+    - name: buildinfo
+      port: {{ include "ubs.scheduler.buildinfoPort" $context }}
+      targetPort: buildinfo
+      appProtocol: kubernetes.io/h2c
+{{- end -}}
+{{- end -}}

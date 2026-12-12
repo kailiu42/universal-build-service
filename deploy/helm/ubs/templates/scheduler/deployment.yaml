@@ -8,7 +8,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "ubs.suffixedName" (dict "root" $ "suffix" $suffix) }}
+  name: {{ include "ubs.scheduler.name" $context }}
   labels:
     {{- include "ubs.labels" $context | nindent 4 }}
 spec:
@@ -54,9 +54,17 @@ spec:
           {{- include "ubs.containerSecurity" $context | nindent 10 }}
           ports:
             {{- include "ubs.adminContainerPort" $context | nindent 12 }}
+            {{- if $scheduler.buildinfo.enabled }}
+            - name: buildinfo
+              containerPort: {{ include "ubs.scheduler.buildinfoPort" $context }}
+              protocol: TCP
+            {{- end }}
           {{- include "ubs.adminProbes" $context | nindent 10 }}
           {{- include "ubs.volumeMounts" $context | nindent 10 }}
           {{- include "ubs.storageClientTokenMount" $context | nindent 12 }}
+          {{- if $scheduler.buildinfo.enabled }}
+          {{- include "ubs.tokenReviewMount" $context | nindent 12 }}
+          {{- end }}
             - name: solv-cache
               mountPath: {{ include "ubs.scheduler.cacheDirectory" $context }}
           {{- with $scheduler.resources }}
@@ -65,6 +73,9 @@ spec:
           {{- end }}
       {{- include "ubs.volumes" $context | nindent 6 }}
       {{- include "ubs.storageClientTokenVolume" $context | nindent 8 }}
+      {{- if $scheduler.buildinfo.enabled }}
+      {{- include "ubs.tokenReviewVolume" $context | nindent 8 }}
+      {{- end }}
         - name: solv-cache
           emptyDir:
             sizeLimit: {{ $scheduler.solvCacheSizeLimit | quote }}

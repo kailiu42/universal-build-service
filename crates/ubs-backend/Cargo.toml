@@ -8,8 +8,17 @@ publish.workspace = true
 repository.workspace = true
 
 [features]
-# Loopback storage fixtures for dependents' integration tests.
-testing = ["ubs-source/testing", "ubs-storage-client/server", "dep:axum", "dep:serde", "dep:tempfile"]
+# Loopback storage and buildinfo fixtures for dependents' integration tests.
+testing = [
+    "ubs-source/testing",
+    "ubs-storage-client/grpc-server",
+    "dep:axum",
+    "dep:serde",
+    "dep:tempfile",
+    "dep:tokio-stream",
+    "tonic/router",
+    "tonic/server",
+]
 
 [dependencies]
 axum = { workspace = true, optional = true }
@@ -20,7 +29,7 @@ md-5.workspace = true
 ubs-db = { workspace = true, features = ["redis"] }
 ubs-model.workspace = true
 ubs-source.workspace = true
-ubs-storage-client = { workspace = true, features = ["sign"] }
+ubs-storage-client = { workspace = true, features = ["buildinfo", "sign"] }
 reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
@@ -28,6 +37,7 @@ sqlx.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+tokio-stream = { workspace = true, features = ["net"], optional = true }
 tonic.workspace = true
 tracing.workspace = true
 
