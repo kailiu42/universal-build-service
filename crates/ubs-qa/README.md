@@ -91,8 +91,11 @@ For bodyless HEAD requests use `until = [{ selector = "/response/@status", equal
 
 `pending = { refs = ["UBS-27"], reason = "Build API" }` marks a scenario
 or individual comparison awaiting a tracked implementation. Candidate failures
-are reported as pending, not waived on the oracle. Remove the marker when the
-report warns that the comparison passes. Offline checks require a recording
+are reported as pending, not waived on the oracle. For a reproduced defect,
+set `only` and `http` to its observed verdict and response status, e.g.
+`only = "diff", http = 200`. A new checksum mismatch, invalid schema,
+execution error or different HTTP status then still fails the run. Remove
+the marker when the report warns that the comparison passes. Offline checks require a recording
 unless a scenario explicitly declares `unrecorded = "reason"`.
 
 - Status and `Content-Type` media type are always compared. Other response
@@ -182,8 +185,29 @@ recordings, reports, and oracle logs. To refresh the baseline, review the raw
 responses and the report from a successful oracle run before replacing
 the corresponding directory under `recordings/upstream/`.
 
-The UBS job replays the same committed baseline. To enable it, configure the Actions variable
-`UBS_COMPAT_UBS_URL` with a test API URL reachable from the runner, and
+The UBS job replays the same baseline against an isolated kind deployment by
+default. It builds `admin`, `backend` and `api`, starts the x86_64 scheduler
+and storage shards, and obtains short-lived tokens from the development realm.
+No long-lived repository credentials are required. To reproduce on an unused
+development host with [kind prerequisites](../../deploy/kind/README.md) and
+[images](../../deploy/container/README.md) tagged `smoke`:
+
+```sh
+cargo build --locked -p ubs-qa
+(
+  set -e
+  crates/ubs-qa/scripts/kind-replay.sh up
+  trap 'crates/ubs-qa/scripts/kind-replay.sh down' EXIT
+  crates/ubs-qa/scripts/kind-replay.sh deploy smoke
+  crates/ubs-qa/scripts/kind-replay.sh replay
+)
+```
+
+Use only a fresh `ubs-dev` cluster. The QA copy of the realm supplies the
+missing `sub` and `preferred_username` mappers (UBS-145). Authentication uses
+the regular authorization-code flow with PKCE. Teardown purges the cluster state.
+The report is in `target/compat/ubs-report/`. To use an external disposable
+test API instead, configure the Actions variable `UBS_COMPAT_UBS_URL` and
 the three Actions secrets `UBS_COMPAT_UBS_TOKEN`, `UBS_COMPAT_UBS_ALICE_TOKEN`
-and `UBS_COMPAT_UBS_BOB_TOKEN`. Without all four values, the job reports
-the skip and does not contact UBS.
+and `UBS_COMPAT_UBS_BOB_TOKEN`. A configured URL with missing tokens fails
+the job rather than silently skipping the comparison.
