@@ -60,23 +60,27 @@ the chart reads it from the copied `ubs-valkey` Secret's `password` key.
 
 ## Deploy and try the browser UI
 
-`up` creates the browser session encryption key in `ubs-api-session`
-and reuses it from local state on later runs. After `up`, load images
+`up` creates Secrets for the browser session encryption key and the
+dispatcher's Ed25519 key pair, reusing the keys from local state on later
+runs. Rerun `up` on an older development cluster to provision the
+dispatcher Secrets. After `up`, load images
 ([build instructions](../container/README.md)) and run the chart with
 migrations enabled. For example, with local images tagged `dev-1`:
 
 ```sh
-deploy/kind/ubs-kind.sh load-image ubs-admin:dev-1 ubs-api:dev-1 ubs-webui:dev-1
+deploy/kind/ubs-kind.sh load-image ubs-admin:dev-1 ubs-api:dev-1 ubs-webui:dev-1 ubs-backend:dev-1
 deploy/kind/ubs-kind.sh deploy \
   --set-string global.image.registry= \
   --set migrations.enabled=true \
   --set-string migrations.image.tag=dev-1 \
   --set-string api.image.tag=dev-1 \
-  --set-string webui.image.tag=dev-1
+  --set-string webui.image.tag=dev-1 \
+  --set-string dispatcher.image.tag=dev-1
 
 export KUBECONFIG="$PWD/deploy/kind/.state/kubeconfig"
 kubectl -n ubs rollout status deployment/ubs-api --timeout=180s
 kubectl -n ubs rollout status deployment/ubs-webui --timeout=180s
+kubectl -n ubs rollout status deployment/ubs-dispatcher --timeout=180s
 ```
 
 Open `https://build.ubs.localhost:8443/` in a browser that trusts the
@@ -116,6 +120,7 @@ deploy/kind/ubs-kind.sh deploy -f deploy/kind/values-storage.yaml \
   --set-string global.image.registry= \
   --set api.enabled=false --set webui.enabled=false \
   --set-string migrations.image.tag=dev-1 \
+  --set-string dispatcher.image.tag=dev-1 \
   --set-string srcstore.image.tag=dev-1 \
   --set-string repostore.image.tag=dev-1 \
   --set-string 'srcstore.shards[0].externalOrigin=https://storage.ubs.localhost:8443' \
@@ -145,8 +150,9 @@ kubectl -n ubs create token ubs-storage-smoke --audience=ubs-storage --duration=
 kubectl -n ubs delete serviceaccount ubs-storage-smoke
 ```
 
-The overlay does not provision worker capability keys or a signer. It checks
-storage startup and internal authentication, not builds or artifact signing.
+The storage overlay uses the dispatcher's public capability key, but does
+not deploy a signer. This smoke test checks storage startup and internal
+authentication, not builds or artifact signing.
 
 ## Deploy a development worker
 
@@ -164,10 +170,10 @@ export KUBECONFIG="$PWD/deploy/kind/.state/kubeconfig"
 kubectl -n ubs-workers logs daemonset/ubs-worker
 ```
 
-The worker only becomes ready once it connects to a running WorkerGateway.
-This overlay does not provide a dispatcher, storage capability signer or
-build queue. For builds, bring up those services and the storage routes;
-override `worker.config.gateway.url` and
+The worker only becomes ready once it connects to a running WorkerGateway
+(`https://worker.ubs.localhost:9443` with the default domain). Start the
+dispatcher with `deploy` as shown above. To run builds, also configure the
+build queue, storage shards and signer. Override `worker.config.gateway.url` and
 `worker.config.storage.trusted_origins` if using different endpoints.
 Use the same kind provider for all commands, and do not enable privileged
 workloads on a shared cluster.

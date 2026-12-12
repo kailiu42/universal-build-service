@@ -56,6 +56,8 @@ readinessProbe:
 {{- $config := dict -}}
 {{- if eq .component "api" -}}
   {{- $config = include "ubs.api.configDefaults" . | fromYaml -}}
+{{- else if eq .component "dispatcher" -}}
+  {{- $config = include "ubs.dispatcher.configDefaults" . | fromYaml -}}
 {{- end -}}
 {{- range $dependency := .dependencies -}}
   {{- $values := get $.root.Values $dependency -}}

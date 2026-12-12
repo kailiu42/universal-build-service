@@ -39,6 +39,21 @@ api:
 webui:
   enabled: true
 
+dispatcher:
+  enabled: true
+  config:
+    oidc:
+      issuer: https://id.ubs.localhost:8443/realms/ubs
+      # The development realm uses a shared audience; the worker role still applies.
+      audiences: [ubs-api]
+  capability:
+    signingKid: kind
+    existingSecret: ubs-dispatcher-private-key
+    verificationKeys:
+      - kid: kind
+        existingSecret: ubs-dispatcher-public-key
+        publicKeyKey: public.pem
+
 oidc:
   existingSecret: ubs-oidc
   clientSecretKey: client-secret

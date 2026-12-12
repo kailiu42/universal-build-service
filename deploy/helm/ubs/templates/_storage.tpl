@@ -64,7 +64,42 @@
 
 {{- define "ubs.storageReviewerDirectory" -}}/var/run/secrets/ubs/kubernetes{{- end -}}
 
-{{- define "ubs.storageKeyDirectory" -}}/etc/ubs/keys{{- end -}}
+{{- define "ubs.capabilityKeyDirectory" -}}/etc/ubs/keys{{- end -}}
+
+{{- define "ubs.capabilityKeyConfig" -}}
+{{- $keys := list -}}
+{{- $kids := dict -}}
+{{- range .refs -}}
+  {{- if hasKey $kids .kid -}}
+    {{- fail (printf "%s repeats kid %q" $.valuesPath .kid) -}}
+  {{- end -}}
+  {{- $_ := set $kids .kid true -}}
+  {{- $keys = append $keys (dict "kid" .kid "public_key_file" (printf "%s/%s.pem" (include "ubs.capabilityKeyDirectory" $) .kid)) -}}
+{{- end -}}
+{{- if and .signingKid (not (hasKey $kids .signingKid)) -}}
+  {{- fail (printf "dispatcher.capability.signingKid must match a kid in %s" .valuesPath) -}}
+{{- end -}}
+{{- toYaml $keys -}}
+{{- end -}}
+
+{{- define "ubs.capabilityKeyVolume" -}}
+- name: capability-keys
+  projected:
+    sources:
+      {{- range . }}
+      - secret:
+          name: {{ .existingSecret | quote }}
+          items:
+            - key: {{ .publicKeyKey | quote }}
+              path: {{ printf "%s.pem" .kid | quote }}
+      {{- end }}
+{{- end -}}
+
+{{- define "ubs.capabilityKeyMount" -}}
+- name: capability-keys
+  mountPath: {{ include "ubs.capabilityKeyDirectory" . }}
+  readOnly: true
+{{- end -}}
 
 {{- define "ubs.storageConfigData" -}}
 {{- $config := include "ubs.configData" . | fromYaml -}}
@@ -76,15 +111,7 @@
 {{- if and (eq .component "repostore") (not $config.signer_endpoint) -}}
   {{- fail "repostore requires repostore.config.signer_endpoint" -}}
 {{- end -}}
-{{- $keys := list -}}
-{{- $kids := dict -}}
-{{- range $role.capabilityKeys -}}
-  {{- if hasKey $kids .kid -}}
-    {{- fail (printf "%s.capabilityKeys repeats kid %q" $.component .kid) -}}
-  {{- end -}}
-  {{- $_ := set $kids .kid true -}}
-  {{- $keys = append $keys (dict "kid" .kid "public_key_file" (printf "%s/%s.pem" (include "ubs.storageKeyDirectory" $) .kid)) -}}
-{{- end -}}
+{{- $keys := include "ubs.capabilityKeyConfig" (dict "refs" $role.capabilityKeys "valuesPath" (printf "%s.capabilityKeys" .component)) | fromYamlArray -}}
 {{- $probes := $config.probes | default dict -}}
 {{- $_ := set $probes "listen" (printf "0.0.0.0:%s" (include "ubs.adminPort" .)) -}}
 {{- $_ := set $config "probes" $probes -}}
@@ -92,7 +119,15 @@
 {{- $storage := $config.storage | default dict -}}
 {{- $auth := $storage.service_auth | default dict -}}
 {{- $_ := set $auth "audience" .root.Values.storageAuth.audience -}}
-{{- $_ := set $auth "allowed_service_accounts" $role.serviceAuth.allowedServiceAccounts -}}
+{{- $accounts := $role.serviceAuth.allowedServiceAccounts -}}
+{{- if and (eq .component "repostore") .root.Values.dispatcher.enabled -}}
+  {{- $dispatcher := include "ubs.componentFullname" (dict "root" .root "component" "dispatcher") -}}
+  {{- $accounts = append $accounts (printf "system:serviceaccount:%s:%s" .root.Release.Namespace $dispatcher) | uniq -}}
+{{- end -}}
+{{- if not $accounts -}}
+  {{- fail (printf "%s.serviceAuth.allowedServiceAccounts must list at least one caller" .component) -}}
+{{- end -}}
+{{- $_ := set $auth "allowed_service_accounts" $accounts -}}
 {{- $_ := set $auth "token_review" (dict "api_server" "https://kubernetes.default.svc/" "ca_file" (printf "%s/ca.crt" $reviewer) "token_file" (printf "%s/token" $reviewer)) -}}
 {{- $_ := set $storage "service_auth" $auth -}}
 {{- $_ := set $storage "capability_keys" $keys -}}
@@ -122,16 +157,7 @@
               - key: ca.crt
                 path: ca.crt
   {{- with (get .root.Values .component).capabilityKeys }}
-  - name: capability-keys
-    projected:
-      sources:
-        {{- range . }}
-        - secret:
-            name: {{ .existingSecret | quote }}
-            items:
-              - key: {{ .publicKeyKey | quote }}
-                path: {{ printf "%s.pem" .kid | quote }}
-        {{- end }}
+  {{- include "ubs.capabilityKeyVolume" . | nindent 2 }}
   {{- end }}
 {{- end -}}
 
@@ -143,9 +169,7 @@
     mountPath: {{ include "ubs.storageReviewerDirectory" . }}
     readOnly: true
   {{- if (get .root.Values .component).capabilityKeys }}
-  - name: capability-keys
-    mountPath: {{ include "ubs.storageKeyDirectory" . }}
-    readOnly: true
+  {{- include "ubs.capabilityKeyMount" . | nindent 2 }}
   {{- end }}
 {{- end -}}
 

@@ -214,6 +214,15 @@ up() {
     ' | secret_stream
     k -n ubs create secret generic ubs-api-session --from-file="keys=$state/api-session.keys" \
         --dry-run=client -o yaml | secret_stream
+    if [[ ! -s $state/dispatcher-private.pem ]]; then
+        openssl genpkey -algorithm Ed25519 -out "$state/dispatcher-private.pem.next"
+        mv "$state/dispatcher-private.pem.next" "$state/dispatcher-private.pem"
+    fi
+    k -n ubs create secret generic ubs-dispatcher-private-key \
+        --from-file="private.pem=$state/dispatcher-private.pem" --dry-run=client -o yaml | secret_stream
+    openssl pkey -in "$state/dispatcher-private.pem" -pubout |
+        k -n ubs create secret generic ubs-dispatcher-public-key \
+            --from-file=public.pem=/dev/stdin --dry-run=client -o yaml | secret_stream
     copy_secret ubs-valkey
     grep -v '^UBS_VALKEY_PASSWORD=' "$state/credentials.env" |
         k -n ubs-deps create secret generic ubs-keycloak \
@@ -257,7 +266,8 @@ deploy() {
     require_cluster
     h upgrade --install ubs "$here/../helm/ubs" --namespace ubs \
         -f "$here/values-dev.yaml" --set-string "global.domain=$domain" \
-        --set-string "api.config.oidc.issuer=$issuer" "$@"
+        --set-string "api.config.oidc.issuer=$issuer" \
+        --set-string "dispatcher.config.oidc.issuer=$issuer" "$@"
 }
 deploy_worker() {
     require_cluster
