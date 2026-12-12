@@ -233,7 +233,14 @@ impl Run {
             _ => bail!("unknown image"),
         };
         let mut command = Command::new(&self.engine);
-        command.args(["run", "--rm", "--network", "host"]);
+        command.args([
+            "run",
+            "--rm",
+            "--network",
+            "host",
+            "--add-host",
+            "download.ubs.localhost:127.0.0.1",
+        ]);
         let script_path = self.root.join("e2e/container").join(script);
         mount(&mut command, &script_path, "/verify.sh")?;
         for name in [
