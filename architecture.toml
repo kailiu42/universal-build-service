@@ -159,8 +159,8 @@ allowed-dependencies = [
 
 [crates.ubs-worker]
 domain = "ubs-worker"
-allowed-dependencies = ["ubs-proto", "ubs-model", "ubs-telemetry", "ubs-storage-client"]
-allowed-closure = ["ubs-model", "ubs-proto", "ubs-storage-client", "ubs-telemetry"]
+allowed-dependencies = ["ubs-proto", "ubs-model", "ubs-telemetry", "ubs-storage-client", "ubs-buildrecipe"]
+allowed-closure = ["ubs-model", "ubs-proto", "ubs-storage-client", "ubs-telemetry", "ubs-buildrecipe"]
 
 [crates.ubs-service-runner]
 domain = "ubs-worker"
