@@ -187,6 +187,10 @@ allowed-dependencies = [
     "ubs-telemetry",
 ]
 
+[crates.ubs-webui]
+domain = "ubs-webui"
+allowed-dependencies = ["ubs-telemetry"]
+
 [crates.ubs-cli-core]
 domain = "ubs-cli"
 allowed-dependencies = ["ubs-model"]
