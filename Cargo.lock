@@ -7068,8 +7068,10 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
+ "bytes",
  "hex",
  "moka",
+ "num-bigint-dig",
  "pgp 0.22.1",
  "proptest",
  "rand 0.8.8",
