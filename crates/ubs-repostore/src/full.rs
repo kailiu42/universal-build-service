@@ -11,7 +11,7 @@ use sqlx::PgTransaction;
 use ubs_db::build::binaries::{BinaryFile, BinaryRepository, FullChange, FullEntry, PgBinaries};
 use ubs_db::build::{Target, describe_target};
 use ubs_db::source::projects::{PgProjects, ProjectRepository};
-use ubs_filestore::VolumePath;
+use ubs_filestore::{ObjectReader, VolumePath};
 use ubs_model::types::{FileName, MultibuildName, ProjectKind};
 use ubs_solv::PackageOrder;
 
@@ -121,6 +121,8 @@ pub(crate) async fn replace_results(
 }
 
 /// Publishes the catalog delta after the caller commits PostgreSQL and installs the package view.
+///
+/// The caller must hold the view write lock through publication.
 pub(crate) async fn apply(state: &RepostoreState, target: &Target, delta: Delta) -> Result<()> {
     solv::materialize(state, target, Some(delta)).await?;
     Ok(())
@@ -128,7 +130,17 @@ pub(crate) async fn apply(state: &RepostoreState, target: &Target, delta: Delta)
 
 /// Repairs or creates `:full` and its cache for the current catalog generation.
 ///
-/// The caller must hold the target lock and finish any pending package-view replay first.
+/// The caller must hold the view write lock and finish any pending package-view replay first.
 pub(crate) async fn ensure(state: &RepostoreState, target: &Target) -> Result<u64> {
     solv::materialize(state, target, None).await
+}
+
+/// Opens the solv cache only if it matches the committed catalog generation.
+///
+/// The caller must hold the view lock and rule out pending package-view replay.
+pub(crate) async fn current(
+    state: &RepostoreState,
+    target: &Target,
+) -> Result<Option<(u64, ObjectReader)>> {
+    solv::current(state, target).await
 }
