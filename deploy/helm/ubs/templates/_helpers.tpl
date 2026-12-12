@@ -46,6 +46,9 @@ app.kubernetes.io/component: {{ include "ubs.componentName" . | quote }}
 {{- with .shard }}
 ubs.io/storage-shard: {{ .name | quote }}
 {{- end }}
+{{- with .arch }}
+ubs.io/scheduler-arch: {{ . | quote }}
+{{- end }}
 {{- end -}}
 
 {{- define "ubs.labels" -}}

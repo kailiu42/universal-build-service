@@ -20,8 +20,10 @@ ubs-config.workspace = true
 ubs-db = { workspace = true, features = ["redis"] }
 ubs-dispatcher.workspace = true
 ubs-filestore.workspace = true
+ubs-model.workspace = true
 ubs-proto.workspace = true
 ubs-repostore.workspace = true
+ubs-scheduler.workspace = true
 ubs-source.workspace = true
 ubs-storage-client = { workspace = true, features = ["server"] }
 ubs-telemetry.workspace = true

@@ -5330,6 +5330,7 @@ dependencies = [
 name = "ubs-backend"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bytes",
  "futures-util",
  "httpdate",
@@ -5369,8 +5370,10 @@ dependencies = [
  "ubs-db",
  "ubs-dispatcher",
  "ubs-filestore",
+ "ubs-model",
  "ubs-proto",
  "ubs-repostore",
+ "ubs-scheduler",
  "ubs-source",
  "ubs-storage-client",
  "ubs-telemetry",
@@ -5636,6 +5639,32 @@ dependencies = [
 [[package]]
 name = "ubs-scheduler"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bstr",
+ "futures-util",
+ "md-5",
+ "metrics",
+ "moka",
+ "proptest",
+ "reqwest",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "ubs-buildrecipe",
+ "ubs-db",
+ "ubs-model",
+ "ubs-solv",
+ "ubs-storage-client",
+ "wiremock",
+]
 
 [[package]]
 name = "ubs-service-runner"

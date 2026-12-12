@@ -98,6 +98,7 @@ allowed-dependencies = [
 
 [crates.ubs-scheduler]
 domain = "ubs-backend-core"
+verification = { level = "required", modules = ["src/core"] }
 allowed-dependencies = [
     "ubs-model",
     "ubs-config",

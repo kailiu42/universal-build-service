@@ -45,7 +45,7 @@ readinessProbe:
 {{- end -}}
 
 {{- define "ubs.configName" -}}
-{{- $suffix := include "ubs.componentName" . -}}
+{{- $suffix := default (include "ubs.componentName" .) .nameSuffix -}}
 {{- with .shard -}}
   {{- $suffix = printf "%s-%s" $suffix .name -}}
 {{- end -}}
