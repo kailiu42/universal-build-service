@@ -5,7 +5,7 @@ use ubs_model::types::{Arch, ProjectName, Prpa, RepoName};
 
 use crate::BackendError;
 
-/// The caller holds a repeatable-read snapshot while expanding the project scope.
+/// Expands the selected scope using the project's configured repositories and architectures.
 pub(crate) async fn targets(
     conn: &mut PgConnection,
     project: &ProjectName,
