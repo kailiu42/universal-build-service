@@ -1,0 +1,9 @@
+<project name="ubs-e2e:hello">
+  <title>UBS e2e hello</title>
+  <description>End-to-end build and publication test.</description>
+  <person userid="ubs-e2e" role="maintainer"/>
+  <repository name="standard">
+    <path project="ubs-e2e:base" repository="standard"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>

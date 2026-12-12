@@ -1,0 +1,9 @@
+<project name="ubs-e2e:base">
+  <title>UBS e2e build base</title>
+  <description>Build dependencies for the UBS end-to-end test.</description>
+  <person userid="ubs-e2e" role="maintainer"/>
+  <build><disable/></build>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>

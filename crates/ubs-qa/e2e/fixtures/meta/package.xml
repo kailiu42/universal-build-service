@@ -1,0 +1,5 @@
+<package name="ubs-e2e-hello" project="ubs-e2e:hello">
+  <title>UBS e2e hello</title>
+  <description>A small package for end-to-end testing.</description>
+  <person userid="ubs-e2e" role="maintainer"/>
+</package>
