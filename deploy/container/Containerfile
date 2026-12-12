@@ -19,8 +19,10 @@ FROM builder AS binaries
 ARG TARGETARCH
 COPY . .
 # Cargo's package lock is outside this mount, so every stage must lock the mount.
+# BCI ships libclang without Clang's builtin headers. Fall back to GCC's stddef.h.
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    BINDGEN_EXTRA_CLANG_ARGS="-idirafter $(gcc -print-file-name=include)" \
     cargo build --release --locked -p ubs-admin -p ubs-backend-server -p ubs-api \
     && install -Dm755 -t /out target/release/ubs-admin target/release/ubs-backend target/release/ubs-api
 
