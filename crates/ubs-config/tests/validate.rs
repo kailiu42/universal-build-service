@@ -1000,6 +1000,8 @@ signer:
   listen: 0.0.0.0:9102
   max_concurrency: 4
   key_cache_ttl: 10m
+  service_auth:
+    allowed_service_accounts: [system:serviceaccount:ubs:ubs-repostore]
 ";
     let config = |backend| format!("{DATABASE}{signer}  key_backend: {backend}\n");
     check_yaml(

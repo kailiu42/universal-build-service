@@ -194,6 +194,37 @@ identity inside a YAML flow array:
 export UBS__STORAGE__SERVICE_AUTH__ALLOWED_SERVICE_ACCOUNTS='["system:serviceaccount:ubs:ubs-api", "system:serviceaccount:ubs:ubs-publisher"]'
 ```
 
+## Signer
+
+In [signer.yaml](samples/signer.yaml), set `signer.listen` to the RPC bind
+address, `max_concurrency` to at least `1`, and `key_cache_ttl` to `1s` through
+`1h` inclusive. All three are required. The only supported `key_backend.type`
+is `envelope`: mount the key encryption key at `kek_file`. Plaintext project
+private key files are not accepted.
+
+`signer.service_auth` is required. Its `audience` defaults to `ubs-signer`.
+The signer rejects `ubs-storage` so tokens intended for storage cannot be
+reused for signing. If you customize the storage audience, keep it distinct
+from the signer's: the loader cannot compare separate configuration files.
+Both signer roles share the same audience and `token_review` settings, with
+the [in-cluster defaults](#service-account-authentication). `cache_ttl` for
+TokenReview defaults to `5m`, accepts up to `10m`, and disables caching at `0s`.
+
+Use `system:serviceaccount:<namespace>:<name>` identities. The lists must
+not overlap:
+
+- `signer.service_auth.allowed_service_accounts` requires at least one
+  account and grants `PrepareSignature` and `SignDigest`.
+- `signer.key_admin_service_accounts` grants `CreateKey` and `ExtendKey`.
+  The default `[]` denies both operations.
+
+To replace either list:
+
+```sh
+export UBS__SIGNER__SERVICE_AUTH__ALLOWED_SERVICE_ACCOUNTS='["system:serviceaccount:ubs:ubs-repostore"]'
+export UBS__SIGNER__KEY_ADMIN_SERVICE_ACCOUNTS='["system:serviceaccount:ubs:ubs-api"]'
+```
+
 ## API server
 
 `api.max_body_size` sets the default XML request body limit in bytes. It must
