@@ -95,7 +95,8 @@
       "attributes": {
         "oauth2.device.authorization.grant.enabled": "true"
       },
-      "defaultClientScopes": ["basic", "profile", "email", "ubs-token"]
+      "defaultClientScopes": ["basic", "profile", "email", "ubs-token"],
+      "optionalClientScopes": ["offline_access"]
     },
     {
       "clientId": "ubs-worker-default",
@@ -134,6 +135,7 @@
       "credentials": [
         { "type": "password", "value": "${UBS_ADMIN_PASSWORD}" }
       ],
+      "realmRoles": ["offline_access"],
       "groups": ["/ubs-admins"]
     },
     {
@@ -147,6 +149,7 @@
       "credentials": [
         { "type": "password", "value": "${UBS_ALICE_PASSWORD}" }
       ],
+      "realmRoles": ["offline_access"],
       "groups": ["/ubs-users"]
     },
     {
@@ -160,6 +163,7 @@
       "credentials": [
         { "type": "password", "value": "${UBS_BOB_PASSWORD}" }
       ],
+      "realmRoles": ["offline_access"],
       "groups": ["/ubs-users"]
     },
     {
