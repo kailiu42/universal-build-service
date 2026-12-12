@@ -37,10 +37,12 @@ livenessProbe:
   httpGet:
     path: /livez
     port: {{ include "ubs.adminPortName" . }}
+{{- if ne .component "publisher" }}
 readinessProbe:
   httpGet:
     path: /readyz
     port: {{ include "ubs.adminPortName" . }}
+{{- end -}}
 {{- end -}}
 
 {{- define "ubs.tokenReviewDirectory" -}}/var/run/secrets/ubs/kubernetes{{- end -}}
