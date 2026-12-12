@@ -14,6 +14,7 @@ use ubs_storage_client::ShardDescription;
 use ubs_storage_client::server::auth::CallerAuthenticator;
 
 /// Target lock order: imports (staging and replay), views (publication), then PG.
+/// Take the writer advisory lock last among target locks and hold it through COMMIT.
 /// Resolve the local target and release that connection before taking locks.
 /// Readers only perform plain SELECTs and open immutable files under a shared
 /// view lock. Never wait for imports or a PG row lock there: up to
