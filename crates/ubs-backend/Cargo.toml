@@ -20,7 +20,7 @@ md-5.workspace = true
 ubs-db = { workspace = true, features = ["redis"] }
 ubs-model.workspace = true
 ubs-source.workspace = true
-ubs-storage-client.workspace = true
+ubs-storage-client = { workspace = true, features = ["sign"] }
 reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
@@ -28,12 +28,14 @@ sqlx.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
 ubs-db = { workspace = true, features = ["testing"] }
 ubs-source = { workspace = true, features = ["testing"] }
+ubs-storage-client = { workspace = true, features = ["sign-testing"] }
 redis.workspace = true
 tempfile.workspace = true
 time.workspace = true
