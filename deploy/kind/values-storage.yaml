@@ -5,6 +5,7 @@ srcstore:
   enabled: true
   serviceAuth:
     allowedServiceAccounts:
+      - system:serviceaccount:ubs:ubs-api
       - system:serviceaccount:ubs:ubs-storage-smoke
   shards:
     - name: main
@@ -40,4 +41,5 @@ routing:
 networkPolicy:
   allow:
     srcstore:
+      components: [api]
       gateway: true

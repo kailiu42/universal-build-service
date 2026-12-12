@@ -1,14 +1,17 @@
 //! HTTP API process entry point (RFC-0001 §12; UBS-11).
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use ubs_backend::source::BackendSourceService;
 use ubs_config::{FileSource, LoadOptions, components::ApiConfig};
 use ubs_db::pool::{Db, DbOptions};
 use ubs_db::redis::{Redis, RedisConnection, RedisOptions};
 use ubs_telemetry::{LogFormat, LogOptions};
+
+const STORAGE_CLIENT_TOKEN: &str = "/var/run/secrets/ubs/storage/token";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -47,7 +50,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             None
         }
     };
-    let api = ubs_api::Api::new(&config, db.pool().clone(), cache)?;
+    let sources = BackendSourceService::connect(db.clone(), STORAGE_CLIENT_TOKEN)?;
+    let api = ubs_api::Api::new(&config, db.pool().clone(), cache, Arc::new(sources))?;
     let (listener, admin_listener) = tokio::try_join!(
         TcpListener::bind(config.api.listen),
         TcpListener::bind(config.probes.listen),
