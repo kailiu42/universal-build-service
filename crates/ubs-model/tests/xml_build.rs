@@ -1,12 +1,12 @@
 mod support;
 
 use ubs_model::xml;
-use ubs_model::xml::WireValue;
 use ubs_model::xml::binary::BinaryList;
 use ubs_model::xml::history::{BuildHistory, JobHistList};
 use ubs_model::xml::keyinfo::KeyInfo;
 use ubs_model::xml::result::{BuildStatus, ResultEntry, ResultList};
 use ubs_model::xml::worker::{IdleWorker, WorkerDaemon, WorkerPartition, WorkerStatus};
+use ubs_model::xml::{BuildRepoStatus, PublishedPath, PublishedRepoStatus, WireValue};
 
 use support::{Schema, assert_contract};
 
@@ -26,6 +26,36 @@ fn package_build_status() {
         r#"<status package="demo" code="succeeded"><details>ok</details></status>"#,
         Some(Schema::Rng("buildstatus.rng")),
     );
+}
+
+#[test]
+fn published_path() {
+    for input in [
+        include_str!("data/ubs/publishedpath.xml"),
+        include_str!("data/ubs/publishedpath-path-only.xml"),
+    ] {
+        assert_contract::<PublishedPath>(input, None);
+    }
+}
+
+#[test]
+fn published_repo_status() {
+    for input in [
+        include_str!("data/ubs/published-repo-status.xml"),
+        include_str!("data/ubs/published-repo-status-unknown.xml"),
+    ] {
+        assert_contract::<PublishedRepoStatus>(input, None);
+    }
+}
+
+#[test]
+fn build_repo_status() {
+    for input in [
+        include_str!("data/ubs/build-repo-status.xml"),
+        include_str!("data/ubs/build-repo-status-finished.xml"),
+    ] {
+        assert_contract::<BuildRepoStatus>(input, None);
+    }
 }
 
 #[test]
