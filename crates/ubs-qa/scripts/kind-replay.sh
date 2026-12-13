@@ -8,6 +8,7 @@ cd "$root"
 workspace=$root/target/compat/cluster
 kind_dir=$workspace/kind
 state=$kind_dir/.state
+qa=crates/ubs-qa
 export KUBECONFIG=$state/kubeconfig
 if [[ ${1:-} == up ]]; then
     clusters=$(kind get clusters)
@@ -15,9 +16,22 @@ if [[ ${1:-} == up ]]; then
         echo 'Refusing to reuse an existing kind directory or ubs-dev cluster' >&2
         exit 1
     fi
+    if ! awk '/^[^[:space:]#]/ { last = $1 } END { exit (last != "nodes:") }' deploy/kind/kind-config.yaml; then
+        echo 'Expected nodes: as the last top-level kind configuration key' >&2
+        exit 1
+    fi
     mkdir -p "$kind_dir"
     ln -s "$root/deploy/helm" "$workspace/helm"
     cp -r deploy/kind/*.{sh,yaml,env} deploy/kind/{manifests,keycloak} "$kind_dir/"
+    cat "$qa/scripts/kind-replay-node.yaml" >>"$kind_dir/kind-config.yaml"
+    # Multi-node kind otherwise taints the only node for control-plane services.
+    cat >>"$kind_dir/kind-config.yaml" <<'YAML'
+kubeadmConfigPatches:
+  - |
+    kind: InitConfiguration
+    nodeRegistration:
+      taints: []
+YAML
     "$kind_dir/ubs-kind.sh" up
     docker inspect --format '{{.Id}}' ubs-dev-control-plane >"$workspace/node"
     exit 0
@@ -30,26 +44,33 @@ if [[ ${1:-} == down ]]; then
     exit 0
 fi
 domain=$(<"$state/domain")
-qa=crates/ubs-qa
 
 if [[ ${1:-} == deploy ]]; then
     tag=${2:-smoke}
-    "$kind_dir/ubs-kind.sh" load-image "ubs-admin:$tag" "ubs-api:$tag" "ubs-backend:$tag"
+    "$kind_dir/ubs-kind.sh" load-image "ubs-admin:$tag" "ubs-api:$tag" "ubs-backend:$tag" \
+        "ubs-publisher:$tag" "ubs-worker:$tag"
     args=()
-    for role in migrations api dispatcher signer scheduler srcstore repostore; do
+    for role in migrations api dispatcher signer scheduler srcstore repostore publisher; do
         args+=(--set-string "$role.image.tag=$tag")
     done
     "$kind_dir/ubs-kind.sh" deploy -f "$kind_dir/values-storage.yaml" \
         --set-string global.image.registry= "${args[@]}" \
         --set webui.enabled=false,api.replicas=1,dispatcher.replicas=1 \
         --set-string 'api.config.oidc.global_roles.admin[0]=ubs-admins' \
-        --set scheduler.enabled=true --set-string 'scheduler.arches[0]=x86_64' \
+        --set scheduler.enabled=true,publisher.enabled=true \
+        --set-string 'scheduler.arches[0]=i586' --set-string 'scheduler.arches[1]=x86_64' \
         --set-string 'repostore.serviceAuth.allowedServiceAccounts[0]=system:serviceaccount:ubs:ubs-api' \
         --set-string 'networkPolicy.allow.repostore.components[0]=api' \
         --set-string "srcstore.shards[0].externalOrigin=https://storage.$domain:8443" \
         --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443"
     kubectl -n ubs rollout status statefulset --timeout=300s
     kubectl -n ubs rollout status deployment --timeout=300s
+    kubectl label --overwrite node/ubs-dev-worker ubs.dev/worker=true
+    "$kind_dir/ubs-kind.sh" deploy-worker -f "$qa/scripts/kind-replay-worker.yaml" \
+        --set-string global.image.registry= --set-string "worker.image.tag=$tag"
+    kubectl -n ubs-workers rollout status daemonset/ubs-worker --timeout=600s
+    ready=$(kubectl -n ubs-workers get daemonset/ubs-worker -o jsonpath='{.status.numberReady}')
+    [[ $ready == 2 ]] || { echo "Expected two ready workers, got $ready" >&2; exit 1; }
     exit 0
 fi
 [[ ${1:-} == replay ]] || { echo 'Usage: kind-replay.sh up | deploy [tag] | replay | down' >&2; exit 2; }

@@ -1,0 +1,7 @@
+  - role: worker
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          taints:
+            - {key: ubs.dev/worker, value: "true", effect: NoSchedule}
