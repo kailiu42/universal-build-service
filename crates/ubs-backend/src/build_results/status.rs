@@ -1,17 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::PgConnection;
-use ubs_db::build::BuildError;
-use ubs_db::build::history::{JobHistoryFilter, JobHistoryRow, job_history};
+use ubs_db::build::history::{JobHistoryFilter, JobHistoryRow, job_history, latest_versrels};
 use ubs_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
 use ubs_db::build::prpa_state::{PackageStatus, PgPrpaState, PrpaStateRepository};
 use ubs_db::build::scheduling::list_target_jobs;
+use ubs_db::build::{BuildError, resolve_target};
 use ubs_model::types::{
     Arch, BuildOutcome, JobId, MultibuildName, PackageCode, ProjectName, Prpa, RepoName,
     RepoStateCode,
 };
 use ubs_model::xml::ResultList;
-use ubs_model::xml::result::{BuildStatus, RepositoryResult, ResultEntry};
+use ubs_model::xml::result::{BuildRepoStatus, BuildStatus, RepositoryResult, ResultEntry};
 
 use super::overlay;
 use crate::{Backend, BackendError, build_targets};
@@ -32,6 +32,8 @@ pub struct ResultQuery {
     pub codes: Vec<PackageCode>,
     /// Report the last build with a log result instead of the current package status.
     pub lastbuild: bool,
+    /// Include version and release only for packages with a retained success since the last wipe.
+    pub versrel: bool,
 }
 
 impl ResultQuery {
@@ -45,8 +47,38 @@ impl ResultQuery {
             packages: Vec::new(),
             codes: Vec::new(),
             lastbuild: false,
+            versrel: false,
         }
     }
+}
+
+pub(super) async fn repository_status(
+    backend: &Backend,
+    prpa: &Prpa,
+) -> Result<BuildRepoStatus, BackendError> {
+    let mut conn = backend
+        .db
+        .pool()
+        .acquire()
+        .await
+        .map_err(BuildError::from)?;
+    let target = resolve_target(&mut conn, prpa)
+        .await?
+        .ok_or_else(BackendError::not_found)?;
+    let (code, dirty, details) = match PgPrpaState.load(&mut conn, &target).await? {
+        Some(snapshot) => {
+            let content = snapshot.content;
+            let dirty = content.dirty || content.state == RepoStateCode::Scheduling;
+            (content.state, dirty.then_some(true), content.details)
+        }
+        None => (RepoStateCode::Unknown, None, None),
+    };
+    Ok(BuildRepoStatus {
+        code,
+        dirty,
+        details,
+        build_id: None,
+    })
 }
 
 pub(super) async fn status(
@@ -104,6 +136,16 @@ pub(super) async fn status(
                 }
             }
         }
+        let mut versrels = if query.versrel && !packages.is_empty() {
+            latest_versrels(&mut tx, &target, packages.keys())
+                .await
+                .map_err(BuildError::from)?
+                .into_iter()
+                .map(|row| (row.package_name, row.versrel))
+                .collect::<BTreeMap<_, _>>()
+        } else {
+            BTreeMap::new()
+        };
         let mut jobs = if !query.lastbuild
             && packages
                 .values()
@@ -158,6 +200,7 @@ pub(super) async fn status(
             }
             if query.codes.is_empty() || query.codes.contains(&status.code) {
                 entries.push(ResultEntry::Status(BuildStatus {
+                    versrel: versrels.remove(package.as_str()),
                     package: Some(package),
                     code: Some(status.code),
                     details: status.details.into_iter().collect(),
