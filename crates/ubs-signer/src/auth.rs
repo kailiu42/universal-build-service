@@ -72,7 +72,9 @@ impl AuthPolicy for Policies {
             "/ubs.sign.v1.SignService/PrepareSignature" | "/ubs.sign.v1.SignService/SignDigest" => {
                 Ok(self.signing.as_ref())
             }
-            "/ubs.sign.v1.SignService/CreateKey" | "/ubs.sign.v1.SignService/ExtendKey" => self
+            "/ubs.sign.v1.SignService/CreateKey"
+            | "/ubs.sign.v1.SignService/ExtendKey"
+            | "/ubs.sign.v1.SignService/DeleteKey" => self
                 .administration
                 .as_deref()
                 .ok_or_else(|| Status::permission_denied("key administration is not allowed")),
@@ -150,7 +152,7 @@ mod tests {
                 Code::PermissionDenied
             );
         }
-        for method in ["CreateKey", "ExtendKey"] {
+        for method in ["CreateKey", "ExtendKey", "DeleteKey"] {
             assert_eq!(rpc(&policy, method, &["Bearer admin"]).await, Code::Ok);
             assert_eq!(
                 rpc(&policy, method, &["Bearer signer"]).await,
@@ -181,10 +183,12 @@ mod tests {
             rpc(&policy, "SignDigest", &["Bearer review-down"]).await,
             Code::Unavailable
         );
-        assert_eq!(
-            rpc(&policy, "CreateKey", &["Bearer signer"]).await,
-            Code::PermissionDenied
-        );
+        for method in ["CreateKey", "ExtendKey", "DeleteKey"] {
+            assert_eq!(
+                rpc(&policy, method, &["Bearer signer"]).await,
+                Code::PermissionDenied
+            );
+        }
         assert_eq!(
             rpc(&policy, "FutureMethod", &["Bearer signer"]).await,
             Code::Unimplemented
