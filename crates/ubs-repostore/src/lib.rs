@@ -5,6 +5,8 @@
 //!
 //! RFC-0001 §§4, 6, 10; UBS-10, UBS-18, and UBS-21.
 
+mod cpio;
+mod cpio_view;
 mod download;
 mod full;
 mod headers;
@@ -127,6 +129,7 @@ impl Repostore {
             .without_v07_checks()
             .merge(upload::routes())
             .merge(download::routes())
+            .merge(cpio_view::routes())
             .merge(published::routes())
             .merge(repository::routes())
             .merge(wipe::routes())
