@@ -1,3 +1,12 @@
+{{/* The ConfigMap, Deployment and global key Job must agree on secret files. */}}
+{{- define "ubs.signer.dependencies" -}}
+{{- $dependencies := list "database" -}}
+{{- if .root.Values.redis.url -}}
+  {{- $dependencies = append $dependencies "redis" -}}
+{{- end -}}
+{{- toYaml $dependencies -}}
+{{- end -}}
+
 {{- define "ubs.signer.port" -}}9443{{- end -}}
 
 {{- define "ubs.signer.endpoint" -}}
