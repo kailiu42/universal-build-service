@@ -30,7 +30,7 @@ ubs-source.workspace = true
 ubs-storage-client = { workspace = true, features = ["server", "sign"] }
 ubs-telemetry.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["fs", "signal"] }
+tokio = { workspace = true, features = ["fs", "signal", "sync"] }
 tokio-util.workspace = true
 tracing.workspace = true
 

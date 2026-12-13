@@ -113,7 +113,7 @@ Before installing or upgrading the chart, `ubs-kind.sh deploy` reads the
 `default/kubernetes` EndpointSlices and applies `ubs-kind-signer-kube-api`.
 This policy allows signer and signer-key Pods to reach only the ready API
 addresses (`/32` or `/128`) on their advertised ports, in addition to the
-chart's PostgreSQL and DNS rules. If node addresses change, run `deploy`
+chart's PostgreSQL, Valkey and DNS rules. If node addresses change, run `deploy`
 again with the same options. `ubs-kind.sh check` detects stale rules and
 tests both API access and isolation from the kubelet port.
 
