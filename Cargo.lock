@@ -6680,6 +6680,7 @@ dependencies = [
  "md-5 0.11.0",
  "metrics",
  "moka",
+ "percent-encoding",
  "quick-xml",
  "roxmltree",
  "serde",
