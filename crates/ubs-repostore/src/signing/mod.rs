@@ -1,5 +1,6 @@
 //! Durable RPM signing claims for a repository shard.
 
+mod breaker;
 mod rpm;
 mod select;
 #[cfg(not(feature = "testing"))]
@@ -14,13 +15,16 @@ use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use ubs_db::lease::Claim;
-use ubs_db::sign::{PgSignTaskQueue, SignCompletion, SignTask, SignTaskError};
+use ubs_db::sign::{
+    PgSignTaskQueue, SignCompletion, SignDeferral, SignDeferred, SignTask, SignTaskError,
+};
 use ubs_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
 use ubs_storage_client::sign::SignClient;
 use uuid::Uuid;
 
 use crate::Repostore;
 
+use self::breaker::{Observation, SignerBreaker, Transition};
 use self::steps::{Preparation, StepError, Task};
 
 const CONCURRENCY: u32 = 4;
@@ -32,6 +36,25 @@ pub(super) async fn run(
     store: &Repostore,
     client: &SignClient,
     shutdown: &CancellationToken,
+) -> Result<()> {
+    run_with_intervals(
+        store,
+        client,
+        shutdown,
+        RESCAN_INTERVAL,
+        REAP_INTERVAL,
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+pub(crate) async fn run_with_intervals(
+    store: &Repostore,
+    client: &SignClient,
+    shutdown: &CancellationToken,
+    rescan_interval: Duration,
+    reap_interval: Duration,
+    first_probe: Duration,
 ) -> Result<()> {
     let state = &store.state;
     let shard = state.shard.id.0;
@@ -58,21 +81,40 @@ pub(super) async fn run(
         }
     };
 
-    let mut rescan = time::interval(RESCAN_INTERVAL);
+    let mut breaker = SignerBreaker::new(first_probe);
+    let mut rescan = time::interval(rescan_interval);
     rescan.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut reap = time::interval_at(time::Instant::now() + REAP_INTERVAL, REAP_INTERVAL);
+    let mut reap = time::interval_at(time::Instant::now() + reap_interval, reap_interval);
     reap.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut active = FuturesUnordered::new();
     let mut scan = false;
     metrics::describe_counter!("ubs_repostore_sign_tasks_total", "Signing claims by result");
     metrics::describe_histogram!("ubs_repostore_sign_file_seconds", "RPM file signing time");
+    metrics::describe_counter!(
+        "ubs_repostore_signer_unavailable_total",
+        "Unavailable signer RPCs by status code"
+    );
+    metrics::describe_gauge!(
+        "ubs_repostore_signer_available",
+        "One when the signing circuit is closed"
+    );
+    metrics::describe_gauge!(
+        "ubs_repostore_sign_backlog_tasks",
+        "Outstanding signing tasks; deferred is a subset of pending"
+    );
+    metrics::describe_gauge!(
+        "ubs_repostore_sign_backlog_oldest_seconds",
+        "Age of the oldest outstanding signing task"
+    );
+    metrics::gauge!("ubs_repostore_signer_available").set(1.0);
 
     while !shutdown.is_cancelled() {
-        if scan && active.len() < CONCURRENCY as usize {
+        let capacity = breaker.capacity();
+        if scan && active.len() < capacity as usize {
             let limit =
-                CONCURRENCY - u32::try_from(active.len()).expect("active signing count is bounded");
-            // Let the claim transaction finish. Any leases returned after
-            // shutdown will be recovered by the reaper.
+                capacity - u32::try_from(active.len()).expect("active signing count is bounded");
+            // Finish the transaction even during shutdown; the drain below
+            // releases newly acquired leases without charging a retry.
             match steps::claim(&queue, shard, limit, &owner).await {
                 Ok(claims) => {
                     scan = claims.len() == limit as usize;
@@ -96,8 +138,25 @@ pub(super) async fn run(
                     Ok(count) => scan |= count != 0,
                     Err(error) => tracing::error!(%error, shard, "could not recover signing leases"),
                 }
+                record_backlog(&queue, shard).await;
             }
-            _ = active.next(), if !active.is_empty() => {}
+            Some(observation) = active.next(), if !active.is_empty() => {
+                match breaker.observe(observation) {
+                    Transition::Opened { code, delay } => {
+                        metrics::gauge!("ubs_repostore_signer_available").set(0.0);
+                        tracing::warn!(shard, code, probe_in = ?delay, "signer unavailable; pausing claims");
+                    }
+                    Transition::Recovered { downtime } => {
+                        metrics::gauge!("ubs_repostore_signer_available").set(1.0);
+                        tracing::info!(shard, ?downtime, "signer recovered");
+                    }
+                    Transition::Unchanged => {}
+                }
+            }
+            () = breaker.wait_for_probe(), if active.is_empty() => {
+                breaker.half_open();
+                scan = true;
+            }
             _ = rescan.tick() => scan = true,
             notification = async {
                 match &mut subscription {
@@ -116,42 +175,78 @@ pub(super) async fn run(
     Ok(())
 }
 
+async fn record_backlog(queue: &PgSignTaskQueue, shard: i64) {
+    let backlog = match queue.backlog(shard).await {
+        Ok(backlog) => backlog,
+        Err(error) => {
+            tracing::warn!(%error, shard, "could not read signing backlog");
+            return;
+        }
+    };
+    for (state, count) in [
+        ("pending", backlog.pending),
+        ("deferred", backlog.deferred),
+        ("running", backlog.running),
+    ] {
+        metrics::gauge!("ubs_repostore_sign_backlog_tasks", "state" => state).set(count as f64);
+    }
+    let age = backlog.oldest_created_at.map_or(0.0, |created| {
+        (::time::OffsetDateTime::now_utc() - created)
+            .as_seconds_f64()
+            .max(0.0)
+    });
+    metrics::gauge!("ubs_repostore_sign_backlog_oldest_seconds").set(age);
+}
+
 pub(crate) async fn run_claim(
     store: &Repostore,
     queue: &PgSignTaskQueue,
     client: &SignClient,
     claim: Claim<SignTask>,
     shutdown: &CancellationToken,
-) {
+) -> Observation {
     let mut renew = time::interval_at(time::Instant::now() + RENEW_INTERVAL, RENEW_INTERVAL);
     renew.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let lease_lost = CancellationToken::new();
-    let work = process(store, queue, client, &claim, &lease_lost, shutdown);
-    tokio::pin!(work);
-    let result = loop {
-        tokio::select! {
-            biased;
-            _ = renew.tick() => match steps::renew(queue, &claim).await {
-                Ok(_) => {}
-                Err(SignTaskError::LeaseLost(_)) => {
-                    lease_lost.cancel();
-                    break work.await;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, task = claim.id, "could not renew signing lease");
-                }
-            },
-            result = &mut work => break result,
+    let mut observation = Observation::Inconclusive;
+    let result = {
+        let work = process(
+            store,
+            queue,
+            client,
+            &claim,
+            &lease_lost,
+            shutdown,
+            &mut observation,
+        );
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                _ = renew.tick() => match steps::renew(queue, &claim).await {
+                    Ok(_) => {}
+                    Err(SignTaskError::LeaseLost(_)) => {
+                        lease_lost.cancel();
+                        break work.await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, task = claim.id, "could not renew signing lease");
+                    }
+                },
+                result = &mut work => break result,
+            }
         }
     };
     let result = match result {
         Ok(ClaimResult::Settled(SignCompletion::Succeeded)) => "succeeded",
         Ok(ClaimResult::Settled(SignCompletion::Failed)) => "failed",
         Ok(ClaimResult::Settled(SignCompletion::Cancelled)) => {
+            observation = Observation::Inconclusive;
             tracing::debug!(task = claim.id, "signing job was cancelled");
             "cancelled"
         }
         Ok(ClaimResult::LeaseLost) | Err(SignTaskError::LeaseLost(_)) => {
+            observation = Observation::Inconclusive;
             tracing::debug!(task = claim.id, "signing lease was lost");
             "lease_lost"
         }
@@ -160,15 +255,20 @@ pub(crate) async fn run_claim(
             "abandoned"
         }
         Ok(ClaimResult::Abandoned) => "abandoned",
+        Ok(ClaimResult::Deferred) => "deferred",
+        Ok(ClaimResult::Released) => "released",
         Ok(ClaimResult::Settled(_)) => "unknown",
     };
     metrics::counter!("ubs_repostore_sign_tasks_total", "result" => result).increment(1);
+    observation
 }
 
 enum ClaimResult {
     Settled(SignCompletion),
     LeaseLost,
     Abandoned,
+    Deferred,
+    Released,
 }
 
 async fn process(
@@ -178,8 +278,9 @@ async fn process(
     claim: &Claim<SignTask>,
     lease_lost: &CancellationToken,
     shutdown: &CancellationToken,
+    observation: &mut Observation,
 ) -> Result<ClaimResult, SignTaskError> {
-    let result = sign_files(store, client, claim, lease_lost, shutdown).await;
+    let result = sign_files(store, client, claim, lease_lost, shutdown, observation).await;
     if lease_lost.is_cancelled() {
         return Ok(ClaimResult::LeaseLost);
     }
@@ -187,7 +288,7 @@ async fn process(
         Ok(Some(task)) => steps::complete(queue, claim, task.fingerprint())
             .await
             .map(ClaimResult::Settled),
-        Ok(None) if shutdown.is_cancelled() => Ok(ClaimResult::Abandoned),
+        Ok(None) if shutdown.is_cancelled() => release(queue, claim, SignDeferral::Shutdown).await,
         Ok(None) => steps::fail(queue, claim, "build attempt no longer needs signing")
             .await
             .map(ClaimResult::Settled),
@@ -197,12 +298,43 @@ async fn process(
                 .await
                 .map(ClaimResult::Settled)
         }
+        Err(StepError::Unavailable { code, .. }) => {
+            *observation = Observation::Unavailable(code);
+            metrics::counter!("ubs_repostore_signer_unavailable_total", "code" => code)
+                .increment(1);
+            let diagnostic = format!("signer unavailable: {code}");
+            release(
+                queue,
+                claim,
+                SignDeferral::Unavailable {
+                    diagnostic: &diagnostic,
+                },
+            )
+            .await
+        }
         Err(StepError::Retry(error)) => {
             tracing::warn!(?error, task = claim.id, "signing claim abandoned");
             // No completion is written. Reap owns retries and exhaustion.
             Ok(ClaimResult::Abandoned)
         }
     }
+}
+
+async fn release(
+    queue: &PgSignTaskQueue,
+    claim: &Claim<SignTask>,
+    reason: SignDeferral<'_>,
+) -> Result<ClaimResult, SignTaskError> {
+    let result = steps::defer(queue, claim, reason).await?;
+    tracing::debug!(task = claim.id, ?reason, ?result, "released signing claim");
+    Ok(match result {
+        SignDeferred::Pending { .. } if matches!(reason, SignDeferral::Shutdown) => {
+            ClaimResult::Released
+        }
+        SignDeferred::Pending { .. } => ClaimResult::Deferred,
+        SignDeferred::Cancelled => ClaimResult::Settled(SignCompletion::Cancelled),
+        _ => ClaimResult::Abandoned,
+    })
 }
 
 // Return the task only when every file has been processed. For an incomplete
@@ -213,15 +345,16 @@ async fn sign_files(
     claim: &Claim<SignTask>,
     lease_lost: &CancellationToken,
     shutdown: &CancellationToken,
+    observation: &mut Observation,
 ) -> Result<Option<Task>, StepError> {
     if lease_lost.is_cancelled() || shutdown.is_cancelled() {
         return Ok(None);
     }
-    let Some(task) = steps::load(store, claim, client).await? else {
+    let Some(task) = steps::load_observed(store, claim, client, observation).await? else {
         return Ok(None);
     };
     for name in task.files() {
-        // Finish an in-flight file, but leave the lease to recovery if more
+        // Finish an in-flight file, but release the claim if more
         // files remain. Shutdown must not interrupt an atomic replacement.
         if lease_lost.is_cancelled() || shutdown.is_cancelled() {
             return Ok(None);
