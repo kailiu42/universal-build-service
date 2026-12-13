@@ -67,10 +67,18 @@ PATH="$PWD/spec/node_modules/.bin:$PATH" \
 ```
 
 The fixtures use Docker unless `UBS_TEST_DATABASE_URL` (a role with
-`CREATEDB`) and `UBS_TEST_REDIS_URL` select external services. The driver
-prints `QUINT_SEED`; set it and `UBS_MBT_TRACES` to replay a CI run. The
-replay entrypoint uses M1's actions within a bounded schedule that can
-be driven over gRPC and compares durable job state after every step.
+`CREATEDB`) and `UBS_TEST_REDIS_URL` select external services. The replay
+entrypoint uses M1's actions within a bounded schedule that can be driven
+over gRPC and compares durable job state after every step.
+
+For a dispatch replay failure in `mbt-random`, download the
+`mbt-failures-<run_attempt>` artifact within seven days and inspect
+`dispatch-failure.txt`. Its trace number, ordered actions and picks, and
+error are the authoritative record of what failed. To regenerate the
+same set of traces, rerun the dispatch command with the `QUINT_SEED` and
+`UBS_MBT_TRACES` printed in CI. The runner reads trace files in filesystem
+(`read_dir`) order, so a rerun may replay them in a different order and
+report a different trace number for the same failure.
 
 ### Signing and publishing replay against the implementation
 
@@ -86,8 +94,10 @@ cargo test -p ubs-publisher --features mbt --test mbt_publish -- --nocapture
 ```
 
 For `mbt-random`, use the seed printed by the nightly job and set
-`UBS_MBT_TRACES=500`. The transition export comparison also runs without
-the `mbt` feature: `cargo test -p ubs-publisher --test transitions_drift`.
+`UBS_MBT_TRACES=500`. Dispatch, signing, and publishing use that same seed
+in separate steps, so a dispatch failure does not stop signing or publishing.
+The transition export comparison also runs without the `mbt` feature:
+`cargo test -p ubs-publisher --test transitions_drift`.
 
 ## M1: dispatch
 
