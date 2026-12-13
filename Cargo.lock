@@ -6677,6 +6677,7 @@ dependencies = [
  "futures-util",
  "governor",
  "ipnet",
+ "md-5 0.11.0",
  "metrics",
  "moka",
  "quick-xml",
