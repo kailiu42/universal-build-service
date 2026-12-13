@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
 # Run only against an isolated, disposable development cluster.
 set -euo pipefail
 umask 077
@@ -76,33 +77,12 @@ export UBS_COMPAT_UBS_URL=http://127.0.0.1:$port
 # generated user passwords nor client credentials are passed on the command line.
 # shellcheck source=/dev/null
 source "$state/credentials.env"
-login() {
-    local user=$1 password=$2 verifier challenge action redirect code
-    local id="https://id.$domain:8443" callback="https://build.$domain:8443/ui-api/v1/auth/callback"
-    local oidc="$id/realms/ubs/protocol/openid-connect"
-    local -a http=(curl --disable --fail --silent --show-error --noproxy '*' --max-time 20
-        --cacert "$state/ca.crt" --resolve "id.$domain:8443:127.0.0.1")
-    verifier=$(openssl rand -hex 32)
-    challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '/+' '_-' | tr -d '=')
-    "${http[@]}" -c "$work/cookies" --get "$oidc/auth" --data client_id=ubs-webui \
-        --data response_type=code --data-urlencode 'scope=openid profile email' \
-        --data-urlencode "redirect_uri=$callback" --data code_challenge_method=S256 \
-        --data-urlencode "code_challenge=$challenge" -o "$work/page"
-    action=$(sed -n '/id="kc-form-login"/s/.*action="\([^"]*\)".*/\1/p' "$work/page" | sed 's/\&amp;/\&/g')
-    [[ $action == "$id/realms/ubs/login-actions/authenticate?"* ]] || { echo 'Unexpected IdP login form' >&2; return 1; }
-    redirect=$(printf '%s' "$password" | "${http[@]}" -b "$work/cookies" --data-urlencode "username=$user" \
-        --data-urlencode password@- -o /dev/null -w '%{redirect_url}' "$action")
-    [[ $redirect == "$callback?"* ]] || { echo "Login failed for $user" >&2; return 1; }
-    code=$(sed -n 's/.*[?&]code=\([^&]*\).*/\1/p' <<<"$redirect")
-    [[ -n $code ]] || return 1
-    printf 'client_secret=%s&code_verifier=%s&code=%s' "$UBS_WEBUI_SECRET" "$verifier" "$code" |
-        "${http[@]}" "$oidc/token" --data grant_type=authorization_code --data client_id=ubs-webui \
-            --data-urlencode "redirect_uri=$callback" --data-binary @- | jq -er '.access_token | select(length > 0)'
-}
+# shellcheck source=kind-login.sh
+source "$qa/scripts/kind-login.sh"
 export UBS_COMPAT_UBS_TOKEN UBS_COMPAT_UBS_ALICE_TOKEN UBS_COMPAT_UBS_BOB_TOKEN
-UBS_COMPAT_UBS_TOKEN=$(login admin "$UBS_ADMIN_PASSWORD")
-UBS_COMPAT_UBS_ALICE_TOKEN=$(login alice "$UBS_ALICE_PASSWORD")
-UBS_COMPAT_UBS_BOB_TOKEN=$(login bob "$UBS_BOB_PASSWORD")
+UBS_COMPAT_UBS_TOKEN=$(login admin "$UBS_ADMIN_PASSWORD" "$state" "$domain" "$work")
+UBS_COMPAT_UBS_ALICE_TOKEN=$(login alice "$UBS_ALICE_PASSWORD" "$state" "$domain" "$work")
+UBS_COMPAT_UBS_BOB_TOKEN=$(login bob "$UBS_BOB_PASSWORD" "$state" "$domain" "$work")
 # Provision the user identities before the first cross-user metadata edit.
 for token in "$UBS_COMPAT_UBS_TOKEN" "$UBS_COMPAT_UBS_ALICE_TOKEN" "$UBS_COMPAT_UBS_BOB_TOKEN"; do
     printf 'Authorization: Bearer %s\n' "$token" |

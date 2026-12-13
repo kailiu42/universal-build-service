@@ -4,8 +4,6 @@ api:
     oidc:
       client_logins:
         ubs-ci: ubs-e2e
-      global_roles:
-        admin: [ubs-bots]
 
 webui:
   enabled: false
