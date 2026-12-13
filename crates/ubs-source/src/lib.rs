@@ -5,6 +5,7 @@
 //!
 //! RFC-0001 §§4, 6; UBS-10 and UBS-17.
 
+pub mod buildconfig;
 mod commitinfo;
 #[cfg(test)]
 mod commitinfo_pg;
