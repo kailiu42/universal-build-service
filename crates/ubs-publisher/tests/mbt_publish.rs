@@ -11,10 +11,12 @@ use anyhow::{Context, Result, bail, ensure};
 use quint_connect::runner::{self, RunConfig};
 use quint_connect::{Config, Driver, State, Step, switch};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::timeout;
 use ubs_db::advisory::{self, SessionLock};
 use ubs_db::build::binaries::{BinaryRepository as _, PgBinaries};
+use ubs_db::build::prpa_state::{PgPrpaState, PrpaStateRepository as _};
 use ubs_db::events::{self, EventConsumer, NewEvent};
 use ubs_db::lease::Claim;
 use ubs_db::publish::{
@@ -26,8 +28,9 @@ use ubs_db::testing::terminate_advisory_lock_holder;
 use ubs_db::transitions::StateMachine as _;
 use ubs_filestore::SnapshotName;
 use ubs_model::events::{EventPayload as _, RepoFinishedV2};
+use ubs_model::types::Sha256;
 use ubs_publisher::Publisher;
-use ubs_publisher::testing::{self, MetaReady, Sealed, Signed, Snapshot, Staged};
+use ubs_publisher::testing::{self, MetaReady, RoundInvalidated, Sealed, Signed, Snapshot, Staged};
 use ubs_storage_client::sign::testing::Fault;
 
 use common::{ARM, FIRST, Fixture, PACKAGE, RPM1, RPM2, SECOND, X86, verify_metadata};
@@ -73,6 +76,76 @@ fn publish_traces() -> Result<()> {
         "expected {samples} traces, replayed {}",
         replayed.get()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_policy_cannot_switch_or_ack() -> Result<()> {
+    let mut trace = Trace::start().await?;
+    for kind in [
+        "EnvImport",
+        "Acquire",
+        "RecoverPub",
+        "Begin",
+        "Stage",
+        "Meta",
+        "SignMeta",
+        "Seal",
+        "PolicyChange",
+        "Switch",
+    ] {
+        trace
+            .apply(&Event {
+                kind: kind.into(),
+                i: 1,
+                j: 1,
+            })
+            .await?;
+    }
+    let rejected = trace.project().await?;
+    ensure!(
+        rejected.pg == 0
+            && rejected.current == 0
+            && rejected.pending
+            && rejected.pg_policy == 0
+            && rejected.policy == 1,
+        "stale round switched: {rejected:?}"
+    );
+    trace.ack().await?;
+    ensure!(
+        !trace.requests.is_empty(),
+        "new policy was acknowledged without a switch"
+    );
+    for kind in [
+        "Acquire",
+        "RecoverPub",
+        "Begin",
+        "Stage",
+        "Meta",
+        "SignMeta",
+        "Seal",
+        "Switch",
+        "Flip",
+        "Ack",
+    ] {
+        trace
+            .apply(&Event {
+                kind: kind.into(),
+                i: 2,
+                j: 1,
+            })
+            .await?;
+    }
+    let latest = trace.project().await?;
+    ensure!(
+        latest.pg > 0
+            && latest.current == latest.pg
+            && latest.pg_inputs == rejected.inputs
+            && latest.pg_policy == 1
+            && !latest.pending,
+        "policy-only retry was not covered: {latest:?}"
+    );
+    trace.fixture.close().await;
     Ok(())
 }
 
@@ -143,10 +216,12 @@ struct Projection {
     pg: i64,
     pg_inputs: BTreeSet<i64>,
     pg_applied: BTreeSet<i64>,
+    pg_policy: usize,
     snapshots: BTreeMap<i64, Directory>,
     current: i64,
     inputs: BTreeSet<i64>,
     withdrawals: BTreeSet<i64>,
+    policy: usize,
     pending: bool,
 }
 
@@ -159,7 +234,9 @@ struct ActorView {
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 struct Directory {
     inputs: BTreeSet<i64>,
+    packages: BTreeSet<i64>,
     withdrawals: BTreeSet<i64>,
+    policy: usize,
     sealed: bool,
 }
 
@@ -225,6 +302,37 @@ struct Trace {
     requests: Vec<Claim<Task>>,
     actors: [Actor; 2],
     now: SystemTime,
+    checkpoint: Option<PolicyCheckpoint>,
+}
+
+struct PolicyCheckpoint {
+    lastcheck: Value,
+    digest: Sha256,
+}
+
+impl PolicyCheckpoint {
+    async fn versioned(f: &Fixture) -> Result<Self> {
+        let (lastcheck, digest) =
+            common::publication_checkpoint(f, ["spec", "rpm", "rpm-md"]).await?;
+        Ok(Self { lastcheck, digest })
+    }
+
+    async fn update(&self, f: &Fixture) -> Result<()> {
+        // The import fixture updates the scheduler's generation; retain it
+        // and change only the fields owned by the policy-producing test.
+        let updated = sqlx::query(
+            "UPDATE prpa_state SET lastcheck = lastcheck || $2 WHERE repository_id = $1",
+        )
+        .bind(f.id)
+        .bind(&self.lastcheck)
+        .execute(f.db().pool())
+        .await?;
+        ensure!(
+            updated.rows_affected() > 0,
+            "no scheduler checkpoint to update"
+        );
+        Ok(())
+    }
 }
 
 impl Trace {
@@ -243,6 +351,7 @@ impl Trace {
             actors: Default::default(),
             requests: Vec::new(),
             now: SystemTime::UNIX_EPOCH,
+            checkpoint: None,
         })
     }
 
@@ -341,6 +450,16 @@ impl Trace {
                     return self.withdraw(arch).await;
                 }
                 f.import(arch, e.j.try_into()?).await?;
+                if let Some(checkpoint) = &self.checkpoint {
+                    checkpoint.update(f).await?;
+                }
+                return self.request(arch).await;
+            }
+            "PolicyChange" => {
+                let checkpoint = PolicyCheckpoint::versioned(f).await?;
+                checkpoint.update(f).await?;
+                self.checkpoint = Some(checkpoint);
+                let arch = if f.build(X86).is_dir() { X86 } else { ARM };
                 return self.request(arch).await;
             }
             "Redeliver" => {
@@ -427,10 +546,11 @@ impl Trace {
             ("Switch", Work::Sealed(s)) => match s.switch(f.db()).await {
                 Ok(current) => Work::Switched(current.name().generation()),
                 Err(error)
-                    if matches!(
-                        error.downcast_ref::<PublishError>(),
-                        Some(PublishError::StaleGeneration)
-                    ) =>
+                    if error.is::<RoundInvalidated>()
+                        || matches!(
+                            error.downcast_ref::<PublishError>(),
+                            Some(PublishError::StaleGeneration)
+                        ) =>
                 {
                     Work::Idle
                 }
@@ -477,6 +597,7 @@ impl Trace {
             .map(str::parse::<SnapshotName>)
             .transpose()?;
         let mut inputs = BTreeSet::new();
+        let mut policy = None;
         let mut conn = f.db().pool().acquire().await?;
         for (j, arch) in [(1, X86), (2, ARM)] {
             if PgBinaries
@@ -485,6 +606,30 @@ impl Trace {
                 > 0
             {
                 inputs.insert(j);
+                let state = PgPrpaState
+                    .load(&mut conn, &f.target(arch)?)
+                    .await?
+                    .context("import has no scheduler state")?;
+                let digest = state
+                    .content
+                    .lastcheck
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.get("policy_digest"))
+                    .map(|digest| {
+                        Ok::<Sha256, anyhow::Error>(
+                            digest
+                                .as_str()
+                                .context("non-string policy digest")?
+                                .parse()?,
+                        )
+                    })
+                    .transpose()?;
+                let revision = self.policy_revision(digest.as_ref())?;
+                ensure!(
+                    policy.is_none_or(|prev| prev == revision),
+                    "architectures disagree"
+                );
+                policy = Some(revision);
             }
         }
         let mut withdrawals = BTreeSet::new();
@@ -522,17 +667,20 @@ impl Trace {
             #[derive(Deserialize)]
             struct Manifest {
                 inputs: PublishInputs,
+                policy_digest: Option<Sha256>,
             }
             let manifest: Manifest =
                 serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
             let inputs = project_inputs(&manifest.inputs)?;
             let tree = root.join("tree");
             let mut omitted = BTreeSet::new();
+            let mut packages = BTreeSet::new();
             for (j, filename, rpm) in [(1, FIRST, RPM1), (2, SECOND, RPM2)] {
                 let path = tree.join("noarch").join(filename);
                 if path.try_exists()? {
                     ensure!(inputs.contains(&j), "RPM outside captured inputs");
                     ensure!(fs::read(path)? == rpm, "incorrect RPM contents");
+                    packages.insert(j);
                 } else if inputs.contains(&j) {
                     omitted.insert(j);
                 }
@@ -544,7 +692,9 @@ impl Trace {
                 entry.name.generation(),
                 Directory {
                     inputs,
+                    packages,
                     withdrawals: omitted,
+                    policy: self.policy_revision(manifest.policy_digest.as_ref())?,
                     sealed: !entry.staged,
                 },
             );
@@ -571,12 +721,28 @@ impl Trace {
                 .transpose()?
                 .unwrap_or_default(),
             pg_applied,
+            pg_policy: self
+                .policy_revision(row.as_ref().and_then(|row| row.policy_digest.as_ref()))?,
             current: current.as_ref().map_or(0, SnapshotName::generation),
             snapshots,
             inputs,
             withdrawals,
+            policy: policy.unwrap_or(0),
             pending: !self.requests.is_empty(),
         })
+    }
+
+    fn policy_revision(&self, digest: Option<&Sha256>) -> Result<usize> {
+        let Some(digest) = digest else {
+            return Ok(0);
+        };
+        ensure!(
+            self.checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| &checkpoint.digest == digest),
+            "unexpected policy digest {digest}"
+        );
+        Ok(1)
     }
 }
 

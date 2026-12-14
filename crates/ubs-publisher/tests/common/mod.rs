@@ -23,6 +23,7 @@ use ubs_db::config::{ConfigurationRepository as _, PgConfiguration};
 use ubs_db::leader::{LeaderElector, Leadership};
 use ubs_db::pool::Db;
 use ubs_db::publish::{PgPublishedRepos, PublishedRepo, PublishedRepoRepository as _};
+use ubs_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository as _, WrappedSecret};
 use ubs_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use ubs_db::source::packages::{PackageRepository as _, PgPackages};
 use ubs_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository as _};
@@ -35,7 +36,7 @@ use ubs_filestore::{PublishArea, SnapshotEntry, Volume, VolumeIdentity, VolumeOp
 use ubs_model::types::{
     Attempt, JobId, MultibuildName, PackageCode, Producer, Prpa, RepoStateCode,
 };
-use ubs_storage_client::sign::testing::TestSigner;
+use ubs_storage_client::sign::{proto::SignatureType, testing::TestSigner};
 
 use super::Publisher;
 
@@ -60,6 +61,66 @@ pub async fn deliver(
     })
     .await
     .context("waiting for the outbox watermark")?
+}
+
+#[cfg(feature = "testing")]
+pub async fn publication_checkpoint(
+    f: &Fixture,
+    [recipe, binary, repository]: [&str; 3],
+) -> Result<(serde_json::Value, ubs_model::types::Sha256)> {
+    let mut conn = f.db().pool().acquire().await?;
+    let project = PgProjects
+        .get_by_name(&mut conn, &PROJECT.parse()?)
+        .await?
+        .context("fixture project")?;
+    let meta = PgProjects.load_meta(&mut conn, project.id).await?;
+    let key = PgSigningKeys
+        .resolve(&mut conn, &project.name)
+        .await?
+        .context("fixture signing key")?;
+    let architectures: BTreeMap<_, _> = [ARM, X86]
+        .into_iter()
+        .map(|arch| {
+            (
+                arch,
+                json!({
+                    "access": true,
+                    "assetsurl": [],
+                    "binarydownload": true,
+                    "packages": {},
+                    "patterntype": [],
+                    "publish": true,
+                    "publishfilter": [],
+                    "publishflags": [],
+                    "registryurl": [],
+                    "repotype": [],
+                    "repourl": [],
+                    "sourceaccess": true,
+                }),
+            )
+        })
+        .collect();
+    let micros = |instant: OffsetDateTime| {
+        instant.unix_timestamp() * 1_000_000 + i64::from(instant.microsecond())
+    };
+    let mut policy = json!({
+        "architectures": architectures,
+        "format": {"binary": binary, "recipe": recipe, "repository": repository},
+        "key": {
+            "created_at_us": micros(key.created_at),
+            "expires_at_us": key.expires_at.map(micros),
+            "fingerprint": key.fingerprint.to_ascii_lowercase(),
+            "id": key.id,
+            "valid": true,
+        },
+        "title": meta.fields.title,
+        "version": 1,
+    });
+    policy.sort_all_objects();
+    let digest: ubs_model::types::Sha256 =
+        hex::encode(Sha256::digest(serde_json::to_vec(&policy)?)).parse()?;
+    let checkpoint = json!({"publication_policy": policy, "policy_digest": digest});
+    Ok((checkpoint, digest))
 }
 
 pub const X86: &str = "x86_64";
@@ -165,6 +226,35 @@ impl Fixture {
         .await?;
         let area = PublishArea::open(dir.path())?;
         let signer = TestSigner::new().await?;
+        // The loopback server does not read PostgreSQL. Register its real
+        // public identity so that switch exercises the production key fence.
+        let key = signer
+            .client()
+            .prepare(PROJECT, SignatureType::Binary, None)
+            .await?;
+        let mut tx = db.pool().begin().await?;
+        let active = PgSigningKeys
+            .create_or_replace(
+                &mut tx,
+                Some(project.id),
+                &NewSigningKey {
+                    fingerprint: key.fingerprint(),
+                    algorithm: "rsa",
+                    key_size: 2048,
+                    user_id: "UBS test signing key <signer@example.invalid>",
+                    public_key: signer.public_key(),
+                    ssl_certificate: None,
+                    expires_at: None,
+                },
+                &WrappedSecret::new("unused-loopback".into(), Vec::new()),
+            )
+            .await?;
+        assert_eq!(
+            active.id,
+            key.key_id(),
+            "the fixture signer and database must agree on key identity"
+        );
+        tx.commit().await?;
         // Deterministic generator for fault schedules, not a substitute for the
         // createrepo integration test. Never recreate a tree removed by GC.
         let tool = dir.path().join("generate");

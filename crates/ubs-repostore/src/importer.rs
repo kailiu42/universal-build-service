@@ -3,6 +3,7 @@
 mod extract;
 pub(crate) mod journal;
 pub(crate) mod recovery;
+mod signed;
 
 use anyhow::{Context, Result};
 use sqlx::{Acquire as _, PgTransaction};
