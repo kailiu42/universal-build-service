@@ -33,7 +33,7 @@ use ubs_publisher::Publisher;
 use ubs_publisher::testing::{self, MetaReady, RoundInvalidated, Sealed, Signed, Snapshot, Staged};
 use ubs_storage_client::sign::testing::Fault;
 
-use common::{ARM, FIRST, Fixture, PACKAGE, RPM1, RPM2, SECOND, X86, verify_metadata};
+use common::{ARM, FIRST, Fixture, PACKAGE, SECOND, X86, verify_metadata, verify_rpm};
 
 const LEASE: Duration = Duration::from_secs(120);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -303,6 +303,7 @@ struct Trace {
     actors: [Actor; 2],
     now: SystemTime,
     checkpoint: Option<PolicyCheckpoint>,
+    signed_rpms: BTreeMap<i64, Vec<u8>>,
 }
 
 struct PolicyCheckpoint {
@@ -352,6 +353,7 @@ impl Trace {
             requests: Vec::new(),
             now: SystemTime::UNIX_EPOCH,
             checkpoint: None,
+            signed_rpms: BTreeMap::new(),
         })
     }
 
@@ -449,7 +451,11 @@ impl Trace {
                 if e.kind == "Withdraw" {
                     return self.withdraw(arch).await;
                 }
-                f.import(arch, e.j.try_into()?).await?;
+                f.import_signed(arch, e.j.try_into()?).await?;
+                let filename = if arch == X86 { FIRST } else { SECOND };
+                let signed = fs::read(f.build(arch).join(filename))?;
+                verify_rpm(&signed, f.signer.public_key())?;
+                self.signed_rpms.insert(e.j, signed);
                 if let Some(checkpoint) = &self.checkpoint {
                     checkpoint.update(f).await?;
                 }
@@ -675,11 +681,12 @@ impl Trace {
             let tree = root.join("tree");
             let mut omitted = BTreeSet::new();
             let mut packages = BTreeSet::new();
-            for (j, filename, rpm) in [(1, FIRST, RPM1), (2, SECOND, RPM2)] {
+            for (j, filename) in [(1, FIRST), (2, SECOND)] {
                 let path = tree.join("noarch").join(filename);
                 if path.try_exists()? {
                     ensure!(inputs.contains(&j), "RPM outside captured inputs");
-                    ensure!(fs::read(path)? == rpm, "incorrect RPM contents");
+                    let signed = self.signed_rpms.get(&j).context("RPM was not imported")?;
+                    ensure!(fs::read(path)? == *signed, "incorrect signed RPM contents");
                     packages.insert(j);
                 } else if inputs.contains(&j) {
                     omitted.insert(j);
