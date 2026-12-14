@@ -4,9 +4,6 @@ UBS (Universal Build Service) is a Rust-based multi-format package and image
 build service: the build backend and worker, web API and UI, and `ubsc` CLI.
 PostgreSQL is the only supported database backend.
 
-The repository contains the initial workspace and CI. The build service is
-not available to deploy yet.
-
 - `crates/`: shared models and persistence, backend, worker, API, CLI and
   compatibility test crates.
 - `xtask/`: development tools, including the dependency boundary check.
@@ -14,9 +11,27 @@ not available to deploy yet.
 - [`deploy/helm/ubs/`](deploy/helm/ubs/): Helm chart.
 - [`deploy/kind/`](deploy/kind/): local Kubernetes development environment.
 
+## Quickstart
+
+From the repository root, with the [quickstart prerequisites](docs/quickstart.md#prerequisites):
+
+```sh
+deploy/kind/ubs-kind.sh quickstart
+```
+
+Follow the [quickstart](docs/quickstart.md) to submit a package, inspect its
+build, and install the signed RPM. The prototype is for a disposable local
+kind cluster, not production. It builds spec-based RPMs on `x86_64` only.
+The Web UI supports browsing and editing metadata and project configuration;
+submit source files with `ubsc`.
+
+## Development
+
 With [rustup](https://rustup.rs/), run `cargo build --workspace --locked` and
 `cargo test --workspace --locked`. See [CONTRIBUTING.md](CONTRIBUTING.md) for
 the other checks and contribution guidelines.
+
+## License
 
 Unless explicitly stated otherwise, UBS source code is licensed under the
 Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

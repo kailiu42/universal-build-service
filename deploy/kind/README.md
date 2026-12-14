@@ -1,10 +1,43 @@
 # UBS on kind
 
+Use the [quickstart](../../docs/quickstart.md) to deploy the complete local
+prototype, build a package with `osc`, and install the published RPM. Use the
+commands below if you only need the dependencies or want to deploy individual
+components.
+
 This development cluster runs Traefik with Gateway API, single-instance
 CloudNativePG, authenticated Valkey, Keycloak and the kind `standard`
-local-path StorageClass. It does not deploy UBS business services by default.
+local-path StorageClass. `up` by itself does not deploy UBS services.
 Keycloak's development database and the node-local volumes are disposable.
 Do not use this setup in production.
+
+## Quickstart and local images
+
+Run the following commands from the repository root:
+
+```sh
+deploy/kind/ubs-kind.sh quickstart
+# Reuse the six ubs-*:quickstart images already built from this checkout:
+deploy/kind/ubs-kind.sh quickstart --skip-build
+```
+
+`quickstart` starts the cluster, builds and loads the local images, rolls out
+UBS and its worker, and seeds the `ubs-quickstart:base` build root. It writes
+`deploy/kind/.state/oscrc` with the API URL and CA path, not credentials.
+It uses a privileged worker with nested Podman; see the
+[quickstart prerequisites](../../docs/quickstart.md#prerequisites) before
+running it.
+
+`build-images TAG [TARGET...]` only builds local images. With no targets
+specified, it builds `admin`, `backend`, `api`, `webui`, `publisher` and
+`worker`. To build only some targets, pass their names explicitly:
+
+```sh
+deploy/kind/ubs-kind.sh build-images dev-1 api webui
+```
+
+The images are tagged `ubs-<target>:TAG` (under `localhost/` with Podman).
+Use `load-image` to load them into an existing cluster for a manual deployment.
 
 ## Start and inspect
 
