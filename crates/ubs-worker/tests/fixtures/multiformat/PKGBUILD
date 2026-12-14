@@ -1,0 +1,20 @@
+pkgbase=ubs-replay
+pkgname=(ubs-replay-main ubs-replay-extra)
+pkgver=1.0
+pkgrel=1
+arch=(any)
+url='https://example.invalid/ubs-replay'
+license=(MIT)
+source=(arch-message.txt)
+sha256sums=(0b63b3178f34b646d4d3dc21156eac0d840ba612266306b20d63367bf6b34b98)
+
+package_ubs-replay-main() {
+    pkgdesc='UBS split replay primary package'
+    install -Dm644 arch-message.txt "$pkgdir/usr/share/ubs-replay-main/message.txt"
+}
+
+package_ubs-replay-extra() {
+    pkgdesc='UBS split replay secondary package'
+    depends=("ubs-replay-main=$pkgver-$pkgrel")
+    install -Dm644 arch-message.txt "$pkgdir/usr/share/ubs-replay-extra/extra.txt"
+}

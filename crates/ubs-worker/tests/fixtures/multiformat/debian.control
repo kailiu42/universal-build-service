@@ -1,0 +1,11 @@
+Source: ubs-replay-control
+Section: misc
+Priority: optional
+Maintainer: UBS Fixture <fixture@example.invalid>
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: ubs-replay-control
+Architecture: all
+Description: UBS unpacked Debian source replay fixture
+ Installs a single text file from the complete source tree.
