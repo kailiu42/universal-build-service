@@ -6,7 +6,7 @@ use std::path::Path;
 use bytes::Bytes;
 use reqwest::{Method, Response, StatusCode};
 use serde::Deserialize;
-use ubs_model::xml::{self, ApiStatus, BinaryList, ResultList};
+use ubs_model::xml::{self, ApiStatus, BinaryList, Directory, ResultList};
 
 use super::Remote;
 use crate::api::{ApiClient, ApiError, QueryValue, RequestBody};
@@ -219,6 +219,24 @@ impl Remote<'_> {
         }
         temp.persist(destination).map_err(|error| error.error)?;
         Ok(())
+    }
+
+    /// List build package names, including flavors, for one repository and architecture.
+    ///
+    /// # Errors
+    ///
+    /// Returns request or XML decoding errors.
+    pub async fn build_packages(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<Directory, ApiError> {
+        let path = ["build", project, repository, arch];
+        let response = self
+            .send(Method::GET, &path, &[], RequestBody::Empty)
+            .await?;
+        ApiClient::decode_xml(response).await
     }
 
     /// List the built binaries for a package, or the repository itself.

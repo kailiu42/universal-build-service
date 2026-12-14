@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,6 +7,7 @@ use anyhow::{Context as _, Result, ensure};
 use tokio::fs;
 use ubs_cli_core::remote::Remote;
 use ubs_cli_core::remote::build::{LogTarget, validate_binary_name};
+use ubs_cli_core::util::fnmatch;
 use ubs_model::types::MultibuildName;
 use ubs_model::xml::WireValue;
 use ubs_model::xml::directory::DirectoryItem;
@@ -102,16 +104,36 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
         }
     } else {
         let listing = remote.list_packages(&project, false, false).await?;
+        let mut sources = HashSet::new();
         for item in listing.items {
             let DirectoryItem::Entry(entry) = item else {
                 continue;
             };
             let package =
                 MultibuildName::try_from(entry.name.context("package entry has no name")?)?;
-            let name = package.as_str();
-            let flavor = name.rsplit_once(':').map_or("", |(_, flavor)| flavor);
-            if args.flavors.is_empty() || args.flavors.iter().any(|candidate| candidate == flavor) {
-                download.package(&remote, name).await?;
+            if args.flavors.is_empty() {
+                download.package(&remote, package.as_str()).await?;
+            } else {
+                sources.insert(String::from(package));
+            }
+        }
+        // Source listings only contain base packages. Resolve -M against the
+        // selected build target, excluding stale or unrelated build results.
+        if !sources.is_empty() {
+            let builds = remote.build_packages(&project, repository, arch).await?;
+            for item in builds.items {
+                let DirectoryItem::Entry(entry) = item else {
+                    continue;
+                };
+                let package =
+                    MultibuildName::try_from(entry.name.context("build entry has no name")?)?;
+                let name = package.as_str();
+                let (base, flavor) = name.split_once(':').unwrap_or((name, ""));
+                if sources.contains(base)
+                    && args.flavors.iter().any(|pattern| fnmatch(pattern, flavor))
+                {
+                    download.package(&remote, name).await?;
+                }
             }
         }
     }
