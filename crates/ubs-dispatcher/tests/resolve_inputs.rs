@@ -6,6 +6,7 @@ use anyhow::Context;
 use time::OffsetDateTime;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use ubs_buildrecipe::prjconf::{BuildConfigContext, ConfigLayer, concat_configs_for_arches};
 use ubs_db::build::binaries::{
     BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository, FullChange,
     FullEntry, PgBinaries,
@@ -42,6 +43,36 @@ const CURRENT_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 #[tokio::test]
 async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> anyhow::Result<()> {
     resolve_fixture("", "rpm").await
+}
+
+#[tokio::test]
+async fn resolves_inputs_from_the_same_macro_config_sent_to_workers() -> anyhow::Result<()> {
+    let context = BuildConfigContext {
+        project: "Source:Upstream",
+        repository: "standard",
+        instance_name: "",
+        vendor_project: "Source:Upstream",
+        download_url: None,
+    };
+    for (config, suffix) in [
+        ("%define recipe deb\nType: %{recipe}\n", "deb"),
+        (
+            "%if 0%{?_obs_feature_exclude_cpu_constraints}\nType: spec\n%endif\n",
+            "rpm",
+        ),
+    ] {
+        let text = concat_configs_for_arches(
+            &context,
+            &[ConfigLayer {
+                project: context.project,
+                repository: context.repository,
+                config,
+            }],
+            [b"x86_64".as_slice()],
+        );
+        resolve_fixture(&format!("<config>{text}</config>"), suffix).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
