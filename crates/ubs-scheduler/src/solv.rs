@@ -10,11 +10,23 @@ use futures_util::future::BoxFuture;
 use md5::{Digest as _, Md5};
 use reqwest::{Response, StatusCode};
 use tempfile::NamedTempFile;
+use ubs_buildrecipe::prjconf::RepositoryFormat;
 use ubs_model::types::Prpa;
+use ubs_solv::{DistType, Pool};
 use ubs_storage_client::{StorageClient, v1::UBS_FULL_GENERATION};
 
 // Bound the serialized bytes held in memory for any one repository snapshot.
 const MAX_SOLV_BYTES: usize = 128 * 1024 * 1024;
+
+pub(crate) fn pool_for(format: RepositoryFormat) -> Pool {
+    let mut pool = Pool::new();
+    pool.set_disttype(match format {
+        RepositoryFormat::Rpm => DistType::Rpm,
+        RepositoryFormat::Debian => DistType::Deb,
+        RepositoryFormat::Arch => DistType::Arch,
+    });
+    pool
+}
 
 /// One trusted repostore snapshot, owned independently of any libsolv pool.
 #[derive(Debug, Clone)]

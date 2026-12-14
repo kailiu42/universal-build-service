@@ -119,6 +119,7 @@ ubs_pool_create(ubs_keys *keys)
   keys->dod_resources = pool_str2id(pool, "buildservice:dodresources", 1);
   keys->annotation = pool_str2id(pool, "buildservice:annotation", 1);
   keys->modules = pool_str2id(pool, "buildservice:modules", 1);
+  keys->obs_producer = pool_str2id(pool, "buildservice:ubsproducer", 1);
   pool_freeidhashes(pool);
   return pool;
 }
