@@ -6,8 +6,10 @@ use ubs_db::source::meta::MetaError;
 use ubs_db::source::meta_revisions::MetaRevisionError;
 use ubs_db::source::packages::PackageError;
 use ubs_db::source::prjconf::ProjectConfigError;
+use ubs_db::source::project_services::ProjectServiceError;
 use ubs_db::source::projects::ProjectError;
 use ubs_db::source::revisions::SourceError;
+use ubs_db::source::services::ServiceError;
 use ubs_model::types::{PackageName, ProjectName};
 use ubs_storage_client::{ClientError, RoutingError};
 
@@ -163,6 +165,34 @@ impl From<sqlx::Error> for SourceServiceError {
                 Self::unavailable(error)
             }
             _ => Self::internal(error),
+        }
+    }
+}
+
+impl From<ProjectServiceError> for SourceServiceError {
+    fn from(error: ProjectServiceError) -> Self {
+        match error {
+            ProjectServiceError::InvalidDefinition => Self::new(
+                SourceErrorKind::BadRequest,
+                "invalid_service",
+                "invalid project service definition",
+            ),
+            ProjectServiceError::NotFound => Self::new(
+                SourceErrorKind::NotFound,
+                "unknown_project",
+                "project does not exist",
+            ),
+            ProjectServiceError::Database(error) => Self::from(error),
+            error => Self::internal(error),
+        }
+    }
+}
+
+impl From<ServiceError> for SourceServiceError {
+    fn from(error: ServiceError) -> Self {
+        match error {
+            ServiceError::Database(error) => Self::from(error),
+            error => Self::internal(error),
         }
     }
 }

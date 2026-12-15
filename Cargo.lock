@@ -7252,6 +7252,7 @@ dependencies = [
  "tower",
  "tracing",
  "ubs-buildrecipe",
+ "ubs-config",
  "ubs-db",
  "ubs-filestore",
  "ubs-model",
