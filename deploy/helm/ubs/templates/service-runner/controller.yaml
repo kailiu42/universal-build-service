@@ -1,0 +1,152 @@
+{{- if .Values.serviceRunner.enabled -}}
+{{- $runner := .Values.serviceRunner -}}
+{{- $context := dict "root" . "component" "serviceRunner" "dependencies" (list "database" "redis") -}}
+{{- $proxy := dict "root" . "component" "service-runner-proxy" -}}
+{{- $name := include "ubs.componentFullname" $context -}}
+{{- $image := include "ubs.serviceRunner.image" . -}}
+{{- $shared := include "ubs.configData" $context | fromYaml -}}
+{{- if not ($shared.database | default dict).url -}}
+  {{- fail "serviceRunner requires database.url or a database URL in global.config" -}}
+{{- end -}}
+{{- $kube := dict
+    "namespace" $runner.sandbox.namespace
+    "controller_namespace" .Release.Namespace
+    "release" .Release.Name
+    "runtime_class" $runner.sandbox.runtimeClass
+    "runtime_handler" $runner.sandbox.runtimeHandler
+    "transfer_url" (include "ubs.serviceRunner.transferURL" .)
+    "transfer_ip" $runner.transfer.clusterIP
+    "transfer_service" $name
+    "runner_image" $image
+    "offline_image" $runner.sandbox.offlineImage
+    "download_image" $runner.sandbox.downloadImage
+    "file_bytes" $runner.sandbox.fileBytes
+    "file_count" $runner.sandbox.fileCount
+    "deadline_seconds" $runner.sandbox.deadlineSeconds -}}
+{{- if $runner.proxy.enabled -}}
+  {{- $_ := set $kube "proxy" (dict
+      "url" (include "ubs.serviceRunner.proxyURL" .)
+      "namespace" .Release.Namespace
+      "service" (include "ubs.componentFullname" $proxy)
+      "pod_selector" (include "ubs.selectorLabels" $proxy | fromYaml)
+      "port" 8444
+      "ip" $runner.proxy.clusterIP) -}}
+{{- end -}}
+{{- $config := mustToPrettyJson (merge (dict
+    "kubernetes" $kube
+    "owner" (include "ubs.serviceRunner.identity" .)
+    "storage_token" (include "ubs.storageClientTokenPath" $context)
+    "source_service" (include "ubs.serviceRunner.sourcePolicy" . | fromJson)
+    "scratch_dir" "/var/lib/ubs-runner"
+    "tls_cert" "/tls/tls.crt"
+    "tls_key" "/tls/tls.key"
+    "admin_bind" "0.0.0.0:8081"
+    "transfer_bind" "0.0.0.0:8443") (pick $shared "database" "redis")) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ubs.configName" $context }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+data:
+  config.json: |
+    {{- $config | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ubs.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ubs.labels" $context | nindent 8 }}
+      annotations:
+        checksum/config: {{ sha256sum $config }}
+    spec:
+      {{- include "ubs.podSecurity" $context | nindent 6 }}
+      serviceAccountName: {{ include "ubs.serviceRunner.account" . }}
+      enableServiceLinks: false
+      containers:
+        - name: controller
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $runner.image.pullPolicy | default "IfNotPresent" }}
+          command: [/usr/bin/ubs-service-runner]
+          args: [run, --config, /etc/ubs-runner/config.json]
+          {{- include "ubs.containerSecurity" $context | nindent 10 }}
+          ports:
+            - name: transfer
+              containerPort: 8443
+            - name: admin
+              containerPort: 8081
+          {{- include "ubs.adminProbes" $context | nindent 10 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ubs-runner
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: scratch
+              mountPath: /var/lib/ubs-runner
+            - name: kube-api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            {{- include "ubs.storageClientTokenMount" $context | nindent 12 }}
+            {{- range $kind, $_ := include "ubs.secretFiles" $context | fromYaml }}
+            - name: {{ $kind }}
+              mountPath: /etc/ubs/secrets/{{ $kind }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.global.trustedCA }}
+            - name: trusted-ca
+              mountPath: /etc/ubs/ca
+              readOnly: true
+            {{- end }}
+          {{- with $runner.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- include "ubs.volumes" $context | nindent 6 }}
+        {{- include "ubs.serviceRunner.tlsVolume" $runner.transfer.tlsSecret | nindent 8 }}
+        - name: scratch
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: storage-client-token
+          projected:
+            defaultMode: 288 # 0440
+            sources:
+              - serviceAccountToken:
+                  audience: ubs.source.service.v1
+                  path: token
+                  expirationSeconds: 3600
+        - name: kube-api
+          projected:
+            defaultMode: 288 # 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+---
+{{ include "ubs.serviceRunner.service" (dict "root" . "context" $context "clusterIP" $runner.transfer.clusterIP "port" 8443) }}
+{{- end }}

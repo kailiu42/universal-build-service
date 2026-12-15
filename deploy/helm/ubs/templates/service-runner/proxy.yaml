@@ -1,0 +1,81 @@
+{{- if and .Values.serviceRunner.enabled .Values.serviceRunner.proxy.enabled -}}
+{{- $proxy := .Values.serviceRunner.proxy -}}
+{{- $context := dict "root" . "component" "service-runner-proxy" -}}
+{{- $name := include "ubs.componentFullname" $context -}}
+{{- $config := include "ubs.serviceRunner.proxyConfig" . -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ubs.configName" $context }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+data:
+  egress.json: {{ $config | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "ubs.labels" $context | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ubs.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ubs.labels" $context | nindent 8 }}
+      annotations:
+        checksum/config: {{ sha256sum $config }}
+    spec:
+      {{- include "ubs.podSecurity" $context | nindent 6 }}
+      serviceAccountName: {{ $name }}
+      enableServiceLinks: false
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: [{{ $proxy.dns.serviceIP | quote }}]
+      containers:
+        - name: proxy
+          image: {{ include "ubs.serviceRunner.image" . | quote }}
+          imagePullPolicy: {{ .Values.serviceRunner.image.pullPolicy | default "IfNotPresent" }}
+          command: [/usr/bin/ubs-service-runner]
+          args: [proxy, --config, /etc/ubs-runner/egress.json, --tls-cert, /tls/tls.crt, --tls-key, /tls/tls.key, --bind, "0.0.0.0:8444"]
+          {{- include "ubs.containerSecurity" $context | nindent 10 }}
+          ports:
+            - name: proxy
+              containerPort: 8444
+          readinessProbe:
+            tcpSocket:
+              port: proxy
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ubs-runner
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+          {{- with $proxy.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "ubs.configName" $context }}
+        {{- include "ubs.serviceRunner.tlsVolume" $proxy.tlsSecret | nindent 8 }}
+---
+{{ include "ubs.serviceRunner.service" (dict "root" . "context" $context "clusterIP" $proxy.clusterIP "port" 8444) }}
+{{- end }}

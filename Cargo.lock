@@ -7175,7 +7175,30 @@ dependencies = [
 name = "ubs-service-runner"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
  "clap",
+ "futures-util",
+ "metrics",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "ubs-config",
+ "ubs-db",
+ "ubs-model",
+ "ubs-storage-client",
+ "ubs-telemetry",
+ "url",
+ "uuid",
 ]
 
 [[package]]
