@@ -1,0 +1,20 @@
+pkgname=ubs-app
+pkgver=1.0
+pkgrel=1
+pkgdesc='Build-time and runtime version probe for libubs'
+arch=(x86_64)
+url='https://example.invalid/ubs'
+license=(MIT)
+depends_x86_64=('ubs-lib' 'ubs-data')
+depends_aarch64=('ubs-wrong-arch')
+options=(!debug)
+source=(main.c)
+sha256sums=(b885c34b9fc41f46bdb54caba7414846548bb219253ae146c8d5574899133afc)
+
+build() {
+    "${CC:-cc}" ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o ubs-app main.c -lubs
+}
+
+package() {
+    install -Dm755 ubs-app "$pkgdir/usr/bin/ubs-app"
+}

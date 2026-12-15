@@ -1,0 +1,31 @@
+pkgbase=ubs-lib
+pkgname=(ubs-lib ubs-data)
+pkgver=1.0
+pkgrel=1
+arch=(x86_64)
+url='https://example.invalid/ubs'
+license=(MIT)
+options=(!debug)
+source=(ubs.c ubs.h)
+sha256sums=(c95235d8c9631af734199991de9c86ff0b05eaf418f0cfa07768f964d8572311
+            93ebd8bd4f8360fe474f589801503bade940d91f9cad3b6f6ffc2bdfa075784d)
+
+build() {
+    mkdir -p build
+    sed "s/@UBS_VERSION@/$pkgver/" ubs.h > build/ubs.h
+    "${CC:-cc}" ${CPPFLAGS} ${CFLAGS} -Ibuild -fPIC -shared ${LDFLAGS} \
+        -Wl,-soname,libubs.so -o build/libubs.so ubs.c
+}
+
+package_ubs-lib() {
+    pkgdesc='Shared library and headers for the UBS Arch lifecycle probe'
+    install -Dm755 build/libubs.so "$pkgdir/usr/lib/libubs.so"
+    install -Dm644 build/ubs.h "$pkgdir/usr/include/ubs.h"
+}
+
+package_ubs-data() {
+    pkgdesc='Architecture-independent data from the UBS split package'
+    arch=(any)
+    install -dm755 "$pkgdir/usr/share/ubs"
+    printf '%s\n' "$pkgver" > "$pkgdir/usr/share/ubs/data"
+}
