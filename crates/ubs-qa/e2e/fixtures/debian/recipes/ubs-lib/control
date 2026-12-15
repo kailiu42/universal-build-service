@@ -1,0 +1,12 @@
+Source: ubs-lib
+Section: misc
+Priority: optional
+Maintainer: UBS Fixture <fixture@example.invalid>
+Standards-Version: 4.6.2
+Build-Conflicts: ubs-support
+Rules-Requires-Root: no
+
+Package: ubs-lib
+Architecture: amd64
+Description: Shared library and headers for the UBS Debian lifecycle probe
+ Provides the compile-time and runtime generation markers.

@@ -1,0 +1,12 @@
+Source: ubs-support
+Section: misc
+Priority: optional
+Maintainer: UBS Fixture <fixture@example.invalid>
+Standards-Version: 4.6.2
+Build-Conflicts: ubs-support
+Rules-Requires-Root: no
+
+Package: ubs-support
+Architecture: all
+Description: Architecture-independent Support package for the UBS Debian probe
+ Installs the support generation marker without supplying an app build dependency.

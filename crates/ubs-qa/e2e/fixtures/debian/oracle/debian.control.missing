@@ -1,0 +1,9 @@
+Source: ubs-oracle-probe
+Section: misc
+Priority: optional
+Maintainer: UBS Fixture <fixture@example.invalid>
+Build-Depends: ubs-oracle-missing
+
+Package: ubs-oracle-probe
+Architecture: amd64
+Description: Probe for an unavailable Debian build dependency

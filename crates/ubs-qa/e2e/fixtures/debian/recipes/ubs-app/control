@@ -1,0 +1,13 @@
+Source: ubs-app
+Section: misc
+Priority: optional
+Maintainer: UBS Fixture <fixture@example.invalid>
+Standards-Version: 4.6.2
+Build-Depends: ubs-lib
+Rules-Requires-Root: no
+
+Package: ubs-app
+Architecture: amd64
+Depends: ${shlibs:Depends}
+Description: Linked executable for the UBS Debian lifecycle probe
+ Prints the generation from the header and from the shared library.

@@ -1,0 +1,9 @@
+<project name="ubs-e2e:debian">
+  <title>Debian rebuild and publication</title>
+  <description>Disposable flat APT repository.</description>
+  <person userid="ubs-e2e" role="maintainer"/>
+  <repository name="standard">
+    <path project="ubs-e2e:debianbase" repository="standard"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>
