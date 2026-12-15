@@ -131,6 +131,7 @@ allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-storage-client
 [crates.ubs-publisher]
 domain = "ubs-backend-core"
 allowed-dependencies = [
+    "ubs-buildrecipe",
     "ubs-model",
     "ubs-config",
     "ubs-db",

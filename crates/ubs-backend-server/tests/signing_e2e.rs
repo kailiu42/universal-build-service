@@ -15,6 +15,8 @@ use tokio::{fs, try_join};
 use tonic::Code;
 use ubs_storage_client::sign::{PublicKeyInfo, SignClient, proto::SignatureType};
 
+#[path = "signing_e2e/apt.rs"]
+mod apt;
 #[path = "signing_e2e/fixture.rs"]
 mod fixture;
 
