@@ -6866,6 +6866,7 @@ dependencies = [
  "futures-util",
  "md-5 0.11.0",
  "metrics",
+ "proptest",
  "rcgen",
  "redis",
  "regex",
@@ -6942,6 +6943,7 @@ name = "ubs-model"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
+ "proptest",
  "quick-xml",
  "serde",
  "serde_json",
