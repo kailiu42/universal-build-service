@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
@@ -19,6 +19,9 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tar::{Archive, Builder, EntryType, Header};
 use ubs_db::publish::{PublishInputs, PublishState, PublishedRepo};
+use ubs_db::search::query::{Details, PgSearch};
+use ubs_db::source::projects::ProjectViewer;
+use ubs_model::search::{Page, Predicate, Resource};
 use ubs_model::types::RepoStateCode;
 use ubs_storage_client::sign::proto::SignatureType;
 use ubs_storage_client::sign::testing::{Fault, TestSigner};
@@ -244,6 +247,60 @@ async fn arch_indexes_authenticate_split_packages_and_an_empty_participant() -> 
     );
     assert_eq!(row.policy_digest.as_ref(), Some(&policy));
     assert!(!row.served_empty);
+    let binaries = PgSearch::search(
+        &mut *f.db().pool().acquire().await?,
+        ProjectViewer::Anonymous,
+        Resource::PublishedBinary,
+        &Predicate::All,
+        Page::default(),
+    )
+    .await?;
+    let projected: BTreeSet<_> = binaries
+        .rows
+        .iter()
+        .filter_map(|row| match &row.details {
+            Details::Published {
+                filename,
+                arch: Some(arch),
+                version: Some(version),
+                versrel: Some(versrel),
+                ..
+            } => Some((
+                row.name.as_str(),
+                filename.as_str(),
+                arch.as_str(),
+                version.as_str(),
+                versrel.as_str(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        projected,
+        BTreeSet::from([
+            (
+                "tool-core",
+                concat!("x86_64/", "renamed-core-2-1-x86_64.pkg.tar.gz"),
+                X86,
+                "2",
+                "2-1"
+            ),
+            (
+                "tool-devel",
+                concat!("x86_64/", "tool-devel-2-1-x86_64.pkg.tar.xz"),
+                X86,
+                "2",
+                "2-1"
+            ),
+            (
+                "tool-doc",
+                concat!("x86_64/", "tool-doc-2-1-any.pkg.tar.zst"),
+                "any",
+                "2",
+                "2-1"
+            ),
+        ])
+    );
     let tree = f.current()?.join("tree");
     assert!(
         !tree.join("any").try_exists()?,

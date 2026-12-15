@@ -24,6 +24,7 @@ ubs-filestore.workspace = true
 ubs-model.workspace = true
 ubs-proto.workspace = true
 ubs-storage-client = { workspace = true, features = ["server"] }
+quick-xml.workspace = true
 regex.workspace = true
 ruzstd.workspace = true
 serde.workspace = true
