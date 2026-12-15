@@ -9,6 +9,9 @@ use ubs_db::source::projects::ProjectViewer;
 use ubs_db::testing::TestDb;
 use ubs_model::types::LocalRole;
 
+#[path = "search_owner/binary_candidates.rs"]
+mod binary_candidates;
+
 const OWNERS: &[LocalRole] = &[LocalRole::Maintainer, LocalRole::Bugowner];
 
 async fn setup(projects: &[&str]) -> TestDb {
