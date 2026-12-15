@@ -1,0 +1,6 @@
+<buildinfo project="P" repository="standard" package="pkg">
+  <arch>x86_64</arch>
+  <bdep name="ubs-fixture-split" version="1.10" release="2" arch="any" project="Deps" repository="R" hdrmd5="894549a912305565a8ccbbf4b29ff633" preinstall="1"/>
+  <bdep name="ubs-fixture-arch" version="1.10" release="2" arch="x86_64" project="Deps" repository="R" hdrmd5="1da1ff2757d82c31df66037e06fc2a60"/>
+  <bdep name="ubs-fixture-arch" version="1.9" release="1" arch="x86_64" project="Other" repository="R" package="arch-header-base" binary="ubs-fixture-arch-1.9-1-x86_64.pkg.tar.gz" hdrmd5="903a7e3fc385465e95a8babf083826b1"/>
+</buildinfo>
