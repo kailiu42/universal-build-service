@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256 as Hasher};
-use ubs_db::build::binaries::BinaryFile;
+use ubs_db::build::binaries::{BinaryFile, BinaryKind};
 use ubs_db::publish::PublishInputs;
 use ubs_filestore::{PublishedFormat, PublishedKind, PublishedPath};
 use ubs_model::types::{Arch, Attempt, FileName, JobId, MultibuildName, Sha256};
@@ -78,6 +78,10 @@ pub(super) struct Group {
 #[serde(deny_unknown_fields)]
 pub(super) struct Artifact {
     pub(super) filename: FileName,
+    // Arch debug packages are imported as Other even when renamed. A sealed
+    // snapshot predating this field cannot prove that a package was ordinary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    arch_installable: bool,
     binary_id: i64,
     sha256: Sha256,
     pub(super) size: u64,
@@ -117,6 +121,7 @@ impl Manifest {
                         job: None,
                         primary: Artifact {
                             filename: file.filename,
+                            arch_installable: false,
                             binary_id: file.binary_id,
                             sha256: file.sha256,
                             size: file.size,
@@ -182,7 +187,8 @@ impl Group {
     }
 
     pub(super) fn source_sensitive(&self, format: PublishedFormat) -> bool {
-        kind(format, &self.primary.filename) == Some(PublishedKind::SourceOrDebug)
+        (format == PublishedFormat::Arch && !self.primary.arch_installable)
+            || kind(format, &self.primary.filename) == Some(PublishedKind::SourceOrDebug)
     }
 
     pub(super) fn validate(&self, format: PublishedFormat) -> Result<()> {
@@ -240,6 +246,8 @@ impl Artifact {
     ) -> Result<Self> {
         let path = PublishedPath::artifact(format, file.filename.as_str(), arch)?;
         Ok(Self {
+            arch_installable: format == PublishedFormat::Arch
+                && matches!(file.kind, BinaryKind::Package(_)),
             filename: file.filename,
             binary_id,
             sha256: file.sha256,
