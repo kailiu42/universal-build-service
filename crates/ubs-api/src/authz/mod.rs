@@ -30,7 +30,7 @@ use ubs_db::source::{
     packages::Package,
     projects::{PgProjects, Project, ProjectError, ProjectRepository},
 };
-use ubs_model::types::{PackageName, ProjectName};
+use ubs_model::types::{Login, PackageName, ProjectName};
 use uuid::Uuid;
 
 use crate::{auth::Principal, error::ApiError};
@@ -71,6 +71,11 @@ impl Subject {
     /// Returns the local account ID, if authenticated.
     pub fn user_id(&self) -> Option<i64> {
         self.facts.as_ref().map(|facts| facts.user_id)
+    }
+
+    /// Returns the local login used to audit a write on behalf of this subject.
+    pub(crate) fn login(&self) -> Option<&Login> {
+        self.facts.as_ref().map(|facts| &facts.login)
     }
 
     /// Reports whether the account has the current instance-wide `Admin` role.
