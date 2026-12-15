@@ -13,7 +13,7 @@ use ubs_db::source::services::{self, NewRun, ProjectVersion, RunSelector};
 use ubs_db::testing::TestDb;
 use ubs_model::service::ServiceMark;
 use ubs_model::types::{Login, Rev, Sha256, SrcMd5};
-use ubs_model::xml::Services;
+use ubs_model::xml::ProjectServices;
 
 const XML: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
     <services>\r\n  <!-- caf\xc3\xa9 -->\r\n</services>\r\n";
@@ -245,7 +245,7 @@ async fn frozen_plan_keeps_the_exact_project_version_across_deletion() {
     let project = create_project(pool).await;
     let actor = "alice".parse().expect("login");
     let bytes = br#"<services><service name="set_version"><param name="version">1.0</param></service></services>"#;
-    let definition = Services::parse(bytes).expect("valid definition");
+    let definition = ProjectServices::parse(bytes).expect("valid definition");
     let mut tx = pool.begin().await.expect("transaction");
     for content in [Some(bytes.as_slice()), None] {
         PgProjectServices
@@ -305,7 +305,7 @@ async fn frozen_plan_keeps_the_exact_project_version_across_deletion() {
         package_id: package,
         revision_id: rev.id,
         mark: &mark,
-        plan: definition.plan(),
+        plan: definition.local_plan(),
         projects: &[version(1)],
         actor: &actor,
     };
@@ -345,8 +345,48 @@ async fn frozen_plan_keeps_the_exact_project_version_across_deletion() {
         .expect("read")
         .expect("run");
     assert_eq!(saved.projects, [version(1)]);
-    assert_eq!(&saved.plan, definition.plan());
+    assert_eq!(&saved.plan, definition.local_plan());
     tx.commit().await.expect("commit snapshot");
+    test.close().await;
+}
+
+#[tokio::test]
+async fn link_only_and_mixed_definitions_round_trip_by_revision() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    seed_shards(pool).await;
+    let project = create_project(pool).await;
+    let actor = "alice".parse().expect("login");
+    let definitions: [&[u8]; 2] = [
+        br#"<services><link project="Base"/></services>"#,
+        b"<services>\r\n<link project='Base'/><!-- retain -->\
+          <service name='set_version'/><link project='Other:Base'/>\r\n</services>",
+    ];
+    let mut tx = pool.begin().await.expect("begin history");
+    for bytes in definitions {
+        PgProjectServices
+            .commit(
+                &mut tx,
+                project,
+                NewProjectService {
+                    content: Some(bytes),
+                    user_login: &actor,
+                },
+            )
+            .await
+            .expect("commit unresolved project links");
+    }
+    tx.commit().await.expect("publish history");
+    let mut conn = pool.acquire().await.expect("history reader");
+    for (rev, expected) in [1, 2].into_iter().zip(definitions) {
+        let row = PgProjectServices
+            .get(&mut conn, project, Some(Rev::new(rev)))
+            .await
+            .expect("read history")
+            .expect("stored revision");
+        assert_eq!(row.content.as_deref(), Some(expected));
+    }
+    drop(conn);
     test.close().await;
 }
 
