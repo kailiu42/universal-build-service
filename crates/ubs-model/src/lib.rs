@@ -5,6 +5,7 @@
 //! RFC-0001 §4; UBS-3.
 
 pub mod events;
+pub mod search;
 pub mod service;
 pub mod types;
 pub mod xml;
