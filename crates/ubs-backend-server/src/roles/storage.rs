@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::future::IntoFuture;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -26,11 +27,14 @@ use ubs_db::storage::{
 use ubs_filestore::{StoreError, Volume, VolumeIdentity, VolumeOptions};
 use ubs_proto::capability::CapabilityKeyring;
 use ubs_repostore::{Repostore, VolumeSettings};
+use ubs_source::placement::PgShardCatalog;
 use ubs_source::srcstore::SrcstoreState;
 use ubs_storage_client::server::auth::CallerAuthenticator;
 use ubs_storage_client::server::token_review::{TokenReviewOptions, TokenReviewVerifier};
 use ubs_storage_client::sign::{DEFAULT_SIGNER_TOKEN_PATH, SignClient};
-use ubs_storage_client::{ServiceToken, ShardDescription, ShardEndpoint, ShardId, ShardKind};
+use ubs_storage_client::{
+    ServiceToken, ShardDescription, ShardEndpoint, ShardId, ShardKind, ShardRouter, StorageClient,
+};
 use ubs_telemetry::{Health, LogFormat, LogOptions, Readiness, admin_router, init_logging};
 
 use super::storage_metrics::StorageMetrics;
@@ -411,9 +415,16 @@ async fn initialize(
     };
     let (router, repository, source) = match role {
         StorageRole::Source(policy) => {
+            let peers = StorageClient::new(
+                ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone()))),
+                ServiceToken::default(),
+            )
+            .map_err(|error| error.without_url())
+            .context("configure source peer storage client")?;
             let state = SrcstoreState::new(volume.clone(), &endpoint, db.clone(), auth)
                 .context("configure source storage routes")?
-                .with_service_policy(policy);
+                .with_service_policy(policy)
+                .with_peer_storage(peers);
             state
                 .recover_service_staging()
                 .await

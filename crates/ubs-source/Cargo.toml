@@ -12,7 +12,10 @@ testing = ["dep:tempfile"]
 
 [dependencies]
 axum.workspace = true
+bzip2.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
+lzma-rust2.workspace = true
 md-5.workspace = true
 ubs-buildrecipe.workspace = true
 ubs-config.workspace = true
@@ -22,22 +25,25 @@ ubs-model.workspace = true
 ubs-proto.workspace = true
 ubs-storage-client = { workspace = true, features = ["server"] }
 regex.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 similar.workspace = true
 sqlx.workspace = true
+tar.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
 bytes.workspace = true
 ubs-db = { workspace = true, features = ["testing"] }
 proptest.workspace = true
-serde.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 

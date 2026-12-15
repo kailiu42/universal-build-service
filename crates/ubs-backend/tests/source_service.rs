@@ -33,6 +33,8 @@ use ubs_storage_client::routes::{SOURCE_EXPAND_PATH, SOURCE_READ_PATH, SOURCE_TR
 use ubs_storage_client::v1::SOURCE_MTIME;
 use ubs_storage_client::{ServiceToken, ShardRouter, StorageClient};
 
+#[path = "source_service/collaboration.rs"]
+mod collaboration;
 #[path = "source_service/concurrency.rs"]
 mod concurrency;
 #[path = "source_service/packages.rs"]
