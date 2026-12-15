@@ -21,6 +21,7 @@ use pgp::composed::{Deserializable as _, DetachedSignature};
 use rpm::PackageMetadata;
 use tokio_util::sync::CancellationToken;
 use tonic::Code;
+use ubs_db::build::binaries::{BinaryRepository as _, PgBinaries};
 use ubs_db::build::jobs::{BuildJobRepository as _, CancelMode};
 use ubs_db::lease::Claim;
 use ubs_db::sign::{
@@ -35,7 +36,8 @@ use ubs_storage_client::sign::testing::{Fault, TestSigner};
 use super::{
     BuildJobState, BuildOutcome, CommitResponse, Fixture, JobLease, LeaderElector, PACKAGE,
     PROJECT, PgBuildJobs, REPO_URL, RPM_1, RepoLayout, SchedulerEpoch, StatusCode, VERIFY,
-    VIEW_TIMEOUT, Volume, VolumeIdentity, VolumeOptions, bytes, importer, settlement, timeout,
+    VIEW_TIMEOUT, Volume, VolumeIdentity, VolumeOptions, bytes, file as commit_file, importer,
+    settlement, timeout,
 };
 use crate::signing::{run_claim, run_with_intervals, steps};
 
@@ -487,6 +489,19 @@ async fn competing_claims_preserve_late_valid_writeback_and_skip_it_on_retry() -
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(bytes(response).await.as_ref(), written.as_slice());
+    let expected = commit_file(RPM_NAME, &written);
+    assert_ne!(expected.sha256, commit_file(RPM_NAME, RPM_1).sha256);
+    let mut conn = fixture.db().pool().acquire().await?;
+    let files = PgBinaries
+        .list_package(&mut conn, &fixture.target, &fixture.package.clone().into())
+        .await?;
+    let [rpm] = files.as_slice() else {
+        anyhow::bail!("expected exactly one signed RPM: {files:?}");
+    };
+    fixture
+        .assert_provenance(&mut conn, lease.job, &[(rpm.id, &expected)])
+        .await?;
+    drop(conn);
     fixture.close().await;
     Ok(())
 }
