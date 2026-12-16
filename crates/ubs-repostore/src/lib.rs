@@ -20,6 +20,7 @@ pub mod signing;
 mod state;
 #[cfg(test)]
 mod tests;
+mod transfer;
 mod upload;
 mod wipe;
 mod writer;
@@ -40,7 +41,7 @@ use ubs_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as
 use ubs_filestore::Volume;
 use ubs_storage_client::server::auth::CallerAuthenticator;
 use ubs_storage_client::sign::SignClient;
-use ubs_storage_client::{ShardDescription, ShardEndpoint, ShardKind};
+use ubs_storage_client::{ShardDescription, ShardEndpoint, ShardKind, StorageClient};
 
 use crate::state::{RepostoreHandle, RepostoreState};
 
@@ -106,6 +107,7 @@ impl Repostore {
             staging_id: Default::default(),
             staging: Default::default(),
             attempts: Default::default(),
+            transfers: Default::default(),
             imports: Default::default(),
             views: Default::default(),
             unsettled: Default::default(),
@@ -140,6 +142,11 @@ impl Repostore {
             router = router.nest(&self.external_prefix, worker);
         }
         router.with_state(self.state.clone())
+    }
+
+    /// Serves authenticated transfer preparation, input, and committed-result operations.
+    pub fn transfer_router(&self, storage: StorageClient, signer: SignClient) -> Router {
+        transfer::router(self.state.clone(), storage, signer)
     }
 
     /// Signs sealed results for this shard until shutdown, draining active claims before exit.
@@ -204,6 +211,7 @@ impl Repostore {
                     }
                 }
             }
+            importer::recovery::repair_unsettled(state).await;
             drain_imports(state, shutdown).await;
         }
     }
