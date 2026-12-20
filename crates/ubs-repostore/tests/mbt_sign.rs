@@ -1,4 +1,4 @@
-//! Replay M2 signing events against PostgreSQL, RPM and detached outputs, and the importer.
+//! Replay M2 signing events against PostgreSQL, RPM, Arch, APK and the importer.
 
 #[path = "mbt_sign/fixture.rs"]
 mod fixture;
@@ -6,14 +6,17 @@ mod fixture;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Read as _};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use flate2::bufread::GzDecoder;
 use pgp::composed::{Deserializable, DetachedSignature};
 use quint_connect::runner::{self, RunConfig};
 use quint_connect::{Config, Driver, State, Step, switch};
 use rpm::PackageMetadata;
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::timeout;
 use tonic::Code;
@@ -25,11 +28,12 @@ use ubs_db::testing::{TransitionRecorder, expire_sign_task_lease};
 use ubs_filestore::layout::RepoLayout;
 use ubs_repostore::signing::steps::{self, Preparation, Prepared, StepError, Task, WrittenOutputs};
 use ubs_storage_client::sign::SignClient;
+use ubs_storage_client::sign::apk::ApkPublicKey;
 use ubs_storage_client::sign::openpgp::{Detached, DigestReady, SigParams, Signed};
 use ubs_storage_client::sign::proto::SignatureType;
 use ubs_storage_client::sign::testing::{Fault, TestSigner};
 
-use fixture::{Fixture, Job, PROJECT, SIDECAR};
+use fixture::{Fixture, Job, PROJECT};
 
 const LEASE_TICKS: u8 = 2;
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -77,7 +81,16 @@ fn sign_traces() -> Result<()> {
 
 #[tokio::test]
 async fn detached_attempt_race() -> Result<()> {
-    let mut trace = Trace::new().await?;
+    private_attempt_race(SignedFormat::Arch).await
+}
+
+#[tokio::test]
+async fn apk_attempt_race() -> Result<()> {
+    private_attempt_race(SignedFormat::Apk).await
+}
+
+async fn private_attempt_race(format: SignedFormat) -> Result<()> {
+    let mut trace = Trace::new(format).await?;
     for (kind, i) in [
         ("Claim", 1),
         ("Tick", 1),
@@ -163,7 +176,12 @@ impl Driver for Replay<'_> {
     fn step(&mut self, step: &Step) -> Result<()> {
         if matches!(step.action_taken.as_str(), "replayInit" | "init") {
             self.close();
-            self.trace = Some(self.runtime.block_on(Trace::new())?);
+            let format = if self.replayed.get().is_multiple_of(2) {
+                SignedFormat::Arch
+            } else {
+                SignedFormat::Apk
+            };
+            self.trace = Some(self.runtime.block_on(Trace::new(format))?);
             self.replayed.set(self.replayed.get() + 1);
             return Ok(());
         }
@@ -398,8 +416,8 @@ struct Trace {
 }
 
 impl Trace {
-    async fn new() -> Result<Self> {
-        let fixture = Fixture::start().await?;
+    async fn new(format: SignedFormat) -> Result<Self> {
+        let fixture = Fixture::start(format).await?;
         let queue = PgSignTaskQueue::new(fixture.pg.db());
         let recorder = TransitionRecorder::install(fixture.pg.db()).await?;
         let signers = [TestSigner::new().await?, TestSigner::new().await?];
@@ -492,9 +510,10 @@ impl Trace {
                 let client = self.online.first().map(|&i| self.signers[i - 1].client());
                 let work = self.executors[index].work()?;
                 let job = &self.fixture.jobs[work.j - 1];
-                if job.has_companion() {
+                if let Some(format) = job.format() {
                     work.outputs = Some(
-                        steps::write_arch_outputs(
+                        write_outputs(
+                            format,
                             self.fixture.store(),
                             &work.claim,
                             &client.context("no online signer for detached writeback")?,
@@ -534,8 +553,8 @@ impl Trace {
                         let client = self.signers[0].client();
                         let store = self.fixture.store();
                         let job = &self.fixture.jobs[work.j - 1];
-                        let obsolete = if job.has_companion() {
-                            steps::write_arch_outputs(store, &work.claim, &client)
+                        let obsolete = if let Some(format) = job.format() {
+                            write_outputs(format, store, &work.claim, &client)
                                 .await?
                                 .is_none()
                         } else {
@@ -613,7 +632,7 @@ impl Trace {
             .context("no due signing task")?;
         lock.rollback().await?;
         ensure!(claim.id == job.task, "claimed another task");
-        let task = if job.has_companion() {
+        let task = if job.format().is_some() {
             None
         } else {
             let task = steps::load(self.fixture.store(), &claim, &self.client()?)
@@ -688,17 +707,16 @@ impl Trace {
         let winner = match outputs {
             Some(sqlx::types::Json(outputs)) => {
                 ensure!(
-                    job.has_companion()
+                    Some(outputs.format) == job.format()
                         && task == "succeeded"
                         && outputs.version == 1
-                        && outputs.format == SignedFormat::Arch
                         && outputs.sign_attempt == attempt,
                     "wrong committed output set: {outputs:?}"
                 );
                 let [output] = outputs.files.as_slice() else {
                     bail!("expected exactly one committed sidecar: {outputs:?}");
                 };
-                ensure!(output.source_name == job.files[0].0 && output.name == SIDECAR);
+                ensure!(output.source_name == job.files[0].0 && output.name == job.output_name());
                 outputs.sign_attempt
             }
             None => 0,
@@ -731,7 +749,7 @@ impl Trace {
             } else if status != "cancelled" || source.try_exists()? {
                 let bytes = fs::read(source)?;
                 if bytes != original {
-                    ensure!(!job.has_companion(), "rewrote the sealed package");
+                    ensure!(job.format().is_none(), "rewrote the sealed package");
                     self.verify(&bytes, original)?;
                     if status != "cancelled" {
                         signed.insert(index + 1);
@@ -741,22 +759,30 @@ impl Trace {
             let path = package.join(name);
             if path.try_exists()? {
                 let bytes = fs::read(path)?;
-                if job.has_companion() {
-                    ensure!(bytes == original, "import rewrote the package");
-                    let signature = fs::read(package.join(SIDECAR))?;
-                    self.verify_detached(&signature, original)?;
-                } else {
-                    self.verify(&bytes, original)?;
+                match job.format() {
+                    Some(SignedFormat::Arch) => {
+                        ensure!(bytes == original, "import rewrote the Arch package");
+                        let signature = fs::read(package.join(job.output_name()))?;
+                        self.verify_detached(&signature, original)?;
+                    }
+                    Some(SignedFormat::Apk) => self.verify_apk(&bytes, original)?,
+                    None => self.verify(&bytes, original)?,
                 }
                 linked.insert(index + 1);
             }
         }
-        if job.has_companion() && !matches!(status.as_str(), "done" | "cancelled") {
+        if let Some(format) = job.format()
+            && !matches!(status.as_str(), "done" | "cancelled")
+        {
             for (n, written) in job.attempts(root)? {
                 let mut files = BTreeSet::new();
                 if written {
-                    let bytes = fs::read(job.sidecar(root, n)?)?;
-                    self.verify_detached(&bytes, job.files[0].1)?;
+                    let bytes = fs::read(job.output_path(root, n)?)?;
+                    let original = job.files[0].1;
+                    match format {
+                        SignedFormat::Arch => self.verify_detached(&bytes, original)?,
+                        SignedFormat::Apk => self.verify_apk(&bytes, original)?,
+                    }
                     files.insert(1);
                 }
                 staged.insert(n, files);
@@ -783,6 +809,36 @@ impl Trace {
         Ok(())
     }
 
+    fn verify_apk(&self, bytes: &[u8], original: &[u8]) -> Result<()> {
+        let mut old = GzDecoder::new(original);
+        io::copy(&mut old, &mut io::sink())?;
+        let mut signature = GzDecoder::new(bytes);
+        let mut entry = Vec::new();
+        signature.read_to_end(&mut entry)?;
+        let payload = signature.into_inner();
+        ensure!(
+            old.into_inner() == payload,
+            "APK signing changed the payload"
+        );
+        let mut control = GzDecoder::new(payload);
+        io::copy(&mut control, &mut io::sink())?;
+        let control_len = payload.len() - control.into_inner().len();
+        let key =
+            ApkPublicKey::from_armored(self.key.armored_public_key(), self.key.fingerprint())?;
+        let name = key.signature_name().as_bytes();
+        ensure!(
+            entry.get(..name.len()) == Some(name),
+            "wrong APK signature entry"
+        );
+        let size = std::str::from_utf8(&entry[124..136])?.trim_matches([' ', '\0']);
+        let size = usize::from_str_radix(size, 8)?;
+        key.verify(
+            &Sha256::digest(&payload[..control_len]).into(),
+            &entry[512..512 + size],
+        )?;
+        Ok(())
+    }
+
     fn verify(&self, bytes: &[u8], original: &[u8]) -> Result<()> {
         let mut input = bytes;
         let rpm = PackageMetadata::parse(&mut input)?;
@@ -803,5 +859,17 @@ impl Trace {
             &bytes[offsets.header as usize..offsets.payload as usize],
         )?;
         Ok(())
+    }
+}
+
+async fn write_outputs(
+    format: SignedFormat,
+    store: &ubs_repostore::Repostore,
+    claim: &Claim<SignTask>,
+    client: &SignClient,
+) -> Result<Option<WrittenOutputs>, StepError> {
+    match format {
+        SignedFormat::Arch => steps::write_arch_outputs(store, claim, client).await,
+        SignedFormat::Apk => steps::write_apk_outputs(store, claim, client).await,
     }
 }

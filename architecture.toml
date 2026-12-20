@@ -87,6 +87,7 @@ allowed-dependencies = [
 [crates.ubs-repostore]
 domain = "ubs-backend-core"
 allowed-dependencies = [
+    "ubs-buildrecipe",
     "ubs-model",
     "ubs-config",
     "ubs-db",
