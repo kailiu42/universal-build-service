@@ -63,6 +63,77 @@ and retains that directory for 14 days.
    pins API and dispatcher replicas, and retains the storage smoke account
    on the repostore allowlist.
 
+## P2 source differential and RPM acceptance
+
+Run after merge on a dedicated Linux runner with a **verified source-service
+sandbox**. Stock kind is not sufficient. Follow the chart's
+[server-side source services](../../../deploy/helm/ubs/README.md#server-side-source-services)
+requirements for dedicated runtime nodes, isolation, admission, PID/accounting
+limits, digest-pinned controller and service images, and transfer/proxy TLS.
+Supply a prepared kind configuration in `UBS_E2E_P2_KIND_CONFIG` and its
+verified `serviceRunner` Helm values in `UBS_E2E_P2_RUNNER_VALUES`; the values
+file is not an isolation attestation. Install bubblewrap with `--tmp-overlay`
+and native `obs-service-set_version` for the pinned Python osc. For Rust osc,
+install rootless Podman and preload the digest-pinned local service image named
+by `UBS_OSC_SOURCE_SERVICES_IMAGE`. Reserve loopback port 3000 for the OBS
+oracle and resolve `build.ubs.localhost` to loopback for the BFF.
+
+Set those two paths before the default preparation above (`tools`, `images`,
+`up`, `deploy`). The P2 overlay also enables the Web UI and projects a separate
+throwaway Token key into the API. The proxy permits the commit-pinned
+`service-input.tar` printed by `env.sh p2-source-url`. Both servers download the
+same bytes. Do not edit the fixture URL independently for either side of the
+differential.
+
+Keep xtrace, HTTP tracing, and access logs containing credentials disabled. From
+the repository root, after preparing the cluster:
+
+```bash
+(
+  set -eu
+  umask 077
+  qa=crates/ubs-qa/e2e
+  work=$PWD/target/compat/e2e
+  export PATH="$work/bin:$PATH"
+  export SSL_CERT_FILE="$PWD/deploy/kind/.state/ca.crt"
+  export UBS_COMPAT_P2_SOURCE=1 UBS_COMPAT_TOKEN_ORACLE=1
+  export UBS_COMPAT_UBS_URL=https://api.ubs.localhost:8443
+  trap 'bash "$qa/../oracle/down.sh"; bash "$qa/env.sh" down' EXIT
+  bash "$qa/../oracle/up.sh"
+  UBS_COMPAT_UBS_TOKEN=$(bash "$qa/env.sh" admin-login "$UBS_COMPAT_UBS_URL")
+  UBS_COMPAT_UBS_ALICE_TOKEN=$(bash "$qa/env.sh" writer-login "$UBS_COMPAT_UBS_URL")
+  UBS_COMPAT_UBS_BOB_TOKEN=$(bash "$qa/env.sh" reader-login "$UBS_COMPAT_UBS_URL")
+  export UBS_COMPAT_UBS_TOKEN UBS_COMPAT_UBS_ALICE_TOKEN UBS_COMPAT_UBS_BOB_TOKEN
+  for token in "$UBS_COMPAT_UBS_TOKEN" "$UBS_COMPAT_UBS_ALICE_TOKEN" "$UBS_COMPAT_UBS_BOB_TOKEN"; do
+    printf 'Authorization: Bearer %s\n' "$token" |
+      curl --disable --fail --silent --show-error --noproxy '*' --max-time 20 \
+        --cacert "$SSL_CERT_FILE" --header @- "$UBS_COMPAT_UBS_URL/source" -o /dev/null
+  done
+  unset token
+  outcome=0
+  cargo run -p ubs-qa --locked -- --report-dir "$work/p2-source-diff" \
+    diff --left upstream --right ubs-kind --suite p2-source || outcome=1
+  cargo run -p ubs-qa --locked -- --report-dir "$work/p1-breaking-diff" \
+    diff --left upstream --right ubs-kind --suite p1/breaking || outcome=1
+  unset UBS_COMPAT_UBS_TOKEN UBS_COMPAT_UBS_ALICE_TOKEN UBS_COMPAT_UBS_BOB_TOKEN
+  target/debug/ubs-qa --report-dir "$work/p2-source-rpm" e2e run --p2-source \
+    --api "$UBS_COMPAT_UBS_URL" \
+    --download-url https://download.ubs.localhost:8443/repositories \
+    --token-url https://id.ubs.localhost:8443/realms/ubs/protocol/openid-connect/token \
+    --secret-file "$work/private/client-secret" --ca "$SSL_CERT_FILE" \
+    --cache "$work/cache" --osc target/debug/ubsc --python-osc "$work/venv/bin/ubsc" || outcome=1
+  exit "$outcome"
+)
+```
+
+Export the checked image digests and service versions along with the three
+reports, client comparisons, target snapshot digests, and native installation
+evidence. Do not export `private/`, session cookies, or raw token responses.
+The P2 command has no `--pending` mode. Passing `check-recordings` is not live
+acceptance: a missing sandbox, incomplete upstream/UBS comparison, or missing
+verified RPM in the destination is a failure to verify. Debian and Arch
+coverage does not replace the RPM acceptance.
+
 ## Arch: independent build, publication and native verification
 
 Use the same clean runner and preparation through `env.sh deploy` above.

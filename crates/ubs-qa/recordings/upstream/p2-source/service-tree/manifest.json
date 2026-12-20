@@ -35,11 +35,11 @@
       "method": "PUT",
       "path": "/source/home:alice:q0-services/chain/chain.spec?comment=seed%20spec",
       "identity": "alice",
-      "request_md5": "86bdbc881546a342ba604de892b213e6",
+      "request_md5": "c95c14915e64719fec32f1f0d6608e0f",
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "bdc94ee1b6f1bf00df9acfaf050eded4",
+      "md5": "8eb1caf789f85b95793cc168cab80ca4",
       "size": 210,
       "retained": true
     },
@@ -52,7 +52,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "7438e5c631c0b76c56aa834ddc5025bb",
+      "md5": "925179fce036813453855f212d1874f6",
       "size": 221,
       "retained": true
     },
@@ -65,7 +65,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "e35761d6c4b241a0e27645ca2e0e60bd",
+      "md5": "6471bc40cbbbdce51d5ab0ac97274e87",
       "size": 368,
       "retained": true
     },
@@ -78,7 +78,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "9cf9fc0a60a2fce447b04740bb57bbd7",
+      "md5": "5031708fc383b97bae0612890a3bef0f",
       "size": 885,
       "retained": true
     },
@@ -91,7 +91,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "1bf738a3f479845540fab8fe562f52a6",
+      "md5": "1c5bc3ca8421c2a535e3264c38019c1d",
       "size": 880,
       "retained": true
     },
@@ -104,7 +104,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "429fad7d25078a39740545692e016c6b",
+      "md5": "9fe8ebc90b2d9965d2945a1fb55d2d68",
       "size": 134,
       "retained": true
     },
@@ -130,8 +130,8 @@
       "status": 200,
       "media_type": "application/octet-stream",
       "headers": {},
-      "md5": "c1b3d8b6a2d854519d7ea51f4a7e1608",
-      "size": 202,
+      "md5": "b3cac6d80e0bbccbcb289ede9f794052",
+      "size": 318,
       "retained": true
     },
     {
@@ -182,8 +182,8 @@
       "status": 200,
       "media_type": "application/octet-stream",
       "headers": {},
-      "md5": "25425a62dc20116293efa5842c2f59ff",
-      "size": 202,
+      "md5": "60684a117571eac56932376697ebed51",
+      "size": 318,
       "retained": true
     },
     {
@@ -208,7 +208,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "b5ea08ecfc5ee4b7cfbf2e79da4cb57d",
+      "md5": "4865e60dacd2763fd411f0a4c55e2cfc",
       "size": 368,
       "retained": true
     },
@@ -221,7 +221,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "c90c3c779209ed581ea083d471181abd",
+      "md5": "b1afff07bad692dbd6478963e94ff7dc",
       "size": 885,
       "retained": true
     },
@@ -234,7 +234,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "16ece74e85171bc0db58a8223a5a8428",
+      "md5": "4bd2bcace24bf8b8e5446e7f114ccc12",
       "size": 880,
       "retained": true
     },
@@ -247,7 +247,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "95f1abcb7632f57e410b03883c682c18",
+      "md5": "0b95c0fb9ffffe17cc1f356b7f4c11af",
       "size": 134,
       "retained": true
     },
@@ -299,8 +299,8 @@
       "status": 200,
       "media_type": "application/octet-stream",
       "headers": {},
-      "md5": "25425a62dc20116293efa5842c2f59ff",
-      "size": 202,
+      "md5": "60684a117571eac56932376697ebed51",
+      "size": 318,
       "retained": true
     },
     {
@@ -312,7 +312,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "ffac2224bd98c44528976108db13ff1f",
+      "md5": "363dc6712626984ce150e0f165682f79",
       "size": 679,
       "retained": true
     },
@@ -325,7 +325,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "804568f695f98c737fde0ea68affc503",
+      "md5": "d0c483a10a158489ae9c6a5117caca23",
       "size": 224,
       "retained": true
     },
@@ -338,7 +338,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "5091a8476e23257e8ae7605d759eea26",
+      "md5": "7ad5c69060f4906a0f0614aa06190b77",
       "size": 389,
       "retained": true
     },
@@ -351,7 +351,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "6bfe6df4425cf537025cbdc03222cc36",
+      "md5": "a334edde5705408f5eda5053c3cab097",
       "size": 991,
       "retained": true
     },
@@ -364,7 +364,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "69775535c0bf4361438d52804ff4c6fd",
+      "md5": "7553ddf2c3678cbc1fa81ee5d3bbbe63",
       "size": 252,
       "retained": true
     },
@@ -403,7 +403,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "f7516bf33b8097760bcf5712dda09915",
+      "md5": "cec05c8276cc63eb0fabbc3b44733bed",
       "size": 222,
       "retained": true
     },
@@ -416,7 +416,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "b78f52cc71df7c97d0d61628f78e729e",
+      "md5": "8d2b3f201e1cc9957fd19058e9c01098",
       "size": 603,
       "retained": true
     },
@@ -442,8 +442,8 @@
       "status": 200,
       "media_type": "application/octet-stream",
       "headers": {},
-      "md5": "25425a62dc20116293efa5842c2f59ff",
-      "size": 202,
+      "md5": "60684a117571eac56932376697ebed51",
+      "size": 318,
       "retained": true
     },
     {
@@ -494,7 +494,7 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "13cd2e54526677d2942c1f9575ea2a74",
+      "md5": "ae5e54a59003a173e963e4d7672d0126",
       "size": 900,
       "retained": true
     }

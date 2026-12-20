@@ -1,3 +1,3 @@
-<sourceinfo package="linked" rev="1" vrev="4" srcmd5="83f5ebbfcad3bfe63b4eaf071635fcbd" lsrcmd5="c2356e220bdf05a58ad427520d1a0bd6" verifymd5="fdff4a52786e762fd17fbef148b2b7d9">
+<sourceinfo package="linked" rev="1" vrev="4" srcmd5="08ace3ff33878b934affdc3386fc425e" lsrcmd5="c2356e220bdf05a58ad427520d1a0bd6" verifymd5="ac1be95b86f2ef7a6bdf63b63feb3990">
   <linked project="home:alice:q0-services" package="chain"/>
 </sourceinfo>
