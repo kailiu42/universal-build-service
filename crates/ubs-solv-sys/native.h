@@ -1,6 +1,8 @@
 #ifndef UBS_SOLV_NATIVE_H
 #define UBS_SOLV_NATIVE_H
 
+#include <stdint.h>
+
 #include "evr.h"
 #include "pool.h"
 #include "poolarch.h"
@@ -49,6 +51,7 @@ int ubs_load(Repo *, const unsigned char *, size_t);
 int ubs_serialize(Repo *, unsigned char **, size_t *);
 void ubs_buffer_free(unsigned char *);
 Id ubs_import(Repo *, const char *, int);
+const char *ubs_apk_v2_data_error(const char *, uint64_t *);
 Id ubs_add_package(Repo *, Id, Id, Id, const ubs_ids *);
 int ubs_set_checksum(Repo *, Id, Id, const char *, const char *);
 void ubs_set_location(Repo *, Id, const char *, const char *);
