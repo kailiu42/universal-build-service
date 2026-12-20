@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, ensure};
 use tokio::fs;
 use ubs_cli_core::remote::Remote;
 use ubs_cli_core::remote::build::{LogTarget, validate_binary_name};
+use ubs_cli_core::remote::source::base_package;
 use ubs_cli_core::util::fnmatch;
 use ubs_model::types::MultibuildName;
 use ubs_model::xml::WireValue;
@@ -94,6 +95,7 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
         if args.flavors.is_empty() {
             return download.package(&remote, package).await;
         }
+        let package = base_package(package);
         for flavor in resolve_flavors(&remote, &project, package, args.flavors).await? {
             if flavor.is_empty() {
                 download.package(&remote, package).await?;
