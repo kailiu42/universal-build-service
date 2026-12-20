@@ -1,5 +1,6 @@
 //! The source shard's service and worker endpoints for `ubs.storage.v1`.
 
+mod authorization;
 mod branch;
 pub mod collaboration;
 mod commit;

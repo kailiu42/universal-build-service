@@ -177,6 +177,11 @@ pub(super) async fn list_files(
     tree.listing(storage, project, package, info).await
 }
 
+pub(super) enum CommittedView {
+    Legacy,
+    Pinned(i64),
+}
+
 pub(super) async fn committed_listing(
     db: &Db,
     storage: &StorageClient,
@@ -184,6 +189,7 @@ pub(super) async fn committed_listing(
     package: &PackageName,
     revision: Option<Rev>,
     digest: &SrcMd5,
+    view: CommittedView,
 ) -> Result<Directory, SourceServiceError> {
     let selector = revision.map_or_else(|| Selection::Digest(digest.clone()), Selection::Number);
     let mut tree = select(db, project, package, selector).await?;
@@ -193,6 +199,32 @@ pub(super) async fn committed_listing(
     if revision.is_none() {
         tree.upload = true;
         tree.rev = Some(wire_rev("upload"));
+    }
+    if let CommittedView::Pinned(package_id) = view {
+        if tree.package_id != package_id {
+            return Err(SourceServiceError::unknown_revision());
+        }
+        // The approved write is over; following links here could observe new,
+        // unauthorized targets. Return only the immutable tree just published.
+        let link = if contains_link(&tree.files) {
+            let declaration = read_link(storage, project, package, &tree.files).await?;
+            let mut info = link_info(project, package, declaration);
+            info.lsrcmd5 = Some(tree.digest.clone());
+            Some(info)
+        } else {
+            None
+        };
+        return tree
+            .listing(
+                storage,
+                project,
+                package,
+                ViewInfo {
+                    link,
+                    service: None,
+                },
+            )
+            .await;
     }
     let (tree, info) = resolve(
         db,
