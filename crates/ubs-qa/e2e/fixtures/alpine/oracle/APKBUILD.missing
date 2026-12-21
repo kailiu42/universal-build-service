@@ -1,0 +1,8 @@
+pkgname=ubs-oracle-app
+pkgver=1.0
+pkgrel=1
+pkgdesc="Alpine buildinfo missing-dependency fixture"
+url="https://example.invalid/ubs"
+arch="x86_64"
+license="MIT"
+makedepends="ubs-oracle-missing"

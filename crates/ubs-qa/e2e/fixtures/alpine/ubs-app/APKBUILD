@@ -1,0 +1,35 @@
+pkgname=ubs-app
+pkgver=1.0
+pkgrel=1
+pkgdesc="Dynamically linked consumer for the UBS Alpine lifecycle probe"
+url="https://example.invalid/ubs"
+arch="x86_64"
+license="MIT"
+options="!tracedeps"
+depends="ubs-lib ubs-data"
+source="main.c"
+builddir="$srcdir"
+
+# OBS installs build dependencies before abuild sources the recipe. The static
+# version above stays unchanged for scheduling; abuild packages the actual
+# dependency generation, including when it re-sources APKBUILD in fakeroot.
+if [ -r /usr/share/ubs/data ]; then
+    read -r pkgver < /usr/share/ubs/data
+fi
+
+build() {
+    "${CC:-cc}" $CPPFLAGS $CFLAGS $LDFLAGS -o ubs-app "$startdir/main.c" \
+        -l:libubs.so.1
+}
+
+check() {
+    test "$(./ubs-app)" = "built=$pkgver runtime=$pkgver"
+}
+
+package() {
+    install -Dm755 ubs-app "$pkgdir/usr/bin/ubs-app"
+}
+
+sha512sums="
+fb89c7c0418a19827fac006dbbcd0d56e309c05011942103d5ccfb08441d62fe8e6b97c33e986177e08033c42d1faae75225dc22664bb328b78b1f4db1f64a31  main.c
+"

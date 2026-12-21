@@ -1,0 +1,35 @@
+pkgname=ubs-lib
+pkgver=1.0
+pkgrel=1
+pkgdesc="Shared library and header for the UBS Alpine lifecycle probe"
+url="https://example.invalid/ubs"
+arch="x86_64"
+license="MIT"
+options="!check !tracedeps"
+subpackages="ubs-data:data:noarch"
+source="ubs.c ubs.h"
+builddir="$srcdir"
+
+build() {
+    sed "s/@UBS_VERSION@/$pkgver/" "$startdir/ubs.h" > ubs.h
+    "${CC:-cc}" $CPPFLAGS $CFLAGS -I. -fPIC -shared $LDFLAGS \
+        -Wl,-soname,libubs.so.1 -o libubs.so.1 "$startdir/ubs.c"
+}
+
+package() {
+    install -Dm755 libubs.so.1 "$pkgdir/usr/lib/libubs.so.1"
+    install -Dm644 ubs.h "$pkgdir/usr/include/ubs.h"
+    install -dm755 "$pkgdir/usr/share/ubs"
+    printf '%s\n' "$pkgver" > "$pkgdir/usr/share/ubs/data"
+}
+
+data() {
+    pkgdesc="Architecture-independent data from the UBS Alpine split package"
+    depends="$pkgname=$pkgver-r$pkgrel"
+    amove usr/share/ubs/data
+}
+
+sha512sums="
+fbc45898160a75937182f4c93ae69018de1e6359ab0a163a6293f29eeeb7c5a5563d2cac1725c2d7f8be36d9dc05b4e551067353a0aa6418d2e2a81ebd168bd7  ubs.c
+d04a5c71741527672def4309dc033505b262e0e213f8da98cae3a12121764d42e4ebf3c6bebe07afc218e15ee555e423d162b297dea2f0a42f3ace5372f30156  ubs.h
+"
