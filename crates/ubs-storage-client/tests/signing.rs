@@ -3,12 +3,14 @@
 use std::io::{self, Read};
 
 use flate2::bufread::GzDecoder;
-use pgp::composed::{CleartextSignedMessage, Deserializable as _, DetachedSignature};
+use pgp::composed::{
+    CleartextSignedMessage, Deserializable as _, DetachedSignature, SignedPublicKey,
+};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::types::KeyDetails as _;
 use rsa::pkcs8::DecodePublicKey as _;
 use rsa::traits::PublicKeyParts as _;
-use rsa::{Pkcs1v15Sign, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, PublicKey};
 use sha2::{Digest as _, Sha256};
 use tonic::Code;
 use ubs_storage_client::sign::PublicKeyInfo;
@@ -18,6 +20,40 @@ use ubs_storage_client::sign::proto::{ApkV2Purpose, SignatureType};
 use ubs_storage_client::sign::testing::{Fault, TestSigner};
 
 const CREATED: u32 = 1_700_000_300;
+
+#[test]
+fn pgp_0_22_1_certificate_and_signatures_remain_compatible() {
+    // Captured through TestSigner and SignClient before the pgp 0.23 upgrade.
+    const PUBLIC_KEY: &str = include_str!("fixtures/pgp-0.22.1/public-key.asc");
+    const DETACHED: &str = include_str!("fixtures/pgp-0.22.1/detached.asc");
+    const CLEARTEXT: &str = include_str!("fixtures/pgp-0.22.1/cleartext.asc");
+    const FINGERPRINT: &str = "D79397630696A611E00F0A76A4599BF5A9B62832";
+    let mut payload: &[u8] = b"\xf0\0legacy package header\n\r\n";
+
+    let info = PublicKeyInfo::from_armored(PUBLIC_KEY).expect("read legacy certificate metadata");
+    assert_eq!(info.algo, "RSA");
+    assert_eq!(info.keysize, 2048);
+    assert_eq!(info.keyid, "A4599BF5A9B62832");
+    assert_eq!(
+        info.fingerprint,
+        "D793 9763 0696 A611 E00F 0A76 A459 9BF5 A9B6 2832"
+    );
+    assert_eq!(info.userid, "UBS test signing key <signer@example.invalid>");
+    assert_eq!(info.expires, None);
+
+    verify_armored_detached(&mut payload, DETACHED, PUBLIC_KEY, FINGERPRINT)
+        .expect("verify legacy detached signature");
+    let (key, _) = SignedPublicKey::from_string(PUBLIC_KEY).expect("parse legacy certificate");
+    let (message, _) =
+        CleartextSignedMessage::from_string(CLEARTEXT).expect("parse legacy cleartext message");
+    message
+        .verify(&key)
+        .expect("verify legacy cleartext signature");
+    assert_eq!(
+        message.signed_text(),
+        "Legacy repository metadata\r\n- package list\r\nversion: 1\r\n"
+    );
+}
 
 #[tokio::test]
 async fn apk_v2_signs_the_precomputed_digest_and_exports_a_truncated_signature_member() {
@@ -32,7 +68,7 @@ async fn apk_v2_signs_the_precomputed_digest_and_exports_a_truncated_signature_m
         .expect("derive APK signing identity");
     assert_eq!(key.key_name(), "signer@example.invalid-6553f100.rsa.pub");
     let pem = key.to_pem().expect("export SPKI PEM");
-    let rsa = RsaPublicKey::from_public_key_pem(&pem).expect("parse SPKI PEM independently");
+    let rsa = PublicKey::from_public_key_pem(&pem).expect("parse SPKI PEM independently");
     let digest = Sha256::digest(b"compressed member").into();
     let signature = client
         .sign_apk_v2_digest("Example", &prepared, ApkV2Purpose::Package, digest)
