@@ -17,11 +17,10 @@ use ubs_db::sign::{
 use ubs_filestore::layout::RepoLayout;
 use ubs_filestore::{ObjectReader, Volume, VolumePath};
 use ubs_proto::dataplane::validate_result_name;
-use ubs_storage_client::sign::apk::ApkPublicKey;
+use ubs_storage_client::sign::apk::{self, Apk, ApkPublicKey};
 use ubs_storage_client::sign::openpgp::verify_binary_detached;
 
 use crate::headers::{binary_suffix, lower_hex};
-use crate::signing::apk::{self, Apk};
 
 use super::extract::{
     InvalidResult, basename, binary, catalogued, checked_file, sealed_file, stage_file,

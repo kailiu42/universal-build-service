@@ -16,7 +16,7 @@ use ubs_db::sign::{
 use ubs_filestore::layout::RepoLayout;
 use ubs_filestore::{ObjectInfo, Volume, VolumePath};
 use ubs_model::types::Sha256 as ContentHash;
-use ubs_storage_client::sign::apk::ApkPublicKey;
+use ubs_storage_client::sign::apk::{self, ApkPublicKey};
 use ubs_storage_client::sign::openpgp::{Detached, SigParams, verify_binary_detached_with_key};
 use ubs_storage_client::sign::{
     SignClient,
@@ -27,7 +27,6 @@ use ubs_storage_client::v1::CommitFile;
 use crate::Repostore;
 use crate::headers::lower_hex;
 
-use super::apk;
 use super::breaker::Observation;
 use super::select::{self, ARCH_SIGNATURE_SUFFIX, Artifact, Batch};
 use super::steps::{
