@@ -111,4 +111,4 @@ for token in "$UBS_COMPAT_UBS_TOKEN" "$UBS_COMPAT_UBS_ALICE_TOKEN" "$UBS_COMPAT_
             --header @- "$UBS_COMPAT_UBS_URL/source" -o /dev/null
 done
 target/debug/ubs-qa --report-dir target/compat/ubs-report replay \
-    --target ubs-kind --suite smoke --suite p1 --suite p2 --recordings "$qa/recordings/upstream"
+    --target ubs-stock-kind --suite smoke --suite p1 --suite p2 --recordings "$qa/recordings/upstream"

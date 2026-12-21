@@ -110,7 +110,12 @@ impl<'root> Harness<'root> {
         suite: &[String],
         directory: &Path,
     ) -> Result<Report> {
-        let mut target = self.target(target_name)?;
+        let stock_kind = target_name == "ubs-stock-kind";
+        let mut target = self.target(if stock_kind { "ubs-kind" } else { target_name })?;
+        if stock_kind {
+            target.enable_stock_kind()?;
+            self.known.enable_stock_kind(self.root)?;
+        }
         let scenarios = self.scenarios(suite)?;
         let rewrites = target.rewrites();
         let mut report = self.report();
