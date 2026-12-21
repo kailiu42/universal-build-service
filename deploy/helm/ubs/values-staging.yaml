@@ -1,0 +1,150 @@
+# Use release ubs in namespace ubs-staging. See ../../staging/README.md for
+# the site-specific image and OIDC overlay, and Secret provisioning.
+global:
+  domain: ubs-stag.jcsmt.com
+
+rbac:
+  create: false
+networkPolicy:
+  enabled: false
+worker:
+  enabled: false
+serviceRunner:
+  enabled: false
+
+database:
+  url: postgresql://ubs@ubs-postgresql.ubs-staging.svc/ubs
+  existingSecret: ubs-database
+  config:
+    database:
+      max_connections: 4
+redis:
+  url: valkey://ubs-valkey.ubs-staging.svc:6379/0
+  existingSecret: ubs-redis
+oidc:
+  existingSecret: ubs-oidc
+
+routing:
+  mode: gateway
+  layout: split
+  hosts:
+    build: ubs-stag.jcsmt.com
+    worker: grpc.ubs-stag.jcsmt.com
+  gateway:
+    parentRefs:
+      - name: infra-ubs-staging-gateway
+        namespace: infra-services
+    grpcParentRefs:
+      - name: infra-ubs-staging-gateway
+        namespace: infra-services
+  routes:
+    source-storage:
+      component: srcstore
+      kind: http
+      host: srcstore
+    repo-storage:
+      component: repostore
+      kind: http
+      host: repostore
+
+migrations:
+  enabled: true
+  resources:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {cpu: 250m, memory: 256Mi}
+
+api:
+  enabled: true
+  introspection:
+    existingSecret: ubs-oidc-introspection
+  session:
+    existingSecret: ubs-api-session
+  config:
+    oidc:
+      # Override both API and dispatcher with the operator-provisioned issuer.
+      issuer: https://id.example.invalid/realms/ubs-staging
+      web_client:
+        client_id: ubs-staging-webui
+        scopes: [openid, profile, email]
+      introspection:
+        client_id: ubs-staging-introspection
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+webui:
+  enabled: true
+  replicas: 1
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 200m, memory: 256Mi}
+
+srcstore:
+  enabled: true
+  serviceAuth:
+    allowedServiceAccounts: [system:serviceaccount:ubs-staging:ubs-api]
+  capabilityKeys:
+    - kid: staging-1
+      existingSecret: ubs-capability-public
+      publicKeyKey: public.pem
+  shards:
+    - name: main
+      default: true
+      persistence:
+        storageClassName: longhorn-1r-del
+        size: 35Gi
+      resources:
+        requests: {cpu: 250m, memory: 256Mi}
+        limits: {cpu: 500m, memory: 768Mi}
+repostore:
+  enabled: true
+  capabilityKeys:
+    - kid: staging-1
+      existingSecret: ubs-capability-public
+      publicKeyKey: public.pem
+  shards:
+    - name: main
+      default: true
+      persistence:
+        storageClassName: longhorn-1r-del
+        size: 60Gi
+      resources:
+        requests: {cpu: 250m, memory: 256Mi}
+        limits: {cpu: 500m, memory: 768Mi}
+
+scheduler:
+  enabled: true
+  arches: [x86_64, aarch64]
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: 450m, memory: 1Gi}
+dispatcher:
+  enabled: true
+  config:
+    oidc:
+      issuer: https://id.example.invalid/realms/ubs-staging
+  capability:
+    signingKid: staging-1
+    existingSecret: ubs-capability-private
+    verificationKeys:
+      - kid: staging-1
+        existingSecret: ubs-capability-public
+        publicKeyKey: public.pem
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 768Mi}
+signer:
+  enabled: true
+  replicas: 1
+  kek:
+    existingSecret: ubs-signer-kek
+  globalKey:
+    enabled: true
+    userId: 'UBS Staging <signing@ubs-stag.jcsmt.com>'
+  resources:
+    requests: {cpu: 150m, memory: 128Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+publisher:
+  enabled: true
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 1Gi}
