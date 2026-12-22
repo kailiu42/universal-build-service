@@ -11,14 +11,15 @@ source="ubs.c ubs.h"
 builddir="$srcdir"
 
 build() {
-    sed "s/@UBS_VERSION@/$pkgver/" "$startdir/ubs.h" > ubs.h
-    "${CC:-cc}" $CPPFLAGS $CFLAGS -I. -fPIC -shared $LDFLAGS \
-        -Wl,-soname,libubs.so.1 -o libubs.so.1 "$startdir/ubs.c"
+    mkdir -p build
+    sed "s/@UBS_VERSION@/$pkgver/" ubs.h > build/ubs.h
+    "${CC:-cc}" $CPPFLAGS $CFLAGS -Ibuild -fPIC -shared $LDFLAGS \
+        -Wl,-soname,libubs.so.1 -o build/libubs.so.1 ubs.c
 }
 
 package() {
-    install -Dm755 libubs.so.1 "$pkgdir/usr/lib/libubs.so.1"
-    install -Dm644 ubs.h "$pkgdir/usr/include/ubs.h"
+    install -Dm755 build/libubs.so.1 "$pkgdir/usr/lib/libubs.so.1"
+    install -Dm644 build/ubs.h "$pkgdir/usr/include/ubs.h"
     install -dm755 "$pkgdir/usr/share/ubs"
     printf '%s\n' "$pkgver" > "$pkgdir/usr/share/ubs/data"
 }
