@@ -6440,6 +6440,7 @@ dependencies = [
  "moka",
  "percent-encoding",
  "quick-xml",
+ "reqwest",
  "roxmltree",
  "serde",
  "serde_json",
