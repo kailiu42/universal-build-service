@@ -6686,6 +6686,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ubs-egress"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
 name = "ubs-filestore"
 version = "0.1.0"
 dependencies = [
@@ -6913,6 +6924,7 @@ dependencies = [
  "tracing",
  "ubs-config",
  "ubs-db",
+ "ubs-egress",
  "ubs-model",
  "ubs-storage-client",
  "ubs-telemetry",
