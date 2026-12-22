@@ -42,6 +42,8 @@ metadata:
     {{- include "ubs.labels" . | nindent 4 }}
 spec:
   type: ClusterIP
+  # A failed application readiness check is itself reportable status.
+  publishNotReadyAddresses: true
   selector:
     {{- include "ubs.selectorLabels" $pod | nindent 4 }}
   ports:
