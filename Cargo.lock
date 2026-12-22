@@ -6910,6 +6910,7 @@ dependencies = [
  "ubs-config",
  "ubs-db",
  "ubs-model",
+ "ubs-sizing",
  "ubs-solv",
  "ubs-storage-client",
  "wiremock",
