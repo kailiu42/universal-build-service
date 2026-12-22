@@ -188,6 +188,10 @@ allowed-closure = ["ubs-model", "ubs-proto", "ubs-storage-client", "ubs-telemetr
 domain = "ubs-worker"
 allowed-dependencies = []
 
+[crates.ubs-kube]
+domain = "ubs-worker"
+allowed-dependencies = []
+
 [crates.ubs-service-runner]
 domain = "ubs-worker"
 allowed-dependencies = [
@@ -195,6 +199,7 @@ allowed-dependencies = [
     "ubs-config",
     "ubs-db",
     "ubs-egress",
+    "ubs-kube",
     "ubs-telemetry",
     "ubs-storage-client",
 ]

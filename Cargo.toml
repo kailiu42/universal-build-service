@@ -22,6 +22,7 @@ ubs-db = { path = "crates/ubs-db" }
 ubs-dispatcher = { path = "crates/ubs-dispatcher" }
 ubs-egress = { path = "crates/ubs-egress" }
 ubs-filestore = { path = "crates/ubs-filestore" }
+ubs-kube = { path = "crates/ubs-kube" }
 ubs-model = { path = "crates/ubs-model" }
 ubs-oidc = { path = "crates/ubs-oidc" }
 ubs-cli = { path = "crates/ubs-cli" }

@@ -17,6 +17,7 @@ metrics.workspace = true
 ubs-config.workspace = true
 ubs-db = { workspace = true, features = ["redis"] }
 ubs-egress.workspace = true
+ubs-kube.workspace = true
 ubs-model.workspace = true
 ubs-storage-client.workspace = true
 ubs-telemetry.workspace = true
