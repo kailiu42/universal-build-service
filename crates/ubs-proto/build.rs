@@ -9,7 +9,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     tonic_prost_build::configure()
         .build_transport(false)
-        .skip_debug([".ubs.worker.v1.AssignJob", ".ubs.worker.v1.LeaseRenewed"])
+        .skip_debug([
+            ".ubs.worker.v1.AssignJob",
+            ".ubs.worker.v1.LeaseRenewed",
+            ".ubs.worker.v1.ResourceTelemetry",
+        ])
         .compile_fds(descriptors)?;
     Ok(())
 }

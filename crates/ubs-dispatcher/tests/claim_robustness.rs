@@ -28,7 +28,10 @@ use ubs_proto::worker::v1::{
 
 async fn ready(worker: &FakeWorker, free_slots: u32) {
     worker
-        .send(Request::Ready(Ready { free_slots }))
+        .send(Request::Ready(Ready {
+            free_slots,
+            free: None,
+        }))
         .await
         .expect("send worker credit");
 }
