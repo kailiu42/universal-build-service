@@ -1,5 +1,5 @@
 # Use release ubs in namespace ubs-staging. See ../../staging/README.md for
-# the site-specific image and OIDC overlay, and Secret provisioning.
+# the site overlay, Keycloak setup, and Secret provisioning.
 global:
   domain: ubs-stag.jcsmt.com
 
@@ -61,8 +61,7 @@ api:
     existingSecret: ubs-api-session
   config:
     oidc:
-      # Override both API and dispatcher with the operator-provisioned issuer.
-      issuer: https://id.example.invalid/realms/ubs-staging
+      issuer: https://sso.ubs-stag.jcsmt.com/realms/ubs-staging
       web_client:
         client_id: ubs-staging-webui
         scopes: [openid, profile, email]
@@ -121,7 +120,7 @@ dispatcher:
   enabled: true
   config:
     oidc:
-      issuer: https://id.example.invalid/realms/ubs-staging
+      issuer: https://sso.ubs-stag.jcsmt.com/realms/ubs-staging
   capability:
     signingKid: staging-1
     existingSecret: ubs-capability-private
