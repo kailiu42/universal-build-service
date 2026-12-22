@@ -25,6 +25,11 @@ normal releases run inside the cluster.
   and dispatcher access to the public HTTPS issuer. The data services do
   not use TLS here. Restrict TCP 5432 to UBS and Keycloak and TCP 6379 to
   UBS; do not expose these Services publicly.
+- `values-staging.yaml` sets `ssl_mode: disable` for this plaintext
+  PostgreSQL only; the chart default remains `verify-full`. Its pools of 6
+  need up to 178 connections during a rollout, within the
+  `max_connections=200` set in `postgresql.yaml`. Recheck that limit when
+  changing replicas, scheduler architectures or pool sizes.
 - The `ubs-staging-deployer` ServiceAccount has namespace permissions to
   manage chart resources, read and write Helm release Secrets, and watch
   workload readiness. For Pods labeled `app.kubernetes.io/name:
@@ -39,6 +44,7 @@ Secret references, issuer and Staging resource budget intact; the deployer
 sets the images. Only grant `ubs-admins` membership to intended UBS
 administrators. Keep `api.trusted_proxies` unset unless you have verified
 proxy addresses and the policy preventing direct access to the API Service.
+Do not override `database.config.database.*` here.
 
 ```yaml
 api:
@@ -133,6 +139,24 @@ kubectl -n ubs-staging apply -f deploy/staging/postgresql.yaml -f deploy/staging
 kubectl -n ubs-staging rollout status statefulset/ubs-postgresql --timeout=5m
 kubectl -n ubs-staging rollout status statefulset/ubs-valkey --timeout=5m
 ```
+
+To raise `max_connections` on an existing environment, use a maintenance
+window because PostgreSQL restarts. Suspend the release CronJob and wait
+for active Jobs, then apply `postgresql.yaml` and check the limit before
+releasing the chart:
+
+```sh
+kubectl -n ubs-staging patch cronjob ubs-staging-deployer \
+  --type merge -p '{"spec":{"suspend":true}}'
+kubectl -n ubs-staging apply -f deploy/staging/postgresql.yaml
+kubectl -n ubs-staging rollout status statefulset/ubs-postgresql --timeout=5m
+kubectl -n ubs-staging exec ubs-postgresql-0 -- sh -c \
+  'PGPASSWORD="$(cat /run/secrets/ubs-database/password)" psql -X -h 127.0.0.1 -U ubs -d ubs -Atc "SHOW max_connections"'
+```
+
+The last command must print `200`. After the chart release succeeds,
+remove any `database.config.database` overrides from `ubs-staging-site`
+and resume the schedule.
 
 An initialized PostgreSQL PVC does not run the bootstrap again. If the
 `keycloak` database does not exist, back up first and connect with
