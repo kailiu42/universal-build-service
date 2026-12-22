@@ -7,17 +7,24 @@ openSUSE:Tools for `worker` and `source-services`). Node.js 24 and pnpm
 12.29.0 are installed inside the asset build stage; no host Node.js, pnpm,
 or prebuilt frontend assets are needed.
 
+Pass `UBS_GIT_COMMIT` as a build argument: it must be the first 12
+lowercase hexadecimal characters of the checkout's `HEAD`. Builds reject
+a missing or malformed value. CI and the kind build script supply it
+automatically; it identifies the commit, not uncommitted edits.
+
 ```sh
-tag=dev-$(git rev-parse --short=12 HEAD)
+revision=$(git rev-parse HEAD)
+git_commit=$(printf '%.12s' "$revision")
+tag=dev-$git_commit
 for target in admin backend publisher api webui service-runner source-services; do
   image=${UBS_IMAGE_REGISTRY:?set image registry (see deploy/helm/ubs/values.yaml)}/ubs-$target:$tag
   docker buildx build --load -f deploy/container/Containerfile \
-    --target "$target" -t "$image" .
+    --build-arg "UBS_GIT_COMMIT=$git_commit" --target "$target" -t "$image" .
   deploy/container/smoke.sh docker "$image" "ubs-$target"
 done
 
 podman build -f deploy/container/Containerfile --target admin \
-  -t "localhost/ubs-admin:$tag" .
+  --build-arg "UBS_GIT_COMMIT=$git_commit" -t "localhost/ubs-admin:$tag" .
 deploy/container/smoke.sh podman "localhost/ubs-admin:$tag" ubs-admin
 ```
 
@@ -26,7 +33,7 @@ publication matrix:
 
 ```sh
 podman build -f deploy/container/Containerfile --target worker \
-  -t "ubs-worker:$tag" .
+  --build-arg "UBS_GIT_COMMIT=$git_commit" -t "ubs-worker:$tag" .
 deploy/container/smoke.sh podman "ubs-worker:$tag" ubs-worker
 ```
 
@@ -51,7 +58,9 @@ deploy/kind/ubs-kind.sh image-smoke "$UBS_IMAGE_REGISTRY/ubs-admin:$tag"
 To build and serve only the Web UI locally:
 
 ```sh
+revision=$(git rev-parse HEAD)
 docker buildx build --load -f deploy/container/Containerfile \
+  --build-arg "UBS_GIT_COMMIT=$(printf '%.12s' "$revision")" \
   --target webui -t ubs-webui:dev .
 bash deploy/container/smoke.sh docker ubs-webui:dev ubs-webui
 docker run --rm -d --name ubs-webui-local \

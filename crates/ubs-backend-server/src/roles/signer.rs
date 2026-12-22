@@ -14,9 +14,9 @@ use ubs_config::{FileSource, LoadOptions, load};
 use ubs_db::pool::{Db, DbOptions};
 use ubs_db::redis::DaemonKind;
 use ubs_signer::{GlobalKeyMode, Signer, SignerAuthLayer};
-use ubs_telemetry::{Health, LogFormat, LogOptions, admin_router, init_logging};
+use ubs_telemetry::{Health, LogFormat, LogOptions, init_logging};
 
-use super::heartbeat;
+use super::{Component, heartbeat, serve_management};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -69,7 +69,7 @@ pub async fn run(args: Args) -> Result<()> {
     })
     .context("load signer configuration")?;
     let _logging = init_logging(&LogOptions {
-        service: "signer",
+        service: Component::Signer.name(),
         format: match config.log.format {
             ConfigLogFormat::Json => LogFormat::Json,
             ConfigLogFormat::Pretty => LogFormat::Pretty,
@@ -118,7 +118,8 @@ pub async fn run(args: Args) -> Result<()> {
         .context("bind signer admin listener")?;
     let health = Health::new();
     let ready = health.component("signing_keys");
-    let router = admin_router(health, Some(ubs_telemetry::install_metrics()?));
+    let component = Component::Signer.status(health);
+    let metrics = ubs_telemetry::install_metrics()?;
     let shutdown = CancellationToken::new();
     let signal = super::shutdown_signal()?;
     let redis = heartbeat::configure(config.redis.as_ref(), DaemonKind::Signer);
@@ -131,11 +132,9 @@ pub async fn run(args: Args) -> Result<()> {
             result.context("serve signing requests")
         },
         async {
-            let result = axum::serve(probes, router)
-                .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-                .await;
+            let result = serve_management(probes, component, metrics, &shutdown).await;
             shutdown.cancel();
-            result.context("serve signer admin listener")
+            result
         },
         async {
             let mut ticks = time::interval(Duration::from_secs(5));

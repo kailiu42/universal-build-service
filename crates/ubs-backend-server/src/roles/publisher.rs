@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sqlx::Connection;
+use tokio::net::TcpListener;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use ubs_config::components::{PublisherConfig, PublisherSettings};
@@ -13,12 +14,9 @@ use ubs_config::{FileSource, LoadOptions, load};
 use ubs_db::pool::{Db, DbOptions};
 use ubs_db::redis::DaemonKind;
 use ubs_publisher::Publisher;
-use ubs_telemetry::{
-    Health, LogFormat, LogOptions, Readiness, admin_router, init_logging, install_metrics,
-    serve_admin,
-};
+use ubs_telemetry::{Health, LogFormat, LogOptions, Readiness, init_logging, install_metrics};
 
-use super::{heartbeat, search};
+use super::{Component, heartbeat, search, serve_management};
 
 // Leave five seconds for claim settlement and another five before Kubernetes SIGKILL.
 const DRAIN: Duration = Duration::from_secs(20);
@@ -61,7 +59,8 @@ pub async fn run(args: Args) -> Result<()> {
     })?;
     let health = Health::new();
     let ready = health.component("publisher");
-    let router = admin_router(health, Some(install_metrics()?));
+    let component = Component::Publisher.status(health);
+    let metrics = install_metrics()?;
     let shutdown = CancellationToken::new();
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -85,14 +84,15 @@ pub async fn run(args: Args) -> Result<()> {
                 result
             },
             async {
-                let result = serve_admin(
-                    config.probes.listen,
-                    router,
-                    stop_admin.clone().cancelled_owned(),
-                )
+                let result = async {
+                    let listener = TcpListener::bind(config.probes.listen)
+                        .await
+                        .context("bind publisher admin listener")?;
+                    serve_management(listener, component, metrics, &stop_admin).await
+                }
                 .await;
                 shutdown.cancel();
-                result.context("serve publisher admin listener")
+                result
             },
             heartbeat::run_role(
                 redis.as_ref(),

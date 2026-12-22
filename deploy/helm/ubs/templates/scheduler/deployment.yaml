@@ -51,9 +51,15 @@ spec:
             {{- with $scheduler.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+            {{- if $.Values.networkPolicy.enabled }}
+            {{- include "ubs.componentStatus.env" $context | nindent 12 }}
+            {{- end }}
           {{- include "ubs.containerSecurity" $context | nindent 10 }}
           ports:
             {{- include "ubs.adminContainerPort" $context | nindent 12 }}
+            {{- if $.Values.networkPolicy.enabled }}
+            {{- include "ubs.componentStatus.containerPort" $context | nindent 12 }}
+            {{- end }}
             {{- if $scheduler.buildinfo.enabled }}
             - name: buildinfo
               containerPort: {{ include "ubs.scheduler.buildinfoPort" $context }}

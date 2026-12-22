@@ -59,6 +59,9 @@ spec:
             - name: grpc
               containerPort: {{ include "ubs.dispatcher.port" $context }}
             {{- include "ubs.adminContainerPort" $context | nindent 12 }}
+            {{- if .Values.networkPolicy.enabled }}
+            {{- include "ubs.componentStatus.containerPort" $context | nindent 12 }}
+            {{- end }}
           {{- include "ubs.containerSecurity" $context | nindent 10 }}
           {{- include "ubs.adminProbes" $context | nindent 10 }}
           {{- include "ubs.volumeMounts" $context | nindent 10 }}
@@ -72,9 +75,14 @@ spec:
               mountPath: {{ include "ubs.dispatcher.tlsDirectory" $context }}
               readOnly: true
             {{- end }}
-          {{- with $dispatcher.extraEnv }}
+          {{- if or $dispatcher.extraEnv .Values.networkPolicy.enabled }}
           env:
+            {{- with $dispatcher.extraEnv }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.networkPolicy.enabled }}
+            {{- include "ubs.componentStatus.env" $context | nindent 12 }}
+            {{- end }}
           {{- end }}
           {{- with $dispatcher.resources }}
           resources:

@@ -118,9 +118,14 @@ image: {{ include "ubs.image" . | quote }}
 imagePullPolicy: {{ default "IfNotPresent" $role.image.pullPolicy }}
 command: [ubs-backend]
 {{- include "ubs.containerSecurity" . | nindent 0 }}
-{{- with $role.extraEnv }}
+{{- if or $role.extraEnv .status }}
 env:
+  {{- with $role.extraEnv }}
   {{- toYaml . | nindent 2 }}
+  {{- end }}
+  {{- if .status }}
+  {{- include "ubs.componentStatus.env" . | nindent 2 }}
+  {{- end }}
 {{- end }}
 {{- with $role.resources }}
 resources:

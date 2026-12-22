@@ -83,12 +83,15 @@ spec:
           imagePullPolicy: {{ $runner.image.pullPolicy | default "IfNotPresent" }}
           command: [/usr/bin/ubs-service-runner]
           args: [run, --config, /etc/ubs-runner/config.json]
+          env:
+            {{- include "ubs.componentStatus.env" $context | nindent 12 }}
           {{- include "ubs.containerSecurity" $context | nindent 10 }}
           ports:
             - name: transfer
               containerPort: 8443
             - name: admin
               containerPort: 8081
+            {{- include "ubs.componentStatus.containerPort" $context | nindent 12 }}
           {{- include "ubs.adminProbes" $context | nindent 10 }}
           volumeMounts:
             - name: config

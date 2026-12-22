@@ -19,12 +19,10 @@ use ubs_model::types::Arch;
 use ubs_scheduler::Scheduler;
 use ubs_source::placement::PgShardCatalog;
 use ubs_storage_client::{ServiceToken, ShardRouter, StorageClient};
-use ubs_telemetry::{
-    Health, LogFormat, LogOptions, Readiness, admin_router, init_logging, install_metrics,
-    serve_admin,
-};
+use ubs_telemetry::{Health, LogFormat, LogOptions, Readiness, init_logging, install_metrics};
 
 use super::heartbeat::{self, DaemonIdentity, StateSource};
+use super::{Component, serve_management};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -80,7 +78,8 @@ pub async fn run(args: Args) -> Result<()> {
     })?;
     let health = Health::new();
     let ready = health.component("scheduler");
-    let router = admin_router(health, Some(install_metrics()?));
+    let component = Component::Scheduler.status(health);
+    let metrics = install_metrics()?;
     let shutdown = CancellationToken::new();
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -134,9 +133,15 @@ pub async fn run(args: Args) -> Result<()> {
             result
         },
         async {
-            let result = serve_admin(listen, router, shutdown.clone().cancelled_owned()).await;
+            let result = async {
+                let listener = TcpListener::bind(listen)
+                    .await
+                    .context("bind scheduler admin listener")?;
+                serve_management(listener, component, metrics, &shutdown).await
+            }
+            .await;
             shutdown.cancel();
-            result.context("serve scheduler admin listener")
+            result
         },
         async {
             tokio::select! {

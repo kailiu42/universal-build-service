@@ -105,11 +105,19 @@ spec:
             - name: http
               containerPort: {{ include "ubs.storagePort" $context }}
             {{- include "ubs.adminContainerPort" $context | nindent 12 }}
+            {{- if $root.Values.networkPolicy.enabled }}
+            {{- include "ubs.componentStatus.containerPort" $context | nindent 12 }}
+            {{- end }}
           {{- include "ubs.adminProbes" $context | nindent 10 }}
           {{- include "ubs.storageVolumeMounts" $context | nindent 10 }}
-          {{- with $role.extraEnv }}
+          {{- if or $role.extraEnv $root.Values.networkPolicy.enabled }}
           env:
+            {{- with $role.extraEnv }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if $root.Values.networkPolicy.enabled }}
+            {{- include "ubs.componentStatus.env" $context | nindent 12 }}
+            {{- end }}
           {{- end }}
           {{- with ($shard.resources | default $role.resources) }}
           resources:
@@ -124,11 +132,19 @@ spec:
           {{- include "ubs.containerSecurity" . | nindent 10 }}
           ports:
             {{- include "ubs.adminContainerPort" . | nindent 12 }}
+            {{- if $root.Values.networkPolicy.enabled }}
+            {{- include "ubs.componentStatus.containerPort" . | nindent 12 }}
+            {{- end }}
           {{- include "ubs.adminProbes" . | nindent 10 }}
           {{- include "ubs.storageVolumeMounts" . | nindent 10 }}
-          {{- with $root.Values.publisher.extraEnv }}
+          {{- if or $root.Values.publisher.extraEnv $root.Values.networkPolicy.enabled }}
           env:
+            {{- with $root.Values.publisher.extraEnv }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if $root.Values.networkPolicy.enabled }}
+            {{- include "ubs.componentStatus.env" . | nindent 12 }}
+            {{- end }}
           {{- end }}
           {{- with $root.Values.publisher.resources }}
           resources:
