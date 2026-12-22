@@ -6,6 +6,7 @@ use sqlx::PgPool;
 use ubs_db::build::jobs::BuildJobState;
 use ubs_db::publish::PublishState;
 use ubs_db::sign::SignTaskState;
+use ubs_db::source::scm::ScmState;
 use ubs_db::testing::TestDb;
 use ubs_db::transitions::StateMachine;
 use ubs_model::types::TransferState;
@@ -23,6 +24,7 @@ async fn state_sets_match_the_live_postgres_check_constraints() {
     check_states::<SignTaskState>(pool).await;
     check_states::<PublishState>(pool).await;
     check_states::<TransferState>(pool).await;
+    check_states::<ScmState>(pool).await;
     db.close().await;
 }
 
