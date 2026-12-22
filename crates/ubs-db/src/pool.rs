@@ -5,9 +5,28 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::{fmt, io};
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode, PgTransaction};
 use sqlx::{Connection, PgConnection, PgPool};
 use ubs_config::sections::{DatabaseConfig, DatabaseSslMode};
+
+/// Commits successful work or awaits rollback before returning the original error.
+pub(crate) async fn finish<T, E: From<sqlx::Error>>(
+    tx: PgTransaction<'_>,
+    result: Result<T, E>,
+) -> Result<T, E> {
+    match result {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            if let Err(rollback_error) = tx.rollback().await {
+                tracing::warn!(%rollback_error, "failed to roll back PostgreSQL transaction");
+            }
+            Err(error)
+        }
+    }
+}
 
 /// Connection policy whose PostgreSQL URL and password are intentionally not printable.
 #[derive(Clone)]
