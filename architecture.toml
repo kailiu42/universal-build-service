@@ -106,6 +106,7 @@ allowed-dependencies = [
     "ubs-db",
     "ubs-solv",
     "ubs-buildrecipe",
+    "ubs-sizing",
     "ubs-storage-client",
 ]
 
@@ -118,12 +119,18 @@ allowed-dependencies = [
     "ubs-db",
     "ubs-oidc",
     "ubs-proto",
+    "ubs-sizing",
     "ubs-storage-client",
 ]
 
 [crates.ubs-dispatcher.verification]
 level = "required"
 modules = ["src/lease", "src/matching"]
+
+[crates.ubs-sizing]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-model"]
+verification = { level = "required", modules = ["src/bounds", "src/fit", "src/jobs", "src/retry", "src/packing"] }
 
 [crates.ubs-signer]
 domain = "ubs-backend-core"

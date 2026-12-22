@@ -31,6 +31,7 @@ ubs-repostore = { path = "crates/ubs-repostore" }
 ubs-scheduler = { path = "crates/ubs-scheduler" }
 ubs-service-runner = { path = "crates/ubs-service-runner" }
 ubs-signer = { path = "crates/ubs-signer" }
+ubs-sizing = { path = "crates/ubs-sizing" }
 ubs-solv = { path = "crates/ubs-solv" }
 ubs-solv-sys = { path = "crates/ubs-solv-sys" }
 ubs-source = { path = "crates/ubs-source" }
