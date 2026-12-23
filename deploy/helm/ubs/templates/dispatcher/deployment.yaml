@@ -2,6 +2,7 @@
 {{- $context := dict "root" . "component" "dispatcher" "imageName" "backend" "dependencies" (list "database" "redis") -}}
 {{- $_ := set $context "configData" (include "ubs.dispatcher.configData" $context) -}}
 {{- $dispatcher := .Values.dispatcher -}}
+{{- $status := include "ubs.componentStatus.enabled" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -59,7 +60,7 @@ spec:
             - name: grpc
               containerPort: {{ include "ubs.dispatcher.port" $context }}
             {{- include "ubs.adminContainerPort" $context | nindent 12 }}
-            {{- if .Values.networkPolicy.enabled }}
+            {{- if $status }}
             {{- include "ubs.componentStatus.containerPort" $context | nindent 12 }}
             {{- end }}
           {{- include "ubs.containerSecurity" $context | nindent 10 }}
@@ -75,12 +76,12 @@ spec:
               mountPath: {{ include "ubs.dispatcher.tlsDirectory" $context }}
               readOnly: true
             {{- end }}
-          {{- if or $dispatcher.extraEnv .Values.networkPolicy.enabled }}
+          {{- if or $dispatcher.extraEnv $status }}
           env:
             {{- with $dispatcher.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-            {{- if .Values.networkPolicy.enabled }}
+            {{- if $status }}
             {{- include "ubs.componentStatus.env" $context | nindent 12 }}
             {{- end }}
           {{- end }}
