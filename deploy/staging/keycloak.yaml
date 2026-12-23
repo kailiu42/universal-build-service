@@ -142,6 +142,19 @@ data:
           "optionalClientScopes": []
         },
         {
+          "clientId": "ubs-staging-seed",
+          "protocol": "openid-connect",
+          "enabled": true,
+          "publicClient": false,
+          "secret": "${UBS_SEED_SECRET}",
+          "standardFlowEnabled": false,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": true,
+          "defaultClientScopes": ["basic", "profile", "ubs-token"],
+          "optionalClientScopes": []
+        },
+        {
           "clientId": "ubs-worker-staging-primary",
           "protocol": "openid-connect",
           "enabled": true,
@@ -181,6 +194,12 @@ data:
             { "type": "password", "value": "${UBS_STAGING_ALICE_PASSWORD}", "temporary": false }
           ],
           "groups": ["/ubs-users"]
+        },
+        {
+          "username": "service-account-ubs-staging-seed",
+          "enabled": true,
+          "serviceAccountClientId": "ubs-staging-seed",
+          "groups": ["/ubs-admins"]
         },
         {
           "username": "service-account-ubs-worker-staging-primary",
@@ -283,6 +302,11 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: ubs-staging-worker-oidc
+                  key: client-secret
+            - name: UBS_SEED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ubs-staging-seed-oidc
                   key: client-secret
             - name: UBS_STAGING_ADMIN_PASSWORD
               valueFrom:

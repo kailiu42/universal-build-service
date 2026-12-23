@@ -126,6 +126,14 @@ data:
     helm upgrade --install ubs "$chart" --namespace "$namespace" \
       -f "$chart/values-staging.yaml" -f "$site_values" "${image_args[@]}" \
       --wait --timeout 10m
+
+    seed=deploy/staging/seed/seed.sh
+    [[ -r "$seed" ]] || fail "Deployed $selected, but it does not contain $seed."
+    bash "$seed" || {
+      status=$?
+      printf 'Staging seed failed after deployment of %s (exit %s).\n' "$selected" "$status" >&2
+      exit "$status"
+    }
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -183,6 +191,9 @@ spec:
                 - name: site
                   mountPath: /etc/ubs-site
                   readOnly: true
+                - name: seed-oidc
+                  mountPath: /etc/ubs-seed-oidc
+                  readOnly: true
                 - name: home
                   mountPath: /home/deployer
                 - name: work
@@ -203,4 +214,13 @@ spec:
             - name: home
               emptyDir: {}
             - name: work
-              emptyDir: {}
+              emptyDir:
+                sizeLimit: 2Gi
+            - name: seed-oidc
+              secret:
+                secretName: ubs-staging-seed-oidc
+                optional: true
+                defaultMode: 0440
+                items:
+                  - key: client-secret
+                    path: client-secret
