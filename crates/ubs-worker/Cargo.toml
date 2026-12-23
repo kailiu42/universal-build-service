@@ -18,6 +18,7 @@ ubs-model.workspace = true
 ubs-proto.workspace = true
 ubs-storage-client.workspace = true
 ubs-telemetry.workspace = true
+regex.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 rustix = { workspace = true, features = ["thread"] }
 schemars.workspace = true
