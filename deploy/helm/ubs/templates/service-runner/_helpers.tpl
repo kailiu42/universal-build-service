@@ -242,8 +242,8 @@ namespaceSelector:
 podSelector:
   matchLabels:
     {{- include "ubs.serviceRunner.jobLabels" .root | nindent 4 }}
-    {{- if .download }}
-    ubs.io/network: download
+    {{- with .network }}
+    ubs.io/network: {{ . | quote }}
     {{- end }}
 {{- end -}}
 
@@ -278,4 +278,10 @@ spec:
       port: {{ .port }}
       targetPort: {{ .port }}
       protocol: TCP
+    {{- with .scmPort }}
+    - name: scm
+      port: {{ . }}
+      targetPort: {{ . }}
+      protocol: TCP
+    {{- end }}
 {{- end -}}

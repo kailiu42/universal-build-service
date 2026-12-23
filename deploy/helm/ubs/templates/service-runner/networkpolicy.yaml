@@ -83,24 +83,30 @@ spec:
 {{- range $runner.proxy.allowedOrigins }}
   {{- $ports = append $ports (int (include "ubs.serviceRunner.originPort" .)) }}
 {{- end }}
+{{- $listeners := list (dict "network" "download" "port" 8444) }}
+{{- if $layer.enabled }}
+  {{- $listeners = append $listeners (dict "network" "scm" "port" 8446) }}
+{{- end }}
+{{- range $listeners }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: download-proxy
+  name: {{ .network }}-proxy
   namespace: {{ $sandbox | quote }}
 spec:
   podSelector:
     matchLabels:
-      {{- include "ubs.serviceRunner.jobLabels" . | nindent 6 }}
-      ubs.io/network: download
+      {{- include "ubs.serviceRunner.jobLabels" $ | nindent 6 }}
+      ubs.io/network: {{ .network | quote }}
   policyTypes: [Egress]
   egress:
     - to:
         - {{ include "ubs.serviceRunner.trustedPeer" $proxy | indent 10 | trim }}
       ports:
         - protocol: TCP
-          port: 8444
+          port: {{ .port }}
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -113,11 +119,13 @@ spec:
       {{- include "ubs.selectorLabels" $proxy | nindent 6 }}
   policyTypes: [Ingress, Egress]
   ingress:
+    {{- range $listeners }}
     - from:
-        - {{ include "ubs.serviceRunner.sandboxPeer" (merge (dict "download" true) $proxy) | indent 10 | trim }}
+        - {{ include "ubs.serviceRunner.sandboxPeer" (merge (dict "network" .network) $proxy) | indent 10 | trim }}
       ports:
         - protocol: TCP
-          port: 8444
+          port: {{ .port }}
+    {{- end }}
     {{- if $layer.enabled }}
     - from:
         - {{ include "ubs.serviceRunner.trustedPeer" $controller | indent 10 | trim }}

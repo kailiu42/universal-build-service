@@ -62,8 +62,9 @@ COPY --exclude=webui . .
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
     cargo build --release --locked -p ubs-service-runner \
+      --bin ubs-service-runner --bin ubs-source-service --bin ubs-layer-fetch --bin ubs-scm-bridge \
     && install -Dm755 -t /out target/release/ubs-service-runner target/release/ubs-source-service \
-       target/release/ubs-layer-fetch
+       target/release/ubs-layer-fetch target/release/ubs-scm-bridge
 
 FROM builder AS binaries
 ARG TARGETARCH
@@ -117,11 +118,12 @@ RUN zypper --non-interactive --installroot /target install --no-recommends creat
 FROM bci-base AS source-services-rootfs
 COPY --from=micro / /target/
 COPY --from=builder /builder-glibc-version /builder-glibc-version
-COPY deploy/container/source-services/install.sh deploy/container/source-services/rpms.tsv /pins/
+COPY deploy/container/source-services/install.sh deploy/container/source-services/repositories.tsv \
+     deploy/container/source-services/rpms.tsv /pins/
 COPY deploy/container/source-services/curlrc /target/etc/ubs/source-services/.curlrc
 COPY LICENSE /target/usr/share/licenses/ubs/source-services/Apache-2.0.txt
 COPY NOTICE /target/usr/share/licenses/ubs/source-services/NOTICE
-RUN /bin/bash /pins/install.sh /pins/rpms.tsv \
+RUN /bin/bash /pins/install.sh /pins/rpms.tsv /pins/repositories.tsv \
     && test "$(cat /builder-glibc-version)" = "$(rpm --root /target -q --qf '%{VERSION}\n' glibc)"
 
 FROM scratch AS runtime
@@ -162,7 +164,7 @@ FROM runtime AS source-services
 LABEL org.opencontainers.image.licenses="Apache-2.0 AND GPL-2.0-only AND MIT"
 ENV CURL_HOME=/etc/ubs/source-services
 COPY --from=source-services-rootfs /target/ /
-COPY --from=service-runner-binary /out/ubs-source-service /out/ubs-layer-fetch /usr/bin/
+COPY --from=service-runner-binary /out/ubs-source-service /out/ubs-layer-fetch /out/ubs-scm-bridge /usr/bin/
 
 FROM bci-base AS worker
 LABEL org.opencontainers.image.licenses="GPL-3.0-only"
