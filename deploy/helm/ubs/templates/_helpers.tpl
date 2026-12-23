@@ -19,6 +19,7 @@
 
 {{- define "ubs.componentName" -}}
 {{- if eq .component "serviceRunner" -}}service-runner
+{{- else if eq .component "podWorker" -}}pod-worker
 {{- else -}}{{ .component }}
 {{- end -}}
 {{- end -}}

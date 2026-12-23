@@ -10,6 +10,8 @@ engine=$1 image=$2 target=$3
 command=("$target")
 if [[ $target == ubs-publisher ]]; then
   command=(ubs-backend publisher)
+elif [[ $target == ubs-pod-worker ]]; then
+  command=(ubs-worker)
 fi
 binary=${command[0]}
 reference=${image%%@*}
@@ -53,13 +55,20 @@ if [[ $target == ubs-source-services ]]; then
   fi
   exec bash "${BASH_SOURCE[0]%/*}/source-services/smoke.sh" "$engine" "$image"
 fi
-if [[ $entrypoint != "[\"/usr/bin/$binary\"]" ]]; then
-  printf 'Expected entrypoint /usr/bin/%s, got %s\n' "$binary" "$entrypoint" >&2
+binary_dir=/usr/bin
+if [[ $target == ubs-pod-worker ]]; then
+  binary_dir=/usr/local/bin
+fi
+if [[ $entrypoint != "[\"$binary_dir/$binary\"]" ]]; then
+  printf 'Expected entrypoint %s/%s, got %s\n' "$binary_dir" "$binary" "$entrypoint" >&2
   exit 1
 fi
 run=("$engine" run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges --network=none)
 if [[ $target == ubs-publisher ]]; then
   "${run[@]}" --entrypoint /usr/bin/createrepo_c "$image" --version
+elif [[ $target == ubs-pod-worker ]]; then
+  "${run[@]}" --entrypoint /bin/sh "$image" -ec \
+    'test -x /usr/lib/build/build && command -v unshare'
 fi
 help_text=$("${run[@]}" "$image" "${command[@]:1}" --help)
 printf '%s\n' "$help_text"

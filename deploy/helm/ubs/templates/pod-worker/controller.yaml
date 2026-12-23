@@ -1,0 +1,150 @@
+{{- if .Values.podWorker.enabled -}}
+{{- $worker := .Values.podWorker -}}
+{{- $ctx := dict "root" . "component" "podWorker" -}}
+{{- $_ := set $ctx "configData" (include "ubs.podWorker.config" $ctx) -}}
+{{- $name := include "ubs.componentFullname" $ctx -}}
+{{ include "ubs.configMap" $ctx }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ubs.labels" $ctx | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $worker.workspace.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $worker.workspace.size | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ubs.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1
+  # Do not run competing controllers with the same stable worker identity.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ubs.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ubs.selectorLabels" $ctx | nindent 8 }}
+      annotations:
+        {{- include "ubs.podAnnotations" $ctx | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: {{ $worker.terminationGracePeriodSeconds }}
+      nodeSelector:
+        {{- toYaml (mergeOverwrite (dict) ($worker.nodeSelector | default dict) (dict "kubernetes.io/os" "linux")) | nindent 8 }}
+      {{- with $worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: controller
+          image: {{ include "ubs.image" $ctx | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/ubs-worker"]
+          args: ["run", "--config", "/etc/ubs/pod-worker.yaml"]
+          {{- include "ubs.containerSecurity" $ctx | nindent 10 }}
+          ports:
+            {{- include "ubs.adminContainerPort" $ctx | nindent 12 }}
+          {{- include "ubs.adminProbes" $ctx | nindent 10 }}
+          {{- with $worker.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ubs/pod-worker.yaml
+              subPath: pod-worker.yaml
+              readOnly: true
+            - name: kube-api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: oidc
+              mountPath: /etc/ubs/secrets/oidc
+              readOnly: true
+            - name: workspace
+              mountPath: /var/lib/ubs-worker
+            {{- if $worker.gatewayMtls.existingSecret }}
+            - name: gateway-mtls
+              mountPath: /etc/ubs/secrets/gateway
+              readOnly: true
+            {{- end }}
+            {{- if .Values.global.trustedCA }}
+            - name: trusted-ca
+              mountPath: /etc/ubs/ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "ubs.configName" $ctx }}
+        - name: kube-api
+          projected:
+            defaultMode: 256 # 0400
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: oidc
+          secret:
+            secretName: {{ $worker.oidc.existingSecret | quote }}
+            defaultMode: 384 # 0600
+            items:
+              - key: {{ $worker.oidc.key | quote }}
+                path: client-secret
+        - name: workspace
+          persistentVolumeClaim:
+            claimName: {{ $name }}
+        {{- if $worker.gatewayMtls.existingSecret }}
+        - name: gateway-mtls
+          secret:
+            secretName: {{ $worker.gatewayMtls.existingSecret | quote }}
+            defaultMode: 384 # 0600
+            items:
+              - key: {{ $worker.gatewayMtls.certKey | quote }}
+                path: tls.crt
+              - key: {{ $worker.gatewayMtls.keyKey | quote }}
+                path: tls.key
+        {{- end }}
+        {{- if .Values.global.trustedCA }}
+        - name: trusted-ca
+          configMap:
+            name: {{ .Values.global.trustedCA | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+{{- end }}
