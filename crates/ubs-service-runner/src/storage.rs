@@ -9,6 +9,7 @@ use reqwest::Response;
 use serde_json::Value;
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;
+use ubs_db::egress::{self, EgressEntry};
 use ubs_db::lease::Claim;
 use ubs_db::pool::Db;
 use ubs_db::source::projects::{PgProjects, ProjectRepository};
@@ -151,6 +152,19 @@ impl Storage {
 
     pub(crate) fn scm_queue(&self) -> PgScmQueue {
         PgScmQueue::new(&self.0.db)
+    }
+
+    pub(crate) async fn egress_origins(&self) -> Result<Vec<EgressEntry>, LayerSourceError> {
+        let mut conn = self
+            .0
+            .db
+            .pool()
+            .acquire()
+            .await
+            .map_err(|_| LayerSourceError::Unavailable)?;
+        egress::list(&mut conn)
+            .await
+            .map_err(|_| LayerSourceError::Unavailable)
     }
 
     pub(crate) async fn claim_layer(
