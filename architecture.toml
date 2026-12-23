@@ -181,8 +181,17 @@ allowed-dependencies = [
 
 [crates.ubs-worker]
 domain = "ubs-worker"
-allowed-dependencies = ["ubs-proto", "ubs-model", "ubs-telemetry", "ubs-storage-client", "ubs-buildrecipe"]
-allowed-closure = ["ubs-model", "ubs-proto", "ubs-storage-client", "ubs-telemetry", "ubs-buildrecipe"]
+allowed-dependencies = ["ubs-proto", "ubs-model", "ubs-telemetry", "ubs-storage-client", "ubs-buildrecipe", "ubs-builder"]
+allowed-closure = ["ubs-model", "ubs-proto", "ubs-storage-client", "ubs-telemetry", "ubs-buildrecipe", "ubs-builder"]
+
+[crates.ubs-builder]
+domain = "ubs-worker"
+allowed-dependencies = ["ubs-model", "ubs-proto"]
+
+[crates.ubs-builder.verification]
+level = "required"
+modules = ["src/core"]
+fuzz-targets = ["archive"]
 
 [crates.ubs-egress]
 domain = "ubs-worker"

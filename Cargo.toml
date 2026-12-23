@@ -15,6 +15,7 @@ ubs-admin = { path = "crates/ubs-admin" }
 ubs-api = { path = "crates/ubs-api" }
 ubs-backend = { path = "crates/ubs-backend" }
 ubs-backend-server = { path = "crates/ubs-backend-server" }
+ubs-builder = { path = "crates/ubs-builder" }
 ubs-buildrecipe = { path = "crates/ubs-buildrecipe" }
 ubs-qa = { path = "crates/ubs-qa" }
 ubs-config = { path = "crates/ubs-config" }

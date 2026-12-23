@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Offline build planning, host-side result verification and isolated execution.
+
+pub mod core;
+pub mod driver;
+#[cfg(target_os = "linux")]
+pub mod runtime;
