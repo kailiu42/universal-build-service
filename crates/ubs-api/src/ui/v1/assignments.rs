@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use ubs_backend::source::render_package_meta;
 use ubs_db::source::meta::{FlagSpec, GroupSpec, PersonSpec};
 use ubs_model::types::{
     Arch, FlagKind, FlagState, GroupTitle, LocalRole, Login, PackageName, ProjectName, RepoName,
@@ -274,7 +275,7 @@ impl Owner {
                 let subject = state.authz.subject(principal).await?;
                 state.authz.package(&subject, project, package).await?;
                 let spec = state.sources.package_meta(project, package).await?;
-                let xml = render::package(project, package, &spec)?;
+                let xml = render_package_meta(project, package, &spec)?;
                 (spec, xml)
             };
             let c = spec.children;
