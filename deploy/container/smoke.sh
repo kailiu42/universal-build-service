@@ -39,9 +39,6 @@ case "$target" in
   ubs-source-services)
     expected_license='Apache-2.0 AND GPL-2.0-only AND MIT' ;;
 esac
-if [[ $target == ubs-source-services ]]; then
-  expected_license='GPL-2.0-or-later AND MIT'
-fi
 if [[ $license != "$expected_license" ]]; then
   printf 'Expected OCI license %s, got %s\n' "$expected_license" "$license" >&2
   exit 1
