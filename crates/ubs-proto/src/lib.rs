@@ -1,10 +1,11 @@
 //! Domain: `ubs-backend-core`.
 //!
-//! Owns the versioned `ubs.worker.v1` protobuf contract, generated Rust bindings,
-//! and job capability token contract shared by the backend and worker.
+//! Owns the versioned `ubs.worker.v1` and private `ubs.builder.v1` protobuf
+//! contracts, generated bindings, and job capability token contract.
 //!
 //! RFC-0001 §§4, 8; UBS-7.
 
+pub mod builder;
 pub mod capability;
 pub mod dataplane;
 
