@@ -17,6 +17,19 @@ use ubs_model::types::{PackageName, ProjectName, Rev};
 
 use super::{MetaUpdate, SourceServiceError};
 
+/// Renders canonical OBS Package `_meta` XML from normalized metadata.
+///
+/// # Errors
+///
+/// Returns an internal source service error if the metadata cannot be serialized.
+pub fn render_package_meta(
+    project: &ProjectName,
+    package: &PackageName,
+    spec: &PackageMetaSpec,
+) -> Result<String, SourceServiceError> {
+    ubs_source::package_meta::render(project, package, spec).map_err(SourceServiceError::internal)
+}
+
 pub(super) async fn project(
     conn: &mut PgConnection,
     name: &ProjectName,
