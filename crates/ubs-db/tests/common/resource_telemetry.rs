@@ -1,6 +1,7 @@
 use time::{Duration, OffsetDateTime};
 use ubs_db::build::jobs::{
-    BuildJobRepository, CommitStatus, JobAttempt, JobLease, MatchCursor, NewBuildJob, PgBuildJobs,
+    BuildJobRepository, CommitStatus, JobAttempt, JobLease, MatchCursor, NewBuildJob,
+    PgBuildJobQueue, PgBuildJobs,
 };
 use ubs_db::build::workers::{PgWorkers, WorkerHello, WorkerRepository};
 use ubs_db::build::{BuildError, SchedulerEpoch, Target, telemetry};
@@ -10,10 +11,8 @@ use ubs_model::types::{
     ResourceTelemetry, ResourceVector, SizingDecision, SizingMode,
 };
 
-use super::{
-    DEADLINE, Fixture, JOB_META_MD5, LEASE, SRCMD5, run_with_paused_queue_cleanup, selector,
-    undispatched,
-};
+use super::paused_runtime::run_with_paused_queue_cleanup;
+use super::{DEADLINE, Fixture, JOB_META_MD5, LEASE, SRCMD5, selector, undispatched};
 
 fn grant() -> GrantRecord {
     let actual = ResourceGrant {
@@ -563,8 +562,8 @@ async fn rejected_out_of_page_price_releases_row_before_next_claim() {
     let fixture = Fixture::start().await;
     let id = fixture.schedule("out-of-page", false).await;
     let (paused_runtime, rejected) =
-        run_with_paused_queue_cleanup(&fixture.test, move |queue| async move {
-            queue
+        run_with_paused_queue_cleanup(&fixture.test, move |db| async move {
+            PgBuildJobQueue::new(&db)
                 .claim_priced(
                     &selector("rejected"),
                     LEASE,
