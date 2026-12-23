@@ -345,6 +345,13 @@ fn closure_handles_cycles_in_the_policy_graph() -> Result<()> {
     rule(&mut architecture, "ubs-proto")?
         .allowed_dependencies
         .insert("ubs-storage-client".into());
+    // Allow the artificial edge in every closure that reaches the cycle.
+    // The production guest policy still excludes the storage client.
+    rule(&mut architecture, "ubs-guest-agent")?
+        .allowed_closure
+        .as_mut()
+        .context("guest fixture has no allowed-closure")?
+        .insert("ubs-storage-client".into());
 
     let violations = validate(&architecture, &workspace);
     assert!(violations.is_empty(), "{violations:#?}");
