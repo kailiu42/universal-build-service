@@ -6679,6 +6679,7 @@ dependencies = [
  "ubs-model",
  "ubs-oidc",
  "ubs-proto",
+ "ubs-sizing",
  "ubs-storage-client",
  "url",
  "uuid",

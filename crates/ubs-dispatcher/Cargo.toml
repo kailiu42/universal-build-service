@@ -20,6 +20,7 @@ ubs-db = { workspace = true, features = ["redis"] }
 ubs-model.workspace = true
 ubs-oidc.workspace = true
 ubs-proto.workspace = true
+ubs-sizing.workspace = true
 ubs-storage-client.workspace = true
 rustls.workspace = true
 serde.workspace = true

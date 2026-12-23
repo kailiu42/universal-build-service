@@ -11,7 +11,7 @@ use thiserror::Error;
 use ubs_model::service::ServiceMark;
 use ubs_model::types::{
     BuildOutcome, FileName, LeaseId, Login, Md5, MultibuildName, PackageName, ProjectName,
-    RepoName, Rev, Sha256, SrcMd5, VRev,
+    RepoName, ResourceTelemetry, Rev, Sha256, SrcMd5, VRev,
 };
 use ubs_proto::dataplane::MAX_RESULT_NAME_BYTES;
 use url::Url;
@@ -248,6 +248,9 @@ pub struct CommitRequest {
     pub outcome: BuildOutcome,
     /// Complete manifest of staged results, including the uploaded log.
     pub files: Vec<CommitFile>,
+    /// Observations for the first accepted submission; not part of the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<ResourceTelemetry>,
 }
 
 /// The result of checking and accepting a commit. Fencing and conflicts are HTTP errors.

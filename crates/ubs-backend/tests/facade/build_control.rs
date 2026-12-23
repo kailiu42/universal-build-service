@@ -4,6 +4,7 @@ use std::pin::pin;
 use anyhow::{Context, Result};
 use serde_json::json;
 use ubs_backend::{BuildControl, BuildControlQuery, ResultQuery};
+use ubs_db::build::ReaperEpoch;
 use ubs_db::build::jobs::{BuildJobState, JobLease};
 use ubs_db::build::meta::{
     BuildMeta, BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5,
@@ -16,7 +17,7 @@ use ubs_db::events::EventConsumer;
 use ubs_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
 use ubs_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus, notify};
 use ubs_model::events::{AbortMode, Event, EventPayload, RepoAbortV1, RepoRebuildV1, RepoWipeV1};
-use ubs_model::types::{PackageCode, RepoStateCode};
+use ubs_model::types::{PackageCode, RepoStateCode, WaitReason};
 use ubs_model::xml::result::{
     BuildRepoStatus, BuildStatus, RepositoryResult, ResultEntry, ResultList,
 };
@@ -497,11 +498,31 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
     let xml = result_xml(result)?;
     assert!(xml.contains(r#" dirty="true""#), "{xml}");
 
+    let reaper = LeaderElector::new(fixture.db.db())
+        .acquire(ReaperEpoch::ELECTION_NAME, "build-facade-test")
+        .await?
+        .context("fixture reaper leadership")?;
+    let fence = ReaperEpoch {
+        epoch: reaper.epoch(),
+    };
+    PgBuildJobQueue::new(fixture.db.db())
+        .refresh_wait_reasons(&fence, None, 1, |_| Some(WaitReason::Isolation))
+        .await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(
+        package_status(&result, PACKAGE)?,
+        (
+            PackageCode::Scheduled,
+            &["no worker meets the isolation policy".to_owned()][..]
+        )
+    );
+    drop(reaper);
+
     let lease = claim(&fixture).await?;
     let result = status(&fixture, &query).await?;
     assert_eq!(
-        package_status(&result, PACKAGE)?.0,
-        PackageCode::Dispatching
+        package_status(&result, PACKAGE)?,
+        (PackageCode::Dispatching, &[][..])
     );
     let mut tx = pool.begin().await?;
     PgBuildJobs.mark_started(&mut tx, lease).await?;

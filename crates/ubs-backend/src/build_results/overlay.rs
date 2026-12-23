@@ -5,7 +5,7 @@ use ubs_db::build::jobs::BuildJobState;
 use ubs_db::build::prpa_state::{PackageStatus, PgPrpaState, PrpaStateRepository};
 use ubs_db::build::scheduling::TargetJob;
 use ubs_db::publish::{PgPublishedRepos, PublishInputs, PublishState, PublishedRepoRepository};
-use ubs_model::types::{Arch, PackageCode, RepoStateCode};
+use ubs_model::types::{Arch, PackageCode, RepoStateCode, WaitReason};
 use ubs_model::xml::result::RepositoryResult;
 
 use crate::{BackendError, build_targets};
@@ -15,6 +15,18 @@ pub(super) fn job(status: &mut PackageStatus, job: &TargetJob) {
         return;
     }
     match job.state {
+        BuildJobState::Scheduled => {
+            if let Some(reason) = job.wait_reason {
+                let detail = match reason {
+                    WaitReason::NoWorker => "no worker available for this architecture",
+                    WaitReason::Isolation => "no worker meets the isolation policy",
+                    WaitReason::WorkerPool => "no worker available in the required pool",
+                    WaitReason::Capabilities => "no worker provides the required capabilities",
+                    WaitReason::Combined => "no worker meets all policy requirements",
+                };
+                status.details = Some(detail.to_owned());
+            }
+        }
         BuildJobState::Dispatched => status.code = PackageCode::Dispatching,
         BuildJobState::Building => {
             status.code = PackageCode::Building;
@@ -28,7 +40,7 @@ pub(super) fn job(status: &mut PackageStatus, job: &TargetJob) {
             status.code = PackageCode::Finished;
             status.details = job.result.as_ref().map(ToString::to_string);
         }
-        BuildJobState::Scheduled | BuildJobState::Cancelled | BuildJobState::Failed => {}
+        BuildJobState::Cancelled | BuildJobState::Failed => {}
     }
 }
 
