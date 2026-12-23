@@ -6992,6 +6992,7 @@ dependencies = [
 name = "ubs-solv"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "proptest",
  "serde",
  "serde_json",
