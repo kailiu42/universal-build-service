@@ -6,6 +6,7 @@ After=network-online.target
 [Service]
 Type=exec
 User=root
+Delegate=yes
 StateDirectory=ubs-worker-%i
 CacheDirectory=ubs-worker-%i
 ExecStartPre=/usr/bin/ubs-worker config validate --config /etc/ubs/worker-%i.yaml
