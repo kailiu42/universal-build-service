@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ubs_model::service::ServiceMark;
 use ubs_model::types::{
-    BuildOutcome, FileName, LeaseId, Login, Md5, MultibuildName, PackageName, ProjectName,
-    RepoName, ResourceTelemetry, Rev, Sha256, SrcMd5, VRev,
+    BuildOutcome, FailureResolution, FileName, LeaseId, Login, Md5, MultibuildName, PackageName,
+    ProjectName, RepoName, ResourceTelemetry, Rev, Sha256, SrcMd5, VRev,
 };
 use ubs_proto::dataplane::MAX_RESULT_NAME_BYTES;
 use url::Url;
@@ -252,6 +252,9 @@ pub struct CommitRequest {
     /// Observations for the first accepted submission; not part of the manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<ResourceTelemetry>,
+    /// Advisory failure decision for settlement; not part of the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<FailureResolution>,
 }
 
 /// The result of checking and accepting a commit. Fencing and conflicts are HTTP errors.
@@ -261,6 +264,8 @@ pub struct CommitRequest {
 pub enum CommitResponse {
     /// The service accepted the result for this attempt.
     Accepted,
+    /// The service settled this failed attempt and requeued the job.
+    Requeued,
     /// The same result was previously accepted.
     AlreadyCommitted,
     /// No result was accepted because some staged files did not match the manifest.

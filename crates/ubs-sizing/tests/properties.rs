@@ -1,9 +1,9 @@
 use proptest::prelude::*;
 use ubs_model::types::{
     BuildOutcome, EffectivePolicy, ExecutionClass, FailureClass, ProfileSample, ResourceGrant,
-    ResourceVector,
+    ResourceVector, RetryState,
 };
-use ubs_sizing::{RetryInput, RetryState, SizingParams, fit, packing_score, retry};
+use ubs_sizing::{RetryDimensions, RetryInput, SizingParams, fit, packing_score, retry};
 
 fn vector() -> impl Strategy<Value = ResourceVector> {
     let dim = || prop_oneof![Just(0), Just(1), Just(u64::MAX), any::<u64>()];
@@ -103,7 +103,8 @@ proptest! {
         let params = SizingParams::default();
         for failure in failures {
             let input = RetryInput { previous: grant, failure, policy: &policy,
-                worker_capacity: capacity, state, attempt: count + 1, max_attempts: i32::MAX };
+                worker_capacity: capacity, dimensions: RetryDimensions::ALL,
+                state, attempt: count + 1, max_attempts: i32::MAX };
             let result = retry(input, &params);
             prop_assert_eq!(result, retry(input, &params));
             let Ok(result) = result else { continue };
