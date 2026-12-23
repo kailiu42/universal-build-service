@@ -4,6 +4,7 @@
 //!
 //! RFC-0001 §4; UBS-3.
 
+pub mod egress;
 pub mod events;
 pub mod scm;
 pub mod search;
