@@ -17,6 +17,7 @@ use ubs_proto::dataplane::MAX_RESULT_NAME_BYTES;
 use url::Url;
 
 pub mod collaboration;
+pub mod layers;
 pub mod services;
 pub mod transfer;
 

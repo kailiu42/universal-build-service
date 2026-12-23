@@ -13,7 +13,6 @@ testing = [
     "ubs-source/testing",
     "ubs-storage-client/grpc-server",
     "dep:axum",
-    "dep:serde",
     "dep:tempfile",
     "dep:tokio-stream",
     "tokio/io-util",
@@ -33,7 +32,7 @@ ubs-model.workspace = true
 ubs-source.workspace = true
 ubs-storage-client = { workspace = true, features = ["buildinfo", "sign"] }
 reqwest = { workspace = true, features = ["stream"] }
-serde = { workspace = true, optional = true }
+serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tempfile = { workspace = true, optional = true }
