@@ -19,8 +19,7 @@ use ubs_db::build::workers::{
 };
 use ubs_db::lease::Claim;
 use ubs_db::wakeup::{Topic, WakeupBus};
-use ubs_model::types::{JobId, ResourceVector, SizingMode};
-use ubs_proto::RESOURCE_PROTOCOL_REVISION;
+use ubs_model::types::{ExecutionClass, JobId, ResourceVector, SizingMode};
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message as Response;
 use ubs_proto::worker::v1::{
@@ -28,6 +27,7 @@ use ubs_proto::worker::v1::{
     Ready, RejectJob, RejectReason, SessionRequest, SessionResponse, SlotState, Sysrq,
     UpgradeRequired, Welcome,
 };
+use ubs_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
 use uuid::Uuid;
 
 use crate::auth::Identity;
@@ -39,7 +39,6 @@ use crate::{Gateway, capability, logs, matching, unavailable};
 
 use super::worker_build;
 
-const PROTOCOL_REVISION: u32 = RESOURCE_PROTOCOL_REVISION;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 const REGISTRATION_INTERVAL: Duration = Duration::from_secs(60);
 const IDLE_POLL: Duration = Duration::from_secs(30);
@@ -154,7 +153,7 @@ impl Connection {
             )
             .await;
         }
-        hello.protocol_revision = PROTOCOL_REVISION.min(hello.protocol_revision);
+        hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION.min(hello.protocol_revision);
         let profile = Arc::new(
             matching::profile(&hello)
                 .ok_or_else(|| Status::invalid_argument("invalid worker Hello"))?,
@@ -732,11 +731,19 @@ impl Actor<'_> {
         deadline: OffsetDateTime,
         buildinfo: &str,
     ) -> Option<capability::Grants> {
-        capability::Grants::new(self.gateway, &self.profile.worker_id, lease, deadline, buildinfo)
-            .inspect_err(|reason| {
-                tracing::error!(job_id = wire_id(lease.job.id), attempt = lease.job.attempt.get(), %reason, "invalid job buildinfo");
-            })
-            .ok()
+        capability::Grants::new(
+            self.gateway,
+            &self.profile.worker_id,
+            lease,
+            deadline,
+            buildinfo,
+            self.profile.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION
+                && self.profile.execution_class == Some(ExecutionClass::Kvm),
+        )
+        .inspect_err(|reason| {
+            tracing::error!(job_id = wire_id(lease.job.id), attempt = lease.job.attempt.get(), %reason, "invalid job buildinfo");
+        })
+        .ok()
     }
 
     async fn assign(
