@@ -24,6 +24,7 @@ use ubs_dispatcher::testing::{
 };
 use ubs_dispatcher::{Clock, Gateway, ManualClock};
 use ubs_model::types::JobId;
+use ubs_proto::worker::v1::project_certificate_client::ProjectCertificateClient;
 use ubs_proto::worker::v1::session_request::Message as WorkerMessage;
 use ubs_proto::worker::v1::session_response::Message as Reply;
 use ubs_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
@@ -167,6 +168,10 @@ pub struct Replica {
 impl Replica {
     pub fn rpc(&self) -> WorkerGatewayClient<Channel> {
         self.loopback.client()
+    }
+
+    pub fn certificates(&self) -> ProjectCertificateClient<Channel> {
+        self.loopback.certificates()
     }
 
     pub async fn worker(&self, worker: &str, slots: u32) -> FakeWorker {
