@@ -18,7 +18,8 @@ normal releases run inside the cluster.
 - The `infra-services/infra-ubs-staging-gateway` Gateway allows routes from
   this namespace and serves TLS for `ubs-stag.jcsmt.com` and
   `*.ubs-stag.jcsmt.com`. It overwrites `X-Forwarded-*` for Keycloak;
-  restrict direct TCP 8080 ingress to the Gateway. Its gRPC listener
+  restrict Keycloak TCP 8080 ingress to the Gateway and required
+  same-namespace traffic, including seed requests. Its gRPC listener
   supports long-lived HTTP/2 streams to the dispatcher's h2c Service, and
   its storage listeners support long-running GET and 8 MiB PATCH bodies.
 - NetworkPolicies allow DNS and the required app traffic, including API
@@ -46,12 +47,16 @@ normal releases run inside the cluster.
   policies, permissions, or the deployer ServiceAccount.
 - Before running the clean deployer, verify the cluster policy in
   `services/ubs/06-deployer-egress.yaml` for the same deployer Pod selector:
-  allow `downloadcontentcdn.opensuse.org:443` for openSUSE RPMs and
-  `sso.ubs-stag.jcsmt.com:443` for the Staging token endpoint, in addition to
-  the existing GitHub/GHCR hosts. The CDN is the only new public upstream;
-  the seed does not follow redirects. Permit TCP 8080 to the in-namespace
-  `ubs-api.ubs-staging.svc` Service and allow matching API ingress from
-  the deployer.
+  allow `downloadcontentcdn.opensuse.org:443` for openSUSE RPMs in addition
+  to the existing GitHub/GHCR hosts. The seed does not follow redirects.
+  The existing `allow-same-namespace` policy permits the deployer to reach
+  `ubs-api.ubs-staging.svc:8080` and the internal Keycloak Service. By
+  default the seed fetches tokens from
+  `http://keycloak-ubs-staging.ubs-staging.svc:8080/realms/ubs-staging`
+  over cluster-local HTTP, not through the Gateway. Set `UBS_SEED_ISSUER`
+  to a non-empty realm URL to override where the seed fetches tokens.
+  Keycloak still issues tokens with the public HTTPS issuer
+  `https://sso.ubs-stag.jcsmt.com/realms/ubs-staging`.
 
 Save this non-secret overlay as `staging-site.yaml`. Keep the external
 Secret references, issuer and Staging resource budget intact; the deployer
