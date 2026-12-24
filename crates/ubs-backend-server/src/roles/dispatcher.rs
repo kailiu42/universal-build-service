@@ -1,16 +1,28 @@
 //! Worker gateway and job dispatch entry point (RFC-0001 §8; UBS-20).
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    io::{self, Write as _},
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
+use schemars::JsonSchema;
+use serde::Deserialize;
 use sqlx::Connection as _;
 use tokio::net::TcpListener;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
-use ubs_config::{FileSource, LoadOptions, components::DispatcherConfig, load};
+use ubs_config::{
+    ComponentConfig, FileSource, LoadOptions, Validate, ValidationIssues,
+    components::DispatcherConfig, load, sections::DatabaseConfig,
+};
 use ubs_db::pool::{Db, DbOptions};
 use ubs_db::redis::{DaemonKind, Redis, RedisConnection, RedisOptions};
-use ubs_dispatcher::{Gateway, server::WorkerServer};
+use ubs_dispatcher::{Gateway, pesign_preflight, server::WorkerServer};
+use ubs_model::types::ProjectName;
 use ubs_source::placement::PgShardCatalog;
 use ubs_storage_client::{ServiceToken, ShardRouter, StorageClient};
 use ubs_telemetry::{Health, LogFormat, LogOptions, Readiness, init_logging};
@@ -25,15 +37,38 @@ pub struct Args {
     /// Load this YAML file instead of /etc/ubs/dispatcher.yaml.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+    /// Check the project's own pesign key and certificate, print JSON, and exit.
+    #[arg(long, value_name = "PROJECT")]
+    pesign_preflight: Option<ProjectName>,
+}
+
+// Do not deserialize unrelated settings: loading the daemon's config would read
+// the worker capability signing private key and other runtime secrets.
+#[derive(Deserialize, JsonSchema)]
+struct PreflightConfig {
+    database: DatabaseConfig,
+}
+
+impl ComponentConfig for PreflightConfig {
+    const COMPONENT: ubs_config::Component = ubs_config::Component::Dispatcher;
+}
+
+impl Validate for PreflightConfig {
+    fn validate(&self, issues: &mut ValidationIssues) {
+        self.database.validate(issues);
+    }
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let started_at = super::started_at();
-    let mut config = load::<DispatcherConfig>(&LoadOptions {
+    let options = LoadOptions {
         file: args.config.map_or(FileSource::Default, FileSource::Path),
         ..LoadOptions::default()
-    })
-    .context("load dispatcher configuration")?;
+    };
+    if let Some(project) = args.pesign_preflight {
+        return run_pesign_preflight(&options, &project).await;
+    }
+    let started_at = super::started_at();
+    let mut config = load::<DispatcherConfig>(&options).context("load dispatcher configuration")?;
     let _logging = init_logging(&LogOptions {
         service: Component::Dispatcher.name(),
         format: match config.log.format {
@@ -130,6 +165,23 @@ pub async fn run(args: Args) -> Result<()> {
         ),
     );
     data.and(admin).and(signal)
+}
+
+async fn run_pesign_preflight(options: &LoadOptions, project: &ProjectName) -> Result<()> {
+    let config = load::<PreflightConfig>(options)
+        .context("load dispatcher preflight database configuration")?;
+    let options = DbOptions::from(&config.database)
+        .application_name("dispatcher-pesign-preflight")
+        .min_connections(0)
+        .max_connections(NonZeroU32::MIN);
+    let db = Db::connect(&options)
+        .await
+        .map_err(|_| anyhow::anyhow!("connect dispatcher preflight to PostgreSQL"))?;
+    let result = pesign_preflight(&db, project).await?;
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &result).context("write pesign preflight result")?;
+    writeln!(stdout).context("finish pesign preflight result")?;
+    Ok(())
 }
 
 async fn serve(

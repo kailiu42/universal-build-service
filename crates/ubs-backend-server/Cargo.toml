@@ -29,6 +29,7 @@ ubs-signer.workspace = true
 ubs-source.workspace = true
 ubs-storage-client = { workspace = true, features = ["server", "sign"] }
 ubs-telemetry.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

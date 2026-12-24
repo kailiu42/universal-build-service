@@ -1,5 +1,6 @@
 {{- if .Values.dispatcher.enabled -}}
 {{- $context := dict "root" . "component" "dispatcher" "dependencies" (list "database" "redis") -}}
 {{- $_ := set $context "configData" (include "ubs.dispatcher.configData" $context) -}}
+{{- $_ := set $context "annotations" (dict "ubs.io/pesign-allowed-packages" (mustToJson .Values.pesign.allowedPackages)) -}}
 {{- include "ubs.configMap" $context -}}
 {{- end -}}
