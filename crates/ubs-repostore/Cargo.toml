@@ -52,6 +52,7 @@ ubs-db = { workspace = true, features = ["testing"] }
 ubs-storage-client = { workspace = true, features = ["sign-testing"] }
 proptest.workspace = true
 quint-connect.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
