@@ -40,15 +40,17 @@ normal releases run inside the cluster.
 - The `ubs-staging-deployer` ServiceAccount has namespace permissions to
   manage chart resources, read and write Helm release Secrets, and watch
   workload readiness. For Pods labeled `app.kubernetes.io/name:
-  ubs-staging-deployer`, permit DNS, Kubernetes API and the approved HTTPS
-  domains only: `github.com`, `api.github.com`, `ghcr.io`, and
+  ubs-staging-deployer`, permit DNS and direct Kubernetes API access.
+  For direct external egress, permit only the approved HTTPS domains:
+  `github.com`, `api.github.com`, `ghcr.io`, and
   `pkg-containers.githubusercontent.com` (TCP 443). The seven GHCR
   packages must be public. The bundle does not create these cluster-side
   policies, permissions, or the deployer ServiceAccount.
 - Before running the clean deployer, verify the cluster policy in
   `services/ubs/06-deployer-egress.yaml` for the same deployer Pod selector:
   allow `downloadcontentcdn.opensuse.org:443` for openSUSE RPMs in addition
-  to the existing GitHub/GHCR hosts. The seed does not follow redirects.
+  to the existing GitHub/GHCR hosts, directly or through the optional
+  [download proxy](#optional-download-proxy). The seed does not follow redirects.
   The existing `allow-same-namespace` policy permits the deployer to reach
   `ubs-api.ubs-staging.svc:8080` and the internal Keycloak Service. By
   default the seed fetches tokens from
@@ -538,7 +540,8 @@ and deletes the data PVCs `data-ubs-postgresql-0`, `data-ubs-valkey-0`,
 the UBS and Keycloak databases, Valkey data, stored sources and published
 repositories, including existing projects, artifacts and signing state.
 Keeping Helm history does not preserve any of this data. The site
-ConfigMap and existing Secrets, including the signer KEK, are retained.
+ConfigMap, optional `ubs-staging-proxy` ConfigMap and existing Secrets,
+including the signer KEK, are retained.
 
 Get explicit approval for the wipe and reserve a maintenance window.
 Coordinate with other operators and quiesce writers, including external
@@ -618,6 +621,42 @@ kubectl -n ubs-staging create configmap ubs-staging-site --from-file=values.yaml
 kubectl -n ubs-staging apply -f deploy/staging/deployer-cronjob.yaml \
   -f deploy/staging/clean-deploy-cronjob.yaml
 ```
+
+### Optional download proxy
+
+Both deployer CronJobs use direct egress by default. To route GitHub,
+GHCR and openSUSE downloads through an approved HTTP proxy, allow the
+deployer Pods to reach the proxy and restrict its upstream destinations
+to the approved domains listed above. Keep Kubernetes API, UBS API and
+Keycloak traffic direct.
+
+Set `STAGING_HTTP_PROXY` and `STAGING_HTTPS_PROXY` to the operator-provided
+proxy URLs and `STAGING_KUBERNETES_API_HOST` to the actual API host used
+by the deployer (`KUBERNETES_SERVICE_HOST` for in-cluster config). Add
+any other site-local endpoints the Jobs use, including an overridden
+seed issuer if applicable.
+
+```bash
+bypass="kube-apiserver,${STAGING_KUBERNETES_API_HOST:?},ubs-api.ubs-staging.svc"
+bypass+=",keycloak-ubs-staging.ubs-staging.svc,.svc,.svc.cluster.local,10.0.0.0/8,localhost,127.0.0.1"
+kubectl -n ubs-staging create configmap ubs-staging-proxy \
+  --from-literal="HTTP_PROXY=${STAGING_HTTP_PROXY:?}" \
+  --from-literal="HTTPS_PROXY=${STAGING_HTTPS_PROXY:?}" \
+  --from-literal="NO_PROXY=$bypass" \
+  --dry-run=client -o yaml | kubectl -n ubs-staging apply -f -
+```
+
+Keep the explicit API host: CIDR matching differs across clients. The
+Jobs derive missing lowercase keys for clients such as curl. If you
+provide lowercase keys explicitly, use the same values as their
+uppercase counterparts so clients agree on routing. The entire
+ConfigMap is imported as environment variables: allow only trusted
+operators to edit it, store only these proxy keys, and never put
+credentials in it.
+
+Updates take effect for newly started Pods only. To return to direct
+egress, restore the direct egress rules first, then remove the ConfigMap
+with `kubectl -n ubs-staging delete configmap ubs-staging-proxy`.
 
 ### Start and verify the clean deployment
 
