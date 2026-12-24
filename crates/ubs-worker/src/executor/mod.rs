@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use tokio::fs;
 use tokio::sync::{mpsc, watch};
-use ubs_proto::worker::v1::{CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry};
+use ubs_proto::worker::v1::{
+    BootFailure, CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry,
+};
 
 use crate::cgroup::Cgroups;
 use crate::config::WorkerConfig;
@@ -36,6 +38,7 @@ pub(crate) struct BuildResult {
     pub(crate) files: BTreeMap<String, PathBuf>,
     pub(crate) drain: bool,
     pub(crate) telemetry: Option<ResourceTelemetry>,
+    pub(crate) boot_failure: Option<BootFailure>,
 }
 
 impl BuildResult {
@@ -45,6 +48,7 @@ impl BuildResult {
             files: BTreeMap::new(),
             drain: false,
             telemetry: None,
+            boot_failure: None,
         }
     }
 }
