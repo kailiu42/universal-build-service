@@ -15,6 +15,7 @@ use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO, newc};
 use serde_json::json;
 use sqlx::PgTransaction;
 use tonic::{Code, Status};
+use ubs_db::build::diagnostics::{DecisionInput, read_decision};
 use ubs_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
 use ubs_db::source::{
     packages::{PackageRepository as _, PgPackages},
@@ -745,12 +746,30 @@ projects:
     rebuild: local
     packages:
       updating: { no_revision: true }
-      app: { no_revision: true }
+      app: { files: { README: "this is not a spec" } }
 "#,
     )
     .await?;
     let updating = register_scm(&f, PROJECT, Some("updating")).await?;
-    let before = f.check(PROJECT).await?.state;
+    let mut before = f.check(PROJECT).await?.state;
+    let mut previous = before.lastcheck.take().context("clean checkpoint")?;
+    let diagnostics = previous
+        .as_object_mut()
+        .context("object checkpoint")?
+        .remove("diagnostics_v1")
+        .context("previous package evidence")?;
+    let input = DecisionInput {
+        rev: serde_json::from_value(diagnostics[APP]["rev"].clone())?,
+        version: serde_json::from_value(diagnostics[APP]["version"].clone())?,
+    };
+    let target = f.target(PROJECT).target.clone();
+    let app = APP.parse()?;
+    let mut conn = f.pool().acquire().await?;
+    assert!(
+        read_decision(&mut conn, &target, &app, &input)
+            .await?
+            .is_some()
+    );
     assert_eq!(
         before.packstatus.packages[&"updating".parse::<MultibuildName>()?].code,
         PackageCode::Blocked,
@@ -765,7 +784,7 @@ projects:
     f.replace_source(
         PROJECT,
         APP,
-        1,
+        2,
         NEW_SOURCE,
         &[("app.spec", "Name: app\nVersion: 1\nRelease: 1\n")],
     )
@@ -773,7 +792,13 @@ projects:
     let blocked = f.check(PROJECT).await?;
     assert_eq!(blocked.state.state, RepoStateCode::Blocked);
     assert_eq!(blocked.state.packstatus, before.packstatus);
-    assert_eq!(blocked.state.lastcheck, before.lastcheck);
+    assert_eq!(blocked.state.lastcheck, Some(previous));
+    assert!(
+        read_decision(&mut conn, &target, &app, &input)
+            .await?
+            .is_none()
+    );
+    drop(conn);
     assert_eq!(
         f.job_count(PROJECT).await?,
         0,
