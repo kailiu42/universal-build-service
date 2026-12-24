@@ -38,6 +38,7 @@ use axum::Router;
 use futures_util::stream::{self, StreamExt as _};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
+use ubs_config::components::PesignPolicy;
 use ubs_db::pool::Db;
 use ubs_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
 use ubs_filestore::Volume;
@@ -60,6 +61,8 @@ pub struct VolumeSettings {
     pub max_object_bytes: u64,
     /// Optional pre-signing evidence archive for isolated QA shards.
     pub evidence: Option<EvidenceSettings>,
+    /// Exact project/package pairs allowed to perform pesign follow-ups.
+    pub pesign: PesignPolicy,
 }
 
 /// The HTTP endpoints and durable import loop for one repository shard.
@@ -114,6 +117,7 @@ impl Repostore {
             root: settings.root,
             max_object_bytes: settings.max_object_bytes,
             evidence,
+            pesign: settings.pesign,
             staging_id: Default::default(),
             staging: Default::default(),
             attempts: Default::default(),

@@ -1,6 +1,6 @@
 //! Real database and loopback gRPC fixtures for dispatcher tests.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
@@ -32,7 +32,9 @@ use ubs_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use ubs_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
-use ubs_model::types::{Arch, JobId, MultibuildName, ProjectName, Prpa, RepoName, ResourcePolicy};
+use ubs_model::types::{
+    Arch, FileName, JobId, Md5, MultibuildName, ProjectName, Prpa, RepoName, ResourcePolicy,
+};
 use ubs_proto::MAX_MESSAGE_BYTES;
 use ubs_proto::capability::CAPABILITY_METADATA_KEY;
 use ubs_proto::worker::v1::project_certificate_client::ProjectCertificateClient;
@@ -115,6 +117,15 @@ impl PgDirectCommitter {
 
 #[tonic::async_trait]
 impl ResultCommitter for PgDirectCommitter {
+    async fn followup_metadata(
+        &self,
+        _shard: ShardId,
+        _job: JobAttempt,
+        _capability: &str,
+    ) -> Result<BTreeMap<FileName, Md5>, Status> {
+        Err(Status::unavailable("no staging volume is configured"))
+    }
+
     async fn commit_result(
         &self,
         _shard: ShardId,

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use axum::extract::FromRef;
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use ubs_config::components::PesignPolicy;
 use ubs_db::build::Target;
 use ubs_db::pool::Db;
 use ubs_filestore::Volume;
@@ -36,6 +37,7 @@ pub(crate) struct RepostoreState {
     pub(crate) root: PathBuf,
     pub(crate) max_object_bytes: u64,
     pub(crate) evidence: Option<EvidenceStore>,
+    pub(crate) pesign: PesignPolicy,
     pub(super) staging_id: std::sync::atomic::AtomicU64,
     pub(super) staging: Locks<u64, AsyncMutex<()>>,
     // The protected value is the newest signing claim to validate or replace an RPM.

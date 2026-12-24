@@ -23,6 +23,7 @@ hex.workspace = true
 httpdate = "1.0.3"
 metrics.workspace = true
 ubs-buildrecipe.workspace = true
+ubs-config.workspace = true
 ubs-db.workspace = true
 ubs-filestore.workspace = true
 ubs-model.workspace = true

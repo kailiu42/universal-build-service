@@ -2,6 +2,8 @@
 
 mod breaker;
 mod outputs;
+mod pesign;
+mod repackage;
 mod rpm;
 mod select;
 #[cfg(not(feature = "testing"))]
@@ -20,7 +22,8 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use ubs_db::lease::Claim;
 use ubs_db::sign::{
-    PgSignTaskQueue, SignCompletion, SignDeferral, SignDeferred, SignTask, SignTaskError,
+    FollowupError, FollowupManifest, PesignBinding, PgBuildFollowups, PgSignTaskQueue,
+    SignCompletion, SignDeferral, SignDeferred, SignTask, SignTaskError,
 };
 use ubs_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
 use ubs_storage_client::sign::SignClient;
@@ -30,7 +33,10 @@ use crate::Repostore;
 
 use self::breaker::{Observation, SignerBreaker, Transition};
 use self::outputs::{WrittenOutputs, write_loaded_outputs};
+use self::repackage::Phase;
+pub(crate) use self::repackage::verify_bound_key;
 use self::select::{Artifact, Batch};
+pub(crate) use self::select::{PESIGN_MD5_METADATA, pesign_marker};
 use self::steps::{Preparation, StepError, Task};
 pub(crate) use self::transfer::sign_transfer;
 
@@ -246,6 +252,7 @@ pub(crate) async fn run_claim(
     };
     let result = match result {
         Ok(ClaimResult::Settled(SignCompletion::Succeeded)) => "succeeded",
+        Ok(ClaimResult::Followup) => "followup",
         Ok(ClaimResult::Settled(SignCompletion::Failed)) => "failed",
         Ok(ClaimResult::Settled(SignCompletion::Cancelled)) => {
             observation = Observation::Inconclusive;
@@ -272,6 +279,7 @@ pub(crate) async fn run_claim(
 
 enum ClaimResult {
     Settled(SignCompletion),
+    Followup,
     LeaseLost,
     Abandoned,
     Deferred,
@@ -297,6 +305,36 @@ async fn process(
     if lease_lost.is_cancelled() {
         return Ok(ClaimResult::LeaseLost);
     }
+    let result = match result {
+        Ok(Some(Completed::Followup(binding, manifest))) => {
+            if shutdown.is_cancelled() {
+                return release(queue, claim, SignDeferral::Shutdown).await;
+            }
+            match queue
+                .complete_for_followup(claim, &binding, &manifest)
+                .await
+            {
+                Ok(_) => return Ok(ClaimResult::Followup),
+                Err(FollowupError::Fenced) => return Ok(ClaimResult::LeaseLost),
+                Err(FollowupError::Database(error)) => {
+                    // A lost response must not turn a committed handoff into a failed build.
+                    let committed = PgBuildFollowups::new(&store.state.db).get(job.job_id).await;
+                    if committed.ok().flatten().is_some_and(|record| {
+                        record.source_attempt == job.job_attempt
+                            && record.source_task_id == claim.id
+                            && record.source_claim_attempt == claim.attempt.number()
+                            && record.binding == binding
+                            && record.manifest == manifest
+                    }) {
+                        return Ok(ClaimResult::Followup);
+                    }
+                    Err(StepError::retry(error))
+                }
+                Err(error) => Err(repackage::handoff_error(error)),
+            }
+        }
+        result => result,
+    };
     match result {
         Ok(Some(Completed::Embedded(fingerprint))) => steps::complete(queue, claim, &fingerprint)
             .await
@@ -306,6 +344,7 @@ async fn process(
                 .await
                 .map(ClaimResult::Settled)
         }
+        Ok(Some(Completed::Followup(..))) => unreachable!("follow-up settlement handled above"),
         Ok(None) if shutdown.is_cancelled() => release(queue, claim, SignDeferral::Shutdown).await,
         Ok(None) => steps::fail(queue, claim, "build attempt no longer needs signing")
             .await
@@ -358,6 +397,7 @@ async fn release(
 enum Completed {
     Embedded(String),
     Private(WrittenOutputs),
+    Followup(PesignBinding, FollowupManifest),
 }
 
 // A batch is eligible for settlement only after every signature is durable.
@@ -378,6 +418,38 @@ async fn sign_files(
     }
     let Some(inputs) = steps::sealed_inputs(store, claim).await? else {
         return Ok(None);
+    };
+    let phase = Phase::get(store, claim, &inputs.project, &inputs.package, inputs.batch).await?;
+    let binding = match phase {
+        Phase::Ordinary => None,
+        Phase::Source(binding) => {
+            let manifest = repackage::write_sidecars(
+                store,
+                claim,
+                client,
+                inputs,
+                &binding,
+                observation,
+                stopped,
+            )
+            .await?;
+            return Ok(manifest.map(|manifest| Completed::Followup(binding, manifest)));
+        }
+        Phase::Final(followup) => {
+            if !repackage::validate_final(
+                &store.state.volume,
+                claim,
+                &followup,
+                &inputs.files,
+                &stopped,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+            repackage::check_key(store, &followup.binding).await?;
+            Some(followup.binding)
+        }
     };
     if let Batch::Private { format, count } = inputs.batch {
         return write_loaded_outputs(
@@ -404,6 +476,7 @@ async fn sign_files(
         inputs,
         Arc::clone(attempt),
         observation,
+        binding.as_ref(),
     )
     .await?;
     for name in task.files() {
@@ -419,6 +492,12 @@ async fn sign_files(
                 .record(started.elapsed().as_secs_f64());
         }
         result?;
+    }
+    if let Some(binding) = binding {
+        if stopped() {
+            return Ok(None);
+        }
+        repackage::check_key(store, &binding).await?;
     }
     Ok(Some(Completed::Embedded(task.fingerprint().to_owned())))
 }
