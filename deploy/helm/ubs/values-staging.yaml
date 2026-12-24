@@ -73,7 +73,10 @@ api:
       issuer: https://sso.ubs-stag.jcsmt.com/realms/ubs-staging
       web_client:
         client_id: ubs-staging-webui
-        scopes: [openid, profile, email]
+        scopes: [openid, profile, email, offline_access]
+        session:
+          idle_timeout: 7d
+          max_lifetime: 30d
       introspection:
         client_id: ubs-staging-introspection
   resources:
