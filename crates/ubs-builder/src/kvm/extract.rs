@@ -32,7 +32,7 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ubs_proto::builder::v1::{Blob, Dependency, Nevra};
+use ubs_proto::builder::v1::{Blob, Dependency, Nevra, RecipeFormat};
 
 use super::{
     bundle::{boot_memfd, validate_native_kernel},
@@ -108,6 +108,9 @@ pub enum SelectionError {
 }
 
 fn candidate(spec: &ValidatedSpec) -> Result<Option<(&Dependency, &Blob)>, SelectionError> {
+    if spec.spec().format() != RecipeFormat::Rpm {
+        return Ok(None);
+    }
     let inputs = spec
         .spec()
         .inputs
