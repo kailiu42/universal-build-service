@@ -7271,6 +7271,7 @@ dependencies = [
  "ubs-storage-client",
  "ubs-telemetry",
  "url",
+ "x509-parser",
 ]
 
 [[package]]
