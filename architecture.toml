@@ -194,8 +194,8 @@ allowed-dependencies = ["ubs-model", "ubs-proto"]
 
 [crates.ubs-builder.verification]
 level = "required"
-modules = ["src/core"]
-fuzz-targets = ["archive", "session"]
+modules = ["src/core", "src/kvm/extract"]
+fuzz-targets = ["archive", "boot_rpm", "session"]
 
 [crates.ubs-guest-agent]
 domain = "ubs-worker"

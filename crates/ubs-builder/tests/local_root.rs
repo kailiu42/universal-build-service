@@ -39,7 +39,7 @@ use fixture::{ARCH, BOOTSTRAP, DISK, Fixture, IMAGE, LOCK, MEMORY, has_log_line,
 use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir, tempdir_in};
 use ubs_builder::{
-    kvm::Bundle,
+    kvm::BootPlan,
     local::{
         Backend, ContainerConnection, ContainerLaunch, ContainerLauncher, Dependency, FreshRoot,
         InputObject, InstallFlags, LocalBudget, LocalCancellation, LocalEvent, LocalProfile,
@@ -518,7 +518,7 @@ impl ContainerLauncher for Podman {
 }
 
 enum Harness<'a> {
-    Kvm(&'a Bundle),
+    Kvm(&'a BootPlan),
     Oci(Podman),
 }
 
@@ -772,7 +772,7 @@ fn local_kvm_build_and_reenter() -> Result<()> {
     let mut key = [0; 32];
     hex::decode_to_slice(public_key, &mut key)
         .context("expected 64 hex digits in UBS_NATIVE_KVM_PUBLIC_KEY")?;
-    let bundle = Bundle::load(&bundle_dir, key)?;
+    let bundle = BootPlan::load_directory(&bundle_dir, key)?;
     let lock_digest: [u8; 32] = Sha256::digest(LOCK).into();
     ensure!(
         bundle.profile().bootstrap_id == BOOTSTRAP
