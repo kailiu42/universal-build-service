@@ -56,6 +56,13 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p ubs-worker \
     && install -Dm755 -t /out target/release/ubs-worker
 
+FROM worker-binary AS builder-runner-binary
+ARG TARGETARCH
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked -p ubs-builder --bin ubs-builder-runner \
+    && install -Dm755 -t /out target/release/ubs-builder-runner
+
 FROM builder AS service-runner-binary
 ARG TARGETARCH
 COPY --exclude=webui . .
@@ -228,6 +235,7 @@ FROM worker-obs-build AS pod-worker
 RUN mkdir -p /run && touch /run/.containerenv
 COPY --from=licenses /out/ /usr/share/licenses/ubs/
 COPY --from=worker-binary /out/ubs-worker /usr/local/bin/
+COPY --from=builder-runner-binary /out/ubs-builder-runner /usr/local/bin/
 USER 0:0
 ENTRYPOINT ["/usr/local/bin/ubs-worker"]
 

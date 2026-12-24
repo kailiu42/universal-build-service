@@ -20,11 +20,12 @@ ubs-buildrecipe.workspace = true
 ubs-kube.workspace = true
 ubs-model.workspace = true
 ubs-proto.workspace = true
+ubs-scratch = { path = "../ubs-scratch" }
 ubs-storage-client.workspace = true
 ubs-telemetry.workspace = true
 prost.workspace = true
 regex.workspace = true
-reqwest = { workspace = true, features = ["stream"] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
 rustix = { workspace = true, features = ["thread"] }
 schemars.workspace = true
 serde.workspace = true

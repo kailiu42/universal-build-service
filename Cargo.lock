@@ -7298,6 +7298,7 @@ dependencies = [
  "ubs-kube",
  "ubs-model",
  "ubs-proto",
+ "ubs-scratch",
  "ubs-storage-client",
  "ubs-telemetry",
  "url",
