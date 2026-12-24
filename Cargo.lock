@@ -6563,6 +6563,7 @@ dependencies = [
  "ubs-source",
  "ubs-storage-client",
  "ubs-telemetry",
+ "x509-parser",
 ]
 
 [[package]]
@@ -6746,7 +6747,6 @@ dependencies = [
  "ubs-model",
  "ubs-oidc",
  "ubs-proto",
- "ubs-signer",
  "ubs-sizing",
  "ubs-storage-client",
  "url",
