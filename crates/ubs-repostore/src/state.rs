@@ -13,6 +13,8 @@ use ubs_model::types::{Attempt, JobId};
 use ubs_storage_client::ShardDescription;
 use ubs_storage_client::server::auth::CallerAuthenticator;
 
+use crate::evidence::EvidenceStore;
+
 /// Target lock order: imports (staging and replay), views (publication), then PG.
 /// Take the writer advisory lock last among target locks and hold it through COMMIT.
 /// Resolve the local target and release that connection before taking locks.
@@ -33,6 +35,7 @@ pub(crate) struct RepostoreState {
     pub(crate) auth: CallerAuthenticator,
     pub(crate) root: PathBuf,
     pub(crate) max_object_bytes: u64,
+    pub(crate) evidence: Option<EvidenceStore>,
     pub(super) staging_id: std::sync::atomic::AtomicU64,
     pub(super) staging: Locks<u64, AsyncMutex<()>>,
     // The protected value is the newest signing claim to validate or replace an RPM.
