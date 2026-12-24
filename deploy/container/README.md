@@ -17,7 +17,7 @@ automatically; it identifies the commit, not uncommitted edits.
 revision=$(git rev-parse HEAD)
 git_commit=$(printf '%.12s' "$revision")
 tag=dev-$git_commit
-for target in admin backend publisher api webui service-runner source-services; do
+for target in admin backend publisher api mcp webui service-runner source-services; do
   image=${UBS_IMAGE_REGISTRY:?set image registry (see deploy/helm/ubs/values.yaml)}/ubs-$target:$tag
   docker buildx build --load -f deploy/container/Containerfile \
     --build-arg "UBS_GIT_COMMIT=$git_commit" --target "$target" -t "$image" .
@@ -105,14 +105,14 @@ the same origin; `ubs-webui` only serves static content.
 ## Image contract
 
 - Image names follow their binaries: `ubs-admin`, `ubs-backend`,
-  `ubs-api`, `ubs-webui`, `ubs-service-runner`, and `ubs-worker`.
+  `ubs-api`, `ubs-mcp`, `ubs-webui`, `ubs-service-runner`, and `ubs-worker`.
   Entrypoints are `/usr/bin/ubs-<name>` with no default arguments. The
   migrate hook uses `admin`; backend role templates pass `imageName: backend`
   to the chart's image helper. The `ubs-publisher` image runs
   `/usr/bin/ubs-backend` with the `publisher` subcommand supplied by the
   chart. Only this backend variant adds `createrepo_c` and its runtime
   libraries.
-- The `admin`, `backend`, `publisher`, `api`, `webui`, `service-runner`, and
+- The `admin`, `backend`, `publisher`, `api`, `mcp`, `webui`, `service-runner`, and
   `source-services` images declare numeric `USER 10001:10001` and contain
   no setuid files. They support a read-only root filesystem and dropped
   capabilities. Mount an `emptyDir` at `/tmp` in the workload if it
@@ -126,7 +126,20 @@ the same origin; `ubs-webui` only serves static content.
   `/etc/ubs/ca/ca.crt` where required. None are baked into the image.
   `ubs-webui` is configured with CLI flags and serves its bundled assets
   from `/usr/share/ubs/webui`.
+  `ubs-mcp` is configured with CLI flags; run `ubs-mcp --help` for the
+  required API connection, TLS files, and public endpoint settings.
+  Set `--public-origin` to the same HTTPS origin as the API's `mcp.resource`,
+  and `--issuer` to the API's `oidc.issuer`. `--api-origin` must point to the
+  API's dedicated TLS listener, not its public or probes listener. Issue
+  the MCP client certificate from the workload CA configured in
+  `mcp.client_ca_file`; do not share that CA with unrelated workloads.
+  The gateway must preserve the public `Host` and must not expose the
+  internal TLS listener. Omitting the API's `mcp` section leaves that
+  listener closed.
 - Software licenses and third-party notices are in `/usr/share/licenses/ubs`.
+  The MCP binary is distributed under Apache-2.0; its notice bundle
+  includes the Apache-2.0 `rmcp` license. The OCI source and revision labels
+  identify the corresponding UBS sources for published images.
   The Web UI image includes `THIRD-PARTY-NOTICES.txt` for its JS dependencies.
 - The controller uses the `service-runner` image. Its Jobs use a separate,
   digest-pinned `source-services` image with no default command or control-plane

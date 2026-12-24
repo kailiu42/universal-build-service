@@ -12,6 +12,7 @@ fn fixture() -> (Workspace, Plan) {
         ("ubs-admin", &[("config", "normal")][..]),
         ("ubs-api", &[("config", "build")]),
         ("ubs-backend-server", &[("ubs-proto", "normal")]),
+        ("ubs-mcp", &[("model", "normal")]),
         ("ubs-webui", &[]),
         ("ubs-service-runner", &[("helper", "normal")]),
         ("ubs-proto", &[]),
@@ -58,15 +59,16 @@ fn fixture() -> (Workspace, Plan) {
 #[test]
 fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
-    let all = "admin backend publisher api webui service-runner source-services";
+    let all = "admin backend publisher api mcp webui service-runner source-services";
     let rust = all;
     for (path, images, jobs) in [
         ("README.md", "", ""),
         ("crates/unrelated/lib.rs", "", ""),
         ("crates/ubs-api/src/lib.rs", "api", ""),
+        ("crates/ubs-mcp/src/main.rs", "mcp", ""),
         (
             "crates/model/src/lib.rs",
-            "admin api service-runner source-services",
+            "admin api mcp service-runner source-services",
             "helm kani fuzz",
         ),
         (

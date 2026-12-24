@@ -18,10 +18,12 @@ mod verification;
 
 const LICENSE: &str = "Apache-2.0";
 const UNSAFE_EXCEPTION: &str = "ubs-solv-sys";
-/// Crates that bundle third-party source under another license. The
-/// expression must match exactly.
-const LICENSE_EXCEPTIONS: &[(&str, &str)] =
-    &[("ubs-solv-sys", "GPL-2.0-or-later AND BSD-3-Clause")];
+/// Crates whose distribution license differs from the workspace default.
+const LICENSE_EXCEPTIONS: &[(&str, &str)] = &[
+    ("ubs-solv", "GPL-2.0-or-later"),
+    ("ubs-solv-sys", "GPL-2.0-or-later AND BSD-3-Clause"),
+    ("ubs-buildrecipe", "GPL-2.0-only OR GPL-3.0-only"),
+];
 
 fn expected_license(name: &str) -> &'static str {
     LICENSE_EXCEPTIONS

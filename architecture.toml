@@ -246,6 +246,11 @@ allowed-dependencies = [
     "ubs-telemetry",
 ]
 
+[crates.ubs-mcp]
+domain = "ubs-api"
+allowed-dependencies = ["ubs-model", "ubs-telemetry"]
+allowed-closure = ["ubs-model", "ubs-telemetry"]
+
 [crates.ubs-webui]
 domain = "ubs-webui"
 allowed-dependencies = ["ubs-telemetry"]

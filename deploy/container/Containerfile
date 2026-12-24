@@ -63,6 +63,14 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p ubs-builder --bin ubs-builder-runner \
     && install -Dm755 -t /out target/release/ubs-builder-runner
 
+FROM builder AS mcp-binary
+ARG TARGETARCH
+COPY --exclude=webui . .
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked -p ubs-mcp \
+    && install -Dm755 -t /out target/release/ubs-mcp
+
 FROM builder AS service-runner-binary
 ARG TARGETARCH
 COPY --exclude=webui . .
@@ -160,6 +168,11 @@ LABEL org.opencontainers.image.licenses="GPL-3.0-only"
 COPY --from=rootfs /target/ /
 COPY --from=binaries /out/ubs-api /usr/bin/
 ENTRYPOINT ["/usr/bin/ubs-api"]
+
+FROM runtime AS mcp
+COPY --from=rootfs /target/ /
+COPY --from=mcp-binary /out/ubs-mcp /usr/bin/
+ENTRYPOINT ["/usr/bin/ubs-mcp"]
 
 FROM runtime AS service-runner
 COPY --from=rootfs /target/ /

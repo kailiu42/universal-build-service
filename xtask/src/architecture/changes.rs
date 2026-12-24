@@ -6,11 +6,12 @@ use anyhow::{Context, Result, ensure};
 use super::{Plan, Workspace};
 use crate::ci_changes::ChangePlan;
 
-const IMAGE_TARGETS: [(&str, &str); 7] = [
+const IMAGE_TARGETS: [(&str, &str); 8] = [
     ("admin", "ubs-admin"),
     ("backend", "ubs-backend-server"),
     ("publisher", "ubs-backend-server"),
     ("api", "ubs-api"),
+    ("mcp", "ubs-mcp"),
     ("webui", "ubs-webui"),
     ("service-runner", "ubs-service-runner"),
     ("source-services", "ubs-service-runner"),

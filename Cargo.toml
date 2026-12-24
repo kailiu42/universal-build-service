@@ -25,6 +25,7 @@ ubs-egress = { path = "crates/ubs-egress" }
 ubs-filestore = { path = "crates/ubs-filestore" }
 ubs-guest-agent = { path = "crates/ubs-guest-agent" }
 ubs-kube = { path = "crates/ubs-kube" }
+ubs-mcp = { path = "crates/ubs-mcp" }
 ubs-model = { path = "crates/ubs-model" }
 ubs-oidc = { path = "crates/ubs-oidc" }
 ubs-cli = { path = "crates/ubs-cli" }
