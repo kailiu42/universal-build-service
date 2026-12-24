@@ -265,6 +265,7 @@ administrators in `master`.
 | Client | Configuration |
 | --- | --- |
 | `ubs-staging-webui` | Confidential Authorization Code + PKCE S256. Callback: `https://ubs-stag.jcsmt.com/ui-api/v1/auth/callback`. Post-logout: `https://ubs-stag.jcsmt.com/`. Audiences: `ubs-api`, `ubs-staging-introspection`. |
+| `ubs-cli` | Public Device Authorization Grant only; no client secret. Audiences: `ubs-api`, `ubs-staging-introspection`. Optional scope: `offline_access`. |
 | `ubs-staging-introspection` | Confidential token introspection; no login flows. |
 | `ubs-worker-staging-primary` | Client credentials with audience `ubs-dispatcher` and service account role `ubs-worker` in `roles`. |
 | `ubs-staging-seed` | Client credentials with audiences `ubs-api` and `ubs-staging-introspection`. Its service account belongs to `/ubs-admins` so it can import the repository and create the examples. No user login flows. |
@@ -298,6 +299,42 @@ exit
 Invalidate the retired bootstrap password in your secret manager; keep the
 referenced Secret and both keys present for Pod restarts. Keycloak only
 uses them to bootstrap a new master realm.
+
+### Verify CLI sign-in after a clean deployment
+
+Nightly upgrades do not update an existing Keycloak realm. If the realm
+predates the `ubs-cli` client, follow the [clean deployment procedure](#start-and-verify-the-clean-deployment)
+at a revision that includes the client. This resets Staging data; get
+approval, back up data, and coordinate with other deployers first. Do not
+unsuspend the clean CronJob.
+
+Use UBS's `osc` binary and a separate `oscrc`:
+
+```ini
+[general]
+apiurl = https://api.ubs-stag.jcsmt.com
+
+[https://api.ubs-stag.jcsmt.com]
+oidc_issuer = https://sso.ubs-stag.jcsmt.com/realms/ubs-staging
+```
+
+The CLI defaults to client `ubs-cli` and scopes `openid offline_access`.
+The realm import grants `offline_access` only to `alice` among the
+imported users; she remains a non-admin member of `/ubs-users`.
+Run `osc --config ./oscrc login --force`, open the displayed verification
+URL in a browser, and enter the displayed code if prompted. Sign in as
+`alice` and approve the device. Wait for `osc` to report a successful login.
+
+Use a test package writable by `alice`. Check it out with
+`osc --config ./oscrc checkout PROJECT PACKAGE`.
+In the package working copy, make a test change and run the following
+commands with `OSCRC` set to the absolute path of your separate config.
+Verify the returned source directory lists the revision reported by the commit.
+
+```sh
+osc --config "$OSCRC" commit -m 'Verify Staging device login'
+osc --config "$OSCRC" api /source/PROJECT/PACKAGE
+```
 
 ### Add missing test users to an existing realm
 
