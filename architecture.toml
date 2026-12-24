@@ -243,7 +243,7 @@ allowed-dependencies = ["ubs-model"]
 
 [crates.ubs-cli]
 domain = "ubs-cli"
-allowed-dependencies = ["ubs-cli-core", "ubs-model"]
+allowed-dependencies = ["ubs-cli-core", "ubs-model", "ubs-builder"]
 
 [crates.ubs-qa]
 domain = "ubs-qa"
