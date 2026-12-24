@@ -6746,6 +6746,7 @@ dependencies = [
  "ubs-model",
  "ubs-oidc",
  "ubs-proto",
+ "ubs-signer",
  "ubs-sizing",
  "ubs-storage-client",
  "url",
