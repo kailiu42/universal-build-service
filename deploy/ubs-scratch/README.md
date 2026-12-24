@@ -4,8 +4,9 @@ This is a separate platform install for the `scratch.ubs.build` inline CSI
 driver and the `ubs-scratch-userns` RuntimeClass. Nothing here is installed by
 the UBS Helm chart. Existing workers, namespaces, runtimes and volume types
 are not migrated. This install does not grant build workloads a new Kubernetes
-identity or permissions and does not enable Kata; stock Kata is not supported
-before UBS-461.
+identity or permissions and does not enable Kata. For a separate disposable
+Kata pool, see the [dedicated Kata preflight](kata/README.md). Stock Kata
+does not support this scratch contract.
 
 ## 1. Establish the security boundary
 
