@@ -1,0 +1,57 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/ubs/work LANG=en_US.UTF-8 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
+shutdown() {
+    local status=$?
+    printf 'UBS guest exit: %d\n' "$status" >&2
+    sync
+    busybox poweroff -f
+}
+trap shutdown EXIT
+
+mount -o remount,ro /
+mountpoint -q /proc || mount -t proc proc /proc
+mountpoint -q /sys || mount -t sysfs sysfs /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mountpoint -q /dev/pts || mount -t devpts -o gid=5,mode=620 devpts /dev/pts
+mountpoint -q /dev/shm || mount -t tmpfs -o nodev,nosuid,mode=1777 tmpfs /dev/shm
+mount -t tmpfs -o nodev,nosuid,mode=1777 tmpfs /tmp
+ip link set lo up
+
+# The worker attaches the xattr-capable job disk second and enforces read-only
+# virtiofs exports on the host for inputs. No NIC is attached to the VM.
+mount -t ext4 -o nodev,nosuid /dev/vdb /ubs/work
+chown 1000:1000 /ubs/work
+modprobe vmw_vsock_virtio_transport
+for mountpoint in /ubs/proxy /ubs/sockets; do
+    mount -t tmpfs -o nodev,nosuid,noexec,mode=0700,uid=1000,gid=1000 tmpfs "$mountpoint"
+done
+
+mode=
+read -r -a cmdline < /proc/cmdline
+for arg in "${cmdline[@]}"; do
+    case "$arg" in
+        ubs.mode=*) mode=${arg#*=} ;;
+        ubs.share=layers|ubs.share=downloads|ubs.share=previous)
+            share=${arg#*=}
+            mount -t virtiofs -o ro,nodev,nosuid "ubs-$share" "/ubs/$share"
+            ;;
+        ubs.share=parse-cache)
+            mount -t virtiofs -o nodev,nosuid ubs-parse-cache /ubs/parse-cache
+            ;;
+        ubs.*) printf 'Unknown guest argument: %s\n' "$arg" >&2; exit 2 ;;
+    esac
+done
+case "$mode" in
+    resolve|plan|fetch|build) ;;
+    *) printf 'Expected ubs.mode=resolve|plan|fetch|build\n' >&2; exit 2 ;;
+esac
+
+cd /ubs/work
+setpriv --reuid=1000 --regid=1000 --clear-groups /bin/sh -c '
+    exec /usr/bin/python3 /opt/ubs/runner/main.py "$1" <request.json >result.json
+' ubs-runner "$mode"
