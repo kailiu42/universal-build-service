@@ -68,6 +68,15 @@ fuzz-targets = [
     "rich_dep", "spec", "verscmp",
 ]
 
+[crates.ubs-yocto]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-model"]
+
+[crates.ubs-yocto.verification]
+level = "required"
+modules = ["src/plan", "src/impact", "src/result"]
+fuzz-targets = ["plan"]
+
 [crates.ubs-filestore]
 domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-model"]
