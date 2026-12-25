@@ -14,6 +14,7 @@ use ubs_model::types::{Attempt, JobId};
 use ubs_storage_client::ShardDescription;
 use ubs_storage_client::server::auth::CallerAuthenticator;
 
+use crate::PlanCache;
 use crate::evidence::EvidenceStore;
 
 /// Target lock order: imports (staging and replay), views (publication), then PG.
@@ -38,6 +39,7 @@ pub(crate) struct RepostoreState {
     pub(crate) max_object_bytes: u64,
     pub(crate) evidence: Option<EvidenceStore>,
     pub(crate) pesign: PesignPolicy,
+    pub(crate) plan_cache: Option<PlanCache>,
     pub(super) staging_id: std::sync::atomic::AtomicU64,
     pub(super) staging: Locks<u64, AsyncMutex<()>>,
     // The protected value is the newest signing claim to validate or replace an RPM.

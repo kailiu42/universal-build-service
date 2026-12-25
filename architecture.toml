@@ -114,6 +114,7 @@ allowed-dependencies = [
     "ubs-proto",
     "ubs-solv",
     "ubs-storage-client",
+    "ubs-yocto",
 ]
 
 [crates.ubs-scheduler]

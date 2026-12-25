@@ -45,6 +45,7 @@ ubs-source = { path = "crates/ubs-source" }
 ubs-storage-client = { path = "crates/ubs-storage-client" }
 ubs-telemetry = { path = "crates/ubs-telemetry" }
 ubs-worker = { path = "crates/ubs-worker" }
+ubs-yocto = { path = "crates/ubs-yocto" }
 
 anyhow = "1"
 apple-native-keyring-store = { version = "1", features = ["keychain"] }

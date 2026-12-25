@@ -5,10 +5,16 @@
 
 {{- define "ubs.cachestore.port" -}}8443{{- end -}}
 
+{{- define "ubs.cachestore.endpoint" -}}
+{{- printf "https://%s.%s.svc:%s/" (include "ubs.cachestore.name" .) .root.Release.Namespace (include "ubs.cachestore.port" .) -}}
+{{- end -}}
+
 {{- define "ubs.cachestore.tlsDirectory" -}}/etc/ubs/secrets/cachestore-tls{{- end -}}
 
+{{- define "ubs.cachestore.caDirectory" -}}/etc/ubs/secrets/cachestore-ca{{- end -}}
+
 {{- define "ubs.cachestore.clients" -}}
-{{- toYaml (list "worker" "podWorker" "scheduler" "api") -}}
+{{- toYaml (list "worker" "podWorker" "scheduler" "api" "repostore") -}}
 {{- end -}}
 
 {{- define "ubs.cachestore.configData" -}}
@@ -23,6 +29,10 @@
 {{- $serviceAccounts := list -}}
 {{- range $component := list "scheduler" "api" -}}
   {{- $account := include "ubs.componentFullname" (dict "root" $root "component" $component) -}}
+  {{- $serviceAccounts = append $serviceAccounts (printf "system:serviceaccount:%s:%s" $root.Release.Namespace $account) -}}
+{{- end -}}
+{{- if $root.Values.repostore.enabled -}}
+  {{- $account := include "ubs.componentFullname" (dict "root" $root "component" "repostore") -}}
   {{- $serviceAccounts = append $serviceAccounts (printf "system:serviceaccount:%s:%s" $root.Release.Namespace $account) -}}
 {{- end -}}
 {{- if or (eq $fetch.audience $root.Values.storageAuth.audience) (eq $fetch.audience "ubs.source.service.v1") -}}
@@ -54,7 +64,7 @@
 {{- $_ := set $fetchAuth "audience" $fetch.audience -}}
 {{- $_ := set $fetchAuth "token_review" $tokenReview -}}
 {{- $port := include "ubs.cachestore.port" . -}}
-{{- $url := printf "https://%s.%s.svc:%s/" (include "ubs.cachestore.name" .) $root.Release.Namespace $port -}}
+{{- $url := include "ubs.cachestore.endpoint" . -}}
 {{- $tlsDirectory := include "ubs.cachestore.tlsDirectory" . -}}
 {{- $keys := include "ubs.capabilityKeyConfig" (dict "refs" $role.capabilityKeys "valuesPath" "cachestore.capabilityKeys") | fromYamlArray -}}
 {{- range $field, $value := dict

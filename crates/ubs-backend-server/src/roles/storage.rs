@@ -14,7 +14,8 @@ use tokio::sync::watch;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use ubs_config::components::{
-    LayerLimitsConfig, PesignPolicy, RepostoreConfig, ScmsyncConfig, SrcstoreConfig, StorageConfig,
+    LayerLimitsConfig, PesignPolicy, RepostoreConfig, RepostorePlanCacheConfig, ScmsyncConfig,
+    SrcstoreConfig, StorageConfig,
 };
 use ubs_config::sections::{
     CapabilityPublicKeyConfig, DatabaseConfig, LogConfig, LogFormat as ConfigLogFormat,
@@ -29,12 +30,13 @@ use ubs_db::storage::{
 };
 use ubs_filestore::{StoreError, Volume, VolumeIdentity, VolumeOptions};
 use ubs_proto::capability::CapabilityKeyring;
-use ubs_repostore::{EvidenceSettings, Repostore, VolumeSettings};
+use ubs_repostore::{EvidenceSettings, PlanCache, Repostore, VolumeSettings};
 use ubs_source::placement::PgShardCatalog;
 use ubs_source::srcstore::SrcstoreState;
 use ubs_storage_client::server::auth::CallerAuthenticator;
 use ubs_storage_client::server::token_review::{TokenReviewOptions, TokenReviewVerifier};
 use ubs_storage_client::sign::{DEFAULT_SIGNER_TOKEN_PATH, SignClient};
+use ubs_storage_client::worker::CacheClient;
 use ubs_storage_client::{
     ServiceToken, ShardDescription, ShardEndpoint, ShardId, ShardKind, ShardRouter, StorageClient,
 };
@@ -69,6 +71,7 @@ enum StorageRole {
         signer: SignClient,
         evidence: Option<EvidenceSettings>,
         pesign: PesignPolicy,
+        plan_cache: Option<RepostorePlanCacheConfig>,
     },
 }
 
@@ -109,6 +112,7 @@ impl Config {
                         )
                         .context("configure signer endpoint")?,
                         pesign: config.pesign,
+                        plan_cache: config.plan_cache,
                         evidence: config.evidence.map(|evidence| EvidenceSettings {
                             root: evidence.root,
                             max_bytes: evidence.max_bytes,
@@ -513,6 +517,7 @@ async fn initialize(
             signer,
             evidence,
             pesign,
+            plan_cache,
         } => {
             let peers = StorageClient::new(
                 ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone()))),
@@ -530,6 +535,10 @@ async fn initialize(
                     max_object_bytes: storage.max_object_bytes.get(),
                     evidence,
                     pesign,
+                    plan_cache: match plan_cache {
+                        Some(config) => Some(open_plan_cache(config).await?),
+                        None => None,
+                    },
                 },
             )
             .await
@@ -580,6 +589,28 @@ async fn initialize(
         repository,
         source,
     })
+}
+
+async fn open_plan_cache(config: RepostorePlanCacheConfig) -> Result<PlanCache> {
+    let builder = CacheClient::builder(config.endpoint.as_str())
+        .context("configure repository plan cache endpoint")?;
+    let ca = match config.ca_file {
+        Some(path) => Some(
+            tokio::fs::read(&path)
+                .await
+                .with_context(|| format!("read plan cache CA {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let builder = if let Some(ca) = &ca {
+        builder.ca_pem(ca)
+    } else {
+        builder
+    };
+    let client = builder
+        .build()
+        .context("configure repository plan cache TLS")?;
+    Ok(PlanCache::new(client, ServiceToken::default()))
 }
 
 async fn sample_space(volume: &Volume, metrics: StorageMetrics) -> Result<SpaceSample, StoreError> {

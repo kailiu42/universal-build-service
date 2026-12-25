@@ -44,7 +44,8 @@ use ubs_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as
 use ubs_filestore::Volume;
 use ubs_storage_client::server::auth::CallerAuthenticator;
 use ubs_storage_client::sign::SignClient;
-use ubs_storage_client::{ShardDescription, ShardEndpoint, ShardKind, StorageClient};
+use ubs_storage_client::worker::CacheClient;
+use ubs_storage_client::{ServiceToken, ShardDescription, ShardEndpoint, ShardKind, StorageClient};
 
 use crate::state::{RepostoreHandle, RepostoreState};
 
@@ -63,6 +64,29 @@ pub struct VolumeSettings {
     pub evidence: Option<EvidenceSettings>,
     /// Exact project/package pairs allowed to perform pesign follow-ups.
     pub pesign: PesignPolicy,
+    /// Trusted cachestore used to import Yocto results, if enabled.
+    pub plan_cache: Option<PlanCache>,
+}
+
+/// Service access to installed Yocto plan blobs.
+#[derive(Clone)]
+pub struct PlanCache {
+    client: CacheClient,
+    credential: ServiceToken,
+}
+
+impl std::fmt::Debug for PlanCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanCache").finish_non_exhaustive()
+    }
+}
+
+impl PlanCache {
+    /// Binds one explicitly configured cache client to the projected service credential.
+    #[must_use]
+    pub fn new(client: CacheClient, credential: ServiceToken) -> Self {
+        Self { client, credential }
+    }
 }
 
 /// The HTTP endpoints and durable import loop for one repository shard.
@@ -118,6 +142,7 @@ impl Repostore {
             max_object_bytes: settings.max_object_bytes,
             evidence,
             pesign: settings.pesign,
+            plan_cache: settings.plan_cache,
             staging_id: Default::default(),
             staging: Default::default(),
             attempts: Default::default(),

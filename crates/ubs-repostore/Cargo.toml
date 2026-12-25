@@ -30,11 +30,13 @@ ubs-model.workspace = true
 ubs-proto.workspace = true
 ubs-solv.workspace = true
 ubs-storage-client = { workspace = true, features = ["server", "sign-rpm"] }
+ubs-yocto.workspace = true
 md-5.workspace = true
 percent-encoding.workspace = true
 pgp.workspace = true
 rpm.workspace = true
 rpm-version.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
