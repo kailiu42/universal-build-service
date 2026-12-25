@@ -98,6 +98,7 @@ https://{{ $host }}
     "cert_file" "/etc/ubs/secrets/mcp-listener/tls.crt"
     "key_file" "/etc/ubs/secrets/mcp-listener/tls.key"
     "client_ca_file" "/etc/ubs/secrets/mcp-listener/client-ca.crt"
+    "cursor_keys_file" "/etc/ubs/secrets/mcp-cursor/keys"
     "resource" $origin) -}}
 {{- end -}}
 {{- end -}}
