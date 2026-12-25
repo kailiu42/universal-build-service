@@ -6952,6 +6952,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "ubs-telemetry",
  "url",
  "uuid",
  "zeroize",

@@ -12,6 +12,24 @@
 {{- end -}}
 {{- end -}}
 
+{{- define "ubs.routeEnabled" -}}
+{{- $component := get .root.Values .route.component -}}
+{{- if and $component $component.enabled (or (ne .name "download") (include "ubs.downloadEnabled" .root)) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "ubs.routeHostnameExclusive" -}}
+{{- range $name, $route := .root.Values.routing.routes -}}
+  {{- if and (ne $name $.name) (include "ubs.routeEnabled" (dict "root" $.root "name" $name "route" $route)) -}}
+    {{- $other := include "ubs.routeHostname" (dict "root" $.root "host" $route.host "name" $name) -}}
+    {{- if include "ubs.routeHostnamesOverlap" (list $.hostname $other) -}}
+      {{- fail (printf "routing.routes.%s requires an exclusive hostname: %q overlaps routing.routes.%s hostname %q" $.name $.hostname $name $other) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "ubs.routeHostname" -}}
 {{- $key := .host -}}
 {{- if and (eq .root.Values.routing.layout "single") (eq $key "build") -}}

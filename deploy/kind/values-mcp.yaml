@@ -1,0 +1,14 @@
+global:
+  environment: dev
+
+mcp:
+  enabled: true
+  endpoints: both
+  apiTls:
+    existingSecret: ubs-mcp-api-client
+  listenerTls:
+    existingSecret: ubs-api-mcp-listener
+  cursorKeys:
+    existingSecret: ubs-mcp-cursor-keys
+  devDebug:
+    enabled: false
