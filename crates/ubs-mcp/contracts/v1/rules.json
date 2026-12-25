@@ -44,7 +44,7 @@
     },
     "ubs_build_write": {"structured": ["abort", "rebuild", "rebuild_packages", "restart", "send_sysrq", "unpublish", "wipe"]},
     "ubs_diag_dev_read": {"text": ["container-log"], "page": ["events", "pg/activity", "pg/backlog", "pg/locks", "pods"]},
-    "ubs_diag_read": {"structured": ["scheduler/explain", "storage"], "page": ["daemons", "dispatcher/queue", "failures", "metrics", "scheduler/queues", "workers"]},
+    "ubs_diag_read": {"structured": ["scheduler_explain", "storage"], "page": ["daemons", "dispatcher_queue", "failures", "metrics", "scheduler_queues", "workers"]},
     "ubs_identity_read": {"structured": ["group_show", "person_show"], "page": ["group_for_person", "group_list"]},
     "ubs_instance_read": {
       "structured": ["about", "architecture", "configuration", "current_principal", "get_configuration"],

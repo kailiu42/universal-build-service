@@ -2,6 +2,7 @@ use std::{
     env,
     net::{Ipv4Addr, TcpListener},
     process::{Child, Command},
+    sync::Arc,
     time::Duration,
 };
 
@@ -10,11 +11,19 @@ use reqwest::{Client, Response, StatusCode, header};
 use serde_json::{Value, json};
 use tokio::{net::TcpStream, time};
 use tower::ServiceExt as _;
+use ubs_backend::Backend;
+use ubs_db::testing::TestDb;
+use ubs_model::types::GlobalRole;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{body_string_contains, method, path},
+};
 
 use super::{Fixture, RO_AUDIENCE, RW_AUDIENCE};
 
 const VERSION: &str = "2026-07-28";
 const TOOL: &str = "ubs_instance_read";
+const DIAGNOSTICS: &str = "ubs_diag_read";
 const METADATA: &str = "/.well-known/oauth-protected-resource";
 // The browser-facing metadata requires HTTPS. The API's local signed IdP
 // fixture serves over HTTP and has a test-only opt-out from that requirement.
@@ -74,7 +83,26 @@ async fn result(response: Response) -> Value {
 #[ignore = "requires the separately built ubs-mcp in UBS_MCP_TEST_BINARY"]
 async fn dual_endpoint_binary() {
     let binary = env::var_os("UBS_MCP_TEST_BINARY").expect("set UBS_MCP_TEST_BINARY");
-    let fixture = Fixture::start().await;
+    let monitor = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/query"))
+        .and(body_string_contains("ubs_scheduler_lookat_queue"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": {"resultType": "vector", "result": [
+                {"metric": {"instance": "never-return-this-label"}, "value": [1760000000.0, "3"]}
+            ]}
+        })))
+        .expect(2)
+        .mount(&monitor)
+        .await;
+    let fixture = Fixture::start_on(TestDb::start().await, false, None, |api, db| {
+        let backend = Arc::new(Backend::connect(db.db().clone(), "unused").expect("build backend"));
+        api.with_diagnostics_backend(backend, db.db())
+            .with_diagnostics_metrics(Some(&monitor.uri()))
+            .expect("install diagnostics monitor")
+    })
+    .await;
     let reservation =
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve ephemeral loopback port");
     let address = reservation.local_addr().expect("loopback address");
@@ -219,6 +247,7 @@ async fn dual_endpoint_binary() {
         assert_eq!(tools.len(), 14);
         assert!(next["nextCursor"].is_null());
         assert!(tools.iter().any(|tool| tool["name"] == TOOL));
+        assert!(tools.iter().all(|tool| tool["name"] != DIAGNOSTICS));
         assert!(
             tools
                 .iter()
@@ -251,6 +280,67 @@ async fn dual_endpoint_binary() {
                 assert_eq!(output["data"]["dev_allowed"], false);
             }
         }
+
+        let list = |params| {
+            rpc(
+                &client,
+                &target,
+                authority,
+                Some(token),
+                "tools/list",
+                params,
+            )
+        };
+        let call = |component: &str| {
+            rpc(
+                &client,
+                &target,
+                authority,
+                Some(token),
+                "tools/call",
+                json!({
+                    "name": DIAGNOSTICS,
+                    "arguments": {"action": "metrics", "component": component, "window": "5m"}
+                }),
+            )
+        };
+        assert_eq!(rpc_error(call("queue").await).await, -32602);
+
+        fixture.set_roles(&[GlobalRole::Admin]).await;
+        let admin = result(list(json!({})).await).await;
+        let admin_cursor = admin["nextCursor"]
+            .as_str()
+            .expect("admin catalog continuation");
+        let admin_next = result(list(json!({"cursor": admin_cursor})).await).await;
+        assert!(
+            admin["tools"]
+                .as_array()
+                .expect("admin tools")
+                .iter()
+                .chain(
+                    admin_next["tools"]
+                        .as_array()
+                        .expect("remaining admin tools")
+                )
+                .any(|tool| tool["name"] == DIAGNOSTICS)
+        );
+        let evidence = result(call("queue").await).await;
+        assert_ne!(evidence["isError"], true, "{evidence}");
+        assert_eq!(
+            evidence["structuredContent"]["data"]["result"]["value"],
+            3.0
+        );
+        assert!(!evidence.to_string().contains("never-return-this-label"));
+        let unavailable = result(call("failure").await).await;
+        assert_eq!(unavailable["isError"], true);
+        assert_eq!(unavailable["structuredContent"]["upstream_status"], 503);
+
+        fixture.set_roles(&[]).await;
+        assert_eq!(
+            rpc_error(list(json!({"cursor": admin_cursor})).await).await,
+            -32602
+        );
+        assert_eq!(rpc_error(call("queue").await).await, -32602);
     }
 
     fixture.suspend_alice().await;
@@ -266,4 +356,12 @@ async fn dual_endpoint_binary() {
         .await;
         assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
     }
+}
+
+async fn rpc_error(response: Response) -> i64 {
+    assert_eq!(response.status(), StatusCode::OK);
+    let envelope: Value = response.json().await.expect("MCP error response");
+    envelope["error"]["code"]
+        .as_i64()
+        .expect("JSON-RPC error code")
 }
