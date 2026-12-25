@@ -2,8 +2,10 @@
 //! Persistent local build and terminal acceptance on Linux x86_64.
 //!
 //! Prepare `UBS_LEAP_PATCH_FIXTURE` using `fixtures/leap_patch/prepare.sh` as
-//! for `leap_patch.rs`. For native KVM, set `UBS_NATIVE_KVM_BUNDLE` and
-//! `UBS_NATIVE_KVM_PUBLIC_KEY` as for the worker's `native_kvm.rs`, and set
+//! for `leap_patch.rs`. For native KVM, install `/usr/lib/ubs/native-runner.cpio`
+//! and `/boot/kernel.obs.guest` + `/boot/initrd.obs.guest`. For osc, overrides
+//! are `UBS_NATIVE_KVM_RUNNER` and the pair `UBS_NATIVE_KVM_FALLBACK_KERNEL`
+//! and `UBS_NATIVE_KVM_FALLBACK_INITRD`. For this acceptance test, set
 //! `UBS_LOCAL_KVM_REFLINK_DIR` to writable storage supporting raw file reflinks.
 //! For rootless Podman, pull the pinned Leap image ahead of time. Use cgroup v2
 //! with delegated CPU, memory and pids controllers and subordinate UID/GID ranges.
