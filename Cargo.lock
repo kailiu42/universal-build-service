@@ -7295,6 +7295,7 @@ dependencies = [
  "futures-util",
  "lzma-rust2",
  "md-5",
+ "moka",
  "proptest",
  "quick-xml",
  "regex",
