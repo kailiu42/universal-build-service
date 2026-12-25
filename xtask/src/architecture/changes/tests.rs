@@ -15,6 +15,9 @@ fn fixture() -> (Workspace, Plan) {
         ("ubs-mcp", &[("model", "normal")]),
         ("ubs-webui", &[]),
         ("ubs-service-runner", &[("helper", "normal")]),
+        ("ubs-worker", &[("helper", "build"), ("unrelated", "dev")]),
+        ("ubs-cli", &[]),
+        ("ubs-guest-agent", &[]),
         ("ubs-proto", &[]),
         ("config", &[("model", "normal"), ("unrelated", "dev")]),
         ("recipe", &[("model", "normal"), ("helper", "dev")]),
@@ -122,6 +125,50 @@ fn selects_only_affected_jobs() -> Result<()> {
         .filter_map(|(name, run)| run.then_some(name))
         .collect::<Vec<_>>();
         assert_eq!(selected.join(" "), jobs, "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn release_gate_follows_package_inputs() -> Result<()> {
+    let (workspace, plan) = fixture();
+    for (path, release) in [
+        ("crates/ubs-worker/src/main.rs", true),
+        ("crates/ubs-cli/src/main.rs", true),
+        ("crates/ubs-guest-agent/bundle/build.sh", true),
+        ("crates/helper/src/lib.rs", true),
+        ("crates/model/src/lib.rs", true),
+        ("crates/unrelated/src/lib.rs", false),
+        ("crates/unrelated/Cargo.toml", true),
+        ("crates/ubs-webui/src/main.rs", false),
+        ("crates/unknown/src/main.rs", true),
+        ("Cargo.lock", true),
+        (".cargo/config.toml", true),
+        ("xtask/src/main.rs", true),
+        (".dockerignore", true),
+        ("build/component.rs", true),
+        ("deploy/container/Containerfile", true),
+        ("deploy/container/about.toml", true),
+        ("deploy/container/about.hbs", true),
+        ("deploy/container/licenses/GPL-3.0.txt", true),
+        ("deploy/worker/worker.example.yaml", true),
+        ("deploy/worker/ubs-worker.service", true),
+        ("deploy/worker/ubs-worker@.service", true),
+        ("deploy/worker/README.md", false),
+        ("deploy/release/verify.py", true),
+        ("deploy/release-old/verify.py", false),
+        ("LICENSE", true),
+        (".github/workflows/release.yml", true),
+        (".github/workflows/ci.yml", false),
+        ("README.md", false),
+    ] {
+        let result = select(&workspace, &plan, path)?;
+        assert_eq!(result.release, release, "{path}");
+        assert_eq!(
+            result.reasons.get("release"),
+            release.then_some(&path),
+            "{path}"
+        );
     }
     Ok(())
 }
