@@ -3,6 +3,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 use tempfile::tempdir;
+use ubs_config::Component;
 
 const API_SAMPLE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -55,22 +56,13 @@ fn schema_to_directory_defaults_to_all_components() -> anyhow::Result<()> {
     assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
 
-    let expected = [
-        "admin",
-        "api",
-        "dispatcher",
-        "publisher",
-        "repostore",
-        "scheduler",
-        "signer",
-        "srcstore",
-    ];
-    for component in expected {
+    assert!(dir.join("cachestore.schema.json").is_file());
+    for component in Component::ALL {
         let path = dir.join(format!("{component}.schema.json"));
         let schema: Value = serde_json::from_slice(&fs::read(path)?)?;
         assert_eq!(schema["type"], "object", "{component}");
     }
-    assert_eq!(fs::read_dir(dir)?.count(), expected.len());
+    assert_eq!(fs::read_dir(dir)?.count(), Component::ALL.len());
     Ok(())
 }
 
