@@ -91,9 +91,10 @@ def _instrument(s, root, queue):
     runner = str(Path(__file__).resolve().parent)
     config = _temporary_class(
         root, "ubs-build-receipts",
-        'addhandler ubs_runqueue_receipt ubs_license_receipt\n'
+        'addhandler ubs_runqueue_receipt ubs_license_receipt ubs_full_git_mirrors\n'
         'ubs_runqueue_receipt[eventmask] = "bb.event.ConfigParsed"\n'
         'ubs_license_receipt[eventmask] = "bb.build.TaskStarted"\n'
+        'ubs_full_git_mirrors[eventmask] = "bb.build.TaskStarted"\n'
         'python ubs_runqueue_receipt() {\n'
         '    import sys\n'
         '    from pathlib import Path\n'
@@ -107,6 +108,15 @@ def _instrument(s, root, queue):
         f'    sys.path.insert(0, {runner!r})\n'
         '    from build import _record_licenses\n'
         f'    _record_licenses(e, d, {s.release!r}, Path({str(licenses)!r}))\n'
+        '}\n'
+        'python ubs_full_git_mirrors() {\n'
+        '    if e.taskname != "do_fetch":\n'
+        '        return\n'
+        '    import sys\n'
+        '    from pathlib import Path\n'
+        f'    sys.path.insert(0, {runner!r})\n'
+        '    from sources import _prepare_full_git_mirrors\n'
+        f'    _prepare_full_git_mirrors(d, Path({str(s.mirror)!r}), Path({str(s.top)!r}))\n'
         '}\n',
         "",
     )
