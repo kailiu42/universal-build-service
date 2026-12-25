@@ -81,6 +81,11 @@ fuzz-targets = ["plan"]
 domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-model"]
 
+[crates.ubs-bbserv]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-db"]
+verification = { level = "required", modules = ["src/codec", "src/session", "src/pr"], fuzz-targets = ["protocol"] }
+
 [crates.ubs-source]
 domain = "ubs-backend-core"
 allowed-dependencies = [
