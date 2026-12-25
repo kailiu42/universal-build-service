@@ -2,6 +2,25 @@ use serde::{Deserialize, Serialize};
 use ubs_model::types::{PackageName, ProjectName, Sha256, SrcMd5};
 use ubs_storage_client::v1 as wire;
 
+/// Replay identity for a pure source directory. A pin is not an authorization grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourcePin {
+    /// An immutable tree already stored for the root package.
+    Stored(StoredTreePin),
+    /// A tree resolved by the pure expansion engine.
+    Expanded(ExpansionPin),
+}
+
+/// Identity of a stored tree within a particular root package instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredTreePin {
+    /// Stable root package ID.
+    pub package_id: i64,
+    /// Immutable tree digest, including when the directory reports `upload`.
+    pub srcmd5: SrcMd5,
+}
+
 /// Identity of an immutable source expansion. A pin is not an authorization grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
