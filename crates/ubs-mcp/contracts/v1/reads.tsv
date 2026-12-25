@@ -10,9 +10,9 @@ ubs_artifact_read	log_get	download	/build/{project}/{repository}/{arch}/{package
 ubs_artifact_read	log_metadata	page	/build/{project}/{repository}/{arch}/{package}/_log?view=entry	start,end,last,lastsucceeded,nostream
 ubs_artifact_read	published_descendant	dynamic	/published/{project}/{repository}/{*path}	
 ubs_artifact_read	published_projects	page	/published	
-ubs_artifact_read	published_publishedpath	page	/published/{project}/{repository}?view=publishedpath	medium
+ubs_artifact_read	published_publishedpath	page	/published/{project}/{repository}?view=publishedpath	
 ubs_artifact_read	published_repositories	page	/published/{project}	
-ubs_artifact_read	published_repository	page	/published/{project}/{repository}	medium
+ubs_artifact_read	published_repository	page	/published/{project}/{repository}	
 ubs_artifact_read	published_status	page	/published/{project}/{repository}?view=status	
 ubs_artifact_read	stream_build_log	page	@stream_build_log	project,repository,arch,package,offset,attempt
 ubs_build_read	buildconfig_get	page	/build/{project}/{repository}/_buildconfig	
