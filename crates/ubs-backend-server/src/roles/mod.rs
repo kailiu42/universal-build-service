@@ -4,6 +4,7 @@ use ubs_db::redis::DaemonKind;
 use ubs_storage_client::ShardKind;
 use ubs_telemetry::{ComponentStatus, Health, MetricsHandle, bind_status_listener};
 
+pub mod cachestore;
 pub mod dispatcher;
 mod heartbeat;
 pub mod publisher;
@@ -26,6 +27,7 @@ enum Component {
     Dispatcher,
     Signer,
     Storage(ShardKind),
+    Cachestore,
     Publisher,
 }
 
@@ -37,6 +39,7 @@ impl Component {
             Self::Signer => DaemonKind::Signer.as_str(),
             Self::Storage(ShardKind::Source) => "srcstore",
             Self::Storage(ShardKind::Repository) => "repostore",
+            Self::Cachestore => "cachestore",
             Self::Publisher => DaemonKind::Publisher.as_str(),
         }
     }
@@ -163,6 +166,7 @@ mod tests {
                 "repostore",
                 "ubs-repostore",
             ),
+            (Component::Cachestore, "cachestore", "ubs-cachestore"),
             (Component::Publisher, "publisher", "ubs-publisher"),
         ] {
             let health = Health::new();

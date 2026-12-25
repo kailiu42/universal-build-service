@@ -86,6 +86,11 @@ domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-db"]
 verification = { level = "required", modules = ["src/codec", "src/session", "src/pr"], fuzz-targets = ["protocol"] }
 
+[crates.ubs-cachestore]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-filestore", "ubs-proto", "ubs-storage-client", "ubs-bbserv", "ubs-telemetry"]
+verification = { level = "required", modules = ["src/footer", "src/gc/select"], fuzz-targets = ["footer"] }
+
 [crates.ubs-source]
 domain = "ubs-backend-core"
 allowed-dependencies = [
@@ -175,6 +180,8 @@ allowed-dependencies = [
 [crates.ubs-backend-server]
 domain = "ubs-backend-core"
 allowed-dependencies = [
+    "ubs-cachestore",
+    "ubs-bbserv",
     "ubs-model",
     "ubs-config",
     "ubs-db",

@@ -6586,6 +6586,8 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "clap",
+ "hyper",
+ "hyper-util",
  "md-5",
  "metrics",
  "metrics-exporter-prometheus",
@@ -6604,6 +6606,8 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
+ "ubs-bbserv",
+ "ubs-cachestore",
  "ubs-config",
  "ubs-db",
  "ubs-dispatcher",
@@ -6679,6 +6683,40 @@ dependencies = [
  "serde_json",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "ubs-cachestore"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "hex",
+ "hyper",
+ "hyper-util",
+ "metrics",
+ "proptest",
+ "rcgen",
+ "rustls",
+ "ruzstd",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "ubs-bbserv",
+ "ubs-db",
+ "ubs-filestore",
+ "ubs-model",
+ "ubs-proto",
+ "ubs-storage-client",
 ]
 
 [[package]]
@@ -7291,6 +7329,8 @@ dependencies = [
  "bytes",
  "flate2",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "md-5",
  "percent-encoding",
  "pgp",
