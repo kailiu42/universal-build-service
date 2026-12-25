@@ -6588,6 +6588,7 @@ dependencies = [
  "clap",
  "hyper",
  "hyper-util",
+ "libc",
  "md-5",
  "metrics",
  "metrics-exporter-prometheus",
