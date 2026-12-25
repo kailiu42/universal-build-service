@@ -1,5 +1,9 @@
 //! The versioned job payload and trusted routing for Yocto builds.
 
+mod commit;
+
+pub use commit::YoctoCommit;
+
 use futures_util::TryStreamExt as _;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgTransaction};
