@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use super::{Plan, Workspace};
 use crate::ci_changes::ChangePlan;
 
-const IMAGE_TARGETS: [(&str, &str); 8] = [
+const IMAGE_TARGETS: [(&str, &str); 9] = [
     ("admin", "ubs-admin"),
     ("backend", "ubs-backend-server"),
     ("publisher", "ubs-backend-server"),
@@ -15,6 +15,7 @@ const IMAGE_TARGETS: [(&str, &str); 8] = [
     ("webui", "ubs-webui"),
     ("service-runner", "ubs-service-runner"),
     ("source-services", "ubs-service-runner"),
+    ("planner", "ubs-planner"),
 ];
 const RELEASE_PACKAGES: [&str; 3] = ["ubs-worker", "ubs-cli", "ubs-guest-agent"];
 

@@ -15,6 +15,7 @@ fn fixture() -> (Workspace, Plan) {
         ("ubs-mcp", &[("model", "normal")]),
         ("ubs-webui", &[]),
         ("ubs-service-runner", &[("helper", "normal")]),
+        ("ubs-planner", &[("model", "normal")]),
         ("ubs-worker", &[("helper", "build"), ("unrelated", "dev")]),
         ("ubs-cli", &[]),
         ("ubs-guest-agent", &[]),
@@ -62,7 +63,7 @@ fn fixture() -> (Workspace, Plan) {
 #[test]
 fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
-    let all = "admin backend publisher api mcp webui service-runner source-services";
+    let all = "admin backend publisher api mcp webui service-runner source-services planner";
     let rust = all;
     for (path, images, jobs) in [
         ("README.md", "", ""),
@@ -71,7 +72,7 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("crates/ubs-mcp/src/main.rs", "mcp", ""),
         (
             "crates/model/src/lib.rs",
-            "admin api mcp service-runner source-services",
+            "admin api mcp service-runner source-services planner",
             "helm kani fuzz",
         ),
         (
@@ -85,6 +86,7 @@ fn selects_only_affected_jobs() -> Result<()> {
             "",
         ),
         ("crates/recipe/fuzz/Cargo.toml", "", "kani fuzz"),
+        ("crates/ubs-planner/src/main.rs", "planner", ""),
         ("crates/ubs-proto/x.proto", "backend publisher", "proto"),
         ("crates/unrelated/Cargo.toml", rust, ""),
         ("build/component.rs", all, ""),

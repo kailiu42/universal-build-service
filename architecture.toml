@@ -233,6 +233,10 @@ allowed-dependencies = []
 domain = "ubs-worker"
 allowed-dependencies = []
 
+[crates.ubs-planner]
+domain = "ubs-worker"
+allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-kube", "ubs-storage-client", "ubs-telemetry", "ubs-yocto"]
+
 [crates.ubs-service-runner]
 domain = "ubs-worker"
 allowed-dependencies = [

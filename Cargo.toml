@@ -32,6 +32,7 @@ ubs-model = { path = "crates/ubs-model" }
 ubs-oidc = { path = "crates/ubs-oidc" }
 ubs-cli = { path = "crates/ubs-cli" }
 ubs-cli-core = { path = "crates/ubs-cli-core" }
+ubs-planner = { path = "crates/ubs-planner" }
 ubs-proto = { path = "crates/ubs-proto" }
 ubs-publisher = { path = "crates/ubs-publisher" }
 ubs-repostore = { path = "crates/ubs-repostore" }

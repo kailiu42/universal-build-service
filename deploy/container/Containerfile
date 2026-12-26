@@ -90,6 +90,14 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     && install -Dm755 -t /out target/release/ubs-service-runner target/release/ubs-source-service \
        target/release/ubs-layer-fetch target/release/ubs-scm-bridge
 
+FROM builder AS planner-binary
+ARG TARGETARCH
+COPY --exclude=webui . .
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked -p ubs-planner \
+    && install -Dm755 -t /out target/release/ubs-planner
+
 FROM builder AS binaries
 ARG TARGETARCH
 COPY --exclude=webui . .
@@ -196,6 +204,11 @@ FROM runtime AS service-runner
 COPY --from=rootfs /target/ /
 COPY --from=service-runner-binary /out/ubs-service-runner /usr/bin/
 ENTRYPOINT ["/usr/bin/ubs-service-runner"]
+
+FROM runtime AS planner
+COPY --from=rootfs /target/ /
+COPY --from=planner-binary /out/ubs-planner /usr/bin/
+ENTRYPOINT ["/usr/bin/ubs-planner"]
 
 # The job supplies the approved program and arguments to the fixed launcher.
 FROM runtime AS source-services
