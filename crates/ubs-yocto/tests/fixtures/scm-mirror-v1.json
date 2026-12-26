@@ -1,0 +1,8 @@
+{
+  "filename": "git2_example.org.repo.tar.gz",
+  "revisions": [
+    {"revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "branch": "main"},
+    {"revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+  ],
+  "object_path": "ubs-scm/92f44269c5570e7d5e331b098e46a34a04e2ab6178e65f294c1b135f68de93f2/git2_example.org.repo.tar.gz"
+}
