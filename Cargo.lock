@@ -6540,6 +6540,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
  "ubs-backend",
  "ubs-config",
  "ubs-db",
