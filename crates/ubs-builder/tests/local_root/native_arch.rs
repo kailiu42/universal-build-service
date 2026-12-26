@@ -314,11 +314,7 @@ impl Setup {
         let staging = tempdir()?;
         let runner = staging.path().join("runner");
         fs::copy(env!("CARGO_BIN_EXE_ubs-builder-runner"), &runner)?;
-        let harness = Harness::Oci(Podman {
-            runner,
-            image,
-            arch_install: true,
-        });
+        let harness = Harness::Oci(Podman { runner, image });
         Ok(Self {
             fixture,
             mounts,
