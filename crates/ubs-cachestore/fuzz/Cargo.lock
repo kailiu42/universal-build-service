@@ -2908,6 +2908,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "ubs-model",
 ]
 
 [[package]]
