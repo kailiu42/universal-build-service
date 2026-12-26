@@ -21,7 +21,9 @@ ubs-model.workspace = true
 ubs-sizing.workspace = true
 ubs-solv.workspace = true
 ubs-storage-client = { workspace = true, features = ["buildinfo", "grpc-server"] }
+ubs-yocto.workspace = true
 reqwest.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -10,14 +10,17 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
-use ubs_config::components::{BuildInfoServerConfig, SchedulerConfig};
+use ubs_config::components::{
+    BuildInfoServerConfig, SchedulerConfig, SchedulerYoctoConfig, YoctoExecutorConfig,
+};
 use ubs_config::sections::{DatabaseConfig, LogFormat as ConfigLogFormat};
 use ubs_config::{FileSource, LoadOptions, load};
 use ubs_db::pool::{Db, DbOptions};
 use ubs_db::redis::DaemonKind;
 use ubs_model::types::Arch;
-use ubs_scheduler::Scheduler;
+use ubs_scheduler::{ExecutorImage, ExecutorImages, Scheduler, YoctoOptions};
 use ubs_source::placement::PgShardCatalog;
+use ubs_storage_client::worker::CacheClient;
 use ubs_storage_client::{ServiceToken, ShardRouter, StorageClient};
 use ubs_telemetry::{Health, LogFormat, LogOptions, Readiness, init_logging, install_metrics};
 
@@ -115,6 +118,7 @@ pub async fn run(args: Args) -> Result<()> {
             config.scheduler.solv_cache_dir,
             pod,
             token,
+            config.scheduler.yocto,
         );
         let (scheduler, db) = tokio::select! {
             biased;
@@ -185,11 +189,16 @@ async fn initialize(
     cache: PathBuf,
     pod: String,
     token: ServiceToken,
+    yocto: Option<SchedulerYoctoConfig>,
 ) -> Result<(Scheduler, Db)> {
     token
         .authorization()
         .await
         .context("read scheduler storage token")?;
+    let yocto = match yocto {
+        Some(config) => Some(open_yocto(config, &token).await?),
+        None => None,
+    };
     ensure!(
         !cache.as_os_str().is_empty(),
         "scheduler.solv_cache_dir is empty"
@@ -205,7 +214,64 @@ async fn initialize(
         .map_err(|error| error.without_url())
         .context("initialize scheduler storage client")?;
     let scheduler = Scheduler::new(db.clone(), storage, arch, cache, pod);
+    let scheduler = match yocto {
+        Some(options) => scheduler.with_yocto(options),
+        None => scheduler,
+    };
     Ok((scheduler, db))
+}
+
+async fn open_yocto(
+    config: SchedulerYoctoConfig,
+    storage_token: &ServiceToken,
+) -> Result<YoctoOptions> {
+    let builder = CacheClient::builder(config.endpoint.as_str())
+        .context("configure scheduler Yocto cachestore endpoint")?;
+    let ca =
+        match config.ca_file {
+            Some(path) => Some(tokio::fs::read(&path).await.with_context(|| {
+                format!("read scheduler Yocto cachestore CA {}", path.display())
+            })?),
+            None => None,
+        };
+    let builder = match &ca {
+        Some(ca) => builder.ca_pem(ca),
+        None => builder,
+    };
+    let cache = builder
+        .build()
+        .context("configure scheduler Yocto cachestore TLS")?;
+    let credential = match config.token_file {
+        Some(path) => {
+            let credential = ServiceToken::new(path);
+            credential
+                .authorization()
+                .await
+                .context("read scheduler Yocto cachestore token")?;
+            credential
+        }
+        None => storage_token.clone(),
+    };
+    let image = |profile: YoctoExecutorConfig| ExecutorImage {
+        digest: profile.digest,
+        core_project: profile.core_project,
+        core_snapshot_id: profile.core_snapshot_id,
+        core_commit: profile.core_commit,
+    };
+    Ok(YoctoOptions {
+        cache,
+        credential,
+        images: ExecutorImages {
+            kirkstone: image(config.kirkstone),
+            scarthgap: image(config.scarthgap),
+        },
+        autorev_interval: Duration::from_secs(config.autorev_interval_secs),
+        autorev_overrides: config
+            .autorev_overrides
+            .into_iter()
+            .map(|(prp, secs)| (prp, Duration::from_secs(secs)))
+            .collect(),
+    })
 }
 
 async fn serve(

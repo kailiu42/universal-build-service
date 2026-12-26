@@ -67,6 +67,15 @@
 {{- else -}}
   {{- $_ := unset $settings "buildinfo" -}}
 {{- end -}}
+{{- if and .root.Values.cachestore.enabled (kindIs "map" $settings.yocto) -}}
+  {{- $cacheEndpoint := include "ubs.cachestore.endpoint" . -}}
+  {{- if not (hasKey $settings.yocto "endpoint") -}}
+    {{- $_ := set $settings.yocto "endpoint" $cacheEndpoint -}}
+  {{- end -}}
+  {{- if and .root.Values.cachestore.tls.caSecret (deepEqual $settings.yocto.endpoint $cacheEndpoint) (not (hasKey $settings.yocto "ca_file")) -}}
+    {{- $_ := set $settings.yocto "ca_file" (include "ubs.cachestore.caPath" .) -}}
+  {{- end -}}
+{{- end -}}
 {{- $_ := set $config "scheduler" $settings -}}
 {{- $probes := $config.probes | default dict -}}
 {{- $_ := set $probes "listen" (printf "0.0.0.0:%s" (include "ubs.adminPort" .)) -}}

@@ -13,6 +13,25 @@
 
 {{- define "ubs.cachestore.caDirectory" -}}/etc/ubs/secrets/cachestore-ca{{- end -}}
 
+{{- define "ubs.cachestore.caPath" -}}
+{{- printf "%s/ca.crt" (include "ubs.cachestore.caDirectory" .) -}}
+{{- end -}}
+
+{{- define "ubs.cachestore.caVolume" -}}
+- name: cache-ca
+  secret:
+    secretName: {{ .root.Values.cachestore.tls.caSecret }}
+    items:
+      - key: ca.crt
+        path: ca.crt
+{{- end -}}
+
+{{- define "ubs.cachestore.caMount" -}}
+- name: cache-ca
+  mountPath: {{ include "ubs.cachestore.caDirectory" . }}
+  readOnly: true
+{{- end -}}
+
 {{- define "ubs.cachestore.clients" -}}
 {{- toYaml (list "worker" "podWorker" "scheduler" "api" "repostore") -}}
 {{- end -}}
