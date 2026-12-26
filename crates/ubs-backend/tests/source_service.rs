@@ -33,6 +33,8 @@ use ubs_storage_client::routes::{SOURCE_EXPAND_PATH, SOURCE_READ_PATH, SOURCE_TR
 use ubs_storage_client::v1::SOURCE_MTIME;
 use ubs_storage_client::{ServiceToken, ShardRouter, StorageClient};
 
+#[path = "source_service/archive_conditions.rs"]
+mod archive_conditions;
 #[path = "source_service/authorization.rs"]
 mod authorization;
 #[path = "source_service/collaboration.rs"]
