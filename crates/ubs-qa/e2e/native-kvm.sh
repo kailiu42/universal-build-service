@@ -12,6 +12,7 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
 native-kvm.sh protocol [REPORT_ROOT]
+native-kvm.sh release WORK DIR TAG COMMIT
 native-kvm.sh recipe PACKAGE {normal|hold|tracked}
 native-kvm.sh kernel-rpm OUT KERNEL {INITRD|-}
 native-kvm.sh pool rotate WORK ORIGIN A_TARGET B_TARGET RPM_A RPM_B
@@ -25,6 +26,58 @@ Budget cases use budget_{input,memory,disk,output,files}_{within,over}.
 Use succeeded for within, failed for over, and scheduled for budget_memory_over.
 See e2e/README.md for the isolated pool, authorization and evidence requirements.
 EOF
+}
+
+verify_release() {
+    (( $# == 4 )) || die 'release requires WORK DIR TAG COMMIT'
+    local work dir tag=$3 commit=$4 version repo bundle att_dir asset
+    work=$(cd -- "$1" && pwd)
+    dir=$(cd -- "$2" && pwd)
+    [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+        die "TAG must be vX.Y.Z, got: $tag"
+    version=${tag#v}
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] ||
+        die "COMMIT must be a 40-char lowercase SHA, got: $commit"
+    [[ -f ${UBS_QA_KVM_TRUSTED_ROOT:-} ]] ||
+        die 'set UBS_QA_KVM_TRUSTED_ROOT to a pre-provisioned Sigstore trusted_root.jsonl file'
+    repo=${UBS_QA_KVM_RELEASE_REPO:-$(git remote get-url origin 2>/dev/null | sed -E 's#^https?://[^/]+/##; s#^git@[^:]+:##; s#\.git$##')}
+    [[ -n $repo ]] || die 'set UBS_QA_KVM_RELEASE_REPO (e.g. owner/repo)'
+    bundle=${UBS_QA_KVM_RELEASE_BUNDLE:-$dir/ubs-$version.sigstore.json}
+    [[ -f $bundle ]] || die "missing Sigstore bundle: $bundle"
+    command -v gh >/dev/null || die 'gh CLI is required for offline provenance verification'
+
+    att_dir="$work/release"
+    mkdir -p -- "$att_dir"
+    local -a assets=(SHA256SUMS)
+    local name a
+    for name in ubs-native-runner ubs-cli ubs-worker; do
+        for a in aarch64 x86_64; do
+            assets+=("$name-$version-$a.tar.gz")
+        done
+    done
+    for asset in "${assets[@]}"; do
+        [[ -f "$dir/$asset" ]] || die "missing release asset: $dir/$asset"
+        gh attestation verify "$dir/$asset" \
+            --bundle "$bundle" \
+            --custom-trusted-root "$UBS_QA_KVM_TRUSTED_ROOT" \
+            --repo "$repo" \
+            --source-ref "refs/tags/$tag" \
+            --source-digest "$commit" \
+            --signer-workflow "$repo/.github/workflows/release.yml" \
+            --signer-digest "$commit" \
+            --deny-self-hosted-runners \
+            --predicate-type https://slsa.dev/provenance/v1 \
+            --format json >"$att_dir/$asset.json"
+    done
+
+    UBS_QA_KVM_RELEASE_DIR="$dir" \
+    UBS_QA_KVM_RELEASE_VERSION="$version" \
+    UBS_QA_KVM_RELEASE_TAG="$tag" \
+    UBS_QA_KVM_RELEASE_COMMIT="$commit" \
+    UBS_QA_KVM_RELEASE_REPO="$repo" \
+    UBS_QA_KVM_RELEASE_ATTESTATIONS="$att_dir" \
+    UBS_QA_KVM_RELEASE_OUT="$work/release.json" \
+        cargo test --locked -p ubs-qa --test e2e_native_kvm live_release_set -- --ignored --nocapture
 }
 
 recipe() {
@@ -311,12 +364,17 @@ pool() {
     if [[ $phase == verify ]]; then
         (( $# == 0 )) || die 'verify takes only WORK'
         local origin
+        jq -e '.version == 2' "$work/expected.json" >/dev/null ||
+            die 'WORK/expected.json must be a v2 lock (RFC-0009)'
+        [[ -f "$work/release.json" ]] ||
+            die 'WORK/release.json is missing; run native-kvm.sh release first'
         arch=$(jq -er '.arch' "$work/expected.json")
         origin=$(jq -er '.project_b.rpm.repository' "$work/expected.json")
         check_origin "$origin"
         UBS_QA_KVM_EVIDENCE="$work" UBS_QA_KVM_XML_DIR="$work/http" \
             UBS_QA_KVM_ARCH="$arch" UBS_QA_KVM_ORIGIN="$origin" \
-            cargo test --locked -p ubs-qa --test e2e_native_kvm -- --ignored --nocapture
+            cargo test --locked -p ubs-qa --test e2e_native_kvm \
+                -- --ignored --nocapture live_buildinfo live_pool_evidence
         return
     fi
     [[ ${UBS_QA_KVM_ISOLATED:-} == 1 && ${UBS_QA_KVM_API:-} == https://* ]] ||
@@ -325,8 +383,8 @@ pool() {
     [[ $arch == x86_64 || $arch == aarch64 ]] || die "unsupported native architecture: $arch"
     [[ -c /dev/kvm && -c /dev/vhost-vsock ]] || die 'run on the native KVM worker host'
     [[ $wait_seconds =~ ^[1-9][0-9]{0,4}$ ]] || die 'invalid UBS_QA_KVM_WAIT_SECONDS'
-    jq -e --arg arch "$arch" '.version == 1 and .arch == $arch' "$work/expected.json" >/dev/null ||
-        die 'WORK/expected.json must be a v1 lock for this architecture'
+    jq -e --arg arch "$arch" '.version == 2 and .arch == $arch' "$work/expected.json" >/dev/null ||
+        die 'WORK/expected.json must be a v2 lock for this architecture'
     mkdir -p "$work/http"
     case $phase in
         rotate) rotate "$@" ;;
@@ -340,6 +398,7 @@ pool() {
 case ${1:-} in
     protocol) shift; (( $# <= 1 )) || die 'protocol takes at most REPORT_ROOT'
         bash "$fixtures/protocol.sh" "${1:-$repo/target/compat/e2e/report/native-kvm}" ;;
+    release) shift; verify_release "$@" ;;
     recipe) shift; recipe "$@" ;;
     kernel-rpm) shift; kernel_rpm "$@" ;;
     pool) shift; pool "$@" ;;
