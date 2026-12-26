@@ -18,6 +18,7 @@ ubs-buildrecipe.workspace = true
 ubs-config.workspace = true
 ubs-db.workspace = true
 ubs-model.workspace = true
+ubs-proto.workspace = true
 ubs-sizing.workspace = true
 ubs-solv.workspace = true
 ubs-storage-client = { workspace = true, features = ["buildinfo", "grpc-server"] }

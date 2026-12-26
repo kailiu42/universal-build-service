@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use ubs_db::build::workers::{WorkerHardware, WorkerHello, WorkerLinux};
 use ubs_model::types::{Arch, ExecutionClass, ResourceVector};
 use ubs_proto::worker::v1::{self as wire, Hello};
-use ubs_proto::{YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
+use ubs_proto::{MAX_WORKER_ID_BYTES, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
 
 use crate::telemetry::MAX_BYTES;
 
@@ -57,10 +57,12 @@ pub fn profile(hello: &Hello) -> Option<WorkerHello> {
                 disk_bytes: known_bytes(raw.disk_bytes),
             }),
         execution_class,
+        // Even an older peer that advertises `yocto` is excluded from the
+        // ordinary lane; it cannot negotiate the typed one.
         capabilities: hello
             .capabilities
             .iter()
-            .filter(|_| revision_two)
+            .filter(|capability| revision_two || capability.as_str() == YOCTO_CAPABILITY)
             .cloned()
             .collect(),
         worker_id: hello.worker_id.clone(),
@@ -105,7 +107,7 @@ fn known_bytes(bytes: u64) -> u64 {
 fn valid_worker_id(id: &str) -> bool {
     // Same byte-level grammar as the workers_id_check PostgreSQL constraint.
     let mut bytes = id.bytes();
-    id.len() <= 128
+    id.len() <= MAX_WORKER_ID_BYTES
         && bytes
             .next()
             .is_some_and(|byte| byte.is_ascii_alphanumeric())

@@ -825,6 +825,7 @@ impl Composition {
             } else {
                 YoctoJobMode::Precise
             },
+            mode_reason: None,
             execution: Some(ubs_db::testing::yocto_execution()),
             inputs: Vec::new(),
             ignore_sstate: Vec::new(),

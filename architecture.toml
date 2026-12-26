@@ -126,6 +126,7 @@ allowed-dependencies = [
     "ubs-db",
     "ubs-solv",
     "ubs-buildrecipe",
+    "ubs-proto",
     "ubs-sizing",
     "ubs-storage-client",
     "ubs-yocto",
