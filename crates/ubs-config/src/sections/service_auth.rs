@@ -8,6 +8,7 @@ use super::{Duration, names, validate_base_url};
 use crate::ValidationIssues;
 
 pub(crate) const STORAGE_AUDIENCE: &str = "ubs-storage";
+pub(crate) const SOURCE_RUNNER_AUDIENCE: &str = "ubs.source.service.v1";
 pub(crate) const SIGNER_AUDIENCE: &str = "ubs-signer";
 pub(crate) const BUILDINFO_AUDIENCE: &str = "ubs-buildinfo";
 const MAX_CACHE_TTL: Duration = Duration::from_secs(10 * 60);

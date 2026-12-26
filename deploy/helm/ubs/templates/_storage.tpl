@@ -133,7 +133,9 @@
 {{- $_ := set $config "probes" $probes -}}
 {{- $storage := $config.storage | default dict -}}
 {{- $auth := $storage.service_auth | default dict -}}
-{{- $_ := set $auth "audience" .root.Values.storageAuth.audience -}}
+{{- $storageAudience := .root.Values.storageAuth.audience -}}
+{{- $tokenReview := include "ubs.tokenReviewConfig" . | fromYaml -}}
+{{- $_ := set $auth "audience" $storageAudience -}}
 {{- $accounts := $role.serviceAuth.allowedServiceAccounts -}}
 {{- if and (eq .component "repostore") .root.Values.dispatcher.enabled -}}
   {{- $dispatcher := include "ubs.componentFullname" (dict "root" .root "component" "dispatcher") -}}
@@ -159,10 +161,19 @@
   {{- $_ := set $config "source_service" (include "ubs.serviceRunner.sourcePolicy" .root | fromJson) -}}
 {{- end -}}
 {{- if and (eq .component "srcstore") .root.Values.planner.enabled -}}
-  {{- $accounts = append $accounts (include "ubs.planner.identity" .root) | mustUniq -}}
+  {{- $plannerAccount := include "ubs.planner.identity" .root -}}
+  {{- $plannerAudience := include "ubs.planner.audience" .root -}}
+  {{- if has $plannerAudience (list $storageAudience "ubs-storage" "ubs.source.service.v1") -}}
+    {{- fail "srcstore planner audience must differ from storageAuth.audience, ubs-storage, and ubs.source.service.v1" -}}
+  {{- end -}}
+  {{- if has $plannerAccount $accounts -}}
+    {{- fail "srcstore.serviceAuth.allowedServiceAccounts must not include the planner ServiceAccount" -}}
+  {{- end -}}
+  {{- $_ := set $storage "planner_auth" (dict "allowed_service_accounts" (list $plannerAccount)
+      "audience" $plannerAudience "token_review" $tokenReview) -}}
 {{- end -}}
 {{- $_ := set $auth "allowed_service_accounts" $accounts -}}
-{{- $_ := set $auth "token_review" (include "ubs.tokenReviewConfig" . | fromYaml) -}}
+{{- $_ := set $auth "token_review" $tokenReview -}}
 {{- $_ := set $storage "service_auth" $auth -}}
 {{- $_ := set $storage "capability_keys" $keys -}}
 {{- $_ := set $storage "listen" (printf "0.0.0.0:%s" (include "ubs.storagePort" .)) -}}

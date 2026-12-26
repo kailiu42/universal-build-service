@@ -24,20 +24,14 @@ use ubs_cachestore::{
     gc::{self, GcOptions},
 };
 use ubs_config::components::{CacheGcConfig, CachestoreConfig, CachestoreTlsConfig};
-use ubs_config::sections::{LogFormat as ConfigLogFormat, ServiceAuthConfig};
+use ubs_config::sections::LogFormat as ConfigLogFormat;
 use ubs_config::{FileSource, LoadOptions, load};
 use ubs_db::{
     pool::{Db, DbOptions},
     storage::{NewCacheShard, PgStorageShards, ShardDefault},
 };
 use ubs_filestore::{Volume, VolumeIdentity, VolumeOptions};
-use ubs_storage_client::{
-    ServiceToken,
-    server::{
-        auth::CallerAuthenticator,
-        token_review::{TokenReviewOptions, TokenReviewVerifier},
-    },
-};
+use ubs_storage_client::server::auth::CallerAuthenticator;
 use ubs_telemetry::{Health, LogFormat, LogOptions, Readiness, init_logging};
 
 use super::{Component, serve_management, shutdown_signal, storage};
@@ -217,15 +211,15 @@ async fn initialize(config: CachestoreConfig, checks: &Checks) -> Result<Running
     // Low free space limits PUTs but must not take GETs out of service.
     checks.volume.set(true);
     let keyring = storage::load_capability_keyring(storage.capability_keys).await?;
-    let service = load_service_verifier(storage.service_auth)
+    let service = storage::load_service_verifier(storage.service_auth)
         .await
         .context("configure cache reader TokenReview")?;
-    let fetch = load_service_verifier(storage.fetch_auth)
+    let fetch = storage::load_service_verifier(storage.fetch_auth)
         .await
         .context("configure cache fetch supervisor TokenReview")?;
     let mut auth = CallerAuthenticator::new(keyring, service).with_fetch_service(fetch);
     if let Some(config) = storage.planner_auth {
-        let planner = load_service_verifier(config)
+        let planner = storage::load_service_verifier(config)
             .await
             .context("configure cache planner TokenReview")?;
         auth = auth.with_planner_service(planner);
@@ -298,24 +292,6 @@ fn gc_options(config: CacheGcConfig) -> GcOptions {
         hashequiv_retention: config.hashequiv_retention.as_std(),
         batch: config.batch.get(),
     }
-}
-
-async fn load_service_verifier(auth: ServiceAuthConfig) -> Result<TokenReviewVerifier> {
-    let reviewer = auth.token_review;
-    ServiceToken::new(&reviewer.token_file)
-        .authorization()
-        .await
-        .context("read initial Kubernetes TokenReview service credential")?;
-    TokenReviewVerifier::new(TokenReviewOptions::new(
-        reviewer.api_server,
-        reviewer.ca_file,
-        reviewer.token_file,
-        auth.audience,
-        auth.allowed_service_accounts.into_iter().collect(),
-        auth.cache_ttl.as_std(),
-    ))
-    .await
-    .context("initialize Kubernetes TokenReview")
 }
 
 fn load_tls(settings: &CachestoreTlsConfig) -> Result<TlsAcceptor> {
