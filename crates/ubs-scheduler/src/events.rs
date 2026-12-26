@@ -23,7 +23,7 @@ use ubs_model::events::{
     RepoScanV1, RepoWipeV1, SourceChangedV1, SourceServiceChangedV1, YoctoConfigChangedV1,
 };
 use ubs_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa, RepoName};
-use ubs_model::yocto::YoctoConfig;
+use ubs_model::yocto::{YoctoConfig, YoctoRole};
 
 use crate::checker::Checker;
 use crate::core::lookat::{Lookat, Priority};
@@ -281,7 +281,11 @@ async fn process<const N: usize>(
             dirty.retain(|id| state.targets.contains_key(id));
             dirty.extend(project_changes(state, &changed_projects));
             for &id in &dirty {
-                queue.push(id, Priority::High);
+                if state.targets[&id].yocto_role == Some(YoctoRole::Composition) {
+                    queue.wake(id, Priority::High);
+                } else {
+                    queue.push(id, Priority::High);
+                }
             }
         }
         for event in decoded {
@@ -535,14 +539,14 @@ async fn apply(
                 .collect();
             for id in ids {
                 let target = &state.targets[&id];
-                if let Some(project) =
-                    ubs_db::yocto::projects::by_project(tx, target.project_id).await?
-                {
-                    if project.role == ubs_model::yocto::YoctoRole::Composition {
+                match target.yocto_role {
+                    Some(YoctoRole::Composition) => {
                         ubs_db::yocto::plans::request(tx, &target.target).await?;
                         queue.wake(id, Priority::High);
+                        continue;
                     }
-                    continue;
+                    Some(YoctoRole::Layer | YoctoRole::Bitbake) => continue,
+                    None => {}
                 }
                 queue.push(id, Priority::High);
                 dirty.insert(id);
