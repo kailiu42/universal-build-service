@@ -5,7 +5,9 @@ use std::{env, path::PathBuf, sync::Arc, time::Duration};
 use anyhow::Context;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use ubs_backend::{BuildInfoService, SigningKeys, source::BackendSourceService};
+use ubs_backend::{
+    BuildInfoService, SigningKeys, source::BackendSourceService, yocto::YoctoArtifacts,
+};
 use ubs_config::{FileSource, LoadOptions, components::ApiConfig};
 use ubs_db::pool::{Db, DbOptions};
 use ubs_db::redis::{Redis, RedisConnection, RedisOptions};
@@ -90,6 +92,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .with_workers(builds.clone())
         .with_repository_uploads(builds);
     api.check_trigger_keys().await?;
+    if let Some(yocto) = &config.yocto {
+        let artifacts = YoctoArtifacts::new(yocto)
+            .await
+            .context("configure Yocto artifact reads")?;
+        api = api.with_yocto_artifacts(Arc::new(artifacts));
+    }
     if let Some(buildinfo) = config.buildinfo {
         let buildinfo = BuildInfoService::new(buildinfo.endpoints, BUILDINFO_CLIENT_TOKEN)
             .context("configure buildinfo schedulers")?;
