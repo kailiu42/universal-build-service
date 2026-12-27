@@ -23,7 +23,9 @@ use tokio::process::{Child, Command};
 use tokio::time::{interval, timeout};
 use ubs_proto::worker::v1::{AssignJob, CancelJob, CancelMode, LeaseRenewed};
 
-pub(crate) use self::gateway::{CertificateReply, CommitReply, GatewayServer, Published, Session};
+pub(crate) use self::gateway::{
+    CertificateReply, CommitReply, GatewayServer, Published, ResolveReply, Session,
+};
 use self::idp::{CLIENT_ID, Idp, SECRET};
 use self::storage::ReplayInputs;
 pub(crate) use self::storage::{PatchFault, StoreServer};
