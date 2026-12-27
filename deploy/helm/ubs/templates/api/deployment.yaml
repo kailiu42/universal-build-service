@@ -4,6 +4,7 @@
 {{- $config := $context.configData | fromYaml -}}
 {{- $hasSigner := hasKey $config "signer" -}}
 {{- $hasBuildinfo := hasKey $config "buildinfo" -}}
+{{- $hasCacheCA := and (include "ubs.api.yoctoEnabled" .) .Values.cachestore.tls.caSecret -}}
 {{- $mcp := .Values.mcp -}}
 {{- $devDebug := and $mcp.enabled $mcp.devDebug.enabled -}}
 {{- $api := .Values.api -}}
@@ -62,6 +63,9 @@ spec:
           {{- include "ubs.adminProbes" $context | nindent 10 }}
           {{- include "ubs.volumeMounts" $context | nindent 10 }}
           {{- include "ubs.storageClientTokenMount" $context | nindent 12 }}
+          {{- if $hasCacheCA }}
+          {{- include "ubs.cachestore.caMount" $context | nindent 12 }}
+          {{- end }}
           {{- if $hasSigner }}
           {{- include "ubs.signer.tokenMount" $context | nindent 12 }}
           {{- end }}
@@ -80,6 +84,9 @@ spec:
           {{- end }}
       {{- include "ubs.volumes" $context | nindent 6 }}
       {{- include "ubs.storageClientTokenVolume" $context | nindent 8 }}
+      {{- if $hasCacheCA }}
+      {{- include "ubs.cachestore.caVolume" $context | nindent 8 }}
+      {{- end }}
       {{- if $hasSigner }}
       {{- include "ubs.signer.tokenVolume" $context | nindent 8 }}
       {{- end }}

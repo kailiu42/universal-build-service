@@ -119,6 +119,7 @@ token_file: {{ $directory }}/token
   {{- $_ := include "ubs.api.setWebClientSecrets" (dict "root" .root "config" $config) -}}
   {{- $_ := include "ubs.api.setPublicURLs" (dict "root" .root "public" $config.public) -}}
   {{- $_ := include "ubs.api.setMcp" (dict "root" .root "config" $config) -}}
+  {{- $_ := include "ubs.api.setYocto" (dict "root" .root "config" $config) -}}
 {{- end -}}
 {{- toYaml $config -}}
 {{- end -}}

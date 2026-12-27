@@ -85,3 +85,9 @@ trigger_tokens:
 buildinfo:
   endpoints:
     x86_64: http://ubs-scheduler-x86-64.ubs.svc:9444/
+# Omit this section to disable reads of installed Yocto artifacts.
+yocto:
+  cache:
+    endpoint: https://cachestore.ubs.svc.cluster.local:8443/
+    # Omit ca_file to use the platform trust roots.
+    ca_file: /etc/ubs/ca/cache-ca.crt

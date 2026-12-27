@@ -46,6 +46,24 @@ oidc:
   readOnly: true
 {{- end -}}
 
+{{- define "ubs.api.yoctoEnabled" -}}
+{{- if and .Values.api.enabled .Values.api.yocto.enabled .Values.cachestore.enabled -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ubs.api.setYocto" -}}
+{{- if include "ubs.api.yoctoEnabled" .root -}}
+  {{- $yocto := .config.yocto | default dict -}}
+  {{- $cache := dict "endpoint" (include "ubs.cachestore.endpoint" .) -}}
+  {{- if .root.Values.cachestore.tls.caSecret -}}
+    {{- $_ := set $cache "ca_file" (include "ubs.cachestore.caPath" .) -}}
+  {{- end -}}
+  {{- $_ := set $yocto "cache" (mustMergeOverwrite $cache ($yocto.cache | default dict)) -}}
+  {{- $_ := set .config "yocto" $yocto -}}
+{{- else -}}
+  {{- $_ := unset .config "yocto" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "ubs.api.setWebClientSecrets" -}}
 {{- with .config.oidc.web_client -}}
   {{- if .client_id -}}

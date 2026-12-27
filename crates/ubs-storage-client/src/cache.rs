@@ -15,6 +15,9 @@ use ubs_model::{
     yocto::{LayerPath, PlannedDownload, download_object_path_is_valid},
 };
 
+#[cfg(feature = "attribution")]
+pub mod attribution;
+
 /// The checksum of the complete PUT body, using the v1 SHA-256 digest syntax.
 pub(crate) const CONTENT_DIGEST: &str = "content-digest";
 
