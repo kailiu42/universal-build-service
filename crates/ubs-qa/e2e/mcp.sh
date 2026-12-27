@@ -28,7 +28,7 @@ h() { helm --kube-context kind-ubs-dev "$@"; }
 qa() { cargo run -p ubs-qa --locked -- --report-dir "$report" "$@"; }
 
 usage() {
-    printf 'Usage: %s {all|routes|keycloak|diagnostics|dev|compare|controls} [--skip-build]\n' "$0"
+    printf 'Usage: %s {all|routes|keycloak|diagnostics|dev|compare|controls|request-lifecycle} [--skip-build]\n' "$0"
     printf 'Requires an unused ubs-dev cluster name and checkout Kind state.\n'
     printf 'On the host, map api/build/id/mcp/storage/download/worker.%s to 127.0.0.1.\n' "$domain"
     printf 'Use e2e/env.sh tools to install the pinned Kind tools and upstream osc.\n'
@@ -37,7 +37,8 @@ usage() {
 }
 
 case ${1:-} in
-    all|routes|keycloak|diagnostics|dev|compare|controls) [[ $# == 1 || ( $# == 2 && $2 == --skip-build ) ]] || die 'use {all|routes|keycloak|diagnostics|dev|compare|controls} [--skip-build]' ;;
+    all|routes|keycloak|diagnostics|dev|compare|controls|request-lifecycle)
+        [[ $# == 1 || ( $# == 2 && $2 == --skip-build ) ]] || die 'only --skip-build is supported' ;;
     -h|--help) usage; exit ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -97,6 +98,8 @@ UBS_MCP_PROJECT=ubs-mcp-$(openssl rand -hex 8)
 export UBS_MCP_PROJECT
 unset UBS_MCP_DEV_GRANT UBS_MCP_FAULT UBS_MCP_DIAG_STAGE UBS_MCP_BOTH_STAGE
 unset UBS_MCP_SYSRQ_DISPATCH
+unset UBS_MCP_CANCELLATION_FIXTURE
+unset UBS_MCP_WRITE_DEADLINE_KIND
 mkdir -p "$report/logs" "$UBS_MCP_ARTIFACT_DIR"
 
 cleanup() {
@@ -344,6 +347,14 @@ SQL
     jq -n --arg fixture "$UBS_MCP_PROJECT" --arg subject_id "$id" \
         '{fixture: $fixture, login: "admin", subject_id: $subject_id}' \
         >"$UBS_MCP_ARTIFACT_DIR/current-principal.json"
+}
+
+request_lifecycle() {
+    require_owned_kind
+    UBS_MCP_CANCELLATION_FIXTURE=$here/mcp-cancellation-fixture.sh \
+        capture "$report/logs/cancel-stream.log" qa mcp cancel-stream || failed=1
+    UBS_MCP_WRITE_DEADLINE_KIND=1 \
+        capture "$report/logs/write-deadline.log" qa mcp write-deadline || failed=1
 }
 
 machine_identities() {
@@ -940,7 +951,7 @@ while IFS='=' read -r _ secret; do
 done <"$state/credentials.env"
 
 case $mode in
-    routes|keycloak|dev|compare) image_targets=(admin backend api webui mcp publisher) ;;
+    routes|keycloak|dev|compare|request-lifecycle) image_targets=(admin backend api webui mcp publisher) ;;
 esac
 if [[ $# == 1 ]]; then
     stage 'Build local images'
@@ -965,6 +976,12 @@ if [[ $mode == keycloak ]]; then
     bash "$here/env.sh" admin-login "$UBS_MCP_API_URL" | enroll_api_user admin
     keycloak_fault
     printf 'MCP Keycloak fault evidence: %s\n' "$report"
+    exit "$failed"
+fi
+if [[ $mode == request-lifecycle ]]; then
+    bash "$here/env.sh" admin-login "$UBS_MCP_API_URL" | enroll_api_user admin
+    request_lifecycle
+    printf 'MCP request lifecycle evidence: %s\n' "$report"
     exit "$failed"
 fi
 bash "$here/env.sh" writer-login "$UBS_MCP_API_URL" | enroll_api_user alice
@@ -1019,6 +1036,7 @@ if [[ $mode == controls || $mode == all ]]; then
         jq -e '.worker.config.build.vm_type == "podman"' >/dev/null ||
         die 'SysRq dispatch checks require the stock Podman worker'
     export UBS_MCP_SYSRQ_DISPATCH=1
+    request_lifecycle
 fi
 if [[ $mode == diagnostics ]]; then
     UBS_MCP_FAULT=prepare UBS_MCP_DIAG_STAGE=prepare run_phase faults faults-prepare
