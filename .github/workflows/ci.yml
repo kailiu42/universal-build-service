@@ -187,6 +187,7 @@ jobs:
           --exclude ubs-source --exclude ubs-scheduler --exclude ubs-publisher
           --features ubs-storage-client/buildinfo
       - run: cargo run -p ubs-qa --locked -- check-recordings
+      - run: cargo run -p ubs-qa --locked -- mcp inventory
 
   test-ui-contracts:
     needs: changes

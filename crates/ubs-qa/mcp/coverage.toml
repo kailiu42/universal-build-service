@@ -1,0 +1,512 @@
+# Required case IDs for the RFC-0007 v2 inventory. These are planned
+# acceptance requirements, not observed coverage or execution results.
+# Exclusions cite a matching entry in contracts/v1/operations.json.
+
+[[exclusions]]
+reason = "IdP owns account and group changes. The profile endpoint cannot persist profile changes or watchlists."
+ref = "api:DELETE /group/{title}"
+entries = [
+    "api:DELETE /group/{title}",
+    "api:POST /group/{title}",
+    "api:POST /person",
+    "api:POST /person/{login}",
+    "api:PUT /group/{title}",
+    "api:PUT /person/{login}",
+]
+
+[[exclusions]]
+reason = "Browser session or resource discovery plumbing, not a tool."
+ref = "api:GET /.well-known/oauth-protected-resource"
+entries = [
+    "api:GET /.well-known/oauth-protected-resource",
+    "api:GET /ui-api/v1/auth/callback",
+    "api:GET /ui-api/v1/auth/logout/redirect",
+    "api:GET {configured_metadata_path}",
+]
+
+[[exclusions]]
+reason = "Trusted-client secret handoff; this endpoint is not available through MCP."
+ref = "api:GET /ubs/v1/handoffs/{id}"
+entries = [
+    "api:GET /ubs/v1/handoffs/{id}",
+    "api:POST /ubs/v1/handoffs/{id}/credential",
+    "api:POST /ubs/v1/handoffs/{id}/token",
+]
+
+[[exclusions]]
+reason = "Only the explicitly classified cmd variants may be mapped; no unrestricted command dispatch."
+ref = "api:POST /build/{project}"
+entries = [
+    "api:POST /build/{project}",
+    "api:POST /source/{project}",
+    "api:POST /source/{project}/_yocto",
+    "api:POST /source/{project}/{package}",
+    "api:POST /worker",
+]
+
+[[exclusions]]
+reason = "MCP selects the GET search variant; no POST search passthrough."
+ref = "api:POST /search/channel"
+entries = [
+    "api:POST /search/channel",
+    "api:POST /search/channel/binary",
+    "api:POST /search/channel/binary/id",
+    "api:POST /search/issue",
+    "api:POST /search/missing_owner",
+    "api:POST /search/owner",
+    "api:POST /search/package",
+    "api:POST /search/package/id",
+    "api:POST /search/package_id",
+    "api:POST /search/person",
+    "api:POST /search/project",
+    "api:POST /search/project/id",
+    "api:POST /search/project_id",
+    "api:POST /search/published/binary/id",
+    "api:POST /search/published/pattern/id",
+    "api:POST /search/published/repoinfo/id",
+    "api:POST /search/released/binary",
+    "api:POST /search/released/binary/id",
+    "api:POST /search/repository/id",
+]
+
+[[exclusions]]
+reason = "API rejects PUT for attribute instances; only POST is supported."
+ref = "api:PUT /source/{project}/_attribute"
+entries = [
+    "api:PUT /source/{project}/_attribute",
+    "api:PUT /source/{project}/_attribute/{attribute}",
+    "api:PUT /source/{project}/{package}/_attribute",
+    "api:PUT /source/{project}/{package}/_attribute/{attribute}",
+    "api:PUT /source/{project}/{package}/{binary}/_attribute",
+    "api:PUT /source/{project}/{package}/{binary}/_attribute/{attribute}",
+]
+
+[[exclusions]]
+reason = "Cookie-backed browser authentication, session, or logout; MCP authenticates each call and reads the private principal."
+ref = "openapi:GET /ui-api/v1/auth/login"
+entries = [
+    "openapi:GET /ui-api/v1/auth/login",
+    "openapi:GET /ui-api/v1/session",
+    "openapi:POST /ui-api/v1/auth/logout",
+]
+
+[[exclusions]]
+reason = "API rejects modification of the IdP-managed identity mirror."
+ref = "variants:DELETE /group/{title}"
+entries = [
+    "variants:DELETE /group/{title}",
+    "variants:POST /group/{title} cmd=add_user",
+    "variants:POST /group/{title} cmd=remove_user",
+    "variants:POST /group/{title} cmd=set_email",
+    "variants:POST /person cmd=register",
+    "variants:POST /person/changepasswd",
+    "variants:POST /person/register",
+    "variants:POST /person/{login} cmd=change_password",
+    "variants:POST /person/{login} cmd=delete",
+    "variants:POST /person/{login} cmd=lock",
+    "variants:PUT /group/{title}",
+    "variants:PUT /person/changepasswd",
+    "variants:PUT /person/register",
+]
+
+[[exclusions]]
+reason = "Yocto synchronization status is part of the HTTP API, not the v1 MCP tool contract."
+ref = "api:GET /source/{project}/_yocto/sync"
+entries = ["api:GET /source/{project}/_yocto/sync"]
+
+[[exclusions]]
+reason = "Yocto planning status is part of the HTTP API, not the v1 MCP tool contract."
+ref = "api:GET /source/{project}/_yocto/plan"
+entries = [
+    "api:GET /source/{project}/_yocto/plan",
+    "openapi:GET /ui-api/v1/projects/{project}/yocto/plans",
+]
+
+[[exclusions]]
+reason = "Yocto unit attribution is part of the HTTP API, not the v1 MCP tool contract."
+ref = "api:GET /source/{project}/_yocto/why"
+entries = [
+    "api:GET /source/{project}/_yocto/why",
+    "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}",
+]
+
+[[exclusions]]
+reason = "Yocto composition aggregation is part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{layer}/packages/{package}/yocto/compositions"
+entries = ["openapi:GET /ui-api/v1/projects/{layer}/packages/{package}/yocto/compositions"]
+
+[[exclusions]]
+reason = "Yocto planning context is part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}"]
+
+[[exclusions]]
+reason = "Yocto plan units are part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units"]
+
+[[exclusions]]
+reason = "Yocto dependency graphs are part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/graph"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/graph"]
+
+[[exclusions]]
+reason = "Yocto signature differences are part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/sigdiff/{task}"
+entries = ["openapi:GET /ui-api/v1/projects/{project}/yocto/plans/{repo}/{arch}/units/{unit}/sigdiff/{task}"]
+
+[[exclusions]]
+reason = "Yocto planning requests are part of the HTTP API, not the v1 MCP tool contract."
+ref = "openapi:POST /ui-api/v1/projects/{project}/yocto/plans"
+entries = [
+    "openapi:POST /ui-api/v1/projects/{project}/yocto/plans",
+    "variants:POST /source/{project}/_yocto cmd=plan",
+]
+
+[[exclusions]]
+reason = "This named command or view is rejected by the UBS API."
+ref = "variants:GET /source/{project} view=info"
+entries = [
+    "variants:GET /source/{project} view=info",
+    "variants:GET /source/{project} view=issues",
+    "variants:GET /source/{project} view=productlist",
+    "variants:GET /source/{project} view=verboseproductlist",
+    "variants:GET /source/{project} view=versions",
+    "variants:POST /source/{project} cmd=addchannels",
+    "variants:POST /source/{project} cmd=copy",
+    "variants:POST /source/{project} cmd=createmaintenanceincident",
+    "variants:POST /source/{project} cmd=createpatchinfo",
+    "variants:POST /source/{project} cmd=freezelink",
+    "variants:POST /source/{project} cmd=modifychannels",
+    "variants:POST /source/{project} cmd=move",
+    "variants:POST /source/{project} cmd=release",
+    "variants:POST /source/{project} cmd=remove_flag",
+    "variants:POST /source/{project} cmd=set_flag",
+    "variants:POST /source/{project} cmd=showlinked",
+    "variants:POST /source/{project}/{package} cmd=addchannels",
+    "variants:POST /source/{project}/{package} cmd=addcontainers",
+    "variants:POST /source/{project}/{package} cmd=collectbuildenv",
+    "variants:POST /source/{project}/{package} cmd=createSpecFileTemplate",
+    "variants:POST /source/{project}/{package} cmd=enablechannel",
+    "variants:POST /source/{project}/{package} cmd=fork",
+    "variants:POST /source/{project}/{package} cmd=importchannel",
+    "variants:POST /source/{project}/{package} cmd=instantiate",
+    "variants:POST /source/{project}/{package} cmd=linktobranch",
+    "variants:POST /source/{project}/{package} cmd=rebuild",
+    "variants:POST /source/{project}/{package} cmd=release",
+    "variants:POST /source/{project}/{package} cmd=remove_flag",
+    "variants:POST /source/{project}/{package} cmd=servicediff",
+    "variants:POST /source/{project}/{package} cmd=set_flag",
+    "variants:POST /source/{project}/{package} cmd=showlinked",
+    "variants:POST /source/{project}/{package} cmd=updatepatchinfo",
+    "variants:POST /worker cmd=checkconstraints",
+]
+
+[[exclusions]]
+reason = "The API rejects blame on package metadata, including _project."
+ref = "variants:GET /source/{project}/{package}/_meta view=blame"
+entries = [
+    "variants:GET /source/{project}/{package}/_meta view=blame",
+]
+
+[[exclusions]]
+reason = "The API rejects blame on source files, including historical _config."
+ref = "variants:GET /source/{project}/{package}/{file} view=blame"
+entries = [
+    "variants:GET /source/{project}/{package}/{file} view=blame",
+]
+
+[[exclusions]]
+reason = "Formats a package URL, without sending an HTTP request."
+ref = "osc:ubs-cli-core/src/remote/collaboration/copy:package_url"
+entries = [
+    "osc:ubs-cli-core/src/remote/collaboration/copy:package_url",
+]
+
+[[exclusions]]
+reason = "Internal response adapter; its callers select the operation and target."
+ref = "osc:ubs-cli-core/src/remote/commit:receive"
+entries = [
+    "osc:ubs-cli-core/src/remote/commit:receive",
+]
+
+[[exclusions]]
+reason = "Generic transport prohibited as a tool; typed call sites select routes."
+ref = "osc:ubs-cli-core/src/remote/mod:send"
+entries = [
+    "osc:ubs-cli-core/src/remote/mod:send",
+]
+
+[[exclusions]]
+reason = "Internal search helper inventoried at its concrete typed callers."
+ref = "osc:ubs-cli-core/src/remote/search:collection"
+entries = [
+    "osc:ubs-cli-core/src/remote/search:collection",
+]
+
+[[exclusions]]
+reason = "Internal service POST helper; typed callers select the command and no generic POST dispatch is exposed."
+ref = "osc:ubs-cli-core/src/remote/service:post_service"
+entries = [
+    "osc:ubs-cli-core/src/remote/service:post_service",
+]
+
+[[exclusions]]
+reason = "Internal XML directory transport, inventoried at concrete typed callers."
+ref = "osc:ubs-cli-core/src/remote/source:directory"
+entries = [
+    "osc:ubs-cli-core/src/remote/source:directory",
+]
+
+[[exclusions]]
+reason = "The identity mirror cannot be changed through group/person metadata writes."
+ref = "osc_excluded_variants:ubs-cli-core/src/remote/source:meta_put"
+entries = [
+    "osc_excluded_variants:ubs-cli-core/src/remote/source:meta_put",
+]
+
+[[exclusions]]
+reason = "The generic osc api command permits arbitrary paths/methods; MCP exposes only typed operation and selector mappings."
+ref = "osc:ubs-cli/src/commands/api:run"
+entries = [
+    "osc:ubs-cli/src/commands/api:run",
+]
+
+[actions]
+"ubs_artifact_read.binaries_download" = { positive = "ubs_artifact_read.binaries_download.read-equivalence", negative = "ubs_artifact_read.binaries_download.invalid-parameters" }
+"ubs_artifact_read.binaries_list" = { positive = "ubs_artifact_read.binaries_list.read-equivalence", negative = "ubs_artifact_read.binaries_list.invalid-parameters" }
+"ubs_artifact_read.cpio" = { positive = "ubs_artifact_read.cpio.read-equivalence", negative = "ubs_artifact_read.cpio.invalid-parameters" }
+"ubs_artifact_read.download_build_binary" = { positive = "ubs_artifact_read.download_build_binary.read-equivalence", negative = "ubs_artifact_read.download_build_binary.invalid-parameters" }
+"ubs_artifact_read.download_build_log" = { positive = "ubs_artifact_read.download_build_log.read-equivalence", negative = "ubs_artifact_read.download_build_log.invalid-parameters" }
+"ubs_artifact_read.get_build_log" = { positive = "ubs_artifact_read.get_build_log.read-equivalence", negative = "ubs_artifact_read.get_build_log.invalid-parameters" }
+"ubs_artifact_read.list_build_binaries" = { positive = "ubs_artifact_read.list_build_binaries.read-equivalence", negative = "ubs_artifact_read.list_build_binaries.invalid-parameters" }
+"ubs_artifact_read.log_get" = { positive = "ubs_artifact_read.log_get.read-equivalence", negative = "ubs_artifact_read.log_get.invalid-parameters" }
+"ubs_artifact_read.log_metadata" = { positive = "ubs_artifact_read.log_metadata.read-equivalence", negative = "ubs_artifact_read.log_metadata.invalid-parameters" }
+"ubs_artifact_read.published_descendant" = { positive = "ubs_artifact_read.published_descendant.read-equivalence", negative = "ubs_artifact_read.published_descendant.invalid-parameters" }
+"ubs_artifact_read.published_projects" = { positive = "ubs_artifact_read.published_projects.read-equivalence", negative = "ubs_artifact_read.published_projects.invalid-parameters" }
+"ubs_artifact_read.published_publishedpath" = { positive = "ubs_artifact_read.published_publishedpath.read-equivalence", negative = "ubs_artifact_read.published_publishedpath.invalid-parameters" }
+"ubs_artifact_read.published_repositories" = { positive = "ubs_artifact_read.published_repositories.read-equivalence", negative = "ubs_artifact_read.published_repositories.invalid-parameters" }
+"ubs_artifact_read.published_repository" = { positive = "ubs_artifact_read.published_repository.read-equivalence", negative = "ubs_artifact_read.published_repository.invalid-parameters" }
+"ubs_artifact_read.published_status" = { positive = "ubs_artifact_read.published_status.read-equivalence", negative = "ubs_artifact_read.published_status.invalid-parameters" }
+"ubs_artifact_read.repository_uploads" = { positive = "ubs_artifact_read.repository_uploads.read-equivalence", negative = "ubs_artifact_read.repository_uploads.invalid-parameters" }
+"ubs_artifact_read.stream_build_log" = { positive = "ubs_artifact_read.stream_build_log.read-equivalence", negative = "ubs_artifact_read.stream_build_log.invalid-parameters" }
+"ubs_artifact_write.repository_delete" = { positive = "ubs_artifact_write.repository_delete.write-equivalence", negative = "ubs_artifact_write.repository_delete.unauthorized" }
+"ubs_artifact_write.repository_put" = { positive = "ubs_artifact_write.repository_put.write-equivalence", negative = "ubs_artifact_write.repository_put.unauthorized" }
+"ubs_build_evaluate.buildinfo" = { positive = "ubs_build_evaluate.buildinfo.evaluation-equivalence", negative = "ubs_build_evaluate.buildinfo.unauthorized" }
+"ubs_build_read.buildconfig_get" = { positive = "ubs_build_read.buildconfig_get.read-equivalence", negative = "ubs_build_read.buildconfig_get.invalid-parameters" }
+"ubs_build_read.buildinfo_get" = { positive = "ubs_build_read.buildinfo_get.read-equivalence", negative = "ubs_build_read.buildinfo_get.invalid-parameters" }
+"ubs_build_read.get_isolation" = { positive = "ubs_build_read.get_isolation.read-equivalence", negative = "ubs_build_read.get_isolation.invalid-parameters" }
+"ubs_build_read.get_project_result_summary" = { positive = "ubs_build_read.get_project_result_summary.read-equivalence", negative = "ubs_build_read.get_project_result_summary.invalid-parameters" }
+"ubs_build_read.get_project_results" = { positive = "ubs_build_read.get_project_results.read-equivalence", negative = "ubs_build_read.get_project_results.invalid-parameters" }
+"ubs_build_read.history_jobs" = { positive = "ubs_build_read.history_jobs.read-equivalence", negative = "ubs_build_read.history_jobs.invalid-parameters" }
+"ubs_build_read.history_package" = { positive = "ubs_build_read.history_package.read-equivalence", negative = "ubs_build_read.history_package.invalid-parameters" }
+"ubs_build_read.history_project_jobs" = { positive = "ubs_build_read.history_project_jobs.read-equivalence", negative = "ubs_build_read.history_project_jobs.invalid-parameters" }
+"ubs_build_read.listing_architectures" = { positive = "ubs_build_read.listing_architectures.read-equivalence", negative = "ubs_build_read.listing_architectures.invalid-parameters" }
+"ubs_build_read.listing_packages" = { positive = "ubs_build_read.listing_packages.read-equivalence", negative = "ubs_build_read.listing_packages.invalid-parameters" }
+"ubs_build_read.listing_projects" = { positive = "ubs_build_read.listing_projects.read-equivalence", negative = "ubs_build_read.listing_projects.invalid-parameters" }
+"ubs_build_read.listing_repositories" = { positive = "ubs_build_read.listing_repositories.read-equivalence", negative = "ubs_build_read.listing_repositories.invalid-parameters" }
+"ubs_build_read.project_result_events" = { positive = "ubs_build_read.project_result_events.read-equivalence", negative = "ubs_build_read.project_result_events.invalid-parameters" }
+"ubs_build_read.repository_status" = { positive = "ubs_build_read.repository_status.read-equivalence", negative = "ubs_build_read.repository_status.invalid-parameters" }
+"ubs_build_read.results_binaries" = { positive = "ubs_build_read.results_binaries.read-equivalence", negative = "ubs_build_read.results_binaries.invalid-parameters" }
+"ubs_build_read.results_get" = { positive = "ubs_build_read.results_get.read-equivalence", negative = "ubs_build_read.results_get.invalid-parameters" }
+"ubs_build_read.results_summary" = { positive = "ubs_build_read.results_summary.read-equivalence", negative = "ubs_build_read.results_summary.invalid-parameters" }
+"ubs_build_read.results_versions" = { positive = "ubs_build_read.results_versions.read-equivalence", negative = "ubs_build_read.results_versions.invalid-parameters" }
+"ubs_build_write.abort" = { positive = "ubs_build_write.abort.write-equivalence", negative = "ubs_build_write.abort.unauthorized" }
+"ubs_build_write.rebuild" = { positive = "ubs_build_write.rebuild.write-equivalence", negative = "ubs_build_write.rebuild.unauthorized" }
+"ubs_build_write.rebuild_packages" = { positive = "ubs_build_write.rebuild_packages.write-equivalence", negative = "ubs_build_write.rebuild_packages.unauthorized" }
+"ubs_build_write.restart" = { positive = "ubs_build_write.restart.write-equivalence", negative = "ubs_build_write.restart.unauthorized" }
+"ubs_build_write.send_sysrq" = { positive = "ubs_build_write.send_sysrq.write-equivalence", negative = "ubs_build_write.send_sysrq.unauthorized" }
+"ubs_build_write.unpublish" = { positive = "ubs_build_write.unpublish.write-equivalence", negative = "ubs_build_write.unpublish.unauthorized" }
+"ubs_build_write.wipe" = { positive = "ubs_build_write.wipe.write-equivalence", negative = "ubs_build_write.wipe.unauthorized" }
+"ubs_diag_dev_read.container_log" = { positive = "ubs_diag_dev_read.container_log.read-equivalence", negative = "ubs_diag_dev_read.container_log.invalid-parameters" }
+"ubs_diag_dev_read.events" = { positive = "ubs_diag_dev_read.events.read-equivalence", negative = "ubs_diag_dev_read.events.invalid-parameters" }
+"ubs_diag_dev_read.pg_activity" = { positive = "ubs_diag_dev_read.pg_activity.read-equivalence", negative = "ubs_diag_dev_read.pg_activity.invalid-parameters" }
+"ubs_diag_dev_read.pg_backlog" = { positive = "ubs_diag_dev_read.pg_backlog.read-equivalence", negative = "ubs_diag_dev_read.pg_backlog.invalid-parameters" }
+"ubs_diag_dev_read.pg_locks" = { positive = "ubs_diag_dev_read.pg_locks.read-equivalence", negative = "ubs_diag_dev_read.pg_locks.invalid-parameters" }
+"ubs_diag_dev_read.pods" = { positive = "ubs_diag_dev_read.pods.read-equivalence", negative = "ubs_diag_dev_read.pods.invalid-parameters" }
+"ubs_diag_read.daemons" = { positive = "ubs_diag_read.daemons.read-equivalence", negative = "ubs_diag_read.daemons.invalid-parameters" }
+"ubs_diag_read.dispatcher_queue" = { positive = "ubs_diag_read.dispatcher_queue.read-equivalence", negative = "ubs_diag_read.dispatcher_queue.invalid-parameters" }
+"ubs_diag_read.failures" = { positive = "ubs_diag_read.failures.read-equivalence", negative = "ubs_diag_read.failures.invalid-parameters" }
+"ubs_diag_read.metrics" = { positive = "ubs_diag_read.metrics.read-equivalence", negative = "ubs_diag_read.metrics.invalid-parameters" }
+"ubs_diag_read.scheduler_explain" = { positive = "ubs_diag_read.scheduler_explain.read-equivalence", negative = "ubs_diag_read.scheduler_explain.invalid-parameters" }
+"ubs_diag_read.scheduler_queues" = { positive = "ubs_diag_read.scheduler_queues.read-equivalence", negative = "ubs_diag_read.scheduler_queues.invalid-parameters" }
+"ubs_diag_read.storage" = { positive = "ubs_diag_read.storage.read-equivalence", negative = "ubs_diag_read.storage.invalid-parameters" }
+"ubs_diag_read.workers" = { positive = "ubs_diag_read.workers.read-equivalence", negative = "ubs_diag_read.workers.invalid-parameters" }
+"ubs_identity_read.group_for_person" = { positive = "ubs_identity_read.group_for_person.read-equivalence", negative = "ubs_identity_read.group_for_person.invalid-parameters" }
+"ubs_identity_read.group_list" = { positive = "ubs_identity_read.group_list.read-equivalence", negative = "ubs_identity_read.group_list.invalid-parameters" }
+"ubs_identity_read.group_show" = { positive = "ubs_identity_read.group_show.read-equivalence", negative = "ubs_identity_read.group_show.invalid-parameters" }
+"ubs_identity_read.person_show" = { positive = "ubs_identity_read.person_show.read-equivalence", negative = "ubs_identity_read.person_show.invalid-parameters" }
+"ubs_instance_read.about" = { positive = "ubs_instance_read.about.read-equivalence", negative = "ubs_instance_read.about.invalid-parameters" }
+"ubs_instance_read.architecture" = { positive = "ubs_instance_read.architecture.read-equivalence", negative = "ubs_instance_read.architecture.invalid-parameters" }
+"ubs_instance_read.architectures" = { positive = "ubs_instance_read.architectures.read-equivalence", negative = "ubs_instance_read.architectures.invalid-parameters" }
+"ubs_instance_read.configuration" = { positive = "ubs_instance_read.configuration.read-equivalence", negative = "ubs_instance_read.configuration.invalid-parameters" }
+"ubs_instance_read.current_principal" = { positive = "ubs_instance_read.current_principal.read-equivalence", negative = "ubs_instance_read.current_principal.invalid-parameters" }
+"ubs_instance_read.get_components" = { positive = "ubs_instance_read.get_components.read-equivalence", negative = "ubs_instance_read.get_components.invalid-parameters" }
+"ubs_instance_read.get_configuration" = { positive = "ubs_instance_read.get_configuration.read-equivalence", negative = "ubs_instance_read.get_configuration.invalid-parameters" }
+"ubs_instance_read.get_worker_status" = { positive = "ubs_instance_read.get_worker_status.read-equivalence", negative = "ubs_instance_read.get_worker_status.invalid-parameters" }
+"ubs_instance_read.list_architectures" = { positive = "ubs_instance_read.list_architectures.read-equivalence", negative = "ubs_instance_read.list_architectures.invalid-parameters" }
+"ubs_instance_read.workerstatus" = { positive = "ubs_instance_read.workerstatus.read-equivalence", negative = "ubs_instance_read.workerstatus.invalid-parameters" }
+"ubs_instance_write.put_configuration" = { positive = "ubs_instance_write.put_configuration.write-equivalence", negative = "ubs_instance_write.put_configuration.unauthorized" }
+"ubs_instance_write.update_configuration" = { positive = "ubs_instance_write.update_configuration.write-equivalence", negative = "ubs_instance_write.update_configuration.unauthorized" }
+"ubs_key_read.get_project_key" = { positive = "ubs_key_read.get_project_key.read-equivalence", negative = "ubs_key_read.get_project_key.invalid-parameters" }
+"ubs_key_read.keyinfo" = { positive = "ubs_key_read.keyinfo.read-equivalence", negative = "ubs_key_read.keyinfo.invalid-parameters" }
+"ubs_key_read.pubkey" = { positive = "ubs_key_read.pubkey.read-equivalence", negative = "ubs_key_read.pubkey.invalid-parameters" }
+"ubs_key_write.change_project_key" = { positive = "ubs_key_write.change_project_key.write-equivalence", negative = "ubs_key_write.change_project_key.unauthorized" }
+"ubs_key_write.create_key" = { positive = "ubs_key_write.create_key.write-equivalence", negative = "ubs_key_write.create_key.unauthorized" }
+"ubs_key_write.delete_project_key" = { positive = "ubs_key_write.delete_project_key.write-equivalence", negative = "ubs_key_write.delete_project_key.unauthorized" }
+"ubs_key_write.delete_pubkey" = { positive = "ubs_key_write.delete_pubkey.write-equivalence", negative = "ubs_key_write.delete_pubkey.unauthorized" }
+"ubs_key_write.extend_key" = { positive = "ubs_key_write.extend_key.write-equivalence", negative = "ubs_key_write.extend_key.unauthorized" }
+"ubs_meta_read.attribute_history" = { positive = "ubs_meta_read.attribute_history.read-equivalence", negative = "ubs_meta_read.attribute_history.invalid-parameters" }
+"ubs_meta_read.attribute_history_named" = { positive = "ubs_meta_read.attribute_history_named.read-equivalence", negative = "ubs_meta_read.attribute_history_named.invalid-parameters" }
+"ubs_meta_read.binary_attribute_history" = { positive = "ubs_meta_read.binary_attribute_history.read-equivalence", negative = "ubs_meta_read.binary_attribute_history.invalid-parameters" }
+"ubs_meta_read.binary_attribute_history_named" = { positive = "ubs_meta_read.binary_attribute_history_named.read-equivalence", negative = "ubs_meta_read.binary_attribute_history_named.invalid-parameters" }
+"ubs_meta_read.get_package_flags" = { positive = "ubs_meta_read.get_package_flags.read-equivalence", negative = "ubs_meta_read.get_package_flags.invalid-parameters" }
+"ubs_meta_read.get_package_meta" = { positive = "ubs_meta_read.get_package_meta.read-equivalence", negative = "ubs_meta_read.get_package_meta.invalid-parameters" }
+"ubs_meta_read.get_package_role_principals" = { positive = "ubs_meta_read.get_package_role_principals.read-equivalence", negative = "ubs_meta_read.get_package_role_principals.invalid-parameters" }
+"ubs_meta_read.get_package_roles" = { positive = "ubs_meta_read.get_package_roles.read-equivalence", negative = "ubs_meta_read.get_package_roles.invalid-parameters" }
+"ubs_meta_read.get_prjconf" = { positive = "ubs_meta_read.get_prjconf.read-equivalence", negative = "ubs_meta_read.get_prjconf.invalid-parameters" }
+"ubs_meta_read.get_project_flags" = { positive = "ubs_meta_read.get_project_flags.read-equivalence", negative = "ubs_meta_read.get_project_flags.invalid-parameters" }
+"ubs_meta_read.get_project_meta" = { positive = "ubs_meta_read.get_project_meta.read-equivalence", negative = "ubs_meta_read.get_project_meta.invalid-parameters" }
+"ubs_meta_read.get_project_role_principals" = { positive = "ubs_meta_read.get_project_role_principals.read-equivalence", negative = "ubs_meta_read.get_project_role_principals.invalid-parameters" }
+"ubs_meta_read.get_project_roles" = { positive = "ubs_meta_read.get_project_roles.read-equivalence", negative = "ubs_meta_read.get_project_roles.invalid-parameters" }
+"ubs_meta_read.list_definitions" = { positive = "ubs_meta_read.list_definitions.read-equivalence", negative = "ubs_meta_read.list_definitions.invalid-parameters" }
+"ubs_meta_read.list_namespaces" = { positive = "ubs_meta_read.list_namespaces.read-equivalence", negative = "ubs_meta_read.list_namespaces.invalid-parameters" }
+"ubs_meta_read.package_attribute_history" = { positive = "ubs_meta_read.package_attribute_history.read-equivalence", negative = "ubs_meta_read.package_attribute_history.invalid-parameters" }
+"ubs_meta_read.package_attribute_history_named" = { positive = "ubs_meta_read.package_attribute_history_named.read-equivalence", negative = "ubs_meta_read.package_attribute_history_named.invalid-parameters" }
+"ubs_meta_read.show_binary_attributes" = { positive = "ubs_meta_read.show_binary_attributes.read-equivalence", negative = "ubs_meta_read.show_binary_attributes.invalid-parameters" }
+"ubs_meta_read.show_binary_attributes_by_name" = { positive = "ubs_meta_read.show_binary_attributes_by_name.read-equivalence", negative = "ubs_meta_read.show_binary_attributes_by_name.invalid-parameters" }
+"ubs_meta_read.show_definition" = { positive = "ubs_meta_read.show_definition.read-equivalence", negative = "ubs_meta_read.show_definition.invalid-parameters" }
+"ubs_meta_read.show_namespace" = { positive = "ubs_meta_read.show_namespace.read-equivalence", negative = "ubs_meta_read.show_namespace.invalid-parameters" }
+"ubs_meta_read.show_package_attributes" = { positive = "ubs_meta_read.show_package_attributes.read-equivalence", negative = "ubs_meta_read.show_package_attributes.invalid-parameters" }
+"ubs_meta_read.show_package_attributes_by_name" = { positive = "ubs_meta_read.show_package_attributes_by_name.read-equivalence", negative = "ubs_meta_read.show_package_attributes_by_name.invalid-parameters" }
+"ubs_meta_read.show_project_attributes" = { positive = "ubs_meta_read.show_project_attributes.read-equivalence", negative = "ubs_meta_read.show_project_attributes.invalid-parameters" }
+"ubs_meta_read.show_project_attributes_by_name" = { positive = "ubs_meta_read.show_project_attributes_by_name.read-equivalence", negative = "ubs_meta_read.show_project_attributes_by_name.invalid-parameters" }
+"ubs_meta_write.delete_binary_attributes_by_name" = { positive = "ubs_meta_write.delete_binary_attributes_by_name.write-equivalence", negative = "ubs_meta_write.delete_binary_attributes_by_name.unauthorized" }
+"ubs_meta_write.delete_definition" = { positive = "ubs_meta_write.delete_definition.write-equivalence", negative = "ubs_meta_write.delete_definition.unauthorized" }
+"ubs_meta_write.delete_namespace" = { positive = "ubs_meta_write.delete_namespace.write-equivalence", negative = "ubs_meta_write.delete_namespace.unauthorized" }
+"ubs_meta_write.delete_package_attributes_by_name" = { positive = "ubs_meta_write.delete_package_attributes_by_name.write-equivalence", negative = "ubs_meta_write.delete_package_attributes_by_name.unauthorized" }
+"ubs_meta_write.delete_project_attributes_by_name" = { positive = "ubs_meta_write.delete_project_attributes_by_name.write-equivalence", negative = "ubs_meta_write.delete_project_attributes_by_name.unauthorized" }
+"ubs_meta_write.put_definition" = { positive = "ubs_meta_write.put_definition.write-equivalence", negative = "ubs_meta_write.put_definition.unauthorized" }
+"ubs_meta_write.put_namespace" = { positive = "ubs_meta_write.put_namespace.write-equivalence", negative = "ubs_meta_write.put_namespace.unauthorized" }
+"ubs_meta_write.put_package_flags" = { positive = "ubs_meta_write.put_package_flags.write-equivalence", negative = "ubs_meta_write.put_package_flags.unauthorized" }
+"ubs_meta_write.put_package_meta" = { positive = "ubs_meta_write.put_package_meta.write-equivalence", negative = "ubs_meta_write.put_package_meta.unauthorized" }
+"ubs_meta_write.put_package_roles" = { positive = "ubs_meta_write.put_package_roles.write-equivalence", negative = "ubs_meta_write.put_package_roles.unauthorized" }
+"ubs_meta_write.put_prjconf" = { positive = "ubs_meta_write.put_prjconf.write-equivalence", negative = "ubs_meta_write.put_prjconf.unauthorized" }
+"ubs_meta_write.put_project_flags" = { positive = "ubs_meta_write.put_project_flags.write-equivalence", negative = "ubs_meta_write.put_project_flags.unauthorized" }
+"ubs_meta_write.put_project_meta" = { positive = "ubs_meta_write.put_project_meta.write-equivalence", negative = "ubs_meta_write.put_project_meta.unauthorized" }
+"ubs_meta_write.put_project_roles" = { positive = "ubs_meta_write.put_project_roles.write-equivalence", negative = "ubs_meta_write.put_project_roles.unauthorized" }
+"ubs_meta_write.replace_binary_attributes" = { positive = "ubs_meta_write.replace_binary_attributes.write-equivalence", negative = "ubs_meta_write.replace_binary_attributes.unauthorized" }
+"ubs_meta_write.replace_binary_attributes_by_name" = { positive = "ubs_meta_write.replace_binary_attributes_by_name.write-equivalence", negative = "ubs_meta_write.replace_binary_attributes_by_name.unauthorized" }
+"ubs_meta_write.replace_package_attributes" = { positive = "ubs_meta_write.replace_package_attributes.write-equivalence", negative = "ubs_meta_write.replace_package_attributes.unauthorized" }
+"ubs_meta_write.replace_package_attributes_by_name" = { positive = "ubs_meta_write.replace_package_attributes_by_name.write-equivalence", negative = "ubs_meta_write.replace_package_attributes_by_name.unauthorized" }
+"ubs_meta_write.replace_project_attributes" = { positive = "ubs_meta_write.replace_project_attributes.write-equivalence", negative = "ubs_meta_write.replace_project_attributes.unauthorized" }
+"ubs_meta_write.replace_project_attributes_by_name" = { positive = "ubs_meta_write.replace_project_attributes_by_name.write-equivalence", negative = "ubs_meta_write.replace_project_attributes_by_name.unauthorized" }
+"ubs_project_read.get_package" = { positive = "ubs_project_read.get_package.read-equivalence", negative = "ubs_project_read.get_package.invalid-parameters" }
+"ubs_project_read.get_project" = { positive = "ubs_project_read.get_project.read-equivalence", negative = "ubs_project_read.get_project.invalid-parameters" }
+"ubs_project_read.list_packages" = { positive = "ubs_project_read.list_packages.read-equivalence", negative = "ubs_project_read.list_packages.invalid-parameters" }
+"ubs_project_read.list_projects" = { positive = "ubs_project_read.list_projects.read-equivalence", negative = "ubs_project_read.list_projects.invalid-parameters" }
+"ubs_project_write.create_package" = { positive = "ubs_project_write.create_package.write-equivalence", negative = "ubs_project_write.create_package.unauthorized" }
+"ubs_project_write.create_project" = { positive = "ubs_project_write.create_project.write-equivalence", negative = "ubs_project_write.create_project.unauthorized" }
+"ubs_project_write.delete_empty_project" = { positive = "ubs_project_write.delete_empty_project.write-equivalence", negative = "ubs_project_write.delete_empty_project.unauthorized" }
+"ubs_project_write.delete_package" = { positive = "ubs_project_write.delete_package.write-equivalence", negative = "ubs_project_write.delete_package.unauthorized" }
+"ubs_project_write.delete_project" = { positive = "ubs_project_write.delete_project.write-equivalence", negative = "ubs_project_write.delete_project.unauthorized" }
+"ubs_project_write.lock_package" = { positive = "ubs_project_write.lock_package.write-equivalence", negative = "ubs_project_write.lock_package.unauthorized" }
+"ubs_project_write.lock_project" = { positive = "ubs_project_write.lock_project.write-equivalence", negative = "ubs_project_write.lock_project.unauthorized" }
+"ubs_project_write.put_project_repositories" = { positive = "ubs_project_write.put_project_repositories.write-equivalence", negative = "ubs_project_write.put_project_repositories.unauthorized" }
+"ubs_project_write.undelete_package" = { positive = "ubs_project_write.undelete_package.write-equivalence", negative = "ubs_project_write.undelete_package.unauthorized" }
+"ubs_project_write.undelete_project" = { positive = "ubs_project_write.undelete_project.write-equivalence", negative = "ubs_project_write.undelete_project.unauthorized" }
+"ubs_project_write.unlock_package" = { positive = "ubs_project_write.unlock_package.write-equivalence", negative = "ubs_project_write.unlock_package.unauthorized" }
+"ubs_project_write.unlock_project" = { positive = "ubs_project_write.unlock_project.write-equivalence", negative = "ubs_project_write.unlock_project.unauthorized" }
+"ubs_resource_read.get_build_resources" = { positive = "ubs_resource_read.get_build_resources.read-equivalence", negative = "ubs_resource_read.get_build_resources.invalid-parameters" }
+"ubs_resource_read.get_package_resource_policy" = { positive = "ubs_resource_read.get_package_resource_policy.read-equivalence", negative = "ubs_resource_read.get_package_resource_policy.invalid-parameters" }
+"ubs_resource_read.get_project_resource_policy" = { positive = "ubs_resource_read.get_project_resource_policy.read-equivalence", negative = "ubs_resource_read.get_project_resource_policy.invalid-parameters" }
+"ubs_resource_read.get_resource_options" = { positive = "ubs_resource_read.get_resource_options.read-equivalence", negative = "ubs_resource_read.get_resource_options.invalid-parameters" }
+"ubs_resource_read.get_resource_pools" = { positive = "ubs_resource_read.get_resource_pools.read-equivalence", negative = "ubs_resource_read.get_resource_pools.invalid-parameters" }
+"ubs_resource_read.get_resource_statistics" = { positive = "ubs_resource_read.get_resource_statistics.read-equivalence", negative = "ubs_resource_read.get_resource_statistics.invalid-parameters" }
+"ubs_resource_write.delete_resource_capability" = { positive = "ubs_resource_write.delete_resource_capability.write-equivalence", negative = "ubs_resource_write.delete_resource_capability.unauthorized" }
+"ubs_resource_write.put_package_resource_policy" = { positive = "ubs_resource_write.put_package_resource_policy.write-equivalence", negative = "ubs_resource_write.put_package_resource_policy.unauthorized" }
+"ubs_resource_write.put_project_resource_policy" = { positive = "ubs_resource_write.put_project_resource_policy.write-equivalence", negative = "ubs_resource_write.put_project_resource_policy.unauthorized" }
+"ubs_resource_write.put_resource_capability" = { positive = "ubs_resource_write.put_resource_capability.write-equivalence", negative = "ubs_resource_write.put_resource_capability.unauthorized" }
+"ubs_resource_write.reset_build_resource_profile" = { positive = "ubs_resource_write.reset_build_resource_profile.write-equivalence", negative = "ubs_resource_write.reset_build_resource_profile.unauthorized" }
+"ubs_scm_admin_write.add_egress_origin" = { positive = "ubs_scm_admin_write.add_egress_origin.write-equivalence", negative = "ubs_scm_admin_write.add_egress_origin.unauthorized" }
+"ubs_scm_admin_write.delete_scm_credential" = { positive = "ubs_scm_admin_write.delete_scm_credential.write-equivalence", negative = "ubs_scm_admin_write.delete_scm_credential.unauthorized" }
+"ubs_scm_admin_write.grant_domain_scm_credential" = { positive = "ubs_scm_admin_write.grant_domain_scm_credential.write-equivalence", negative = "ubs_scm_admin_write.grant_domain_scm_credential.unauthorized" }
+"ubs_scm_admin_write.grant_project_scm_credential" = { positive = "ubs_scm_admin_write.grant_project_scm_credential.write-equivalence", negative = "ubs_scm_admin_write.grant_project_scm_credential.unauthorized" }
+"ubs_scm_admin_write.register_scm_credential" = { positive = "ubs_scm_admin_write.register_scm_credential.write-equivalence", negative = "ubs_scm_admin_write.register_scm_credential.unauthorized" }
+"ubs_scm_admin_write.remove_egress_origin" = { positive = "ubs_scm_admin_write.remove_egress_origin.write-equivalence", negative = "ubs_scm_admin_write.remove_egress_origin.unauthorized" }
+"ubs_scm_admin_write.revoke_domain_scm_credential" = { positive = "ubs_scm_admin_write.revoke_domain_scm_credential.write-equivalence", negative = "ubs_scm_admin_write.revoke_domain_scm_credential.unauthorized" }
+"ubs_scm_admin_write.revoke_project_scm_credential" = { positive = "ubs_scm_admin_write.revoke_project_scm_credential.write-equivalence", negative = "ubs_scm_admin_write.revoke_project_scm_credential.unauthorized" }
+"ubs_scm_read.get_package_scmsync" = { positive = "ubs_scm_read.get_package_scmsync.read-equivalence", negative = "ubs_scm_read.get_package_scmsync.invalid-parameters" }
+"ubs_scm_read.get_project_scmsync" = { positive = "ubs_scm_read.get_project_scmsync.read-equivalence", negative = "ubs_scm_read.get_project_scmsync.invalid-parameters" }
+"ubs_scm_read.list_egress_origins" = { positive = "ubs_scm_read.list_egress_origins.read-equivalence", negative = "ubs_scm_read.list_egress_origins.invalid-parameters" }
+"ubs_scm_read.list_scm_credentials" = { positive = "ubs_scm_read.list_scm_credentials.read-equivalence", negative = "ubs_scm_read.list_scm_credentials.invalid-parameters" }
+"ubs_scm_write.put_package_scmsync" = { positive = "ubs_scm_write.put_package_scmsync.write-equivalence", negative = "ubs_scm_write.put_package_scmsync.unauthorized" }
+"ubs_scm_write.put_project_scmsync" = { positive = "ubs_scm_write.put_project_scmsync.write-equivalence", negative = "ubs_scm_write.put_project_scmsync.unauthorized" }
+"ubs_scm_write.sync_package_scmsync" = { positive = "ubs_scm_write.sync_package_scmsync.write-equivalence", negative = "ubs_scm_write.sync_package_scmsync.unauthorized" }
+"ubs_scm_write.sync_project" = { positive = "ubs_scm_write.sync_project.write-equivalence", negative = "ubs_scm_write.sync_project.unauthorized" }
+"ubs_scm_write.sync_project_scmsync" = { positive = "ubs_scm_write.sync_project_scmsync.write-equivalence", negative = "ubs_scm_write.sync_project_scmsync.unauthorized" }
+"ubs_search_read.channel" = { positive = "ubs_search_read.channel.read-equivalence", negative = "ubs_search_read.channel.invalid-parameters" }
+"ubs_search_read.channel_binary" = { positive = "ubs_search_read.channel_binary.read-equivalence", negative = "ubs_search_read.channel_binary.invalid-parameters" }
+"ubs_search_read.channel_binary_id" = { positive = "ubs_search_read.channel_binary_id.read-equivalence", negative = "ubs_search_read.channel_binary_id.invalid-parameters" }
+"ubs_search_read.issue" = { positive = "ubs_search_read.issue.read-equivalence", negative = "ubs_search_read.issue.invalid-parameters" }
+"ubs_search_read.missing_owner" = { positive = "ubs_search_read.missing_owner.read-equivalence", negative = "ubs_search_read.missing_owner.invalid-parameters" }
+"ubs_search_read.owner" = { positive = "ubs_search_read.owner.read-equivalence", negative = "ubs_search_read.owner.invalid-parameters" }
+"ubs_search_read.package" = { positive = "ubs_search_read.package.read-equivalence", negative = "ubs_search_read.package.invalid-parameters" }
+"ubs_search_read.package_id" = { positive = "ubs_search_read.package_id.read-equivalence", negative = "ubs_search_read.package_id.invalid-parameters" }
+"ubs_search_read.person" = { positive = "ubs_search_read.person.read-equivalence", negative = "ubs_search_read.person.invalid-parameters" }
+"ubs_search_read.project" = { positive = "ubs_search_read.project.read-equivalence", negative = "ubs_search_read.project.invalid-parameters" }
+"ubs_search_read.project_id" = { positive = "ubs_search_read.project_id.read-equivalence", negative = "ubs_search_read.project_id.invalid-parameters" }
+"ubs_search_read.published_binary_id" = { positive = "ubs_search_read.published_binary_id.read-equivalence", negative = "ubs_search_read.published_binary_id.invalid-parameters" }
+"ubs_search_read.published_pattern_id" = { positive = "ubs_search_read.published_pattern_id.read-equivalence", negative = "ubs_search_read.published_pattern_id.invalid-parameters" }
+"ubs_search_read.published_repoinfo_id" = { positive = "ubs_search_read.published_repoinfo_id.read-equivalence", negative = "ubs_search_read.published_repoinfo_id.invalid-parameters" }
+"ubs_search_read.released_binary" = { positive = "ubs_search_read.released_binary.read-equivalence", negative = "ubs_search_read.released_binary.invalid-parameters" }
+"ubs_search_read.released_binary_id" = { positive = "ubs_search_read.released_binary_id.read-equivalence", negative = "ubs_search_read.released_binary_id.invalid-parameters" }
+"ubs_search_read.repository_id" = { positive = "ubs_search_read.repository_id.read-equivalence", negative = "ubs_search_read.repository_id.invalid-parameters" }
+"ubs_service_read.get_source_services" = { positive = "ubs_service_read.get_source_services.read-equivalence", negative = "ubs_service_read.get_source_services.invalid-parameters" }
+"ubs_service_read.project_services" = { positive = "ubs_service_read.project_services.read-equivalence", negative = "ubs_service_read.project_services.invalid-parameters" }
+"ubs_service_read.source_service_events" = { positive = "ubs_service_read.source_service_events.read-equivalence", negative = "ubs_service_read.source_service_events.invalid-parameters" }
+"ubs_service_read.wait" = { positive = "ubs_service_read.wait.read-equivalence", negative = "ubs_service_read.wait.invalid-parameters" }
+"ubs_service_write.merge" = { positive = "ubs_service_write.merge.write-equivalence", negative = "ubs_service_write.merge.unauthorized" }
+"ubs_service_write.merge_source_services" = { positive = "ubs_service_write.merge_source_services.write-equivalence", negative = "ubs_service_write.merge_source_services.unauthorized" }
+"ubs_service_write.run" = { positive = "ubs_service_write.run.write-equivalence", negative = "ubs_service_write.run.unauthorized" }
+"ubs_service_write.run_source_services" = { positive = "ubs_service_write.run_source_services.write-equivalence", negative = "ubs_service_write.run_source_services.unauthorized" }
+"ubs_source_read.diff" = { positive = "ubs_source_read.diff.read-equivalence", negative = "ubs_source_read.diff.invalid-parameters" }
+"ubs_source_read.directory" = { positive = "ubs_source_read.directory.read-equivalence", negative = "ubs_source_read.directory.invalid-parameters" }
+"ubs_source_read.get_file" = { positive = "ubs_source_read.get_file.read-equivalence", negative = "ubs_source_read.get_file.invalid-parameters" }
+"ubs_source_read.get_source_file" = { positive = "ubs_source_read.get_source_file.read-equivalence", negative = "ubs_source_read.get_source_file.invalid-parameters" }
+"ubs_source_read.history" = { positive = "ubs_source_read.history.read-equivalence", negative = "ubs_source_read.history.invalid-parameters" }
+"ubs_source_read.linkdiff" = { positive = "ubs_source_read.linkdiff.read-equivalence", negative = "ubs_source_read.linkdiff.invalid-parameters" }
+"ubs_source_read.list_files" = { positive = "ubs_source_read.list_files.read-equivalence", negative = "ubs_source_read.list_files.invalid-parameters" }
+"ubs_source_read.list_revisions" = { positive = "ubs_source_read.list_revisions.read-equivalence", negative = "ubs_source_read.list_revisions.invalid-parameters" }
+"ubs_source_write.branch" = { positive = "ubs_source_write.branch.write-equivalence", negative = "ubs_source_write.branch.unauthorized" }
+"ubs_source_write.commit" = { positive = "ubs_source_write.commit.write-equivalence", negative = "ubs_source_write.commit.unauthorized" }
+"ubs_source_write.commit_file_list" = { positive = "ubs_source_write.commit_file_list.write-equivalence", negative = "ubs_source_write.commit_file_list.unauthorized" }
+"ubs_source_write.commit_sources" = { positive = "ubs_source_write.commit_sources.write-equivalence", negative = "ubs_source_write.commit_sources.unauthorized" }
+"ubs_source_write.copy" = { positive = "ubs_source_write.copy.write-equivalence", negative = "ubs_source_write.copy.unauthorized" }
+"ubs_source_write.delete_file" = { positive = "ubs_source_write.delete_file.write-equivalence", negative = "ubs_source_write.delete_file.unauthorized" }
+"ubs_source_write.delete_upload_revision" = { positive = "ubs_source_write.delete_upload_revision.write-equivalence", negative = "ubs_source_write.delete_upload_revision.unauthorized" }
+"ubs_source_write.put_file" = { positive = "ubs_source_write.put_file.write-equivalence", negative = "ubs_source_write.put_file.unauthorized" }
+"ubs_source_write.upload_source_blob" = { positive = "ubs_source_write.upload_source_blob.write-equivalence", negative = "ubs_source_write.upload_source_blob.unauthorized" }
+"ubs_token_read.list_token" = { positive = "ubs_token_read.list_token.read-equivalence", negative = "ubs_token_read.list_token.invalid-parameters" }
+"ubs_token_write.create_token" = { positive = "ubs_token_write.create_token.write-equivalence", negative = "ubs_token_write.create_token.unauthorized" }
+"ubs_token_write.edit_token" = { positive = "ubs_token_write.edit_token.write-equivalence", negative = "ubs_token_write.edit_token.unauthorized" }
+"ubs_token_write.revoke_token" = { positive = "ubs_token_write.revoke_token.write-equivalence", negative = "ubs_token_write.revoke_token.unauthorized" }
+"ubs_token_write.trigger" = { positive = "ubs_token_write.trigger.write-equivalence", negative = "ubs_token_write.trigger.unauthorized" }
+"ubs_yocto_read.config_history" = { positive = "ubs_yocto_read.config_history.read-equivalence", negative = "ubs_yocto_read.config_history.invalid-parameters" }
+"ubs_yocto_read.get_config" = { positive = "ubs_yocto_read.get_config.read-equivalence", negative = "ubs_yocto_read.get_config.invalid-parameters" }
+"ubs_yocto_read.get_layer_diff" = { positive = "ubs_yocto_read.get_layer_diff.read-equivalence", negative = "ubs_yocto_read.get_layer_diff.invalid-parameters" }
+"ubs_yocto_read.get_layer_file" = { positive = "ubs_yocto_read.get_layer_file.read-equivalence", negative = "ubs_yocto_read.get_layer_file.invalid-parameters" }
+"ubs_yocto_read.get_layer_tree" = { positive = "ubs_yocto_read.get_layer_tree.read-equivalence", negative = "ubs_yocto_read.get_layer_tree.invalid-parameters" }
+"ubs_yocto_read.get_yocto_config" = { positive = "ubs_yocto_read.get_yocto_config.read-equivalence", negative = "ubs_yocto_read.get_yocto_config.invalid-parameters" }
+"ubs_yocto_read.get_yocto_role" = { positive = "ubs_yocto_read.get_yocto_role.read-equivalence", negative = "ubs_yocto_read.get_yocto_role.invalid-parameters" }
+"ubs_yocto_read.list_layer_snapshots" = { positive = "ubs_yocto_read.list_layer_snapshots.read-equivalence", negative = "ubs_yocto_read.list_layer_snapshots.invalid-parameters" }
+"ubs_yocto_read.list_yocto_config_revisions" = { positive = "ubs_yocto_read.list_yocto_config_revisions.read-equivalence", negative = "ubs_yocto_read.list_yocto_config_revisions.invalid-parameters" }
+"ubs_yocto_read.list_yocto_domains" = { positive = "ubs_yocto_read.list_yocto_domains.read-equivalence", negative = "ubs_yocto_read.list_yocto_domains.invalid-parameters" }
+"ubs_yocto_write.create_yocto_domain" = { positive = "ubs_yocto_write.create_yocto_domain.write-equivalence", negative = "ubs_yocto_write.create_yocto_domain.unauthorized" }
+"ubs_yocto_write.delete_yocto_domain" = { positive = "ubs_yocto_write.delete_yocto_domain.write-equivalence", negative = "ubs_yocto_write.delete_yocto_domain.unauthorized" }
+"ubs_yocto_write.put_config" = { positive = "ubs_yocto_write.put_config.write-equivalence", negative = "ubs_yocto_write.put_config.unauthorized" }
+"ubs_yocto_write.put_yocto_config" = { positive = "ubs_yocto_write.put_yocto_config.write-equivalence", negative = "ubs_yocto_write.put_yocto_config.unauthorized" }
+"ubs_yocto_write.put_yocto_project_domain" = { positive = "ubs_yocto_write.put_yocto_project_domain.write-equivalence", negative = "ubs_yocto_write.put_yocto_project_domain.unauthorized" }
+"ubs_yocto_write.put_yocto_role" = { positive = "ubs_yocto_write.put_yocto_role.write-equivalence", negative = "ubs_yocto_write.put_yocto_role.unauthorized" }
+"ubs_yocto_write.set_role" = { positive = "ubs_yocto_write.set_role.write-equivalence", negative = "ubs_yocto_write.set_role.unauthorized" }
+"ubs_yocto_write.update_yocto_domain" = { positive = "ubs_yocto_write.update_yocto_domain.write-equivalence", negative = "ubs_yocto_write.update_yocto_domain.unauthorized" }

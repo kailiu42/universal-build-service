@@ -1,0 +1,33 @@
+global:
+  environment: test
+
+api:
+  replicas: 1
+  config:
+    oidc:
+      client_logins:
+        ubs-ci: ubs-e2e
+        ubs-mcp-ci: ubs-mcp-machine
+        ubs-mcp-ci-readonly: ubs-mcp-machine-ro
+  extraEnv:
+    - name: RUST_LOG
+      value: info,ubs_api::middleware::trace=debug
+
+webui:
+  enabled: true
+  replicas: 1
+
+dispatcher:
+  replicas: 1
+
+componentStatus:
+  enabled: true
+
+mcp:
+  # One process makes the per-replica limit deterministic for this suite.
+  # This is not a production sizing recommendation.
+  replicas: 1
+  devDebug:
+    namespaces: [ubs-mcp-fixtures]
+    database:
+      existingSecret: ubs-mcp-e2e-diagnostics
