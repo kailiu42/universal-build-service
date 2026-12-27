@@ -11,6 +11,7 @@ use ubs_db::publish::PublishError;
 use ubs_db::redis::Redis;
 use ubs_db::source::projects::ProjectError;
 use ubs_db::tasks::TaskError;
+use ubs_db::yocto::plans::PlanError;
 use ubs_model::xml::XmlError;
 use ubs_source::buildconfig::BuildConfigError;
 use ubs_source::placement::PgShardCatalog;
@@ -247,6 +248,12 @@ impl From<TaskError> for BackendError {
     }
 }
 
+impl From<PlanError> for BackendError {
+    fn from(error: PlanError) -> Self {
+        Self(Failure::YoctoPublication(error))
+    }
+}
+
 #[derive(Debug, Error)]
 enum Failure {
     #[error("build target not found")]
@@ -259,6 +266,8 @@ enum Failure {
     Project(#[source] ProjectError),
     #[error("repository publication operation failed")]
     Publication(#[source] PublishError),
+    #[error("repository publication plan references could not be updated")]
+    YoctoPublication(#[source] PlanError),
     #[error("repository reconciliation enqueue failed")]
     Task(#[source] TaskError),
     #[error("repository storage client initialization failed")]
