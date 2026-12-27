@@ -16,8 +16,7 @@ use ubs_db::events::{Event, EventConsumer};
 use ubs_db::lease::Claim;
 use ubs_db::pool::Db;
 use ubs_db::publish::{
-    PgPublishedRepos, PublishError, PublishInputs, PublishState, PublishedRepo,
-    PublishedRepoRepository,
+    PgPublishedRepos, PublishError, PublishState, PublishedRepo, PublishedRepoRepository,
 };
 use ubs_db::search::projection::{PgSearchProjection, PublishedVersion};
 use ubs_db::storage::{PgStorageShards, ShardKind, StorageShardRepository};
@@ -282,12 +281,7 @@ impl Publisher {
         id: i64,
         row: Option<&PublishedRepo>,
     ) -> Result<Demand> {
-        let serving = row
-            .is_some_and(|r| r.current_snapshot.is_some() && r.state != PublishState::Unpublished);
-        let empty = PublishInputs::new();
-        let inputs = row.map_or(&empty, |r| &r.inputs);
-        let policy_digest = row.and_then(|r| r.policy_digest.as_ref());
-        round::needed(conn, id, self.shard_id, inputs, policy_digest, serving).await
+        round::needed(conn, &self.area, id, self.shard_id, row).await
     }
 
     #[cfg(feature = "testing")]
