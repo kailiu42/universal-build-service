@@ -18,7 +18,7 @@ use ubs_config::{FileSource, LoadOptions, load};
 use ubs_db::pool::{Db, DbOptions};
 use ubs_db::redis::DaemonKind;
 use ubs_model::types::Arch;
-use ubs_scheduler::{ExecutorImage, ExecutorImages, Scheduler, YoctoOptions};
+use ubs_scheduler::{ExecutorImage, ExecutorImages, PreciseLimits, Scheduler, YoctoOptions};
 use ubs_source::placement::PgShardCatalog;
 use ubs_storage_client::worker::CacheClient;
 use ubs_storage_client::{ServiceToken, ShardRouter, StorageClient};
@@ -270,6 +270,20 @@ async fn open_yocto(
             .autorev_overrides
             .into_iter()
             .map(|(prp, secs)| (prp, Duration::from_secs(secs)))
+            .collect(),
+        precise_overrides: config
+            .precise_overrides
+            .into_iter()
+            .map(|(prp, limits)| {
+                (
+                    prp,
+                    PreciseLimits {
+                        max_roots: limits.max_roots,
+                        max_remaining: limits.max_remaining.unwrap_or(limits.max_roots),
+                        max_waves: limits.max_waves,
+                    },
+                )
+            })
             .collect(),
         max_batch_rounds: config.max_batch_rounds,
         download_probe_concurrency: config.download_probe_concurrency,
