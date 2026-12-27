@@ -14,8 +14,8 @@ PostgreSQL is the only supported database backend.
 ## Linux releases
 
 Official GitHub Releases (see the repository URL in [`Cargo.toml`](Cargo.toml)) publish
-`ubs-worker`, `osc`, and the native KVM runner for Linux `x86_64` and
-`aarch64`. Follow the [release guide](deploy/release/README.md) to verify the
+`ubs-worker`, `ubsc`, and the native KVM runner for Linux `x86_64`.
+Follow the [release guide](deploy/release/README.md) to verify the
 checksums and provenance, check the host glibc floor, and install or roll
 back the packages. The native KVM runner does not include a kernel or initrd.
 

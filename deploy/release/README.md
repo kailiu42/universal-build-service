@@ -1,20 +1,17 @@
 # UBS release packages
 
 Download the assets from the repository's official GitHub Releases (see `Cargo.toml` for the repository URL)
-for the version you intend to install. There are eight assets, not counting
+for the version you intend to install. An `x86_64`-only release has five assets, not counting
 GitHub's automatically generated source archives. `<version>` omits the `v` in
-the tag.
+the tag. For an older dual-architecture release, use the guide from that tag.
 
 | Asset | Contents |
 | --- | --- |
 | `ubs-worker-<version>-x86_64.tar.gz` | Worker, systemd units, example configuration, licenses |
-| `ubs-worker-<version>-aarch64.tar.gz` | Same, for Arm64 |
 | `ubs-cli-<version>-x86_64.tar.gz` | `ubsc` CLI and licenses |
-| `ubs-cli-<version>-aarch64.tar.gz` | Same, for Arm64 |
 | `ubs-native-runner-<version>-x86_64.tar.gz` | Native KVM runner overlay, notices, license and source inventory |
-| `ubs-native-runner-<version>-aarch64.tar.gz` | Same, for Arm64 |
-| `SHA256SUMS` | SHA-256 digests for exactly the six archives |
-| `ubs-<version>.sigstore.json` | SLSA build provenance for all six archives and `SHA256SUMS` |
+| `SHA256SUMS` | SHA-256 digests for exactly the three archives |
+| `ubs-<version>.sigstore.json` | SLSA build provenance for all three archives and `SHA256SUMS` |
 
 Each archive has one top-level directory named after the asset without
 `.tar.gz`. Its `MANIFEST.json` records the package, architecture, version,
@@ -44,7 +41,7 @@ gh release download "$tag" --repo kailiu42/ubs \
   --pattern SHA256SUMS --pattern "ubs-${tag#v}.sigstore.json"
 ```
 
-In a fresh private download directory, put the eight assets and use Bash with
+In a fresh private download directory, put the five assets and use Bash with
 GNU coreutils and a recent GitHub CLI. Set `tag` and `commit` to the approved
 values before running these commands. Stop on any mismatch or verification
 error; do not unpack partially verified downloads.
@@ -59,9 +56,7 @@ trusted_root=/secure/path/trusted_root.jsonl
 
 archives=()
 for name in ubs-cli ubs-native-runner ubs-worker; do
-  for arch in aarch64 x86_64; do
-    archives+=("$name-$version-$arch.tar.gz")
-  done
+  archives+=("$name-$version-x86_64.tar.gz")
 done
 
 # Verify each subject against the same offline bundle and identity policy.
@@ -180,10 +175,11 @@ of worker, kernel, and initrd.
 
 ## Build and verify locally
 
-Run from a clean checkout on each native Linux architecture (`x86_64` and
-`aarch64`) with Docker Buildx, Git, and Python 3.11 or later. Use a new output
-directory for each build. This creates unsigned packages; it does not
-publish or create an attestation.
+Run from a clean checkout on native Linux `x86_64` with Docker Buildx, Git,
+and Python 3.11 or later. Use a new output directory for each build. The
+**Release packages** workflow can also be run manually to build and verify
+unsigned packages using the workspace version. Neither method publishes a
+release or creates an attestation.
 
 ```bash
 set -euo pipefail
@@ -206,12 +202,12 @@ python3 deploy/release/verify.py package "${metadata[@]}" "$path/packages"
 ```
 
 CI also executes the unpacked worker and CLI in the Containerfile's
-`release-smoke` image, which has the builder's glibc. To verify both
-architectures together, copy all six archives for the same commit to one
+`release-smoke` image, which has the builder's glibc. To verify the complete
+release inventory, copy all three archives for the same commit to one
 otherwise empty directory:
 
 ```bash
-release_dir=/path/to/six-archives
+release_dir=/path/to/three-archives
 (cd "$release_dir" && export LC_ALL=C && sha256sum -- *.tar.gz > SHA256SUMS)
 python3 deploy/release/verify.py release \
   --version "$version" --repo "$repo" --tag "$tag" --commit "$commit" \
@@ -234,7 +230,7 @@ explicit `gh` procedure above with pre-provisioned trust material.
 - In repository **Settings → Releases**, enable
   [release immutability](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes).
   This applies to future releases only. Once configured, the workflow
-  uploads and checks all eight assets on a draft before publishing it.
+  uploads and checks all five assets on a draft before publishing it.
 - Push a new `vMAJOR.MINOR.PATCH` tag for the intended commit on `main`.
   The version must match both the Cargo workspace version and Helm chart
   `appVersion`. The workflow refuses to overwrite an existing draft or
