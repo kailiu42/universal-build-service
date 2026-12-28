@@ -258,6 +258,7 @@ allowed-dependencies = []
 domain = "ubs-api"
 allowed-dependencies = [
     "ubs-backend",
+    "ubs-buildrecipe",
     "ubs-model",
     "ubs-config",
     "ubs-db",

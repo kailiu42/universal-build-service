@@ -24,6 +24,7 @@ md-5.workspace = true
 metrics.workspace = true
 moka.workspace = true
 ubs-backend.workspace = true
+ubs-buildrecipe.workspace = true
 ubs-config.workspace = true
 ubs-db = { workspace = true, features = ["redis"] }
 ubs-model.workspace = true

@@ -6408,6 +6408,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ubs-backend",
+ "ubs-buildrecipe",
  "ubs-config",
  "ubs-db",
  "ubs-model",
