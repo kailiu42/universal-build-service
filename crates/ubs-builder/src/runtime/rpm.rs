@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod buildtime;
 mod check_files;
 mod header;
 
@@ -92,6 +93,7 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     let wire = spec.spec();
     context.prepare_identity()?;
     context.phase(Phase::Build)?;
+    buildtime::run(context).context("prepare RPM buildtime services")?;
     let inside_recipe = format!("/{RPM_SOURCES}/{}", spec.recipe());
     let mut components = PathBuf::from(RPM_SOURCES);
     components.push(spec.recipe());
