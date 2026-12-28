@@ -1748,6 +1748,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+ "ubs-model",
  "ubs-proto",
  "zeroize",
 ]
