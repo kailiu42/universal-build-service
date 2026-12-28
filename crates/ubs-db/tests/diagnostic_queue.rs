@@ -109,6 +109,7 @@ impl Fixture {
             .queue
             .claim(
                 &BuildJobSelector {
+                    worker_incarnation: None,
                     arch,
                     host_arch: "aarch64".parse()?,
                     session_id: format!("session-{worker_id}"),
