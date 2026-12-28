@@ -27,6 +27,8 @@ use ubs_kube::{Client, Error};
 use ubs_proto::worker::v1::{AssignJob, ResourceVector};
 use url::Url;
 
+use crate::slot::{DrainCause, Event, Job};
+
 const OWNER: &str = "ubs.build/owner";
 const PREFLIGHT_JOB: &str = "ubsb-preflight";
 const POLL: Duration = Duration::from_secs(1);
@@ -224,9 +226,14 @@ impl Controller {
         self.native_quarantined.load(Ordering::Acquire)
     }
 
-    fn quarantine_native(&self, events: &tokio::sync::mpsc::UnboundedSender<crate::slot::Event>) {
+    fn quarantine_native(
+        &self,
+        job: &Job,
+        events: &tokio::sync::mpsc::UnboundedSender<Event>,
+        cause: DrainCause,
+    ) {
         if !self.native_quarantined.swap(true, Ordering::AcqRel) {
-            let _ = events.send(crate::slot::Event::Drain);
+            job.drain_host(events, cause);
         }
     }
 
