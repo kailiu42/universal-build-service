@@ -25,7 +25,7 @@ use ubs_dispatcher::testing::{OTHER_WORKER_BEARER, WORKER_BEARER, rpc_request, s
 use ubs_dispatcher::{Clock, pesign_preflight};
 use ubs_model::types::Prpa;
 use ubs_proto::MAX_PROJECT_CERTIFICATE_PEM_BYTES;
-use ubs_proto::worker::v1::{AssignJob, ProjectCertificateGetRequest};
+use ubs_proto::worker::v1::{AssignJob, ProjectCertificateGetRequest, ProjectPublicKeyGetRequest};
 use x509_parser::{prelude::FromDer, public_key::RSAPublicKey};
 
 struct SigningKey {
@@ -362,6 +362,16 @@ async fn selects_target_inheritance_on_every_call_and_enforces_worker_binding() 
         let denied = request(&replica, job_id, attempt, bearer, token)
             .await
             .expect_err("an unauthorized request must not return the certificate");
+        assert_eq!(denied.code(), code);
+        let denied = replica
+            .project_public_key()
+            .get(rpc_request(
+                ProjectPublicKeyGetRequest { job_id, attempt },
+                bearer,
+                token,
+            )?)
+            .await
+            .expect_err("an unauthorized request must not return the public key");
         assert_eq!(denied.code(), code);
     }
 
