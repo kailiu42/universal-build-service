@@ -1,22 +1,46 @@
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { homeProjectName, places } from "./places";
+import { configurationOptions } from "../api/queries/instance";
 
-export function Footer({ login }: { login?: string }) {
+const REPO_URL = (
+  (import.meta.env.VITE_UBS_REPO_URL as string | undefined) || ""
+).replace(/\/+$/, "");
+
+function ConfiguredInstanceName() {
+  const configuration = useQuery(configurationOptions());
+  return (
+    <strong>
+      {(configuration.isSuccess && configuration.data.name.trim()) || "UBS"}
+    </strong>
+  );
+}
+
+export function Footer({ isAdmin }: { isAdmin: boolean }) {
   return (
     <footer id="footer">
-      <div className="shell-container shell-footer-links">
-        <strong>UBS</strong>
-        <Link to={places.projects.to}>{places.projects.label}</Link>
-        <Link to={places.components.to}>{places.components.label}</Link>
-        {login && (
-          <Link
-            to={places.homeProject.to}
-            params={{ project: homeProjectName(login) }}
-          >
-            {places.homeProject.label}
-          </Link>
+      <nav
+        className="shell-container shell-footer-links"
+        aria-label="Site information"
+      >
+        {isAdmin ? <ConfiguredInstanceName /> : <strong>UBS</strong>}
+        <Link to="/about">About</Link>
+        <Link to="/docs">Documentation</Link>
+        <Link to="/api-docs">API</Link>
+        {REPO_URL && (
+          <>
+            <a href={REPO_URL} target="_blank" rel="noopener noreferrer">
+              GitHub
+            </a>
+            <a
+              href={`${REPO_URL}/issues`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Issues
+            </a>
+          </>
         )}
-      </div>
+      </nav>
     </footer>
   );
 }
