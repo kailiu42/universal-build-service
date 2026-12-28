@@ -27,6 +27,7 @@ ubs-scratch = { path = "../ubs-scratch" }
 ubs-storage-client = { workspace = true, features = ["layer-tree"] }
 ubs-telemetry.workspace = true
 percent-encoding.workspace = true
+pgp.workspace = true
 prost.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls", "stream"] }
