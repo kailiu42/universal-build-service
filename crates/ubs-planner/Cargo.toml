@@ -21,7 +21,7 @@ hyper-util = { workspace = true, features = ["service", "tokio"] }
 ubs-db.workspace = true
 ubs-kube.workspace = true
 ubs-model.workspace = true
-ubs-storage-client = { workspace = true, features = ["layer-tree"] }
+ubs-storage-client = { workspace = true, features = ["attribution", "layer-tree"] }
 ubs-telemetry.workspace = true
 ubs-yocto.workspace = true
 percent-encoding.workspace = true
