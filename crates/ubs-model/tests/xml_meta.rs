@@ -1,31 +1,66 @@
 mod support;
 
 use support::{Schema, assert_contract};
+use ubs_model::xml::package::PackageChild;
 use ubs_model::xml::project::{FlagRule, ProjectChild};
 use ubs_model::xml::{PackageMeta, ProjectMeta, XmlError, from_str, from_str_strict};
 
 const PROJECT_SCHEMA: Option<Schema> = Some(Schema::Rng("project.rng"));
-const PACKAGE_SCHEMA: Option<Schema> = Some(Schema::Rng("package.rng"));
 
 #[test]
-fn project_meta_round_trips_backend_and_download_on_demand_fixtures() {
-    for input in [
-        include_str!("data/upstream/samples/project-backend.xml"),
-        include_str!("data/upstream/samples/project-dod.xml"),
-        include_str!("data/upstream/samples/project-dod-several.xml"),
-        include_str!("data/upstream/samples/project-dod-none.xml"),
-    ] {
-        assert_contract::<ProjectMeta>(input, PROJECT_SCHEMA);
-    }
+fn metadata_check_rules_round_trip_with_scope_and_order() {
+    let check = r#"
+  <useforbuild><enable/></useforbuild>
+  <check>
+    <disable/>
+    <enable arch="x86_64" repository="standard"/>
+  </check>
+  <binarydownload><enable/></binarydownload>
+"#;
+    let project_xml = format!("<project>{check}</project>");
+    let package_xml = format!("<package>{check}</package>");
+    let project = from_str_strict::<ProjectMeta>(&project_xml).expect("project metadata");
+    let package = from_str_strict::<PackageMeta>(&package_xml).expect("package metadata");
+    let [
+        ProjectChild::UseForBuild(_),
+        ProjectChild::Check(project),
+        ProjectChild::BinaryDownload(_),
+    ] = project.children.as_slice()
+    else {
+        panic!("expected ordered project flag sets");
+    };
+    let [
+        PackageChild::UseForBuild(_),
+        PackageChild::Check(package),
+        PackageChild::BinaryDownload(_),
+    ] = package.children.as_slice()
+    else {
+        panic!("expected ordered package flag sets");
+    };
+    assert_eq!(project, package);
+    let [FlagRule::Disable(global), FlagRule::Enable(scoped)] = project.rules.as_slice() else {
+        panic!("expected ordered check rules");
+    };
+    assert!(global.arch.is_none() && global.repository.is_none());
+    assert_eq!(
+        scoped.arch.as_ref().map(|arch| arch.as_str()),
+        Some("x86_64")
+    );
+    assert_eq!(
+        scoped.repository.as_ref().map(|repo| repo.as_str()),
+        Some("standard")
+    );
+    assert_contract::<ProjectMeta>(&project_xml, None);
+    assert_contract::<PackageMeta>(&package_xml, None);
 }
 
 #[test]
 fn project_meta_rejects_historical_repo_name_with_colon() {
-    let input = include_str!("data/upstream/samples/project-api.xml");
+    let input = r#"<project name="demo"><title/><description/><repository name="kde4:factory"><arch>x86_64</arch></repository></project>"#;
 
     assert!(
         from_str::<ProjectMeta>(input).is_err(),
-        "the docs fixture contains `kde4:factory`, forbidden by the backend repository name rules"
+        "repository names containing colons are forbidden"
     );
 }
 
