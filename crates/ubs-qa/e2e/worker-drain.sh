@@ -35,12 +35,17 @@ record_pods() {
 }
 
 case ${1:-current} in
-    protocol|lifecycle)
+    protocol|lifecycle|db)
         owned_cluster || die 'refusing to act outside the run-owned cluster'
         export KUBECONFIG=$state/kubeconfig
         action=$1
         shift
         case $action in
+            db)
+                # shellcheck source=worker-drain-db.sh
+                source "$here/worker-drain-db.sh"
+                drain_db "$@"
+                ;;
             protocol)
                 # shellcheck source=worker-drain-protocol.sh
                 source "$here/worker-drain-protocol.sh"
@@ -75,6 +80,7 @@ UBS_E2E_WORK=$(mktemp -d "$work_root/$mode.XXXXXXXX")
 export UBS_DRAIN_HOOK=$here/worker-drain.sh UBS_DRAIN_STATE=$state
 export UBS_DRAIN_API=https://api.$domain:8443 UBS_DRAIN_CA=$state/ca.crt
 export UBS_DRAIN_REPORT=$UBS_E2E_WORK/report
+export UBS_DRAIN_MODE=$mode UBS_DRAIN_TOKEN_TTL=90 UBS_DRAIN_LEASE_SECONDS=60
 mkdir -p -- "$UBS_DRAIN_REPORT" "$UBS_E2E_WORK/private"
 printf 'Evidence: %s\n' "$UBS_DRAIN_REPORT"
 
@@ -200,11 +206,15 @@ bash "$UBS_DRAIN_HOOK" lifecycle prepare-idp
     --set dispatcher.replicas=2 \
     --set-string dispatcher.config.dispatcher.max_connection_age=10m \
     --set-string dispatcher.config.dispatcher.heartbeat_ttl=9s \
-    --set-string dispatcher.config.dispatcher.lease_duration=60s
+    --set-string "dispatcher.config.dispatcher.lease_duration=${UBS_DRAIN_LEASE_SECONDS}s"
 kubectl -n ubs rollout status statefulset --timeout=300s
 kubectl -n ubs rollout status deployment --timeout=300s
 record_pods ubs dispatcher "ubs-backend:$control_tag" 2
 record_pods ubs api "ubs-api:$control_tag" 1
+kubectl -n ubs-deps get pods -l 'cnpg.io/cluster=ubs-pg,cnpg.io/instanceRole=primary' -o json |
+    jq -er '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running"
+        and any(.status.containerStatuses[]?; .name == "postgres" and .ready))
+        | .metadata.name] | select(length == 1) | .[0]' >"$UBS_E2E_WORK/private/postgres-pod"
 
 # Port-forward only the owned cluster to a kernel-assigned loopback port.
 # Do not put credentials in command arguments, logs, or saved read models.
@@ -222,10 +232,7 @@ done
 password_file=$UBS_E2E_WORK/private/postgres-password
 kubectl -n ubs-deps get secret ubs-pg-app -o jsonpath='{.data.password}' |
     base64 -d >"$password_file"
-encoded=$(jq -sRr '@uri' <"$password_file")
-[[ -n $encoded ]] || die 'missing contained PostgreSQL password'
-export UBS_DRAIN_DATABASE_URL="postgresql://ubs:$encoded@127.0.0.1:$port/ubs?sslmode=require&options=-c%20default_transaction_read_only%3Don"
-unset encoded
+[[ -s $password_file ]] || die 'missing contained PostgreSQL password'
 # The CLI must come from the current checkout even when a historical control
 # plane is deployed. It is the only client that mutates worker availability.
 export UBS_DRAIN_ADMIN_CONFIG=$UBS_E2E_WORK/private/worker-admin.yaml
