@@ -6608,6 +6608,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
+ "prost",
  "qrcode",
  "quick-xml",
  "reqwest",
@@ -6623,6 +6624,7 @@ dependencies = [
  "ubs-builder",
  "ubs-cli-core",
  "ubs-model",
+ "ubs-proto",
  "url",
  "wiremock",
 ]
