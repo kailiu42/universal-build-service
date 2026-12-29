@@ -9,6 +9,7 @@ use ubs_db::sign::SignTaskState;
 use ubs_db::source::scm::ScmState;
 use ubs_db::testing::TestDb;
 use ubs_db::transitions::StateMachine;
+use ubs_model::scc::RunState;
 use ubs_model::types::TransferState;
 
 #[path = "common/transitions.rs"]
@@ -25,6 +26,7 @@ async fn state_sets_match_the_live_postgres_check_constraints() {
     check_states::<PublishState>(pool).await;
     check_states::<TransferState>(pool).await;
     check_states::<ScmState>(pool).await;
+    check_states::<RunState>(pool).await;
     db.close().await;
 }
 
