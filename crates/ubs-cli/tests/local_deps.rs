@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
@@ -14,6 +13,10 @@ use ubs_cli_core::local_build::recipe::Kind;
 use ubs_cli_core::remote::Remote;
 use ubs_cli_core::testing::{ScriptedServer, ScriptedStep};
 use url::Url;
+
+#[path = "fixtures/multiformat/cpio.rs"]
+mod archive;
+use archive::cpio;
 
 const RPM: &[u8] =
     include_bytes!("../../ubs-qa/scenarios/p2/data/osc-build/fixtures/compat-alt-b-1-1.noarch.rpm");
@@ -120,27 +123,6 @@ fn deb_all() -> Vec<u8> {
                 .expect("Debian fixture is hex")
         })
         .collect()
-}
-
-fn cpio(members: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut archive = Vec::new();
-    for (name, contents) in members
-        .iter()
-        .copied()
-        .chain(std::iter::once(("TRAILER!!!", &[][..])))
-    {
-        let size = contents.len();
-        let namesize = name.len() + 1;
-        write!(
-            archive,
-            "07070100000000000081a400000000000000000000000100000000{size:08x}00000000000000000000000000000000{namesize:08x}00000000{name}\0",
-        )
-        .expect("memory buffer");
-        archive.resize(archive.len().next_multiple_of(4), 0);
-        archive.extend_from_slice(contents);
-        archive.resize(archive.len().next_multiple_of(4), 0);
-    }
-    archive
 }
 
 const DEB: &[u8] = include_bytes!("../../ubs-repostore/tests/data/fixture.deb");
