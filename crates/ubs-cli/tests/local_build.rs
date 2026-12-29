@@ -71,7 +71,10 @@ fn setup(server: &ScriptedServer) -> Result<TempDir> {
 }
 
 fn command(dir: &TempDir, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ubsc"));
+    configure_command(Command::new(env!("CARGO_BIN_EXE_ubsc")), dir, args)
+}
+
+fn configure_command(mut command: Command, dir: &TempDir, args: &[&str]) -> Command {
     command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
