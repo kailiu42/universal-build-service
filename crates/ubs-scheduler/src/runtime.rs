@@ -726,7 +726,7 @@ pub(crate) mod fixtures {
     use std::sync::Arc;
 
     use anyhow::Result;
-    use sqlx::PgTransaction;
+    use sqlx::{PgPool, PgTransaction};
     use ubs_db::build::jobs::{BuildJobRepository, NewBuildJob, PgBuildJobs};
     use ubs_db::build::meta::meta_md5;
     use ubs_db::build::{SchedulerEpoch, Target};
@@ -737,6 +737,8 @@ pub(crate) mod fixtures {
         CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardRouter,
         StorageClient,
     };
+
+    use super::{ArchState, Lookat};
 
     pub(crate) const SRCMD5: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     pub(crate) const META: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  source";
@@ -839,6 +841,15 @@ pub(crate) mod fixtures {
                 )
                 .await
                 .expect("schedule fixture job")
+        }
+
+        pub(crate) async fn settle_exhausted(
+            &self,
+            pool: &PgPool,
+            state: &mut ArchState,
+            queue: &mut Lookat,
+        ) -> Result<bool> {
+            super::settle_exhausted(pool, &self.epoch, state, queue).await
         }
     }
 }
