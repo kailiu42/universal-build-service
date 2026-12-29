@@ -34,6 +34,8 @@ pub use validate::{
 use thiserror::Error;
 use ubs_proto::builder::CodecError;
 
+const MAX_INPUT_COUNT: usize = 8_192;
+
 /// A build specification or result violates the native builder contract.
 #[derive(Debug, Error)]
 #[non_exhaustive]
