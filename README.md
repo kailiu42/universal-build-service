@@ -14,10 +14,12 @@ PostgreSQL is the only supported database backend.
 ## Linux releases
 
 Official GitHub Releases (see the repository URL in [`Cargo.toml`](Cargo.toml)) publish
-`ubs-worker`, `ubsc`, and the native KVM runner for Linux `x86_64`.
-Follow the [release guide](deploy/release/README.md) to verify the
-checksums and provenance, check the host glibc floor, and install or roll
-back the packages. The native KVM runner does not include a kernel or initrd.
+`ubs-worker` and `osc` archives for Linux `x86_64` and `aarch64`, with
+one `SHA256SUMS` covering all four archives. Follow the
+[release guide](deploy/release/README.md) to verify checksums and
+provenance, check the host glibc floor, and install or roll back the
+packages. Native KVM uses the project's verified guest boot inputs; it
+does not need a separate runner archive or host-installed guest boot files.
 
 Use the `ubsc` CLI release to connect to UBS.
 
@@ -64,8 +66,8 @@ Podman.
 The Linux host needs QEMU for the host architecture (`qemu-system-x86_64` or
 `qemu-system-aarch64` under `/usr/bin`), access to `/dev/kvm` and
 `/dev/vhost-vsock`, and reflink-capable storage for the build root. Local KVM
-does not require UEFI, a host kernel or initrd, or a separately installed
-runner archive.
+does not require UEFI, host-installed guest boot files, host obs-build, or
+a separately installed runner archive.
 
 When migrating from fixed guest boot files, unset these obsolete KVM overrides
 before running `ubsc build` or `ubsc chroot` with KVM. Even an empty setting is
