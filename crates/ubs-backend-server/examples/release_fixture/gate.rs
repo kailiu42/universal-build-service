@@ -11,7 +11,7 @@ use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use ubs_db::build::transfers::Lease;
 use ubs_storage_client::ShardId;
-use ubs_storage_client::routes::TRANSFER_PREPARE_PATH;
+use ubs_storage_client::routes::TRANSFER_PREPARE_VIEWS_PATH;
 use ubs_storage_client::server::response::ApiError;
 use ubs_storage_client::v1::MAX_PACKAGE_JSON_BYTES;
 use ubs_storage_client::v1::transfer::TransferAttempt;
@@ -156,7 +156,7 @@ impl Gate {
         request: Request,
         next: Next,
     ) -> Response {
-        if request.uri().path() != TRANSFER_PREPARE_PATH {
+        if request.uri().path() != TRANSFER_PREPARE_VIEWS_PATH {
             return next.run(request).await;
         }
         match self.prepare_response(shard, request, next).await {
