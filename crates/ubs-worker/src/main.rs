@@ -23,13 +23,6 @@ enum Cli {
     /// Run one Kubernetes worker container phase.
     #[command(subcommand)]
     Pod(ubs_worker::pod::Phase),
-    /// Inspect or control the shared executor rollout.
-    Rollout {
-        #[arg(long, default_value = "/etc/ubs/worker.yaml")]
-        config: PathBuf,
-        #[command(subcommand)]
-        command: ubs_worker::RolloutCommand,
-    },
 }
 
 #[derive(clap::Subcommand)]
@@ -54,7 +47,6 @@ async fn run() -> anyhow::Result<()> {
     match Cli::parse() {
         Cli::Run { config } => ubs_worker::run(&config).await,
         Cli::Pod(phase) => ubs_worker::pod::run(phase).await,
-        Cli::Rollout { config, command } => ubs_worker::control_rollout(&config, command),
         Cli::Config(Config::Validate { config }) => ubs_worker::validate(&config).await,
         Cli::Config(Config::Schema) => {
             println!("{}", serde_json::to_string_pretty(&ubs_worker::schema())?);

@@ -16,7 +16,7 @@
 {{- $config := deepCopy $worker.config -}}
 {{- $mounts := dict
     "oidc" (dict "client_secret_file" "/etc/ubs/secrets/oidc/client-secret")
-    "build" (dict "obs_build" "/usr/bin/build" "root_dir" "/var/lib/ubs-worker/roots")
+    "build" (dict "root_dir" "/var/lib/ubs-worker/roots")
     "cache" (dict "dir" "/var/lib/ubs-worker/cache")
     "telemetry" (dict "listen" (printf "0.0.0.0:%s" (include "ubs.adminPort" .)))
 -}}

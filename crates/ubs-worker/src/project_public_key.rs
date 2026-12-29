@@ -2,8 +2,7 @@
 
 use std::{
     fmt,
-    io::{self, Read as _},
-    path::Path,
+    io::Read as _,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -18,7 +17,6 @@ use pgp::{
     types::{KeyDetails, KeyVersion, PacketLength, Tag},
 };
 use thiserror::Error;
-use tokio::{fs, io::AsyncWriteExt as _};
 use ubs_proto::MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES as MAX_ARMOR;
 
 pub(crate) const FILE_NAME: &str = "_pubkey";
@@ -77,13 +75,6 @@ impl ProjectPublicKey {
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
-    }
-
-    /// Writes the key in a private source directory without replacing any entry.
-    pub(crate) async fn write_new(&self, source_dir: &Path) -> io::Result<()> {
-        let mut file = fs::File::create_new(source_dir.join(FILE_NAME)).await?;
-        file.write_all(self.as_bytes()).await?;
-        file.flush().await
     }
 }
 
@@ -345,25 +336,14 @@ rs12oDFRh9Kt03pdpCKP8uc5/nvfvUchMTgvokwG
         format!("{BEGIN}\n\n{}\n{END}\n", STANDARD.encode(decoded))
     }
 
-    #[tokio::test]
-    async fn preserves_wire_bytes_and_does_not_replace_a_source() {
+    #[test]
+    fn preserves_wire_bytes_without_logging_them() {
         let wire = FIXTURE
             .replacen("\n\n", "\nComment: original wire bytes\n\n", 1)
             .replace('\n', "\r\n");
         let key = parse(&wire).unwrap();
         assert_eq!(key.as_bytes(), wire.as_bytes());
         assert_eq!(format!("{key:?}"), "ProjectPublicKey { .. }");
-
-        let dir = tempfile::tempdir().unwrap();
-        key.write_new(dir.path()).await.unwrap();
-        let path = dir.path().join(FILE_NAME);
-        assert_eq!(fs::read(&path).await.unwrap(), wire.as_bytes());
-        let original = parse(FIXTURE).unwrap();
-        assert_eq!(
-            original.write_new(dir.path()).await.unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(fs::read(&path).await.unwrap(), wire.as_bytes());
     }
 
     #[test]
