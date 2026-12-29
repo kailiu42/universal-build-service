@@ -19,6 +19,7 @@ const SIGNER_CLIENT_TOKEN: &str = "/var/run/secrets/ubs/signer/token";
 const BUILDINFO_CLIENT_TOKEN: &str = "/var/run/secrets/ubs/buildinfo/token";
 const COMPONENT_TARGETS: &str = "UBS_COMPONENT_TARGETS";
 const DIAGNOSTICS_METRICS_URL: &str = "UBS_DIAGNOSTICS_METRICS_URL";
+const CHECK_WRITES: &str = "UBS_API_CHECK_WRITES";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -36,6 +37,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     ubs_api::Api::check_mcp_environment(&config).context("configure MCP environment")?;
     let component_targets = optional_env(COMPONENT_TARGETS)?;
     let diagnostics_metrics_url = optional_env(DIAGNOSTICS_METRICS_URL)?;
+    let check_writes = match optional_env(CHECK_WRITES)?.as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => anyhow::bail!("{CHECK_WRITES} must be true or false"),
+    };
     let _logging = ubs_telemetry::init_logging(&LogOptions {
         service: "ubs-api",
         format: match config.log.format {
@@ -79,6 +85,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         None => Arc::new(ubs_api::ReadOnlyKeys(SigningKeys::read_only(db.clone()))),
     };
     let mut api = ubs_api::Api::new(&config, pool, cache, sources.clone())?
+        .with_check_writes(check_writes)
         .with_component_targets(component_targets.as_deref())?
         .with_diagnostics_metrics(diagnostics_metrics_url.as_deref())
         .context("configure diagnostics metrics")?
