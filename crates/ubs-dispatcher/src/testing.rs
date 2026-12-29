@@ -33,6 +33,7 @@ use ubs_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use ubs_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
+use ubs_model::scc::ArtifactRef;
 use ubs_model::types::{
     Arch, FileName, JobId, Md5, MultibuildName, ProjectName, Prpa, RepoName, ResourcePolicy,
 };
@@ -45,6 +46,7 @@ use ubs_proto::worker::v1::{
     Hardware, Hello, SessionRequest, SessionResponse, session_request, session_response,
 };
 use ubs_storage_client::ShardId;
+use ubs_storage_client::scc::FixedInput;
 use ubs_storage_client::v1::{CommitRequest, CommitResponse};
 
 use crate::auth::{Authenticator, Identity};
@@ -119,6 +121,14 @@ impl PgDirectCommitter {
 
 #[tonic::async_trait]
 impl ResultCommitter for PgDirectCommitter {
+    async fn scc_inputs(
+        &self,
+        _shard: ShardId,
+        _actual: &ArtifactRef,
+    ) -> Result<Vec<FixedInput>, Status> {
+        Err(Status::unavailable("no repository storage is configured"))
+    }
+
     async fn followup_metadata(
         &self,
         _shard: ShardId,

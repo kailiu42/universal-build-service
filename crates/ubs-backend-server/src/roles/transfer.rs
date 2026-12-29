@@ -11,7 +11,7 @@ use axum::routing::post;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use ubs_db::build::transfers::{
-    Lease, PgTransfers, PreparedTree, Receipt, Transfer, TransferError,
+    Lease, PgTransfers, PreparedTree, Receipt, Transfer, TransferError, TransferViewUpdate,
 };
 use ubs_db::build::{Target, describe_target};
 use ubs_db::pool::Db;
@@ -22,7 +22,7 @@ use ubs_storage_client::routes::TRANSFER_EXECUTE_PATH;
 use ubs_storage_client::server::auth::{CallerAuthenticator, ServiceCaller};
 use ubs_storage_client::server::response::ApiError;
 use ubs_storage_client::v1::transfer::{
-    ReleaseTreeRequest, TRANSFER_LEASE_SECONDS, TransferAttempt,
+    PreparedView, ReleaseTreeRequest, TRANSFER_LEASE_SECONDS, TransferAttempt,
 };
 use ubs_storage_client::{ClientError, ShardId, StorageClient};
 
@@ -204,6 +204,7 @@ impl Coordinator {
 
     async fn prepare_and_commit(&self, lease: &Lease, destinations: &Destinations) -> Result<()> {
         let mut receipts = Vec::<Receipt>::new();
+        let mut views = Vec::<TransferViewUpdate>::new();
         let mut trees = Vec::<PreparedTree>::with_capacity(destinations.source_shards.len());
         let attempt = TransferAttempt {
             transfer_id: lease.id,
@@ -226,18 +227,28 @@ impl Coordinator {
         for &shard in &destinations.repository_shards {
             let value = self
                 .storage
-                .prepare_transfer(ShardId(shard), &attempt)
+                .prepare_transfer_views(ShardId(shard), &attempt)
                 .await?;
             receipts.extend(
-                serde_json::from_value::<Vec<Receipt>>(value)
+                serde_json::from_value::<Vec<Receipt>>(value["receipts"].clone())
                     .context("decode prepared binary receipts")?,
             );
+            let prepared: Vec<PreparedView> = serde_json::from_value(value["views"].clone())
+                .context("decode prepared stable views")?;
+            views.extend(prepared.into_iter().map(|view| TransferViewUpdate {
+                target: Target {
+                    repository_id: view.repository_id,
+                    arch: view.arch,
+                },
+                expected: Some(view.expected),
+                manifest: view.manifest,
+            }));
         }
         let pool = self.db.pool();
         PgTransfers.verify(pool, lease, &receipts, &trees).await?;
         let mut read_only_destination = false;
         let committed = PgTransfers
-            .commit_checked(pool, lease, async |tx, transfer, facts| {
+            .commit_checked_with_views(pool, lease, &views, async |tx, transfer, facts| {
                 match transfer.plan.kind {
                     TransferKind::Aggregate => {
                         ubs_scheduler::check_aggregate_conditions(tx, transfer, facts).await
