@@ -6698,6 +6698,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "ubs-buildrecipe",
  "ubs-config",
  "ubs-model",
  "url",

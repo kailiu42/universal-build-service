@@ -8,7 +8,7 @@ allowed-dependencies = ["ubs-model"]
 
 [crates.ubs-db]
 domain = "ubs-data-db"
-allowed-dependencies = ["ubs-model", "ubs-config"]
+allowed-dependencies = ["ubs-model", "ubs-config", "ubs-buildrecipe"]
 
 [crates.ubs-telemetry]
 domain = "ubs-data-db"
