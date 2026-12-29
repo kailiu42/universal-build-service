@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+.PHONY: all check
+all:
+
+check:
+	@echo ubs-debian-recipe-check-ran
+	@exit @CHECK_STATUS@
