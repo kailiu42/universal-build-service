@@ -23,7 +23,7 @@ fn profile() -> anyhow::Result<ubs_builder::core::TrustedProfile> {
         architecture: String,
     }
 
-    let config = std::fs::read("/ubs/profile").context("read signed KVM boot profile")?;
+    let config = std::fs::read("/ubs/profile").context("read KVM boot profile")?;
     let profile: BootProfile =
         serde_json::from_slice(&config).context("decode KVM boot profile")?;
     ensure!(
