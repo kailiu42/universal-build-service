@@ -6,12 +6,14 @@ use tonic::Status;
 use ubs_buildrecipe::prjconf::{self, RepositoryFormat};
 use ubs_db::build::binaries::{BinaryKind, BinaryRepository, PgBinaries};
 use ubs_db::build::resolve_target;
+use ubs_db::build::workers::WorkerHello;
 use ubs_db::source::packages::{PackageRepository, PgPackages};
 use ubs_db::source::projects::{PgProjects, ProjectRepository};
 use ubs_db::source::revisions::{PgSources, SourceRepository, TreeEntry};
 use ubs_db::storage::{PgStorageShards, ShardKind, StorageShard, StorageShardRepository};
 use ubs_model::types::{Arch, FileName, Md5, PackageName, Producer, Prp, Prpa, Sha256};
 use ubs_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
+use ubs_proto::recipe_check::{RecipeCheckFormat, supports_ordinary};
 use ubs_proto::worker::v1::{BinaryInput, ResolveInputsResponse, SourceInput};
 use ubs_storage_client::routes::{worker_binary_url, worker_followup_url, worker_source_url};
 use url::Url;
@@ -29,6 +31,27 @@ fn rpm_sha256_annotation(dep: &BuildDependency) -> Option<&str> {
 
 fn is_pinned_rpm_dependency(dep: &BuildDependency) -> bool {
     capability::is_binary_dependency(dep) && rpm_sha256_annotation(dep).is_some()
+}
+
+pub(crate) fn buildinfo_for_session(
+    buildinfo: &str,
+    worker: &WorkerHello,
+) -> Result<BuildInfo, Status> {
+    let info: BuildInfo = xml::from_str(buildinfo).map_err(invalid_buildinfo)?;
+    if info.check == Some(false) {
+        let format = match repository_format(&info, capability::build_arch(&info)?)? {
+            RepositoryFormat::Rpm => RecipeCheckFormat::Rpm,
+            RepositoryFormat::Debian => RecipeCheckFormat::Debian,
+            RepositoryFormat::Arch => RecipeCheckFormat::Arch,
+            RepositoryFormat::Apk => RecipeCheckFormat::Alpine,
+        };
+        if !supports_ordinary(format, info.check, |cap| worker.capabilities.contains(cap)) {
+            return Err(Status::failed_precondition(
+                "worker cannot disable recipe checks for this format",
+            ));
+        }
+    }
+    Ok(info)
 }
 
 pub(crate) async fn prepare_offer(g: &Gateway, buildinfo: &mut String) -> Result<(), Status> {

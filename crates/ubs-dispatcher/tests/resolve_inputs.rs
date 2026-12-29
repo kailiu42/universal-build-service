@@ -30,10 +30,12 @@ use ubs_dispatcher::testing::{
 };
 use ubs_model::types::{Attempt, JobId, Producer, Prpa, Rev};
 use ubs_model::xml::{self, BuildInfo};
+use ubs_proto::RESOURCE_PROTOCOL_REVISION;
+use ubs_proto::recipe_check::RecipeCheckFormat;
 use ubs_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use ubs_proto::worker::v1::{
-    BeginUploadRequest, BinaryInput, Ready, ResolveInputsRequest, SourceInput, session_request,
-    session_response,
+    BeginUploadRequest, BinaryInput, ExecutionClass, Ready, ResolveInputsRequest, SourceInput,
+    session_request, session_response,
 };
 use ubs_storage_client::v1::MAX_UPLOAD_CHUNK_BYTES;
 
@@ -134,6 +136,7 @@ async fn startup_rpms_require_exact_objects_before_and_after_offer() -> anyhow::
         r#"<buildinfo project="Source:Upstream" repository="standard" package="demo:feature">
             <arch>x86_64</arch>
             <srcmd5>{TREE}</srcmd5>
+            <check>0</check>
             <path project="Repo:Near" repository="standard"/>
             <path project="Repo:Far" repository="standard"/>
             <bdep name="obs-service-tar" preinstall="1" arch="noarch"
@@ -161,21 +164,22 @@ async fn startup_rpms_require_exact_objects_before_and_after_offer() -> anyhow::
     )
     .await?;
     let mut client = loopback.client();
-    let missing_worker = ready_worker(&mut client, "missing-rpm-worker").await?;
+    let cap = RecipeCheckFormat::Rpm.capability();
+    let missing_worker = ready_worker(&mut client, "missing-rpm-worker", &[cap]).await?;
     let attempt = released_startup_claim(db.db(), job_id, 0)
         .await
         .context("dispatcher did not release the claim with a missing startup RPM")?;
     drop(missing_worker);
 
     index(db.db(), &far, PRODUCER, &[tar(CURRENT_SHA)?], true).await?;
-    let stale_worker = ready_worker(&mut client, "stale-rpm-worker").await?;
+    let stale_worker = ready_worker(&mut client, "stale-rpm-worker", &[cap]).await?;
     released_startup_claim(db.db(), job_id, attempt)
         .await
         .context("dispatcher did not release the claim with a replaced startup RPM")?;
     drop(stale_worker);
 
     index(db.db(), &far, PRODUCER, &[tar(PIN_SHA)?], true).await?;
-    let mut worker = ready_worker(&mut client, "exact-rpm-worker").await?;
+    let mut worker = ready_worker(&mut client, "exact-rpm-worker", &[cap]).await?;
     let Some(session_response::Message::AssignJob(assigned)) =
         timeout(Duration::from_secs(5), worker.recv()).await??
     else {
@@ -296,8 +300,17 @@ async fn released_startup_claim(db: &Db, job: JobId, after: u32) -> anyhow::Resu
 async fn ready_worker(
     client: &mut WorkerGatewayClient<Channel>,
     worker_id: &str,
+    capabilities: &[&str],
 ) -> anyhow::Result<FakeWorker> {
-    let mut worker = FakeWorker::connect(client, WORKER_BEARER, hello(worker_id, 1)).await?;
+    let mut profile = hello(worker_id, 1);
+    if !capabilities.is_empty() {
+        profile.protocol_revision = RESOURCE_PROTOCOL_REVISION;
+        profile.execution_class = ExecutionClass::Kvm.into();
+    }
+    profile
+        .capabilities
+        .extend(capabilities.iter().map(ToString::to_string));
+    let mut worker = FakeWorker::connect(client, WORKER_BEARER, profile).await?;
     assert!(matches!(
         timeout(Duration::from_secs(5), worker.recv()).await??,
         Some(session_response::Message::Welcome(_))
@@ -413,7 +426,7 @@ async fn resolve_fixture(
     )
     .await?;
     let mut client = loopback.client();
-    let mut worker = ready_worker(&mut client, "input-worker").await?;
+    let mut worker = ready_worker(&mut client, "input-worker", &[]).await?;
     let Some(session_response::Message::AssignJob(assigned)) =
         timeout(Duration::from_secs(5), worker.recv()).await??
     else {
