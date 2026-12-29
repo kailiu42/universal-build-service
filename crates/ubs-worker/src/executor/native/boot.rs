@@ -44,7 +44,7 @@ pub(crate) fn select(
         remaining,
         cancellation,
         group,
-        include_bytes!(env!("UBS_EMBEDDED_AGENT")),
+        crate::EMBEDDED_AGENT,
         true,
     )?;
     Ok(plan)
