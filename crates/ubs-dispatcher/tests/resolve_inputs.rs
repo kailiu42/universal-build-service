@@ -136,6 +136,7 @@ async fn startup_rpms_require_exact_objects_before_and_after_offer() -> anyhow::
         r#"<buildinfo project="Source:Upstream" repository="standard" package="demo:feature">
             <arch>x86_64</arch>
             <srcmd5>{TREE}</srcmd5>
+            <file>demo.spec</file>
             <check>0</check>
             <path project="Repo:Near" repository="standard"/>
             <path project="Repo:Far" repository="standard"/>
