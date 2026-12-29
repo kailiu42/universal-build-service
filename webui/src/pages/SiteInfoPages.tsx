@@ -117,12 +117,10 @@ export function ApiDocsPage() {
       <section>
         <h2 className="tw:mt-0">XML API</h2>
         <p>
-          Use the instance's API origin for <code>osc</code> and other
-          OBS-compatible clients. In a split-host deployment it is separate from
-          the Web UI: for example, <code>api.ubs.localhost:8443</code> serves
-          the XML API while <code>build.ubs.localhost:8443</code> serves the
-          browser interface. Use the addresses provided by your instance
-          administrator.
+          Use the UBS CLI (<code>ubsc</code>) with the XML API origin provided
+          by your instance administrator. In a split-host deployment, for
+          example, <code>api.ubs.localhost:8443</code> serves the XML API while{" "}
+          <code>build.ubs.localhost:8443</code> serves the Web UI.
         </p>
       </section>
       <section>

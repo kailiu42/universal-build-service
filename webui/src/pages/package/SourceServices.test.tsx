@@ -364,7 +364,10 @@ test.each(["get", "stream"])(
 
 test.each([
   ["source_service_stale", /changed/i],
-  ["upload_pending", /discard.*osc/i],
+  [
+    "upload_pending",
+    /commit or discard.*UBS CLI \(ubsc\).*Refresh Status.*trying again/i,
+  ],
 ])(
   "a merge %s conflict uses the observed pair and does not replay",
   async (code, notice) => {

@@ -31,7 +31,7 @@ const messages = new Map([
   ],
   [
     "upload_pending",
-    "There are pending source changes. Commit or discard them with osc before trying again.",
+    "There are pending source changes. Commit or discard them with the UBS CLI (ubsc), then try again.",
   ],
   [
     "missing_file_content",

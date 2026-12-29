@@ -272,6 +272,20 @@ for (const [link, path, heading] of [
     await expect(
       main.getByRole("heading", { level: 1, name: heading }),
     ).toBeVisible();
+    if (path === "/api-docs") {
+      await expect(
+        main.getByText(/UBS CLI \(ubsc\).*XML API origin/),
+      ).toBeVisible();
+      await expect(
+        main.getByText(
+          /api\.ubs\.localhost:8443 serves the XML API while build\.ubs\.localhost:8443 serves the Web UI/,
+        ),
+      ).toBeVisible();
+      await expect(
+        main.getByText(/\/ui-api\/v1\/.*browser requests use a session/),
+      ).toBeVisible();
+      await expect(main.getByText(/not a ubsc endpoint/)).toBeVisible();
+    }
     await expect(
       page
         .getByRole("navigation", { name: "Site" })
