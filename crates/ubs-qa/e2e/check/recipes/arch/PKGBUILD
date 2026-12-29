@@ -1,0 +1,19 @@
+pkgname=ubs-check-probe
+pkgver=1.0
+pkgrel=1
+pkgdesc='UBS recipe check acceptance probe'
+arch=(any)
+url='https://example.invalid/ubs'
+license=(MIT)
+source=(ubs-check-probe run-check)
+
+# BEGIN CHECK
+check() {
+    cd "$srcdir"
+    sh ./run-check ./ubs-check-probe
+}
+# END CHECK
+
+package() {
+    install -Dm755 "$srcdir/ubs-check-probe" "$pkgdir/usr/bin/ubs-check-probe"
+}

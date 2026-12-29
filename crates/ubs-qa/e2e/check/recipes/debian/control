@@ -1,0 +1,12 @@
+Source: ubs-check-probe
+Section: misc
+Priority: optional
+Maintainer: UBS Fixture <fixture@example.invalid>
+Standards-Version: 4.6.2
+Build-Depends: dpkg-dev
+Rules-Requires-Root: no
+
+Package: ubs-check-probe
+Architecture: any
+Description: UBS recipe check acceptance probe
+ A check-policy probe with an executable payload.

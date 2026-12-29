@@ -1,0 +1,2 @@
+#!/bin/sh
+echo "PASS: ubs-check-a ptest payload"
