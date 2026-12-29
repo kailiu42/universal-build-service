@@ -38,6 +38,9 @@ native_source() {
     local bytes sha1 sha256 md5
     source_tree "$package" "$version" "$work/$tree"
     case "$package" in
+        ubs-app)
+            install -m644 "$recipes/$package/main.c" "$work/$tree/main.c"
+            ;;
         ubs-lib)
             install -m644 "$recipes/$package/ubs.c" "$work/$tree/ubs.c"
             sed "s/@GENERATION@/$generation/" "$recipes/$package/ubs.h" > "$work/$tree/ubs.h"
@@ -57,7 +60,7 @@ native_source() {
     {
         printf 'Format: 3.0 (native)\nSource: %s\nBinary: %s\nArchitecture: %s\nVersion: %s\n' \
             "$package" "$package" "$arch" "$version"
-        sed -n '/^Maintainer: /p; /^Standards-Version: /p; /^Build-Conflicts: /p' "$work/$tree/debian/control"
+        sed -n '/^$/q; /^Maintainer: /p; /^Standards-Version: /p; /^Build-Depends: /p; /^Build-Conflicts: /p' "$work/$tree/debian/control"
         printf 'Package-List:\n %s deb misc optional arch=%s\n' "$package" "$arch"
         printf 'Checksums-Sha1:\n %s %s %s\n' "${sha1%% *}" "$bytes" "$tarball"
         printf 'Checksums-Sha256:\n %s %s %s\n' "${sha256%% *}" "$bytes" "$tarball"
@@ -66,11 +69,13 @@ native_source() {
 }
 
 native_source ubs-lib 1 amd64 "$output/sources/ubs-lib"
+native_source ubs-app 1 amd64 "$output/sources/ubs-app"
 native_source ubs-support 1 all "$output/sources/ubs-support"
 native_source ubs-lib 2 amd64 "$output/v2/ubs-lib"
 native_source ubs-support 2 all "$output/v2/ubs-support"
 
-app="$output/sources/ubs-app"
+# Retain the independent buildinfo probes for the historical OBS SCM recipe.
+app="$output/legacy/ubs-app"
 mkdir -p "$app"
 source_tree ubs-app 1.0 "$work/ubs-app"
 install -m644 "$recipes/ubs-app/main.c" "$work/ubs-app/main.c"

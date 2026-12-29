@@ -3,5 +3,7 @@
       - |
         kind: JoinConfiguration
         nodeRegistration:
+          kubeletExtraArgs:
+            - {name: node-labels, value: "ubs.dev/worker=true"}
           taints:
             - {key: ubs.dev/worker, value: "true", effect: NoSchedule}
