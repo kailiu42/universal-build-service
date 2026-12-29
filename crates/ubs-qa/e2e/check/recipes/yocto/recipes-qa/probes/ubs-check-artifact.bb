@@ -11,8 +11,6 @@ do_check() {
 addtask check
 
 do_deploy() {
-    if [ -f "${D}/ubs-check-output/result.txt" ]; then
-        install -Dm644 "${D}/ubs-check-output/result.txt" "${DEPLOYDIR}/ubs-check-artifact.txt"
-    fi
+    install -Dm644 "${D}/ubs-check-output/result.txt" "${DEPLOYDIR}/ubs-check-artifact.txt"
 }
 addtask deploy after do_check
