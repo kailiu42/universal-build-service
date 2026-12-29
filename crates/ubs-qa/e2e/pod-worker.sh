@@ -152,4 +152,4 @@ UBS_QA_POD_WORK=$work target/debug/ubs-qa --root "$here/.." --report-dir "$work/
     e2e run --scenario "$scenario" --api "$API_URL" \
     --download-url "$DOWNLOAD_URL" --token-url "$issuer/protocol/openid-connect/token" \
     --secret-file "$work/private/client-secret" --ca "$CA_FILE" \
-    --cache "$tools/cache" --osc "$repo/target/debug/ubsc" --python-osc "$tools/venv/bin/ubsc"
+    --cache "$tools/cache" --osc "$repo/target/debug/ubsc"
