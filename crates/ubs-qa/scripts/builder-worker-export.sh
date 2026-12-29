@@ -27,8 +27,13 @@ case "$command" in
         project=$1 repository=$2
         [[ $project =~ ^ubs-e2e:legacy:[a-zA-Z0-9_-]+$ &&
            $repository =~ ^[a-zA-Z0-9_-]+$ ]] || usage
+        osc=${UBS_QA_EXPORT_OSC:-}
+        if [[ $osc != /* || ! -f $osc || ! -x $osc ]]; then
+            printf '%s\n' 'Set UBS_QA_EXPORT_OSC to the absolute path of the executable ubs-cli file; build it with: cargo build --locked -p ubs-cli' >&2
+            exit 1
+        fi
         : "${UBS_QA_OSCRC:?set to the osc config for the disposable cluster}"
-        osc --config "$UBS_QA_OSCRC" -A https://api.ubs.localhost:8443 api -X POST \
+        "$osc" --config "$UBS_QA_OSCRC" -A https://api.ubs.localhost:8443 api -X POST \
             "/build/$project?cmd=rebuild&package=$package&repository=$repository&arch=x86_64"
         ;;
     export)

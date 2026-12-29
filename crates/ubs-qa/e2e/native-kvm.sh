@@ -126,7 +126,7 @@ check_target() {
     [[ ${1##*/} =~ ^qa-kvm-[a-z0-9-]+$ ]] || die "invalid dedicated package: $1"
 }
 
-api() { timeout 300 "${UBS_QA_KVM_OSC:-ubsc}" -A "$UBS_QA_KVM_API" api "$@"; }
+api() { timeout 300 "$osc" -A "$UBS_QA_KVM_API" api "$@"; }
 
 build_path() { printf '/build/%s/%s/%s' "${1%/*}" "$arch" "${1##*/}"; }
 
@@ -379,6 +379,9 @@ pool() {
     fi
     [[ ${UBS_QA_KVM_ISOLATED:-} == 1 && ${UBS_QA_KVM_API:-} == https://* ]] ||
         die 'run only on an explicitly authorized disposable pool with an HTTPS UBS_QA_KVM_API'
+    local osc=${UBS_QA_KVM_OSC:-}
+    [[ $osc == /* && -f $osc && -x $osc ]] ||
+        die 'set UBS_QA_KVM_OSC to the absolute path of the executable ubs-cli file; build it with: cargo build --locked -p ubs-cli'
     arch=$(uname -m)
     [[ $arch == x86_64 ]] || die "pool requires an x86_64 worker host, got: $arch"
     [[ -c /dev/kvm && -c /dev/vhost-vsock ]] || die 'run on the native KVM worker host'
