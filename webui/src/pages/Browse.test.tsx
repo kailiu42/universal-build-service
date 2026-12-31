@@ -951,6 +951,22 @@ test("shows package metadata, source details and a broken source link", async ()
   );
 });
 
+test("offers Wipe binaries only once when package targets are displayed", async () => {
+  server.use(
+    http.get("/ui-api/v1/session", () => HttpResponse.json(authenticated)),
+    http.get(packagePath, () =>
+      HttpResponse.json({
+        ...pkg,
+        permissions: { ...pkg.permissions, rebuild: true },
+      }),
+    ),
+    http.get(resultsPath, () => HttpResponse.json(singleTargetMatrix)),
+  );
+  browse("/package/show/Factory/hello");
+  await screen.findByRole("button", { name: "Abort build" });
+  expect(screen.getByRole("button", { name: "Wipe binaries" })).toBeVisible();
+});
+
 test("links a file named new to its resolved historical revision, not the upload form", async () => {
   server.use(
     http.get("/ui-api/v1/session", () => HttpResponse.json(authenticated)),
