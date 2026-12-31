@@ -3,6 +3,7 @@ use ubs_db::build::scc::{
     ledger::{self, Component, Dispatch, Dispatched, Guard, Start, Started},
     policy,
 };
+use ubs_filestore::VolumePath;
 use ubs_model::{
     scc::{ArtifactRef, PolicyMode, PolicyOptions, PolicyRevision, ViewRevision},
     types::{FileName, Producer},
@@ -10,6 +11,7 @@ use ubs_model::{
 use ubs_storage_client::{routes::SCC_RECONCILE_PATH, scc as wire, scc::FixedInput};
 
 use super::*;
+use crate::state::RepostoreState;
 
 mod freeze;
 mod unchanged;
@@ -71,6 +73,31 @@ async fn reconciled<const N: usize>(response: Response) -> anyhow::Result<[ledge
     }))
 }
 
+async fn await_orphan_collection(
+    state: &RepostoreState,
+    orphan: &VolumePath,
+) -> anyhow::Result<()> {
+    let deleted = timeout(Duration::from_secs(3), async {
+        loop {
+            let deleted = crate::scc::gc::sweep(state).await?;
+            if deleted != 0 {
+                return Ok::<_, anyhow::Error>(deleted);
+            }
+            // Another fixture can hold the process-wide scanner lock.
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "{}: collector never reclaimed SCC orphan {orphan}",
+            std::thread::current().name().unwrap_or("SCC test")
+        )
+    })??;
+    assert_eq!(deleted, 1, "collecting SCC orphan {orphan}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn restart_reclaims_an_unbound_local_prepare() -> anyhow::Result<()> {
     let f = Fixture::start().await?;
@@ -81,12 +108,16 @@ async fn restart_reclaims_an_unbound_local_prepare() -> anyhow::Result<()> {
     let path = format!("scc/objects/{hash}").parse()?;
     importer::journal::write(&state.volume, &path, contents).await?;
     assert_eq!(crate::scc::gc::sweep(state).await?, 0);
+    assert_eq!(
+        state.volume.open_object(&path).await?.len(),
+        contents.len() as u64
+    );
 
     // Disarm normal Drop: the old producer stopped before binding its root.
     pin.persist();
     crate::scc::recover_prepares(state).await?;
     crate::scc::recover_prepares(state).await?;
-    assert_eq!(crate::scc::gc::sweep(state).await?, 1);
+    await_orphan_collection(state, &path).await?;
     assert!(matches!(
         state.volume.open_object(&path).await,
         Err(ubs_filestore::StoreError::NotFound)
@@ -512,10 +543,14 @@ async fn bounded_import_is_private_until_promoted_and_worker_input_stays_fixed()
     let orphan_pin = crate::scc::prepare(&f.store.state).await?;
     importer::journal::write(volume, &orphan_path, orphan.as_bytes()).await?;
     assert_eq!(crate::scc::gc::sweep(&f.store.state).await?, 0);
+    assert_eq!(
+        volume.open_object(&orphan_path).await?.len(),
+        orphan.len() as u64
+    );
     let mut tx = f.db().pool().begin().await?;
     orphan_pin.release_in(&mut tx).await?;
     tx.commit().await?;
-    assert_eq!(crate::scc::gc::sweep(&f.store.state).await?, 1);
+    await_orphan_collection(&f.store.state, &orphan_path).await?;
     assert!(matches!(
         volume.open_object(&orphan_path).await,
         Err(ubs_filestore::StoreError::NotFound)
