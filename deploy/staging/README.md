@@ -364,7 +364,21 @@ at a revision that includes the client. This resets Staging data; get
 approval, back up data, and coordinate with other deployers first. Do not
 unsuspend the clean CronJob.
 
-Use UBS's `osc` binary and a separate `oscrc`:
+Use UBS's `ubsc` binary from the checkout; no installation is required.
+From the repository root, build it and set absolute paths so the examples
+also work from a package working copy:
+
+```sh
+cargo build --locked -p ubs-cli
+UBSC="$PWD/target/debug/ubsc"
+OSCRC=/absolute/path/to/staging-oscrc
+```
+
+Save the following as `$OSCRC` in a private directory with file permissions
+`0600`. The examples pass `--config` explicitly to select Staging ahead
+of environment overrides and default config files. See the
+[quickstart](../../docs/quickstart.md#configuring-ubsc-outside-the-quickstart)
+for config precedence, read-only legacy fallback, and manual migration.
 
 ```ini
 [general]
@@ -377,19 +391,18 @@ oidc_issuer = https://sso.ubs-stag.jcsmt.com/realms/ubs-staging
 The CLI defaults to client `ubs-cli` and scopes `openid offline_access`.
 The realm import grants `offline_access` to both test users; `alice`
 remains a non-admin member of `/ubs-users`.
-Run `osc --config ./oscrc login --force`, open the displayed verification
+Run `"$UBSC" --config "$OSCRC" login --force`, open the displayed verification
 URL in a browser, and enter the displayed code if prompted. Sign in as
-`alice` and approve the device. Wait for `osc` to report a successful login.
+`alice` and approve the device. Wait for `ubsc` to report a successful login.
 
 Use a test package writable by `alice`. Check it out with
-`osc --config ./oscrc checkout PROJECT PACKAGE`.
-In the package working copy, make a test change and run the following
-commands with `OSCRC` set to the absolute path of your separate config.
+`"$UBSC" --config "$OSCRC" checkout PROJECT PACKAGE`.
+In the package working copy, make a test change and run the following commands.
 Verify the returned source directory lists the revision reported by the commit.
 
 ```sh
-osc --config "$OSCRC" commit -m 'Verify Staging device login'
-osc --config "$OSCRC" api /source/PROJECT/PACKAGE
+"$UBSC" --config "$OSCRC" commit -m 'Verify Staging device login'
+"$UBSC" --config "$OSCRC" api /source/PROJECT/PACKAGE
 ```
 
 ### Add missing test users to an existing realm
@@ -978,13 +991,14 @@ namespace owner; do not broaden RBAC or bypass a failed probe.
 1. Keep the allowlist and keys unchanged while draining. Stop automated
    rebuilds and coordinate with other operators so no one re-enables
    or rebuilds the affected packages during rollback. For Verify,
-   use an authorized Staging `osc` profile to edit the two source
-   packages and check their build results:
+   use `ubsc` and the [Staging config](#verify-cli-sign-in-after-a-clean-deployment)
+   with an account authorized to edit the two source packages. Check their
+   build results after editing:
 
    ```sh
    for package in systemd kernel-source; do
-     osc -A https://ubs-stag.jcsmt.com meta pkg -e openSUSE:Leap:16.0:Verify "$package"
-     osc -A https://ubs-stag.jcsmt.com api "/build/openSUSE:Leap:16.0:Verify/_result?package=$package"
+     "$UBSC" --config "$OSCRC" meta pkg -e openSUSE:Leap:16.0:Verify "$package"
+     "$UBSC" --config "$OSCRC" api "/build/openSUSE:Leap:16.0:Verify/_result?package=$package"
    done
    ```
 
@@ -1199,10 +1213,17 @@ their snapshots. Verify the Leap repository path and check that its
 `_buildconfig` includes the Backports and SLFO layers. Check `_pubkey` on
 `home:admin`. If Leap key initialization was requested, check the
 [Staging pesign](#staging-pesign) read-only report for Leap; `_pubkey`
-alone cannot prove ownership and certificate readiness. Use `osc ls`
-to confirm the five Leap source packages and the empty home project.
-Use `osc results openSUSE:Leap:16.0 -r standard -a x86_64` to check that
-none of the five packages reports `unresolvable`. Check the `glibc`
+alone cannot prove ownership and certificate readiness. With `UBSC` and
+`OSCRC` set as in the [CLI sign-in procedure](#verify-cli-sign-in-after-a-clean-deployment),
+list the five Leap source packages and confirm the home project is empty:
+
+```sh
+"$UBSC" --config "$OSCRC" ls openSUSE:Leap:16.0
+"$UBSC" --config "$OSCRC" ls home:admin
+"$UBSC" --config "$OSCRC" results openSUSE:Leap:16.0 -r standard -a x86_64
+```
+
+Check that none of the five packages reports `unresolvable`. Check the `glibc`
 `_buildinfo` for SLFO's `gcc-build` and `gcc-build-PIE` wrappers and the
 GCC 13 compiler. Verify all five builds on an online `x86_64` KVM Worker;
 for `glibc`, check the compiler version and that `timezone/zic.c`

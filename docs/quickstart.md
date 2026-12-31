@@ -100,8 +100,8 @@ generated password for `alice`. Don't publish this output, the kubeconfig,
 or files from `deploy/kind/.state/`.
 
 Use this shell function for the remaining commands. It selects UBS's own
-`osc` binary and keeps token storage separate from your regular `osc`
-configuration. By default `osc` uses the system keyring; the global
+`ubsc` binary via a local `osc` wrapper and keeps token storage separate
+from your regular `osc` configuration. By default `ubsc` uses the system keyring; the global
 `--no-keyring` option uses a private token file under
 `$XDG_STATE_HOME/osc/tokens` instead.
 
@@ -126,6 +126,31 @@ Open the device sign-in URL shown by `osc` in that profile, enter the displayed
 code, sign in as `alice` in Keycloak and grant access to `ubs-cli`. Wait for
 **Device Login Successful** before returning to `osc`. If you authorize the wrong
 account, sign out of Keycloak in that browser and repeat with `osc login --force`.
+
+### Configuring `ubsc` outside the quickstart
+
+`ubsc` looks for configuration in this order:
+
+1. `--config`
+2. `UBSC_CONFIG`
+3. `OSC_CONFIG` (the legacy override)
+4. `${XDG_CONFIG_HOME:-$HOME/.config}/ubsc/config`
+5. `${XDG_CONFIG_HOME:-$HOME/.config}/osc/oscrc`
+6. `~/.oscrc`
+
+The first supplied override wins: an empty value disables config loading,
+and a nonempty path must point to a readable config file. Leading `~` is
+expanded. Without an override, only missing files are skipped; unreadable
+or invalid configs are errors. The legacy fallback is read-only: `ubsc`
+does not create, copy, or rewrite config files.
+
+To migrate manually, choose the legacy `oscrc` you want to keep using and
+copy it to `${XDG_CONFIG_HOME:-$HOME/.config}/ubsc/config`, leaving the
+legacy file in place for `osc`. Use a private directory (`0700`) and
+config file (`0600`); if a native config already exists, merge the
+settings manually rather than overwriting it. Unset `OSC_CONFIG` when
+using the native config, and omit `--config` and unset `UBSC_CONFIG` if
+you want the native default path to be selected.
 
 ## Submit the hello package
 

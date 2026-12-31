@@ -192,10 +192,12 @@ fn locates_oscrc_in_order_without_masking_read_errors() {
     let xdg_osc = xdg.join("osc");
     fs::create_dir_all(&xdg_osc).expect("create custom XDG config directory");
     let xdg_oscrc = xdg_osc.join("oscrc");
+    let native = xdg.join("ubsc/config");
     let default_xdg = home.join(".config/osc");
     fs::create_dir_all(&default_xdg).expect("create default XDG config directory");
     let default_xdg = default_xdg.join("oscrc");
     let env_override = home.join("env-oscrc");
+    let native_override = home.join("env-ubsc");
     let explicit = home.join("explicit-oscrc");
     let get_env = |key: &str| -> Option<OsString> {
         match key {
@@ -209,6 +211,13 @@ fn locates_oscrc_in_order_without_masking_read_errors() {
             Some(env_override.as_os_str().to_owned())
         } else {
             get_env(key)
+        }
+    };
+    let with_both_overrides = |key: &str| {
+        if key == "UBSC_CONFIG" {
+            Some("~/env-ubsc".into())
+        } else {
+            with_override(key)
         }
     };
 
@@ -232,6 +241,9 @@ fn locates_oscrc_in_order_without_masking_read_errors() {
     assert_eq!(config.active.apiurl.as_str(), "https://xdg.test/");
     assert!(config.warnings[0].contains("ignoring"));
     assert!(config.warnings[0].contains(".oscrc"));
+    assert!(!native.parent().expect("native config directory").exists());
+    let old_xdg = fs::read(&xdg_oscrc).expect("read old XDG file");
+    let old_home = fs::read(&oscrc).expect("read old home file");
 
     write_config(&default_xdg, "https://default-xdg.test");
     let config = Config::load_with_env(None, None, &[], None, |key| {
@@ -239,6 +251,33 @@ fn locates_oscrc_in_order_without_masking_read_errors() {
     })
     .expect("use default XDG oscrc");
     assert_eq!(config.active.apiurl.as_str(), "https://default-xdg.test/");
+
+    let default_native = home.join(".config/ubsc/config");
+    fs::create_dir_all(default_native.parent().expect("native config directory"))
+        .expect("create default native config directory");
+    write_config(&default_native, "https://default-native.test");
+    for xdg_value in [None, Some("")] {
+        let config = Config::load_with_env(None, None, &[], None, |key| match key {
+            "HOME" => get_env(key),
+            "XDG_CONFIG_HOME" => xdg_value.map(OsString::from),
+            _ => None,
+        })
+        .expect("use default native config");
+        assert_eq!(
+            config.active.apiurl.as_str(),
+            "https://default-native.test/"
+        );
+        assert!(config.warnings.is_empty());
+    }
+
+    fs::create_dir_all(native.parent().expect("native config directory"))
+        .expect("create custom native config directory");
+    write_config(&native, "https://native.test");
+    let config = Config::load_with_env(None, None, &[], None, get_env).expect("use native config");
+    assert_eq!(config.active.apiurl.as_str(), "https://native.test/");
+    assert!(config.warnings.is_empty());
+    assert_eq!(fs::read(&xdg_oscrc).expect("read legacy XDG file"), old_xdg);
+    assert_eq!(fs::read(&oscrc).expect("read legacy home file"), old_home);
 
     let error = Config::load_with_env(None, None, &[], None, with_override)
         .expect_err("missing OSC_CONFIG must not fall through to XDG");
@@ -251,20 +290,60 @@ fn locates_oscrc_in_order_without_masking_read_errors() {
     assert_eq!(config.active.apiurl.as_str(), "https://env-config.test/");
     assert!(config.warnings.is_empty());
 
+    let error = Config::load_with_env(None, None, &[], None, with_both_overrides)
+        .expect_err("missing UBSC_CONFIG must not fall through to OSC_CONFIG");
+    assert!(matches!(error, ConfigError::Read { path, .. } if path == native_override));
+    write_config(&native_override, "https://native-override.test");
+    let config = Config::load_with_env(None, None, &[], None, with_both_overrides)
+        .expect("use UBSC_CONFIG instead of OSC_CONFIG");
+    assert_eq!(
+        config.active.apiurl.as_str(),
+        "https://native-override.test/"
+    );
+
     let config = Config::load_with_env(
         Some(Path::new("~/explicit-oscrc")),
         None,
         &[],
         None,
-        with_override,
+        with_both_overrides,
     )
-    .expect("use explicit file instead of OSC_CONFIG");
+    .expect("use explicit file instead of UBSC_CONFIG");
     assert_eq!(config.active.apiurl.as_str(), "https://explicit.test/");
 
     let missing = home.join("missing");
-    let error = Config::load_with_env(Some(&missing), None, &[], None, with_override)
-        .expect_err("missing --config must not fall through to OSC_CONFIG");
+    let error = Config::load_with_env(Some(&missing), None, &[], None, with_both_overrides)
+        .expect_err("missing --config must not fall through to UBSC_CONFIG");
     assert!(matches!(error, ConfigError::Read { path, .. } if path == missing));
+
+    for (explicit, empty_env) in [
+        (Some(Path::new("")), None),
+        (None, Some("UBSC_CONFIG")),
+        (None, Some("OSC_CONFIG")),
+    ] {
+        let error = Config::load_with_env(explicit, None, &[], None, |key| {
+            if Some(key) == empty_env {
+                Some(OsString::new())
+            } else if empty_env == Some("OSC_CONFIG") {
+                get_env(key)
+            } else {
+                with_both_overrides(key)
+            }
+        })
+        .expect_err("empty override disables file loading");
+        assert!(matches!(error, ConfigError::MissingApiUrl));
+    }
+
+    fs::write(&native, "[unterminated").expect("write invalid INI");
+    let error = Config::load_with_env(None, None, &[], None, get_env)
+        .expect_err("invalid native config must not fall through to legacy");
+    assert!(matches!(error, ConfigError::Ini { path, .. } if path == native));
+    fs::remove_file(&native).expect("remove invalid native config");
+    fs::create_dir(&native).expect("put directory at native config path");
+    let error = Config::load_with_env(None, None, &[], None, get_env)
+        .expect_err("unreadable native config must not fall through to legacy");
+    assert!(matches!(error, ConfigError::Read { path, .. } if path == native));
+    fs::remove_dir(&native).expect("remove directory at native config path");
 
     fs::write(&xdg_oscrc, [0xff]).expect("write invalid UTF-8");
     let error = Config::load_with_env(None, None, &[], None, get_env)

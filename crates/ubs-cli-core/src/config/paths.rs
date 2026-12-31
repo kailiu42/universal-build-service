@@ -33,7 +33,7 @@ pub(super) fn read_config(
     let env_path;
     let mut override_path = explicit;
     if override_path.is_none() {
-        env_path = env("OSC_CONFIG");
+        env_path = env("UBSC_CONFIG").or_else(|| env("OSC_CONFIG"));
         override_path = env_path.as_deref().map(Path::new);
     }
     if let Some(path) = override_path {
@@ -45,8 +45,15 @@ pub(super) fn read_config(
         };
     }
 
+    let xdg = xdg_home(env, "XDG_CONFIG_HOME", ".config");
+    if let Some(xdg) = &xdg
+        && let Some(config) = read(xdg.join("ubsc/config"), false)?
+    {
+        return Ok(Some(config));
+    }
+
     let legacy = home(env).map(|path| path.join(".oscrc"));
-    if let Some(xdg) = xdg_home(env, "XDG_CONFIG_HOME", ".config")
+    if let Some(xdg) = xdg
         && let Some((path, content)) = read(xdg.join("osc/oscrc"), false)?
     {
         if let Some(legacy) = legacy

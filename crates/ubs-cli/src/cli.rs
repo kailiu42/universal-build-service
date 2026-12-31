@@ -11,7 +11,14 @@ pub(crate) struct Cli {
     /// OBS API URL or configured alias.
     #[arg(short = 'A', long, global = true)]
     pub apiurl: Option<String>,
-    /// Read oscrc from this file.
+    /// Read OBS configuration from this file.
+    ///
+    /// Configuration is selected in this order: --config, UBSC_CONFIG, OSC_CONFIG,
+    /// $XDG_CONFIG_HOME/ubsc/config, $XDG_CONFIG_HOME/osc/oscrc, then ~/.oscrc.
+    /// If XDG_CONFIG_HOME is unset or empty, it defaults to ~/.config.
+    /// The first specified override (--config, UBSC_CONFIG, or OSC_CONFIG) must
+    /// name a readable file; an empty override disables configuration loading.
+    /// Without an override, missing files are skipped.
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
     /// Override an oscrc option (KEY=VALUE).
