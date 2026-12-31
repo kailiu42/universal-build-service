@@ -497,6 +497,51 @@ test("blocks switching logical packages while editing and saving Check", async (
   expect(writes).toEqual([expectedWrite]);
 });
 
+test("can cancel a Check draft after a 412 and a failed reload", async ({
+  page,
+}) => {
+  const first = "departed-mother";
+  const second = "other-mother";
+  const departed: CheckPackage = {
+    rules: { flags: [disabledCheck] },
+    revision: 1,
+    unmatched: true,
+  };
+  const { reads, writes } = await mockCompositionCheck(page, {
+    [first]: departed,
+    [second]: { rules: { flags: [] }, revision: 1 },
+  });
+  await page.goto(chooser);
+  await openCheck(page, first);
+  await page.getByRole("button", { name: "Edit flags" }).click();
+  await allCheck(page).selectOption("inherit");
+  departed.rules = { flags: [] };
+  departed.revision++;
+  await page.getByRole("button", { name: "Save flags" }).click();
+  await expect(page.getByText(/Save conflict/)).toBeVisible();
+  await expect(allCheck(page)).toHaveValue("inherit");
+  await page.getByRole("button", { name: "Reload latest flags" }).click();
+  const retry = page.getByRole("button", { name: "Retry loading flags" });
+  await expect(retry).toBeVisible();
+
+  const blocked = page.getByText(
+    "Save or cancel your flag edits before switching packages.",
+  );
+  await openCheck(page, second);
+  await expect(blocked).toBeVisible();
+  expect(reads).not.toContain(second);
+  await expect(page.getByRole("button", { name: "Save flags" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Cancel flags edits" }).click();
+  await expect(retry).toBeFocused();
+  await openCheck(page, second);
+  await expect(
+    page.getByRole("heading", { name: `Check rules for ${second}` }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit flags" })).toBeVisible();
+  await expect(blocked).toHaveCount(0);
+  expect(writes).toEqual([checkWrite(first, { flags: [] })]);
+});
+
 test("clears departed Check rules through the composition, not the Layer", async ({
   page,
 }) => {

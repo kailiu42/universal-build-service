@@ -136,6 +136,12 @@ export function AssignmentEditor<T>({
     setDraft(null);
   }
 
+  const cancelButton = editing && (
+    <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
+      Cancel {label} edits
+    </Button>
+  );
+
   async function submit() {
     if (!draft || busy || !canEdit || needsReload || outdatedSchema) return;
     if (refreshBaseline) {
@@ -193,15 +199,20 @@ export function AssignmentEditor<T>({
         className="tw:space-y-3 tw:rounded-lg tw:border tw:border-destructive/35 tw:bg-destructive/5 tw:p-4 tw:text-sm"
         role="alert"
       >
-        <p className="tw:m-0">{problemMessage(source.error)}</p>
+        <p className="tw:m-0">
+          {problemMessage(source.error)}
+          {editing && " Your edits are kept. Cancel edits to discard them."}
+        </p>
         <Button
           type="button"
           variant="outline"
+          ref={reloadButton}
           disabled={source.isFetching}
           onClick={() => void source.refetch()}
         >
           Retry loading {label}
         </Button>
+        {cancelButton}
       </div>
     );
 
@@ -349,14 +360,7 @@ export function AssignmentEditor<T>({
                 {save.isPending ? "Saving…" : `Save ${label}`}
               </Button>
             )}
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busy}
-              onClick={cancel}
-            >
-              Cancel {label} edits
-            </Button>
+            {cancelButton}
           </div>
         </>
       ) : (
