@@ -1,6 +1,7 @@
 //! Validated OBS identifiers and shared wire values.
 
 mod enums;
+mod execution;
 mod hash;
 mod name;
 mod producer;
@@ -13,6 +14,11 @@ mod transfer;
 pub use enums::{
     BlockMode, BuildOutcome, FlagKind, FlagState, GlobalRole, LinkedBuildMode, LocalRole,
     PackageCode, ProjectKind, PublishCode, RebuildMode, RepoStateCode, TriggerOperation,
+};
+pub use execution::{
+    DiskClass, ExecutionCapabilities, ExecutionFeature, ExecutionOffer, ExecutionProvider,
+    ExecutionRejection, ExecutionRequirement, ExecutionSession, FrozenWorkload,
+    InvalidExecutionCapabilities, OfferedWorkload, PackageFormat, YoctoExecutor,
 };
 pub use hash::{Md5, Sha256, SrcMd5};
 pub use name::{
