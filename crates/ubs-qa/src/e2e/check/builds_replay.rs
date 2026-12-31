@@ -242,7 +242,7 @@ fn alpine(root: &Path, cell: &BuildCell) -> Result<Value> {
                 },
             });
         }
-        let mut command = vec!["osc", "build", "target", "x86_64", "APKBUILD"];
+        let mut command = vec!["ubsc", "build", "target", "x86_64", "APKBUILD"];
         command.extend_from_slice(flags);
         attempts.push(json!({
             "case": case, "id": id, "arch": "x86_64",
@@ -677,5 +677,50 @@ fn replays_yocto_native_and_scheduler_comparisons_and_rejects_an_added_job() -> 
             .expect_err("policy-only toggle cannot create another job");
         assert!(format!("{error:#}").contains("policy-only change altered jobs"));
     }
+    Ok(())
+}
+
+#[test]
+fn yocto_replay_rejects_missing_artifacts_and_cache_in_place_of_policy_skip() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cell = cell("yocto", "kirkstone", "server", "precise", "warm");
+    let mut evidence = yocto(root.path(), &cell)?;
+    let scope = Scope {
+        root: root.path(),
+        dir: format!("builds/{}", cell.id()),
+    };
+    let path = root.path().join(&scope.dir);
+    let attempt = &mut evidence["attempts"][0]["attempt"];
+    let artifacts = attempt["artifacts"].take();
+    attempt["artifacts"] = json!([]);
+    save(&path, "evidence.json", &evidence)?;
+    let error = verify_yocto(&scope, &cell, &mut BTreeSet::new())
+        .expect_err("success needs the artifacts reported by the worker");
+    assert!(format!("{error:#}").contains("missing receipt artifact bytes"));
+
+    evidence["attempts"][0]["attempt"]["artifacts"] = artifacts;
+    let disabled = path.join("a-disabled");
+    let mut queue: Value = serde_json::from_slice(&fs::read(disabled.join("queue.json"))?)?;
+    let check = queue["tasks"]
+        .as_array_mut()
+        .context("fixture tasks")?
+        .iter_mut()
+        .find(|row| row["key"] == key(A, CHECK))
+        .context("fixture check task")?;
+    check["result"] = json!("setscene");
+    let unihash = check["unihash"].as_str().context("fixture unihash")?;
+    let restore = json!({
+        "key": key(A, CHECK), "unihash": unihash,
+        "request": format!("/sstate/{unihash}.tgz"), "response": 200,
+    });
+    queue["cache"]
+        .as_array_mut()
+        .context("fixture cache")?
+        .push(restore);
+    evidence["attempts"][0]["queue"] = save(&disabled, "queue.json", &queue)?;
+    save(&path, "evidence.json", &evidence)?;
+    let error = verify_yocto(&scope, &cell, &mut BTreeSet::new())
+        .expect_err("a matching archive restore is not evidence of policy skip");
+    assert!(format!("{error:#}").contains("unexpected disposition for ubs-check-a:do_check"));
     Ok(())
 }

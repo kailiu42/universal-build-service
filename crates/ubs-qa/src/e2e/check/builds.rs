@@ -436,15 +436,18 @@ fn buildinfo(xml: &str, cell: &BuildCell, evidence: &Ordinary, expected: bool) -
 }
 
 fn local_command(attempt: &Attempt, case: &OrdinaryCase, log: &str) -> Result<()> {
-    let command = attempt.command.as_ref().context("missing local osc argv")?;
+    let command = attempt
+        .command
+        .as_ref()
+        .context("missing local ubsc argv")?;
     ensure!(
         command
             .first()
             .and_then(|arg| Path::new(arg).file_name())
             .and_then(|name| name.to_str())
-            == Some("osc")
+            == Some("ubsc")
             && command.iter().any(|arg| arg == "build"),
-        "expected an osc build command"
+        "expected an ubsc build command"
     );
     for flag in ["--check", "--nocheck", "--offline", "--engine", "legacy"] {
         ensure!(

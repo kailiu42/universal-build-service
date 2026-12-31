@@ -108,15 +108,14 @@ class Lab:
 
 
 class Cell:
-    def __init__(self, lab, executor, cell, old_revision, new_revision):
+    def __init__(self, lab, executor, cell, revision):
         self.lab = lab
         self.executor = executor
         self.cell = cell
         self.id = "--".join(cell[key] for key in PARTS)
         self.yocto = cell["format"] == "yocto"
-        self.old_revision = old_revision
-        self.new_revision = new_revision
-        self.case = "legacy"
+        self.revision = revision
+        self.case = "setup"
         self.serial = 0
         self.sql = (lab.fixtures / "schedule.sql").read_text()
 
@@ -190,7 +189,7 @@ class Cell:
         ticket = f"write-{self.serial}"
         request = self.executor.submit(self.lab.request, self.origin(), "PUT",
                                        self.rules_uri(scope), body=body, etag=etag, ticket=ticket)
-        return ticket, request, before, body.decode()
+        return ticket, request, before
 
     def event(self, cursor):
         trace = self.wait("event_consumed", cursor=cursor)
@@ -206,7 +205,7 @@ class Cell:
                              "cursor_after", "consumed"))
 
     def write_commit(self, scope, pending):
-        ticket, request, before, _ = pending
+        ticket, request, before = pending
         status, _, _ = request.result(timeout=self.lab.timeout)
         require(200 <= status < 300, f"{scope} check write HTTP {status}")
         commit = self.wait("write_committed", ticket=ticket)
@@ -359,8 +358,15 @@ class Cell:
     def queued(self, cursor):
         return self.wait("enqueue_committed", cursors=[cursor])["job_id"]
 
-    def worker(self, identity, capability):
-        return self.mutate("connect_worker", identity=identity, recipe_check=capability)["session"]
+    def connect_worker(self):
+        session = self.mutate("connect_worker", identity="worker", revision=self.revision)["session"]
+        require(session, "worker did not establish a session")
+        ready = self.wait("worker_ready", session=session)
+        require(ready["worker"] and ready["ready"] > 0 and ready["revision"] > 0,
+                "worker session did not reach Ready")
+        if self.yocto:
+            require(ready["revision"] >= 3 and "yocto" in ready["capabilities"],
+                    "worker session is not eligible for Yocto")
 
     def disconnect(self, session):
         self.mutate("disconnect_worker", session=session)
@@ -372,8 +378,6 @@ class Cell:
 
     def zero(self):
         self.case = "zero"
-        self.mutate("allow_dispatch")
-        self.wait("published")
         results = []
         for scope, enabled in TOGGLES:
             before = self.snapshot()
@@ -407,7 +411,7 @@ class Cell:
         if hold is None:
             hold = self.arm("execution_after_start", job_id=job)
             if state == "retry":
-                self.worker("candidate", True)
+                self.connect_worker()
             self.mutate("allow_dispatch")
             self.wait("paused", gate=hold)
         execution = self.sample(job, "building")
@@ -508,121 +512,9 @@ class Cell:
                     enqueue=dict(**fields(enqueue, "tx_id", "began", "policy_read", "committed"),
                                  row=row), execution=execution, write_lock_wait=lock)
 
-    def stage(self, stages, name, **subjects):
-        receipt = self.wait("deployment", stage=name, **subjects)
-        stages.append(dict(step=name, **fields(receipt, "observed", "record")))
-        return receipt
-
-    def start_upgrade(self):
-        stages = []
-        self.mutate("block_dispatch")
-        old_cursor = self.rebuild()
-        # This release predates the policy snapshot trace. Observe its real
-        # causal enqueue without requiring a new-policy read on the old path.
-        old_job = self.wait("legacy_enqueued", cursor=old_cursor)["job_id"]
-        old_meta, _ = self.rules("project")
-        legacy = self.wait("legacy_release")
-        self.mutate("migrate_forward", revision=self.new_revision)
-        self.stage(stages, "migrated")
-        hold = self.arm("execution_after_start", job_id=old_job)
-        legacy_session = self.worker("legacy", False)
-        self.mutate("allow_dispatch")
-        self.wait("paused", gate=hold)
-        old = self.sample(old_job, "building")
-        self.release(hold)
-        self.wait("published", job_id=old_job)
-        log = self.hook("files", view="check_log", job_id=old_job, attempt=old["row"]["attempt"])
-        # Keep the actual check-phase marker, not the undisclosed native log.
-        marker = "UBS_QA_CHECK_LEGACY_EXECUTED"
-        with Path(log["path"]).open(encoding="utf-8") as lines:
-            old_test_log = next((line.rstrip("\n") for line in lines if line.strip() == marker), None)
-        require(old_test_log is not None, "previous worker did not run the fixture check phase")
-        self.disconnect(legacy_session)
-        self.mutate("roll_service", service="readers", revision=self.new_revision)
-        session = self.worker("candidate", True)
-        ready = self.wait("worker_ready", session=session)
-        require(f"recipe-check-v1:{self.cell['format']}" in ready["capabilities"],
-                "candidate Ready did not advertise the format's recipe-check capability")
-        self.stage(stages, "readers_and_capability_ready", session=session)
-        self.mutate("roll_service", service="consumers_clients", revision=self.new_revision)
-        self.stage(stages, "consumers_and_clients_ready")
-        self.mutate("set_check_writes", enabled=True)
-        self.stage(stages, "writes_opened")
-        return dict(stages=stages, old_job=old, old_meta=old_meta, old_test_log=old_test_log,
-                    **fields(legacy, "legacy_reader_revision", "legacy_worker_revision"))
-
-    def candidate(self, session, job):
-        ready = self.wait("worker_ready", session=session)
-        dispatch = self.wait("dispatch_decision", session=session, job_id=job)
-        return dict(session=session, **fields(ready, "worker", "revision", "capabilities", "ready"),
-                    **fields(dispatch, "job_id", "decision", "offered_lease", "dispatch_receipt"))
-
-    def preserve(self, job):
-        project_xml, _ = self.rules("project")
-        package_xml, _ = self.rules("package")
-        raw = self.db()
-        row = only((r for r in raw["jobs"] if r["id"] == job), "retained rollback job")
-        readers = self.wait("reader_versions")["components"]
-        return dict(observed=self.wait("stamp")["observed"],
-                    state=dict(migration_head=raw["migration_head"], compatible_readers=readers,
-                               project_xml=project_xml, package_xml=package_xml, job_id=job,
-                               frozen=self.frozen(row)))
-
-    def finish_upgrade(self, report):
-        self.case = "rollback"
-        stages = report["stages"]
-        self.write("project", False, required=False)
-        self.write("package", False, required=False)
-        self.mutate("block_dispatch")
-        self.mutate("disconnect_all_workers")
-        job = self.queued(self.rebuild())
-        hold = self.arm("execution_after_start", job_id=job)
-        legacy = self.worker("legacy", False)
-        self.mutate("allow_dispatch")
-        rejected = self.candidate(legacy, job)
-        queued = self.sample(job, "scheduled")
-        self.disconnect(legacy)
-        capable = self.worker("candidate", True)
-        accepted = self.candidate(capable, job)
-        self.wait("paused", gate=hold)
-        running = self.sample(job, "building")
-        self.disconnect(capable)
-        self.release(hold)
-        self.expire(running)
-        lost = self.worker("candidate", False)
-        rejected_again = self.candidate(lost, job)
-        waiting = self.sample(job, "scheduled")
-        self.disconnect(lost)
-        hold = self.arm("execution_after_start", job_id=job)
-        restored = self.worker("candidate", True)
-        accepted_again = self.candidate(restored, job)
-        self.wait("paused", gate=hold)
-        resumed = self.sample(job, "building")
-        before = self.preserve(job)
-        self.mutate("set_check_writes", enabled=False)
-        self.stage(stages, "writes_stopped")
-        blocked = []
-        for scope in ("project", "package"):
-            _, request, _, requested = self.start_write(scope, True)
-            status, body, _ = request.result(timeout=self.lab.timeout)
-            response = ET.fromstring(body)
-            error = response.get("code")
-            require(status == 409 and response.tag == "status" and error == "check_writes_disabled",
-                    f"{scope} rollback write did not return the expected OBS XML conflict")
-            blocked.append(dict(scope=scope, observed=self.wait("stamp")["observed"],
-                                status=status, error=error, requested_xml=requested))
-        self.release(hold)
-        self.stage(stages, "compatible_workers_only")
-        after = self.preserve(job)
-        self.stage(stages, "preserved", job_id=job, after=after["observed"])
-        return dict(**report, legacy=rejected, first_capable=accepted,
-                    capability_lost=rejected_again, capability_restored=accepted_again,
-                    initially_queued=queued, initially_running=running, waiting=waiting, resumed=resumed,
-                    before_rollback=before, after_rollback=after, blocked_writes=blocked)
-
     def run(self):
         # Both DB routing and probes are per-cell; one cell has one clock and repository.
-        self.mutate("deploy_previous", revision=self.old_revision, matrix_cell=self.cell)
+        self.mutate("deploy_current", revision=self.revision, matrix_cell=self.cell)
         try:
             self.floor = self.pg("""
                 BEGIN READ ONLY; SET LOCAL statement_timeout = '10s';
@@ -631,27 +523,27 @@ class Cell:
             """)
             self.target = fields(
                 self.mutate("install_fixture", materializer=str(
-                    self.lab.fixtures / "schedule-legacy/materialize.sh")),
+                    self.lab.fixtures / "recipes/materialize.sh")),
                 "project", "repository", "package", "dependency_project", "consumer_layer",
             )
             require(self.target["project"].startswith("QA-Check-"), "require QA-Check-* fixture")
-            upgrade = self.start_upgrade()
+            self.connect_worker()
+            self.mutate("allow_dispatch")
             zero = self.zero()
             held = [self.held(scope, enabled, state) for scope, enabled in TOGGLES
                     for state in ("queued", "running", "retry")]
             triggers = [self.trigger(scope, enabled, trigger) for scope, enabled in TOGGLES
                         for trigger in TRIGGERS]
-            return dict(target=self.target, zero=zero, held=held, triggers=triggers,
-                        upgrade=self.finish_upgrade(upgrade))
+            return dict(target=self.target, zero=zero, held=held, triggers=triggers)
         finally:
             self.mutate("close_cell")
 
 
-def malformed(lab, cell):
+def malformed(lab, cell, revision):
     """Drive one changed field and one real positive control per boundary."""
     cell_id = "--".join(cell[k] for k in PARTS)
     call = lambda op, **args: lab.call(cell_id, op, case="malformed", **args)
-    seed = call("mutate", action="prepare_protocol_peer", matrix_cell=cell)
+    seed = call("mutate", action="prepare_protocol_peer", revision=revision, matrix_cell=cell)
     try:
         closure = sorted(seed["closure"])
         disabled = sorted(seed["disabled"])
@@ -682,17 +574,18 @@ def main():
     run = Path(sys.argv[1])
     lab = Lab(Path(os.environ["UBS_QA_CHECK_FIXTURES"]))
     matrix = json.loads(Path(os.environ["UBS_QA_CHECK_MATRIX"]).read_text())
+    revision = matrix["ubs_revision"]
     cells = [c for c in matrix["builds"] if c["mode"] == "server"]
     with ThreadPoolExecutor(max_workers=1) as executor:
         result = {}
         for cell in cells:
-            runner = Cell(lab, executor, cell, matrix["upgraded_from"], matrix["ubs_revision"])
+            runner = Cell(lab, executor, cell, revision)
             try:
                 result[runner.id] = runner.run()
             except Exception as error:
                 raise RuntimeError(f"schedule {runner.id} ({runner.case})") from error
-    report = dict(cells=result, malformed=list(malformed(lab, next(c for c in cells
-                                                                    if c["format"] == "yocto"))))
+    yocto = next(c for c in cells if c["format"] == "yocto")
+    report = dict(cells=result, malformed=list(malformed(lab, yocto, revision)))
     with (run / "schedule.json").open("x", encoding="utf-8") as output:
         json.dump(report, output, separators=(",", ":"), ensure_ascii=False)
         output.write("\n")

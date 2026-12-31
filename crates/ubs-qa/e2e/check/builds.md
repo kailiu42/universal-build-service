@@ -1,9 +1,9 @@
 # RFC-0009 build evidence
 
 The live runner invokes `python3 builds-run.py RUN_DIRECTORY`. The script
-reads `$UBS_QA_CHECK_MATRIX`, materializes the fixtures, executes the attempts
-below, and assembles the evidence consumed by replay. It runs local `osc` and
-native BitBake directly. For deployment controls and observations it calls
+reads `$UBS_QA_CHECK_MATRIX`, materializes the fixtures, and executes the
+attempts below for the selected cells. It runs local `ubsc` and native BitBake
+directly. For deployment controls and observations it calls
 `$UBS_QA_CHECK_LAB/builds-lab`. The workflow and replay tests do not establish
 that a lab has run.
 
@@ -23,12 +23,12 @@ evidence bytes. Install the host package readers listed below.
 | `provision` | — | Allocate an isolated target; return `project`, `repository`, and measured `tool_version` (ordinary) or `bitbake_version` (Yocto). Pin arch, backend and scheduler mode. Ordinary Debian uses effective job budget 2 with no optional Debian tool fields. |
 | `release` | — | Tear down target resources without removing files in `scratch`. |
 | `install-dependency` | `source` | Build and publish that dependency fixture as a separate package ready for target dependency resolution. |
-| `set-postcheck` | `fatal` | Arm/disarm a QA-only injection of the fatal RPM `Postcheck` rule at the typed native `BuildSpec` launcher boundary, scoped to this target. Neither worker nor `osc` carries such a rule from project settings. The instrumented lab must support the tested isolation backend; do not bypass runtime validation or claim ordinary project configuration enables it. |
-| `stage-source` | `source`, `corrupt_source_digest` | Stage this source snapshot for the probe package and any local checkout. With corruption requested, fault the actual input manifest or transfer, not the recipe file. Local `osc` pins the checkout bytes itself; inject after pinning and before native input integrity verification, not by just changing the checkout. |
+| `set-postcheck` | `fatal` | Arm/disarm a QA-only injection of the fatal RPM `Postcheck` rule at the typed native `BuildSpec` launcher boundary, scoped to this target. Neither worker nor `ubsc` carries such a rule from project settings. The instrumented lab must support the tested isolation backend; do not bypass runtime validation or claim ordinary project configuration enables it. |
+| `stage-source` | `source`, `corrupt_source_digest` | Stage this source snapshot for the probe package and any local checkout. With corruption requested, fault the actual input manifest or transfer, not the recipe file. Local `ubsc` pins the checkout bytes itself; inject after pinning and before native input integrity verification, not by just changing the checkout. |
 | `set-check` | `enabled` (ordinary) or `disabled` (Yocto logical package names) | Write scoped policy. For Yocto replace the disabled set, letting normal policy processing expand variants; return the change `event` when a write occurs. |
 | `submit` | Ordinary: none. Yocto: `workspace`, `targets`, `ignore_sstate` | Request one server job with the supplied target/force parameters; return `{"id": "<actual job ID>"}`. |
 | `collect-job` | `id` | Wait for terminal state and fetch the correlated observation described below. |
-| `prepare-local` | `id` | Return `osc` (pinned executable), `cwd` (checkout), optional `env` and `global_args` (e.g. config path). Set up observation without invalidating cached build metadata, changing policy, or contacting the blocked API. The driver supplies `build --backend BACKEND --clean`, target, recipe and flags. |
+| `prepare-local` | `id` | Return `ubsc` (pinned executable), `cwd` (checkout), optional `env` and `global_args` (e.g. config path). Set up observation without invalidating cached build metadata, changing policy, or contacting the disconnected API. The driver supplies `build --backend BACKEND --clean`, target, recipe and flags. |
 | `collect-local` | `id` | Return the raw local observation described below. Read the metadata actually consumed and only output produced by this process. |
 | `local-settings` | — | Return `meta` and `local_settings` as absolute paths to actual remote `_meta` and local policy settings/checkout state captures. Do not include build output caches as policy settings. |
 | `set-local-api` | `available` | Disconnect/reconnect the checkout's endpoint without deleting its metadata or packages. Local process tracking and capture must still be available. |
@@ -51,7 +51,7 @@ Unconsumed inputs and unpublished artifacts are empty. Yocto inputs
 include the layer/scenario snapshot; artifacts include actual receipt files
 and the same run's A `-ptest` package. For a server job also return `outcome`
 (from terminal state) and `log` with `id`, `path`, `first_byte` and the
-authoritative `end_byte`. For offline `osc`, return `offline_lock` (absolute
+authoritative `end_byte`. For offline `ubsc`, return `offline_lock` (absolute
 path to the actual consumed `OSCNATIVE` lock) and `buildinfo: null`. The
 driver keeps the lock and projects its decoded check value and dependencies
 onto the selected target's buildinfo evidence. This projection is not an
@@ -116,7 +116,7 @@ terminal job or observed process, not from the verifier's expectations.
 `artifacts` is a list of artifact objects. `buildinfo` describes the frozen job
 XML, consumed online local XML, or XML projected from the decoded offline
 lock; use `null` when inapplicable. `command` is actual argv
-for local `osc build`, or `null` for a server job.
+for local `ubsc build`, or `null` for a server job.
 
 ## Ordinary formats
 
@@ -168,7 +168,7 @@ mode. Use real target packages and runtime output for both server and local.
 
 Every local cell additionally records the following cases against the same
 failing source revision. The first five require the corresponding policy and
-source in actual `osc` output. The last three must reject before running a
+source in actual `ubsc` output. The last three must reject before running a
 recipe (no artifact or consumed buildinfo).
 
 | Case | Snapshot | CLI flags | Observation |

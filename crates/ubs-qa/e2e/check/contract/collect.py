@@ -228,22 +228,6 @@ class Session:
         return self.lab.request(self.lab.web, "PUT", path, headers, json.dumps(body).encode())
 
 
-class FlagConsumer:
-    """Minimal projection client for the exported contract, not a product SDK."""
-
-    def __init__(self, document, package, version):
-        path = "/ui-api/v1/projects/{project}"
-        if package:
-            path += "/packages/{package}"
-        route = document["paths"][path + "/flags"]
-        self.kinds = set(document["components"]["schemas"]["BuildFlag"]["enum"])
-        headers = {p["name"].lower() for p in route["put"]["parameters"] if p["in"] == "header"}
-        self.schema = version if "x-ubs-flags-schema" in headers else None
-
-    def projection(self, reply):
-        return {"flags": [rule for rule in payload(reply)["flags"] if rule["kind"] in self.kinds]}
-
-
 def payload(reply):
     return json.loads(reply["body"])
 
@@ -278,8 +262,8 @@ def command(exe, *argv, env=None):
     return dict(status=result.returncode, stdout=result.stdout)
 
 
-def osc(*argv):
-    exe, config, api = requirements("OSC", "OSCRC", "API")
+def ubsc(*argv):
+    exe, config, api = requirements("UBSC", "OSCRC", "API")
     return command(exe, "--config", config, "--apiurl", api, *argv)
 
 
@@ -337,13 +321,13 @@ def vectors(lab, actor):
     )
     for case, view in zip(output, json.loads(browser.stdout), strict=True):
         case.update(browser=view,
-                    osc=osc("flag", "check", case["project_name"], case["package_name"],
-                            "--repo", case["repository"], "--arch", case["arch"]))
+                    ubsc=ubsc("flag", "check", case["project_name"], case["package_name"],
+                              "--repo", case["repository"], "--arch", case["arch"]))
     return output
 
 
 def raw_conflicts():
-    """Serve deliberately unpersistable XML to the real osc evaluator, on loopback."""
+    """Serve deliberately unpersistable XML to the real ubsc evaluator, on loopback."""
     documents = {}
     targets = []
     reads = []
@@ -376,11 +360,11 @@ def raw_conflicts():
         def log_message(self, *_):
             pass
 
-    exe, = requirements("OSC")
-    osc_path = shutil.which(exe)
-    if osc_path is None:
-        raise FileNotFoundError("configured Rust osc is not executable")
-    osc_path = Path(osc_path).resolve()
+    exe, = requirements("UBSC")
+    ubsc_path = shutil.which(exe)
+    if ubsc_path is None:
+        raise FileNotFoundError("configured ubsc is not executable")
+    ubsc_path = Path(ubsc_path).resolve()
     with HTTPServer(("127.0.0.1", 0), RawMeta) as server, TemporaryDirectory() as scratch:
         loop = Thread(target=server.serve_forever, daemon=True)
         loop.start()
@@ -393,10 +377,10 @@ def raw_conflicts():
             results = []
             for name, (repo, arch) in targets:
                 reads.clear()
-                resolved = command(osc_path, "--config", str(config), "--apiurl", api, "flag", "check",
+                resolved = command(ubsc_path, "--config", str(config), "--apiurl", api, "flag", "check",
                                    name, "probe", "--repo", repo, "--arch", arch, env=env)
                 results.append(dict(
-                    id=name, repository=repo, arch=arch, reads=list(reads), osc=resolved,
+                    id=name, repository=repo, arch=arch, reads=list(reads), ubsc=resolved,
                     project_xml=documents[f"/source/{name}/_meta"].decode(),
                     package_xml=documents[f"/source/{name}/probe/_meta"].decode(),
                 ))
@@ -406,7 +390,7 @@ def raw_conflicts():
             loop.join()
 
 
-def edit(lab, actor, editor, reader, package, openapi):
+def edit(lab, actor, editor, reader, package):
     project = lab.prefix + "-edits"
     args = (project, package)
     is_package = package is not None
@@ -420,20 +404,17 @@ def edit(lab, actor, editor, reader, package, openapi):
         return dict(response=response, after=snapshot())
 
     initial = snapshot()
-    old_client = FlagConsumer(openapi[0], is_package, None)
-    new_client = FlagConsumer(openapi[1], is_package, "2")
     first_read = ok(actor.get(flags_path))
     second_read = ok(editor.get(roles_path))
     selected = {"flags": [BUILD, *rules("dt,ea")]}
+    without_check = {"flags": [BUILD]}
     old_roles = {"users": [{"login": actor.name, "role": "maintainer"}], "groups": []}
     new_roles = {**old_roles, "users": [{"login": reader.name, "role": "reader"}, *old_roles["users"]]}
     roles_write = ok(editor.put(roles_path, new_roles, second_read["etag"]))
     roles_after = snapshot()
-    stale = rejected(actor.put(flags_path, selected, first_read["etag"], schema=new_client.schema))
-    flags_write = ok(actor.put(flags_path, selected, roles_after["flags"]["etag"], schema=new_client.schema))
+    stale = rejected(actor.put(flags_path, selected, first_read["etag"], schema="2"))
+    flags_write = ok(actor.put(flags_path, selected, roles_after["flags"]["etag"], schema="2"))
     current = snapshot()
-    old_selected = old_client.projection(current["flags"])
-    keep = new_client.projection(current["flags"])
     stale_roles = editor.put(roles_path, old_roles, roles_after["flags"]["etag"])
     roles_read = ok(reader.get(roles_path))
     tag = current["xml"]["etag"]
@@ -448,42 +429,43 @@ def edit(lab, actor, editor, reader, package, openapi):
     invalid_xml = duplicate(False)
     reverse_duplicate_xml = duplicate(True)
     invalid_json = rejected(actor.put(flags_path, {"flags": rules("et,dt")}, tag, schema="2"))
-    unauthorized = rejected(reader.put(flags_path, old_selected, tag, schema="2"))
-    csrf = rejected(actor.put(flags_path, old_selected, tag, schema="2", csrf=False))
-    legacy = rejected(actor.put(flags_path, old_selected, tag, schema=old_client.schema))
-    legacy_unchanged = ok(actor.put(flags_path, keep, tag, schema=old_client.schema))
-    missing_match = rejected(actor.put(flags_path, old_selected, schema="2"))
+    unauthorized = rejected(reader.put(flags_path, without_check, tag, schema="2"))
+    csrf = rejected(actor.put(flags_path, without_check, tag, schema="2", csrf=False))
+    omitted_schema = rejected(actor.put(flags_path, without_check, tag))
+    unchanged_without_schema = ok(actor.put(flags_path, payload(current["flags"]), tag))
+    missing_match = rejected(actor.put(flags_path, without_check, schema="2"))
     lock_path = source.removesuffix("/_meta")
     ok(lab.source("POST", lock_path + "?cmd=lock&comment=contract"))
     try:
         locked_before = snapshot()
         # The normal maintainer remains locked out, despite having the fresh ETag.
-        locked = rejected(actor.put(flags_path, old_selected, locked_before["xml"]["etag"], schema="2"))
+        locked = rejected(actor.put(flags_path, without_check, locked_before["xml"]["etag"], schema="2"))
     finally:
         ok(lab.source("POST", lock_path + "?cmd=unlock&comment=contract"))
     restored = snapshot()
-    ok(actor.put(flags_path, old_selected, restored["xml"]["etag"], schema=new_client.schema))
+    ok(actor.put(flags_path, without_check, restored["xml"]["etag"], schema="2"))
     cleared = snapshot()
     names = [part for part in args if part is not None]
-    osc_args = ("flag", "check", *names, "--repo", "zeta", "--arch", "x86_64", "--set")
-    osc_set = osc(*osc_args, "disable")
-    osc_meta = osc("meta", "pkg" if is_package else "prj", *names)
-    osc_after = snapshot()
-    osc_unset = osc(*osc_args, "inherit")
-    osc_cleared = snapshot()
-    ok(actor.put(flags_path, selected, osc_cleared["xml"]["etag"], schema="2"))
+    ubsc_args = ("flag", "check", *names, "--repo", "zeta", "--arch", "x86_64", "--set")
+    ubsc_set = ubsc(*ubsc_args, "disable")
+    ubsc_meta = ubsc("meta", "pkg" if is_package else "prj", *names)
+    ubsc_after = snapshot()
+    ubsc_unset = ubsc(*ubsc_args, "inherit")
+    ubsc_cleared = snapshot()
+    ok(actor.put(flags_path, selected, ubsc_cleared["xml"]["etag"], schema="2"))
     before_unconditioned = snapshot()
     xml_doc = ET.fromstring(before_unconditioned["xml"]["body"])
     xml_doc.remove(xml_doc.find("check"))
-    ok(lab.source("PUT", source, xml(xml_doc)))  # older XML replacement, deliberately unconditional
+    ok(lab.source("PUT", source, xml(xml_doc)))  # deliberately unconditional
     unconditioned = snapshot()
     return dict(scope=scope, initial=initial, roles_write=roles_write, roles_after=roles_after,
                 stale=stale, flags_write=flags_write, current=current, stale_roles=stale_roles,
                 roles_read=roles_read, invalid_xml=invalid_xml, reverse_duplicate_xml=reverse_duplicate_xml,
-                invalid_json=invalid_json, unauthorized=unauthorized, csrf=csrf, legacy=legacy,
-                legacy_unchanged=legacy_unchanged, missing_match=missing_match,
-                locked_before=locked_before, locked=locked, cleared=cleared, osc_set=osc_set,
-                osc_meta=osc_meta, osc_after=osc_after, osc_unset=osc_unset, osc_cleared=osc_cleared,
+                invalid_json=invalid_json, unauthorized=unauthorized, csrf=csrf,
+                omitted_schema=omitted_schema, unchanged_without_schema=unchanged_without_schema,
+                missing_match=missing_match, locked_before=locked_before, locked=locked,
+                cleared=cleared, ubsc_set=ubsc_set, ubsc_meta=ubsc_meta, ubsc_after=ubsc_after,
+                ubsc_unset=ubsc_unset, ubsc_cleared=ubsc_cleared,
                 before_unconditioned=before_unconditioned, unconditioned=unconditioned)
 
 
@@ -586,62 +568,22 @@ def catalogs(lab):
     return [mcp_catalog(lab, origin, "/readonly", ro), mcp_catalog(lab, origin, "/", rw)]
 
 
-def migration(lab):
-    project = lab.prefix + "-migration"
-    observations = []
-    for package in (None, "probe"):
-        path, _ = lab.named(project, package)
-        observations.append(dict(xml=ok(lab.source("GET", path)), pg=lab.metadata_pg(project, package)))
-    return observations
-
-
-def prepare_migration(lab):
-    project = lab.prefix + "-migration"
-    for package in (None, "probe"):
-        path, doc = lab.prepare(project, package)
-        ET.SubElement(doc, "title").text = f"Existing {package or 'project'} metadata"
-        # Deliberately submit kinds out of render order; positions are DB evidence.
-        section(doc, "useforbuild", rules("er" if package is None else "da"))
-        section(doc, "debuginfo", rules("da,eg" if package is None else "eg,dt"))
-        ok(lab.source("PUT", path, xml(doc)))
-
-
-def migration_versions(lab):
-    return lab.pg("""
-SELECT coalesce(json_agg(version ORDER BY version), '[]') FROM _sqlx_migrations WHERE success;
-""", "")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=["before-migration", "contract"])
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     lab = Lab()
-    openapi, = requirements("OPENAPI")
-    if args.phase == "before-migration":
-        prepare_migration(lab)
-        save(args.out, dict(migration=migration(lab), versions=migration_versions(lab),
-                            openapi=load(Path(openapi)), mcp=catalogs(lab)))
-        return
-    previous_file, browser_file = requirements("PRE_MIGRATION", "BROWSER")
-    previous = load(Path(previous_file))
-    after = migration(lab)
+    openapi, browser = requirements("OPENAPI", "BROWSER")
     mcp_ro, mcp_rw = catalogs(lab)
-    schemas = [previous["openapi"], load(Path(openapi))]
     actor, editor, reader = (Session(lab, name) for name in ("ACTOR", "EDITOR", "READER"))
     if len({actor.name, editor.name, reader.name}) != 3:
         raise ValueError("need three independently authenticated accounts")
     save(args.out / "contract.json", dict(
         maintainer=actor.name, reader=reader.name, vectors=vectors(lab, actor),
         raw_conflicts=raw_conflicts(),
-        edits=[edit(lab, actor, editor, reader, package, schemas) for package in (None, "probe")],
-        migration=[dict(before_xml=old["xml"], after_xml=new["xml"], before_pg=old["pg"],
-                        after_pg=new["pg"]) for old, new in zip(previous["migration"], after, strict=True)],
-        migration_versions=[previous["versions"], migration_versions(lab)],
-        openapi=schemas,
-        mcp_ro=[previous["mcp"][0], mcp_ro], mcp_rw=[previous["mcp"][1], mcp_rw],
-        combo=composition(lab, actor), browser=load(Path(browser_file)),
+        edits=[edit(lab, actor, editor, reader, package) for package in (None, "probe")],
+        openapi=load(Path(openapi)), mcp_ro=mcp_ro, mcp_rw=mcp_rw,
+        combo=composition(lab, actor), browser=load(Path(browser)),
     ))
 
 

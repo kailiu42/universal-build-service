@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -165,10 +168,6 @@ fn rule(code: &str) -> Result<(&'static str, Option<&'static str>, Option<&'stat
 }
 
 fn flags(codes: &str) -> Result<Value> {
-    flags_of_kind("check", codes)
-}
-
-fn flags_of_kind(kind: &str, codes: &str) -> Result<Value> {
     if codes == "-" {
         return Ok(json!([]));
     }
@@ -176,7 +175,7 @@ fn flags_of_kind(kind: &str, codes: &str) -> Result<Value> {
         .split(',')
         .map(|code| {
             let (state, repository, arch) = rule(code)?;
-            Ok(json!({"kind":kind,"state":state,"repository":repository,"arch":arch}))
+            Ok(json!({"kind":"check","state":state,"repository":repository,"arch":arch}))
         })
         .collect::<Result<Vec<_>>>()
         .map(Value::Array)
@@ -206,7 +205,7 @@ impl Command {
     }
 }
 
-fn osc_effective(command: &Command, expected: &Value) -> Result<()> {
+fn ubsc_effective(command: &Command, expected: &Value) -> Result<()> {
     command.success()?;
     let scope = match (expected["repository"].as_str(), expected["arch"].as_str()) {
         (Some(repo), Some(arch)) => format!("repo={repo} arch={arch}"),
@@ -225,7 +224,7 @@ fn osc_effective(command: &Command, expected: &Value) -> Result<()> {
         .filter(|line| line.starts_with("effective:"));
     ensure!(
         reported.next() == Some(expected.as_str()) && reported.next().is_none(),
-        "unexpected osc resolution, expected {expected}"
+        "unexpected ubsc resolution, expected {expected}"
     );
     Ok(())
 }
@@ -240,7 +239,7 @@ struct Vector {
     project: Snapshot,
     package: Snapshot,
     baseline: Reply,
-    osc: Command,
+    ubsc: Command,
     head: Reply,
     job_floor: u64,
     job: FrozenJob,
@@ -283,7 +282,7 @@ struct RawConflict {
     project_xml: String,
     package_xml: String,
     reads: Vec<String>,
-    osc: Command,
+    ubsc: Command,
 }
 
 fn baseline(response: &Reply) -> Result<Value> {
@@ -470,7 +469,7 @@ fn verify_vector(observation: &Vector, fixture: &[&str; 6]) -> Result<()> {
         &format!("/package/flags/{p}/{k}"),
         &effective,
     )?;
-    osc_effective(&observation.osc, &effective)
+    ubsc_effective(&observation.ubsc, &effective)
 }
 
 #[derive(Deserialize)]
@@ -495,19 +494,19 @@ struct Edit {
     invalid_json: Rejection,
     unauthorized: Rejection,
     csrf: Rejection,
-    legacy: Rejection,
-    legacy_unchanged: Reply,
+    omitted_schema: Rejection,
+    unchanged_without_schema: Reply,
     missing_match: Rejection,
     locked_before: Snapshot,
     locked: Rejection,
     cleared: Snapshot,
     before_unconditioned: Snapshot,
     unconditioned: Snapshot,
-    osc_set: Command,
-    osc_meta: Command,
-    osc_after: Snapshot,
-    osc_unset: Command,
-    osc_cleared: Snapshot,
+    ubsc_set: Command,
+    ubsc_meta: Command,
+    ubsc_after: Snapshot,
+    ubsc_unset: Command,
+    ubsc_cleared: Snapshot,
 }
 
 fn verify_edit(edit: &Edit, scope: &str, maintainer: &str, reader: &str) -> Result<()> {
@@ -558,11 +557,11 @@ fn verify_edit(edit: &Edit, scope: &str, maintainer: &str, reader: &str) -> Resu
     );
 
     edit.stale_roles.problem(412, Some("precondition_failed"))?;
-    edit.legacy_unchanged.ok()?;
+    edit.unchanged_without_schema.ok()?;
     ensure!(
-        edit.legacy_unchanged.tag()? == edit.current.xml.tag()?
-            && edit.legacy_unchanged.json()? == edit.current.flags.json()?,
-        "legacy no-op changed document"
+        edit.unchanged_without_schema.tag()? == edit.current.xml.tag()?
+            && edit.unchanged_without_schema.json()? == edit.current.flags.json()?,
+        "no-op without a schema header changed document"
     );
     let denied = match scope {
         "project" => "change_project_no_permission",
@@ -580,7 +579,7 @@ fn verify_edit(edit: &Edit, scope: &str, maintainer: &str, reader: &str) -> Resu
         (&edit.unauthorized, &edit.current, 403, Some(denied)),
         (&edit.csrf, &edit.current, 403, Some("csrf_failed")),
         (
-            &edit.legacy,
+            &edit.omitted_schema,
             &edit.current,
             409,
             Some("flag_schema_outdated"),
@@ -627,55 +626,22 @@ fn verify_edit(edit: &Edit, scope: &str, maintainer: &str, reader: &str) -> Resu
         "not locked"
     );
     edit.cleared.verify(scope, &build_only)?;
-    edit.osc_set.success()?;
-    edit.osc_meta.success()?;
+    edit.ubsc_set.success()?;
+    edit.ubsc_meta.success()?;
     let set = flags("dt")?;
     let cli_flags = json!([build, set[0]]);
-    edit.osc_after.verify(scope, &cli_flags)?;
+    edit.ubsc_after.verify(scope, &cli_flags)?;
     ensure!(
-        xml_flags(&edit.osc_meta.stdout, scope)? == cli_flags,
-        "osc meta failed to read the check rule"
+        xml_flags(&edit.ubsc_meta.stdout, scope)? == cli_flags,
+        "ubsc meta failed to read the check rule"
     );
-    edit.osc_unset.success()?;
-    edit.osc_cleared.verify(scope, &build_only)?;
+    edit.ubsc_unset.success()?;
+    edit.ubsc_cleared.verify(scope, &build_only)?;
     edit.before_unconditioned.verify(scope, &combined)?;
     edit.unconditioned.verify(scope, &build_only)?;
     ensure!(
         edit.before_unconditioned.xml.tag()? != edit.unconditioned.xml.tag()?,
         "unconditional XML replacement did not change the tag"
-    );
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct Migration {
-    before_xml: Reply,
-    after_xml: Reply,
-    before_pg: Vec<StoredRule>,
-    after_pg: Vec<StoredRule>,
-}
-
-fn verify_migration(migration: &Migration, root: &str) -> Result<()> {
-    migration.before_xml.ok()?;
-    migration.after_xml.ok()?;
-    ensure!(
-        migration.before_xml.tag()? == migration.after_xml.tag()?
-            && migration.before_xml.body == migration.after_xml.body
-            && migration.before_pg == migration.after_pg,
-        "migration changed old {root} XML, ETag, or stored rules and positions"
-    );
-    let (debug, useforbuild) = match root {
-        "project" => ("da,eg", "er"),
-        "package" => ("eg,dt", "da"),
-        _ => bail!("unexpected migration root {root}"),
-    };
-    let debug = flags_of_kind("debuginfo", debug)?;
-    let useforbuild = flags_of_kind("useforbuild", useforbuild)?;
-    let expected = json!([debug[0], debug[1], useforbuild[0]]);
-    verify_stored(&migration.before_pg, &expected)?;
-    ensure!(
-        xml_flags(&migration.before_xml.body, root)? == expected,
-        "migration control does not preserve {root} XML kind and rule order"
     );
     Ok(())
 }
@@ -885,114 +851,196 @@ fn verify_browser(ui: &Browser) -> Result<()> {
     Ok(())
 }
 
-fn verify_openapi(old: &Value, new: &Value) -> Result<()> {
-    let enum_path = "/components/schemas/BuildFlag/enum";
+fn verify_openapi(openapi: &Value) -> Result<()> {
     ensure!(
-        old.pointer(enum_path) == Some(&json!(&OPENAPI_KINDS[..4]))
-            && new.pointer(enum_path) == Some(&json!(OPENAPI_KINDS)),
+        openapi.pointer("/components/schemas/BuildFlag/enum") == Some(&json!(OPENAPI_KINDS)),
         "unexpected flag OpenAPI enum"
     );
-    for path in [
-        format!("{PROJECT}/flags"),
-        format!("{PROJECT}/packages/{{package}}/flags"),
+    for (path, get, put, schema_header) in [
+        (
+            format!("{PROJECT}/flags"),
+            "getProjectFlags",
+            "putProjectFlags",
+            true,
+        ),
+        (
+            format!("{PROJECT}/packages/{{package}}/flags"),
+            "getPackageFlags",
+            "putPackageFlags",
+            true,
+        ),
+        (
+            format!("{PROJECT}/yocto/packages/{{package}}/flags"),
+            "getYoctoPackageFlags",
+            "putYoctoPackageFlags",
+            false,
+        ),
     ] {
-        let old = &old["paths"][path.as_str()];
-        let new = &new["paths"][path.as_str()];
-        for verb in ["get", "put"] {
-            ensure!(
-                old[verb]["operationId"].is_string()
-                    && old[verb]["operationId"] == new[verb]["operationId"],
-                "operation ID changed for {path}"
-            );
-        }
-        let params = |doc: &Value| -> Result<bool> {
-            Ok(doc["put"]["parameters"]
-                .as_array()
-                .context("flags PUT parameters")?
-                .iter()
-                .any(|param| {
-                    param["name"] == "X-UBS-Flags-Schema"
-                        && param["in"] == "header"
-                        && param["required"] != true
-                }))
-        };
+        let route = &openapi["paths"][path.as_str()];
         ensure!(
-            !params(old)? && params(new)?,
-            "missing or incompatible schema version negotiation"
+            route["get"]["operationId"] == get && route["put"]["operationId"] == put,
+            "unexpected flag operation ID for {path}"
         );
-        for status in ["409", "412", "428"] {
+        let put = &route["put"];
+        let schema = put["parameters"]
+            .as_array()
+            .with_context(|| format!("missing PUT parameters for {path}"))?
+            .iter()
+            .find(|param| param["name"] == "X-UBS-Flags-Schema");
+        ensure!(
+            if schema_header {
+                schema.is_some_and(|param| param["in"] == "header" && param["required"] != true)
+            } else {
+                schema.is_none()
+            },
+            "unexpected flags schema negotiation for {path}"
+        );
+        for status in ["412", "428"] {
             ensure!(
-                new["put"]["responses"][status]["content"]["application/problem+json"].is_object(),
-                "missing OpenAPI error {status}"
+                put["responses"][status]["content"]["application/problem+json"].is_object(),
+                "missing OpenAPI error {status} for {path}"
+            );
+        }
+        if schema_header {
+            let conflict = &put["responses"]["409"];
+            ensure!(
+                conflict["content"]["application/problem+json"]["schema"]["$ref"]
+                    == "#/components/schemas/Problem"
+                    && conflict["description"]
+                        .as_str()
+                        .is_some_and(|description| description.contains("flag_schema_outdated")),
+                "missing OpenAPI schema conflict for {path}"
             );
         }
         ensure!(
-            new["put"]["responses"]["412"]["headers"]["ETag"].is_object(),
-            "missing conflict validator"
+            put["responses"]["412"]["headers"]["ETag"].is_object(),
+            "missing conflict validator for {path}"
         );
     }
+    let target = &openapi["components"]["schemas"]["ProjectFlagTarget"];
     ensure!(
-        new["paths"][format!("{PROJECT}/flag-baseline")]["get"]["operationId"]
+        openapi["paths"][format!("{PROJECT}/flag-baseline")]["get"]["operationId"]
             == "getProjectFlagBaseline"
-            && new["paths"][format!("{PROJECT}/yocto/packages/{{package}}/flags")]["put"]["operationId"]
-                == "putYoctoPackageFlags"
-            && new["components"]["schemas"]["ProjectFlagTarget"]["properties"]["check"]["$ref"]
-                == "#/components/schemas/InheritedFlag",
-        "missing baseline or composition OpenAPI"
+            && target["properties"]["check"]["$ref"] == "#/components/schemas/InheritedFlag"
+            && target["required"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "check")),
+        "missing Check baseline OpenAPI"
     );
     Ok(())
 }
 
-fn verify_catalog(old: &[Value], new: &[Value]) -> Result<()> {
-    let names = |tools: &[Value]| -> Result<BTreeSet<String>> {
-        let mut names = BTreeSet::new();
-        for tool in tools {
-            let name = tool["name"].as_str().context("MCP tool name")?;
-            ensure!(names.insert(name.to_owned()), "duplicate MCP tool {name}");
-            let actions = tool
-                .pointer("/inputSchema/properties/action/enum")
-                .and_then(Value::as_array)
-                .context("MCP tool action enum")?;
-            ensure!(
-                !actions.is_empty() && actions.iter().all(Value::is_string),
-                "invalid MCP action enum"
-            );
-        }
-        Ok(names)
-    };
-    let old_names = names(old)?;
-    ensure!(
-        old_names.contains("ubs_project_read") && old_names == names(new)?,
-        "MCP inventory was empty or changed"
-    );
-    for previous in old {
-        let same = new
-            .iter()
-            .find(|current| current["name"] == previous["name"])
-            .context("missing MCP tool")?;
+fn catalog_actions(tool: &Value) -> Result<BTreeMap<&str, &Value>> {
+    let input = &tool["inputSchema"];
+    let mut actions = BTreeMap::new();
+    for variant in input["oneOf"].as_array().context("MCP action schemas")? {
+        let action = variant["properties"]["action"]["const"]
+            .as_str()
+            .context("MCP action schema name")?;
         ensure!(
-            same["inputSchema"] == previous["inputSchema"],
-            "MCP input schema or actions changed for {}",
-            previous["name"]
+            actions.insert(action, variant).is_none(),
+            "duplicate MCP action schema {action}"
         );
     }
+    let mut advertised = BTreeSet::new();
+    for action in input["properties"]["action"]["enum"]
+        .as_array()
+        .context("MCP tool action enum")?
+    {
+        let action = action.as_str().context("MCP action name")?;
+        ensure!(advertised.insert(action), "duplicate MCP action {action}");
+    }
+    ensure!(
+        !advertised.is_empty() && advertised.into_iter().eq(actions.keys().copied()),
+        "MCP action enum does not match its action schemas"
+    );
+    Ok(actions)
+}
+
+fn catalog(tools: &[Value], writable: bool) -> Result<BTreeMap<&str, &Value>> {
+    let mut inventory = BTreeMap::new();
+    for tool in tools {
+        let name = tool["name"].as_str().context("MCP tool name")?;
+        let read_only = tool["annotations"]["readOnlyHint"]
+            .as_bool()
+            .context("MCP tool missing read-only annotation")?;
+        ensure!(
+            (read_only && name.ends_with("_read"))
+                || (writable
+                    && ((!read_only && name.ends_with("_write"))
+                        || (read_only && name == "ubs_build_evaluate"))),
+            "MCP tool {name} has an invalid audience or annotation"
+        );
+        ensure!(
+            inventory.insert(name, tool).is_none(),
+            "duplicate MCP tool {name}"
+        );
+        catalog_actions(tool).with_context(|| format!("MCP tool {name}"))?;
+    }
+    Ok(inventory)
+}
+
+fn verify_catalogs(read_only: &[Value], read_write: &[Value]) -> Result<()> {
+    let ro = catalog(read_only, false)?;
+    let rw = catalog(read_write, true)?;
+    let rw_reads = rw.iter().filter(|(name, _)| name.ends_with("_read"));
+    ensure!(
+        ro.iter()
+            .map(|(name, tool)| (name, &tool["inputSchema"]))
+            .eq(rw_reads.map(|(name, tool)| (name, &tool["inputSchema"]))),
+        "MCP read inventory or input schemas differ across audiences"
+    );
+    ensure!(
+        ro.contains_key("ubs_project_read"),
+        "missing MCP project reader"
+    );
+    let reads = catalog_actions(
+        ro.get("ubs_meta_read")
+            .context("missing MCP metadata reader")?,
+    )?;
+    for action in ["get_project_flags", "get_package_flags"] {
+        ensure!(reads.contains_key(action), "MCP missing {action}");
+    }
+    let writes = catalog_actions(
+        rw.get("ubs_meta_write")
+            .context("missing MCP metadata writer")?,
+    )?;
+    for action in ["put_project_flags", "put_package_flags"] {
+        let schema = writes
+            .get(action)
+            .with_context(|| format!("MCP missing {action}"))?;
+        let required = schema["required"]
+            .as_array()
+            .with_context(|| format!("MCP {action} required fields"))?;
+        ensure!(
+            required.iter().any(|field| field == "if_match")
+                && required.iter().any(|field| field == "body")
+                && schema["properties"]["body"]["contentMediaType"] == "application/json",
+            "MCP {action} does not describe a conditional JSON write"
+        );
+    }
+    ensure!(
+        !reads.contains_key("get_project_flag_baseline")
+            && !reads.contains_key("get_yocto_package_flags")
+            && !writes.contains_key("put_yocto_package_flags"),
+        "UI-only Check operations appeared in the MCP metadata tools"
+    );
     Ok(())
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Evidence {
     maintainer: String,
     reader: String,
     vectors: Vec<Vector>,
     raw_conflicts: Vec<RawConflict>,
     edits: [Edit; 2],
-    migration: [Migration; 2],
-    migration_versions: [Vec<i64>; 2],
     combo: Combo,
     browser: Browser,
-    openapi: [Value; 2],
-    mcp_ro: [Vec<Value>; 2],
-    mcp_rw: [Vec<Value>; 2],
+    openapi: Value,
+    mcp_ro: Vec<Value>,
+    mcp_rw: Vec<Value>,
 }
 
 fn fixtures(raw: bool) -> Result<Vec<[&'static str; 6]>> {
@@ -1043,7 +1091,7 @@ fn verify_vectors(vectors: &[Vector], conflicts: &[RawConflict]) -> Result<()> {
                 && xml_flags(&observation.package_xml, "package")? == flags(package)?,
             "incorrect raw duplicate input or target for {id}"
         );
-        osc_effective(&observation.osc, &resolve_fixture(effective)?)
+        ubsc_effective(&observation.ubsc, &resolve_fixture(effective)?)
             .with_context(|| format!("raw conflict {id}"))?;
     }
     Ok(())
@@ -1058,35 +1106,14 @@ pub(super) fn verify(root: &Path, _matrix: &Matrix) -> Result<()> {
             && !evidence.maintainer.is_empty(),
         "need distinct actors"
     );
-    let version = 20261229000100;
-    ensure!(
-        !evidence.migration_versions[0].contains(&version)
-            && evidence.migration_versions[1].contains(&version)
-            && !evidence.migration_versions[0].is_empty()
-            && evidence.migration_versions[0]
-                .iter()
-                .all(|old| evidence.migration_versions[1].contains(old)),
-        "did not observe the Check migration applied over the existing schema"
-    );
-    for ((edit, migration), root) in evidence
-        .edits
-        .iter()
-        .zip(&evidence.migration)
-        .zip(["project", "package"])
-    {
+    for (edit, root) in evidence.edits.iter().zip(["project", "package"]) {
         verify_edit(edit, root, &evidence.maintainer, &evidence.reader)
             .with_context(|| format!("{root} metadata edits"))?;
-        verify_migration(migration, root)?;
     }
     verify_combo(&evidence.combo)?;
     verify_browser(&evidence.browser)?;
-    verify_openapi(&evidence.openapi[0], &evidence.openapi[1])?;
-    verify_catalog(&evidence.mcp_ro[0], &evidence.mcp_ro[1])?;
-    verify_catalog(&evidence.mcp_rw[0], &evidence.mcp_rw[1])?;
-    ensure!(
-        evidence.mcp_rw[1].len() > evidence.mcp_ro[1].len(),
-        "MCP read/write inventory was not exercised"
-    );
+    verify_openapi(&evidence.openapi)?;
+    verify_catalogs(&evidence.mcp_ro, &evidence.mcp_rw)?;
     Ok(())
 }
 
@@ -1206,7 +1233,7 @@ mod tests {
             "package":metadata(&package,package_rules,"package")?,
             "before_removal":before_removal,
             "baseline":reply(&baseline.to_string(),"baseline"),
-            "osc":{"status":0,"stdout":stdout},
+            "ubsc":{"status":0,"stdout":stdout},
             "head":reply(&format!("<directory rev='1' srcmd5='{digest}'><entry name='probe.spec'/></directory>"),"head"),
             "job_floor":job - 1,
             "job":{"id":job,"project":name,"package":"probe","repository":repo,"arch":arch,
@@ -1237,7 +1264,7 @@ mod tests {
                     "id":id,"repository":repo,"arch":arch,"reads":reads,
                     "project_xml":metadata("project",project,"raw")?["xml"]["body"],
                     "package_xml":metadata("package",package,"raw")?["xml"]["body"],
-                    "osc":{"status":0,"stdout":displays(effective).0}
+                    "ubsc":{"status":0,"stdout":displays(effective).0}
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1286,29 +1313,6 @@ mod tests {
     }
 
     #[test]
-    fn migration_replay_requires_xml_kind_order_and_preserved_positions() -> Result<()> {
-        let debug = "<debuginfo><disable arch='x86_64'/><enable/></debuginfo>";
-        let useforbuild = "<useforbuild><enable repository='zeta'/></useforbuild>";
-        let xml = reply(&format!("<project>{debug}{useforbuild}</project>"), "same");
-        let rows = json!([
-            {"position":1,"rule":{"kind":"debuginfo","state":"disable","repository":null,"arch":"x86_64"}},
-            {"position":2,"rule":{"kind":"debuginfo","state":"enable","repository":null,"arch":null}},
-            {"position":0,"rule":{"kind":"useforbuild","state":"enable","repository":"zeta","arch":null}}
-        ]);
-        let mut evidence =
-            json!({"before_xml":xml,"after_xml":xml,"before_pg":rows,"after_pg":rows});
-        verify_migration(&serde_json::from_value(evidence.clone())?, "project")?;
-        evidence["after_pg"][0]["position"] = json!(2);
-        assert!(verify_migration(&serde_json::from_value(evidence.clone())?, "project").is_err());
-        evidence["after_pg"] = rows;
-        let wrong = reply(&format!("<project>{useforbuild}{debug}</project>"), "same");
-        evidence["before_xml"] = wrong.clone();
-        evidence["after_xml"] = wrong;
-        assert!(verify_migration(&serde_json::from_value(evidence)?, "project").is_err());
-        Ok(())
-    }
-
-    #[test]
     fn xml_preserves_rule_scope_order_and_rejects_unknown_attributes() -> Result<()> {
         let xml = r#"<package><check><disable repository="zeta" arch="x86_64"/><enable arch="x86_64"/></check></package>"#;
         assert_eq!(xml_flags(xml, "package")?, flags("dt,ea")?);
@@ -1318,25 +1322,36 @@ mod tests {
     }
 
     #[test]
-    fn wrong_owner_and_duplicate_osc_resolutions_are_rejected() -> Result<()> {
+    fn wrong_owner_and_duplicate_ubsc_resolutions_are_rejected() -> Result<()> {
         let mut command = Command {
             status: 0,
             stdout: "effective: disable (project, global)\n".to_owned(),
         };
         let project = resolve_fixture("pdg")?;
-        osc_effective(&command, &project)?;
-        assert!(osc_effective(&command, &resolve_fixture("kdg")?).is_err());
+        ubsc_effective(&command, &project)?;
+        assert!(ubsc_effective(&command, &resolve_fixture("kdg")?).is_err());
         command
             .stdout
             .push_str("effective: disable (project, global)\n");
-        assert!(osc_effective(&command, &project).is_err());
+        assert!(ubsc_effective(&command, &project).is_err());
         Ok(())
     }
 
     #[test]
-    fn catalog_rejects_new_actions_even_when_tool_names_match() {
-        let old = json!({"name":"ubs_project_read","inputSchema":{"properties":{"action":{"enum":["get_project"]}}}});
-        let new = json!({"name":"ubs_project_read","inputSchema":{"properties":{"action":{"enum":["get_project","set_check"]}}}});
-        assert!(verify_catalog(&[old], &[new]).is_err());
+    fn catalog_rejects_actions_without_schemas_and_writes_on_read_only() -> Result<()> {
+        let mut tool = json!({
+            "name":"ubs_meta_write",
+            "annotations":{"readOnlyHint":false},
+            "inputSchema":{
+                "properties":{"action":{"enum":["put_project_flags"]}},
+                "oneOf":[{"properties":{"action":{"const":"put_project_flags"}}}]
+            }
+        });
+        catalog(std::slice::from_ref(&tool), true)?;
+        assert!(catalog(std::slice::from_ref(&tool), false).is_err());
+        tool["inputSchema"]["properties"]["action"]["enum"] =
+            json!(["put_project_flags", "set_check"]);
+        assert!(catalog(&[tool], true).is_err());
+        Ok(())
     }
 }

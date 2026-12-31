@@ -33,7 +33,7 @@ use crate::http;
 pub(crate) enum Command {
     /// Delete and recreate the selected scenario's disposable projects.
     Run(Args),
-    /// Collect or replay the independent RFC-0009 qualification matrix.
+    /// Collect or replay RFC-0009 recipe check policy evidence.
     #[command(subcommand)]
     Check(check::Command),
     /// Download and verify the locked build dependencies and pack them into a newc archive.

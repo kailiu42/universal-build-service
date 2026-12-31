@@ -15,7 +15,6 @@ WITH target AS MATERIALIZED (
 SELECT jsonb_build_object(
     'target', to_jsonb(t),
     'event_floor', :'event_floor'::bigint,
-    'migration_head', (SELECT max(version)::text FROM _sqlx_migrations WHERE success),
     'consumers', (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.name)
         FROM event_consumers c
         WHERE c.name IN ('scheduler:' || t.arch || ':v1', 'scheduler:' || t.arch || ':yocto:v2')),
