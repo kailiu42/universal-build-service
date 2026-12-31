@@ -18,7 +18,6 @@ mod logs;
 pub mod pod;
 mod project_certificate;
 mod project_public_key;
-mod recipe_checks;
 mod resources;
 mod session;
 mod slot;

@@ -316,35 +316,11 @@ exclusion to other flavors or treat it as an `ignore_sstate` entry.
 A prior protobuf decoder skips tag 9 but still sees schema `2`, which a
 schema-1-only worker must reject, not run with checks enabled.
 
-The following are recipe-check eligibility rules; the usual job, worker
-and resource matching rules also apply. Labels are exact and
-case-sensitive entries in `Hello.capabilities`, not prefixes or aliases.
-
-| Assignment | Minimum negotiated revision for this policy | Required capabilities |
-| --- | --- | --- |
-| Ordinary, `<check>` omitted or `1` | No additional requirement | None for recipe checks |
-| RPM, `<check>0</check>` | No additional requirement | `recipe-check-v1:rpm` |
-| Debian, `<check>0</check>` | No additional requirement | `recipe-check-v1:debian` |
-| Arch, `<check>0</check>` | No additional requirement | `recipe-check-v1:arch` |
-| Alpine, `<check>0</check>` | No additional requirement | `recipe-check-v1:alpine` |
-| Yocto, schema `1` | 3 | `yocto` |
-| Yocto, schema `2` | 3 | `yocto` and `recipe-check-v1:yocto` |
-
-Apply these rules using the **current** session's negotiated revision and
-effective capabilities both before initial assignment and on reacquisition
-or resume. A previous `Hello` or lease does not establish support on a
-reconnected session. If any requirement is missing, do not send or resume
-that assignment on the session. Do not strip `<check>0</check>`, clear the
-exclusions, or downgrade the Yocto schema to make a worker eligible.
-Reject missing, conflicting, or invalid payloads rather than inferring
-their job type or treating them as checks enabled.
-
-Deploy the assignment gates to all dispatchers before enabling producers
-to freeze disabled checks. Roll out workers with end-to-end executor support
-for each format before advertising its `recipe-check-v1:*` capability (using
-the exact labels above). Enable disabled-check jobs only after both are in
-place. Older workers can still take eligible checks-enabled work; jobs
-requiring suppression must wait for a capable worker.
+Both Yocto schemas use the same [session requirements](#revision-3-yocto).
+Recipe check policy adds no revision or capability requirement. Do not
+strip `<check>0</check>`, clear the exclusions, or downgrade the Yocto
+schema. Reject missing, conflicting, or invalid payloads rather than
+inferring their job type or treating them as checks enabled.
 
 ## Job RPCs
 
@@ -613,13 +589,11 @@ a cycle. If a partial target selection cannot prove an exact exclusion set,
 the scheduler uses a batch of the full configured targets.
 
 Cache and hash endpoints authorize the operation and domain, not a recipe
-name or runqueue. They do not infer the affected set. Do not advertise
-`recipe-check-v1:yocto` for an executor that cannot reliably produce and
-enforce the binding. If the binding is incomplete or inconsistent for an
-attempt, fail it rather than forwarding unmatched operations or reporting a
-successful build. Integration tests must observe the shared endpoints and
-confirm no affected operations reach them while unaffected cache hits and
-reports still work.
+name or runqueue. They do not infer the affected set. If the executor cannot
+produce and enforce a complete and consistent binding, fail the attempt
+rather than forwarding unmatched operations or reporting a successful build.
+Integration tests must observe the shared endpoints and confirm no affected
+operations reach them while unaffected cache hits and reports still work.
 
 ### Resumable upload
 

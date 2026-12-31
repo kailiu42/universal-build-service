@@ -369,7 +369,8 @@ fn packs_debian_pins_and_preserves_native_vm_bootstrap_selection() -> Result<()>
     let root = tempfile::tempdir()?;
     // The disk packer checks archive type, while the isolated installer
     // validates the control and data members before unpacking.
-    let (info, prepared) = debian_inputs(root.path(), b"!<arch>\n")?;
+    let (mut info, prepared) = debian_inputs(root.path(), b"!<arch>\n")?;
+    info.check = Some(false);
     let NativeInputs { start, objects } = pack(root.path(), &info, &prepared, 4096, 4096)?;
     let validated = validate(
         &start,
@@ -378,6 +379,14 @@ fn packs_debian_pins_and_preserves_native_vm_bootstrap_selection() -> Result<()>
         objects.as_file().metadata()?.len(),
     )?;
     assert_eq!(validated.spec().format(), v1::RecipeFormat::Debian);
+    assert_eq!(
+        validated
+            .spec()
+            .checks
+            .as_ref()
+            .and_then(|policy| policy.recipe_checks),
+        Some(false)
+    );
     assert_eq!(validated.recipe(), "sample.dsc");
     assert_eq!(validated.budget().jobs, 2);
     let (_, dep) = validated
@@ -400,6 +409,7 @@ fn packs_arch_pins_and_rejects_nonlocal_engine_options() -> Result<()> {
     let recipe = "_service:fetch:PKGBUILD";
     info.file = Some(recipe.into());
     info.config = Some("Type: arch\nBinarytype: arch\nBuildFlags: maxjobs:2\n".into());
+    info.check = Some(false);
     prepared.sources[0].name = recipe.into();
     prepared.dependencies[0].arch = Some("any".parse()?);
     prepared.dependencies[0].version = Some("1.0_rc1".into());
@@ -413,6 +423,14 @@ fn packs_arch_pins_and_rejects_nonlocal_engine_options() -> Result<()> {
         objects.as_file().metadata()?.len(),
     )?;
     assert_eq!(validated.spec().format(), v1::RecipeFormat::Arch);
+    assert_eq!(
+        validated
+            .spec()
+            .checks
+            .as_ref()
+            .and_then(|policy| policy.recipe_checks),
+        Some(false)
+    );
     assert_eq!(validated.recipe(), "PKGBUILD");
     assert_eq!(validated.budget().jobs, 2);
     let (_, dep) = validated
@@ -440,6 +458,7 @@ fn packs_alpine_pins_but_rejects_another_repository_or_engine() -> Result<()> {
     let recipe = "_service:fetch:APKBUILD";
     info.file = Some(recipe.into());
     info.config = Some("Type: apk\nRepotype: apk\nBuildFlags: maxjobs:2\n".into());
+    info.check = Some(false);
     prepared.sources[0].name = recipe.into();
     let dep = &mut prepared.dependencies[0];
     dep.arch = Some("noarch".parse()?);
@@ -455,6 +474,14 @@ fn packs_alpine_pins_but_rejects_another_repository_or_engine() -> Result<()> {
         objects.as_file().metadata()?.len(),
     )?;
     assert_eq!(validated.spec().format(), v1::RecipeFormat::Alpine);
+    assert_eq!(
+        validated
+            .spec()
+            .checks
+            .as_ref()
+            .and_then(|policy| policy.recipe_checks),
+        Some(false)
+    );
     assert_eq!(validated.recipe(), "APKBUILD");
     assert_eq!(validated.budget().jobs, 2);
     let (_, dep) = validated
@@ -515,6 +542,14 @@ fn packs_exact_project_material_bytes_without_changing_source_identity() -> Resu
     let NativeInputs { start, objects } = pack(root.path(), &info, &prepared, 4096, 4096)?;
     let disk = fs::read(objects.path())?;
     let validated = validate(&start, "job-42-shadow", &profile(), disk.len() as u64)?;
+    assert_eq!(
+        validated
+            .spec()
+            .checks
+            .as_ref()
+            .and_then(|policy| policy.recipe_checks),
+        Some(true)
+    );
     assert!(
         validated
             .spec()

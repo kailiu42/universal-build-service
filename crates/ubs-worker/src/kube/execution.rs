@@ -259,14 +259,6 @@ impl Controller {
         let Ok(info) = crate::pod::parse_buildinfo(xml) else {
             return report_note(job, JobOutcome::Failed, "invalid buildinfo").await;
         };
-        if info.check == Some(false) && !crate::recipe_checks::accepted(&job.runtime) {
-            return report_note(
-                job,
-                JobOutcome::Failed,
-                crate::recipe_checks::NATIVE_REQUIRED,
-            )
-            .await;
-        }
         let native = &self.cfg.native;
         ensure!(
             native.accepts(grant),
@@ -383,15 +375,6 @@ impl Controller {
                     .await;
                 }
                 None => {
-                    // Recheck a revocable qualification immediately before creation.
-                    if info.check == Some(false) && !crate::recipe_checks::accepted(&job.runtime) {
-                        return report_note(
-                            job,
-                            JobOutcome::Failed,
-                            crate::recipe_checks::NATIVE_REQUIRED,
-                        )
-                        .await;
-                    }
                     if job.current_lease().is_none() {
                         return Ok(Completion::Discard);
                     }

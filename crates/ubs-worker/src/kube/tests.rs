@@ -62,6 +62,7 @@ const ATTEMPT: u32 = 2;
 const FIRST_JOB: &str = "ubsb-29-2-0";
 const BUILDINFO: &[u8] = br#"<buildinfo project="home:test" repository="standard" package="demo">
     <arch>x86_64</arch><file>demo.spec</file><config>Type: spec</config>
+    <check>0</check>
     <srcmd5>0123456789abcdef0123456789abcdef</srcmd5>
 </buildinfo>"#;
 const LIVE_LOG: &[u8] = b"build running\n";
@@ -538,7 +539,7 @@ async fn check_native_terminal(scenario: Scenario, drain_reason: Option<&str>) -
 }
 
 #[tokio::test]
-async fn all_native_recipe_formats_reach_the_reserved_pod() -> Result<()> {
+async fn all_native_recipe_formats_reach_the_reserved_pod_with_checks_disabled() -> Result<()> {
     for (recipe, config, artifact) in [
         ("demo.spec", "Type: spec", "demo-1-1.x86_64.rpm"),
         ("demo.dsc", "Type: deb", "demo_1-1_amd64.deb"),

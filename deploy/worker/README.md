@@ -83,32 +83,11 @@ the RFC-0010 source recipes. Bootstrap them in container/chroot builds
 before configuring KVM consumers; importing a recipe does not enable
 additional worker formats.
 
-## Recipe check qualification
+## Recipe checks
 
-Builds leave recipe tests to the tool by default. Only RPM jobs can disable
-recipe tests on the native package routes, and only with an accepted worker
-profile. The four-format KVM rollout does not change this gate.
-
-After verifying a native profile against RFC-0009 §8, an operator can set
-`recipe_check_acceptance` to an absolute path to a protected JSON record. Keep
-the failed enabled build (with the marker), successful disabled build (without
-the marker and with all packages), and successful enabled build (with the
-marker) as separate, reviewable runs of the exact profile. Record their IDs
-as `enabled_failure_run`, `disabled_success_run`, and `enabled_success_run`.
-The record also needs `capability` (`recipe-check-v1:<format>`), `architecture`,
-`isolation`, `profile`, and `image`. For native KVM, use `recipe-check-v1:rpm`,
-`kvm`, and the v5 boot-composition SHA-256 for both `profile` and `image`.
-Repeat qualification when the composition changes; a v4 composition does
-not qualify a v5 boot.
-For native Kubernetes, use the native runtime name, `profile_digest`, and
-the exact digest-pinned build image. The record is an operator sign-off on
-the evidence, not a substitute for running acceptance. It must be a regular
-file owned by root or the worker account and not writable by group or
-other users.
-
-Absent, invalid, or mismatched records leave the capability off. Removing
-the record prevents new admission and lease recovery; disconnected workers
-drop the capability from their next Hello.
+Builds leave recipe tests to the tool by default. The worker honors the
+check policy frozen in the assignment; it does not change post-build validation.
+See the [worker protocol](../../crates/ubs-proto/proto/ubs/worker/v1/README.md#recipe-check-policy).
 
 ## Yocto workers: KVM or rootless Podman
 

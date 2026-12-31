@@ -50,7 +50,6 @@ message Hello {
   ResourceVector capacity = 15;
   ExecutionClass execution_class = 16;
   // "yocto" advertises support for the Yocto messages at revision 3 or later.
-  // "recipe-check-v1:<format>" advertises check-disable support for that format.
   repeated string capabilities = 17;
   // Opaque process ID, unchanged on reconnect and replaced on process restart.
   // If present, use 1–128 UTF-8 bytes without NUL. Legacy workers omit it.
@@ -238,7 +237,7 @@ message YoctoTask {
   // BitBake PNs for which the worker's sstate relay must report cache misses.
   repeated string ignore_sstate = 8;
   // Strictly ascending OBS units in the execution closure. Must be omitted in
-  // schema 1 and nonempty in schema 2, which requires "recipe-check-v1:yocto".
+  // schema 1 and nonempty in schema 2.
   repeated string check_disabled_units = 9;
 }
 

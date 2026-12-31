@@ -15,7 +15,6 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use rustix::fs::{Mode, OFlags};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serializer, de};
-use ubs_proto::recipe_check::RecipeCheckFormat;
 use ubs_storage_client::worker::{RetryPolicy, TrustedOrigins, WorkerDataPlane};
 use url::Url;
 
@@ -35,9 +34,6 @@ pub(crate) struct WorkerConfig {
     pub(crate) cache: Cache,
     pub(crate) capacity: Option<Capacity>,
     pub(crate) kubernetes: Option<crate::kube::Kubernetes>,
-    /// Protected JSON record of real failed/enabled, skipped, and passed/enabled
-    /// worker acceptance runs for one immutable native profile (§8, RFC-0009).
-    pub(crate) recipe_check_acceptance: Option<PathBuf>,
     pub(crate) yocto: Option<crate::yocto::Settings>,
     #[serde(default)]
     pub(crate) telemetry: Telemetry,
@@ -434,9 +430,6 @@ impl WorkerConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if let Some(path) = &self.recipe_check_acceptance {
-            absolute_path("recipe_check_acceptance", path)?;
-        }
         for (field, value) in [
             ("worker.id", self.worker.id.as_str()),
             ("worker.pool", &self.worker.pool),
@@ -488,14 +481,6 @@ impl WorkerConfig {
                 .iter()
                 .any(|label| label == ubs_proto::YOCTO_CAPABILITY),
             "worker.capabilities must not override the probed yocto capability"
-        );
-        ensure!(
-            !self
-                .worker
-                .capabilities
-                .iter()
-                .any(|label| RecipeCheckFormat::from_capability(label).is_some()),
-            "worker.capabilities must not override verified recipe check capabilities"
         );
         if let Some(yocto) = &self.yocto {
             ensure!(
@@ -1597,28 +1582,6 @@ yocto:
                     .to_string()
                     .contains("verified native execution capabilities"),
                 "{label}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn startup_rejects_manual_recipe_check_capabilities() -> Result<()> {
-        for label in [
-            "recipe-check-v1:rpm",
-            "recipe-check-v1:debian",
-            "recipe-check-v1:arch",
-            "recipe-check-v1:alpine",
-            "recipe-check-v1:yocto",
-        ] {
-            let config = WorkerConfig::parse(&YAML.replace(
-                "pool: default",
-                &format!("pool: default, capabilities: [{label}]"),
-            ))?;
-            let error = config.validate().unwrap_err().to_string();
-            assert!(
-                error.contains("verified recipe check capabilities"),
-                "{label}: {error}"
             );
         }
         Ok(())

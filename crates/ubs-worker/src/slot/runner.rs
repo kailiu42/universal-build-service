@@ -259,41 +259,18 @@ impl Job {
     pub(super) async fn run_yocto(
         &self,
         task: &YoctoTask,
-        mut session: crate::yocto::Session,
+        session: crate::yocto::Session,
         stop: watch::Sender<CancelMode>,
         events: mpsc::UnboundedSender<super::Event>,
         progress: Option<Progress>,
     ) -> Disposition {
-        let checks_disabled = !task.check_disabled_units.is_empty();
-        if checks_disabled {
-            let mut lease = self.lease.clone();
-            let mut cancel = self.cancel.clone();
-            let connection = tokio::select! {
-                biased;
-                _ = cancel.wait_for(|mode| *mode != CancelMode::Unspecified) => None,
-                result = lease.wait_for(Option::is_some) => result.ok().and_then(|lease| *lease),
-            };
-            let Some(connection) =
-                connection.filter(|lease| tokio::time::Instant::now() < lease.deadline)
-            else {
-                return Disposition::not_committed(JobOutcome::Failed, "fenced");
-            };
-            session.revision = connection.revision;
-        }
         if !self
             .runtime
             .yocto
             .as_ref()
-            .is_some_and(|host| host.validate(task, &self.runtime.config, session).is_ok())
+            .is_some_and(|host| host.validate(task, session).is_ok())
         {
             return Disposition::InvalidGrant;
-        }
-        if checks_disabled
-            && events
-                .send(super::Event::Started(self.slot, self.id, self.attempt))
-                .is_err()
-        {
-            return Disposition::not_committed(JobOutcome::Failed, "fenced");
         }
         if let Err(error) = self.initialize().await {
             self.drain_host(&events, DrainCause::with_error("job_directory", error));
@@ -309,7 +286,6 @@ impl Job {
             files,
             telemetry,
             drain,
-            qualification_lost,
         } = tokio::select! {
             result = &mut build => {
                 done.send_replace(true);
@@ -322,10 +298,6 @@ impl Job {
         };
         if let Some(cause) = drain {
             self.drain_host(&events, cause);
-        }
-        if qualification_lost {
-            self.clear_slot_root(&events).await;
-            return Disposition::not_committed(JobOutcome::Failed, "yocto_check_qualification");
         }
         let report = self
             .publish(
