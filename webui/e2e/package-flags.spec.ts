@@ -1,7 +1,7 @@
 import type { Page } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { authenticated } from "../src/test/fixtures";
-import { flagBaseline, pkg } from "../src/test/fixtures/p1";
+import { flagBaseline, packageList, pkg } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 const projectApi = "/ui-api/v1/projects/Factory";
@@ -11,17 +11,21 @@ const packageFlags = "/package/flags/Factory/hello";
 
 const packageRule = { kind: "build", state: "disable" } as const;
 
-async function mockPackageFlags(page: Page) {
+async function mockPackageFlags(
+  page: Page,
+  {
+    olderSchema = false,
+    beforeWrite,
+  }: { olderSchema?: boolean; beforeWrite?: Promise<void> } = {},
+) {
   let rules: Schema["BuildRules"] = { flags: [] };
   let version = 1;
-  let baseline = flagBaseline;
-  let checkConflict:
-    "flag_schema_outdated" | "check_writes_disabled" | undefined;
+  let baseline: Schema["ProjectFlagBaseline"] = flagBaseline;
   const writes: { etag: string | undefined; body: Schema["BuildRules"] }[] = [];
   await page.route(`${projectApi}/flag-baseline`, (route) =>
     route.fulfill({ json: baseline }),
   );
-  await page.route(`${packageApi}/flags`, (route) => {
+  await page.route(`${packageApi}/flags`, async (route) => {
     const request = route.request();
     if (request.method() === "PUT") {
       const headers = request.headers();
@@ -30,7 +34,8 @@ async function mockPackageFlags(page: Page) {
       const body = request.postDataJSON() as Schema["BuildRules"];
       const etag = headers["if-match"];
       writes.push({ etag, body });
-      if (checkConflict) {
+      await beforeWrite;
+      if (olderSchema) {
         return route.fulfill({
           status: 409,
           contentType: "application/problem+json",
@@ -38,7 +43,7 @@ async function mockPackageFlags(page: Page) {
             type: "about:blank",
             status: 409,
             title: "Save rejected",
-            code: checkConflict,
+            code: "flag_schema_outdated",
           },
         });
       }
@@ -64,23 +69,24 @@ async function mockPackageFlags(page: Page) {
   });
   return {
     writes,
-    changeBaseline() {
+    changeBaseline(arch?: string) {
       baseline = {
         ...baseline,
         version: "baseline-v2",
-        targets: baseline.targets.map((target) => ({
-          ...target,
-          check: {
-            state: "disable",
-            source: "project",
-            repository: target.repository,
-            arch: target.arch,
-          },
-        })),
+        targets: baseline.targets.map((target) =>
+          arch !== undefined && target.arch !== arch
+            ? target
+            : {
+                ...target,
+                check: {
+                  state: "disable",
+                  source: "project",
+                  repository: target.repository,
+                  arch: target.arch,
+                },
+              },
+        ),
       };
-    },
-    rejectCheck(code: NonNullable<typeof checkConflict>) {
-      checkConflict = code;
     },
     replace(flags: Schema["BuildRule"][]) {
       rules = { flags };
@@ -125,28 +131,24 @@ test("rechecks a changed project baseline before writing with the unchanged pack
   ]);
 });
 
-for (const [code, message] of [
-  ["flag_schema_outdated", /older flags schema/],
-  ["check_writes_disabled", /Check changes are not enabled on this server/],
-] as const) {
-  test(`keeps the Check draft on ${code}`, async ({ page }) => {
-    const state = await mockPackageFlags(page);
-    state.rejectCheck(code);
-    await page.goto(packageFlags);
-    await page.getByRole("button", { name: "Edit flags" }).click();
-    const check = page.getByRole("combobox", {
-      name: "Check for All",
-      exact: true,
-    });
-    await check.selectOption("disable");
-    await page.getByRole("button", { name: "Save flags" }).click();
-    await expect(
-      page.getByRole("alert").filter({ hasText: message }),
-    ).toBeVisible();
-    await expect(check).toHaveValue("disable");
-    expect(state.writes).toHaveLength(1);
+test("keeps the Check draft when the server rejects the flags schema", async ({
+  page,
+}) => {
+  const state = await mockPackageFlags(page, { olderSchema: true });
+  await page.goto(packageFlags);
+  await page.getByRole("button", { name: "Edit flags" }).click();
+  const check = page.getByRole("combobox", {
+    name: "Check for All",
+    exact: true,
   });
-}
+  await check.selectOption("disable");
+  await page.getByRole("button", { name: "Save flags" }).click();
+  await expect(
+    page.getByRole("alert").filter({ hasText: /older flags schema/ }),
+  ).toBeVisible();
+  await expect(check).toHaveValue("disable");
+  expect(state.writes).toHaveLength(1);
+});
 
 function buildTarget(page: Page) {
   return page
@@ -155,10 +157,11 @@ function buildTarget(page: Page) {
     .first();
 }
 
-test("uses the package tab to save wide overrides and restores project inheritance", async ({
+test("persists Check disable, enable, and inherit without changing other package rules", async ({
   page,
 }) => {
   const state = await mockPackageFlags(page);
+  state.changeBaseline("aarch64");
   await page.goto(packageOverview);
   const tab = page
     .getByRole("navigation", { name: "Package", exact: true })
@@ -173,7 +176,7 @@ test("uses the package tab to save wide overrides and restores project inheritan
     "Effective: Enabled (Project · All)",
   );
   await expect(
-    page.getByText("Project inheritance version: baseline-v1"),
+    page.getByText("Project inheritance version: baseline-v2"),
   ).toBeVisible();
   await expect(
     page.getByText("Effective: Enabled (Configuration)"),
@@ -181,6 +184,28 @@ test("uses the package tab to save wide overrides and restores project inheritan
   await expect(
     page.getByText("Effective: Unknown (Unavailable)"),
   ).toBeVisible();
+  await expect(
+    page.getByText(
+      "Changes to Check apply only to newly created jobs and do not trigger automatic rebuilds.",
+      { exact: false },
+    ),
+  ).toBeVisible();
+
+  async function reloadFlags() {
+    const get = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === `${packageApi}/flags` &&
+        response.request().method() === "GET",
+    );
+    await page.reload();
+    expect((await get).ok()).toBe(true);
+  }
+  const target = (arch: string) =>
+    page.getByRole("row", { name: new RegExp(`^standard / ${arch}`) });
+  await expect(target("x86_64")).toContainText("Final: Enabled (Default)");
+  await expect(target("aarch64")).toContainText(
+    "Final: Disabled (Project · standard / aarch64)",
+  );
 
   const edit = page.getByRole("button", { name: "Edit flags" });
   const save = page.getByRole("button", { name: "Save flags" });
@@ -196,57 +221,169 @@ test("uses the package tab to save wide overrides and restores project inheritan
     name: "Debuginfo for Architecture x86_64",
     exact: true,
   });
+  const check = page.getByRole("combobox", {
+    name: "Check for All",
+    exact: true,
+  });
+  const otherRules = [
+    { ...packageRule, repository: null, arch: null },
+    {
+      kind: "publish",
+      state: "disable",
+      repository: "standard",
+      arch: null,
+    },
+    {
+      kind: "debuginfo",
+      state: "enable",
+      repository: null,
+      arch: "x86_64",
+    },
+  ] satisfies Schema["BuildRule"][];
   await edit.press("Enter");
   await all.press("End");
   await expect(all).toHaveValue("disable");
   await repository.selectOption("disable");
   await architecture.selectOption("enable");
-  await save.press("Enter");
-  await expect(page.getByText("Flags saved")).toBeVisible();
-  await expect(edit).toBeFocused();
-  expect(state.writes[0]?.etag).toBe('"package-1"');
-  expect(state.writes[0]?.body.flags).toHaveLength(3);
-  expect(state.writes[0]?.body.flags).toEqual(
-    expect.arrayContaining([
-      { ...packageRule, repository: null, arch: null },
-      {
-        kind: "publish",
-        state: "disable",
-        repository: "standard",
-        arch: null,
-      },
-      {
-        kind: "debuginfo",
-        state: "enable",
-        repository: null,
-        arch: "x86_64",
-      },
-    ]),
+
+  for (const [index, choice] of (
+    ["disable", "enable", "inherit"] as const
+  ).entries()) {
+    if (index > 0) {
+      await edit.press("Enter");
+      await expect(check).toHaveValue(index === 1 ? "disable" : "enable");
+      await expect(all).toHaveValue("disable");
+      await expect(repository).toHaveValue("disable");
+      await expect(architecture).toHaveValue("enable");
+    }
+    await check.selectOption(choice);
+    await save.press("Enter");
+    await expect(page.getByText("Flags saved")).toBeVisible();
+    await expect(edit).toBeFocused();
+    const flags =
+      choice === "inherit"
+        ? otherRules
+        : [
+            ...otherRules,
+            { kind: "check", state: choice, repository: null, arch: null },
+          ];
+    expect(state.writes).toHaveLength(index + 1);
+    expect(state.writes[index]).toEqual({
+      etag: `"package-${index + 1}"`,
+      body: { flags: expect.arrayContaining(flags) },
+    });
+    expect(state.writes[index]?.body.flags).toHaveLength(flags.length);
+
+    await reloadFlags();
+    await expect(buildTarget(page)).toContainText(
+      "Effective: Disabled (Package · All)",
+    );
+    if (choice === "inherit") {
+      await expect(target("x86_64")).toContainText("Final: Enabled (Default)");
+      await expect(target("aarch64")).toContainText(
+        "Final: Disabled (Project · standard / aarch64)",
+      );
+    } else {
+      for (const arch of ["x86_64", "aarch64"]) {
+        await expect(target(arch)).toContainText(
+          `Final: ${choice === "enable" ? "Enabled" : "Disabled"} (Package · All)`,
+        );
+      }
+    }
+  }
+});
+
+test("blocks switching packages until the pending flag edit is saved", async ({
+  page,
+}) => {
+  const other = { ...pkg, name: "widgets", title: "Widgets" };
+  const otherApi = `${projectApi}/packages/${other.name}`;
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "PUT" && path.endsWith("/flags"))
+      writes.push(path);
+  });
+  let releaseWrite!: () => void;
+  const pendingWrite = new Promise<void>((resolve) => {
+    releaseWrite = resolve;
+  });
+  const state = await mockPackageFlags(page, {
+    beforeWrite: pendingWrite,
+  });
+  await page.route(
+    (url) => url.pathname === `${projectApi}/packages`,
+    (route) =>
+      route.fulfill({
+        json: packageList(new URL(route.request().url()).searchParams, [
+          pkg,
+          other,
+        ]),
+      }),
+  );
+  await page.route(otherApi, (route) => route.fulfill({ json: other }));
+  await page.route(`${otherApi}/flags`, (route) =>
+    route.fulfill({ json: { flags: [] }, headers: { ETag: '"widgets-1"' } }),
   );
 
-  await page.reload();
-  await expect(buildTarget(page)).toContainText(
-    "Effective: Disabled (Package · All)",
+  await page.goto(packageFlags);
+  const project = page
+    .getByRole("navigation", { name: "Breadcrumb" })
+    .getByRole("link", { name: "Factory", exact: true });
+  const blocked = page.getByText(
+    "Save or cancel your flag edits before switching packages.",
+    { exact: true },
   );
-  await edit.press("Enter");
-  await expect(all).toHaveValue("disable");
-  await expect(repository).toHaveValue("disable");
-  await expect(architecture).toHaveValue("enable");
-  await all.selectOption("inherit");
-  await repository.selectOption("inherit");
-  await architecture.selectOption("inherit");
-  await save.press("Enter");
-  await expect(page.getByText("Flags saved")).toBeVisible();
-  expect(state.writes[1]).toEqual({
-    etag: '"package-2"',
-    body: { flags: [] },
+  const check = page.getByRole("combobox", {
+    name: "Check for All",
+    exact: true,
   });
-  await expect(buildTarget(page)).toContainText(
-    "Effective: Enabled (Project · All)",
+  await page.getByRole("button", { name: "Edit flags" }).click();
+  await check.selectOption("disable");
+  await project.click();
+  await expect(blocked).toBeVisible();
+  await expect(page).toHaveURL(packageFlags);
+  await expect(check).toHaveValue("disable");
+  expect(writes).toEqual([]);
+
+  const put = page.waitForRequest(
+    (request) =>
+      request.method() === "PUT" &&
+      new URL(request.url()).pathname === `${packageApi}/flags`,
   );
-  await expect(
-    page.getByText("Effective: Enabled (Configuration)"),
-  ).toBeVisible();
+  try {
+    await page.getByRole("button", { name: "Save flags" }).click();
+    await put;
+    await expect(page.getByRole("button", { name: "Saving…" })).toBeDisabled();
+    await project.click();
+    await expect(blocked).toBeVisible();
+    await expect(page).toHaveURL(packageFlags);
+    await expect(check).toHaveValue("disable");
+  } finally {
+    releaseWrite();
+  }
+  await expect(page.getByText("Flags saved")).toBeVisible();
+  expect(state.writes).toEqual([
+    {
+      etag: '"package-1"',
+      body: {
+        flags: [
+          { kind: "check", state: "disable", repository: null, arch: null },
+        ],
+      },
+    },
+  ]);
+
+  await project.click();
+  await page.getByRole("link", { name: other.name, exact: true }).click();
+  await page
+    .getByRole("navigation", { name: "Package", exact: true })
+    .getByRole("link", { name: "Flags", exact: true })
+    .click();
+  await expect(page).toHaveURL(`/package/flags/Factory/${other.name}`);
+  await page.getByRole("button", { name: "Edit flags" }).click();
+  await expect(check).toHaveValue("inherit");
+  expect(writes).toEqual([`${packageApi}/flags`]);
 });
 
 test("shows effective package flags without edit controls for a read-only package", async ({
