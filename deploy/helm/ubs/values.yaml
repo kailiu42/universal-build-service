@@ -393,10 +393,16 @@ worker:
       client_id: ubs-worker-default
     storage:
       trusted_origins: []
-    build:
-      vm_type: kvm
-      # Guest boot inputs are frozen by the build project, not mounted from the host.
-      native_kvm: {}
+    provider:
+      kind: kvm
+      kvm:
+        vm: {}
+        budget: {}
+    workloads:
+      package:
+        # The chart renders the project-boot profile for these formats.
+        formats: [rpm]
+        pesign: false
 podWorker:
   enabled: false
   # One pinned ubs-pod-worker image, used by the controller and every Job phase.
@@ -427,8 +433,10 @@ podWorker:
       client_id: ubs-worker-default
     storage:
       trusted_origins: []
-    build:
-      vm_type: kube
+    workloads:
+      package:
+        # The chart renders the package profile with the pinned Pod worker image.
+        formats: [rpm, deb, arch, apk]
     # All three dimensions are required when enabled: CPU in millicores and
     # memory and disk as binary size strings aligned to MiB. Budget scratch
     # volumes and ephemeral storage in disk.

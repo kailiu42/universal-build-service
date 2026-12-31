@@ -49,10 +49,20 @@
     $config.storage.client_identity_file -}}
   {{- fail "podWorker storage must use only https://<kubernetes.storage_hostname> and job-scoped tickets, not a client identity" -}}
 {{- end -}}
-{{- $_ := set $kube "image" (include "ubs.image" .) -}}
+{{- if eq $native.runtime "ubs-scratch-kata" -}}
+  {{- $_ := set $kube "mode" "kata" -}}
+  {{- $_ := set $kube "runtime_class" $native.runtime -}}
+{{- else -}}
+  {{- $_ := set $kube "mode" "userns" -}}
+{{- end -}}
+{{- $_ := set $kube "volume" (omit $native "runtime") -}}
+{{- $_ := unset $kube "native" -}}
 {{- if not $kube.apparmor_profile -}}
   {{- $_ := unset $kube "apparmor_profile" -}}
 {{- end -}}
+{{- $_ := unset $config "kubernetes" -}}
+{{- $_ := set $config "provider" (dict "kind" "kubernetes" "kubernetes" $kube) -}}
+{{- $_ := set $config.workloads.package "profile" (include "ubs.worker.packageProfilePath" .) -}}
 {{- $mounts := dict
     "worker" (dict "id" $kube.owner)
     "oidc" (dict "client_secret_file" "/etc/ubs/secrets/oidc/client-secret")

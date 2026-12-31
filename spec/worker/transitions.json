@@ -99,6 +99,7 @@
       "machine": "worker_slot",
       "states": [
         "empty",
+        "quarantined",
         "queued",
         "running",
         "terminal"
@@ -112,6 +113,10 @@
           "running"
         ],
         [
+          "quarantined",
+          "empty"
+        ],
+        [
           "queued",
           "empty"
         ],
@@ -122,6 +127,10 @@
         [
           "queued",
           "terminal"
+        ],
+        [
+          "running",
+          "quarantined"
         ],
         [
           "running",

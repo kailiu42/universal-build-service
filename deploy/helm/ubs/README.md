@@ -1000,7 +1000,9 @@ commit results to repostore.
 
 ## Build workers
 
-Use `worker` for native RPM/KVM builds, including both PESIGN rounds.
+Use `worker` for native KVM builds (RPM by default). To run both PESIGN
+rounds in an authorized RPM/KVM pool, set `worker.config.workloads.package.pesign: true`;
+this is separate from the control plane's `pesign.allowedPackages`.
 The opt-in `podWorker` component supports RPM, Debian, Arch, and Alpine
 on certified user namespace or Kata nodes. It runs one controller with
 a durable claim and creates one Job per attempt in a dedicated scratch
@@ -1033,15 +1035,18 @@ are not supported; no worker falls back to obs-build for them.
 ### Upgrade package workers
 
 Upgrade the dispatcher to worker protocol revision 3 before the workers.
-Drain package workers while they are still running the old version. Set
-`worker.config.build.vm_type: kvm` and `worker.config.build.native_kvm: {}`
-for the RPM DaemonSet. Supply frozen project boot inputs and remove
-`obs_build`, `rollout`, and VM swap/filesystem settings from the old values.
-Replace ordinary Podman or legacy Kubernetes workers with a separately
-owned native Pod pool. Use the [binary size settings](#build-capacity-and-cgroup-delegation)
+Drain package workers while they are still running the old version. For the
+KVM DaemonSet, move VM and budget settings into `worker.config.provider.kvm`
+and disk watermarks into `worker.config.provider`. Remove `build.vm_type`,
+`build.vm`, `build.native_kvm`, `obs_build`, `rollout`, and VM swap/filesystem
+settings. Supply frozen project boot inputs and select the intended
+formats as shown below. For native Pod workers, keep the certified
+`podWorker.config.kubernetes` settings and remove the old `build.vm_type`.
+Podman is disabled, and the chart only deploys package workers.
+Use the [binary size settings](#build-capacity-and-cgroup-delegation)
 below to migrate numeric Worker sizes in retained values. Validate the
 rendered worker configuration with the new worker image and the same
-credential and CA mounts as the intended deployment:
+package profile, credential, and CA mounts as the intended deployment:
 
 ```sh
 ubs-worker config validate --config /etc/ubs/worker.yaml
@@ -1080,14 +1085,22 @@ worker:
       client_id: ubs-worker-default
     storage:
       trusted_origins: [https://storage.example.net]
-    build:
-      vm_type: kvm
-      native_kvm: {}
+    provider:
+      kind: kvm
+      kvm:
+        vm: {}
+        budget: {}
+    workloads:
+      package:
+        formats: [rpm]
 ```
 
-The chart generates a standalone worker configuration. `global.config`
-does not apply. For private CAs, set `global.trustedCA` to the name of an
-existing ConfigMap with a `ca.crt` bundle. For mTLS, set
+The chart generates a standalone worker configuration and a package profile
+mounted read-only with mode `0444`; don't supply a profile path in values.
+For x86-64 KVM you can also select `deb`, `arch`, and `apk` when the projects
+have compatible frozen boot inputs. On AArch64, select `rpm` only.
+`global.config` does not apply. For private CAs, set `global.trustedCA` to
+the name of an existing ConfigMap with a `ca.crt` bundle. For mTLS, set
 `worker.gatewayMtls.existingSecret` (keys `tls.crt` and `tls.key` by default)
 and/or `worker.storageMtls.existingSecret` (a complete `identity.pem` by
 default). Private inputs are mounted read-only with mode `0600`.
@@ -1129,10 +1142,10 @@ worker:
 Worker sizes in `worker.config` and `podWorker.config` use quoted positive
 decimal integers with a case-sensitive binary unit: `B`, `K`/`Ki`/`KiB`,
 `M`/`Mi`/`MiB`, `G`/`Gi`/`GiB`, or `T`/`Ti`/`TiB`. Each prefix scales by
-1024. `capacity.memory` and `capacity.disk`, `build.vm.memory`, `build.vm.disk`
-and `build.vm.overhead`, the native KVM reservations, and
+1024. `capacity.memory` and `capacity.disk`, the `provider.kvm.vm` settings,
+the `provider.kvm.budget` size reservations, and
 `kubernetes.disk_overhead` must all be exact multiples of MiB.
-`cache.size`, `build.logsizelimit`, and `yocto.disk_reserve` accept any positive
+`cache.size` and `build.logsizelimit` accept any positive
 byte size. `cpu_millis` and the certified `kubernetes.native` quantities
 remain integers.
 
@@ -1140,9 +1153,9 @@ When upgrading retained values, convert old MiB numbers to equivalent strings
 (for example, `8192` to `"8GiB"`) and old byte counts to strings with `B` or an
 equivalent larger unit. Replace `build.native_kvm.input_mib`, `output_mib`,
 `filesystem_mib`, and `guest_reserved_mib` with `input`, `output`, `filesystem`,
-and `guest_reserved` under `build.native_kvm`. Replace
-`kubernetes.disk_overhead_mib` with `kubernetes.disk_overhead` and
-`yocto.disk_reserve_bytes` with `yocto.disk_reserve`.
+and `guest_reserved` under `provider.kvm.budget`. Replace
+`kubernetes.disk_overhead_mib` with `kubernetes.disk_overhead` in the Pod
+worker chart values.
 
 The chart turns an explicit `cpu_millis` into a container CPU limit (here
 `4000m`) and an explicit `memory` into a memory limit with 1 GiB for the
@@ -1155,7 +1168,7 @@ are inferred by the worker at startup.
 
 `worker.config.worker.slots` is still the maximum build count. Builds with
 grants may run at lower concurrency if their total resources do not fit.
-Allow for `worker.config.build.vm.overhead` (512 MiB by default), guest
+Allow for `worker.config.provider.kvm.vm.overhead` (512 MiB by default), guest
 system and boot preparation memory, and the native disk reservations for
 each KVM build. KVM builds without grants retain static sizes and slot-only
 admission; native Pod builds always need an explicit grant. See [worker capacity

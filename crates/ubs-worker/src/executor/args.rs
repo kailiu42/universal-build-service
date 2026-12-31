@@ -8,7 +8,10 @@ use ubs_buildrecipe::{
     prjconf::{self, BuildConfig, FlagValue, RepositoryFormat},
     recipe::RecipeType,
 };
-use ubs_model::{types::FileName, xml::BuildInfo};
+use ubs_model::{
+    types::{FileName, PackageFormat},
+    xml::BuildInfo,
+};
 use ubs_proto::builder::v1::RecipeFormat;
 
 use super::{
@@ -25,10 +28,19 @@ pub(crate) fn validate<'a>(
     execution: Execution,
 ) -> Result<BuildPlan<'a>> {
     ensure!(
-        execution == Execution::NativeKvm && cfg.build.vm_type == VmType::Kvm,
+        execution == Execution::NativeKvm && cfg.vm_type() == VmType::Kvm,
         "expected native KVM execution"
     );
-    validate_kvm_for_arch(&cfg.worker.hostarch, info, pesign_admitted)
+    let plan = validate_kvm_for_arch(
+        &cfg.worker.hostarch,
+        info,
+        pesign_admitted && cfg.package().is_some_and(|package| package.pesign()),
+    )?;
+    ensure!(
+        cfg.admits_package(plan.package_format()),
+        "recipe format is not enabled in the worker Package profile"
+    );
+    Ok(plan)
 }
 
 /// Validates the same four-format plan in the session, controller, and Pod phases.
@@ -186,6 +198,16 @@ impl<'a> BuildPlan<'a> {
             RecipeType::Dsc => RecipeFormat::Debian,
             RecipeType::Arch => RecipeFormat::Arch,
             RecipeType::Apk => RecipeFormat::Alpine,
+            _ => unreachable!("build plan only admits native recipe formats"),
+        }
+    }
+
+    pub(crate) fn package_format(&self) -> PackageFormat {
+        match self.dependencies {
+            RecipeType::Spec => PackageFormat::Rpm,
+            RecipeType::Dsc => PackageFormat::Deb,
+            RecipeType::Arch => PackageFormat::Arch,
+            RecipeType::Apk => PackageFormat::Apk,
             _ => unreachable!("build plan only admits native recipe formats"),
         }
     }

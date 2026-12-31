@@ -681,34 +681,51 @@
         "privileged": { "type": "boolean" },
         "config": {
           "type": "object",
-          "not": { "required": ["rollout"] },
+          "required": ["provider", "workloads"],
           "properties": {
+            "rollout": false,
             "worker": { "not": { "required": ["threads"] } },
-            "build": {
+            "build": { "$ref": "#/$defs/workerBuild" },
+            "kubernetes": false,
+            "yocto": false,
+            "provider": {
               "type": "object",
-              "required": ["vm_type", "native_kvm"],
+              "additionalProperties": false,
+              "required": ["kind", "kvm"],
               "properties": {
-                "vm_type": { "const": "kvm" },
-                "native_kvm": {
+                "kind": { "const": "kvm" },
+                "disk_low_percent": { "type": "integer", "minimum": 1, "maximum": 98 },
+                "disk_high_percent": { "type": "integer", "minimum": 2, "maximum": 99 },
+                "kvm": {
                   "type": "object",
+                  "additionalProperties": false,
                   "properties": {
-                    "input": { "$ref": "#/$defs/workerSize" },
-                    "output": { "$ref": "#/$defs/workerSize" },
-                    "filesystem": { "$ref": "#/$defs/workerSize" },
-                    "guest_reserved": { "$ref": "#/$defs/workerSize" },
-                    "input_mib": false,
-                    "output_mib": false,
-                    "filesystem_mib": false,
-                    "guest_reserved_mib": false
+                    "vm": { "$ref": "#/$defs/workerVm" },
+                    "budget": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "input": { "$ref": "#/$defs/workerSize" },
+                        "output": { "$ref": "#/$defs/workerSize" },
+                        "filesystem": { "$ref": "#/$defs/workerSize" },
+                        "guest_reserved": { "$ref": "#/$defs/workerSize" },
+                        "max_output_files": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+                        "root_overcommit_ratio": { "type": "integer", "minimum": 1, "maximum": 4 }
+                      }
+                    }
                   }
-                },
-                "obs_build": false,
-                "vm": { "$ref": "#/$defs/workerVm" },
-                "logsizelimit": { "$ref": "#/$defs/workerSize" }
+                }
               }
             },
             "cache": { "$ref": "#/$defs/workerCache" },
-            "yocto": { "$ref": "#/$defs/workerYocto" },
+            "workloads": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["package"],
+              "properties": {
+                "package": { "$ref": "#/$defs/workerPackage" }
+              }
+            },
             "capacity": {
               "type": "object",
               "additionalProperties": false,
@@ -814,20 +831,23 @@
         },
         "config": {
           "type": "object",
-          "required": ["build", "kubernetes", "capacity", "gateway", "oidc", "storage"],
+          "required": ["workloads", "kubernetes", "capacity", "gateway", "oidc", "storage"],
           "properties": {
-            "build": {
-              "required": ["vm_type"],
+            "build": { "$ref": "#/$defs/workerBuild" },
+            "provider": false,
+            "cache": { "$ref": "#/$defs/workerCache" },
+            "yocto": false,
+            "workloads": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["package"],
               "properties": {
-                "vm_type": { "const": "kube" },
-                "obs_build": false,
-                "native_kvm": false,
-                "vm": { "$ref": "#/$defs/workerVm" },
-                "logsizelimit": { "$ref": "#/$defs/workerSize" }
+                "package": {
+                  "$ref": "#/$defs/workerPackage",
+                  "properties": { "pesign": { "const": false } }
+                }
               }
             },
-            "cache": { "$ref": "#/$defs/workerCache" },
-            "yocto": { "$ref": "#/$defs/workerYocto" },
             "rollout": false,
             "worker": { "not": { "required": ["threads"] } },
             "capacity": {
@@ -1182,25 +1202,42 @@
   },
   "$defs": {
     "workerSize": { "type": "string", "pattern": "^0*[1-9][0-9]*(B|[KMGT](iB?)?)$" },
+    "workerBuild": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "root_dir": { "type": "string" },
+        "logsizelimit": { "$ref": "#/$defs/workerSize" },
+        "logidlelimit": { "type": "string" },
+        "timeout": { "type": "string" },
+        "kill_grace": { "type": "string" }
+      }
+    },
     "workerVm": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "memory": { "$ref": "#/$defs/workerSize" },
         "disk": { "$ref": "#/$defs/workerSize" },
-        "overhead": { "$ref": "#/$defs/workerSize" },
-        "swap": false,
-        "filesystem": false
+        "overhead": { "$ref": "#/$defs/workerSize" }
       }
     },
     "workerCache": {
       "type": "object",
       "properties": { "size": { "$ref": "#/$defs/workerSize" } }
     },
-    "workerYocto": {
-      "type": ["object", "null"],
+    "workerPackage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["formats"],
       "properties": {
-        "disk_reserve": { "$ref": "#/$defs/workerSize" },
-        "disk_reserve_bytes": false
+        "formats": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "enum": ["rpm", "deb", "arch", "apk"] }
+        },
+        "pesign": { "type": "boolean" }
       }
     },
     "nativeScratchQuantity": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },

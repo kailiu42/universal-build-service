@@ -19,9 +19,10 @@ pub(super) const RESULT: &str = "result.pb";
 pub(super) const NATIVE_RESULT: &str = "retired-native-result.pb";
 pub(super) const REJECT: &str = "rejected";
 pub(super) const DISCARD: &str = "discarded";
+pub(super) const QUARANTINE: &str = "quarantined";
 
 pub(super) fn terminal(root: &Path) -> Result<bool> {
-    for marker in [RESULT, NATIVE_RESULT, REJECT, DISCARD] {
+    for marker in [RESULT, NATIVE_RESULT, REJECT, DISCARD, QUARANTINE] {
         if root.join(marker).try_exists()? {
             return Ok(true);
         }

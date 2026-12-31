@@ -155,4 +155,4 @@ pub(crate) fn job_request<T>(body: T, cap: &CapabilityToken) -> Result<Request<T
 
 #[cfg(test)]
 #[path = "../tests/support/worker_tls.rs"]
-mod tests;
+pub(crate) mod tests;

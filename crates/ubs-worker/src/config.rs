@@ -1,5 +1,8 @@
 //! Worker YAML and startup validation.
 
+mod profiles;
+mod provider;
+
 use std::{
     borrow::Cow,
     env,
@@ -15,6 +18,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use rustix::fs::{Mode, OFlags};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serializer, de};
+use ubs_model::types::PackageFormat;
 use ubs_storage_client::worker::{RetryPolicy, TrustedOrigins, WorkerDataPlane};
 use url::Url;
 
@@ -22,6 +26,9 @@ use crate::{
     executor::{VmType, native, pesign},
     hostinfo,
 };
+pub(crate) use profiles::pinned_image;
+use profiles::{PackageSettings, Workloads};
+use provider::{PodmanSettings, Provider};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -33,8 +40,11 @@ pub(crate) struct WorkerConfig {
     pub(crate) build: Build,
     pub(crate) cache: Cache,
     pub(crate) capacity: Option<Capacity>,
-    pub(crate) kubernetes: Option<crate::kube::Kubernetes>,
-    pub(crate) yocto: Option<crate::yocto::Settings>,
+    provider: Provider,
+    workloads: Workloads,
+    #[serde(skip)]
+    #[schemars(skip)]
+    profiles: profiles::Resolved,
     #[serde(default)]
     pub(crate) telemetry: Telemetry,
 }
@@ -142,7 +152,6 @@ struct Retry {
 pub(crate) struct Build {
     /// Absolute path for disposable build roots.
     pub(crate) root_dir: PathBuf,
-    pub(crate) vm_type: VmType,
     /// Maximum logfile size.
     #[serde(default = "default_log_size", with = "size_text::bytes_u64")]
     #[schemars(schema_with = "size_text::bytes_u64_schema")]
@@ -156,10 +165,6 @@ pub(crate) struct Build {
     #[serde(default = "seconds::<30>", with = "duration_text")]
     #[schemars(with = "String")]
     pub(crate) kill_grace: Duration,
-    #[serde(default)]
-    pub(crate) vm: Vm,
-    /// Required for non-Yocto KVM workers; uses project-supplied boot inputs.
-    pub(crate) native_kvm: Option<NativeKvm>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -178,7 +183,7 @@ pub(crate) struct NativeKvm {
     #[serde(default = "default_native_filesystem_mib", with = "size_text::mib_u32")]
     #[schemars(schema_with = "size_text::mib_u32_schema")]
     pub(crate) filesystem: u32,
-    /// Guest system memory reserved in addition to `build.vm.overhead`.
+    /// Guest system memory reserved in addition to `provider.kvm.vm.overhead`.
     #[serde(
         default = "default_native_guest_reserved_mib",
         with = "size_text::mib_u32"
@@ -193,14 +198,6 @@ pub(crate) struct NativeKvm {
     #[serde(default = "default_native_root_overcommit_ratio")]
     #[schemars(range(min = 1, max = 4))]
     pub(crate) root_overcommit_ratio: u8,
-    /// Pause new builds at or above this percentage of host filesystem usage.
-    #[serde(default = "default_native_disk_high_percent")]
-    #[schemars(range(min = 2, max = 99))]
-    pub(crate) disk_high_percent: u8,
-    /// Resume new builds at or below this percentage; must be below `disk_high_percent`.
-    #[serde(default = "default_native_disk_low_percent")]
-    #[schemars(range(min = 1, max = 98))]
-    pub(crate) disk_low_percent: u8,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -282,14 +279,6 @@ const fn default_native_root_overcommit_ratio() -> u8 {
     1
 }
 
-const fn default_native_disk_high_percent() -> u8 {
-    85
-}
-
-const fn default_native_disk_low_percent() -> u8 {
-    75
-}
-
 impl Default for Retry {
     fn default() -> Self {
         let policy = RetryPolicy::default();
@@ -304,12 +293,16 @@ impl Default for Retry {
 
 impl Default for Vm {
     fn default() -> Self {
-        Self {
-            memory: 2048,
-            disk: 16 * 1024,
-            overhead: 512,
-        }
+        Self::DEFAULT
     }
+}
+
+impl Vm {
+    const DEFAULT: Self = Self {
+        memory: 2048,
+        disk: 16 * 1024,
+        overhead: 512,
+    };
 }
 
 impl Default for Telemetry {
@@ -328,7 +321,56 @@ impl WorkerConfig {
         let mut config = Self::parse(&text)?;
         config.worker.resolve()?;
         config.validate()?;
+        config.profiles = config.workloads.resolve(&config.provider)?;
+        if let Some(kube) = config.kubernetes() {
+            kube.validate(&config.storage.trusted_origins)?;
+        }
         Ok(config)
+    }
+
+    pub(crate) fn vm_type(&self) -> VmType {
+        self.provider.vm_type()
+    }
+
+    pub(crate) fn vm(&self) -> &Vm {
+        self.provider.vm()
+    }
+
+    pub(crate) fn native_kvm(&self) -> Option<&NativeKvm> {
+        self.package()?;
+        self.provider.budget()
+    }
+
+    pub(crate) fn podman(&self) -> Option<&PodmanSettings> {
+        self.provider.podman()
+    }
+
+    pub(crate) fn kubernetes(&self) -> Option<&crate::kube::Kubernetes> {
+        self.profiles.kubernetes.as_ref()
+    }
+
+    pub(crate) fn yocto(&self) -> Option<&crate::yocto::Settings> {
+        self.profiles.yocto.as_ref().map(|(settings, _)| settings)
+    }
+
+    pub(crate) fn disk_watermarks(&self) -> (u8, u8) {
+        self.provider.disk_watermarks()
+    }
+
+    pub(crate) fn package(&self) -> Option<&PackageSettings> {
+        self.workloads.package.as_ref()
+    }
+
+    pub(crate) fn admits_package(&self, format: PackageFormat) -> bool {
+        self.package().is_some_and(|package| package.admits(format))
+    }
+
+    pub(crate) fn package_profile_digest(&self) -> Option<[u8; 32]> {
+        self.profiles.package_digest
+    }
+
+    pub(crate) fn yocto_profile_digest(&self) -> Option<[u8; 32]> {
+        self.profiles.yocto.as_ref().map(|(_, digest)| *digest)
     }
 
     fn parse(text: &str) -> Result<Self> {
@@ -368,16 +410,20 @@ impl WorkerConfig {
                 ),
                 serde_saphyr::Error::SerdeUnknownField {
                     field, expected, ..
-                } if field == "obs_build" && expected.contains(&"vm_type") => Cow::Borrowed(
-                    "build.obs_build was removed; remove it and configure build.native_kvm or kubernetes.native for package builds",
-                ),
+                } if matches!(field.as_str(), "obs_build" | "vm_type" | "native_kvm" | "vm")
+                    && expected.contains(&"root_dir") =>
+                {
+                    Cow::Owned(format!(
+                        "build.{field} was removed; configure provider and workloads instead"
+                    ))
+                }
                 serde_saphyr::Error::SerdeUnknownField {
                     field, expected, ..
                 } if matches!(field.as_str(), "swap" | "filesystem")
                     && expected.contains(&"overhead") =>
                 {
                     Cow::Owned(format!(
-                        "build.vm.{field} was removed; delete this setting (native builds do not use a swap result device)"
+                        "provider.kvm.vm.{field} was removed; delete this setting (native builds do not use a swap result device)"
                     ))
                 }
                 serde_saphyr::Error::SerdeUnknownField {
@@ -387,14 +433,16 @@ impl WorkerConfig {
                 ),
                 serde_saphyr::Error::SerdeUnknownField {
                     field, expected, ..
-                } if field == "runtime_class" && expected.contains(&"storage_hostname") => {
+                } if matches!(field.as_str(), "kubernetes" | "yocto")
+                    && expected.contains(&"gateway") =>
+                {
                     Cow::Borrowed(
-                        "kubernetes.runtime_class was removed; select the runtime in kubernetes.native.runtime",
+                        "top-level kubernetes and yocto settings were removed; configure provider and workloads instead",
                     )
                 }
                 serde_saphyr::Error::SerdeMissingField {
-                    field: "native", ..
-                } => Cow::Borrowed("Kubernetes package workers require kubernetes.native"),
+                    field: "volume", ..
+                } => Cow::Borrowed("Kubernetes workers require provider.kubernetes.volume"),
                 serde_saphyr::Error::SerdeUnknownField {
                     field, expected, ..
                 } if expected.contains(&"input")
@@ -413,7 +461,7 @@ impl WorkerConfig {
                     ) =>
                 {
                     Cow::Owned(format!(
-                        "build.native_kvm.{field} was removed; remove it and provide kernel-obs-build in the project's frozen VM-install inputs"
+                        "provider.kvm.budget.{field} was removed; remove it and provide kernel-obs-build in the project's frozen VM-install inputs"
                     ))
                 }
                 _ => Cow::Borrowed("check field names, value types, and required settings"),
@@ -482,20 +530,8 @@ impl WorkerConfig {
                 .any(|label| label == ubs_proto::YOCTO_CAPABILITY),
             "worker.capabilities must not override the probed yocto capability"
         );
-        if let Some(yocto) = &self.yocto {
-            ensure!(
-                matches!(self.build.vm_type, VmType::Podman | VmType::Kvm)
-                    && self.kubernetes.is_none()
-                    && self.build.native_kvm.is_none(),
-                "yocto requires a dedicated KVM or rootless Podman worker"
-            );
-            yocto.validate(self.build.vm_type)?;
-        } else {
-            ensure!(
-                self.build.vm_type != VmType::Podman,
-                "build.vm_type: podman is only supported for Yocto; use native KVM or Kubernetes for package builds"
-            );
-        }
+        self.provider.validate()?;
+        self.workloads.validate(self.vm_type())?;
         if let Some(capacity) = &self.capacity {
             ensure!(
                 capacity.cpu_millis != Some(0),
@@ -540,20 +576,10 @@ impl WorkerConfig {
             self.storage.retry.initial_backoff <= self.storage.retry.max_backoff,
             "storage.retry.initial_backoff must not exceed max_backoff"
         );
-        if self.build.vm_type == VmType::Kvm && self.yocto.is_none() {
-            ensure!(
-                self.build.native_kvm.is_some(),
-                "KVM package workers require build.native_kvm (use {{}} for defaults)"
-            );
-        }
-        if let Some(native) = &self.build.native_kvm {
-            ensure!(
-                self.build.vm_type == VmType::Kvm,
-                "build.native_kvm requires build.vm_type: kvm"
-            );
+        if let Some(native) = self.native_kvm() {
             ensure!(
                 native.filesystem > 1 && native.max_output_files > 0,
-                "invalid build.native_kvm storage, memory or file budget"
+                "invalid provider.kvm.budget storage, memory or file budget"
             );
             ensure!(
                 native::fs_allowance(native, self.build.logsizelimit).is_some(),
@@ -561,13 +587,7 @@ impl WorkerConfig {
             );
             ensure!(
                 (1..=4).contains(&native.root_overcommit_ratio),
-                "build.native_kvm.root_overcommit_ratio must be between 1 and 4"
-            );
-            ensure!(
-                native.disk_low_percent > 0
-                    && native.disk_low_percent < native.disk_high_percent
-                    && native.disk_high_percent < 100,
-                "build.native_kvm requires 0 < disk_low_percent < disk_high_percent < 100"
+                "provider.kvm.budget.root_overcommit_ratio must be between 1 and 4"
             );
         }
         let gateway_path = validate_https("gateway.url", &self.gateway.url)?;
@@ -577,25 +597,19 @@ impl WorkerConfig {
         );
         validate_https("oidc.issuer", &self.oidc.issuer)?;
         self.storage.trusted()?;
-        match (&self.kubernetes, self.build.vm_type) {
-            (Some(kube), VmType::Kube) => {
-                ensure!(
-                    self.storage.client_identity_file.is_none(),
-                    "Kubernetes workers cannot use storage.client_identity_file"
-                );
-                ensure!(
-                    self.capacity
-                        .as_ref()
-                        .is_some_and(|capacity| capacity.cpu_millis.is_some()
-                            && capacity.memory.is_some()
-                            && capacity.disk.is_some()),
-                    "Kubernetes requires explicit CPU, memory and disk capacity"
-                );
-                kube.validate(&self.storage.trusted_origins)?;
-            }
-            (None, VmType::Kube) => bail!("Kubernetes workers require a kubernetes section"),
-            (Some(_), _) => bail!("the kubernetes section requires build.vm_type: kube"),
-            (None, _) => {}
+        if self.vm_type() == VmType::Kube {
+            ensure!(
+                self.storage.client_identity_file.is_none(),
+                "Kubernetes workers cannot use storage.client_identity_file"
+            );
+            ensure!(
+                self.capacity
+                    .as_ref()
+                    .is_some_and(|capacity| capacity.cpu_millis.is_some()
+                        && capacity.memory.is_some()
+                        && capacity.disk.is_some()),
+                "Kubernetes requires explicit CPU, memory and disk capacity"
+            );
         }
         ensure!(
             self.gateway.cert_file.is_some() == self.gateway.key_file.is_some(),
@@ -747,6 +761,15 @@ fn absolute_path(field: &str, path: &Path) -> Result<()> {
         "{field} must be an absolute path without parent traversal"
     );
     Ok(())
+}
+
+// Omitted sections default to None; explicitly setting one requires a real value.
+fn optional_section<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 fn regular_file(field: &str, path: &Path) -> Result<Metadata> {
@@ -1048,9 +1071,34 @@ worker: {id: worker-1, pool: default, hostarch: x86_64, shutdown_grace: '1m 250m
 gateway: {url: 'https://gateway.example'}
 oidc: {issuer: 'https://idp.example/realms/ubs', client_id: worker, client_secret_file: /secret}
 storage: {trusted_origins: ['https://storage.example']}
-build: {root_dir: /var/lib/ubs-worker/roots, vm_type: kvm, native_kvm: {}}
+build: {root_dir: /var/lib/ubs-worker/roots}
+provider: {kind: kvm, kvm: {vm: {}, budget: {}}}
+workloads: {package: {formats: [rpm], profile: /package.yaml}}
 cache: {dir: /var/cache/ubs-worker}
 "#;
+
+    fn load_test_config(dir: &Path, yaml: &str) -> Result<WorkerConfig> {
+        let secret = dir.join("secret");
+        fs::write(&secret, b"test-secret")?;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+        let path = dir.join("worker.yaml");
+        fs::write(
+            &path,
+            yaml.replace(
+                "client_secret_file: /secret",
+                &format!("client_secret_file: {}", secret.display()),
+            )
+            .replace(
+                "/var/lib/ubs-worker/roots",
+                &dir.join("roots").display().to_string(),
+            )
+            .replace(
+                "/var/cache/ubs-worker",
+                &dir.join("cache").display().to_string(),
+            ),
+        )?;
+        WorkerConfig::load(&path)
+    }
 
     #[test]
     fn duration_units_and_schema_agree() -> Result<()> {
@@ -1116,14 +1164,11 @@ cache: {dir: /var/cache/ubs-worker}
         }
 
         let vm = |value: &str| {
-            WorkerConfig::parse(&YAML.replace(
-                "native_kvm: {}",
-                &format!("native_kvm: {{}}, vm: {{memory: {value}}}"),
-            ))
+            WorkerConfig::parse(&YAML.replace("vm: {}", &format!("vm: {{memory: {value}}}")))
         };
-        assert_eq!(vm("1024KiB")?.build.vm.memory, 1);
-        assert_eq!(vm("1048576B")?.build.vm.memory, 1);
-        assert_eq!(vm("4294967295MiB")?.build.vm.memory, u32::MAX);
+        assert_eq!(vm("1024KiB")?.vm().memory, 1);
+        assert_eq!(vm("1048576B")?.vm().memory, 1);
+        assert_eq!(vm("4294967295MiB")?.vm().memory, u32::MAX);
         for invalid in ["1B", "1025KiB", "4294967296MiB"] {
             assert!(vm(invalid).is_err(), "accepted {invalid}");
         }
@@ -1138,54 +1183,13 @@ cache: {dir: /var/cache/ubs-worker}
 
     #[test]
     fn size_properties_accept_strings_and_publish_migrated_defaults() -> Result<()> {
-        let kube = r#"
-kubernetes:
-  namespace: ubs-build-native
-  owner: worker-1
-  image: registry.example/worker
-  storage_ip: 192.0.2.1
-  storage_hostname: storage.example
-  node_selector: {}
-  native:
-    {runtime: kata, profile_digest: test, node_name: node, node_uid: uid, broker_url: 'https://example',
-     ca: /ca, identity: /identity, cpu_request_millis: 1, cpu_limit_millis: 1,
-     memory_bytes: 1, input_bytes: 1, output_bytes: 1, preflight_bytes: 1, geometry: {}}
-"#;
-        let yocto = r#"
-yocto:
-  workspace_dir: /workspaces
-  cache_dir: /cache
-  cachestore_url: https://cache.example
-  trusted_origins: ['https://source.example']
-  executors: {}
-"#;
+        let kube = format!("{KUBE_PROVIDER}    SIZE\n");
         let schema = serde_json::to_value(schemars::schema_for!(WorkerConfig))?;
         let defs = &schema["$defs"];
         let cases = [
-            (
-                "Vm",
-                "memory",
-                "2GiB",
-                "",
-                "native_kvm: {}",
-                "native_kvm: {}, vm: {SIZE}",
-            ),
-            (
-                "Vm",
-                "disk",
-                "16GiB",
-                "",
-                "native_kvm: {}",
-                "native_kvm: {}, vm: {SIZE}",
-            ),
-            (
-                "Vm",
-                "overhead",
-                "512MiB",
-                "",
-                "native_kvm: {}",
-                "native_kvm: {}, vm: {SIZE}",
-            ),
+            ("Vm", "memory", "2GiB", "", "vm: {}", "vm: {SIZE}"),
+            ("Vm", "disk", "16GiB", "", "vm: {}", "vm: {SIZE}"),
+            ("Vm", "overhead", "512MiB", "", "vm: {}", "vm: {SIZE}"),
             ("Capacity", "memory", "", "\ncapacity: {SIZE}\n", "", ""),
             ("Capacity", "disk", "", "\ncapacity: {SIZE}\n", "", ""),
             (
@@ -1193,32 +1197,32 @@ yocto:
                 "input",
                 "4GiB",
                 "",
-                "native_kvm: {}",
-                "native_kvm: {SIZE}",
+                "budget: {}",
+                "budget: {SIZE}",
             ),
             (
                 "NativeKvm",
                 "output",
                 "2GiB",
                 "",
-                "native_kvm: {}",
-                "native_kvm: {SIZE}",
+                "budget: {}",
+                "budget: {SIZE}",
             ),
             (
                 "NativeKvm",
                 "filesystem",
                 "1GiB",
                 "",
-                "native_kvm: {}",
-                "native_kvm: {SIZE}",
+                "budget: {}",
+                "budget: {SIZE}",
             ),
             (
                 "NativeKvm",
                 "guest_reserved",
                 "512MiB",
                 "",
-                "native_kvm: {}",
-                "native_kvm: {SIZE}",
+                "budget: {}",
+                "budget: {SIZE}",
             ),
             (
                 "Build",
@@ -1230,20 +1234,12 @@ yocto:
             ),
             ("Cache", "size", "20GiB", "", "cache: {", "cache: {SIZE, "),
             (
-                "Kubernetes",
+                "KubernetesSettings",
                 "disk_overhead",
                 "4GiB",
-                kube,
-                "  node_selector:",
-                "  SIZE\n  node_selector:",
-            ),
-            (
-                "Settings",
-                "disk_reserve",
-                "8GiB",
-                yocto,
-                "  workspace_dir:",
-                "  SIZE\n  workspace_dir:",
+                "",
+                KVM_PROVIDER,
+                kube.as_str(),
             ),
         ];
         for (section, key, default, extra, from, to) in cases {
@@ -1277,8 +1273,7 @@ yocto:
             );
 
             let old_unit = match section {
-                "NativeKvm" | "Kubernetes" => "mib",
-                "Settings" => "bytes",
+                "NativeKvm" | "KubernetesSettings" => "mib",
                 _ => continue,
             };
             let old_key = format!("{key}_{old_unit}");
@@ -1312,12 +1307,12 @@ yocto:
         for unsupported in ["chroot", "lxc", "qemu", "RECOGNIZABLE_SECRET"] {
             fs::write(
                 &path,
-                YAML.replace("vm_type: kvm", &format!("vm_type: {unsupported}")),
+                YAML.replace("kind: kvm", &format!("kind: {unsupported}")),
             )?;
             let error = format!("{:#}", WorkerConfig::load(&path).unwrap_err());
-            assert!(error.contains("at line 6, column "), "{error}");
+            assert!(error.contains("at line 7, column "), "{error}");
             assert!(
-                error.contains("expected one of: kvm, podman, kube"),
+                error.contains("expected one of: kvm, podman, kubernetes"),
                 "{error}"
             );
             assert!(!error.contains(unsupported), "{error}");
@@ -1325,11 +1320,11 @@ yocto:
 
         let aliased = YAML
             .replace("pool: default", "pool: &backend chroot")
-            .replace("vm_type: kvm", "vm_type: *backend");
+            .replace("kind: kvm", "kind: *backend");
         fs::write(&path, aliased)?;
         let error = format!("{:#}", WorkerConfig::load(&path).unwrap_err());
         assert!(
-            error.contains("expected one of: kvm, podman, kube"),
+            error.contains("expected one of: kvm, podman, kubernetes"),
             "{error}"
         );
         assert!(!error.contains("chroot"), "{error}");
@@ -1337,83 +1332,172 @@ yocto:
     }
 
     #[test]
-    fn package_workers_cannot_fall_back_to_legacy_backends() -> Result<()> {
-        let kvm = WorkerConfig::parse(&YAML.replace(", native_kvm: {}", ""))?;
-        assert!(
-            kvm.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("require build.native_kvm")
-        );
-        let podman =
-            WorkerConfig::parse(&YAML.replace("vm_type: kvm, native_kvm: {}", "vm_type: podman"))?;
-        assert!(
-            podman
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("only supported for Yocto")
-        );
+    fn provider_requires_exactly_one_matching_section() -> Result<()> {
+        for invalid in [
+            "provider: {kind: kvm}",
+            "provider: {kind: podman, kvm: {vm: {}, budget: {}}}",
+            "provider: {kind: kvm, kvm: {vm: {}, budget: {}}, podman: {quota_root: /quota, userns_size: 65536}}",
+        ] {
+            let config = WorkerConfig::parse(&YAML.replace(KVM_PROVIDER, invalid))?;
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exactly one settings section"),
+                "{invalid}"
+            );
+        }
+        for invalid in [
+            "provider: {kind: kvm, kvm: {vm: {}}}",
+            "provider: {kind: kvm, kvm: {vm: {}, budget: {}}, podman: null}",
+        ] {
+            assert!(WorkerConfig::parse(&YAML.replace(KVM_PROVIDER, invalid)).is_err());
+        }
+        Ok(())
+    }
+
+    const KVM_PROVIDER: &str = "provider: {kind: kvm, kvm: {vm: {}, budget: {}}}";
+    const PODMAN_PROVIDER: &str =
+        "provider: {kind: podman, podman: {quota_root: /quota, userns_size: 65536}}";
+    const KUBE_PROVIDER: &str = r#"provider:
+  kind: kubernetes
+  kubernetes:
+    mode: userns
+    namespace: ubs-scratch-builds
+    owner: worker-1
+    apparmor_profile: ubs-pod-build
+    storage_ip: 192.0.2.1
+    storage_hostname: storage.example
+    node_selector: {ubs.io.node-restriction.kubernetes.io/build: 'true'}
+    volume:
+      {profile_digest: test, node_name: node, node_uid: uid, broker_url: 'https://example',
+       ca: /ca, identity: /identity, cpu_request_millis: 1, cpu_limit_millis: 1,
+       memory_bytes: 1, input_bytes: 1, output_bytes: 1, preflight_bytes: 1, geometry: {}}
+"#;
+
+    #[test]
+    fn kube_limits_runtime_class_to_kata_and_rejects_legacy_fields() -> Result<()> {
+        let yaml = YAML.replace(KVM_PROVIDER, KUBE_PROVIDER);
+        for (mode, runtime) in [
+            ("userns", "    runtime_class: ubs-scratch-userns"),
+            ("kata", ""),
+            ("kata", "    runtime_class: ubs-scratch-userns"),
+        ] {
+            let edited = yaml.replace("    mode: userns", &format!("    mode: {mode}\n{runtime}"));
+            let error = WorkerConfig::parse(&edited)?.validate().unwrap_err();
+            assert!(error.to_string().contains("runtime_class"), "{error}");
+        }
+        for (from, field) in [
+            ("    mode: userns", "    image: registry.example/worker"),
+            (
+                "      {profile_digest:",
+                "      {runtime: ubs-scratch-userns, profile_digest:",
+            ),
+        ] {
+            let replacement = if field.contains('{') {
+                field.to_owned()
+            } else {
+                format!("{from}\n{field}")
+            };
+            assert!(WorkerConfig::parse(&yaml.replace(from, &replacement)).is_err());
+        }
         Ok(())
     }
 
     #[test]
-    fn kubernetes_requires_native_settings() {
-        let yaml = format!(
-            r#"{}
-kubernetes:
-  namespace: ubs-build-native
-  owner: worker-1
-  image: registry.example/worker@sha256:{:0>64}
-  storage_ip: 192.0.2.1
-  storage_hostname: storage.example
-  node_selector: {{}}
-"#,
-            YAML.replace("vm_type: kvm, native_kvm: {}", "vm_type: kube"),
-            "a",
-        );
-        let error = WorkerConfig::parse(&yaml).unwrap_err().to_string();
-        assert!(error.contains("require kubernetes.native"), "{error}");
-        let error = WorkerConfig::parse(&format!("{yaml}  runtime_class: RECOGNIZABLE_VALUE"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("kubernetes.native.runtime"), "{error}");
-        assert!(!error.contains("RECOGNIZABLE_VALUE"), "{error}");
+    fn yocto_loads_profiles_without_enabling_package_execution() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (provider, image) in [
+            (KVM_PROVIDER, "manifest: /var/lib/ubs-yocto/scarthgap.json"),
+            (PODMAN_PROVIDER, "image: localhost/ubs-yocto-scarthgap"),
+        ] {
+            let profile = dir.path().join(if provider == KVM_PROVIDER {
+                "kvm.yaml"
+            } else {
+                "podman.yaml"
+            });
+            fs::write(
+                &profile,
+                format!(
+                    "version: 1\ncachestore_url: https://cache.example\n\
+                     trusted_origins: ['https://source.example']\nexecutors:\n  \
+                     scarthgap:\n    digest: sha256:{}\n    {image}\n",
+                    "a".repeat(64),
+                ),
+            )?;
+            fs::set_permissions(&profile, fs::Permissions::from_mode(0o444))?;
+            let workload = format!(
+                "workloads: {{yocto: {{profile: {}, workspace_dir: /var/lib/ubs-yocto/workspaces, \
+                 cache_dir: /var/lib/ubs-yocto/cache}}}}",
+                profile.display(),
+            );
+            let yaml = YAML.replace(KVM_PROVIDER, provider).replace(
+                "workloads: {package: {formats: [rpm], profile: /package.yaml}}",
+                &workload,
+            );
+            let config = load_test_config(dir.path(), &yaml)?;
+            assert!(config.yocto().is_some());
+            assert!(config.yocto_profile_digest().is_some());
+            assert!(config.package_profile_digest().is_none());
+            assert!(config.native_kvm().is_none());
+        }
+        Ok(())
     }
 
     #[test]
-    fn dedicated_yocto_workers_do_not_require_native_kvm() -> Result<()> {
+    fn package_settings_load_read_only_profiles_through_configmap_symlinks() -> Result<()> {
+        use sha2::{Digest as _, Sha256};
+        use std::os::unix::fs::symlink;
+
         let dir = tempfile::tempdir()?;
-        let secret = dir.path().join("secret");
-        fs::write(&secret, b"test-secret")?;
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
-        for (backend, image) in [
-            ("kvm", "manifest: /var/lib/ubs-yocto/scarthgap.json"),
-            ("podman", "image: localhost/ubs-yocto-scarthgap"),
-        ] {
-            let yaml = format!(
-                r#"{}
-yocto:
-  workspace_dir: /var/lib/ubs-yocto/workspaces
-  cache_dir: /var/lib/ubs-yocto/cache
-  cachestore_url: https://cache.example
-  trusted_origins: ['https://source.example']
-  executors:
-    scarthgap:
-      digest: sha256:{:0>64}
-      {image}
-"#,
-                YAML.replace(
-                    "vm_type: kvm, native_kvm: {}",
-                    &format!("vm_type: {backend}")
-                ),
-                "a",
-            );
-            let mut config = WorkerConfig::parse(&yaml)?;
-            config.oidc.client_secret_file = secret.clone();
-            config.build.root_dir = dir.path().join("roots");
-            config.cache.dir = dir.path().join("cache");
-            config.validate()?;
+        let data = dir.path().join("data");
+        fs::create_dir(&data)?;
+        let profile = data.join("package.yaml");
+        let contents = b"version: 1\nrpm: {boot: project}\ndeb: {boot: project}\n";
+        fs::write(&profile, contents)?;
+        symlink("data", dir.path().join("..data"))?;
+        let link = dir.path().join("package.yaml");
+        symlink("..data/package.yaml", &link)?;
+        let yaml = YAML.replace(
+            "formats: [rpm], profile: /package.yaml",
+            &format!(
+                "formats: [rpm, deb], pesign: true, profile: {}",
+                link.display()
+            ),
+        );
+        let error = load_test_config(dir.path(), &yaml).unwrap_err();
+        assert!(
+            error.to_string().contains("read-only regular file"),
+            "{error:#}"
+        );
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o444))?;
+        let config = load_test_config(dir.path(), &yaml)?;
+        assert_eq!(
+            config.package_profile_digest(),
+            Some(Sha256::digest(contents).into())
+        );
+        assert!(config.package().is_some_and(PackageSettings::pesign));
+        assert!(config.admits_package(PackageFormat::Rpm));
+        assert!(config.admits_package(PackageFormat::Deb));
+        assert!(!config.admits_package(PackageFormat::Apk));
+        assert_eq!(config.disk_watermarks(), (75, 85));
+
+        let conflicting = yaml.replace(
+            "workloads: {package:",
+            "workloads: {yocto: {profile: /yocto.yaml, workspace_dir: /workspace, cache_dir: /cache}, package:",
+        );
+        let error = load_test_config(dir.path(), &conflicting).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("exactly one of package or yocto"),
+            "{error:#}"
+        );
+
+        for formats in ["[]", "[rpm, rpm]", "[deb]"] {
+            let invalid = yaml.replace("[rpm, deb]", formats);
+            assert!(load_test_config(dir.path(), &invalid).is_err(), "{formats}");
         }
         Ok(())
     }
@@ -1432,16 +1516,6 @@ yocto:
             Ok(config)
         };
 
-        // Non-KVM with native_kvm is rejected.
-        let non_kvm = YAML.replace("vm_type: kvm", "vm_type: kube");
-        assert!(
-            prepare(&non_kvm)?
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("build.vm_type: kvm")
-        );
-
         // Invalid budgets and disk pressure settings are rejected.
         for bad in [
             "filesystem: 1MiB",
@@ -1449,13 +1523,18 @@ yocto:
             "max_output_files: 4294967295",
             "root_overcommit_ratio: 0",
             "root_overcommit_ratio: 5",
+        ] {
+            let yaml = YAML.replace("budget: {}", &format!("budget: {{{bad}}}"));
+            assert!(prepare(&yaml)?.validate().is_err(), "accepted {bad}");
+        }
+        for bad in [
             "disk_low_percent: 0",
             "disk_high_percent: 0, disk_low_percent: 1",
             "disk_high_percent: 100",
             "disk_high_percent: 75",
             "disk_high_percent: 74",
         ] {
-            let yaml = YAML.replace("native_kvm: {}", &format!("native_kvm: {{{bad}}}"));
+            let yaml = YAML.replace("kind: kvm", &format!("kind: kvm, {bad}"));
             assert!(prepare(&yaml)?.validate().is_err(), "accepted {bad}");
         }
 
@@ -1464,14 +1543,13 @@ yocto:
         let max_files = 16u32;
         let fs_mib = 10u32;
         let exact_log = u64::from(fs_mib) * mib - (u64::from(max_files) * 4096 + 2 * mib) - mib;
-        let base_yaml = YAML.replace(
-            "native_kvm: {}",
-            &format!(
-                "logsizelimit: {exact_log}B, native_kvm: {{\
-                 root_overcommit_ratio: 4, disk_low_percent: 98, disk_high_percent: 99, \
-                 filesystem: {fs_mib}MiB, max_output_files: {max_files}}}"
-            ),
-        );
+        let base_yaml = YAML
+            .replace("build: {", &format!("build: {{logsizelimit: {exact_log}B, "))
+            .replace("kind: kvm", "kind: kvm, disk_low_percent: 98, disk_high_percent: 99")
+            .replace(
+                "budget: {}",
+                &format!("budget: {{root_overcommit_ratio: 4, filesystem: {fs_mib}MiB, max_output_files: {max_files}}}"),
+            );
         prepare(&base_yaml)?.validate()?;
 
         // One byte more log leaves 1 MiB - 1 B, which must fail.
@@ -1499,14 +1577,14 @@ yocto:
                 "build.obs_build",
             ),
             (
-                "build: {",
-                "build: {vm: {swap: RECOGNIZABLE_VALUE}, ",
-                "build.vm.swap",
+                "vm: {}",
+                "vm: {swap: RECOGNIZABLE_VALUE}",
+                "provider.kvm.vm.swap",
             ),
             (
-                "build: {",
-                "build: {vm: {filesystem: RECOGNIZABLE_VALUE}, ",
-                "build.vm.filesystem",
+                "vm: {}",
+                "vm: {filesystem: RECOGNIZABLE_VALUE}",
+                "provider.kvm.vm.filesystem",
             ),
             (
                 "worker: {",
@@ -1533,12 +1611,12 @@ yocto:
             "public_key_file",
         ] {
             let yaml = YAML.replace(
-                "native_kvm: {}",
-                &format!("native_kvm: {{{field}: RECOGNIZABLE_VALUE}}"),
+                "budget: {}",
+                &format!("budget: {{{field}: RECOGNIZABLE_VALUE}}"),
             );
             let error = WorkerConfig::parse(&yaml).unwrap_err().to_string();
             assert!(
-                error.contains(&format!("build.native_kvm.{field} was removed"))
+                error.contains(&format!("provider.kvm.budget.{field} was removed"))
                     && error.contains("frozen VM-install inputs"),
                 "{field}: {error}"
             );

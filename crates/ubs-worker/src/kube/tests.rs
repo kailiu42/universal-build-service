@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     io::{self, Write as _},
     net::{SocketAddr, UdpSocket},
-    os::unix::fs::OpenOptionsExt as _,
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -60,6 +60,10 @@ const SLOT: u32 = 2;
 const JOB_ID: u64 = 41;
 const ATTEMPT: u32 = 2;
 const FIRST_JOB: &str = "ubsb-29-2-0";
+const BUILD_IMAGE: &str = concat!(
+    "registry.example.invalid/worker@sha256:",
+    "1111111111111111111111111111111111111111111111111111111111111111"
+);
 const BUILDINFO: &[u8] = br#"<buildinfo project="home:test" repository="standard" package="demo">
     <arch>x86_64</arch><file>demo.spec</file><config>Type: spec</config>
     <check>0</check>
@@ -77,7 +81,7 @@ fn disk_overhead_preserves_the_signed_total_limit() -> Result<()> {
     let mut config = json!({
         "namespace": scratch::NAMESPACE,
         "owner": "controller",
-        "image": format!("registry.example.invalid/worker@sha256:{}", "1".repeat(64)),
+        "image": BUILD_IMAGE,
         "apparmor_profile": "ubs-pod-build",
         "storage_ip": "192.0.2.10",
         "storage_hostname": "storage.example.invalid",
@@ -109,7 +113,7 @@ async fn native_preflight_requires_reservation_and_erases_its_scratch() -> Resul
     let api = Api::start().await?;
     let root = tempfile::tempdir()?;
     let config = api.config(root.path())?;
-    let cfg = config.kubernetes.as_ref().context("Kubernetes settings")?;
+    let cfg = config.kubernetes().context("Kubernetes settings")?;
     let controller = api.controller(cfg, root.path()).await?;
     timeout(Duration::from_secs(3), controller.preflight()).await??;
     let state = api.state.lock().expect("fake API state");
@@ -126,8 +130,9 @@ async fn restart_preserves_matching_reservation_and_refuses_unrecorded_owned_job
     let api = Api::start().await?;
     let root = tempfile::tempdir()?;
     let config = api.config(root.path())?;
-    let cfg = config.kubernetes.as_ref().context("Kubernetes settings")?;
+    let cfg = config.kubernetes().context("Kubernetes settings")?;
     let initial = api.controller(cfg, root.path()).await?;
+    initial.bind_identity("worker", "pool", [7; 32])?;
     const ORPHAN: &str = "ubsb-29-2-1";
     const FOREIGN: &str = "ubsb-2a-1-0";
     let mut assignment = assignment();
@@ -144,6 +149,13 @@ async fn restart_preserves_matching_reservation_and_refuses_unrecorded_owned_job
     drop(initial);
 
     let restarted = api.controller(cfg, root.path()).await?;
+    assert!(
+        restarted
+            .bind_identity("different", "pool", [7; 32])
+            .is_err()
+    );
+    assert!(restarted.bind_identity("worker", "pool", [8; 32]).is_err());
+    restarted.bind_identity("worker", "pool", [7; 32])?;
     assert!(restarted.recover().await.is_err());
     {
         let mut state = api.state.lock().expect("fake API state");
@@ -192,8 +204,13 @@ async fn restart_preserves_matching_reservation_and_refuses_unrecorded_owned_job
 }
 
 pub(super) fn native_config() -> Value {
+    let mut native = scratch_volume_config();
+    native["runtime"] = json!(ubs_scratch::admission::USERNS_RUNTIME);
+    native
+}
+
+fn scratch_volume_config() -> Value {
     json!({
-        "runtime":"ubs-scratch-userns",
         "profile_digest":format!("sha256:{}", "0".repeat(64)),
         "node_name":"native-node",
         "node_uid":"80feef34-b19d-4f4a-a8f5-aa9e49485ea7",
@@ -275,7 +292,12 @@ fn job_spec() -> manifest::JobSpec<'static> {
 async fn existing_job_without_scratch_intent_is_not_replaced_or_run() -> Result<()> {
     let execution = ExecutionFixture::start(Scenario::FetchInfra).await?;
     execution.api.put(FIRST_JOB, "controller", "unrecorded-uid");
-    execution.report(JobOutcome::Badhost).await?;
+    assert!(matches!(
+        execution.execute().await?,
+        Completion::Quarantined
+    ));
+    assert!(execution.job.root.join(state::QUARANTINE).try_exists()?);
+    assert!(!execution.job.root.join(state::RESULT).try_exists()?);
     let cluster = execution.api.state.lock().expect("fake API state");
     assert!(cluster.jobs.contains_key(FIRST_JOB));
     assert!(cluster.scratch.is_none());
@@ -289,7 +311,7 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
     let api = Api::start().await?;
     let root = tempfile::tempdir()?;
     let config = api.config(root.path())?;
-    let configured = config.kubernetes.as_ref().context("Kubernetes settings")?;
+    let configured = config.kubernetes().context("Kubernetes settings")?;
     let controller = api.controller(configured, root.path()).await?;
     let mut intent = controller.cfg.native.plan(
         &controller.cfg,
@@ -328,7 +350,7 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
             controller.execute(&job, BUILDINFO, &events)
         )
         .await?,
-        Completion::Discard
+        Completion::Quarantined
     ));
     let slot::Event::Drain(drain) = event.try_recv()? else {
         bail!("incomplete Kubernetes cleanup did not request a host drain");
@@ -359,14 +381,19 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
         .await?;
     intent.job_uid = Some(uid(&object)?.to_owned());
     intent.save(&path)?;
+    cancel.send_replace(CancelMode::Badhost);
     assert!(matches!(
         timeout(
             Duration::from_secs(3),
             controller.execute(&job, BUILDINFO, &events)
         )
         .await?,
-        Completion::Discard
+        Completion::Quarantined
     ));
+    assert!(
+        state::read_optional(&path, state::RESULT)?.is_none(),
+        "Badhost report persisted before scratch retirement"
+    );
     assert!(
         api.state
             .lock()
@@ -383,6 +410,7 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
         );
         node.accept_revoke = true;
     }
+    cancel.send_replace(CancelMode::Discard);
     assert!(matches!(
         timeout(
             Duration::from_secs(3),
@@ -432,10 +460,9 @@ async fn first_release_quarantines_only_confirmed_geometry_mismatch() -> Result<
 async fn check_native_terminal(scenario: Scenario, drain_reason: Option<&str>) -> Result<()> {
     let api = Api::start().await?;
     let root = tempfile::tempdir()?;
-    let mut config = api.config(root.path())?;
-    config.worker.hostarch = "x86_64".into();
+    let config = api.config(root.path())?;
     let controller = api
-        .controller(config.kubernetes.as_ref().context("settings")?, root.path())
+        .controller(config.kubernetes().context("settings")?, root.path())
         .await?;
     let assignment = assignment();
     controller.initialize(SLOT, &assignment)?;
@@ -707,7 +734,7 @@ impl ExecutionFixture {
         api.state.lock().expect("fake API state").scenario = Some(scenario);
         let root = tempfile::tempdir()?;
         let config = api.config(root.path())?;
-        let cfg = config.kubernetes.as_ref().context("Kubernetes settings")?;
+        let cfg = config.kubernetes().context("Kubernetes settings")?;
         let controller = api.controller(cfg, root.path()).await?;
         let assignment = assignment();
         controller.initialize(SLOT, &assignment)?;
@@ -959,8 +986,17 @@ impl Api {
     }
 
     fn config(&self, root: &Path) -> Result<WorkerConfig> {
+        let profile = root.join("package-profile.yaml");
+        fs::write(
+            &profile,
+            format!(
+                "version: 1\nrpm: {{image: {BUILD_IMAGE}}}\ndeb: {{image: {BUILD_IMAGE}}}\n\
+                 arch: {{image: {BUILD_IMAGE}}}\napk: {{image: {BUILD_IMAGE}}}\n"
+            ),
+        )?;
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o444))?;
         let ca = self.account.path().join("ca.crt");
-        Ok(serde_json::from_value(json!({
+        let config = json!({
             "worker": {"id": "test-controller", "pool": "test", "hostarch": "x86_64"},
             "gateway": {"url": format!("https://{}", self.gateway), "ca_file": ca},
             "oidc": {
@@ -970,19 +1006,29 @@ impl Api {
                 "ca_file": ca
             },
             "storage": {"trusted_origins": ["https://storage.example.invalid"], "ca_file": ca},
-            "build": {"root_dir": root, "vm_type": "kube"},
+            "build": {"root_dir": root.join("roots")},
             "cache": {"dir": root.join("cache")},
-            "kubernetes": {
-                "namespace": scratch::NAMESPACE,
-                "owner": "controller",
-                "image": format!("registry.example.invalid/worker@sha256:{}", "1".repeat(64)),
-                "apparmor_profile": "ubs-pod-build",
-                "storage_ip": "192.0.2.10",
-                "storage_hostname": "storage.example.invalid",
-                "node_selector": {"ubs.io.node-restriction.kubernetes.io/build": "true"},
-                "native": native_config()
+            "capacity": {"cpu_millis": 1000, "memory": "1GiB", "disk": "16GiB"},
+            "provider": {
+                "kind": "kubernetes",
+                "kubernetes": {
+                    "mode": "userns",
+                    "namespace": scratch::NAMESPACE,
+                    "owner": "controller",
+                    "apparmor_profile": "ubs-pod-build",
+                    "storage_ip": "192.0.2.10",
+                    "storage_hostname": "storage.example.invalid",
+                    "node_selector": {"ubs.io.node-restriction.kubernetes.io/build": "true"},
+                    "volume": scratch_volume_config()
+                }
+            },
+            "workloads": {
+                "package": {"formats": ["rpm", "deb", "arch", "apk"], "profile": profile}
             }
-        }))?)
+        });
+        let path = root.join("worker.yaml");
+        fs::write(&path, serde_json::to_vec_pretty(&config)?)?;
+        WorkerConfig::load(&path)
     }
 
     async fn controller(&self, cfg: &Kubernetes, root: &Path) -> Result<Controller> {

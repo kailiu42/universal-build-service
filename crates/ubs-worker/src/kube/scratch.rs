@@ -33,9 +33,15 @@ const BLOCK: u64 = 4096;
 const MAX_RESPONSE: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct NativePod {
     pub(super) runtime: String,
+    #[serde(flatten)]
+    volume: NativeVolume,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeVolume {
     pub(super) profile_digest: String,
     pub(super) node_name: String,
     pub(super) node_uid: String,
@@ -51,6 +57,23 @@ pub(crate) struct NativePod {
     #[serde(deserialize_with = "geometry_map")]
     #[schemars(with = "BTreeMap<String, NativeGeometry>")]
     geometry: BTreeMap<u64, NativeGeometry>,
+}
+
+impl NativeVolume {
+    pub(crate) fn with_runtime(self, runtime: String) -> NativePod {
+        NativePod {
+            runtime,
+            volume: self,
+        }
+    }
+}
+
+impl std::ops::Deref for NativePod {
+    type Target = NativeVolume;
+
+    fn deref(&self) -> &Self::Target {
+        &self.volume
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -164,6 +187,10 @@ impl NativePod {
                 && charge.memory_bytes == self.memory_bytes
                 && self.geometry.contains_key(&charge.disk_bytes)
         })
+    }
+
+    pub(crate) fn disk_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.geometry.keys().copied()
     }
 
     pub(super) fn boot<'a>(&self, node: &'a Value) -> Result<&'a str> {
@@ -723,8 +750,7 @@ mod tests {
         for runtime in [USERNS_RUNTIME, KATA_RUNTIME] {
             let mut request: Reserve = serde_json::from_str(FIRST)?;
             request.runtime = runtime.to_owned();
-            let config = NativePod {
-                runtime: request.runtime.clone(),
+            let config = NativeVolume {
                 profile_digest: request.profile_digest.clone(),
                 node_name: "native-node".into(),
                 node_uid: request.node_uid.clone(),
@@ -746,7 +772,8 @@ mod tests {
                         journal_blocks: 16384,
                     },
                 )]),
-            };
+            }
+            .with_runtime(request.runtime.clone());
             let id: Id = "11111111111111111111111111111111".parse()?;
             let job_uid = expected_release.job_uid.clone();
             let pod_uid = &expected_release.pod_uid;

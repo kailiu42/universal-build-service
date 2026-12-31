@@ -29,11 +29,12 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
     let cpu = parse_cpuinfo(&worker.hostarch, &cpuinfo);
     let version = fs::read_to_string("/proc/version").context("reading /proc/version")?;
     let linux = parse_linux(&version);
-    let (memory, swap, disk) = match build.vm_type {
+    let vm = config.vm_type();
+    let (memory, swap, disk) = match vm {
         VmType::Kvm => (
-            u64::from(build.vm.memory) * MIB,
+            u64::from(config.vm().memory) * MIB,
             0,
-            u64::from(build.vm.disk) * MIB,
+            u64::from(config.vm().disk) * MIB,
         ),
         VmType::Podman => {
             let (memory, swap) = physical_memory()?;
@@ -58,7 +59,7 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
         worker_id: worker.id.clone(),
         pool: worker.pool.clone(),
         hostarch: worker.hostarch.clone(),
-        buildarch: if config.yocto.is_some() {
+        buildarch: if config.yocto().is_some() {
             build_arches(&worker.hostarch, cpu.nativeonly)?
         } else {
             vec![worker.hostarch.clone()]
@@ -72,7 +73,7 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
             disk,
             nativeonly: cpu.nativeonly,
         }),
-        sandbox: build.vm_type.as_str().to_owned(),
+        sandbox: vm.as_str().to_owned(),
         hostlabels: worker.hostlabels.clone(),
         linux,
         worker_version: component::VERSION.to_owned(),

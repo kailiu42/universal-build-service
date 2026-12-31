@@ -12,6 +12,7 @@ use x509_parser::pem::parse_x509_pem;
 use super::recipe::{MAX_RECIPE_BYTES, RecipeError};
 use crate::{
     cache::digest_eq,
+    config::WorkerConfig,
     inputs::PreparedSource,
     project_certificate::{ProjectCertificate, source_name_conflicts},
 };
@@ -105,6 +106,20 @@ impl Mode {
     pub(crate) fn is_followup(self) -> bool {
         self == Self::Followup
     }
+}
+
+/// A normal build needs the opt-in only if its recipe requests the first PESIGN
+/// stage. The native Start frame independently requires the guest feature.
+pub(crate) fn check_opt_in(
+    config: &WorkerConfig,
+    mode: Mode,
+    needs_certificate: bool,
+) -> Result<(), RecipeError> {
+    RecipeError::check(
+        !(mode.is_followup() || needs_certificate)
+            || config.package().is_some_and(|package| package.pesign()),
+        "PESIGN requires explicit opt-in in the worker Package profile",
+    )
 }
 
 /// Checks the private handoff manifest and returns the exact expected RPM filenames.
@@ -270,6 +285,32 @@ fn check_embedded_certificate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pesign_opt_in_does_not_block_an_ordinary_build() -> Result<()> {
+        let base = r#"
+worker: {id: worker, pool: test, hostarch: x86_64}
+gateway: {url: 'https://gateway.example'}
+oidc: {issuer: 'https://idp.example', client_id: test, client_secret_file: /unused}
+storage: {trusted_origins: ['https://storage.example']}
+build: {root_dir: /unused/build}
+provider: {kind: kvm, kvm: {vm: {}, budget: {}}}
+cache: {dir: /unused/cache}
+workloads:
+  package:
+    formats: [rpm]
+    profile: /unused/package.yaml
+"#;
+        let disabled: WorkerConfig = serde_saphyr::from_str(base)?;
+        check_opt_in(&disabled, Mode::Normal, false)?;
+        assert!(check_opt_in(&disabled, Mode::Normal, true).is_err());
+        assert!(check_opt_in(&disabled, Mode::Followup, false).is_err());
+
+        let enabled: WorkerConfig = serde_saphyr::from_str(&format!("{base}    pesign: true\n"))?;
+        check_opt_in(&enabled, Mode::Normal, true)?;
+        check_opt_in(&enabled, Mode::Followup, false)?;
+        Ok(())
+    }
 
     #[test]
     fn leap_filter_matches_bash_quoted_condition() -> Result<()> {

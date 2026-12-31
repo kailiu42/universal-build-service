@@ -197,6 +197,7 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
             guest_reserved_mib: 128,
             max_output_files: 4,
             cache_mib: 512,
+            pesign: false,
         },
     )
     .await?;
@@ -219,6 +220,14 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
                 .any(|c| c == "native-kvm-rpm-v1"),
         "worker did not negotiate the native RPM capability: {:?}",
         session.hello
+    );
+    assert!(
+        !session
+            .hello
+            .capabilities
+            .iter()
+            .any(|c| c == "pesign-followup-v1"),
+        "worker announced PESIGN without opting in"
     );
     session
         .welcome_revision(PROJECT_BOOT_PROTOCOL_REVISION)

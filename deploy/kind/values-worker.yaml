@@ -26,6 +26,11 @@ worker:
       issuer: https://id.ubs.localhost:8443/realms/ubs
     storage:
       trusted_origins: [https://storage.ubs.localhost:8443]
-    build:
-      vm_type: kvm
-      native_kvm: {}
+    provider:
+      kind: kvm
+      kvm:
+        vm: {}
+        budget: {}
+    workloads:
+      package:
+        formats: [rpm]

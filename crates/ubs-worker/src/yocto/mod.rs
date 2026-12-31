@@ -1,12 +1,10 @@
 //! Yocto job preparation and publication inputs, independent of obs-build.
 
 mod cache;
-mod kvm;
-mod podman;
 #[cfg(test)]
 mod real_tests;
 mod results;
-mod workspace;
+pub(crate) mod workspace;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -30,8 +28,8 @@ use ubs_model::types::{MultibuildName, ProjectName};
 use ubs_proto::{
     YOCTO_CAPABILITY,
     worker::v1::{
-        AssignJob, CancelMode, JobOutcome, RejectReason, ResourceGrant, ResourceTelemetry,
-        YoctoBuildOutput, YoctoExecution, YoctoRelease, YoctoTask,
+        AssignJob, CancelMode, JobOutcome, RejectReason, ResourceTelemetry, YoctoBuildOutput,
+        YoctoExecution, YoctoRelease, YoctoTask,
     },
     yocto::{YoctoTaskError, validate_task_for_session},
 };
@@ -44,15 +42,17 @@ use ubs_storage_client::{
 };
 use url::{Origin, Url};
 
+pub(crate) use crate::provider::kvm::MEMORY_OVERHEAD as KVM_MEMORY_OVERHEAD;
 use crate::{
-    cgroup::JobCgroup,
+    cgroup::SetupCleanupFailed,
     config::WorkerConfig,
     executor::{self, VmType},
+    provider::{
+        kvm::{Budget, Channels, Kvm, Mount, Run, RunResult, UnreapedProcess},
+        podman,
+    },
     slot::{DrainCause, Job, Progress, SstateCounts},
 };
-pub(crate) use kvm::MEMORY_OVERHEAD as KVM_MEMORY_OVERHEAD;
-use kvm::{Channels, Kvm};
-use podman::Podman;
 #[cfg(test)]
 pub(crate) use tests::{host as test_host, task as test_task};
 
@@ -61,13 +61,20 @@ const GC_PERIOD: Duration = Duration::from_secs(600);
 const PROGRESS_LINE_BYTES: usize = 4096;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub(crate) struct Settings {
     /// Dedicated local ext4/xfs directory on NVMe for disposable workspaces.
     pub(crate) workspace_dir: PathBuf,
     /// Trusted daemon-only cache directory, on the workspace filesystem.
     cache_dir: PathBuf,
+    pub(crate) disk_reserve: u64,
+    profile: Profile,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Profile {
+    version: u32,
     /// KVM only: path to the host's rootless virtiofs daemon.
     #[serde(default = "virtiofsd")]
     virtiofsd: PathBuf,
@@ -82,7 +89,7 @@ pub(crate) struct Settings {
     /// Minimum free workspace disk space, from 1 byte to `u64::MAX` bytes.
     #[serde(default = "disk_reserve", with = "crate::config::size_text::bytes_u64")]
     #[schemars(schema_with = "crate::config::size_text::bytes_u64_schema")]
-    pub(crate) disk_reserve: u64,
+    disk_reserve: u64,
     #[serde(default = "free_inodes")]
     min_free_inodes: u64,
     #[serde(default = "cache_age")]
@@ -123,7 +130,7 @@ fn cache_object_limit() -> u64 {
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
-enum Release {
+pub(crate) enum Release {
     Kirkstone,
     Scarthgap,
 }
@@ -134,6 +141,13 @@ impl Release {
             YoctoRelease::Kirkstone => Some(Self::Kirkstone),
             YoctoRelease::Scarthgap => Some(Self::Scarthgap),
             YoctoRelease::Unspecified => None,
+        }
+    }
+
+    fn wire(self) -> YoctoRelease {
+        match self {
+            Self::Kirkstone => YoctoRelease::Kirkstone,
+            Self::Scarthgap => YoctoRelease::Scarthgap,
         }
     }
 }
@@ -175,7 +189,22 @@ pub(crate) fn same_check_policy(old: &YoctoTask, new: &YoctoTask) -> bool {
 }
 
 impl Settings {
+    pub(crate) fn from_profile(
+        profile: Profile,
+        workspace_dir: PathBuf,
+        cache_dir: PathBuf,
+    ) -> Result<Self> {
+        ensure!(profile.version == 1, "unsupported Yocto profile version");
+        Ok(Self {
+            workspace_dir,
+            cache_dir,
+            disk_reserve: profile.disk_reserve,
+            profile,
+        })
+    }
+
     pub(crate) fn validate(&self, vm: VmType) -> Result<()> {
+        let profile = &self.profile;
         for path in [&self.workspace_dir, &self.cache_dir] {
             ensure!(
                 path.is_absolute()
@@ -197,14 +226,14 @@ impl Settings {
             "yocto workspace and cache must be disjoint"
         );
         ensure!(
-            !self.trusted_origins.is_empty(),
+            !profile.trusted_origins.is_empty(),
             "yocto.trusted_origins is empty"
         );
-        TrustedOrigins::new(self.trusted_origins.iter().map(String::as_str))?;
-        let _ = CacheClient::builder(&self.cachestore_url)?;
+        TrustedOrigins::new(profile.trusted_origins.iter().map(String::as_str))?;
+        let _ = CacheClient::builder(&profile.cachestore_url)?;
         ensure!(
-            !self.executors.is_empty()
-                && self
+            !profile.executors.is_empty()
+                && profile
                     .executors
                     .values()
                     .all(|image| valid_digest(&image.digest)),
@@ -212,20 +241,23 @@ impl Settings {
         );
         match vm {
             VmType::Podman => ensure!(
-                self.executors.values().all(|image| image.manifest.is_none()
-                    && image.image.as_ref().is_some_and(|reference| {
-                        !reference.is_empty()
-                            && !reference.starts_with('-')
-                            && !reference.contains('@')
-                            && !reference
-                                .chars()
-                                .any(|c| c.is_control() || c.is_whitespace())
-                    })),
+                profile
+                    .executors
+                    .values()
+                    .all(|image| image.manifest.is_none()
+                        && image.image.as_ref().is_some_and(|reference| {
+                            !reference.is_empty()
+                                && !reference.starts_with('-')
+                                && !reference.contains('@')
+                                && !reference
+                                    .chars()
+                                    .any(|c| c.is_control() || c.is_whitespace())
+                        })),
                 "Podman Yocto executors require local image references"
             ),
             VmType::Kvm => ensure!(
-                self.virtiofsd.is_absolute()
-                    && self.executors.values().all(|image| {
+                profile.virtiofsd.is_absolute()
+                    && profile.executors.values().all(|image| {
                         image.image.is_none()
                             && image.manifest.as_ref().is_some_and(|path| {
                                 path.is_absolute() && path.file_name().is_some()
@@ -236,12 +268,12 @@ impl Settings {
             VmType::Kube => anyhow::bail!("Kubernetes is not a Yocto executor backend"),
         }
         ensure!(
-            self.min_free_inodes > 0
-                && self.cache_retention_seconds > 0
-                && self.cache_max_bytes > 0
-                && (1..=86_400).contains(&self.writeback_seconds)
-                && self.unit_log_bytes > 0
-                && self.cache_object_bytes > 0,
+            profile.min_free_inodes > 0
+                && profile.cache_retention_seconds > 0
+                && profile.cache_max_bytes > 0
+                && (1..=86_400).contains(&profile.writeback_seconds)
+                && profile.unit_log_bytes > 0
+                && profile.cache_object_bytes > 0,
             "invalid Yocto workspace or cache limits"
         );
         Ok(())
@@ -256,19 +288,20 @@ impl Settings {
         CacheClient,
         reqwest::Client,
     )> {
-        let trust = TrustedOrigins::new(self.trusted_origins.iter().map(String::as_str))?;
+        let profile = &self.profile;
+        let trust = TrustedOrigins::new(profile.trusted_origins.iter().map(String::as_str))?;
         let plane = config.plane_with_origins(trust)?;
-        let origins = self
+        let origins = profile
             .trusted_origins
             .iter()
             .map(|origin| Url::parse(origin).map(|url| url.origin()))
             .collect::<Result<_, _>>()?;
-        let mut cache = CacheClient::builder(&self.cachestore_url)?;
+        let mut cache = CacheClient::builder(&profile.cachestore_url)?;
         let mut probe = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(CACHE_PROBE_TIMEOUT);
-        let pem = self
+        let pem = profile
             .cachestore_ca_file
             .as_ref()
             .map(fs::read)
@@ -279,71 +312,6 @@ impl Settings {
             probe = probe.tls_certs_only(reqwest::Certificate::from_pem_bundle(pem)?);
         }
         Ok((origins, plane, cache.build()?, probe.build()?))
-    }
-}
-
-struct Executor {
-    digest: String,
-    backend: Backend,
-}
-
-pub(crate) struct Mount {
-    pub source: PathBuf,
-    pub destination: PathBuf,
-    pub readonly: bool,
-}
-
-pub(crate) struct Run<'a> {
-    pub worker: &'a str,
-    pub slot: u32,
-    pub root: &'a Path,
-    pub workspace: &'a Path,
-    pub mounts: &'a [Mount],
-    pub request: &'a [u8],
-    pub grant: &'a ResourceGrant,
-    pub group: &'a JobCgroup,
-    pub build_timeout: Duration,
-    pub kill_grace: Duration,
-    pub reserve_bytes: u64,
-    pub reserve_inodes: u64,
-    pub log_limit: u64,
-}
-
-pub(crate) struct RunResult {
-    pub stdout: Vec<u8>,
-    pub outcome: JobOutcome,
-    pub telemetry: ResourceTelemetry,
-    pub cancelled: bool,
-    drain: Option<DrainCause>,
-}
-
-enum Backend {
-    Podman(Podman),
-    Kvm(Kvm),
-}
-
-impl Backend {
-    fn channels(&self) -> Result<Option<Channels>> {
-        match self {
-            Self::Podman(_) => Ok(None),
-            Self::Kvm(_) => Channels::bind().map(Some),
-        }
-    }
-
-    async fn run(
-        &self,
-        spec: Run<'_>,
-        channels: Option<&Channels>,
-        stop: tokio::sync::watch::Receiver<CancelMode>,
-    ) -> Result<RunResult> {
-        match self {
-            Self::Podman(backend) => backend.run(spec, stop).await,
-            Self::Kvm(backend) => {
-                backend
-                    .run(spec, channels.context("missing KVM channels")?, stop)
-                    .await
-            }
-        }
     }
 }
 
@@ -361,19 +329,24 @@ pub(crate) struct Host {
     plane: WorkerDataPlane,
     cache: CacheClient,
     layers: LayerCache,
-    executors: BTreeMap<Release, Executor>,
+    executors: BTreeMap<Release, Kvm>,
     workspaces: PathBuf,
     cache_dir: PathBuf,
     disk_reserve_bytes: u64,
     min_free_inodes: u64,
     _workspace_lock: File,
     _cache_lock: File,
-    _hooks: Option<tempfile::TempDir>,
     _gc: tokio_util::task::AbortOnDropHandle<()>,
 }
 
 impl Host {
     pub(crate) async fn open(settings: &Settings, config: &WorkerConfig) -> Result<Self> {
+        match config.vm_type() {
+            VmType::Kvm => {}
+            VmType::Podman => anyhow::bail!("{}", podman::UNAVAILABLE),
+            VmType::Kube => anyhow::bail!("Kubernetes is not a Yocto executor backend"),
+        }
+        let profile = &settings.profile;
         let (trust, plane, cache, probe) = settings.clients(config)?;
         let workspace_lock = private_dir(&settings.workspace_dir)?;
         let cache_lock = private_dir(&settings.cache_dir)?;
@@ -388,48 +361,23 @@ impl Host {
                 && !config.build.root_dir.starts_with(&settings.cache_dir),
             "yocto directories must not overlap build.root_dir"
         );
-        let hooks = if config.build.vm_type == VmType::Podman {
-            Podman::cleanup_worker(&config.worker.id, config.build.kill_grace).await?;
-            Some(tempfile::tempdir_in(&settings.cache_dir)?)
-        } else {
-            Kvm::probe(&settings.virtiofsd).await?;
-            None
-        };
+        Kvm::probe(&profile.virtiofsd).await?;
         let mut executors = BTreeMap::new();
-        for (&release, image) in &settings.executors {
-            let backend = if let Some(hooks) = &hooks {
-                Backend::Podman(
-                    Podman::preflight(
-                        image.image.as_deref().context("missing Yocto OCI image")?,
-                        &image.digest,
-                        hooks.path(),
-                    )
-                    .await?,
-                )
-            } else {
-                let manifest = image
-                    .manifest
-                    .clone()
-                    .context("missing KVM release manifest")?;
-                let digest = image.digest.clone();
-                let virtiofsd = settings.virtiofsd.clone();
-                Backend::Kvm(
-                    tokio::task::spawn_blocking(move || {
-                        Kvm::load(&manifest, &digest, release, virtiofsd)
-                    })
-                    .await??,
-                )
-            };
-            executors.insert(
-                release,
-                Executor {
-                    digest: image.digest.clone(),
-                    backend,
-                },
-            );
+        for (&release, image) in &profile.executors {
+            let manifest = image
+                .manifest
+                .clone()
+                .context("missing KVM release manifest")?;
+            let digest = image.digest.clone();
+            let virtiofsd = profile.virtiofsd.clone();
+            let executor = tokio::task::spawn_blocking(move || {
+                Kvm::load(&manifest, &digest, release, virtiofsd)
+            })
+            .await??;
+            executors.insert(release, executor);
         }
         let response = probe
-            .get(&settings.cachestore_url)
+            .get(&profile.cachestore_url)
             .send()
             .await
             .map_err(|error| error.without_url())
@@ -440,8 +388,8 @@ impl Host {
         );
         let layers = LayerCache::open(settings.cache_dir.join("layers")).await?;
         let collector = layers.clone();
-        let age = Duration::from_secs(settings.cache_retention_seconds);
-        let limit = settings.cache_max_bytes;
+        let age = Duration::from_secs(profile.cache_retention_seconds);
+        let limit = profile.cache_max_bytes;
         let gc_dir = settings.cache_dir.clone();
         let gc = tokio::spawn(async move {
             let mut ticks = time::interval(GC_PERIOD);
@@ -465,10 +413,9 @@ impl Host {
             workspaces: settings.workspace_dir.clone(),
             cache_dir: settings.cache_dir.clone(),
             disk_reserve_bytes: settings.disk_reserve,
-            min_free_inodes: settings.min_free_inodes,
+            min_free_inodes: profile.min_free_inodes,
             _workspace_lock: workspace_lock,
             _cache_lock: cache_lock,
-            _hooks: hooks,
             _gc: tokio_util::task::AbortOnDropHandle::new(gc),
         })
     }
@@ -506,11 +453,8 @@ impl Host {
             return Err(invalid);
         }
         let execution = task.execution.as_ref().ok_or(invalid)?;
-        let backend = self.executor(execution).ok_or(invalid)?;
-        if matches!(backend, Backend::Kvm(_)) {
-            kvm::Budget::from_grant(assignment.grant.as_ref().ok_or(invalid)?)
-                .map_err(|_| invalid)?;
-        }
+        self.executor(execution).ok_or(invalid)?;
+        Budget::from_grant(assignment.grant.as_ref().ok_or(invalid)?).map_err(|_| invalid)?;
         match workspace::check(
             &self.workspaces,
             charged_disk,
@@ -528,9 +472,15 @@ impl Host {
         Ok(())
     }
 
-    fn executor(&self, context: &YoctoExecution) -> Option<&Backend> {
+    pub(crate) fn verified_executors(&self) -> impl Iterator<Item = (YoctoRelease, &str)> + '_ {
+        self.executors
+            .iter()
+            .map(|(&release, executor)| (release.wire(), executor.digest()))
+    }
+
+    fn executor(&self, context: &YoctoExecution) -> Option<&Kvm> {
         let executor = self.executors.get(&Release::from_wire(context.release)?)?;
-        (executor.digest == context.executor_image).then_some(&executor.backend)
+        (executor.digest() == context.executor_image).then_some(executor)
     }
 
     async fn tree(
@@ -677,17 +627,15 @@ struct RelayConfig {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Endpoint {
-    Unix(&'static str),
-    Vsock(u32),
+struct Endpoint {
+    vsock: u32,
 }
 
 fn request(
     task: &YoctoTask,
     context: &YoctoExecution,
     jobs: u32,
-    ports: Option<[u32; 3]>,
+    [sstate, hashserv, prserv]: [u32; 3],
 ) -> Result<Vec<u8>> {
     let bitbake = context
         .bitbake
@@ -719,17 +667,10 @@ fn request(
         units: &task.units,
         check_disabled_units: &task.check_disabled_units,
         jobs,
-        cache: match ports {
-            Some([sstate, hashserv, prserv]) => RelayConfig {
-                sstate: Endpoint::Vsock(sstate),
-                hashserv: Endpoint::Vsock(hashserv),
-                prserv: Endpoint::Vsock(prserv),
-            },
-            None => RelayConfig {
-                sstate: Endpoint::Unix("sstate.sock"),
-                hashserv: Endpoint::Unix("hashserv.sock"),
-                prserv: Endpoint::Unix("prserv.sock"),
-            },
+        cache: RelayConfig {
+            sstate: Endpoint { vsock: sstate },
+            hashserv: Endpoint { vsock: hashserv },
+            prserv: Endpoint { vsock: prserv },
         },
     })?)
 }
@@ -740,6 +681,7 @@ pub(crate) struct Completion {
     pub(crate) files: BTreeMap<String, PathBuf>,
     pub(crate) telemetry: Option<ResourceTelemetry>,
     pub(crate) drain: Option<DrainCause>,
+    pub(crate) quarantined: bool,
 }
 
 impl Completion {
@@ -750,21 +692,32 @@ impl Completion {
             files: BTreeMap::new(),
             telemetry: None,
             drain: None,
+            quarantined: false,
+        }
+    }
+
+    fn quarantined(cause: DrainCause, telemetry: Option<ResourceTelemetry>) -> Self {
+        Self {
+            drain: Some(cause),
+            telemetry,
+            quarantined: true,
+            ..Self::failure(JobOutcome::Badhost)
         }
     }
 }
 
 fn backend_completion(finish: &mut RunResult, cleanup: Result<()>) -> Completion {
-    let mut completion = Completion {
-        telemetry: Some(std::mem::take(&mut finish.telemetry)),
-        drain: finish.drain.take(),
-        ..Completion::failure(finish.outcome)
-    };
-    if let Err(error) = cleanup {
-        completion.outcome = JobOutcome::Badhost;
-        completion.drain = Some(DrainCause::with_error("cgroup_cleanup", error));
+    let telemetry = Some(std::mem::take(&mut finish.telemetry));
+    match cleanup {
+        Ok(()) => Completion {
+            telemetry,
+            drain: finish.drain.take(),
+            ..Completion::failure(finish.outcome)
+        },
+        Err(error) => {
+            Completion::quarantined(DrainCause::with_error("cgroup_cleanup", error), telemetry)
+        }
     }
-    completion
 }
 
 pub(crate) async fn execute(job: &Job, task: &YoctoTask, progress: Option<Progress>) -> Completion {
@@ -784,14 +737,6 @@ struct ExecuteFailure {
     message: &'static str,
     cause: DrainCause,
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error("reaping Yocto VM processes")]
-struct UnreapedProcess;
-
-#[derive(Debug, thiserror::Error)]
-#[error("removing the Yocto container")]
-struct BackendCleanup;
 
 impl ExecuteFailure {
     fn with_error(
@@ -826,7 +771,8 @@ async fn execute_job(
         .as_ref()
         .ok_or("missing Yocto host configuration")?;
     let config = &runtime.config;
-    let settings = config.yocto.as_ref().ok_or("missing Yocto settings")?;
+    let settings = config.yocto().ok_or("missing Yocto settings")?;
+    let profile = &settings.profile;
     let context = task.execution.as_ref().ok_or("missing Yocto execution")?;
     let backend = host.executor(context).ok_or("missing Yocto executor")?;
     let groups = runtime.cgroups.as_ref().ok_or(ExecuteFailure {
@@ -875,7 +821,7 @@ async fn execute_job(
             task,
             &sockets,
             &spool,
-            settings.cache_object_bytes.min(charged.disk_bytes),
+            profile.cache_object_bytes.min(charged.disk_bytes),
         )
         .map_err(|error| {
             ExecuteFailure::with_error("yocto_setup", "could not open Yocto cache relays", error)
@@ -893,23 +839,30 @@ async fn execute_job(
             }
             std::future::pending::<()>().await;
         };
-        let channels = backend.channels().map_err(|error| {
+        let channels = Channels::bind().map_err(|error| {
             ExecuteFailure::with_error("yocto_setup", "could not open Yocto guest channels", error)
         })?;
-        let request = request(task, context, grant.jobs, channels.as_ref().map(Channels::cache_ports))
+        let request = request(task, context, grant.jobs, channels.cache_ports())
             .map_err(|error| {
                 ExecuteFailure::with_error("yocto_setup", "could not encode Yocto request", error)
             })?;
-        let memory_limit = charged.memory_bytes.checked_add(
-            if matches!(backend, Backend::Kvm(_)) { kvm::MEMORY_OVERHEAD } else { 0 }
-        ).ok_or("Yocto memory grant exceeds accounting")?;
-        let group = groups.create_yocto(job.slot, grant.cpu_limit_millis, memory_limit)
-            .map_err(|error| {
-                ExecuteFailure::with_error("cgroup_setup", "could not set up Yocto job cgroup", error)
-            })?;
+        let memory_limit = charged.memory_bytes
+            .checked_add(KVM_MEMORY_OVERHEAD)
+            .ok_or("Yocto memory grant exceeds accounting")?;
+        let group = match groups.create(job.slot, Some(grant.cpu_limit_millis), Some(memory_limit)) {
+            Ok(group) => group,
+            Err(error) if error.is::<SetupCleanupFailed>() => {
+                let _ = executor::note(&job.root, "Yocto cgroup setup cleanup failed; draining").await;
+                return Ok(Completion::quarantined(
+                    DrainCause::with_error("cgroup_cleanup", error),
+                    None,
+                ));
+            }
+            Err(error) => return Err(ExecuteFailure::with_error(
+                "cgroup_setup", "could not set up Yocto job cgroup", error,
+            )),
+        };
         let run = backend.run(Run {
-            worker: &config.worker.id,
-            slot: job.slot,
             root: &job.root,
             workspace: &directory,
             mounts: &prepared.mounts,
@@ -919,18 +872,18 @@ async fn execute_job(
             build_timeout: config.build.timeout,
             kill_grace: config.build.kill_grace,
             reserve_bytes: settings.disk_reserve,
-            reserve_inodes: settings.min_free_inodes,
+            reserve_inodes: profile.min_free_inodes,
             log_limit: config.build.logsizelimit,
-        }, channels.as_ref(), job.cancel.clone());
+        }, &channels, job.cancel.clone());
         tokio::pin!(run);
         let mut sent = HashSet::new();
-        let interval = Duration::from_secs(settings.writeback_seconds);
+        let interval = Duration::from_secs(profile.writeback_seconds);
         let writes = async {
             let mut ticks = time::interval_at(Instant::now() + interval, interval);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 ticks.tick().await;
-                writeback(host, job, task, &work, &spool, &mut sent, settings.cache_object_bytes).await;
+                writeback(host, job, task, &work, &spool, &mut sent, profile.cache_object_bytes).await;
             }
         };
         let finished = tokio::select! {
@@ -947,15 +900,17 @@ async fn execute_job(
         let mut finish = match finished {
             Ok(finish) => finish,
             Err(error) => {
-                let cause = if let Err(cleanup) = cleanup {
-                    DrainCause::with_error("cgroup_cleanup", cleanup.context(error))
+                let (cause, quarantined) = if let Err(cleanup) = cleanup {
+                    (DrainCause::with_error("cgroup_cleanup", cleanup.context(error)), true)
                 } else if error.is::<UnreapedProcess>() {
-                    DrainCause::with_error("unreaped_process", error)
-                } else if error.is::<BackendCleanup>() {
-                    DrainCause::with_error("yocto_backend_cleanup", error)
+                    (DrainCause::with_error("unreaped_process", error), true)
                 } else {
-                    DrainCause::with_error("yocto_execution", error)
+                    (DrainCause::with_error("yocto_execution", error), false)
                 };
+                if quarantined {
+                    let _ = executor::note(&job.root, "Yocto execution teardown failed; draining").await;
+                    return Ok(Completion::quarantined(cause, None));
+                }
                 return Err(ExecuteFailure {
                     message: "Yocto execution or teardown failed",
                     cause,
@@ -970,10 +925,10 @@ async fn execute_job(
         tokio::select! {
             biased;
             _ = cancelled.wait_for(|mode| *mode != CancelMode::Unspecified) => {}
-            _ = time::timeout(interval, writeback(host, job, task, &work, &spool, &mut sent, settings.cache_object_bytes)) => {}
+            _ = time::timeout(interval, writeback(host, job, task, &work, &spool, &mut sent, profile.cache_object_bytes)) => {}
         }
         if !finish.stdout.is_empty() {
-            match results::collect(task, &work, &job.root, &finish.stdout, settings.unit_log_bytes,
+            match results::collect(task, &work, &job.root, &finish.stdout, profile.unit_log_bytes,
                 config.build.logsizelimit, charged.disk_bytes).await
             {
                 Ok(report) => {
@@ -990,16 +945,23 @@ async fn execute_job(
         } else {
             completion.outcome = JobOutcome::Failed;
         }
-        let _ = results::logs(task, &work, &job.root, settings.unit_log_bytes, config.build.logsizelimit).await;
+        let _ = results::logs(task, &work, &job.root, profile.unit_log_bytes, config.build.logsizelimit).await;
         Ok(completion)
     }.await;
+    // Never clean a workspace that may still back a live VM or virtiofs daemon.
+    if result
+        .as_ref()
+        .is_ok_and(|completion| completion.quarantined)
+    {
+        return result;
+    }
     if let Err(error) = workspace::cleanup(&directory) {
         let _ = executor::note(&job.root, "Yocto workspace cleanup failed; draining").await;
-        let cause = DrainCause::with_error("yocto_workspace_cleanup", error);
-        return result.map(|mut completion| {
-            completion.drain.get_or_insert(cause);
-            completion
-        });
+        let telemetry = result.ok().and_then(|completion| completion.telemetry);
+        return Ok(Completion::quarantined(
+            DrainCause::with_error("yocto_workspace_cleanup", error),
+            telemetry,
+        ));
     }
     result
 }
@@ -1092,7 +1054,6 @@ impl Prepared {
     ) -> Result<Self, PreparationFailure> {
         let mirror = directory.join("downloads");
         let bitbake = directory.join("bitbake");
-        let sockets = directory.join("sockets");
         let bb = context.bitbake.as_ref().ok_or(PreparationFailure::Input)?;
         prepare_workspace(directory, work, &bb.commit).await?;
         let bb_tree = host
@@ -1100,18 +1061,8 @@ impl Prepared {
             .await?;
         let mut mounts = vec![
             Mount {
-                source: work.to_owned(),
-                destination: "/ubs/work".into(),
-                readonly: false,
-            },
-            Mount {
                 source: mirror.clone(),
                 destination: "/ubs/downloads".into(),
-                readonly: true,
-            },
-            Mount {
-                source: sockets,
-                destination: "/ubs/sockets".into(),
                 readonly: true,
             },
             Mount {
@@ -1420,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_backend_with_failed_cgroup_cleanup_is_log_only_badhost() {
+    fn successful_backend_with_failed_cgroup_cleanup_is_quarantined() {
         let mut finish = RunResult {
             stdout: b"valid result would not be published".to_vec(),
             outcome: JobOutcome::Succeeded,
@@ -1436,6 +1387,7 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::PermissionDenied).into()),
         );
         assert_eq!(result.outcome, JobOutcome::Badhost);
+        assert!(result.quarantined);
         assert_eq!(
             result.drain.as_ref().map(|cause| cause.reason),
             Some("cgroup_cleanup")
@@ -1519,22 +1471,15 @@ mod tests {
     }
 
     pub(crate) async fn host(root: &Path, vm: VmType) -> Result<Host> {
+        ensure!(vm == VmType::Kvm, "test host requires KVM");
         let context = task().execution.context("missing test execution")?;
         let digest = context.executor_image;
         let workspaces = root.join("work");
         let cache_dir = root.join("cache");
         let workspace_lock = private_dir(&workspaces)?;
         let cache_lock = private_dir(&cache_dir)?;
-        let backend = match vm {
-            VmType::Kvm => {
-                let path = kvm::test_manifest(root, "scarthgap", &digest)?;
-                Backend::Kvm(Kvm::load(&path, &digest, Release::Scarthgap, virtiofsd())?)
-            }
-            VmType::Podman => {
-                Backend::Podman(Podman::for_validation(digest.clone(), cache_dir.clone()))
-            }
-            VmType::Kube => anyhow::bail!("Kubernetes is not a Yocto executor backend"),
-        };
+        let path = crate::provider::kvm::test_manifest(root, "scarthgap", &digest)?;
+        let backend = Kvm::load(&path, &digest, Release::Scarthgap, virtiofsd())?;
         let origins = ["https://tools.example", "https://layers.example"];
         Ok(Host {
             trust: origins
@@ -1544,14 +1489,13 @@ mod tests {
             plane: WorkerDataPlane::builder(TrustedOrigins::new(origins)?).build()?,
             cache: CacheClient::builder("https://cache.example")?.build()?,
             layers: LayerCache::open(cache_dir.join("layers")).await?,
-            executors: BTreeMap::from([(Release::Scarthgap, Executor { digest, backend })]),
+            executors: BTreeMap::from([(Release::Scarthgap, backend)]),
             workspaces,
             cache_dir,
             disk_reserve_bytes: disk_reserve(),
             min_free_inodes: free_inodes(),
             _workspace_lock: workspace_lock,
             _cache_lock: cache_lock,
-            _hooks: None,
             _gc: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
         })
     }
@@ -1568,7 +1512,8 @@ mod tests {
         assert!(validate_context(&task, &origins, SESSION).is_err());
         origins.insert(Url::parse("https://layers.example")?.origin());
         let execution = validate_context(&task, &origins, SESSION)?;
-        let json: serde_json::Value = serde_json::from_slice(&request(&task, execution, 5, None)?)?;
+        let json: serde_json::Value =
+            serde_json::from_slice(&request(&task, execution, 5, [4321, 4322, 4323])?)?;
         assert_eq!(
             json,
             serde_json::json!({
@@ -1583,8 +1528,8 @@ mod tests {
                 "units": ["hello"],
                 "jobs": 5,
                 "cache": {
-                    "sstate": {"unix":"sstate.sock"}, "hashserv": {"unix":"hashserv.sock"},
-                    "prserv": {"unix":"prserv.sock"}
+                    "sstate": {"vsock":4321}, "hashserv": {"vsock":4322},
+                    "prserv": {"vsock":4323}
                 }
             })
         );
@@ -1596,27 +1541,24 @@ mod tests {
     }
 
     #[test]
-    fn disabled_checks_are_forwarded_with_both_backend_transports() -> Result<()> {
+    fn disabled_checks_are_forwarded_without_changing_the_request() -> Result<()> {
         let mut task = task();
         let origins = HashSet::from([
             Url::parse("https://tools.example")?.origin(),
             Url::parse("https://layers.example")?.origin(),
         ]);
-        for ports in [None, Some([4321, 4322, 4323])] {
-            let v1 = validate_context(&task, &origins, SESSION)?;
-            let mut expected: serde_json::Value =
-                serde_json::from_slice(&request(&task, v1, 3, ports)?)?;
-            let mut task = task.clone();
-            task.schema_version = 2;
-            task.check_disabled_units = vec!["hello".into(), "lib:native".into()];
-            let v2 = validate_context(&task, &origins, SESSION)?;
-            let actual: serde_json::Value = serde_json::from_slice(&request(&task, v2, 3, ports)?)?;
-            expected["schema_version"] = 2.into();
-            expected["check_disabled_units"] = serde_json::json!(["hello", "lib:native"]);
-            assert_eq!(actual, expected);
-        }
-
+        let ports = [4321, 4322, 4323];
+        let v1 = validate_context(&task, &origins, SESSION)?;
+        let mut expected: serde_json::Value =
+            serde_json::from_slice(&request(&task, v1, 3, ports)?)?;
         task.schema_version = 2;
+        task.check_disabled_units = vec!["hello".into(), "lib:native".into()];
+        let v2 = validate_context(&task, &origins, SESSION)?;
+        let actual: serde_json::Value = serde_json::from_slice(&request(&task, v2, 3, ports)?)?;
+        expected["schema_version"] = 2.into();
+        expected["check_disabled_units"] = serde_json::json!(["hello", "lib:native"]);
+        assert_eq!(actual, expected);
+
         task.check_disabled_units = vec!["lib:native".into(), "hello".into()];
         assert_eq!(
             SESSION.validate(&task),
@@ -1627,54 +1569,52 @@ mod tests {
 
     #[tokio::test]
     async fn disabling_checks_keeps_executor_and_source_pins() -> Result<()> {
-        for vm in [VmType::Kvm, VmType::Podman] {
-            let root = tempfile::tempdir()?;
-            let host = test_host(root.path(), vm).await?;
-            let mut task = task();
-            task.schema_version = 2;
-            task.check_disabled_units.push("hello".into());
-            host.validate(&task, SESSION)?;
-            assert_eq!(
-                Session {
-                    yocto: false,
-                    ..SESSION
-                }
-                .validate(&task),
-                Err(YoctoTaskError::UnsupportedSession)
-            );
-            assert_eq!(
-                Session {
-                    revision: SESSION.revision - 1,
-                    ..SESSION
-                }
-                .validate(&task),
-                Err(YoctoTaskError::UnsupportedSession)
-            );
+        let root = tempfile::tempdir()?;
+        let host = test_host(root.path(), VmType::Kvm).await?;
+        let mut task = task();
+        task.schema_version = 2;
+        task.check_disabled_units.push("hello".into());
+        host.validate(&task, SESSION)?;
+        assert_eq!(
+            Session {
+                yocto: false,
+                ..SESSION
+            }
+            .validate(&task),
+            Err(YoctoTaskError::UnsupportedSession)
+        );
+        assert_eq!(
+            Session {
+                revision: SESSION.revision - 1,
+                ..SESSION
+            }
+            .validate(&task),
+            Err(YoctoTaskError::UnsupportedSession)
+        );
 
-            let mut wrong_image = task.clone();
-            wrong_image
-                .execution
-                .as_mut()
-                .context("missing test execution")?
-                .executor_image = format!("sha256:{}", "b".repeat(64));
-            assert!(host.validate(&wrong_image, SESSION).is_err());
+        let mut wrong_image = task.clone();
+        wrong_image
+            .execution
+            .as_mut()
+            .context("missing test execution")?
+            .executor_image = format!("sha256:{}", "b".repeat(64));
+        assert!(host.validate(&wrong_image, SESSION).is_err());
 
-            let mut wrong_release = task.clone();
-            wrong_release
-                .execution
-                .as_mut()
-                .context("missing test execution")?
-                .release = YoctoRelease::Kirkstone.into();
-            assert!(host.validate(&wrong_release, SESSION).is_err());
+        let mut wrong_release = task.clone();
+        wrong_release
+            .execution
+            .as_mut()
+            .context("missing test execution")?
+            .release = YoctoRelease::Kirkstone.into();
+        assert!(host.validate(&wrong_release, SESSION).is_err());
 
-            let bitbake = task
-                .execution
-                .as_mut()
-                .and_then(|execution| execution.bitbake.as_mut())
-                .context("missing test BitBake")?;
-            bitbake.storage_url = "https://untrusted.example/shard-2".into();
-            assert!(host.validate(&task, SESSION).is_err());
-        }
+        let bitbake = task
+            .execution
+            .as_mut()
+            .and_then(|execution| execution.bitbake.as_mut())
+            .context("missing test BitBake")?;
+        bitbake.storage_url = "https://untrusted.example/shard-2".into();
+        assert!(host.validate(&task, SESSION).is_err());
         Ok(())
     }
 
@@ -1683,7 +1623,7 @@ mod tests {
         let task = task();
         let execution = task.execution.as_ref().context("missing test execution")?;
         let request: serde_json::Value =
-            serde_json::from_slice(&request(&task, execution, 3, Some([4321, 4322, 4323]))?)?;
+            serde_json::from_slice(&request(&task, execution, 3, [4321, 4322, 4323])?)?;
         assert_eq!(
             request["cache"],
             serde_json::json!({

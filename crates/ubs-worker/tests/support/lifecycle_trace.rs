@@ -20,6 +20,7 @@ pub(super) enum Event {
     Retry,
     Resume,
     Finish,
+    Quarantine,
     Queue,
     Receipt,
     Check,
@@ -72,6 +73,7 @@ pub(super) fn scenarios() -> impl Iterator<Item = (Scenario, String)> {
     [
         ("worker_replay_idle", 6),
         ("worker_replay_busy", 10),
+        ("worker_replay_quarantine", 7),
         ("worker_replay_resume", 14),
     ]
     .into_iter()

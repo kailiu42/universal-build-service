@@ -38,7 +38,7 @@ use super::{
     manifest::{self, JobSpec},
     monitor::{self, Outcome},
     name, scratch,
-    state::{self, DISCARD, NATIVE_RESULT, Progress, REJECT, RESULT},
+    state::{self, DISCARD, NATIVE_RESULT, Progress, QUARANTINE, REJECT, RESULT},
     uid,
 };
 
@@ -52,6 +52,7 @@ pub(crate) enum Completion {
     Report(Report),
     Unschedulable,
     Discard,
+    Quarantined,
 }
 
 #[derive(prost::Message)]
@@ -145,24 +146,10 @@ impl Controller {
         poll_interval: Duration,
     ) -> Completion {
         let mut cancel = job.cancel.clone();
-        let mut progress = match Progress::load(&job.root) {
-            Ok(progress) => progress,
-            Err(_) => {
-                let current = job_name(job.id, job.attempt);
-                if let Err(error) = self.retire_scratch(&job.root, &current).await {
-                    job.drain_host(
-                        events,
-                        DrainCause::with_error(
-                            "kube_cleanup",
-                            error.context("retiring native scratch after failing to load progress"),
-                        ),
-                    );
-                }
-                return Completion::Report(Report::failure(JobOutcome::Badhost));
-            }
-        };
         let attempt = async {
-            if state::read_optional(&job.root, DISCARD)?.is_some() {
+            if state::read_optional(&job.root, DISCARD)?.is_some()
+                || state::read_optional(&job.root, QUARANTINE)?.is_some()
+            {
                 return Ok(Completion::Discard);
             }
             if state::read_optional(&job.root, REJECT)?.is_some() {
@@ -180,6 +167,7 @@ impl Controller {
                 }
                 return Ok(Completion::Report(report));
             }
+            let mut progress = Progress::load(&job.root)?;
             self.run(job, xml, events, &mut progress, &clock, poll_interval)
                 .await
         };
@@ -205,30 +193,24 @@ impl Controller {
                 }
             }
         };
-        // Only store publishable native results after retirement succeeds. A
-        // restart before then must recheck live evidence or fail closed.
         let native_success =
             matches!(&completed, Completion::Report(report) if report.publishable());
-        let mut durable = if native_success {
-            Ok(())
-        } else {
-            persist_completion(&job.root, &completed)
-        };
         let current = job_name(job.id, job.attempt);
-        let cleanup = self.retire_scratch(&job.root, &current).await;
-        if let Err(error) = cleanup {
+        if let Err(error) = self.retire_scratch(&job.root, &current).await {
             job.drain_host(events, DrainCause::with_error("kube_cleanup", error));
-            if native_success {
-                completed = Completion::Discard;
+            // Keep the cleanup intent but prevent any recovered completion
+            // from publishing, even if retirement succeeds after restart.
+            if let Err(error) = persist_completion(&job.root, &Completion::Quarantined) {
+                tracing::warn!(job_id = job.id, %error, "cannot persist Kubernetes quarantine");
             }
+            return Completion::Quarantined;
         }
-        if native_success {
-            if job.current_lease().is_none() || *cancel.borrow() != CancelMode::Unspecified {
-                completed = Completion::Discard;
-            }
-            durable = persist_completion(&job.root, &completed);
+        if native_success
+            && (job.current_lease().is_none() || *cancel.borrow() != CancelMode::Unspecified)
+        {
+            completed = Completion::Discard;
         }
-        if let Err(error) = durable {
+        if let Err(error) = persist_completion(&job.root, &completed) {
             job.drain_host(
                 events,
                 DrainCause::with_error("completion_persistence", error),
@@ -268,6 +250,9 @@ impl Controller {
         else {
             return report_note(job, JobOutcome::Failed, "invalid or unsupported buildinfo").await;
         };
+        if !config.admits_package(plan.package_format()) {
+            return report_note(job, JobOutcome::Failed, "package format is not admitted").await;
+        }
         let meta = match crate::executor::meta::render(&info) {
             Ok(meta) => meta,
             Err(_) => return report_note(job, JobOutcome::Failed, "invalid buildinfo").await,
@@ -979,6 +964,7 @@ fn persist_completion(root: &std::path::Path, result: &Completion) -> Result<()>
         ),
         Completion::Unschedulable => state::atomic(root, REJECT, b""),
         Completion::Discard => state::atomic(root, DISCARD, b""),
+        Completion::Quarantined => state::atomic(root, QUARANTINE, b""),
     }
 }
 

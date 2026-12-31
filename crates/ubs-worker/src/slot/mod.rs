@@ -25,6 +25,7 @@ pub(crate) const OWNER: &str = ".ubs-slot";
 
 pub(crate) enum Event {
     Finished(u32, JobFinished),
+    Quarantined(u32, u64, u32),
     Started(u32, u64, u32),
     Unschedulable(u32, u64, u32),
     InvalidGrant(u32, u64, u32),
@@ -342,7 +343,7 @@ fn start(
                 &notifications,
                 DrainCause::with_error("assignment_persistence", error),
             );
-            runner::Disposition::not_committed(JobOutcome::Badhost, "assignment_persistence")
+            runner::Disposition::Quarantined
         })
     } else if let Some((task, session)) = yocto {
         tokio::spawn(async move {
@@ -376,6 +377,10 @@ fn start(
                 let _ = events.send(Event::InvalidGrant(slot, report.job_id, report.attempt));
                 return;
             }
+            Ok(runner::Disposition::Quarantined) => {
+                let _ = events.send(Event::Quarantined(slot, report.job_id, report.attempt));
+                return;
+            }
             Err(error) => {
                 DrainCause::with_error("worker_task", error).emit(
                     &events,
@@ -383,7 +388,8 @@ fn start(
                     report.job_id,
                     report.attempt,
                 );
-                Some(runner::Uncommitted::local("worker_task"))
+                let _ = events.send(Event::Quarantined(slot, report.job_id, report.attempt));
+                return;
             }
         };
         if let Some(diagnostic) = diagnostic {
