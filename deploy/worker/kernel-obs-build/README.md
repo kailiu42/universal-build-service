@@ -16,9 +16,11 @@ or put the UBS agent into the initrd.
    Neither the base nor its inherited paths may select `kernel-obs-build` in
    `VMinstall`. In particular, don't use the existing Leap/SLFO staging seed
    configuration unmodified as this base.
-2. Route the bootstrap project to a container build pool and set the project's
-   isolation policy to `any` so it can use that pool. Do this only for the
-   bootstrap project, not for consumers. Save the format's `bootstrap.prjconf`
+2. Set the project's `worker_pool` to an approved independent container
+   pool and its isolation policy to `any`. `any` does not pick a pool or
+   authorize a worker. The pool needs its own authorized OIDC client and a
+   registered compatible worker. Do this only for the bootstrap project,
+   not for consumers. Save the format's `bootstrap.prjconf`
    as `_config` (merge it with the distribution configuration if needed).
    Inspect `osc buildconfig PROJECT bootstrap` before triggering builds: the
    effective `VMinstall` must not select this package, directly or through
@@ -32,7 +34,7 @@ or put the UBS agent into the initrd.
 
    | Format | Files to import |
    | --- | --- |
-   | RPM | The spec and all files it names in `Source` declarations |
+   | RPM | `kernel-obs-build.spec`, `build-images.sh` and `dracut.conf` |
    | Debian | The `.dsc` from `dpkg-buildpackage -us -uc -S` in the `debian/` recipe directory, plus **every** attachment in the `.dsc`; do not upload only the `debian/` packaging tree |
    | Arch | `PKGBUILD` and all its local `source` files |
    | Alpine | `APKBUILD` and all its local `source` files |
@@ -61,8 +63,10 @@ the build user.
 
 - **RPM:** copy the files declared by `Source` to the RPM build tree's
   `SOURCES` directory, then run `rpmbuild -ba kernel-obs-build.spec`. Inspect
-  with `rpmlint "$rpm"`, `rpm -qp "$rpm"`, `rpm -qplv "$rpm"` and `lsinitrd`
-  on the extracted initrd.
+  with `rpmlint "$rpm"` and `rpm -qp "$rpm"`. List the payload with
+  `rpm2cpio "$rpm" | cpio -itv`; once verified, extract the two boot files in
+  a disposable directory with `rpm2cpio` and `cpio`, run `lsinitrd` on the
+  raw initrd, and hash the RPM and both files with `sha256sum`.
 - **Debian:** run `dpkg-buildpackage -us -uc -S` from the recipe directory.
   Unpack the resulting source with `dpkg-source -x "$dsc" clean-tree`, then
   run `dpkg-buildpackage -us -uc -b` in `clean-tree`. Inspect with
@@ -115,14 +119,22 @@ guest driver registration, the vsock handshake and the running kernel release.
 
 ## RPM source selection
 
-The staging seed pins an RPM from `SUSE:SLFO:1.2/standard/x86_64`.
-The availability of its header is not evidence of either a matching lock
-digest or a complete initrd. The separate
+Staging builds the local RPM recipe in `UBS:Bootstrap/standard/x86_64`
+against the VM-free SLFO lock, not a stock `kernel-obs-build` imported
+from SLFO or Backports. The seed uses `UBS_SEED_RECIPE_DIR`, defaulting
+to `../../worker/kernel-obs-build/rpm` relative to `seed.sh`. Only the
+three recipe sources are uploaded. The bootstrap project uses `any`
+and its own container pool; the Leap consumer puts the bootstrap path
+first and uses `kvm` and `staging-primary`. `home:admin` inherits the
+Leap build path. See the [Staging operator and acceptance procedure](../../staging/README.md#verify-and-maintain-the-staging-examples)
+for worker authorization, browser policy updates, and the checks that
+match the published RPM and raw boot payload digests to the resolved
+inputs and logs of all five Leap builds. The separate
 [stock Leap sample](../kernel-obs-build-initrd.md) lacks `mkfs.ext4`
 and does not provide evidence of the required vsock driver.
 
-Use the RPM recipe here as the replacement source. A local example built
-against openSUSE Leap 16.0 OSS (`kernel-default-6.12.0-160000.43.1.x86_64`)
+A local example built against openSUSE Leap 16.0 OSS
+(`kernel-default-6.12.0-160000.43.1.x86_64`)
 produced `kernel-obs-build-1-0.x86_64` for kernel release
 `6.12.0-160000.43-default`. Its RPM SHA-256 was
 `5713da5a63ad9d30e71cf17311098ac00a9c9cd1a15d8a9c5ac058abeaeecb22`.

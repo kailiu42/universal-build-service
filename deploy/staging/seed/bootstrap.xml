@@ -1,0 +1,11 @@
+<project name="UBS:Bootstrap">
+  <title>UBS Staging bootstrap</title>
+  <description>Builds project-owned boot images without a VM.</description>
+  <person userid="admin" role="maintainer"/>
+  <build><enable/></build>
+  <publish><enable/></publish>
+  <repository name="standard" rebuild="local">
+    <path project="SUSE:SLFO:1.2" repository="standard"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>

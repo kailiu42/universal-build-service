@@ -44,9 +44,7 @@ ExpandFlags: kiwi-nobasepackages
 ExpandFlags: docker-nobasepackages
 
 # Use ext4 as FS in builder workers (instead of default ext3)
-BuildFlags: vmfstype:ext4
 # nodirindex enabled 2020-12-31 - https://github.com/openSUSE/obs-build/pull/634
-BuildFlags: vmfsoptions:nodirindex
 
 # Setup defaults for product composer builds
 Substitute: system-packages:productcompose product-composer package-translations perl-YAML-LibYAML
@@ -753,8 +751,6 @@ Ignore: envsubst-mini:this-is-only-for-build-envs
 #Runscripts: aaa_base
 
 Prefer: libdb-4_8-devel
-VMinstall: util-linux libmount1 perl-base libdb-4_8 libblkid1 libuuid1 libsmartcols1 libcrypt1
-VMinstall: kernel-obs-build
 
 # Use the x86_64 kernel on i586 builds - boo#1178762 - Slow down in OBS since kernel 5.6.0 on 32bit
 ExportFilter: ^kernel-obs-build.*\.x86_64.rpm$ . i586 riscv64

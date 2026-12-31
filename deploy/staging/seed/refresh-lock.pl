@@ -8,15 +8,30 @@ use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use JSON::PP qw(decode_json);
 
-my ($config, $out) = @ARGV;
+my ($out, $boot_spec) = @ARGV;
 my $cdn = 'https://downloadcontentcdn.opensuse.org';
 my $obs = 'https://api.opensuse.org';
-my @projects = ('openSUSE:Backports:SLE-16.0', 'SUSE:SLFO:1.2');
+my ($backports, $slfo) = ('openSUSE:Backports:SLE-16.0', 'SUSE:SLFO:1.2');
+my @projects = ($backports, $slfo);
 my %repo = map { $_ => "public/build/$_/standard/x86_64/_repository" } @projects;
 my $source = 'source/distribution/leap/16.0/repo/oss';
 my $work = tempdir(TMPDIR => 1, CLEANUP => 1);
 my $build = '/usr/lib/build';
 $ENV{LC_ALL} = 'C';
+
+my $boot_package = 'kernel-obs-build';
+my $bootstrap_config = "$out/bootstrap.prjconf";
+my $leap_config = "$out/leap-offline.prjconf";
+my $bootstrap = Build::read_config_dist($bootstrap_config, 'x86_64', "$build/configs");
+my $leap = Build::read_config_dist("$out/leap.prjconf", 'x86_64', "$build/configs");
+my $leap_offline = Build::read_config_dist($leap_config, 'x86_64', "$build/configs");
+!@{$bootstrap->{vminstall}} && !grep { /\Avmfs(?:type|options):/i } @{$bootstrap->{buildflags}}
+    or die "Bootstrap inherits VM settings\n";
+my @leap_vm = @{$leap->{vminstall}};
+my @external_vm = grep { $_ ne $boot_package } @leap_vm;
+@external_vm && @leap_vm == @external_vm + 1
+    && "@external_vm" eq "@{$leap_offline->{vminstall}}"
+    or die "Offline Leap config must exclude only its local boot package\n";
 
 sub run {
     system(@_) == 0 or die "Command failed ($?): @_\n";
@@ -171,13 +186,13 @@ for my $p (@sources) {
 }
 
 sub obs_packages {
-    my ($project, $deps, $packages) = @_;
+    my ($project) = @_;
     my $path = local_path("$repo{$project}?view=solv");
     open(my $dump, '-|', 'dumpsolv', '-j', $path) or die "Cannot start dumpsolv: $!\n";
     my $json = do { local $/; <$dump> };
     close($dump) or die "dumpsolv failed for $project ($?)\n";
     my ($repository) = @{decode_json($json)->{repositories}};
-    # Backports precedes SLFO in Leap's path, so keep the first owner of a name.
+    my %packages;
     for my $p (@{$repository->{solvables}}) {
         my ($name, $arch, $evr, $file) = @{$p}{map { "solvable:$_" } qw(name arch evr mediafile)};
         next unless defined $arch && $arch =~ /\A(?:x86_64|noarch)\z/;
@@ -186,33 +201,46 @@ sub obs_packages {
             && $evr =~ /\A(?:(\d+):)?([^\s-]+)-([^\s-]+)\z/
             or die "Unexpected package in $project: $name $arch $evr\n";
         my ($epoch, $version, $release) = ($1 || 0, $2, $3);
-        next if exists $packages->{$name};
+        next if $name =~ /\A\Q$boot_package\E(?:-|\z)/ || exists $packages{$name};
         my $location = "$repo{$project}/$file";
         my %pkg = (name => $name, arch => $arch, epoch => $epoch, version => $version,
-            release => $release, location => local_path($location));
+            release => $release, location => local_path($location), path => $location);
         for my $field (qw(provides requires conflicts obsoletes recommends supplements)) {
             next unless $p->{"solvable:$field"};
             $pkg{$field} = [grep { $_ ne 'solvable:prereqmarker' } @{$p->{"solvable:$field"}}];
         }
-        Build::writedeps($deps, \%pkg);
-        $packages->{$name} = [$project, $location, "$epoch:$version-$release", $arch];
+        $packages{$name} = \%pkg;
     }
+    return \%packages;
 }
 
 download($obs, map { "$repo{$_}?view=solv" } @projects);
-my %packages;
-open(my $deps, '>:encoding(UTF-8)', "$work/deps") or die "deps: $!\n";
-obs_packages($_, $deps, \%packages) for @projects;
-close($deps) or die "deps: $!\n";
+my %upstream = map { $_ => obs_packages($_) } @projects;
+
+sub write_pool {
+    my ($file, $packages, @path) = @_;
+    my %selected;
+    open(my $deps, '>:encoding(UTF-8)', $file) or die "$file: $!\n";
+    for my $project (@path) {
+        for my $name (sort keys %{$packages->{$project}}) {
+            next if exists $selected{$name};
+            my $pkg = $packages->{$project}{$name};
+            Build::writedeps($deps, $pkg);
+            $selected{$name} = $pkg;
+        }
+    }
+    close($deps) or die "$file: $!\n";
+    return \%selected;
+}
 
 sub solve {
-    my ($depsfile, $case, @args) = @_;
+    my ($depsfile, $packages, $case, $config, @args) = @_;
     my %selected;
-    for my $line (capture("$build/expanddeps", '--vm', '--dist', $config,
+    for my $line (capture("$build/expanddeps", '--dist', $config,
                         '--archpath', 'x86_64', '--depfile', $depsfile, @args)) {
         if ($line =~ m{\A(\S+) \Q$work/\E(\S+\.rpm)\z}) {
             my ($name, $path) = ($1, $2);
-            $packages{$name} && $packages{$name}[1] eq $path
+            $packages->{$name} && $packages->{$name}{path} eq $path
                 or die "Unexpected dependency path for $case: $line\n";
             $selected{$name} = $path;
         } elsif ($line =~ m{\A\S+ /\S+\.rpm\z}) {
@@ -223,65 +251,78 @@ sub solve {
     return \%selected;
 }
 
-my %cases = ('C++ toolchain' => ['gcc-c++']);
+my %leap_cases = ('C++ toolchain' => ['gcc-c++']);
 for my $package (keys %recipes) {
     my $spec = "$work/specs/$package/$recipes{$package}";
     -s $spec or die "Missing spec: $spec\n";
-    $cases{$package} = ['--obspackage', $package, $spec];
+    $leap_cases{$package} = ['--obspackage', $package, $spec];
 }
 
-my (%expected, %base);
-for my $case (sort keys %cases) {
-    my $result = $expected{$case} = solve("$work/deps", $case, @{$cases{$case}});
-    for my $name (keys %$result) {
-        if (exists $base{$name} && $base{$name} ne $result->{$name}) {
-            die "Different versions of $name selected for $case and another build root\n";
+-s $boot_spec or die "Missing spec: $boot_spec\n";
+my @targets = (
+    { name => 'Bootstrap', config => $bootstrap_config, path => [$slfo],
+      cases => { $boot_package => ['--obspackage', $boot_package, $boot_spec] } },
+    { name => 'Leap', config => $leap_config, vm => 1, path => [$backports, $slfo],
+      cases => \%leap_cases },
+);
+my %base;
+for my $target (@targets) {
+    my $depsfile = "$work/$target->{name}.deps";
+    my $packages = write_pool($depsfile, \%upstream, @{$target->{path}});
+    my @vm = $target->{vm} ? ('--vm') : ();
+    for my $case (sort keys %{$target->{cases}}) {
+        my $result = $target->{expected}{$case} =
+            solve($depsfile, $packages, $case, $target->{config}, @vm, @{$target->{cases}{$case}});
+        for my $name (keys %$result) {
+            $base{$result->{$name}} = $packages->{$name};
         }
-        $base{$name} = $result->{$name};
+        printf STDERR "%s %s: %d build packages (%s VM, including preinstall)\n",
+            $target->{name}, $case, scalar keys %$result, @vm ? 'with' : 'without';
+        print STDERR "  toolchain: ", join(', ', map { "$_ " . version($packages->{$_}) }
+            sort grep { /\A(?:cpp|gcc)(?:-build.*|(?:13|15)(?:-PIE|-c\+\+)?)?\z/ } keys %$result), "\n";
     }
-    printf STDERR "%s: %d build packages (including VM and preinstall)\n",
-        $case, scalar keys %$result;
-    print STDERR "  toolchain: ", join(', ', map { "$_ $packages{$_}[2]" }
-        sort grep { /\A(?:cpp|gcc)(?:-build.*|(?:13|15)(?:-PIE|-c\+\+)?)?\z/ } keys %$result), "\n";
 }
 
-# None of the five build roots currently needs a Backports-only binary.
-# Its upstream hello provides a prebuilt example while Leap builds the SRPM.
-my ($backports_project, $hello) = @{$packages{hello} // []};
-$backports_project && $backports_project eq $projects[0]
-    or die "Missing prebuilt Backports hello\n";
-$base{hello} = $hello;
+# Backports hello provides a prebuilt example while Leap builds the SRPM.
+my $hello = $upstream{$backports}{hello} or die "Missing prebuilt Backports hello\n";
+$base{$hello->{path}} = $hello;
 
-download($obs, sort values %base);
+download($obs, sort keys %base);
 my ($base_bytes, @base_lines) = (0);
-for my $name (sort keys %base) {
-    my ($project, $path, $expected_evr, $expected_arch) = @{$packages{$name}};
+my %locked;
+for my $path (sort keys %base) {
+    my $p = $base{$path};
+    my $name = $p->{name};
+    my ($project) = grep { index($path, "$repo{$_}/") == 0 } @projects;
     my $identity = trusted_rpm_identity($path);
     my ($actual, $evr, $arch, $source_package) = split ' ', $identity;
-    $actual eq $name && $evr eq $expected_evr && $arch eq $expected_arch && $source_package eq '(none)'
+    $actual eq $name && $evr eq version($p) && $arch eq $p->{arch} && $source_package eq '(none)'
         or die "RPM changed since reading $project metadata: $path ($identity)\n";
     open(my $rpm, '<:raw', "$work/$path") or die "$path: $!\n";
     my $sha = Digest::SHA->new(256)->addfile($rpm)->hexdigest;
     close($rpm) or die "$path: $!\n";
     push @base_lines, "$project $name $path $sha\n";
     $base_bytes += -s "$work/$path";
+    my $q = Build::query("$work/$path", addselfprovides => 1, conflicts => 1, evra => 1,
+        buildtime => 1, weakdeps => 1, filedeps => 1)
+        or die "Cannot read dependency headers: $path\n";
+    $q->{path} = $path;
+    $q->{location} = "$work/$path";
+    $locked{$project}{$name} = $q;
 }
 
 # Verify the build closure with the actual binary headers and no upstream pool.
-my @dirs = map { "$work/$repo{$_}" } @projects;
-make_path(@dirs);
-open(my $locked, '>', "$work/locked-deps") or die "locked-deps: $!\n";
-open(my $scan, '-|', "$build/createdirdeps", @dirs)
-    or die "Cannot start createdirdeps: $!\n";
-print {$locked} $_ while <$scan>;
-close($scan) or die "createdirdeps failed ($?)\n";
-close($locked) or die "locked-deps: $!\n";
-for my $case (sort keys %cases) {
-    my $only = solve("$work/locked-deps", $case, @{$cases{$case}});
-    my $all = $expected{$case};
-    keys(%$only) == keys(%$all) && !grep { ($only->{$_} // '') ne $all->{$_} } keys %$all
-        or die "Build dependency result for $case differs against the locked repository\n";
-    print STDERR "$case: verified locked closure\n";
+for my $target (@targets) {
+    my $depsfile = "$work/$target->{name}.locked-deps";
+    my $packages = write_pool($depsfile, \%locked, @{$target->{path}});
+    my @vm = $target->{vm} ? ('--vm') : ();
+    for my $case (sort keys %{$target->{cases}}) {
+        my $only = solve($depsfile, $packages, $case, $target->{config}, @vm, @{$target->{cases}{$case}});
+        my $all = $target->{expected}{$case};
+        keys(%$only) == keys(%$all) && !grep { ($only->{$_} // '') ne $all->{$_} } keys %$all
+            or die "Build dependency result for $case differs against the locked repository\n";
+        print STDERR "$target->{name} $case: verified locked closure\n";
+    }
 }
 
 sub write_lock {
