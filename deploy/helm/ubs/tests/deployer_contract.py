@@ -50,7 +50,10 @@ ROLES = {
 }
 EXPANDED_TARGETS = TARGETS | {"publisher-v2": f"sha256:{len(TARGETS) + 1:064x}"}
 SEED_ASSETS = ("base.lock", "sources.lock", "slfo.xml", "backports.xml", "leap.xml",
-               "home.xml", "slfo.prjconf", "backports.prjconf", "prjconf")
+               "home.xml", "bootstrap.xml", "slfo.prjconf", "backports.prjconf",
+               "bootstrap.prjconf", "prjconf")
+SEED_RECIPE_DIR = Path("deploy/worker/kernel-obs-build/rpm")
+SEED_RECIPE_FILES = ("kernel-obs-build.spec", "build-images.sh", "dracut.conf")
 LOCK = "ubs-staging-deploy-lock"
 NIGHTLY = "ubs-staging-deployer"
 JOB = "operator-chose-this-name"
@@ -338,9 +341,12 @@ class DeployerContract(unittest.TestCase):
         (cls.repo / PESIGN_PREFLIGHT).write_text('exec pesign-preflight "$@"\n', encoding="utf-8")
         chart = cls.repo / "deploy/helm/ubs"
         chart.mkdir(parents=True)
+        recipe = cls.repo / SEED_RECIPE_DIR
+        recipe.mkdir(parents=True)
         for path in (chart / "Chart.yaml", chart / "values-staging.yaml",
                      *(marker.parent / name for name in ("postgresql.yaml", "valkey.yaml", "keycloak.yaml")),
-                     *(seed.parent / name for name in SEED_ASSETS if name != leap.name)):
+                     *(seed.parent / name for name in SEED_ASSETS if name != leap.name),
+                     *(recipe / name for name in SEED_RECIPE_FILES)):
             path.write_text("fixture\n", encoding="utf-8")
         cls.previous = cls.commit(cls.repo, "first-parent change")
         cls.git(cls.repo, "merge", "--quiet", "--no-ff", "--no-edit", "topic")
@@ -356,7 +362,7 @@ class DeployerContract(unittest.TestCase):
 
     def deploy(self, *, clean=False, images=None, current=None, status=None,
                upgrade_exit=0, seed_exit=0, seed_secret=True, proxy_env=None,
-               seed_data=None, repo=None, raw_reports=None, **scenario):
+               seed_data=None, seed_recipe=None, repo=None, raw_reports=None, **scenario):
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
             scratch_path = Path(scratch)
             log = scratch_path / "calls.jsonl"
@@ -384,6 +390,7 @@ class DeployerContract(unittest.TestCase):
                     "DEPLOY_POD_UID": "test-pod-uid",
                     "UBS_SEED_SECRET_FILE": str(secret),
                     **({"UBS_SEED_DATA_DIR": str(seed_data)} if seed_data is not None else {}),
+                    **({"UBS_SEED_RECIPE_DIR": str(seed_recipe)} if seed_recipe is not None else {}),
                     "DEPLOYER_TEST_LOG": str(log),
                     "DEPLOYER_TEST_SCENARIO": json.dumps({
                         "status": status if status is not None else ("deployed" if current else None),
@@ -1015,7 +1022,8 @@ class DeployerContract(unittest.TestCase):
                 self.assert_restored_and_unlocked()
 
     def test_clean_preflight_rejects_missing_layer_assets_before_cleanup(self):
-        for omitted in ("slfo.xml", "backports.xml", "slfo.prjconf", "backports.prjconf", "prjconf"):
+        for omitted in ("slfo.xml", "backports.xml", "bootstrap.xml", "slfo.prjconf",
+                        "backports.prjconf", "bootstrap.prjconf", "prjconf"):
             with self.subTest(omitted=omitted), tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 missing = Path(tmp) / omitted
                 for name in SEED_ASSETS:
@@ -1024,6 +1032,31 @@ class DeployerContract(unittest.TestCase):
                 self.deploy(clean=True, current=self.previous, images={self.head: TARGETS},
                             seed_data=missing.parent)
                 self.assert_rejected(f"Required file is missing, empty or unreadable: {missing}.")
+                self.assert_no_cleanup()
+                self.assertFalse(self.kube_calls("apply"))
+                self.assert_restored_and_unlocked()
+
+    def test_clean_preflight_rejects_missing_local_recipe_before_cleanup(self):
+        with self.fixture_repo() as repo:
+            missing = SEED_RECIPE_DIR / "kernel-obs-build.spec"
+            (repo / missing).unlink()
+            head = self.commit(repo, "omit the bundled bootstrap spec")
+            self.deploy(clean=True, current=self.head, images={head: TARGETS}, repo=repo)
+            missing_from_checkout = SEED.parent / "../../worker/kernel-obs-build/rpm" / missing.name
+            self.assert_rejected(f"Required file is missing, empty or unreadable: {missing_from_checkout}.")
+            self.assert_no_cleanup()
+            self.assertFalse(self.kube_calls("apply"))
+            self.assert_restored_and_unlocked()
+
+        for omitted in SEED_RECIPE_FILES:
+            with self.subTest(omitted=omitted), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                recipe = Path(tmp)
+                for name in SEED_RECIPE_FILES:
+                    if name != omitted:
+                        (recipe / name).write_text("fixture\n", encoding="utf-8")
+                self.deploy(clean=True, current=self.previous, images={self.head: TARGETS},
+                            seed_recipe=recipe)
+                self.assert_rejected(f"Required file is missing, empty or unreadable: {recipe / omitted}.")
                 self.assert_no_cleanup()
                 self.assertFalse(self.kube_calls("apply"))
                 self.assert_restored_and_unlocked()

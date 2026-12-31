@@ -7,8 +7,11 @@ export LC_ALL=C
 
 slfo=SUSE:SLFO:1.2
 backports=openSUSE:Backports:SLE-16.0
+bootstrap=UBS:Bootstrap
+boot_package=kernel-obs-build
 leap=openSUSE:Leap:16.0
 home=home:admin
+packages=(glibc kernel zlib gawk hello)
 staging_api=http://ubs-api.ubs-staging.svc:8080
 api=${UBS_SEED_API:-$staging_api}
 issuer=${UBS_SEED_ISSUER:-http://keycloak-ubs-staging.ubs-staging.svc:8080/realms/ubs-staging}
@@ -17,6 +20,9 @@ obs_upstream=${UBS_SEED_OBS_UPSTREAM:-https://api.opensuse.org}
 secret_file=${UBS_SEED_SECRET_FILE:-/etc/ubs-seed-oidc/client-secret}
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 data=${UBS_SEED_DATA_DIR:-$script_dir}
+recipe=${UBS_SEED_RECIPE_DIR:-$script_dir/../../worker/kernel-obs-build/rpm}
+policy_wait=${UBS_SEED_POLICY_WAIT_SECONDS:-300}
+publish_wait=${UBS_SEED_PUBLISH_WAIT_SECONDS:-900}
 
 die() {
     printf 'seed: %s\n' "$*" >&2
@@ -72,6 +78,7 @@ authenticate() {
     # Bash's printf builtin feeds the secret to curl via stdin, not argv.
     printf '%s' "$secret" | (
         exchange 'OIDC token' "$response" \
+            --max-time 20 \
             --data 'grant_type=client_credentials&client_id=ubs-staging-seed' \
             --data-urlencode 'client_secret@-' \
             "${issuer%/}/protocol/openid-connect/token"
@@ -122,20 +129,46 @@ put() {
 }
 
 ensure_project() {
-    if ! probe "/source/$1/_meta"; then
-        put "/source/$1/_meta" application/xml "$2"
-        changed "created project $1"
+    local project=$1 meta=$2 actual expected
+    shift 2
+    if probe "/source/$project/_meta"; then
+        # The scheduler looks up direct paths in order, expanding only the
+        # tail; home inherits the complete Leap path through its sole entry.
+        actual=$(awk -v RS='<' '
+            /^repository[[:space:]]/ { standard = /[[:space:]]name="standard"/ }
+            /^\/repository([[:space:]>])/ { standard = 0 }
+            standard && /^arch>/ { if ($0 ~ /^arch>x86_64[[:space:]]*$/) ++arches; else invalid = 1 }
+            standard && /^hostsystem[[:space:]]/ { invalid = 1 }
+            standard && /^path[[:space:]]/ {
+                if ($0 !~ /[[:space:]]repository="standard"/ ||
+                    !match($0, /[[:space:]]project="[A-Za-z0-9_:.-]+"/)) exit 1
+                print substr($0, RSTART + 10, RLENGTH - 11)
+            }
+            END { if (invalid || arches != 1) exit 1 }
+        ' "$response") || die "$project has an incompatible standard repository; reconcile _meta before rerunning seed.sh"
+        expected=$(printf '%s\n' "$@")
+        [[ $actual == "$expected" ]] ||
+            die "$project has an incompatible standard repository path; reconcile _meta before rerunning seed.sh"
+    else
+        put "/source/$project/_meta" application/xml "$meta"
+        changed "created project $project"
     fi
 }
 
 ensure_layer() {
-    local project=$1
-    ensure_project "$project" "$2"
+    local project=$1 meta=$2 config=$3
+    shift 3
+    ensure_project "$project" "$meta" "$@"
     # GET _config returns empty for both a missing config and a saved deletion.
     # The _project history distinguishes those states, including on restart.
     if ! has_history "/source/$project/_project"; then
-        put "/source/$project/_config" text/plain "$3"
+        put "/source/$project/_config" text/plain "$config"
         changed "created configuration for $project"
+    elif [[ $project == "$slfo" || $project == "$bootstrap" ]]; then
+        api_request GET "/source/$project/_config"
+        require_success "GET /source/$project/_config"
+        awk 'tolower($0) ~ /^[[:space:]]*vminstall[[:space:]]*:/ { exit 1 }' "$response" ||
+            die "$project retains VM install settings; reconcile _config before rerunning seed.sh"
     fi
 }
 
@@ -267,6 +300,8 @@ prepare_binary_locks() {
         esac
         [[ $name =~ ^[a-zA-Z0-9._+-]+$ && $sha =~ ^[a-f0-9]{64}$ && -z $extra ]] ||
             die 'invalid base.lock entry'
+        [[ $name != "$boot_package" && $name != "$boot_package"-* ]] ||
+            die "$boot_package must be built from source, not imported from base.lock"
         [[ $path == "public/build/$owner/standard/x86_64/_repository/$name.rpm" ]] ||
             die 'invalid base.lock OBS path'
         printf '%s %s\n' "$name" "$sha" >> "$work/$owner.lock"
@@ -294,6 +329,8 @@ seed_binaries() {
             END { if (!root) exit 1 }
         ' "$response" > "$work/present" || die "invalid repository listing for $project"
         while IFS= read -r name; do present[$name]=1; done < "$work/present"
+        [[ ! ${present[$boot_package]+yes} ]] ||
+            die "$project already contains an external $boot_package RPM; reconcile its repository before rerunning seed.sh"
     fi
     while read -r name sha; do
         [[ ! ${present[$name]+yes} ]] || continue
@@ -346,15 +383,47 @@ extract_srpm() {
     ) 2>/dev/null || die 'cannot extract source RPM payload'
 }
 
-seed_package() {
-    local package=$1 target=/source/$leap/$1
-    local owner path sha spec extra keep='' file name attrs digest url
+ensure_package() {
+    local project=$1 package=$2 target=/source/$1/$2
     if ! probe "$target/_meta"; then
         printf '<package name="%s" project="%s"><title>%s</title><description/></package>\n' \
-            "$package" "$leap" "$package" > "$work/package.xml"
+            "$package" "$project" "$package" > "$work/package.xml"
         put "$target/_meta" application/xml "$work/package.xml"
-        changed "created package $leap/$package"
+        changed "created package $project/$package"
     fi
+}
+
+commit_sources() {
+    local target=$1
+    shift
+    local file name attrs digest url
+    authenticate
+    printf '<directory>\n' > "$work/filelist"
+    for file in "$@"; do
+        name=${file##*/}
+        url=$(jq -nr --arg name "$name" '$name | @uri')
+        attrs=$(jq -nr --arg name "$name" '$name | @html')
+        digest=$(md5sum < "$file")
+        put "$target/$url?rev=repository" application/octet-stream "$file"
+        printf '  <entry name="%s" md5="%s"/>\n' "$attrs" "${digest%% *}" >> "$work/filelist"
+    done
+    printf '</directory>\n' >> "$work/filelist"
+    write_api POST "$target?cmd=commitfilelist" --header 'Content-Type: application/xml' \
+        --data-binary "@$work/filelist"
+    # Missing blobs are reported as a 2xx directory with error="missing", not
+    # as a committed revision.
+    awk -v RS='<' '
+        /^directory[[:space:]]/ && /[[:space:]]rev="[1-9][0-9]*"/ &&
+            !/[[:space:]]error=/ { committed = 1 }
+        END { exit !committed }
+    ' "$response" || die "commitfilelist did not commit ${target#/source/}"
+    changed "imported sources for ${target#/source/}"
+}
+
+seed_package() {
+    local package=$1 target=/source/$leap/$1
+    local owner path sha spec extra keep='' file name
+    local -a files=()
     if has_history "$target"; then
         return
     fi
@@ -384,29 +453,112 @@ seed_package() {
     done < "$data/sources.lock"
     [[ -n $keep && -f $work/files/$keep ]] || die "locked recipe missing for $package"
 
-    authenticate
-    printf '<directory>\n' > "$work/filelist"
     for file in "$work/files/"*; do
         name=${file##*/}
         [[ $name != *.spec || $name == "$keep" ]] || continue
-        url=$(jq -nr --arg name "$name" '$name | @uri')
-        attrs=$(jq -nr --arg name "$name" '$name | @html')
-        digest=$(md5sum < "$file")
-        put "$target/$url?rev=repository" application/octet-stream "$file"
-        printf '  <entry name="%s" md5="%s"/>\n' "$attrs" "${digest%% *}" >> "$work/filelist"
+        files+=("$file")
     done
-    printf '</directory>\n' >> "$work/filelist"
-    write_api POST "$target?cmd=commitfilelist" --header 'Content-Type: application/xml' \
-        --data-binary "@$work/filelist"
-    # Missing blobs are reported as a 2xx directory with error="missing", not
-    # as a committed revision.
-    awk -v RS='<' '
-        /^directory[[:space:]]/ && /[[:space:]]rev="[1-9][0-9]*"/ &&
-            !/[[:space:]]error=/ { committed = 1 }
-        END { exit !committed }
-    ' "$response" || die "commitfilelist did not commit $package"
-    changed "imported sources for $leap/$package"
+    commit_sources "$target" "${files[@]}"
     rm -rf -- "$work/files"
+}
+
+isolation_ready() {
+    local expected=$3
+    local endpoint=/ubs/v1/projects/$1/packages/$2/build-isolation
+    api_request GET "$endpoint" --max-time 10
+    require_success "GET $endpoint"
+    if ! jq -e --arg expected "$expected" '.isolation_policy == $expected' "$response" >/dev/null; then
+        waiting="$1/$2 effective isolation is not $expected"
+        return 1
+    fi
+}
+
+policies_ready() {
+    local package
+    isolation_ready "$bootstrap" "$boot_package" any || return 1
+    for package in "${packages[@]}"; do
+        isolation_ready "$leap" "$package" kvm || return 1
+    done
+}
+
+boot_ready() {
+    local endpoint="/build/$bootstrap/_result?repository=standard&arch=x86_64&package=$boot_package"
+    local repository_code package_code
+    api_request GET "$endpoint" --max-time 10
+    require_success "GET $endpoint"
+    read -r repository_code package_code < <(awk -v RS='<' -v project="$bootstrap" -v package="$boot_package" '
+        function code(tag) {
+            if (!match(tag, /[[:space:]]code="[a-z]+"/)) return "-"
+            return substr(tag, RSTART + 7, RLENGTH - 8)
+        }
+        BEGIN { repo = build = "-" }
+        /^result[[:space:]]/ {
+            target = index($0, " project=\"" project "\"") &&
+                /[[:space:]]repository="standard"/ && /[[:space:]]arch="x86_64"/
+            if (target) repo = code($0)
+        }
+        /^\/result>/ { target = 0 }
+        target && /^status[[:space:]]/ && index($0, " package=\"" package "\"") { build = code($0) }
+        END { print repo, build }
+    ' "$response")
+    waiting="$bootstrap/$boot_package build=$package_code repository=$repository_code"
+    case "$repository_code:$package_code" in
+        publishfailed:*|*:failed|*:broken|*:disabled|*:excluded)
+            die "$waiting; inspect _result and _log, then rerun seed.sh without cleaning the database" ;;
+        published:succeeded) ;;
+        *) return 1 ;;
+    esac
+
+    # A repository may be published with no boot RPM (e.g. dropped outputs).
+    # The package endpoint lists only artifacts of this source producer, not
+    # imported repository binaries.
+    endpoint=/build/$bootstrap/standard/x86_64/$boot_package
+    api_request GET "$endpoint" --max-time 10
+    require_success "GET $endpoint"
+    waiting="$bootstrap/$boot_package has no source-built x86_64 RPM"
+    awk -v RS='<' '
+        /^binary[[:space:]]/ && /[[:space:]]filename="kernel-obs-build-[^-"]+-[^-"]+\.x86_64\.rpm"/ &&
+            /[[:space:]]size="[1-9][0-9]*"/ { found = 1 }
+        END { exit !found }
+    ' "$response" || return 1
+
+    # A repository _buildinfo POST solves without creating source revisions
+    # or jobs. Confirm the eventual consumer path sees the published RPM.
+    endpoint=/build/$leap/standard/x86_64/_repository/_buildinfo
+    api_request POST "$endpoint" --max-time 15 --header 'Content-Type: application/octet-stream' \
+        --data-binary @- <<'SPEC'
+Name: ubs-staging-bootstrap-check
+Version: 1
+Release: 0
+Summary: Check the VM build root
+License: Apache-2.0
+%description
+Check the VM build root without creating a package.
+SPEC
+    waiting="$leap _buildinfo has not selected the published $bootstrap/$boot_package (HTTP $status)"
+    case "$status" in
+        429|503) return 1 ;;
+        *) require_success "POST $endpoint" ;;
+    esac
+    awk -v RS='<' -v project="$bootstrap" -v package="$boot_package" '
+        /^error([[:space:]\/>])/ { error = 1 }
+        /^bdep[[:space:]]/ && index($0, " name=\"" package "\"") {
+            ++count
+            if (index($0, " project=\"" project "\"") && /[[:space:]]repository="standard"/ &&
+                /[[:space:]]arch="x86_64"/ && /[[:space:]]vminstall="1"/) found = 1
+        }
+        END { exit (error || !found || count != 1) }
+    ' "$response"
+}
+
+wait_for() {
+    local seconds=$1 phase=$2 check=$3 deadline=$((SECONDS + $1)) remaining waiting
+    until "$check"; do
+        remaining=$((deadline - SECONDS))
+        (( remaining > 0 )) ||
+            die "$phase not ready after ${seconds}s: $waiting; rerun seed.sh without cleaning the database"
+        sleep "$((remaining < 5 ? remaining : 5))"
+    done
 }
 
 if [[ $mode == supplement ]]; then
@@ -414,20 +566,42 @@ if [[ $mode == supplement ]]; then
     exit 0
 fi
 
+if [[ ! $policy_wait =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( policy_wait > 300 )); then
+    die 'UBS_SEED_POLICY_WAIT_SECONDS must be in 0..300'
+fi
+if [[ ! $publish_wait =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( publish_wait > 900 )); then
+    die 'UBS_SEED_PUBLISH_WAIT_SECONDS must be in 0..900'
+fi
+boot_sources=("$recipe/$boot_package.spec" "$recipe/build-images.sh" "$recipe/dracut.conf")
+for file in "${boot_sources[@]}"; do
+    [[ -f $file && -r $file && -s $file ]] || die "missing or empty bootstrap source: $file"
+done
 prepare_binary_locks
 authenticate
 ensure_layer "$slfo" "$data/slfo.xml" "$data/slfo.prjconf"
+ensure_layer "$backports" "$data/backports.xml" "$data/backports.prjconf" "$slfo"
+ensure_layer "$bootstrap" "$data/bootstrap.xml" "$data/bootstrap.prjconf" "$slfo"
+ensure_layer "$leap" "$data/leap.xml" "$data/prjconf" "$bootstrap" "$backports" "$slfo"
+ensure_project "$home" "$data/home.xml" "$leap"
 seed_binaries "$slfo"
-ensure_layer "$backports" "$data/backports.xml" "$data/backports.prjconf"
 seed_binaries "$backports"
-ensure_layer "$leap" "$data/leap.xml" "$data/prjconf"
 if [[ $mode == init ]]; then
     ensure_leap_pesign_key
 fi
-ensure_project "$home" "$data/home.xml"
 ensure_home_signing_key
-for package in glibc kernel zlib gawk hello; do
-    authenticate
+ensure_package "$bootstrap" "$boot_package"
+for package in "${packages[@]}"; do
+    ensure_package "$leap" "$package"
+done
+printf 'seed: verify project resource-policy: %s = any + approved container worker pool; %s = kvm + staging-primary (Bearer reads only isolation)\n' \
+    "$bootstrap" "$leap"
+wait_for "$policy_wait" 'resource policy' policies_ready
+boot_target=/source/$bootstrap/$boot_package
+if ! has_history "$boot_target"; then
+    commit_sources "$boot_target" "${boot_sources[@]}"
+fi
+wait_for "$publish_wait" 'bootstrap publication' boot_ready
+for package in "${packages[@]}"; do
     seed_package "$package"
 done
 if (( changes == 0 )); then

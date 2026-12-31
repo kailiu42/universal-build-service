@@ -814,6 +814,8 @@ def check_deployer(documents, cronjob_name, component, entrypoint, *, clean):
     if clean:
         require(work.get("medium", "") == "",
                 f"{component}: work volume must be disk-backed for the seed RPM archive")
+        require(not {"UBS_SEED_DATA_DIR", "UBS_SEED_RECIPE_DIR"} & env.keys(),
+                f"{component}: must use seed data and local RPM recipe from the selected checkout")
 
     seed_path = "/etc/ubs-seed-oidc"
     seed_volumes = [volume for volume in pod.get("volumes", [])

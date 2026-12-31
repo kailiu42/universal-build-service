@@ -5,6 +5,7 @@
   <build><enable/></build>
   <publish><enable/></publish>
   <repository name="standard" rebuild="local">
+    <path project="UBS:Bootstrap" repository="standard"/>
     <path project="openSUSE:Backports:SLE-16.0" repository="standard"/>
     <path project="SUSE:SLFO:1.2" repository="standard"/>
     <arch>x86_64</arch>
