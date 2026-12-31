@@ -120,7 +120,7 @@ it("refuses to send a replacement with an unsafe stored cap even when editing an
   const policy = { cap_disk: Number.MAX_SAFE_INTEGER + 1 };
   expect(() =>
     serializeResourcePolicy(draft(policy, { max_jobs: "2" }, false)),
-  ).toThrow("stored package value is too large");
+  ).toThrow("stored policy value is too large");
 });
 
 it("preserves locked fields and permits capability edits that retain older tags", () => {

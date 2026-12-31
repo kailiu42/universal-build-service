@@ -18,9 +18,12 @@ export type ResourceTarget = {
   arch: string;
 };
 
+export type ResourcePolicyTarget = { project: string; pkg?: string };
+
 const resourcesPath =
   "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/resources";
-const policyPath =
+const projectPolicyPath = "/ui-api/v1/projects/{project}/resource-policy";
+const packagePolicyPath =
   "/ui-api/v1/projects/{project}/packages/{package}/resource-policy";
 
 export function buildResourcesOptions(
@@ -45,18 +48,22 @@ export function buildResourcesOptions(
 }
 
 export function resourcePolicyOptions(
-  project: string,
-  pkg: string,
+  { project, pkg }: ResourcePolicyTarget,
   login: string | null,
 ) {
   return queryOptions({
     queryKey: keys.resourcePolicy(project, pkg, login),
     async queryFn({ signal }) {
       return readAssignment(
-        await api.GET(policyPath, {
-          params: { path: { project, package: pkg } },
-          signal,
-        }),
+        pkg === undefined
+          ? await api.GET(projectPolicyPath, {
+              params: { path: { project } },
+              signal,
+            })
+          : await api.GET(packagePolicyPath, {
+              params: { path: { project, package: pkg } },
+              signal,
+            }),
       );
     },
   });
@@ -81,8 +88,7 @@ function csrfToken(session: Schema["Session"], login: string | null) {
 export function useReplaceResourcePolicy<
   T extends Schema["ResourcePolicyDocument"],
 >(
-  project: string,
-  pkg: string,
+  { project, pkg }: ResourcePolicyTarget,
   login: string | null,
   serialize: (draft: T) => Schema["ResourcePolicyFields"],
   toDraft: (document: Schema["ResourcePolicyDocument"]) => T,
@@ -94,17 +100,20 @@ export function useReplaceResourcePolicy<
         throw new Error("Reload the latest version before saving.");
       const policy = serialize(body);
       const session = await client.ensureQueryData(sessionOptions);
+      const header = {
+        "If-Match": etag,
+        "X-CSRF-Token": csrfToken(session, login),
+      };
       const saved = readAssignment(
-        await api.PUT(policyPath, {
-          body: policy,
-          params: {
-            path: { project, package: pkg },
-            header: {
-              "If-Match": etag,
-              "X-CSRF-Token": csrfToken(session, login),
-            },
-          },
-        }),
+        pkg === undefined
+          ? await api.PUT(projectPolicyPath, {
+              body: policy,
+              params: { path: { project }, header },
+            })
+          : await api.PUT(packagePolicyPath, {
+              body: policy,
+              params: { path: { project, package: pkg }, header },
+            }),
       );
       return { ...saved, body: toDraft(saved.body) };
     },
@@ -116,6 +125,16 @@ export function useReplaceResourcePolicy<
     async onSuccess(saved, _next, _previous, { client }) {
       await client.cancelQueries({ queryKey, exact: true });
       client.setQueryData(queryKey, saved);
+      if (pkg === undefined) {
+        await Promise.all([
+          client.invalidateQueries({
+            queryKey: keys.packageResourcePolicies(project),
+          }),
+          client.invalidateQueries({
+            queryKey: keys.projectBuildResources(project),
+          }),
+        ]);
+      }
     },
   });
 }

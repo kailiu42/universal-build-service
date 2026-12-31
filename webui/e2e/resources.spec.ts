@@ -1,7 +1,7 @@
 import type { Locator, Page } from "@playwright/test";
 import { anonymous, authenticated } from "../src/test/fixtures";
 import { admin } from "./support/adminFixtures";
-import { expect, test } from "./support/mockApi";
+import { checkA11y, expect, test } from "./support/mockApi";
 import {
   buildResourcesPath,
   coldResources,
@@ -45,6 +45,58 @@ async function tabTo(page: Page, control: Locator) {
   }
   await expect(control).toBeFocused();
 }
+
+test("opens project resource policy and saves a worker pool by keyboard", async ({
+  page,
+}) => {
+  await page.route("/ui-api/v1/session", (route) =>
+    route.fulfill({ json: admin }),
+  );
+  await page.route(optionsPath, (route) =>
+    route.fulfill({ json: { capabilities: [], worker_pools: ["standby"] } }),
+  );
+  let document = { ...resourcePolicy("admin"), project_policy: null };
+  let etag = '"project-policy-1"';
+  await page.route("/ui-api/v1/projects/Factory/resource-policy", (route) => {
+    const request = route.request();
+    if (request.method() === "PUT") {
+      expect(request.headers()["if-match"]).toBe(etag);
+      const policy = request.postDataJSON() as NonNullable<
+        typeof document.policy
+      >;
+      document = {
+        ...document,
+        policy,
+        effective: {
+          ...document.effective,
+          worker_pool: policy.worker_pool ?? null,
+        },
+      };
+      etag = '"project-policy-2"';
+    }
+    return route.fulfill({ json: document, headers: { ETag: etag } });
+  });
+  await page.goto("/project/show/Factory");
+  await page
+    .getByRole("navigation", { name: "Project", exact: true })
+    .getByRole("link", { name: "Resource Policy", exact: true })
+    .click();
+  await expect(page).toHaveURL("/project/resources/Factory");
+  const edit = page.getByRole("button", { name: "Edit resource policy" });
+  await tabTo(page, edit);
+  await page.keyboard.press("Enter");
+  const pool = page.getByLabel("Worker pool", { exact: true });
+  await expect(pool).toBeEnabled();
+  await tabTo(page, pool);
+  await page.keyboard.press("End");
+  await expect(pool).toHaveValue("standby");
+  await checkA11y(page);
+  await tabTo(page, page.getByRole("button", { name: "Save resource policy" }));
+  await page.keyboard.press("Enter");
+  await expect(edit).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("standby", { exact: true })).toHaveCount(2);
+});
 
 test("distinguishes a shadow recommendation from the applied grant", async ({
   page,

@@ -1,7 +1,35 @@
+import { anonymous } from "../src/test/fixtures";
 import { project } from "../src/test/fixtures/p1";
 import { expect, test } from "./support/mockApi";
 
 const factory = "/ui-api/v1/projects/Factory";
+
+for (const role of [null, "composition", "layer", "bitbake"] as const) {
+  test(`an anonymous visitor can open resource policy for a ${role ?? "ordinary"} project`, async ({
+    page,
+  }) => {
+    await page.route("/ui-api/v1/session", (route) =>
+      route.fulfill({ json: anonymous }),
+    );
+    await page.route(`${factory}/yocto`, (route) =>
+      route.fulfill({ json: { role } }),
+    );
+    await page.goto("/project/show/Factory");
+    const projectTabs = page.getByRole("navigation", {
+      name: "Project",
+      exact: true,
+    });
+    const policy = projectTabs.getByRole("link", { name: "Resource Policy" });
+    await policy.click();
+    await expect(page).toHaveURL("/project/resources/Factory");
+    await expect(policy).toHaveAttribute("aria-current", "page");
+    await expect(
+      page
+        .getByRole("navigation", { name: "Breadcrumb" })
+        .getByText("Resource Policy", { exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+  });
+}
 
 for (const role of ["layer", "bitbake"] as const) {
   test(`${role} retains metadata and permission management without source edits`, async ({

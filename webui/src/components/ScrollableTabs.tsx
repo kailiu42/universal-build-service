@@ -12,6 +12,10 @@ import { isLayerProject } from "../pages/project/isLayerProject";
 
 const metaTab = ["/projects/$project/meta", "Meta"] as const;
 const projectRolesTab = ["/project/roles/$project", "Users & Roles"] as const;
+const resourcePolicyTab = [
+  "/project/resources/$project",
+  "Resource Policy",
+] as const;
 const packageOverviewTab = [
   "/package/show/$project/$package",
   "Overview",
@@ -25,6 +29,7 @@ const projectTabs = [
   ["/project/monitor/$project", "Monitor"],
   ["/project/job_history/$project", "Job History"],
   ["/repositories/$project", "Repositories & Flags"],
+  resourcePolicyTab,
   projectRolesTab,
   ["/project/key/$project", "Signing Key"],
   ["/projects/$project/prjconf", "Project Config"],
@@ -46,6 +51,7 @@ const layerTabs = [
   ["/project/show/$project", "Overview"],
   ["/projects/$project/layer", "Source"],
   ["/projects/$project/layer/snapshots", "Snapshots"],
+  resourcePolicyTab,
   projectRolesTab,
   metaTab,
 ] as const;

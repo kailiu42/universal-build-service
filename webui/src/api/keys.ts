@@ -63,6 +63,8 @@ export const keys = {
     ["project", project, "package", pkg, "services"] as const,
   services: (project: string, pkg: string, login: string | null) =>
     [...keys.serviceStatus(project, pkg), login] as const,
+  projectBuildResources: (project: string) =>
+    ["project", project, "buildResources"] as const,
   buildResources: (
     project: string,
     source: string,
@@ -72,18 +74,23 @@ export const keys = {
     login: string | null,
   ) =>
     [
-      "project",
-      project,
-      "package",
+      ...keys.projectBuildResources(project),
       source,
-      "resources",
       build,
       repository,
       arch,
       login,
     ] as const,
-  resourcePolicy: (project: string, pkg: string, login: string | null) =>
-    ["project", project, "package", pkg, "resourcePolicy", login] as const,
+  packageResourcePolicies: (project: string) =>
+    ["project", project, "packageResourcePolicies"] as const,
+  resourcePolicy: (
+    project: string,
+    pkg: string | undefined,
+    login: string | null,
+  ) =>
+    pkg === undefined
+      ? (["project", project, "resourcePolicy", login] as const)
+      : ([...keys.packageResourcePolicies(project), pkg, login] as const),
   resourceOptions: (login: string | null) =>
     ["resourceOptions", login] as const,
   resourcePools: (login: string) => ["resourcePools", login] as const,
