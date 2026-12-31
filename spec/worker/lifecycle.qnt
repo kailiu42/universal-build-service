@@ -50,7 +50,8 @@ module lifecycle {
   pure def expectsExit(s: State): bool =
     if (s.mode == "Preserving") true
     else if (s.mode == "Discarding") running(s) == 0
-    else Set("Draining", "Grace", "Reporting").contains(s.mode) and occupied(s) == 0
+    else Set("Draining", "Grace", "Reporting").contains(s.mode)
+      and indexes(s).forall(i => Set("Empty", "Quarantined").contains(slot(s, i).work))
   pure def withdrawDue(s: State): bool = online(s) and s.source != "None" and not(s.withdrawn)
   pure def shutdownDue(s: State): bool = Set("Grace", "Reporting").contains(s.mode) and s.timer == 0
 
@@ -102,6 +103,7 @@ module lifecycle {
     else if (k == "ReportStart") connected and present and s.kube and x.start == "Scheduled"
       and x.lease == "Held"
     else if (k == "Finish") local and present and x.work == "Running"
+    else if (k == "Quarantine") local and present and x.work == "Running"
     else if (k == "Unschedulable") local and present and x.work == "Running" and x.start == "Pending"
     else if (k == "Renew") connected and present and x.lease == "Held" and validGrant(x, e.generation)
     else if (k == "Resume") connected and present and x.lease == "Awaiting" and validGrant(x, e.generation)
@@ -135,6 +137,8 @@ module lifecycle {
       .with("ready", 0).with("withdrawn", false)
   pure def recoveredSlot(x: Slot): Slot =
     if (x.work == "Empty") x
+    // The startup probe must reap quarantined execution before registration.
+    else if (x.work == "Quarantined") emptySlot.with("attempt", x.attempt)
     else disconnectedSlot(x, true).with("lease", "Awaiting").with("ttl", -1).with("work", "Running")
   pure def fillResumeDeadline(x: Slot): Slot = {
     if (x.lease != "Awaiting") x
@@ -215,6 +219,8 @@ module lifecycle {
     else if (k == "Started") writeSlot(s, e.slot, x.with("start", "Scheduled"))
     else if (k == "ReportStart") writeSlot(s, e.slot, x.with("start", "Reported"))
     else if (k == "Finish") writeSlot(s, e.slot, x.with("work", "Finished"))
+    else if (k == "Quarantine")
+      writeSlot(drain(s, "Host"), e.slot, rejected(x).with("work", "Quarantined"))
     else if (k == "Unschedulable") writeSlot(s, e.slot, x.with("work", "Unschedulable"))
     else if (k == "Renew" or k == "Resume") writeSlot(s, e.slot, renewSlot(x, e.generation))
     else if (k == "Expire" or k == "CancelDiscard") writeSlot(s, e.slot, rejected(x))
@@ -248,8 +254,9 @@ module lifecycle {
       val x = slot(s, i)
       val y = slot(p, i)
       val release = x.work != "Empty" and y.work == "Empty"
-      not(release) or (i == e.slot and (legalReceipt(s, x, e)
-        or (e.kind == "Retire" and legalRetire(s, x))))
+      not(release) or (e.kind == "Recover" and x.work == "Quarantined")
+        or (i == e.slot and (legalReceipt(s, x, e)
+          or (e.kind == "Retire" and legalRetire(s, x))))
     }),
   }
   pure def advance(s: State, e: Event, bug: str): State = {
@@ -264,7 +271,10 @@ module lifecycle {
     s.source != "Admin" or s.upgrading or s.failed or terminationCode(s) == 0,
     indexes(s).forall(i => {
       val x = slot(s, i)
-      not(x.queued) or (terminal(x) and x.lease != "Awaiting")
+      all {
+        not(x.queued) or (terminal(x) and x.lease != "Awaiting"),
+        x.work != "Quarantined" or (x.lease == "Rejected" and not(x.queued)),
+      }
     }),
   }
 
@@ -280,11 +290,12 @@ module lifecycle {
     ("reporting", "closing"), ("discarding", "closing"),
     ("closing", "exited"), ("exited", "accepting"),
   ).union(PERSIST_FAILURE.map(m => (m, "exited")))
-  pure val SLOT_STATES = Set("empty", "running", "terminal", "queued")
+  pure val SLOT_STATES = Set("empty", "running", "terminal", "queued", "quarantined")
   pure val SLOT_INITIAL = Set("empty")
   pure val SLOT_TRANSITIONS = Set(
     ("empty", "running"), ("running", "terminal"), ("terminal", "queued"),
     ("terminal", "empty"), ("queued", "empty"), ("queued", "terminal"),
     ("terminal", "running"), ("queued", "running"),
+    ("running", "quarantined"), ("quarantined", "empty"),
   )
 }

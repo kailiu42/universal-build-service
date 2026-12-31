@@ -71,11 +71,24 @@ tests:
           content:
             name: workspace
             emptyDir: {}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: config
+            mountPath: /etc/ubs/profiles/package.yaml
+            subPath: package.yaml
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: config
+            configMap:
+              name: check-worker-config
+              defaultMode: 292
 
   - it: allocates KVM devices through extended resources without a host volume
     values: [../../../kind/values-worker.yaml]
     set:
-      worker.config.build.vm_type: kvm
       worker.resources:
         limits:
           devices.example.net/kvm: 1
@@ -89,7 +102,6 @@ tests:
   - it: generates CPU and memory limits without replacing requests or device limits
     values: [../../../kind/values-worker.yaml]
     set:
-      worker.config.build.vm_type: kvm
       worker.config.capacity:
         cpu_millis: 3500
         memory: "8192MiB"
@@ -187,24 +199,41 @@ tests:
   - it: preserves unit-bearing Worker values in the generated configuration
     values: [../../../kind/values-worker.yaml]
     set:
-      worker.config.build.vm.disk: "640M"
-      worker.config.build.native_kvm.input: "4G"
+      worker.config.provider.kvm.vm.disk: "640M"
+      worker.config.provider.kvm.budget.input: "4G"
       worker.config.build.logsizelimit: "10001B"
       worker.config.cache.size: "18446744073709551615B"
     template: templates/worker/configmap.yaml
     asserts:
       - matchRegex:
           path: 'data["worker.yaml"]'
-          pattern: '(?m)^    disk: "?640M"?$'
+          pattern: '(?m)^      disk: "?640M"?$'
       - matchRegex:
           path: 'data["worker.yaml"]'
-          pattern: '(?m)^    input: "?4G"?$'
+          pattern: '(?m)^      input: "?4G"?$'
       - matchRegex:
           path: 'data["worker.yaml"]'
           pattern: '(?m)^  logsizelimit: "?10001B"?$'
       - matchRegex:
           path: 'data["worker.yaml"]'
           pattern: '(?m)^  size: "?18446744073709551615B"?$'
+
+  - it: pairs the KVM workload with a project-boot profile for the selected formats
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.config.workloads.package.formats: [rpm, apk]
+      worker.config.workloads.package.pesign: true
+    template: templates/worker/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^  kind: kvm$'
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^    pesign: true\n    profile: /etc/ubs/profiles/package\.yaml$'
+      - matchRegex:
+          path: 'data["package.yaml"]'
+          pattern: '^apk:\n  boot: project\nrpm:\n  boot: project\nversion: 1\n?$'
 
   - it: points at projected CA and mTLS files rather than embedding credentials
     values: [../../../kind/values-worker.yaml]

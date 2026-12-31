@@ -272,6 +272,12 @@ class ReleaseTest(unittest.TestCase):
                 member = archive.getmember(f"{root}/{binary}")
                 self.assertEqual(member.mode, 0o755)
                 manifest = json.load(archive.extractfile(f"{root}/MANIFEST.json"))
+                if component == "ubs-worker":
+                    profile_name = "package.example.yaml"
+                    profile = archive.getmember(f"{root}/{profile_name}")
+                    payload = archive.extractfile(profile).read()
+                    self.assertEqual(payload, (package.DEPLOY / "worker" / profile_name).read_bytes())
+                    self.assertEqual(manifest["files"][profile_name], hashlib.sha256(payload).hexdigest())
                 agent = inputs.agent.read_bytes()
                 record = manifest["embedded_agent"]
                 host = archive.extractfile(member).read()
@@ -495,17 +501,22 @@ class ReleaseTest(unittest.TestCase):
 
     def test_manifest_binds_payload_digests(self):
         self.build()
+        path = self.assets / asset_name("ubs-worker")
+        original = path.read_bytes()
+        for filename in ("worker.example.yaml", "package.example.yaml"):
+            with self.subTest(filename=filename):
+                path.write_bytes(original)
 
-        def transform(entries):
-            for member, data in entries:
-                if member.name.endswith("/worker.example.yaml"):
-                    data = b"edited worker configuration\n"
-                    member.size = len(data)
-                yield member, data
+                def transform(entries):
+                    for member, data in entries:
+                        if member.name.endswith(f"/{filename}"):
+                            data = b"edited worker configuration\n"
+                            member.size = len(data)
+                        yield member, data
 
-        self.rewrite_tar("ubs-worker", transform)
-        with self.assertRaisesRegex(ValueError, "MANIFEST.json identity or file"):
-            verify.verify(self.args)
+                self.rewrite_tar("ubs-worker", transform)
+                with self.assertRaisesRegex(ValueError, "MANIFEST.json identity or file"):
+                    verify.verify(self.args)
 
     def test_tar_unsafe_names_links_and_duplicates(self):
         self.build()

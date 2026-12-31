@@ -317,8 +317,9 @@ local tag. The worker runs in a separate privileged `ubs-workers`
 namespace; the `ubs` namespace stays restricted. The command selects the
 disposable kind node and projects its generated OIDC credential and
 development CA. The node needs `/dev/kvm`, `/dev/vhost-vsock`, and writable
-cgroup v2 CPU and memory controllers. Supply a compatible boot RPM via the
-build project's `VMinstall` inputs, not as a host boot mount.
+cgroup v2 CPU and memory controllers. The chart mounts a read-only RPM
+profile declaring project boot for the KVM provider. Supply a compatible
+boot RPM via the build project's `VMinstall` inputs, not as a host boot mount.
 
 ```sh
 deploy/kind/ubs-kind.sh load-image ubs-worker:dev-1

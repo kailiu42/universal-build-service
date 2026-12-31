@@ -13,8 +13,7 @@ use tokio::process::{Child, ChildStderr, Command};
 use tokio::task::JoinHandle;
 use tokio::time;
 
-use super::super::Mount;
-use super::Run;
+use super::{Mount, Run};
 
 const NS: &str = "/usr/bin/unshare";
 const STARTUP_LIMIT: Duration = Duration::from_secs(15);
@@ -54,8 +53,6 @@ impl<'a> Inputs<'a> {
         for mount in mounts {
             let destination = mount.destination.as_path();
             let slot = match destination.to_str() {
-                // Work uses the VM disk and relay sockets live inside the guest.
-                Some("/ubs/work" | "/ubs/sockets") => continue,
                 Some("/ubs/downloads") => Some(&mut downloads),
                 Some("/ubs/bitbake") => Some(&mut bitbake),
                 Some("/ubs/bitbake/source") => Some(&mut bitbake_source),

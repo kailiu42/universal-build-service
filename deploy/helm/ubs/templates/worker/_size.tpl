@@ -45,17 +45,18 @@ before any conversion so even byte counts above i64::MAX remain exact.
 {{- define "ubs.worker.checkSizes" -}}
 {{- $config := .config -}}
 {{- $path := .path -}}
+{{- $kvm := get ($config.provider | default dict) "kvm" | default dict -}}
 {{- range $key := list "memory" "disk" "overhead" -}}
-  {{- if hasKey ($config.build.vm | default dict) $key -}}
-    {{- $_ := include "ubs.worker.size" (dict "value" (get $config.build.vm $key) "path" (printf "%s.build.vm.%s" $path $key) "maxMiB" "4294967295") -}}
+  {{- if hasKey ($kvm.vm | default dict) $key -}}
+    {{- $_ := include "ubs.worker.size" (dict "value" (get $kvm.vm $key) "path" (printf "%s.provider.kvm.vm.%s" $path $key) "maxMiB" "4294967295") -}}
   {{- end -}}
 {{- end -}}
 {{- range $key := list "input" "output" "filesystem" "guest_reserved" -}}
-  {{- if hasKey ($config.build.native_kvm | default dict) $key -}}
-    {{- $_ := include "ubs.worker.size" (dict "value" (get $config.build.native_kvm $key) "path" (printf "%s.build.native_kvm.%s" $path $key) "maxMiB" "4294967295") -}}
+  {{- if hasKey ($kvm.budget | default dict) $key -}}
+    {{- $_ := include "ubs.worker.size" (dict "value" (get $kvm.budget $key) "path" (printf "%s.provider.kvm.budget.%s" $path $key) "maxMiB" "4294967295") -}}
   {{- end -}}
 {{- end -}}
-{{- range $section, $key := dict "build" "logsizelimit" "cache" "size" "yocto" "disk_reserve" -}}
+{{- range $section, $key := dict "build" "logsizelimit" "cache" "size" -}}
   {{- $settings := get $config $section | default dict -}}
   {{- if hasKey $settings $key -}}
     {{- $_ := include "ubs.worker.size" (dict "value" (get $settings $key) "path" (printf "%s.%s.%s" $path $section $key)) -}}

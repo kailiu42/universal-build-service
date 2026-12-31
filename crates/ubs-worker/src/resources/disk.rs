@@ -27,35 +27,51 @@ impl DiskPressure {
     pub(crate) fn sample(&mut self, path: &Path) -> bool {
         self.sample_with(path, |path| {
             let stats = statvfs(path)?;
-            Ok((stats.f_blocks, stats.f_bavail, stats.f_frsize))
+            Ok((
+                stats.f_blocks,
+                stats.f_bavail,
+                stats.f_frsize,
+                stats.f_files,
+                stats.f_favail,
+            ))
         })
     }
 
-    /// The reader returns (total blocks, available blocks, fragment size).
+    /// The reader returns (total blocks, available blocks, fragment size,
+    /// total inodes, available inodes).
     pub(crate) fn sample_with(
         &mut self,
         path: &Path,
-        read: impl FnOnce(&Path) -> io::Result<(u64, u64, u64)>,
+        read: impl FnOnce(&Path) -> io::Result<(u64, u64, u64, u64, u64)>,
     ) -> bool {
         let was_paused = self.paused;
         match read(path) {
-            Ok((blocks, available, fragment_size))
-                if blocks > 0 && available <= blocks && fragment_size > 0 =>
+            Ok((blocks, available_blocks, fragment_size, inodes, available_inodes))
+                if blocks > 0
+                    && available_blocks <= blocks
+                    && fragment_size > 0
+                    && inodes > 0
+                    && available_inodes <= inodes =>
             {
-                let available_bytes = u128::from(available) * u128::from(fragment_size);
+                let available_bytes = u128::from(available_blocks) * u128::from(fragment_size);
                 metrics::gauge!("ubs_worker_disk_available_bytes").set(available_bytes as f64);
 
-                let used = u128::from(blocks - available) * 100;
+                let used_blocks = u128::from(blocks - available_blocks) * 100;
+                let used_inodes = u128::from(inodes - available_inodes) * 100;
                 let blocks = u128::from(blocks);
+                let inodes = u128::from(inodes);
                 self.paused = if was_paused {
-                    used > blocks * u128::from(self.low)
+                    let low = u128::from(self.low);
+                    used_blocks > blocks * low || used_inodes > inodes * low
                 } else {
-                    used >= blocks * u128::from(self.high)
+                    let high = u128::from(self.high);
+                    used_blocks >= blocks * high || used_inodes >= inodes * high
                 };
                 if !was_paused && self.paused {
                     tracing::warn!(
                         path = %path.display(),
                         available_bytes,
+                        available_inodes,
                         high_percent = self.high,
                         "pausing build admission at the disk high watermark"
                     );
@@ -63,20 +79,23 @@ impl DiskPressure {
                     tracing::info!(
                         path = %path.display(),
                         available_bytes,
+                        available_inodes,
                         low_percent = self.low,
                         "resuming build admission at or below the disk low watermark"
                     );
                 }
             }
-            Ok((blocks, available, fragment_size)) => {
+            Ok((blocks, available_blocks, fragment_size, inodes, available_inodes)) => {
                 self.paused = true;
                 metrics::counter!("ubs_worker_disk_sample_errors_total").increment(1);
                 if !was_paused {
                     tracing::warn!(
                         path = %path.display(),
                         blocks,
-                        available,
+                        available_blocks,
                         fragment_size,
+                        inodes,
+                        available_inodes,
                         "pausing build admission after an invalid disk sample"
                     );
                 }
@@ -112,21 +131,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disk_pressure_uses_inclusive_watermarks_without_rounding() {
+    fn either_resource_can_pause_but_both_must_reach_the_low_watermark() {
         let mut pressure = DiskPressure::new(75, 85);
         let path = Path::new("/builds");
         assert!(!pressure.paused());
         // Large counters exercise the widened percentage and byte arithmetic.
-        let unit = u64::MAX / 1_000;
-        for (available, changed, paused) in [
-            (151, false, false),
-            (150, true, true),
-            (200, false, true),
-            (249, false, true),
-            (250, true, false),
+        let unit = u64::MAX / 2_000;
+        for (available_blocks, available_inodes, changed, paused) in [
+            (151, 301, false, false),
+            (150, 500, true, true),
+            (250, 499, false, true),
+            (249, 500, false, true),
+            (250, 500, true, false),
+            (250, 300, true, true),
+            (250, 500, true, false),
         ] {
             assert_eq!(
-                pressure.sample_with(path, |_| Ok((1_000 * unit, available * unit, 4096))),
+                pressure.sample_with(path, |_| {
+                    Ok((
+                        1_000 * unit,
+                        available_blocks * unit,
+                        4096,
+                        2_000 * unit,
+                        available_inodes * unit,
+                    ))
+                }),
                 changed
             );
             assert_eq!(pressure.paused(), paused);
@@ -137,18 +166,20 @@ mod tests {
     fn invalid_and_failed_samples_pause_until_a_valid_low_sample() {
         let path = Path::new("/builds");
         for invalid in [
-            Ok((0, 0, 4096)),
-            Ok((100, 101, 4096)),
-            Ok((100, 100, 0)),
+            Ok((0, 0, 4096, 100, 100)),
+            Ok((100, 101, 4096, 100, 100)),
+            Ok((100, 100, 0, 100, 100)),
+            Ok((100, 100, 4096, 0, 0)),
+            Ok((100, 100, 4096, 100, 101)),
             Err(io::Errno::IO),
         ] {
             let mut pressure = DiskPressure::new(75, 85);
             assert!(pressure.sample_with(path, |_| invalid));
             assert!(pressure.paused());
             assert!(!pressure.sample_with(path, |_| invalid));
-            assert!(!pressure.sample_with(path, |_| Ok((100, 20, 4096))));
+            assert!(!pressure.sample_with(path, |_| Ok((100, 25, 4096, 100, 20))));
             assert!(pressure.paused());
-            assert!(pressure.sample_with(path, |_| Ok((100, 25, 4096))));
+            assert!(pressure.sample_with(path, |_| Ok((100, 25, 4096, 100, 25))));
             assert!(!pressure.paused());
         }
     }

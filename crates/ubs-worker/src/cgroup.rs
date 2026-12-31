@@ -10,8 +10,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use tokio::time::{self, Instant};
 
-use crate::executor::VmType;
-
 const SUPERVISOR: &str = "ubs-supervisor";
 const JOBS: &str = "ubs-jobs";
 const CPU_PERIOD_US: u64 = 1_000_000;
@@ -21,30 +19,32 @@ const EMPTY_POLL: Duration = Duration::from_millis(50);
 #[derive(Debug)]
 pub(crate) struct Cgroups {
     jobs: PathBuf,
-    vm: VmType,
 }
 
 /// An attempt's cgroup stays present until the supervisor has sampled its final counters.
 #[derive(Debug)]
 pub(crate) struct JobCgroup {
     path: PathBuf,
-    cpu_quota: Option<u64>,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("removing an unconfigured job cgroup")]
+pub(crate) struct SetupCleanupFailed;
 
 impl Cgroups {
     /// Prepare the subtree before accepting work. A populated delegation shared
     /// with unrelated processes is not usable (the kernel rejects enabling controllers).
     pub(crate) fn setup_native() -> Result<Self> {
-        Self::setup_at(VmType::Kvm, &current_path()?, false)
+        Self::setup_at(&current_path()?, false)
             .context("setting up native KVM cgroup v2 (systemd service needs Delegate=yes)")
     }
 
-    pub(crate) fn setup_yocto(vm: VmType) -> Result<Self> {
-        Self::setup_at(vm, &current_path()?, true)
+    pub(crate) fn setup_yocto() -> Result<Self> {
+        Self::setup_at(&current_path()?, true)
             .context("setting up the delegated cgroup v2 subtree for Yocto")
     }
 
-    fn setup_at(vm: VmType, current: &Path, yocto: bool) -> Result<Self> {
+    fn setup_at(current: &Path, yocto: bool) -> Result<Self> {
         let root = if current.file_name() == Some(OsStr::new(SUPERVISOR)) {
             current.parent().context("no worker cgroup parent")?
         } else {
@@ -57,11 +57,10 @@ impl Cgroups {
             "worker needs a delegated domain cgroup"
         );
         let controllers = read_control(root, "cgroup.controllers")?;
-        let needed: &[&str] = match vm {
-            VmType::Kvm if yocto => &["cpu", "memory", "pids"],
-            VmType::Kvm => &["cpu", "memory"],
-            VmType::Podman => &["cpu", "memory", "pids"],
-            VmType::Kube => anyhow::bail!("Kubernetes jobs do not use host cgroup setup"),
+        let (needed, enable): (&[&str], _) = if yocto {
+            (&["cpu", "memory", "pids"], "+cpu +memory +pids")
+        } else {
+            (&["cpu", "memory"], "+cpu +memory")
         };
         for controller in needed {
             ensure!(
@@ -77,12 +76,6 @@ impl Cgroups {
         if current != supervisor {
             write_control(&supervisor, "cgroup.procs", std::process::id().to_string())?;
         }
-        let enable = match vm {
-            VmType::Kvm if yocto => "+cpu +memory +pids",
-            VmType::Kvm => "+cpu +memory",
-            VmType::Podman => "+cpu +memory +pids",
-            VmType::Kube => unreachable!("Kubernetes does not use host cgroup setup"),
-        };
         write_control(root, "cgroup.subtree_control", enable)?;
         let jobs = root.join(JOBS);
         mkdir(&jobs)?;
@@ -92,7 +85,7 @@ impl Cgroups {
             .open(jobs.join("cgroup.kill"))
             .context("checking cgroup.kill is available")?;
 
-        Ok(Self { jobs, vm })
+        Ok(Self { jobs })
     }
 
     /// Create a fresh slot. Neither an old cgroup nor a failed limit is reusable.
@@ -111,64 +104,29 @@ impl Cgroups {
         let path = self.jobs.join(slot.to_string());
         fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
         let configure = || -> Result<()> {
-            if self.vm == VmType::Kvm
-                && let Some(quota) = cpu_quota
-            {
+            if let Some(quota) = cpu_quota {
                 write_control(&path, "cpu.max", format!("{quota} {CPU_PERIOD_US}"))?;
             }
-            if self.vm == VmType::Kvm
-                && let Some(bytes) = memory_bytes
-            {
+            if let Some(bytes) = memory_bytes {
                 write_control(&path, "memory.max", bytes.to_string())?;
                 write_control(&path, "memory.swap.max", "0")?;
-            }
-            if self.vm == VmType::Podman {
-                fs::create_dir(path.join("tool")).context("creating Podman's tool cgroup")?;
             }
             Ok(())
         };
         if let Err(error) = configure() {
             if let Err(cleanup) = remove_tree(&path) {
-                tracing::warn!(%cleanup, "could not remove unconfigured build cgroup");
+                return Err(cleanup.context(error).context(SetupCleanupFailed));
             }
             return Err(error);
         }
-        Ok(JobCgroup { path, cpu_quota })
+        Ok(JobCgroup { path })
     }
 
-    pub(crate) fn create_yocto(
-        &self,
-        slot: u32,
-        cpu_millis: u64,
-        memory_bytes: u64,
-    ) -> Result<JobCgroup> {
-        let group = self.create(slot, Some(cpu_millis), Some(memory_bytes))?;
-        if self.vm == VmType::Kvm {
-            return Ok(group);
-        }
-        let limit = || -> Result<()> {
-            let quota = group.cpu_quota.context("missing Yocto CPU quota")?;
-            write_control(&group.path, "cpu.max", format!("{quota} {CPU_PERIOD_US}"))?;
-            write_control(&group.path, "memory.max", memory_bytes.to_string())?;
-            write_control(&group.path, "memory.swap.max", "0")?;
-            write_control(&group.path, "cgroup.subtree_control", "+cpu +memory +pids")?;
-            Ok(())
-        };
-        if let Err(error) = limit() {
-            remove_tree(&group.path).context("removing unconfigured Yocto cgroup")?;
-            return Err(error);
-        }
-        Ok(group)
-    }
-
-    /// Locate a previous attempt, without assuming its original quota.
+    /// Locate a previous attempt for teardown.
     pub(crate) fn job(&self, slot: u32) -> Result<Option<JobCgroup>> {
         let path = self.jobs.join(slot.to_string());
         match fs::metadata(&path) {
-            Ok(_) => Ok(Some(JobCgroup {
-                path,
-                cpu_quota: None,
-            })),
+            Ok(_) => Ok(Some(JobCgroup { path })),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
         }
@@ -233,7 +191,7 @@ impl JobCgroup {
         remove_tree(&self.path)
     }
 
-    /// Empty without deleting the cgroup, so backend cleanup can retry in its namespace.
+    /// Empty without deleting the cgroup, so final resource counters remain readable.
     pub(crate) async fn reap(&self, grace: Duration) -> Result<()> {
         if !self.wait_empty(grace).await? {
             write_control(&self.path, "cgroup.kill", "1")?;

@@ -13,7 +13,7 @@ module worker_relation {
     "Disconnect", "SendFailure", "Heartbeat", "Ready", "Withdraw",
     "AdminDrain", "HostDrain", "Signal", "Upgrade", "Recover")
   pure val slotEvents = Set(
-    "Assign", "SaveFailure", "Started", "ReportStart", "Finish", "Unschedulable",
+    "Assign", "SaveFailure", "Started", "ReportStart", "Finish", "Quarantine", "Unschedulable",
     "Expire", "CancelDiscard", "Queue", "Retire",
     "OldSessionReceipt", "OldAttemptReceipt", "OldLeaseReceipt")
 
@@ -31,7 +31,7 @@ module worker_relation {
     else Set(
       "Stutter", "Tick", "Check", "Close", "Eof", "Retry", "Welcome", "Disconnect",
       "Ready", "Withdraw", "AdminDrain", "HostDrain", "Signal", "Upgrade",
-      "Assign", "Finish", "Queue", "Receipt", "Expire", "Resume"
+      "Assign", "Finish", "Quarantine", "Queue", "Receipt", "Expire", "Resume"
     ).contains(e.kind) and (e.kind != "Assign" or slot(p, e.slot).attempt == 0)
 
   pure val globalCandidates = globalEvents.map(kind => act(kind))

@@ -6,6 +6,7 @@ module worker_replay_paths {
   pure val report = List(at("Finish", 1), at("Queue", 1), at("Receipt", 1)).concat(close)
   pure val idlePath = opening.append(act("AdminDrain")).concat(close)
   pure val busyPath = busyDrain.concat(report)
+  pure val quarantinePath = opening.concat(List(at("Assign", 1), at("Quarantine", 1))).concat(close)
   pure val resumePath = busyDrain.concat(List(act("Disconnect"), act("Retry"), act("Welcome"),
     grant("Resume", 1, 2))).concat(report)
 }
@@ -50,11 +51,15 @@ module worker_replay_busy {
   import worker_replay_paths.busyPath
   import worker_replay_driver(PATHS = Set(busyPath)).*
 }
+module worker_replay_quarantine {
+  import worker_replay_paths.quarantinePath
+  import worker_replay_driver(PATHS = Set(quarantinePath)).*
+}
 module worker_replay_resume {
   import worker_replay_paths.resumePath
   import worker_replay_driver(PATHS = Set(resumePath)).*
 }
 module worker_replay_random {
   import worker_replay_paths.*
-  import worker_replay_driver(PATHS = Set(idlePath, busyPath, resumePath)).*
+  import worker_replay_driver(PATHS = Set(idlePath, busyPath, quarantinePath, resumePath)).*
 }

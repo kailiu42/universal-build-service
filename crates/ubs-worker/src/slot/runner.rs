@@ -27,6 +27,7 @@ use crate::{
     inputs, kube, logs,
     project_certificate::ProjectCertificate,
     project_public_key::ProjectPublicKey,
+    provider::PackageProvider,
     resources::Execution,
     upload::{self, ResultKind},
 };
@@ -40,6 +41,7 @@ pub(super) enum Disposition {
     Finished(JobOutcome, Result<(), Uncommitted>),
     Unschedulable,
     InvalidGrant,
+    Quarantined,
 }
 
 impl Disposition {
@@ -190,47 +192,22 @@ impl Job {
         stop: watch::Sender<CancelMode>,
         events: mpsc::UnboundedSender<super::Event>,
     ) -> Disposition {
-        if let Some(controller) = &self.runtime.kube {
-            // Recovery tasks wait for the lease before touching persisted jobs.
-            // Discard on resume still cleans up the remote execution.
-            let mut cancel = self.cancel.clone();
-            let active = tokio::select! {
-                result = async { cancel.wait_for(|mode| *mode == CancelMode::Discard).await.map(drop) } => result.is_ok(),
-                result = self.connected() => result.is_ok(),
-            };
-            if !active {
-                return std::future::pending().await;
+        match self.runtime.package_provider() {
+            Ok(PackageProvider::Kvm) => {}
+            Ok(PackageProvider::Kubernetes(controller)) => {
+                return self.run_package_pod(controller, &xml, &stop, &events).await;
             }
-            let (done, finished) = watch::channel(false);
-            let follow = logs::stream(self, finished, &stop);
-            tokio::pin!(follow);
-            let execute = controller.execute(self, &xml, &events);
-            tokio::pin!(execute);
-            let result = tokio::select! {
-                result = &mut execute => {
-                    done.send_replace(true);
-                    if matches!(&result, kube::Completion::Report(_)) {
-                        let _ = timeout(Duration::from_secs(3), follow).await;
-                    }
-                    result
-                }
-                () = &mut follow => execute.await,
-            };
-            return match result {
-                kube::Completion::Discard => {
-                    Disposition::not_committed(JobOutcome::Failed, "discard")
-                }
-                kube::Completion::Unschedulable => Disposition::Unschedulable,
-                kube::Completion::Report(report) => self.publish_kube(report).await,
-            };
+            Err(error) => {
+                tracing::warn!(job_id = self.id, %error, "Package assignment has no admitted provider");
+                return Disposition::InvalidGrant;
+            }
         }
         if let Err(error) = self.initialize().await {
             self.drain_host(&events, DrainCause::with_error("job_directory", error));
-            return Disposition::not_committed(JobOutcome::Badhost, "job_directory");
+            return Disposition::Quarantined;
         }
         let mut mode = Mode::Normal;
-        let result = self.follow_build(xml, &stop, &mut mode).await;
-        let report = match result {
+        let result = match self.follow_build(xml, &stop, &mut mode).await {
             Ok(mut result) => {
                 if result.outcome == JobOutcome::Badhost && result.drain.is_none() {
                     result.drain = Some(BuildDrain::ClearRoot(DrainCause::new("native_badhost")));
@@ -238,22 +215,76 @@ impl Job {
                 match result.drain.take() {
                     Some(BuildDrain::RetainRoot(cause)) => {
                         self.drain_host(&events, cause);
-                        // The tool may have left a VM running. Retain its control
-                        // files for startup cleanup instead of deleting a live root.
-                        return self.publish_result(result, &[], mode).await;
+                        // Retain control files for startup cleanup. Neither a
+                        // failure nor a success can publish from a live root.
+                        return Disposition::Quarantined;
                     }
                     Some(BuildDrain::ClearRoot(cause)) => self.drain_host(&events, cause),
                     None => {}
                 }
-                self.publish_result(result, &[], mode).await
+                Ok(result)
             }
+            Err(Superseded) => Err(Superseded),
+        };
+        // Reaping and artifact verification have finished. Retire the runtime
+        // before starting publication; only the trusted staging tree remains.
+        if !self
+            .clear_path(&self.root.join(native::EXECUTION_DIR), &events)
+            .await
+        {
+            return Disposition::Quarantined;
+        }
+        let report = match result {
+            Ok(result) => self.publish_result(result, &[], mode).await,
             Err(Superseded) => Disposition::Finished(
                 JobOutcome::Failed,
                 Err(Uncommitted::new("prepare", "fenced", None)),
             ),
         };
-        self.clear_slot_root(&events).await;
-        report
+        if self.clear_path(&self.root, &events).await {
+            report
+        } else {
+            Disposition::Quarantined
+        }
+    }
+
+    async fn run_package_pod(
+        &self,
+        controller: &kube::Controller,
+        xml: &[u8],
+        stop: &watch::Sender<CancelMode>,
+        events: &mpsc::UnboundedSender<super::Event>,
+    ) -> Disposition {
+        // Recovery waits for the lease before touching persisted jobs, but
+        // discard on resume still cleans up the remote execution.
+        let mut cancel = self.cancel.clone();
+        let active = tokio::select! {
+            result = async { cancel.wait_for(|mode| *mode == CancelMode::Discard).await.map(drop) } => result.is_ok(),
+            result = self.connected() => result.is_ok(),
+        };
+        if !active {
+            return std::future::pending().await;
+        }
+        let (done, finished) = watch::channel(false);
+        let follow = logs::stream(self, finished, stop);
+        let execute = controller.execute(self, xml, events);
+        tokio::pin!(follow, execute);
+        let result = tokio::select! {
+            result = &mut execute => {
+                done.send_replace(true);
+                if matches!(&result, kube::Completion::Report(_)) {
+                    let _ = timeout(Duration::from_secs(3), follow).await;
+                }
+                result
+            }
+            () = &mut follow => execute.await,
+        };
+        match result {
+            kube::Completion::Discard => Disposition::not_committed(JobOutcome::Failed, "discard"),
+            kube::Completion::Unschedulable => Disposition::Unschedulable,
+            kube::Completion::Quarantined => Disposition::Quarantined,
+            kube::Completion::Report(report) => self.publish_kube(report).await,
+        }
     }
 
     pub(super) async fn run_yocto(
@@ -274,7 +305,7 @@ impl Job {
         }
         if let Err(error) = self.initialize().await {
             self.drain_host(&events, DrainCause::with_error("job_directory", error));
-            return Disposition::not_committed(JobOutcome::Badhost, "job_directory");
+            return Disposition::Quarantined;
         }
         let (done, finished) = watch::channel(false);
         let follow = logs::stream(self, finished, &stop);
@@ -286,6 +317,7 @@ impl Job {
             files,
             telemetry,
             drain,
+            quarantined,
         } = tokio::select! {
             result = &mut build => {
                 done.send_replace(true);
@@ -299,6 +331,9 @@ impl Job {
         if let Some(cause) = drain {
             self.drain_host(&events, cause);
         }
+        if quarantined {
+            return Disposition::Quarantined;
+        }
         let report = self
             .publish(
                 ResultKind::Yocto {
@@ -311,19 +346,24 @@ impl Job {
                 Mode::Normal,
             )
             .await;
-        self.clear_slot_root(&events).await;
-        report
+        if self.clear_path(&self.root, &events).await {
+            report
+        } else {
+            Disposition::Quarantined
+        }
     }
 
-    async fn clear_slot_root(&self, events: &mpsc::UnboundedSender<super::Event>) {
-        if let Err(error) = executor::clear_root(&self.root).await {
+    async fn clear_path(&self, path: &Path, events: &mpsc::UnboundedSender<super::Event>) -> bool {
+        if let Err(error) = executor::clear_root(path).await {
             let reason = if error.is::<executor::vm::MountDetach>() {
                 "mount_unmount"
             } else {
                 "slot_cleanup"
             };
             self.drain_host(events, DrainCause::with_error(reason, error));
+            return false;
         }
+        true
     }
 
     async fn follow_build(
@@ -476,13 +516,13 @@ impl Job {
             }
         };
         let mut renewed = false;
-        let profile = self
-            .runtime
-            .config
-            .build
-            .native_kvm
-            .as_ref()
-            .expect("validated native KVM config");
+        let profile = self.runtime.config.native_kvm().ok_or_else(|| {
+            PrepareError::new(
+                "input_staging",
+                "missing native KVM Package profile",
+                Some(JobOutcome::Badhost),
+            )
+        })?;
         let input_cap = native::input_stage_cap(profile);
         let mut prepared = loop {
             self.connected().await.map_err(|_| {
@@ -515,6 +555,14 @@ impl Job {
             }
         };
         let followup = plan.mode.is_followup();
+        executor::pesign::check_opt_in(
+            &self.runtime.config,
+            plan.mode,
+            prepared.recipe.needs_project_certificate,
+        )
+        .map_err(|error| {
+            PrepareError::new("pesign_admission", error.0, Some(JobOutcome::Failed))
+        })?;
         if followup || prepared.recipe.needs_project_certificate {
             let certificate = self.project_certificate(plan.mode).await?;
             if followup {

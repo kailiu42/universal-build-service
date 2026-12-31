@@ -14,13 +14,14 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use sha2::{Digest, Sha256};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::Streaming;
 use ubs_buildrecipe::recipe::RecipeType;
-use ubs_model::xml::BuildInfo;
+use ubs_model::{types::ExecutionCapabilities, xml::BuildInfo};
 use ubs_proto::worker::v1::{
     AssignJob, CancelJob, CancelMode, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress,
     JobStarted, LeaseRenewed, Ready, RejectJob, RejectReason, ResourceVector, ResumeJob,
@@ -60,7 +61,17 @@ const PROGRESS_BUFFER: usize = 32;
 /// Returns an error if the SIGTERM listener cannot be installed, the gateway
 /// version is incompatible, a host fault forces a drain, or Kubernetes session
 /// state cannot be recovered or saved.
-pub(crate) async fn run(runtime: Arc<Runtime>, hello: Hello) -> Result<()> {
+pub(crate) async fn run(
+    runtime: Arc<Runtime>,
+    hello: Hello,
+    capabilities: ExecutionCapabilities,
+) -> Result<()> {
+    tracing::info!(
+        provider = ?capabilities.provider(),
+        class = ?capabilities.execution_class(),
+        offers = capabilities.offers().len(),
+        "qualified worker execution profile"
+    );
     let mut terminate = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
     let mut supervisor = Supervisor::new(runtime, hello.slots);
     supervisor.recover().await?;
@@ -482,12 +493,8 @@ impl Supervisor {
         let (progress_tx, progress) = mpsc::channel(PROGRESS_BUFFER);
         let mut slots = Slots::new(slots);
         slots.deferred_start = runtime.kube.is_some();
-        slots.disk = runtime
-            .config
-            .build
-            .native_kvm
-            .as_ref()
-            .map(|native| DiskPressure::new(native.disk_low_percent, native.disk_high_percent));
+        let (low, high) = runtime.config.disk_watermarks();
+        slots.disk = Some(DiskPressure::new(low, high));
         slots.update_metrics(&runtime.resources);
         let mut disk_ticks =
             time::interval_at(Instant::now() + DISK_SAMPLE_INTERVAL, DISK_SAMPLE_INTERVAL);
@@ -508,10 +515,16 @@ impl Supervisor {
     }
 
     fn sample_disk(&mut self) -> bool {
+        let config = &self.runtime.config;
+        let path = config
+            .yocto()
+            .map_or(config.build.root_dir.as_path(), |settings| {
+                settings.workspace_dir.as_path()
+            });
         self.slots
             .disk
             .as_mut()
-            .is_some_and(|disk| disk.sample(&self.runtime.config.build.root_dir))
+            .is_some_and(|disk| disk.sample(path))
     }
 
     async fn recover(&mut self) -> Result<()> {
@@ -539,13 +552,12 @@ impl Supervisor {
                 )
                 .is_ok()
             });
-            let disabled_checks = info.is_ok_and(|info| info.check == Some(false));
             self.slots.recover(
                 index,
                 assign,
                 &self.runtime.resources,
                 start,
-                disabled_checks,
+                info.is_ok_and(|info| info.check == Some(false)),
                 |assign| slot::recover(self.runtime.clone(), index, assign, self.events_tx.clone()),
             )?;
             if !can_resume && let Some(entry) = &mut self.slots.entries[index as usize] {
@@ -799,6 +811,12 @@ impl Supervisor {
     fn event(&mut self, event: slot::Event) -> bool {
         match event {
             slot::Event::Finished(index, result) => self.slots.finished(index, result),
+            slot::Event::Quarantined(index, job_id, attempt) => {
+                if self.slots.quarantine(index, job_id, attempt) {
+                    self.drain(DrainSource::Host);
+                }
+                false
+            }
             slot::Event::Started(index, job_id, attempt) => {
                 self.slots.started(index, job_id, attempt);
                 false
@@ -914,15 +932,18 @@ impl Supervisor {
 
     fn exit(&self) -> bool {
         match self.mode {
-            Mode::Draining | Mode::Grace(_) | Mode::Reporting(_) => {
-                self.slots.entries.iter().all(Option::is_none)
-            }
+            Mode::Draining | Mode::Grace(_) | Mode::Reporting(_) => self
+                .slots
+                .entries
+                .iter()
+                .flatten()
+                .all(|slot| matches!(slot.work, Work::Quarantined)),
             Mode::Discarding => self
                 .slots
                 .entries
                 .iter()
                 .flatten()
-                .all(|slot| matches!(slot.work, Work::Terminal { .. })),
+                .all(|slot| matches!(slot.work, Work::Terminal { .. } | Work::Quarantined)),
             Mode::Preserving => true,
             _ => false,
         }
@@ -1013,11 +1034,15 @@ impl Slots {
             lease: Lease::AwaitingResume(None),
             charge,
             disabled_checks,
+            package_input: Some(Sha256::digest(&assign.buildinfo).into()),
             yocto_task: None,
             yocto_sequence: None,
             start,
-            work: Work::Running(spawn(assign)),
+            work: Work::Reserved,
         });
+        if let Some(reserved) = entry {
+            reserved.work = Work::Running(spawn(assign));
+        }
         Ok(())
     }
 
@@ -1122,12 +1147,18 @@ impl Slots {
             expires_at: assign.lease_expires_at,
             token: mem::take(&mut assign.capability_token),
         };
+        let package_input = info
+            .as_ref()
+            .map(|_| Sha256::digest(&assign.buildinfo).into());
         if existing.is_some() {
             // A duplicate is not a second assignment, even while draining.
             // Only a newer generation can confirm resume via AssignJob.
             if let Some((index, slot)) = self.find(id.job_id, id.attempt) {
                 if !slot.session_compatible(sink) {
                     slot.reject();
+                    return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
+                }
+                if slot.package_input != package_input && slot.yocto_task.is_none() {
                     return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
                 }
                 match (slot.yocto_task.as_deref(), assign.yocto_task.as_ref()) {
@@ -1177,7 +1208,7 @@ impl Slots {
         let execution = if yocto {
             Execution::Yocto
         } else {
-            match cfg.build.vm_type {
+            match cfg.vm_type() {
                 VmType::Kvm => Execution::NativeKvm,
                 VmType::Kube => Execution::NativePod,
                 VmType::Podman => {
@@ -1227,9 +1258,7 @@ impl Slots {
         {
             return self.reject(sink, resources, mode, id, reason);
         }
-        let enforce_static = resources.enforces_static_budget() || assign.grant.is_some();
-        let Some(index) =
-            idle.filter(|_| !enforce_static || resources::fits(charge, self.remaining(resources)))
+        let Some(index) = idle.filter(|_| resources::fits(charge, self.remaining(resources)))
         else {
             return if sink.sends_resources() {
                 self.reject(
@@ -1303,11 +1332,15 @@ impl Slots {
             lease: Lease::Held(expiry),
             charge,
             disabled_checks,
+            package_input,
             yocto_task,
             yocto_sequence: yocto.then_some(0),
             start,
-            work: Work::Running(spawn(index as u32, assign, token, launch)),
+            work: Work::Reserved,
         });
+        if let Some(reserved) = &mut self.entries[index] {
+            reserved.work = Work::Running(spawn(index as u32, assign, token, launch));
+        }
         self.update_metrics(resources);
         if sink.sends_resources() && !self.deferred_start {
             self.advertise(sink, resources, mode)?;
@@ -1582,6 +1615,20 @@ impl Slots {
         assignment.start != Start::Pending && self.cooldown_until.take().is_some()
     }
 
+    fn quarantine(&mut self, index: u32, job_id: u64, attempt: u32) -> bool {
+        let Some(assignment) = self.at(index, job_id, attempt) else {
+            return false;
+        };
+        if !matches!(assignment.work, Work::Running(_)) {
+            return false;
+        }
+        // Never release a slot or request a replacement lease while its
+        // boundary is unconfirmed. Startup reconciles the preserved controls.
+        assignment.reject();
+        assignment.work = Work::Quarantined;
+        true
+    }
+
     fn unschedulable(&mut self, index: u32, job_id: u64, attempt: u32, now: Instant) -> bool {
         if !self.reject_start(index, job_id, attempt, RejectReason::InsufficientResources) {
             return false;
@@ -1775,7 +1822,14 @@ fn preflight(
             );
             Ok(())
         }
-        Execution::NativePod => args::validate_pod_for_arch(&cfg.worker.hostarch, info).map(|_| ()),
+        Execution::NativePod => {
+            let plan = args::validate_pod_for_arch(&cfg.worker.hostarch, info)?;
+            ensure!(
+                cfg.admits_package(plan.package_format()),
+                "recipe format is not enabled in the worker Package profile"
+            );
+            Ok(())
+        }
         Execution::Yocto => Ok(()),
     }
 }
@@ -1787,6 +1841,7 @@ struct Assignment {
     lease: Lease,
     charge: ResourceVector,
     disabled_checks: bool,
+    package_input: Option<[u8; 32]>,
     yocto_task: Option<Arc<YoctoTask>>,
     yocto_sequence: Option<u64>,
     start: Start,
@@ -1801,8 +1856,10 @@ enum Start {
 }
 
 enum Work {
+    Reserved,
     Running(slot::Handle),
     Terminal { report: Terminal, queued: bool },
+    Quarantined,
 }
 
 enum Terminal {
@@ -2007,6 +2064,7 @@ mod tests {
             lease: Lease::Held(expiry),
             charge: vector(1),
             disabled_checks: false,
+            package_input: Some(Sha256::digest(buildinfo("sample.spec", "Type: spec")).into()),
             yocto_task: None,
             yocto_sequence: None,
             start: Start::Reported,
@@ -2032,22 +2090,51 @@ mod tests {
     }
 
     fn config_fixture(vm: VmType) -> WorkerConfig {
-        let mut config: WorkerConfig = serde_saphyr::from_str(
-            r#"
+        let provider = match vm {
+            VmType::Kvm => "provider: {kind: kvm, kvm: {vm: {}, budget: {}}}\n",
+            VmType::Kube => {
+                r"
+provider:
+  kind: kubernetes
+  kubernetes:
+    mode: userns
+    namespace: ubs-build-jobs
+    owner: test
+    apparmor_profile: ubs-pod-build
+    storage_ip: 10.0.0.1
+    storage_hostname: storage.example
+    node_selector: {}
+    volume:
+      profile_digest: unused
+      node_name: node
+      node_uid: node
+      broker_url: https://10.0.0.1:9443/
+      ca: /unused/ca
+      identity: /unused/identity
+      cpu_request_millis: 1000
+      cpu_limit_millis: 1000
+      memory_bytes: 1048576
+      input_bytes: 4096
+      output_bytes: 4096
+      preflight_bytes: 4096
+      geometry: {}
+"
+            }
+            VmType::Podman => {
+                "provider: {kind: podman, podman: {quota_root: /unused/quota, userns_size: 65536}}\n"
+            }
+        };
+        let yaml = r#"
 worker: {id: worker, pool: test, hostarch: x86_64}
 gateway: {url: 'https://gateway.example'}
 oidc: {issuer: 'https://idp.example', client_id: test, client_secret_file: /unused}
 storage: {trusted_origins: ['https://storage.example']}
-build: {root_dir: /unused/build, vm_type: kvm, native_kvm: {}}
+build: {root_dir: /unused/build}
 cache: {dir: /unused/cache}
-"#,
-        )
-        .expect("valid worker fixture");
-        config.build.vm_type = vm;
-        if vm != VmType::Kvm {
-            config.build.native_kvm = None;
-        }
-        config
+workloads:
+  package: {formats: [rpm, deb, arch, apk], profile: /unused/package.yaml}
+"#;
+        serde_saphyr::from_str(&[yaml, provider].concat()).expect("valid worker fixture")
     }
 
     #[test]
@@ -2201,7 +2288,7 @@ cache: {dir: /unused/cache}
             .as_mut()
             .expect("fixture has disk watermarks")
             .sample_with(std::path::Path::new("."), |_| {
-                Ok((100, 100 - percent, 4096))
+                Ok((100, 100 - percent, 4096, 100, 100))
             })
     }
 
@@ -2776,9 +2863,10 @@ cache: {dir: /unused/cache}
     }
 
     #[tokio::test]
-    async fn yocto_reconnect_keeps_check_exclusions_for_both_backends() -> Result<()> {
+    async fn yocto_reconnect_keeps_frozen_check_exclusions() -> Result<()> {
         let resources = resource_fixture();
-        for vm in [VmType::Kvm, VmType::Podman] {
+        {
+            let vm = VmType::Kvm;
             let root = tempfile::tempdir()?;
             let host = crate::yocto::test_host(root.path(), vm).await?;
             let config = config_fixture(vm);
@@ -2839,6 +2927,97 @@ cache: {dir: /unused/cache}
             );
             assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unconfirmed_cleanup_cannot_publish_resume_or_return_capacity() -> Result<()> {
+        let (mut slots, observed) = fixture()?;
+        let resources = resource_fixture();
+        let (outbox, mut rx) = mpsc::channel(4);
+        assert!(slots.quarantine(0, JOB, ATTEMPT));
+        assert!(!slots.quarantine(0, JOB, ATTEMPT));
+        assert!(!slots.finished(0, finished(true)));
+        assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
+        assert!(slots.resume().is_empty());
+        assert!(slots.heartbeat().slots.is_empty());
+        slots.report(&outbox)?;
+        assert!(rx.try_recv().is_err());
+        assert!(!slots.reported(
+            Receipt {
+                job_id: JOB,
+                attempt: ATTEMPT,
+                rejected_lease: None
+            },
+            None,
+        )?);
+        assert_eq!(slots.remaining(&resources), vector(1));
+        assert_eq!(slots.free(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn podman_has_no_qualified_runtime() {
+        let config = config_fixture(VmType::Podman);
+        let error = crate::provider::check_supported(&config).unwrap_err();
+        assert!(error.to_string().contains("UBS-763"));
+    }
+
+    #[test]
+    fn idle_slot_cannot_claim_an_already_reserved_static_budget() -> Result<()> {
+        let (mut slots, _) = fixture()?;
+        slots.entries.push(None);
+        let resources = Resources::fixture(vector(1), vector(1));
+        let (outbox, mut rx) = mpsc::channel(4);
+        let config = config_fixture(VmType::Kvm);
+        slots.assign(
+            rev2(&outbox),
+            &resources,
+            &config,
+            Mode::Accepting,
+            assign(JOB + 1, GENERATION, TOKEN),
+            unexpected_start,
+        )?;
+        assert_eq!(
+            rx.try_recv()?.body,
+            request(Outgoing::RejectJob(RejectJob {
+                job_id: JOB + 1,
+                attempt: ATTEMPT,
+                lease_id: GENERATION,
+                reason: RejectReason::InsufficientResources.into(),
+            }))
+        );
+        assert_eq!(slots.free(), 1);
+        assert_eq!(slots.remaining(&resources), ResourceVector::default());
+        Ok(())
+    }
+
+    #[test]
+    fn resume_rejects_different_frozen_package_inputs() -> Result<()> {
+        let (mut slots, observed) = fixture()?;
+        slots.disconnected();
+        let (outbox, mut rx) = mpsc::channel(2);
+        let mut job = assign(JOB, GENERATION + 1, RENEWED);
+        job.buildinfo = buildinfo("different.spec", "Type: spec");
+        slots.assign(
+            rev2(&outbox),
+            &resource_fixture(),
+            &config_fixture(VmType::Kvm),
+            Mode::Draining,
+            job,
+            unexpected_start,
+        )?;
+        assert_eq!(
+            rx.try_recv()?.body,
+            request(Outgoing::RejectJob(RejectJob {
+                job_id: JOB,
+                attempt: ATTEMPT,
+                lease_id: GENERATION + 1,
+                reason: RejectReason::InvalidGrant.into(),
+            }))
+        );
+        assert!(observed.lease.borrow().is_none());
+        assert_eq!(observed.cap.borrow().as_str(), TOKEN);
         Ok(())
     }
 

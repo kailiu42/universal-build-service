@@ -50,7 +50,7 @@ const CONFINED: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
 
-pub(in crate::yocto) struct Channels {
+pub(crate) struct Channels {
     output: Listener,
     cache: [Listener; 3],
     progress: Listener,
@@ -63,7 +63,7 @@ pub(super) struct GuestResult {
 }
 
 impl Channels {
-    pub(in crate::yocto) fn bind() -> Result<Self> {
+    pub(crate) fn bind() -> Result<Self> {
         let output = Listener::bind(1).context("bind Yocto output vsock")?;
         // Use the reserved local port itself, not a lossy mapping. Live attempts
         // using this allocation cannot share a CID; vhost also rejects any CID
@@ -87,7 +87,7 @@ impl Channels {
         self.output.port
     }
 
-    pub(in crate::yocto) fn cache_ports(&self) -> [u32; 3] {
+    pub(crate) fn cache_ports(&self) -> [u32; 3] {
         self.cache.each_ref().map(|listener| listener.port)
     }
 

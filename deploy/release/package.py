@@ -24,7 +24,7 @@ NAMES = ("ubs-worker", "ubs-cli")
 WORKER, OSC = NAMES
 PAYLOAD = {
     WORKER: ("bin/ubs-worker", "systemd/ubs-worker.service",
-             "systemd/ubs-worker@.service", "worker.example.yaml"),
+             "systemd/ubs-worker@.service", "worker.example.yaml", "package.example.yaml"),
     OSC: ("bin/ubsc",),
 }
 BINARY_LICENSES = {

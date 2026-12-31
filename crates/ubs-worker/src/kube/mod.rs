@@ -34,7 +34,7 @@ const PREFLIGHT_JOB: &str = "ubsb-preflight";
 const POLL: Duration = Duration::from_secs(1);
 
 pub(crate) use execution::{Completion, Report};
-pub(crate) use scratch::{CAPABILITY as NATIVE_CAPABILITY, NativePod};
+pub(crate) use scratch::{CAPABILITY as NATIVE_CAPABILITY, NativePod, NativeVolume};
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +57,7 @@ pub(crate) struct Kubernetes {
     pub(crate) disk_overhead: u64,
 }
 
-const fn default_disk_overhead() -> u64 {
+pub(crate) const fn default_disk_overhead() -> u64 {
     4096
 }
 
@@ -71,6 +71,10 @@ fn dns_label(value: &str) -> bool {
 }
 
 impl Kubernetes {
+    pub(crate) fn probe_identity(&self) -> &str {
+        &self.native.profile_digest
+    }
+
     pub(crate) fn is_kata(&self) -> bool {
         self.native.runtime == ubs_scratch::admission::KATA_RUNTIME
     }
@@ -95,15 +99,9 @@ impl Kubernetes {
             "native scratch requires the dedicated namespace"
         );
         self.native.validate()?;
-        let Some((repository, digest)) = self.image.rsplit_once("@sha256:") else {
-            bail!("Kubernetes build image must be pinned by SHA-256 digest");
-        };
         ensure!(
-            !repository.is_empty()
-                && repository.bytes().all(|c| c.is_ascii_graphic())
-                && digest.len() == 64
-                && digest.bytes().all(|c| c.is_ascii_hexdigit()),
-            "invalid pinned Kubernetes build image"
+            crate::config::pinned_image(&self.image),
+            "Kubernetes build image must be pinned by SHA-256 digest"
         );
         ensure!(
             self.node_selector
@@ -217,6 +215,33 @@ impl Controller {
 
     pub(crate) fn native_quarantined(&self) -> bool {
         self.native_quarantined.load(Ordering::Acquire)
+    }
+
+    /// Refuse to recover existing reservations under a different worker or profile.
+    pub(crate) fn bind_identity(&self, worker: &str, pool: &str, profile: [u8; 32]) -> Result<()> {
+        const IDENTITY: &str = "controller-identity.json";
+        let expected = serde_json::to_vec(&(
+            worker,
+            pool,
+            self.cfg.namespace.as_str(),
+            self.cfg.owner.as_str(),
+            self.cfg.probe_identity(),
+            hex::encode(profile),
+        ))?;
+        if state::read_optional(&self.root, IDENTITY)?.as_deref() == Some(expected.as_slice()) {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            ensure!(
+                !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.parse::<u32>().is_ok()),
+                "Kubernetes state belongs to another worker/profile or predates identity binding; reconcile it before startup"
+            );
+        }
+        state::atomic(&self.root, IDENTITY, &expected)
     }
 
     fn quarantine_native(
@@ -549,15 +574,14 @@ impl Controller {
         // terminal cleanup before asking the broker to reserve canary capacity.
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if entry
-                .file_name()
-                .to_str()
-                .and_then(|slot| slot.parse::<u32>().ok())
-                .is_none()
-            {
+            let name = entry.file_name();
+            let Some(slot) = name.to_str().and_then(|slot| slot.parse::<u32>().ok()) else {
                 continue;
-            }
-            ensure!(entry.file_type()?.is_dir(), "invalid scratch slot state");
+            };
+            ensure!(
+                name == slot.to_string().as_str() && entry.file_type()?.is_dir(),
+                "invalid scratch slot state"
+            );
             let path = entry.path();
             if let Some(attempt) = scratch::Attempt::load(&path)?
                 && (state::terminal(&path)? || attempt.request.expiry.0 <= state::now())
@@ -565,6 +589,11 @@ impl Controller {
                 let assignment = state::load_assignment(&path)?;
                 self.retire_scratch(&path, &job_name(assignment.job_id, assignment.attempt))
                     .await?;
+            }
+            if path.join(state::QUARANTINE).try_exists()? {
+                // Clearing this marker is only safe after the broker has
+                // acknowledged retirement. Never offer the attempt for resume.
+                self.forget(slot)?;
             }
         }
         let root = self.root.join(".scratch-preflight");

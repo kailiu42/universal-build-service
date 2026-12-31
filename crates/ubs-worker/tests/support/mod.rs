@@ -1,5 +1,6 @@
 pub(crate) mod gateway;
 pub(crate) mod idp;
+pub(crate) mod package_profile;
 pub(crate) mod replay;
 pub(crate) mod storage;
 pub(crate) mod tls;

@@ -19,6 +19,7 @@ use super::{
     GatewayServer, ProjectServices, StoreServer,
     gateway::Session,
     idp::{CLIENT_ID, Idp, SECRET},
+    package_profile,
     storage::ReplayInputs,
     tls::Pki,
     within, write_private,
@@ -36,6 +37,7 @@ pub(super) struct Settings {
     pub(super) guest_reserved_mib: u64,
     pub(super) max_output_files: u32,
     pub(super) cache_mib: u64,
+    pub(super) pesign: bool,
 }
 
 impl Settings {
@@ -58,6 +60,7 @@ impl Settings {
         fs::write(root.join("client.pem"), &pki.client_cert)?;
         write_private(&root.join("client.key"), &pki.client_key);
         write_private(&root.join("secret"), SECRET);
+        let profile = package_profile::write_kvm_rpm(root)?;
         let config = root.join("worker.yaml");
         fs::write(
             &config,
@@ -86,19 +89,23 @@ storage:
   ca_file: "{root}/ca.pem"
 build:
   root_dir: "{root}/roots"
-  vm_type: kvm
   timeout: 20m
   logidlelimit: 5m
   logsizelimit: {LOG_LIMIT}B
   kill_grace: 3s
-  vm: {{memory: {memory}MiB, disk: {disk}MiB, overhead: {overhead}MiB}}
-  native_kvm:
-    input: {input}MiB
-    output: {output}MiB
-    filesystem: {filesystem}MiB
-    guest_reserved: {reserved}MiB
-    max_output_files: {max_output_files}
-    root_overcommit_ratio: 1
+provider:
+  kind: kvm
+  kvm:
+    vm: {{memory: {memory}MiB, disk: {disk}MiB, overhead: {overhead}MiB}}
+    budget:
+      input: {input}MiB
+      output: {output}MiB
+      filesystem: {filesystem}MiB
+      guest_reserved: {reserved}MiB
+      max_output_files: {max_output_files}
+      root_overcommit_ratio: 1
+workloads:
+  package: {{formats: [rpm], profile: "{profile}", pesign: {pesign}}}
 cache:
   dir: "{root}/cache"
   size: {cache}MiB
@@ -106,6 +113,8 @@ telemetry:
   listen: "127.0.0.1:0"
 "#,
                 root = root.display(),
+                profile = profile.display(),
+                pesign = self.pesign,
                 memory = self.memory_mib,
                 disk = self.root_mib,
                 input = self.input_mib,

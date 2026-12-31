@@ -6,8 +6,8 @@ official Linux packages, follow the
 installing the worker. On x86-64, systemd package workers use native KVM
 for RPM, Debian, Arch, and Alpine builds. On AArch64, native package KVM
 supports RPM only. The [Pod worker](../helm/ubs/docs/k3s-pod-worker.md)
-remains a separate route. The [Yocto pools](#yocto-workers-kvm-or-rootless-podman)
-keep their own backends.
+remains a separate route. [Yocto workers](#yocto-kvm-workers) use a dedicated
+pool and cannot serve package builds.
 
 Provide a WorkerGateway URL, an OIDC client authorized for workers and
 the HTTPS origins serving source inputs, binary inputs and result uploads.
@@ -33,24 +33,24 @@ settings omitted unless you intend to override them.
 | --- | --- | --- | --- |
 | `capacity` | `memory: 8192` | `memory: 8GiB` | Total worker build memory budget |
 | `capacity` | `disk: 65536` | `disk: 64GiB` | Total worker build disk budget |
-| `build.vm` | `memory: 2048` | `memory: 2GiB` | Static guest RAM |
-| `build.vm` | `disk: 16384` | `disk: 16GiB` | Static guest disk size |
-| `build.vm` | `overhead: 512` | `overhead: 512MiB` | Host memory reserved per KVM build |
-| `build.native_kvm` | `input_mib: 4096` | `input: 4GiB` | Staging, input disk, and temporary boot files |
-| `build.native_kvm` | `output_mib: 2048` | `output: 2GiB` | Limit for returned package files |
-| `build.native_kvm` | `filesystem_mib: 1024` | `filesystem: 1GiB` | Log, staging metadata, and filesystem allowance |
-| `build.native_kvm` | `guest_reserved_mib: 512` | `guest_reserved: 512MiB` | Guest system RAM in addition to VM overhead |
-| `kubernetes` | `disk_overhead_mib: 512` | `disk_overhead: 512MiB` | Per-build ephemeral storage overhead, separate from the build disk |
-| `yocto` | `disk_reserve_bytes: 8589934592` | `disk_reserve: 8GiB` | Free disk space to leave for Yocto |
+| `provider.kvm.vm` | `memory: 2048` | `memory: 2GiB` | Static guest RAM |
+| `provider.kvm.vm` | `disk: 16384` | `disk: 16GiB` | Static guest disk size |
+| `provider.kvm.vm` | `overhead: 512` | `overhead: 512MiB` | Host memory reserved per KVM build |
+| `provider.kvm.budget` | `input_mib: 4096` | `input: 4GiB` | Staging, input disk, and temporary boot files |
+| `provider.kvm.budget` | `output_mib: 2048` | `output: 2GiB` | Limit for returned package files |
+| `provider.kvm.budget` | `filesystem_mib: 1024` | `filesystem: 1GiB` | Log, staging metadata, and filesystem allowance |
+| `provider.kvm.budget` | `guest_reserved_mib: 512` | `guest_reserved: 512MiB` | Guest system RAM in addition to VM overhead |
+| `provider.kubernetes` | `disk_overhead_mib: 512` | `disk_overhead: 512MiB` | Per-build ephemeral storage overhead, separate from the build disk |
+| Yocto profile | `disk_reserve_bytes: 8589934592` | `disk_reserve: 8GiB` | Free disk space to leave for Yocto |
 | `cache` | `size: 10737418240` | `size: 10GiB` | Shared binary cache limit |
 | `build` | `logsizelimit: 500000000` | `logsizelimit: 500000000B` | Maximum build log size |
 
 The old keys are rejected, so replace them rather than adding the new keys
-alongside them. Only `yocto.disk_reserve`, `cache.size`, and
+alongside them. Only the Yocto profile's `disk_reserve`, `cache.size`, and
 `build.logsizelimit` accept any positive byte count. All the other sizes in
 the table must be exact multiples of `1MiB`: `1024KiB` works, but `1025KiB`
 does not, and nothing is rounded. Every size must fit in an unsigned
-64-bit byte count. `build.vm` and `build.native_kvm` sizes are additionally
+64-bit byte count. `provider.kvm.vm` and `provider.kvm.budget` sizes are additionally
 limited to 4,294,967,295 MiB each. Kubernetes disk overhead plus native Pod
 disk overhead must be below the signed 64-bit byte limit. Backend checks
 still apply, including the native KVM filesystem headroom requirement and
@@ -89,16 +89,17 @@ Builds leave recipe tests to the tool by default. The worker honors the
 check policy frozen in the assignment; it does not change post-build validation.
 See the [worker protocol](../../crates/ubs-proto/proto/ubs/worker/v1/README.md#recipe-check-policy).
 
-## Yocto workers: KVM or rootless Podman
+## Yocto KVM workers
 
 Use a dedicated worker pool and an unprivileged service account. Delegate the
-cgroup v2 `cpu`, `memory`, and `pids` controllers (`Delegate=yes`). Use
-`build.vm_type: kvm` for the default `vm` policy or explicit `kvm` isolation.
+cgroup v2 `cpu`, `memory`, and `pids` controllers (`Delegate=yes`). Select
+`provider.kind: kvm` for the default `vm` policy or explicit `kvm` isolation.
+Podman workers do not start and advertise neither Package nor Yocto workloads.
 Yocto KVM uses `/usr/bin/qemu-system-x86_64`, `mke2fs`, and `fallocate`.
 Give the service account access to `/dev/kvm` and `/dev/vhost-vsock` and
 enable unprivileged user namespaces for virtiofsd. Use a virtiofsd build that
-supports `--translate-uid` and `--translate-gid`; set `yocto.virtiofsd` if its
-path differs from `/usr/libexec/virtiofsd`.
+supports `--translate-uid` and `--translate-gid`; set `virtiofsd` in the
+profile if its path differs from `/usr/libexec/virtiofsd`.
 
 Install the `manifest.json`, kernel, initramfs, and `rootfs.ext4` produced by
 `images/yocto-executor/build.sh` together in a trusted release directory.
@@ -106,30 +107,42 @@ Make the directory writable only by the administrator or the worker. To
 upgrade, install a new directory and restart the service; never overwrite
 the live artifacts in place. Set the digest to the manifest's `oci.digest`.
 The daemon verifies each guest file against that manifest before accepting
-work and keeps the verified files open. A failed check does not fall back
-to Podman.
+work and keeps the verified files open. It does not fall back to another provider.
+
+Configure a Yocto workload instead of a package workload:
 
 ```yaml
-yocto:
-  workspace_dir: /srv/ubs/yocto-work
-  cache_dir: /srv/ubs/yocto-cache
-  disk_reserve: 8GiB
-  trusted_origins: [https://source.example.net]
-  cachestore_url: https://cache.example.net
-  # cachestore_ca_file: /etc/ubs/ca/cache.crt
-  executors:
-    scarthgap:
-      manifest: /srv/ubs/executors/scarthgap/manifest.json
-      digest: 'sha256:<local OCI manifest digest>'
+provider:
+  kind: kvm
+  kvm:
+    vm: {}
+    budget: {}
+workloads:
+  yocto:
+    profile: /etc/ubs/yocto.yaml
+    workspace_dir: /srv/ubs/yocto-work
+    cache_dir: /srv/ubs/yocto-cache
 ```
 
-For the Podman pool, set `build.vm_type: podman` and replace `manifest` with
-`image: localhost/ubs-yocto-executor:scarthgap`. Load the pinned image under
-the worker account and use the OCI manifest digest, not the image ID. The
-Podman pool can only serve jobs the dispatcher permits to use container
-isolation (`any`).
+Install this profile at `/etc/ubs/yocto.yaml`, root-owned with mode `0444`:
 
-Both backends advertise `yocto` after preflight; do not add it to
+```yaml
+version: 1
+disk_reserve: 8GiB
+trusted_origins: [https://source.example.net]
+cachestore_url: https://cache.example.net
+# cachestore_ca_file: /etc/ubs/ca/cache.crt
+executors:
+  scarthgap:
+    manifest: /srv/ubs/executors/scarthgap/manifest.json
+    digest: 'sha256:<local OCI manifest digest>'
+```
+
+When migrating an existing KVM pool, remove the top-level `yocto` block.
+Move `workspace_dir` and `cache_dir` to `workloads.yocto` and the remaining
+settings into the versioned profile.
+
+The worker advertises `yocto` after preflight; do not add it to
 `worker.capabilities`. The source shard
 origins use the existing `storage` TLS settings and the cachestore has its
 own trust roots.
@@ -137,9 +150,8 @@ own trust roots.
 Create the cache and workspace directories with mode `0700` on the same local
 ext4 or XFS NVMe filesystem, separate from `build.root_dir`. Each attempt gets
 a private writable workspace; it cannot write the shared trees or download
-mirror. Reserve free space and inodes with `yocto.disk_reserve` and
-`min_free_inodes`. Podman disk limits are enforced by sampling, not hard
-filesystem quotas. Tune `capacity` for the local disk and memory budget;
+mirror. Reserve free space and inodes with `disk_reserve` and
+`min_free_inodes` in the profile. Tune `capacity` for the local disk and memory budget;
 when the dispatcher omits a grant, each slot uses its share of that budget.
 KVM uses the grant for vCPUs, CPU quota, guest RAM, and disk. It reserves
 additional host memory for QEMU and virtiofsd; the disk grant covers both
@@ -147,18 +159,30 @@ the disposable ext4 job disk and staging on the host. Guests have no NIC.
 
 ## Native package KVM worker
 
-Set `build.native_kvm` to enable the package worker. The worker does not
-need obs-build:
+Select the KVM provider and the package workload. The worker does not need
+obs-build:
 
 ```yaml
 build:
   root_dir: /var/lib/ubs-worker/roots
-  vm_type: kvm
-  native_kvm: {}
+provider:
+  kind: kvm
+  kvm:
+    vm: {}
+    budget: {}
+workloads:
+  package:
+    formats: [rpm]
+    profile: /etc/ubs/package.yaml
 ```
 
-After KVM host preflight, the worker advertises format capabilities
-automatically. Do not add them to `worker.capabilities`.
+Install the [example package profile](package.example.yaml) at that path
+with owner `root:root` and mode `0444`, outside any build or cache
+directory. The profile has `version: 1` and exactly one `boot: project`
+entry per configured format. To opt into additional formats on x86-64,
+add them to `formats` and add the matching keys to the profile. AArch64
+workers must use `rpm` only. After KVM host preflight, the worker advertises
+the enabled format capabilities. Do not add them to `worker.capabilities`.
 
 | Recipe | Frozen package format | Capability |
 | --- | --- | --- |
@@ -252,8 +276,9 @@ log reports certificate failures without printing the PEM.
 ## Native KVM PESIGN
 
 Native RPM/KVM workers can run both rounds of the Leap PESIGN flow.
-Upgrade the dispatcher and workers before enabling PESIGN
-for the project or package. Each round independently uses its own frozen
+Upgrade the dispatcher and workers before enabling PESIGN for the project
+or package. Set `workloads.package.pesign: true` only in the authorized
+RPM/KVM pool; the default is off. Each round independently uses its own frozen
 project boot inputs under its own lease. The worker checks the required
 PESIGN feature over the authenticated vsock session before starting that
 round. It does not boot a guest at startup to decide whether to advertise
@@ -368,14 +393,16 @@ and compares the source and exempt RPMs byte for byte.
 ## Upgrade package workers
 
 Upgrade the dispatcher to worker protocol revision 3 first. Drain the old
-workers before replacing their binaries. For RPM/KVM, set `build.vm_type: kvm`,
-set `build.native_kvm: {}` (or use the budget overrides above), and supply
-project VM-install inputs before restoring service. Remove `build.obs_build`,
-`build.vm.swap`, `build.vm.filesystem`, `worker.threads`, `rollout`, and any
-old runner, fallback boot, or signed-bundle settings under `build.native_kvm`.
-Ordinary `podman`, `chroot`, `lxc`, and `qemu` worker configurations no
-longer start. Move Debian, Arch, and Alpine repositories to a compatible
-native Pod pool without relaxing existing VM requirements.
+workers before replacing their binaries. Remove `build.vm_type` and replace
+it with the KVM `provider` block above. Move `build.vm` to `provider.kvm.vm`,
+native KVM budget settings to `provider.kvm.budget`, and the low/high disk
+watermarks to `provider`. Select a package or Yocto workload and install its
+trusted profile. For a package worker, supply frozen project VM-install
+inputs before restoring service. Remove `build.obs_build`, old VM
+swap/filesystem knobs, `worker.threads`, `rollout`, and any runner, fallback
+boot, or signed-bundle settings. Do not weaken project isolation to use
+another pool. Podman is disabled; migrate affected Yocto pools to KVM only
+where their hosts and executor artifacts meet the KVM requirements.
 
 Migrate [size settings](#size-settings-and-migration) and validate each
 updated configuration with the new binary before restarting. Check
@@ -397,11 +424,11 @@ capacity that exceeds available resources.
 
 `worker.slots` remains the maximum number of concurrent builds, but builds
 with a resource grant must also fit the remaining budget. When sizing a
-KVM worker for full concurrency, add `build.vm.overhead` (default 512 MiB)
-to each guest's memory. Native KVM charges `build.native_kvm.guest_reserved`
+KVM worker for full concurrency, add `provider.kvm.vm.overhead` (default 512 MiB)
+to each guest's memory. Native KVM charges `provider.kvm.budget.guest_reserved`
 separately from QEMU overhead, and reserves additional memory
 for preparing the project kernel and initrd.
-For static builds, use `build.vm.memory` and `build.vm.disk` as the
+For static builds, use `provider.kvm.vm.memory` and `provider.kvm.vm.disk` as the
 guest sizes. If the configured static builds cannot all fit, the worker
 warns at startup. Builds without a grant still use the static arguments
 and are admitted by slot count. Set `worker.capabilities` to the list of
@@ -418,7 +445,7 @@ fall back to a less restrictive setup.
 Native KVM creates sparse root images. The guest still sees its full
 logical device size; the filesystem inside it also uses some space for
 metadata. To opt in to charging less than the full root disk for admission,
-set `build.native_kvm.root_overcommit_ratio` to an integer from 2 to 4.
+set `provider.kvm.budget.root_overcommit_ratio` to an integer from 2 to 4.
 The default is 1 (charge the full root disk). No other disk charge is
 discounted: staging, output and filesystem reservations still count in
 full.
@@ -436,11 +463,11 @@ does not fit. A ratio of 3 charges 648 GiB and fits the disk budget.
 Check CPU, memory, and `worker.slots` separately; the ratio does not
 increase `capacity.disk` or the guest disk size.
 
-On workers configured with `build.native_kvm`, the worker pauses new
-builds when host usage on the `build.root_dir` filesystem reaches
-`disk_high_percent` (default 85), or when it cannot get a valid reading.
-Admission resumes only at or below `disk_low_percent` (default 75). Set
-both under `build.native_kvm`; they must satisfy
+The worker pauses new builds when it cannot get a valid reading or when
+either block or inode usage on the monitored filesystem reaches
+`disk_high_percent` (default 85). Admission resumes only when both are at
+or below `disk_low_percent` (default 75). Set both under `provider`;
+they must satisfy
 `0 < disk_low_percent < disk_high_percent < 100`. The worker uses space
 available to ordinary users, so filesystem-reserved blocks count toward
 usage. It continues sampling while idle and does not interrupt builds
@@ -469,6 +496,7 @@ for a fresh installation from a source checkout:
 sudo install -m 0755 target/release/ubs-worker /usr/bin/ubs-worker
 sudo install -d -m 0755 /etc/ubs
 sudo install -m 0644 deploy/worker/worker.example.yaml /etc/ubs/worker.yaml
+sudo install -o root -g root -m 0444 deploy/worker/package.example.yaml /etc/ubs/package.yaml
 sudo install -d -m 0700 /etc/ubs/secrets/oidc
 sudo install -o root -g root -m 0600 /secure/path/client-secret \
   /etc/ubs/secrets/oidc/client-secret
@@ -538,11 +566,17 @@ storage:
     - https://repostore.ubs-stag.jcsmt.com
 build:
   root_dir: /var/lib/ubs-worker-staging/roots
-  vm_type: kvm
-  native_kvm: {}
-  vm:
-    memory: 2GiB
-    disk: 16GiB
+provider:
+  kind: kvm
+  kvm:
+    vm:
+      memory: 2GiB
+      disk: 16GiB
+    budget: {}
+workloads:
+  package:
+    formats: [rpm]
+    profile: /etc/ubs/package.yaml
 cache:
   dir: /var/cache/ubs-worker-staging
   size: 10GiB
@@ -570,11 +604,17 @@ storage:
     - https://repostore.prod.example.invalid
 build:
   root_dir: /var/lib/ubs-worker-prod/roots
-  vm_type: kvm
-  native_kvm: {}
-  vm:
-    memory: 2GiB
-    disk: 16GiB
+provider:
+  kind: kvm
+  kvm:
+    vm:
+      memory: 2GiB
+      disk: 16GiB
+    budget: {}
+workloads:
+  package:
+    formats: [rpm]
+    profile: /etc/ubs/package.yaml
 cache:
   dir: /var/cache/ubs-worker-prod
   size: 10GiB
@@ -583,11 +623,13 @@ telemetry:
 ```
 
 Install the shared binary at `/usr/bin/ubs-worker` as above, then install
-the configurations and credentials:
+the configurations and credentials. The examples can share the same
+read-only profile because they select identical formats:
 
 ```sh
 sudo install -d -m 0755 /etc/ubs
 sudo install -o root -g root -m 0644 worker-staging.yaml worker-prod.yaml /etc/ubs/
+sudo install -o root -g root -m 0444 deploy/worker/package.example.yaml /etc/ubs/package.yaml
 sudo install -d -o root -g root -m 0700 /etc/ubs/secrets/staging /etc/ubs/secrets/prod
 sudo install -o root -g root -m 0600 /secure/path/staging-client-secret \
   /etc/ubs/secrets/staging/client-secret

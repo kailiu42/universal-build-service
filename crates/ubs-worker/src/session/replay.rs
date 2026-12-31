@@ -4,11 +4,12 @@
 #[path = "../../tests/support/lifecycle_trace.rs"]
 mod trace;
 
-use std::task::Waker;
+use std::{fs, os::unix::fs::PermissionsExt as _, task::Waker};
 
 use ubs_proto::worker::v1::Drain;
 
 use super::*;
+use crate::gateway::tests::support::package_profile;
 use trace::{Event, Phase, State};
 
 const JOB: u64 = 1;
@@ -192,6 +193,11 @@ impl Replay {
                     "terminal result did not stay in the occupied slot before enqueue",
                 );
             }
+            Event::Quarantine => {
+                self.supervisor
+                    .event(slot::Event::Quarantined(0, JOB, ATTEMPT));
+                self.withdraw()?;
+            }
             Event::Queue => {
                 let port = self.port.as_ref().context("no model transport")?;
                 self.supervisor.slots.report(&port.outbox)?;
@@ -371,17 +377,31 @@ fn result() -> JobFinished {
 async fn runtime(root: &std::path::Path) -> Result<Arc<Runtime>> {
     // The private replay does not contact these endpoints; the TLS sibling
     // covers the real network path without adding test hooks to Runtime.
-    let config: crate::config::WorkerConfig = serde_saphyr::from_str(&format!(
-        r#"
-worker: {{pool: lifecycle-mbt, slots: 2, hostarch: x86_64}}
+    let profile = package_profile::write_kvm_rpm(root)?;
+    let secret = root.join("secret");
+    fs::write(&secret, "unused")?;
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+    let config_path = root.join("worker.yaml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+worker: {{id: lifecycle-mbt, pool: lifecycle-mbt, slots: 2, hostarch: x86_64}}
 gateway: {{url: "https://localhost:1"}}
-oidc: {{issuer: "https://localhost:1", client_id: lifecycle-mbt, client_secret_file: /unused}}
+oidc: {{issuer: "https://localhost:1", client_id: lifecycle-mbt, client_secret_file: "{secret}"}}
 storage: {{trusted_origins: ["https://localhost:1"]}}
-build: {{root_dir: "{root}/build", vm_type: kvm, native_kvm: {{}}}}
+build: {{root_dir: "{root}/build"}}
+provider: {{kind: kvm, kvm: {{vm: {{}}, budget: {{}}}}}}
+workloads:
+  package: {{formats: [rpm], profile: "{profile}"}}
 cache: {{dir: "{root}/cache"}}
 "#,
-        root = root.display(),
-    ))?;
+            root = root.display(),
+            secret = secret.display(),
+            profile = profile.display(),
+        ),
+    )?;
+    let config = crate::config::WorkerConfig::load(&config_path)?;
     let resources = resources::Resources::fixture(
         ResourceVector {
             cpu_millis: 2_000,

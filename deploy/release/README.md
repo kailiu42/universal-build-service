@@ -165,11 +165,13 @@ the components needed on this host:
 | `systemd/ubs-worker.service` | `/etc/systemd/system/ubs-worker.service` | `0644` |
 | `systemd/ubs-worker@.service` | `/etc/systemd/system/ubs-worker@.service` | `0644` |
 | `worker.example.yaml` | `/etc/ubs/worker.yaml` or `/etc/ubs/worker-<instance>.yaml`, initial config only | `0644` |
+| `package.example.yaml` | `/etc/ubs/package.yaml`, initial RPM/KVM profile only | `0444` |
 | `bin/ubsc` | `/usr/local/bin/ubsc` | `0755` |
 
 Keep the manifests, licenses and notices with the package or your deployment
-records. Do not overwrite an existing worker configuration, drop-ins, or
-credentials. `/usr/local/bin/ubsc` may take precedence over a distro-managed
+records. Do not overwrite an existing worker configuration, workload profile,
+drop-ins, or credentials. The profile must be root-owned and not writable.
+`/usr/local/bin/ubsc` may take precedence over a distro-managed
 Python `osc` on `PATH`; call `/usr/bin/osc` explicitly to keep using that
 client. See the [systemd worker guide](../worker/README.md#single-worker)
 for pools, credentials, config validation, and service startup.

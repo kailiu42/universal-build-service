@@ -138,16 +138,20 @@ expect_schema_error /api/session/key 'api.session.key=bad/key'
 expect_schema_error_args /dispatcher/capability/existingSecret --set dispatcher.enabled=true
 expect_schema_error /dispatcher/tls/existingSecret dispatcher.tls.clientCaKey=clients.pem
 expect_schema_error_args /routing/routes/worker/backend/port --set routing.routes.worker.backend.port=8080
-expect_schema_error /worker/config/build/vm_type worker.config.build.vm_type=podman
-expect_schema_error_args /worker/config/build --set worker.config.build.vm.swap=128
+expect_schema_error /worker/config/provider/kind worker.config.provider.kind=podman
+expect_schema_error /worker/config/build worker.config.build.vm_type=kvm
+expect_schema_error_args /worker/config/provider/kvm/vm --set worker.config.provider.kvm.vm.swap=128
 expect_schema_error_args /worker/config --set worker.config.rollout.state_dir=/tmp/rollout
 expect_schema_error /worker/config/capacity/cpu_millis worker.config.capacity.cpu_millis=500m
 expect_schema_error_args /worker/config/capacity/memory --set worker.config.capacity.memory=8192
-expect_schema_error /worker/config/build/vm/disk worker.config.build.vm.disk=640
+expect_schema_error /worker/config/provider/kvm/vm/disk worker.config.provider.kvm.vm.disk=640
 expect_schema_error /worker/config/cache/size worker.config.cache.size=20GB
 expect_schema_error /worker/config/build/logsizelimit worker.config.build.logsizelimit=0B
-expect_schema_error_args /worker/config/build/native_kvm --set worker.config.build.native_kvm.input_mib=4096
-expect_schema_error_args /worker/config/yocto --set worker.config.yocto.disk_reserve_bytes=4294967296
+expect_schema_error_args /worker/config/provider/kvm/budget --set worker.config.provider.kvm.budget.input_mib=4096
+expect_schema_error_args /worker/config/workloads --set worker.config.workloads.yocto.profile=/etc/ubs/yocto.yaml
+expect_schema_error_args /worker/config/workloads/package --set worker.config.workloads.package.profile=/tmp/package.yaml
+expect_schema_error_args /worker/config/workloads/package/formats \
+  --set-json 'worker.config.workloads.package.formats=["rpm","rpm"]'
 expect_schema_error_args /pesign/allowedPackages \
   --set-json 'pesign.allowedPackages={"project":"Secure:Boot","package":"kernel:efi"}'
 expect_schema_error_args /pesign/allowedPackages/0 \
@@ -220,6 +224,7 @@ expect_schema_error_args /podWorker/config/kubernetes "${pod_worker_values[@]}" 
   --set podWorker.config.kubernetes.disk_overhead_mib=4096
 expect_schema_error_args /podWorker/config/kubernetes/disk_overhead "${pod_worker_values[@]}" \
   --set podWorker.config.kubernetes.disk_overhead=4096
+expect_schema_error_args /podWorker/config/provider --set podWorker.config.provider.kind=podman
 expect_schema_error_args /podWorker/scratch/existingSecret "${pod_worker_values[@]}" \
   --set-string podWorker.scratch.existingSecret=
 
@@ -236,10 +241,10 @@ expect_worker_size_render_error() {
 worker_values=(--values "$chart_dir/../../kind/values-worker.yaml")
 expect_worker_size_render_error 'worker.config.capacity.memory must be a whole number of MiB' \
   "${worker_values[@]}" --set-string worker.config.capacity.memory=8193KiB
-expect_worker_size_render_error 'worker.config.build.vm.disk must be a whole number of MiB' \
-  "${worker_values[@]}" --set-string worker.config.build.vm.disk=1048577B
-expect_worker_size_render_error 'worker.config.build.native_kvm.input must not exceed 4294967295 MiB' \
-  "${worker_values[@]}" --set-string worker.config.build.native_kvm.input=4096Ti
+expect_worker_size_render_error 'worker.config.provider.kvm.vm.disk must be a whole number of MiB' \
+  "${worker_values[@]}" --set-string worker.config.provider.kvm.vm.disk=1048577B
+expect_worker_size_render_error 'worker.config.provider.kvm.budget.input must not exceed 4294967295 MiB' \
+  "${worker_values[@]}" --set-string worker.config.provider.kvm.budget.input=4096Ti
 expect_worker_size_render_error 'worker.config.cache.size exceeds the unsigned 64-bit byte range' \
   "${worker_values[@]}" --set-string worker.config.cache.size=18446744073709551616B
 expect_worker_size_render_error 'worker.config.capacity.disk exceeds the unsigned 64-bit byte range' \
@@ -713,7 +718,6 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" dev-worker --values "$chart_dir/../../kind/values-worker.yaml"
   render_case "$version" "$render_dir" dev-worker-capacity \
     --values "$chart_dir/../../kind/values-worker.yaml" \
-    --set worker.config.build.vm_type=kvm \
     --set-json 'worker.config.capacity={"cpu_millis":3500,"memory":"8GiB","disk":"64GiB"}' \
     --set-json 'worker.resources.limits={"devices.example.net/kvm":1}'
   if [[ "$version" == 1.37.0 ]]; then
@@ -722,6 +726,7 @@ for version in 1.34.0 1.37.0; do
       --set-string podWorker.config.kubernetes.native.runtime=ubs-scratch-kata \
       --set-string podWorker.config.kubernetes.apparmor_profile= \
       --set-string podWorker.config.kubernetes.disk_overhead=4194304KiB \
+      --set-json 'podWorker.config.workloads.package.formats=["rpm","apk"]' \
       --set-string podWorker.config.capacity.memory=1073741824B
     python3 "$chart_dir/tests/pod_worker_contract.py" "$render_dir/default.yaml" \
       "$render_dir/pod-worker-userns.yaml" "$render_dir/pod-worker-kata.yaml"

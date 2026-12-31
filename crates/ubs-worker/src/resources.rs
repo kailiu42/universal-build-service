@@ -78,7 +78,7 @@ impl Resources {
         cache_growth: u64,
         delegated: bool,
     ) -> Result<Self> {
-        if let Some(kube) = &config.kubernetes {
+        if let Some(kube) = config.kubernetes() {
             let explicit = config
                 .capacity
                 .as_ref()
@@ -118,12 +118,9 @@ impl Resources {
         let default_memory = memory
             .saturating_sub(SUPERVISOR_MEMORY.max(memory / 20))
             .min(limits.memory_bytes.saturating_sub(SUPERVISOR_MEMORY));
-        let disk_path = config
-            .yocto
-            .as_ref()
-            .map_or(build.root_dir.as_path(), |settings| {
-                settings.workspace_dir.as_path()
-            });
+        let disk_path = config.yocto().map_or(build.root_dir.as_path(), |settings| {
+            settings.workspace_dir.as_path()
+        });
         let disk = statvfs(disk_path).context("reading available build disk space")?;
         let available = disk.f_bavail.saturating_mul(disk.f_frsize);
         let cache_growth =
@@ -132,12 +129,9 @@ impl Resources {
             } else {
                 0
             };
-        let disk_budget = available.saturating_sub(cache_growth).saturating_sub(
-            config
-                .yocto
-                .as_ref()
-                .map_or(0, |settings| settings.disk_reserve),
-        );
+        let disk_budget = available
+            .saturating_sub(cache_growth)
+            .saturating_sub(config.yocto().map_or(0, |settings| settings.disk_reserve));
         let explicit = config.capacity.as_ref();
         let capacity = ResourceVector {
             cpu_millis: cpu_capacity(
@@ -160,9 +154,8 @@ impl Resources {
                 disk_budget.saturating_sub(available / 20),
             )?,
         };
-        let native = build
-            .native_kvm
-            .as_ref()
+        let native = config
+            .native_kvm()
             .map(|profile| -> Result<_> {
                 let disk_overhead = (u64::from(profile.input)
                     + u64::from(profile.output)
@@ -175,8 +168,8 @@ impl Resources {
                     root_overcommit_ratio: profile.root_overcommit_ratio,
                     static_budget: ResourceVector {
                         cpu_millis: u64::from(config.worker.jobs) * 1000,
-                        disk_bytes: u64::from(build.vm.disk) * MIB,
-                        memory_bytes: (u64::from(build.vm.memory) * MIB)
+                        disk_bytes: u64::from(config.vm().disk) * MIB,
+                        memory_bytes: (u64::from(config.vm().memory) * MIB)
                             .checked_add(memory_overhead)
                             .context("native static KVM memory exceeds accounting")?,
                     },
@@ -201,9 +194,9 @@ impl Resources {
         }
         Ok(Self {
             capacity,
-            overhead: if config.yocto.is_some() {
+            overhead: if config.yocto().is_some() {
                 ResourceVector {
-                    memory_bytes: if build.vm_type == VmType::Kvm {
+                    memory_bytes: if config.vm_type() == VmType::Kvm {
                         crate::yocto::KVM_MEMORY_OVERHEAD
                     } else {
                         YOCTO_OVERHEAD.memory_bytes
@@ -215,13 +208,32 @@ impl Resources {
             },
             native,
             native_pod: None,
-            vm: build.vm_type,
+            vm: config.vm_type(),
             delegated,
         })
     }
 
-    pub(crate) fn enforces_static_budget(&self) -> bool {
-        self.native.is_some()
+    pub(crate) fn disk_classes(&self) -> Vec<ubs_model::types::DiskClass> {
+        use ubs_model::types::DiskClass;
+
+        if let Some(native) = &self.native_pod {
+            let available = self.advertised(self.capacity).disk_bytes;
+            return native
+                .disk_sizes()
+                .take_while(|&bytes| bytes <= available)
+                .map(|bytes| DiskClass::Fixed { bytes })
+                .collect();
+        }
+        let step_bytes = MIB;
+        let max_bytes = self.advertised(self.capacity).disk_bytes / step_bytes * step_bytes;
+        if max_bytes < step_bytes {
+            return Vec::new();
+        }
+        vec![DiskClass::Dynamic {
+            min_bytes: step_bytes,
+            max_bytes,
+            step_bytes,
+        }]
     }
 
     pub(crate) fn yocto_grant(&self, config: &WorkerConfig) -> ResourceGrant {

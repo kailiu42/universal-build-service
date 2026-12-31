@@ -1,7 +1,7 @@
-//! Run the same Yocto build contract on Podman and KVM without external services.
+//! Run the Yocto build contract on KVM without external services.
 //!
 //! Compile with `cargo test -p ubs-worker --lib --no-run`. Run
-//! the resulting test binary directly as the rootless Podman user in a fresh
+//! the resulting test binary directly as an unprivileged user in a fresh
 //! cgroup v2, e.g. `systemd-run --user --wait --pipe -p Delegate=yes TEST_BINARY
 //! --ignored yocto::real_tests`. Do not run Cargo in the delegated cgroup:
 //! the test process must be able to move itself out of its root. Set `TMPDIR`
@@ -11,12 +11,11 @@
 //! `UBS_YOCTO_EXECUTOR_DIR/<release>/bitbake` must contain the extracted BitBake
 //! snapshot (`commit` and `source/`). `YOCTO_TEST_MIRROR` must contain the pinned
 //! uninative archive for both releases from the image's `tests/seed-uninative.sh`.
-//! Load both OCI images beforehand and set `UBS_YOCTO_{KIRKSTONE,SCARTHGAP}_IMAGE`
-//! and the corresponding `_DIGEST` to each manifest's `oci.image` and `oci.digest`.
+//! Set `UBS_YOCTO_{KIRKSTONE,SCARTHGAP}_DIGEST` to each manifest's `oci.digest`.
 //! The same fixture directory must contain `<release>/manifest.json` and the
 //! three guest artifacts. `UBS_YOCTO_VIRTIOFSD` overrides the host daemon path.
 //! An absent prerequisite fails the explicitly selected test; it never passes by
-//! skipping a release, replacing Podman, or using the host network for downloads.
+//! skipping a release or using the host network for downloads.
 
 use std::{env, fs, path::Path, time::Duration};
 
@@ -33,10 +32,9 @@ use ubs_proto::{
 };
 
 use super::{
-    Backend, Channels, Kvm, Mount, Podman, Release, Run, RunResult, cache, request, results,
-    virtiofsd, workspace,
+    Channels, Kvm, Mount, Release, Run, RunResult, cache, request, results, virtiofsd, workspace,
 };
-use crate::{cgroup::Cgroups, executor::VmType, slot::test_progress};
+use crate::{cgroup::Cgroups, slot::test_progress};
 
 #[path = "real_tests_cache.rs"]
 mod cache_fixture;
@@ -59,8 +57,8 @@ const FIXTURE_CONF: &str = concat!(
 );
 
 #[tokio::test]
-#[ignore = "requires delegated cgroups, rootless Podman, KVM and both pinned Yocto executor fixtures"]
-async fn podman_and_kvm_cold_warm_isolation_and_cancel_recovery() -> Result<()> {
+#[ignore = "requires delegated cgroups, KVM and both pinned Yocto executor fixtures"]
+async fn kvm_cold_warm_isolation_and_cancel_recovery() -> Result<()> {
     ensure!(env::var("UBS_YOCTO_HOST_SENTINEL")? == "present");
     ensure!(env::var("HTTPS_PROXY")? == "http://127.0.0.1:1");
     let snapshots = fs::canonicalize(env::var("UBS_YOCTO_EXECUTOR_DIR")?)?;
@@ -68,6 +66,7 @@ async fn podman_and_kvm_cold_warm_isolation_and_cancel_recovery() -> Result<()> 
     let scratch = tempfile::tempdir()?;
     let virtiofsd = env::var_os("UBS_YOCTO_VIRTIOFSD").map_or_else(virtiofsd, Into::into);
     Kvm::probe(&virtiofsd).await?;
+    let groups = Cgroups::setup_yocto().context("run the test in a fresh delegated cgroup")?;
     for (release, name, version, checksum) in [
         (
             YoctoRelease::Kirkstone,
@@ -86,91 +85,70 @@ async fn podman_and_kvm_cold_warm_isolation_and_cancel_recovery() -> Result<()> 
         let object = format!("uninative/{checksum}/x86_64-nativesdk-libc-{version}.tar.xz");
         let seed = fs::read(mirrors.join(&object))
             .with_context(|| format!("reading the seeded {name} {object}"))?;
-        let worker = format!("yocto-test-{name}-{}", std::process::id());
         let prefix = format!("UBS_YOCTO_{}", name.to_ascii_uppercase());
         let digest = env::var(format!("{prefix}_DIGEST"))?;
-        let image = env::var(format!("{prefix}_IMAGE"))?;
-        let hooks = tempfile::tempdir_in(scratch.path())?;
-        let podman = Backend::Podman(Podman::preflight(&image, &digest, hooks.path()).await?);
-        let kvm = Backend::Kvm(Kvm::load(
+        let backend = Kvm::load(
             &snapshots.join(name).join("manifest.json"),
             &digest,
             Release::from_wire(release as i32).context("missing test release")?,
             virtiofsd.clone(),
-        )?);
-        let mut reference_manifest = None;
-        for (vm, backend, name) in [
-            (VmType::Kvm, &kvm, format!("{name}-kvm")),
-            (VmType::Podman, &podman, format!("{name}-podman")),
-        ] {
-            let groups =
-                Cgroups::setup_yocto(vm).context("run the test in a fresh delegated cgroup")?;
-            let root = scratch.path().join(&name);
-            workspace::create(&root)?;
-            let cache = CacheFixture::start(&object, seed.clone()).await?;
-            let cap = watch::channel(CapabilityToken::try_from(cache_fixture::TOKEN.to_owned())?);
-            let layer = root.join("layer");
-            prepare_layer(&layer)?;
-            let daemon_cache = root.join("daemon-cache");
-            workspace::create(&daemon_cache)?;
-            let task = YoctoTask {
-                schema_version: 1,
-                plan_id: 1,
-                mode: YoctoMode::Batch as i32,
-                layers: vec![YoctoLayerSnapshot {
-                    project: "Test:Layer".into(),
-                    commit: "a".repeat(40),
+        )?;
+        let root = scratch.path().join(name);
+        workspace::create(&root)?;
+        let cache = CacheFixture::start(&object, seed).await?;
+        let cap = watch::channel(CapabilityToken::try_from(cache_fixture::TOKEN.to_owned())?);
+        let layer = root.join("layer");
+        prepare_layer(&layer)?;
+        let daemon_cache = root.join("daemon-cache");
+        workspace::create(&daemon_cache)?;
+        let task = YoctoTask {
+            schema_version: 1,
+            plan_id: 1,
+            mode: YoctoMode::Batch as i32,
+            layers: vec![YoctoLayerSnapshot {
+                project: "Test:Layer".into(),
+                commit: "a".repeat(40),
+                snapshot_id: 1,
+                mount: "test".into(),
+                storage_url: cache.origin.clone(),
+                ..YoctoLayerSnapshot::default()
+            }],
+            inputs: vec![YoctoInputRef {
+                domain: 1,
+                kind: YoctoInputKind::Download as i32,
+                path: object,
+                sha256: checksum.into(),
+            }],
+            execution: Some(YoctoExecution {
+                release: release as i32,
+                executor_image: digest,
+                context_digest: "b".repeat(64),
+                bitbake: Some(YoctoBitbakeSnapshot {
+                    project: "Test:BitBake".into(),
+                    commit: fs::read_to_string(bitbake.join("commit"))?.trim().into(),
                     snapshot_id: 1,
-                    mount: "test".into(),
                     storage_url: cache.origin.clone(),
-                    ..YoctoLayerSnapshot::default()
-                }],
-                inputs: vec![YoctoInputRef {
-                    domain: 1,
-                    kind: YoctoInputKind::Download as i32,
-                    path: object.clone(),
-                    sha256: checksum.into(),
-                }],
-                execution: Some(YoctoExecution {
-                    release: release as i32,
-                    executor_image: digest.clone(),
-                    context_digest: "b".repeat(64),
-                    bitbake: Some(YoctoBitbakeSnapshot {
-                        project: "Test:BitBake".into(),
-                        commit: fs::read_to_string(bitbake.join("commit"))?.trim().into(),
-                        snapshot_id: 1,
-                        storage_url: cache.origin.clone(),
-                    }),
-                    machine: "qemux86-64".into(),
-                    distro: "nodistro".into(),
-                    local_conf: FIXTURE_CONF.into(),
-                    domain_chain: vec![1],
-                    ..YoctoExecution::default()
                 }),
-                ..YoctoTask::default()
-            };
-            let manifest = Suite {
-                worker: &worker,
-                backend,
-                groups: &groups,
-                bitbake: &bitbake,
-                layer: &layer,
-                daemon_cache: &daemon_cache,
-                cache: &cache,
-                cap: &cap.1,
-            }
-            .exercise(&root, task)
-            .await
-            .with_context(|| format!("{name} worker build contract"))?;
-            if let Some(expected) = &reference_manifest {
-                ensure!(
-                    &manifest == expected,
-                    "KVM and Podman returned different artifact manifests"
-                );
-            } else {
-                reference_manifest = Some(manifest);
-            }
+                machine: "qemux86-64".into(),
+                distro: "nodistro".into(),
+                local_conf: FIXTURE_CONF.into(),
+                domain_chain: vec![1],
+                ..YoctoExecution::default()
+            }),
+            ..YoctoTask::default()
+        };
+        Suite {
+            backend: &backend,
+            groups: &groups,
+            bitbake: &bitbake,
+            layer: &layer,
+            daemon_cache: &daemon_cache,
+            cache: &cache,
+            cap: &cap.1,
         }
+        .exercise(&root, task)
+        .await
+        .with_context(|| format!("{name} KVM worker build contract"))?;
     }
     Ok(())
 }
@@ -196,8 +174,7 @@ fn prepare_layer(layer: &Path) -> Result<()> {
 }
 
 struct Suite<'a> {
-    worker: &'a str,
-    backend: &'a Backend,
+    backend: &'a Kvm,
     groups: &'a Cgroups,
     bitbake: &'a Path,
     layer: &'a Path,
@@ -207,11 +184,7 @@ struct Suite<'a> {
 }
 
 impl Suite<'_> {
-    async fn exercise(
-        &self,
-        root: &Path,
-        mut task: YoctoTask,
-    ) -> Result<Vec<ubs_proto::worker::v1::YoctoBuildArtifact>> {
+    async fn exercise(&self, root: &Path, mut task: YoctoTask) -> Result<()> {
         targets(
             &mut task,
             &[("ubs-deploy", "deploy"), ("ubs-worker-probe", "probe")],
@@ -275,8 +248,7 @@ impl Suite<'_> {
             "fresh attempts failed to reuse the host download blob"
         );
         workspace::cleanup(warm.path())?;
-        self.check_policy(root, task).await?;
-        Ok(expected)
+        self.check_policy(root, task).await
     }
 
     async fn check_policy(&self, root: &Path, mut task: YoctoTask) -> Result<()> {
@@ -369,8 +341,6 @@ impl Suite<'_> {
         fs::create_dir_all(bitbake.join("source"))?;
         fs::copy(self.bitbake.join("commit"), bitbake.join("commit"))?;
         let mounts = [
-            mount(&work, "/ubs/work", false),
-            mount(&sockets, "/ubs/sockets", true),
             mount(&downloads, "/ubs/downloads", true),
             mount(&bitbake, "/ubs/bitbake", true),
             mount(&self.bitbake.join("source"), "/ubs/bitbake/source", true),
@@ -387,13 +357,9 @@ impl Suite<'_> {
         };
         // This fixture serves cache objects, not hash equivalence or PR
         // databases. Keep the runner's local defaults for those two services.
-        let channels = self.backend.channels()?;
-        let mut json: serde_json::Value = serde_json::from_slice(&request(
-            task,
-            context,
-            grant.jobs,
-            channels.as_ref().map(Channels::cache_ports),
-        )?)?;
+        let channels = Channels::bind()?;
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&request(task, context, grant.jobs, channels.cache_ports())?)?;
         let services = json["cache"]
             .as_object_mut()
             .context("missing worker cache request")?;
@@ -402,19 +368,12 @@ impl Suite<'_> {
         let request = serde_json::to_vec(&json)?;
         let (stop, receiver) = watch::channel(CancelMode::Unspecified);
         let listener = cache::bind(&sockets, "progress")?;
-        let memory = MEMORY_LIMIT
-            + if channels.is_some() {
-                super::KVM_MEMORY_OVERHEAD
-            } else {
-                0
-            };
+        let memory = MEMORY_LIMIT + super::KVM_MEMORY_OVERHEAD;
         let group = self
             .groups
-            .create_yocto(SLOT, grant.cpu_limit_millis, memory)?;
+            .create(SLOT, Some(grant.cpu_limit_millis), Some(memory))?;
         let run = self.backend.run(
             Run {
-                worker: self.worker,
-                slot: SLOT,
                 root: dir.path(),
                 workspace: dir.path(),
                 mounts: &mounts,
@@ -427,7 +386,7 @@ impl Suite<'_> {
                 reserve_inodes: 1,
                 log_limit: LOG_LIMIT,
             },
-            channels.as_ref(),
+            &channels,
             receiver,
         );
         let mut observed = Vec::new();

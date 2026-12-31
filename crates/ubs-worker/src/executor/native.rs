@@ -6,6 +6,7 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     io::Write,
+    os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -19,7 +20,7 @@ use ubs_builder::{
     driver::{Cancellation, RunRequest, RunResult},
     kvm::{self, VmBudget},
 };
-use ubs_model::xml::BuildInfo;
+use ubs_model::{types::PackageFormat, xml::BuildInfo};
 use ubs_proto::{
     builder::v1::{self as wire, Outcome, Phase, StopReason, envelope::Body},
     worker::v1::{BootFailure, CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry},
@@ -39,12 +40,29 @@ use crate::{
     slot::DrainCause,
 };
 
-const FORMATS: [(wire::RecipeFormat, &str); 4] = [
-    (wire::RecipeFormat::Rpm, "native-kvm-rpm-v1"),
-    (wire::RecipeFormat::Debian, "native-kvm-deb-v1"),
-    (wire::RecipeFormat::Arch, "native-kvm-arch-v1"),
-    (wire::RecipeFormat::Alpine, "native-kvm-apk-v1"),
+const FORMATS: [(wire::RecipeFormat, PackageFormat, &str); 4] = [
+    (
+        wire::RecipeFormat::Rpm,
+        PackageFormat::Rpm,
+        "native-kvm-rpm-v1",
+    ),
+    (
+        wire::RecipeFormat::Debian,
+        PackageFormat::Deb,
+        "native-kvm-deb-v1",
+    ),
+    (
+        wire::RecipeFormat::Arch,
+        PackageFormat::Arch,
+        "native-kvm-arch-v1",
+    ),
+    (
+        wire::RecipeFormat::Alpine,
+        PackageFormat::Apk,
+        "native-kvm-apk-v1",
+    ),
 ];
+pub(crate) const EXECUTION_DIR: &str = ".execution";
 const GENERATED: &str = "_generated_buildreqs";
 const GENERATED_MAX_BYTES: usize = 100_000;
 const HANDSHAKE_MS: u64 = 30_000;
@@ -55,11 +73,13 @@ const HEARTBEAT_MS: u64 = 15_000;
 struct CgroupSetup;
 
 pub(crate) fn reserved_capability(label: &str) -> bool {
-    FORMATS.iter().any(|(_, capability)| *capability == label)
+    FORMATS
+        .iter()
+        .any(|(_, _, capability)| *capability == label)
 }
 
 pub(super) fn supports_format(arch: &str, format: wire::RecipeFormat) -> bool {
-    (arch == "x86_64" && FORMATS.iter().any(|(kind, _)| *kind == format))
+    (arch == "x86_64" && FORMATS.iter().any(|(kind, _, _)| *kind == format))
         || (arch == "aarch64" && format == wire::RecipeFormat::Rpm)
 }
 
@@ -70,17 +90,21 @@ impl Profiles {
         self.0.iter().map(|(_, label, _)| *label)
     }
 
+    pub(crate) fn formats(&self) -> impl Iterator<Item = wire::RecipeFormat> + '_ {
+        self.0.iter().map(|(format, _, _)| *format)
+    }
+
     fn get(&self, format: wire::RecipeFormat) -> Option<&TrustedProfile> {
         self.0
             .iter()
             .find_map(|(kind, _, profile)| (*kind == format).then_some(profile))
     }
 
-    fn for_host(arch: &str) -> Result<Self> {
+    fn for_host(arch: &str, admits: impl Fn(PackageFormat) -> bool) -> Result<Self> {
         let profiles = FORMATS
             .iter()
-            .filter(|(format, _)| supports_format(arch, *format))
-            .map(|&(format, label)| {
+            .filter(|(format, package, _)| supports_format(arch, *format) && admits(*package))
+            .map(|&(format, _, label)| {
                 let profile = kvm::trusted_profile_for(format)
                     .with_context(|| format!("native KVM profile unavailable for {format:?}"))?;
                 ensure!(
@@ -95,15 +119,22 @@ impl Profiles {
 }
 
 pub(crate) fn load(config: &WorkerConfig) -> Result<Option<Profiles>> {
-    if config.build.native_kvm.is_none() || config.yocto.is_some() {
+    if config.vm_type() != super::VmType::Kvm || config.package().is_none() {
         return Ok(None);
     }
     ensure!(
         config.worker.hostarch == std::env::consts::ARCH,
         "native KVM profile does not match this worker architecture"
     );
+    let profiles = Profiles::for_host(&config.worker.hostarch, |format| {
+        config.admits_package(format)
+    })?;
+    ensure!(
+        profiles.formats().next().is_some(),
+        "no admitted Package format supports this KVM host"
+    );
     kvm::check_host()?;
-    Ok(Some(Profiles::for_host(&config.worker.hostarch)?))
+    Ok(Some(profiles))
 }
 
 pub(crate) fn input_stage_cap(config: &NativeKvm) -> u64 {
@@ -115,7 +146,7 @@ pub(crate) fn memory_overhead(config: &WorkerConfig, native: &NativeKvm) -> u64 
 }
 
 fn host_memory_overhead(config: &WorkerConfig, native: &NativeKvm) -> u64 {
-    u64::from(config.build.vm.overhead) * MIB + boot::memory_reservation(input_stage_cap(native))
+    u64::from(config.vm().overhead) * MIB + boot::memory_reservation(input_stage_cap(native))
 }
 
 pub(crate) struct Attempt {
@@ -223,14 +254,9 @@ pub(crate) async fn execute(
             .await
         }
     };
-    if !matches!(result.drain, Some(BuildDrain::RetainRoot(_)))
-        && let Some(groups) = &runtime.cgroups
+    if let Some(groups) = &runtime.cgroups
         && let Err(error) = groups.cleanup(slot, runtime.config.build.kill_grace).await
     {
-        if result.outcome == JobOutcome::Succeeded {
-            // A success cannot survive unconfirmed destruction of the VM.
-            result = BuildResult::empty(JobOutcome::Badhost);
-        }
         result.drain = Some(BuildDrain::RetainRoot(DrainCause::with_error(
             "cgroup_cleanup",
             error,
@@ -238,9 +264,7 @@ pub(crate) async fn execute(
     }
     if *stop.borrow() != CancelMode::Unspecified || stop.has_changed().is_err() {
         return BuildResult {
-            drain: result
-                .drain
-                .filter(|drain| matches!(drain, BuildDrain::RetainRoot(_))),
+            drain: result.drain,
             ..BuildResult::empty(JobOutcome::Failed)
         };
     }
@@ -326,9 +350,7 @@ fn build(
     let runtime = &attempt.runtime;
     let config = &runtime.config;
     let native = config
-        .build
-        .native_kvm
-        .as_ref()
+        .native_kvm()
         .context("missing native KVM configuration")?;
     let plan = BuildPlan::with_mode(&attempt.info, attempt.mode)?;
     let profile = runtime
@@ -341,6 +363,11 @@ fn build(
         attempt.identity.job_id, attempt.identity.attempt, attempt.identity.lease_generation
     );
     let (limits, vm, cpu_limit) = limits(config, native, &attempt.info, attempt.grant.as_ref())?;
+    let execution = attempt.root.join(EXECUTION_DIR);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&execution)
+        .context("creating private native execution directory")?;
     let input_bytes = input_stage_cap(native);
     let staged = attempt.inputs.native_staged_bytes;
     let object_budget = boot::object_budget(input_bytes, staged)?;
@@ -387,7 +414,7 @@ fn build(
     let result = kvm::execute_selected_in_cgroup(
         profile,
         vm,
-        &attempt.root,
+        &execution,
         group_path,
         request,
         |objects, spec| {
@@ -472,8 +499,8 @@ fn limits(
             }),
         )
     } else {
-        let memory = u64::from(build.vm.memory) * MIB;
-        let disk = u64::from(build.vm.disk) * MIB;
+        let memory = u64::from(config.vm().memory) * MIB;
+        let disk = u64::from(config.vm().disk) * MIB;
         let jobs = config.worker.jobs;
         let cpu = u64::from(jobs) * 1_000;
         (
@@ -719,7 +746,7 @@ mod tests {
     #[test]
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn native_labels_only_cover_loaded_host_profiles() -> Result<()> {
-        let profiles = Profiles::for_host(std::env::consts::ARCH)?;
+        let profiles = Profiles::for_host(std::env::consts::ARCH, |_| true)?;
         let mut expected = vec!["native-kvm-rpm-v1"];
         if cfg!(target_arch = "x86_64") {
             expected.extend([
@@ -729,6 +756,23 @@ mod tests {
             ]);
         }
         assert_eq!(profiles.capabilities().collect::<Vec<_>>(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn package_admission_filters_native_offer_and_recipe_lookup() -> Result<()> {
+        let profiles = Profiles::for_host(std::env::consts::ARCH, |format| {
+            format == PackageFormat::Rpm
+        })?;
+        assert_eq!(
+            profiles.formats().collect::<Vec<_>>(),
+            [wire::RecipeFormat::Rpm]
+        );
+        assert!(profiles.get(wire::RecipeFormat::Debian).is_none());
+        assert_eq!(
+            profiles.capabilities().collect::<Vec<_>>(),
+            ["native-kvm-rpm-v1"]
+        );
         Ok(())
     }
 

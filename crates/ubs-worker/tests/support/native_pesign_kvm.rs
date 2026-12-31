@@ -365,6 +365,7 @@ impl StageFixture {
                 guest_reserved_mib: 512,
                 max_output_files: 16,
                 cache_mib: 4096,
+                pesign: true,
             },
         )
         .await?;

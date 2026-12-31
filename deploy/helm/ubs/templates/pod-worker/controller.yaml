@@ -2,6 +2,7 @@
 {{- $worker := .Values.podWorker -}}
 {{- $ctx := dict "root" . "component" "podWorker" -}}
 {{- $_ := set $ctx "configData" (include "ubs.podWorker.config" $ctx) -}}
+{{- $_ := set $ctx "packageProfileData" (include "ubs.worker.packageProfile" (dict "formats" $worker.config.workloads.package.formats "entry" (dict "image" (include "ubs.image" $ctx)))) -}}
 {{- $name := include "ubs.componentFullname" $ctx -}}
 {{ include "ubs.configMap" $ctx }}
 ---
@@ -79,6 +80,7 @@ spec:
               mountPath: /etc/ubs/pod-worker.yaml
               subPath: pod-worker.yaml
               readOnly: true
+            - {{- include "ubs.worker.packageProfileMount" . | nindent 14 }}
             - name: kube-api
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
@@ -104,6 +106,7 @@ spec:
         - name: config
           configMap:
             name: {{ include "ubs.configName" $ctx }}
+            defaultMode: 292 # 0444
         - name: kube-api
           projected:
             defaultMode: 256 # 0400

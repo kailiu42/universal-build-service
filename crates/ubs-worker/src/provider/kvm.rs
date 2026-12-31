@@ -1,6 +1,7 @@
 //! Direct, per-attempt KVM boot of the pinned Yocto executor.
 
 mod shares;
+mod supervision;
 mod vsock;
 
 use std::{
@@ -25,17 +26,17 @@ use tokio::{
     sync::watch,
     time::{self, Instant},
 };
-use ubs_proto::worker::v1::{CancelMode, ResourceGrant, ResourceTelemetry};
+use ubs_proto::worker::v1::{CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry};
 
-use crate::{cgroup::JobCgroup, resources::MIB};
-
-use super::{
-    Release, Run, RunResult, UnreapedProcess,
-    podman::{End, cancelled, control_stat, finish, monitor_disk, open_log, stream_log},
-    workspace,
+use crate::{
+    cgroup::JobCgroup,
+    resources::MIB,
+    slot::DrainCause,
+    yocto::{Release, workspace},
 };
+use supervision::{End, cancelled, control_stat, finish, monitor_disk, open_log, stream_log};
 
-pub(super) use vsock::Channels;
+pub(crate) use vsock::Channels;
 
 const QEMU: &str = "/usr/bin/qemu-system-x86_64";
 const MKFS: &str = "/sbin/mke2fs";
@@ -45,6 +46,38 @@ const GUEST_DISK_MIN: u64 = 128 * MIB;
 const MANIFEST_LIMIT: u64 = 64 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MEMORY_OVERHEAD: u64 = 512 * MIB;
+
+pub(crate) struct Mount {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub readonly: bool,
+}
+
+pub(crate) struct Run<'a> {
+    pub root: &'a Path,
+    pub workspace: &'a Path,
+    pub mounts: &'a [Mount],
+    pub request: &'a [u8],
+    pub grant: &'a ResourceGrant,
+    pub group: &'a JobCgroup,
+    pub build_timeout: Duration,
+    pub kill_grace: Duration,
+    pub reserve_bytes: u64,
+    pub reserve_inodes: u64,
+    pub log_limit: u64,
+}
+
+pub(crate) struct RunResult {
+    pub stdout: Vec<u8>,
+    pub outcome: JobOutcome,
+    pub telemetry: ResourceTelemetry,
+    pub cancelled: bool,
+    pub drain: Option<DrainCause>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("reaping Yocto VM processes")]
+pub(crate) struct UnreapedProcess;
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -74,22 +107,23 @@ struct Artifact {
 }
 
 #[derive(Debug)]
-pub(super) struct Kvm {
+pub(crate) struct Kvm {
     virtiofsd: PathBuf,
+    digest: String,
     kernel: File,
     initramfs: File,
     rootfs: File,
 }
 
 #[derive(Debug)]
-pub(super) struct Budget {
+pub(crate) struct Budget {
     cpus: u32,
     memory_mib: u64,
     disk_bytes: u64,
 }
 
 impl Budget {
-    pub(super) fn from_grant(grant: &ResourceGrant) -> Result<Self> {
+    pub(crate) fn from_grant(grant: &ResourceGrant) -> Result<Self> {
         let charged = grant
             .charged
             .as_ref()
@@ -120,7 +154,7 @@ impl Budget {
 }
 
 impl Kvm {
-    pub(super) async fn probe(virtiofsd: &Path) -> Result<()> {
+    pub(crate) async fn probe(virtiofsd: &Path) -> Result<()> {
         ensure!(
             cfg!(target_arch = "x86_64"),
             "Yocto KVM requires an x86_64 host"
@@ -147,7 +181,7 @@ impl Kvm {
         shares::probe(virtiofsd).await
     }
 
-    pub(super) fn load(
+    pub(crate) fn load(
         manifest: &Path,
         digest: &str,
         release: Release,
@@ -175,13 +209,18 @@ impl Kvm {
             .context("missing guest bundle directory")?;
         Ok(Self {
             virtiofsd,
+            digest: spec.oci.digest,
             kernel: verify(dir, &spec.guest.kernel)?,
             initramfs: verify(dir, &spec.guest.initramfs)?,
             rootfs: verify(dir, &spec.guest.rootfs)?,
         })
     }
 
-    pub(super) async fn run(
+    pub(crate) fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub(crate) async fn run(
         &self,
         spec: Run<'_>,
         channels: &Channels,
@@ -461,7 +500,7 @@ async fn checked(cmd: &mut Command, operation: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(super) fn test_manifest(dir: &Path, release: &str, digest: &str) -> Result<PathBuf> {
+pub(crate) fn test_manifest(dir: &Path, release: &str, digest: &str) -> Result<PathBuf> {
     use serde_json::json;
 
     let artifact = |name: &str, bytes: &[u8]| -> Result<_> {

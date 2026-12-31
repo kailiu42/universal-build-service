@@ -31,21 +31,32 @@ storage:
 
 build:
   root_dir: /var/lib/ubs-worker/roots
-  vm_type: kvm
-  # The project's frozen VMinstall inputs supply the boot RPMs.
-  native_kvm: {}
-  vm:
-    # memory: 2GiB
-    # disk: 16GiB
-    overhead: 512MiB  # Reserved per KVM build for QEMU
   # logsizelimit: 500000000B
-  # Optional budget settings under native_kvm:
-  # native_kvm:
-  #   input: 4GiB
-  #   output: 2GiB
-  #   filesystem: 1GiB
-  #   guest_reserved: 512MiB
-  #   max_output_files: 4096
+
+provider:
+  kind: kvm
+  # disk_low_percent: 75
+  # disk_high_percent: 85
+  kvm:
+    vm:
+      # memory: 2GiB
+      # disk: 16GiB
+      overhead: 512MiB  # Reserved per KVM build for QEMU
+    budget: {}
+    # Optional budget overrides:
+    # budget:
+    #   input: 4GiB
+    #   output: 2GiB
+    #   filesystem: 1GiB
+    #   guest_reserved: 512MiB
+    #   max_output_files: 4096
+
+workloads:
+  package:
+    formats: [rpm]
+    # Install package.example.yaml here as root:root with mode 0444.
+    profile: /etc/ubs/package.yaml
+    # pesign: true  # Enable only in an authorized RPM/KVM pool.
 
 cache:
   dir: /var/cache/ubs-worker

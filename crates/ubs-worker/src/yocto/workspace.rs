@@ -43,7 +43,7 @@ pub(crate) fn check(path: &Path, charged_bytes: u64, reserve: u64, inodes: u64) 
 }
 
 /// Check the reserve of a workspace whose filesystem has already been admitted.
-pub(super) fn reserve_available(path: &Path, reserve: u64, inodes: u64) -> Result<bool> {
+pub(crate) fn reserve_available(path: &Path, reserve: u64, inodes: u64) -> Result<bool> {
     free_space(&open_root(path)?, 0, reserve, inodes)
 }
 
@@ -122,7 +122,7 @@ pub(crate) fn create(path: &Path) -> Result<()> {
     fsync(&root).context("persisting the Yocto workspace marker")
 }
 
-/// Remove an empty or populated slot after its container has stopped.
+/// Remove an empty or populated slot after its executor has stopped.
 pub(crate) fn cleanup(path: &Path) -> Result<()> {
     remove_slot(path).with_context(|| format!("removing workspace {}", path.display()))
 }
@@ -229,7 +229,7 @@ pub(crate) fn usage(path: &Path) -> Result<u64> {
     usage_until(path, &AtomicBool::new(false))
 }
 
-pub(super) fn usage_until(path: &Path, cancel: &AtomicBool) -> Result<u64> {
+pub(crate) fn usage_until(path: &Path, cancel: &AtomicBool) -> Result<u64> {
     scan(path, cancel).with_context(|| format!("measuring workspace {}", path.display()))
 }
 

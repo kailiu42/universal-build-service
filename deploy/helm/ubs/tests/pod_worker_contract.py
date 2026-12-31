@@ -20,18 +20,27 @@ def check(rendered, native_runtime):
     deployment = rendered["Deployment", name]
     pod = deployment["spec"]["template"]["spec"]
     container, = pod["containers"]
-    config = yaml.safe_load(rendered["ConfigMap", f"{name}-config"]["data"]["pod-worker.yaml"])
-    kube = config["kubernetes"]
+    data = rendered["ConfigMap", f"{name}-config"]["data"]
+    config = yaml.safe_load(data["pod-worker.yaml"])
+    package = config["workloads"]["package"]
+    profile = yaml.safe_load(data["package.yaml"])
+    kube = config["provider"]["kubernetes"]
 
     assert deployment["metadata"].get("namespace", "ubs") == "ubs"
     assert deployment["spec"]["replicas"] == 1 and deployment["spec"]["strategy"] == {"type": "Recreate"}
     assert pod["serviceAccountName"] == name and not pod["automountServiceAccountToken"]
     assert container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
     assert container["securityContext"]["readOnlyRootFilesystem"]
-    assert container["image"] == kube["image"] and "@sha256:" in kube["image"]
-    assert config["build"]["vm_type"] == "kube" and config["worker"]["id"] == kube["owner"]
-    assert kube["namespace"] == sandbox and "runtime_class" not in kube
     kata = native_runtime == "ubs-scratch-kata"
+    assert "@sha256:" in container["image"] and "image" not in kube
+    assert package["profile"] == "/etc/ubs/profiles/package.yaml"
+    expected_formats = {"rpm", "apk"} if kata else {"rpm", "deb", "arch", "apk"}
+    assert set(package["formats"]) == expected_formats
+    assert profile == {"version": 1, **{fmt: {"image": container["image"]} for fmt in expected_formats}}
+    assert "kubernetes" not in config and "vm_type" not in config["build"]
+    assert config["provider"]["kind"] == "kubernetes" and config["worker"]["id"] == kube["owner"]
+    assert kube["namespace"] == sandbox and kube["mode"] == ("kata" if kata else "userns")
+    assert kube.get("runtime_class") == (native_runtime if kata else None)
     assert config["capacity"] == {
         "cpu_millis": 4000, "memory": "1073741824B" if kata else "8GiB", "disk": "64GiB",
     }
@@ -42,14 +51,18 @@ def check(rendered, native_runtime):
     )
 
     volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    assert volumes["config"]["configMap"]["defaultMode"] == 0o444
+    assert {
+        "name": "config", "mountPath": package["profile"], "subPath": "package.yaml", "readOnly": True,
+    } in container["volumeMounts"]
     assert volumes["workspace"]["persistentVolumeClaim"]["claimName"] == name
     assert rendered["PersistentVolumeClaim", name]["spec"]["accessModes"] == ["ReadWriteOnce"]
     projection = next(source["serviceAccountToken"] for source in volumes["kube-api"]["projected"]["sources"]
                       if "serviceAccountToken" in source)
     assert projection["path"] == "token" and projection["expirationSeconds"] == 3600
     assert volumes["oidc"]["secret"]["defaultMode"] == 0o600
-    native = kube["native"]
-    assert native["runtime"] == native_runtime
+    native = kube["volume"]
+    assert "runtime" not in native and "native" not in kube
     assert native["memory_bytes"] == native["input_bytes"] == native["output_bytes"] == native["preflight_bytes"] == 1073741824
     assert native["ca"] == "/etc/ubs/secrets/scratch/ca.crt"
     assert native["identity"] == "/etc/ubs/secrets/scratch/identity.pem"

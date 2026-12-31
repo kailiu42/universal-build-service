@@ -165,6 +165,15 @@ native pool; do not reuse its build namespace. Set
 | `preflight_bytes` | Certified allocatable ext4 capacity of each of D, I and A during startup preflight. |
 | `geometry` | Map keyed by quoted decimal allocatable bytes. Include I, A, preflight and every admissible D (the grant's charged disk). Each entry pins measured `length` (bytes), `free_blocks` (4 KiB blocks), `inodes` and `journal_blocks` (4 KiB blocks). |
 
+The chart uses these settings both for admission and for the controller's
+Kubernetes provider. Remove legacy `podWorker.config.build.vm_type` from
+old values; do not supply a separate `podWorker.config.provider`. The chart
+also renders a read-only package profile for
+`podWorker.config.workloads.package.formats` (RPM, Debian, Arch and Alpine
+by default), with the same digest-pinned image as the controller and Job
+phases. This workload profile does not replace the scratch certification
+or the admission policies. Pod workers do not support Yocto or PESIGN.
+
 For every native build phase, `disk_overhead` configures **E**, the
 Kubernetes ephemeral-storage request and limit; it is not D, I or A.
 Use a quoted binary size string aligned to MiB. Replace the old
