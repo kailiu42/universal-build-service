@@ -48,6 +48,7 @@ type Props = {
   showCheck: boolean;
   mayEdit: boolean;
   refreshPermissions: () => Promise<boolean | undefined>;
+  onEditingChange?: (editing: boolean) => void;
 };
 
 type Scope = { repository?: string | null; arch?: string | null };
@@ -601,6 +602,7 @@ function PackageFlagEditor({
   showCheck,
   mayEdit,
   refreshPermissions,
+  onEditingChange,
 }: Props & { packageName: string }) {
   const projectSource = useQuery(flagBaselineOptions(project));
   const source = useQuery(packageFlagsOptions(project, packageName));
@@ -636,6 +638,7 @@ function PackageFlagEditor({
         mayEdit={mayEdit && Boolean(fallback)}
         baselineVersion={fallback?.version}
         refreshPermissions={refreshPermissions}
+        onEditingChange={onEditingChange}
         refreshBaseline={async () => {
           const latest = await projectSource.refetch();
           return latest.isSuccess ? latest.data.version : undefined;

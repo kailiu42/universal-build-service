@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useCallback, useId, useState } from "react";
 import {
   compositionCheckOptions,
   flagBaselineOptions,
@@ -18,7 +18,13 @@ type Props = {
 export function CompositionCheckEditor(props: Props) {
   const [name, setName] = useState("");
   const [packageName, setPackageName] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [blocked, setBlocked] = useState(false);
   const id = useId();
+  const onEditingChange = useCallback((active: boolean) => {
+    setEditing(active);
+    if (!active) setBlocked(false);
+  }, []);
   return (
     <section
       aria-labelledby={id}
@@ -40,7 +46,13 @@ export function CompositionCheckEditor(props: Props) {
         className="core-toolbar"
         onSubmit={(event) => {
           event.preventDefault();
-          setPackageName(name.trim());
+          const nextPackage = name.trim();
+          if (editing && nextPackage !== packageName) {
+            setBlocked(true);
+            return;
+          }
+          setBlocked(false);
+          setPackageName(nextPackage);
         }}
       >
         <label htmlFor={`${id}-package`}>Logical mother package name</label>
@@ -56,11 +68,17 @@ export function CompositionCheckEditor(props: Props) {
           Open Check rules
         </Button>
       </form>
+      {blocked && (
+        <p role="status">
+          Save or cancel your flag edits before switching packages.
+        </p>
+      )}
       {packageName && (
         <PackageCheckRules
           key={JSON.stringify([props.project, packageName])}
           {...props}
           packageName={packageName}
+          onEditingChange={onEditingChange}
         />
       )}
     </section>
@@ -72,7 +90,11 @@ function PackageCheckRules({
   packageName,
   mayEdit,
   refreshPermissions,
-}: Props & { packageName: string }) {
+  onEditingChange,
+}: Props & {
+  packageName: string;
+  onEditingChange: (editing: boolean) => void;
+}) {
   const baseline = useQuery({
     ...flagBaselineOptions(project),
     refetchOnMount: "always",
@@ -134,6 +156,7 @@ function PackageCheckRules({
             : undefined;
         }}
         refreshPermissions={refreshPermissions}
+        onEditingChange={onEditingChange}
       >
         {(body, update) => {
           const unmatched = body.unmatched || source.data?.body.unmatched;

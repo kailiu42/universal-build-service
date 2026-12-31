@@ -5,7 +5,6 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, test, vi } from "vitest";
 import { queryClient, sessionOptions, type Schema } from "../../api/client";
-import { compositionCheckOptions } from "../../api/queries/assignments";
 import {
   yoctoPlanOptions,
   yoctoPlansOptions,
@@ -272,75 +271,6 @@ test.each(["permission", "baseline", "weak ETag", "write session"] as const)(
     ).not.toBeInTheDocument();
   },
 );
-
-test("a late Check save does not replace another mother's draft", async () => {
-  let release!: () => void;
-  const pending = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let sent = false;
-  const currentPath = `${projectPath}/yocto/packages/current-mother/flags`;
-  server.use(
-    http.get(plans, () =>
-      HttpResponse.json([{ ...target(4), installed: null }]),
-    ),
-    http.get(baselinePath, () =>
-      HttpResponse.json({ version: "baseline-v1", targets: [] }),
-    ),
-    http.get(checkPath, () =>
-      HttpResponse.json(
-        { flags: [disabledCheck] },
-        {
-          headers: {
-            ETag: '"old-v1"',
-            "X-UBS-Check-Unmatched": "true",
-          },
-        },
-      ),
-    ),
-    http.put(checkPath, async () => {
-      sent = true;
-      await pending;
-      return HttpResponse.json(
-        { flags: [] },
-        { headers: { ETag: '"old-v2"' } },
-      );
-    }),
-    http.get(currentPath, () =>
-      HttpResponse.json({ flags: [] }, { headers: { ETag: '"current-v1"' } }),
-    ),
-  );
-  const user = await openDepartedCheck();
-  const edit = () => screen.findByRole("button", { name: "Edit flags" });
-  const check = () => screen.getByRole("combobox", { name: "Check for All" });
-  try {
-    await user.click(await edit());
-    await user.selectOptions(check(), "inherit");
-    await user.click(screen.getByRole("button", { name: "Save flags" }));
-    await waitFor(() => expect(sent).toBe(true));
-    const name = screen.getByRole("textbox", {
-      name: "Logical mother package name",
-    });
-    await user.clear(name);
-    await user.type(name, "current-mother");
-    await user.click(screen.getByRole("button", { name: "Open Check rules" }));
-    await user.click(await edit());
-    await user.selectOptions(check(), "enable");
-    release();
-    const oldQuery = compositionCheckOptions("Factory", "departed-mother");
-    await waitFor(() =>
-      expect(queryClient.getQueryData(oldQuery.queryKey)?.etag).toBe(
-        '"old-v2"',
-      ),
-    );
-    expect(
-      screen.getByRole("heading", { name: "Check rules for current-mother" }),
-    ).toBeVisible();
-    expect(check()).toHaveValue("enable");
-  } finally {
-    release();
-  }
-});
 
 test("waits for an installed generation at least as new as the accepted request", async () => {
   let current = target(4);

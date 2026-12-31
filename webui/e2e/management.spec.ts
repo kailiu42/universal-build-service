@@ -209,7 +209,9 @@ test("edits project-wide, repository and architecture rules without replacing ta
 test("edits a project Check rule from the keyboard on a narrow viewport", async ({
   page,
 }) => {
-  const state = await mockFlags(page, [...broadRules, targetRule]);
+  const unrelatedRules = [...broadRules, targetRule];
+  const state = await mockFlags(page, unrelatedRules);
+  const checkRule = { ...targetRule, kind: "check" } as const;
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/repositories/Factory#flags");
   const matrix = page.getByRole("region", {
@@ -220,31 +222,70 @@ test("edits a project Check rule from the keyboard on a narrow viewport", async 
   await expect
     .poll(() => matrix.evaluate((el) => el.scrollWidth > el.clientWidth))
     .toBe(true);
-  await page.getByRole("button", { name: "Edit flags" }).press("Enter");
+  await expect(
+    page.getByText(
+      "Changes to Check apply only to newly created jobs and do not trigger automatic rebuilds. Rebuild manually to apply changes now.",
+    ),
+  ).toBeVisible();
+  const checkCell = (arch: string) =>
+    matrix
+      .getByRole("row", { name: new RegExp(`^standard / ${arch}`) })
+      .getByRole("cell")
+      .last();
+  const target = checkCell("x86_64");
+  const otherTarget = checkCell("aarch64");
+  await expect(target).toContainText("Explicit: None");
+  await expect(target).toContainText("Final: Enabled (Default)");
+  await expect(otherTarget).toContainText("Final: Enabled (Default)");
+  const edit = page.getByRole("button", { name: "Edit flags" });
+  const save = page.getByRole("button", { name: "Save flags" });
   const check = matrix.getByRole("combobox", {
     name: "Check for standard / x86_64",
   });
-  await check.press("End");
-  await expect(check).toHaveValue("disable");
-  await page.getByRole("button", { name: "Save flags" }).press("Enter");
-  await expect(page.getByText("Flags saved")).toBeVisible();
-  expect(state.writes).toEqual([
-    {
-      etag: '"projection-1"',
-      body: {
-        flags: [
-          ...broadRules,
-          targetRule,
-          {
-            kind: "check",
-            state: "disable",
-            repository: "standard",
-            arch: "x86_64",
-          },
-        ],
-      },
-    },
-  ]);
+  for (const [index, choice, key, explicit, final] of [
+    [1, "disable", "End", "Disabled", "Disabled (Project · standard / x86_64)"],
+    [
+      2,
+      "enable",
+      "ArrowUp",
+      "Enabled",
+      "Enabled (Project · standard / x86_64)",
+    ],
+    [3, "inherit", "Home", "None", "Enabled (Default)"],
+  ] as const) {
+    await edit.press("Enter");
+    await check.press(key);
+    await expect(check).toHaveValue(choice);
+    await save.press("Enter");
+    await expect(page.getByText("Flags saved")).toBeVisible();
+    const body = {
+      flags:
+        choice === "inherit"
+          ? unrelatedRules
+          : [...unrelatedRules, { ...checkRule, state: choice }],
+    };
+    expect(state.writes).toHaveLength(index);
+    expect(state.writes[index - 1]).toEqual({
+      etag: `"projection-${index}"`,
+      body,
+    });
+
+    const [response] = await Promise.all([
+      page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname === flagsPath &&
+          response.request().method() === "GET",
+      ),
+      page.reload(),
+    ]);
+    expect(response.headers().etag).toBe(`"projection-${index + 1}"`);
+    expect(await response.json()).toEqual(body);
+    await expect(target).toContainText(`Explicit: ${explicit}`);
+    await expect(target).toContainText("After removal: Enabled (Default)");
+    await expect(target).toContainText(`Final: ${final}`);
+    await expect(otherTarget).toContainText("Explicit: None");
+    await expect(otherTarget).toContainText("Final: Enabled (Default)");
+  }
 });
 
 test("the first maintenance build rule leaves the other architecture disabled and editable", async ({
@@ -592,6 +633,8 @@ test("requires a fresh flags version after a 428, even if the draft is cancelled
   await expect(page.getByRole("button", { name: "Edit flags" })).toHaveCount(0);
   const reload = warning.getByRole("button", { name: "Reload latest flags" });
   await expect(reload).toBeFocused();
+  expect(attempts).toBe(1);
+  expect(state.writes).toHaveLength(0);
 
   state.replace({ flags: [] });
   await page.route(projectPath, (route) =>
@@ -613,6 +656,8 @@ test("requires a fresh flags version after a 428, even if the draft is cancelled
       .first(),
   ).toContainText("Inherit (enabled)");
   expect(attempts).toBe(1);
+  expect(state.writes).toHaveLength(0);
+  expect(state.etag).toBe('"projection-2"');
 });
 
 test("displays flags and roles read-only for viewers without write access", async ({

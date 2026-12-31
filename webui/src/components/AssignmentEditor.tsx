@@ -26,6 +26,7 @@ type Props<T> = {
   baselineVersion?: string;
   refreshBaseline?: () => Promise<string | undefined>;
   refreshPermissions: () => Promise<boolean | undefined>;
+  onEditingChange?: (editing: boolean) => void;
   children: (body: T, update?: (change: (body: T) => T) => void) => ReactNode;
 };
 
@@ -37,6 +38,7 @@ export function AssignmentEditor<T>({
   baselineVersion,
   refreshBaseline,
   refreshPermissions,
+  onEditingChange,
   children,
 }: Props<T>) {
   const session = useSession();
@@ -80,6 +82,10 @@ export function AssignmentEditor<T>({
     Boolean(mayWrite && snapshot && !canEdit);
   const label = title.toLowerCase();
   const writeAllowed = useRef(false);
+
+  useLayoutEffect(() => {
+    onEditingChange?.(editing);
+  }, [editing, onEditingChange]);
 
   useLayoutEffect(() => {
     writeAllowed.current = canEdit && !needsReload && !outdatedSchema;
@@ -239,11 +245,7 @@ export function AssignmentEditor<T>({
         >
           {outdatedSchema
             ? "This page uses an older flags schema. Refresh the page before editing flags again; refreshing discards this draft."
-            : title === "Flags" &&
-                status === 409 &&
-                problem?.code === "check_writes_disabled"
-              ? "Check changes are not enabled on this server. No flags were saved."
-              : problemMessage(save.error)}
+            : problemMessage(save.error)}
         </div>
       )}
       <div className="core-toolbar">

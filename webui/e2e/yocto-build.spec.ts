@@ -260,57 +260,264 @@ async function mockYoctoBuild(page: Page) {
   };
 }
 
-test("clears departed Check rules through the composition, not the Layer", async ({
-  page,
-}) => {
+type CheckPackage = {
+  rules: Schema["BuildRules"];
+  revision: number;
+  unmatched?: boolean;
+};
+
+const disabledCheck = { kind: "check", state: "disable" } as const;
+const enabledCheck = {
+  kind: "check",
+  state: "enable",
+  repository: null,
+  arch: null,
+} as const;
+const checkPath = (name: string) =>
+  `${projectApi}/yocto/packages/${name}/flags`;
+
+async function mockCompositionCheck(
+  page: Page,
+  packages: Record<string, CheckPackage>,
+  {
+    editable = true,
+    pendingSave,
+  }: { editable?: boolean; pendingSave?: Promise<void> } = {},
+) {
   await mockYoctoBuild(page);
+  await page.route(projectApi, (route) =>
+    route.fulfill({
+      json: {
+        ...project,
+        name: composition,
+        permissions: { ...project.permissions, edit_meta: editable },
+      },
+    }),
+  );
   await page.route(plansApi, (route) => route.fulfill({ json: [] }));
   await page.route(`${projectApi}/flag-baseline`, (route) =>
     route.fulfill({ json: { version: "project-v1", targets: [] } }),
   );
-  const checkPath = `${projectApi}/yocto/packages/departed-recipe/flags`;
-  let rules: Schema["BuildRules"] = {
-    flags: [{ kind: "check", state: "disable" }],
-  };
-  const writes: string[] = [];
-  let mapped = false;
+  const reads: string[] = [];
+  const writes: {
+    path: string;
+    etag: string | undefined;
+    schema: string | undefined;
+    csrf: string | undefined;
+    body: unknown;
+  }[] = [];
   page.on("request", (request) => {
-    if (request.method() === "PUT")
-      writes.push(new URL(request.url()).pathname);
-  });
-  await page.route(checkPath, (route) => {
-    const request = route.request();
-    if (request.method() === "PUT") {
-      const headers = request.headers();
-      expect(headers["if-match"]).toBe('"check-v1"');
-      expect(headers["x-ubs-flags-schema"]).toBe("2");
-      expect(headers["x-csrf-token"]).toBe(authenticated.csrf_token);
-      expect(request.postDataJSON()).toEqual({ flags: [] });
-      rules = { flags: [] };
-    } else if (!rules.flags.length && !mapped) {
-      return route.fulfill({ status: 404 });
-    }
-    return route.fulfill({
-      json: rules,
-      headers: {
-        ETag: rules.flags.length ? '"check-v1"' : '"check-v2"',
-        ...(rules.flags.length ? { "X-UBS-Check-Unmatched": "true" } : {}),
-      },
+    if (request.method() !== "PUT") return;
+    const headers = request.headers();
+    writes.push({
+      path: new URL(request.url()).pathname,
+      etag: headers["if-match"],
+      schema: headers["x-ubs-flags-schema"],
+      csrf: headers["x-csrf-token"],
+      body: request.postDataJSON(),
     });
   });
+  for (const [name, record] of Object.entries(packages)) {
+    await page.route(checkPath(name), async (route) => {
+      const request = route.request();
+      if (request.method() === "PUT") {
+        if (!editable) return route.fulfill({ status: 403 });
+        if (request.headers()["if-match"] !== checkEtag(name, record.revision))
+          return route.fulfill({ status: 412 });
+        await pendingSave;
+        record.rules = request.postDataJSON();
+        record.revision++;
+      } else {
+        reads.push(name);
+        if (record.unmatched && !record.rules.flags.length)
+          return route.fulfill({ status: 404 });
+      }
+      return route.fulfill({
+        json: record.rules,
+        headers: {
+          ETag: checkEtag(name, record.revision),
+          ...(record.unmatched && record.rules.flags.length
+            ? { "X-UBS-Check-Unmatched": "true" }
+            : {}),
+        },
+      });
+    });
+  }
+  return { reads, writes };
+}
+
+function checkEtag(name: string, revision: number) {
+  return `"${name}-v${revision}"`;
+}
+
+function checkWrite(name: string, body: Schema["BuildRules"]) {
+  return {
+    path: checkPath(name),
+    etag: checkEtag(name, 1),
+    schema: "2",
+    csrf: authenticated.csrf_token,
+    body,
+  };
+}
+
+async function openCheck(page: Page, name: string) {
+  await page
+    .getByRole("textbox", { name: "Logical mother package name" })
+    .fill(name);
+  await page.getByRole("button", { name: "Open Check rules" }).click();
+}
+
+function allCheck(page: Page) {
+  return page.getByRole("combobox", { name: "Check for All", exact: true });
+}
+
+test("saves composition Check by logical package and reloads only that package's rules", async ({
+  page,
+}) => {
+  const first = "logical-mother";
+  const second = "other-mother";
+  const { writes } = await mockCompositionCheck(page, {
+    [first]: { rules: { flags: [] }, revision: 1 },
+    [second]: { rules: { flags: [disabledCheck] }, revision: 1 },
+  });
+  const edit = page.getByRole("button", { name: "Edit flags" });
+  const cancel = page.getByRole("button", { name: "Cancel flags edits" });
+  const check = allCheck(page);
+  await page.goto(chooser);
+  await openCheck(page, first);
+  await edit.click();
+  await expect(check).toHaveValue("inherit");
+  await check.selectOption("enable");
+  await page.getByRole("button", { name: "Save flags" }).click();
+  await expect(page.getByText("Flags saved")).toBeVisible();
+  await expect(check).toHaveCount(0);
+
+  await page.reload();
+  await openCheck(page, first);
+  await edit.click();
+  await expect(check).toHaveValue("enable");
+  await cancel.click();
+  await openCheck(page, second);
+  await expect(
+    page.getByRole("heading", { name: `Check rules for ${second}` }),
+  ).toBeVisible();
+  await edit.click();
+  await expect(check).toHaveValue("disable");
+  expect(writes).toEqual([checkWrite(first, { flags: [enabledCheck] })]);
+});
+
+test("shows composition Check without offering writes to a read-only user", async ({
+  page,
+}) => {
+  const name = "logical-mother";
+  const { writes } = await mockCompositionCheck(
+    page,
+    { [name]: { rules: { flags: [disabledCheck] }, revision: 1 } },
+    { editable: false },
+  );
+  await page.goto(chooser);
+  await openCheck(page, name);
+  await expect(page.getByText("Flags are read-only")).toBeVisible();
+  await expect(page.getByText(/^Explicit: Disabled/)).toBeVisible();
+  await expect(allCheck(page)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Edit flags" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Save flags" })).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
+test("blocks switching logical packages while editing and saving Check", async ({
+  page,
+}) => {
+  const first = "logical-mother";
+  const second = "other-mother";
+  let releaseSave!: () => void;
+  const pendingSave = new Promise<void>((resolve) => {
+    releaseSave = resolve;
+  });
+  const { reads, writes } = await mockCompositionCheck(
+    page,
+    {
+      [first]: { rules: { flags: [] }, revision: 1 },
+      [second]: { rules: { flags: [disabledCheck] }, revision: 1 },
+    },
+    { pendingSave },
+  );
+  const edit = page.getByRole("button", { name: "Edit flags" });
+  const check = allCheck(page);
+  const firstHeading = page.getByRole("heading", {
+    name: `Check rules for ${first}`,
+  });
+  const secondHeading = page.getByRole("heading", {
+    name: `Check rules for ${second}`,
+  });
+  const blocked = page.getByText(
+    "Save or cancel your flag edits before switching packages.",
+  );
+  const expectedWrite = checkWrite(first, { flags: [enabledCheck] });
+  await page.goto(chooser);
+  await openCheck(page, first);
+  await edit.click();
+  await check.selectOption("enable");
+  await openCheck(page, second);
+  await expect(blocked).toBeVisible();
+  await expect(firstHeading).toBeVisible();
+  await expect(check).toHaveValue("enable");
+  expect(reads).not.toContain(second);
+  expect(writes).toEqual([]);
+
+  try {
+    await page.getByRole("button", { name: "Save flags" }).click();
+    await expect.poll(() => writes).toEqual([expectedWrite]);
+    await expect(page.getByText("Saving flags…")).toBeVisible();
+    await openCheck(page, second);
+    await expect(blocked).toBeVisible();
+    await expect(firstHeading).toBeVisible();
+    await expect(check).toHaveValue("enable");
+    expect(reads).not.toContain(second);
+  } finally {
+    releaseSave();
+  }
+  await expect(page.getByText("Flags saved")).toBeVisible();
+  await openCheck(page, second);
+  await expect(secondHeading).toBeVisible();
+  await expect(blocked).toHaveCount(0);
+  await edit.click();
+  await expect(check).toHaveValue("disable");
+  await check.selectOption("inherit");
+  await openCheck(page, first);
+  await expect(blocked).toBeVisible();
+  await expect(secondHeading).toBeVisible();
+  await expect(check).toHaveValue("inherit");
+  await page.getByRole("button", { name: "Cancel flags edits" }).click();
+  await openCheck(page, first);
+  await expect(firstHeading).toBeVisible();
+  await expect(blocked).toHaveCount(0);
+  await edit.click();
+  await expect(check).toHaveValue("enable");
+  expect(writes).toEqual([expectedWrite]);
+});
+
+test("clears departed Check rules through the composition, not the Layer", async ({
+  page,
+}) => {
+  const name = "departed-recipe";
+  const departed: CheckPackage = {
+    rules: { flags: [disabledCheck] },
+    revision: 1,
+    unmatched: true,
+  };
+  const { writes } = await mockCompositionCheck(page, { [name]: departed });
   await page.goto(chooser);
   await expect(
     page.getByText("No Yocto build targets are configured."),
   ).toBeVisible();
-  await page
-    .getByRole("textbox", { name: "Logical mother package name" })
-    .fill("departed-recipe");
-  await page.getByRole("button", { name: "Open Check rules" }).click();
+  await openCheck(page, name);
+  await expect(
+    page.getByText(/no longer maps to a unique package/),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Edit flags" }).click();
-  const check = page.getByRole("combobox", {
-    name: "Check for All",
-    exact: true,
-  });
+  const check = allCheck(page);
+  await expect(check).toHaveValue("disable");
   await expect(
     check.locator('option[value="enable"]:not(:disabled)'),
   ).toHaveCount(0);
@@ -328,10 +535,10 @@ test("clears departed Check rules through the composition, not the Layer", async
   const retry = page.getByRole("button", { name: "Retry loading flags" });
   await expect(retry).toBeVisible();
   await expect(page.getByRole("button", { name: "Edit flags" })).toHaveCount(0);
-  mapped = true;
+  departed.unmatched = false;
   await retry.click();
   await expect(page.getByRole("button", { name: "Edit flags" })).toBeVisible();
-  expect(writes).toEqual([checkPath]);
+  expect(writes).toEqual([checkWrite(name, { flags: [] })]);
 });
 
 async function capture(page: Page, info: TestInfo, name: string) {
