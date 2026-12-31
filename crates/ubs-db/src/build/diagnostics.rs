@@ -107,13 +107,16 @@ pub async fn store_decisions(
 /// source producers in the same transaction and before committing. Supply at most
 /// one reason per source ID and exact name, and none for private, reused, retried,
 /// or cancelled jobs. An empty batch leaves current build reasons unchanged.
+/// A dirty snapshot must omit solver evidence because its inputs may have
+/// changed, but can still publish reasons for jobs enqueued in this transaction.
 /// The return value still reports only whether the scheduler snapshot changed.
 ///
 /// # Errors
 ///
 /// Returns [`BuildError::Fenced`] for lost leadership, [`BuildError::Conflict`]
-/// for a superseded snapshot, or [`BuildError::InvalidInput`] for a mismatched
-/// or ineligible reason. On any error, roll back the entire caller transaction,
+/// for a superseded snapshot, or [`BuildError::InvalidInput`] for evidence on
+/// a dirty snapshot or a mismatched or ineligible reason.
+/// On any error, roll back the entire caller transaction,
 /// including the jobs and any snapshot or reason writes already performed.
 pub async fn store_decisions_with_reasons(
     tx: &mut PgTransaction<'_>,
@@ -125,7 +128,7 @@ pub async fn store_decisions_with_reasons(
     reasons: &[ReasonWrite<'_>],
 ) -> Result<bool, BuildError> {
     let mut reason_keys = HashSet::with_capacity(reasons.len());
-    if (!evidence.is_empty() || !reasons.is_empty()) && update.dirty
+    if update.dirty && !evidence.is_empty()
         || evidence.iter().any(|(package, entry)| {
             !update.packstatus.packages.contains_key(package)
                 || i64::try_from(entry.input.rev.get()).is_err()

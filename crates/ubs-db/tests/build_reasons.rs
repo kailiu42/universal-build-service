@@ -7,7 +7,9 @@ use std::time::Duration;
 use sqlx::migrate::Migrator;
 use sqlx::{Acquire, PgConnection, PgPool, PgTransaction};
 use tokio::time::timeout;
-use ubs_db::build::diagnostics::{store_decisions, store_decisions_with_reasons};
+use ubs_db::build::diagnostics::{
+    DecisionEvidence, DecisionInput, SchedulerReason, store_decisions, store_decisions_with_reasons,
+};
 use ubs_db::build::jobs::{
     BuildJobRepository, CancelMode, CancelOutcome, JobAttempt, NewBuildJob, PgBuildJobs,
 };
@@ -20,7 +22,7 @@ use ubs_db::build::reasons::{BuildReason, PackageChange, ReasonWrite, current_bu
 use ubs_db::build::{BuildError, SchedulerEpoch, Target};
 use ubs_db::leader::{LeaderElector, Leadership};
 use ubs_db::testing::TestDb;
-use ubs_model::types::{Attempt, JobId, MultibuildName, PackageCode, RepoStateCode, SrcMd5};
+use ubs_model::types::{Attempt, JobId, MultibuildName, PackageCode, RepoStateCode, Rev, SrcMd5};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -488,7 +490,6 @@ async fn ineligible_jobs_cannot_publish_a_reason() -> TestResult {
         Cancelled,
         CancelRequested,
         Retried,
-        Dirty,
         AbsentPackage,
         Duplicate,
     }
@@ -509,14 +510,25 @@ async fn ineligible_jobs_cannot_publish_a_reason() -> TestResult {
     let mut writer = pool.acquire().await?;
     let mut reader = pool.acquire().await?;
     let base = update("before", &[&name, &sibling]);
+    let original = reason("first build", 1);
     let mut tx = writer.begin().await?;
-    assert!(store_decisions(&mut tx, &epoch, scope.target, None, &base, &BTreeMap::new()).await?);
     let reused_job = scope.enqueue(&mut tx, &epoch, &source).await?;
+    assert!(
+        publish(
+            &mut tx,
+            &epoch,
+            scope.target,
+            None,
+            &base,
+            &[scope.write(reused_job, &original)],
+        )
+        .await?
+    );
     tx.commit().await?;
     let before = snapshot(&mut reader, scope.target).await?;
     let replacement = reason("must not be written", 2);
 
-    for case in [
+    let cases = [
         PriorEnqueue,
         Repository,
         SourceId,
@@ -527,12 +539,16 @@ async fn ineligible_jobs_cannot_publish_a_reason() -> TestResult {
         Cancelled,
         CancelRequested,
         Retried,
-        Dirty,
         AbsentPackage,
         Duplicate,
-    ] {
+    ];
+    for (dirty, case) in [false, true]
+        .into_iter()
+        .flat_map(|dirty| cases.into_iter().map(move |case| (dirty, case)))
+    {
         let mut tx = writer.begin().await?;
         let mut proposed = update("proposed", &[&name, &sibling]);
+        proposed.dirty = dirty;
         let mut claimed = scope;
         let job = if case == PriorEnqueue {
             reused_job
@@ -553,7 +569,6 @@ async fn ineligible_jobs_cannot_publish_a_reason() -> TestResult {
             SourceId => claimed.package_id = catalog.local_id,
             Flavor => claimed.name = &sibling,
             MissingJob => job_id = JobId::new(i64::MAX),
-            Dirty => proposed.dirty = true,
             AbsentPackage => {
                 proposed.packstatus.packages.remove(&name);
             }
@@ -591,7 +606,7 @@ async fn ineligible_jobs_cannot_publish_a_reason() -> TestResult {
         .await;
         assert!(
             matches!(outcome, Err(BuildError::InvalidInput)),
-            "{case:?}: {outcome:?}"
+            "{case:?} with dirty={dirty}: {outcome:?}"
         );
         tx.rollback().await?;
         assert_eq!(
@@ -599,7 +614,10 @@ async fn ineligible_jobs_cannot_publish_a_reason() -> TestResult {
             before,
             "{case:?}"
         );
-        assert_eq!(claimed.reason(&mut reader).await?, None, "{case:?}");
+        assert_eq!(scope.reason(&mut reader).await?.as_ref(), Some(&original));
+        if matches!(case, SourceId | Flavor) {
+            assert_eq!(claimed.reason(&mut reader).await?, None, "{case:?}");
+        }
         assert_eq!(
             job_exists(&mut reader, job).await?,
             job == reused_job,
@@ -628,7 +646,10 @@ async fn reason_publication_is_atomic_and_fenced_and_survives_recheck_and_purge(
     let old_reason = reason("first build", 10);
     let new_reason = replacement(old_source.clone());
     let old_update = update("first snapshot", &[&name]);
-    let new_update = update("second snapshot", &[&name]);
+    let dirty_update = PrpaStateUpdate {
+        dirty: true,
+        ..update("second snapshot", &[&name])
+    };
     let mut writer = pool.acquire().await?;
     let mut reader = pool.acquire().await?;
     let mut tx = writer.begin().await?;
@@ -653,6 +674,52 @@ async fn reason_publication_is_atomic_and_fenced_and_survives_recheck_and_purge(
     assert_eq!(scope.reason(&mut reader).await?.as_ref(), Some(&old_reason));
     assert!(job_exists(&mut reader, old_job).await?);
 
+    let input = DecisionInput {
+        rev: Rev::new(2),
+        version: "1".repeat(64).parse()?,
+    };
+    let observations = [SchedulerReason::MissingProvider {
+        capability: "libmissing.so".into(),
+        constraint: None,
+    }];
+    let evidence = BTreeMap::from([(
+        name.clone(),
+        DecisionEvidence {
+            input: &input,
+            reasons: &observations,
+            job: None,
+        },
+    )]);
+    for with_reason in [false, true] {
+        let mut tx = writer.begin().await?;
+        let writes = if with_reason {
+            cancel(&mut tx, &epoch, old_job).await?;
+            let new_job = scope.enqueue(&mut tx, &epoch, &new_source).await?;
+            Some(scope.write(new_job, &new_reason))
+        } else {
+            None
+        };
+        assert!(matches!(
+            store_decisions_with_reasons(
+                &mut tx,
+                &epoch,
+                scope.target,
+                Some(old_snapshot.generation),
+                &dirty_update,
+                &evidence,
+                writes.as_slice(),
+            )
+            .await,
+            Err(BuildError::InvalidInput)
+        ));
+        tx.rollback().await?;
+        assert_eq!(snapshot(&mut reader, scope.target).await?, old_snapshot);
+        assert_eq!(scope.reason(&mut reader).await?.as_ref(), Some(&old_reason));
+        if let Some(entry) = writes {
+            assert!(!job_exists(&mut reader, entry.job_id).await?);
+        }
+    }
+
     let mut committed_job = None;
     for commit in [false, true] {
         let mut tx = writer.begin().await?;
@@ -667,7 +734,7 @@ async fn reason_publication_is_atomic_and_fenced_and_survives_recheck_and_purge(
                 &epoch,
                 scope.target,
                 Some(old_snapshot.generation),
-                &new_update,
+                &dirty_update,
                 &[scope.write(new_job, &new_reason)],
             )
             .await?
@@ -688,7 +755,7 @@ async fn reason_publication_is_atomic_and_fenced_and_survives_recheck_and_purge(
     }
     let new_job = committed_job.expect("committed replacement");
     let new_snapshot = snapshot(&mut reader, scope.target).await?;
-    assert_eq!(new_snapshot.content, new_update);
+    assert_eq!(new_snapshot.content, dirty_update);
     assert_eq!(scope.reason(&mut reader).await?.as_ref(), Some(&new_reason));
     assert!(job_exists(&mut reader, new_job).await?);
 
@@ -701,7 +768,7 @@ async fn reason_publication_is_atomic_and_fenced_and_survives_recheck_and_purge(
             &epoch,
             scope.target,
             Some(old_snapshot.generation),
-            &old_update,
+            &dirty_update,
             &[scope.write(losing_job, &old_reason)],
         )
         .await,
@@ -725,7 +792,7 @@ async fn reason_publication_is_atomic_and_fenced_and_survives_recheck_and_purge(
             &epoch,
             scope.target,
             Some(new_snapshot.generation),
-            &old_update,
+            &dirty_update,
             &[scope.write(losing_job, &old_reason)],
         )
         .await,
@@ -743,7 +810,7 @@ async fn reason_publication_is_atomic_and_fenced_and_survives_recheck_and_purge(
             &successor_epoch,
             scope.target,
             Some(new_snapshot.generation),
-            &new_update,
+            &dirty_update,
             &BTreeMap::new(),
         )
         .await?
@@ -765,6 +832,7 @@ async fn reason_publication_is_atomic_and_fenced_and_survives_recheck_and_purge(
         .await?
     );
     tx.commit().await?;
+    assert!(!snapshot(&mut reader, scope.target).await?.content.dirty);
     assert_eq!(scope.reason(&mut reader).await?.as_ref(), Some(&new_reason));
 
     let mut tx = writer.begin().await?;
