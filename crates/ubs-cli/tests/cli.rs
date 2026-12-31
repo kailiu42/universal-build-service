@@ -205,6 +205,23 @@ async fn missing_config_override_fails_without_using_legacy_config() {
 }
 
 #[tokio::test]
+async fn empty_config_argument_disables_config_file_loading() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = osc(&dir)
+        .env("UBSC_CONFIG", dir.path().join("missing-ubsc-config"))
+        .args(["--config", "", "api", "selected"])
+        .output()
+        .await
+        .expect("ubsc api");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Could not determine apiurl, use -A/--apiurl to specify one"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
 async fn api_streams_binary_upload_download_and_redacts_debug() {
     let server = MockServer::start().await;
     let dir = setup(&server, "");

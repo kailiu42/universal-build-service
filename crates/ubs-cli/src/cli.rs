@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use reqwest::Method;
 
@@ -19,7 +20,7 @@ pub(crate) struct Cli {
     /// The first specified override (--config, UBSC_CONFIG, or OSC_CONFIG) must
     /// name a readable file; an empty override disables configuration loading.
     /// Without an override, missing files are skipped.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_parser = OsStringValueParser::new().map(PathBuf::from))]
     pub config: Option<PathBuf>,
     /// Override an oscrc option (KEY=VALUE).
     #[arg(long, global = true)]
