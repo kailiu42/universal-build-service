@@ -84,6 +84,40 @@ data:
           ]
         },
         {
+          "name": "ubs-mcp",
+          "protocol": "openid-connect",
+          "protocolMappers": [
+            {
+              "name": "MCP read/write audience",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-audience-mapper",
+              "config": {
+                "included.custom.audience": "https://mcp.ubs-stag.jcsmt.com",
+                "access.token.claim": "true",
+                "id.token.claim": "false",
+                "userinfo.token.claim": "false"
+              }
+            }
+          ]
+        },
+        {
+          "name": "ubs-mcp-readonly",
+          "protocol": "openid-connect",
+          "protocolMappers": [
+            {
+              "name": "MCP read-only audience",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-audience-mapper",
+              "config": {
+                "included.custom.audience": "https://mcp.ubs-stag.jcsmt.com/readonly",
+                "access.token.claim": "true",
+                "id.token.claim": "false",
+                "userinfo.token.claim": "false"
+              }
+            }
+          ]
+        },
+        {
           "name": "ubs-worker-token",
           "protocol": "openid-connect",
           "protocolMappers": [
@@ -146,6 +180,42 @@ data:
           },
           "defaultClientScopes": ["basic", "profile", "email", "ubs-token"],
           "optionalClientScopes": ["offline_access"]
+        },
+        {
+          "clientId": "ubs-mcp-agent",
+          "protocol": "openid-connect",
+          "enabled": true,
+          "publicClient": true,
+          "standardFlowEnabled": true,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "fullScopeAllowed": false,
+          "redirectUris": ["http://127.0.0.1:8765/callback"],
+          "webOrigins": [],
+          "attributes": {
+            "pkce.code.challenge.method": "S256"
+          },
+          "defaultClientScopes": ["basic", "ubs-mcp"],
+          "optionalClientScopes": []
+        },
+        {
+          "clientId": "ubs-mcp-agent-readonly",
+          "protocol": "openid-connect",
+          "enabled": true,
+          "publicClient": true,
+          "standardFlowEnabled": true,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "fullScopeAllowed": false,
+          "redirectUris": ["http://127.0.0.1:8765/callback"],
+          "webOrigins": [],
+          "attributes": {
+            "pkce.code.challenge.method": "S256"
+          },
+          "defaultClientScopes": ["basic", "ubs-mcp-readonly"],
+          "optionalClientScopes": []
         },
         {
           "clientId": "ubs-staging-introspection",

@@ -16,7 +16,7 @@ export HELM_PLUGINS="$tools_dir/plugins"
 
 "$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$chart_dir"/hack/*.sh \
   "$chart_dir"/../../kind/*.sh "$chart_dir"/../../container/*.sh \
-  "$chart_dir"/../../staging/seed/*.sh
+  "$chart_dir"/../../staging/*.sh "$chart_dir"/../../staging/seed/*.sh
 keycloak="$chart_dir/../../kind/keycloak"
 realm="$keycloak/ubs-realm.json"
 realm_contract="$keycloak/realm-contract.jq"
