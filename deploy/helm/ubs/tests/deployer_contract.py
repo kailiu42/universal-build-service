@@ -311,7 +311,7 @@ class DeployerContract(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"url.{cls.repo.as_uri()}.insteadOf",
-            "GIT_CONFIG_VALUE_0": "https://github.com/kailiu42/ubs.git",
+            "GIT_CONFIG_VALUE_0": "https://github.com/kailiu42/universal-build-service.git",
         }
 
         cls.git(cls.repo, "init", "--quiet", "--initial-branch=main")
