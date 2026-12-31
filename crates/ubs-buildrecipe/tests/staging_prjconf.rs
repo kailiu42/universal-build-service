@@ -14,14 +14,18 @@ use ubs_buildrecipe::{
 
 const SLFO_CONFIG: &str = include_str!("../../../deploy/staging/seed/slfo.prjconf");
 const BACKPORTS_CONFIG: &str = include_str!("../../../deploy/staging/seed/backports.prjconf");
+const BOOTSTRAP_CONFIG: &str = include_str!("../../../deploy/staging/seed/bootstrap.prjconf");
 const LEAP_CONFIG: &str = include_str!("../../../deploy/staging/seed/prjconf");
 const LOCK: &str = include_str!("../../../deploy/staging/seed/base.lock");
 const ARCH: &[u8] = b"x86_64";
 const REPOSITORY: &str = "standard";
 const SLFO: &str = "SUSE:SLFO:1.2";
 const BACKPORTS: &str = "openSUSE:Backports:SLE-16.0";
+const BOOTSTRAP: &str = "UBS:Bootstrap";
+const BOOT_RPM: &[u8] = b"kernel-obs-build";
 const LEAP: &str = "openSUSE:Leap:16.0";
 const HOME: &str = "home:admin";
+const LEAP_PATH: &[&str] = &[BOOTSTRAP, BACKPORTS, SLFO];
 
 fn repository_path(project: &'static str, leap_parents: &[&'static str]) -> Vec<&'static str> {
     let mut path = SearchPath::new(project);
@@ -29,7 +33,7 @@ fn repository_path(project: &'static str, leap_parents: &[&'static str]) -> Vec<
         let parents: &[_] = match tail {
             HOME => &[LEAP],
             LEAP => leap_parents,
-            BACKPORTS => &[SLFO],
+            BACKPORTS | BOOTSTRAP => &[SLFO],
             SLFO => &[],
             _ => unreachable!("unexpected staging project {tail}"),
         };
@@ -42,6 +46,7 @@ fn project_config(project: &str) -> &'static str {
     match project {
         SLFO => SLFO_CONFIG,
         BACKPORTS => BACKPORTS_CONFIG,
+        BOOTSTRAP => BOOTSTRAP_CONFIG,
         LEAP => LEAP_CONFIG,
         HOME => "",
         _ => unreachable!("unexpected staging project {project}"),
@@ -133,15 +138,14 @@ fn assert_staging_config(label: &str, config: &BuildConfig, locked: &BTreeMap<&[
             "{label} must preinstall {package}"
         );
     }
-    assert!(
+    // The project-built boot RPM is the only install entry not supplied by
+    // the binary import lock.
+    for package in config.preinstall.iter().chain(
         config
             .vminstall
             .iter()
-            .any(|name| name.as_slice() == b"kernel-obs-build"),
-        "{label}"
-    );
-    // The scheduler looks up literal install entries by binary package name.
-    for package in config.preinstall.iter().chain(&config.vminstall) {
+            .filter(|package| package.as_slice() != BOOT_RPM),
+    ) {
         assert!(
             locked.contains_key(package.as_slice()),
             "{label}: pre/vminstall {package} is absent from base.lock"
@@ -211,6 +215,7 @@ fn assert_staging_config(label: &str, config: &BuildConfig, locked: &BTreeMap<&[
 #[test]
 fn raw_staging_layers_keep_the_bootstrap_and_project_precedence() {
     let locked = locked_owners();
+    assert!(!locked.contains_key(BOOT_RPM));
     for (project, expected, spec_release, backports_macro) in [
         (SLFO, &[SLFO][..], "spec:160000.<CI_CNT>.<B_CNT>", ""),
         (
@@ -220,22 +225,32 @@ fn raw_staging_layers_keep_the_bootstrap_and_project_precedence() {
             "1",
         ),
         (
+            BOOTSTRAP,
+            &[BOOTSTRAP, SLFO][..],
+            "spec:160000.<CI_CNT>.<B_CNT>",
+            "",
+        ),
+        (
             LEAP,
-            &[LEAP, BACKPORTS, SLFO][..],
+            &[LEAP, BOOTSTRAP, BACKPORTS, SLFO][..],
             "spec:lp160.<CI_CNT>.<B_CNT>",
             "0",
         ),
         (
             HOME,
-            &[HOME, LEAP, BACKPORTS, SLFO][..],
+            &[HOME, LEAP, BOOTSTRAP, BACKPORTS, SLFO][..],
             "spec:lp160.<CI_CNT>.<B_CNT>",
             "0",
         ),
     ] {
-        let path = repository_path(project, &[BACKPORTS, SLFO]);
+        let path = repository_path(project, LEAP_PATH);
         assert_eq!(path, expected, "{project}");
         // The explicit SLFO path produces the same layers as inheriting it via Backports.
-        assert_eq!(path, repository_path(project, &[BACKPORTS]), "{project}");
+        assert_eq!(
+            path,
+            repository_path(project, &[BOOTSTRAP, BACKPORTS]),
+            "{project}"
+        );
 
         let release = ["<CI_CNT>.<B_CNT>", spec_release].map(BString::from);
         for (consumer, config) in [
@@ -244,6 +259,19 @@ fn raw_staging_layers_keep_the_bootstrap_and_project_precedence() {
         ] {
             let label = format!("{project} ({consumer})");
             assert_staging_config(&label, &config, &locked);
+            if matches!(project, LEAP | HOME) {
+                assert_eq!(
+                    config
+                        .vminstall
+                        .iter()
+                        .filter(|name| name.as_slice() == BOOT_RPM)
+                        .count(),
+                    1,
+                    "{label}: exactly one project boot RPM"
+                );
+            } else {
+                assert!(config.vminstall.is_empty(), "{label}: VM-free build root");
+            }
             assert_eq!(
                 config.release_templates.as_deref(),
                 Some(release.as_slice()),
@@ -259,7 +287,7 @@ fn raw_staging_layers_keep_the_bootstrap_and_project_precedence() {
             );
             assert_eq!(
                 config.preferh.contains(b"-wb-cifs-idmap-plugin".as_slice()),
-                project != SLFO,
+                !matches!(project, SLFO | BOOTSTRAP),
                 "{label}: the Backports preference must reach Leap and Home"
             );
             let mut macros = MacroTable::from_definitions(&config.macros);
@@ -287,7 +315,7 @@ fn raw_staging_layers_keep_the_bootstrap_and_project_precedence() {
 
 #[test]
 fn raw_staging_layers_select_the_locked_shell_and_slfo_build_compiler() {
-    let path = repository_path(LEAP, &[BACKPORTS, SLFO]);
+    let path = repository_path(LEAP, LEAP_PATH);
     let config = scheduler_config(LEAP, &path);
     let spec = SpecParser::new(&config)
         .parse(

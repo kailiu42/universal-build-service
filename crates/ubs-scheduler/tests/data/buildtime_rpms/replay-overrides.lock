@@ -1,5 +1,4 @@
-# project name relative-OBS-path sha256
-# Replay only: the public SLFO alias no longer serves the historical staging
-# pin for libsqlite3-0. Use the signed SLFO 3.55.0-160000.1.1.x86_64 RPM.
-# This non-service RPM is outside rpms.lock; staging's base.lock is unchanged.
-SUSE:SLFO:1.2 libsqlite3-0 public/build/SUSE:SLFO:1.2/standard/x86_64/_repository/libsqlite3-0.rpm 19a64433267af7a6a39596a2076f9bdfdc833ceb979474dbc61cd5f9652b9c73
+# project name relative-Leap-CDN-path base-sha256 replay-sha256
+# Replay only: the public SLFO alias now serves 10.45-160000.6.1. Leap's
+# distribution repository still serves the identical signed RPM in rpms.lock.
+SUSE:SLFO:1.2 libpcre2-8-0 distribution/leap/16.0/repo/oss/x86_64/libpcre2-8-0-10.45-160000.5.1.x86_64.rpm b1cbed3fd9597956aec26cc1b90b7358266cfb6bc1386c3410467359ba59f568 b09f5eea6a6e61497ca412206991c3e1c418ec64a6510c8f8e13c1f4b728f21f

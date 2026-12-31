@@ -441,7 +441,7 @@ async fn claimed_leap_inputs_follow_the_selected_buildtime_services() -> Result<
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned RPM repository cache from data/buildtime_rpms/prepare.sh"]
+#[ignore = "requires the pinned RPM cache from data/buildtime_rpms/prepare.sh --repository"]
 async fn claims_real_leap_buildtime_rpms() -> Result<()> {
     let cache = PathBuf::from(
         env::var_os("UBS_BUILDTIME_REPO_CACHE").context("set UBS_BUILDTIME_REPO_CACHE")?,
@@ -452,9 +452,19 @@ async fn claims_real_leap_buildtime_rpms() -> Result<()> {
     let pins = locked_rpms()?;
     let repository = real_repository_pins(&pins)?;
 
+    // This replay installs ordinary RPMs offline; it never boots a guest.
+    // As in refresh-lock.sh, omit only the boot RPM that Bootstrap would build.
+    let leap_config = concat!(
+        include_str!("../../../deploy/staging/seed/prjconf"),
+        "\nVMinstall: !kernel-obs-build\n",
+    );
     let (leap_name, mut leap) = staging_project(
         include_str!("../../../deploy/staging/seed/leap.xml"),
-        include_str!("../../../deploy/staging/seed/prjconf"),
+        leap_config,
+    )?;
+    let (bootstrap_name, bootstrap) = staging_project(
+        include_str!("../../../deploy/staging/seed/bootstrap.xml"),
+        include_str!("../../../deploy/staging/seed/bootstrap.prjconf"),
     )?;
     let (slfo_name, slfo) = staging_project(
         include_str!("../../../deploy/staging/seed/slfo.xml"),
@@ -470,6 +480,7 @@ async fn claims_real_leap_buildtime_rpms() -> Result<()> {
     let scenario = json!({
         "projects": {
             (leap_name): leap,
+            (bootstrap_name): bootstrap,
             (slfo_name): slfo,
             (backports_name): backports,
         }
@@ -509,6 +520,18 @@ async fn claims_real_leap_buildtime_rpms() -> Result<()> {
         .await?
         .context("claim the Leap tar + recompress assignment")?;
     let info: BuildInfo = xml::from_str(&assignment.buildinfo)?;
+    assert!(
+        info.build_dependencies
+            .iter()
+            .any(|dep| dep.vminstall == Some(true)),
+        "the offline assignment must retain Leap's other VM inputs",
+    );
+    assert!(
+        info.build_dependencies
+            .iter()
+            .all(|dep| dep.name.as_deref() != Some("kernel-obs-build")),
+        "the offline assignment must not select a boot RPM",
+    );
     for pin in pins {
         let mut deps = info
             .build_dependencies
@@ -632,13 +655,38 @@ fn real_repository_pins(service: &[LockedRpm]) -> Result<RepositoryPins> {
             "duplicate base.lock input {project}/{name}",
         );
     }
-    for entry in read_lock(OVERRIDES) {
-        let (project, name, sha256) = entry?;
+    for line in OVERRIDES.lines().filter(|line| {
+        let line = line.trim();
+        !line.is_empty() && !line.starts_with('#')
+    }) {
+        let mut fields = line.split_ascii_whitespace();
+        let [
+            Some(project),
+            Some(name),
+            Some(_path),
+            Some(base),
+            Some(replay),
+        ] = [(); 5].map(|()| fields.next())
+        else {
+            bail!("invalid replay RPM lock row: {line}");
+        };
+        ensure!(fields.next().is_none(), "extra fields in {line}");
         let current = repository
             .get_mut(project)
             .and_then(|rpms| rpms.get_mut(name))
             .with_context(|| format!("replay override {project}/{name} is not in base.lock"))?;
-        *current = sha256;
+        ensure!(
+            current.as_str() == base,
+            "replay override {project}/{name} does not match the staging base pin",
+        );
+        let digest = replay.parse::<Sha256>()?;
+        ensure!(
+            service
+                .iter()
+                .any(|pin| { (pin.project, pin.name, &pin.sha256) == (project, name, &digest) }),
+            "replay override {project}/{name} does not match a locked service RPM",
+        );
+        *current = digest;
     }
     for pin in service {
         let digest = repository
