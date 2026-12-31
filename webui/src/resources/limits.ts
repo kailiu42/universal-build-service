@@ -92,7 +92,7 @@ export function serializeResourcePolicy(
   const unsafe = unsafeResourceLimit(policy);
   if (unsafe) {
     throw new Error(
-      `${numericLimits[unsafe].label}: the stored package value is too large to save safely in the web UI.`,
+      `${numericLimits[unsafe].label}: the stored policy value is too large to save safely in the web UI.`,
     );
   }
   const replacement = { ...policy };

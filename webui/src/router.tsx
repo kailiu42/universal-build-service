@@ -95,6 +95,17 @@ function ResourcesRoute(): ReactElement {
 ResourcesRoute.preload = () => ResourcesPage.preload?.();
 const packageResources = withTabs(ResourcesRoute);
 
+const resourcePolicyPath = "/project/resources/$project";
+const ResourcePolicyPage = lazyRouteComponent(
+  () => import("./pages/project/ResourcePolicyPage"),
+  "ResourcePolicyPage",
+);
+function ResourcePolicyRoute(): ReactElement {
+  const { project } = useParams({ from: resourcePolicyPath });
+  return <ResourcePolicyPage project={project} />;
+}
+ResourcePolicyRoute.preload = () => ResourcePolicyPage.preload?.();
+
 async function loadPackage(params: { project: string; package: string }) {
   const [data, role] = await Promise.all([
     queryClient.ensureQueryData(packageOptions(params.project, params.package)),
@@ -244,6 +255,11 @@ const routes = [
         "ProjectKeyPage",
       ),
     ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: resourcePolicyPath,
+    component: withTabs(ResourcePolicyRoute),
   }),
   createRoute({
     getParentRoute,

@@ -16,7 +16,7 @@ import { useSession } from "../auth";
 import { Button } from "./ui/button";
 
 type Props<T> = {
-  title: "Flags" | "Roles" | "Resource limits";
+  title: "Flags" | "Roles" | "Resource limits" | "Resource policy";
   source: Pick<
     UseQueryResult<AssignmentSnapshot<T>>,
     "data" | "error" | "isPending" | "isFetching" | "refetch"
@@ -271,7 +271,7 @@ export function AssignmentEditor<T>({
             : save.isSuccess
               ? `${title} saved`
               : !canEdit
-                ? `${title} are read-only`
+                ? `${title} ${title === "Resource policy" ? "is" : "are"} read-only`
                 : editing
                   ? `Editing ${label}`
                   : null}

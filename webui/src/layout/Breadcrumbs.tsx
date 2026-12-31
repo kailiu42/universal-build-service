@@ -21,6 +21,7 @@ const sections: Record<string, string> = {
   "/admin/resources": "Resource Sizing",
   "/admin/sources": "Source Access",
   "/project/key/$project": "Signing Key",
+  "/project/resources/$project": "Resource Policy",
   "/project/roles/$project": "Users & Roles",
   "/package/roles/$project/$package": "Users & Roles",
   "/package/binaries/$project/$package/$repository/$arch": "Binaries",

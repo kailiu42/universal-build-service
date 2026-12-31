@@ -46,6 +46,8 @@ it.each([
   ["downloadBuildLog", `${log}/download`, "get"],
   ["getBuildResources", resources, "get"],
   ["resetBuildResourceProfile", `${resources}/profile`, "delete"],
+  ["getProjectResourcePolicy", `${project}/resource-policy`, "get"],
+  ["putProjectResourcePolicy", `${project}/resource-policy`, "put"],
   ["getPackageResourcePolicy", `${pkg}/resource-policy`, "get"],
   ["putPackageResourcePolicy", `${pkg}/resource-policy`, "put"],
   ["getResourceOptions", "/ui-api/v1/resource-options", "get"],
