@@ -10,7 +10,7 @@ Version:        1
 Release:        0
 Summary:        Project boot images for UBS KVM builds
 License:        GPL-2.0-or-later
-URL:            https://github.com/kailiu42/ubs
+URL:            https://github.com/kailiu42/universal-build-service
 Source0:        build-images.sh
 Source1:        dracut.conf
 ExclusiveArch:  x86_64

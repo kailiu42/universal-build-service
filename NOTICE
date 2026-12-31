@@ -13,8 +13,21 @@ Exceptions (GPL-licensed components and fixtures):
 - images/yocto-executor (GPL-2.0-only; standalone BitBake subprocess runner)
 - crates/ubs-qa/fixtures/pesign (GPL-2.0-only; Linux kernel module test fixture)
 - deploy/worker/obs-build-podman-dsc.patch (GPL-2.0-only OR GPL-3.0-only; upstream obs-build patch)
+- deploy/worker/kernel-obs-build (packaging recipe scripts are Apache-2.0; binary package metadata declares GPL-2.0-or-later / GPL-2+ for the packaged Linux kernel and initramfs payloads)
 
 Compiled binaries that statically link any of the GPL-licensed crates above
-(ubs-backend, ubs-api, ubs-worker) are distributed under the terms of
-GPL-3.0-only. All other workspace binaries do not link those crates and
-are distributed under Apache-2.0.
+(ubs-backend, ubs-api, ubs-worker) and their OCI images (ubs-backend,
+ubs-publisher, ubs-api, ubs-worker, ubs-pod-worker) are distributed under
+the terms of GPL-3.0-only.
+
+The ubs-source-services OCI image bundles Apache-2.0 UBS launchers with
+third-party GPL-2.0 and MIT source service packages (see
+deploy/container/source-services/rpms.tsv) and is distributed under
+Apache-2.0 AND GPL-2.0-only AND MIT.
+
+All other workspace binaries and runtime OCI images built from
+deploy/container/Containerfile (ubsc, ubs-webui, ubs-mcp,
+ubs-builder-runner, ubs-guest-agent, ubs-admin, ubs-planner,
+ubs-service-runner, etc.) do not link those GPL-licensed crates and are
+distributed under Apache-2.0. The standalone ubs-yocto-executor image built
+from images/yocto-executor remains under GPL-2.0-only.

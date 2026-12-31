@@ -11,7 +11,7 @@ Name:           ubs-native-pod-caps
 Version:        1
 Release:        1
 Summary:        Read-only file capability conformance fixture
-License:        GPL-2.0-or-later
+License:        Apache-2.0
 ExclusiveArch:  x86_64
 BuildRequires:  gcc
 BuildRequires:  glibc-devel-static

@@ -41,7 +41,7 @@ data:
     }
 
     namespace=ubs-staging
-    repo_url=${UBS_REPO_URL:-https://github.com/kailiu42/ubs.git}
+    repo_url=${UBS_REPO_URL:-https://github.com/kailiu42/universal-build-service.git}
     image_registry=${UBS_IMAGE_REGISTRY:-ghcr.io/kailiu42}
     contract_path=deploy/staging/deployer-contract.json
     chart=deploy/helm/ubs

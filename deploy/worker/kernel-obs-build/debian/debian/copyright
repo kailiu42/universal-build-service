@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: UBS
-Source: https://github.com/kailiu42/ubs
+Source: https://github.com/kailiu42/universal-build-service
 
 Files: *
 Copyright: 2026 UBS contributors

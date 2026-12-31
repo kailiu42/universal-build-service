@@ -114,12 +114,22 @@ Exceptions:
   GPL-2.0-only OR GPL-3.0-only (see its `LICENSE`).
 - [`images/yocto-executor`](images/yocto-executor) remains under
   GPL-2.0-only (standalone BitBake subprocess runner).
+- [`deploy/worker/kernel-obs-build`](deploy/worker/kernel-obs-build) packaging
+  recipe scripts are Apache-2.0, while their binary package metadata retains
+  `GPL-2.0-or-later` / `GPL-2+` for the packaged Linux kernel and initramfs
+  payloads.
 - Vendored third-party source keeps its own license, including libsolv in
   [`crates/ubs-solv-sys/vendor/libsolv`](crates/ubs-solv-sys/vendor/libsolv)
   (BSD-3-Clause).
 
 Distributed binaries that link the GPL-licensed crates (`ubs-backend`,
-`ubs-api`, and `ubs-worker`) are provided under GPL-3.0-only. All other
-workspace binaries (`ubsc`, `ubs-webui`, `ubs-mcp`, `ubs-builder-runner`,
-`ubs-guest-agent`, `ubs-admin`, `ubs-planner`, `ubs-service-runner`, etc.)
-are provided under Apache-2.0.
+`ubs-api`, and `ubs-worker`) and their OCI images (`ubs-backend`,
+`ubs-publisher`, `ubs-api`, `ubs-worker`, and `ubs-pod-worker`) are provided
+under `GPL-3.0-only`. The `ubs-source-services` OCI image bundles Apache-2.0
+UBS launchers with upstream GPL-2.0 and MIT source service packages and is
+provided under `Apache-2.0 AND GPL-2.0-only AND MIT`. All other workspace
+binaries and runtime OCI images built from `deploy/container/Containerfile`
+(`ubsc`, `ubs-webui`, `ubs-mcp`, `ubs-builder-runner`, `ubs-guest-agent`,
+`ubs-admin`, `ubs-planner`, `ubs-service-runner`, etc.) are provided under
+`Apache-2.0`. The standalone `ubs-yocto-executor` image built from
+`images/yocto-executor` remains under `GPL-2.0-only`.

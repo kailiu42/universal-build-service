@@ -2,7 +2,7 @@ Name:           ubs-e2e-hello
 Version:        1.0
 Release:        0
 Summary:        UBS end-to-end test package
-License:        GPL-2.0-or-later
+License:        Apache-2.0
 BuildArch:      noarch
 Source0:        hello.sh
 

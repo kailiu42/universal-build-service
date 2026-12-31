@@ -278,6 +278,65 @@ class ReleaseTest(unittest.TestCase):
                 self.assertEqual(record, {"offset": host.index(agent), "length": len(agent),
                                           "sha256": hashlib.sha256(agent).hexdigest()})
 
+    def test_binary_license_inventories_match_target_boundaries(self):
+        self.build()
+        expected = {
+            "ubs-cli": {
+                "licenses/Apache-2.0.txt",
+                "licenses/NOTICE",
+                "licenses/THIRD-PARTY-LICENSES.html",
+            },
+            "ubs-worker": {
+                "licenses/Apache-2.0.txt",
+                "licenses/NOTICE",
+                "licenses/GPL-2.0.txt",
+                "licenses/GPL-3.0.txt",
+                "licenses/THIRD-PARTY-LICENSES.html",
+                "licenses/libsolv-LICENSE.BSD",
+            },
+        }
+        for component, want in expected.items():
+            path = self.assets / asset_name(component)
+            root = path.name.removesuffix(".tar.gz")
+            with tarfile.open(path, "r:gz") as archive:
+                licenses = {
+                    member.name.removeprefix(f"{root}/")
+                    for member in archive.getmembers()
+                    if member.isfile() and member.name.startswith(f"{root}/licenses/")
+                }
+            self.assertEqual(licenses, want)
+
+        cli_path = self.assets / asset_name("ubs-cli")
+        cli_original = cli_path.read_bytes()
+        cli_root = cli_path.name.removesuffix(".tar.gz")
+        for forbidden in ("licenses/GPL-2.0.txt", "licenses/GPL-3.0.txt", "licenses/libsolv-LICENSE.BSD"):
+            with self.subTest(cli_forbidden=forbidden):
+                cli_path.write_bytes(cli_original)
+                extra = tarfile.TarInfo(f"{cli_root}/{forbidden}")
+                extra.mtime = MTIME
+                extra.mode = 0o644
+                self.rewrite_tar("ubs-cli", lambda entries, item=(extra, b""): sorted(
+                    [*entries, item], key=lambda pair: pair[0].name
+                ))
+                with self.assertRaisesRegex(ValueError, "unexpected payload file"):
+                    verify.verify(self.args)
+        cli_path.write_bytes(cli_original)
+
+        worker_path = self.assets / asset_name("ubs-worker")
+        worker_original = worker_path.read_bytes()
+        for required in ("licenses/GPL-2.0.txt", "licenses/GPL-3.0.txt", "licenses/libsolv-LICENSE.BSD"):
+            with self.subTest(worker_missing=required):
+                worker_path.write_bytes(worker_original)
+                self.rewrite_tar(
+                    "ubs-worker",
+                    lambda entries, drop=required: [
+                        pair for pair in entries if not pair[0].name.endswith(f"/{drop}")
+                    ],
+                )
+                with self.assertRaisesRegex(ValueError, "missing payload files"):
+                    verify.verify(self.args)
+        worker_path.write_bytes(worker_original)
+
     def test_collect_and_independently_verify_dual_arch_release(self):
         root = self.incoming()
         identity = ["--version", VERSION, "--repo", REPO, "--tag", TAG, "--commit", COMMIT]
