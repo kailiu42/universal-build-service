@@ -12,6 +12,7 @@ pub mod policies;
 pub mod profiles;
 pub mod provenance;
 pub mod prpa_state;
+pub mod reasons;
 pub mod reservations;
 pub mod scc;
 pub mod scheduling;

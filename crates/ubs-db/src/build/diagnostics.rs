@@ -1,6 +1,6 @@
 //! Versioned scheduling decisions persisted with the corresponding package results.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use ubs_model::types::{Attempt, JobId, MultibuildName, PackageCode, Rev, Sha256}
 
 use super::jobs::JobAttempt;
 use super::prpa_state::{DecisionGeneration, PrpaStateUpdate, StoreMode, store_snapshot};
+use super::reasons::{self, ReasonWrite};
 use super::{BuildError, SchedulerEpoch, Target};
 
 const MAX_REASONS: usize = 64;
@@ -97,7 +98,34 @@ pub async fn store_decisions(
     update: &PrpaStateUpdate,
     evidence: &BTreeMap<MultibuildName, DecisionEvidence<'_>>,
 ) -> Result<bool, BuildError> {
-    if !evidence.is_empty() && update.dirty
+    store_decisions_with_reasons(tx, epoch, target, base, update, evidence, &[]).await
+}
+
+/// Replaces scheduling decisions and publishes reasons for newly enqueued public jobs.
+///
+/// Call instead of [`store_decisions`], after enqueueing the jobs with their
+/// source producers in the same transaction and before committing. Supply at most
+/// one reason per source ID and exact name, and none for private, reused, retried,
+/// or cancelled jobs. An empty batch leaves current build reasons unchanged.
+/// The return value still reports only whether the scheduler snapshot changed.
+///
+/// # Errors
+///
+/// Returns [`BuildError::Fenced`] for lost leadership, [`BuildError::Conflict`]
+/// for a superseded snapshot, or [`BuildError::InvalidInput`] for a mismatched
+/// or ineligible reason. On any error, roll back the entire caller transaction,
+/// including the jobs and any snapshot or reason writes already performed.
+pub async fn store_decisions_with_reasons(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    base: Option<DecisionGeneration>,
+    update: &PrpaStateUpdate,
+    evidence: &BTreeMap<MultibuildName, DecisionEvidence<'_>>,
+    reasons: &[ReasonWrite<'_>],
+) -> Result<bool, BuildError> {
+    let mut reason_keys = HashSet::with_capacity(reasons.len());
+    if (!evidence.is_empty() || !reasons.is_empty()) && update.dirty
         || evidence.iter().any(|(package, entry)| {
             !update.packstatus.packages.contains_key(package)
                 || i64::try_from(entry.input.rev.get()).is_err()
@@ -105,12 +133,16 @@ pub async fn store_decisions(
                     job.id.get() <= 0 || i32::try_from(job.attempt.get()).is_err()
                 })
         })
+        || reasons.iter().any(|entry| {
+            !update.packstatus.packages.contains_key(entry.package_name)
+                || !reason_keys.insert((entry.package_id, entry.package_name))
+        })
     {
         return Err(BuildError::InvalidInput);
     }
 
     epoch.fence_arch(tx, &target.arch).await?;
-    if !evidence.is_empty() {
+    if !evidence.is_empty() || !reasons.is_empty() {
         // Match repository deletion's parent-first order before locking the
         // snapshot and replacing child rows that reference the configured arch.
         let repository = sqlx::query_scalar!(
@@ -163,6 +195,9 @@ pub async fn store_decisions(
         )
         .execute(&mut **tx)
         .await?;
+    }
+    for entry in reasons {
+        reasons::upsert(tx, target, epoch.epoch, entry).await?;
     }
     if evidence.is_empty() {
         return Ok(changed);
