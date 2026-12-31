@@ -2,7 +2,7 @@ Name:           @NAME@
 Version:        1
 Release:        0
 Summary:        UBS MCP diagnostic fixture
-License:        GPL-2.0-or-later
+License:        Apache-2.0
 Source0:        canary.sh
 @DEPENDENCY@
 

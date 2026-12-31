@@ -6,7 +6,7 @@ Build-Depends: debhelper-compat (= 13), linux-image-amd64, initramfs-tools-core,
  kmod, e2fsprogs, file
 Standards-Version: 4.6.2
 Rules-Requires-Root: no
-Homepage: https://github.com/kailiu42/ubs
+Homepage: https://github.com/kailiu42/universal-build-service
 
 Package: kernel-obs-build
 Architecture: amd64

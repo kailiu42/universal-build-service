@@ -27,9 +27,15 @@ PAYLOAD = {
              "systemd/ubs-worker@.service", "worker.example.yaml"),
     OSC: ("bin/ubsc",),
 }
-BINARY_LICENSES = tuple(f"licenses/{name}" for name in (
-    "Apache-2.0.txt", "NOTICE", "GPL-2.0.txt", "GPL-3.0.txt", "THIRD-PARTY-LICENSES.html", "libsolv-LICENSE.BSD",
-))
+BINARY_LICENSES = {
+    WORKER: tuple(f"licenses/{name}" for name in (
+        "Apache-2.0.txt", "NOTICE", "GPL-2.0.txt", "GPL-3.0.txt",
+        "THIRD-PARTY-LICENSES.html", "libsolv-LICENSE.BSD",
+    )),
+    OSC: tuple(f"licenses/{name}" for name in (
+        "Apache-2.0.txt", "NOTICE", "THIRD-PARTY-LICENSES.html",
+    )),
+}
 MANIFEST = "MANIFEST.json"
 SHA256 = r"[0-9a-f]{64}"
 COMMIT = r"[0-9a-f]{40}"
@@ -194,7 +200,7 @@ def payload(args, name):
     files = {binary: require_regular(args.binaries / binary)}
     files.update({path: require_regular(DEPLOY / "worker" / Path(path).name)
                   for path in worker_files})
-    files.update({path: require_regular(args.binaries / path) for path in BINARY_LICENSES})
+    files.update({path: require_regular(args.binaries / path) for path in BINARY_LICENSES[name]})
     return files
 
 

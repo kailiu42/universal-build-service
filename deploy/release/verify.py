@@ -78,7 +78,7 @@ def copy_data(stream, size, *, out, digest):
 
 
 def package_files(name, path, root, scratch):
-    required = {*PAYLOAD[name], *BINARY_LICENSES, MANIFEST}
+    required = {*PAYLOAD[name], *BINARY_LICENSES[name], MANIFEST}
     inspect = {PAYLOAD[name][0], MANIFEST}
 
     files, dirs = {}, set()
