@@ -10,7 +10,7 @@ worker:
 # capacity:
 #   cpu_millis: 4000
 #   memory: 8GiB  # Includes per-build KVM overhead
-#   disk: 64GiB
+#   disk: 64GiB  # Pins the certified ceiling; admission may have less free space.
 
 gateway:
   url: https://worker.example.net

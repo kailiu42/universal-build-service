@@ -125,6 +125,20 @@ selection, not proof of ownership. The dispatcher must recheck the current
 session, policy, frozen inputs, grant and lease and must deny resume if it
 cannot recover and verify the original binding.
 
+For a recoverable Kubernetes Package assignment, `AssignJob.recovery_proof`
+contains an opaque 32-byte value. A replacement worker process may echo it
+as `ResumeJob.recovery_proof` only from a validated private Kubernetes handle.
+This proof is sensitive: do not log it, use it as an RPC bearer, or persist it
+outside that handle. It does not authorize reassignment on its own. The
+dispatcher must still verify the exact live lease and selection against its
+replica-local binding, the registered worker ID and authenticated subject,
+both explicit incarnations, and the current certified execution profile.
+Renewal or handover updates the bound lease without changing the original
+incarnation or proof. A worker running an adopted Pod keeps using the proof
+from its private handle when reconnecting. Resumption by the original
+incarnation does not require a proof; other providers or workloads cannot
+resume across incarnations.
+
 ### Canonical SHA-256
 
 Do not hash serialized protobuf. Integers are big-endian, enum numbers and

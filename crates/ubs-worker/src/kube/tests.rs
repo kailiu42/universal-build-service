@@ -243,6 +243,7 @@ fn assignment() -> AssignJob {
         job_id: JOB_ID,
         attempt: ATTEMPT,
         lease_id: 10,
+        recovery_proof: vec![7; ubs_proto::execution::RECOVERY_PROOF_BYTES],
         grant: Some(ResourceGrant {
             charged: Some(ResourceVector {
                 cpu_millis: 500,

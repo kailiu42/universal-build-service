@@ -2,6 +2,7 @@ use std::fmt::Debug;
 
 use prost::Message;
 use ubs_proto::WORKER_PROTOCOL_REVISION;
+use ubs_proto::execution::RECOVERY_PROOF_BYTES;
 use ubs_proto::recipe_check::{AssignmentPayload, AssignmentPayloadError, assignment_payload};
 use ubs_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, BootFailure, CancelJob,
@@ -112,6 +113,7 @@ fn worker_session_messages_round_trip() {
                 attempt: ATTEMPT,
                 lease_id: LEASE_ID,
                 selection_digest: vec![0xab; 32],
+                recovery_proof: vec![0xf9; RECOVERY_PROOF_BYTES],
             }],
             git_commit: "012345abcdef".into(),
             crates: vec![
@@ -244,6 +246,7 @@ fn hello_fields_preserve_v1_wire_compatibility() {
             attempt: 2,
             lease_id: 20,
             selection_digest: Vec::new(),
+            recovery_proof: Vec::new(),
         }],
         git_commit: "012345abcdef".into(),
         crates: vec![CrateVersion {
@@ -403,6 +406,7 @@ fn gateway_session_messages_round_trip() {
                 provider: ExecutionProvider::Kvm.into(),
                 ..Default::default()
             }),
+            recovery_proof: Vec::new(),
         }),
         ResponseMessage::LeaseRenewed(LeaseRenewed {
             job_id: JOB_ID,
@@ -436,7 +440,7 @@ fn gateway_session_messages_round_trip() {
 }
 
 #[test]
-fn assign_job_grant_and_selection_preserve_v1_wire_compatibility() {
+fn assign_job_grant_selection_and_proof_preserve_v1_wire_compatibility() {
     let legacy = b"\x08\x13\x10\x02\x18\x14\x20\x15\x2a\x01j\x32\x03<b>\x3a\x01t";
     let mut assignment = AssignJob {
         job_id: 19,
@@ -449,6 +453,7 @@ fn assign_job_grant_and_selection_preserve_v1_wire_compatibility() {
         grant: None,
         yocto_task: None,
         selection: None,
+        recovery_proof: Vec::new(),
     };
     assert_eq!(
         AssignJob::decode(&legacy[..]).expect("decode legacy AssignJob"),
@@ -468,8 +473,13 @@ fn assign_job_grant_and_selection_preserve_v1_wire_compatibility() {
         provider: ExecutionProvider::Kvm.into(),
         ..Default::default()
     });
-    let fields = b"\x42\x0c\x0a\x06\x08\x07\x10\x08\x18\x09\x10\x02\x18\x0a\x52\x02\x08\x01";
-    assert_additive_wire_fields::<_, legacy::AssignJob>(&assignment, legacy, fields);
+    assignment.recovery_proof = vec![0xf9; RECOVERY_PROOF_BYTES];
+    let fields = [
+        &b"\x42\x0c\x0a\x06\x08\x07\x10\x08\x18\x09\x10\x02\x18\x0a\x52\x02\x08\x01\x5a\x20"[..],
+        &[0xf9; RECOVERY_PROOF_BYTES],
+    ]
+    .concat();
+    assert_additive_wire_fields::<_, legacy::AssignJob>(&assignment, legacy, &fields);
     assert_eq!(
         assignment.encode_to_vec(),
         [&legacy[..], &fields[..]].concat()
@@ -477,16 +487,24 @@ fn assign_job_grant_and_selection_preserve_v1_wire_compatibility() {
 }
 
 #[test]
-fn resume_selection_digest_preserves_existing_identifiers() {
+fn resume_selection_digest_and_proof_preserve_existing_identifiers() {
     let legacy = b"\x08\x13\x10\x02\x18\x14";
     let resume = ResumeJob {
         job_id: 19,
         attempt: 2,
         lease_id: 20,
         selection_digest: vec![0xab; 32],
+        recovery_proof: vec![0xf9; RECOVERY_PROOF_BYTES],
     };
-    let fields = [&b"\x22\x20"[..], &[0xab; 32]].concat();
+    let fields = [
+        &b"\x22\x20"[..],
+        &[0xab; 32],
+        &b"\x2a\x20"[..],
+        &[0xf9; RECOVERY_PROOF_BYTES],
+    ]
+    .concat();
     assert_additive_wire_fields::<_, legacy::ResumeJob>(&resume, legacy, &fields);
+    assert_eq!(resume.encode_to_vec(), [&legacy[..], &fields[..]].concat());
 }
 
 #[test]
@@ -592,6 +610,7 @@ fn yocto_task_is_an_additive_assign_job_field() {
             check_disabled_units: Vec::new(),
         }),
         selection: None,
+        recovery_proof: Vec::new(),
     };
     let fields = [
         &b"\x4a\x61\x08\x01\x10\x18\x18\x01\x22\x01f\x22\x01g\
@@ -1303,6 +1322,40 @@ fn session_debug_does_not_expose_bearer_credentials() {
             !format!("{response:?}").contains(bearer),
             "session debug output leaked a bearer credential"
         );
+    }
+}
+
+#[test]
+fn session_debug_does_not_expose_recovery_proof() {
+    let proof = vec![249; RECOVERY_PROOF_BYTES];
+    let assignment = AssignJob {
+        recovery_proof: proof.clone(),
+        ..Default::default()
+    };
+    let resume = ResumeJob {
+        recovery_proof: proof,
+        ..Default::default()
+    };
+    for debug in [
+        format!("{assignment:?}"),
+        format!("{resume:?}"),
+        format!(
+            "{:?}",
+            SessionResponse {
+                message: Some(ResponseMessage::AssignJob(assignment)),
+            }
+        ),
+        format!(
+            "{:?}",
+            SessionRequest {
+                message: Some(RequestMessage::Hello(Hello {
+                    resume: vec![resume],
+                    ..Default::default()
+                })),
+            }
+        ),
+    ] {
+        assert!(!debug.contains("249, 249"), "Debug leaked recovery bytes");
     }
 }
 

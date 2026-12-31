@@ -10,10 +10,10 @@ use ubs_dispatcher::testing::{
     FakeWorker, OTHER_WORKER_BEARER, WORKER_BEARER, hello, offer, rpc_request,
 };
 use ubs_model::types::{JobId, PackageFormat};
-use ubs_proto::execution::encode_offer;
+use ubs_proto::execution::{RECOVERY_PROOF_BYTES, encode_offer};
 use ubs_proto::worker::v1::session_response::Message;
 use ubs_proto::worker::v1::{
-    AssignJob, CancelMode, CommitResultRequest, CommitResultStatus, ResumeJob,
+    AssignJob, CancelMode, CommitResultRequest, CommitResultStatus, Hello, LeaseRenewed, ResumeJob,
 };
 
 async fn expect_discard(worker: &mut FakeWorker, original: &AssignJob) {
@@ -46,6 +46,142 @@ async fn assert_lease_unchanged(fixture: &Fixture, job: JobId, original: &Assign
         inputs.lease_id.map(|lease| lease.get()),
         Some(original.lease_id)
     );
+}
+
+fn reconnect_as(worker_id: &str, incarnation: Option<&str>, resume: ResumeJob) -> Hello {
+    let mut greeting = hello(worker_id, 1);
+    greeting.incarnation = incarnation.map(str::to_owned);
+    greeting.resume.push(resume);
+    greeting
+}
+
+async fn expect_handover(worker: &mut FakeWorker, previous: &ResumeJob) -> LeaseRenewed {
+    let Message::LeaseRenewed(current) = reply(worker).await else {
+        panic!("a matching recovery proof must recover the live assignment");
+    };
+    assert_eq!(
+        (current.job_id, current.attempt, current.lease_id),
+        (previous.job_id, previous.attempt, previous.lease_id + 1)
+    );
+    current
+}
+
+#[tokio::test]
+async fn kube_proof_recovers_only_the_live_attempt_for_its_owner_and_profile() {
+    const OWNER: &str = "kube-worker";
+    const NEXT_PROCESS: Option<&str> = Some("replacement-process");
+    const THIRD_PROCESS: Option<&str> = Some("third-process");
+
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    let id = fixture.enqueue("pod-recovery").await;
+    let mut first = replica.worker(OWNER, 1).await;
+    let original = assign(&mut first).await;
+    drop(first);
+    assert_eq!(original.recovery_proof.len(), RECOVERY_PROOF_BYTES);
+
+    let valid = ResumeJob {
+        recovery_proof: original.recovery_proof.clone(),
+        ..resume(&original)
+    };
+    let mut wrong = valid.recovery_proof.clone();
+    wrong[0] ^= 1;
+    for recovery_proof in [Vec::new(), wrong, valid.recovery_proof[1..].to_vec()] {
+        let request = ResumeJob {
+            recovery_proof,
+            ..valid.clone()
+        };
+        let (mut worker, _) = replica
+            .connect(WORKER_BEARER, reconnect_as(OWNER, NEXT_PROCESS, request))
+            .await;
+        expect_discard(&mut worker, &original).await;
+        assert_lease_unchanged(&fixture, id, &original).await;
+    }
+    let mut changed_selection = valid.clone();
+    changed_selection.selection_digest[0] ^= 1;
+    for greeting in [
+        reconnect_as("another-worker", NEXT_PROCESS, valid.clone()),
+        reconnect_as(OWNER, None, valid.clone()),
+        reconnect_as(OWNER, NEXT_PROCESS, changed_selection),
+    ] {
+        let (mut worker, _) = replica.connect(WORKER_BEARER, greeting).await;
+        expect_discard(&mut worker, &original).await;
+        assert_lease_unchanged(&fixture, id, &original).await;
+    }
+    let wrong_subject = reconnect_as(OWNER, NEXT_PROCESS, valid.clone());
+    let rejected = timeout(DEADLINE, async {
+        let mut worker =
+            FakeWorker::connect(&mut replica.rpc(), OTHER_WORKER_BEARER, wrong_subject).await?;
+        worker.recv().await
+    })
+    .await
+    .expect("reject wrong subject promptly")
+    .expect_err("the same worker ID cannot be used by a different subject");
+    assert_eq!(rejected.code(), Code::PermissionDenied);
+    assert_lease_unchanged(&fixture, id, &original).await;
+
+    let mut changed = reconnect_as(OWNER, NEXT_PROCESS, valid.clone());
+    let mut changed_offer = offer(fixture.jobs.target.arch.as_str(), PackageFormat::Rpm, false);
+    changed_offer.profile_digest = "b".repeat(64).parse().expect("valid alternate digest");
+    changed.offers = vec![encode_offer(&changed_offer)];
+    let (mut changed_profile, _) = replica.connect(WORKER_BEARER, changed).await;
+    expect_discard(&mut changed_profile, &original).await;
+    assert_lease_unchanged(&fixture, id, &original).await;
+    drop(changed_profile);
+
+    let (mut second, _) = replica
+        .connect(
+            WORKER_BEARER,
+            reconnect_as(OWNER, NEXT_PROCESS, valid.clone()),
+        )
+        .await;
+    let renewed = expect_handover(&mut second, &valid).await;
+    drop(second);
+    let current = AssignJob {
+        lease_id: renewed.lease_id,
+        lease_expires_at: renewed.lease_expires_at,
+        capability_token: renewed.capability_token,
+        ..original
+    };
+
+    // A valid proof for the attempt cannot substitute for its current lease.
+    let (mut stale, _) = replica
+        .connect(
+            WORKER_BEARER,
+            reconnect_as(OWNER, THIRD_PROCESS, valid.clone()),
+        )
+        .await;
+    expect_discard(&mut stale, &current).await;
+    assert_lease_unchanged(&fixture, id, &current).await;
+    drop(stale);
+
+    let current_request = ResumeJob {
+        lease_id: current.lease_id,
+        ..valid
+    };
+    let (mut third, _) = replica
+        .connect(
+            WORKER_BEARER,
+            reconnect_as(OWNER, THIRD_PROCESS, current_request.clone()),
+        )
+        .await;
+    let renewed = expect_handover(&mut third, &current_request).await;
+    let final_assignment = AssignJob {
+        lease_id: renewed.lease_id,
+        lease_expires_at: renewed.lease_expires_at,
+        capability_token: renewed.capability_token,
+        ..current
+    };
+    assert_eq!(
+        commit(&replica, &final_assignment)
+            .await
+            .expect("recovered lease can commit")
+            .status,
+        CommitResultStatus::Accepted as i32
+    );
+
+    drop((third, replica));
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -133,8 +269,14 @@ async fn a_different_replica_cannot_rotate_a_live_lease_without_its_binding() {
     let original = assign(&mut first).await;
     drop(first);
 
-    let mut reconnect = hello("original", 1);
-    reconnect.resume.push(resume(&original));
+    let reconnect = reconnect_as(
+        "original",
+        Some("replacement-process"),
+        ResumeJob {
+            recovery_proof: original.recovery_proof.clone(),
+            ..resume(&original)
+        },
+    );
     let (mut successor, _) = other_replica.connect(WORKER_BEARER, reconnect).await;
     expect_discard(&mut successor, &original).await;
     assert_lease_unchanged(&fixture, id, &original).await;

@@ -42,7 +42,9 @@ use ubs_proto::worker::v1::{
 use ubs_proto::{
     WORKER_PROTOCOL_REVISION,
     capability::CapabilityToken,
-    execution::{AssignmentPayload, Selection, assignment_payload, offer_digest},
+    execution::{
+        AssignmentPayload, RECOVERY_PROOF_BYTES, Selection, assignment_payload, offer_digest,
+    },
 };
 
 use crate::config::WorkerConfig;
@@ -1000,7 +1002,7 @@ impl Slots {
     fn recover(
         &mut self,
         index: u32,
-        assign: AssignJob,
+        mut assign: AssignJob,
         selection: Option<Selection>,
         charge: ResourceVector,
         start: Start,
@@ -1016,6 +1018,19 @@ impl Slots {
             .get_mut(index as usize)
             .context("recovered slot exceeds configured slot count")?;
         ensure!(entry.is_none(), "duplicate recovered slot {index}");
+        let proof = mem::take(&mut assign.recovery_proof);
+        let recovery_proof: Option<[u8; RECOVERY_PROOF_BYTES]> =
+            selection.as_ref().and_then(|selection| {
+                selection.validate_recovery_proof(&proof).ok()?;
+                proof.try_into().ok()
+            });
+        if selection.is_some() && recovery_proof.is_none() {
+            tracing::warn!(
+                job_id = assign.job_id,
+                attempt = assign.attempt,
+                "discarding Kubernetes assignment without a valid recovery proof"
+            );
+        }
         *entry = Some(Assignment {
             job_id: assign.job_id,
             attempt: assign.attempt,
@@ -1023,7 +1038,8 @@ impl Slots {
             // Recovery persists the latest generation but not its deadline.
             lease: Lease::AwaitingResume(None),
             charge,
-            selection,
+            selection: selection.filter(|_| recovery_proof.is_some()),
+            recovery_proof,
             wire_grant: assign.grant,
             disabled_checks,
             package_input: Some(Sha256::digest(&assign.buildinfo).into()),
@@ -1102,6 +1118,7 @@ impl Slots {
             return self.refuse(sink, resources, mode, id);
         }
         let (selection, info) = match parse_selection(&assign).and_then(|selection| {
+            selection.validate_recovery_proof(&assign.recovery_proof)?;
             let info = match assignment_payload(&assign)? {
                 AssignmentPayload::Package(xml) => Some(crate::pod::parse_buildinfo(xml)?),
                 AssignmentPayload::Yocto(_) => None,
@@ -1309,6 +1326,7 @@ impl Slots {
             lease: Lease::Held(expiry),
             charge,
             selection: Some(selection),
+            recovery_proof: None,
             wire_grant,
             disabled_checks,
             package_input,
@@ -1452,6 +1470,7 @@ impl Slots {
                     attempt: slot.attempt,
                     lease_id: slot.generation,
                     selection_digest: selection.digest().to_vec(),
+                    recovery_proof: slot.recovery_proof.as_slice().as_flattened().to_vec(),
                 })
             })
             .collect()
@@ -1959,8 +1978,10 @@ struct Assignment {
     lease: Lease,
     charge: ResourceVector,
     // Keep the original selection through terminal reporting and lease rollover.
-    // A legacy recovery record without a selection is retained only for cleanup.
+    // An invalid recovery record is retained only for cleanup.
     selection: Option<Selection>,
+    // Only adopted Kubernetes slots take proof from revalidated private state.
+    recovery_proof: Option<[u8; RECOVERY_PROOF_BYTES]>,
     wire_grant: Option<ResourceGrant>,
     disabled_checks: bool,
     package_input: Option<[u8; 32]>,
@@ -2177,6 +2198,7 @@ mod tests {
             lease: Lease::Held(expiry),
             charge: vector(1),
             selection: Some(package_selection(VmType::Kvm, "test")),
+            recovery_proof: None,
             wire_grant: None,
             disabled_checks: false,
             package_input: Some(Sha256::digest(buildinfo("sample.spec", "Type: spec")).into()),
@@ -2375,6 +2397,7 @@ workloads:
             attempt: ATTEMPT,
             lease_id: GENERATION,
             selection_digest: selection.digest().to_vec(),
+            recovery_proof: Vec::new(),
         }
     }
 
@@ -2727,9 +2750,12 @@ workloads:
         Ok(())
     }
 
+    const TEST_RECOVERY_PROOF: [u8; RECOVERY_PROOF_BYTES] = [7; RECOVERY_PROOF_BYTES];
+
     fn kube_assignment(job_id: u64, token: &str) -> AssignJob {
         AssignJob {
             selection: Some(package_selection(VmType::Kube, "test").to_wire()),
+            recovery_proof: TEST_RECOVERY_PROOF.to_vec(),
             grant: Some(ResourceGrant {
                 charged: Some(ResourceVector {
                     cpu_millis: 1_000,
@@ -3569,6 +3595,11 @@ workloads:
             receive.try_recv()?.body,
             ready(0, POD_FREE_WITH_ONE_STARTED)
         );
+        slots.disconnected();
+        assert_eq!(
+            slots.resume(),
+            [resume_tuple(&package_selection(VmType::Kube, "test"))]
+        );
         Ok(())
     }
 
@@ -3596,7 +3627,9 @@ workloads:
             slots.expire(None, Instant::now());
             let (send, mut receive) = mpsc::channel(2);
             let sink = pod_sink(&send);
-            assert_eq!(slots.resume(), [resume_tuple(&selection)]);
+            let mut resume = resume_tuple(&selection);
+            resume.recovery_proof = TEST_RECOVERY_PROOF.to_vec();
+            assert_eq!(slots.resume().as_slice(), std::slice::from_ref(&resume));
             slots.renew(renewed(GENERATION, TOKEN), None)?;
             assert_eq!(*observed.lease.borrow(), None);
             assert!(!slots.report_starts(sink.outbox)?);
@@ -3624,35 +3657,52 @@ workloads:
                 );
             }
             assert!(receive.try_recv().is_err());
+            slots.disconnected();
+            resume.lease_id = GENERATION + 1;
+            assert_eq!(slots.resume(), [resume]);
         }
         Ok(())
     }
 
     #[test]
-    fn kube_recovery_without_a_bound_selection_discards_and_holds_capacity() -> Result<()> {
-        let (mut slots, observed) = fixture()?;
-        slots.disconnected();
-        let handle = take_handle(&mut slots)?;
+    fn kube_recovery_rejects_invalid_handles_and_holds_capacity() -> Result<()> {
         let resources = pod_resources()?;
-        let mut persisted = kube_assignment(JOB, "");
-        persisted.selection = None;
-        slots.recover(
-            0,
-            persisted,
-            None,
-            POD_CHARGE,
-            Start::Pending,
-            false,
-            |_| handle,
-        )?;
-        assert!(slots.resume().is_empty());
-        assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
-        slots.renew(renewed(GENERATION + 1, TOKEN), None)?;
-        assert!(observed.lease.borrow().is_none());
+        for persisted in [
+            AssignJob {
+                selection: None,
+                ..kube_assignment(JOB, "")
+            },
+            AssignJob {
+                recovery_proof: Vec::new(),
+                ..kube_assignment(JOB, "")
+            },
+            AssignJob {
+                recovery_proof: vec![7; RECOVERY_PROOF_BYTES - 1],
+                ..kube_assignment(JOB, "")
+            },
+        ] {
+            let (mut slots, observed) = fixture()?;
+            slots.disconnected();
+            let handle = take_handle(&mut slots)?;
+            let selection = parse_selection(&persisted).ok();
+            slots.recover(
+                0,
+                persisted,
+                selection,
+                POD_CHARGE,
+                Start::Pending,
+                false,
+                |_| handle,
+            )?;
+            assert!(slots.resume().is_empty());
+            assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
+            slots.renew(renewed(GENERATION + 1, TOKEN), None)?;
+            assert!(observed.lease.borrow().is_none());
 
-        let (outbox, mut rx) = mpsc::channel(1);
-        slots.advertise(pod_sink(&outbox), &resources, Mode::Accepting)?;
-        assert_eq!(rx.try_recv()?.body, ready(0, POD_FREE_WITH_ONE_STARTED));
+            let (outbox, mut rx) = mpsc::channel(1);
+            slots.advertise(pod_sink(&outbox), &resources, Mode::Accepting)?;
+            assert_eq!(rx.try_recv()?.body, ready(0, POD_FREE_WITH_ONE_STARTED));
+        }
         Ok(())
     }
 

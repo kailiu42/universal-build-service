@@ -1079,6 +1079,9 @@ For a standalone dispatcher, the map is `dispatcher.workers`. Do not put
 access tokens or client credentials in it. An empty map denies all registration.
 Offer fingerprints bind the full declaration, including disk classes; qualify
 and review host or profile changes before enrolling the new fingerprint.
+For KVM, `capacity.disk` pins the certified disk budget. If omitted, the
+nominal build filesystem size supplies the ceiling, so a resize can change
+the fingerprint. Free-space changes alter live capacity, not enrollment.
 For a native Kubernetes Package worker, also set `fixed_package_resources`
 on the worker's enrollment. Copy `cpu_request_millis`, `cpu_limit_millis` and
 `memory_bytes` from the certified scratch profile, including when the CPU

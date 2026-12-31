@@ -59,7 +59,8 @@ pub(crate) struct Capacity {
     #[serde(default, deserialize_with = "size_text::optional_mib_u64")]
     #[schemars(schema_with = "size_text::optional_mib_u64_schema")]
     pub(crate) memory: Option<u64>,
-    /// Build disk capacity, including executor overhead.
+    /// Build disk budget, including executor overhead. On KVM this sets the
+    /// certified ceiling; the live budget can be lower when free space is tight.
     #[serde(default, deserialize_with = "size_text::optional_mib_u64")]
     #[schemars(schema_with = "size_text::optional_mib_u64_schema")]
     pub(crate) disk: Option<u64>,

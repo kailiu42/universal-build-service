@@ -7,6 +7,7 @@ use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 use anyhow::{Context, Result, anyhow, ensure};
 use rustix::fs::statvfs;
 use rustix::thread::{self, CpuSet};
+use ubs_model::types::DiskClass;
 use ubs_proto::worker::v1::{RejectReason, ResourceGrant, ResourceVector};
 
 use crate::{cgroup, config::WorkerConfig, executor::VmType, hostinfo, provider::kvm::Budget};
@@ -28,6 +29,8 @@ pub(crate) enum Execution {
 
 pub(crate) struct Resources {
     capacity: ResourceVector,
+    // Nominal physical disk budget for offer geometry, not an admission budget.
+    certified_disk_budget: u64,
     overhead: ResourceVector,
     native: Option<NativeCharge>,
     native_pod: Option<crate::kube::NativePod>,
@@ -95,6 +98,7 @@ impl Resources {
             };
             return Ok(Self {
                 capacity,
+                certified_disk_budget: capacity.disk_bytes,
                 overhead: ResourceVector {
                     disk_bytes: kube.disk_overhead * MIB,
                     ..Default::default()
@@ -122,6 +126,7 @@ impl Resources {
             settings.workspace_dir.as_path()
         });
         let disk = statvfs(disk_path).context("reading available build disk space")?;
+        let nominal = disk.f_blocks.saturating_mul(disk.f_frsize);
         let available = disk.f_bavail.saturating_mul(disk.f_frsize);
         let cache_growth =
             if fs::metadata(disk_path)?.dev() == fs::metadata(&config.cache.dir)?.dev() {
@@ -129,9 +134,6 @@ impl Resources {
             } else {
                 0
             };
-        let disk_budget = available
-            .saturating_sub(cache_growth)
-            .saturating_sub(config.yocto().map_or(0, |settings| settings.disk_reserve));
         let explicit = config.capacity.as_ref();
         let capacity = ResourceVector {
             cpu_millis: cpu_capacity(
@@ -146,13 +148,42 @@ impl Resources {
                 memory_budget,
                 default_memory,
             )?,
-            disk_bytes: configured(
-                "disk",
-                explicit.and_then(|cfg| cfg.disk),
-                MIB,
-                disk_budget,
-                disk_budget.saturating_sub(available / 20),
-            )?,
+            disk_bytes: 0,
+        };
+        Self::with_local_disk(
+            config,
+            capacity,
+            nominal,
+            available,
+            cache_growth,
+            delegated,
+        )
+    }
+
+    fn with_local_disk(
+        config: &WorkerConfig,
+        mut capacity: ResourceVector,
+        nominal: u64,
+        available: u64,
+        cache_growth: u64,
+        delegated: bool,
+    ) -> Result<Self> {
+        let reserve = config.yocto().map_or(0, |settings| settings.disk_reserve);
+        let nominal = nominal.saturating_sub(reserve);
+        let free_budget = available
+            .saturating_sub(cache_growth)
+            .saturating_sub(reserve);
+        let explicit = config.capacity.as_ref().and_then(|cfg| cfg.disk);
+        let certified_disk_budget = configured("disk", explicit, MIB, nominal, nominal)
+            .context("configured disk budget exceeds nominal build filesystem capacity")?;
+        // Keep startup reservations and inferred headroom in the live budget
+        // only. A transient shortfall can limit Ready without changing offers.
+        capacity.disk_bytes = if explicit.is_some() {
+            free_budget.min(certified_disk_budget)
+        } else {
+            free_budget
+                .saturating_sub(available / 20)
+                .min(certified_disk_budget)
         };
         let native = config
             .native_kvm()
@@ -194,6 +225,7 @@ impl Resources {
         }
         Ok(Self {
             capacity,
+            certified_disk_budget,
             overhead: if config.yocto().is_some() {
                 ResourceVector {
                     memory_bytes: if config.vm_type() == VmType::Kvm {
@@ -213,40 +245,32 @@ impl Resources {
         })
     }
 
-    pub(crate) fn disk_classes(&self) -> Vec<ubs_model::types::DiskClass> {
-        use ubs_model::types::DiskClass;
-
+    pub(crate) fn package_disk_classes(&self) -> Vec<DiskClass> {
         if let Some(native) = &self.native_pod {
-            let available = self.advertised(self.capacity).disk_bytes;
+            let budget = self
+                .certified_disk_budget
+                .saturating_sub(self.overhead.disk_bytes);
             return native
                 .disk_sizes()
-                .take_while(|&bytes| bytes <= available)
+                .filter(|&bytes| bytes <= budget.saturating_sub(native.disk_overhead(Some(bytes))))
                 .map(|bytes| DiskClass::Fixed { bytes })
                 .collect();
         }
-        let step_bytes = MIB;
-        let max_bytes = self.advertised(self.capacity).disk_bytes / step_bytes * step_bytes;
-        if max_bytes < step_bytes {
-            return Vec::new();
-        }
-        vec![DiskClass::Dynamic {
-            min_bytes: step_bytes,
-            max_bytes,
-            step_bytes,
-        }]
+        let overhead = self
+            .native
+            .as_ref()
+            .map_or(0, |native| native.disk_overhead);
+        dynamic_disk_class(MIB, self.certified_disk_budget.saturating_sub(overhead))
+            .into_iter()
+            .collect()
     }
 
-    pub(crate) fn yocto_disk_class(&self) -> Option<ubs_model::types::DiskClass> {
-        let available = self.advertised(self.capacity).disk_bytes;
-        let min_bytes = Budget::DISK_MIN.div_ceil(MIB) * MIB;
-        if !(min_bytes..=Budget::DISK_MAX).contains(&available) {
-            return None;
-        }
-        Some(ubs_model::types::DiskClass::Dynamic {
-            min_bytes,
-            max_bytes: available / MIB * MIB,
-            step_bytes: MIB,
-        })
+    pub(crate) fn yocto_disk_class(&self) -> Option<DiskClass> {
+        let budget = self
+            .certified_disk_budget
+            .saturating_sub(self.overhead.disk_bytes)
+            .min(Budget::DISK_MAX);
+        dynamic_disk_class(Budget::DISK_MIN, budget)
     }
 
     pub(crate) fn yocto_grant(&self, config: &WorkerConfig) -> ResourceGrant {
@@ -419,6 +443,7 @@ impl Resources {
     pub(crate) fn fixture(capacity: ResourceVector, static_charge: ResourceVector) -> Self {
         Self {
             capacity,
+            certified_disk_budget: capacity.disk_bytes,
             overhead: ResourceVector::default(),
             native: Some(NativeCharge {
                 disk_overhead: 0,
@@ -459,6 +484,7 @@ impl Resources {
         }))?;
         Ok(Self {
             capacity,
+            certified_disk_budget: capacity.disk_bytes,
             overhead,
             native: None,
             native_pod: Some(native_pod),
@@ -466,6 +492,16 @@ impl Resources {
             delegated: false,
         })
     }
+}
+
+fn dynamic_disk_class(min: u64, max: u64) -> Option<DiskClass> {
+    let min_bytes = min.div_ceil(MIB) * MIB;
+    let max_bytes = max / MIB * MIB;
+    (min_bytes <= max_bytes).then_some(DiskClass::Dynamic {
+        min_bytes,
+        max_bytes,
+        step_bytes: MIB,
+    })
 }
 
 pub(crate) const fn fits(charge: ResourceVector, available: ResourceVector) -> bool {
@@ -563,6 +599,12 @@ fn cpu_limit(value: &str) -> Result<u64> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::os::unix::fs::PermissionsExt;
+    use ubs_proto::{
+        WORKER_PROTOCOL_REVISION,
+        execution::{decode_capabilities, offer_digest},
+        worker::v1::Hello,
+    };
 
     fn vector(cpu_millis: u64, memory_bytes: u64, disk_bytes: u64) -> ResourceVector {
         ResourceVector {
@@ -594,9 +636,107 @@ mod tests {
     }
 
     #[test]
-    fn yocto_disk_class_only_offers_executable_whole_mib_grants() {
-        use ubs_model::types::DiskClass;
+    fn package_hello_certifies_disk_geometry_not_free_space() -> Result<()> {
+        const GIB: u64 = 1024 * MIB;
 
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().display();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, b"test-secret")?;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+        let profile = dir.path().join("package.yaml");
+        fs::write(&profile, "version: 1\nrpm: {boot: project}\n")?;
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o444))?;
+        let yaml = format!(
+            "\
+worker: {{id: worker-1, pool: default, hostarch: x86_64}}
+gateway: {{url: 'https://gateway.example'}}
+oidc: {{issuer: 'https://idp.example', client_id: worker, client_secret_file: {root}/secret}}
+storage: {{trusted_origins: ['https://storage.example']}}
+build: {{root_dir: {root}/roots}}
+provider: {{kind: kvm, kvm: {{vm: {{}}, budget: {{}}}}}}
+workloads: {{package: {{formats: [rpm], profile: {root}/package.yaml}}}}
+cache: {{dir: {root}/cache}}
+"
+        );
+        let config_path = dir.path().join("worker.yaml");
+        let probed = crate::provider::Probed {
+            native_kvm: None,
+            cgroups: None,
+            kube: None,
+            yocto: None,
+        };
+        let qualify = |config: &WorkerConfig, nominal, free, growth| -> Result<_> {
+            let resources = Resources::with_local_disk(
+                config,
+                vector(4000, 16 * GIB, 0),
+                nominal,
+                free,
+                growth,
+                true,
+            )?;
+            let mut hello = Hello {
+                hostarch: config.worker.hostarch.clone(),
+                buildarch: vec![config.worker.hostarch.clone()],
+                protocol_revision: WORKER_PROTOCOL_REVISION,
+                ..Default::default()
+            };
+            probed.describe(config, &resources, &mut hello)?;
+            let wire = decode_capabilities(&hello)?;
+            assert_eq!(wire.offers().len(), 1);
+            Ok((resources, hello, wire))
+        };
+
+        for (capacity, expected_max) in [("", 57 * GIB), ("capacity: {disk: 40GiB}", 33 * GIB)] {
+            fs::write(&config_path, format!("{yaml}{capacity}\n"))?;
+            let config = WorkerConfig::load(&config_path)?;
+            let (healthy, before, before_caps) = qualify(&config, 64 * GIB, 48 * GIB, 2 * GIB)?;
+            let (pressured, after, after_caps) = qualify(&config, 64 * GIB, 19 * GIB, 3 * GIB)?;
+            assert_eq!(
+                before_caps.offers()[0].disk_classes,
+                [DiskClass::Dynamic {
+                    min_bytes: MIB,
+                    max_bytes: expected_max,
+                    step_bytes: MIB,
+                }]
+            );
+            assert_eq!(
+                offer_digest(&before_caps.offers()[0]),
+                offer_digest(&after_caps.offers()[0])
+            );
+            assert!(before.capacity.unwrap().disk_bytes > after.capacity.unwrap().disk_bytes);
+            assert!(healthy.static_charge(Execution::NativeKvm).is_ok());
+            assert_eq!(
+                pressured.static_charge(Execution::NativeKvm),
+                Err(RejectReason::ExceedsCapacity)
+            );
+            assert_eq!(
+                pressured.charge(&root_grant(16 * GIB), Execution::NativeKvm),
+                Err(RejectReason::ExceedsCapacity)
+            );
+
+            if capacity.is_empty() {
+                let (_, _, resized) = qualify(&config, 56 * GIB, 48 * GIB, 2 * GIB)?;
+                assert_ne!(
+                    offer_digest(&before_caps.offers()[0]),
+                    offer_digest(&resized.offers()[0])
+                );
+            } else {
+                assert!(qualify(&config, 39 * GIB, 19 * GIB, 3 * GIB).is_err());
+                fs::write(&config_path, format!("{yaml}capacity: {{disk: 32GiB}}\n"))?;
+                let changed = WorkerConfig::load(&config_path)?;
+                let (_, _, recertified) = qualify(&changed, 64 * GIB, 48 * GIB, 2 * GIB)?;
+                assert_ne!(
+                    offer_digest(&before_caps.offers()[0]),
+                    offer_digest(&recertified.offers()[0])
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn yocto_disk_class_only_offers_executable_whole_mib_grants() {
         let overhead = YOCTO_OVERHEAD.disk_bytes;
         let mut resources = Resources {
             overhead: YOCTO_OVERHEAD,
@@ -608,9 +748,9 @@ mod tests {
             )
         };
         assert_eq!(resources.yocto_disk_class(), None);
-        resources.capacity.disk_bytes = overhead + 170 * MIB;
+        resources.certified_disk_budget = overhead + 170 * MIB;
         assert_eq!(resources.yocto_disk_class(), None);
-        resources.capacity.disk_bytes = overhead + 171 * MIB;
+        resources.certified_disk_budget = overhead + 171 * MIB;
         assert_eq!(
             resources.yocto_disk_class(),
             Some(DiskClass::Dynamic {
@@ -619,7 +759,8 @@ mod tests {
                 step_bytes: MIB,
             })
         );
-        resources.capacity.disk_bytes = overhead + i64::MAX as u64;
+        assert_eq!(resources.advertised(resources.remaining([])).disk_bytes, 0);
+        resources.certified_disk_budget = overhead + i64::MAX as u64 + 1;
         assert_eq!(
             resources.yocto_disk_class(),
             Some(DiskClass::Dynamic {
@@ -628,8 +769,6 @@ mod tests {
                 step_bytes: MIB,
             })
         );
-        resources.capacity.disk_bytes += 1;
-        assert_eq!(resources.yocto_disk_class(), None);
     }
 
     #[test]
@@ -864,11 +1003,23 @@ mod tests {
             resources.capacity.disk_bytes = disk_budget;
             resources.include_runtime_overhead(runtime_overhead)?;
             assert_eq!(
+                resources.package_disk_classes(),
+                [
+                    DiskClass::Fixed { bytes: 4 * MIB },
+                    DiskClass::Fixed { bytes: 8 * MIB },
+                ]
+            );
+            assert_eq!(
                 resources.advertised(resources.remaining([])),
                 vector(2750, 5 * MIB, advertised_disk),
                 "disk budget {disk_budget}"
             );
         }
+        resources.certified_disk_budget = 46 * MIB - 1;
+        assert_eq!(
+            resources.package_disk_classes(),
+            [DiskClass::Fixed { bytes: 4 * MIB }]
+        );
 
         resources.capacity = capacity;
         for (workspace, physical_disk, next_workspace) in

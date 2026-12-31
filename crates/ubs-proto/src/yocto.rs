@@ -1049,6 +1049,7 @@ mod tests {
                 pool: "yocto".into(),
                 ..Default::default()
             }),
+            recovery_proof: Vec::new(),
         };
         let response = SessionResponse {
             message: Some(session_response::Message::AssignJob(assignment)),

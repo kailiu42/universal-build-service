@@ -14,6 +14,9 @@ use ubs_model::yocto::YoctoRelease;
 use crate::worker::v1 as wire;
 use crate::{WORKER_PROTOCOL_REVISION, YOCTO_CAPABILITY};
 
+/// Wire length of an opaque Kubernetes Package attempt recovery proof.
+pub const RECOVERY_PROOF_BYTES: usize = 32;
+
 /// Why a revision 4 execution declaration or selection is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -106,6 +109,23 @@ impl Selection {
         hash.update((encode_isolation(self.isolation) as i32).to_be_bytes());
         hash_string(&mut hash, &self.pool);
         hash.finalize().into()
+    }
+
+    /// Check an optional proof without granting the caller recovery authority.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a nonempty proof of the wrong length or attached to a selection
+    /// other than Kubernetes Package.
+    pub fn validate_recovery_proof(&self, proof: &[u8]) -> Result<(), ExecutionWireError> {
+        if proof.is_empty()
+            || (proof.len() == RECOVERY_PROOF_BYTES
+                && self.provider == ExecutionProvider::Kubernetes
+                && matches!(self.offer.workload, OfferedWorkload::Package { .. }))
+        {
+            return Ok(());
+        }
+        Err(ExecutionWireError::InvalidField("recovery_proof"))
     }
 }
 

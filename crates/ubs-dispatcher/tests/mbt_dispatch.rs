@@ -851,6 +851,7 @@ impl Trace {
                 attempt: old_lease.job.attempt.get(),
                 lease_id: old_lease.lease_id.get(),
                 selection_digest: sent_digest,
+                recovery_proof: Vec::new(),
             }),
             explicit,
             profile,

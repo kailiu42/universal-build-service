@@ -156,6 +156,7 @@ impl Replay {
                         selection_digest: tests::package_selection(VmType::Kvm, POOL)
                             .digest()
                             .to_vec(),
+                        recovery_proof: Vec::new(),
                     }],
                 "disconnection lost the resumable assignment",
             ),

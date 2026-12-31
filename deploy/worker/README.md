@@ -413,8 +413,19 @@ reserves at least 1 GiB or 5% of host memory (whichever is larger), and
 budgets disk from the space available after startup cleanup, minus 5% and
 any remaining cache growth on the same filesystem. The worker also
 respects its own cgroup CPU and memory limits; allow at least 1 GiB above
-the build budget when setting `MemoryMax`. Startup rejects explicit
-capacity that exceeds available resources.
+the build budget when setting `MemoryMax`. Startup rejects explicit CPU
+and memory capacity that exceeds available resources.
+
+On KVM, a certified disk class describes the sizes the worker is qualified
+to run, not how much space is free. `capacity.disk` fixes the class ceiling
+before per-build overhead; if omitted, qualification uses the nominal size
+of the build filesystem (the workspace filesystem for Yocto, less its
+configured `disk_reserve`). An explicit KVM disk budget must fit that
+nominal size. Free space after reserves can lower the worker's live
+admission budget even with `capacity.disk` set; it does not change the
+offer fingerprint. If filesystem size reporting can vary, set
+`capacity.disk` to pin the ceiling. Changing the certified ceiling can
+require new offer fingerprints in dispatcher enrollment.
 
 `worker.slots` remains the maximum number of concurrent builds, but builds
 with a resource grant must also fit the remaining budget. When sizing a

@@ -839,6 +839,7 @@ impl Actor<'_> {
                                 previous,
                                 self.resume_owner.as_deref()?,
                                 &resume.selection_digest,
+                                &resume.recovery_proof,
                                 self.gateway.0.clock.now(),
                             )
                             .map(|original| (previous, original))
@@ -1308,6 +1309,13 @@ impl Actor<'_> {
             return Ok(());
         };
         let capability_token = grants.issue(self.gateway)?;
+        let (recovery_proof, recovery_proof_digest) =
+            if selection.provider == ExecutionProvider::Kubernetes && self.resume_owner.is_some() {
+                let (proof, digest) = lease::resume::mint_recovery_proof();
+                (proof, Some(digest))
+            } else {
+                (Vec::new(), None)
+            };
         let message = AssignJob {
             job_id: wire_id(lease.job.id),
             attempt: lease.job.attempt.get(),
@@ -1319,6 +1327,7 @@ impl Actor<'_> {
             grant: Some(wire_grant(grant)),
             yocto_task: None,
             selection: Some(selection.to_wire()),
+            recovery_proof,
         };
         self.offer(
             message,
@@ -1333,7 +1342,7 @@ impl Actor<'_> {
                 progress: None,
             },
             admission,
-            self.original(selection, grant, inputs_digest),
+            self.original(selection, grant, inputs_digest, recovery_proof_digest),
         )
         .await
     }
@@ -1401,6 +1410,7 @@ impl Actor<'_> {
             yocto_task: Some(task),
             buildinfo: Vec::new(),
             selection: Some(selection.to_wire()),
+            recovery_proof: Vec::new(),
         };
         if let Err(error) = check_assign(&message) {
             tracing::warn!(
@@ -1430,7 +1440,7 @@ impl Actor<'_> {
                 progress,
             },
             admission,
-            self.original(selection, grant, inputs_digest),
+            self.original(selection, grant, inputs_digest, None),
         )
         .await
     }
@@ -1440,6 +1450,7 @@ impl Actor<'_> {
         selection: Selection,
         grant: ResourceGrant,
         inputs_digest: [u8; 32],
+        recovery_proof_digest: Option<[u8; 32]>,
     ) -> Option<Arc<Original>> {
         let owner = self.resume_owner.as_ref()?;
         Some(Arc::new(Original {
@@ -1448,6 +1459,7 @@ impl Actor<'_> {
             selection,
             grant,
             inputs_digest,
+            recovery_proof_digest,
         }))
     }
 

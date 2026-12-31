@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::builder::v1::{BuildSpec, Capabilities, File, Hello, Log, Start};
 use crate::worker::v1::{
-    AssignJob, CommitResultRequest, JobProgress, LeaseRenewed, ResourceTelemetry,
+    AssignJob, CommitResultRequest, JobProgress, LeaseRenewed, ResourceTelemetry, ResumeJob,
     YoctoBitbakeSnapshot, YoctoBlocked, YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution,
     YoctoFailed, YoctoInputRef, YoctoLayerSnapshot, YoctoSucceeded, YoctoTask, YoctoUnitResult,
     yocto_unit_result,
@@ -18,6 +18,17 @@ impl fmt::Debug for AssignJob {
             .field("lease_expires_at", &self.lease_expires_at)
             .field("grant", &self.grant)
             .field("yocto_task", &self.yocto_task)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ResumeJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResumeJob")
+            .field("job_id", &self.job_id)
+            .field("attempt", &self.attempt)
+            .field("lease_id", &self.lease_id)
+            .field("selection_digest", &self.selection_digest)
             .finish_non_exhaustive()
     }
 }
