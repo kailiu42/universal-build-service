@@ -111,11 +111,11 @@ pub(crate) fn load(config: &WorkerConfig) -> Result<Option<Profiles>> {
 }
 
 pub(crate) fn input_stage_cap(config: &NativeKvm) -> u64 {
-    u64::from(config.input_mib) * MIB
+    u64::from(config.input) * MIB
 }
 
 pub(crate) fn memory_overhead(config: &WorkerConfig, native: &NativeKvm) -> u64 {
-    host_memory_overhead(config, native) + u64::from(native.guest_reserved_mib) * MIB
+    host_memory_overhead(config, native) + u64::from(native.guest_reserved) * MIB
 }
 
 fn host_memory_overhead(config: &WorkerConfig, native: &NativeKvm) -> u64 {
@@ -451,7 +451,7 @@ fn read_counter(path: &Path) -> Option<u64> {
 }
 
 pub(crate) fn fs_allowance(native: &NativeKvm, max_log: u64) -> Option<u64> {
-    let reservation = u64::from(native.filesystem_mib) * MIB;
+    let reservation = u64::from(native.filesystem) * MIB;
     let metadata = u64::from(native.max_output_files) * 4096 + 2 * MIB;
     reservation
         .checked_sub(max_log)?
@@ -521,14 +521,14 @@ fn limits(
         )
         .context("native root image exceeds disk accounting")?;
     let memory_bytes = memory_bytes
-        .checked_add(u64::from(native.guest_reserved_mib) * MIB)
+        .checked_add(u64::from(native.guest_reserved) * MIB)
         .context("native guest memory exceeds accounting")?;
     let limits = wire::BuildLimits {
         budget: Some(budget),
         wall_timeout_ms: u64::try_from(build.timeout.as_millis())?.max(1),
         log_idle_timeout_ms: u64::try_from(idle.as_millis())?.max(1),
         max_log_bytes,
-        max_output_bytes: u64::from(native.output_mib) * MIB,
+        max_output_bytes: u64::from(native.output) * MIB,
         max_output_files: native.max_output_files,
         handshake_timeout_ms: HANDSHAKE_MS,
         heartbeat_timeout_ms: HEARTBEAT_MS,

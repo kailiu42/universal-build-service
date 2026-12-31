@@ -142,7 +142,12 @@ expect_schema_error /worker/config/build/vm_type worker.config.build.vm_type=pod
 expect_schema_error_args /worker/config/build --set worker.config.build.vm.swap=128
 expect_schema_error_args /worker/config --set worker.config.rollout.state_dir=/tmp/rollout
 expect_schema_error /worker/config/capacity/cpu_millis worker.config.capacity.cpu_millis=500m
-expect_schema_error_args /worker/config/capacity/memory --set worker.config.capacity.memory=0
+expect_schema_error_args /worker/config/capacity/memory --set worker.config.capacity.memory=8192
+expect_schema_error /worker/config/build/vm/disk worker.config.build.vm.disk=640
+expect_schema_error /worker/config/cache/size worker.config.cache.size=20GB
+expect_schema_error /worker/config/build/logsizelimit worker.config.build.logsizelimit=0B
+expect_schema_error_args /worker/config/build/native_kvm --set worker.config.build.native_kvm.input_mib=4096
+expect_schema_error_args /worker/config/yocto --set worker.config.yocto.disk_reserve_bytes=4294967296
 expect_schema_error_args /pesign/allowedPackages \
   --set-json 'pesign.allowedPackages={"project":"Secure:Boot","package":"kernel:efi"}'
 expect_schema_error_args /pesign/allowedPackages/0 \
@@ -211,8 +216,42 @@ expect_schema_error_args /podWorker/config/kubernetes/native "${pod_worker_value
 expect_schema_error_args /podWorker/config/kubernetes "${pod_worker_values[@]}" \
   --set podWorker.config.kubernetes.native=null
 expect_schema_error /podWorker/config/kubernetes podWorker.config.kubernetes.runtime_class=kata
+expect_schema_error_args /podWorker/config/kubernetes "${pod_worker_values[@]}" \
+  --set podWorker.config.kubernetes.disk_overhead_mib=4096
+expect_schema_error_args /podWorker/config/kubernetes/disk_overhead "${pod_worker_values[@]}" \
+  --set podWorker.config.kubernetes.disk_overhead=4096
 expect_schema_error_args /podWorker/scratch/existingSecret "${pod_worker_values[@]}" \
   --set-string podWorker.scratch.existingSecret=
+
+expect_worker_size_render_error() {
+  local reason=$1
+  shift
+  if "$helm" template check "$chart_dir" --kube-version 1.37.0 "$@" >"$schema_error" 2>&1 ||
+      ! grep -Fq "$reason" "$schema_error"; then
+    printf 'Expected Helm to reject Worker sizes: %s\n' "$reason" >&2
+    cat "$schema_error" >&2
+    exit 1
+  fi
+}
+worker_values=(--values "$chart_dir/../../kind/values-worker.yaml")
+expect_worker_size_render_error 'worker.config.capacity.memory must be a whole number of MiB' \
+  "${worker_values[@]}" --set-string worker.config.capacity.memory=8193KiB
+expect_worker_size_render_error 'worker.config.build.vm.disk must be a whole number of MiB' \
+  "${worker_values[@]}" --set-string worker.config.build.vm.disk=1048577B
+expect_worker_size_render_error 'worker.config.build.native_kvm.input must not exceed 4294967295 MiB' \
+  "${worker_values[@]}" --set-string worker.config.build.native_kvm.input=4096Ti
+expect_worker_size_render_error 'worker.config.cache.size exceeds the unsigned 64-bit byte range' \
+  "${worker_values[@]}" --set-string worker.config.cache.size=18446744073709551616B
+expect_worker_size_render_error 'worker.config.capacity.disk exceeds the unsigned 64-bit byte range' \
+  "${worker_values[@]}" --set-string worker.config.capacity.disk=16777216T
+expect_worker_size_render_error 'podWorker.config.kubernetes.disk_overhead must not exceed 8796093021183 MiB' \
+  "${pod_worker_values[@]}" --set-string podWorker.config.kubernetes.disk_overhead=9223372036854775808B
+expect_worker_size_render_error 'podWorker.config.capacity.disk must exceed kubernetes.disk_overhead' \
+  "${pod_worker_values[@]}" --set-string podWorker.config.capacity.disk=4096Mi
+expect_worker_size_render_error "podWorker native certified CPU and memory must fit the controller's capacity" \
+  "${pod_worker_values[@]}" --set-string podWorker.config.capacity.memory=1Gi \
+  --set podWorker.config.kubernetes.native.memory_bytes=1073741825
+
 expect_schema_error_args /signer/kek/existingSecret --set signer.enabled=true
 expect_schema_error_args /cachestore/replicas "${cachestore_values[@]}" --set cachestore.replicas=2
 expect_schema_error_args /cachestore/tls/existingSecret "${cachestore_values[@]}" \
@@ -675,13 +714,15 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" dev-worker-capacity \
     --values "$chart_dir/../../kind/values-worker.yaml" \
     --set worker.config.build.vm_type=kvm \
-    --set-json 'worker.config.capacity={"cpu_millis":3500,"memory":8192,"disk":65536}' \
+    --set-json 'worker.config.capacity={"cpu_millis":3500,"memory":"8GiB","disk":"64GiB"}' \
     --set-json 'worker.resources.limits={"devices.example.net/kvm":1}'
   if [[ "$version" == 1.37.0 ]]; then
     render_case "$version" "$render_dir" pod-worker-userns "${pod_worker_values[@]}"
     render_case "$version" "$render_dir" pod-worker-kata "${pod_worker_values[@]}" \
       --set-string podWorker.config.kubernetes.native.runtime=ubs-scratch-kata \
-      --set-string podWorker.config.kubernetes.apparmor_profile=
+      --set-string podWorker.config.kubernetes.apparmor_profile= \
+      --set-string podWorker.config.kubernetes.disk_overhead=4194304KiB \
+      --set-string podWorker.config.capacity.memory=1073741824B
     python3 "$chart_dir/tests/pod_worker_contract.py" "$render_dir/default.yaml" \
       "$render_dir/pod-worker-userns.yaml" "$render_dir/pod-worker-kata.yaml"
   fi

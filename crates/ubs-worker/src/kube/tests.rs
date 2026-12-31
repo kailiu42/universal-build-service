@@ -70,6 +70,39 @@ const BOOT_ID: &str = "80feef34-b19d-4f4a-a8f5-aa9e49485ea8";
 const DISK: u64 = 1 << 30;
 const MEMORY: u64 = 512 << 20;
 
+#[test]
+fn disk_overhead_preserves_the_signed_total_limit() -> Result<()> {
+    let origins = ["https://storage.example.invalid".to_owned()];
+    let mut config = json!({
+        "namespace": scratch::NAMESPACE,
+        "owner": "controller",
+        "image": format!("registry.example.invalid/worker@sha256:{}", "1".repeat(64)),
+        "apparmor_profile": "ubs-pod-build",
+        "storage_ip": "192.0.2.10",
+        "storage_hostname": "storage.example.invalid",
+        "node_selector": {"ubs.io.node-restriction.kubernetes.io/build": "true"},
+        "native": native_config()
+    });
+    let default: Kubernetes = serde_json::from_value(config.clone())?;
+    let mib = resources::MIB;
+    let max = (i64::MAX as u64 - 1 - default.native.disk_overhead(None)) / mib;
+    config["disk_overhead"] = json!(format!("{max}MiB"));
+    let limit: Kubernetes = serde_json::from_value(config.clone())?;
+    assert_eq!(limit.disk_overhead, max);
+    limit.validate(&origins)?;
+
+    config["disk_overhead"] = json!(format!("{}MiB", max + 1));
+    let excessive: Kubernetes = serde_json::from_value(config)?;
+    assert!(
+        excessive
+            .validate(&origins)
+            .unwrap_err()
+            .to_string()
+            .contains("disk_overhead")
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn native_preflight_requires_reservation_and_erases_its_scratch() -> Result<()> {
     let api = Api::start().await?;

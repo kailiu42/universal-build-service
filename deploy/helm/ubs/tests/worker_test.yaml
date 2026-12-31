@@ -92,8 +92,8 @@ tests:
       worker.config.build.vm_type: kvm
       worker.config.capacity:
         cpu_millis: 3500
-        memory: 8192
-        disk: 65536
+        memory: "8192MiB"
+        disk: "64G"
       worker.resources:
         requests:
           cpu: 1500m
@@ -131,7 +131,7 @@ tests:
   - it: allows a manual CPU limit when only memory capacity is set
     values: [../../../kind/values-worker.yaml]
     set:
-      worker.config.capacity.memory: 3072
+      worker.config.capacity.memory: "3145728Ki"
       worker.resources.limits.cpu: 2
     template: templates/worker/daemonset.yaml
     asserts:
@@ -144,7 +144,7 @@ tests:
   - it: does not turn a disk-only budget into container limits
     values: [../../../kind/values-worker.yaml]
     set:
-      worker.config.capacity.disk: 65536
+      worker.config.capacity.disk: "18446744073708503040B"
     template: templates/worker/daemonset.yaml
     asserts:
       - notExists:
@@ -163,7 +163,7 @@ tests:
   - it: rejects a manual memory limit when memory capacity already sets it
     values: [../../../kind/values-worker.yaml]
     set:
-      worker.config.capacity.memory: 3072
+      worker.config.capacity.memory: "3Gi"
       worker.resources.limits.memory: 4Gi
     asserts:
       - failedTemplate:
@@ -183,6 +183,28 @@ tests:
             hostPath:
               path: /srv/ubs-worker
               type: Directory
+
+  - it: preserves unit-bearing Worker values in the generated configuration
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.config.build.vm.disk: "640M"
+      worker.config.build.native_kvm.input: "4G"
+      worker.config.build.logsizelimit: "10001B"
+      worker.config.cache.size: "18446744073709551615B"
+    template: templates/worker/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^    disk: "?640M"?$'
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^    input: "?4G"?$'
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^  logsizelimit: "?10001B"?$'
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^  size: "?18446744073709551615B"?$'
 
   - it: points at projected CA and mTLS files rather than embedding credentials
     values: [../../../kind/values-worker.yaml]

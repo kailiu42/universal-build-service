@@ -57,12 +57,12 @@ podWorker:
       client_id: ubs-worker-default
     capacity:
       cpu_millis: 2000
-      memory: 384
-      disk: 6144
+      memory: 384MiB
+      disk: 6GiB
     kubernetes:
       namespace: ubs-scratch-builds
       owner: qa-pod-worker
-      disk_overhead_mib: 512 # E (kubelet ephemeral storage), not D (CSI work).
+      disk_overhead: 512MiB # E (kubelet ephemeral storage), not D (CSI work).
       node_selector:
         ubs.io.node-restriction.kubernetes.io/build: "true"
       native:

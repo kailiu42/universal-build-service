@@ -47,11 +47,17 @@ pub(crate) struct Kubernetes {
     pub(crate) storage_hostname: String,
     pub(crate) node_selector: BTreeMap<String, String>,
     pub(crate) native: NativePod,
-    #[serde(default = "disk_reserve")]
-    pub(crate) disk_overhead_mib: u64,
+    /// Per-job disk overhead, in whole MiB. With native scratch overhead, the
+    /// total must be less than `i64::MAX` bytes.
+    #[serde(
+        default = "default_disk_overhead",
+        with = "crate::config::size_text::mib_u64"
+    )]
+    #[schemars(schema_with = "crate::config::size_text::mib_u64_schema")]
+    pub(crate) disk_overhead: u64,
 }
 
-const fn disk_reserve() -> u64 {
+const fn default_disk_overhead() -> u64 {
     4096
 }
 
@@ -106,11 +112,11 @@ impl Kubernetes {
             "Kubernetes requires a dedicated build node selector"
         );
         ensure!(
-            (1..=i64::MAX as u64 / crate::resources::MIB).contains(&self.disk_overhead_mib)
-                && (self.disk_overhead_mib * crate::resources::MIB)
+            (1..=i64::MAX as u64 / crate::resources::MIB).contains(&self.disk_overhead)
+                && (self.disk_overhead * crate::resources::MIB)
                     .checked_add(self.native.disk_overhead(None))
                     .is_some_and(|bytes| bytes < i64::MAX as u64),
-            "invalid Kubernetes disk reserve"
+            "invalid Kubernetes disk_overhead: total with native scratch must be less than i64::MAX bytes"
         );
         ensure!(
             self.storage_ip.is_ipv4() && ubs_kube::usable_ip(self.storage_ip),

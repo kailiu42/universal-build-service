@@ -1038,7 +1038,8 @@ Drain package workers while they are still running the old version. Set
 for the RPM DaemonSet. Supply frozen project boot inputs and remove
 `obs_build`, `rollout`, and VM swap/filesystem settings from the old values.
 Replace ordinary Podman or legacy Kubernetes workers with a separately
-owned native Pod pool. Validate the
+owned native Pod pool. Use the [binary size settings](#build-capacity-and-cgroup-delegation)
+below to migrate numeric Worker sizes in retained values. Validate the
 rendered worker configuration with the new worker image and the same
 credential and CA mounts as the intended deployment:
 
@@ -1121,9 +1122,27 @@ worker:
   config:
     capacity:
       cpu_millis: 4000
-      memory: 8192  # MiB
-      disk: 65536   # MiB
+      memory: "8GiB"
+      disk: "64GiB"
 ```
+
+Worker sizes in `worker.config` and `podWorker.config` use quoted positive
+decimal integers with a case-sensitive binary unit: `B`, `K`/`Ki`/`KiB`,
+`M`/`Mi`/`MiB`, `G`/`Gi`/`GiB`, or `T`/`Ti`/`TiB`. Each prefix scales by
+1024. `capacity.memory` and `capacity.disk`, `build.vm.memory`, `build.vm.disk`
+and `build.vm.overhead`, the native KVM reservations, and
+`kubernetes.disk_overhead` must all be exact multiples of MiB.
+`cache.size`, `build.logsizelimit`, and `yocto.disk_reserve` accept any positive
+byte size. `cpu_millis` and the certified `kubernetes.native` quantities
+remain integers.
+
+When upgrading retained values, convert old MiB numbers to equivalent strings
+(for example, `8192` to `"8GiB"`) and old byte counts to strings with `B` or an
+equivalent larger unit. Replace `build.native_kvm.input_mib`, `output_mib`,
+`filesystem_mib`, and `guest_reserved_mib` with `input`, `output`, `filesystem`,
+and `guest_reserved` under `build.native_kvm`. Replace
+`kubernetes.disk_overhead_mib` with `kubernetes.disk_overhead` and
+`yocto.disk_reserve_bytes` with `yocto.disk_reserve`.
 
 The chart turns an explicit `cpu_millis` into a container CPU limit (here
 `4000m`) and an explicit `memory` into a memory limit with 1 GiB for the

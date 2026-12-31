@@ -152,12 +152,12 @@ deploy() {
             --set-string worker.config.worker.pool=qa-sizing
             --set worker.config.worker.slots=1 --set worker.config.worker.jobs=1
             --set worker.config.capacity.cpu_millis=2000
-            --set worker.config.capacity.memory=2048
-            --set worker.config.capacity.disk=9216
-            --set worker.config.build.vm.memory=768
-            --set worker.config.build.vm.disk=640
-            --set worker.config.build.logsizelimit=16777216
-            --set worker.config.cache.size=268435456
+            --set-string worker.config.capacity.memory=2GiB
+            --set-string worker.config.capacity.disk=9GiB
+            --set-string worker.config.build.vm.memory=768MiB
+            --set-string worker.config.build.vm.disk=640MiB
+            --set-string worker.config.build.logsizelimit=16MiB
+            --set-string worker.config.cache.size=256MiB
         )
     fi
     if [[ -n ${UBS_E2E_P2_RUNNER_VALUES:-} ]]; then

@@ -9,8 +9,8 @@ worker:
 # Optional build budget. Omit any dimension to infer it at startup.
 # capacity:
 #   cpu_millis: 4000
-#   memory: 8192  # MiB, including per-build KVM overhead
-#   disk: 65536   # MiB
+#   memory: 8GiB  # Includes per-build KVM overhead
+#   disk: 64GiB
 
 gateway:
   url: https://worker.example.net
@@ -35,17 +35,21 @@ build:
   # The project's frozen VMinstall inputs supply the boot RPMs.
   native_kvm: {}
   vm:
-    overhead: 512  # MiB reserved per KVM build for QEMU
+    # memory: 2GiB
+    # disk: 16GiB
+    overhead: 512MiB  # Reserved per KVM build for QEMU
+  # logsizelimit: 500000000B
   # Optional budget settings under native_kvm:
   # native_kvm:
-  #   input_mib: 4096
-  #   output_mib: 2048
-  #   filesystem_mib: 1024
-  #   guest_reserved_mib: 512
+  #   input: 4GiB
+  #   output: 2GiB
+  #   filesystem: 1GiB
+  #   guest_reserved: 512MiB
   #   max_output_files: 4096
 
 cache:
   dir: /var/cache/ubs-worker
+  # size: 20GiB
 
 telemetry:
   listen: 127.0.0.1:9464

@@ -63,7 +63,7 @@ impl Settings {
             &config,
             format!(
                 r#"
-capacity: {{cpu_millis: 1000, memory: {memory_capacity}, disk: {disk_capacity}}}
+capacity: {{cpu_millis: 1000, memory: {memory_capacity}MiB, disk: {disk_capacity}MiB}}
 worker:
   id: integration-worker
   pool: integration
@@ -89,19 +89,19 @@ build:
   vm_type: kvm
   timeout: 20m
   logidlelimit: 5m
-  logsizelimit: {LOG_LIMIT}
+  logsizelimit: {LOG_LIMIT}B
   kill_grace: 3s
-  vm: {{memory: {memory}, disk: {disk}, overhead: {overhead}}}
+  vm: {{memory: {memory}MiB, disk: {disk}MiB, overhead: {overhead}MiB}}
   native_kvm:
-    input_mib: {input}
-    output_mib: {output}
-    filesystem_mib: {filesystem}
-    guest_reserved_mib: {reserved}
+    input: {input}MiB
+    output: {output}MiB
+    filesystem: {filesystem}MiB
+    guest_reserved: {reserved}MiB
     max_output_files: {max_output_files}
     root_overcommit_ratio: 1
 cache:
   dir: "{root}/cache"
-  size: {cache_bytes}
+  size: {cache}MiB
 telemetry:
   listen: "127.0.0.1:0"
 "#,
@@ -113,7 +113,7 @@ telemetry:
                 filesystem = self.filesystem_mib,
                 reserved = self.guest_reserved_mib,
                 max_output_files = self.max_output_files,
-                cache_bytes = self.cache_mib * MIB,
+                cache = self.cache_mib,
             ),
         )?;
         Ok(config)

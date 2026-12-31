@@ -314,7 +314,7 @@ impl Controller {
                 charged_cpu_millis: charged.cpu_millis,
                 cpu_limit_millis: grant.cpu_limit_millis,
                 memory_bytes: charged.memory_bytes,
-                disk_bytes: self.cfg.disk_overhead_mib * MIB,
+                disk_bytes: self.cfg.disk_overhead * MIB,
                 deadline_seconds: remaining,
             };
             let mut attempt = {

@@ -262,7 +262,7 @@ mod tests {
             storage_ip: [192, 0, 2, 10].into(),
             storage_hostname: "storage.test".into(),
             node_selector: [("pool".into(), "build".into())].into(),
-            disk_overhead_mib: 4096,
+            disk_overhead: 4096,
             native: serde_json::from_value(super::super::tests::native_config())
                 .expect("native profile parses"),
         }
