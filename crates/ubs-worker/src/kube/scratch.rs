@@ -386,6 +386,23 @@ pub(super) struct Status {
 }
 
 impl Scratch {
+    pub(super) async fn pressure(&self) -> Result<crate::resources::disk::PoolUsage> {
+        use ubs_scratch::protocol::{InodePool, Pressure};
+
+        let bytes = self
+            .request::<()>(Method::GET, "/v1/pressure", None, StatusCode::OK)
+            .await?;
+        let Pressure {
+            allocated_bytes,
+            total_bytes,
+            inode_pool: InodePool::NotShared,
+        } = serde_json::from_slice(&bytes)?;
+        Ok(crate::resources::disk::PoolUsage {
+            allocated: allocated_bytes.0,
+            total: total_bytes.0,
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn fixture(client: Client, endpoint: Url) -> Self {
         Self { client, endpoint }

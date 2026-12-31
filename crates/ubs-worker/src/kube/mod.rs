@@ -217,6 +217,10 @@ impl Controller {
         self.native_quarantined.load(Ordering::Acquire)
     }
 
+    pub(crate) async fn pool_pressure(&self) -> Result<crate::resources::disk::PoolUsage> {
+        self.scratch.pressure().await
+    }
+
     /// Refuse to recover existing reservations under a different worker or profile.
     pub(crate) fn bind_identity(&self, worker: &str, pool: &str, profile: [u8; 32]) -> Result<()> {
         const IDENTITY: &str = "controller-identity.json";

@@ -188,6 +188,26 @@ pub struct RegisterJob {
     pub job_uid: String,
 }
 
+/// The inode accounting topology of the dedicated scratch VG.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InodePool {
+    /// Thick LVs are formatted separately as ext4 with per-volume inode tables.
+    NotShared,
+}
+
+/// Live physical allocation of a dedicated scratch VG.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Pressure {
+    /// Physical extent bytes occupied by LVs, excluding unmaterialized reservations.
+    pub allocated_bytes: Bytes,
+    /// Total physical extent bytes, before the broker's admission watermark.
+    pub total_bytes: Bytes,
+    /// Explicit evidence about whether the VG has a shared inode budget.
+    pub inode_pool: InodePool,
+}
+
 /// Permit a single start against the independently queried evidence revision.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

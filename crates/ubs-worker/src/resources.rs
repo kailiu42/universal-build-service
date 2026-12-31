@@ -9,7 +9,7 @@ use rustix::fs::statvfs;
 use rustix::thread::{self, CpuSet};
 use ubs_proto::worker::v1::{RejectReason, ResourceGrant, ResourceVector};
 
-use crate::{cgroup, config::WorkerConfig, executor::VmType, hostinfo};
+use crate::{cgroup, config::WorkerConfig, executor::VmType, hostinfo, provider::kvm::Budget};
 
 pub(crate) const MIB: u64 = 1024 * 1024;
 const SUPERVISOR_MEMORY: u64 = 1024 * MIB;
@@ -234,6 +234,19 @@ impl Resources {
             max_bytes,
             step_bytes,
         }]
+    }
+
+    pub(crate) fn yocto_disk_class(&self) -> Option<ubs_model::types::DiskClass> {
+        let available = self.advertised(self.capacity).disk_bytes;
+        let min_bytes = Budget::DISK_MIN.div_ceil(MIB) * MIB;
+        if !(min_bytes..=Budget::DISK_MAX).contains(&available) {
+            return None;
+        }
+        Some(ubs_model::types::DiskClass::Dynamic {
+            min_bytes,
+            max_bytes: available / MIB * MIB,
+            step_bytes: MIB,
+        })
     }
 
     pub(crate) fn yocto_grant(&self, config: &WorkerConfig) -> ResourceGrant {
@@ -572,6 +585,45 @@ mod tests {
             jobs: 1,
             cpu_limit_millis: 1000,
         }
+    }
+
+    #[test]
+    fn yocto_disk_class_only_offers_executable_whole_mib_grants() {
+        use ubs_model::types::DiskClass;
+
+        let overhead = YOCTO_OVERHEAD.disk_bytes;
+        let mut resources = Resources {
+            overhead: YOCTO_OVERHEAD,
+            native: None,
+            vm: VmType::Kvm,
+            ..Resources::fixture(
+                vector(1000, 4096 * MIB, overhead - 1),
+                ResourceVector::default(),
+            )
+        };
+        assert_eq!(resources.yocto_disk_class(), None);
+        resources.capacity.disk_bytes = overhead + 170 * MIB;
+        assert_eq!(resources.yocto_disk_class(), None);
+        resources.capacity.disk_bytes = overhead + 171 * MIB;
+        assert_eq!(
+            resources.yocto_disk_class(),
+            Some(DiskClass::Dynamic {
+                min_bytes: 171 * MIB,
+                max_bytes: 171 * MIB,
+                step_bytes: MIB,
+            })
+        );
+        resources.capacity.disk_bytes = overhead + i64::MAX as u64;
+        assert_eq!(
+            resources.yocto_disk_class(),
+            Some(DiskClass::Dynamic {
+                min_bytes: 171 * MIB,
+                max_bytes: i64::MAX as u64 / MIB * MIB,
+                step_bytes: MIB,
+            })
+        );
+        resources.capacity.disk_bytes += 1;
+        assert_eq!(resources.yocto_disk_class(), None);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
     extract::{Path as RoutePath, State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{StatusCode, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -28,7 +28,9 @@ use ubs_scratch::{
     gate::{self, GateCommand, GateReply, GateRequest, MountStage},
     kata,
     ledger::{self, Allocation, Attempt, Device, Evidence, Ledger, Phase, Target},
-    protocol::{Bytes, Error, Id, RegisterJob, Release, Reserve, Role, valid_digest},
+    protocol::{
+        Bytes, Error, Id, InodePool, Pressure, RegisterJob, Release, Reserve, Role, valid_digest,
+    },
     volume::{Geometry, VolumeStore},
 };
 
@@ -414,6 +416,7 @@ pub(super) async fn run(config: Config) -> Result<()> {
         kubelet_endpoint: config.kubelet_endpoint,
     };
     let router = Router::new()
+        .route("/v1/pressure", get(pressure))
         .route("/v1/reservations", post(reserve))
         .route("/v1/reservations/{id}", get(status).delete(revoke))
         .route("/v1/reservations/{id}/job", put(register))
@@ -610,6 +613,49 @@ impl IntoResponse for ApiError {
 
 fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, Error> {
     body.map(|json| json.0).map_err(|_| Error::Invalid)
+}
+
+async fn pressure(
+    State(node): State<Arc<Node>>,
+    Extension(peer): Extension<Peer>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !matches!(node.identity(&peer)?, Identity::Worker { .. }) {
+        return Err(Error::Forbidden.into());
+    }
+    let evidence = tokio::task::spawn_blocking(move || -> Result<Pressure, Error> {
+        // A slow storage operation must not queue one probe per connection
+        // behind the capacity lock. Workers treat unavailable evidence as pressure.
+        let _capacity = node
+            .state
+            .capacity
+            .try_lock()
+            .map_err(|_| Error::Unavailable)?;
+        let inventory = node.volume.inventory()?;
+        node.lock()?.validate_storage(
+            &node.vg_uuid,
+            inventory.extent_bytes,
+            &node.geometry,
+            &inventory.allocations,
+        )?;
+        if inventory.total_bytes == 0 {
+            return Err(Error::Unavailable);
+        }
+        // Inventory only accepts owned linear LVs with valid per-volume geometry.
+        // The VG allocates extents, while each ext4 volume owns its inode table.
+        Ok(Pressure {
+            allocated_bytes: Bytes(
+                inventory
+                    .total_bytes
+                    .checked_sub(inventory.physical_free)
+                    .ok_or(Error::Unavailable)?,
+            ),
+            total_bytes: Bytes(inventory.total_bytes),
+            inode_pool: InodePool::NotShared,
+        })
+    })
+    .await
+    .map_err(|_| Error::Unavailable)??;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(evidence)))
 }
 
 async fn reserve(

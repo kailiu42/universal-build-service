@@ -133,7 +133,6 @@ impl Probed {
             .iter()
             .map(|value| Arch::try_from(value.as_str()))
             .collect::<Result<Vec<_>, _>>()?;
-        let disk_classes = resources.disk_classes();
         let (provider, class, wire_class) = match config.vm_type() {
             VmType::Kvm => (ExecutionProvider::Kvm, ExecutionClass::Kvm, WireClass::Kvm),
             VmType::Kube if config.kubernetes().is_some_and(kube::Kubernetes::is_kata) => (
@@ -154,6 +153,11 @@ impl Probed {
         hello.execution_class = wire_class as i32;
         hello.protocol_revision = RESOURCE_PROTOCOL_REVISION;
         if let Some(yocto) = &self.yocto {
+            // A Yocto worker has no other workload to offer, and capabilities
+            // cannot be empty. Fail startup rather than register an unusable worker.
+            let disk_class = resources
+                .yocto_disk_class()
+                .context("Yocto disk capacity cannot provide an executable disk class")?;
             hello.capabilities.push(YOCTO_CAPABILITY.to_owned());
             hello.protocol_revision = YOCTO_PROTOCOL_REVISION;
             let profile = config
@@ -191,11 +195,12 @@ impl Probed {
                         },
                         profile_digest: digest.clone(),
                         features: Vec::new(),
-                        disk_classes: disk_classes.clone(),
+                        disk_classes: vec![disk_class],
                     });
                 }
             }
         } else {
+            let disk_classes = resources.disk_classes();
             let profile = config
                 .package_profile_digest()
                 .context("missing Package profile")?;
