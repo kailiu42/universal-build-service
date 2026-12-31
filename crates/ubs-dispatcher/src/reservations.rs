@@ -182,11 +182,7 @@ async fn eligible(g: &Gateway, hold: &WorkerReservation) -> Result<bool, BuildEr
     if worker.disabled_at.is_some()
         || worker.hello.pool != hold.pool
         || !worker.hello.build_arches.contains(&hold.arch)
-        || g.0.sizing.mode(
-            &g.0.settings.sizing,
-            &hold.pool,
-            worker.hello.protocol_revision,
-        ) != SizingMode::Enforce
+        || g.0.sizing.mode(&g.0.settings.sizing, &hold.pool) != SizingMode::Enforce
         || !worker
             .hello
             .effective_capacity()
@@ -206,9 +202,10 @@ async fn eligible(g: &Gateway, hold: &WorkerReservation) -> Result<bool, BuildEr
     let policies =
         policies::load_effective_batch(&mut conn, &[(job.target.repository_id, &job.package_name)])
             .await?;
-    Ok(matching::JobLane::Package
-        .admit(&policies[0], &worker.hello)
-        .is_ok())
+    Ok(matching::registered_policy_prefilter(
+        &policies[0],
+        &worker.hello,
+    ))
 }
 
 fn renewal_expiry(

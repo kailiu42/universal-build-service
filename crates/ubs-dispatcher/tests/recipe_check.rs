@@ -6,11 +6,11 @@ use common::{Fixture, assign, reply, resume};
 use ubs_db::build::jobs::BuildJobState;
 use ubs_db::testing::expire_build_job_lease;
 use ubs_dispatcher::reaper;
-use ubs_dispatcher::testing::{WORKER_BEARER, hello};
-use ubs_model::types::{IsolationPolicy, JobId, ResourcePolicy};
+use ubs_dispatcher::testing::{WORKER_BEARER, hello, offer};
+use ubs_model::types::{IsolationPolicy, JobId, PackageFormat, ResourcePolicy};
 use ubs_model::xml::BuildInfo;
-use ubs_proto::RESOURCE_PROTOCOL_REVISION;
-use ubs_proto::worker::v1::{CancelMode, ExecutionClass, Hello, session_response::Message};
+use ubs_proto::execution::encode_offer;
+use ubs_proto::worker::v1::{CancelMode, Hello, session_response::Message};
 
 async fn enqueue(
     fixture: &Fixture,
@@ -34,11 +34,9 @@ async fn enqueue(
         .await
 }
 
-fn container(id: &str) -> Hello {
+fn container(id: &str, format: PackageFormat) -> Hello {
     Hello {
-        protocol_revision: RESOURCE_PROTOCOL_REVISION,
-        execution_class: ExecutionClass::Container.into(),
-        sandbox: "podman".into(),
+        offers: vec![encode_offer(&offer("x86_64", format, false))],
         ..hello(id, 1)
     }
 }
@@ -54,14 +52,26 @@ async fn disabled_checks_need_no_extra_capability_in_any_native_format() -> anyh
         })
         .await?;
     let replica = fixture.replica(None).await;
-    for (package, recipe, config) in [
-        ("rpm", "demo.spec", "Type: spec"),
-        ("debian", "demo.dsc", "Type: dsc"),
-        ("arch", "PKGBUILD", "Preinstall: pacman"),
-        ("alpine", "APKBUILD", "Preinstall: apk-tools\nRepotype: apk"),
+    for (package, recipe, config, format) in [
+        ("rpm", "demo.spec", "Type: spec", PackageFormat::Rpm),
+        ("debian", "demo.dsc", "Type: dsc", PackageFormat::Deb),
+        (
+            "arch",
+            "PKGBUILD",
+            "Preinstall: pacman",
+            PackageFormat::Arch,
+        ),
+        (
+            "alpine",
+            "APKBUILD",
+            "Preinstall: apk-tools\nRepotype: apk",
+            PackageFormat::Apk,
+        ),
     ] {
         let job = enqueue(&fixture, package, recipe, config, "<check>0</check>").await?;
-        let (mut worker, _) = replica.connect(WORKER_BEARER, container(package)).await;
+        let (mut worker, _) = replica
+            .connect(WORKER_BEARER, container(package, format))
+            .await;
         let offer = assign(&mut worker).await;
         assert_eq!(offer.job_id, job.get().cast_unsigned());
         assert_eq!(offer.attempt, 1);
@@ -112,8 +122,8 @@ async fn the_highest_scoring_valid_job_wins_with_checks_disabled() -> anyhow::Re
     }
     let replica = fixture.replica(None).await;
     for (worker_id, expected, check) in [
-        ("first-legacy-worker", disabled, false),
-        ("second-legacy-worker", enabled, true),
+        ("first-worker", disabled, false),
+        ("second-worker", enabled, true),
     ] {
         let mut worker = replica.worker(worker_id, 1).await;
         let offer = assign(&mut worker).await;
@@ -161,14 +171,28 @@ async fn a_format_mismatch_cannot_offer_or_resume_a_disabled_job() -> anyhow::Re
     .await?;
     let replica = fixture.replica(None).await;
 
-    let mut legacy = replica.worker("rpm-only", 1).await;
-    assert_eq!(assign(&mut legacy).await.job_id, rpm.get().cast_unsigned());
+    // An RPM offer on the target architecture must not be combined with
+    // the Debian format from a different supported architecture.
+    let mut split = hello("split-offers", 1);
+    split.buildarch.push("aarch64".into());
+    split
+        .offers
+        .push(encode_offer(&offer("aarch64", PackageFormat::Deb, false)));
+    let (mut rpm_only, _) = replica.connect(WORKER_BEARER, split).await;
+    assert_eq!(
+        assign(&mut rpm_only).await.job_id,
+        rpm.get().cast_unsigned()
+    );
     assert_eq!(
         fixture.location(debian).await.state,
         BuildJobState::Scheduled
     );
+    assert_eq!(fixture.location(debian).await.job.attempt.get(), 0);
 
-    let (mut first, _) = replica.connect(WORKER_BEARER, container("original")).await;
+    let original_profile = container("original", PackageFormat::Deb);
+    let (mut first, _) = replica
+        .connect(WORKER_BEARER, original_profile.clone())
+        .await;
     let original = assign(&mut first).await;
     assert_eq!(original.job_id, debian.get().cast_unsigned());
     let info = BuildInfo::from_job_xml(str::from_utf8(&original.buildinfo)?)?;
@@ -178,13 +202,13 @@ async fn a_format_mismatch_cannot_offer_or_resume_a_disabled_job() -> anyhow::Re
     incompatible.resume.push(resume(&original));
     let (mut rejected, _) = replica.connect(WORKER_BEARER, incompatible).await;
     let Message::CancelJob(cancel) = reply(&mut rejected).await else {
-        panic!("a legacy RPM worker cannot resume a Debian attempt");
+        panic!("an RPM-only worker cannot resume a Debian attempt");
     };
     assert_eq!(cancel.job_id, original.job_id);
     assert_eq!(cancel.attempt, original.attempt);
     assert_eq!(cancel.mode, CancelMode::Discard as i32);
 
-    let mut compatible = container("original");
+    let mut compatible = original_profile;
     compatible.resume.push(resume(&original));
     let (mut successor, _) = replica.connect(WORKER_BEARER, compatible).await;
     let Message::LeaseRenewed(replacement) = reply(&mut successor).await else {
@@ -194,7 +218,7 @@ async fn a_format_mismatch_cannot_offer_or_resume_a_disabled_job() -> anyhow::Re
     assert_eq!(replacement.attempt, original.attempt);
     assert_eq!(replacement.lease_id, original.lease_id + 1);
 
-    drop((legacy, first, rejected, successor, replica));
+    drop((rpm_only, first, rejected, successor, replica));
     fixture.close().await;
     Ok(())
 }

@@ -30,7 +30,7 @@ async fn management_drain() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "qualifies the exit regression against current and pre-exit workers in owned kind"]
+#[ignore = "requires the e2e/worker-drain.sh disposable kind deployment"]
 async fn management_exit_after_report() -> Result<()> {
     let harness = Harness::new().await?;
     let case = Drain::Management;
@@ -55,8 +55,7 @@ async fn management_exit_after_report() -> Result<()> {
         },
     )
     .await?;
-    // The legacy worker may never exit, but it must first finish its original
-    // real build. A preceding build failure is not evidence of this regression.
+    // A preceding build failure is not evidence about the drain exit.
     let attempt = Attempt {
         project,
         package,

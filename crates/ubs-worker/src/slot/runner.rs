@@ -206,8 +206,7 @@ impl Job {
             self.drain_host(&events, DrainCause::with_error("job_directory", error));
             return Disposition::Quarantined;
         }
-        let mut mode = Mode::Normal;
-        let result = match self.follow_build(xml, &stop, &mut mode).await {
+        let result = match self.follow_build(xml, &stop).await {
             Ok(mut result) => {
                 if result.outcome == JobOutcome::Badhost && result.drain.is_none() {
                     result.drain = Some(BuildDrain::ClearRoot(DrainCause::new("native_badhost")));
@@ -235,7 +234,7 @@ impl Job {
             return Disposition::Quarantined;
         }
         let report = match result {
-            Ok(result) => self.publish_result(result, &[], mode).await,
+            Ok(result) => self.publish_result(result, &[]).await,
             Err(Superseded) => Disposition::Finished(
                 JobOutcome::Failed,
                 Err(Uncommitted::new("prepare", "fenced", None)),
@@ -290,7 +289,6 @@ impl Job {
     pub(super) async fn run_yocto(
         &self,
         task: &YoctoTask,
-        session: crate::yocto::Session,
         stop: watch::Sender<CancelMode>,
         events: mpsc::UnboundedSender<super::Event>,
         progress: Option<Progress>,
@@ -299,7 +297,7 @@ impl Job {
             .runtime
             .yocto
             .as_ref()
-            .is_some_and(|host| host.validate(task, session).is_ok())
+            .is_some_and(|host| host.validate(task).is_ok())
         {
             return Disposition::InvalidGrant;
         }
@@ -343,7 +341,6 @@ impl Job {
                 &files,
                 &[],
                 telemetry.as_ref(),
-                Mode::Normal,
             )
             .await;
         if self.clear_path(&self.root, &events).await {
@@ -370,12 +367,11 @@ impl Job {
         &self,
         xml: Vec<u8>,
         stop: &watch::Sender<CancelMode>,
-        mode: &mut Mode,
     ) -> Result<BuildResult, Superseded> {
         let (done, finished) = watch::channel(false);
         let follow = logs::stream(self, finished, stop);
         tokio::pin!(follow);
-        let build = self.build(xml, mode);
+        let build = self.build(xml);
         tokio::pin!(build);
         tokio::select! {
             result = &mut build => {
@@ -410,7 +406,7 @@ impl Job {
         result
     }
 
-    async fn build(&self, bytes: Vec<u8>, mode: &mut Mode) -> Result<BuildResult, Superseded> {
+    async fn build(&self, bytes: Vec<u8>) -> Result<BuildResult, Superseded> {
         let clock = BuildClock::start();
         let Some(info) = std::str::from_utf8(&bytes)
             .ok()
@@ -430,7 +426,6 @@ impl Job {
             Ok(plan) => plan,
             Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
         };
-        *mode = plan.mode;
         let meta = match executor::meta::render_kvm(&plan) {
             Ok(meta) => meta,
             Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
@@ -458,16 +453,19 @@ impl Job {
                     .await);
             }
             Some(Err(error)) => {
-                return error.report(&self.root, self.id, self.attempt, *mode).await;
+                return error
+                    .report(&self.root, self.id, self.attempt, plan.mode)
+                    .await;
             }
             Some(Ok(inputs)) => inputs,
         };
+        let mode = plan.mode;
         Ok(native::execute(
             native::Attempt {
                 runtime: self.runtime.clone(),
                 root: self.root.clone(),
                 info,
-                mode: *mode,
+                mode,
                 inputs,
                 identity: ServerIdentity {
                     job_id: self.id,
@@ -489,8 +487,7 @@ impl Job {
         let resolved = loop {
             match self
                 .rpc_tracked(
-                    |connection| {
-                        connection.check_mode(plan.mode)?;
+                    |_| {
                         Ok(ResolveInputsRequest {
                             job_id: self.id,
                             attempt: self.attempt,
@@ -555,6 +552,13 @@ impl Job {
             }
         };
         let followup = plan.mode.is_followup();
+        if (followup || prepared.recipe.needs_project_certificate) && !self.pesign_admitted {
+            return Err(PrepareError::new(
+                "pesign_admission",
+                "execution selection does not authorize PESIGN",
+                Some(JobOutcome::Failed),
+            ));
+        }
         executor::pesign::check_opt_in(
             &self.runtime.config,
             plan.mode,
@@ -564,7 +568,7 @@ impl Job {
             PrepareError::new("pesign_admission", error.0, Some(JobOutcome::Failed))
         })?;
         if followup || prepared.recipe.needs_project_certificate {
-            let certificate = self.project_certificate(plan.mode).await?;
+            let certificate = self.project_certificate().await?;
             if followup {
                 executor::pesign::check_certificate(
                     &self.root.join(inputs::SOURCES).join(plan.name),
@@ -579,7 +583,7 @@ impl Job {
             }
         }
         if prepared.recipe.needs_project_public_key {
-            prepared.project_public_key = Some(self.project_public_key(plan.mode).await?);
+            prepared.project_public_key = Some(self.project_public_key().await?);
         }
         if followup {
             self.pesign_lease().await.map_err(|_| {
@@ -593,15 +597,14 @@ impl Job {
         Ok(prepared)
     }
 
-    async fn project_certificate(&self, mode: Mode) -> Result<ProjectCertificate, PrepareError> {
+    async fn project_certificate(&self) -> Result<ProjectCertificate, PrepareError> {
         let mut retries = 0;
         loop {
             const PHASE: &str = "project_certificate";
             let result = self
                 .rpc_with(
                     self.runtime.gateway.project_certificate_client(),
-                    |connection| {
-                        connection.check_mode(mode)?;
+                    |_| {
                         Ok(ProjectCertificateGetRequest {
                             job_id: self.id,
                             attempt: self.attempt,
@@ -659,15 +662,14 @@ impl Job {
         }
     }
 
-    async fn project_public_key(&self, mode: Mode) -> Result<ProjectPublicKey, PrepareError> {
+    async fn project_public_key(&self) -> Result<ProjectPublicKey, PrepareError> {
         const PHASE: &str = "project_public_key";
         let mut retries = 0;
         loop {
             match self
                 .rpc_with(
                     self.runtime.gateway.project_public_key_client(),
-                    |connection| {
-                        connection.check_mode(mode)?;
+                    |_| {
                         Ok(ProjectPublicKeyGetRequest {
                             job_id: self.id,
                             attempt: self.attempt,
@@ -732,22 +734,16 @@ impl Job {
                 ..BuildResult::empty(outcome)
             },
             &report.files,
-            Mode::Normal,
         )
         .await
     }
 
-    async fn publish_result(
-        &self,
-        result: BuildResult,
-        staged: &[ResultFile],
-        mode: Mode,
-    ) -> Disposition {
+    async fn publish_result(&self, result: BuildResult, staged: &[ResultFile]) -> Disposition {
         let kind = result.boot_failure.map_or(
             ResultKind::Outcome(result.outcome),
             ResultKind::ProjectBootFailure,
         );
-        self.publish(kind, &result.files, staged, result.telemetry.as_ref(), mode)
+        self.publish(kind, &result.files, staged, result.telemetry.as_ref())
             .await
     }
 
@@ -757,7 +753,6 @@ impl Job {
         files: &BTreeMap<String, PathBuf>,
         staged: &[ResultFile],
         telemetry: Option<&ResourceTelemetry>,
-        mode: Mode,
     ) -> Disposition {
         let mut state = Publication::new(kind);
         let mut cancel = self.cancel.clone();
@@ -780,7 +775,7 @@ impl Job {
                 Effect::Stage(_) => tokio::select! {
                     biased;
                     _ = cancel.changed() => continue,
-                    result = upload::stage(self, kind, files, mode) => result.map(|files| {
+                    result = upload::stage(self, kind, files) => result.map(|files| {
                         manifest = files;
                         if kind.includes_outputs() {
                             manifest.extend_from_slice(staged);
@@ -790,7 +785,7 @@ impl Job {
                 },
                 Effect::Commit(_) => {
                     // Check cancellation at dispatch; never abort an issued commit.
-                    upload::commit(self, kind, &manifest, telemetry, mode)
+                    upload::commit(self, kind, &manifest, telemetry)
                         .await
                         .map(|response| match response {
                             upload::Commit::Accepted => Event::Accepted,

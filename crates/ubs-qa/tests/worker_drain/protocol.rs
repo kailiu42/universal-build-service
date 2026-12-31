@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -19,11 +20,14 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Streaming, transport::Endpoint};
 use uuid::Uuid;
 
+use crate::checksum::lowercase_hex;
 use crate::wire::{
     AssignJob, BeginUploadRequest, CommitResultRequest, CommitResultStatus, ExecutionClass,
-    Hardware, Heartbeat, Hello, JobFinished, JobOutcome, JobStarted, LeaseRenewed, Ready,
-    SessionRequest, SessionResponse, SlotState, SlotStatus, session_request::Message as Request,
-    session_response::Message as Reply, worker_gateway_client::WorkerGatewayClient,
+    ExecutionDiskClass, ExecutionDiskRange, ExecutionOffer, ExecutionProvider, ExecutionWorkload,
+    Hardware, Heartbeat, Hello, IsolationPolicy, JobFinished, JobOutcome, JobStarted, LeaseRenewed,
+    PackageFormat, Ready, SessionRequest, SessionResponse, SlotState, SlotStatus,
+    session_request::Message as Request, session_response::Message as Reply,
+    worker_gateway_client::WorkerGatewayClient,
 };
 
 use super::xml::Api;
@@ -31,10 +35,25 @@ use super::xml::Api;
 #[path = "upload.rs"]
 mod upload;
 
-// Worker protocol v1: Session and leases, Revision 2, and Authentication and fencing.
+// Worker protocol v1: Session and leases, Revision 4, and Authentication and fencing.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
-const SESSION_REVISION: u32 = 2;
+const SESSION_REVISION: u32 = 4;
 const CAPABILITY_METADATA_KEY: &str = "ubs-capability";
+
+const WIRE_POOL: &str = "qa-drain-protocol";
+const WIRE_ARCH: &str = "x86_64";
+const SHORT_IDENTITY_CASE: &str = "expiry-control";
+const WIRE_CASES: &[&str] = &[
+    "active",
+    "away",
+    "control",
+    "crash",
+    "down",
+    "dropped",
+    SHORT_IDENTITY_CASE,
+    "generation",
+    "immediate",
+];
 
 const RPC: Duration = Duration::from_secs(6);
 const POLL: Duration = Duration::from_millis(300);
@@ -45,6 +64,87 @@ const MAIN_PACKAGE: &str = "protocol-active";
 const NEXT_PACKAGE: &str = "protocol-waiting";
 const GENERATION_PACKAGE: &str = "protocol-generation";
 static SERIAL: Mutex<()> = Mutex::const_new(());
+
+fn wire_offer() -> ExecutionOffer {
+    let mib = 1024 * 1024;
+    ExecutionOffer {
+        arch: WIRE_ARCH.into(),
+        workload: ExecutionWorkload::Package.into(),
+        format: PackageFormat::Rpm.into(),
+        // This is the profile of the synthetic wire participant, which does
+        // not run recipes. It is never used to enroll the native worker.
+        profile_digest: lowercase_hex(&Sha256::digest(b"ubs-qa/worker-drain/kata-rpm/v1")),
+        disk_classes: vec![ExecutionDiskClass {
+            fixed_bytes: 0,
+            dynamic: Some(ExecutionDiskRange {
+                min_bytes: mib,
+                max_bytes: 32 * 1024 * mib,
+                step_bytes: mib,
+            }),
+        }],
+        ..Default::default()
+    }
+}
+
+fn wire_offer_digest() -> String {
+    // Canonical rev4 preimage for this RPM offer, not encoded protobuf bytes.
+    let offer = wire_offer();
+    let range = offer.disk_classes[0]
+        .dynamic
+        .as_ref()
+        .expect("dynamic disk");
+    let mut hash = Sha256::new();
+    hash.update(b"ubs.worker.v1/offer/rev4\0");
+    hash.update((offer.arch.len() as u64).to_be_bytes());
+    hash.update(offer.arch.as_bytes());
+    hash.update(offer.workload.to_be_bytes());
+    hash.update(offer.format.to_be_bytes());
+    hash.update((offer.profile_digest.len() as u64).to_be_bytes());
+    hash.update(offer.profile_digest.as_bytes());
+    hash.update(0u64.to_be_bytes()); // No optional features.
+    hash.update(1u64.to_be_bytes()); // One disk class.
+    hash.update([2]); // Dynamic class.
+    hash.update(range.min_bytes.to_be_bytes());
+    hash.update(range.max_bytes.to_be_bytes());
+    hash.update(range.step_bytes.to_be_bytes());
+    lowercase_hex(&hash.finalize())
+}
+
+#[test]
+#[ignore = "renders pre-deployment enrollment for e2e/worker-drain.sh"]
+fn render_wire_enrollment() -> Result<()> {
+    let private =
+        PathBuf::from(env::var_os("UBS_E2E_WORK").context("UBS_E2E_WORK")?).join("private");
+    let long = std::fs::read_to_string(private.join("wire-subject"))?;
+    let short = std::fs::read_to_string(private.join("lifecycle-subject"))?;
+    let digest = wire_offer_digest();
+    let workers: serde_json::Map<_, _> = WIRE_CASES
+        .iter()
+        .map(|&case| {
+            let subject = if case == SHORT_IDENTITY_CASE {
+                &short
+            } else {
+                &long
+            };
+            (
+                worker_id(case),
+                serde_json::json!({
+                    "subject": subject.trim(),
+                    "pool": WIRE_POOL,
+                    "provider": "kubernetes",
+                    "execution_class": "kata",
+                    "host_arch": WIRE_ARCH,
+                    "offer_digests": [digest],
+                }),
+            )
+        })
+        .collect();
+    std::fs::write(
+        private.join("wire-workers.json"),
+        serde_json::to_vec(&workers)?,
+    )?;
+    Ok(())
+}
 
 fn hook(args: &[&str]) -> Result<Command> {
     let mut command = Command::new("bash");
@@ -238,7 +338,19 @@ impl Worker {
 
     async fn assign(&mut self, id: u64) -> Result<AssignJob> {
         match self.reply().await? {
-            Reply::AssignJob(job) if job.job_id == id => Ok(job),
+            Reply::AssignJob(job) if job.job_id == id => {
+                let selection = job.selection.as_ref().context("missing rev4 selection")?;
+                ensure!(
+                    selection.provider == i32::from(ExecutionProvider::Kubernetes)
+                        && selection.execution_class == i32::from(ExecutionClass::Kata)
+                        && selection.isolation == i32::from(IsolationPolicy::Vm)
+                        && selection.pool == WIRE_POOL
+                        && selection.offer.as_ref() == Some(&wire_offer())
+                        && selection.required_features.is_empty(),
+                    "assignment did not select the enrolled wire offer: {selection:?}"
+                );
+                Ok(job)
+            }
             other => bail!(
                 "{} expected AssignJob for {id}, got {}",
                 self.id,
@@ -553,19 +665,21 @@ impl Lab {
         send.try_send(SessionRequest {
             message: Some(Request::Hello(Hello {
                 worker_id: id.into(),
-                pool: "qa-drain-protocol".into(),
-                hostarch: "x86_64".into(),
-                buildarch: vec!["x86_64".into()],
+                pool: WIRE_POOL.into(),
+                hostarch: WIRE_ARCH.into(),
+                buildarch: vec![WIRE_ARCH.into()],
                 hardware: Some(Hardware {
                     processors: 2,
                     jobs: 2,
                     ..Default::default()
                 }),
-                sandbox: "kvm".into(),
+                sandbox: "kata".into(),
                 worker_version: "1.0.0".into(),
                 protocol_revision: SESSION_REVISION,
                 slots: 2,
-                execution_class: ExecutionClass::Kvm.into(),
+                execution_class: ExecutionClass::Kata.into(),
+                provider: ExecutionProvider::Kubernetes.into(),
+                offers: vec![wire_offer()],
                 ..Default::default()
             })),
         })
@@ -747,12 +861,12 @@ impl Lab {
 }
 
 fn worker_id(case: &str) -> String {
-    format!("qa-drain-{case}-{}", Uuid::new_v4().simple())
+    format!("qa-drain-{case}")
 }
 
 pub(super) async fn prove_token_expiry() -> Result<()> {
     let lab = Lab::open_with_token(&["protocol", "token", "short"]).await?;
-    let mut observer = lab.worker(&lab.b, &worker_id("expiry-control")).await?;
+    let mut observer = lab.worker(&lab.b, &worker_id(SHORT_IDENTITY_CASE)).await?;
     // No Ready, active lease, or concurrent session for this identity: the
     // raw terminal status distinguishes token expiry from a transport close.
     let mut interval = tokio::time::interval(observer.heartbeat_interval);
@@ -863,27 +977,19 @@ async fn active_case(lab: &Lab, project: &str) -> Result<()> {
     .context("expected a building and idle entry for the partially occupied worker")??;
 
     a.ready(0)?;
-    if matches!(env::var("UBS_DRAIN_MODE").as_deref(), Ok("pre-withdrawal")) {
-        // This image predates the hint altogether. Use the ordered renewal
-        // to prove the zero was processed before applying the XML oracle.
+    let generation = a.generation;
+    let session = a.session.clone();
+    let renewed = Cell::new(false);
+    let (finished, stop) = oneshot::channel();
+    let drive = async {
         a.renew(&mut job).await?;
-        observer.building_withdrawn("zero-building", true).await?;
+        renewed.set(true);
+        lab.accepting(&a, false, Some(&job)).await?;
         competing_work(lab, project, &mut a, &mut job).await?;
-    } else {
-        let generation = a.generation;
-        let session = a.session.clone();
-        let renewed = Cell::new(false);
-        let (finished, stop) = oneshot::channel();
-        let drive = async {
-            a.renew(&mut job).await?;
-            renewed.set(true);
-            lab.accepting(&a, false, Some(&job)).await?;
-            competing_work(lab, project, &mut a, &mut job).await?;
-            let _ = finished.send(());
-            Ok(())
-        };
-        tokio::try_join!(observer.watch(generation, &session, &renewed, stop), drive)?;
-    }
+        let _ = finished.send(());
+        Ok(())
+    };
+    tokio::try_join!(observer.watch(generation, &session, &renewed, stop), drive)?;
     lab.commit(&lab.a, &a, &job).await?;
     timeout(RPC, async {
         loop {

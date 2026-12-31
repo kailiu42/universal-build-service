@@ -9,7 +9,9 @@ use super::{
     AccessDenied, CapabilityKeyring, CapabilitySigner, CapabilityToken, IssueError, KeyError,
     MalformedCapability, StorageAccess, VerifyError,
 };
-use crate::worker::v1::{BinaryGrant, CacheGrant, CapabilityClaims, LayerGrant, SourceGrant};
+use crate::worker::v1::{
+    BinaryGrant, CacheGrant, CapabilityClaims, LayerGrant, PesignPhase, SourceGrant,
+};
 
 const KID: &str = "vector";
 const NEXT_KID: &str = "next";
@@ -61,6 +63,7 @@ fn claims() -> CapabilityClaims {
         project_boot_capable: false,
         layers: Vec::new(),
         caches: Vec::new(),
+        pesign_phase: PesignPhase::Unspecified.into(),
     }
 }
 
@@ -105,6 +108,29 @@ fn fixed_vector_is_issued_and_verified() {
         !verified.project_boot_capable(),
         "old tokens omit the grant"
     );
+    assert_eq!(verified.pesign_phase(), None);
+}
+
+#[test]
+fn pesign_grant_distinguishes_phases_and_does_not_follow_from_project_boot() {
+    for (field, expected) in [
+        (PesignPhase::Unspecified.into(), None),
+        (PesignPhase::Source.into(), Some(PesignPhase::Source)),
+        (PesignPhase::Followup.into(), Some(PesignPhase::Followup)),
+        (99, None),
+    ] {
+        let token = signer()
+            .issue(&CapabilityClaims {
+                project_boot_capable: true,
+                pesign_phase: field,
+                ..claims()
+            })
+            .expect("issue capability");
+        let verified = keyring()
+            .verify(token.as_str(), NOW)
+            .expect("verify capability");
+        assert_eq!(verified.pesign_phase(), expected);
+    }
 }
 
 #[test]

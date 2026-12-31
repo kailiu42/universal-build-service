@@ -192,6 +192,29 @@ pub trait WorkerRepository: Sync {
 pub struct PgWorkers;
 
 impl PgWorkers {
+    /// Locks and checks the current session registration for a worker.
+    ///
+    /// Call in a transaction after taking any job lock, and hold it until the
+    /// authorized write commits. New claims require availability; handing
+    /// over an existing lease can pass `false` to preserve drain semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Fenced`] if the registration no longer matches
+    /// or availability is required and the worker is disabled. Propagates
+    /// database errors.
+    pub async fn lock_session_generation(
+        &self,
+        conn: &mut PgConnection,
+        worker_id: &str,
+        generation: i64,
+        require_enabled: bool,
+    ) -> Result<(), BuildError> {
+        super::badhost::lock_generation(conn, worker_id, None, Some(generation), require_enabled)
+            .await?;
+        Ok(())
+    }
+
     /// Records an explicit incarnation and clears prior badhost exclusions if it changed.
     ///
     /// Call only after successful registration in the same transaction, while it
@@ -259,10 +282,11 @@ impl PgWorkers {
     }
 }
 
-/// Assigns a display-cache generation while the worker's registration row is locked.
+/// Advances the session registration generation while the worker row is locked.
 ///
-/// Call only after successful registration in the same transaction. This fence
-/// does not change the durable capabilities timestamp or govern build leases.
+/// Call only after successful registration in the same transaction. This fences
+/// component-cache writes and new claims, without changing the capabilities
+/// timestamp or invalidating existing build leases.
 ///
 /// # Errors
 ///

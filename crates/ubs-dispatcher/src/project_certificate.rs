@@ -17,6 +17,7 @@ use ubs_db::source::projects::{PgProjects, ProjectRepository};
 use ubs_model::types::ProjectName;
 use ubs_model::xml::{self, BuildInfo};
 use ubs_proto::MAX_PROJECT_CERTIFICATE_PEM_BYTES;
+use ubs_proto::worker::v1::PesignPhase;
 use x509_parser::oid_registry::OID_PKCS1_SHA256WITHRSA;
 use x509_parser::public_key::PublicKey;
 use x509_parser::{parse_x509_certificate, pem::parse_x509_pem};
@@ -95,19 +96,22 @@ pub async fn pesign_preflight(db: &Db, project: &ProjectName) -> Result<PesignPr
 
 pub(crate) async fn get(g: &Gateway, a: &Authorized) -> Result<Vec<u8>, Status> {
     let project = a.inputs.prpa.project();
-    let info: BuildInfo = xml::from_str(&a.inputs.buildinfo)
-        .map_err(|_| Status::internal("invalid job buildinfo"))?;
     let followup = pesign::for_attempt(g, a.inputs.job).await?;
-    if followup.is_some() {
-        pesign::require_policy(g, &a.inputs)?;
+    let phase = if followup.is_some() {
+        Some(PesignPhase::Followup)
+    } else if a.capability.pesign_phase().is_some() {
+        Some(PesignPhase::Source)
+    } else if a.pesign_allowed(g) {
+        let info: BuildInfo = xml::from_str(&a.inputs.buildinfo)
+            .map_err(|_| Status::internal("invalid job buildinfo"))?;
+        pesign::original_rpm(&info).then_some(PesignPhase::Source)
+    } else {
+        None
+    };
+    if let Some(phase) = phase {
+        a.require_pesign(g, phase)?;
     }
-    let bound = followup.is_some()
-        || (g
-            .0
-            .settings
-            .pesign
-            .allows(project.as_str(), a.inputs.package_name.as_str())
-            && pesign::original_rpm(&info));
+    let bound = phase.is_some();
 
     let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
     let key = if let Some(followup) = &followup {

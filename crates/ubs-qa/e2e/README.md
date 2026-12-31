@@ -139,8 +139,27 @@ bash crates/ubs-qa/e2e/worker-drain.sh
 Use `current-wire` or `current-process` to isolate one half of a failed run
 in its own fresh cluster; neither replaces the default matrix.
 
-The default live run drives the two dispatcher replicas with an independent
-wire client **before** starting the native KVM worker. The wire cases can control
+For `current` and `current-process`, expose `/dev/kvm` and `/dev/vhost-vsock`
+to the kind node. Reserve at least 48 GiB for the worker's build workspace
+plus its cache and cluster storage. Set `UBS_E2E_KVM_BOOT_RPM` to an absolute
+path to a reviewed `kernel-obs-build-*.x86_64.rpm` with a working kernel
+and initrd, and `UBS_E2E_KVM_BOOT_SHA256` to its pinned lowercase SHA-256.
+The base import verifies and publishes that RPM; the KVM projects inherit
+it through `VMinstall` so the scheduler can freeze the boot input. A reused
+`UBS_DRAIN_BASE_ARCHIVE` must include the same pinned RPM for these modes.
+`current-wire` needs neither KVM devices nor a boot RPM.
+
+The run enrolls each wire fixture ID with its exact disposable Keycloak
+subject, pool and revision 4 offer fingerprint. The independent client uses
+a synthetic Kubernetes/Kata RPM offer scoped to `qa-drain-protocol`; it
+does not run recipes. The real worker qualifies its KVM offer before the
+gateway is deployed, and the launcher enrolls its measured fingerprint for
+the separate `qa-drain-build` pool. Its gateway hostname stays unrouted
+until the wire probes and their cleanup finish. The report contains the
+measured offer but not the enrollment subjects or token material.
+
+The default live run drives the two dispatcher replicas with the independent
+wire client **before** the native KVM worker can register. The wire cases can control
 what the server observes: `Ready(0)` followed by a confirmed renewal, immediate
 disconnect, a final withdrawal frame never sent, and a replica loss that
 leaves heartbeat expiry to Valkey. The generation cases distinguish stale
@@ -177,24 +196,27 @@ worker container's previous state. A failed setup, port-forward, fixture
 import, or build is not evidence that a regression was reproduced. Do not
 share kubeconfig, credentials, tokens, raw Secret output, or unreviewed logs.
 
-To compare the fixes with their respective shipped predecessors, run each
-command in sequence (each creates and removes its own cluster and database):
+Revision 4 is an atomic cutover; this launcher never mixes current and
+historical WorkerGateway artifacts. To reproduce a historical comparison, first
+check out an explicitly pinned legacy revision that contains the original
+pre-cutover drain launcher and its matching wire client. Run the legacy
+commands **from that checkout**, not from this one; they require access to
+the original predecessor commits. Each run needs a fresh cluster and database.
 
 ```sh
 bash crates/ubs-qa/e2e/worker-drain.sh pre-withdrawal  # before the first commit of PR #590
 bash crates/ubs-qa/e2e/worker-drain.sh pre-disconnect  # before the second commit of PR #590
 bash crates/ubs-qa/e2e/worker-drain.sh pre-exit        # parent of PR #585
-bash crates/ubs-qa/e2e/worker-drain.sh                 # current
 ```
 
-The predecessor commands intentionally run the *same assertions* and should
-return nonzero **at the tested contract**, not at setup. For pre-withdrawal,
+The legacy predecessor commands should return nonzero **at the tested
+contract**, not at setup or revision negotiation. For pre-withdrawal,
 look for idle after the ordered `Ready(0)`/renewal fence while the existing
 attempt is still building. For pre-disconnect, look for idle persisting after
 the stream has closed, before the last heartbeat expires. For pre-exit, look
 for a successful final report followed by the bounded wait expiring without a
-clean drain exit. The current run must pass all three, and the ordinary XML
-replay must catch a transient idle on a later heartbeat. Record the revision,
+clean drain exit. The revision 4 run tests the fixed behavior, and the
+ordinary XML replay must catch a transient idle on a later heartbeat. Record the revision,
 exact command, first assertion failure, and corresponding current evidence.
 
 #### Post-merge single-worker Staging check

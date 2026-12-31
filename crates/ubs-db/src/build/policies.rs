@@ -148,6 +148,33 @@ pub async fn read(
     Ok((project, package))
 }
 
+/// Returns one requested label still referenced by a live resource policy.
+///
+/// # Errors
+/// Returns a database error if the policy inventory cannot be read.
+pub async fn capability_in_use(
+    conn: &mut PgConnection,
+    labels: &[&str],
+) -> Result<Option<String>, BuildError> {
+    Ok(sqlx::query_scalar(
+        "SELECT label.name
+         FROM resource_policies AS policy
+         JOIN projects AS project ON project.id = policy.project_id
+         CROSS JOIN LATERAL unnest(policy.capabilities) AS label(name)
+         WHERE policy.capabilities && $1::text[]
+           AND label.name = ANY($1::text[])
+           AND project.deleted_at IS NULL
+           AND (policy.package_id IS NULL OR EXISTS (
+             SELECT FROM packages AS package
+             WHERE package.id = policy.package_id AND package.deleted_at IS NULL
+           ))
+         LIMIT 1",
+    )
+    .bind(labels)
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// Replaces a policy override, requiring all selected capabilities to be registered.
 ///
 /// # Errors

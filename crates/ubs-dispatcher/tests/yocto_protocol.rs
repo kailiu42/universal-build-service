@@ -29,14 +29,18 @@ use ubs_db::yocto::{domains, projects};
 use ubs_dispatcher::Clock;
 use ubs_dispatcher::capability::test_keys;
 use ubs_dispatcher::testing::{
-    FakeWorker, WORKER_BEARER, hello, lane_hooks, rpc_request, settings,
+    FakeWorker, WORKER_BEARER, hello, lane_hooks, offer, rpc_request, set_provider, settings,
 };
-use ubs_model::types::{IsolationPolicy, JobId, Prpa, RepoName, ResourcePolicy, SizingMode};
+use ubs_model::types::{
+    ExecutionProvider, IsolationPolicy, JobId, OfferedWorkload, PackageFormat, Prpa, RepoName,
+    ResourcePolicy, SizingMode, YoctoExecutor, YoctoTaskSchema,
+};
 use ubs_model::yocto::{
     YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef,
-    YoctoPackageKind, YoctoPlanUnit, YoctoRole, YoctoSchemaVersion,
+    YoctoPackageKind, YoctoPlanUnit, YoctoRelease, YoctoRole, YoctoSchemaVersion,
 };
 use ubs_proto::capability::{StorageAccess, VerifiedCapability};
+use ubs_proto::execution::encode_offer;
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message as Reply;
 use ubs_proto::worker::v1::{
@@ -44,10 +48,8 @@ use ubs_proto::worker::v1::{
     ExecutionClass, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress, JobStarted, Ready,
     ResourceTelemetry, ResourceVector, YoctoBuildOutput,
 };
-use ubs_proto::yocto::{validate_task, validate_task_for_session};
-use ubs_proto::{
-    MAX_MESSAGE_BYTES, RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION,
-};
+use ubs_proto::yocto::validate_task_payload;
+use ubs_proto::{MAX_MESSAGE_BYTES, WORKER_PROTOCOL_REVISION};
 
 const FREE: ResourceVector = ResourceVector {
     cpu_millis: 16_000,
@@ -318,13 +320,34 @@ impl Composition {
 }
 
 fn yocto_worker(id: &str, class: ExecutionClass) -> Hello {
-    Hello {
-        execution_class: class.into(),
-        protocol_revision: YOCTO_PROTOCOL_REVISION,
-        capabilities: vec![YOCTO_CAPABILITY.into()],
-        capacity: Some(FREE),
-        ..hello(id, 1)
-    }
+    let mut profile = hello(id, 1);
+    let provider = if class == ExecutionClass::Kvm {
+        ExecutionProvider::Kvm
+    } else {
+        ExecutionProvider::Kubernetes
+    };
+    set_provider(&mut profile, provider, class);
+    profile.offers = vec![yocto_offer(
+        A,
+        vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
+    )];
+    profile.capacity = Some(FREE);
+    profile
+}
+
+fn yocto_offer(
+    digest: &str,
+    task_schemas: Vec<YoctoTaskSchema>,
+) -> ubs_proto::worker::v1::ExecutionOffer {
+    let mut offer = offer("x86_64", PackageFormat::Rpm, false);
+    offer.workload = OfferedWorkload::Yocto {
+        executor: YoctoExecutor {
+            release: YoctoRelease::Scarthgap,
+            manifest_digest: digest.parse().expect("fixture executor digest"),
+        },
+        task_schemas,
+    };
+    encode_offer(&offer)
 }
 
 async fn ready(worker: &FakeWorker) -> anyhow::Result<()> {
@@ -373,7 +396,7 @@ async fn enable_enforce(fixture: &Fixture) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn typed_lane_enforces_negotiation_pool_capabilities_and_isolation() -> anyhow::Result<()> {
+async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
     composition
@@ -405,10 +428,13 @@ async fn typed_lane_enforces_negotiation_pool_capabilities_and_isolation() -> an
     for (index, replica) in [&shadow, &enforce].into_iter().enumerate() {
         for (case, mut profile) in [
             (
-                "old",
+                "executor",
                 Hello {
-                    protocol_revision: RESOURCE_PROTOCOL_REVISION,
-                    ..yocto_worker("old", ExecutionClass::Kvm)
+                    offers: vec![yocto_offer(
+                        B,
+                        vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
+                    )],
+                    ..yocto_worker("other-executor", ExecutionClass::Kvm)
                 },
             ),
             (
@@ -446,8 +472,8 @@ async fn typed_lane_enforces_negotiation_pool_capabilities_and_isolation() -> an
         }
     }
 
-    let mut ordinary = yocto_worker("ordinary", ExecutionClass::Kvm);
-    ordinary.capabilities = vec!["Yocto".into(), "a-feature".into()];
+    let mut ordinary = hello("ordinary", 1);
+    ordinary.capabilities = vec!["a-feature".into()];
     let (mut ordinary, _) = shadow.connect(WORKER_BEARER, ordinary).await;
     let assignment = assign(&mut ordinary).await;
     assert_eq!(assignment.job_id, package.get().cast_unsigned());
@@ -469,10 +495,9 @@ async fn typed_lane_enforces_negotiation_pool_capabilities_and_isolation() -> an
     );
 
     let mut dedicated = yocto_worker("dedicated", ExecutionClass::Kvm);
-    dedicated.protocol_revision += 1;
     dedicated.capabilities.push("a-feature".into());
     let (mut dedicated, welcome) = enforce.connect(WORKER_BEARER, dedicated).await;
-    assert_eq!(welcome.protocol_revision, YOCTO_PROTOCOL_REVISION);
+    assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
     ready(&dedicated).await?;
     let assignment = assigned(&mut dedicated).await;
     assert_eq!(assignment.job_id, typed.get().cast_unsigned());
@@ -490,32 +515,96 @@ async fn typed_lane_enforces_negotiation_pool_capabilities_and_isolation() -> an
 }
 
 #[tokio::test]
-async fn progress_requires_revision_three_and_the_exact_capability() -> anyhow::Result<()> {
+async fn hello_rejects_old_revisions_and_reserved_routing_labels() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let replica = fixture.replica(None).await;
-    for (index, (revision, capability)) in [
-        (1, None),
-        (RESOURCE_PROTOCOL_REVISION, Some(YOCTO_CAPABILITY)),
-        (YOCTO_PROTOCOL_REVISION, None),
-        (YOCTO_PROTOCOL_REVISION, Some("Yocto")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut profile = yocto_worker(&format!("progress-{index}"), ExecutionClass::Kvm);
+    for revision in 1..WORKER_PROTOCOL_REVISION {
+        let mut profile = yocto_worker("old-revision", ExecutionClass::Kvm);
         profile.protocol_revision = revision;
-        profile.capabilities = capability.into_iter().map(str::to_owned).collect();
-        let (mut worker, welcome) = replica.connect(WORKER_BEARER, profile).await;
-        assert_eq!(welcome.protocol_revision, revision);
-        worker
-            .send(Request::JobProgress(JobProgress::default()))
-            .await?;
-        assert_eq!(
-            timeout(DEADLINE, worker.recv()).await?.unwrap_err().code(),
-            Code::InvalidArgument
-        );
+        let mut worker = FakeWorker::connect(&mut replica.rpc(), WORKER_BEARER, profile).await?;
+        assert!(matches!(
+            reply(&mut worker).await,
+            Reply::UpgradeRequired(_)
+        ));
+    }
+    for label in ["yocto", "native-kvm-rpm-v1", "pesign-followup-v1"] {
+        let mut profile = hello("forged-label", 1);
+        profile.capabilities.push(label.into());
+        let rejection = match FakeWorker::connect(&mut replica.rpc(), WORKER_BEARER, profile).await
+        {
+            Ok(mut worker) => timeout(DEADLINE, worker.recv()).await?.unwrap_err(),
+            Err(status) => status,
+        };
+        assert_eq!(rejection.code(), Code::InvalidArgument);
     }
     drop(replica);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_and_yocto_offers_share_the_same_slot_credit() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let composition = Composition::create(&fixture).await?;
+    let package = fixture.enqueue("shared-credit-rpm").await;
+    let typed = composition.schedule(&fixture, 1).await?[0];
+    enable_enforce(&fixture).await?;
+    let mut config = settings();
+    config.sizing.pools.insert(
+        "fixture".into(),
+        serde_json::from_value(json!({"mode": "enforce", "enforce": ["disk"]}))?,
+    );
+    let replica = fixture.replica_with(fixture.db().clone(), config).await;
+    let mut profile = yocto_worker("mixed-workload", ExecutionClass::Kata);
+    profile
+        .offers
+        .push(encode_offer(&offer("x86_64", PackageFormat::Rpm, false)));
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
+
+    ready(&worker).await?;
+    let first = assigned(&mut worker).await;
+    assert!(
+        timeout(Duration::from_millis(50), worker.recv())
+            .await
+            .is_err(),
+        "simultaneous eligible workloads must not reuse the pending credit"
+    );
+    started(&worker, &first).await?;
+    ready(&worker).await?;
+    assert!(
+        timeout(Duration::from_millis(50), worker.recv())
+            .await
+            .is_err(),
+        "newly advertised credit cannot exceed the occupied slot limit"
+    );
+    let is_yocto = first.yocto_task.is_some();
+    let (first_id, other_id) = if is_yocto {
+        assert_eq!(fixture.location(package).await.job.attempt.get(), 0);
+        (typed, package)
+    } else {
+        assert_eq!(yocto_job(&fixture, typed).await?.job.attempt.get(), 0);
+        (package, typed)
+    };
+    assert_eq!(first.job_id, first_id.get().cast_unsigned());
+    assert_eq!(
+        submit(&replica, &first, diagnostics(&first, JobOutcome::Failed)).await?,
+        CommitResultStatus::Accepted
+    );
+    worker
+        .send(Request::JobFinished(JobFinished {
+            job_id: first.job_id,
+            attempt: first.attempt,
+            outcome: JobOutcome::Failed.into(),
+            committed: true,
+        }))
+        .await?;
+
+    ready(&worker).await?;
+    let second = assigned(&mut worker).await;
+    assert_eq!(second.job_id, other_id.get().cast_unsigned());
+    assert_eq!(second.attempt, 1);
+    assert_ne!(second.yocto_task.is_some(), is_yocto);
+    drop((worker, replica));
     fixture.close().await;
     Ok(())
 }
@@ -529,19 +618,26 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
     let composition = Composition::create(&fixture).await?;
     let typed = composition.schedule(&fixture, 1).await?[0];
     let replica = fixture.replica(Some(cache.clone())).await;
-    let successor = fixture.replica(Some(cache.clone())).await;
     let mut profile = yocto_worker("dedicated", ExecutionClass::Kata);
     profile.hardware.as_mut().unwrap().disk = FREE.disk_bytes;
     let (mut worker, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
     let assignment = assign(&mut worker).await;
     assert_eq!(assignment.job_id, typed.get().cast_unsigned());
     assert!(assignment.buildinfo.is_empty());
-    assert!(
-        assignment.grant.is_none(),
-        "slot-based Kata workers must use local static sizing for runtime overhead"
+    assert_eq!(
+        assignment
+            .grant
+            .as_ref()
+            .unwrap()
+            .charged
+            .as_ref()
+            .unwrap()
+            .disk_bytes,
+        FREE.disk_bytes,
+        "the frozen grant carries the slot's static disk allocation"
     );
     let task = assignment.yocto_task.as_ref().expect("typed assignment");
-    validate_task(task)?;
+    validate_task_payload(task)?;
     assert_eq!(task.units, ["recipe:slot-0"]);
     assert_eq!(task.ignore_sstate, ["recipe-0"]);
     assert_eq!(task.layers[0].storage_url, "https://layers.test/sources");
@@ -611,7 +707,7 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
     )?;
 
     profile.resume = vec![resume(&assignment)];
-    let (mut worker2, _) = successor.connect(WORKER_BEARER, profile).await;
+    let (mut worker2, _) = replica.connect(WORKER_BEARER, profile).await;
     let Reply::LeaseRenewed(handed) = reply(&mut worker2).await else {
         panic!("handover must renew without resending the assignment");
     };
@@ -635,7 +731,7 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
         json!({"hits": 4, "queries": 7})
     );
     assert_eq!(
-        submit(&successor, &assignment, failed_result(&assignment))
+        submit(&replica, &assignment, failed_result(&assignment))
             .await
             .unwrap_err()
             .code(),
@@ -674,7 +770,7 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
         read_progress(cache, &current).await?.unwrap()["sequence"],
         1
     );
-    drop((worker, worker2, replica, successor));
+    drop((worker, worker2, replica));
     redis.close().await;
     fixture.close().await;
     Ok(())
@@ -848,6 +944,16 @@ async fn baseline_yocto_worker_gets_the_frozen_check_policy_offer() -> anyhow::R
     let mut settings = settings();
     settings.yocto.domain_concurrency.default = NonZeroU32::new(2).expect("two test slots");
     let replica = fixture.replica_with(fixture.db().clone(), settings).await;
+    let mut v1_only = yocto_worker("schema-v1", ExecutionClass::Kvm);
+    v1_only.offers = vec![yocto_offer(A, vec![YoctoTaskSchema::V1])];
+    let (mut v1_only, _) = replica.connect(WORKER_BEARER, v1_only).await;
+    let first = assign(&mut v1_only).await;
+    assert_eq!(first.job_id, enabled.get().cast_unsigned());
+    let task = first.yocto_task.expect("typed assignment");
+    assert_eq!(task.schema_version, 1);
+    assert!(task.check_disabled_units.is_empty());
+    assert_eq!(yocto_job(&fixture, disabled).await?.job.attempt.get(), 0);
+
     let (mut baseline, _) = replica
         .connect(WORKER_BEARER, yocto_worker("baseline", ExecutionClass::Kvm))
         .await;
@@ -858,16 +964,7 @@ async fn baseline_yocto_worker_gets_the_frozen_check_policy_offer() -> anyhow::R
     assert_eq!(task.schema_version, 2);
     assert_eq!(task.check_disabled_units, ["recipe:slot-0"]);
 
-    let (mut other, _) = replica
-        .connect(WORKER_BEARER, yocto_worker("second", ExecutionClass::Kvm))
-        .await;
-    let offer = assign(&mut other).await;
-    assert_eq!(offer.job_id, enabled.get().cast_unsigned());
-    let task = offer.yocto_task.expect("typed assignment");
-    assert_eq!(task.schema_version, 1);
-    assert!(task.check_disabled_units.is_empty());
-
-    drop((baseline, other, replica));
+    drop((baseline, v1_only, replica));
     fixture.close().await;
     Ok(())
 }
@@ -889,24 +986,23 @@ async fn baseline_yocto_session_resumes_v2_without_changing_the_attempt() -> any
     assert_eq!(task.schema_version, 2);
     assert_eq!(task.check_disabled_units, ["recipe:slot-0"]);
 
-    validate_task_for_session(task, baseline.protocol_revision, |cap| {
-        baseline.capabilities.iter().any(|entry| entry == cap)
-    })?;
+    validate_task_payload(task)?;
     let original = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)?;
 
-    for mut mismatched in [
-        Hello {
-            protocol_revision: RESOURCE_PROTOCOL_REVISION,
-            ..baseline.clone()
-        },
-        Hello {
-            capabilities: Vec::new(),
-            ..baseline.clone()
-        },
-        yocto_worker("dedicated", ExecutionClass::Kata),
+    let other_replica = fixture.replica(None).await;
+    for (destination, mut mismatched) in [
+        (&other_replica, baseline.clone()),
+        (
+            &replica,
+            Hello {
+                offers: vec![yocto_offer(A, vec![YoctoTaskSchema::V1])],
+                ..baseline.clone()
+            },
+        ),
+        (&replica, yocto_worker("dedicated", ExecutionClass::Kata)),
     ] {
         mismatched.resume.push(resume(&assignment));
-        let (mut unsupported, _) = replica.connect(WORKER_BEARER, mismatched).await;
+        let (mut unsupported, _) = destination.connect(WORKER_BEARER, mismatched).await;
         let Reply::CancelJob(cancel) = reply(&mut unsupported).await else {
             panic!("a mismatched session must not resume the attempt");
         };
@@ -932,7 +1028,7 @@ async fn baseline_yocto_session_resumes_v2_without_changing_the_attempt() -> any
         current.lease_id.map(|lease| lease.get()),
         Some(renewed.lease_id)
     );
-    drop((worker, successor, replica));
+    drop((successor, worker, other_replica, replica));
     fixture.close().await;
     Ok(())
 }

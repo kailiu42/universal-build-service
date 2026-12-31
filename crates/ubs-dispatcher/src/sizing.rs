@@ -12,7 +12,7 @@ use tokio::{
     sync::Mutex,
     time::{self, Instant, MissedTickBehavior},
 };
-use ubs_config::components::{SizingDimension, SizingSettings};
+use ubs_config::components::{FixedPackageResources, SizingDimension, SizingSettings};
 use ubs_db::build::{
     BuildError,
     jobs::{BuildJobRepository, PgBuildJobs, PricedCandidate},
@@ -20,7 +20,7 @@ use ubs_db::build::{
     workers::WorkerHello,
 };
 use ubs_model::types::{
-    Arch, EffectivePolicy, ExecutionClass, GrantRecord, ResourceGrant, ResourceProfile,
+    Arch, DiskClass, EffectivePolicy, GrantRecord, OfferedWorkload, ResourceGrant, ResourceProfile,
     ResourceVector, SizingMode,
 };
 use ubs_sizing::{
@@ -164,11 +164,10 @@ impl Sizing {
         })
     }
 
-    pub(crate) fn mode(&self, settings: &SizingSettings, pool: &str, revision: u32) -> SizingMode {
+    pub(crate) fn mode(&self, settings: &SizingSettings, pool: &str) -> SizingMode {
         match settings.mode_for_pool(pool) {
             SizingMode::Enforce
-                if revision >= 2
-                    && enforcement_enabled(settings, pool)
+                if enforcement_enabled(settings, pool)
                     && self
                         .cache
                         .read()
@@ -196,8 +195,8 @@ impl Sizing {
             .map(|(_, workers)| Arc::clone(workers))
     }
 
-    pub(crate) fn snapshot(&self, mode: SizingMode, arch: &Arch, revision: u32) -> Snapshot {
-        if mode == SizingMode::Off && revision != 1 {
+    pub(crate) fn snapshot(&self, mode: SizingMode, arch: &Arch) -> Snapshot {
+        if mode == SizingMode::Off {
             return Snapshot::default();
         }
         let cache = self.cache.read().expect("sizing cache poisoned");
@@ -215,12 +214,49 @@ impl Sizing {
     pub(crate) fn quote<P>(
         &self,
         candidate: &PricedCandidate<P>,
-        worker: &WorkerHello,
+        worker: &matching::SessionProfile,
         mode: SizingMode,
         dimensions: RetryDimensions,
         snapshot: &PageSnapshot<'_>,
     ) -> Option<(GrantRecord, Option<u64>)> {
-        let actual = static_grant(&self.params, worker, candidate.recipe_max_jobs);
+        let fixed = candidate
+            .buildinfo
+            .as_ref()
+            .and(worker.fixed_package_resources);
+        let floor = matching::retry_floor(
+            &candidate.policy,
+            candidate.resource_floor.unwrap_or_default(),
+        );
+        let configured = static_grant(&self.params, worker, candidate.recipe_max_jobs);
+        let available = worker.effective_capacity();
+        let actual = if let Some(shape) = fixed {
+            if !fixed_package_fits(worker, &candidate.policy, mode, floor) {
+                return None;
+            }
+            let disk_mode = if dimensions.disk {
+                mode
+            } else {
+                SizingMode::Off
+            };
+            fixed_static(
+                shape,
+                configured.jobs,
+                worker,
+                self.max_disk(worker, &candidate.policy, disk_mode),
+                &candidate.policy,
+                candidate.retry_jobs_cap,
+            )?
+        } else {
+            let capacity = available
+                .filter(|_| mode == SizingMode::Enforce)
+                .unwrap_or_else(|| static_capacity(worker, configured));
+            bounded_static(
+                configured,
+                capacity,
+                &candidate.policy,
+                candidate.retry_jobs_cap,
+            )?
+        };
         let recipe = candidate.recipe_type.as_deref().unwrap_or("unknown");
         let record = || GrantRecord {
             attempt: 0, // Stamped by the claim transaction.
@@ -230,18 +266,16 @@ impl Sizing {
             shadow: None,
             decision: None,
             recipe_type: recipe.to_owned(),
-            execution_class: matching::execution_class(worker),
+            execution_class: worker.execution.execution_class(),
         };
-        let legacy = worker.protocol_revision == 1;
-        if mode == SizingMode::Off && !legacy {
-            return Some((record(), None));
-        }
-        let advertised = (mode != SizingMode::Off)
-            .then(|| worker.effective_capacity())
-            .flatten();
-        let worker_capacity = advertised.unwrap_or(actual.charged);
+        let capacity = available.unwrap_or(actual.charged);
+        let worker_capacity = fixed.map_or(capacity, |shape| ResourceVector {
+            cpu_millis: shape.cpu_limit_millis,
+            memory_bytes: shape.memory_bytes,
+            disk_bytes: capacity.disk_bytes,
+        });
         let tail = candidate.tail_seconds.unwrap_or(0);
-        let load = snapshot.load(worker_capacity);
+        let load = snapshot.load(capacity);
         let recipe_median = snapshot.medians.and_then(|medians| medians.get(recipe));
         let mut maxjobs = candidate.recipe_max_jobs;
         if candidate.profile.is_none()
@@ -274,25 +308,33 @@ impl Sizing {
             retry_jobs_cap: candidate.retry_jobs_cap,
             fixed_jobs: None,
         };
-        if legacy && !self.legacy_fits(candidate, worker, actual, &input) {
+        if (mode != SizingMode::Enforce || available.is_none())
+            && !self.static_fits(candidate, actual, &input)
+        {
             return None;
         }
         let mut record = record();
         if mode == SizingMode::Off {
             return Some((record, None));
         }
-        let fallback = advertised
+        let fallback = available
             .filter(|_| mode == SizingMode::Enforce)
             .and_then(|capacity| {
-                bounded_static(
-                    actual,
-                    capacity,
-                    &candidate.policy,
-                    candidate.retry_jobs_cap,
-                )
+                if fixed.is_some() {
+                    Some(actual)
+                } else {
+                    bounded_static(
+                        actual,
+                        capacity,
+                        &candidate.policy,
+                        candidate.retry_jobs_cap,
+                    )
+                }
             });
         let partial = fallback
-            .filter(|_| !(dimensions.memory && dimensions.disk && dimensions.jobs))
+            .filter(|_| {
+                !((fixed.is_some() || dimensions.memory) && dimensions.disk && dimensions.jobs)
+            })
             .map(|fallback| {
                 price(
                     PriceInput {
@@ -320,58 +362,71 @@ impl Sizing {
                     &self.params,
                 )
             });
-        let proposed = price(input, &self.params);
+        let proposed = price(input.clone(), &self.params);
+        let proposed_grant = || {
+            let mut grant = proposed.is_dispatchable().then_some(proposed.grant)?;
+            if let Some(shape) = fixed {
+                apply_fixed_shape(&mut grant, shape);
+            }
+            Some(grant)
+        };
         if let Some(fallback) = fallback {
             let applied = match partial {
-                None => proposed,
                 Some(partial) => {
-                    record.shadow = proposed.is_dispatchable().then_some(proposed.grant);
+                    record.shadow = proposed_grant();
                     partial
                 }
+                None => proposed,
             };
             if applied.is_dispatchable() {
-                record.actual = applied.grant;
+                let mut grant = applied.grant;
                 if !dimensions.memory {
-                    record.actual.charged.memory_bytes = fallback.charged.memory_bytes;
+                    grant.charged.memory_bytes = fallback.charged.memory_bytes;
                 }
                 if !dimensions.disk {
-                    record.actual.charged.disk_bytes = fallback.charged.disk_bytes;
+                    grant.charged.disk_bytes = fallback.charged.disk_bytes;
                 }
                 if !dimensions.jobs {
-                    record.actual.charged.cpu_millis = fallback
-                        .charged
-                        .cpu_millis
-                        .min(record.actual.cpu_limit_millis);
+                    grant.charged.cpu_millis =
+                        fallback.charged.cpu_millis.min(grant.cpu_limit_millis);
                 }
-                record.decision = Some(decision(applied));
-            } else {
+                if let Some(shape) = fixed {
+                    apply_fixed_shape(&mut grant, shape);
+                }
+                if fixed.is_none()
+                    || prediction_fits(grant.charged, applied.prediction, &input, floor)
+                {
+                    record.actual = grant;
+                    record.decision = Some(decision(applied, fixed));
+                }
+            }
+            if record.decision.is_none() {
+                if fixed.is_some() && !self.static_fits(candidate, fallback, &input) {
+                    return None;
+                }
                 record.actual = fallback;
             }
         } else {
             record.mode = SizingMode::Shadow;
-            if proposed.is_dispatchable() {
-                record.shadow = Some(proposed.grant);
-                record.decision = Some(decision(proposed));
+            if let Some(grant) = proposed_grant() {
+                record.shadow = Some(grant);
+                record.decision = Some(decision(proposed, fixed));
             }
         }
         let duration_ms = predicted_duration_ms(&record);
         Some((record, duration_ms))
     }
 
-    fn legacy_fits<P>(
+    fn static_fits<P>(
         &self,
         candidate: &PricedCandidate<P>,
-        worker: &WorkerHello,
         actual: ResourceGrant,
         input: &PriceInput<'_>,
     ) -> bool {
-        let capacity = legacy_capacity(worker, actual);
+        let capacity = actual.charged;
         if candidate.resource_floor.is_some_and(|floor| {
             !lease::fits(matching::retry_floor(&candidate.policy, floor), capacity)
-        }) || candidate
-            .retry_jobs_cap
-            .is_some_and(|cap| actual.jobs > cap)
-        {
+        }) {
             return false;
         }
         let (memory, disk) = if input.profile.is_none()
@@ -381,8 +436,7 @@ impl Sizing {
             let baseline = self.params.static_defaults().0;
             (baseline.memory_bytes, baseline.disk_bytes)
         } else {
-            // A legacy worker cannot lower its actual -j in response to an
-            // adaptive cap. Price that fixed -j, then compare before clipping.
+            // Price the applied static parallelism before clipping the estimate.
             let priced = price(
                 PriceInput {
                     policy: &EffectivePolicy::default(),
@@ -408,22 +462,88 @@ impl Sizing {
         memory.max(learned_floor) <= capacity.memory_bytes && disk <= capacity.disk_bytes
     }
 
-    pub(crate) fn legacy_retry_fits(&self, worker: &WorkerHello, floor: ResourceVector) -> bool {
-        lease::fits(
-            floor,
-            legacy_capacity(worker, static_grant(&self.params, worker, None)),
+    pub(crate) fn static_charge(
+        &self,
+        worker: &matching::SessionProfile,
+        policy: &EffectivePolicy,
+        package: bool,
+    ) -> Option<ResourceVector> {
+        let configured = static_grant(&self.params, worker, None);
+        if package && let Some(shape) = worker.fixed_package_resources {
+            if !fixed_package_fits(worker, policy, SizingMode::Off, ResourceVector::default()) {
+                return None;
+            }
+            return fixed_static(
+                shape,
+                configured.jobs,
+                worker,
+                self.max_disk(worker, policy, SizingMode::Off),
+                policy,
+                None,
+            )
+            .map(|grant| grant.charged);
+        }
+        bounded_static(
+            configured,
+            static_capacity(worker, configured),
+            policy,
+            None,
         )
+        .map(|grant| grant.charged)
+    }
+
+    pub(crate) fn max_disk(
+        &self,
+        worker: &matching::SessionProfile,
+        policy: &EffectivePolicy,
+        mode: SizingMode,
+    ) -> u64 {
+        let configured = static_grant(&self.params, worker, None);
+        let static_disk = static_capacity(worker, configured).disk_bytes;
+        let disk = worker.effective_capacity().map_or(static_disk, |capacity| {
+            if mode == SizingMode::Enforce {
+                capacity.disk_bytes
+            } else {
+                capacity.disk_bytes / u64::from(worker.slots.max(1))
+            }
+        });
+        disk.min(policy.cap_disk.unwrap_or(u64::MAX))
     }
 }
 
-fn decision(mut priced: PricedGrant) -> ubs_model::types::SizingDecision {
+fn decision(
+    mut priced: PricedGrant,
+    fixed: Option<FixedPackageResources>,
+) -> ubs_model::types::SizingDecision {
     priced.decision.inputs["prediction"] = json!({
         "jobs": priced.grant.jobs,
         "memory_bytes": priced.prediction.memory_bytes,
         "disk_bytes": priced.prediction.disk_bytes,
         "duration_ms": priced.prediction.duration_ms,
     });
+    if let Some(shape) = fixed {
+        priced.decision.inputs["fixed_package_resources"] = json!({
+            "cpu_request_millis": shape.cpu_request_millis,
+            "cpu_limit_millis": shape.cpu_limit_millis,
+            "memory_bytes": shape.memory_bytes,
+        });
+    }
     priced.decision
+}
+
+fn prediction_fits(
+    capacity: ResourceVector,
+    prediction: ubs_sizing::Prediction,
+    input: &PriceInput<'_>,
+    floor: ResourceVector,
+) -> bool {
+    let learned_floor = input
+        .profile
+        .and_then(|profile| profile.mem_floor)
+        .unwrap_or(0);
+    lease::fits(floor, capacity)
+        && prediction.memory_bytes.max(learned_floor) <= capacity.memory_bytes
+        && prediction.disk_bytes <= capacity.disk_bytes
 }
 
 /// Returns the recorded prediction only if it describes the applied parallelism.
@@ -463,7 +583,7 @@ pub(crate) fn enabled(settings: &SizingSettings) -> bool {
 
 fn static_grant(
     params: &SizingParams,
-    worker: &WorkerHello,
+    worker: &matching::SessionProfile,
     maxjobs: Option<u32>,
 ) -> ResourceGrant {
     let (default, default_jobs) = params.static_defaults();
@@ -474,13 +594,11 @@ fn static_grant(
         .unwrap_or(default_jobs);
     let jobs = jobs.min(maxjobs.unwrap_or(u32::MAX));
     let cpu_limit_millis = u64::from(jobs) * 1_000;
-    // The static podman configuration reports host-wide RAM and disk.
-    let slots = if matching::execution_class(worker) == ExecutionClass::Container
-        && worker.sandbox == "podman"
-    {
-        u64::from(worker.slots.max(1))
-    } else {
+    // KVM reports guest RAM and disk per slot; other providers describe a pool.
+    let slots = if worker.execution.provider() == ubs_model::types::ExecutionProvider::Kvm {
         1
+    } else {
+        u64::from(worker.slots.max(1))
     };
     let per_slot = |advertised: u64, fallback| {
         if advertised == 0 {
@@ -509,19 +627,97 @@ fn static_grant(
     }
 }
 
-fn legacy_capacity(worker: &WorkerHello, actual: ResourceGrant) -> ResourceVector {
+pub(crate) fn fixed_package_fits(
+    worker: &matching::SessionProfile,
+    policy: &EffectivePolicy,
+    mode: SizingMode,
+    floor: ResourceVector,
+) -> bool {
+    let Some(shape) = worker.fixed_package_resources else {
+        return true;
+    };
+    let Some(total) = worker.effective_capacity() else {
+        return false;
+    };
+    let slots = if mode == SizingMode::Enforce {
+        1
+    } else {
+        u64::from(worker.slots.max(1))
+    };
+    // Kubernetes charges the request but must be able to enforce the burst
+    // limit on the host. Policy caps the limit, not just the charge.
+    let memory_ceiling = (total.memory_bytes / slots).min(policy.cap_memory.unwrap_or(u64::MAX));
+    shape.cpu_limit_millis <= total.cpu_millis.min(policy.cap_cpu.unwrap_or(u64::MAX))
+        && (floor.cpu_millis..=total.cpu_millis / slots).contains(&shape.cpu_request_millis)
+        && (floor.memory_bytes..=memory_ceiling).contains(&shape.memory_bytes)
+}
+
+fn apply_fixed_shape(grant: &mut ResourceGrant, shape: FixedPackageResources) {
+    grant.cpu_limit_millis = shape.cpu_limit_millis;
+    grant.charged.cpu_millis = shape.cpu_request_millis;
+    grant.charged.memory_bytes = shape.memory_bytes;
+}
+
+fn fixed_static(
+    shape: FixedPackageResources,
+    static_jobs: u32,
+    worker: &matching::SessionProfile,
+    disk_ceiling: u64,
+    policy: &EffectivePolicy,
+    retry_jobs_cap: Option<u32>,
+) -> Option<ResourceGrant> {
+    let cpu_jobs = u32::try_from((shape.cpu_limit_millis / 1_000).max(1)).unwrap_or(u32::MAX);
+    let jobs = static_jobs
+        .min(cpu_jobs)
+        .min(policy.max_jobs.unwrap_or(u32::MAX))
+        .min(retry_jobs_cap.unwrap_or(u32::MAX));
+    if jobs == 0 {
+        return None;
+    }
+    // Static sizing spends the largest certified disk class within the
+    // static ceiling. The final matcher still checks the selected offer.
+    let disk_bytes = worker
+        .execution
+        .offers()
+        .iter()
+        .filter(|offer| matches!(&offer.workload, OfferedWorkload::Package { .. }))
+        .flat_map(|offer| &offer.disk_classes)
+        .filter_map(|class| match *class {
+            DiskClass::Fixed { bytes } => (bytes <= disk_ceiling).then_some(bytes),
+            DiskClass::Dynamic {
+                min_bytes,
+                max_bytes,
+                step_bytes,
+            } => {
+                let steps = disk_ceiling.min(max_bytes).checked_sub(min_bytes)? / step_bytes;
+                Some(min_bytes + steps * step_bytes)
+            }
+        })
+        .max()?;
+    Some(ResourceGrant {
+        jobs,
+        cpu_limit_millis: shape.cpu_limit_millis,
+        charged: ResourceVector {
+            cpu_millis: shape.cpu_request_millis,
+            memory_bytes: shape.memory_bytes,
+            disk_bytes,
+        },
+    })
+}
+
+fn static_capacity(worker: &matching::SessionProfile, actual: ResourceGrant) -> ResourceVector {
     let mut capacity = actual.charged;
-    if let Some(hw) = &worker.hardware {
-        let slots = if worker.sandbox == "podman" {
-            u64::from(worker.slots.max(1))
-        } else {
-            1
-        };
-        if hw.processors > 0 {
-            capacity.cpu_millis = capacity
-                .cpu_millis
-                .min(u64::from(hw.processors) * 1_000 / slots);
-        }
+    let slots = u64::from(worker.slots.max(1));
+    if let Some(total) = worker.effective_capacity() {
+        capacity.cpu_millis = capacity.cpu_millis.min(total.cpu_millis / slots);
+        capacity.memory_bytes = capacity.memory_bytes.min(total.memory_bytes / slots);
+        capacity.disk_bytes = capacity.disk_bytes.min(total.disk_bytes / slots);
+    } else if let Some(hw) = &worker.hardware
+        && hw.processors > 0
+    {
+        capacity.cpu_millis = capacity
+            .cpu_millis
+            .min(u64::from(hw.processors) * 1_000 / slots);
     }
     capacity
 }
@@ -746,6 +942,9 @@ fn add_resources(total: &mut ResourceVector, resources: ResourceVector) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ubs_model::types::{
+        ExecutionCapabilities, ExecutionClass, ExecutionOffer, ExecutionProvider, PackageFormat,
+    };
 
     fn worker(id: &str, arches: &[&Arch], capacity: Option<ResourceVector>) -> WorkerHello {
         WorkerHello {
@@ -772,6 +971,101 @@ mod tests {
             memory_bytes: units << 30,
             disk_bytes: units << 30,
         }
+    }
+
+    #[test]
+    fn certified_pod_charges_cpu_request_without_clipping_limit_or_memory() -> anyhow::Result<()> {
+        let arch: Arch = "x86_64".parse()?;
+        let shape: FixedPackageResources = serde_json::from_value(json!({
+            "cpu_request_millis": 500,
+            "cpu_limit_millis": 1000,
+            "memory_bytes": 8_u64 << 30,
+        }))?;
+        let offer = ExecutionOffer {
+            arch: arch.clone(),
+            workload: OfferedWorkload::Package {
+                format: PackageFormat::Rpm,
+            },
+            profile_digest: "a".repeat(64).parse()?,
+            features: Vec::new(),
+            disk_classes: vec![
+                DiskClass::Fixed {
+                    bytes: 20_u64 << 30,
+                },
+                DiskClass::Fixed {
+                    bytes: 40_u64 << 30,
+                },
+            ],
+        };
+        let sizing = Sizing::new(&mut SizingSettings::default())?;
+        for class in [ExecutionClass::Container, ExecutionClass::Kata] {
+            let mut hello = worker(
+                "certified",
+                &[&arch],
+                Some(ResourceVector {
+                    cpu_millis: 1000,
+                    memory_bytes: 16_u64 << 30,
+                    disk_bytes: 48_u64 << 30,
+                }),
+            );
+            hello.slots = 2;
+            let profile = matching::SessionProfile {
+                worker: hello,
+                execution: ExecutionCapabilities::new(
+                    ExecutionProvider::Kubernetes,
+                    class,
+                    arch.clone(),
+                    vec![arch.clone()],
+                    vec![offer.clone()],
+                )?,
+                fixed_package_resources: Some(shape),
+            };
+            let policy = EffectivePolicy::default();
+            let static_charge = sizing
+                .static_charge(&profile, &policy, true)
+                .context("static Pod fits")?;
+            assert_eq!(
+                static_charge,
+                ResourceVector {
+                    cpu_millis: 500,
+                    memory_bytes: 8_u64 << 30,
+                    disk_bytes: 20_u64 << 30
+                },
+                "static disk rounds down to a certified class, not to an unlaunchable per-slot quota",
+            );
+            let disk_ceiling = sizing.max_disk(&profile, &policy, SizingMode::Enforce);
+            let grant = fixed_static(shape, 4, &profile, disk_ceiling, &policy, Some(1))
+                .context("enforced fallback Pod fits")?;
+            assert_eq!(grant.jobs, 1);
+            assert_eq!(grant.cpu_limit_millis, 1000);
+            assert_eq!(
+                grant.charged,
+                ResourceVector {
+                    disk_bytes: 40_u64 << 30,
+                    ..static_charge
+                },
+            );
+            let tighter = EffectivePolicy {
+                cap_cpu: Some(750),
+                ..EffectivePolicy::default()
+            };
+            for mode in [SizingMode::Off, SizingMode::Shadow, SizingMode::Enforce] {
+                assert!(fixed_package_fits(
+                    &profile,
+                    &policy,
+                    mode,
+                    ResourceVector::default()
+                ));
+                assert!(!fixed_package_fits(
+                    &profile,
+                    &tighter,
+                    mode,
+                    ResourceVector::default()
+                ));
+                assert!(!fixed_package_fits(&profile, &policy, mode, resources(1)));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -830,7 +1124,7 @@ mod tests {
         let sizing = Sizing::new(&mut SizingSettings::default())?;
         let load = || {
             sizing
-                .snapshot(SizingMode::Enforce, &x86, 2)
+                .snapshot(SizingMode::Enforce, &x86)
                 .for_page(&[], &sizing.params)
                 .load(capacity)
         };

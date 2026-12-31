@@ -12,14 +12,13 @@ use tokio::{
 };
 use tonic::{Code, Request, Response, Status};
 use ubs_proto::{
-    RESOURCE_PROTOCOL_REVISION, YOCTO_PROTOCOL_REVISION,
     capability::CapabilityToken,
     worker::v1::{
         AssignJob, CancelMode, JobFinished, JobOutcome, JobProgress, ResourceGrant, YoctoTask,
     },
 };
 
-use crate::{Runtime, executor::pesign::Mode, gateway};
+use crate::{Runtime, gateway};
 
 pub(crate) const OWNER: &str = ".ubs-slot";
 
@@ -115,8 +114,7 @@ impl Progress {
         let Some(lease) = *self.lease.borrow() else {
             return;
         };
-        if lease.revision < YOCTO_PROTOCOL_REVISION
-            || Instant::now() >= lease.deadline
+        if Instant::now() >= lease.deadline
             || *self.cancel.borrow() != CancelMode::Unspecified
             || completed > total
             || !self.units.iter().any(|assigned| assigned == unit)
@@ -154,7 +152,6 @@ pub(super) type ProgressFixture = (
 pub(super) fn test_progress(units: &[String]) -> ProgressFixture {
     let (lease, lease_rx) = watch::channel(Some(LeaseConnection {
         id: 1,
-        revision: YOCTO_PROTOCOL_REVISION,
         deadline: Instant::now() + Duration::from_secs(600),
     }));
     let (cancel, cancel_rx) = watch::channel(CancelMode::Unspecified);
@@ -211,25 +208,13 @@ impl Handle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LeaseConnection {
     pub id: u64,
-    pub revision: u32,
     pub deadline: Instant,
 }
 
-impl LeaseConnection {
-    pub(crate) fn check_mode(self, mode: Mode) -> Result<(), Failure> {
-        if mode.is_followup() && self.revision < RESOURCE_PROTOCOL_REVISION {
-            Err(Failure::Fenced)
-        } else {
-            Ok(())
-        }
-    }
-}
-
 pub(crate) struct Launch {
-    pub(super) revision: u32,
     pub(super) deadline: Instant,
     pub(super) pesign_admitted: bool,
-    pub(super) yocto: Option<(Arc<YoctoTask>, crate::yocto::Session)>,
+    pub(super) yocto: Option<Arc<YoctoTask>>,
 }
 
 pub(super) fn spawn(
@@ -292,7 +277,6 @@ fn start(
             token,
             Some(LeaseConnection {
                 id: assign.lease_id,
-                revision: launch.revision,
                 deadline: launch.deadline,
             }),
             launch.pesign_admitted,
@@ -345,7 +329,7 @@ fn start(
             );
             runner::Disposition::Quarantined
         })
-    } else if let Some((task, session)) = yocto {
+    } else if let Some(task) = yocto {
         tokio::spawn(async move {
             let progress = updates.map(|updates| Progress {
                 slot,
@@ -356,8 +340,7 @@ fn start(
                 cancel: job.cancel.clone(),
                 updates,
             });
-            job.run_yocto(&task, session, control, notifications, progress)
-                .await
+            job.run_yocto(&task, control, notifications, progress).await
         })
     } else {
         tokio::spawn(async move { job.run(assign.buildinfo, control, notifications).await })
@@ -469,7 +452,6 @@ impl Job {
             .slot_root(slot);
         let (_, lease) = watch::channel(Some(LeaseConnection {
             id: assign.lease_id,
-            revision: 0,
             deadline: Instant::now() + Duration::from_secs(60),
         }));
         let (cancel, cancellation) = watch::channel(CancelMode::Unspecified);
@@ -511,7 +493,7 @@ impl Job {
                 if Instant::now() >= connection.deadline {
                     return Err(Failure::Fenced);
                 }
-                connection.check_mode(Mode::Followup)
+                Ok(())
             }
         }
     }
@@ -644,21 +626,5 @@ impl Job {
         .map_err(|_| Failure::Fenced)?
         .map(|_| ())
         .map_err(|_| Failure::Fenced)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_renewal_only_fences_pesign_rpc_requests() {
-        let renewed = LeaseConnection {
-            id: 11,
-            revision: RESOURCE_PROTOCOL_REVISION - 1,
-            deadline: Instant::now() + Duration::from_secs(60),
-        };
-        assert_eq!(renewed.check_mode(Mode::Followup), Err(Failure::Fenced));
-        assert_eq!(renewed.check_mode(Mode::Normal), Ok(()));
     }
 }

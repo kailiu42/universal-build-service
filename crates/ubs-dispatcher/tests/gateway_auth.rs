@@ -2,12 +2,13 @@
 
 mod common;
 
-use common::{Fixture, assign, failed_result};
+use common::{DEADLINE, Fixture, assign, failed_result};
+use tokio::time::timeout;
 use tonic::Code;
 use ubs_dispatcher::testing::{
     FakeWorker, OTHER_WORKER_BEARER, ROLELESS_BEARER, WORKER_BEARER, hello, rpc_request,
 };
-use ubs_proto::worker::v1::{BeginUploadRequest, SessionRequest};
+use ubs_proto::worker::v1::{BeginUploadRequest, ExecutionClass, SessionRequest};
 
 #[tokio::test]
 async fn authenticates_worker_sessions_and_authorizes_each_capability_use() {
@@ -96,5 +97,26 @@ async fn authenticates_worker_sessions_and_authorizes_each_capability_use() {
     }
 
     drop((worker, client, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn authentication_does_not_authorize_an_inconsistent_execution_claim() {
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    let mut inconsistent = hello("inconsistent", 1);
+    // Userns Kubernetes cannot turn itself into native KVM by declaring its class.
+    inconsistent.execution_class = ExecutionClass::Kvm.into();
+    let rejected = timeout(DEADLINE, async {
+        let mut worker =
+            FakeWorker::connect(&mut replica.rpc(), WORKER_BEARER, inconsistent).await?;
+        worker.recv().await
+    })
+    .await
+    .expect("gateway answers an invalid Hello promptly")
+    .expect_err("invalid execution claims are rejected before Welcome");
+    assert_eq!(rejected.code(), Code::InvalidArgument);
+
+    drop(replica);
     fixture.close().await;
 }

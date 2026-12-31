@@ -371,6 +371,62 @@ fn dispatcher_rejects_removed_secure_sandboxes_in_environment() {
 }
 
 #[test]
+fn dispatcher_validates_fixed_kubernetes_package_resources() {
+    let yaml = |provider: &str, class: &str, request: u64, limit: u64, memory: u64| {
+        let digest = "a".repeat(64);
+        format!(
+            "{DATABASE}{REDIS}{OIDC}{DISPATCHER}  workers:
+    node:
+      subject: node
+      pool: certified
+      provider: {provider}
+      execution_class: {class}
+      host_arch: x86_64
+      offer_digests: ['{digest}']
+      fixed_package_resources:
+        cpu_request_millis: {request}
+        cpu_limit_millis: {limit}
+        memory_bytes: {memory}
+"
+        )
+    };
+    for class in ["container", "kata"] {
+        let (_file, mut options) = write_config(&yaml("kubernetes", class, 500, 1000, 1 << 33));
+        options.env = EnvSource::Vars(vec![dispatcher_signing_key_env()]);
+        let config = load::<DispatcherConfig>(&options).expect("certified native Pod enrollment");
+        let shape = config.dispatcher.workers["node"]
+            .fixed_package_resources
+            .expect("exact Pod shape");
+        assert_eq!(
+            (shape.cpu_request_millis, shape.cpu_limit_millis),
+            (500, 1000)
+        );
+    }
+    for (provider, class, request, limit, memory) in [
+        ("kvm", "kvm", 500, 1000, 1 << 33),
+        ("kubernetes", "kvm", 500, 1000, 1 << 33),
+        ("kubernetes", "container", 0, 1000, 1 << 33),
+        ("kubernetes", "kata", 1000, 500, 1 << 33),
+        ("kubernetes", "kata", 500, u64::MAX, 1 << 33),
+    ] {
+        assert_failure(
+            check_yaml(
+                Component::Dispatcher,
+                &yaml(provider, class, request, limit, memory),
+            ),
+            "dispatcher.workers.node.fixed_package_resources",
+        );
+    }
+    assert_failure(
+        check_yaml(
+            Component::Dispatcher,
+            &yaml("kubernetes", "container", 500, 1000, 0),
+        ),
+        "dispatcher.workers.node.fixed_package_resources.memory_bytes",
+    );
+}
+
+#[test]
 fn dispatcher_sizing_loads_pool_overrides_without_enforcing_unlisted_pools() {
     let sizing = "
   sizing:

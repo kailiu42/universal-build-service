@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use ubs_db::build::jobs::JobLease;
 use ubs_db::redis::{Redis, RedisOp, best_effort};
+use ubs_model::types::ExecutionCapabilities;
 use uuid::Uuid;
 
 /// Per-assignment liveness as last reported by a worker session.
@@ -30,6 +31,10 @@ pub struct Readiness<'a> {
 }
 
 impl HeartbeatDocument {
+    pub(crate) fn generation(&self) -> Option<i64> {
+        self.generation
+    }
+
     /// Captures last-seen timestamps in Unix seconds for the supplied lease generations.
     #[must_use]
     pub fn new(readiness: Readiness<'_>, assignments: &[(JobLease, i64)]) -> Self {
@@ -75,6 +80,40 @@ pub(crate) async fn record_readiness(
             .put_cache("worker-availability", 1, &key, &value, ttl)
             .await,
     );
+}
+
+const OFFER_CACHE: &str = "worker-execution-offers";
+
+/// Mirror an immutable session declaration solely for wait diagnostics.
+/// An empty value invalidates a finished generation without touching its
+/// heartbeat, which the lease reaper still uses.
+pub(crate) async fn record_execution_offers(
+    redis: Option<&Redis>,
+    worker: &str,
+    generation: i64,
+    encoded: &[u8],
+    ttl: Duration,
+) {
+    let Some(redis) = redis else { return };
+    let key = format!("{worker}:{generation}");
+    let _ = best_effort(
+        RedisOp::PutCache,
+        redis.put_cache(OFFER_CACHE, 1, &key, encoded, ttl).await,
+    );
+}
+
+/// Read a diagnostic mirror for the exact generation from a live heartbeat.
+pub(crate) async fn execution_offers(
+    redis: Option<&Redis>,
+    worker: &str,
+    generation: i64,
+) -> Option<ExecutionCapabilities> {
+    let key = format!("{worker}:{generation}");
+    let encoded = best_effort(
+        RedisOp::GetCache,
+        redis?.get_cache(OFFER_CACHE, 1, &key).await,
+    )??;
+    serde_json::from_slice(&encoded).ok()
 }
 
 fn assignment_key(lease: JobLease) -> String {
@@ -172,5 +211,35 @@ impl Liveness for RedisLiveness {
                 }
             },
         }
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    use ubs_db::testing::TestRedis;
+    use ubs_proto::execution::decode_capabilities;
+
+    use crate::testing::hello;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn finishing_one_generation_does_not_revoke_its_successors_offers() -> anyhow::Result<()>
+    {
+        let test = TestRedis::start().await;
+        let redis = Some(test.redis());
+        let id = "diagnostic-worker";
+        let ttl = Duration::from_secs(10);
+        let offers = decode_capabilities(&hello(id, 1))?;
+        let encoded = serde_json::to_vec(&offers)?;
+
+        record_execution_offers(redis, id, 1, &encoded, ttl).await;
+        record_execution_offers(redis, id, 2, &encoded, ttl).await;
+        record_execution_offers(redis, id, 1, &[], ttl).await;
+
+        assert!(execution_offers(redis, id, 1).await.is_none());
+        assert_eq!(execution_offers(redis, id, 2).await, Some(offers));
+        test.close().await;
+        Ok(())
     }
 }

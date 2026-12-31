@@ -4,8 +4,9 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Fixture, assign, heartbeat, reply, resume};
+use common::{Fixture, assign, commit, heartbeat, reply, resume};
 use tokio::time::timeout;
+use tonic::Code;
 use ubs_db::build::jobs::CancelMode;
 use ubs_dispatcher::testing::{FakeWorker, WORKER_BEARER, hello, suppress_cancel_hints};
 use ubs_proto::worker::v1::session_response::Message;
@@ -38,8 +39,12 @@ async fn postgres_routes_cancellations_and_a_lost_hint_is_recovered_on_heartbeat
     );
     let mut returning = hello("notified", 1);
     returning.resume.push(resume(&assigned));
-    let (mut successor, _) = b.connect(WORKER_BEARER, returning).await;
+    let (mut successor, _) = a.connect(WORKER_BEARER, returning).await;
     expect_cancel(&mut successor, &assigned, WireCancel::Discard).await;
+    let rejected = commit(&b, &assigned)
+        .await
+        .expect_err("a discarded attempt must not publish a result on either replica");
+    assert_eq!(rejected.code(), Code::FailedPrecondition);
 
     suppress_cancel_hints(&b.gateway);
     fixture.enqueue("blind").await;

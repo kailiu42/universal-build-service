@@ -8,8 +8,8 @@ mod tests;
 mod verification;
 
 pub(crate) use policy::{
-    JobLane, PackageRoute, RouteError, execution_class, has_retry_capacity, retry_floor,
-    supports_package_candidate, wait_reason, yocto_wait_reason,
+    JobLane, PackageRoute, RouteError, admit_yocto, admit_yocto_spec, has_retry_capacity,
+    registered_policy_prefilter, retry_floor, supports_package_candidate, wait_reason,
+    yocto_wait_reason,
 };
-pub use profile::profile;
-pub(crate) use profile::supports_yocto;
+pub(crate) use profile::{SessionProfile, session_profile};

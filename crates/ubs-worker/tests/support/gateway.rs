@@ -2,13 +2,17 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
+use ubs_model::types::{ExecutionFeature, IsolationPolicy, OfferedWorkload, PackageFormat};
+use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::capability::CAPABILITY_METADATA_KEY;
+use ubs_proto::execution::{Selection, decode_capabilities};
 use ubs_proto::worker::v1::project_certificate_server::{
     ProjectCertificate, ProjectCertificateServer,
 };
@@ -48,17 +52,44 @@ impl Session {
     }
 
     pub(crate) async fn welcome(&self) {
-        self.welcome_revision(1).await;
-    }
-
-    pub(crate) async fn welcome_revision(&self, revision: u32) {
-        assert!(revision <= self.hello.protocol_revision);
+        assert_eq!(self.hello.protocol_revision, WORKER_PROTOCOL_REVISION);
         self.send(ToWorker::Welcome(Welcome {
             session_id: "fixture-session".into(),
-            protocol_revision: revision,
+            protocol_revision: WORKER_PROTOCOL_REVISION,
             heartbeat_interval: 1,
         }))
         .await;
+    }
+
+    pub(crate) fn select_rpm(&self, require_pesign: bool) -> anyhow::Result<Selection> {
+        let capabilities = decode_capabilities(&self.hello)?;
+        let offer = capabilities
+            .offers()
+            .iter()
+            .find(|offer| {
+                offer.workload
+                    == (OfferedWorkload::Package {
+                        format: PackageFormat::Rpm,
+                    })
+            })
+            .context("missing RPM execution offer")?;
+        let required_features = if require_pesign {
+            anyhow::ensure!(
+                offer.features.contains(&ExecutionFeature::PesignFollowup),
+                "missing requested PESIGN offer feature"
+            );
+            vec![ExecutionFeature::PesignFollowup]
+        } else {
+            Vec::new()
+        };
+        Ok(Selection {
+            provider: capabilities.provider(),
+            execution_class: capabilities.execution_class(),
+            offer: offer.clone(),
+            required_features,
+            isolation: IsolationPolicy::Kvm,
+            pool: self.hello.pool.clone(),
+        })
     }
 
     pub(crate) async fn cut(self) {
@@ -155,10 +186,7 @@ impl Session {
             ..Default::default()
         }))
         .await;
-        assert!(
-            !self.finished(id).await.committed,
-            "barrier attempt committed"
-        );
+        while !matches!(self.next().await, FromWorker::RejectJob(job) if job.job_id == id) {}
     }
 }
 

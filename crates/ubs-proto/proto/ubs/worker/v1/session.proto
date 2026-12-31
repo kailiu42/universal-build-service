@@ -45,24 +45,99 @@ message Hello {
   // Build information is not used for matching or leases.
   string git_commit = 13;
   repeated CrateVersion crates = 14;
-  // Revision 2 workers advertise these fields before negotiation.
   // Maximum grant after subtracting reserves and one build's executor overhead.
   ResourceVector capacity = 15;
   ExecutionClass execution_class = 16;
-  // "yocto" advertises support for the Yocto messages at revision 3 or later.
+  // Administrator policy labels only, not workload support.
   repeated string capabilities = 17;
   // Opaque process ID, unchanged on reconnect and replaced on process restart.
-  // If present, use 1–128 UTF-8 bytes without NUL. Legacy workers omit it.
+  // If present, use 1–128 UTF-8 bytes without NUL.
   optional string incarnation = 18;
+  ExecutionProvider provider = 19;
+  repeated ExecutionOffer offers = 20;
 }
 
-// Unspecified and unrecognized values do not satisfy VM or KVM isolation.
+// Unspecified and unrecognized values are invalid.
 enum ExecutionClass {
   EXECUTION_CLASS_UNSPECIFIED = 0;
   EXECUTION_CLASS_KVM = 1;
   // Includes podman and user-namespace Pods.
   EXECUTION_CLASS_CONTAINER = 2;
   EXECUTION_CLASS_KATA = 3;
+}
+
+enum ExecutionProvider {
+  EXECUTION_PROVIDER_UNSPECIFIED = 0;
+  EXECUTION_PROVIDER_KVM = 1;
+  EXECUTION_PROVIDER_PODMAN = 2;
+  EXECUTION_PROVIDER_KUBERNETES = 3;
+}
+
+enum ExecutionWorkload {
+  EXECUTION_WORKLOAD_UNSPECIFIED = 0;
+  EXECUTION_WORKLOAD_PACKAGE = 1;
+  EXECUTION_WORKLOAD_YOCTO = 2;
+}
+
+enum PackageFormat {
+  PACKAGE_FORMAT_UNSPECIFIED = 0;
+  PACKAGE_FORMAT_RPM = 1;
+  PACKAGE_FORMAT_DEB = 2;
+  PACKAGE_FORMAT_ARCH = 3;
+  PACKAGE_FORMAT_APK = 4;
+}
+
+enum ExecutionFeature {
+  EXECUTION_FEATURE_UNSPECIFIED = 0;
+  EXECUTION_FEATURE_PESIGN_FOLLOWUP = 1;
+}
+
+enum IsolationPolicy {
+  ISOLATION_POLICY_UNSPECIFIED = 0;
+  ISOLATION_POLICY_ANY = 1;
+  ISOLATION_POLICY_VM = 2;
+  ISOLATION_POLICY_KVM = 3;
+}
+
+message ExecutionOffer {
+  string arch = 1;
+  ExecutionWorkload workload = 2;
+  // Required for Package; unspecified for Yocto.
+  PackageFormat format = 3;
+  // Lowercase hexadecimal SHA-256 of the profile and probe version.
+  string profile_digest = 4;
+  repeated ExecutionFeature features = 5;
+  repeated ExecutionDiskClass disk_classes = 6;
+  // Required for Yocto; absent for Package.
+  YoctoOffer yocto = 7;
+}
+
+message ExecutionDiskClass {
+  // Exactly one of a positive fixed charge or a dynamic range is required.
+  uint64 fixed_bytes = 1;
+  ExecutionDiskRange dynamic = 2;
+}
+
+message ExecutionDiskRange {
+  uint64 min_bytes = 1;
+  uint64 max_bytes = 2;
+  uint64 step_bytes = 3;
+}
+
+message YoctoOffer {
+  YoctoRelease release = 1;
+  // Lowercase hexadecimal SHA-256 of the OCI manifest, without `sha256:`.
+  string manifest_digest = 2;
+  repeated uint32 task_schemas = 3;
+}
+
+message ExecutionSelection {
+  ExecutionProvider provider = 1;
+  ExecutionClass execution_class = 2;
+  ExecutionOffer offer = 3;
+  repeated ExecutionFeature required_features = 4;
+  IsolationPolicy isolation = 5;
+  string pool = 6;
 }
 
 message ResourceVector {
@@ -99,6 +174,8 @@ message ResumeJob {
   // The previous assignment generation. A successful reassignment to a new
   // session gets a new generation and a new capability.
   uint64 lease_id = 3;
+  // Raw 32-byte canonical SHA-256 of the original selection.
+  bytes selection_digest = 4;
 }
 
 // Reports state for this session. Only the current owner of an assignment may
@@ -146,8 +223,8 @@ message JobFinished {
   bool committed = 4;
 }
 
-// Optional, lossy telemetry for a current Yocto assignment at revision 3 or
-// later. Progress does not renew the lease or affect the result.
+// Optional, lossy telemetry for a current Yocto assignment.
+// Progress does not renew the lease or affect the result.
 message JobProgress {
   uint64 job_id = 1;
   uint32 attempt = 2;
@@ -166,8 +243,8 @@ message JobProgress {
   optional uint64 sstate_queries = 9;
 }
 
-// Requires negotiated revision 2 or later. Send before JobStarted, instead
-// of JobFinished, and do not call CommitResult for this assignment.
+// Send before JobStarted, instead of JobFinished, and do not call CommitResult
+// for this assignment.
 message RejectJob {
   uint64 job_id = 1;
   uint32 attempt = 2;
@@ -196,7 +273,7 @@ enum JobOutcome {
 
 message Welcome {
   string session_id = 1;
-  // The protocol revision negotiated for this session.
+  // Must match Hello.protocol_revision exactly (currently 4).
   uint32 protocol_revision = 2;
   // Interval in seconds.
   uint32 heartbeat_interval = 3;
@@ -215,11 +292,12 @@ message AssignJob {
   bytes buildinfo = 6;
   // Opaque bearer credential. Do not log.
   string capability_token = 7;
-  // Revision 2: absent means use the worker's local static sizing.
+  // Absent means use the worker's local static sizing.
   ResourceGrant grant = 8;
-  // Requires revision 3 or later and the "yocto" worker capability. A Yocto
-  // assignment uses this field instead of buildinfo, never both.
+  // A Yocto assignment uses this field instead of buildinfo, never both.
   YoctoTask yocto_task = 9;
+  // Required in every revision 4 assignment, including reassignment.
+  ExecutionSelection selection = 10;
 }
 
 message YoctoTask {

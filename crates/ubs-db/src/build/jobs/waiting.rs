@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use sqlx::PgTransaction;
 use sqlx::types::Json;
-use ubs_model::types::{Arch, EffectivePolicy, JobId, MultibuildName, ResourceVector};
+use ubs_model::types::{Arch, EffectivePolicy, JobId, MultibuildName, ResourceVector, WaitReason};
 
 use super::super::scheduling::WaitDiagnostic;
 use super::{BuildError, PgBuildJobQueue, ReaperEpoch, check, job_write, policies, pool};
@@ -23,6 +23,10 @@ pub struct WaitingJob {
     pub package_name: MultibuildName,
     /// Whether the frozen buildinfo passes queue admission validation.
     pub snapshot_valid: bool,
+    /// Frozen package payload, when valid.
+    pub buildinfo: Option<ubs_model::xml::BuildInfo>,
+    /// Whether this attempt is for the durable PESIGN repackage phase.
+    pub pesign_followup: bool,
     /// Bounds from resource failures of this job, if any.
     pub resource_floor: Option<ResourceVector>,
     /// Parallelism ceiling on the next retry, if any.
@@ -60,6 +64,21 @@ impl PgBuildJobQueue {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct WaitingRow {
+    id: i64,
+    attempt: i32,
+    arch: String,
+    repository_id: i64,
+    package_name: String,
+    buildinfo: Option<String>,
+    recipe_type: Option<String>,
+    pesign_followup: bool,
+    resource_floor: Option<Json<ResourceVector>>,
+    retry_jobs_cap: Option<i32>,
+    active_badhosts: Option<Json<BTreeMap<String, i64>>>,
+}
+
 async fn refresh_in_tx(
     tx: &mut PgTransaction<'_>,
     fence: &ReaperEpoch,
@@ -68,18 +87,19 @@ async fn refresh_in_tx(
     mut classify: impl FnMut(&WaitingJob) -> Option<WaitDiagnostic> + Send,
 ) -> Result<Option<JobId>, BuildError> {
     fence.fence(tx).await?;
-    let rows = sqlx::query!(
-        r#"SELECT id, attempt, arch, repository_id, package_name, buildinfo, recipe_type,
-                resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
-                CASE WHEN badhosts <> '{}'::jsonb
-                     THEN active_badhost_generations(badhosts, badhost_generations) END
-                    AS "active_badhosts: Json<BTreeMap<String, i64>>"
-         FROM build_jobs
-         WHERE id > $1 AND kind = 'package' AND state = 'scheduled' AND attempt < max_attempts
-         ORDER BY id LIMIT $2"#,
-        after.map_or(0, JobId::get),
-        i64::from(limit),
+    let rows = sqlx::query_as::<_, WaitingRow>(
+        "SELECT j.id, j.attempt, j.arch, j.repository_id, j.package_name, j.buildinfo, j.recipe_type,
+                EXISTS (SELECT FROM build_followups f WHERE f.job_id = j.id) AS pesign_followup,
+                j.resource_floor, j.retry_jobs_cap,
+                CASE WHEN j.badhosts <> '{}'::jsonb
+                     THEN active_badhost_generations(j.badhosts, j.badhost_generations) END
+                    AS active_badhosts
+         FROM build_jobs j
+         WHERE j.id > $1 AND j.kind = 'package' AND j.state = 'scheduled' AND j.attempt < j.max_attempts
+         ORDER BY j.id LIMIT $2",
     )
+    .bind(after.map_or(0, JobId::get))
+    .bind(i64::from(limit))
     .fetch_all(&mut **tx)
     .await?;
     if rows.is_empty() {
@@ -105,15 +125,16 @@ async fn refresh_in_tx(
     let mut attempts = Vec::with_capacity(rows.len());
     let mut diagnostics = Vec::with_capacity(rows.len());
     for ((row, package_name), policy) in rows.into_iter().zip(policies) {
+        let buildinfo =
+            check::package_snapshot(row.buildinfo.as_deref(), row.recipe_type.as_deref());
         let job = WaitingJob {
             id: JobId::new(row.id),
             arch: row.arch.try_into()?,
             repository_id: row.repository_id,
             package_name,
-            snapshot_valid: check::package_snapshot_valid(
-                row.buildinfo.as_deref(),
-                row.recipe_type.as_deref(),
-            ),
+            snapshot_valid: buildinfo.is_some(),
+            buildinfo,
+            pesign_followup: row.pesign_followup,
             resource_floor: row.resource_floor.map(|value| value.0),
             retry_jobs_cap: row
                 .retry_jobs_cap
@@ -142,6 +163,7 @@ pub(super) async fn store_reasons(
     for diagnostic in diagnostics {
         let (reason, workers) = match diagnostic {
             Some(WaitDiagnostic::Other(reason)) => (Some(reason.as_str()), None),
+            Some(WaitDiagnostic::UnfrozenInputs) => (Some(WaitReason::Capabilities.as_str()), None),
             Some(WaitDiagnostic::Badhost(workers)) => (None, Some(Json(workers))),
             None => (None, None),
         };

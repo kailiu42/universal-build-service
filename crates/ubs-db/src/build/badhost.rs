@@ -18,22 +18,36 @@ pub(super) async fn generation(
     resolve_generation(row, incarnation)
 }
 
-/// Locks the current generation against clear or restart for final assignment.
+/// Locks the worker against registration, disable, or clear for final assignment.
 ///
 /// Acquire this after the job row locks, in the same order as reservations.
 pub(super) async fn lock_generation(
     conn: &mut PgConnection,
     worker: &str,
     incarnation: Option<&str>,
+    registration: Option<i64>,
+    require_enabled: bool,
 ) -> Result<i64, BuildError> {
-    let row = sqlx::query_as!(
-        WorkerGeneration,
-        "SELECT incarnation, badhost_generation FROM workers WHERE worker_id = $1 FOR SHARE",
-        worker,
+    let row = sqlx::query_as::<_, (Option<String>, i64, bool)>(
+        "SELECT incarnation, badhost_generation,
+             (NOT $3 OR disabled_at IS NULL) AND component_registration IS NOT DISTINCT FROM $2
+         FROM workers WHERE worker_id = $1 FOR SHARE",
     )
+    .bind(worker)
+    .bind(registration)
+    .bind(require_enabled)
     .fetch_optional(conn)
     .await?;
-    resolve_generation(row, incarnation)
+    if registration.is_some() && !row.as_ref().is_some_and(|(_, _, current)| *current) {
+        return Err(BuildError::Fenced);
+    }
+    resolve_generation(
+        row.map(|(incarnation, badhost_generation, _)| WorkerGeneration {
+            incarnation,
+            badhost_generation,
+        }),
+        incarnation,
+    )
 }
 
 struct WorkerGeneration {

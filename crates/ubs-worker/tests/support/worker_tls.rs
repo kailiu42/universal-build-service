@@ -124,7 +124,7 @@ async fn open(
     send.send(SessionRequest {
         message: Some(FromWorker::Hello(Hello {
             worker_id: "transport-test".to_owned(),
-            protocol_revision: 1,
+            protocol_revision: ubs_proto::WORKER_PROTOCOL_REVISION,
             ..Default::default()
         })),
     })

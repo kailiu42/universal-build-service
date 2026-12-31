@@ -11,7 +11,7 @@ use ed25519_dalek::{
 use prost::Message;
 use thiserror::Error;
 
-use crate::worker::v1::{BinaryGrant, CapabilityClaims, SourceGrant};
+use crate::worker::v1::{BinaryGrant, CapabilityClaims, PesignPhase, SourceGrant};
 
 /// gRPC metadata key for the capability token, separate from OIDC authentication.
 pub const CAPABILITY_METADATA_KEY: &str = "ubs-capability";
@@ -364,6 +364,14 @@ impl VerifiedCapability {
     #[must_use]
     pub fn project_boot_capable(&self) -> bool {
         self.claims.project_boot_capable
+    }
+
+    /// The PESIGN phase granted by the issuer, if any.
+    #[must_use]
+    pub fn pesign_phase(&self) -> Option<PesignPhase> {
+        PesignPhase::try_from(self.claims.pesign_phase)
+            .ok()
+            .filter(|phase| *phase != PesignPhase::Unspecified)
     }
 
     /// Checks that the token covers the requested job and attempt.

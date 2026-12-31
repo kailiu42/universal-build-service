@@ -228,15 +228,16 @@ helm upgrade --install pilot deploy/helm/ubs --namespace ubs \
 
 ### Route builds to the pool
 
-Use a dispatcher that supports worker protocol revision 3. Pod workers
+Enroll the worker's verified offer in the revision-4 dispatcher using the
+[cutover procedure](../README.md#cut-over-workergateway-to-revision-4). Pod workers
 require an explicit `AssignJob.grant` that matches the certified CPU,
 memory, and disk geometry. Configure sizing and verify the grants for
 the intended projects before directing builds to the pool. An absent or
 uncertified grant is not a request for static defaults.
 
 Group repositories by intended pool and set `worker_pool` and any
-required capability on their project or package policies. The dispatcher
-does not select pools by package format. Kata
+required policy labels on their project or package policies. The dispatcher
+matches the frozen package format within the permitted pool. Kata
 satisfies the default VM requirement; user namespaces do not. A strict
 `kvm` policy does not select Kata. Do not automatically relax isolation
 to migrate a project; see [Build workers](../README.md#build-workers).

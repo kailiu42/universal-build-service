@@ -1,22 +1,24 @@
 use std::fmt::Debug;
 
 use prost::Message;
+use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::recipe_check::{AssignmentPayload, AssignmentPayloadError, assignment_payload};
 use ubs_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, BootFailure, CancelJob,
     CancelMode, CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain,
-    ExecutionClass, Hardware, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress, JobStarted,
-    LeaseRenewed, Linux, LogSignal, ProjectCertificateGetRequest, ProjectCertificateGetResponse,
-    ProjectPublicKeyGetRequest, ProjectPublicKeyGetResponse, Ready, RejectJob, RejectReason,
-    ResolveInputsRequest, ResolveInputsResponse, ResourceGrant, ResourceTelemetry, ResourceVector,
-    ResultFile, ResumeJob, SessionRequest, SessionResponse, SlotState, SlotStatus, SourceInput,
-    StreamLogRequest, StreamLogResponse, Sysrq, UpgradeRequired, Welcome, YoctoBitbakeSnapshot,
-    YoctoBlocked, YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution, YoctoFailed,
-    YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoSucceeded,
-    YoctoTask, YoctoUnitResult, session_request::Message as RequestMessage,
+    ExecutionClass, ExecutionOffer, ExecutionProvider, ExecutionSelection, Hardware, Heartbeat,
+    Hello, JobFinished, JobOutcome, JobProgress, JobStarted, LeaseRenewed, Linux, LogSignal,
+    ProjectCertificateGetRequest, ProjectCertificateGetResponse, ProjectPublicKeyGetRequest,
+    ProjectPublicKeyGetResponse, Ready, RejectJob, RejectReason, ResolveInputsRequest,
+    ResolveInputsResponse, ResourceGrant, ResourceTelemetry, ResourceVector, ResultFile, ResumeJob,
+    SessionRequest, SessionResponse, SlotState, SlotStatus, SourceInput, StreamLogRequest,
+    StreamLogResponse, Sysrq, UpgradeRequired, Welcome, YoctoBitbakeSnapshot, YoctoBlocked,
+    YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution, YoctoFailed, YoctoInputKind,
+    YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoSucceeded, YoctoTask,
+    YoctoUnitResult, session_request::Message as RequestMessage,
     session_response::Message as ResponseMessage, yocto_unit_result::Status as UnitStatus,
 };
-use ubs_proto::yocto::{YoctoTaskError, validate_task, validate_task_for_session};
+use ubs_proto::yocto::{YoctoTaskError, validate_task, validate_task_payload};
 
 const JOB_ID: u64 = 1 << 40;
 const ATTEMPT: u32 = 2;
@@ -103,12 +105,13 @@ fn worker_session_messages_round_trip() {
                 flavor: "default".into(),
             }),
             worker_version: "1.2.3".into(),
-            protocol_revision: 1,
+            protocol_revision: WORKER_PROTOCOL_REVISION,
             slots: 2,
             resume: vec![ResumeJob {
                 job_id: JOB_ID,
                 attempt: ATTEMPT,
                 lease_id: LEASE_ID,
+                selection_digest: vec![0xab; 32],
             }],
             git_commit: "012345abcdef".into(),
             crates: vec![
@@ -129,6 +132,11 @@ fn worker_session_messages_round_trip() {
             execution_class: ExecutionClass::Kvm as i32,
             capabilities: vec!["network".into(), "nested-virt".into()],
             incarnation: Some("process-1".into()),
+            provider: ExecutionProvider::Kvm.into(),
+            offers: vec![ExecutionOffer {
+                arch: "x86_64".into(),
+                ..Default::default()
+            }],
         }),
         RequestMessage::Heartbeat(Heartbeat {
             slots: vec![
@@ -202,7 +210,7 @@ fn hello_build_metadata_preserves_v1_wire_tags() {
 }
 
 #[test]
-fn hello_capacity_and_incarnation_fields_preserve_v1_wire_compatibility() {
+fn hello_fields_preserve_v1_wire_compatibility() {
     let legacy = b"\x0a\x01w\x12\x01p\x1a\x03x86\x22\x03x86\x22\x03arm\
                    \x2a\x11\x0a\x03avx\x10\x08\x18\x04\x20\x10\x28\x20\x30\x40\x38\x01\
                    \x32\x03kvm\x3a\x03ssd\x42\x06\x0a\x01v\x12\x01f\
@@ -235,6 +243,7 @@ fn hello_capacity_and_incarnation_fields_preserve_v1_wire_compatibility() {
             job_id: 19,
             attempt: 2,
             lease_id: 20,
+            selection_digest: Vec::new(),
         }],
         git_commit: "012345abcdef".into(),
         crates: vec![CrateVersion {
@@ -245,6 +254,8 @@ fn hello_capacity_and_incarnation_fields_preserve_v1_wire_compatibility() {
         execution_class: ExecutionClass::Unspecified as i32,
         capabilities: Vec::new(),
         incarnation: None,
+        provider: 0,
+        offers: Vec::new(),
     };
     assert_eq!(
         Hello::decode(&legacy[..]).expect("decode legacy Hello"),
@@ -259,11 +270,16 @@ fn hello_capacity_and_incarnation_fields_preserve_v1_wire_compatibility() {
     hello.execution_class = ExecutionClass::Kvm as i32;
     hello.capabilities = vec!["foo".into(), "bar".into()];
     hello.incarnation = Some("process-1".into());
+    hello.provider = ExecutionProvider::Kvm.into();
+    hello.offers = vec![ExecutionOffer {
+        arch: "x86_64".into(),
+        ..Default::default()
+    }];
     assert_additive_wire_fields::<_, legacy::Hello>(
         &hello,
         legacy,
         b"\x7a\x06\x08\x01\x10\x02\x18\x03\x80\x01\x01\x8a\x01\x03foo\x8a\x01\x03bar\
-          \x92\x01\x09process-1",
+          \x92\x01\x09process-1\x98\x01\x01\xa2\x01\x08\x0a\x06x86_64",
     );
 }
 
@@ -362,7 +378,7 @@ fn gateway_session_messages_round_trip() {
     for message in [
         ResponseMessage::Welcome(Welcome {
             session_id: "session-1".into(),
-            protocol_revision: 1,
+            protocol_revision: WORKER_PROTOCOL_REVISION,
             heartbeat_interval: 30,
         }),
         ResponseMessage::AssignJob(AssignJob {
@@ -383,6 +399,10 @@ fn gateway_session_messages_round_trip() {
                 cpu_limit_millis: 6_000,
             }),
             yocto_task: None,
+            selection: Some(ExecutionSelection {
+                provider: ExecutionProvider::Kvm.into(),
+                ..Default::default()
+            }),
         }),
         ResponseMessage::LeaseRenewed(LeaseRenewed {
             job_id: JOB_ID,
@@ -416,7 +436,7 @@ fn gateway_session_messages_round_trip() {
 }
 
 #[test]
-fn assign_job_grant_preserves_v1_wire_compatibility() {
+fn assign_job_grant_and_selection_preserve_v1_wire_compatibility() {
     let legacy = b"\x08\x13\x10\x02\x18\x14\x20\x15\x2a\x01j\x32\x03<b>\x3a\x01t";
     let mut assignment = AssignJob {
         job_id: 19,
@@ -428,6 +448,7 @@ fn assign_job_grant_preserves_v1_wire_compatibility() {
         capability_token: "t".into(),
         grant: None,
         yocto_task: None,
+        selection: None,
     };
     assert_eq!(
         AssignJob::decode(&legacy[..]).expect("decode legacy AssignJob"),
@@ -443,12 +464,29 @@ fn assign_job_grant_preserves_v1_wire_compatibility() {
         jobs: 2,
         cpu_limit_millis: 10,
     });
-    let fields = b"\x42\x0c\x0a\x06\x08\x07\x10\x08\x18\x09\x10\x02\x18\x0a";
+    assignment.selection = Some(ExecutionSelection {
+        provider: ExecutionProvider::Kvm.into(),
+        ..Default::default()
+    });
+    let fields = b"\x42\x0c\x0a\x06\x08\x07\x10\x08\x18\x09\x10\x02\x18\x0a\x52\x02\x08\x01";
     assert_additive_wire_fields::<_, legacy::AssignJob>(&assignment, legacy, fields);
     assert_eq!(
         assignment.encode_to_vec(),
         [&legacy[..], &fields[..]].concat()
     );
+}
+
+#[test]
+fn resume_selection_digest_preserves_existing_identifiers() {
+    let legacy = b"\x08\x13\x10\x02\x18\x14";
+    let resume = ResumeJob {
+        job_id: 19,
+        attempt: 2,
+        lease_id: 20,
+        selection_digest: vec![0xab; 32],
+    };
+    let fields = [&b"\x22\x20"[..], &[0xab; 32]].concat();
+    assert_additive_wire_fields::<_, legacy::ResumeJob>(&resume, legacy, &fields);
 }
 
 #[test]
@@ -553,6 +591,7 @@ fn yocto_task_is_an_additive_assign_job_field() {
             ignore_sstate: Vec::new(),
             check_disabled_units: Vec::new(),
         }),
+        selection: None,
     };
     let fields = [
         &b"\x4a\x61\x08\x01\x10\x18\x18\x01\x22\x01f\x22\x01g\
@@ -716,36 +755,15 @@ fn yocto_execution_fixture() -> YoctoTask {
 }
 
 #[test]
-fn yocto_task_schemas_require_the_same_base_session_support() {
+fn yocto_task_schemas_validate_independently_of_the_session_revision() {
     let v1 = yocto_execution_fixture();
     let v2 = YoctoTask {
         schema_version: 2,
         check_disabled_units: vec!["core-image-minimal".into()],
         ..v1.clone()
     };
-    for (revision, labels, permitted) in [
-        (1, &["yocto"][..], false),
-        (2, &["yocto"], false),
-        (3, &[], false),
-        (3, &["Yocto"], false),
-        (3, &["yocto-extra"], false),
-        (3, &["yocto"], true),
-        (4, &["yocto"], true),
-    ] {
-        let has_capability = |capability: &str| labels.contains(&capability);
-        for task in [&v1, &v2] {
-            assert_eq!(
-                validate_task_for_session(task, revision, has_capability),
-                if permitted {
-                    Ok(())
-                } else {
-                    Err(YoctoTaskError::UnsupportedSession)
-                },
-                "revision {revision}, labels {labels:?}, schema {}",
-                task.schema_version
-            );
-        }
-    }
+    assert_eq!(validate_task_payload(&v1), Ok(()));
+    assert_eq!(validate_task_payload(&v2), Ok(()));
 }
 
 #[test]
@@ -1443,7 +1461,7 @@ mod legacy {
     use prost::{Message, Oneof};
     use ubs_proto::worker::v1::{
         BootFailure, CrateVersion, Hardware, Heartbeat, JobFinished, JobOutcome, JobStarted, Linux,
-        ResourceTelemetry, ResultFile, ResumeJob, YoctoExecution, YoctoInputRef, YoctoMode,
+        ResourceTelemetry, ResultFile, YoctoExecution, YoctoInputRef, YoctoMode,
     };
 
     #[derive(Clone, PartialEq, Message)]
@@ -1476,6 +1494,16 @@ mod legacy {
         git_commit: String,
         #[prost(message, repeated, tag = "14")]
         crates: Vec<CrateVersion>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct ResumeJob {
+        #[prost(uint64, tag = "1")]
+        job_id: u64,
+        #[prost(uint32, tag = "2")]
+        attempt: u32,
+        #[prost(uint64, tag = "3")]
+        lease_id: u64,
     }
 
     #[derive(Clone, PartialEq, Message)]

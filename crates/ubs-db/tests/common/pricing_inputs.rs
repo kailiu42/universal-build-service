@@ -1,13 +1,16 @@
 use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
-use ubs_db::build::BuildError;
 use ubs_db::build::jobs::{
     BuildJobRepository, MatchCursor, NewBuildJob, PgBuildJobs, PricedCandidate,
 };
-use ubs_model::types::{ExecutionClass, GrantRecord, ResourceGrant, ResourceVector, SizingMode};
+use ubs_db::build::{BuildError, policies};
+use ubs_model::types::{
+    ExecutionClass, GrantRecord, ResourceGrant, ResourcePolicy, ResourceVector, SizingMode,
+};
 
-use super::{Fixture, JOB_META_MD5, LEASE, SRCMD5, selector};
+use super::build_dispatch_claims::assert_unassigned;
+use super::{DEADLINE, Fixture, JOB_META_MD5, LEASE, SRCMD5, selector};
 
 #[tokio::test]
 async fn priced_candidate_contains_the_scheduled_recipe_metadata() {
@@ -312,6 +315,100 @@ async fn corrupt_resource_policy_aborts_pricing_without_assigning_the_job() {
             .await
             .expect("read the job after failed pricing");
     assert_eq!(persisted, ("scheduled".into(), 0, None));
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn final_claim_skips_busy_project_and_rejects_policy_committed_during_pricing() {
+    let fixture = Fixture::start().await;
+    let job = fixture.schedule("policy-race", false).await;
+    let mut edit = fixture
+        .test
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("begin policy edit");
+    let editor = sqlx::query_scalar("INSERT INTO users (login) VALUES ('editor') RETURNING id")
+        .fetch_one(&mut *edit)
+        .await
+        .expect("create the policy editor");
+    let project = sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
+        .bind(fixture.target.repository_id)
+        .fetch_one(&mut *edit)
+        .await
+        .expect("resolve the build project's id");
+    policies::write(
+        &mut edit,
+        project,
+        None,
+        &ResourcePolicy {
+            worker_pool: Some("restricted".into()),
+            ..ResourcePolicy::default()
+        },
+        editor,
+    )
+    .await
+    .expect("stage the first project policy override");
+
+    let session = selector("policy-race");
+    let claim = tokio::time::timeout(
+        DEADLINE,
+        fixture.queue.claim_priced(
+            &session,
+            LEASE,
+            "worker",
+            &mut MatchCursor::default(),
+            |candidates| {
+                assert_eq!(candidates[0].policy.worker_pool, None);
+                Some((job, grant()))
+            },
+        ),
+    )
+    .await
+    .expect("claim must not wait for the project while holding the job row")
+    .expect("skip the locked project");
+    assert!(claim.is_none());
+
+    let (priced, observed) = tokio::sync::oneshot::channel();
+    let (committed, published) = std::sync::mpsc::channel();
+    let writer = tokio::spawn(async move {
+        tokio::time::timeout(DEADLINE, observed)
+            .await
+            .expect("pricing sees the previous policy before the edit commits")
+            .expect("the candidate was priced");
+        edit.commit().await.expect("commit the policy edit");
+        committed.send(()).unwrap();
+    });
+    let mut priced = Some(priced);
+    let claim = fixture
+        .queue
+        .claim_priced(
+            &session,
+            LEASE,
+            "worker",
+            &mut MatchCursor::default(),
+            move |candidates| {
+                assert_eq!(candidates[0].policy.worker_pool, None);
+                priced.take().unwrap().send(()).unwrap();
+                tokio::task::block_in_place(|| published.recv_timeout(DEADLINE))
+                    .expect("publish the edit before final claim");
+                Some((job, grant()))
+            },
+        )
+        .await
+        .expect("discard the stale grant");
+    writer.await.expect("join the policy writer");
+    assert!(claim.is_none());
+    assert_unassigned(&fixture, &[job.get()]).await;
+
+    inspect_candidates(&fixture, |candidates| {
+        assert_eq!(
+            candidates[0].policy.worker_pool.as_deref(),
+            Some("restricted")
+        );
+    })
+    .await;
     fixture.close().await;
 }
 

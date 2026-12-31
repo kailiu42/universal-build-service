@@ -166,6 +166,10 @@ mod tests {
             job_id: 11,
             attempt: 2,
             lease_id: 3,
+            selection: Some(ubs_proto::worker::v1::ExecutionSelection {
+                pool: "trusted-package".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         initialize(&root, &assignment)?;

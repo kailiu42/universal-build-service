@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
+use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -19,6 +20,9 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Status, Streaming};
 use ubs_config::components::DispatcherSettings;
 use ubs_db::auth::users::{OidcIdentity, PgUsers, UserProfile, UserRepository};
+use ubs_db::build::binaries::{
+    BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository, PgBinaries,
+};
 use ubs_db::build::jobs::{
     BuildJobRepository, CommitStatus, JobAttempt, JobLease, NewBuildJob, PgBuildJobs, ResultFile,
     YoctoCommit,
@@ -35,16 +39,19 @@ use ubs_db::storage::{
 };
 use ubs_model::scc::ArtifactRef;
 use ubs_model::types::{
-    Arch, FileName, JobId, Md5, MultibuildName, ProjectName, Prpa, RepoName, ResourcePolicy,
+    Arch, Attempt, DiskClass, ExecutionFeature, ExecutionOffer, ExecutionProvider, FileName,
+    IsolationPolicy, JobId, Md5, MultibuildName, OfferedWorkload, PackageFormat, ProjectName, Prpa,
+    RepoName, ResourcePolicy,
 };
-use ubs_proto::MAX_MESSAGE_BYTES;
 use ubs_proto::capability::CAPABILITY_METADATA_KEY;
 use ubs_proto::worker::v1::project_certificate_client::ProjectCertificateClient;
 use ubs_proto::worker::v1::project_public_key_client::ProjectPublicKeyClient;
 use ubs_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use ubs_proto::worker::v1::{
-    Hardware, Hello, SessionRequest, SessionResponse, session_request, session_response,
+    ExecutionClass, Hardware, Hello, ResourceVector, SessionRequest, SessionResponse,
+    session_request, session_response,
 };
+use ubs_proto::{MAX_MESSAGE_BYTES, WORKER_PROTOCOL_REVISION, execution};
 use ubs_storage_client::ShardId;
 use ubs_storage_client::scc::FixedInput;
 use ubs_storage_client::v1::{CommitRequest, CommitResponse};
@@ -52,7 +59,7 @@ use ubs_storage_client::v1::{CommitRequest, CommitResponse};
 use crate::auth::{Authenticator, Identity};
 use crate::liveness::{Heartbeat, HeartbeatDocument, Liveness, Readiness};
 use crate::upload::ResultCommitter;
-use crate::{Clock, Gateway, GatewayDependencies, capability, server, unavailable};
+use crate::{Clock, Gateway, GatewayDependencies, authorization, capability, server, unavailable};
 
 const ARCH: &str = "x86_64";
 const PROJECT: &str = "Test";
@@ -295,7 +302,12 @@ pub async fn gateway(
         clock,
         live,
     };
-    Gateway::new(settings, db, redis, dependencies, shutdown).await
+    let mode = if settings.workers.is_empty() {
+        authorization::Mode::Fixture
+    } else {
+        authorization::Mode::Configured
+    };
+    Gateway::new_with_authorization(settings, db, redis, dependencies, shutdown, mode).await
 }
 
 /// Runs one leader reservation pass without waiting for its timer.
@@ -478,7 +490,7 @@ pub fn settings() -> DispatcherSettings {
     .expect("valid dispatcher fixture settings")
 }
 
-/// Returns a revision-1 x86_64 KVM worker with the requested slot count.
+/// Returns a revision-4 x86_64 RPM container worker with the requested slot count.
 pub fn hello(worker: &str, slots: u32) -> Hello {
     Hello {
         worker_id: worker.into(),
@@ -488,14 +500,54 @@ pub fn hello(worker: &str, slots: u32) -> Hello {
         hardware: Some(Hardware {
             processors: slots,
             jobs: slots,
+            memory: 64 << 30,
+            disk: 128 << 30,
             ..Hardware::default()
         }),
-        sandbox: "kvm".into(),
+        capacity: Some(ResourceVector {
+            cpu_millis: u64::from(slots) * 1_000,
+            memory_bytes: 64 << 30,
+            disk_bytes: 128 << 30,
+        }),
+        sandbox: "kube".into(),
         worker_version: "1.0".into(),
-        protocol_revision: 1,
+        protocol_revision: WORKER_PROTOCOL_REVISION,
+        incarnation: Some("fixture-process".into()),
+        execution_class: ExecutionClass::Container.into(),
+        provider: execution::encode_provider(ExecutionProvider::Kubernetes).into(),
+        offers: vec![execution::encode_offer(&offer(
+            ARCH,
+            PackageFormat::Rpm,
+            false,
+        ))],
         slots,
         ..Hello::default()
     }
+}
+
+/// Builds a package offer with flexible disk sizing for dispatch fixtures.
+pub fn offer(arch: &str, format: PackageFormat, pesign: bool) -> ExecutionOffer {
+    ExecutionOffer {
+        arch: arch.parse().expect("valid fixture architecture"),
+        workload: OfferedWorkload::Package { format },
+        profile_digest: "a".repeat(64).parse().expect("valid fixture digest"),
+        features: if pesign {
+            vec![ExecutionFeature::PesignFollowup]
+        } else {
+            Vec::new()
+        },
+        disk_classes: vec![DiskClass::Dynamic {
+            min_bytes: 1,
+            max_bytes: 1 << 50,
+            step_bytes: 1,
+        }],
+    }
+}
+
+/// Changes the Provider and class of a fixture; callers must supply conforming offers.
+pub fn set_provider(hello: &mut Hello, provider: ExecutionProvider, class: ExecutionClass) {
+    hello.provider = execution::encode_provider(provider).into();
+    hello.execution_class = class.into();
 }
 
 /// Creates a request using the selected OIDC and optional capability metadata.
@@ -691,14 +743,21 @@ impl JobFixture {
             .await?
             .context("fixture repository target must exist")?;
         tx.commit().await?;
-        Ok(Self {
+        let fixture = Self {
             db: db.clone(),
             _leader: leader,
             project_id: project.id,
             target,
             repo_shard_id: project.repo_shard_id,
             epoch,
-        })
+        };
+        fixture
+            .set_policy(&ResourcePolicy {
+                isolation_policy: Some(IsolationPolicy::Any),
+                ..ResourcePolicy::default()
+            })
+            .await?;
+        Ok(fixture)
     }
 
     /// Replaces the project resource policy under a fixture editor's identity.
@@ -781,6 +840,61 @@ impl JobFixture {
             .await
     }
 
+    /// Enqueues a ranked RPM job with a pinned native KVM boot input.
+    ///
+    /// # Errors
+    /// Returns an error if the fixture cannot schedule the job.
+    pub async fn enqueue_boot_ranked(
+        &self,
+        package: &str,
+        maxjobs: u32,
+        score: f64,
+    ) -> anyhow::Result<JobId> {
+        let maxjobs = NonZeroU32::new(maxjobs).context("test recipe maxjobs must be positive")?;
+        const BOOT_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const BOOT_PACKAGE: &str = "kernel-obs-build";
+        const BOOT_FILE: &str = "kernel-obs-build-1-1.x86_64.rpm";
+        let mut tx = self.db.pool().begin().await?;
+        PgBinaries
+            .replace_package_results(
+                &mut tx,
+                &self.target,
+                &BOOT_PACKAGE.parse()?,
+                &[BinaryFile {
+                    filename: BOOT_FILE.parse()?,
+                    kind: BinaryKind::Package(Box::new(BinaryPackage {
+                        name: BOOT_PACKAGE.into(),
+                        epoch: 0,
+                        version: "1".into(),
+                        release: "1".into(),
+                        arch: self.target.arch.clone(),
+                        hdrmd5: META_MD5.parse()?,
+                        deps: BinaryDeps::default(),
+                    })),
+                    sha256: BOOT_SHA.parse()?,
+                    size: 5,
+                    mtime: OffsetDateTime::UNIX_EPOCH,
+                    origin: BinaryOrigin::Job {
+                        id: JobId::new(1),
+                        attempt: Attempt::new(1),
+                    },
+                }],
+                None,
+            )
+            .await?;
+        tx.commit().await?;
+        let buildinfo = format!(
+            r#"<buildinfo project="{PROJECT}" repository="{REPOSITORY}" package="{package}">
+<arch>{ARCH}</arch><srcmd5>{SRCMD5}</srcmd5><file>{package}.spec</file>
+<bdep name="{BOOT_PACKAGE}" vminstall="1" arch="{ARCH}" repoarch="{ARCH}" version="1" release="1"
+ project="{PROJECT}" repository="{REPOSITORY}" package="{BOOT_PACKAGE}"
+ binary="{BOOT_FILE}" hdrmd5="{META_MD5}" annotation="ubs-buildtime-rpm-sha256:{BOOT_SHA}"/>
+</buildinfo>"#
+        );
+        self.enqueue_job(package, false, &buildinfo, Some(maxjobs), score)
+            .await
+    }
+
     async fn enqueue_minimal(
         &self,
         package: &str,
@@ -799,7 +913,7 @@ impl JobFixture {
         score: f64,
     ) -> anyhow::Result<JobId> {
         let buildinfo = format!(
-            r#"<buildinfo project="{PROJECT}" repository="{REPOSITORY}" package="{package}"><arch>{ARCH}</arch><srcmd5>{SRCMD5}</srcmd5></buildinfo>"#
+            r#"<buildinfo project="{PROJECT}" repository="{REPOSITORY}" package="{package}"><arch>{ARCH}</arch><srcmd5>{SRCMD5}</srcmd5><file>{package}.spec</file></buildinfo>"#
         );
         self.enqueue_job(package, sign, &buildinfo, spec_max_jobs, score)
             .await

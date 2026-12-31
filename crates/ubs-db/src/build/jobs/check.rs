@@ -3,21 +3,24 @@
 use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use ubs_model::{types::FileName, xml::BuildInfo, yocto::YoctoJobSpec};
 
-pub(super) fn package_snapshot_valid(buildinfo: Option<&str>, recipe_type: Option<&str>) -> bool {
-    let Some(info) = buildinfo.and_then(|xml| BuildInfo::from_job_xml(xml).ok()) else {
-        return false;
-    };
+pub(super) fn package_snapshot(
+    buildinfo: Option<&str>,
+    recipe_type: Option<&str>,
+) -> Option<BuildInfo> {
+    let info = BuildInfo::from_job_xml(buildinfo?).ok()?;
     // Legacy and pesign inputs need not name a recipe unless they disable checks.
-    info.check != Some(false)
-        || native_recipe_format(info)
-            .is_some_and(|format| recipe_type.is_none_or(|kind| kind == format.recipe()))
+    (info.check != Some(false)
+        || native_recipe_format(&info)
+            .is_some_and(|format| recipe_type.is_none_or(|kind| kind == format.recipe())))
+    .then_some(info)
 }
 
-fn native_recipe_format(info: BuildInfo) -> Option<RepositoryFormat> {
+fn native_recipe_format(info: &BuildInfo) -> Option<RepositoryFormat> {
     let file = FileName::try_from(
         info.file
+            .as_deref()
             .filter(|name| !name.is_empty())
-            .or(info.specfile)?,
+            .or(info.specfile.as_deref())?,
     )
     .ok()?;
     let name = file.as_str();
@@ -41,11 +44,12 @@ fn native_recipe_format(info: BuildInfo) -> Option<RepositoryFormat> {
     }
 }
 
-/// Returns the write domain fixed in a valid execution snapshot.
-pub(super) fn yocto_write_domain(task_spec: Option<&str>) -> Option<i64> {
+/// Returns the valid execution snapshot and its fixed write domain.
+pub(super) fn yocto_snapshot(task_spec: Option<&str>) -> Option<(YoctoJobSpec, i64)> {
     let spec = serde_json::from_str::<YoctoJobSpec>(task_spec?).ok()?;
     spec.validate().ok()?;
-    spec.execution?.domain_chain.first().copied()
+    let domain = *spec.execution.as_ref()?.domain_chain.first()?;
+    Some((spec, domain))
 }
 
 #[cfg(test)]
@@ -59,7 +63,7 @@ mod tests {
             "<?xml version=\"1.0\"?>\n<buildinfo><legacy/></buildinfo>\n",
             "<buildinfo/><!-- saved by old scheduler -->\n",
         ] {
-            assert!(package_snapshot_valid(Some(xml), None), "{xml}");
+            assert!(package_snapshot(Some(xml), None).is_some(), "{xml}");
         }
         for xml in [
             "",
@@ -70,7 +74,7 @@ mod tests {
             "<buildinfo><check/></buildinfo>",
             "<buildinfo><check>1</check><check>0</check></buildinfo>",
         ] {
-            assert!(!package_snapshot_valid(Some(xml), None), "{xml}");
+            assert!(package_snapshot(Some(xml), None).is_none(), "{xml}");
         }
     }
 }

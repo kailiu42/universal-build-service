@@ -22,7 +22,7 @@ drain_db() {
             [[ $# == 3 && $1 =~ ^ubs-e2e:(qa-drain-|drain-)[a-z0-9-]+$ ]] ||
                 die 'invalid drain policy project'
             case $2/$3 in
-                vm/qa-drain-protocol|kvm/qa-drain-build|any/qa-drain-build) ;;
+                vm/qa-drain-protocol|kvm/qa-drain-build) ;;
                 *) die 'invalid drain fixture policy' ;;
             esac
             vars=(-v "project=$1" -v "isolation=$2" -v "pool=$3")

@@ -3,6 +3,7 @@
 use thiserror::Error;
 use ubs_model::xml::{self, BuildInfo};
 
+use crate::execution::{self, AssignmentPayload as Payload};
 use crate::worker::v1::{AssignJob, YoctoTask};
 
 /// Check-policy input read from the single payload of an assignment.
@@ -34,7 +35,8 @@ pub enum AssignmentPayloadError {
 
 /// Reads the frozen policy input without rewriting the assignment's XML.
 ///
-/// For a Yocto payload, also call [`crate::yocto::validate_task_for_session`].
+/// For a Yocto payload, also call [`crate::yocto::validate_task_payload`] and
+/// verify that it matches the selected execution offer.
 ///
 /// # Errors
 ///
@@ -44,12 +46,10 @@ pub fn assignment_payload(
 ) -> Result<AssignmentPayload<'_>, AssignmentPayloadError> {
     use AssignmentPayloadError as E;
 
-    match (assignment.buildinfo.is_empty(), &assignment.yocto_task) {
-        (true, Some(task)) => Ok(AssignmentPayload::Yocto(task)),
-        (true, None) => Err(E::Missing),
-        (false, Some(_)) => Err(E::Conflicting),
-        (false, None) => {
-            let xml = str::from_utf8(&assignment.buildinfo).map_err(|_| E::InvalidBuildInfo)?;
+    match execution::assignment_payload(assignment)? {
+        Payload::Yocto(task) => Ok(AssignmentPayload::Yocto(task)),
+        Payload::Package(buildinfo) => {
+            let xml = str::from_utf8(buildinfo).map_err(|_| E::InvalidBuildInfo)?;
             let info: BuildInfo = xml::from_str(xml).map_err(|_| E::InvalidBuildInfo)?;
             Ok(AssignmentPayload::Ordinary { check: info.check })
         }

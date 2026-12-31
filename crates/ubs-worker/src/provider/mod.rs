@@ -10,28 +10,25 @@ use sha2::{Digest, Sha256 as Hasher};
 use ubs_model::{
     types::{
         Arch, ExecutionCapabilities, ExecutionClass, ExecutionFeature, ExecutionOffer,
-        ExecutionProvider, OfferedWorkload, PackageFormat, Sha256, YoctoExecutor,
+        ExecutionProvider, OfferedWorkload, PackageFormat, Sha256, YoctoExecutor, YoctoTaskSchema,
     },
-    yocto::{YoctoRelease, YoctoSchemaVersion},
+    yocto::YoctoRelease,
 };
 use ubs_proto::worker::v1::YoctoRelease as WireRelease;
 use ubs_proto::{
-    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY,
-    YOCTO_PROTOCOL_REVISION,
-    worker::v1::{ExecutionClass as WireClass, Hello},
+    execution::{encode_class, encode_offer, encode_provider, offer_digest},
+    worker::v1::Hello,
 };
 
 use crate::{
     EMBEDDED_AGENT, Runtime, cgroup,
     config::WorkerConfig,
-    executor::{self, VmType, native, pesign},
+    executor::{self, VmType, native},
     kube,
     resources::Resources,
     slot, yocto,
 };
 
-// Revision 3 has no selection message. Retain its capability labels until the
-// control plane switches to the typed offers.
 pub(crate) struct Probed {
     pub(crate) native_kvm: Option<native::Profiles>,
     pub(crate) cgroups: Option<Arc<cgroup::Cgroups>>,
@@ -128,38 +125,30 @@ impl Probed {
         hello: &mut Hello,
     ) -> Result<ExecutionCapabilities> {
         let host = Arch::try_from(hello.hostarch.as_str())?;
-        let arches = hello
+        let mut arches = hello
             .buildarch
             .iter()
             .map(|value| Arch::try_from(value.as_str()))
             .collect::<Result<Vec<_>, _>>()?;
-        let (provider, class, wire_class) = match config.vm_type() {
-            VmType::Kvm => (ExecutionProvider::Kvm, ExecutionClass::Kvm, WireClass::Kvm),
-            VmType::Kube if config.kubernetes().is_some_and(kube::Kubernetes::is_kata) => (
-                ExecutionProvider::Kubernetes,
-                ExecutionClass::Kata,
-                WireClass::Kata,
-            ),
-            VmType::Kube => (
-                ExecutionProvider::Kubernetes,
-                ExecutionClass::Container,
-                WireClass::Container,
-            ),
+        let (provider, class) = match config.vm_type() {
+            VmType::Kvm => (ExecutionProvider::Kvm, ExecutionClass::Kvm),
+            VmType::Kube if config.kubernetes().is_some_and(kube::Kubernetes::is_kata) => {
+                (ExecutionProvider::Kubernetes, ExecutionClass::Kata)
+            }
+            VmType::Kube => (ExecutionProvider::Kubernetes, ExecutionClass::Container),
             VmType::Podman => bail!("provider.podman has no certified workload"),
         };
         let mut offers = Vec::new();
         hello.capabilities.clone_from(&config.worker.capabilities);
         hello.capacity = Some(resources.advertised(resources.remaining([])));
-        hello.execution_class = wire_class as i32;
-        hello.protocol_revision = RESOURCE_PROTOCOL_REVISION;
+        hello.execution_class = encode_class(class).into();
+        hello.provider = encode_provider(provider).into();
         if let Some(yocto) = &self.yocto {
             // A Yocto worker has no other workload to offer, and capabilities
             // cannot be empty. Fail startup rather than register an unusable worker.
             let disk_class = resources
                 .yocto_disk_class()
                 .context("Yocto disk capacity cannot provide an executable disk class")?;
-            hello.capabilities.push(YOCTO_CAPABILITY.to_owned());
-            hello.protocol_revision = YOCTO_PROTOCOL_REVISION;
             let profile = config
                 .yocto_profile_digest()
                 .context("missing Yocto profile")?;
@@ -184,40 +173,26 @@ impl Probed {
                     boundary,
                     executor.manifest_digest.as_str().as_bytes(),
                 )?;
-                // These are model job-document versions, not legacy wire task
-                // revisions; D maps them when it binds the selection.
-                for arch in &arches {
-                    offers.push(ExecutionOffer {
-                        arch: arch.clone(),
-                        workload: OfferedWorkload::Yocto {
-                            executor: executor.clone(),
-                            task_schemas: vec![YoctoSchemaVersion::V1],
-                        },
-                        profile_digest: digest.clone(),
-                        features: Vec::new(),
-                        disk_classes: vec![disk_class],
-                    });
-                }
+                offers.push(ExecutionOffer {
+                    arch: host.clone(),
+                    workload: OfferedWorkload::Yocto {
+                        executor,
+                        task_schemas: vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
+                    },
+                    profile_digest: digest,
+                    features: Vec::new(),
+                    disk_classes: vec![disk_class],
+                });
             }
         } else {
             let disk_classes = resources.disk_classes();
             let profile = config
                 .package_profile_digest()
                 .context("missing Package profile")?;
-            if let Some(native) = &self.native_kvm {
-                hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
-                hello
-                    .capabilities
-                    .extend(native.capabilities().map(str::to_owned));
-                if offers_pesign(config, EMBEDDED_AGENT) {
-                    hello.capabilities.push(pesign::CAPABILITY.to_owned());
-                }
-            } else {
-                hello.capabilities.push(kube::NATIVE_CAPABILITY.to_owned());
-            }
             let boundary = config
                 .kubernetes()
                 .map_or("kvm", kube::Kubernetes::probe_identity);
+            let pesign = offers_pesign(config, EMBEDDED_AGENT);
             for (format, wire_format, key) in [
                 (
                     PackageFormat::Rpm,
@@ -248,12 +223,11 @@ impl Probed {
                 {
                     continue;
                 }
-                let features =
-                    if format == PackageFormat::Rpm && offers_pesign(config, EMBEDDED_AGENT) {
-                        vec![ExecutionFeature::PesignFollowup]
-                    } else {
-                        Vec::new()
-                    };
+                let features = if format == PackageFormat::Rpm && pesign {
+                    vec![ExecutionFeature::PesignFollowup]
+                } else {
+                    Vec::new()
+                };
                 offers.push(ExecutionOffer {
                     arch: host.clone(),
                     workload: OfferedWorkload::Package { format },
@@ -263,9 +237,25 @@ impl Probed {
                 });
             }
         }
-        Ok(ExecutionCapabilities::new(
-            provider, class, host, arches, offers,
-        )?)
+        arches.retain(|arch| offers.iter().any(|offer| &offer.arch == arch));
+        hello
+            .buildarch
+            .retain(|arch| arches.iter().any(|offered| offered.as_str() == arch));
+        let capabilities = ExecutionCapabilities::new(provider, class, host, arches, offers)?;
+        hello.offers = capabilities.offers().iter().map(encode_offer).collect();
+        for offer in capabilities.offers() {
+            tracing::info!(
+                worker = %hello.worker_id,
+                pool = %hello.pool,
+                ?provider,
+                execution_class = ?class,
+                arch = %offer.arch.as_str(),
+                profile_digest = %offer.profile_digest.as_str(),
+                offer_digest = %hex::encode(offer_digest(offer)),
+                "qualified execution offer"
+            );
+        }
+        Ok(capabilities)
     }
 }
 

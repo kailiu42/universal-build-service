@@ -4,13 +4,14 @@ use std::time::Duration;
 
 use sqlx::{Acquire, PgConnection, PgTransaction};
 use ubs_model::types::{Arch, GrantRecord, JobId};
+use ubs_model::yocto::YoctoJobSpec;
 
 use crate::{advisory, lease::Claim, pool};
 
 use super::super::{
     BuildError, BuildJobSelector, CandidateRow, DispatchKind, DispatchWorker, JobLease,
     MATCH_BATCH, MATCH_BUDGET, MatchCursor, PgBuildJobQueue, PricedCandidate, assign_rows,
-    assignment_args, badhost, candidate_page, check, policies, profiles,
+    assignment_args, badhost, candidate_page, check, claim_policy_is_current, policies, profiles,
 };
 
 /// Worker payload of a claimed Yocto job.
@@ -62,6 +63,8 @@ pub struct YoctoPricedCandidate {
     pub candidate: PricedCandidate<String>,
     /// Write domain that exists in the pricing snapshot.
     pub domain: YoctoDomainRef,
+    /// Frozen task inputs under the same row lock used for claiming.
+    pub task_spec: YoctoJobSpec,
 }
 
 impl PgBuildJobQueue {
@@ -89,7 +92,8 @@ impl PgBuildJobQueue {
     ///
     /// As in [`Self::claim_priced`], the callback runs under row locks, must not
     /// block, and may choose only from its current page. It may be called again if
-    /// the chosen domain filled concurrently. The grant is stamped with the new attempt.
+    /// the chosen domain filled concurrently or policy changed. The grant is
+    /// stamped with the new attempt.
     ///
     /// Jobs with invalid specs or missing write domains are skipped before pricing.
     /// For these rows, or a scheduled job that fails execution or routing preflight, use
@@ -114,11 +118,15 @@ impl PgBuildJobQueue {
     ) -> Result<Option<Claim<YoctoClaim>>, BuildError> {
         let micros = assignment_args(selector, lease, worker)?;
         let worker = DispatchWorker {
-            id: worker,
             pesign_followups: false,
             kind: DispatchKind::Yocto,
+            ..self.worker(worker)
         };
-        let mut tx = self.db.pool().begin().await?;
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
         let result = claim_in_tx(&mut tx, selector, micros, worker, cursor, caps, price).await;
         let (claim, next_cursor) = pool::finish(tx, result).await?;
         *cursor = next_cursor;
@@ -135,9 +143,6 @@ async fn claim_in_tx(
     caps: &YoctoDomainCaps,
     mut price: impl FnMut(&[YoctoPricedCandidate]) -> Option<(JobId, GrantRecord)> + Send,
 ) -> Result<(Option<Claim<YoctoClaim>>, MatchCursor), BuildError> {
-    sqlx::query!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut **tx)
-        .await?;
     let generation =
         badhost::generation(tx, worker.id, selector.worker_incarnation.as_deref()).await?;
     let mut position = cursor.0.unwrap_or((f64::INFINITY, 0));
@@ -181,6 +186,14 @@ async fn claim_in_tx(
             {
                 gate.rollback().await?;
                 candidates.retain(|candidate| candidate.domain.id != domain_id);
+                continue;
+            }
+            let candidate = &candidates[index].candidate;
+            if !claim_policy_is_current(&mut gate, candidate.repository_id, None, &candidate.policy)
+                .await?
+            {
+                gate.rollback().await?;
+                candidates.remove(index);
                 continue;
             }
             let mut rows = assign_rows(
@@ -250,11 +263,11 @@ async fn priceable_page(
     let page: Vec<_> = page
         .into_iter()
         .filter_map(|mut row| {
-            let domain_id = check::yocto_write_domain(row.task_spec.take().as_deref())?;
-            Some((row, domain_id))
+            let (spec, domain_id) = check::yocto_snapshot(row.task_spec.take().as_deref())?;
+            Some((row, spec, domain_id))
         })
         .collect();
-    let ids: Vec<_> = page.iter().map(|&(_, domain_id)| domain_id).collect();
+    let ids: Vec<_> = page.iter().map(|&(_, _, domain_id)| domain_id).collect();
     let loads: HashMap<_, _> = domain_load(conn, &ids)
         .await?
         .into_iter()
@@ -262,9 +275,9 @@ async fn priceable_page(
         .collect();
     let page: Vec<_> = page
         .into_iter()
-        .filter_map(|(row, domain_id)| {
+        .filter_map(|(row, spec, domain_id)| {
             let load = loads.get(&domain_id)?;
-            (load.active < caps.cap(&load.name)).then_some((row, load))
+            (load.active < caps.cap(&load.name)).then_some((row, spec, load))
         })
         .collect();
     if page.is_empty() {
@@ -272,23 +285,24 @@ async fn priceable_page(
     }
     let policies = policies::load_effective_scopes(
         conn,
-        page.iter().map(|(row, _)| (row.repository_id, None)),
+        page.iter().map(|(row, _, _)| (row.repository_id, None)),
     )
     .await?;
     let profiles = profiles::load_pricing_batch(
         conn,
         arch,
         page.iter()
-            .map(|(row, _)| (row.repository_id, row.package_name.as_str())),
+            .map(|(row, _, _)| (row.repository_id, row.package_name.as_str())),
     )
     .await?;
     page.into_iter()
         .zip(policies)
         .zip(profiles)
-        .map(|(((mut row, load), policy), profiles)| {
+        .map(|(((mut row, task_spec, load), policy), profiles)| {
             let profile_name = std::mem::take(&mut row.package_name);
             Ok(YoctoPricedCandidate {
-                candidate: row.price(profile_name, policy, profiles)?,
+                candidate: row.price(profile_name, policy, profiles, None)?,
+                task_spec,
                 domain: YoctoDomainRef {
                     id: load.id,
                     name: load.name.clone(),

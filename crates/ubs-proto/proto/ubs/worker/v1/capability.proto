@@ -20,6 +20,14 @@ message CapabilityClaims {
   bool project_boot_capable = 9;
   repeated LayerGrant layers = 10;
   repeated CacheGrant caches = 11;
+  // Grants one phase of native KVM RPM PESIGN for this lease; absent grants neither.
+  PesignPhase pesign_phase = 12;
+}
+
+enum PesignPhase {
+  PESIGN_PHASE_UNSPECIFIED = 0;
+  PESIGN_PHASE_SOURCE = 1;
+  PESIGN_PHASE_FOLLOWUP = 2;
 }
 
 // Grants reads for exactly one source snapshot.

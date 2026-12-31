@@ -14,20 +14,48 @@ use ubs_db::build::workers::WorkerHello;
 use ubs_db::sign::{
     BuildFollowup, FollowupError, FollowupFile, FollowupManifest, PgBuildFollowups,
 };
-use ubs_model::types::{BuildOutcome, ExecutionClass, FileName, Md5, SrcMd5};
+use ubs_model::types::{
+    BuildOutcome, ExecutionFeature, ExecutionProvider, FileName, Md5, OfferedWorkload,
+    PackageFormat, SrcMd5,
+};
 use ubs_model::xml::{self, BuildInfo};
+use ubs_proto::execution::Selection;
 use ubs_storage_client::ShardId;
 use ubs_storage_client::v1::CommitRequest;
 
 use crate::{Gateway, capability, unavailable};
 
-const CAPABILITY: &str = "pesign-followup-v1";
 const MANIFEST_READ_TTL: Duration = Duration::from_secs(60);
 
-pub(crate) fn capable(worker: &WorkerHello) -> bool {
-    worker.execution_class == Some(ExecutionClass::Kvm)
-        && worker.sandbox == "kvm"
-        && worker.capabilities.contains(CAPABILITY)
+pub(crate) fn capable(selection: &Selection) -> bool {
+    let feature = ExecutionFeature::PesignFollowup;
+    selection.provider == ExecutionProvider::Kvm
+        && matches!(
+            selection.offer.workload,
+            OfferedWorkload::Package {
+                format: PackageFormat::Rpm
+            }
+        )
+        && selection.required_features.contains(&feature)
+        && selection.offer.features.contains(&feature)
+}
+
+pub(crate) fn required(g: &Gateway, project: &str, package: &str, followup: bool) -> Option<bool> {
+    let allowed = g.0.settings.pesign.allows(project, package);
+    (allowed || !followup).then_some(allowed)
+}
+
+pub(crate) fn required_for_info(g: &Gateway, info: &BuildInfo, followup: bool) -> Option<bool> {
+    if !followup && !original_rpm(info) {
+        return Some(false);
+    }
+    match (
+        info.project.as_ref().or(info.legacy_project.as_ref()),
+        info.package.as_ref().or(info.legacy_package.as_ref()),
+    ) {
+        (Some(project), Some(package)) => required(g, project.as_str(), package.as_str(), followup),
+        _ => (!followup).then_some(false),
+    }
 }
 
 pub(crate) fn original_rpm(info: &BuildInfo) -> bool {
@@ -68,13 +96,14 @@ pub(crate) async fn for_attempt(
 pub(crate) async fn prepare_offer(
     g: &Gateway,
     worker: &WorkerHello,
+    selection: &Selection,
     lease: JobLease,
     buildinfo: &mut String,
 ) -> Result<bool, Status> {
     if for_attempt(g, lease.job).await?.is_none() {
         return Ok(false);
     }
-    if !capable(worker) {
+    if !capable(selection) {
         return Err(Status::failed_precondition(
             "worker cannot repackage pesign RPMs",
         ));
@@ -270,9 +299,7 @@ fn followup_error(error: FollowupError) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matching;
     use ubs_model::types::LeaseId;
-    use ubs_proto::worker::v1 as wire;
     use ubs_storage_client::v1::CommitFile;
 
     fn file(name: &str) -> FollowupFile {
@@ -334,30 +361,6 @@ mod tests {
                 "kernel.cpio.rsasign.sig"
             ]
         );
-    }
-
-    #[test]
-    fn offer_requires_explicit_pesign_on_kvm() {
-        let mut hello = wire::Hello {
-            worker_id: "test-worker".into(),
-            protocol_revision: 2,
-            sandbox: "kvm".into(),
-            execution_class: wire::ExecutionClass::Kvm.into(),
-            hostarch: "x86_64".into(),
-            buildarch: vec!["x86_64".into()],
-            slots: 1,
-            ..wire::Hello::default()
-        };
-        let eligible =
-            |hello: &wire::Hello| capable(&matching::profile(hello).expect("valid hello"));
-        assert!(!eligible(&hello));
-        hello.capabilities.push(CAPABILITY.to_owned());
-        assert!(eligible(&hello));
-        hello.execution_class = wire::ExecutionClass::Kata.into();
-        assert!(!eligible(&hello));
-        hello.execution_class = wire::ExecutionClass::Kvm.into();
-        hello.protocol_revision = 1;
-        assert!(!eligible(&hello));
     }
 
     #[test]

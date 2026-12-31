@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{DEADLINE, Fixture, Replica, assign, assigned, commit};
+use common::{DEADLINE, Fixture, Replica, assigned, commit};
 use serde_json::json;
 use time::OffsetDateTime;
 use tokio::time::{self as tokio_time, timeout};
@@ -15,10 +15,11 @@ use ubs_db::build::{profiles, reservations, sizing_pools};
 use ubs_db::testing::TestRedis;
 use ubs_dispatcher::Clock;
 use ubs_dispatcher::testing::{
-    FakeWorker, WORKER_BEARER, hello, lane_hooks, maintain_reservations, settings,
+    FakeWorker, WORKER_BEARER, hello, lane_hooks, maintain_reservations, set_provider, settings,
 };
 use ubs_model::types::{
-    BuildOutcome, IsolationPolicy, ResourcePolicy, ResourceTelemetry, ResourceVector as Resources,
+    BuildOutcome, ExecutionProvider, IsolationPolicy, ResourcePolicy, ResourceTelemetry,
+    ResourceVector as Resources,
 };
 use ubs_model::xml::BuildInfo;
 use ubs_proto::worker::v1::session_request::Message;
@@ -27,6 +28,7 @@ use ubs_proto::worker::v1::{
 };
 
 const POOL: &str = "fixture";
+const INCARNATION: &str = "packing-process";
 const GIB: u64 = 1 << 30;
 const CAPACITY: Resources = Resources {
     cpu_millis: 4_000,
@@ -77,11 +79,9 @@ fn config() -> DispatcherSettings {
     settings
 }
 
-fn worker_hello(id: &str, revision: u32) -> Hello {
+fn worker_hello(id: &str) -> Hello {
     let mut hello = hello(id, 3);
-    hello.protocol_revision = revision;
-    hello.execution_class = ExecutionClass::Container.into();
-    hello.sandbox = "podman".into();
+    hello.incarnation = Some(INCARNATION.into());
     hello.capacity = Some(vector(CAPACITY));
     let hardware = hello.hardware.as_mut().unwrap();
     hardware.processors = 4;
@@ -92,7 +92,7 @@ fn worker_hello(id: &str, revision: u32) -> Hello {
 }
 
 async fn connect(replica: &Replica, id: &str) -> FakeWorker {
-    replica.connect(WORKER_BEARER, worker_hello(id, 2)).await.0
+    replica.connect(WORKER_BEARER, worker_hello(id)).await.0
 }
 
 fn vector(free: Resources) -> ResourceVector {
@@ -169,7 +169,7 @@ async fn packing_can_overtake_within_a_tier_but_not_across_tiers() {
 }
 
 #[tokio::test]
-async fn expired_hold_survives_replica_exit_until_deadline_and_rev_one_uses_slots() {
+async fn expired_hold_survives_replica_exit_until_deadline() {
     let fixture = setup().await;
     let reserved = fixture
         .jobs
@@ -191,7 +191,7 @@ async fn expired_hold_survives_replica_exit_until_deadline_and_rev_one_uses_slot
             &mut tx,
             &reservations::ReservationRequest {
                 worker_id: "reconnecting",
-                worker_incarnation: None,
+                worker_incarnation: Some(INCARNATION),
                 job_id: reserved,
                 reserved: CAPACITY,
                 starts_at: now,
@@ -247,32 +247,11 @@ async fn expired_hold_survives_replica_exit_until_deadline_and_rev_one_uses_slot
     );
     drop(switched);
 
-    let (mut legacy, _) = second
-        .connect(WORKER_BEARER, worker_hello("legacy-packing", 1))
-        .await;
-    let mut tx = fixture.db().pool().begin().await.unwrap();
-    let now = OffsetDateTime::now_utc();
-    assert!(
-        reservations::reserve(
-            &mut tx,
-            &reservations::ReservationRequest {
-                worker_id: "legacy-packing",
-                worker_incarnation: None,
-                job_id: reserved,
-                reserved: CAPACITY,
-                starts_at: now,
-                expires_at: now + time::Duration::minutes(1),
-            }
-        )
-        .await
-        .unwrap()
-        .is_some()
+    assert_eq!(
+        fixture.location(reserved).await.state,
+        BuildJobState::Scheduled
     );
-    tx.commit().await.unwrap();
-    let legacy_assignment = assign(&mut legacy).await;
-    assert_eq!(legacy_assignment.job_id, reserved.get().cast_unsigned());
-    assert!(legacy_assignment.grant.is_none());
-    drop((legacy, second));
+    drop(second);
     fixture.close().await;
 }
 
@@ -301,7 +280,7 @@ async fn a_disabled_job_uses_its_resource_reservation_without_extra_capabilities
             &mut tx,
             &reservations::ReservationRequest {
                 worker_id: "reserved-worker",
-                worker_incarnation: None,
+                worker_incarnation: Some(INCARNATION),
                 job_id: disabled,
                 reserved: CAPACITY,
                 starts_at: now,
@@ -419,9 +398,8 @@ async fn kvm_reservation_survives_overhead_until_both_vms_finish() {
         memory_bytes: 16 * GIB,
         ..CAPACITY
     };
-    let mut profile = worker_hello("kvm-drain", 2);
-    profile.execution_class = ExecutionClass::Kvm.into();
-    profile.sandbox = "kvm".into();
+    let mut profile = worker_hello("kvm-drain");
+    set_provider(&mut profile, ExecutionProvider::Kvm, ExecutionClass::Kvm);
     profile.capacity = Some(vector(cap));
     let hardware = profile.hardware.as_mut().unwrap();
     hardware.memory = cap.memory_bytes;
@@ -443,7 +421,7 @@ async fn kvm_reservation_survives_overhead_until_both_vms_finish() {
     let (mut training, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
     fixture
         .jobs
-        .enqueue_priced("long-candidate", 1)
+        .enqueue_boot_ranked("long-candidate", 1, 0.0)
         .await
         .unwrap();
     ready(&training, cap).await;
@@ -473,12 +451,20 @@ async fn kvm_reservation_survives_overhead_until_both_vms_finish() {
     drop((training, leader));
     let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
 
-    let id = fixture.jobs.enqueue_priced("vm-first", 1).await.unwrap();
+    let id = fixture
+        .jobs
+        .enqueue_boot_ranked("vm-first", 1, 0.0)
+        .await
+        .unwrap();
     ready(&worker, cap).await;
     let first = assigned(&mut worker).await;
     assert_eq!(first.job_id, id.get().cast_unsigned());
     started(&worker, &first).await;
-    let id = fixture.jobs.enqueue_priced("vm-second", 1).await.unwrap();
+    let id = fixture
+        .jobs
+        .enqueue_boot_ranked("vm-second", 1, 0.0)
+        .await
+        .unwrap();
     // Hello already excludes the overhead of the next VM; an active VM
     // costs another 1 GiB on top of its stored grant.
     let one_running = Resources {
@@ -513,12 +499,12 @@ async fn kvm_reservation_survives_overhead_until_both_vms_finish() {
 
     let large = fixture
         .jobs
-        .enqueue_ranked("vm-large", 1, 2.0)
+        .enqueue_boot_ranked("vm-large", 1, 2.0)
         .await
         .unwrap();
     let long = fixture
         .jobs
-        .enqueue_ranked("long-candidate", 1, 1.0)
+        .enqueue_boot_ranked("long-candidate", 1, 1.0)
         .await
         .unwrap();
     let elapsed: Duration = (OffsetDateTime::now_utc() - fixture.clock.now())
@@ -628,7 +614,7 @@ async fn only_a_short_profiled_job_backfills_a_hold() {
         &mut tx,
         &reservations::ReservationRequest {
             worker_id: "backfilling",
-            worker_incarnation: None,
+            worker_incarnation: Some(INCARNATION),
             job_id: large,
             reserved: CAPACITY,
             starts_at: now + time::Duration::seconds(30),
@@ -709,7 +695,7 @@ async fn leader_releases_cancelled_offline_and_shadow_reservations() {
             &mut tx,
             &reservations::ReservationRequest {
                 worker_id: worker,
-                worker_incarnation: None,
+                worker_incarnation: Some(INCARNATION),
                 job_id: job,
                 reserved: CAPACITY,
                 starts_at: now,

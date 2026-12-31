@@ -64,9 +64,10 @@ async fn dispatch_inputs(fixture: &Fixture, id: JobId) -> DispatchInputs {
 }
 
 async fn limited_pool(fixture: &Fixture) -> Db {
+    // SQLx also applies this deadline while opening a physical connection.
     let options = DbOptions::new(fixture.test.url())
         .max_connections(NonZeroU32::new(2).expect("pool has two connections"))
-        .acquire_timeout(Duration::from_millis(200));
+        .acquire_timeout(Duration::from_secs(1));
     Db::connect(&options)
         .await
         .expect("connect the dispatcher pool")
@@ -784,7 +785,7 @@ async fn heartbeat_survives_pool_exhaustion() {
         .await
         .expect("report a busy slot whose lease is due for renewal");
     assert!(
-        timeout(Duration::from_secs(1), worker.recv())
+        timeout(Duration::from_secs(2), worker.recv())
             .await
             .is_err(),
         "a timed-out renewal must not end the worker session"
@@ -819,7 +820,7 @@ async fn heartbeat_survives_pool_exhaustion() {
 }
 
 #[tokio::test]
-async fn invalid_buildinfo_is_released_without_ending_session() {
+async fn invalid_buildinfo_is_skipped_without_ending_session() {
     let fixture = Fixture::start().await;
     let invalid = fixture
         .jobs
@@ -839,23 +840,9 @@ async fn invalid_buildinfo_is_released_without_ending_session() {
 
     let inputs = dispatch_inputs(&fixture, invalid).await;
     assert_eq!(inputs.state, BuildJobState::Scheduled);
+    assert_eq!(inputs.job.attempt.get(), 0);
     assert_eq!(inputs.lease_id, None);
-    let mut conn = fixture
-        .db()
-        .pool()
-        .acquire()
-        .await
-        .expect("read exhausted jobs");
-    let exhausted = PgBuildJobs
-        .exhausted(&mut conn, &fixture.jobs.target.arch, 2)
-        .await
-        .expect("list jobs ready for scheduler failure");
-    assert_eq!(
-        exhausted,
-        [inputs.job],
-        "the invalid job should have reached its attempt cap"
-    );
 
-    drop((conn, worker, replica));
+    drop((worker, replica));
     fixture.close().await;
 }

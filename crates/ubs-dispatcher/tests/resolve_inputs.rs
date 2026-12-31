@@ -27,17 +27,20 @@ use ubs_db::storage::{
 use ubs_db::testing::TestDb;
 use ubs_dispatcher::ManualClock;
 use ubs_dispatcher::testing::{
-    FakeWorker, FaultLiveness, JobFixture, Loopback, WORKER_BEARER, gateway, hello, rpc_request,
-    settings,
+    FakeWorker, FaultLiveness, JobFixture, Loopback, WORKER_BEARER, gateway, hello, offer,
+    rpc_request, set_provider, settings,
 };
-use ubs_model::types::{Attempt, IsolationPolicy, JobId, Producer, Prpa, ResourcePolicy, Rev};
+use ubs_model::types::{
+    Attempt, ExecutionProvider, IsolationPolicy, JobId, PackageFormat, Producer, Prpa,
+    ResourcePolicy, Rev,
+};
 use ubs_model::xml::{self, BuildInfo};
+use ubs_proto::execution::encode_offer;
 use ubs_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use ubs_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BinaryInput, ExecutionClass, Hello, Ready, ResolveInputsRequest,
     ResourceVector, SourceInput, session_request, session_response,
 };
-use ubs_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
 use ubs_storage_client::v1::MAX_UPLOAD_CHUNK_BYTES;
 
 const TREE: &str = "0123456789abcdef0123456789abcdef";
@@ -46,6 +49,13 @@ const CURRENT: &str = "fedcba9876543210fedcba9876543210";
 const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PIN_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const CURRENT_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn worker_profile(id: &str, format: PackageFormat) -> Hello {
+    Hello {
+        offers: vec![encode_offer(&offer("x86_64", format, false))],
+        ..hello(id, 1)
+    }
+}
 
 #[tokio::test]
 async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> anyhow::Result<()> {
@@ -328,16 +338,15 @@ VMinstall: {BOOT}</config>
     )
     .await?;
     let mut client = loopback.client();
-    let profile = |id| Hello {
-        protocol_revision: PROJECT_BOOT_PROTOCOL_REVISION,
-        execution_class: ExecutionClass::Kvm.into(),
-        capacity: Some(ResourceVector {
+    let profile = |id| {
+        let mut profile = worker_profile(id, PackageFormat::Deb);
+        set_provider(&mut profile, ExecutionProvider::Kvm, ExecutionClass::Kvm);
+        profile.capacity = Some(ResourceVector {
             cpu_millis: 16_000,
             memory_bytes: 64 << 30,
             disk_bytes: 128 << 30,
-        }),
-        capabilities: vec!["native-kvm-deb-v1".into()],
-        ..hello(id, 1)
+        });
+        profile
     };
     let wrong_producer = ready_profile(&mut client, profile("wrong-producer-worker")).await?;
     let rejected = released_claim(db.db(), job_id, 0)
@@ -417,20 +426,19 @@ VMinstall: {BOOT}</config>
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert!(error.message().contains(PIN_SHA));
 
-    // Model a live attempt handed off from a dispatcher that assigned the
-    // legacy XML without enforcing the native boot contract.
-    let mut legacy = expected_offer;
-    legacy.config = Some("Type: dsc".into());
-    legacy.build_dependencies.remove(0);
+    // Losing both declarations after dispatch must not downgrade the KVM scope.
+    let mut unpinned = expected_offer;
+    unpinned.config = Some("Type: dsc".into());
+    unpinned.build_dependencies.remove(0);
     sqlx::query("UPDATE build_jobs SET buildinfo = $1 WHERE id = $2")
-        .bind(xml::to_string(&legacy)?)
+        .bind(xml::to_string(&unpinned)?)
         .bind(job_id.get())
         .execute(db.db().pool())
         .await?;
     let error = client
         .resolve_inputs(request()?)
         .await
-        .expect_err("the KVM grant requires a boot pin even on undeclared legacy XML");
+        .expect_err("the KVM grant requires a boot pin even after removing the declaration");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert!(error.message().contains(BOOT));
 
@@ -517,12 +525,7 @@ async fn deb_kernel_rebuild_binds_expanded_dependencies() -> anyhow::Result<()> 
     )
     .await?;
     let mut client = loopback.client();
-    let profile = |id| Hello {
-        sandbox: "podman".into(),
-        protocol_revision: RESOURCE_PROTOCOL_REVISION,
-        execution_class: ExecutionClass::Container.into(),
-        ..hello(id, 1)
-    };
+    let profile = |id| worker_profile(id, PackageFormat::Deb);
     let mut stale = ready_profile(&mut client, profile("stale-kernel-rebuild")).await?;
     released_claim(db.db(), job_id, 0)
         .await
@@ -762,16 +765,14 @@ async fn resolve_fixture(
     )
     .await?;
     let mut client = loopback.client();
-    let mut worker = ready_profile(
-        &mut client,
-        Hello {
-            sandbox: "podman".into(),
-            protocol_revision: RESOURCE_PROTOCOL_REVISION,
-            execution_class: ExecutionClass::Container.into(),
-            ..hello("input-worker", 1)
-        },
-    )
-    .await?;
+    let format = match suffix {
+        "rpm" => PackageFormat::Rpm,
+        "deb" => PackageFormat::Deb,
+        "pkg.tar.zst" => PackageFormat::Arch,
+        "apk" => PackageFormat::Apk,
+        _ => anyhow::bail!("unsupported fixture package suffix: {suffix}"),
+    };
+    let mut worker = ready_profile(&mut client, worker_profile("input-worker", format)).await?;
     let Some(session_response::Message::AssignJob(assigned)) =
         timeout(Duration::from_secs(5), worker.recv()).await??
     else {
@@ -1137,10 +1138,18 @@ async fn enqueue(
     } else {
         ("Source:Upstream", "")
     };
+    let recipe = match suffix {
+        "rpm" => "demo.spec",
+        "deb" => "demo.dsc",
+        "pkg.tar.zst" => "PKGBUILD",
+        "apk" => "APKBUILD",
+        _ => anyhow::bail!("unsupported fixture package suffix: {suffix}"),
+    };
     let buildinfo = format!(
         r#"<buildinfo project="{project}" repository="standard" package="demo:feature">
             {source_project}
             <arch>x86_64</arch>
+            <file>{recipe}</file>
             {config}
             <srcmd5>{TREE}</srcmd5>
             <path project="_obsrepositories" repository=""/>

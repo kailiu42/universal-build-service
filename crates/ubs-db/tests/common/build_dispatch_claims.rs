@@ -7,7 +7,9 @@ use ubs_db::build::jobs::{
     BuildJobRepository, CancelMode, CommitStatus, FailureStage, JobLease, MatchCursor,
     PgBuildJobQueue, PgBuildJobs,
 };
-use ubs_db::build::workers::PgWorkers;
+use ubs_db::build::workers::{
+    PgWorkers, WorkerAvailability, WorkerRepository, next_component_registration,
+};
 use ubs_db::dispatch::DispatchQueue;
 use ubs_db::pool::{Db, DbOptions};
 use ubs_db::testing::{expire_build_job_badhost, expire_build_job_lease};
@@ -409,6 +411,81 @@ async fn clear_and_restart_do_not_fence_existing_leases_or_reapply_late_badhosts
         third.item.lease.job.attempt.get(),
         second.job.attempt.get() + 1
     );
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_flight_claims_lose_to_same_process_registration_and_disable() {
+    let fixture = Fixture::start().await;
+    let job = fixture.schedule("fresh", false).await;
+    let worker = "registration-worker";
+    let mut tx = fixture.begin().await;
+    sqlx::query(
+        "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches, sandbox,
+                              host_labels, worker_version, protocol_revision, slots, incarnation)
+         VALUES ($1, $1, 'pool', 'x86_64', ARRAY['x86_64'], 'kvm', '{}', 'test', 4, 1, 'process')",
+    )
+    .bind(worker)
+    .execute(&mut *tx)
+    .await
+    .expect("register the process");
+    let mut generation = next_component_registration(&mut tx, worker)
+        .await
+        .expect("record first session registration");
+    tx.commit().await.expect("commit initial registration");
+
+    for replace in [true, false] {
+        let queue = fixture.queue.clone().with_worker_registration(generation);
+        let mut tx = fixture.begin().await;
+        if replace {
+            generation = next_component_registration(&mut tx, worker)
+                .await
+                .expect("replace the session without changing its process incarnation");
+        } else {
+            assert!(
+                PgWorkers
+                    .set_disabled(
+                        &mut tx,
+                        worker,
+                        WorkerAvailability::Disabled { reason: None },
+                    )
+                    .await
+                    .expect("disable the current session's worker")
+            );
+        }
+        let (priced, observed) = tokio::sync::oneshot::channel();
+        let racing = tokio::spawn(async move {
+            let mut session = selector("claiming-session");
+            session.worker_incarnation = Some("process".into());
+            let mut priced = Some(priced);
+            queue
+                .claim_priced(
+                    &session,
+                    LEASE,
+                    worker,
+                    &mut MatchCursor::default(),
+                    |candidates| {
+                        assert_eq!(candidates[0].id, job);
+                        priced.take().unwrap().send(()).unwrap();
+                        Some((job, rpm_grant()))
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(DEADLINE, observed)
+            .await
+            .expect("pricing does not wait for the worker row")
+            .expect("the in-flight claim priced the job");
+        tx.commit().await.expect("publish the registration change");
+        assert!(matches!(
+            tokio::time::timeout(DEADLINE, racing)
+                .await
+                .expect("the claim observes the worker change")
+                .expect("join the racing claim"),
+            Err(BuildError::Fenced),
+        ));
+        assert_unassigned(&fixture, &[job.get()]).await;
+    }
     fixture.close().await;
 }
 

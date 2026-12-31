@@ -17,7 +17,6 @@ use crate::{
     project_certificate::{ProjectCertificate, source_name_conflicts},
 };
 
-pub(crate) const CAPABILITY: &str = "pesign-followup-v1";
 pub(crate) const RECIPE: &str = "pesign-repackage.spec";
 const REQUEST: &str = ".cpio.rsasign";
 const SIGNATURE: &str = ".cpio.rsasign.sig";

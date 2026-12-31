@@ -14,7 +14,6 @@ use anyhow::{Context as _, Result, ensure};
 use storage::ReplayInputs;
 use tls::Pki;
 use ubs_model::xml::{self, BuildInfo};
-use ubs_proto::PROJECT_BOOT_PROTOCOL_REVISION;
 use ubs_proto::worker::v1::{
     BinaryInput, ExecutionClass, JobOutcome, ResourceGrant, ResourceVector,
     session_response::Message as ToWorker,
@@ -374,26 +373,12 @@ impl StageFixture {
         worker.storage.require_input_capability(JOB, lease);
         let mut session = worker.connect().await.context(label)?;
         assert_eq!(session.hello.execution_class(), ExecutionClass::Kvm);
-        assert_eq!(
-            session.hello.protocol_revision,
-            PROJECT_BOOT_PROTOCOL_REVISION
-        );
-        for capability in ["native-kvm-rpm-v1", "pesign-followup-v1"] {
-            assert!(
-                session
-                    .hello
-                    .capabilities
-                    .iter()
-                    .any(|entry| entry == capability),
-                "{label}: missing {capability}: {:?}",
-                session.hello
-            );
-        }
-        session
-            .welcome_revision(PROJECT_BOOT_PROTOCOL_REVISION)
-            .await;
+        let selection = session.select_rpm(true).context(label)?;
+        assert!(session.hello.capabilities.is_empty());
+        session.welcome().await;
         assert_eq!(session.ready().await.free_slots, 1);
         let mut job = assignment(JOB, lease, 1320, xml::to_string(&info)?);
+        job.selection = Some(selection.to_wire());
         job.attempt = attempt;
         job.grant = Some(ResourceGrant {
             charged: Some(ResourceVector {

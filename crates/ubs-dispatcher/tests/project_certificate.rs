@@ -4,7 +4,7 @@ mod common;
 
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use common::{Fixture, Replica, assign};
+use common::{Fixture, Replica, assign, failed_result};
 use pgp::composed::{SignedKeyDetails, SignedPublicKey};
 use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::packet::PublicKey;
@@ -16,16 +16,25 @@ use serde_json::{json, to_value};
 use sha2::{Digest as _, Sha256};
 use time::{Duration, OffsetDateTime};
 use tonic::{Code, Status};
-use ubs_db::build::jobs::{BuildJobRepository, NewBuildJob, PgBuildJobs};
+use ubs_db::build::binaries::{
+    BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository, PgBinaries,
+};
+use ubs_db::build::jobs::{BuildJobRepository, JobLease, NewBuildJob, PgBuildJobs};
 use ubs_db::build::resolve_target;
 use ubs_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
 use ubs_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use ubs_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
-use ubs_dispatcher::testing::{OTHER_WORKER_BEARER, WORKER_BEARER, rpc_request, settings};
+use ubs_dispatcher::testing::{
+    OTHER_WORKER_BEARER, WORKER_BEARER, hello, offer, rpc_request, set_provider, settings,
+};
 use ubs_dispatcher::{Clock, pesign_preflight};
-use ubs_model::types::Prpa;
+use ubs_model::types::{Attempt, ExecutionProvider, JobId, PackageFormat, Prpa};
 use ubs_proto::MAX_PROJECT_CERTIFICATE_PEM_BYTES;
-use ubs_proto::worker::v1::{AssignJob, ProjectCertificateGetRequest, ProjectPublicKeyGetRequest};
+use ubs_proto::execution::encode_offer;
+use ubs_proto::worker::v1::{
+    AssignJob, CommitResultRequest, ExecutionClass, Hello, JobOutcome,
+    ProjectCertificateGetRequest, ProjectPublicKeyGetRequest, ResultFile,
+};
 use x509_parser::{prelude::FromDer, public_key::RSAPublicKey};
 
 struct SigningKey {
@@ -216,6 +225,16 @@ async fn certificate(replica: &Replica, job: &AssignJob) -> Result<Vec<u8>, Stat
     .await
 }
 
+fn kata_profile(id: &str) -> Hello {
+    let mut profile = hello(id, 1);
+    set_provider(
+        &mut profile,
+        ExecutionProvider::Kubernetes,
+        ExecutionClass::Kata,
+    );
+    profile
+}
+
 async fn seed_linked_target(fixture: &Fixture, sign: bool) -> anyhow::Result<(i64, i64, i64)> {
     let prpa: Prpa = "Test:Target/standard/x86_64".parse()?;
     let mut tx = fixture.db().pool().begin().await?;
@@ -249,8 +268,49 @@ async fn seed_linked_target(fixture: &Fixture, sign: bool) -> anyhow::Result<(i6
         .await?
         .context("fixture target not found")?;
     let srcmd5 = "0123456789abcdef0123456789abcdef";
+    let header = "900150983cd24fb0d6963f7d28e17f72";
+    let sha256 = "a".repeat(64);
+    let boot = if sign {
+        let origin = "kernel-obs-build";
+        let filename = "kernel-obs-build-1-1.x86_64.rpm";
+        PgBinaries
+            .replace_package_results(
+                &mut tx,
+                &target,
+                &origin.parse()?,
+                &[BinaryFile {
+                    filename: filename.parse()?,
+                    kind: BinaryKind::Package(Box::new(BinaryPackage {
+                        name: origin.into(),
+                        epoch: 0,
+                        version: "1".into(),
+                        release: "1".into(),
+                        arch: prpa.arch().clone(),
+                        hdrmd5: header.parse()?,
+                        deps: BinaryDeps::default(),
+                    })),
+                    sha256: sha256.parse()?,
+                    size: 5,
+                    mtime: OffsetDateTime::UNIX_EPOCH,
+                    origin: BinaryOrigin::Job {
+                        id: JobId::new(1),
+                        attempt: Attempt::new(1),
+                    },
+                }],
+                None,
+            )
+            .await?;
+        format!(
+            r#"<bdep name="{origin}" vminstall="1" arch="x86_64" repoarch="x86_64"
+                project="Test:Target" repository="standard" version="1" release="1"
+                package="{origin}" binary="{filename}" hdrmd5="{header}"
+                annotation="ubs-buildtime-rpm-sha256:{sha256}"/>"#
+        )
+    } else {
+        String::new()
+    };
     let buildinfo = format!(
-        r#"<buildinfo project="Test:Target" repository="standard" package="linked"><project>Source</project><arch>x86_64</arch><srcmd5>{srcmd5}</srcmd5><file>linked.spec</file></buildinfo>"#
+        r#"<buildinfo project="Test:Target" repository="standard" package="linked"><project>Source</project><arch>x86_64</arch><srcmd5>{srcmd5}</srcmd5><file>linked.spec</file>{boot}</buildinfo>"#
     );
     PgBuildJobs
         .create(
@@ -265,7 +325,7 @@ async fn seed_linked_target(fixture: &Fixture, sign: bool) -> anyhow::Result<(i6
                 srcmd5: &srcmd5.parse()?,
                 verifymd5: None,
                 meta: "abc\n",
-                meta_md5: &"900150983cd24fb0d6963f7d28e17f72".parse()?,
+                meta_md5: &header.parse()?,
                 rev: None,
                 versrel: "1-1",
                 bcnt: 1,
@@ -286,7 +346,9 @@ async fn selects_target_inheritance_on_every_call_and_enforces_worker_binding() 
     let fixture = Fixture::start().await;
     let (target, ancestor, source) = seed_linked_target(&fixture, false).await?;
     let replica = fixture.replica(None).await;
-    let mut worker = replica.worker("certificate-worker", 1).await;
+    let (mut worker, _) = replica
+        .connect(WORKER_BEARER, kata_profile("certificate-worker"))
+        .await;
     let job = assign(&mut worker).await;
     let now = fixture.clock.now();
     let first = SigningKey::new(now)?;
@@ -390,17 +452,91 @@ async fn selects_target_inheritance_on_every_call_and_enforces_worker_binding() 
     Ok(())
 }
 
+async fn pesign_replica(fixture: &Fixture) -> anyhow::Result<Replica> {
+    let mut settings = settings();
+    settings.pesign = serde_json::from_value(json!({
+        "allowed_packages": [{"project": "Test:Target", "package": "linked"}]
+    }))?;
+    Ok(fixture.replica_with(fixture.db().clone(), settings).await)
+}
+
+fn pesign_profile(id: &str) -> Hello {
+    let mut profile = hello(id, 1);
+    set_provider(&mut profile, ExecutionProvider::Kvm, ExecutionClass::Kvm);
+    profile.offers = vec![encode_offer(&offer("x86_64", PackageFormat::Rpm, true))];
+    profile
+}
+
+async fn submit_pesign(replica: &Replica, job: &AssignJob, name: &str) -> Result<(), Status> {
+    let request = rpc_request(
+        CommitResultRequest {
+            outcome: JobOutcome::Succeeded.into(),
+            files: vec![ResultFile {
+                name: name.into(),
+                size: 1,
+                sha256: "a".repeat(64),
+                md5: "b".repeat(32),
+            }],
+            ..failed_result(job)
+        },
+        WORKER_BEARER,
+        Some(&job.capability_token),
+    )
+    .expect("valid worker metadata");
+    replica.rpc().commit_result(request).await.map(|_| ())
+}
+
+#[tokio::test]
+async fn current_policy_cannot_grant_pesign_to_an_existing_native_rpm_attempt() -> anyhow::Result<()>
+{
+    let fixture = Fixture::start().await;
+    let (target, _, _) = seed_linked_target(&fixture, true).await?;
+    let original = fixture.replica(None).await;
+    let (mut worker, _) = original
+        .connect(WORKER_BEARER, pesign_profile("plain-rpm-worker"))
+        .await;
+    let job = assign(&mut worker).await;
+    let now = fixture.clock.now();
+    let key = SigningKey::new(now)?;
+    let pem = key.certificate(&certificate_params("target", now))?.pem();
+    key.install(&fixture, Some(target), Some(&pem), None)
+        .await?;
+    // The unselected PESIGN feature must not disable a normal certificate read.
+    assert_eq!(certificate(&original, &job).await?, pem.as_bytes());
+    let allowed = pesign_replica(&fixture).await?;
+    assert_eq!(
+        certificate(&allowed, &job).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    for name in ["driver.cpio.rsasign", "driver.rpm"] {
+        assert_eq!(
+            submit_pesign(&allowed, &job, name)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+    }
+    let lease = JobLease::from_wire(job.job_id, job.attempt, job.lease_id)?;
+    assert_eq!(
+        fixture.location(lease.job.id).await.committed_lease_id,
+        None
+    );
+
+    drop((worker, original, allowed));
+    fixture.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn allowed_rpm_rejects_inherited_certificate_and_key_rotation_after_binding()
 -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let (target, ancestor, _) = seed_linked_target(&fixture, true).await?;
-    let mut settings = settings();
-    settings.pesign = serde_json::from_value(serde_json::json!({
-        "allowed_packages": [{"project": "Test:Target", "package": "linked"}]
-    }))?;
-    let replica = fixture.replica_with(fixture.db().clone(), settings).await;
-    let mut worker = replica.worker("pesign-certificate-worker", 1).await;
+    let replica = pesign_replica(&fixture).await?;
+    let (mut worker, _) = replica
+        .connect(WORKER_BEARER, pesign_profile("pesign-certificate-worker"))
+        .await;
     let job = assign(&mut worker).await;
     let now = fixture.clock.now();
     let first = SigningKey::new(now)?;
@@ -423,6 +559,19 @@ async fn allowed_rpm_rejects_inherited_certificate_and_key_rotation_after_bindin
     assert_eq!(certificate(&replica, &job).await?, own_pem.as_bytes());
     assert_eq!(certificate(&replica, &job).await?, own_pem.as_bytes());
 
+    let revoked = fixture.replica(None).await;
+    assert_eq!(
+        certificate(&revoked, &job).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        submit_pesign(&revoked, &job, "driver.cpio.rsasign")
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
     let rotated = second
         .certificate(&certificate_params("rotated", now))?
         .pem();
@@ -433,7 +582,7 @@ async fn allowed_rpm_rejects_inherited_certificate_and_key_rotation_after_bindin
         certificate(&replica, &job).await.unwrap_err().code(),
         Code::FailedPrecondition
     );
-    drop((worker, replica));
+    drop((worker, replica, revoked));
     fixture.close().await;
     Ok(())
 }
@@ -443,7 +592,9 @@ async fn rejects_bad_effective_material_without_falling_back_to_global() -> anyh
     let fixture = Fixture::start().await;
     let (target, _, _) = seed_linked_target(&fixture, false).await?;
     let replica = fixture.replica(None).await;
-    let mut worker = replica.worker("certificate-worker", 1).await;
+    let (mut worker, _) = replica
+        .connect(WORKER_BEARER, kata_profile("certificate-worker"))
+        .await;
     let job = assign(&mut worker).await;
     let now = fixture.clock.now();
     let pgp = SigningKey::new(now)?;

@@ -1,81 +1,83 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use ubs_db::build::{
     jobs::{WaitingJob, WaitingYoctoJob},
     scheduling::WaitDiagnostic,
-    workers::WorkerHello,
 };
-use ubs_model::types::{
-    Arch, EffectivePolicy, ExecutionClass, IsolationPolicy, ResourceVector, SizingMode, WaitReason,
+use ubs_model::{
+    types::{
+        Arch, DiskClass, EffectivePolicy, ExecutionFeature, ExecutionOffer, ExecutionRejection,
+        ExecutionRequirement, ExecutionSession, FrozenWorkload, OfferedWorkload, PackageFormat,
+        ResourceVector, SizingMode, WaitReason, YoctoExecutor, YoctoTaskSchema,
+    },
+    xml::BuildInfo,
+    yocto::{YoctoJobSpec, YoctoRelease},
 };
-use ubs_model::xml::BuildInfo;
-use ubs_proto::{PROJECT_BOOT_PROTOCOL_REVISION, YOCTO_CAPABILITY};
+use ubs_proto::{
+    execution::{Selection, is_reserved_workload_label},
+    worker::v1::{self as wire, YoctoTask},
+};
 
-use crate::{Gateway, capability, inputs, lease};
+use super::SessionProfile;
+use crate::{Gateway, capability, inputs, lease, pesign};
 
-const NATIVE_KVM_FORMATS: [(RepositoryFormat, &str); 4] = [
-    (RepositoryFormat::Rpm, "native-kvm-rpm-v1"),
-    (RepositoryFormat::Debian, "native-kvm-deb-v1"),
-    (RepositoryFormat::Arch, "native-kvm-arch-v1"),
-    (RepositoryFormat::Apk, "native-kvm-apk-v1"),
+const PACKAGE_FORMATS: [RepositoryFormat; 4] = [
+    RepositoryFormat::Rpm,
+    RepositoryFormat::Debian,
+    RepositoryFormat::Arch,
+    RepositoryFormat::Apk,
 ];
 
-fn advertises_native_kvm(worker: &WorkerHello) -> bool {
-    NATIVE_KVM_FORMATS
-        .iter()
-        .any(|(_, cap)| worker.capabilities.contains(*cap))
+fn package_format(format: RepositoryFormat) -> PackageFormat {
+    match format {
+        RepositoryFormat::Rpm => PackageFormat::Rpm,
+        RepositoryFormat::Debian => PackageFormat::Deb,
+        RepositoryFormat::Arch => PackageFormat::Arch,
+        RepositoryFormat::Apk => PackageFormat::Apk,
+    }
 }
 
-fn supports_native_kvm(format: RepositoryFormat, target: &Arch, worker: &WorkerHello) -> bool {
-    worker.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION
-        && worker.execution_class == Some(ExecutionClass::Kvm)
-        && worker.host_arch == *target
-        && worker.build_arches.contains(target)
-        && (target.as_str() == "x86_64"
-            || (format == RepositoryFormat::Rpm && target.as_str() == "aarch64"))
-        && NATIVE_KVM_FORMATS
-            .iter()
-            .any(|(f, cap)| *f == format && worker.capabilities.contains(*cap))
-}
-
-/// The pricing view exposes only the recipe, not the frozen repository
-/// config or VM-install inputs. The offer checks those before delivery.
+/// The pricing hint can rule out a known mismatch, but is not a dispatch authorization.
 pub(crate) fn supports_package_candidate(
     recipe: Option<&str>,
     target: &Arch,
-    policy: &EffectivePolicy,
-    worker: &WorkerHello,
+    worker: &SessionProfile,
 ) -> bool {
-    if execution_class(worker) != ExecutionClass::Kvm {
-        return true;
-    }
-    let strict = policy.isolation_policy == IsolationPolicy::Kvm || advertises_native_kvm(worker);
-    let Some(recipe) = recipe else {
-        return true;
-    };
-    let format = NATIVE_KVM_FORMATS
-        .iter()
-        .map(|(format, _)| *format)
-        .find(|format| format.recipe() == recipe);
-    match format {
-        Some(format) if strict || format != RepositoryFormat::Rpm => {
-            supports_native_kvm(format, target, worker)
-        }
-        _ => !strict,
-    }
+    let format = recipe.and_then(|name| {
+        PACKAGE_FORMATS
+            .iter()
+            .copied()
+            .find(|format| format.recipe() == name)
+            .map(package_format)
+    });
+    worker.execution.offers().iter().any(|offer| {
+        &offer.arch == target
+            && matches!(offer.workload, OfferedWorkload::Package { format: offered }
+                if recipe.is_none() || format == Some(offered))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RouteError {
-    Unsupported,
+    Policy(WaitReason),
     UnfrozenBootstrap,
+    Badhost,
 }
 
-/// Frozen routing evidence shared by offer, resume, and wait diagnostics.
+impl RouteError {
+    pub(crate) fn wait_reason(self) -> WaitReason {
+        match self {
+            Self::Policy(reason) => reason,
+            Self::UnfrozenBootstrap => WaitReason::Capabilities,
+            Self::Badhost => WaitReason::NoWorker,
+        }
+    }
+}
+
+/// The scheduler freezes the format and boot evidence independently of provider.
 pub(crate) struct PackageRoute {
-    format: Option<RepositoryFormat>,
-    recipe_matches: bool,
+    format: Option<PackageFormat>,
     declares_bootstrap: bool,
     pinned_bootstrap: bool,
     unfrozen_rebuild: bool,
@@ -87,63 +89,113 @@ impl PackageRoute {
             .ok()
             .filter(|arch| *arch == target)
             .and_then(|arch| inputs::bootstrap_evidence(info, arch).ok());
-        let format = evidence.map(|(format, _, _)| format);
         let recipe = info
             .file
             .as_deref()
             .filter(|name| !name.is_empty())
             .or(info.specfile.as_deref())
             .and_then(|name| RecipeType::from_recipe_name(name.as_bytes()));
-        let recipe_matches = matches!(
-            (format, recipe),
-            (Some(RepositoryFormat::Rpm), Some(RecipeType::Spec))
-                | (Some(RepositoryFormat::Debian), Some(RecipeType::Dsc))
-                | (Some(RepositoryFormat::Arch), Some(RecipeType::Arch))
-                | (Some(RepositoryFormat::Apk), Some(RecipeType::Apk))
-        );
+        let format = match (evidence.map(|(format, _, _)| format), recipe) {
+            (Some(RepositoryFormat::Rpm), Some(RecipeType::Spec)) => Some(PackageFormat::Rpm),
+            (Some(RepositoryFormat::Debian), Some(RecipeType::Dsc)) => Some(PackageFormat::Deb),
+            (Some(RepositoryFormat::Arch), Some(RecipeType::Arch)) => Some(PackageFormat::Arch),
+            (Some(RepositoryFormat::Apk), Some(RecipeType::Apk)) => Some(PackageFormat::Apk),
+            _ => None,
+        };
         Self {
             format,
-            recipe_matches,
             declares_bootstrap: evidence.is_some_and(|(_, declared, _)| declared),
             pinned_bootstrap: evidence.is_some_and(|(_, _, pinned)| pinned),
             unfrozen_rebuild: inputs::missing_rebuild_pins(info, target),
         }
     }
 
-    pub(crate) fn needs_native_grant(&self) -> bool {
-        self.format != Some(RepositoryFormat::Rpm) || self.declares_bootstrap
-    }
-
-    /// Returns whether this assignment needs native bootstrap input handling.
-    pub(crate) fn native_boot(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit(
         &self,
         target: &Arch,
-        requires_kvm: bool,
-        worker: &WorkerHello,
-    ) -> Result<bool, RouteError> {
-        if self.unfrozen_rebuild {
+        policy: &EffectivePolicy,
+        worker: &SessionProfile,
+        charged: ResourceVector,
+        requires_pesign: bool,
+        badhost: bool,
+        expected: Option<&Selection>,
+    ) -> Result<Selection, RouteError> {
+        self.check(
+            target,
+            policy,
+            worker,
+            GrantDisk::Exact(charged),
+            requires_pesign,
+            badhost,
+            expected,
+        )
+        .map(|(offer, _)| selection(worker, offer, policy, pesign_features(requires_pesign)))
+    }
+
+    pub(crate) fn admit_priced(
+        &self,
+        target: &Arch,
+        policy: &EffectivePolicy,
+        worker: &SessionProfile,
+        charged: &mut ResourceVector,
+        max_disk: u64,
+        requires_pesign: bool,
+    ) -> Result<Selection, RouteError> {
+        let disk = GrantDisk::Bounds {
+            min: charged.disk_bytes,
+            max: max_disk,
+        };
+        let (offer, disk_bytes) =
+            self.check(target, policy, worker, disk, requires_pesign, false, None)?;
+        charged.disk_bytes = disk_bytes;
+        Ok(selection(
+            worker,
+            offer,
+            policy,
+            pesign_features(requires_pesign),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check<'a>(
+        &self,
+        target: &Arch,
+        policy: &EffectivePolicy,
+        worker: &'a SessionProfile,
+        disk: GrantDisk,
+        requires_pesign: bool,
+        badhost: bool,
+        expected: Option<&Selection>,
+    ) -> Result<(&'a ExecutionOffer, u64), RouteError> {
+        JobLane::Package.admit(target, policy, worker)?;
+        let format = self
+            .format
+            .ok_or(RouteError::Policy(WaitReason::Capabilities))?;
+        if self.unfrozen_rebuild || self.declares_bootstrap && !self.pinned_bootstrap {
             return Err(RouteError::UnfrozenBootstrap);
         }
-        if execution_class(worker) != ExecutionClass::Kvm {
-            return if requires_kvm {
-                Err(RouteError::Unsupported)
-            } else if self.declares_bootstrap && !self.pinned_bootstrap {
-                Err(RouteError::UnfrozenBootstrap)
-            } else {
-                Ok(false)
-            };
-        }
-        let format = self.format.ok_or(RouteError::Unsupported)?;
-        if !self.needs_native_grant() && !requires_kvm && !advertises_native_kvm(worker) {
-            return Ok(false);
-        }
-        if !self.recipe_matches || !supports_native_kvm(format, target, worker) {
-            return Err(RouteError::Unsupported);
-        }
-        if !self.pinned_bootstrap {
-            return Err(RouteError::UnfrozenBootstrap);
-        }
-        Ok(true)
+        let query = Query {
+            target,
+            policy,
+            worker,
+            disk,
+            badhost,
+            expected,
+            features: pesign_features(requires_pesign),
+        };
+        query.check(FrozenWorkload::Package {
+            format,
+            project_boot_verified: self.pinned_bootstrap,
+        })
+    }
+}
+
+fn pesign_features(required: bool) -> &'static [ExecutionFeature] {
+    if required {
+        &[ExecutionFeature::PesignFollowup]
+    } else {
+        &[]
     }
 }
 
@@ -154,55 +206,318 @@ pub(crate) enum JobLane {
 }
 
 impl JobLane {
-    pub(crate) fn for_worker(worker: &WorkerHello) -> Self {
-        if worker.capabilities.contains(YOCTO_CAPABILITY) {
-            Self::Yocto
-        } else {
-            Self::Package
-        }
+    pub(crate) const ALL: [Self; 2] = [Self::Package, Self::Yocto];
+
+    pub(crate) fn supports(self, target: &Arch, worker: &SessionProfile) -> bool {
+        worker.execution.offers().iter().any(|offer| {
+            &offer.arch == target
+                && self
+                    == match offer.workload {
+                        OfferedWorkload::Package { .. } => Self::Package,
+                        OfferedWorkload::Yocto { .. } => Self::Yocto,
+                    }
+        })
     }
 
     pub(crate) fn admit(
         self,
+        target: &Arch,
         policy: &EffectivePolicy,
-        worker: &WorkerHello,
-    ) -> Result<(), WaitReason> {
-        if !self.supports(worker) {
-            return Err(WaitReason::Capabilities);
+        worker: &SessionProfile,
+    ) -> Result<(), RouteError> {
+        if !policy
+            .isolation_policy
+            .admits(worker.execution.execution_class())
+        {
+            return Err(RouteError::Policy(WaitReason::Isolation));
         }
-        admit(policy, worker)
-    }
-
-    fn supports(self, worker: &WorkerHello) -> bool {
-        self == Self::for_worker(worker) && (self != Self::Yocto || super::supports_yocto(worker))
-    }
-}
-
-pub(crate) fn execution_class(worker: &WorkerHello) -> ExecutionClass {
-    if worker.protocol_revision == 1 && worker.sandbox == "kvm" {
-        ExecutionClass::Kvm
-    } else {
-        worker.execution_class.unwrap_or(ExecutionClass::Container)
-    }
-}
-
-fn checks(policy: &EffectivePolicy, worker: &WorkerHello) -> (bool, bool, bool) {
-    (
-        policy.isolation_policy.admits(execution_class(worker)),
-        policy
+        if policy
             .worker_pool
             .as_ref()
-            .is_none_or(|pool| pool == &worker.pool),
-        policy.capabilities.is_subset(&worker.capabilities),
-    )
+            .is_some_and(|pool| pool != &worker.pool)
+        {
+            return Err(RouteError::Policy(WaitReason::WorkerPool));
+        }
+        // An old policy constraint must be migrated, not silently treated as granted.
+        if policy
+            .capabilities
+            .iter()
+            .any(|label| is_reserved_workload_label(label))
+            || !policy.capabilities.is_subset(&worker.capabilities)
+            || !self.supports(target, worker)
+        {
+            return Err(RouteError::Policy(WaitReason::Capabilities));
+        }
+        Ok(())
+    }
 }
 
-pub(super) fn admit(policy: &EffectivePolicy, worker: &WorkerHello) -> Result<(), WaitReason> {
-    match checks(policy, worker) {
-        (false, _, _) => Err(WaitReason::Isolation),
-        (_, false, _) => Err(WaitReason::WorkerPool),
-        (_, _, false) => Err(WaitReason::Capabilities),
-        _ => Ok(()),
+/// Cheap rejection filter for maintenance; never authorizes a lease.
+pub(crate) fn registered_policy_prefilter(
+    policy: &EffectivePolicy,
+    worker: &ubs_db::build::workers::WorkerHello,
+) -> bool {
+    worker.protocol_revision == ubs_proto::WORKER_PROTOCOL_REVISION
+        && worker
+            .execution_class
+            .is_some_and(|class| policy.isolation_policy.admits(class))
+        && policy
+            .worker_pool
+            .as_ref()
+            .is_none_or(|pool| pool == &worker.pool)
+        && !policy
+            .capabilities
+            .iter()
+            .any(|label| is_reserved_workload_label(label))
+        && policy.capabilities.is_subset(&worker.capabilities)
+}
+
+pub(crate) fn admit_yocto(
+    task: &YoctoTask,
+    target: &Arch,
+    policy: &EffectivePolicy,
+    worker: &SessionProfile,
+    charged: ResourceVector,
+    badhost: bool,
+    expected: Option<&Selection>,
+) -> Result<Selection, RouteError> {
+    let context = task
+        .execution
+        .as_ref()
+        .ok_or(RouteError::UnfrozenBootstrap)?;
+    let release = match wire::YoctoRelease::try_from(context.release) {
+        Ok(wire::YoctoRelease::Kirkstone) => YoctoRelease::Kirkstone,
+        Ok(wire::YoctoRelease::Scarthgap) => YoctoRelease::Scarthgap,
+        _ => return Err(RouteError::UnfrozenBootstrap),
+    };
+    let executor = executor(release, &context.executor_image)?;
+    let schema = YoctoTaskSchema::try_from(task.schema_version)
+        .map_err(|_| RouteError::UnfrozenBootstrap)?;
+    let query = Query {
+        target,
+        policy,
+        worker,
+        disk: GrantDisk::Exact(charged),
+        features: &[],
+        badhost,
+        expected,
+    };
+    query
+        .yocto(&executor, schema)
+        .map(|(offer, _)| selection(worker, offer, policy, &[]))
+}
+
+pub(crate) fn admit_yocto_spec(
+    spec: &YoctoJobSpec,
+    target: &Arch,
+    policy: &EffectivePolicy,
+    worker: &SessionProfile,
+    charged: &mut ResourceVector,
+    max_disk: u64,
+) -> Result<Selection, RouteError> {
+    let query = Query {
+        target,
+        policy,
+        worker,
+        disk: GrantDisk::Bounds {
+            min: charged.disk_bytes,
+            max: max_disk,
+        },
+        features: &[],
+        badhost: false,
+        expected: None,
+    };
+    let (offer, disk_bytes) = query.yocto_spec(spec)?;
+    charged.disk_bytes = disk_bytes;
+    Ok(selection(worker, offer, policy, &[]))
+}
+
+fn executor(release: YoctoRelease, image: &str) -> Result<YoctoExecutor, RouteError> {
+    let manifest_digest = image
+        .strip_prefix("sha256:")
+        .and_then(|digest| digest.parse().ok())
+        .ok_or(RouteError::UnfrozenBootstrap)?;
+    Ok(YoctoExecutor {
+        release,
+        manifest_digest,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum GrantDisk {
+    Exact(ResourceVector),
+    /// No priced grant yet; find a class with an allocation inside these bounds.
+    Bounds {
+        min: u64,
+        max: u64,
+    },
+}
+
+impl GrantDisk {
+    fn charge(self, class: DiskClass) -> Option<ResourceVector> {
+        match self {
+            Self::Exact(charged) => Some(charged),
+            Self::Bounds { min, max } => {
+                let disk_bytes = match class {
+                    DiskClass::Fixed { bytes } if (min..=max).contains(&bytes) => bytes,
+                    DiskClass::Dynamic {
+                        min_bytes,
+                        max_bytes,
+                        step_bytes,
+                    } => {
+                        let steps = min.saturating_sub(min_bytes).div_ceil(step_bytes);
+                        let bytes = min_bytes.checked_add(steps.checked_mul(step_bytes)?)?;
+                        if bytes > max.min(max_bytes) {
+                            return None;
+                        }
+                        bytes
+                    }
+                    _ => return None,
+                };
+                Some(ResourceVector {
+                    disk_bytes,
+                    ..ResourceVector::default()
+                })
+            }
+        }
+    }
+}
+
+struct Query<'a, 'requirements> {
+    target: &'requirements Arch,
+    policy: &'requirements EffectivePolicy,
+    worker: &'a SessionProfile,
+    disk: GrantDisk,
+    features: &'requirements [ExecutionFeature],
+    badhost: bool,
+    expected: Option<&'requirements Selection>,
+}
+
+impl<'a> Query<'a, '_> {
+    fn yocto_spec(&self, spec: &YoctoJobSpec) -> Result<(&'a ExecutionOffer, u64), RouteError> {
+        let context = spec
+            .execution
+            .as_ref()
+            .ok_or(RouteError::UnfrozenBootstrap)?;
+        let schema = if spec.check_disabled_units.is_empty() {
+            YoctoTaskSchema::V1
+        } else {
+            YoctoTaskSchema::V2
+        };
+        self.yocto(&executor(context.release, &context.executor_image)?, schema)
+    }
+
+    fn yocto(
+        &self,
+        executor: &YoctoExecutor,
+        task_schema: YoctoTaskSchema,
+    ) -> Result<(&'a ExecutionOffer, u64), RouteError> {
+        JobLane::Yocto.admit(self.target, self.policy, self.worker)?;
+        self.check(FrozenWorkload::Yocto {
+            executor,
+            task_schema,
+        })
+    }
+
+    fn check(&self, workload: FrozenWorkload<'_>) -> Result<(&'a ExecutionOffer, u64), RouteError> {
+        let worker = self.worker;
+        let session = ExecutionSession {
+            capabilities: &worker.execution,
+            pool: &worker.pool,
+            policy_labels: &worker.capabilities,
+            badhost: self.badhost,
+        };
+        let mut capacity = false;
+        let mut best: Option<(&ExecutionOffer, u64)> = None;
+        for offer in worker.execution.offers().iter().filter(|offer| {
+            &offer.arch == self.target
+                && self
+                    .expected
+                    .is_none_or(|expected| expected.offer.profile_digest == offer.profile_digest)
+                && match (&offer.workload, workload) {
+                    (
+                        OfferedWorkload::Package { format },
+                        FrozenWorkload::Package {
+                            format: required, ..
+                        },
+                    ) => *format == required,
+                    (
+                        OfferedWorkload::Yocto {
+                            executor,
+                            task_schemas,
+                        },
+                        FrozenWorkload::Yocto {
+                            executor: required,
+                            task_schema,
+                        },
+                    ) => executor == required && task_schemas.contains(&task_schema),
+                    _ => false,
+                }
+                && self
+                    .features
+                    .iter()
+                    .all(|feature| offer.features.contains(feature))
+        }) {
+            // Probe the same offer's compatible disk classes. For dispatch and
+            // resume the charge is exact; the diagnostic may only know bounds.
+            if let Some(charged) = offer
+                .disk_classes
+                .iter()
+                .filter_map(|&class| self.disk.charge(class))
+                .min_by_key(|charge| charge.disk_bytes)
+            {
+                let required = ExecutionRequirement {
+                    arch: self.target,
+                    workload,
+                    profile_digest: &offer.profile_digest,
+                    required_features: self.features,
+                    charged,
+                    authorized_pool: &worker.pool,
+                    policy: self.policy,
+                };
+                match session.select(&required) {
+                    Ok(selected) => {
+                        if best.is_none_or(|(_, bytes)| charged.disk_bytes < bytes)
+                            && self.expected.is_none_or(|expected| {
+                                selection(worker, selected, self.policy, self.features).digest()
+                                    == expected.digest()
+                            })
+                        {
+                            best = Some((selected, charged.disk_bytes));
+                        }
+                    }
+                    Err(ExecutionRejection::ProjectBoot) => {
+                        return Err(RouteError::UnfrozenBootstrap);
+                    }
+                    Err(ExecutionRejection::Badhost) => return Err(RouteError::Badhost),
+                    Err(ExecutionRejection::DiskClass) => capacity = true,
+                    Err(_) => {}
+                }
+            } else {
+                capacity = true;
+            }
+        }
+        best.ok_or(RouteError::Policy(if capacity {
+            WaitReason::Capacity
+        } else {
+            WaitReason::Capabilities
+        }))
+    }
+}
+
+fn selection(
+    worker: &SessionProfile,
+    offer: &ExecutionOffer,
+    policy: &EffectivePolicy,
+    features: &[ExecutionFeature],
+) -> Selection {
+    Selection {
+        provider: worker.execution.provider(),
+        execution_class: worker.execution.execution_class(),
+        offer: offer.clone(),
+        required_features: features.to_vec(),
+        isolation: policy.isolation_policy,
+        pool: worker.pool.clone(),
     }
 }
 
@@ -217,7 +532,7 @@ pub(crate) fn retry_floor(policy: &EffectivePolicy, floor: ResourceVector) -> Re
     }
 }
 
-pub(crate) fn has_retry_capacity(worker: &WorkerHello, floor: ResourceVector) -> bool {
+pub(crate) fn has_retry_capacity(worker: &SessionProfile, floor: ResourceVector) -> bool {
     worker
         .effective_capacity()
         .is_some_and(|capacity| lease::fits(floor, capacity))
@@ -225,123 +540,124 @@ pub(crate) fn has_retry_capacity(worker: &WorkerHello, floor: ResourceVector) ->
 
 pub(crate) fn wait_reason(
     job: &WaitingJob,
-    route: Option<&PackageRoute>,
-    workers: &[WorkerHello],
+    workers: &[Arc<SessionProfile>],
     g: &Gateway,
 ) -> Option<WaitDiagnostic> {
-    classify_wait(
-        JobLane::Package,
-        &job.arch,
-        &job.policy,
-        false,
-        &job.active_badhosts,
-        workers,
-        (
-            |worker: &WorkerHello| {
-                route.is_none_or(|route| {
-                    route
-                        .native_boot(
-                            &job.arch,
-                            job.policy.isolation_policy == IsolationPolicy::Kvm,
-                            worker,
-                        )
-                        .is_ok()
-                })
-            },
-            retry_capacity(g, &job.policy, job.resource_floor),
-        ),
-    )
+    let Some(info) = &job.buildinfo else {
+        return Some(WaitDiagnostic::UnfrozenInputs);
+    };
+    let route = PackageRoute::from_info(info, &job.arch);
+    let Some(pesign) = pesign::required_for_info(g, info, job.pesign_followup) else {
+        return Some(WaitReason::Capabilities.into());
+    };
+    classify_wait(&job.arch, &job.active_badhosts, workers, |worker| {
+        JobLane::Package.admit(&job.arch, &job.policy, worker)?;
+        let disk = diagnostic_disk(g, worker, &job.policy, job.resource_floor, JobLane::Package)?;
+        route
+            .check(&job.arch, &job.policy, worker, disk, pesign, false, None)
+            .map(|_| ())
+    })
 }
 
 pub(crate) fn yocto_wait_reason(
     job: &WaitingYoctoJob,
-    workers: &[WorkerHello],
+    workers: &[Arc<SessionProfile>],
     g: &Gateway,
 ) -> Option<WaitDiagnostic> {
+    let Some(spec) = &job.task_spec else {
+        return Some(WaitDiagnostic::UnfrozenInputs);
+    };
     job.domain.as_ref()?;
-    classify_wait(
-        JobLane::Yocto,
-        &job.arch,
-        &job.policy,
-        job.domain_full,
-        &job.active_badhosts,
-        workers,
-        (
-            |_: &WorkerHello| true,
-            retry_capacity(g, &job.policy, job.resource_floor),
-        ),
-    )
+    classify_wait(&job.arch, &job.active_badhosts, workers, |worker| {
+        JobLane::Yocto.admit(&job.arch, &job.policy, worker)?;
+        let disk = diagnostic_disk(g, worker, &job.policy, job.resource_floor, JobLane::Yocto)?;
+        let query = Query {
+            target: &job.arch,
+            policy: &job.policy,
+            worker,
+            disk,
+            badhost: false,
+            features: &[],
+            expected: None,
+        };
+        query.yocto_spec(spec)?;
+        if job.domain_full {
+            return Err(RouteError::Policy(WaitReason::Capacity));
+        }
+        Ok(())
+    })
 }
 
-fn retry_capacity<'a>(
-    g: &'a Gateway,
+fn diagnostic_disk(
+    g: &Gateway,
+    worker: &SessionProfile,
     policy: &EffectivePolicy,
     floor: Option<ResourceVector>,
-) -> impl Fn(&WorkerHello) -> bool + 'a {
-    let floor = floor.map(|floor| retry_floor(policy, floor));
-    move |worker| {
-        floor.is_none_or(|floor| {
-            if worker.protocol_revision == 1 {
-                g.0.sizing.legacy_retry_fits(worker, floor)
-            } else {
-                g.0.sizing
-                    .mode(&g.0.settings.sizing, &worker.pool, worker.protocol_revision)
-                    != SizingMode::Enforce
-                    || has_retry_capacity(worker, floor)
-            }
+    lane: JobLane,
+) -> Result<GrantDisk, RouteError> {
+    let floor = retry_floor(policy, floor.unwrap_or_default());
+    let mode = g.0.sizing.mode(&g.0.settings.sizing, &worker.pool);
+    if lane == JobLane::Package && !crate::sizing::fixed_package_fits(worker, policy, mode, floor) {
+        return Err(RouteError::Policy(WaitReason::Capacity));
+    }
+    if mode == SizingMode::Enforce {
+        let capacity = worker
+            .effective_capacity()
+            .filter(|&capacity| lease::fits(floor, capacity))
+            .ok_or(RouteError::Policy(WaitReason::Capacity))?;
+        Ok(GrantDisk::Bounds {
+            min: floor.disk_bytes,
+            max: policy.cap_disk.unwrap_or(u64::MAX).min(capacity.disk_bytes),
+        })
+    } else {
+        let charged =
+            g.0.sizing
+                .static_charge(worker, policy, lane == JobLane::Package)
+                .filter(|&charge| lease::fits(floor, charge))
+                .ok_or(RouteError::Policy(WaitReason::Capacity))?;
+        Ok(GrantDisk::Bounds {
+            min: charged.disk_bytes,
+            max: g.0.sizing.max_disk(worker, policy, SizingMode::Off),
         })
     }
 }
 
 pub(super) fn classify_wait(
-    lane: JobLane,
     target: &Arch,
-    policy: &EffectivePolicy,
-    domain_full: bool,
     active_badhosts: &BTreeMap<String, i64>,
-    workers: &[WorkerHello],
-    supports_and_fits: (impl Fn(&WorkerHello) -> bool, impl Fn(&WorkerHello) -> bool),
+    workers: &[Arc<SessionProfile>],
+    admits: impl Fn(&SessionProfile) -> Result<(), RouteError>,
 ) -> Option<WaitDiagnostic> {
-    let mut arch = false;
-    let mut isolation = false;
-    let mut pool = false;
-    let mut capabilities = false;
-    let mut capacity_blocked = false;
+    let mut reason = None;
+    let mut unfrozen = false;
     let mut excluded = BTreeMap::new();
     for worker in workers
         .iter()
         .filter(|worker| worker.build_arches.contains(target))
     {
-        arch = true;
-        let (i, p, c) = checks(policy, worker);
-        let c = c && lane.supports(worker) && supports_and_fits.0(worker);
-        if i && p && c {
-            if domain_full {
-                return Some(WaitReason::Capacity.into());
-            }
-            if supports_and_fits.1(worker) {
+        match admits(worker) {
+            Ok(()) => {
                 let generation = active_badhosts.get(&worker.worker_id)?;
                 excluded.insert(worker.worker_id.clone(), *generation);
-            } else {
-                capacity_blocked = true;
+            }
+            Err(error) => {
+                unfrozen |= error == RouteError::UnfrozenBootstrap;
+                let current = error.wait_reason();
+                reason = Some(match reason {
+                    None => current,
+                    Some(old) if old == current => old,
+                    Some(WaitReason::Capacity) => WaitReason::Capacity,
+                    Some(_) if current == WaitReason::Capacity => WaitReason::Capacity,
+                    Some(_) => WaitReason::Combined,
+                });
             }
         }
-        isolation |= i;
-        pool |= p;
-        capabilities |= c;
     }
     if !excluded.is_empty() {
-        return Some(WaitDiagnostic::Badhost(excluded));
+        Some(WaitDiagnostic::Badhost(excluded))
+    } else if unfrozen && reason == Some(WaitReason::Capabilities) {
+        Some(WaitDiagnostic::UnfrozenInputs)
+    } else {
+        Some(reason.unwrap_or(WaitReason::NoWorker).into())
     }
-    if capacity_blocked {
-        return Some(WaitReason::Capacity.into());
-    }
-    let reason = match (arch, isolation, pool, capabilities) {
-        (false, _, _, _) => WaitReason::NoWorker,
-        (_, false, _, _) => WaitReason::Isolation,
-        (_, _, false, _) => WaitReason::WorkerPool,
-        (_, _, _, false) => WaitReason::Capabilities,
-        _ => WaitReason::Combined,
-    };
-    Some(reason.into())
 }

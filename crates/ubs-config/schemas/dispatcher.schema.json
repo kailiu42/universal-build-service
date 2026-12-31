@@ -255,6 +255,13 @@
           ],
           "description": "TLS settings for the worker listener, if it terminates TLS."
         },
+        "workers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/WorkerAuthorization"
+          },
+          "description": "Deployment-authorized worker identities keyed by exact worker ID.\nWith an empty map, no worker can register.",
+          "type": "object"
+        },
         "yocto": {
           "$ref": "#/$defs/DispatcherYoctoConfig",
           "default": {
@@ -316,6 +323,39 @@
     "Duration": {
       "description": "A configuration duration written with units, for example `30s` or `24h`.",
       "type": "string"
+    },
+    "FixedPackageResources": {
+      "additionalProperties": false,
+      "description": "Exact CPU request, CPU limit, and memory limit from a native Package scratch profile.",
+      "properties": {
+        "cpu_limit_millis": {
+          "description": "CPU limit enforced by the Pod, in millicores.",
+          "format": "uint64",
+          "maximum": 18446744073709551,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "cpu_request_millis": {
+          "description": "CPU request charged to the pool, in millicores.",
+          "format": "uint64",
+          "maximum": 18446744073709551,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "memory_bytes": {
+          "description": "Memory charge and limit in bytes.",
+          "format": "uint64",
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cpu_request_millis",
+        "cpu_limit_millis",
+        "memory_bytes"
+      ],
+      "type": "object"
     },
     "IntrospectionConfig": {
       "additionalProperties": false,
@@ -555,6 +595,82 @@
           "type": "integer"
         }
       },
+      "type": "object"
+    },
+    "WorkerAuthorization": {
+      "additionalProperties": false,
+      "description": "Deployment ceiling for one WorkerGateway identity.",
+      "properties": {
+        "execution_class": {
+          "description": "The class certified for that Provider and deployment.",
+          "enum": [
+            "kvm",
+            "container",
+            "kata"
+          ],
+          "type": "string"
+        },
+        "fixed_package_resources": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FixedPackageResources"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "CPU and memory from the certified scratch profile for native Kubernetes Package Pods."
+        },
+        "host_arch": {
+          "description": "Native architecture bound to this identity.",
+          "type": "string"
+        },
+        "offer_digests": {
+          "description": "SHA-256 fingerprints of the full offers approved for this deployment.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "policy_labels": {
+          "default": [],
+          "description": "Policy labels the worker is authorized to advertise.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "pool": {
+          "description": "Only this worker pool may be advertised.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "provider": {
+          "description": "A worker identity serves exactly one Provider.",
+          "enum": [
+            "kvm",
+            "podman",
+            "kubernetes"
+          ],
+          "type": "string"
+        },
+        "subject": {
+          "description": "Exact OIDC subject from the dispatcher's configured issuer.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "subject",
+        "pool",
+        "provider",
+        "execution_class",
+        "host_arch",
+        "offer_digests"
+      ],
       "type": "object"
     },
     "YoctoDomainConcurrency": {

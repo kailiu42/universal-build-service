@@ -13,7 +13,7 @@ use ubs_model::types::{
 };
 use ubs_sizing::{ClassifyInput, RetryGrant, RetryInput, RetryStop, classify, retry};
 
-use crate::matching::JobLane;
+use crate::matching::{JobLane, registered_policy_prefilter};
 use crate::{Gateway, maintenance, sizing};
 
 pub(crate) fn attribute(
@@ -54,7 +54,7 @@ pub(crate) async fn resolution(
 ) -> Result<Option<FailureResolution>, BuildError> {
     let settings = &g.0.settings.sizing;
     if grant.mode != SizingMode::Enforce
-        || g.0.sizing.mode(settings, &grant.pool, 2) != SizingMode::Enforce
+        || g.0.sizing.mode(settings, &grant.pool) != SizingMode::Enforce
     {
         return Ok(None);
     }
@@ -91,10 +91,17 @@ pub(crate) async fn resolution(
         max_attempts: context.max_attempts,
         dimensions,
     };
+    // CommitResult can reach a different replica than the Worker stream.
+    // Capacity estimates from durable revision-4 registrations are only a
+    // prefilter for recommending a retry; they cannot authorize the next lease.
+    let live = g.0.claims.live_profiles();
     let allowed = |worker: &WorkerHello| {
         worker.build_arches.contains(&context.arch)
             && !context.badhosts.contains(&worker.worker_id)
-            && lane.admit(&context.policy, worker).is_ok()
+            && registered_policy_prefilter(&context.policy, worker)
+            && live.get(&worker.worker_id).is_none_or(|(_, profile)| {
+                lane.admit(&context.arch, &context.policy, profile).is_ok()
+            })
     };
     // A worker may register after the last load sample. In that case, read
     // liveness once instead of using a snapshot that predates this attempt.

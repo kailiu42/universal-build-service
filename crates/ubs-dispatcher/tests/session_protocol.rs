@@ -2,27 +2,21 @@
 
 mod common;
 
-use common::{
-    DEADLINE, Fixture, Replica, assign, assigned, commit, failed_result, heartbeat, reply, resume,
-};
+use common::{DEADLINE, Fixture, assign, assigned, heartbeat, reply};
 use tokio::time::timeout;
-use tonic::Code;
 use ubs_db::build::jobs::BuildJobState;
-use ubs_db::build::{profiles, telemetry};
 use ubs_db::testing::expire_build_job_lease;
-use ubs_dispatcher::Clock as _;
-use ubs_dispatcher::capability::test_keys;
 use ubs_dispatcher::testing::{
-    FakeWorker, WORKER_BEARER, hello, lane_hooks, rpc_request, settings,
+    FakeWorker, OTHER_WORKER_BEARER, WORKER_BEARER, hello, lane_hooks, offer, settings,
 };
-use ubs_model::types::{IsolationPolicy, ResourcePolicy};
+use ubs_model::types::{ExecutionClass, ExecutionProvider, OfferedWorkload, PackageFormat};
+use ubs_proto::WORKER_PROTOCOL_REVISION;
+use ubs_proto::execution::{Selection, offer_digest};
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message as Reply;
 use ubs_proto::worker::v1::{
-    AssignJob, CommitResultStatus, ExecutionClass, Hardware, JobOutcome, JobStarted, Ready,
-    RejectJob, RejectReason, ResourceTelemetry, ResourceVector,
+    AssignJob, JobStarted, Ready, RejectJob, RejectReason, ResourceVector,
 };
-use ubs_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
 
 fn rejection(job: &AssignJob, reason: RejectReason) -> RejectJob {
     RejectJob {
@@ -50,15 +44,6 @@ async fn ready(worker: &FakeWorker, free_slots: u32) {
         .expect("send Ready");
 }
 
-async fn kvm_v2(replica: &Replica, id: &str, slots: u32) -> FakeWorker {
-    let mut hello = hello(id, slots);
-    hello.protocol_revision = RESOURCE_PROTOCOL_REVISION;
-    hello.execution_class = ExecutionClass::Kvm.into();
-    let (worker, welcome) = replica.connect(WORKER_BEARER, hello).await;
-    assert_eq!(welcome.protocol_revision, RESOURCE_PROTOCOL_REVISION);
-    worker
-}
-
 async fn start(worker: &FakeWorker, job: &AssignJob) {
     worker
         .send(Request::JobStarted(JobStarted {
@@ -84,132 +69,74 @@ async fn renew(fixture: &Fixture, worker: &mut FakeWorker, job: &AssignJob) {
 }
 
 #[tokio::test]
-async fn revision_one_uses_legacy_kvm_and_cannot_reject_jobs() -> anyhow::Result<()> {
-    const PACKAGE: &str = "legacy";
-    const GIB: u64 = 1 << 30;
-
+async fn incompatible_revisions_are_rejected_before_welcome() {
     let fixture = Fixture::start().await;
-    let mut config = settings();
-    config.sizing.pools.insert(
-        "fixture".into(),
-        serde_json::from_value(serde_json::json!({"mode": "shadow"}))?,
-    );
-    let replica = fixture.replica_with(fixture.db().clone(), config).await;
-    let mut legacy = hello("legacy-kvm", 1);
-    legacy.hardware = Some(Hardware {
-        processors: 4,
-        jobs: 4,
-        memory: 16 * GIB,
-        disk: 64 * GIB,
-        ..Hardware::default()
-    });
+    let replica = fixture.replica(None).await;
+    for revision in (0..WORKER_PROTOCOL_REVISION).chain([WORKER_PROTOCOL_REVISION + 1]) {
+        let mut incompatible = hello("incompatible", 1);
+        incompatible.protocol_revision = revision;
+        let mut worker = FakeWorker::connect(&mut replica.rpc(), WORKER_BEARER, incompatible)
+            .await
+            .expect("open session to negotiate its revision");
+        assert!(
+            matches!(reply(&mut worker).await, Reply::UpgradeRequired(_)),
+            "revision {revision} must not register a worker session"
+        );
+    }
+    drop(replica);
+    fixture.close().await;
+}
 
-    // A modern commit for the same package proves this fixture can archive
-    // telemetry and supplies the profile that the legacy build must not change.
-    let observed_id = fixture.jobs.enqueue_priced(PACKAGE, 2).await?;
-    let mut modern = legacy.clone();
-    modern.worker_id = "modern-kvm".into();
-    modern.protocol_revision = RESOURCE_PROTOCOL_REVISION;
-    modern.execution_class = ExecutionClass::Kvm.into();
-    modern.capacity = Some(ResourceVector {
-        cpu_millis: 4_000,
-        memory_bytes: 16 * GIB,
-        disk_bytes: 64 * GIB,
-    });
-    let (mut modern, welcome) = replica.connect(WORKER_BEARER, modern).await;
-    assert_eq!(welcome.protocol_revision, RESOURCE_PROTOCOL_REVISION);
-    let observed = assign(&mut modern).await;
-    assert_eq!(observed.job_id, u64::try_from(observed_id.get())?);
-    let mut result = failed_result(&observed);
-    result.outcome = JobOutcome::Succeeded.into();
-    result.telemetry = Some(ResourceTelemetry {
-        working_set_peak_bytes: Some(GIB),
-        disk_peak_bytes: Some(2 * GIB),
-        ..ResourceTelemetry::default()
-    });
-    let request = rpc_request(result, WORKER_BEARER, Some(&observed.capability_token))?;
-    let accepted = timeout(DEADLINE, replica.rpc().commit_result(request)).await??;
-    assert_eq!(
-        accepted.into_inner().status,
-        i32::from(CommitResultStatus::Accepted)
+#[tokio::test]
+async fn a_worker_role_cannot_claim_an_unenrolled_identity_or_pool() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let enrolled = hello("enrolled", 1);
+    let mut settings = settings();
+    settings.workers.insert(
+        enrolled.worker_id.clone(),
+        serde_json::from_value(serde_json::json!({
+            "subject": "fixture-primary-pool",
+            "pool": enrolled.pool,
+            "provider": "kubernetes",
+            "execution_class": "container",
+            "host_arch": "x86_64",
+            "offer_digests": [hex::encode(offer_digest(&offer("x86_64", PackageFormat::Rpm, false)))],
+        }))?,
     );
-    drop(modern);
-
-    let (leader, epoch) = fixture.elect_reaper("legacy-telemetry").await;
-    let target = &fixture.jobs.target;
-    let package = PACKAGE.parse()?;
-    let keys = [(target.repository_id, &package)];
-    let mut tx = fixture.db().pool().begin().await?;
-    assert_eq!(
-        profiles::fold_pending(&mut tx, &epoch, 16, ubs_sizing::fit).await?,
-        1
-    );
-    let before = profiles::load_batch(&mut tx, &target.arch, &keys)
+    let replica = fixture.replica_with(fixture.db().clone(), settings).await;
+    for (bearer, rejected) in [
+        (OTHER_WORKER_BEARER, enrolled.clone()),
+        (WORKER_BEARER, hello("not-enrolled", 1)),
+        (WORKER_BEARER, {
+            let mut wrong_pool = enrolled.clone();
+            wrong_pool.pool = "other".into();
+            wrong_pool
+        }),
+    ] {
+        let result = timeout(DEADLINE, async {
+            let mut worker = FakeWorker::connect(&mut replica.rpc(), bearer, rejected).await?;
+            worker.recv().await
+        })
         .await?
-        .pop()
-        .flatten()
-        .expect("the modern commit produced a learned profile");
-    tx.commit().await?;
+        .expect_err("unauthorized registration must not receive Welcome");
+        assert_eq!(result.code(), tonic::Code::PermissionDenied);
+    }
+    let id = fixture.enqueue("enrolled-only").await;
+    let (mut worker, _) = replica.connect(WORKER_BEARER, enrolled).await;
+    assert_eq!(assign(&mut worker).await.job_id, u64::try_from(id.get())?);
 
-    let legacy_id = fixture.jobs.enqueue_priced(PACKAGE, 2).await?;
-    let (mut worker, welcome) = replica.connect(WORKER_BEARER, legacy).await;
-    assert_eq!(welcome.protocol_revision, 1);
-
-    let job = assign(&mut worker).await;
-    assert_eq!(job.job_id, u64::try_from(legacy_id.get())?);
-    assert!(
-        job.grant.is_none(),
-        "revision 1 receives a slot, not a grant"
-    );
-    let committed = commit(&replica, &job)
-        .await
-        .expect("legacy worker can commit on a revision-3 gateway");
-    assert_eq!(committed.status, i32::from(CommitResultStatus::Accepted));
-
-    let mut tx = fixture.db().pool().begin().await?;
-    profiles::fold_pending(&mut tx, &epoch, 16, ubs_sizing::fit).await?;
-    let history = telemetry::package_history(&mut tx, target, &package, 16).await?;
-    assert_eq!(history.len(), 1, "legacy commit must not archive telemetry");
-    assert_eq!(history[0].job.id, observed_id);
-    let after = profiles::load_batch(&mut tx, &target.arch, &keys).await?;
-    assert_eq!(
-        after.as_slice(),
-        &[Some(before)],
-        "legacy commit must not change the profile"
-    );
-    tx.commit().await?;
-
-    reject(&worker, rejection(&job, RejectReason::InvalidGrant)).await;
-    let error = timeout(DEADLINE, worker.recv())
-        .await
-        .expect("gateway terminates the incompatible session")
-        .expect_err("revision 1 cannot send RejectJob");
-    assert_eq!(error.code(), Code::InvalidArgument);
-
-    drop((leader, worker, replica));
+    drop((worker, replica));
     fixture.close().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn negotiated_revision_two_dispatches_with_slots_even_if_free_vector_is_empty() {
+async fn sizing_off_dispatches_with_slots_even_if_free_vector_is_empty() {
     let fixture = Fixture::start().await;
-    fixture
-        .jobs
-        .set_policy(&ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Any),
-            ..ResourcePolicy::default()
-        })
-        .await
-        .expect("allow the test project to use a container");
     fixture.enqueue("container").await;
     let replica = fixture.replica(None).await;
-    let mut hello = hello("container", 1);
-    hello.protocol_revision = RESOURCE_PROTOCOL_REVISION;
-    hello.sandbox = "podman".into();
-    hello.execution_class = ExecutionClass::Container.into();
-    let (mut worker, welcome) = replica.connect(WORKER_BEARER, hello).await;
-    assert_eq!(welcome.protocol_revision, RESOURCE_PROTOCOL_REVISION);
+    let (mut worker, welcome) = replica.connect(WORKER_BEARER, hello("container", 1)).await;
+    assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
 
     worker
         .send(Request::Ready(Ready {
@@ -224,52 +151,24 @@ async fn negotiated_revision_two_dispatches_with_slots_even_if_free_vector_is_em
         .expect("send Ready with a free slot");
     let job = assigned(&mut worker).await;
     assert_eq!(job.job_name, "container");
-    assert!(job.grant.is_none());
+    assert!(
+        job.grant
+            .as_ref()
+            .is_some_and(|grant| grant.charged.is_some())
+    );
+    let selection = Selection::from_wire(job.selection.as_ref().expect("rev4 selection"))
+        .expect("assign contains a valid execution selection");
+    assert_eq!(selection.provider, ExecutionProvider::Kubernetes);
+    assert_eq!(selection.execution_class, ExecutionClass::Container);
+    assert_eq!(
+        selection.offer.workload,
+        OfferedWorkload::Package {
+            format: PackageFormat::Rpm,
+        }
+    );
 
     drop((worker, replica));
     fixture.close().await;
-}
-
-#[tokio::test]
-async fn project_boot_capability_follows_the_negotiation_of_each_lease() -> anyhow::Result<()> {
-    let fixture = Fixture::start().await;
-    let replica = fixture.replica(None).await;
-    fixture.enqueue("project-kernel").await;
-    let mut modern = hello("project-boot-worker", 1);
-    modern.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
-    modern.execution_class = ExecutionClass::Kvm.into();
-    let (mut worker, welcome) = replica.connect(WORKER_BEARER, modern.clone()).await;
-    assert_eq!(welcome.protocol_revision, PROJECT_BOOT_PROTOCOL_REVISION);
-    let job = assign(&mut worker).await;
-
-    let (_, keys) = test_keys();
-    let capable = |token: &str| -> anyhow::Result<bool> {
-        let now = u64::try_from(fixture.clock.now().unix_timestamp())?;
-        Ok(keys.verify(token, now)?.project_boot_capable())
-    };
-    assert!(capable(&job.capability_token)?);
-
-    fixture.advance_to_renewal(&job);
-    worker.send(heartbeat(&job)).await?;
-    let Reply::LeaseRenewed(renewed) = reply(&mut worker).await else {
-        panic!("expected a renewal from the revision-3 session");
-    };
-    assert_eq!(renewed.lease_id, job.lease_id);
-    assert!(capable(&renewed.capability_token)?);
-
-    modern.protocol_revision = RESOURCE_PROTOCOL_REVISION;
-    modern.resume.push(resume(&job));
-    let (mut successor, welcome) = replica.connect(WORKER_BEARER, modern).await;
-    assert_eq!(welcome.protocol_revision, RESOURCE_PROTOCOL_REVISION);
-    let Reply::LeaseRenewed(handed) = reply(&mut successor).await else {
-        panic!("expected handover to the revision-2 session");
-    };
-    assert_ne!(handed.lease_id, job.lease_id);
-    assert!(!capable(&handed.capability_token)?);
-
-    drop((successor, worker, replica));
-    fixture.close().await;
-    Ok(())
 }
 
 #[tokio::test]
@@ -279,7 +178,7 @@ async fn insufficient_resources_blocks_in_flight_claims_until_next_ready() {
     let id = fixture.enqueue("rejected").await;
     fixture.enqueue("fallback").await;
     let replica = fixture.replica(None).await;
-    let mut worker = kvm_v2(&replica, "concurrent", 3).await;
+    let mut worker = replica.worker("concurrent", 3).await;
     ready(&worker, 2).await;
     let running = assigned(&mut worker).await;
     let original = assigned(&mut worker).await;
@@ -333,7 +232,7 @@ async fn other_rejections_survive_ready_but_do_not_exclude_a_new_session() {
     }
     fixture.enqueue("fits").await;
     let replica = fixture.replica(None).await;
-    let mut worker = kvm_v2(&replica, "rejecting", 1).await;
+    let mut worker = replica.worker("rejecting", 1).await;
 
     for (name, reason) in reasons {
         let job = assign(&mut worker).await;
@@ -349,7 +248,7 @@ async fn other_rejections_survive_ready_but_do_not_exclude_a_new_session() {
     }
     assert_eq!(assign(&mut worker).await.job_name, "fits");
 
-    let mut replacement = kvm_v2(&replica, "rejecting", 1).await;
+    let mut replacement = replica.worker("rejecting", 1).await;
     let retried = assign(&mut replacement).await;
     assert_eq!(retried.job_name, "over-capacity");
     assert_eq!(retried.attempt, 2);
@@ -364,7 +263,7 @@ async fn wrong_expired_and_started_leases_are_not_released() {
     let running_id = fixture.enqueue("running").await;
     let expired_id = fixture.enqueue("expired").await;
     let replica = fixture.replica(None).await;
-    let mut worker = kvm_v2(&replica, "fenced", 2).await;
+    let mut worker = replica.worker("fenced", 2).await;
     ready(&worker, 2).await;
     let running = assigned(&mut worker).await;
     let expired = assigned(&mut worker).await;

@@ -225,7 +225,8 @@ impl Expanded {
                 );
             }
         }
-        let project_boot_arch = path[0].target.arch.as_str() == "x86_64";
+        let target_arch = &path[0].target.arch;
+        let project_boot_arch = tracks_project_boot(target_arch.as_str(), self.format);
         for (package, result) in &mut self.packages {
             let Ok(info) = result else { continue };
             let track_objects = project_boot_arch && is_boot_package(package);
@@ -272,7 +273,7 @@ impl Expanded {
                         let arch = if self.format == RepositoryFormat::Debian {
                             "amd64"
                         } else {
-                            "x86_64"
+                            target_arch.as_str()
                         };
                         let producer = origin.producer.as_package();
                         // Private SCC artefacts are not published boot inputs.
@@ -401,6 +402,11 @@ impl BinaryVersion {
 
 pub(super) fn is_boot_package(package: &MultibuildName) -> bool {
     base_name(package).is_ok_and(|base| base == BOOT_PACKAGE)
+}
+
+/// Freeze declared project-boot inputs, without selecting a worker or provider.
+pub(super) fn tracks_project_boot(arch: &str, format: RepositoryFormat) -> bool {
+    arch == "x86_64" || (arch == "aarch64" && format == RepositoryFormat::Rpm)
 }
 
 fn is_boot_dependency(dep: &BuildDependency) -> bool {
@@ -676,7 +682,7 @@ fn expand_with(input: &Prepared, candidate: Option<&CandidateOverlay<'_>>) -> Re
     let hashes = pool.prepare_full_hashes(&input.target.prp().to_string(), &Default::default());
     let (excluded, only) = build_filters(&input.config);
     let target = &input.target;
-    let boot_declared = target.arch().as_str() == "x86_64"
+    let boot_declared = tracks_project_boot(target.arch().as_str(), format)
         && input
             .config
             .vminstall
