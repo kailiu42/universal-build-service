@@ -76,7 +76,6 @@ fn meta_lock_pool(pool: &PgPool) -> PgPool {
 #[derive(Clone)]
 pub(crate) struct AppState {
     inner: Arc<StateInner>,
-    pub(crate) check_writes: bool,
     pub(crate) builds: Option<Arc<dyn BuildReads>>,
     pub(crate) build_control: Option<Arc<dyn BuildCommands>>,
     pub(crate) published: Option<Arc<dyn PublishedReads>>,
@@ -216,7 +215,6 @@ impl Api {
         let meta_locks = meta_lock_pool(&pool);
         let build_shutdown = CancellationToken::new();
         Ok(Self(AppState {
-            check_writes: false,
             builds: None,
             build_control: None,
             published: None,
@@ -286,13 +284,6 @@ impl Api {
             "missing operation token key still referenced by stored tokens"
         );
         Ok(())
-    }
-
-    /// Allows changes to explicit recipe check rules after rollout validation.
-    #[must_use]
-    pub fn with_check_writes(mut self, enabled: bool) -> Self {
-        self.0.check_writes = enabled;
-        self
     }
 
     /// Enables PostgreSQL hints for Source Service streams, alongside periodic reconciliation.

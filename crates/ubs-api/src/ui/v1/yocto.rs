@@ -417,7 +417,6 @@ async fn get_package_flags(
         (status = 401, description = "Session required", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 403, description = "Access, edit permission, lock or CSRF validation failed", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 404, description = "Project or logical package not found", body = Problem<'_>, content_type = "application/problem+json"),
-        (status = 409, description = "Check rule changes are disabled", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 412, description = "ETag does not match", body = Problem<'_>, content_type = "application/problem+json", headers(("ETag" = String))),
         (status = 413, description = "Request body too large", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 428, description = "Missing If-Match", body = Problem<'_>, content_type = "application/problem+json")

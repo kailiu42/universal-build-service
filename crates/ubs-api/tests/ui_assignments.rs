@@ -508,7 +508,7 @@ fn project_flag(state: &str, repository: Option<&str>, arch: Option<&str>) -> Va
 
 #[tokio::test]
 async fn check_flags_round_trip_and_guard_legacy_replacements_at_both_scopes() {
-    let api = SourceApi::configured(None, |api, _| api.with_check_writes(true)).await;
+    let api = SourceApi::start().await;
     let admin = Browser::login(&api, ADMIN).await;
     let original = json!({"flags": [
         {"kind": "check", "state": "disable", "repository": "standard", "arch": null},
@@ -556,9 +556,7 @@ async fn check_flags_round_trip_and_guard_legacy_replacements_at_both_scopes() {
         unchanged.assert_status(StatusCode::OK);
         assert_eq!(tag(&unchanged), tag(&initial));
 
-        let changed = api
-            .send(admin.put_flags_v2(path, tag(&initial), &replacement))
-            .await;
+        let changed = api.send(admin.put(path, tag(&initial), &replacement)).await;
         changed.assert_status(StatusCode::OK);
         assert_ne!(tag(&changed), tag(&initial));
         let read = admin.get(&api, path).await;
@@ -599,6 +597,9 @@ async fn check_flags_round_trip_and_guard_legacy_replacements_at_both_scopes() {
             problem(&stale, StatusCode::PRECONDITION_FAILED);
             assert_eq!(tag(&stale), tag(&changed));
         }
+        let unchanged = admin.get(&api, path).await;
+        assert_eq!(tag(&unchanged), tag(&changed));
+        assert_eq!(json_body(&unchanged), replacement);
 
         let cleared = api
             .send(admin.put_flags_v2(path, tag(&changed), &empty))
@@ -619,29 +620,8 @@ async fn check_flags_round_trip_and_guard_legacy_replacements_at_both_scopes() {
 }
 
 #[tokio::test]
-async fn schema_v2_does_not_enable_check_writes() {
-    let api = SourceApi::start().await;
-    let admin = Browser::login(&api, ADMIN).await;
-    put_source_fixture(&api, "/source/Core/_meta", "<project/>").await;
-    put_source_fixture(&api, "/source/Core/pkg/_meta", "<package/>").await;
-    let rules = json!({"flags":[{"kind":"check","state":"disable"}]});
-    for path in [PROJECT_FLAGS, PACKAGE_FLAGS] {
-        let initial = admin.get(&api, path).await;
-        let rejected = api
-            .send(admin.put_flags_v2(path, tag(&initial), &rules))
-            .await;
-        problem(&rejected, StatusCode::CONFLICT);
-        assert_eq!(json_body(&rejected)["code"], "check_writes_disabled");
-        let read = admin.get(&api, path).await;
-        assert_eq!(tag(&read), tag(&initial));
-        assert_eq!(json_body(&read), json!({"flags":[]}));
-    }
-    api.close().await;
-}
-
-#[tokio::test]
 async fn flag_baseline_preserves_target_order_and_resolves_project_and_inherited_flags() {
-    let api = SourceApi::configured(None, |api, _| api.with_check_writes(true)).await;
+    let api = SourceApi::start().await;
     let admin = Browser::login(&api, ADMIN).await;
     for (path, content) in [
         (
@@ -974,7 +954,7 @@ async fn flag_baseline_leaves_only_config_dependent_flags_unavailable() {
 
 #[tokio::test]
 async fn flag_baseline_refreshes_upstream_config_without_affecting_package_etags() {
-    let api = SourceApi::configured(None, |api, _| api.with_check_writes(true)).await;
+    let api = SourceApi::start().await;
     let admin = Browser::login(&api, ADMIN).await;
     let alice = Browser::login(&api, ALICE).await;
     for (path, content) in [

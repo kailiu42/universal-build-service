@@ -1003,14 +1003,14 @@ async fn commands_distinguish_unsupported_unknown_and_conflicting_operations() {
             "/source/Core/sources?cmd=lock&comment=lock",
             "/source/Core/sources?cmd=unlock",
             PACKAGE_META,
-            EMPTY_PACKAGE,
+            "<package><check><disable/></check></package>",
             "update_project_not_authorized",
         ),
         (
             "/source/Core?cmd=lock&comment=lock",
             "/source/Core?cmd=unlock",
             PROJECT_META,
-            EMPTY_PROJECT,
+            "<project><check><disable/></check></project>",
             "change_project_no_permission",
         ),
     ] {
@@ -1039,26 +1039,45 @@ async fn commands_distinguish_unsupported_unknown_and_conflicting_operations() {
 }
 
 #[tokio::test]
-async fn metadata_check_writes_follow_the_gate_and_xml_replacement_semantics() {
+async fn metadata_check_rules_follow_xml_replacement_semantics() {
+    let check = |broad_rule| format!(r#"<check><{broad_rule}/><enable arch="x86_64"/></check>"#);
     let api = SourceApi::start().await;
-    let enabled = api
-        .replica(&api.trigger_config(None))
-        .with_check_writes(true)
-        .router();
 
-    for (path, root) in [(PROJECT_META, "project"), (PACKAGE_META, "package")] {
-        let check = r#"<check><disable/><enable arch="x86_64"/></check>"#;
-        let input = format!("<{root}>{check}</{root}>");
-        api.call(Method::PUT, path, Some(ADMIN), input.clone())
-            .await
-            .assert_error(StatusCode::CONFLICT, "check_writes_disabled");
-        SourceApi::call_on(&enabled, Method::GET, path, Some(ADMIN), "")
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
-        SourceApi::call_on(&enabled, Method::PUT, path, Some(ADMIN), input)
-            .await
-            .assert_ok();
+    for (path, root, broad_rule) in [
+        (PROJECT_META, "project", "disable"),
+        (PACKAGE_META, "package", "enable"),
+    ] {
+        let rules = check(broad_rule);
+        api.call(
+            Method::PUT,
+            path,
+            Some(ADMIN),
+            format!("<{root}>{rules}</{root}>"),
+        )
+        .await
+        .assert_ok();
+    }
+    let project_before = api.call(Method::GET, PROJECT_META, Some(ADMIN), "").await;
+    project_before.assert_status(StatusCode::OK);
+    assert!(project_before.text().contains("<check>\n    <disable/>"));
 
+    // Clear the package override before replacing the project rules it inherits.
+    for (path, root, broad_rule, denied, historical_path) in [
+        (
+            PACKAGE_META,
+            "package",
+            "enable",
+            "update_project_not_authorized",
+            "/source/Core/sources/_meta?meta=1&rev=2",
+        ),
+        (
+            PROJECT_META,
+            "project",
+            "disable",
+            "change_project_no_permission",
+            "/source/Core/_project/_meta?meta=1&rev=2",
+        ),
+    ] {
         let original = api.call(Method::GET, path, Some(ADMIN), "").await;
         original.assert_status(StatusCode::OK);
         let tag = &original.headers[header::ETAG];
@@ -1075,52 +1094,48 @@ async fn metadata_check_writes_follow_the_gate_and_xml_replacement_semantics() {
                 .body(Body::from(body))
                 .unwrap()
         };
+        let rules = check(broad_rule);
         let updated = format!(
             "<{root}><title>Updated</title><binarydownload><enable/></binarydownload>\
-             {check}<useforbuild><enable/></useforbuild></{root}>"
+             {rules}<useforbuild><enable/></useforbuild></{root}>"
         );
         api.send(request(tag, updated)).await.assert_ok();
         let current = api.call(Method::GET, path, Some(ADMIN), "").await;
         let current_tag = &current.headers[header::ETAG];
         assert_ne!(tag, current_tag);
         let body = current.text();
-        let check_xml = "  <check>\n    <disable/>\n    <enable arch=\"x86_64\"/>\n  </check>";
-        let check_position = body.find(check_xml).expect("check rules in order");
+        let check_xml =
+            format!("  <check>\n    <{broad_rule}/>\n    <enable arch=\"x86_64\"/>\n  </check>");
+        let check_position = body.find(&check_xml).expect("check rules in order");
         assert!(body.contains("<title>Updated</title>"));
         assert!(body.find("<useforbuild>").expect("useforbuild flag") < check_position);
         assert!(check_position < body.find("<binarydownload>").expect("binarydownload flag"));
 
         let omitted = format!("<{root}/>");
+        api.call(Method::PUT, path, Some(BOB), omitted.clone())
+            .await
+            .assert_error(StatusCode::FORBIDDEN, denied);
         let stale = api.send(request(tag, omitted.clone())).await;
         stale.assert_error(StatusCode::PRECONDITION_FAILED, "precondition_failed");
         assert_eq!(&stale.headers[header::ETAG], current_tag);
-        for check in [
-            "",
-            "<check/>",
-            r#"<check><enable arch="x86_64"/><disable/></check>"#,
-            r#"<check><enable/><enable arch="x86_64"/></check>"#,
-        ] {
-            api.send(request(current_tag, format!("<{root}>{check}</{root}>")))
-                .await
-                .assert_error(StatusCode::CONFLICT, "check_writes_disabled");
-        }
         let rejected = api.call(Method::GET, path, Some(ADMIN), "").await;
         assert_eq!(rejected.body, current.body);
         assert_eq!(&rejected.headers[header::ETAG], current_tag);
 
-        let historical_path = if root == "project" {
-            "/source/Core/_project/_meta?meta=1&rev=2"
-        } else {
-            "/source/Core/sources/_meta?meta=1&rev=2"
-        };
-        SourceApi::call_on(&enabled, Method::PUT, path, Some(ADMIN), omitted)
-            .await
-            .assert_ok();
+        api.send(request(current_tag, omitted)).await.assert_ok();
         let cleared = api.call(Method::GET, path, Some(ADMIN), "").await;
         cleared.assert_status(StatusCode::OK);
         assert!(!cleared.text().contains("<check"));
         assert!(!cleared.text().contains("<title>Updated</title>"));
         assert_ne!(&cleared.headers[header::ETAG], current_tag);
+        if path == PACKAGE_META {
+            let inherited = api.call(Method::GET, PROJECT_META, Some(ADMIN), "").await;
+            assert_eq!(inherited.body, project_before.body);
+            assert_eq!(
+                inherited.headers[header::ETAG],
+                project_before.headers[header::ETAG]
+            );
+        }
 
         let historical = api
             .call(Method::GET, historical_path, Some(ADMIN), "")
@@ -1129,13 +1144,12 @@ async fn metadata_check_writes_follow_the_gate_and_xml_replacement_semantics() {
         assert_eq!(historical.body, current.body);
         assert_eq!(historical.headers[header::ETAG].as_bytes().len(), 34);
     }
-    drop(enabled);
     api.close().await;
 }
 
 #[tokio::test]
 async fn metadata_rejects_malformed_and_duplicate_check_rules() {
-    let api = SourceApi::configured(None, |api, _| api.with_check_writes(true)).await;
+    let api = SourceApi::start().await;
     create_core(&api).await;
     api.call(Method::PUT, PACKAGE_META, Some(ADMIN), EMPTY_PACKAGE)
         .await

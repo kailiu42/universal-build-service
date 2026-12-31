@@ -192,13 +192,6 @@ pub(crate) async fn write(
     if !mapped && previous.is_empty() {
         return Err(unknown_package());
     }
-    if !state.check_writes && previous != flags.as_slice() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "check_writes_disabled",
-            "Check rule writes are disabled",
-        ));
-    }
     // The DB compares logical origins against the current plan, not retained
     // plans, when admitting additions. Recheck provenance after a replacement
     // that added a rule, since a target can install a newer plan independently.

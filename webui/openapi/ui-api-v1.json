@@ -890,7 +890,7 @@
             }
           },
           "409": {
-            "description": "Flags schema is outdated or changes to check rules are disabled",
+            "description": "Existing check rules were omitted without flags schema 2 (flag_schema_outdated)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3045,7 +3045,7 @@
             }
           },
           "409": {
-            "description": "Flags schema is outdated or changes to check rules are disabled",
+            "description": "Existing check rules were omitted without flags schema 2 (flag_schema_outdated)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7719,16 +7719,6 @@
           },
           "404": {
             "description": "Project or logical package not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Check rule changes are disabled",
             "content": {
               "application/problem+json": {
                 "schema": {
