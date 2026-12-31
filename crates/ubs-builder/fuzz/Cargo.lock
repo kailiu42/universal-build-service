@@ -1785,6 +1785,7 @@ dependencies = [
  "ed25519-dalek",
  "prost",
  "protox",
+ "sha2 0.11.3",
  "thiserror",
  "tonic",
  "tonic-prost",
