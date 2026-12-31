@@ -85,7 +85,12 @@ struct Reason<'a> {
 }
 
 impl Reason<'_> {
-    async fn insert(&self, conn: &mut PgConnection, name: &str) -> Result<()> {
+    async fn insert(
+        &self,
+        conn: &mut PgConnection,
+        source_project: &str,
+        name: &str,
+    ) -> Result<()> {
         let changes: Vec<_> = self
             .changes
             .iter()
@@ -96,12 +101,14 @@ impl Reason<'_> {
                 repository_id, arch, package_id, package_name, decision_generation,
                 explain, time, oldsource, packagechange
              )
-             SELECT r.id, 'x86_64', k.id, $1, 1, $2, $3, $4, $5
+             SELECT r.id, 'x86_64', k.id, $2, 1, $3, $4, $5, $6
              FROM projects p JOIN repositories r ON r.project_id = p.id
-             JOIN packages k ON k.project_id = p.id
+             JOIN projects producer ON producer.name = $1
+             JOIN packages k ON k.project_id = producer.id
              WHERE p.name = 'Core' AND r.name = 'standard' AND k.name = 'tool'
                AND k.deleted_at IS NULL",
         )
+        .bind(source_project)
         .bind(name)
         .bind(self.explain)
         .bind(self.time)
@@ -109,7 +116,11 @@ impl Reason<'_> {
         .bind(Json(changes))
         .execute(conn)
         .await?;
-        assert_eq!(written.rows_affected(), 1, "seed reason for {name}");
+        assert_eq!(
+            written.rows_affected(),
+            1,
+            "seed reason for {source_project}/{name}"
+        );
         Ok(())
     }
 
@@ -211,7 +222,7 @@ async fn reason_is_visible_at_enqueue_commit_and_survives_completion_and_purge()
     )
     .fetch_one(&mut *tx)
     .await?;
-    reason.insert(&mut tx, "tool").await?;
+    reason.insert(&mut tx, "Core", "tool").await?;
     // The API uses another connection while both writes are still uncommitted.
     assert_empty(&timeout(Duration::from_secs(5), get_reason(&api, "tool")).await?);
     tx.commit().await?;
@@ -274,7 +285,7 @@ async fn a_recreated_package_does_not_inherit_the_previous_instances_reason() ->
         oldsource: None,
         changes: &[],
     };
-    old.insert(&mut *api.db().pool().acquire().await?, "tool")
+    old.insert(&mut *api.db().pool().acquire().await?, "Core", "tool")
         .await?;
     old.assert_response(&get_reason(&api, "tool").await);
 
@@ -292,7 +303,7 @@ async fn a_recreated_package_does_not_inherit_the_previous_instances_reason() ->
         time: old.time + 1,
         ..old
     };
-    new.insert(&mut *api.db().pool().acquire().await?, "tool")
+    new.insert(&mut *api.db().pool().acquire().await?, "Core", "tool")
         .await?;
     new.assert_response(&get_reason(&api, "tool").await);
     api.close().await;
@@ -319,13 +330,115 @@ async fn reason_uses_exact_multibuild_name_and_escapes_ordered_changes() -> Resu
         ],
     };
     let mut tx = api.db().pool().begin().await?;
-    base.insert(&mut tx, "tool").await?;
-    debug.insert(&mut tx, "tool:debug").await?;
+    base.insert(&mut tx, "Core", "tool").await?;
+    debug.insert(&mut tx, "Core", "tool:debug").await?;
     tx.commit().await?;
 
     base.assert_response(&get_reason(&api, "tool").await);
     debug.assert_response(&get_reason(&api, "tool:debug").await);
     assert_empty(&get_reason(&api, "tool:debug-extra").await);
+    api.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reason_uses_and_authorizes_the_first_effective_linked_source() -> Result<()> {
+    const FLAVOR: &str = "tool:debug";
+    const MULTIBUILD: &str = "<multibuild><flavor>debug</flavor></multibuild>";
+
+    let api = SourceApi::start().await;
+    for (uri, body) in [
+        ("/source/AlphaFallback/_meta", "<project/>"),
+        ("/source/AlphaFallback/tool/_meta", "<package/>"),
+        ("/source/AlphaFallback/tool/_multibuild", MULTIBUILD),
+        ("/source/ZuluSource/_meta", "<project/>"),
+        ("/source/ZuluSource/tool/_meta", "<package/>"),
+        ("/source/ZuluSource/tool/_multibuild", MULTIBUILD),
+        (
+            "/source/ZuluBridge/_meta",
+            r#"<project><link project="ZuluSource"/></project>"#,
+        ),
+        (
+            "/source/Core/_meta",
+            r#"<project>
+                <link project="ZuluBridge"/>
+                <link project="AlphaFallback"/>
+                <repository name="standard"><arch>x86_64</arch></repository>
+            </project>"#,
+        ),
+    ] {
+        api.call(Method::PUT, uri, Some(ADMIN), body)
+            .await
+            .assert_status(StatusCode::OK);
+    }
+
+    let winner = Reason {
+        explain: "nested source changed",
+        time: 1_700_000_001,
+        oldsource: Some(OLDSOURCE),
+        changes: &[("md5sum", "tool.spec")],
+    };
+    let fallback = Reason {
+        explain: "later direct source changed",
+        time: 1_700_000_002,
+        oldsource: None,
+        changes: &[],
+    };
+    let mut tx = api.db().pool().begin().await?;
+    winner.insert(&mut tx, "ZuluSource", FLAVOR).await?;
+    fallback.insert(&mut tx, "AlphaFallback", FLAVOR).await?;
+    tx.commit().await?;
+
+    // The nested source wins before the later direct link is visited.
+    winner.assert_response(&get_reason(&api, FLAVOR).await);
+
+    create_package(&api).await;
+    api.call(
+        Method::PUT,
+        "/source/Core/tool/_multibuild",
+        Some(ADMIN),
+        MULTIBUILD,
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    assert_empty(&get_reason(&api, FLAVOR).await);
+    api.call(Method::DELETE, PACKAGE, Some(ADMIN), "")
+        .await
+        .assert_ok();
+
+    for (metadata, status) in [
+        (
+            "<project><binarydownload><disable/></binarydownload></project>",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "<project><access><disable/></access></project>",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        api.call(
+            Method::PUT,
+            "/source/ZuluSource/_meta",
+            Some(ADMIN),
+            metadata,
+        )
+        .await
+        .assert_ok();
+        let denied = get_reason(&api, FLAVOR).await;
+        denied.assert_status(status);
+        assert!(!denied.text().contains(winner.explain));
+        assert!(!denied.text().contains(fallback.explain));
+    }
+
+    winner.assert_response(
+        &api.call(
+            Method::GET,
+            &format!("{TARGET}/{FLAVOR}/_reason"),
+            Some(ADMIN),
+            "",
+        )
+        .await,
+    );
     api.close().await;
     Ok(())
 }
