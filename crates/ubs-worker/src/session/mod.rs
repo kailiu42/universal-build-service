@@ -2789,40 +2789,49 @@ cache: {dir: /unused/cache}
     }
 
     #[test]
-    fn reconnect_without_yocto_check_capability_fences_only_v2() -> Result<()> {
-        for (schema_version, checks, resumes) in
-            [(1, false, true), (2, true, true), (2, false, false)]
-        {
-            let (mut slots, observed) = fixture()?;
-            let mut task = crate::yocto::test_task();
-            task.schema_version = schema_version;
-            if schema_version == 2 {
-                task.check_disabled_units.push("hello".into());
-            }
-            slots.at(0, JOB, ATTEMPT).unwrap().yocto_task = Some(Arc::new(task));
-            slots.disconnected();
-            let mut capabilities = vec![YOCTO_CAPABILITY.to_owned()];
-            if checks {
-                capabilities.push(crate::yocto::CHECK_CAPABILITY.to_owned());
-            }
-            let mut opening = slots.queue_hello(Hello {
-                slots: 1,
-                protocol_revision: YOCTO_PROTOCOL_REVISION,
-                capabilities,
-                ..Hello::default()
-            })?;
-            let Some(Outgoing::Hello(hello)) = opening.requests.try_recv()?.body.message else {
-                bail!("expected Hello");
-            };
-            assert_eq!(hello.resume.is_empty(), !resumes);
-            assert_eq!(
-                *observed.cancel.borrow(),
-                if resumes {
-                    CancelMode::Unspecified
-                } else {
-                    CancelMode::Discard
+    fn reconnect_requires_the_same_yocto_baseline_for_both_schemas() -> Result<()> {
+        for schema_version in [1, 2] {
+            for (revision, capabilities, resumes) in [
+                (YOCTO_PROTOCOL_REVISION, vec![YOCTO_CAPABILITY.into()], true),
+                (YOCTO_PROTOCOL_REVISION, Vec::new(), false),
+                (
+                    RESOURCE_PROTOCOL_REVISION,
+                    vec![YOCTO_CAPABILITY.into()],
+                    false,
+                ),
+            ] {
+                let (mut slots, observed) = fixture()?;
+                let mut task = crate::yocto::test_task();
+                task.schema_version = schema_version;
+                if schema_version == 2 {
+                    task.check_disabled_units.push("hello".into());
                 }
-            );
+                slots.at(0, JOB, ATTEMPT).unwrap().yocto_task = Some(Arc::new(task));
+                slots.disconnected();
+                let mut opening = slots.queue_hello(Hello {
+                    slots: 1,
+                    protocol_revision: revision,
+                    capabilities,
+                    ..Hello::default()
+                })?;
+                let Some(Outgoing::Hello(hello)) = opening.requests.try_recv()?.body.message else {
+                    bail!("expected Hello");
+                };
+                if resumes {
+                    assert_eq!(
+                        hello.resume,
+                        [ResumeJob {
+                            job_id: JOB,
+                            attempt: ATTEMPT,
+                            lease_id: GENERATION,
+                        }]
+                    );
+                    assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
+                } else {
+                    assert!(hello.resume.is_empty());
+                    assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
+                }
+            }
         }
         Ok(())
     }
