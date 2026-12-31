@@ -54,21 +54,30 @@ repo_pins = {}
 overrides = {}
 if mode != "fixture":
     repo_pins = repository_pins(stage_lock)
-    overrides = repository_pins(override_lock)
-    for project, name in overrides.keys() - repo_pins.keys():
-        raise SystemExit(f"replay override missing from staging lock: {project}/{name}")
-    repo_pins.update(overrides)
+    for project, name, path, base_digest, digest in rows(override_lock):
+        key = (project, name)
+        if key in overrides or repo_pins.get(key) != base_digest:
+            raise SystemExit(f"duplicate or stale replay override for {project}/{name}")
+        overrides[key] = path, digest
+        repo_pins[key] = digest
 
 closure = {}
+matched_overrides = set()
 for project, _, _, digest, name, epoch, version, release, arch, path in rows(service_lock):
     check_lock_row(project, name, path, digest)
     if name in closure:
         raise SystemExit(f"duplicate service RPM lock row for {name}")
     closure[name] = ((project, "standard", "x86_64", epoch, version, release, arch), digest)
-    if (project, name) in overrides:
-        raise SystemExit(f"replay override overlaps locked service RPM {project}/{name}")
-    if mode != "fixture" and repo_pins.setdefault((project, name), digest) != digest:
+    key = (project, name)
+    if key in overrides:
+        expected_path = f"distribution/leap/16.0/repo/oss/{arch}/{name}-{version}-{release}.{arch}.rpm"
+        if overrides[key] != (expected_path, digest):
+            raise SystemExit(f"replay override does not match locked service RPM {project}/{name}")
+        matched_overrides.add(key)
+    if mode != "fixture" and repo_pins.setdefault(key, digest) != digest:
         raise SystemExit(f"staging and service locks disagree for {project}/{name}")
+if unmatched := overrides.keys() - matched_overrides:
+    raise SystemExit(f"replay overrides lack locked service RPMs: {sorted(unmatched)}")
 
 buildinfo = ET.parse(xml).getroot()
 if buildinfo.tag != "buildinfo":
