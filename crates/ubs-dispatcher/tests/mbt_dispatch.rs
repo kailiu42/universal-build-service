@@ -30,7 +30,9 @@ use ubs_db::transitions::StateMachine;
 use ubs_dispatcher::liveness::{Heartbeat, Liveness, Readiness};
 use ubs_dispatcher::testing::{self, FakeWorker, FaultLiveness, JobFixture, Loopback};
 use ubs_dispatcher::{Clock, Gateway, ManualClock, reaper};
-use ubs_model::types::{FailureClass, JobId};
+use ubs_model::types::{ExecutionProvider, FailureClass, JobId};
+use ubs_proto::WORKER_PROTOCOL_REVISION;
+use ubs_proto::execution::Selection;
 use ubs_proto::worker::v1;
 use ubs_proto::worker::v1::session_request::Message as ToGateway;
 use ubs_proto::worker::v1::session_response::Message as ToWorker;
@@ -39,7 +41,6 @@ const WORKERS: [&str; 2] = ["mbt-1", "mbt-2"];
 const JOBS: std::ops::RangeInclusive<usize> = 1..=2;
 const PACKAGE: &str = "dispatch-mbt";
 const POOL: &str = "dispatch-mbt";
-const RESOURCE_PROTOCOL: u32 = 2;
 // At most five accepted attempts for each of the two revisions of PACKAGE.
 const ATTEMPT_HISTORY: u32 = 10;
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -70,6 +71,11 @@ fn dispatch_regressions() -> Result<()> {
         ("badhostClearInit", 15),
         ("badhostRestartInit", 12),
         ("badhostLateInit", 7),
+        ("boundResumeInit", 8),
+        ("crossReplicaResumeInit", 6),
+        ("changedProfileResumeInit", 6),
+        ("unknownDigestResumeInit", 6),
+        ("missingDigestResumeInit", 6),
     ] {
         replay("dispatch_mbt_regress", init, 1, steps, "0x1".into())?;
     }
@@ -162,6 +168,11 @@ impl Driver for Replay<'_> {
                 | "badhostClearInit"
                 | "badhostRestartInit"
                 | "badhostLateInit"
+                | "boundResumeInit"
+                | "crossReplicaResumeInit"
+                | "changedProfileResumeInit"
+                | "unknownDigestResumeInit"
+                | "missingDigestResumeInit"
         );
         if init {
             self.history.clear();
@@ -340,9 +351,29 @@ struct Commit {
     oom: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Profile {
+    #[default]
+    Primary,
+    Alternate,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ResumeDigest {
+    Matching,
+    Unknown,
+    Missing,
+}
+
 struct Assignment {
     lease: JobLease,
     capability: String,
+    selection_digest: [u8; 32],
+    route: usize,
+    incarnation: Option<u64>,
+    profile: Profile,
     deadline: u64,
     last_renew_at: i64,
     token: Token,
@@ -355,6 +386,7 @@ struct Worker {
     generation: u64,
     incarnation: u64,
     advertised_incarnation: Option<String>,
+    profile: Profile,
     session_id: String,
     connection: Option<FakeWorker>,
 }
@@ -472,7 +504,7 @@ impl Trace {
             redis,
         };
         for w in 1..=WORKERS.len() {
-            trace.connect(w, w, None, true).await?;
+            trace.connect(w, w, None, true, Profile::Primary).await?;
         }
         Ok(trace)
     }
@@ -525,10 +557,13 @@ impl Trace {
             ImportFail(j: usize) => self.settle(j, Settle::ImportFail).await?,
             WorkerCrash(w: usize) => self.crash(w),
             SessionDrop(w: usize) => { self.workers[w - 1].connection = None; }
-            ReplayConnect(w: usize, d: usize, explicit: bool) => {
-                self.connect(w, d, None, explicit).await?;
+            ReplayConnect(w: usize, d: usize, explicit: bool, profile: Profile) => {
+                self.connect(w, d, None, explicit, profile).await?;
             }
-            Reconnect(j: usize) => self.resume(j).await?,
+            Reconnect(j: usize) => self.resume(j, ResumeDigest::Matching, false).await?,
+            ReplayRejectResume(j: usize, evidence: ResumeDigest) => {
+                self.resume(j, evidence, true).await?;
+            }
             ClearBadhost(w: usize) => self.clear_badhost(w).await?,
             ReplayCheckBlocked(w: usize) => self.check_badhost_blocked(w).await?,
             ReplayStaleClaim(w: usize) => self.check_stale_claim(w).await?,
@@ -698,27 +733,28 @@ impl Trace {
         &mut self,
         w: usize,
         route: usize,
-        resume: Option<JobLease>,
+        resume: Option<v1::ResumeJob>,
         explicit: bool,
+        profile: Profile,
     ) -> Result<()> {
         let worker = &mut self.workers[w - 1];
         worker.connection = None;
         let mut hello = testing::hello(WORKERS[w - 1], 1);
         hello.pool = POOL.into();
-        hello.protocol_revision = RESOURCE_PROTOCOL;
         hello.incarnation = explicit.then(|| format!("mbt-process-{}", worker.incarnation));
         let advertised_incarnation = hello.incarnation.clone();
         // Kata meets the default VM policy and can report executor OOM kills.
         hello.sandbox = "kata".into();
-        hello.execution_class = v1::ExecutionClass::Kata.into();
-        hello.capacity = Some(worker_capacity());
-        if let Some(lease) = resume {
-            hello.resume.push(v1::ResumeJob {
-                job_id: u64::try_from(lease.job.id.get())?,
-                attempt: lease.job.attempt.get(),
-                lease_id: lease.lease_id.get(),
-            });
+        testing::set_provider(
+            &mut hello,
+            ExecutionProvider::Kubernetes,
+            v1::ExecutionClass::Kata,
+        );
+        if profile == Profile::Alternate {
+            hello.offers[0].profile_digest = "b".repeat(64);
         }
+        hello.capacity = Some(worker_capacity());
+        hello.resume.extend(resume);
         let mut client = self.replicas[route - 1].server.client();
         let mut connection =
             FakeWorker::connect(&mut client, testing::WORKER_BEARER, hello).await?;
@@ -727,12 +763,13 @@ impl Trace {
             bail!("worker {w} did not receive Welcome");
         };
         ensure!(
-            welcome.protocol_revision == RESOURCE_PROTOCOL,
+            welcome.protocol_revision == WORKER_PROTOCOL_REVISION,
             "unexpected worker protocol revision"
         );
         worker.connection = Some(connection);
         worker.session_id = welcome.session_id;
         worker.advertised_incarnation = advertised_incarnation;
+        worker.profile = profile;
         worker.generation += 1;
         worker.route = route;
         Ok(())
@@ -759,6 +796,13 @@ impl Trace {
             lease,
             assign.lease_expires_at,
             assign.capability_token,
+            Selection::from_wire(
+                assign
+                    .selection
+                    .as_ref()
+                    .context("missing rev4 selection")?,
+            )?
+            .digest(),
         )?;
         self.queue(j, MessageKind::Assign, String::new())?;
         // M1 initializes the lease's heartbeat on claim. The worker supplies
@@ -766,22 +810,64 @@ impl Trace {
         self.heartbeat(w, Some(lease), HeartbeatStep::Report).await
     }
 
-    async fn resume(&mut self, j: usize) -> Result<()> {
+    async fn resume(&mut self, j: usize, evidence: ResumeDigest, rejected: bool) -> Result<()> {
         let old = self.assignment(j)?;
         let w = old.token.worker;
         let old_lease = old.lease;
+        let selection_digest = old.selection_digest;
         let worker = &self.workers[w - 1];
+        let profile = worker.profile;
+        let explicit = worker.advertised_incarnation.is_some();
+        let bound = matches!(evidence, ResumeDigest::Matching)
+            && worker.route == old.route
+            && old.incarnation == explicit.then_some(worker.incarnation)
+            && explicit;
+        let expected_cancel = if bound {
+            self.locate(j)
+                .await?
+                .cancel_mode
+                .or_else(|| (profile != old.profile).then_some(CancelMode::Discard))
+        } else {
+            Some(CancelMode::Discard)
+        };
+        ensure!(
+            expected_cancel.is_some() == rejected,
+            "invalid model resume action"
+        );
+        let sent_digest = match evidence {
+            ResumeDigest::Matching => selection_digest.to_vec(),
+            ResumeDigest::Unknown => {
+                let mut digest = selection_digest;
+                digest[0] ^= 1;
+                digest.to_vec()
+            }
+            ResumeDigest::Missing => Vec::new(),
+        };
         self.connect(
             w,
             worker.route,
-            Some(old_lease),
-            worker.advertised_incarnation.is_some(),
+            Some(v1::ResumeJob {
+                job_id: u64::try_from(old_lease.job.id.get())?,
+                attempt: old_lease.job.attempt.get(),
+                lease_id: old_lease.lease_id.get(),
+                selection_digest: sent_digest,
+            }),
+            explicit,
+            profile,
         )
         .await?;
         loop {
             match self.recv(w).await? {
                 ToWorker::Drain(_) => {}
-                ToWorker::LeaseRenewed(renewed) => {
+                ToWorker::CancelJob(cancel) if rejected => {
+                    ensure!(
+                        matches_cancel(&cancel, old_lease.job, expected_cancel),
+                        "worker {w} received the wrong resume cancellation"
+                    );
+                    self.job_mut(j).clear_worker();
+                    return Ok(());
+                }
+                ToWorker::LeaseRenewed(renewed) if !rejected => {
                     let lease =
                         JobLease::from_wire(renewed.job_id, renewed.attempt, renewed.lease_id)?;
                     ensure!(
@@ -794,9 +880,10 @@ impl Trace {
                         lease,
                         renewed.lease_expires_at,
                         renewed.capability_token,
+                        selection_digest,
                     );
                 }
-                _ => bail!("worker {w} did not receive a resume lease"),
+                reply => bail!("worker {w} received an unexpected resume reply: {reply:?}"),
             }
         }
     }
@@ -808,6 +895,7 @@ impl Trace {
         lease: JobLease,
         deadline: u64,
         capability: String,
+        selection_digest: [u8; 32],
     ) -> Result<()> {
         ensure!(
             self.assignments
@@ -821,13 +909,21 @@ impl Trace {
             lease: self.assignments.len() + 1,
             worker: w,
         };
+        let worker = &self.workers[w - 1];
         self.assignments.push(Assignment {
             lease,
             capability,
+            selection_digest,
+            route: worker.route,
+            incarnation: worker
+                .advertised_incarnation
+                .as_ref()
+                .map(|_| worker.incarnation),
+            profile: worker.profile,
             deadline,
             last_renew_at: 0,
             token,
-            stream: Some(self.workers[w - 1].generation),
+            stream: Some(worker.generation),
         });
         let job = self.job_mut(j);
         job.last_lease = token.lease;

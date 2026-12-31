@@ -1281,7 +1281,9 @@ container pool. Authorize it with the `ubs-dispatcher` audience and
 register the worker with its own stable ID, the approved pool name and
 `x86_64` support. Do not reuse the `ubs-worker-staging-primary`
 credential or a worker ID bound to another subject. Verify that the
-dispatcher accepts the registrations and that both pools are online
+dispatcher has a matching [revision-4 enrollment](../helm/ubs/README.md#cut-over-workergateway-to-revision-4)
+for each worker and certified offer in the deployment's Helm override.
+Verify that the dispatcher accepts the registrations and that both pools are online
 under their intended names; a browser administrator can check the
 available `worker_pools` in `GET /ui-api/v1/resource-options`. Confirm
 a compatible CPU, memory and disk grant for the container worker. After

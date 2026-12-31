@@ -47,6 +47,18 @@ module dispatch_mbt {
     dispatch::init, pc' = 0,
     plan' = ["enqueue", "claim", "assign", "badhost", "clear", "deliverBadhost", "reclaim"]
   }
+  action boundResumeInit = all {
+    dispatch::init, pc' = 0,
+    plan' = ["enqueue", "claim", "assign", "commit", "drop", "sameReplica", "resume", "staleCommit"]
+  }
+  action rejectedResumeInit(connect: str, reject: str): bool = all {
+    dispatch::init, pc' = 0,
+    plan' = ["enqueue", "claim", "assign", "drop", connect, reject]
+  }
+  action crossReplicaResumeInit = rejectedResumeInit("reconnect", "rejectBoundDigest")
+  action changedProfileResumeInit = rejectedResumeInit("alternateProfile", "rejectBoundDigest")
+  action unknownDigestResumeInit = rejectedResumeInit("sameReplica", "rejectUnknownDigest")
+  action missingDigestResumeInit = rejectedResumeInit("sameReplica", "rejectMissingDigest")
   def at(name: str): bool = pc < plan.length() and plan[pc] == name
   action advance = all { pc' = pc + 1, plan' = plan }
 
@@ -144,9 +156,26 @@ module dispatch_mbt {
   }
   action ReplayConnect = {
     nondet w = Set(1).oneOf()
-    nondet d = Set(2).oneOf()
-    nondet explicit = Set(at("reconnect")).oneOf()
-    all { at("reconnect") or at("legacyHello"), dispatch::connectWithAt(w, d, explicit), advance }
+    nondet d = Set(if (at("sameReplica") or at("alternateProfile")) 1 else 2).oneOf()
+    nondet explicit = Set(not(at("legacyHello"))).oneOf()
+    nondet profile = Set(if (at("alternateProfile")) "alternate" else "primary").oneOf()
+    all {
+      Set("reconnect", "legacyHello", "sameReplica", "alternateProfile").exists(at),
+      dispatch::connectProfileAt(w, d, explicit, profile), advance
+    }
+  }
+  action Reconnect = {
+    nondet j = Set(1).oneOf()
+    all { at("resume"), dispatch::resumeAt(j), advance }
+  }
+  action ReplayRejectResume = {
+    nondet j = Set(1).oneOf()
+    nondet evidence = Set(if (at("rejectUnknownDigest")) "unknown"
+      else if (at("rejectMissingDigest")) "missing" else "matching").oneOf()
+    all {
+      Set("rejectBoundDigest", "rejectUnknownDigest", "rejectMissingDigest").exists(at),
+      dispatch::rejectResumeAt(j, evidence), advance
+    }
   }
   action ClearBadhost = {
     nondet w = Set(1).oneOf()
@@ -173,6 +202,7 @@ module dispatch_mbt {
   action replayStep = any {
     ReplayEnqueue, ReplayClaim, ReplayDeliver, Start, ReplayCommit, ReplayResourceRetry, ReplayDuplicate,
     Finish, Tick, ReplayCancel, ReplaySupersede, ReplayReap, Idle,
-    SessionDrop, WorkerCrash, ReplayConnect, ClearBadhost, ReplayCheckBlocked, ReplayStaleClaim
+    SessionDrop, WorkerCrash, ReplayConnect, Reconnect, ReplayRejectResume,
+    ClearBadhost, ReplayCheckBlocked, ReplayStaleClaim
   }
 }

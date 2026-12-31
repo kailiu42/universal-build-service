@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use rustix::{fs::statvfs, io::Errno};
+use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::worker::v1::{CrateVersion, ExecutionClass, Hardware, Hello, Linux};
 
 use crate::{component, config::WorkerConfig, executor::VmType, resources::MIB};
@@ -77,7 +78,7 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
         hostlabels: worker.hostlabels.clone(),
         linux,
         worker_version: component::VERSION.to_owned(),
-        protocol_revision: 1,
+        protocol_revision: WORKER_PROTOCOL_REVISION,
         slots: worker.slots,
         resume: Vec::new(),
         git_commit: component::GIT_COMMIT.to_owned(),
@@ -91,6 +92,8 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
         capacity: None,
         execution_class: ExecutionClass::Unspecified as i32,
         capabilities: Vec::new(),
+        provider: 0,
+        offers: Vec::new(),
         incarnation: Some(
             INCARNATION
                 .as_deref()

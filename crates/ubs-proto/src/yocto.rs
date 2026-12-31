@@ -4,18 +4,18 @@ use std::collections::HashSet;
 
 use prost::Message;
 use thiserror::Error;
-use ubs_model::types::{MultibuildName, ProjectName};
+use ubs_model::types::{MultibuildName, ProjectName, YoctoTaskSchema};
 use ubs_model::yocto::{
-    YoctoExecution as FrozenExecution, YoctoInputKind as ModelInputKind, YoctoJobMode,
-    YoctoJobSpec, YoctoRelease as ModelRelease,
+    YoctoExecution as FrozenExecution, YoctoInputKind as ModelInputKind, YoctoJobMode, YoctoJobSpec,
 };
 
 use crate::capability::{IssueError, encoded_claims_len, valid_claims};
+use crate::execution::encode_release;
 use crate::worker::v1::{
     AssignJob, CacheGrant, CapabilityClaims, LayerGrant, YoctoBitbakeSnapshot, YoctoExecution,
     YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoTask,
 };
-use crate::{MAX_MESSAGE_BYTES, MAX_WORKER_ID_BYTES, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
+use crate::{MAX_MESSAGE_BYTES, MAX_WORKER_ID_BYTES};
 
 const DEFAULT_CORE_PROJECT: &str = "ubs:oe-core";
 const MAX_IDENTIFIER_BYTES: usize = 255;
@@ -26,10 +26,10 @@ const MAX_TARGETS: usize = 256;
 const MAX_LAYERS: usize = 256;
 const MAX_REVISIONS: usize = 4096;
 const MAX_DOMAINS: usize = 16;
-const TASK_SCHEMA_V1: u32 = 1;
-const TASK_SCHEMA_V2: u32 = 2;
+const TASK_SCHEMA_V1: u32 = YoctoTaskSchema::V1 as u32;
+const TASK_SCHEMA_V2: u32 = YoctoTaskSchema::V2 as u32;
 
-// Allow for the capability token, job identity, resource grant, and protobuf framing.
+// Allow for the capability token, job identity, selection, grant, and protobuf framing.
 const YOCTO_ASSIGN_RESERVE: usize = 16 * 1024;
 
 /// Maximum estimated protobuf size of a Yocto task before it is queued.
@@ -126,11 +126,7 @@ pub fn task(
             })
             .collect(),
         execution: Some(YoctoExecution {
-            release: match execution.release {
-                ModelRelease::Kirkstone => YoctoRelease::Kirkstone,
-                ModelRelease::Scarthgap => YoctoRelease::Scarthgap,
-            }
-            .into(),
+            release: encode_release(execution.release).into(),
             executor_image: execution.executor_image,
             context_digest: execution.context_digest.into(),
             bitbake: Some(bitbake),
@@ -308,9 +304,6 @@ pub enum YoctoTaskError {
     /// An sstate exclusion was listed more than once.
     #[error("duplicate Yocto sstate exclusion")]
     DuplicateIgnoreSstate,
-    /// The session lacks the revision or capabilities required by the task.
-    #[error("worker session does not support this Yocto task")]
-    UnsupportedSession,
     /// Check exclusions are present for v1 or absent for v2.
     #[error("Yocto check exclusions do not match the task schema")]
     CheckDisabledUnitsVersion,
@@ -456,29 +449,6 @@ pub fn validate_task(task: &YoctoTask) -> Result<(), YoctoTaskError> {
     validate_task_payload(task)
 }
 
-/// Validates a decoded Yocto task against the current negotiated session.
-///
-/// Both supported schemas require revision 3 or later and the `yocto` capability.
-/// Recheck on resume or reassignment with the session's effective capabilities.
-/// This validates structure, not membership in the actual execution closure.
-///
-/// # Errors
-///
-/// Returns a structural [`YoctoTaskError`] for malformed tasks, or
-/// [`YoctoTaskError::UnsupportedSession`] for a valid task the session cannot run.
-pub fn validate_task_for_session(
-    task: &YoctoTask,
-    revision: u32,
-    has_capability: impl Fn(&str) -> bool,
-) -> Result<(), YoctoTaskError> {
-    validate_task_payload(task)?;
-    if revision >= YOCTO_PROTOCOL_REVISION && has_capability(YOCTO_CAPABILITY) {
-        Ok(())
-    } else {
-        Err(YoctoTaskError::UnsupportedSession)
-    }
-}
-
 fn validate_check_order(units: &[impl Ord]) -> Result<(), YoctoTaskError> {
     if units.windows(2).any(|pair| pair[0] >= pair[1]) {
         Err(YoctoTaskError::CheckDisabledUnitOrder)
@@ -487,7 +457,16 @@ fn validate_check_order(units: &[impl Ord]) -> Result<(), YoctoTaskError> {
     }
 }
 
-fn validate_task_payload(task: &YoctoTask) -> Result<(), YoctoTaskError> {
+/// Validate a worker task of either supported wire schema.
+///
+/// This checks structure, not execution offer identity or membership in the
+/// actual execution closure.
+///
+/// # Errors
+///
+/// Rejects unknown task schemas, missing required data and contradictory or
+/// malformed payload values.
+pub fn validate_task_payload(task: &YoctoTask) -> Result<(), YoctoTaskError> {
     use YoctoTaskError as E;
 
     let exclusions = &task.check_disabled_units;
@@ -859,7 +838,7 @@ mod tests {
         let wire = task().execution.expect("fixture execution");
         let bitbake = wire.bitbake.expect("fixture BitBake snapshot");
         FrozenExecution {
-            release: ModelRelease::Scarthgap,
+            release: ubs_model::yocto::YoctoRelease::Scarthgap,
             executor_image: wire.executor_image,
             context_digest: wire.context_digest.parse().expect("digest"),
             bitbake: YoctoSnapshotRef {
@@ -932,7 +911,7 @@ mod tests {
         );
         let v2 = convert(spec.clone()).expect("task with exclusions");
         assert_eq!(validate_task(&v2), Err(E::SchemaVersion));
-        assert_eq!(validate_task_for_session(&v2, 3, |_| true), Ok(()));
+        assert_eq!(validate_task_payload(&v2), Ok(()));
         assert_eq!(v2.units, ["sdk"]);
         assert_eq!(v2.check_disabled_units, ["lib:native", "sdk"]);
         let mut extended = v1.encode_to_vec();
@@ -951,7 +930,7 @@ mod tests {
     }
 
     #[test]
-    fn session_validation_distinguishes_malformed_policy_from_missing_support() {
+    fn task_validation_rejects_malformed_check_exclusions() {
         for (version, names, expected) in [
             (1, &["sdk"][..], E::CheckDisabledUnitsVersion),
             (2, &[][..], E::CheckDisabledUnitsVersion),
@@ -963,10 +942,7 @@ mod tests {
             let mut assignment = task();
             assignment.schema_version = version;
             assignment.check_disabled_units = names.iter().map(|name| (*name).into()).collect();
-            assert_eq!(
-                validate_task_for_session(&assignment, 2, |_| false),
-                Err(expected)
-            );
+            assert_eq!(validate_task_payload(&assignment), Err(expected));
         }
         let mut assignment = task();
         assignment.check_disabled_units.push("sdk".into());
@@ -1051,6 +1027,28 @@ mod tests {
             }),
             yocto_task: Some(task),
             buildinfo: Vec::new(),
+            selection: Some(crate::worker::v1::ExecutionSelection {
+                provider: crate::worker::v1::ExecutionProvider::Kvm.into(),
+                execution_class: crate::worker::v1::ExecutionClass::Kvm.into(),
+                offer: Some(crate::worker::v1::ExecutionOffer {
+                    arch: "x86_64".into(),
+                    workload: crate::worker::v1::ExecutionWorkload::Yocto.into(),
+                    profile_digest: "a1".repeat(32),
+                    disk_classes: vec![crate::worker::v1::ExecutionDiskClass {
+                        fixed_bytes: u64::MAX,
+                        dynamic: None,
+                    }],
+                    yocto: Some(crate::worker::v1::YoctoOffer {
+                        release: YoctoRelease::Scarthgap.into(),
+                        manifest_digest: "b2".repeat(32),
+                        task_schemas: vec![1, 2],
+                    }),
+                    ..Default::default()
+                }),
+                isolation: crate::worker::v1::IsolationPolicy::Vm.into(),
+                pool: "yocto".into(),
+                ..Default::default()
+            }),
         };
         let response = SessionResponse {
             message: Some(session_response::Message::AssignJob(assignment)),

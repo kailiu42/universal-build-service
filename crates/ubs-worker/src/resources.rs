@@ -286,6 +286,12 @@ impl Resources {
         }
     }
 
+    pub(crate) fn static_disk_bytes(&self) -> Option<u64> {
+        self.native
+            .as_ref()
+            .map(|native| native.static_budget.disk_bytes)
+    }
+
     pub(crate) fn charge(
         &self,
         grant: &ResourceGrant,

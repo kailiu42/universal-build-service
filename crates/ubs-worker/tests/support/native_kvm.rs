@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, ensure};
 use prost::Message as _;
 use storage::ReplayInputs;
 use tempfile::TempDir;
-use ubs_proto::PROJECT_BOOT_PROTOCOL_REVISION;
+use ubs_model::types::ExecutionFeature;
 use ubs_proto::worker::v1::{
     BinaryInput, ExecutionClass, JobOutcome, ResourceGrant, ResourceVector,
     session_response::Message as ToWorker,
@@ -197,7 +197,7 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
             guest_reserved_mib: 128,
             max_output_files: 4,
             cache_mib: 512,
-            pesign: false,
+            pesign: certificate.is_some(),
         },
     )
     .await?;
@@ -210,28 +210,22 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
     worker.storage.require_lease(LEASE);
     worker.storage.require_input_capability(job, LEASE);
     let mut session = worker.connect().await?;
+    let selection = session.select_rpm(certificate.is_some())?;
     ensure!(
         session.hello.execution_class() == ExecutionClass::Kvm
-            && session.hello.protocol_revision == PROJECT_BOOT_PROTOCOL_REVISION
-            && session
-                .hello
-                .capabilities
-                .iter()
-                .any(|c| c == "native-kvm-rpm-v1"),
-        "worker did not negotiate the native RPM capability: {:?}",
+            && session.hello.capabilities.is_empty(),
+        "worker did not announce a typed native RPM offer: {:?}",
         session.hello
     );
-    assert!(
-        !session
-            .hello
-            .capabilities
-            .iter()
-            .any(|c| c == "pesign-followup-v1"),
-        "worker announced PESIGN without opting in"
+    assert_eq!(
+        selection
+            .offer
+            .features
+            .contains(&ExecutionFeature::PesignFollowup),
+        certificate.is_some(),
+        "worker PESIGN offer did not match the explicit opt-in"
     );
-    session
-        .welcome_revision(PROJECT_BOOT_PROTOCOL_REVISION)
-        .await;
+    session.welcome().await;
     ensure!(
         session.ready().await.free_slots == 1,
         "native worker was not ready"
@@ -245,6 +239,7 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
         fs::write(capture.path().join("grant.pb"), grant.encode_to_vec())?;
     }
     let mut assign = assignment(job, LEASE, 1_320, buildinfo);
+    assign.selection = Some(selection.to_wire());
     assign.grant = Some(grant);
     session.send(ToWorker::AssignJob(assign)).await;
     ensure!(session.started(job).await.attempt == 1, "wrong attempt");

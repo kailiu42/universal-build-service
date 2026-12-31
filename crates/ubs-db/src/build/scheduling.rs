@@ -182,6 +182,8 @@ pub struct TargetJob {
 pub enum WaitDiagnostic {
     /// No worker meets the architecture, policy, or capacity requirements.
     Other(WaitReason),
+    /// Required frozen inputs are missing. Persisted under the existing capabilities reason.
+    UnfrozenInputs,
     /// Every eligible worker has an active bad-host exclusion, keyed by worker ID and generation.
     Badhost(BTreeMap<String, i64>),
 }

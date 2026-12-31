@@ -6,6 +6,7 @@
 //! RFC-0001 §§4, 8; UBS-20.
 
 pub mod auth;
+mod authorization;
 pub mod capability;
 mod clock;
 mod dispatch;
@@ -56,6 +57,7 @@ struct Inner {
     db: Db,
     redis: Option<Redis>,
     settings: DispatcherSettings,
+    authorization: authorization::Mode,
     auth: Arc<dyn auth::Authenticator>,
     signer: CapabilitySigner,
     keys: CapabilityKeyring,
@@ -65,6 +67,7 @@ struct Inner {
     shutdown: CancellationToken,
     bus: PgWakeupBus,
     registry: session::Registry,
+    resume_bindings: lease::resume::Bindings,
     claims: dispatch::Coordinator,
     sizing: sizing::Sizing,
     yocto_caps: YoctoDomainCaps,
@@ -112,12 +115,34 @@ impl Gateway {
     /// # Errors
     /// Returns an error for invalid sizing parameters or a PG listener failure.
     pub async fn new(
-        mut settings: DispatcherSettings,
+        settings: DispatcherSettings,
         db: Db,
         redis: Option<Redis>,
         dependencies: GatewayDependencies,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Self> {
+        Self::new_with_authorization(
+            settings,
+            db,
+            redis,
+            dependencies,
+            shutdown,
+            authorization::Mode::Configured,
+        )
+        .await
+    }
+
+    async fn new_with_authorization(
+        mut settings: DispatcherSettings,
+        db: Db,
+        redis: Option<Redis>,
+        dependencies: GatewayDependencies,
+        shutdown: CancellationToken,
+        authorization: authorization::Mode,
+    ) -> anyhow::Result<Self> {
+        if matches!(authorization, authorization::Mode::Configured) {
+            authorization::preflight(&db, &settings.workers).await?;
+        }
         let sizing = sizing::Sizing::new(&mut settings.sizing)?;
         let bus = PgWakeupBus::connect(&db).await?;
         let caps = &mut settings.yocto.domain_concurrency;
@@ -136,6 +161,7 @@ impl Gateway {
             db,
             redis,
             settings,
+            authorization,
             auth: dependencies.auth,
             signer: dependencies.signer,
             keys: dependencies.keys,
@@ -145,6 +171,7 @@ impl Gateway {
             shutdown,
             bus,
             registry: session::Registry::default(),
+            resume_bindings: lease::resume::Bindings::default(),
             claims: dispatch::Coordinator::default(),
             sizing,
             yocto_caps,

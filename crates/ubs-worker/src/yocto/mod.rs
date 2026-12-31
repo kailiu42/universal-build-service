@@ -26,12 +26,11 @@ use tokio::{
 };
 use ubs_model::types::{MultibuildName, ProjectName};
 use ubs_proto::{
-    YOCTO_CAPABILITY,
     worker::v1::{
         AssignJob, CancelMode, JobOutcome, RejectReason, ResourceTelemetry, YoctoBuildOutput,
         YoctoExecution, YoctoRelease, YoctoTask,
     },
-    yocto::{YoctoTaskError, validate_task_for_session},
+    yocto::validate_task_payload,
 };
 use ubs_storage_client::{
     layer_tree::{LayerCache, LayerCacheError, LayerTree},
@@ -158,34 +157,6 @@ struct Image {
     image: Option<String>,
     manifest: Option<PathBuf>,
     digest: String,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Session {
-    pub(crate) revision: u32,
-    pub(crate) yocto: bool,
-}
-
-impl Session {
-    pub(crate) fn validate(self, task: &YoctoTask) -> Result<(), YoctoTaskError> {
-        validate_task_for_session(task, self.revision, |label| {
-            label == YOCTO_CAPABILITY && self.yocto
-        })
-    }
-}
-
-pub(crate) fn same_check_policy(old: &YoctoTask, new: &YoctoTask) -> bool {
-    if old.check_disabled_units != new.check_disabled_units {
-        return false;
-    }
-    if old.check_disabled_units.is_empty() {
-        return true;
-    }
-    matches!((&old.execution, &new.execution), (Some(old), Some(new))
-        if old.release == new.release
-            && old.executor_image == new.executor_image
-            && matches!((&old.bitbake, &new.bitbake), (Some(old), Some(new))
-                if old.commit == new.commit))
 }
 
 impl Settings {
@@ -466,8 +437,8 @@ impl Host {
         }
     }
 
-    pub(crate) fn validate(&self, task: &YoctoTask, session: Session) -> Result<()> {
-        let context = validate_context(task, &self.trust, session)?;
+    pub(crate) fn validate(&self, task: &YoctoTask) -> Result<()> {
+        let context = validate_context(task, &self.trust)?;
         ensure!(self.executor(context).is_some(), "missing Yocto executor");
         Ok(())
     }
@@ -574,9 +545,8 @@ fn trusted_url(raw: &str, trust: &HashSet<Origin>) -> Result<Url> {
 fn validate_context<'a>(
     task: &'a YoctoTask,
     trust: &HashSet<Origin>,
-    session: Session,
 ) -> Result<&'a YoctoExecution> {
-    session.validate(task)?;
+    validate_task_payload(task)?;
     for unit in &task.units {
         MultibuildName::try_from(unit.as_str())?;
     }
@@ -1362,11 +1332,6 @@ mod tests {
         lease.send_replace(Some(renewed));
         record(&mut relay, "")?;
         assert!(updates.try_recv().is_err());
-        renewed.deadline = Instant::now() + Duration::from_secs(60);
-        renewed.revision = ubs_proto::YOCTO_PROTOCOL_REVISION - 1;
-        lease.send_replace(Some(renewed));
-        record(&mut relay, "")?;
-        assert!(updates.try_recv().is_err());
         Ok(())
     }
 
@@ -1500,18 +1465,13 @@ mod tests {
         })
     }
 
-    const SESSION: Session = Session {
-        revision: ubs_proto::YOCTO_PROTOCOL_REVISION,
-        yocto: true,
-    };
-
     #[test]
     fn each_source_shard_must_be_authorized_before_mapping_request() -> Result<()> {
         let mut task = task();
         let mut origins = HashSet::from([Url::parse("https://tools.example")?.origin()]);
-        assert!(validate_context(&task, &origins, SESSION).is_err());
+        assert!(validate_context(&task, &origins).is_err());
         origins.insert(Url::parse("https://layers.example")?.origin());
-        let execution = validate_context(&task, &origins, SESSION)?;
+        let execution = validate_context(&task, &origins)?;
         let json: serde_json::Value =
             serde_json::from_slice(&request(&task, execution, 5, [4321, 4322, 4323])?)?;
         assert_eq!(
@@ -1534,9 +1494,9 @@ mod tests {
             })
         );
         task.layers[0].storage_url = "https://layers.example:444/shard-1".into();
-        assert!(validate_context(&task, &origins, SESSION).is_err());
+        assert!(validate_context(&task, &origins).is_err());
         task.execution = None;
-        assert!(validate_context(&task, &origins, SESSION).is_err());
+        assert!(validate_context(&task, &origins).is_err());
         Ok(())
     }
 
@@ -1548,12 +1508,12 @@ mod tests {
             Url::parse("https://layers.example")?.origin(),
         ]);
         let ports = [4321, 4322, 4323];
-        let v1 = validate_context(&task, &origins, SESSION)?;
+        let v1 = validate_context(&task, &origins)?;
         let mut expected: serde_json::Value =
             serde_json::from_slice(&request(&task, v1, 3, ports)?)?;
         task.schema_version = 2;
         task.check_disabled_units = vec!["hello".into(), "lib:native".into()];
-        let v2 = validate_context(&task, &origins, SESSION)?;
+        let v2 = validate_context(&task, &origins)?;
         let actual: serde_json::Value = serde_json::from_slice(&request(&task, v2, 3, ports)?)?;
         expected["schema_version"] = 2.into();
         expected["check_disabled_units"] = serde_json::json!(["hello", "lib:native"]);
@@ -1561,8 +1521,8 @@ mod tests {
 
         task.check_disabled_units = vec!["lib:native".into(), "hello".into()];
         assert_eq!(
-            SESSION.validate(&task),
-            Err(YoctoTaskError::CheckDisabledUnitOrder)
+            validate_task_payload(&task),
+            Err(ubs_proto::yocto::YoctoTaskError::CheckDisabledUnitOrder)
         );
         Ok(())
     }
@@ -1574,23 +1534,7 @@ mod tests {
         let mut task = task();
         task.schema_version = 2;
         task.check_disabled_units.push("hello".into());
-        host.validate(&task, SESSION)?;
-        assert_eq!(
-            Session {
-                yocto: false,
-                ..SESSION
-            }
-            .validate(&task),
-            Err(YoctoTaskError::UnsupportedSession)
-        );
-        assert_eq!(
-            Session {
-                revision: SESSION.revision - 1,
-                ..SESSION
-            }
-            .validate(&task),
-            Err(YoctoTaskError::UnsupportedSession)
-        );
+        host.validate(&task)?;
 
         let mut wrong_image = task.clone();
         wrong_image
@@ -1598,7 +1542,7 @@ mod tests {
             .as_mut()
             .context("missing test execution")?
             .executor_image = format!("sha256:{}", "b".repeat(64));
-        assert!(host.validate(&wrong_image, SESSION).is_err());
+        assert!(host.validate(&wrong_image).is_err());
 
         let mut wrong_release = task.clone();
         wrong_release
@@ -1606,7 +1550,7 @@ mod tests {
             .as_mut()
             .context("missing test execution")?
             .release = YoctoRelease::Kirkstone.into();
-        assert!(host.validate(&wrong_release, SESSION).is_err());
+        assert!(host.validate(&wrong_release).is_err());
 
         let bitbake = task
             .execution
@@ -1614,7 +1558,7 @@ mod tests {
             .and_then(|execution| execution.bitbake.as_mut())
             .context("missing test BitBake")?;
         bitbake.storage_url = "https://untrusted.example/shard-2".into();
-        assert!(host.validate(&task, SESSION).is_err());
+        assert!(host.validate(&task).is_err());
         Ok(())
     }
 

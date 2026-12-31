@@ -62,8 +62,11 @@ case ${1:-current} in
     admin-login)
         exec "${env_script[@]}" "$@"
         ;;
-    current|current-wire|current-process|pre-withdrawal|pre-disconnect|pre-exit) mode=${1:-current} ;;
-    *) die 'usage: worker-drain.sh [current|current-wire|current-process|pre-withdrawal|pre-disconnect|pre-exit]' ;;
+    current|current-wire|current-process) mode=${1:-current} ;;
+    pre-withdrawal|pre-disconnect|pre-exit)
+        die 'historical comparisons require the intact launcher in a pinned legacy checkout'
+        ;;
+    *) die 'usage: worker-drain.sh [current|current-wire|current-process]' ;;
 esac
 [[ $# -le 1 ]] || die 'choose one matrix run'
 expect_kvm=0
@@ -74,6 +77,7 @@ case $mode in
             die 'native drain builds require UBS_E2E_KVM_BOOT_RPM and UBS_E2E_KVM_BOOT_SHA256'
         expect_kvm=1
         ;;
+    current-wire) unset UBS_E2E_KVM_BOOT_RPM UBS_E2E_KVM_BOOT_SHA256 ;;
 esac
 
 cd -- "$repo"
@@ -126,72 +130,18 @@ trap 'exit 143' TERM
 
 roles=(admin backend api publisher)
 control_tag=drain-${revision:0:12}
-worker_tag=$control_tag
-control_kind=$kind_script
 control_values=$repo/deploy/kind
-control_revision=$revision
-worker_revision=$revision
-case $mode in
-    pre-withdrawal)
-        # Before the first commit of PR #590 (Ready(0) projection).
-        control_revision=307062439baf863a5a9f13d47a537fc3144d2466
-        control_tag=drain-${control_revision:0:12}
-        ;;
-    pre-disconnect)
-        # Before the second commit of PR #590 (disconnect withdrawal).
-        control_revision=214f93db251db03762882fd6a72e5e8f8a0f847d
-        control_tag=drain-${control_revision:0:12}
-        ;;
-    pre-exit)
-        # Parent of PR #585. Change only the worker image.
-        worker_revision=d008dbdf466514f3f67bb4bb12c6a6b0d059bdaa
-        worker_tag=drain-${worker_revision:0:12}
-        ;;
-esac
-
-build_legacy() {
-    local source=$1 rev=$2 tag=$3 role containerfile
-    shift 3
-    mkdir -- "$source"
-    git archive "$rev" | tar -x -C "$source"
-    containerfile=$source/deploy/container/Containerfile
-    # Shared target caches use the same `/src` paths in both build contexts.
-    sed -i "s/id=cargo-target-/id=cargo-target-$tag-/g" "$containerfile"
-    for role in "$@"; do
-        "$engine" build -f "$containerfile" --target "$role" \
-            --build-arg "UBS_GIT_COMMIT=${rev:0:12}" \
-            -t "ubs-$role:$tag" "$source"
-    done
-}
-
-printf 'test=%s\ntest_tree=%s\nworktree=clean\ncontrol=%s\nworker=%s\nmode=%s\n' \
-    "$revision" "$tree" "$control_revision" "$worker_revision" "$mode" >"$UBS_DRAIN_REPORT/revisions.txt"
+if (( expect_kvm )); then roles+=(worker); fi
+printf 'test=%s\ntest_tree=%s\nworktree=clean\ncontrol=%s\nmode=%s\nprotocol_revision=4\n' \
+    "$revision" "$tree" "$revision" "$mode" >"$UBS_DRAIN_REPORT/revisions.txt"
+if (( expect_kvm )); then printf 'worker=%s\n' "$revision" >>"$UBS_DRAIN_REPORT/revisions.txt"; fi
 cargo build --locked -p ubs-qa -p ubs-admin
 target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)
 export UBS_DRAIN_QA_BIN=$target/debug/ubs-qa
 export UBS_DRAIN_ADMIN_BIN=$target/debug/ubs-admin
-case $mode in
-    current|current-process) "$kind_script" build-images "$control_tag" "${roles[@]}" worker ;;
-    current-wire) "$kind_script" build-images "$control_tag" "${roles[@]}" ;;
-    pre-withdrawal|pre-disconnect)
-        legacy=$UBS_E2E_WORK/private/legacy-control
-        build_legacy "$legacy" "$control_revision" "$control_tag" "${roles[@]}"
-        control_values=$legacy/deploy/kind
-        control_kind=$control_values/ubs-kind.sh
-        ln -s -- "$state" "$control_values/.state"
-        ;;
-    pre-exit)
-        "$kind_script" build-images "$control_tag" "${roles[@]}"
-        legacy_worker=$UBS_E2E_WORK/private/legacy-worker
-        build_legacy "$legacy_worker" "$worker_revision" "$worker_tag" worker
-        ln -s -- "$state" "$legacy_worker/deploy/kind/.state"
-        ;;
-esac
+"$kind_script" build-images "$control_tag" "${roles[@]}"
 images=()
 for role in "${roles[@]}"; do images+=("ubs-$role:$control_tag"); done
-if [[ $mode == current || $mode == current-process || $mode == pre-exit ]]; then
-    images+=("ubs-worker:$worker_tag")
-fi
 "$engine" image inspect --format '{{.RepoTags}} {{.Id}}' "${images[@]}" \
     >"$UBS_DRAIN_REPORT/images.txt"
 
@@ -214,8 +164,33 @@ owned_cluster || die 'kind ownership verification failed'
 export KUBECONFIG=$state/kubeconfig
 bash "$UBS_DRAIN_HOOK" lifecycle prepare-idp
 "$kind_script" load-image "${images[@]}"
-"$control_kind" deploy -f "$control_values/values-storage.yaml" -f "$control_values/values-build.yaml" \
+cargo test --locked -p ubs-qa --test worker_drain -- \
+    --ignored --exact protocol::render_wire_enrollment
+workers=$UBS_E2E_WORK/private/wire-workers.json
+route_args=()
+if (( expect_kvm )); then
+    # Qualify the real workload on this exact node/config before deploying the
+    # gateway. Keep the worker's hostname unrouted until after the wire tests.
+    "$kind_script" deploy-worker --set-string global.image.registry= \
+        --set-string "worker.image.tag=$control_tag" \
+        --set-string worker.config.worker.pool=qa-drain-build \
+        --set worker.config.worker.slots=2 --set worker.config.worker.jobs=1 \
+        --set-string worker.config.capacity.disk=48GiB
+    kubectl -n ubs-workers set env daemonset/ubs-worker -c worker \
+        RUST_LOG=info,ubs_worker::session=debug
+    bash "$UBS_DRAIN_HOOK" lifecycle qualify-worker "$node"
+    jq -en --slurpfile wire "$workers" \
+        --slurpfile native "$UBS_E2E_WORK/private/native-worker.json" \
+        '{dispatcher: {config: {dispatcher: {workers: ($wire[0] + $native[0])}}}}' \
+        >"$UBS_E2E_WORK/private/dispatcher-enrollment.json"
+    route_args+=(--set-string "routing.hosts.worker=drain-closed.$domain")
+else
+    jq -e '{dispatcher: {config: {dispatcher: {workers: .}}}}' "$workers" \
+        >"$UBS_E2E_WORK/private/dispatcher-enrollment.json"
+fi
+"$kind_script" deploy -f "$control_values/values-storage.yaml" -f "$control_values/values-build.yaml" \
     -f "$here/values-e2e.yaml" \
+    -f "$UBS_E2E_WORK/private/dispatcher-enrollment.json" "${route_args[@]}" \
     --set-string global.image.registry= \
     --set-string "migrations.image.tag=$control_tag" --set-string "api.image.tag=$control_tag" \
     --set-string "dispatcher.image.tag=$control_tag" --set-string "scheduler.image.tag=$control_tag" \
@@ -253,8 +228,7 @@ password_file=$UBS_E2E_WORK/private/postgres-password
 kubectl -n ubs-deps get secret ubs-pg-app -o jsonpath='{.data.password}' |
     base64 -d >"$password_file"
 [[ -s $password_file ]] || die 'missing contained PostgreSQL password'
-# The CLI must come from the current checkout even when a historical control
-# plane is deployed. It is the only client that mutates worker availability.
+# The fixture CLI is the only client that mutates worker availability.
 export UBS_DRAIN_ADMIN_CONFIG=$UBS_E2E_WORK/private/worker-admin.yaml
 jq -n --arg url "postgresql://ubs@127.0.0.1:$port/ubs" --arg file "$password_file" \
     '{database: {url: $url, password_file: $file, ssl_mode: "require"}}' >"$UBS_DRAIN_ADMIN_CONFIG"
@@ -272,38 +246,28 @@ run_cases() {
 
 test_status=0
 case $mode in
-    pre-withdrawal) run_cases protocol::ready_zero_with_spare_slot_preserves_lease --exact; exit ;;
-    pre-disconnect) run_cases protocol::dropped_final_zero_is_revoked_by_disconnect --exact; exit ;;
-    current-wire) run_cases protocol::; exit ;;
+    current-wire) run_cases protocol:: --skip protocol::render_wire_enrollment; exit ;;
     # Wire work is routed only to qa-drain-protocol.
-    current) run_cases protocol:: || test_status=$? ;;
+    current) run_cases protocol:: --skip protocol::render_wire_enrollment || test_status=$? ;;
 esac
 
 deadline=$((SECONDS + UBS_DRAIN_LEASE_SECONDS + 30))
 until [[ $(bash "$UBS_DRAIN_HOOK" db wire-clean) == true ]]; do
-    (( SECONDS < deadline )) || die 'wire projects or live wire leases remain before worker deployment'
+    (( SECONDS < deadline )) || die 'wire projects or live wire leases remain before opening the worker route'
     sleep 1
 done
 printf 'true\n' >"$UBS_DRAIN_REPORT/wire-clean-before-worker.json"
 
-worker_deployer=$kind_script
-if [[ $mode == pre-exit ]]; then
-    # Use the archived values too: the historical image predates native KVM.
-    worker_deployer=$legacy_worker/deploy/kind/ubs-kind.sh
-fi
-"$worker_deployer" deploy-worker --set-string global.image.registry= \
-    --set-string "worker.image.tag=$worker_tag" --set-string worker.config.worker.pool=qa-drain-build \
-    --set worker.config.worker.slots=2 --set worker.config.worker.jobs=1
-if [[ $mode != pre-exit ]]; then
-    kubectl -n ubs-workers set env daemonset/ubs-worker -c worker \
-        RUST_LOG=info,ubs_worker::session=debug
-fi
+[[ $(bash "$UBS_DRAIN_HOOK" db generation "$node") == null ]] ||
+    die 'the real worker registered before its route was opened'
+route=$(kubectl -n ubs get grpcroutes -l app.kubernetes.io/component=dispatcher -o json |
+    jq -er --arg hostname "drain-closed.$domain" '
+        [.items[] | select(.spec.hostnames == [$hostname]) | .metadata.name]
+        | select(length == 1) | .[0]')
+kubectl -n ubs patch grpcroute "$route" --type merge \
+    --patch "$(jq -cn --arg hostname "worker.$domain" '{spec: {hostnames: [$hostname]}}')" >/dev/null
 kubectl -n ubs-workers rollout status daemonset/ubs-worker --timeout=300s
-record_pods ubs-workers worker "ubs-worker:$worker_tag" 1
-if [[ $mode == pre-exit ]]; then
-    run_cases lifecycle::management_exit_after_report --exact
-else
-    run_cases lifecycle::management_exit_after_report --exact || test_status=$?
-    run_cases lifecycle:: --skip lifecycle::management_exit_after_report || test_status=$?
-    exit "$test_status"
-fi
+record_pods ubs-workers worker "ubs-worker:$control_tag" 1
+run_cases lifecycle::management_exit_after_report --exact || test_status=$?
+run_cases lifecycle:: --skip lifecycle::management_exit_after_report || test_status=$?
+exit "$test_status"

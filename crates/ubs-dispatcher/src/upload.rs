@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use tonic::Status;
 use ubs_db::build::jobs::{JobAttempt, PgBuildJobs};
+use ubs_db::sign::PESIGN_REPACKAGE_RECIPE;
 use ubs_db::storage::ShardKind;
 use ubs_model::scc::ArtifactRef;
 use ubs_model::types::{
@@ -15,7 +16,7 @@ use ubs_model::yocto::{
 use ubs_proto::dataplane::validate_result_name;
 use ubs_proto::worker::v1::{
     BeginUploadResponse, BootFailure, CommitResultRequest, CommitResultResponse,
-    CommitResultStatus, JobOutcome, ResultFile, yocto_unit_result,
+    CommitResultStatus, JobOutcome, PesignPhase, ResultFile, yocto_unit_result,
 };
 use ubs_storage_client::routes::worker_upload_url;
 use ubs_storage_client::scc::FixedInput;
@@ -156,7 +157,15 @@ pub(crate) async fn commit(
         .and_then(|sample| sample.disk_evictions);
     let mut result = manifest(req)?;
     if let Some(followup) = pesign::for_attempt(g, a.inputs.job).await? {
+        a.require_pesign(g, PesignPhase::Followup)?;
         pesign::validate_final(&followup.manifest, &result)?;
+    } else if a.capability.pesign_phase().is_some()
+        || result.files.iter().any(|file| pesign_marker(&file.name))
+        || (result.outcome == BuildOutcome::Succeeded
+            && a.pesign_allowed(g)
+            && result.files.iter().any(|file| file.name.ends_with(".rpm")))
+    {
+        a.require_pesign(g, PesignPhase::Source)?;
     }
     let grant = if boot_failure.is_some() {
         None
@@ -200,6 +209,17 @@ pub(crate) async fn commit(
         grant,
     );
     commit_response(response)
+}
+
+fn pesign_marker(path: &str) -> bool {
+    // Match the signing batch classifier, including nested and service-prefixed names.
+    let basename = path.rsplit_once('/').map_or(path, |(_, name)| name);
+    let name = if basename.starts_with("_service:") {
+        basename.rsplit(':').next().unwrap_or_default()
+    } else {
+        basename
+    };
+    name == PESIGN_REPACKAGE_RECIPE || name.ends_with(".rsasign") || name.ends_with(".rsasign.sig")
 }
 
 async fn apply_telemetry(

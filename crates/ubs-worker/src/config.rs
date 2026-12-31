@@ -23,7 +23,7 @@ use ubs_storage_client::worker::{RetryPolicy, TrustedOrigins, WorkerDataPlane};
 use url::Url;
 
 use crate::{
-    executor::{VmType, native, pesign},
+    executor::{VmType, native},
     hostinfo,
 };
 pub(crate) use profiles::pinned_image;
@@ -508,28 +508,12 @@ impl WorkerConfig {
                         .any(|ch| ch.is_whitespace() || ch.is_control())),
             "worker.capabilities must not contain empty labels, whitespace or control characters"
         );
-        ensure!(
-            !self.worker.capabilities.iter().any(|label| {
-                native::reserved_capability(label) || label == crate::kube::NATIVE_CAPABILITY
-            }),
-            "worker.capabilities must not override verified native execution capabilities"
-        );
-        ensure!(
-            !self
-                .worker
-                .capabilities
-                .iter()
-                .any(|label| label == pesign::CAPABILITY),
-            "worker.capabilities must not override the automatic pesign followup capability"
-        );
-        ensure!(
-            !self
-                .worker
-                .capabilities
-                .iter()
-                .any(|label| label == ubs_proto::YOCTO_CAPABILITY),
-            "worker.capabilities must not override the probed yocto capability"
-        );
+        for label in &self.worker.capabilities {
+            ensure!(
+                !ubs_proto::execution::is_reserved_workload_label(label),
+                "worker.capabilities contains reserved workload label {label}"
+            );
+        }
         self.provider.validate()?;
         self.workloads.validate(self.vm_type())?;
         if let Some(capacity) = &self.capacity {
@@ -1625,29 +1609,15 @@ cache: {dir: /var/cache/ubs-worker}
     }
 
     #[test]
-    fn startup_rejects_manual_pesign_capability() -> Result<()> {
-        let config = WorkerConfig::parse(&YAML.replace(
-            "pool: default",
-            "pool: default, capabilities: [pesign-followup-v1]",
-        ))?;
-        assert!(
-            config
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("automatic pesign followup capability")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn startup_rejects_manual_native_execution_capabilities() -> Result<()> {
+    fn startup_rejects_reserved_workload_labels() -> Result<()> {
         for label in [
             "native-kvm-rpm-v1",
             "native-kvm-deb-v1",
             "native-kvm-arch-v1",
             "native-kvm-apk-v1",
             "native-rpm",
+            "pesign-followup-v1",
+            "yocto",
         ] {
             let config = WorkerConfig::parse(&YAML.replace(
                 "pool: default",
@@ -1658,7 +1628,9 @@ cache: {dir: /var/cache/ubs-worker}
                     .validate()
                     .unwrap_err()
                     .to_string()
-                    .contains("verified native execution capabilities"),
+                    .contains(&format!(
+                        "worker.capabilities contains reserved workload label {label}"
+                    )),
                 "{label}"
             );
         }

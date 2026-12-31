@@ -7,9 +7,9 @@ use ubs_model::{
         Arch, DiskClass, EffectivePolicy, ExecutionCapabilities, ExecutionClass, ExecutionFeature,
         ExecutionOffer, ExecutionProvider, ExecutionRejection, ExecutionRequirement,
         ExecutionSession, FrozenWorkload, IsolationPolicy, OfferedWorkload, PackageFormat,
-        ResourceVector, Sha256, YoctoExecutor,
+        ResourceVector, Sha256, YoctoExecutor, YoctoTaskSchema,
     },
-    yocto::{YoctoRelease, YoctoSchemaVersion},
+    yocto::YoctoRelease,
 };
 
 const POOL: &str = "builders";
@@ -59,7 +59,7 @@ fn yocto_offer() -> ExecutionOffer {
                 release: YoctoRelease::Scarthgap,
                 manifest_digest: digest(42),
             },
-            task_schemas: vec![YoctoSchemaVersion::V1],
+            task_schemas: vec![YoctoTaskSchema::V1],
         },
         ..package(PackageFormat::Rpm, 1)
     }
@@ -102,7 +102,7 @@ fn requirement<'a>(
         },
         OfferedWorkload::Yocto { executor, .. } => FrozenWorkload::Yocto {
             executor,
-            task_schema: YoctoSchemaVersion::V1,
+            task_schema: YoctoTaskSchema::V1,
         },
     };
     ExecutionRequirement {
@@ -397,6 +397,19 @@ fn yocto_requires_the_frozen_executor_not_just_the_profile() {
         unreachable!("Yocto fixture")
     };
     assert!(worker.select(&job).is_ok());
+    let schema_v2_job = ExecutionRequirement {
+        workload: FrozenWorkload::Yocto {
+            executor,
+            task_schema: YoctoTaskSchema::V2,
+        },
+        ..job
+    };
+    assert_eq!(
+        worker
+            .select(&schema_v2_job)
+            .expect_err("V2 is not offered"),
+        ExecutionRejection::NoMatchingOffer
+    );
     for changed in [
         YoctoExecutor {
             release: YoctoRelease::Kirkstone,
@@ -410,7 +423,7 @@ fn yocto_requires_the_frozen_executor_not_just_the_profile() {
         let changed_job = ExecutionRequirement {
             workload: FrozenWorkload::Yocto {
                 executor: &changed,
-                task_schema: YoctoSchemaVersion::V1,
+                task_schema: YoctoTaskSchema::V1,
             },
             ..job
         };
@@ -606,7 +619,7 @@ fn serde_rejects_missing_unknown_malformed_and_illegal_capabilities() {
         ("/offers/0/disk_classes/1/max_bytes", json!(10)),
         ("/offers/1/workload/task_schemas", json!([])),
         ("/offers/1/workload/task_schemas", json!([1, 1])),
-        ("/offers/1/workload/task_schemas", json!([1, 2])),
+        ("/offers/1/workload/task_schemas", json!([1, 3])),
     ] {
         let mut invalid = wire.clone();
         *invalid.pointer_mut(field).expect("fixture path") = value.clone();

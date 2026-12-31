@@ -5,9 +5,8 @@ mod common;
 
 use ubs_db::build::jobs::{JobLease, PgBuildJobs};
 use ubs_model::types::{GrantRecord, IsolationPolicy, ResourcePolicy, SizingMode};
-use ubs_proto::worker::v1::{
-    AssignJob, ExecutionClass, Ready, ResourceVector, session_request::Message,
-};
+use ubs_proto::WORKER_PROTOCOL_REVISION;
+use ubs_proto::worker::v1::{AssignJob, Ready, ResourceVector, session_request::Message};
 
 use common::{Fixture, assigned};
 use ubs_dispatcher::testing::{WORKER_BEARER, hello, settings};
@@ -33,14 +32,15 @@ async fn shadow_and_off_send_the_same_static_assignment() {
 }
 
 #[tokio::test]
-async fn shadow_records_a_tight_cpu_cap_without_applying_it() {
+async fn shadow_freezes_the_policy_capped_cpu_limit() {
     let (assignment, record) = claim(SizingMode::Shadow, Some(1)).await;
-    assert!(assignment.grant.is_none());
+    assert_eq!(assignment.grant.expect("static grant").cpu_limit_millis, 1);
     let quote = record
         .shadow
         .expect("a tiny cap does not prevent recording the quote");
     assert_eq!(quote.cpu_limit_millis, 1);
-    assert_eq!(record.actual.jobs, 2);
+    assert_eq!(record.actual.jobs, 1);
+    assert_eq!(record.actual.cpu_limit_millis, 1);
 }
 
 fn fixed_fields(assignment: AssignJob) -> AssignJob {
@@ -71,17 +71,14 @@ async fn claim(mode: SizingMode, cap_cpu: Option<u64>) -> (AssignJob, GrantRecor
         serde_json::from_value(serde_json::json!({"mode": mode})).unwrap(),
     );
     let replica = fixture.replica_with(fixture.db().clone(), settings).await;
-    let mut hello = hello("podman", 4);
-    hello.protocol_revision = 2;
-    hello.execution_class = ExecutionClass::Container.into();
-    hello.sandbox = "podman".into();
+    let mut hello = hello("static-container", 2);
     hello.capacity = Some(ResourceVector {
         cpu_millis: 4_000,
-        memory_bytes: 8 << 30,
-        disk_bytes: 20 << 30,
+        memory_bytes: 32 << 30,
+        disk_bytes: 96 << 30,
     });
     let (mut worker, welcome) = replica.connect(WORKER_BEARER, hello).await;
-    assert_eq!(welcome.protocol_revision, 2);
+    assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
     worker
         .send(Message::Ready(Ready {
             free_slots: 1,
@@ -94,7 +91,6 @@ async fn claim(mode: SizingMode, cap_cpu: Option<u64>) -> (AssignJob, GrantRecor
         .await
         .unwrap();
     let assignment = assigned(&mut worker).await;
-    assert!(assignment.grant.is_none());
     let lease = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)
         .expect("valid lease");
     assert_eq!(lease.job.id, job);

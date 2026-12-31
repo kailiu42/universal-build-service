@@ -12,11 +12,13 @@ use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::transport::{Endpoint, Server};
 use tonic::{Code, Request, Response, Status, Streaming};
 use ubs_proto::MAX_MESSAGE_BYTES;
+use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use ubs_proto::worker::v1::worker_gateway_server::{WorkerGateway, WorkerGatewayServer};
 use ubs_proto::worker::v1::{
     BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
-    CommitResultStatus, ExecutionClass, Hello, JobOutcome, ResolveInputsRequest,
+    CommitResultStatus, ExecutionClass, ExecutionDiskClass, ExecutionOffer, ExecutionProvider,
+    ExecutionWorkload, Hello, JobOutcome, PackageFormat, ResolveInputsRequest,
     ResolveInputsResponse, ResourceVector, SessionRequest, SessionResponse, SourceInput,
     StreamLogRequest, StreamLogResponse, Welcome, YoctoBuildOutput, YoctoFailed, YoctoUnitResult,
     session_request, session_response, yocto_unit_result,
@@ -173,7 +175,10 @@ async fn exercise_gateway(address: SocketAddr) -> Result<(), Box<dyn Error>> {
     send.send(SessionRequest {
         message: Some(session_request::Message::Hello(Hello {
             worker_id: "smoke-worker".into(),
-            protocol_revision: 1,
+            pool: "smoke".into(),
+            hostarch: "x86_64".into(),
+            buildarch: vec!["x86_64".into()],
+            protocol_revision: WORKER_PROTOCOL_REVISION,
             slots: 1,
             capacity: Some(ResourceVector {
                 cpu_millis: 1_000,
@@ -182,6 +187,18 @@ async fn exercise_gateway(address: SocketAddr) -> Result<(), Box<dyn Error>> {
             }),
             execution_class: ExecutionClass::Container as i32,
             capabilities: vec!["network".into()],
+            provider: ExecutionProvider::Podman.into(),
+            offers: vec![ExecutionOffer {
+                arch: "x86_64".into(),
+                workload: ExecutionWorkload::Package.into(),
+                format: PackageFormat::Rpm.into(),
+                profile_digest: "ae".repeat(32),
+                disk_classes: vec![ExecutionDiskClass {
+                    fixed_bytes: 10 << 30,
+                    dynamic: None,
+                }],
+                ..Default::default()
+            }],
             ..Default::default()
         })),
     })
@@ -199,7 +216,7 @@ async fn exercise_gateway(address: SocketAddr) -> Result<(), Box<dyn Error>> {
         welcome.message,
         Some(session_response::Message::Welcome(Welcome {
             session_id: "session-smoke-worker".into(),
-            protocol_revision: 1,
+            protocol_revision: WORKER_PROTOCOL_REVISION,
             heartbeat_interval: 30,
         }))
     );

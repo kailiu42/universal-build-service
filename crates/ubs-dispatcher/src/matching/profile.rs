@@ -1,70 +1,62 @@
-use std::collections::HashSet;
+use std::collections::BTreeSet;
+use std::ops::Deref;
 
+use ubs_config::components::FixedPackageResources;
 use ubs_db::build::workers::{WorkerHardware, WorkerHello, WorkerLinux};
-use ubs_model::types::{Arch, ExecutionClass, ResourceVector};
-use ubs_proto::worker::v1::{self as wire, Hello};
-use ubs_proto::{MAX_WORKER_ID_BYTES, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
+use ubs_model::types::{Arch, ExecutionCapabilities, ResourceVector};
+use ubs_proto::MAX_WORKER_ID_BYTES;
+use ubs_proto::execution::decode_capabilities;
+use ubs_proto::worker::v1::Hello;
 
 use crate::telemetry::MAX_BYTES;
 
 const MAX_JOBS: u32 = 65_536;
 
-/// Validates a worker's hello and converts its durable matching capabilities.
-///
-/// The native architecture is first if advertised, followed by the remaining
-/// advertised architectures in order, without duplicates.
-#[must_use]
-pub fn profile(hello: &Hello) -> Option<WorkerHello> {
-    if !valid_worker_id(&hello.worker_id)
-        || hello.buildarch.is_empty()
-        || hello.slots == 0
-        || hello.protocol_revision == 0
-    {
+#[derive(Debug)]
+pub(crate) struct SessionProfile {
+    pub(crate) worker: WorkerHello,
+    pub(crate) execution: ExecutionCapabilities,
+    // Populated from the dispatcher's enrollment only after authorization.
+    pub(crate) fixed_package_resources: Option<FixedPackageResources>,
+}
+
+impl SessionProfile {
+    pub(crate) fn effective_capacity(&self) -> Option<ResourceVector> {
+        self.capacity
+            .filter(|cap| cap.cpu_millis != 0 && cap.memory_bytes != 0 && cap.disk_bytes != 0)
+    }
+}
+
+impl Deref for SessionProfile {
+    type Target = WorkerHello;
+
+    fn deref(&self) -> &WorkerHello {
+        &self.worker
+    }
+}
+
+pub(crate) fn session_profile(hello: &Hello) -> Option<SessionProfile> {
+    if !valid_worker_id(&hello.worker_id) || hello.slots == 0 {
         return None;
     }
-    let host_arch: Arch = hello.hostarch.parse().ok()?;
-    let mut build_arches = Vec::new();
-    let mut seen = HashSet::new();
-    for value in &hello.buildarch {
-        if seen.insert(value.as_str()) {
-            build_arches.push(value.parse().ok()?);
-        }
+    let execution = decode_capabilities(hello).ok()?;
+    let labels: BTreeSet<_> = hello.capabilities.iter().cloned().collect();
+    if labels.len() != hello.capabilities.len() {
+        return None;
     }
+    let host_arch: Arch = execution.host_arch().clone();
+    let mut build_arches = execution.build_arches().to_vec();
     if let Some(native) = build_arches.iter().position(|arch| arch == &host_arch) {
         build_arches[..=native].rotate_right(1);
     }
-    // The worker has already accounted for nativeonly when advertising its
-    // build arches; a non-host arch can still run without a personality helper.
-    let revision_two = hello.protocol_revision >= 2;
-    let execution_class = revision_two
-        .then(
-            || match wire::ExecutionClass::try_from(hello.execution_class) {
-                Ok(wire::ExecutionClass::Kvm) => Some(ExecutionClass::Kvm),
-                Ok(wire::ExecutionClass::Kata) => Some(ExecutionClass::Kata),
-                Ok(wire::ExecutionClass::Container) => Some(ExecutionClass::Container),
-                _ => None,
-            },
-        )
-        .flatten();
-    Some(WorkerHello {
-        capacity: hello
-            .capacity
-            .as_ref()
-            .filter(|_| revision_two)
-            .map(|raw| ResourceVector {
-                cpu_millis: raw.cpu_millis,
-                memory_bytes: known_bytes(raw.memory_bytes),
-                disk_bytes: known_bytes(raw.disk_bytes),
-            }),
-        execution_class,
-        // Even an older peer that advertises `yocto` is excluded from the
-        // ordinary lane; it cannot negotiate the typed one.
-        capabilities: hello
-            .capabilities
-            .iter()
-            .filter(|capability| revision_two || capability.as_str() == YOCTO_CAPABILITY)
-            .cloned()
-            .collect(),
+    let worker = WorkerHello {
+        capacity: hello.capacity.as_ref().map(|raw| ResourceVector {
+            cpu_millis: raw.cpu_millis,
+            memory_bytes: known_bytes(raw.memory_bytes),
+            disk_bytes: known_bytes(raw.disk_bytes),
+        }),
+        execution_class: Some(execution.execution_class()),
+        capabilities: labels,
         worker_id: hello.worker_id.clone(),
         pool: hello.pool.clone(),
         host_arch,
@@ -91,12 +83,12 @@ pub fn profile(hello: &Hello) -> Option<WorkerHello> {
         worker_version: hello.worker_version.clone(),
         protocol_revision: hello.protocol_revision,
         slots: hello.slots,
+    };
+    Some(SessionProfile {
+        worker,
+        execution,
+        fixed_package_resources: None,
     })
-}
-
-pub(crate) fn supports_yocto(worker: &WorkerHello) -> bool {
-    worker.protocol_revision >= YOCTO_PROTOCOL_REVISION
-        && worker.capabilities.contains(YOCTO_CAPABILITY)
 }
 
 // Sizing treats zero as unknown; don't turn implausible reports into real capacity.

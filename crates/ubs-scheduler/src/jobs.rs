@@ -4,7 +4,7 @@ use std::{fmt::Write as _, io, num::NonZeroU32};
 use crate::{
     buildinfo,
     core::{flags, score::dispatch_score},
-    expand::is_boot_package,
+    expand::{is_boot_package, tracks_project_boot},
     meta::JobMeta,
     sources::{Prepared, PreparedPackage, recipe_format},
 };
@@ -113,7 +113,7 @@ impl QueuedConfig {
         if info
             .arch
             .as_ref()
-            .is_some_and(|arch| arch.as_str() == "x86_64")
+            .is_some_and(|arch| tracks_project_boot(arch.as_str(), format))
             && info.package.as_ref().is_some_and(is_boot_package)
         {
             // Older jobs fingerprinted the pins but did not persist them in XML.

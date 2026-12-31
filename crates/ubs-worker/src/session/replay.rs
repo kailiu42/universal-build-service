@@ -9,12 +9,14 @@ use std::{fs, os::unix::fs::PermissionsExt as _, task::Waker};
 use ubs_proto::worker::v1::Drain;
 
 use super::*;
+use crate::executor::VmType;
 use crate::gateway::tests::support::package_profile;
 use trace::{Event, Phase, State};
 
 const JOB: u64 = 1;
 const ATTEMPT: u32 = 1;
-const REVISION: u32 = PROJECT_BOOT_PROTOCOL_REVISION;
+const REVISION: u32 = WORKER_PROTOCOL_REVISION;
+const POOL: &str = "lifecycle-mbt";
 const SLOT_RESOURCES: ResourceVector = ResourceVector {
     cpu_millis: 1_000,
     memory_bytes: resources::MIB,
@@ -63,15 +65,11 @@ impl Replay {
             Event::Init => ensure!(self.port.is_none(), "already connected"),
             Event::Welcome => {
                 ensure!(self.port.is_none(), "overlapping transports");
-                validate_welcome(
-                    &Welcome {
-                        session_id: "lifecycle-mbt".into(),
-                        heartbeat_interval: 1,
-                        protocol_revision: REVISION,
-                    },
-                    REVISION,
-                    true,
-                )?;
+                validate_welcome(&Welcome {
+                    session_id: "lifecycle-mbt".into(),
+                    heartbeat_interval: 1,
+                    protocol_revision: REVISION,
+                })?;
                 self.port = Some(Port::new());
                 if self.supervisor.drain_source.is_some() {
                     self.withdraw()?;
@@ -102,7 +100,6 @@ impl Replay {
                     |_, _, cap, launch| {
                         let (lease, _) = watch::channel(Some(slot::LeaseConnection {
                             id: 1,
-                            revision: launch.revision,
                             deadline: launch.deadline,
                         }));
                         let (cap, _) = watch::channel(cap);
@@ -156,6 +153,9 @@ impl Replay {
                         job_id: JOB,
                         attempt: ATTEMPT,
                         lease_id: 1,
+                        selection_digest: tests::package_selection(VmType::Kvm, POOL)
+                            .digest()
+                            .to_vec(),
                     }],
                 "disconnection lost the resumable assignment",
             ),
@@ -319,9 +319,8 @@ impl Port {
         SessionSink {
             outbox: &self.outbox,
             telemetry: None,
-            revision: REVISION,
-            advertised_pesign: false,
-            advertised_yocto: false,
+            capabilities: tests::package_capabilities(VmType::Kvm),
+            pool: POOL,
             persistence: None,
             yocto: None,
         }
@@ -361,6 +360,7 @@ fn assignment(job_id: u64) -> AssignJob {
             .as_secs(),
         capability_token: "ubscap.lifecycle".into(),
         buildinfo: tests::buildinfo("sample.spec", "Type: spec"),
+        selection: Some(tests::package_selection(VmType::Kvm, POOL).to_wire()),
         ..Default::default()
     }
 }

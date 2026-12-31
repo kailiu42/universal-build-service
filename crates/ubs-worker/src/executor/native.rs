@@ -40,27 +40,11 @@ use crate::{
     slot::DrainCause,
 };
 
-const FORMATS: [(wire::RecipeFormat, PackageFormat, &str); 4] = [
-    (
-        wire::RecipeFormat::Rpm,
-        PackageFormat::Rpm,
-        "native-kvm-rpm-v1",
-    ),
-    (
-        wire::RecipeFormat::Debian,
-        PackageFormat::Deb,
-        "native-kvm-deb-v1",
-    ),
-    (
-        wire::RecipeFormat::Arch,
-        PackageFormat::Arch,
-        "native-kvm-arch-v1",
-    ),
-    (
-        wire::RecipeFormat::Alpine,
-        PackageFormat::Apk,
-        "native-kvm-apk-v1",
-    ),
+const FORMATS: [(wire::RecipeFormat, PackageFormat); 4] = [
+    (wire::RecipeFormat::Rpm, PackageFormat::Rpm),
+    (wire::RecipeFormat::Debian, PackageFormat::Deb),
+    (wire::RecipeFormat::Arch, PackageFormat::Arch),
+    (wire::RecipeFormat::Alpine, PackageFormat::Apk),
 ];
 pub(crate) const EXECUTION_DIR: &str = ".execution";
 const GENERATED: &str = "_generated_buildreqs";
@@ -72,46 +56,36 @@ const HEARTBEAT_MS: u64 = 15_000;
 #[error("creating native KVM job cgroup")]
 struct CgroupSetup;
 
-pub(crate) fn reserved_capability(label: &str) -> bool {
-    FORMATS
-        .iter()
-        .any(|(_, _, capability)| *capability == label)
-}
-
 pub(super) fn supports_format(arch: &str, format: wire::RecipeFormat) -> bool {
-    (arch == "x86_64" && FORMATS.iter().any(|(kind, _, _)| *kind == format))
+    (arch == "x86_64" && FORMATS.iter().any(|(kind, _)| *kind == format))
         || (arch == "aarch64" && format == wire::RecipeFormat::Rpm)
 }
 
-pub(crate) struct Profiles(Vec<(wire::RecipeFormat, &'static str, TrustedProfile)>);
+pub(crate) struct Profiles(Vec<(wire::RecipeFormat, TrustedProfile)>);
 
 impl Profiles {
-    pub(crate) fn capabilities(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.0.iter().map(|(_, label, _)| *label)
-    }
-
     pub(crate) fn formats(&self) -> impl Iterator<Item = wire::RecipeFormat> + '_ {
-        self.0.iter().map(|(format, _, _)| *format)
+        self.0.iter().map(|(format, _)| *format)
     }
 
     fn get(&self, format: wire::RecipeFormat) -> Option<&TrustedProfile> {
         self.0
             .iter()
-            .find_map(|(kind, _, profile)| (*kind == format).then_some(profile))
+            .find_map(|(kind, profile)| (*kind == format).then_some(profile))
     }
 
     fn for_host(arch: &str, admits: impl Fn(PackageFormat) -> bool) -> Result<Self> {
         let profiles = FORMATS
             .iter()
-            .filter(|(format, package, _)| supports_format(arch, *format) && admits(*package))
-            .map(|&(format, _, label)| {
+            .filter(|(format, package)| supports_format(arch, *format) && admits(*package))
+            .map(|&(format, _)| {
                 let profile = kvm::trusted_profile_for(format)
                     .with_context(|| format!("native KVM profile unavailable for {format:?}"))?;
                 ensure!(
                     profile.architecture == arch,
                     "native KVM profile does not match this worker architecture"
                 );
-                Ok((format, label, profile))
+                Ok((format, profile))
             })
             .collect::<Result<_>>()?;
         Ok(Self(profiles))
@@ -745,17 +719,17 @@ mod tests {
 
     #[test]
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn native_labels_only_cover_loaded_host_profiles() -> Result<()> {
+    fn native_formats_only_cover_loaded_host_profiles() -> Result<()> {
         let profiles = Profiles::for_host(std::env::consts::ARCH, |_| true)?;
-        let mut expected = vec!["native-kvm-rpm-v1"];
+        let mut expected = vec![wire::RecipeFormat::Rpm];
         if cfg!(target_arch = "x86_64") {
             expected.extend([
-                "native-kvm-deb-v1",
-                "native-kvm-arch-v1",
-                "native-kvm-apk-v1",
+                wire::RecipeFormat::Debian,
+                wire::RecipeFormat::Arch,
+                wire::RecipeFormat::Alpine,
             ]);
         }
-        assert_eq!(profiles.capabilities().collect::<Vec<_>>(), expected);
+        assert_eq!(profiles.formats().collect::<Vec<_>>(), expected);
         Ok(())
     }
 
@@ -769,10 +743,6 @@ mod tests {
             [wire::RecipeFormat::Rpm]
         );
         assert!(profiles.get(wire::RecipeFormat::Debian).is_none());
-        assert_eq!(
-            profiles.capabilities().collect::<Vec<_>>(),
-            ["native-kvm-rpm-v1"]
-        );
         Ok(())
     }
 

@@ -10,8 +10,9 @@ use ubs_db::build::profiles::load_batch;
 use ubs_db::build::telemetry::package_history;
 use ubs_db::testing::TestRedis;
 use ubs_dispatcher::reaper;
-use ubs_dispatcher::testing::{WORKER_BEARER, hello, rpc_request};
-use ubs_model::types::{BuildOutcome, FailureClass, TelemetryLogFeatures};
+use ubs_dispatcher::testing::{WORKER_BEARER, hello, rpc_request, set_provider};
+use ubs_model::types::{BuildOutcome, ExecutionProvider, FailureClass, TelemetryLogFeatures};
+use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::worker::v1::{
     CommitResultRequest, CommitResultStatus, ExecutionClass, Hello, JobOutcome, LogSignal,
     ResourceTelemetry,
@@ -19,9 +20,11 @@ use ubs_proto::worker::v1::{
 
 fn kata_worker(id: &str) -> Hello {
     let mut worker = hello(id, 1);
-    worker.protocol_revision = 2;
-    worker.execution_class = ExecutionClass::Kata.into();
-    worker.sandbox = "kata".into();
+    set_provider(
+        &mut worker,
+        ExecutionProvider::Kubernetes,
+        ExecutionClass::Kata,
+    );
     worker
 }
 
@@ -35,7 +38,7 @@ async fn malformed_values_do_not_block_commit_or_replace_accepted_evidence() -> 
     let (mut worker, welcome) = replica
         .connect(WORKER_BEARER, kata_worker("telemetry-worker"))
         .await;
-    assert_eq!(welcome.protocol_revision, 2);
+    assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
     let job = assign(&mut worker).await;
 
     let mut log_signals = vec![i32::MAX; 12_000];

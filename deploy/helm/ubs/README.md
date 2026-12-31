@@ -1022,21 +1022,82 @@ only KVM, not Kata. Do not automatically relax isolation policies to move
 builds between pools. When no suitable worker matches the effective
 policy, the build stays `scheduled` and its `details` explains why.
 
-The dispatcher does not select pools by package format. Separate RPM/KVM
-and Pod workers into distinct pools. Group repositories by intended pool
-and set the project or package resource policy's `worker_pool` and any
-required capability. For example, route Debian, Arch and Alpine projects
-only to a Pod pool, and PESIGN work only to an RPM/KVM pool.
+The dispatcher matches a frozen package format against offers in the
+authorized pool. Separate KVM and Pod workers into distinct pools. Group
+repositories by intended pool and set the project or package resource
+policy's `worker_pool` and any required policy labels. Route PESIGN work
+only to its certified native KVM RPM pool.
 
 For Debian, convert legacy standalone `debian.control` recipes to `.dsc`
 with their declared sources. `debbuild` and other legacy recipe engines
 are not supported; no worker falls back to obs-build for them.
 
-### Upgrade package workers
+### Cut over WorkerGateway to revision 4
 
-Upgrade the dispatcher to worker protocol revision 3 before the workers.
-Drain package workers while they are still running the old version. For the
-KVM DaemonSet, move VM and budget settings into `worker.config.provider.kvm`
+Do not mix revisions. Back up the deployed images, dispatcher and worker
+configuration, and project and package resource policies. Stop new dispatch
+using the existing drain procedure while old workers can still finish;
+verify that no running leases or saved Worker recovery handles remain.
+Do not treat a disconnected worker as drained.
+
+Inventory policies that require `native-kvm-{rpm,deb,arch,apk}-v1`,
+`native-rpm`, `yocto` or `pesign-followup-v1`. Replace each with an equivalent
+constraint before cutover, or abort. A dedicated pool can replace a label only
+if its certified offers and future enrollment rules enforce the same
+restriction. For native KVM, also preserve `kvm` isolation and frozen project
+boot input. For Yocto, preserve its dedicated pool and executor; for PESIGN,
+preserve the package allowlist and restrict both rounds to certified native
+KVM RPM. Keep custom labels, pool restrictions and resource limits. Do not
+simply remove a label or weaken `isolation_policy`. The dispatcher refuses to
+start while a live policy still references a retired routing label.
+
+Stage the new worker binaries and configuration on the intended hosts. Run
+qualification there and independently verify each offer against the deployment's
+approved profile. The revision-4 worker logs the canonical `offer_digest` for
+each qualified offer before registration. A logged digest is not proof of
+isolation: approve only profiles with the required evidence. Enroll each
+stable worker ID (`worker.id`, or the node name for the KVM DaemonSet) with its
+exact OIDC `sub`, authorized pool, class, native architecture and certified
+offer fingerprints. Put the same enrollment map on all dispatcher replicas.
+
+```yaml
+dispatcher:
+  config:
+    dispatcher:
+      workers:
+        build-node-01:
+          subject: "<OIDC sub for this worker>"
+          pool: build-kvm
+          provider: kvm
+          execution_class: kvm
+          host_arch: x86_64
+          offer_digests: ["<64 lowercase hex digits from the approved offer>"]
+          policy_labels: []
+```
+
+For a standalone dispatcher, the map is `dispatcher.workers`. Do not put
+access tokens or client credentials in it. An empty map denies all registration.
+Offer fingerprints bind the full declaration, including disk classes; qualify
+and review host or profile changes before enrolling the new fingerprint.
+For a native Kubernetes Package worker, also set `fixed_package_resources`
+on the worker's enrollment. Copy `cpu_request_millis`, `cpu_limit_millis` and
+`memory_bytes` from the certified scratch profile, including when the CPU
+request and limit differ. Do not derive them from the pool's capacity or `jobs`.
+Review the shape and the offer fingerprints together when recertifying the
+profile.
+
+Switch dispatcher and workers with their new configuration as a set, while
+dispatch is stopped. Open one certified pool at a time. Confirm uniform
+revision 4, pool/isolation, and successful assignment before expanding.
+Check that a mismatched pool or offer leaves the job `scheduled`. For rollback,
+stop new dispatch, drain or fence outstanding attempts and retire saved
+recovery handles, then restore the old binaries, dispatcher/worker configuration
+and resource policies together. Leave combinations unavailable on the old
+release disabled.
+
+#### Migrate package worker configuration
+
+For the KVM DaemonSet, move VM and budget settings into `worker.config.provider.kvm`
 and disk watermarks into `worker.config.provider`. Remove `build.vm_type`,
 `build.vm`, `build.native_kvm`, `obs_build`, `rollout`, and VM swap/filesystem
 settings. Supply frozen project boot inputs and select the intended
@@ -1359,8 +1420,8 @@ domain, or set an override under `overrides` for a named domain.
 
 Upgrade in this order before enabling `enforce`: database migrations,
 all repostore shards, then all dispatcher replicas. Older repostore
-shards reject commits that include a retry decision. Use revision 2
-workers for enforcement; revision 1 still runs with static quotas.
+shards reject commits that include a retry decision. Use revision 4 on
+both sides of WorkerGateway. Static grants apply in `off` or `shadow` mode.
 
 Start a pool in `shadow` and review its sample count, memory coverage,
 and replay measurements before enabling any adaptive quota. Configure

@@ -23,15 +23,14 @@ authenticate OIDC, look up leases, or read or write storage.
 - Introduce breaking changes in `ubs.worker.v2` under `ubs/worker/v2/`.
   Serve v1 and v2 in parallel during migration. The worker-facing HTTP
   contract is versioned with the worker protocol.
-- Receivers tolerate unknown fields, unknown enum values (handle as
-  `UNSPECIFIED`), and unknown `oneof` branches. Record and ignore unknown
-  content rather than fail or disconnect solely because it is unknown. This
-  does not make required understood messages, such as `Hello`, optional. Do
-  not log raw messages or credentials when reporting unknown content.
-- Within v1, `Hello.protocol_revision` advertises the worker's revision;
-  `Welcome.protocol_revision` selects a mutually supported revision. Revisions
-  increase monotonically. Send or depend on newer behavior only when the
-  negotiated revision supports it.
+- Protobuf readers tolerate unknown fields and unknown `oneof` branches. A
+  required understood value cannot be replaced by unknown content. In
+  particular, unknown or unspecified execution discriminants are invalid.
+  Do not log raw messages or credentials when reporting unknown content.
+- Both `Hello.protocol_revision` and `Welcome.protocol_revision` must equal
+  `ubs_proto::WORKER_PROTOCOL_REVISION` (4). This is an atomic deployment
+  cutover, not a negotiated minimum. Preserving existing protobuf field
+  numbers does not authorize mixed-revision sessions.
 
 ## Session and leases
 
@@ -44,29 +43,30 @@ and dependency lists can make an assignment several MiB.
    worker and pool, advertises host/build architectures, hardware (CPU flags,
    processors, jobs, memory/swap/disk in bytes, native-only), sandbox, host
    labels, Linux version/flavor, worker version, revision, and slot count.
-   Revision 2 workers also advertise capacity, execution class and capabilities.
+   It advertises capacity, one provider and execution class, and the offers
+   available for this session. `capabilities` contains only policy labels.
    `git_commit` and `crates` are optional build information for diagnostics,
    not inputs to matching or leasing. When reconnecting, the worker lists
-   outstanding `(job_id, attempt, lease_id)` tuples in
+   outstanding `(job_id, attempt, lease_id, selection_digest)` tuples in
    `resume`. If `resume` has more entries than `slots`, the dispatcher rejects
    `Hello` with `INVALID_ARGUMENT`. For each job, only the entry with the highest
    attempt and, within that attempt, the highest lease ID is considered for
    resume. The dispatcher discards older attempts and ignores duplicate entries
    for the same attempt. A successful handshake returns `Welcome` with the
-   session ID, selected revision, and heartbeat interval in seconds.
+   session ID, revision 4, and heartbeat interval in seconds.
    `UpgradeRequired` gives a minimum worker version and reason if an upgrade
    is required.
-2. **Advertise capacity.** An active worker sends `Ready` with its free slots;
-   at revision 2 it can also report its free resources. The dispatcher assigns
+2. **Advertise capacity.** An active worker sends `Ready` with its free slots
+   and may also report its free resources. The dispatcher assigns
    work in response to available capacity. `Heartbeat`
    reports each slot as idle or busy and identifies its job and attempt if
    busy. Heartbeats are liveness reports, not completion or lease authority.
 3. **Assign and start.** `AssignJob` carries the job ID, attempt, lease ID and
-   expiry, job name, and capability token. Exactly one payload is required:
-   nonempty `buildinfo` or `yocto_task`. `buildinfo` is bytes of OBS-compatible
-   `<buildinfo>` XML, including expanded project configuration; the worker
-   parses it using the `ubs-model` DTO. At revision 2 the assignment can also
-   carry a resource grant. `JobStarted` reports the
+   expiry, job name, capability token and execution selection. Exactly one
+   payload is required: nonempty `buildinfo` or `yocto_task`. `buildinfo` is
+   bytes of OBS-compatible `<buildinfo>` XML, including expanded project
+   configuration; the worker parses it using the `ubs-model` DTO. The assignment
+   can also carry a resource grant. `JobStarted` reports the
    slot selected for that assignment. The job ID is a nonzero `uint64`; the
    `uint32` attempt starts at 1. Lease IDs are `uint64` generation identifiers:
    the dispatcher issues a new generation on initial assignment and when
@@ -82,7 +82,7 @@ and dependency lists can make an assignment several MiB.
 5. **Finish.** Stage output files and call `CommitResult`; it is authoritative
    for result submission. `JobFinished` reports the outcome and whether it
    was committed, and releases the slot. It does not commit a result.
-   At revision 2, an assignment rejected before `JobStarted` ends with
+   An assignment rejected before `JobStarted` ends with
    `RejectJob` instead of `JobFinished`, without a `CommitResult` call.
 
 Session reports apply only to the sending session's current assignments.
@@ -104,14 +104,64 @@ The result outcomes mirror OBS `putjob`: `SUCCEEDED`, `FAILED`, `UNCHANGED`
 (the build output did not change), `BADHOST`, and `GENBUILDREQS` (generated
 build requirements changed).
 
-## Revision 2: resource grants
+## Execution selection
+
+Each offer identifies one architecture, one workload, a profile SHA-256
+digest, features and disk allocation classes. A Package offer names one of
+RPM, DEB, Arch or APK. A Yocto offer names its exact executor release and
+OCI manifest digest, plus its supported worker task schemas, not a Package
+format. Match a single complete offer; do not combine attributes from
+different offers. The `sandbox` name is informational and does not determine
+isolation. Reserved legacy workload labels, including `yocto` and
+`pesign-followup-v1`, are not valid policy labels. PESIGN is a feature of
+native KVM RPM offers only.
+
+Every assignment selects the provider and class, exact offer, required
+features, effective isolation and pool. The worker verifies that the
+selection agrees with its qualified offer, the assignment payload and the
+job's resources before execution. The selection is immutable for an attempt.
+`ResumeJob.selection_digest` is the raw 32-byte digest of the original
+selection, not proof of ownership. The dispatcher must recheck the current
+session, policy, frozen inputs, grant and lease and must deny resume if it
+cannot recover and verify the original binding.
+
+### Canonical SHA-256
+
+Do not hash serialized protobuf. Integers are big-endian, enum numbers and
+Yocto task schema versions are 32-bit, and byte counts and set lengths are
+unsigned 64-bit. A string is its byte length followed by UTF-8 bytes. SHA-256
+strings in offers use 64 lowercase hexadecimal digits. Sets are sorted
+numerically (or by their numeric tuple) and deduplicated before encoding;
+the preimage contains the element count followed by the elements. A
+declaration containing duplicate set members is still invalid.
+
+Selection preimage, in order:
+
+1. ASCII `ubs.worker.v1/selection/rev4` followed by a zero byte.
+2. Provider and execution class enum numbers.
+3. The canonical offer bytes below.
+4. Set of required feature enum numbers, isolation policy enum number, and pool string.
+
+Canonical offer bytes, in order:
+
+1. Architecture string and workload enum number.
+2. For Package, its format enum number. For Yocto, the release enum number,
+   manifest digest string, and set of task schema versions.
+3. Profile digest string and set of offered feature enum numbers.
+4. Set of disk classes. A fixed class is tag byte `1` and its byte count.
+   A dynamic class is tag byte `2` and its minimum, maximum and step byte counts.
+
+A deployment offer fingerprint uses the same canonical offer bytes prefixed
+with ASCII `ubs.worker.v1/offer/rev4` and a zero byte. This fingerprint by itself
+does not bind the offer to a worker, provider, class or pool.
+
+## Resource grants
 
 `Hello.capacity` and `Ready.free` report the maximum grant the worker can
 accept after subtracting its reserves and the next build's executor overhead.
 CPU uses millicores; memory and disk use bytes. Omitted `free` means unknown;
 an explicitly present all-zero vector means exhausted. `free_slots` still
-limits concurrent builds. Unknown or `UNSPECIFIED` execution classes do not
-satisfy VM or KVM isolation.
+limits concurrent builds.
 
 `AssignJob.grant` sets the charged resources, build parallelism (`jobs`, or
 `-j`) and CPU burst limit. Charged memory and disk are build-usable limits and
@@ -124,12 +174,6 @@ insufficient resources, a grant that exceeds worker capacity, and an invalid
 grant. Ignore a rejection whose `lease_id` does not match the current
 assignment.
 
-Revision 2 workers send the new `Hello` fields before negotiation. Send
-`Ready.free`, `AssignJob.grant`, `CommitResultRequest.telemetry` and
-`RejectJob` only after negotiating at least `ubs_proto::RESOURCE_PROTOCOL_REVISION`.
-In particular, a revision 1 dispatcher disconnects a worker that sends
-`RejectJob`. Revision 1 workers continue to use their slots and static sizing.
-
 Every numeric measurement in `ResourceTelemetry` is optional: absence means
 unknown, not zero. Log signals are weak evidence, since build output can
 spoof them. Convert evidence to UTF-8 lossily, remove NULs and truncate on a
@@ -137,12 +181,11 @@ character boundary to `ubs_proto::MAX_EVIDENCE_BYTES` (4 KiB). Receivers must
 validate lengths and ranges themselves, must not log raw evidence and must
 not use telemetry for authorization.
 
-## Revision 3: ProjectBoot failures
+## ProjectBoot failures
 
-At `ubs_proto::PROJECT_BOOT_PROTOCOL_REVISION` or later, a worker can include
-`CommitResultRequest.boot_failure` in a ProjectBoot `FAILED` result. The
-field identifies a failure during input preparation (`INPUT`), launch
-(`LAUNCH`), handshake (`HANDSHAKE`), or the boot session (`SESSION`). Send
+A worker can include `CommitResultRequest.boot_failure` in a ProjectBoot
+`FAILED` result. The field identifies a failure during input preparation
+(`INPUT`), launch (`LAUNCH`), handshake (`HANDSHAKE`), or the boot session (`SESSION`). Send
 one of those four phases or omit the field; `UNSPECIFIED` does not identify
 a ProjectBoot failure. The manifest must contain `logfile` and may also
 contain `meta`; other files and duplicate names are invalid. The usual
@@ -152,16 +195,13 @@ A dispatcher may recognize a ProjectBoot failure only under the signed
 `project_boot_capable` grant for the request's lease. A recognized failure
 is terminal `FAILED` regardless of resource telemetry. The grant does not
 replace worker authentication, job or lease fencing, or storage authorization.
-Resource grants and telemetry still use revision 2.
 
-## Revision 3: Yocto
+## Yocto
 
-Yocto additionally requires an exact `ubs_proto::YOCTO_CAPABILITY` (`yocto`)
-entry in `Hello.capabilities` and a negotiated revision of at least
-`ubs_proto::YOCTO_PROTOCOL_REVISION`. ProjectBoot-only revision 3 peers do
-not imply Yocto support. The dispatcher must not send a Yocto assignment
-to a peer that does not meet both requirements, including on resume. Workers
-advertising `yocto` do not receive ordinary package assignments.
+Yocto additionally requires a matching typed Yocto offer, including on
+resume. The worker task schema is distinct from the session revision and
+the planner's JSON schema. The offer authorizes no task with a different
+executor identity or an unlisted task schema.
 
 - `AssignJob.yocto_task` replaces, and must not accompany, ordinary `buildinfo`.
   It identifies the schema version, positive plan ID, execution mode, OBS
@@ -206,11 +246,10 @@ ordinary single-package publication for a Yocto job.
 
 ### Yocto execution context
 
-Dispatcher and worker use `ubs_proto::yocto::validate_task_for_session` with
-the negotiated revision and effective capabilities to check the payload.
-Old revision 3 messages still decode, but a Yocto task without `execution`
-or any required snapshot `storage_url` is incomplete. For any invalid or
-unsupported task, the worker sends
+Dispatcher and worker check the payload with
+`ubs_proto::yocto::validate_task_payload` and match the fixed executor and task
+schema against the selection. A Yocto task without `execution` or any required
+snapshot `storage_url` is incomplete. For any invalid or unsupported task, the worker sends
 `RejectJob(REJECT_REASON_INVALID_GRANT)` before `JobStarted`; do not run the
 runner or call `CommitResult`.
 
@@ -329,7 +368,7 @@ inferring their job type or treating them as checks enabled.
 | `StreamLog` | Separate client stream of `(job_id, attempt, offset, data)` chunks for one attempt. Offsets count bytes. Deduplicate retried bytes by offset and return `received_offset`, the next byte position accepted for resume. The log uploaded with the result, not this live stream, is the archive. |
 | `ResolveInputs` | Returns one entry per source file (name, MD5, SHA-256, size, URL) and per dependency binary (project, repository, arch, package, name, filename, header MD5, SHA-256, size, URL). The worker caches by SHA-256. Storage URL layouts are opaque to the worker. |
 | `BeginUpload` | Returns the attempt's staging URL, `max_chunk_bytes`, and `expires_at`. Retries for the same attempt return the same staging location. |
-| `CommitResult` | Submits the job, attempt, lease, outcome, and manifest entries with name, size, SHA-256, and MD5. It can also carry resource telemetry at revision 2 and either a ProjectBoot failure phase or Yocto results at revision 3, subject to the rules above. Repostore checks the staged bytes against the manifest before acceptance. The operation is idempotent by `(job_id, attempt)`. |
+| `CommitResult` | Submits the job, attempt, lease, outcome, and manifest entries with name, size, SHA-256, and MD5. It can also carry resource telemetry and either a ProjectBoot failure phase or Yocto results, subject to the rules above. Repostore checks the staged bytes against the manifest before acceptance. The operation is idempotent by `(job_id, attempt)`. |
 
 On commit, `ACCEPTED` means the result was accepted, `ALREADY_COMMITTED`
 means it had already been accepted (not replaced), and `MISMATCH` identifies

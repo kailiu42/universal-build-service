@@ -6,9 +6,9 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
 use sqlx::postgres::PgTransaction;
 use sqlx::types::Json;
+use sqlx::{Acquire, PgConnection};
 use time::OffsetDateTime;
 use ubs_model::events::{BuildCancelledV1, EventPayload};
 use ubs_model::types::{
@@ -1979,6 +1979,9 @@ pub struct PricedCandidate<P = MultibuildName> {
     pub package_name: P,
     /// Whether the job is a pesign follow-up rather than a source build.
     pub pesign_followup: bool,
+    /// Validated, frozen package inputs under the same row lock used for claiming.
+    /// Absent for typed Yocto jobs.
+    pub buildinfo: Option<ubs_model::xml::BuildInfo>,
     /// Combined package version and release.
     pub versrel: String,
     /// Recipe type selected at scheduling time, if known.
@@ -2039,6 +2042,7 @@ pub struct MatchCursor(Option<(f64, i64)>);
 pub struct PgBuildJobQueue {
     db: Db,
     pesign_followups: bool,
+    worker_registration: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -2061,6 +2065,7 @@ struct DispatchWorker<'a> {
     id: &'a str,
     pesign_followups: bool,
     kind: DispatchKind,
+    registration: Option<i64>,
 }
 
 impl PgBuildJobQueue {
@@ -2070,6 +2075,7 @@ impl PgBuildJobQueue {
         Self {
             db: db.clone(),
             pesign_followups: false,
+            worker_registration: None,
         }
     }
 
@@ -2080,11 +2086,23 @@ impl PgBuildJobQueue {
         self
     }
 
+    /// Fences new claims to an enabled worker's current session registration.
+    ///
+    /// Use a queue configured with the generation returned by
+    /// [`next_component_registration`](super::workers::next_component_registration)
+    /// for every claim made on behalf of a live session.
+    #[must_use]
+    pub fn with_worker_registration(mut self, generation: i64) -> Self {
+        self.worker_registration = Some(generation);
+        self
+    }
+
     fn worker<'a>(&self, id: &'a str) -> DispatchWorker<'a> {
         DispatchWorker {
             id,
             pesign_followups: self.pesign_followups,
             kind: DispatchKind::Package,
+            registration: self.worker_registration,
         }
     }
 
@@ -2128,7 +2146,8 @@ impl PgBuildJobQueue {
     /// The callback must respect fairness boundaries and may choose only a job
     /// from its current page. It runs under row locks and must not block.
     /// The database stamps the grant with the new attempt; the caller's
-    /// supplied attempt is ignored.
+    /// supplied attempt is ignored. If the selected job's policy is being
+    /// edited or differs from the priced policy, the grant is not used.
     ///
     /// # Errors
     ///
@@ -2146,7 +2165,11 @@ impl PgBuildJobQueue {
     ) -> Result<Option<Claim<BuildAssignment>>, BuildError> {
         let micros = assignment_args(selector, lease, worker)?;
         let worker = self.worker(worker);
-        let mut tx = self.db.pool().begin().await?;
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
         let result = priced_in_tx(&mut tx, selector, micros, worker, cursor, price).await;
         let (claim, next_cursor) = pool::finish(tx, result).await?;
         *cursor = next_cursor;
@@ -2174,7 +2197,11 @@ impl PgBuildJobQueue {
     ) -> Result<ReservedClaim, BuildError> {
         let micros = assignment_args(selector, lease, worker)?;
         let worker = self.worker(worker);
-        let mut tx = self.db.pool().begin().await?;
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
         let result = reserved_in_tx(&mut tx, selector, micros, worker, price).await;
         pool::finish(tx, result).await
     }
@@ -2232,6 +2259,16 @@ async fn reserved_in_tx(
     let Some(grant) = price(&reservation, &candidate) else {
         return Ok(ReservedClaim::Held(reservation));
     };
+    if !claim_policy_is_current(
+        tx,
+        candidate.repository_id,
+        Some(&candidate.package_name),
+        &candidate.policy,
+    )
+    .await?
+    {
+        return Ok(ReservedClaim::Held(reservation));
+    }
     let mut claimed = assign(tx, selector, 1, micros, worker, Some(&[id]), Some(&grant)).await?;
     Ok(claimed
         .pop()
@@ -2329,22 +2366,35 @@ async fn priced_in_tx(
         if !candidates.is_empty()
             && let Some((id, grant)) = price(&candidates)
         {
-            if !candidates.iter().any(|candidate| candidate.id == id) {
-                return Err(BuildError::InvalidInput);
-            }
-            let mut claimed = assign(
-                tx,
-                selector,
-                1,
-                micros,
-                worker,
-                Some(&[id.get()]),
-                Some(&grant),
+            let candidate = candidates
+                .iter()
+                .find(|candidate| candidate.id == id)
+                .ok_or(BuildError::InvalidInput)?;
+            let mut gate = tx.begin().await?;
+            if claim_policy_is_current(
+                &mut gate,
+                candidate.repository_id,
+                Some(&candidate.package_name),
+                &candidate.policy,
             )
-            .await?;
-            if let Some(claim) = claimed.pop() {
-                return Ok((Some(claim), MatchCursor::default()));
+            .await?
+            {
+                let mut claimed = assign(
+                    &mut gate,
+                    selector,
+                    1,
+                    micros,
+                    worker,
+                    Some(&[id.get()]),
+                    Some(&grant),
+                )
+                .await?;
+                if let Some(claim) = claimed.pop() {
+                    gate.commit().await?;
+                    return Ok((Some(claim), MatchCursor::default()));
+                }
             }
+            gate.rollback().await?;
         }
         scanned += page_len;
         if page_len < page_size {
@@ -2355,6 +2405,32 @@ async fn priced_in_tx(
         None,
         MatchCursor((scanned == MATCH_BUDGET).then_some(position)),
     ))
+}
+
+async fn claim_policy_is_current(
+    conn: &mut PgConnection,
+    repository_id: i64,
+    package: Option<&MultibuildName>,
+    priced: &EffectivePolicy,
+) -> Result<bool, BuildError> {
+    // Policy edits take a conflicting project lock even for absent overrides
+    // and package-only edits. Claims already hold job locks, but resume and
+    // source mutations may lock the project first; never wait in reverse order.
+    let project = sqlx::query_scalar::<_, i64>(
+        "SELECT p.id FROM projects p JOIN repositories r ON r.project_id = p.id
+         WHERE r.id = $1 AND p.deleted_at IS NULL FOR SHARE OF p SKIP LOCKED",
+    )
+    .bind(repository_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if project.is_none() {
+        return Ok(false);
+    }
+    // This separate READ COMMITTED statement also sees edits committed after
+    // initial pricing but before the project lock was acquired.
+    let current =
+        policies::load_effective_scopes(conn, [(repository_id, package)].into_iter()).await?;
+    Ok(current.first() == Some(priced))
 }
 
 struct CandidateRow {
@@ -2459,36 +2535,40 @@ async fn priced_page(
     let rows = page
         .into_iter()
         .filter_map(|mut row| {
-            check::package_snapshot_valid(
+            let info = check::package_snapshot(
                 row.buildinfo.take().as_deref(),
                 row.recipe_type.as_deref(),
+            )?;
+            Some(
+                std::mem::take(&mut row.package_name)
+                    .try_into()
+                    .map(|package| (row, package, info))
+                    .map_err(BuildError::from),
             )
-            .then(|| {
-                let package = std::mem::take(&mut row.package_name).try_into()?;
-                Ok((row, package))
-            })
         })
-        .collect::<Result<Vec<(_, MultibuildName)>, BuildError>>()?;
+        .collect::<Result<Vec<(_, MultibuildName, _)>, BuildError>>()?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
     let policies = policies::load_effective_scopes(
         connection,
         rows.iter()
-            .map(|(row, package)| (row.repository_id, Some(package))),
+            .map(|(row, package, _)| (row.repository_id, Some(package))),
     )
     .await?;
     let profiles = profiles::load_pricing_batch(
         connection,
         arch,
         rows.iter()
-            .map(|(row, package)| (row.repository_id, package.as_str())),
+            .map(|(row, package, _)| (row.repository_id, package.as_str())),
     )
     .await?;
     rows.into_iter()
         .zip(policies)
         .zip(profiles)
-        .map(|(((row, package), policy), profiles)| row.price(package, policy, profiles))
+        .map(|(((row, package, info), policy), profiles)| {
+            row.price(package, policy, profiles, Some(info))
+        })
         .collect()
 }
 
@@ -2498,12 +2578,14 @@ impl CandidateRow {
         package_name: P,
         policy: EffectivePolicy,
         (profile, sibling_profile): profiles::PricingProfiles,
+        buildinfo: Option<ubs_model::xml::BuildInfo>,
     ) -> Result<PricedCandidate<P>, BuildError> {
         Ok(PricedCandidate {
             id: JobId::new(self.id),
             repository_id: self.repository_id,
             package_name,
             pesign_followup: self.pesign_followup,
+            buildinfo,
             versrel: self.versrel,
             recipe_type: self.recipe_type,
             recipe_max_jobs: self
@@ -2798,10 +2880,16 @@ async fn assign_rows(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    // The worker lock serializes this snapshot with both clear and process replacement.
-    // The job keeps the generation it was assigned under even if the live worker changes.
-    let generation =
-        badhost::lock_generation(tx, worker.id, selector.worker_incarnation.as_deref()).await?;
+    // New claims serialize with worker registration, disable, and badhost clear.
+    // Existing leases retain their own fencing tokens and badhost generation.
+    let generation = badhost::lock_generation(
+        tx,
+        worker.id,
+        selector.worker_incarnation.as_deref(),
+        worker.registration,
+        true,
+    )
+    .await?;
     sqlx::query_as!(
         AssignedRow,
         r#"WITH assigned AS (

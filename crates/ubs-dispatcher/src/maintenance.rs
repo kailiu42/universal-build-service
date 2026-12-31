@@ -1,18 +1,18 @@
 //! Resource maintenance under the same leadership epoch as lease recovery.
 
-use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::{self, Interval, MissedTickBehavior};
 use ubs_db::build::{
     BuildError, ReaperEpoch,
-    diagnostic_queue::{MAX_QUEUE_PAGE, QueueCursor, QueueFilter},
-    jobs::{BuildJobRepository, BuildJobState, PgBuildJobQueue, PgBuildJobs},
-    profiles, sizing_pools, telemetry,
+    jobs::PgBuildJobQueue,
+    profiles,
+    scheduling::WaitDiagnostic,
+    sizing_pools, telemetry,
     workers::{PgWorkers, WorkerHello, WorkerRepository},
 };
-use ubs_model::types::{Arch, JobId};
-use ubs_model::xml::BuildInfo;
+use ubs_model::types::JobId;
 use ubs_sizing::{MODEL_VERSION, fit_with_params};
 
 use crate::{Gateway, liveness::Heartbeat, matching, reservations, sizing};
@@ -185,7 +185,7 @@ async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
         let Some(mut workers) = wait_workers(g).await else {
             continue;
         };
-        for lane in [matching::JobLane::Package, matching::JobLane::Yocto] {
+        for lane in matching::JobLane::ALL {
             let mut after = None;
             loop {
                 if sampled_at.elapsed() >= snapshot_lifetime {
@@ -197,7 +197,11 @@ async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
                 }
                 let result = match lane {
                     matching::JobLane::Package => {
-                        package_wait_reasons(g, &queue, fence, after, &workers).await
+                        queue
+                            .refresh_wait_reasons(fence, after, WAIT_LIMIT, |job| {
+                                diagnose(job.id, matching::wait_reason(job, &workers, g))
+                            })
+                            .await
                     }
                     matching::JobLane::Yocto => {
                         queue
@@ -206,7 +210,9 @@ async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
                                 after,
                                 WAIT_LIMIT,
                                 &g.0.yocto_caps,
-                                |job| matching::yocto_wait_reason(job, &workers, g),
+                                |job| {
+                                    diagnose(job.id, matching::yocto_wait_reason(job, &workers, g))
+                                },
                             )
                             .await
                     }
@@ -228,75 +234,74 @@ async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
     }
 }
 
-async fn package_wait_reasons(
-    g: &Gateway,
-    queue: &PgBuildJobQueue,
-    fence: &ReaperEpoch,
-    after: Option<JobId>,
-    workers: &[WorkerHello],
-) -> Result<Option<JobId>, BuildError> {
-    let package_arches: HashSet<&Arch> = workers
-        .iter()
-        .filter(|worker| matching::JobLane::for_worker(worker) == matching::JobLane::Package)
-        .flat_map(|worker| &worker.build_arches)
-        .collect();
-    let mut routes = HashMap::new();
-    if !package_arches.is_empty() {
-        let mut cursor = after.map(|after| QueueCursor { after });
-        let mut remaining = WAIT_LIMIT;
-        // Load the frozen routing inputs in job-ID order before the wait-reason
-        // callback, which cannot do I/O. The ordinary diagnostic queue excludes
-        // PESIGN.
-        while remaining > 0 {
-            let page = queue
-                .diagnostic_queue(
-                    QueueFilter::default(),
-                    cursor,
-                    remaining.min(MAX_QUEUE_PAGE),
-                )
-                .await?;
-            if page.waiting == 0 {
-                break;
-            }
-            let mut conn = g.0.db.pool().acquire().await?;
-            for row in page.jobs {
-                if row.state != BuildJobState::Scheduled {
-                    continue;
-                }
-                remaining -= 1;
-                if !package_arches.contains(row.prpa.arch()) {
-                    continue;
-                }
-                if let Some(inputs) = PgBuildJobs.dispatch_inputs(&mut conn, row.job.id).await?
-                    && inputs.job == row.job
-                    && inputs.state == BuildJobState::Scheduled
-                    && let Ok(info) = BuildInfo::from_job_xml(&inputs.buildinfo)
-                {
-                    routes.insert(
-                        row.job.id,
-                        matching::PackageRoute::from_info(&info, &inputs.target.arch),
-                    );
-                }
-            }
-            let Some(next) = page.next_cursor else { break };
-            cursor = Some(next);
-        }
+fn diagnose(job: JobId, reason: Option<WaitDiagnostic>) -> Option<WaitDiagnostic> {
+    if matches!(reason, Some(WaitDiagnostic::UnfrozenInputs)) {
+        tracing::debug!(?job, "scheduled job is missing frozen execution inputs");
     }
-    queue
-        .refresh_wait_reasons(fence, after, WAIT_LIMIT, |job| {
-            matching::wait_reason(job, routes.get(&job.id), workers, g)
-        })
-        .await
+    reason
 }
 
-async fn wait_workers(g: &Gateway) -> Option<Vec<WorkerHello>> {
-    match online_workers(g).await {
+async fn wait_workers(g: &Gateway) -> Option<Vec<Arc<matching::SessionProfile>>> {
+    let workers = async {
+        let mut conn = g.0.db.pool().acquire().await?;
+        PgWorkers.list(&mut conn).await
+    };
+    let workers = match workers.await {
         Ok(workers) => workers,
         Err(error) => {
             tracing::warn!(%error, "scheduled job wait reason snapshot failed");
-            None
+            return None;
+        }
+    };
+    let mut live = g.0.claims.live_profiles();
+    let mut online = Vec::new();
+    for worker in workers
+        .into_iter()
+        .filter(|worker| worker.disabled_at.is_none())
+    {
+        match g.0.live.heartbeat(&worker.hello.worker_id).await {
+            Heartbeat::Unavailable => return None,
+            Heartbeat::Missing => {}
+            Heartbeat::Present(heartbeat) => {
+                let generation = heartbeat.generation()?;
+                if let Some((_, profile)) = live
+                    .remove(&worker.hello.worker_id)
+                    .filter(|(registered, _)| *registered == generation)
+                {
+                    online.push(profile);
+                    continue;
+                }
+                // A remote replica's offer mirror is valid only for the
+                // live heartbeat generation and only for diagnostics.
+                let execution = crate::liveness::execution_offers(
+                    g.0.redis.as_ref(),
+                    &worker.hello.worker_id,
+                    generation,
+                )
+                .await?;
+                if Some(execution.execution_class()) != worker.hello.execution_class
+                    || execution.host_arch() != &worker.hello.host_arch
+                    || execution.build_arches().len() != worker.hello.build_arches.len()
+                    || !worker
+                        .hello
+                        .build_arches
+                        .iter()
+                        .all(|arch| execution.build_arches().contains(arch))
+                {
+                    return None;
+                }
+                online.push(Arc::new(matching::SessionProfile {
+                    fixed_package_resources: crate::authorization::fixed_package_resources(
+                        g,
+                        &worker.hello.worker_id,
+                    ),
+                    worker: worker.hello,
+                    execution,
+                }));
+            }
         }
     }
+    Some(online)
 }
 
 pub(crate) async fn online_workers(g: &Gateway) -> Result<Option<Vec<WorkerHello>>, BuildError> {

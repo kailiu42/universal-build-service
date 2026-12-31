@@ -12,11 +12,16 @@ use ubs_db::build::jobs::{BuildJobRepository, BuildJobState, CommitStatus, JobLe
 use ubs_db::build::{profiles, sizing_pools};
 use ubs_db::redis::Redis;
 use ubs_db::testing::TestRedis;
-use ubs_dispatcher::testing::{FakeWorker, WORKER_BEARER, hello, lane_hooks, settings};
-use ubs_model::types::{
-    BuildOutcome, FailureClass, FailureResolution, GrantRecord, IsolationPolicy, JobId,
-    ResourcePolicy, ResourceTelemetry, ResourceVector as ModelResources, RetryState, SizingMode,
+use ubs_dispatcher::testing::{
+    FakeWorker, WORKER_BEARER, hello, lane_hooks, offer, set_provider, settings,
 };
+use ubs_model::types::{
+    BuildOutcome, DiskClass, ExecutionProvider, FailureClass, FailureResolution, GrantRecord,
+    IsolationPolicy, JobId, PackageFormat, ResourcePolicy, ResourceTelemetry,
+    ResourceVector as ModelResources, RetryState, SizingMode,
+};
+use ubs_proto::WORKER_PROTOCOL_REVISION;
+use ubs_proto::execution::{Selection, encode_offer};
 use ubs_proto::worker::v1::{
     AssignJob, ExecutionClass, Heartbeat, Hello, JobStarted, Ready, RejectJob, RejectReason,
     ResourceVector, session_request::Message,
@@ -85,7 +90,7 @@ async fn empty_rollouts_and_suspended_or_unreconciled_pools_use_slots() {
 }
 
 #[tokio::test]
-async fn legacy_memory_admission_is_independent_of_rollout() {
+async fn static_memory_admission_is_independent_of_rollout() {
     let fixture = fixture(None).await;
     enable_pool(&fixture).await;
     // At the worker's fixed four jobs, the first package needs 12 GiB,
@@ -121,31 +126,54 @@ async fn legacy_memory_admission_is_independent_of_rollout() {
             .await
             .unwrap();
 
-        let mut hello = legacy_hello("small-kvm", 1, 4, 12, 32);
-        hello.hardware.as_mut().unwrap().memory -= 1;
-        let mut small = connect_legacy(&replica, hello).await;
-        let assignment = assert_legacy_assignment(&mut small, fitting, 1).await;
-        assert_legacy_unassigned(&fixture, heavy, 0).await;
-        assert_eq!(record(&fixture, &assignment).await.mode, recorded_mode);
-        finish_success(&fixture, &assignment, None).await;
-
-        let mut large = connect_legacy(&replica, legacy_hello("large-kvm", 1, 4, 12, 32)).await;
-        let assignment = assert_legacy_assignment(&mut large, heavy, 1).await;
-        finish_success(&fixture, &assignment, None).await;
+        for (name, memory_bytes, job) in [
+            ("small-container", 12 * GIB - 1, fitting),
+            ("large-container", 12 * GIB, heavy),
+        ] {
+            let mut hello = static_hello(name, 1, 4, 12, 32);
+            hello.hardware.as_mut().unwrap().memory = memory_bytes;
+            let mut worker = connect_static(&replica, hello).await;
+            let free = ResourceVector {
+                cpu_millis: 4_000,
+                memory_bytes,
+                disk_bytes: 32 * GIB,
+            };
+            // Enforce needs current resource credit even without a total
+            // capacity advertisement, which keeps this worker on static sizing.
+            worker
+                .send(Message::Ready(Ready {
+                    free_slots: 1,
+                    free: Some(free),
+                }))
+                .await
+                .unwrap();
+            let assignment = assigned(&mut worker).await;
+            assert_eq!(assignment.job_id, job.get().cast_unsigned(), "{mode:?}");
+            assert_eq!(assignment.attempt, 1, "{mode:?}");
+            let grant = assignment.grant.as_ref().expect("explicit static grant");
+            assert_eq!(grant.jobs, 4, "{mode:?}");
+            assert_eq!(grant.cpu_limit_millis, free.cpu_millis, "{mode:?}");
+            assert_eq!(grant.charged, Some(free), "{mode:?}");
+            assert_eq!(record(&fixture, &assignment).await.mode, recorded_mode);
+            if job == fitting {
+                assert_static_unassigned(&fixture, heavy, 0).await;
+            }
+            finish_success(&fixture, &assignment, None).await;
+        }
     }
     fixture.close().await;
 }
 
 #[tokio::test]
-async fn legacy_admission_honors_the_memory_floor_learned_from_a_previous_build() {
+async fn static_admission_honors_the_memory_floor_learned_from_a_previous_build() {
     const PACKAGE: &str = "learned-oom";
     let fixture = fixture(None).await;
     train_profiles(&fixture, &[(PACKAGE, 4, 4 * GIB, 4)]).await;
     let replica = fixture.replica(None).await;
 
     let failed = fixture.jobs.enqueue_priced(PACKAGE, 4).await.unwrap();
-    let mut modern = worker("oom-rev2");
-    modern.hardware.as_mut().unwrap().memory = 16 * GIB; // 8 GiB per podman slot.
+    let mut modern = worker("oom-worker");
+    modern.hardware.as_mut().unwrap().memory = 16 * GIB;
     let (mut modern, _) = replica.connect(WORKER_BEARER, modern).await;
     let assignment = assign(&mut modern).await;
     assert_eq!(assignment.job_id, failed.get().cast_unsigned());
@@ -170,22 +198,22 @@ async fn legacy_admission_honors_the_memory_floor_learned_from_a_previous_build(
         .enqueue_ranked("fits-at-eight", 4, 1.0)
         .await
         .unwrap();
-    let mut small = connect_legacy(&replica, legacy_hello("oom-capacity", 1, 4, 8, 32)).await;
-    let assignment = assert_legacy_assignment(&mut small, fitting, 1).await;
-    assert_legacy_unassigned(&fixture, learned, 0).await;
+    let mut small = connect_static(&replica, static_hello("oom-capacity", 1, 4, 8, 32)).await;
+    let assignment = assert_static_assignment(&mut small, fitting, 1).await;
+    assert_static_unassigned(&fixture, learned, 0).await;
     finish_success(&fixture, &assignment, None).await;
 
-    let mut larger = legacy_hello("learned-floor-capacity", 1, 4, 8, 32);
+    let mut larger = static_hello("learned-floor-capacity", 1, 4, 8, 32);
     larger.hardware.as_mut().unwrap().memory += 1;
-    let mut larger = connect_legacy(&replica, larger).await;
-    let assignment = assert_legacy_assignment(&mut larger, learned, 1).await;
+    let mut larger = connect_static(&replica, larger).await;
+    let assignment = assert_static_assignment(&mut larger, learned, 1).await;
     finish_success(&fixture, &assignment, None).await;
     drop((small, larger, replica));
     fixture.close().await;
 }
 
 #[tokio::test]
-async fn legacy_podman_checks_per_slot_limits_even_with_one_free_slot_or_unknown_hardware() {
+async fn podman_profile_checks_per_slot_limits_even_with_one_free_slot() {
     let fixture = fixture(None).await;
     train_profiles(
         &fixture,
@@ -198,69 +226,73 @@ async fn legacy_podman_checks_per_slot_limits_even_with_one_free_slot_or_unknown
     .await;
     let replica = fixture.replica(None).await;
 
-    for (name, memory, disk, packages) in [
-        ("known", 16, 32, &["memory-heavy", "disk-heavy"][..]),
-        ("unknown-memory", 0, 32, &["disk-heavy"][..]),
-        ("unknown-disk", 16, 0, &["memory-heavy"][..]),
-    ] {
-        let mut blocked = Vec::with_capacity(packages.len());
-        for (score, package) in [3.0, 2.0].into_iter().zip(packages) {
-            blocked.push(
-                fixture
-                    .jobs
-                    .enqueue_ranked(package, 4, score)
-                    .await
-                    .unwrap(),
-            );
-        }
-        let fitting = fixture
-            .jobs
-            .enqueue_ranked("boundary", 4, 1.0)
-            .await
-            .unwrap();
-        let mut small = connect_legacy(
-            &replica,
-            Hello {
-                sandbox: "podman".into(),
-                ..legacy_hello(name, 2, 4, memory, disk)
-            },
-        )
-        .await;
-        // The two advertised slots divide the host limits even though Ready
-        // reports just one free slot.
-        let assignment = assert_legacy_assignment(&mut small, fitting, 1).await;
-        for &job in &blocked {
-            assert_legacy_unassigned(&fixture, job, 0).await;
-        }
-        finish_success(&fixture, &assignment, None).await;
+    let memory_heavy = fixture
+        .jobs
+        .enqueue_ranked("memory-heavy", 4, 3.0)
+        .await
+        .unwrap();
+    let disk_heavy = fixture
+        .jobs
+        .enqueue_ranked("disk-heavy", 4, 2.0)
+        .await
+        .unwrap();
+    let fitting = fixture
+        .jobs
+        .enqueue_ranked("boundary", 4, 1.0)
+        .await
+        .unwrap();
+    let mut incompatible = fake_podman("wrong-disk-class", 24, 64, 33);
+    incompatible.sandbox = "kube".into(); // The display string does not control admission.
+    let incompatible = connect_static(&replica, incompatible).await;
+    let hooks = lane_hooks(&replica.gateway);
+    let (_, batches) = hooks.batch_counts();
+    incompatible
+        .send(Message::Ready(Ready {
+            free_slots: 1,
+            free: None,
+        }))
+        .await
+        .unwrap();
+    timeout(DEADLINE, hooks.wait_for_batches(batches + 1))
+        .await
+        .unwrap();
+    for job in [memory_heavy, disk_heavy, fitting] {
+        assert_static_unassigned(&fixture, job, 0).await;
+    }
+    drop(incompatible);
 
-        for (name, job) in ["large-podman-a", "large-podman-b"]
-            .into_iter()
-            .zip(blocked)
-        {
-            let mut worker = connect_legacy(
-                &replica,
-                Hello {
-                    sandbox: "podman".into(),
-                    ..legacy_hello(name, 2, 4, 24, 64)
-                },
-            )
-            .await;
-            let assignment = assert_legacy_assignment(&mut worker, job, 1).await;
-            finish_success(&fixture, &assignment, None).await;
-        }
+    let mut small = connect_static(&replica, fake_podman("small-podman", 16, 32, 16)).await;
+    // The two advertised slots divide the host limits even though Ready
+    // reports just one free slot.
+    let assignment = assert_static_assignment(&mut small, fitting, 1).await;
+    let selection = Selection::from_wire(assignment.selection.as_ref().unwrap()).unwrap();
+    assert_eq!(selection.provider, ExecutionProvider::Podman);
+    let charge = assignment.grant.as_ref().unwrap().charged.as_ref().unwrap();
+    assert_eq!(charge.memory_bytes, 8 * GIB);
+    assert_eq!(charge.disk_bytes, 16 * GIB);
+    for job in [memory_heavy, disk_heavy] {
+        assert_static_unassigned(&fixture, job, 0).await;
+    }
+    finish_success(&fixture, &assignment, None).await;
+    for (name, job) in [
+        ("large-podman-a", memory_heavy),
+        ("large-podman-b", disk_heavy),
+    ] {
+        let mut worker = connect_static(&replica, fake_podman(name, 24, 64, 32)).await;
+        let assignment = assert_static_assignment(&mut worker, job, 1).await;
+        finish_success(&fixture, &assignment, None).await;
     }
     drop(replica);
     fixture.close().await;
 }
 
 #[tokio::test]
-async fn legacy_retry_requires_room_for_its_floors_and_compatible_fixed_jobs() {
+async fn static_retry_requires_room_for_its_floors_and_honors_the_jobs_cap() {
     let fixture = fixture(None).await;
     let replica = fixture.replica(None).await;
     let retry = fixture.jobs.enqueue_ranked("retry", 8, 2.0).await.unwrap();
-    let mut previous = connect_legacy(&replica, legacy_hello("previous", 1, 8, 16, 64)).await;
-    let assignment = assert_legacy_assignment(&mut previous, retry, 1).await;
+    let mut previous = connect_static(&replica, static_hello("previous", 1, 8, 16, 64)).await;
+    let assignment = assert_static_assignment(&mut previous, retry, 1).await;
     let resolution = retry_with_floor(
         ModelResources {
             cpu_millis: 4_000,
@@ -281,17 +313,17 @@ async fn legacy_retry_requires_room_for_its_floors_and_compatible_fixed_jobs() {
         ("small-disk", 4, 12, 24),
         ("unknown-memory", 4, 0, 32),
         ("unknown-disk", 4, 12, 0),
-        ("too-many-jobs", 8, 16, 64),
     ] {
         let fitting = fixture.jobs.enqueue_ranked(name, 1, 1.0).await.unwrap();
-        let mut worker = connect_legacy(&replica, legacy_hello(name, 1, jobs, memory, disk)).await;
-        let assignment = assert_legacy_assignment(&mut worker, fitting, 1).await;
-        assert_legacy_unassigned(&fixture, retry, 1).await;
+        let mut worker = connect_static(&replica, static_hello(name, 1, jobs, memory, disk)).await;
+        let assignment = assert_static_assignment(&mut worker, fitting, 1).await;
+        assert_static_unassigned(&fixture, retry, 1).await;
         finish_success(&fixture, &assignment, None).await;
     }
 
-    let mut worker = connect_legacy(&replica, legacy_hello("compatible", 1, 4, 12, 32)).await;
-    let assignment = assert_legacy_assignment(&mut worker, retry, 2).await;
+    let mut worker = connect_static(&replica, static_hello("compatible", 1, 8, 12, 32)).await;
+    let assignment = assert_static_assignment(&mut worker, retry, 2).await;
+    assert_eq!(assignment.grant.as_ref().unwrap().jobs, 4);
     finish_success(&fixture, &assignment, None).await;
     drop((worker, replica));
     fixture.close().await;
@@ -320,6 +352,11 @@ async fn charged_assignment_requires_a_fresh_ready_after_start() {
             },
         ),
     ] {
+        let expected_mode = if name == "known" {
+            SizingMode::Enforce
+        } else {
+            SizingMode::Shadow
+        };
         let first = fixture
             .jobs
             .enqueue_priced(&format!("{name}-first"), 1)
@@ -343,7 +380,7 @@ async fn charged_assignment_requires_a_fresh_ready_after_start() {
         ready(&mut worker, Some(CAPACITY)).await;
         let assignment = assigned(&mut worker).await;
         assert_eq!(assignment.job_id, first.get().cast_unsigned());
-        assert_eq!(assignment.grant.is_some(), name == "known");
+        assert_eq!(record(&fixture, &assignment).await.mode, expected_mode);
         assert_waiting(&fixture, &mut worker, second, 0).await;
         worker
             .send(Message::Heartbeat(Heartbeat::default()))
@@ -394,7 +431,7 @@ async fn charged_assignment_requires_a_fresh_ready_after_start() {
         ready(&mut worker, Some(CAPACITY)).await;
         let assignment = assigned(&mut worker).await;
         assert_eq!(assignment.job_id, second.get().cast_unsigned());
-        assert_eq!(assignment.grant.is_some(), name == "known");
+        assert_eq!(record(&fixture, &assignment).await.mode, expected_mode);
     }
     drop(replica);
     redis.close().await;
@@ -665,8 +702,9 @@ fn configure_mode(mode: SizingMode, dimensions: &[&str]) -> DispatcherSettings {
     settings
 }
 
-fn legacy_hello(id: &str, slots: u32, jobs: u32, memory_gib: u64, disk_gib: u64) -> Hello {
+fn static_hello(id: &str, slots: u32, jobs: u32, memory_gib: u64, disk_gib: u64) -> Hello {
     let mut hello = hello(id, slots);
+    hello.capacity = None;
     let hardware = hello.hardware.as_mut().unwrap();
     hardware.processors = jobs;
     hardware.jobs = jobs;
@@ -675,21 +713,40 @@ fn legacy_hello(id: &str, slots: u32, jobs: u32, memory_gib: u64, disk_gib: u64)
     hello
 }
 
-async fn connect_legacy(replica: &Replica, hello: Hello) -> FakeWorker {
+fn fake_podman(id: &str, memory_gib: u64, disk_gib: u64, disk_class_gib: u64) -> Hello {
+    let mut profile = static_hello(id, 2, 4, memory_gib, disk_gib);
+    set_provider(
+        &mut profile,
+        ExecutionProvider::Podman,
+        ExecutionClass::Container,
+    );
+    profile.hardware.as_mut().unwrap().processors = 8;
+    let mut entry = offer("x86_64", PackageFormat::Rpm, false);
+    entry.disk_classes = vec![DiskClass::Fixed {
+        bytes: disk_class_gib * GIB,
+    }];
+    profile.offers = vec![encode_offer(&entry)];
+    profile
+}
+
+async fn connect_static(replica: &Replica, hello: Hello) -> FakeWorker {
     let (worker, welcome) = replica.connect(WORKER_BEARER, hello).await;
-    assert_eq!(welcome.protocol_revision, 1);
+    assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
     worker
 }
 
-async fn assert_legacy_assignment(worker: &mut FakeWorker, job: JobId, attempt: u32) -> AssignJob {
+async fn assert_static_assignment(worker: &mut FakeWorker, job: JobId, attempt: u32) -> AssignJob {
     let assignment = assign(worker).await;
     assert_eq!(assignment.job_id, job.get().cast_unsigned());
     assert_eq!(assignment.attempt, attempt);
-    assert!(assignment.grant.is_none(), "rev1 has no wire grant");
+    assert!(
+        assignment.grant.is_some(),
+        "static limits are frozen on the wire"
+    );
     assignment
 }
 
-async fn assert_legacy_unassigned(fixture: &Fixture, job: JobId, attempt: u32) {
+async fn assert_static_unassigned(fixture: &Fixture, job: JobId, attempt: u32) {
     let mut conn = fixture.db().pool().acquire().await.unwrap();
     let input = PgBuildJobs
         .dispatch_inputs(&mut conn, job)
@@ -732,7 +789,7 @@ async fn train_profiles(fixture: &Fixture, samples: &[(&str, u32, u64, u64)]) {
 }
 
 async fn fold_profiles(fixture: &Fixture, expected: u64) {
-    let (_leader, fence) = fixture.elect_reaper("legacy-profiles").await;
+    let (_leader, fence) = fixture.elect_reaper("static-profiles").await;
     let mut tx = fixture.db().pool().begin().await.unwrap();
     assert_eq!(
         profiles::fold_pending(&mut tx, &fence, 8, ubs_sizing::fit)
@@ -770,9 +827,6 @@ async fn finish_success(
 
 fn worker(id: &str) -> Hello {
     let mut worker = hello(id, 2);
-    worker.protocol_revision = 2;
-    worker.sandbox = "podman".into();
-    worker.execution_class = ExecutionClass::Container.into();
     worker.capacity = Some(CAPACITY);
     let hardware = worker.hardware.as_mut().unwrap();
     hardware.jobs = 8;
@@ -831,10 +885,16 @@ async fn assert_shadow(fixture: &Fixture, name: &str, dimensions: &[&str]) {
         .replica_with(fixture.db().clone(), configure(dimensions))
         .await;
     let (mut worker, welcome) = replica.connect(WORKER_BEARER, worker(name)).await;
-    assert_eq!(welcome.protocol_revision, 2);
+    assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
     ready(&mut worker, None).await;
     let assignment = assigned(&mut worker).await;
     assert_eq!(assignment.job_id, job.get().cast_unsigned());
-    assert!(assignment.grant.is_none());
-    assert_eq!(record(fixture, &assignment).await.mode, SizingMode::Shadow);
+    let record = record(fixture, &assignment).await;
+    assert_eq!(record.mode, SizingMode::Shadow);
+    let grant = assignment.grant.expect("shadow freezes the static grant");
+    assert_eq!(grant.jobs, record.actual.jobs);
+    assert_eq!(
+        grant.charged.unwrap().disk_bytes,
+        record.actual.charged.disk_bytes,
+    );
 }

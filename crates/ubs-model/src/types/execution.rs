@@ -12,7 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::yocto::{YoctoRelease, YoctoSchemaVersion};
+use crate::yocto::YoctoRelease;
 
 use super::{Arch, EffectivePolicy, ExecutionClass, ResourceVector, Sha256};
 
@@ -51,6 +51,34 @@ pub struct YoctoExecutor {
     pub manifest_digest: Sha256,
 }
 
+/// Worker task schema, independent of the planner's JSON schema and session revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+#[repr(u32)]
+pub enum YoctoTaskSchema {
+    V1 = 1,
+    /// Includes the frozen check-disabled units.
+    V2 = 2,
+}
+
+impl TryFrom<u32> for YoctoTaskSchema {
+    type Error = &'static str;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::V1),
+            2 => Ok(Self::V2),
+            _ => Err("unsupported Yocto task schema"),
+        }
+    }
+}
+
+impl From<YoctoTaskSchema> for u32 {
+    fn from(value: YoctoTaskSchema) -> Self {
+        value as u32
+    }
+}
+
 /// A package format or a fixed Yocto executor; Yocto has no package format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -60,7 +88,7 @@ pub enum OfferedWorkload {
     },
     Yocto {
         executor: YoctoExecutor,
-        task_schemas: Vec<YoctoSchemaVersion>,
+        task_schemas: Vec<YoctoTaskSchema>,
     },
 }
 
@@ -153,6 +181,57 @@ pub struct ExecutionOffer {
     pub disk_classes: Vec<DiskClass>,
 }
 
+impl ExecutionOffer {
+    /// Validate a stand-alone offer against its declared provider and class.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsupported combinations and malformed features, schemas or
+    /// disk classes. Registration must additionally validate the advertised
+    /// host and build architectures.
+    pub fn validate_for(
+        &self,
+        provider: ExecutionProvider,
+        execution_class: ExecutionClass,
+    ) -> Result<(), InvalidExecutionCapabilities> {
+        validate_provider_class(provider, execution_class)?;
+        self.validate_workload(provider)
+    }
+
+    fn validate_workload(
+        &self,
+        provider: ExecutionProvider,
+    ) -> Result<(), InvalidExecutionCapabilities> {
+        use InvalidExecutionCapabilities as Invalid;
+
+        if has_duplicates(&self.features) {
+            return Err(Invalid::DuplicateFeature);
+        }
+        if self.features.contains(&ExecutionFeature::PesignFollowup)
+            && (provider != ExecutionProvider::Kvm
+                || self.workload.format() != Some(PackageFormat::Rpm)
+                || !supports_native_package_arch(&self.arch, PackageFormat::Rpm))
+        {
+            return Err(Invalid::Pesign);
+        }
+        if let OfferedWorkload::Yocto { task_schemas, .. } = &self.workload
+            && (task_schemas.is_empty() || has_duplicates(task_schemas))
+        {
+            return Err(Invalid::TaskSchemas);
+        }
+        if self.disk_classes.is_empty()
+            || !self
+                .disk_classes
+                .iter()
+                .all(|class| class.valid_for(provider))
+            || has_duplicates(&self.disk_classes)
+        {
+            return Err(Invalid::DiskClasses);
+        }
+        Ok(())
+    }
+}
+
 /// All offers from one Provider and isolation profile, valid for one session.
 ///
 /// The key within a session is `(arch, workload/format, profile_digest)`.
@@ -215,6 +294,25 @@ pub enum InvalidExecutionCapabilities {
     DiskClasses,
 }
 
+fn validate_provider_class(
+    provider: ExecutionProvider,
+    execution_class: ExecutionClass,
+) -> Result<(), InvalidExecutionCapabilities> {
+    if matches!(
+        (provider, execution_class),
+        (ExecutionProvider::Kvm, ExecutionClass::Kvm)
+            | (ExecutionProvider::Podman, ExecutionClass::Container)
+            | (
+                ExecutionProvider::Kubernetes,
+                ExecutionClass::Container | ExecutionClass::Kata
+            )
+    ) {
+        Ok(())
+    } else {
+        Err(InvalidExecutionCapabilities::ProviderClass)
+    }
+}
+
 impl ExecutionCapabilities {
     /// Validate a declaration before using it for admission.
     ///
@@ -231,17 +329,7 @@ impl ExecutionCapabilities {
     ) -> Result<Self, InvalidExecutionCapabilities> {
         use InvalidExecutionCapabilities as Invalid;
 
-        if !matches!(
-            (provider, execution_class),
-            (ExecutionProvider::Kvm, ExecutionClass::Kvm)
-                | (ExecutionProvider::Podman, ExecutionClass::Container)
-                | (
-                    ExecutionProvider::Kubernetes,
-                    ExecutionClass::Container | ExecutionClass::Kata
-                )
-        ) {
-            return Err(Invalid::ProviderClass);
-        }
+        validate_provider_class(provider, execution_class)?;
         if offers.is_empty() {
             return Err(Invalid::EmptyOffers);
         }
@@ -258,29 +346,10 @@ impl ExecutionCapabilities {
             if !keys.insert((&offer.arch, format, &offer.profile_digest)) {
                 return Err(Invalid::DuplicateOffer);
             }
-            if has_duplicates(&offer.features) {
-                return Err(Invalid::DuplicateFeature);
-            }
-            if offer.features.contains(&ExecutionFeature::PesignFollowup)
-                && (provider != ExecutionProvider::Kvm
-                    || format != Some(PackageFormat::Rpm)
-                    || !supports_native_package(&host_arch, &offer.arch, PackageFormat::Rpm))
+            offer.validate_workload(provider)?;
+            if offer.features.contains(&ExecutionFeature::PesignFollowup) && host_arch != offer.arch
             {
                 return Err(Invalid::Pesign);
-            }
-            if let OfferedWorkload::Yocto { task_schemas, .. } = &offer.workload
-                && (task_schemas.is_empty() || has_duplicates(task_schemas))
-            {
-                return Err(Invalid::TaskSchemas);
-            }
-            if offer.disk_classes.is_empty()
-                || !offer
-                    .disk_classes
-                    .iter()
-                    .all(|class| class.valid_for(provider))
-                || has_duplicates(&offer.disk_classes)
-            {
-                return Err(Invalid::DiskClasses);
             }
         }
         Ok(Self {
@@ -330,9 +399,11 @@ fn has_duplicates<T: Eq + Hash>(values: &[T]) -> bool {
 }
 
 fn supports_native_package(host: &Arch, target: &Arch, format: PackageFormat) -> bool {
-    host == target
-        && (target.as_str() == "x86_64"
-            || (target.as_str() == "aarch64" && format == PackageFormat::Rpm))
+    host == target && supports_native_package_arch(target, format)
+}
+
+fn supports_native_package_arch(target: &Arch, format: PackageFormat) -> bool {
+    target.as_str() == "x86_64" || (target.as_str() == "aarch64" && format == PackageFormat::Rpm)
 }
 
 /// The workload identity and evidence from the frozen job inputs.
@@ -345,7 +416,7 @@ pub enum FrozenWorkload<'a> {
     },
     Yocto {
         executor: &'a YoctoExecutor,
-        task_schema: YoctoSchemaVersion,
+        task_schema: YoctoTaskSchema,
     },
 }
 

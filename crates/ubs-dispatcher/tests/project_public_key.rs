@@ -15,11 +15,18 @@ use ubs_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use ubs_db::testing::TestRedis;
 use ubs_dispatcher::{
     Clock,
-    testing::{WORKER_BEARER, rpc_request},
+    testing::{WORKER_BEARER, hello, rpc_request},
 };
 use ubs_model::types::Prpa;
 use ubs_proto::MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES;
-use ubs_proto::worker::v1::{AssignJob, ProjectPublicKeyGetRequest};
+use ubs_proto::worker::v1::{AssignJob, ExecutionClass, Hello, ProjectPublicKeyGetRequest};
+
+fn worker_profile() -> Hello {
+    Hello {
+        execution_class: ExecutionClass::Kata.into(),
+        ..hello("project-public-key-worker", 1)
+    }
+}
 
 struct KeyFixture {
     name: &'static str,
@@ -275,7 +282,7 @@ async fn follows_the_target_hierarchy_and_reads_rotation_on_the_same_lease() -> 
         .install(&fixture, Some(projects.source), SOURCE_KEY.armor)
         .await?;
     let replica = fixture.replica(Some(redis.redis().clone())).await;
-    let mut worker = replica.worker("project-public-key-worker", 1).await;
+    let (mut worker, _) = replica.connect(WORKER_BEARER, worker_profile()).await;
     let job = assign(&mut worker).await;
 
     let missing = public_key(&replica, &job)
@@ -332,7 +339,7 @@ async fn rejects_invalid_and_oversize_selected_armor_without_ancestor_fallback()
         .install(&fixture, Some(projects.near), NEAR_KEY.armor)
         .await?;
     let replica = fixture.replica(Some(redis.redis().clone())).await;
-    let mut worker = replica.worker("project-public-key-worker", 1).await;
+    let (mut worker, _) = replica.connect(WORKER_BEARER, worker_profile()).await;
     let job = assign(&mut worker).await;
     expect_key(&replica, &job, &NEAR_KEY).await?;
 

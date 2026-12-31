@@ -13,9 +13,13 @@ use ubs_db::build::scheduling::list_target_jobs;
 use ubs_db::testing::TestRedis;
 use ubs_dispatcher::{
     reaper,
-    testing::{FaultLiveness, WORKER_BEARER, gateway, hello, lane_hooks, settings},
+    testing::{FaultLiveness, WORKER_BEARER, gateway, hello, lane_hooks, set_provider, settings},
 };
-use ubs_model::types::WaitReason;
+use ubs_model::types::{
+    ExecutionClass as ModelClass, ExecutionProvider, IsolationPolicy, ResourcePolicy, WaitReason,
+};
+use ubs_proto::WORKER_PROTOCOL_REVISION;
+use ubs_proto::execution::Selection;
 use ubs_proto::worker::v1::{ExecutionClass, Heartbeat, Ready, session_request::Message};
 
 use common::{DEADLINE, Fixture, assign};
@@ -26,12 +30,16 @@ async fn vm_job_waits_for_a_vm_and_clears_its_reason_when_claimed() {
     let redis = TestRedis::start().await;
     let redis_client = redis.redis();
     let replica = fixture.replica(Some(redis_client.clone())).await;
+    fixture
+        .jobs
+        .set_policy(&ResourcePolicy {
+            isolation_policy: Some(IsolationPolicy::Vm),
+            ..ResourcePolicy::default()
+        })
+        .await
+        .unwrap();
     let id = fixture.enqueue("requires-vm").await;
-    let mut podman = hello("container", 1);
-    podman.sandbox = "podman".into();
-    podman.protocol_revision = 2;
-    podman.execution_class = ExecutionClass::Container.into();
-    let (mut container, _) = replica.connect(WORKER_BEARER, podman).await;
+    let (mut container, _) = replica.connect(WORKER_BEARER, hello("container", 1)).await;
     container
         .send(Message::Heartbeat(Heartbeat::default()))
         .await
@@ -79,15 +87,25 @@ async fn vm_job_waits_for_a_vm_and_clears_its_reason_when_claimed() {
         .expect("container completed a claim batch");
     assert_eq!(fixture.location(id).await.job.attempt.get(), 0);
 
-    let (mut vm, welcome) = replica.connect(WORKER_BEARER, hello("legacy-kvm", 1)).await;
-    assert_eq!(welcome.protocol_revision, 1);
+    let mut profile = hello("kata-vm", 1);
+    set_provider(
+        &mut profile,
+        ExecutionProvider::Kubernetes,
+        ExecutionClass::Kata,
+    );
+    let (mut vm, welcome) = replica.connect(WORKER_BEARER, profile).await;
+    assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
     let assignment = assign(&mut vm).await;
     assert_eq!(assignment.job_id, u64::try_from(id.get()).unwrap());
+    let selection = Selection::from_wire(assignment.selection.as_ref().unwrap()).unwrap();
+    assert_eq!(selection.provider, ExecutionProvider::Kubernetes);
+    assert_eq!(selection.execution_class, ModelClass::Kata);
+    assert_eq!(selection.isolation, IsolationPolicy::Vm);
     let jobs = list_target_jobs(&mut conn, &fixture.jobs.target)
         .await
         .unwrap();
     let job = jobs.iter().find(|job| job.job.id == id).unwrap();
-    assert_eq!(job.worker_id.as_deref(), Some("legacy-kvm"));
+    assert_eq!(job.worker_id.as_deref(), Some("kata-vm"));
     assert_eq!(job.wait_reason, None);
     assert!(
         timeout(Duration::from_millis(30), container.recv())

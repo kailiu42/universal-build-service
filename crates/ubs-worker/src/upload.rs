@@ -1,7 +1,6 @@
 //! Staging is resumable and strictly sequential. Only CommitResult publishes.
 
 use crate::{
-    executor::pesign::Mode,
     inputs,
     slot::{Failure, Job, LeaseConnection, RpcFailure},
 };
@@ -13,9 +12,6 @@ use std::{
 use ubs_proto::worker::v1::{
     BeginUploadRequest, BootFailure, CancelMode, CommitResultRequest, CommitResultStatus,
     JobOutcome, ResourceTelemetry, ResultFile, YoctoBuildOutput,
-};
-use ubs_proto::{
-    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_PROTOCOL_REVISION,
 };
 use ubs_storage_client::worker::{DataPlaneError, UploadTarget};
 
@@ -93,18 +89,6 @@ impl<'a> ResultKind<'a> {
             _ => crate::slot::allowed(mode, self.outcome()),
         }
     }
-
-    fn check_revision(self, revision: u32) -> Result<(), Failure> {
-        let minimum = match self {
-            Self::Outcome(_) => return Ok(()),
-            Self::ProjectBootFailure(_) => PROJECT_BOOT_PROTOCOL_REVISION,
-            Self::Yocto { .. } => YOCTO_PROTOCOL_REVISION,
-        };
-        if revision < minimum {
-            return Err(Failure::Fenced);
-        }
-        Ok(())
-    }
 }
 
 fn classify(err: DataPlaneError) -> Failure {
@@ -114,12 +98,10 @@ fn classify(err: DataPlaneError) -> Failure {
     }
 }
 
-async fn begin(job: &Job, kind: ResultKind<'_>, mode: Mode) -> Result<UploadTarget, Problem> {
+async fn begin(job: &Job) -> Result<UploadTarget, Problem> {
     let (response, lease_id) = job
         .rpc_tracked(
-            |connection| {
-                kind.check_revision(connection.revision)?;
-                connection.check_mode(mode)?;
+            |_| {
                 Ok(BeginUploadRequest {
                     job_id: job.id,
                     attempt: job.attempt,
@@ -146,11 +128,9 @@ async fn begin(job: &Job, kind: ResultKind<'_>, mode: Mode) -> Result<UploadTarg
 
 async fn file(
     job: &Job,
-    kind: ResultKind<'_>,
     target: &mut UploadTarget,
     name: &str,
     path: &Path,
-    mode: Mode,
 ) -> Result<ResultFile, Problem> {
     if !tokio::fs::symlink_metadata(path)
         .await
@@ -161,11 +141,7 @@ async fn file(
     let mut renewed = false;
     let mut expired = false;
     loop {
-        if mode.is_followup() {
-            job.pesign_lease().await.map_err(Problem::file)?;
-        } else {
-            job.connected().await.map_err(Problem::file)?;
-        }
+        job.connected().await.map_err(Problem::file)?;
         let previous = job.cap.borrow().clone();
         match job
             .runtime
@@ -179,7 +155,7 @@ async fn file(
             }
             Err(DataPlaneError::UploadExpired) if !expired => {
                 expired = true;
-                *target = begin(job, kind, mode).await?;
+                *target = begin(job).await?;
             }
             Err(DataPlaneError::Unauthorized) if !renewed => {
                 renewed = true;
@@ -194,11 +170,10 @@ pub(crate) async fn stage(
     job: &Job,
     kind: ResultKind<'_>,
     files: &BTreeMap<String, PathBuf>,
-    mode: Mode,
 ) -> Result<Vec<ResultFile>, Problem> {
-    let mut target = begin(job, kind, mode).await?;
+    let mut target = begin(job).await?;
     let log = job.root.join(".build.log");
-    let mut manifest = vec![file(job, kind, &mut target, "logfile", &log, mode).await?];
+    let mut manifest = vec![file(job, &mut target, "logfile", &log).await?];
     if kind.outcome() != JobOutcome::Badhost {
         let meta = job.root.join(".build.meta");
         let missing = kind.optional_meta()
@@ -206,12 +181,12 @@ pub(crate) async fn stage(
                 .await
                 .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
         if !missing {
-            manifest.push(file(job, kind, &mut target, "meta", &meta, mode).await?);
+            manifest.push(file(job, &mut target, "meta", &meta).await?);
         }
     }
     if kind.includes_outputs() {
         for (name, path) in files {
-            manifest.push(file(job, kind, &mut target, name, path, mode).await?);
+            manifest.push(file(job, &mut target, name, path).await?);
         }
     }
     Ok(manifest)
@@ -222,7 +197,6 @@ pub(crate) async fn commit(
     kind: ResultKind<'_>,
     files: &[ResultFile],
     telemetry: Option<&ResourceTelemetry>,
-    mode: Mode,
 ) -> Result<Commit, Problem> {
     let payload = CommitPayload {
         job_id: job.id,
@@ -233,10 +207,7 @@ pub(crate) async fn commit(
     };
     let (response, lease_id) = job
         .rpc_tracked(
-            |connection| {
-                connection.check_mode(mode)?;
-                payload.request(connection, *job.cancel.borrow())
-            },
+            |connection| payload.request(connection, *job.cancel.borrow()),
             |mut client, req| async move { client.commit_result(req).await },
         )
         .await
@@ -271,7 +242,6 @@ impl CommitPayload<'_> {
         if !self.kind.allowed(cancel) {
             return Err(Failure::Fenced);
         }
-        self.kind.check_revision(connection.revision)?;
         let mut request = CommitResultRequest {
             job_id: self.job_id,
             attempt: self.attempt,
@@ -283,8 +253,7 @@ impl CommitPayload<'_> {
         match self.kind {
             ResultKind::ProjectBootFailure(phase) => request.boot_failure = Some(phase.into()),
             ResultKind::Outcome(_) | ResultKind::Yocto { .. }
-                if connection.revision >= RESOURCE_PROTOCOL_REVISION
-                    && cancel == CancelMode::Unspecified =>
+                if cancel == CancelMode::Unspecified =>
             {
                 request.telemetry = self.telemetry.cloned();
                 request.yocto_output = self.kind.yocto_output().cloned();
@@ -351,7 +320,6 @@ mod tests {
         };
         let connection = LeaseConnection {
             id: 123,
-            revision: YOCTO_PROTOCOL_REVISION,
             deadline: Instant::now(),
         };
         assert!(payload.kind.includes_outputs());
@@ -382,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn yocto_diagnostics_still_require_yocto_revision() {
+    fn yocto_diagnostics_send_telemetry_only_without_cancellation() {
         let files = [ResultFile {
             name: "logfile".into(),
             ..Default::default()
@@ -410,7 +378,6 @@ mod tests {
             };
             let connection = LeaseConnection {
                 id: 123,
-                revision: YOCTO_PROTOCOL_REVISION,
                 deadline: Instant::now(),
             };
             assert!(!kind.includes_outputs());
@@ -421,16 +388,6 @@ mod tests {
             assert_eq!(
                 request.telemetry.as_ref(),
                 (cancel == CancelMode::Unspecified).then_some(&telemetry),
-            );
-            assert_eq!(
-                payload.request(
-                    LeaseConnection {
-                        revision: YOCTO_PROTOCOL_REVISION - 1,
-                        ..connection
-                    },
-                    cancel,
-                ),
-                Err(Failure::Fenced),
             );
         }
     }
@@ -454,12 +411,11 @@ mod tests {
         };
         let connection = LeaseConnection {
             id: 123,
-            revision: PROJECT_BOOT_PROTOCOL_REVISION,
             deadline: Instant::now(),
         };
         let first = payload
             .request(connection, CancelMode::Unspecified)
-            .expect("revision 3 supports project boot failure");
+            .expect("live lease accepts a project boot failure");
         assert_eq!(first.lease_id, connection.id);
         assert_eq!(first.outcome(), JobOutcome::Failed);
         assert_eq!(first.files, files);
@@ -475,16 +431,6 @@ mod tests {
                 lease_id: resumed.id,
                 ..first
             }),
-        );
-        assert_eq!(
-            payload.request(
-                LeaseConnection {
-                    revision: RESOURCE_PROTOCOL_REVISION,
-                    ..resumed
-                },
-                CancelMode::Unspecified,
-            ),
-            Err(Failure::Fenced),
         );
         assert_eq!(
             payload.request(resumed, CancelMode::Kill),

@@ -1,5 +1,7 @@
 //! UBS-641: run live cases through e2e/worker-drain.sh in disposable kind.
 
+#[path = "../src/checksum.rs"]
+mod checksum;
 #[path = "worker_drain/lifecycle.rs"]
 mod lifecycle;
 #[path = "worker_drain/protocol.rs"]

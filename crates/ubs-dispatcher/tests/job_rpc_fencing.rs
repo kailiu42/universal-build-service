@@ -205,7 +205,8 @@ async fn resuming_fences_the_old_lease_but_accepts_the_replacement() -> anyhow::
 
     let mut reconnecting = hello("resumed-worker", 1);
     reconnecting.resume.push(resume(&job));
-    let (mut successor, _) = second.connect(WORKER_BEARER, reconnecting).await;
+    drop(worker);
+    let (mut successor, _) = first.connect(WORKER_BEARER, reconnecting).await;
     let Message::LeaseRenewed(replacement) = reply(&mut successor).await else {
         panic!("the returning worker must receive a replacement lease");
     };
@@ -215,19 +216,19 @@ async fn resuming_fences_the_old_lease_but_accepts_the_replacement() -> anyhow::
     );
     assert_ne!(replacement.lease_id, job.lease_id);
 
-    let upload = begin_upload(&first, &job, &job.capability_token)
+    let upload = begin_upload(&second, &job, &job.capability_token)
         .await
         .expect_err("the superseded lease must not begin an upload");
     assert_eq!(upload.code(), Code::FailedPrecondition);
-    let inputs = resolve_inputs(&first, &job, &job.capability_token)
+    let inputs = resolve_inputs(&second, &job, &job.capability_token)
         .await
         .expect_err("the superseded lease must not resolve inputs");
     assert_eq!(inputs.code(), Code::FailedPrecondition);
-    let certificate = project_certificate(&first, &job, &job.capability_token)
+    let certificate = project_certificate(&second, &job, &job.capability_token)
         .await
         .expect_err("the superseded lease must not resolve the project certificate");
     assert_eq!(certificate.code(), Code::FailedPrecondition);
-    let key = project_public_key(&first, &job, &job.capability_token)
+    let key = project_public_key(&second, &job, &job.capability_token)
         .await
         .expect_err("the superseded lease must not resolve the project public key");
     assert_eq!(key.code(), Code::FailedPrecondition);
@@ -249,7 +250,7 @@ async fn resuming_fences_the_old_lease_but_accepts_the_replacement() -> anyhow::
         .expect_err("the replacement lease reaches the empty public key lookup");
     assert_eq!(missing.code(), Code::NotFound);
 
-    drop((successor, worker, first, second));
+    drop((successor, first, second));
     fixture.close().await;
     Ok(())
 }

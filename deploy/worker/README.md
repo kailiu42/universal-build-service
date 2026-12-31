@@ -182,21 +182,15 @@ directory. The profile has `version: 1` and exactly one `boot: project`
 entry per configured format. To opt into additional formats on x86-64,
 add them to `formats` and add the matching keys to the profile. AArch64
 workers must use `rpm` only. After KVM host preflight, the worker advertises
-the enabled format capabilities. Do not add them to `worker.capabilities`.
+typed RPM (`.spec`), Debian (`.dsc`), Arch (`PKGBUILD`) or Alpine (`APKBUILD`)
+offers for the enabled formats. `worker.capabilities` contains only
+deployment-authorized policy labels, never workload routing.
 
-| Recipe | Frozen package format | Capability |
-| --- | --- | --- |
-| `.spec` | RPM | `native-kvm-rpm-v1` |
-| `.dsc` | DEB (`amd64` package, `x86_64` worker and repository) | `native-kvm-deb-v1` |
-| `PKGBUILD` | Arch (`.pkg.tar.gz`, `.pkg.tar.xz`, `.pkg.tar.zst`) | `native-kvm-arch-v1` |
-| `APKBUILD` | APK | `native-kvm-apk-v1` |
-
-These are native builds, not cross builds. Non-RPM KVM jobs need a
+These are native builds, not cross builds. Every KVM package job needs a
 resource grant and a matching project recipe and repository configuration;
-Alpine requires `Type: apk`, `Binarytype: apk`, and `Repotype: apk`. Native
-KVM negotiates the project-boot worker protocol and does not connect at
-an older revision. PESIGN and project certificate/key recipe directives
-remain RPM-only on the native KVM route.
+Alpine requires `Type: apk`, `Binarytype: apk`, and `Repotype: apk`. The
+Worker and dispatcher both require revision 4. PESIGN and project
+certificate/key recipe directives remain RPM-only on the native KVM route.
 
 For each attempt, the worker selects `kernel-obs-build` from the project's
 frozen `VMinstall` inputs. The published package must match the recipe
@@ -392,8 +386,8 @@ and compares the source and exempt RPMs byte for byte.
 
 ## Upgrade package workers
 
-Upgrade the dispatcher to worker protocol revision 3 first. Drain the old
-workers before replacing their binaries. Remove `build.vm_type` and replace
+Follow the [revision-4 cutover and enrollment procedure](../helm/ubs/README.md#cut-over-workergateway-to-revision-4).
+Drain the old workers before replacing their binaries. Remove `build.vm_type` and replace
 it with the KVM `provider` block above. Move `build.vm` to `provider.kvm.vm`,
 native KVM budget settings to `provider.kvm.budget`, and the low/high disk
 watermarks to `provider`. Select a package or Yocto workload and install its
@@ -430,14 +424,13 @@ separately from QEMU overhead, and reserves additional memory
 for preparing the project kernel and initrd.
 For static builds, use `provider.kvm.vm.memory` and `provider.kvm.vm.disk` as the
 guest sizes. If the configured static builds cannot all fit, the worker
-warns at startup. Builds without a grant still use the static arguments
-and are admitted by slot count. Set `worker.capabilities` to the list of
-capabilities the worker should advertise to the dispatcher.
+warns at startup. Even when sizing is off, the dispatcher sends an explicit
+grant. Set `worker.capabilities` to the administrator-approved policy labels.
 
 Install the systemd unit with `Delegate=yes`, run `systemctl daemon-reload`,
 and validate the configuration before restarting the drained worker.
 Native KVM requires writable cgroup v2
-delegation for CPU and memory and worker protocol revision 3; it does not
+delegation for CPU and memory and worker protocol revision 4; it does not
 fall back to a less restrictive setup.
 
 ### Native KVM sparse root disks

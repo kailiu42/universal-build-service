@@ -102,6 +102,53 @@ prepare_idp() {
     # expires_in can round down a second between minting and the response.
     prove_worker_token_ttl "$worker_client" "$ttl" lifecycle
     prove_worker_token_ttl "$wire_client" "$wire_ttl" wire
+    worker_subject "$worker_client" >"$UBS_E2E_WORK/private/lifecycle-subject"
+    worker_subject "$wire_client" >"$UBS_E2E_WORK/private/wire-subject"
+}
+
+worker_subject() {
+    local client=$1 domain
+    domain=$(<"$UBS_DRAIN_STATE/domain")
+    # Obtain the exact subject issued by this run's IdP. Keep the JWT on the
+    # pipe; only the validated subject is stored for enrollment.
+    worker_token_response "$client" |
+        jq -er --arg client "$client" --arg issuer "https://id.$domain:8443/realms/ubs" '
+            .access_token | split(".") | select(length == 3) | .[1]
+            | gsub("-"; "+") | gsub("_"; "/")
+            | . + ("=" * ((4 - (length % 4)) % 4)) | @base64d | fromjson
+            | select(.iss == $issuer and .azp == $client)
+            | .sub | select(type == "string" and test("^[A-Za-z0-9._:-]+$"))'
+}
+
+qualify_worker() {
+    local id=$1 name evidence deadline=$((SECONDS + 120))
+    [[ $id == ubs-dev-control-plane ]] || die 'expected the owned kind worker node'
+    while :; do
+        if name=$(worker get pods -l app.kubernetes.io/component=worker -o json |
+                jq -er --arg id "$id" '
+                    [.items[] | select(.metadata.deletionTimestamp == null and .spec.nodeName == $id)
+                     | select(any(.spec.containers[];
+                         .name == "worker" and any(.env[]?; .name == "RUST_LOG")))
+                     | .metadata.name] | select(length == 1) | .[0]') &&
+            evidence=$(worker logs "$name" -c worker 2>/dev/null |
+                jq -Rsec --arg id "$id" '
+                    [split("\n")[] | fromjson? | .fields
+                     | select(.message == "qualified execution offer" and .worker == $id
+                        and .pool == "qa-drain-build" and .provider == "Kvm"
+                        and .execution_class == "Kvm" and .arch == "x86_64"
+                        and (.offer_digest | test("^[0-9a-f]{64}$")))
+                     | {worker: .worker, pool: .pool, provider: "kvm", execution_class: "kvm",
+                        host_arch: .arch, offer_digests: [.offer_digest]}]
+                    | unique | select(length == 1) | .[0]'); then
+            break
+        fi
+        (( SECONDS < deadline )) || die 'no qualified native RPM offer from the owned worker'
+        sleep 1
+    done
+    printf '%s\n' "$evidence" >"$UBS_DRAIN_REPORT/native-worker-offer.json"
+    jq -e --rawfile subject "$UBS_E2E_WORK/private/lifecycle-subject" \
+        '{(.worker): (del(.worker) + {subject: ($subject | rtrimstr("\n"))})}' \
+        <<<"$evidence" >"$UBS_E2E_WORK/private/native-worker.json"
 }
 
 prove_worker_token_ttl() {
@@ -129,6 +176,14 @@ bootstrap() {
             --download-url "https://download.$domain:8443/repositories" \
             --ca "$UBS_DRAIN_CA" --archive "$archive" --project "$base" \
             --admin-token-stdin --poll-ms 1000
+    if [[ $UBS_DRAIN_MODE == current-wire ]]; then
+        # The synthetic Kata participant does not need a project KVM boot
+        # object. Do not declare an unavailable kernel in the wire-only base.
+        login
+        sed 's/^VMinstall: kernel-obs-build /VMinstall: /' "$fixture_dir/fixtures/base/prjconf" |
+            api_curl --fail --request PUT --header 'Content-Type: text/plain' --data-binary @- \
+                "$UBS_DRAIN_API/source/$base/_config" >/dev/null
+    fi
 }
 
 project() {
@@ -266,6 +321,7 @@ PY
 
 case ${1:-} in
     prepare-idp) [[ $# == 1 ]]; prepare_idp;;
+    qualify-worker) [[ $# == 2 ]]; qualify_worker "$2";;
     worker-token)
         [[ $# -le 2 && -p /dev/stdout ]]
         case ${2:-long} in
@@ -279,10 +335,7 @@ case ${1:-} in
     project)
         [[ $# == 2 ]]
         project "$2"
-        isolation=kvm
-        # Only the pinned pre-exit image retains its historical container backend.
-        if [[ $UBS_DRAIN_MODE == pre-exit ]]; then isolation=any; fi
-        [[ $(bash "$UBS_DRAIN_HOOK" db fixture-policy "$2" "$isolation" qa-drain-build) == '"qa-drain-build"' ]]
+        [[ $(bash "$UBS_DRAIN_HOOK" db fixture-policy "$2" kvm qa-drain-build) == '"qa-drain-build"' ]]
         ;;
     project-vm)
         [[ $# == 2 ]]

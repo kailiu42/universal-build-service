@@ -12,10 +12,8 @@ use reqwest::{
 };
 use sha2::{Digest as _, Sha256};
 
+use crate::checksum;
 use crate::wire::{BeginUploadResponse, ResultFile};
-
-#[path = "../../src/checksum.rs"]
-mod checksum;
 
 // Worker protocol v1: Storage HTTP subset / Resumable upload.
 const UPLOAD_OFFSET: &str = "upload-offset";

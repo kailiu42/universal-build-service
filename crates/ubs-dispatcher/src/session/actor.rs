@@ -1,31 +1,29 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{self as timer, Instant};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
-use tonic::{Status, Streaming};
+use tonic::{Code, Status, Streaming};
 use ubs_db::build::BuildError;
 use ubs_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, JobAttempt, JobLease,
-    PgBuildJobs, YoctoClaim,
+    PgBuildJobs, RetryContext, YoctoAssignmentView, YoctoClaim,
 };
-use ubs_db::build::workers::{
-    PgWorkers, Worker, WorkerHello, WorkerRepository, next_component_registration,
-};
-use ubs_db::build::{policies, reservations};
-use ubs_db::events::{self, NewEvent};
+use ubs_db::build::workers::{PgWorkers, Worker, WorkerRepository, next_component_registration};
+use ubs_db::build::{describe_target, policies, reservations};
 use ubs_db::lease::Claim;
 use ubs_db::wakeup::{Topic, WakeupBus};
-use ubs_db::yocto::results;
-use ubs_model::events::{EventPayload, RepoScanV1};
 use ubs_model::types::{
-    Arch, ExecutionClass, IsolationPolicy, JobId, ResourceGrant, ResourceVector, SizingMode,
+    ExecutionProvider, JobId, OfferedWorkload, ResourceGrant, ResourceVector, SizingMode,
 };
 use ubs_model::xml::BuildInfo;
+use ubs_proto::execution::Selection;
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message as Response;
 use ubs_proto::worker::v1::{
@@ -34,17 +32,15 @@ use ubs_proto::worker::v1::{
     Sysrq, UpgradeRequired, Welcome,
 };
 use ubs_proto::yocto::check_assign;
-use ubs_proto::{
-    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, YOCTO_PROTOCOL_REVISION,
-};
+use ubs_proto::{MAX_MESSAGE_BYTES, WORKER_PROTOCOL_REVISION};
 use uuid::Uuid;
 
 use crate::auth::Identity;
 use crate::dispatch::{Admission, ClaimResult, Offer, Scan, SessionClaims};
-use crate::lease::resume::Action;
+use crate::lease::resume::{Action, Original, Owner};
 use crate::lease::{self, Event, Phase};
-use crate::liveness::{Readiness, record_readiness};
-use crate::matching::JobLane;
+use crate::liveness::{Readiness, record_execution_offers, record_readiness};
+use crate::matching::SessionProfile;
 use crate::wakeup::{self, Hint};
 use crate::{
     Gateway, capability, inputs, logs, matching, pesign, unavailable, yocto, yocto_progress,
@@ -116,6 +112,15 @@ pub async fn open(
         // The transport can close before the last Ready is read, and stop or
         // expiry can cancel serve. Revoke only this registration after it stops.
         if let Some((profile, generation)) = registered {
+            let ttl = gateway.0.settings.heartbeat_ttl.as_std();
+            record_execution_offers(
+                gateway.0.redis.as_ref(),
+                &profile.worker_id,
+                generation,
+                &[],
+                ttl,
+            )
+            .await;
             record_readiness(
                 gateway.0.redis.as_ref(),
                 &profile.worker_id,
@@ -124,7 +129,7 @@ pub async fn open(
                     generation,
                     accepting: false,
                 },
-                gateway.0.settings.heartbeat_ttl.as_std(),
+                ttl,
             )
             .await;
         }
@@ -173,34 +178,44 @@ impl Connection {
         outbox: &Outbox,
         stop: &CancellationToken,
         session_id: &str,
-        registered: &mut Option<(Arc<WorkerHello>, i64)>,
+        registered: &mut Option<(Arc<SessionProfile>, i64)>,
     ) -> Result<(), Status> {
         let first = timer::timeout(HELLO_TIMEOUT, self.stream.message())
             .await
             .map_err(|_| Status::deadline_exceeded("worker did not send Hello"))??;
-        let Some(Request::Hello(mut hello)) = first.and_then(|message| message.message) else {
+        let Some(Request::Hello(hello)) = first.and_then(|message| message.message) else {
             return Err(Status::invalid_argument(
                 "expected Hello as the first worker message",
             ));
         };
-        if hello.protocol_revision == 0 {
+        if hello.protocol_revision != WORKER_PROTOCOL_REVISION {
             return send(
                 outbox,
                 Response::UpgradeRequired(UpgradeRequired {
-                    minimum_worker_version: "1".into(),
-                    message: "worker protocol revision 1 or newer is required".into(),
+                    minimum_worker_version: WORKER_PROTOCOL_REVISION.to_string(),
+                    message: format!(
+                        "worker protocol revision {WORKER_PROTOCOL_REVISION} is required"
+                    ),
                 }),
             )
             .await;
         }
-        hello.protocol_revision = YOCTO_PROTOCOL_REVISION.min(hello.protocol_revision);
-        let profile = Arc::new(
-            matching::profile(&hello)
-                .ok_or_else(|| Status::invalid_argument("invalid worker Hello"))?,
-        );
+        let mut profile = matching::session_profile(&hello)
+            .ok_or_else(|| Status::invalid_argument("invalid worker Hello"))?;
         let resumes = lease::resume::select(hello.resume, profile.slots)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let gateway = &self.gateway;
+        crate::authorization::authorize(gateway, &self.identity.subject, &profile)?;
+        profile.fixed_package_resources =
+            crate::authorization::fixed_package_resources(gateway, &profile.worker_id);
+        let profile = Arc::new(profile);
+        let execution_offers = gateway
+            .0
+            .redis
+            .as_ref()
+            .map(|_| serde_json::to_vec(&profile.execution))
+            .transpose()
+            .map_err(unavailable)?;
         let hints = gateway.0.registry.subscribe();
         let registration = gateway
             .0
@@ -208,7 +223,7 @@ impl Connection {
             .enter(&profile.worker_id, self.session, stop.clone());
         let mut tx = gateway.0.db.pool().begin().await.map_err(unavailable)?;
         PgWorkers
-            .register(&mut tx, &profile, &self.identity.subject)
+            .register(&mut tx, &profile.worker, &self.identity.subject)
             .await
             .map_err(|error| match error {
                 BuildError::Conflict => {
@@ -246,6 +261,10 @@ impl Connection {
         tx.commit().await.map_err(unavailable)?;
         *registered = Some((Arc::clone(&profile), build_registration));
         registration.after_commit();
+        let _profile_registration = gateway
+            .0
+            .claims
+            .register_profile(&profile, build_registration);
 
         record_readiness(
             gateway.0.redis.as_ref(),
@@ -271,7 +290,7 @@ impl Connection {
             outbox,
             Response::Welcome(Welcome {
                 session_id: session_id.to_owned(),
-                protocol_revision: profile.protocol_revision,
+                protocol_revision: WORKER_PROTOCOL_REVISION,
                 heartbeat_interval: u32::try_from(
                     gateway.0.settings.heartbeat_interval().as_secs(),
                 )
@@ -280,10 +299,18 @@ impl Connection {
         )
         .await?;
 
+        let resume_owner = hello.incarnation.as_ref().map(|incarnation| {
+            Arc::new(Owner {
+                worker_id: profile.worker_id.clone(),
+                subject: self.identity.subject.clone(),
+                incarnation: incarnation.clone(),
+            })
+        });
         let claims = SessionClaims::new(
             gateway,
             profile.clone(),
             session_id,
+            build_registration,
             hello.incarnation,
             self.claim_until,
         );
@@ -297,6 +324,8 @@ impl Connection {
             claims,
             claim_until: self.claim_until,
             auth_until: self.identity.expires_at,
+            resume_owner,
+            execution_offers,
             assignments: HashMap::new(),
             credits: 0,
             free: ResourceVector::default(),
@@ -306,7 +335,7 @@ impl Connection {
             registration_checked: gateway.0.clock.now(),
             build_heartbeat,
         };
-        actor.resume(resumes).await?;
+        actor.resume(resumes, &self.identity.subject).await?;
         actor.availability(worker).await?;
         actor
             .run(self.stream, hints, self.session.as_bytes()[1])
@@ -317,13 +346,15 @@ impl Connection {
 struct Actor<'session> {
     gateway: &'session Gateway,
     outbox: &'session Outbox,
-    profile: Arc<WorkerHello>,
+    profile: Arc<SessionProfile>,
     session_id: &'session str,
     generation: i64,
     stop: &'session CancellationToken,
     claims: SessionClaims,
     claim_until: Instant,
     auth_until: OffsetDateTime,
+    resume_owner: Option<Arc<Owner>>,
+    execution_offers: Option<Vec<u8>>,
     assignments: HashMap<JobId, Assignment>,
     credits: u32,
     free: ResourceVector,
@@ -463,15 +494,34 @@ impl Actor<'_> {
                     {
                         self.release(claim.lease(), None).await?;
                     } else {
-                        match claim {
+                        match *claim {
                             Offer::Package {
                                 claim,
-                                arch,
-                                requires_kvm,
-                            } => self.assign(claim, &arch, requires_kvm, admission).await?,
-                            Offer::Yocto(claim) => self.assign_yocto(claim, admission).await?,
+                                selection,
+                                grant,
+                            } => {
+                                self.assign(claim, selection, grant, admission).await?;
+                            }
+                            Offer::Yocto {
+                                claim,
+                                selection,
+                                grant,
+                            } => {
+                                self.assign_yocto(claim, selection, grant, admission)
+                                    .await?;
+                            }
                         }
                     }
+                }
+            }
+            ClaimResult::Completed(Err(BuildError::Fenced)) => {
+                // A disabled worker may still complete existing attempts.
+                // A superseded stream is closed by its registration notice.
+                if let Err(error) = self.refresh_availability().await {
+                    self.defer_or_fail(error)?;
+                }
+                if !self.drained {
+                    self.claims.defer();
                 }
             }
             ClaimResult::Completed(Err(error)) => self.defer_or_fail(error.into())?,
@@ -535,7 +585,10 @@ impl Actor<'_> {
                     self.claims.retry_ready();
                 }
                 () = timer::sleep_until(rescan_at.unwrap_or(self.claim_until)), if rescan_at.is_some() => {}
-                _ = registration.tick() => refresh = true,
+                _ = registration.tick() => {
+                    self.gateway.0.resume_bindings.expire(self.gateway.0.clock.now());
+                    refresh = true;
+                }
                 () = &mut poll, if self.credits > 0 && self.can_claim() => {
                     self.claims.wake();
                     poll.as_mut().reset(Instant::now() + poll_delay);
@@ -547,19 +600,23 @@ impl Actor<'_> {
                         Some(Request::Ready(ready)) => self.ready(ready).await,
                         Some(Request::JobStarted(started)) => self.started(started).await?,
                         Some(Request::JobFinished(finished)) => self.finished(finished).await?,
-                        Some(Request::JobProgress(progress)) if self.supports_yocto() => {
-                            self.progress(progress);
-                        }
-                        Some(Request::RejectJob(rejected))
-                            if self.profile.protocol_revision >= RESOURCE_PROTOCOL_REVISION =>
-                        {
-                            self.rejected(rejected).await?;
-                        }
+                        Some(Request::JobProgress(progress)) => self.progress(progress),
+                        Some(Request::RejectJob(rejected)) => self.rejected(rejected).await?,
                         Some(Request::Heartbeat(heartbeat)) => {
                             // A decoded heartbeat (even from an idle worker) is a
                             // status sighting independent of lease maintenance.
                             if let Some(publisher) = &self.build_heartbeat {
                                 let _ = publisher.send(());
+                            }
+                            if let Some(offers) = &self.execution_offers {
+                                record_execution_offers(
+                                    self.gateway.0.redis.as_ref(),
+                                    &self.profile.worker_id,
+                                    self.generation,
+                                    offers,
+                                    self.gateway.0.settings.heartbeat_ttl.as_std(),
+                                )
+                                .await;
                             }
                             if retry_at.is_some() {
                                 continue;
@@ -696,11 +753,12 @@ impl Actor<'_> {
         if slots_opened {
             self.claims.available_since(Instant::now());
         }
-        let enforce = self.gateway.0.sizing.mode(
-            &self.gateway.0.settings.sizing,
-            &self.profile.pool,
-            self.profile.protocol_revision,
-        ) == SizingMode::Enforce;
+        let enforce = self
+            .gateway
+            .0
+            .sizing
+            .mode(&self.gateway.0.settings.sizing, &self.profile.pool)
+            == SizingMode::Enforce;
         if enforce && !lease::fits(free, self.free) {
             self.claims.restart_scan();
         }
@@ -757,26 +815,12 @@ impl Actor<'_> {
     async fn resume(
         &mut self,
         resumes: impl ExactSizeIterator<Item = Action>,
+        subject: &str,
     ) -> Result<(), Status> {
         if resumes.len() == 0 {
             return Ok(());
         }
-        let owned: HashSet<_> = {
-            let mut conn = self
-                .gateway
-                .0
-                .db
-                .pool()
-                .acquire()
-                .await
-                .map_err(unavailable)?;
-            PgBuildJobs
-                .active_leases_for_worker(&mut conn, &self.profile.worker_id)
-                .await
-                .map_err(unavailable)?
-                .into_iter()
-                .collect()
-        };
+        crate::authorization::authorize(self.gateway, subject, &self.profile)?;
         for action in resumes {
             let resume = match action {
                 Action::Discard(job) => {
@@ -785,8 +829,21 @@ impl Actor<'_> {
                 }
                 Action::Candidate(job) => job,
             };
-            let Some(previous) = lease::from_wire(resume.job_id, resume.attempt, resume.lease_id)
-                .filter(|lease| owned.contains(lease))
+            let Some((previous, original)) =
+                lease::from_wire(resume.job_id, resume.attempt, resume.lease_id).and_then(
+                    |previous| {
+                        self.gateway
+                            .0
+                            .resume_bindings
+                            .get(
+                                previous,
+                                self.resume_owner.as_deref()?,
+                                &resume.selection_digest,
+                                self.gateway.0.clock.now(),
+                            )
+                            .map(|original| (previous, original))
+                    },
+                )
             else {
                 send_cancel(
                     self.outbox,
@@ -797,8 +854,27 @@ impl Actor<'_> {
                 .await?;
                 continue;
             };
-            match self.hand_over(previous).await? {
+            let handover = match &original.selection.offer.workload {
+                OfferedWorkload::Package { .. } => self.hand_over(previous, &original).await?,
+                OfferedWorkload::Yocto { .. } => self.hand_over_yocto(previous, &original).await?,
+            };
+            match handover {
                 Ok(assignment) => {
+                    if !self.gateway.0.resume_bindings.update(
+                        previous,
+                        assignment.lease,
+                        assignment.deadline,
+                        self.gateway.0.clock.now(),
+                    ) {
+                        send_cancel(
+                            self.outbox,
+                            resume.job_id,
+                            resume.attempt,
+                            CancelMode::Discard,
+                        )
+                        .await?;
+                        continue;
+                    }
                     self.send_renewed(&assignment).await?;
                     self.assignments.insert(previous.job.id, assignment);
                 }
@@ -811,97 +887,133 @@ impl Actor<'_> {
     async fn hand_over(
         &self,
         previous: JobLease,
+        original: &Original,
     ) -> Result<Result<Assignment, CancelMode>, Status> {
-        if JobLane::for_worker(&self.profile) == JobLane::Yocto {
-            return self.hand_over_yocto(previous).await;
+        let mut inputs = {
+            let mut conn = self
+                .gateway
+                .0
+                .db
+                .pool()
+                .acquire()
+                .await
+                .map_err(unavailable)?;
+            let Some(inputs) = PgBuildJobs
+                .dispatch_inputs(&mut conn, previous.job.id)
+                .await
+                .map_err(unavailable)?
+                .filter(|input| {
+                    input.job == previous.job && input.lease_id == Some(previous.lease_id)
+                })
+            else {
+                return Ok(Err(CancelMode::Discard));
+            };
+            if let Some(mode) = PgBuildJobs
+                .locate(&mut conn, previous.job.id)
+                .await
+                .map_err(unavailable)?
+                .filter(|location| location.job == previous.job)
+                .and_then(|location| location.cancel_mode)
+            {
+                return Ok(Err(mode));
+            }
+            inputs
+        };
+        let project_boot = original.selection.provider == ExecutionProvider::Kvm;
+        // Verify the same pinned inputs while the old lease still owns them.
+        // Storage reads take their own transactions; don't hold a connection here.
+        let prepared = async {
+            let followup = pesign::prepare_offer(
+                self.gateway,
+                &self.profile,
+                &original.selection,
+                previous,
+                &mut inputs.buildinfo,
+            )
+            .await?;
+            if <[u8; 32]>::from(Sha256::digest(inputs.buildinfo.as_bytes()))
+                != original.inputs_digest
+            {
+                return Err(Status::failed_precondition("frozen package inputs changed"));
+            }
+            let mut info = inputs::parse_job_buildinfo(&inputs.buildinfo)?;
+            let route = matching::PackageRoute::from_info(&info, &inputs.target.arch);
+            inputs::prepare_offer(
+                self.gateway,
+                previous,
+                &mut inputs.buildinfo,
+                &mut info,
+                project_boot,
+            )
+            .await?;
+            Ok::<_, Status>((followup, info, route))
         }
-        let followup = pesign::for_attempt(self.gateway, previous.job)
-            .await?
-            .is_some();
-        if followup && !pesign::capable(&self.profile) {
+        .await;
+        let (followup, buildinfo, route) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) if error.code() == Code::Unavailable => return Err(error),
+            Err(_) => return Ok(Err(CancelMode::Discard)),
+        };
+        let Some(requires_pesign) = pesign::required_for_info(self.gateway, &buildinfo, followup)
+        else {
             return Ok(Err(CancelMode::Discard));
-        }
+        };
         let mut tx = self
             .gateway
             .0
             .db
             .pool()
-            .begin()
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(unavailable)?;
-        let location = PgBuildJobs
-            .locate(&mut tx, previous.job.id)
+        let Some(target) = describe_target(&mut tx, &inputs.target)
             .await
-            .map_err(unavailable)?;
-        let Some(location) = location.filter(|loc| loc.job == previous.job) else {
+            .map_err(unavailable)?
+        else {
             return Ok(Err(CancelMode::Discard));
         };
-        let inputs = PgBuildJobs
-            .dispatch_inputs(&mut tx, previous.job.id)
+        // Project and package policy writers take this same project lock even
+        // when the override does not exist. Read current policy after locking.
+        match policies::read_locked(&mut tx, target.project_id, None).await {
+            Ok(_) => {}
+            Err(BuildError::InvalidInput) => return Ok(Err(CancelMode::Discard)),
+            Err(error) => return Err(unavailable(error)),
+        }
+        let Some(location) = PgBuildJobs
+            .locate(&mut tx, previous.job.id)
             .await
-            .map_err(unavailable)?;
-        let Some(inputs) = inputs.filter(|input| {
-            input.lease_id.is_some_and(|lease_id| {
-                lease::matches(
-                    JobLease {
-                        job: input.job,
-                        lease_id,
-                    },
-                    previous,
-                )
-            })
-        }) else {
+            .map_err(unavailable)?
+            .filter(|location| location.job == previous.job)
+        else {
             return Ok(Err(CancelMode::Discard));
         };
         if let Some(mode) = location.cancel_mode {
             return Ok(Err(mode));
         }
-        let Some(phase) = Phase::from_active_state(inputs.state) else {
+        let Some(phase) = Phase::from_active_state(location.state) else {
             return Ok(Err(CancelMode::Discard));
         };
-        let buildinfo = match inputs::parse_job_buildinfo(&inputs.buildinfo) {
-            Ok(buildinfo) => buildinfo,
-            Err(reason) => {
-                tracing::warn!(job = ?previous.job, %reason, "cannot resume package job");
-                return Ok(Err(CancelMode::Discard));
-            }
+        let Some(context) = PgBuildJobs
+            .retry_context(&mut tx, previous.job)
+            .await
+            .map_err(unavailable)?
+            .filter(|context| self.matches_original_grant(context, original))
+        else {
+            return Ok(Err(CancelMode::Discard));
         };
-        // Handover rotates the lease, not the executor recorded for the attempt.
-        let original_grant = PgBuildJobs
-            .resource_grant(&mut tx, previous.job)
-            .await
-            .map_err(unavailable)?;
-        let original_kvm = original_grant
-            .as_ref()
-            .is_some_and(|grant| grant.execution_class == ExecutionClass::Kvm);
-        if !followup {
-            let route = matching::PackageRoute::from_info(&buildinfo, &inputs.target.arch);
-            let policies = policies::load_effective_batch(
-                &mut tx,
-                &[(inputs.target.repository_id, &inputs.package_name)],
+        if route
+            .admit(
+                &context.arch,
+                &context.policy,
+                &self.profile,
+                original.grant.charged,
+                requires_pesign,
+                context.badhosts.contains(&self.profile.worker_id),
+                Some(&original.selection),
             )
-            .await
-            .map_err(unavailable)?;
-            let requires_kvm = policies
-                .first()
-                .is_some_and(|policy| policy.isolation_policy == IsolationPolicy::Kvm)
-                || (original_kvm && route.needs_native_grant());
-            match route.native_boot(&inputs.target.arch, requires_kvm, &self.profile) {
-                Ok(true) if original_grant.is_some() && !original_kvm => {
-                    return Ok(Err(CancelMode::Discard));
-                }
-                Err(matching::RouteError::UnfrozenBootstrap) => {
-                    let payload =
-                        serde_json::to_value(RepoScanV1::new(inputs.prpa)).map_err(unavailable)?;
-                    events::append(&mut tx, &recheck_event(&payload))
-                        .await
-                        .map_err(unavailable)?;
-                    tx.commit().await.map_err(unavailable)?;
-                    return Ok(Err(CancelMode::Discard));
-                }
-                Err(matching::RouteError::Unsupported) => return Ok(Err(CancelMode::Discard)),
-                Ok(_) => {}
-            }
+            .is_err()
+        {
+            return Ok(Err(CancelMode::Discard));
         }
         let handed = PgBuildJobs
             .hand_over(
@@ -945,17 +1057,23 @@ impl Actor<'_> {
             }
             Err(error) => return Err(unavailable(error)),
         };
-        let project_boot_capable =
-            self.supports_project_boot() && (original_grant.is_none() || original_kvm);
         let Some(grants) = self.grants(
             handed.lease,
             handed.lease_expires_at,
             &buildinfo,
-            project_boot_capable,
+            &original.selection,
             followup,
         ) else {
             return Ok(Err(CancelMode::Discard));
         };
+        match PgWorkers
+            .lock_session_generation(&mut tx, &self.profile.worker_id, self.generation, false)
+            .await
+        {
+            Ok(()) => {}
+            Err(BuildError::Fenced) => return Ok(Err(CancelMode::Discard)),
+            Err(error) => return Err(unavailable(error)),
+        }
         tx.commit().await.map_err(unavailable)?;
         Ok(Ok(Assignment {
             lease: handed.lease,
@@ -972,16 +1090,14 @@ impl Actor<'_> {
     async fn hand_over_yocto(
         &self,
         previous: JobLease,
+        original: &Original,
     ) -> Result<Result<Assignment, CancelMode>, Status> {
-        if !self.supports_yocto() {
-            return Ok(Err(CancelMode::Discard));
-        }
         let mut tx = self
             .gateway
             .0
             .db
             .pool()
-            .begin()
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(unavailable)?;
         let current = |job: &ubs_db::build::jobs::YoctoBuildJob| {
@@ -1004,18 +1120,47 @@ impl Actor<'_> {
         ) else {
             return Ok(Err(CancelMode::Discard));
         };
+        let Some(target) = describe_target(&mut tx, &job.target)
+            .await
+            .map_err(unavailable)?
+        else {
+            return Ok(Err(CancelMode::Discard));
+        };
+        match policies::read_locked(&mut tx, target.project_id, None).await {
+            Ok(_) => {}
+            Err(BuildError::InvalidInput) => return Ok(Err(CancelMode::Discard)),
+            Err(error) => return Err(unavailable(error)),
+        }
+        let view = match PgBuildJobs.yocto_assignment(&mut tx, previous).await {
+            Ok(Some(view)) => view,
+            Ok(None) | Err(BuildError::InvalidInput) => return Ok(Err(CancelMode::Discard)),
+            Err(error) => return Err(unavailable(error)),
+        };
+        if !yocto_input_paths_fit(&view) || yocto_inputs_digest(&view)? != original.inputs_digest {
+            return Ok(Err(CancelMode::Discard));
+        }
+        let Ok(task) = yocto::assemble(view) else {
+            return Ok(Err(CancelMode::Discard));
+        };
         let Some(context) = PgBuildJobs
             .retry_context(&mut tx, previous.job)
             .await
             .map_err(unavailable)?
-            .filter(|context| {
-                JobLane::Yocto.admit(&context.policy, &self.profile).is_ok()
-                    && self.profile.build_arches.contains(&context.arch)
-            })
+            .filter(|context| self.matches_original_grant(context, original))
         else {
             return Ok(Err(CancelMode::Discard));
         };
-        if context.grant.execution_class != matching::execution_class(&self.profile) {
+        if matching::admit_yocto(
+            &task,
+            &context.arch,
+            &context.policy,
+            &self.profile,
+            original.grant.charged,
+            context.badhosts.contains(&self.profile.worker_id),
+            Some(&original.selection),
+        )
+        .is_err()
+        {
             return Ok(Err(CancelMode::Discard));
         }
         let handed = match PgBuildJobs
@@ -1047,9 +1192,14 @@ impl Actor<'_> {
             handed.lease_expires_at,
             execution,
         )?;
-        let units = results::job_units(&mut tx, previous.job.id)
+        match PgWorkers
+            .lock_session_generation(&mut tx, &self.profile.worker_id, self.generation, false)
             .await
-            .map_err(unavailable)?;
+        {
+            Ok(()) => {}
+            Err(BuildError::Fenced) => return Ok(Err(CancelMode::Discard)),
+            Err(error) => return Err(unavailable(error)),
+        }
         tx.commit().await.map_err(unavailable)?;
         Ok(Ok(Assignment {
             lease: handed.lease,
@@ -1059,19 +1209,31 @@ impl Actor<'_> {
             sent_assign: false,
             cancel: None,
             last_seen: None,
-            progress: Some(Box::new(YoctoProgress::new(
-                units.into_iter().map(|member| member.unit.into()),
-            ))),
+            progress: Some(Box::new(YoctoProgress::new(task.units))),
         }))
     }
 
-    fn supports_project_boot(&self) -> bool {
-        self.profile.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION
-            && self.profile.execution_class == Some(ExecutionClass::Kvm)
-    }
-
-    fn supports_yocto(&self) -> bool {
-        matching::supports_yocto(&self.profile)
+    fn matches_original_grant(&self, context: &RetryContext, original: &Original) -> bool {
+        let grant = context.grant.actual;
+        let policy = &context.policy;
+        context.worker_id == self.profile.worker_id
+            && context.grant.execution_class == original.selection.execution_class
+            && context.grant.pool == original.selection.pool
+            && grant == original.grant
+            && self
+                .profile
+                .effective_capacity()
+                .is_none_or(|capacity| lease::fits(grant.charged, capacity))
+            && policy.max_jobs.is_none_or(|max| grant.jobs <= max)
+            && policy
+                .cap_cpu
+                .is_none_or(|max| grant.cpu_limit_millis <= max)
+            && policy
+                .cap_memory
+                .is_none_or(|max| grant.charged.memory_bytes <= max)
+            && policy
+                .cap_disk
+                .is_none_or(|max| grant.charged.disk_bytes <= max)
     }
 
     fn grants(
@@ -1079,7 +1241,7 @@ impl Actor<'_> {
         lease: JobLease,
         deadline: OffsetDateTime,
         buildinfo: &BuildInfo,
-        project_boot_capable: bool,
+        selection: &Selection,
         followup: bool,
     ) -> Option<capability::Grants> {
         capability::Grants::new(
@@ -1088,7 +1250,7 @@ impl Actor<'_> {
             lease,
             deadline,
             buildinfo,
-            project_boot_capable,
+            selection,
             followup,
         )
         .inspect_err(|reason| {
@@ -1100,8 +1262,8 @@ impl Actor<'_> {
     async fn assign(
         &mut self,
         claim: Claim<BuildAssignment>,
-        arch: &Arch,
-        requires_kvm: bool,
+        selection: Selection,
+        grant: ResourceGrant,
         admission: Admission,
     ) -> Result<(), Status> {
         // Package claim queries only return this XML payload. A typed claim
@@ -1112,11 +1274,15 @@ impl Actor<'_> {
             mut buildinfo,
         } = claim.item;
         let deadline = claim.lease_expires_at;
-        let prepared = pesign::prepare_offer(self.gateway, &self.profile, lease, &mut buildinfo)
-            .await
-            .and_then(|followup| {
-                inputs::parse_job_buildinfo(&buildinfo).map(|info| (followup, info))
-            });
+        let prepared = pesign::prepare_offer(
+            self.gateway,
+            &self.profile,
+            &selection,
+            lease,
+            &mut buildinfo,
+        )
+        .await
+        .and_then(|followup| inputs::parse_job_buildinfo(&buildinfo).map(|info| (followup, info)));
         let (followup, mut info) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1126,49 +1292,18 @@ impl Actor<'_> {
                 return Ok(());
             }
         };
-        let requires_bootstrap = if followup {
-            false
-        } else {
-            match matching::PackageRoute::from_info(&info, arch).native_boot(
-                arch,
-                requires_kvm,
-                &self.profile,
-            ) {
-                Ok(required) => required,
-                Err(reason) => {
-                    tracing::warn!(job = ?lease.job, ?reason, "cannot route package offer");
-                    self.release_assignment(
-                        lease,
-                        Some(RejectReason::InvalidGrant),
-                        reason == matching::RouteError::UnfrozenBootstrap,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            }
-        };
-        if let Err(error) = inputs::prepare_offer(
-            self.gateway,
-            lease,
-            &mut buildinfo,
-            &mut info,
-            requires_bootstrap,
-            followup,
-        )
-        .await
+        let inputs_digest = Sha256::digest(buildinfo.as_bytes()).into();
+        let project_boot = selection.provider == ExecutionProvider::Kvm;
+        if let Err(error) =
+            inputs::prepare_offer(self.gateway, lease, &mut buildinfo, &mut info, project_boot)
+                .await
         {
             tracing::warn!(job = ?lease.job, %error, "could not prepare job offer");
             self.release(lease, Some(RejectReason::InvalidGrant))
                 .await?;
             return Ok(());
         }
-        let Some(grants) = self.grants(
-            lease,
-            deadline,
-            &info,
-            self.supports_project_boot(),
-            followup,
-        ) else {
+        let Some(grants) = self.grants(lease, deadline, &info, &selection, followup) else {
             self.release(lease, None).await?;
             return Ok(());
         };
@@ -1181,8 +1316,9 @@ impl Actor<'_> {
             job_name,
             buildinfo: buildinfo.into_bytes(),
             capability_token,
-            grant: admission.grant().map(wire_grant),
+            grant: Some(wire_grant(grant)),
             yocto_task: None,
+            selection: Some(selection.to_wire()),
         };
         self.offer(
             message,
@@ -1197,6 +1333,7 @@ impl Actor<'_> {
                 progress: None,
             },
             admission,
+            self.original(selection, grant, inputs_digest),
         )
         .await
     }
@@ -1204,6 +1341,8 @@ impl Actor<'_> {
     async fn assign_yocto(
         &mut self,
         claim: Claim<YoctoClaim>,
+        selection: Selection,
+        grant: ResourceGrant,
         admission: Admission,
     ) -> Result<(), Status> {
         let lease = claim.item.lease;
@@ -1220,7 +1359,14 @@ impl Actor<'_> {
             PgBuildJobs.yocto_assignment(&mut conn, lease).await
         };
         let prepared = match view {
+            Ok(Some(view)) if !yocto_input_paths_fit(&view) => {
+                tracing::warn!(job = ?lease.job, "Yocto cache paths exceed assignment size limit");
+                self.release(lease, Some(RejectReason::InvalidGrant))
+                    .await?;
+                return Ok(());
+            }
             Ok(Some(view)) => (|| {
+                let inputs_digest = yocto_inputs_digest(&view).ok()?;
                 let execution = view.task_spec.execution.as_ref()?;
                 let grants = capability::Grants::yocto(
                     self.gateway,
@@ -1230,15 +1376,15 @@ impl Actor<'_> {
                     execution,
                 )
                 .ok()?;
-                let task = yocto::assemble(view, &self.profile).ok()?;
+                let task = yocto::assemble(view).ok()?;
                 let token = grants.issue(self.gateway).ok()?;
-                Some((task, grants, token))
+                Some((task, grants, token, inputs_digest))
             })(),
             Ok(None) => return Ok(()),
             Err(BuildError::InvalidInput) => None,
             Err(error) => return Err(unavailable(error)),
         };
-        let Some((task, grants, capability_token)) = prepared else {
+        let Some((task, grants, capability_token, inputs_digest)) = prepared else {
             tracing::warn!(job = ?lease.job, "invalid Yocto assignment data");
             self.release(lease, Some(RejectReason::InvalidGrant))
                 .await?;
@@ -1251,9 +1397,10 @@ impl Actor<'_> {
             lease_expires_at: wire_time(deadline)?,
             job_name: claim.item.job_name,
             capability_token,
-            grant: admission.grant().map(wire_grant),
+            grant: Some(wire_grant(grant)),
             yocto_task: Some(task),
             buildinfo: Vec::new(),
+            selection: Some(selection.to_wire()),
         };
         if let Err(error) = check_assign(&message) {
             tracing::warn!(
@@ -1283,8 +1430,25 @@ impl Actor<'_> {
                 progress,
             },
             admission,
+            self.original(selection, grant, inputs_digest),
         )
         .await
+    }
+
+    fn original(
+        &self,
+        selection: Selection,
+        grant: ResourceGrant,
+        inputs_digest: [u8; 32],
+    ) -> Option<Arc<Original>> {
+        let owner = self.resume_owner.as_ref()?;
+        Some(Arc::new(Original {
+            owner: Arc::clone(owner),
+            digest: selection.digest(),
+            selection,
+            grant,
+            inputs_digest,
+        }))
     }
 
     async fn offer(
@@ -1292,19 +1456,30 @@ impl Actor<'_> {
         message: AssignJob,
         assignment: Assignment,
         admission: Admission,
+        original: Option<Arc<Original>>,
     ) -> Result<(), Status> {
         let lease = assignment.lease;
+        if let Some(original) = original
+            && !self.gateway.0.resume_bindings.remember(
+                lease,
+                assignment.deadline,
+                original,
+                self.gateway.0.clock.now(),
+            )
+        {
+            self.release(lease, None).await?;
+            return Err(Status::resource_exhausted(
+                "worker lease binding unavailable",
+            ));
+        }
         self.assignments.insert(lease.job.id, assignment);
-        self.free = admission
-            .grant()
-            .map_or_else(ResourceVector::default, |grant| {
-                lease::resource_credit(self.free, grant.charged)
-            });
-        if admission.required().is_some() {
+        if let Some(charged) = admission.required() {
+            self.free = lease::resource_credit(self.free, charged);
             self.awaiting_resolution = Some(lease.job.id);
             self.credits = 0;
             self.claims.pause();
         } else {
+            self.free = ResourceVector::default();
             self.credits = credit_after_assignment(self.credits);
         }
         send(self.outbox, Response::AssignJob(message)).await
@@ -1395,6 +1570,9 @@ impl Actor<'_> {
         };
         let lease = assignment.lease;
         self.assignments.remove(&id);
+        if message.committed {
+            self.gateway.0.resume_bindings.remove(lease);
+        }
         let released = message.committed || self.release(lease, None).await?;
         self.resolved(id);
         if !released {
@@ -1448,15 +1626,6 @@ impl Actor<'_> {
         lease: JobLease,
         rejection: Option<RejectReason>,
     ) -> Result<bool, Status> {
-        self.release_assignment(lease, rejection, false).await
-    }
-
-    async fn release_assignment(
-        &mut self,
-        lease: JobLease,
-        rejection: Option<RejectReason>,
-        recheck: bool,
-    ) -> Result<bool, Status> {
         let mut tx = self
             .gateway
             .0
@@ -1467,21 +1636,11 @@ impl Actor<'_> {
             .map_err(unavailable)?;
         match PgBuildJobs.release(&mut tx, lease).await {
             Ok(()) => {}
-            Err(BuildError::Fenced) => return Ok(false),
+            Err(BuildError::Fenced) => {
+                self.gateway.0.resume_bindings.remove(lease);
+                return Ok(false);
+            }
             Err(error) => return Err(unavailable(error)),
-        }
-        if recheck
-            && let Some(inputs) = PgBuildJobs
-                .dispatch_inputs(&mut tx, lease.job.id)
-                .await
-                .map_err(unavailable)?
-            && inputs.state == BuildJobState::Scheduled
-        {
-            let payload =
-                serde_json::to_value(RepoScanV1::new(inputs.prpa)).map_err(unavailable)?;
-            events::append(&mut tx, &recheck_event(&payload))
-                .await
-                .map_err(unavailable)?;
         }
         let mut released_hold = None;
         if let Some(reason) = rejection {
@@ -1501,6 +1660,7 @@ impl Actor<'_> {
                 .reject(lease.job.id, reason == RejectReason::InsufficientResources);
         }
         tx.commit().await.map_err(unavailable)?;
+        self.gateway.0.resume_bindings.remove(lease);
         if let Some(hold) = released_hold {
             crate::reservations::record(&hold.pool, "released");
         }
@@ -1588,9 +1748,12 @@ impl Actor<'_> {
             self.notify_cancel(lease.job, cancel).await?;
             Ok(false)
         } else {
-            assignment
-                .grants
-                .renew(self.gateway.0.clock.now(), assignment.deadline)?;
+            let now = self.gateway.0.clock.now();
+            self.gateway
+                .0
+                .resume_bindings
+                .update(lease, lease, assignment.deadline, now);
+            assignment.grants.renew(now, assignment.deadline)?;
             let assignment = &self.assignments[&lease.job.id];
             self.send_renewed(assignment).await?;
             Ok(true)
@@ -1694,12 +1857,36 @@ fn wire_id(id: JobId) -> u64 {
     id.get().cast_unsigned()
 }
 
-fn recheck_event(payload: &serde_json::Value) -> NewEvent<'_> {
-    NewEvent {
-        kind: RepoScanV1::TYPE,
-        version: RepoScanV1::VERSION as i16,
-        payload,
+fn yocto_input_paths_fit(view: &YoctoAssignmentView) -> bool {
+    // Each cache path is encoded verbatim; its bytes are a lower bound on
+    // the assignment size. Reject before hashing the resume inputs.
+    view.task_spec
+        .inputs
+        .iter()
+        .try_fold(MAX_MESSAGE_BYTES, |remaining, input| {
+            remaining.checked_sub(input.path.len())
+        })
+        .is_some()
+}
+
+fn yocto_inputs_digest(view: &YoctoAssignmentView) -> Result<[u8; 32], Status> {
+    struct DigestWriter<'a>(&'a mut Sha256);
+
+    impl io::Write for DigestWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
+
+    let mut digest = Sha256::new();
+    serde_json::to_writer(DigestWriter(&mut digest), &(&view.task_spec, &view.units))
+        .map_err(unavailable)?;
+    Ok(digest.finalize().into())
 }
 
 fn wire_time(time: OffsetDateTime) -> Result<u64, Status> {

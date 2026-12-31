@@ -12,7 +12,7 @@ use ubs_db::build::{
 };
 use ubs_db::yocto::results::{self, YoctoJobUnit};
 use ubs_model::{
-    types::{Arch, JobId, LeaseId, ProjectName, Prp, SrcMd5},
+    types::{Arch, ExecutionClass, ExecutionProvider, JobId, LeaseId, ProjectName, Prp, SrcMd5},
     xml::{
         BuildInfo,
         buildinfo::{BuildDependency, BuildPath},
@@ -23,11 +23,12 @@ use ubs_proto::{
     capability::{
         CAPABILITY_METADATA_KEY, CapabilityKeyring, CapabilitySigner, VerifiedCapability,
     },
-    worker::v1::{BinaryGrant, CapabilityClaims, CommitResultRequest, SourceGrant},
+    execution::Selection,
+    worker::v1::{BinaryGrant, CapabilityClaims, CommitResultRequest, PesignPhase, SourceGrant},
     yocto::grant_claims,
 };
 
-use crate::{Gateway, auth, lease, unavailable};
+use crate::{Gateway, auth, lease, pesign, unavailable};
 
 // The v1 token allows 256 grants in total, one of which is the source revision.
 const MAX_BINARY_GRANTS: usize = 255;
@@ -51,6 +52,22 @@ impl Authorized {
             job: self.inputs.job,
             lease_id,
         })
+    }
+
+    pub(crate) fn require_pesign(&self, g: &Gateway, phase: PesignPhase) -> Result<(), Status> {
+        if self.capability.pesign_phase() != Some(phase) {
+            return Err(Status::permission_denied(
+                "lease does not authorize this pesign phase",
+            ));
+        }
+        pesign::require_policy(g, &self.inputs)
+    }
+
+    pub(crate) fn pesign_allowed(&self, g: &Gateway) -> bool {
+        g.0.settings.pesign.allows(
+            self.inputs.prpa.project().as_str(),
+            self.inputs.package_name.as_str(),
+        )
     }
 }
 
@@ -96,7 +113,7 @@ impl Grants {
         lease: JobLease,
         deadline: OffsetDateTime,
         buildinfo: &BuildInfo,
-        project_boot_capable: bool,
+        selection: &Selection,
         followup: bool,
     ) -> Result<Self, Status> {
         if !followup
@@ -107,14 +124,34 @@ impl Grants {
                 "build has no authorized follow-up",
             ));
         }
+        let native_kvm = selection.provider == ExecutionProvider::Kvm
+            && selection.execution_class == ExecutionClass::Kvm;
+        let phase = if native_kvm
+            && pesign::capable(selection)
+            && build_arch(buildinfo)? == &selection.offer.arch
+            && pesign::original_rpm(buildinfo)
+        {
+            if followup {
+                PesignPhase::Followup
+            } else {
+                PesignPhase::Source
+            }
+        } else if followup {
+            return Err(Status::failed_precondition(
+                "build has no authorized pesign follow-up",
+            ));
+        } else {
+            PesignPhase::Unspecified
+        };
         let mut claims = claims(
             worker,
             lease,
             g.0.clock.now(),
             deadline,
             buildinfo,
-            project_boot_capable,
+            native_kvm,
         )?;
+        claims.pesign_phase = phase.into();
         if followup {
             claims.sources.clear();
         }

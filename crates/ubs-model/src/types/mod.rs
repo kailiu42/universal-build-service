@@ -18,7 +18,7 @@ pub use enums::{
 pub use execution::{
     DiskClass, ExecutionCapabilities, ExecutionFeature, ExecutionOffer, ExecutionProvider,
     ExecutionRejection, ExecutionRequirement, ExecutionSession, FrozenWorkload,
-    InvalidExecutionCapabilities, OfferedWorkload, PackageFormat, YoctoExecutor,
+    InvalidExecutionCapabilities, OfferedWorkload, PackageFormat, YoctoExecutor, YoctoTaskSchema,
 };
 pub use hash::{Md5, Sha256, SrcMd5};
 pub use name::{

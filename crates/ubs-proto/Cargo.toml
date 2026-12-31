@@ -12,6 +12,7 @@ base64.workspace = true
 ed25519-dalek.workspace = true
 ubs-model.workspace = true
 prost.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true

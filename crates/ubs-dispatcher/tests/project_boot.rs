@@ -10,22 +10,24 @@ use common::{
 use serde_json::json;
 use tokio::time::{sleep, timeout};
 use tonic::{Code, Status};
-use ubs_db::build::jobs::{
-    BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, JobLease, MatchCursor,
-    PgBuildJobQueue, PgBuildJobs,
-};
+use ubs_db::build::jobs::{BuildJobRepository, BuildJobState, CancelMode, JobLease, PgBuildJobs};
 use ubs_db::build::{profiles, scheduling::list_target_jobs, sizing_pools, telemetry};
 use ubs_db::testing::{TestRedis, expire_build_job_badhost};
 use ubs_dispatcher::liveness::{Heartbeat, Liveness, RedisLiveness};
-use ubs_dispatcher::testing::{FakeWorker, WORKER_BEARER, hello, rpc_request, settings};
-use ubs_model::types::{BuildOutcome, FailureClass, IsolationPolicy, ResourcePolicy, WaitReason};
-use ubs_proto::PROJECT_BOOT_PROTOCOL_REVISION;
+use ubs_dispatcher::testing::{
+    FakeWorker, WORKER_BEARER, hello, lane_hooks, offer, rpc_request, set_provider, settings,
+};
+use ubs_model::types::{
+    BuildOutcome, ExecutionProvider, FailureClass, IsolationPolicy, JobId, PackageFormat,
+    ResourcePolicy, WaitReason,
+};
+use ubs_proto::execution::{Selection, encode_offer};
 use ubs_proto::worker::v1::session_request::Message;
 use ubs_proto::worker::v1::session_response;
 use ubs_proto::worker::v1::{
-    AssignJob, BootFailure, CommitResultRequest, CommitResultStatus, ExecutionClass, Hello,
-    JobFinished, JobOutcome, LogSignal, Ready, ResourceTelemetry, ResourceVector, ResultFile,
-    ResumeJob,
+    AssignJob, BootFailure, CancelMode as WireCancelMode, CommitResultRequest, CommitResultStatus,
+    ExecutionClass, Hello, JobFinished, JobOutcome, LogSignal, Ready, ResourceTelemetry,
+    ResourceVector, ResultFile,
 };
 use ubs_storage_client::v1::MAX_RESULT_FILES;
 
@@ -37,15 +39,17 @@ const CAPACITY: ResourceVector = ResourceVector {
 };
 
 fn kvm(worker: &str) -> Hello {
-    Hello {
-        execution_class: ExecutionClass::Kvm.into(),
-        protocol_revision: PROJECT_BOOT_PROTOCOL_REVISION,
-        capacity: Some(CAPACITY),
-        ..hello(worker, 1)
-    }
+    let mut profile = hello(worker, 1);
+    set_provider(&mut profile, ExecutionProvider::Kvm, ExecutionClass::Kvm);
+    profile.capacity = Some(CAPACITY);
+    profile
 }
 
-fn deb_buildinfo(package: &str, pin: &str) -> String {
+async fn enqueue_boot(fixture: &Fixture, package: &str) -> anyhow::Result<JobId> {
+    fixture.jobs.enqueue_boot_ranked(package, 4, 0.0).await
+}
+
+fn unpinned_deb_buildinfo(package: &str) -> String {
     format!(
         r#"<buildinfo project="Test" repository="standard" package="{package}">
 <arch>x86_64</arch><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5>
@@ -56,22 +60,26 @@ VMinstall: kernel-obs-build
 </config><path project="Toolchain" repository="standard"/>
 <bdep name="kernel-obs-build" vminstall="1" arch="amd64" repoarch="x86_64" version="1"
  project="Toolchain" repository="standard" package="kernel-obs-build"
- binary="kernel-obs-build_1_amd64.deb" hdrmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {pin}/>
+ binary="kernel-obs-build_1_amd64.deb" hdrmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>
 </buildinfo>"#,
     )
 }
 
 #[tokio::test]
-async fn legacy_deb_without_bootstrap_pin_is_not_offered_to_native_kvm() -> anyhow::Result<()> {
+async fn deb_without_bootstrap_pin_is_not_offered_to_native_kvm() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let redis = TestRedis::start().await;
     let replica = fixture.replica(Some(redis.redis().clone())).await;
     let id = fixture
         .jobs
-        .enqueue_with_buildinfo("legacy-deb", false, &deb_buildinfo("legacy-deb", ""))
+        .enqueue_with_buildinfo(
+            "unpinned-deb",
+            false,
+            &unpinned_deb_buildinfo("unpinned-deb"),
+        )
         .await?;
     let mut profile = kvm("native-deb");
-    profile.capabilities.push("native-kvm-deb-v1".into());
+    profile.offers = vec![encode_offer(&offer("x86_64", PackageFormat::Deb, false))];
     let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
     worker
         .send(Message::Heartbeat(
@@ -102,22 +110,18 @@ async fn legacy_deb_without_bootstrap_pin_is_not_offered_to_native_kvm() -> anyh
     })
     .await??;
 
+    let hooks = lane_hooks(&replica.gateway);
+    let (_, batches) = hooks.batch_counts();
     worker
         .send(Message::Ready(Ready {
             free_slots: 1,
             free: None,
         }))
         .await?;
-    timeout(DEADLINE, async {
-        loop {
-            let location = fixture.location(id).await;
-            if location.job.attempt.get() > 0 && location.state == BuildJobState::Scheduled {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    timeout(DEADLINE, hooks.wait_for_batches(batches + 1)).await?;
+    let location = fixture.location(id).await;
+    assert_eq!(location.state, BuildJobState::Scheduled);
+    assert_eq!(location.job.attempt.get(), 0);
     assert!(
         timeout(Duration::from_millis(30), worker.recv())
             .await
@@ -132,54 +136,37 @@ async fn legacy_deb_without_bootstrap_pin_is_not_offered_to_native_kvm() -> anyh
 }
 
 #[tokio::test]
-async fn rpm_only_kvm_session_cannot_resume_a_deb_attempt() -> anyhow::Result<()> {
-    const WORKER: &str = "debian-reconnect";
+async fn deb_only_kvm_session_cannot_resume_an_rpm_attempt() -> anyhow::Result<()> {
+    const WORKER: &str = "kvm-format-reconnect";
     let fixture = Fixture::start().await;
     let redis = TestRedis::start().await;
     let replica = fixture.replica(Some(redis.redis().clone())).await;
-    let pin = format!(r#"annotation="ubs-bootstrap-sha256:{}""#, "a".repeat(64));
-    let id = fixture
-        .jobs
-        .enqueue_with_buildinfo("debian", false, &deb_buildinfo("debian", &pin))
-        .await?;
-    let arch = &fixture.jobs.target.arch;
-    let original = PgBuildJobQueue::new(fixture.db())
-        .claim_matching(
-            &BuildJobSelector {
-                arch: arch.clone(),
-                host_arch: arch.clone(),
-                session_id: "old-session".into(),
-                worker_incarnation: None,
-            },
-            1,
-            settings().lease_duration.as_std(),
-            WORKER,
-            &mut MatchCursor::default(),
-            |candidate| candidate.id == id,
-        )
-        .await?
-        .pop()
-        .expect("one grantless attempt")
-        .item
-        .lease;
+    let id = enqueue_boot(&fixture, "rpm").await?;
     let mut profile = kvm(WORKER);
-    profile.capabilities.push("native-kvm-rpm-v1".into());
-    profile.resume.push(ResumeJob {
-        job_id: id.get().cast_unsigned(),
-        attempt: original.job.attempt.get(),
-        lease_id: original.lease_id.get(),
-    });
+    let (mut first, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
+    let original = assign(&mut first).await;
+    assert_eq!(original.job_id, id.get().cast_unsigned());
+    let lease = JobLease::from_wire(original.job_id, original.attempt, original.lease_id)?;
+    profile.offers = vec![encode_offer(&offer("x86_64", PackageFormat::Deb, false))];
+    profile.resume.push(resume(&original));
     let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
     let session_response::Message::CancelJob(cancel) = reply(&mut worker).await else {
-        panic!("wrong-format worker must not take over the Debian attempt");
+        panic!("wrong-format worker must not take over the RPM attempt");
     };
     assert_eq!(
         (cancel.job_id, cancel.attempt),
-        (id.get().cast_unsigned(), original.job.attempt.get())
+        (original.job_id, original.attempt)
     );
-    assert_eq!(fixture.location(id).await.job, original.job);
+    let location = fixture.location(id).await;
+    assert_eq!(location.job, lease.job);
+    let mut conn = fixture.db().pool().acquire().await?;
+    let inputs = PgBuildJobs
+        .dispatch_inputs(&mut conn, id)
+        .await?
+        .expect("RPM inputs");
+    assert_eq!(inputs.lease_id, Some(lease.lease_id));
 
-    drop((worker, replica));
+    drop((conn, first, worker, replica));
     redis.close().await;
     fixture.close().await;
     Ok(())
@@ -249,7 +236,7 @@ async fn invalid_project_boot_requests_leave_the_lease_unsettled() -> anyhow::Re
     let fixture = Fixture::start().await;
     let redis = TestRedis::start().await;
     let replica = fixture.replica(Some(redis.redis().clone())).await;
-    let id = fixture.enqueue("invalid-boot").await;
+    let id = enqueue_boot(&fixture, "invalid-boot").await?;
     let (mut worker, _) = replica.connect(WORKER_BEARER, kvm("invalid-boot")).await;
     let job = assign(&mut worker).await;
     let request = || boot_request(&job, BootFailure::Input);
@@ -329,114 +316,71 @@ async fn invalid_project_boot_requests_leave_the_lease_unsettled() -> anyhow::Re
 }
 
 #[tokio::test]
-async fn valid_but_unmarked_capabilities_cannot_report_project_boot() -> anyhow::Result<()> {
+async fn ordinary_container_capability_cannot_report_project_boot() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
-    fixture
-        .jobs
-        .set_policy(&ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Any),
-            ..ResourcePolicy::default()
-        })
-        .await?;
     let redis = TestRedis::start().await;
     let replica = fixture.replica(Some(redis.redis().clone())).await;
-    for profile in [
-        hello("legacy-kvm", 1),
-        Hello {
-            protocol_revision: 2,
-            ..kvm("revision-two-kvm")
-        },
-        Hello {
-            sandbox: "podman".into(),
-            execution_class: ExecutionClass::Container.into(),
-            ..kvm("revision-three-container")
-        },
-    ] {
-        let id = fixture.enqueue(&profile.worker_id).await;
-        let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
-        let job = assign(&mut worker).await;
-        assert_eq!(job.job_id, id.get().cast_unsigned());
-        assert_eq!(
-            submit(&replica, &job, boot_request(&job, BootFailure::Launch))
-                .await
-                .expect_err("a valid ordinary capability does not authorize ProjectBoot")
-                .code(),
-            Code::PermissionDenied
-        );
-        assert_eq!(
-            submit(&replica, &job, failed_result(&job)).await?,
-            CommitResultStatus::Accepted,
-            "the same capability still authorizes a recipe failure"
-        );
-        assert_eq!(fixture.location(id).await.state, BuildJobState::Finished);
-    }
+    let id = fixture.enqueue("container-build").await;
+    let mut worker = replica.worker("container", 1).await;
+    let job = assign(&mut worker).await;
+    assert_eq!(job.job_id, id.get().cast_unsigned());
+    assert_eq!(
+        submit(&replica, &job, boot_request(&job, BootFailure::Launch))
+            .await
+            .expect_err("a container capability does not authorize ProjectBoot")
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        submit(&replica, &job, failed_result(&job)).await?,
+        CommitResultStatus::Accepted,
+        "the same capability still authorizes a recipe failure"
+    );
+    assert_eq!(fixture.location(id).await.state, BuildJobState::Finished);
 
-    drop(replica);
+    drop((worker, replica));
     redis.close().await;
     fixture.close().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn project_boot_settles_before_build_start_without_a_grant_or_telemetry() -> anyhow::Result<()>
-{
-    const WORKER: &str = "grantless-kvm";
+async fn project_boot_settles_before_build_start_without_telemetry() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let redis = TestRedis::start().await;
     let replica = fixture.replica(Some(redis.redis().clone())).await;
-    let id = fixture.enqueue("grantless-boot").await;
-
-    // Simulate an assignment made by an older dispatcher without a sizing
-    // record. A revision-three session can take over that exact attempt.
-    let arch = &fixture.jobs.target.arch;
-    let queue = PgBuildJobQueue::new(fixture.db());
-    let claims = queue
-        .claim_matching(
-            &BuildJobSelector {
-                arch: arch.clone(),
-                host_arch: arch.clone(),
-                session_id: "old-session".into(),
-                worker_incarnation: None,
-            },
-            1,
-            settings().lease_duration.as_std(),
-            WORKER,
-            &mut MatchCursor::default(),
-            |candidate| candidate.id == id,
-        )
+    fixture
+        .jobs
+        .set_policy(&ResourcePolicy {
+            isolation_policy: Some(IsolationPolicy::Kvm),
+            ..ResourcePolicy::default()
+        })
         .await?;
-    let [claim] = claims.as_slice() else {
-        panic!("expected one grantless assignment, got {claims:?}");
-    };
-    let mut profile = kvm(WORKER);
-    let original = claim.item.lease;
-    profile.resume.push(ResumeJob {
-        job_id: id.get().cast_unsigned(),
-        attempt: original.job.attempt.get(),
-        lease_id: original.lease_id.get(),
-    });
-    let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
-    let session_response::Message::LeaseRenewed(lease) = reply(&mut worker).await else {
-        panic!("the revision-three KVM session must take over the grantless job");
-    };
-    assert_eq!(lease.attempt, original.job.attempt.get());
-    assert_eq!(fixture.location(id).await.state, BuildJobState::Dispatched);
-    let mut conn = fixture.db().pool().acquire().await?;
-    assert!(
-        PgBuildJobs
-            .resource_grant(&mut conn, original.job)
-            .await?
-            .is_none()
+    let id = enqueue_boot(&fixture, "early-boot").await?;
+    let mut kata = hello("kata", 1);
+    set_provider(
+        &mut kata,
+        ExecutionProvider::Kubernetes,
+        ExecutionClass::Kata,
     );
-    drop(conn);
+    let (kata, _) = replica.connect(WORKER_BEARER, kata).await;
+    let hooks = lane_hooks(&replica.gateway);
+    let (_, batches) = hooks.batch_counts();
+    kata.send(Message::Ready(Ready {
+        free_slots: 1,
+        free: None,
+    }))
+    .await?;
+    timeout(DEADLINE, hooks.wait_for_batches(batches + 1)).await?;
+    assert_eq!(fixture.location(id).await.job.attempt.get(), 0);
 
-    let job = AssignJob {
-        job_id: lease.job_id,
-        attempt: lease.attempt,
-        lease_id: lease.lease_id,
-        capability_token: lease.capability_token,
-        ..AssignJob::default()
-    };
+    let (mut worker, _) = replica.connect(WORKER_BEARER, kvm("early-kvm")).await;
+    let job = assign(&mut worker).await;
+    assert_eq!(job.job_id, id.get().cast_unsigned());
+    let selection = Selection::from_wire(job.selection.as_ref().expect("KVM selection"))?;
+    assert_eq!(selection.provider, ExecutionProvider::Kvm);
+    assert_eq!(selection.isolation, IsolationPolicy::Kvm);
+    assert_eq!(fixture.location(id).await.state, BuildJobState::Dispatched);
     let request = CommitResultRequest {
         files: vec![file("logfile"), file("meta")],
         ..boot_request(&job, BootFailure::Input)
@@ -447,7 +391,7 @@ async fn project_boot_settles_before_build_start_without_a_grant_or_telemetry() 
     );
     assert_failed(&fixture, &job, &["logfile", "meta"]).await?;
 
-    drop((queue, worker, replica));
+    drop((kata, worker, replica));
     redis.close().await;
     fixture.close().await;
     Ok(())
@@ -524,7 +468,7 @@ async fn enforced_project_boot_ignores_oom_and_replays_across_replicas() -> anyh
     let live = RedisLiveness::new(Some(redis.redis().clone()));
     let (mut worker, _) = first.connect(WORKER_BEARER, kvm(WORKER)).await;
 
-    let id = fixture.enqueue(BOOT).await;
+    let id = enqueue_boot(&fixture, BOOT).await?;
     let boot = ready(&mut worker).await?;
     assert_eq!(boot.job_id, id.get().cast_unsigned());
     assert!(
@@ -603,7 +547,7 @@ async fn enforced_project_boot_ignores_oom_and_replays_across_replicas() -> anyh
     // The same KVM session reporting the same evidence without BootFailure
     // must still produce a normal resource retry and a training row.
     finished(&worker, &boot).await?;
-    let id = fixture.enqueue(RECIPE).await;
+    let id = enqueue_boot(&fixture, RECIPE).await?;
     let recipe = ready(&mut worker).await?;
     assert_eq!(recipe.job_id, id.get().cast_unsigned());
     assert_eq!(recipe.grant, boot.grant);
@@ -649,12 +593,12 @@ async fn project_boot_cannot_settle_a_replaced_lease() -> anyhow::Result<()> {
     let redis = TestRedis::start().await;
     let first = fixture.replica(Some(redis.redis().clone())).await;
     let second = fixture.replica(Some(redis.redis().clone())).await;
-    let id = fixture.enqueue("replaced-boot").await;
+    let id = enqueue_boot(&fixture, "replaced-boot").await?;
     let (mut worker, _) = first.connect(WORKER_BEARER, kvm("replaced-kvm")).await;
     let job = assign(&mut worker).await;
     let mut successor = kvm("replaced-kvm");
     successor.resume.push(resume(&job));
-    let (mut successor, _) = second.connect(WORKER_BEARER, successor).await;
+    let (mut successor, _) = first.connect(WORKER_BEARER, successor).await;
     let session_response::Message::LeaseRenewed(lease) = reply(&mut successor).await else {
         panic!("new session must receive the replacement lease");
     };
@@ -687,65 +631,40 @@ async fn project_boot_cannot_settle_a_replaced_lease() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn kvm_session_cannot_report_project_boot_for_a_resumed_container_attempt()
--> anyhow::Result<()> {
+async fn kvm_session_cannot_resume_a_container_attempt() -> anyhow::Result<()> {
     const WORKER: &str = "executor-changed";
     let fixture = Fixture::start().await;
-    fixture
-        .jobs
-        .set_policy(&ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Any),
-            ..ResourcePolicy::default()
-        })
-        .await?;
     let redis = TestRedis::start().await;
     let first = fixture.replica(Some(redis.redis().clone())).await;
-    let second = fixture.replica(Some(redis.redis().clone())).await;
-    let id = fixture.enqueue("container-attempt").await;
-    let container = Hello {
-        sandbox: "podman".into(),
-        execution_class: ExecutionClass::Container.into(),
-        ..kvm(WORKER)
-    };
-    let (mut worker, _) = first.connect(WORKER_BEARER, container).await;
+    let id = enqueue_boot(&fixture, "container-attempt").await?;
+    let mut worker = first.worker(WORKER, 1).await;
     let original = assign(&mut worker).await;
+    assert_eq!(original.job_id, id.get().cast_unsigned());
     let mut profile = kvm(WORKER);
     profile.resume.push(resume(&original));
-    let (mut successor, _) = second.connect(WORKER_BEARER, profile).await;
-    let session_response::Message::LeaseRenewed(lease) = reply(&mut successor).await else {
-        panic!("the changed profile must still receive a replacement lease");
+    let (mut successor, _) = first.connect(WORKER_BEARER, profile).await;
+    let session_response::Message::CancelJob(cancel) = reply(&mut successor).await else {
+        panic!("the KVM profile must not resume the container selection");
     };
     assert_eq!(
-        (lease.job_id, lease.attempt),
+        (cancel.job_id, cancel.attempt),
         (original.job_id, original.attempt)
     );
-    assert_ne!(lease.lease_id, original.lease_id);
-    let job = AssignJob {
-        lease_id: lease.lease_id,
-        capability_token: lease.capability_token,
-        ..original
-    };
-
-    let mut request = boot_request(&job, BootFailure::Handshake);
-    assert_eq!(
-        submit(&second, &job, request.clone())
-            .await
-            .expect_err("reconnecting as KVM cannot change the attempt's execution class")
-            .code(),
-        Code::PermissionDenied
-    );
+    assert_eq!(cancel.mode(), WireCancelMode::Discard);
     let location = fixture.location(id).await;
     assert_eq!(location.state, BuildJobState::Dispatched);
+    let mut conn = fixture.db().pool().acquire().await?;
+    let inputs = PgBuildJobs
+        .dispatch_inputs(&mut conn, id)
+        .await?
+        .expect("container inputs");
+    assert_eq!(
+        inputs.lease_id.map(|lease| lease.get()),
+        Some(original.lease_id)
+    );
     assert_eq!(location.committed_lease_id, None);
 
-    request.boot_failure = None;
-    assert_eq!(
-        submit(&second, &job, request).await?,
-        CommitResultStatus::Accepted
-    );
-    assert_failed(&fixture, &job, &["logfile"]).await?;
-
-    drop((successor, worker, first, second));
+    drop((conn, successor, worker, first));
     redis.close().await;
     fixture.close().await;
     Ok(())
@@ -756,7 +675,7 @@ async fn cancellation_takes_precedence_over_project_boot() -> anyhow::Result<()>
     let fixture = Fixture::start().await;
     let redis = TestRedis::start().await;
     let replica = fixture.replica(Some(redis.redis().clone())).await;
-    let killed = fixture.enqueue("kill-boot").await;
+    let killed = enqueue_boot(&fixture, "kill-boot").await?;
     let (mut worker, _) = replica.connect(WORKER_BEARER, kvm("kill-kvm")).await;
     let job = assign(&mut worker).await;
     fixture.cancel(&job, CancelMode::Kill).await;
@@ -772,7 +691,7 @@ async fn cancellation_takes_precedence_over_project_boot() -> anyhow::Result<()>
     assert_failed(&fixture, &job, &["logfile"]).await?;
     drop(worker);
 
-    let id = fixture.enqueue("badhost-boot").await;
+    let id = enqueue_boot(&fixture, "badhost-boot").await?;
     let (mut worker, _) = replica.connect(WORKER_BEARER, kvm("badhost-kvm")).await;
     let job = assign(&mut worker).await;
     fixture.cancel(&job, CancelMode::BadHost).await;

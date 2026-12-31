@@ -482,14 +482,14 @@ pub(crate) fn startup_reference(dep: &BuildDependency) -> bool {
 /// resolved objects is checked separately against ResolveInputs.
 pub(crate) fn frozen_startup(plan: &BuildPlan<'_>, dep: &BuildDependency) -> bool {
     plan.info.arch.as_ref().is_some_and(|arch| {
-        arch.as_str() == "x86_64"
+        matches!(arch.as_str(), "x86_64" | "aarch64")
             && dep.repoarch.as_ref() == Some(arch)
             && dep.arch.as_ref().is_some_and(|binary_arch| {
                 binary_arch.as_str()
                     == if plan.dependencies == RecipeType::Dsc {
                         "amd64"
                     } else {
-                        "x86_64"
+                        arch.as_str()
                     }
             })
     }) && startup_reference(dep)

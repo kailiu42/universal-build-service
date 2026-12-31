@@ -14,8 +14,13 @@ use ubs_db::build::{profiles, sizing_pools, telemetry};
 use ubs_db::testing::{TestRedis, expire_build_job_lease};
 use ubs_dispatcher::liveness::{Heartbeat, Liveness, RedisLiveness};
 use ubs_dispatcher::reaper;
-use ubs_dispatcher::testing::{FakeWorker, WORKER_BEARER, hello, rpc_request, settings};
-use ubs_model::types::{BuildOutcome, FailureClass, IsolationPolicy, JobId, ResourcePolicy};
+use ubs_dispatcher::testing::{
+    FakeWorker, WORKER_BEARER, hello, rpc_request, set_provider, settings,
+};
+use ubs_model::types::{
+    BuildOutcome, ExecutionProvider, FailureClass, IsolationPolicy, JobId, ResourcePolicy,
+    SizingMode,
+};
 use ubs_proto::worker::v1::{
     AssignJob, CommitResultStatus, ExecutionClass, JobFinished, JobOutcome, JobStarted, LogSignal,
     Ready, ResourceTelemetry, ResourceVector, session_request::Message, session_response,
@@ -61,14 +66,9 @@ async fn setup(policy: ResourcePolicy, dimensions: &[&str]) -> anyhow::Result<(F
 
 fn profile(class: ExecutionClass) -> ubs_proto::worker::v1::Hello {
     let mut worker = hello("healing", 1);
-    worker.protocol_revision = 2;
-    worker.execution_class = class.into();
-    worker.sandbox = if class == ExecutionClass::Kvm {
-        "kvm"
-    } else {
-        "podman"
+    if class == ExecutionClass::Kvm {
+        set_provider(&mut worker, ExecutionProvider::Kvm, class);
     }
-    .into();
     if let Some(hardware) = &mut worker.hardware {
         hardware.jobs = 4;
     }
@@ -435,7 +435,11 @@ async fn ordinary_failures_and_exhausted_evidence_budgets_stay_failed() -> anyho
         ("strong-budget", ExecutionClass::Container, Some(oom()), 3),
     ] {
         let mut worker = connect(&replica, class).await;
-        let id = fixture.enqueue(package).await;
+        let id = if class == ExecutionClass::Kvm {
+            fixture.jobs.enqueue_boot_ranked(package, 4, 0.0).await?
+        } else {
+            fixture.enqueue(package).await
+        };
         for attempt in 0..=requeues {
             let assignment = next(&fixture, &mut worker, id).await?;
             assert_eq!(
@@ -651,12 +655,23 @@ async fn health_pass_suspends_memory_enforcement_and_other_replicas_use_shadow()
     drop(worker);
     let mut worker = connect(&other, ExecutionClass::Container).await;
     let assignment = next(&fixture, &mut worker, id).await?;
-    assert!(
-        assignment.grant.is_none(),
+    let lease = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)?;
+    let mut conn = fixture.db().pool().acquire().await?;
+    let record = PgBuildJobs
+        .resource_grant(&mut conn, lease.job)
+        .await?
+        .expect("suspension preserves a static grant");
+    assert_eq!(
+        record.mode,
+        SizingMode::Shadow,
         "a new replica reads the shared suspension"
     );
+    assert_eq!(
+        usage(&assignment).memory_bytes,
+        record.actual.charged.memory_bytes
+    );
     assert_eq!(assignment.attempt, 2);
-    drop((worker, other, leader, replica));
+    drop((conn, worker, other, leader, replica));
     fixture.close().await;
     Ok(())
 }

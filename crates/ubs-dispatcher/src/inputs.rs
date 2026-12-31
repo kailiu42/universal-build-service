@@ -14,11 +14,9 @@ use ubs_db::source::packages::{PackageRepository, PgPackages};
 use ubs_db::source::projects::{PgProjects, ProjectRepository};
 use ubs_db::source::revisions::{PgSources, SourceRepository, TreeEntry};
 use ubs_db::storage::{PgStorageShards, ShardKind, StorageShard, StorageShardRepository};
-use ubs_model::types::{
-    Arch, ExecutionClass, FileName, Md5, PackageName, Producer, Prp, Prpa, Sha256,
-};
+use ubs_model::types::{Arch, FileName, Md5, PackageName, Producer, Prp, Prpa, Sha256};
 use ubs_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
-use ubs_proto::worker::v1::{BinaryInput, ResolveInputsResponse, SourceInput};
+use ubs_proto::worker::v1::{BinaryInput, PesignPhase, ResolveInputsResponse, SourceInput};
 use ubs_storage_client::ShardId;
 use ubs_storage_client::routes::{worker_binary_url, worker_followup_url, worker_source_url};
 use ubs_storage_client::scc::FixedInput;
@@ -55,7 +53,11 @@ fn rebuild_annotation(dep: &BuildDependency) -> Option<&str> {
 }
 
 fn tracks_rebuild_objects(info: &BuildInfo, arch: &Arch) -> bool {
-    arch.as_str() == "x86_64"
+    (arch.as_str() == "x86_64"
+        || arch.as_str() == "aarch64"
+            && repository_config(info, arch)
+                .and_then(|config| config_format(config.as_ref()))
+                .is_ok_and(|format| format == RepositoryFormat::Rpm))
         && info
             .package
             .as_ref()
@@ -89,15 +91,15 @@ fn repository_bootstrap(info: &BuildInfo, arch: &Arch) -> Result<(RepositoryForm
     let config = repository_config(info, arch)?;
     let format = config_format(config.as_ref())?;
     let declared = has_bootstrap_pin(info)
-        || (arch.as_str() == "x86_64"
-            && (info.build_dependencies.iter().any(|dep| {
-                dep.name.as_deref() == Some(BOOTSTRAP_PACKAGE) && dep.vminstall == Some(true)
-            }) || config.is_some_and(|config| {
-                config
-                    .vminstall
-                    .iter()
-                    .any(|name| name.as_slice() == BOOTSTRAP_PACKAGE.as_bytes())
-            })));
+        || info.build_dependencies.iter().any(|dep| {
+            dep.name.as_deref() == Some(BOOTSTRAP_PACKAGE) && dep.vminstall == Some(true)
+        })
+        || config.is_some_and(|config| {
+            config
+                .vminstall
+                .iter()
+                .any(|name| name.as_slice() == BOOTSTRAP_PACKAGE.as_bytes())
+        });
     Ok((format, declared))
 }
 
@@ -128,19 +130,10 @@ struct BinaryContext<'info> {
 }
 
 impl<'info> BinaryContext<'info> {
-    fn for_offer(
-        info: &'info BuildInfo,
-        require_bootstrap: bool,
-        followup: bool,
-    ) -> Result<Self, Status> {
+    fn for_offer(info: &'info BuildInfo, require_bootstrap: bool) -> Result<Self, Status> {
         let arch = capability::build_arch(info)?;
         let (format, declared) = repository_bootstrap(info, arch)?;
-        let required = if followup {
-            has_bootstrap_pin(info)
-        } else {
-            require_bootstrap || declared
-        };
-        Self::new(info, arch, format, required)
+        Self::new(info, arch, format, require_bootstrap || declared)
     }
 
     fn new(
@@ -240,9 +233,8 @@ pub(crate) async fn prepare_offer(
     buildinfo: &mut String,
     info: &mut BuildInfo,
     require_bootstrap: bool,
-    followup: bool,
 ) -> Result<(), Status> {
-    let context = BinaryContext::for_offer(info, require_bootstrap, followup)?;
+    let context = BinaryContext::for_offer(info, require_bootstrap)?;
     let fixed = fixed_inputs(g, lease, None).await?;
     let rpm = context.format == RepositoryFormat::Rpm;
     let has_offer_pin = |dep: &BuildDependency| {
@@ -282,25 +274,11 @@ pub(crate) async fn prepare_offer(
 
 pub(crate) async fn resolve(g: &Gateway, a: &Authorized) -> Result<ResolveInputsResponse, Status> {
     let info: BuildInfo = xml::from_str(&a.inputs.buildinfo).map_err(invalid_buildinfo)?;
-    let arch = capability::build_arch(&info)?;
-    let (format, declared) = repository_bootstrap(&info, arch)?;
     let followup = pesign::for_attempt(g, a.inputs.job).await?.is_some();
-    let require_bootstrap = if followup {
-        has_bootstrap_pin(&info)
-    } else if declared {
-        true
-    } else if format == RepositoryFormat::Rpm {
-        // Legacy generic RPM KVM grants predate the native boot contract.
-        false
-    } else {
-        let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
-        PgBuildJobs
-            .resource_grant(&mut conn, a.inputs.job)
-            .await
-            .map_err(unavailable)?
-            .is_some_and(|grant| grant.execution_class == ExecutionClass::Kvm)
-    };
-    let context = BinaryContext::new(&info, arch, format, require_bootstrap)?;
+    if followup {
+        a.require_pesign(g, PesignPhase::Followup)?;
+    }
+    let context = BinaryContext::for_offer(&info, a.capability.project_boot_capable())?;
     let fixed = fixed_inputs(g, a.live_lease()?, Some(&a.inputs)).await?;
     let shards = shards(g).await?;
     let sources = if followup {
@@ -402,7 +380,6 @@ async fn resolve_followup_sources(
     a: &Authorized,
     shards: &[StorageShard],
 ) -> Result<Vec<SourceInput>, Status> {
-    pesign::require_policy(g, &a.inputs)?;
     let shard = a.inputs.repo_shard_id;
     let base = external_url(shards, ShardKind::Repo, shard)?;
     let lease = a.live_lease()?;
@@ -1053,7 +1030,7 @@ mod tests {
     #[test]
     fn fixed_remote_rpm_matches_its_repository_arch_and_keeps_its_original_producer() {
         let info = buildinfo();
-        let context = BinaryContext::for_offer(&info, false, false).expect("RPM context");
+        let context = BinaryContext::for_offer(&info, false).expect("RPM context");
         let record = fixed(SHA);
         let inputs = match_fixed_binaries(&context, &[record], |name, hdrmd5, record| {
             let base = "https://origin.example/repo-shard-4/"
@@ -1084,7 +1061,7 @@ mod tests {
     #[test]
     fn fixed_inputs_reject_missing_duplicate_or_shifted_binary() {
         let info = buildinfo();
-        let context = BinaryContext::for_offer(&info, false, false).expect("RPM context");
+        let context = BinaryContext::for_offer(&info, false).expect("RPM context");
         let check = |records: &[FixedInput]| {
             match_fixed_binaries(&context, records, |_, _, _| Ok(()))
                 .expect_err("mismatched fixed inputs")
@@ -1120,7 +1097,7 @@ mod tests {
         let mut info = buildinfo();
         info.build_dependencies[0].binary =
             Some("pinned-1-2.noarch.rpm".parse().expect("pinned filename"));
-        let context = BinaryContext::for_offer(&info, false, false).expect("RPM context");
+        let context = BinaryContext::for_offer(&info, false).expect("RPM context");
         let result = match_fixed_binaries(&context, &[fixed(SHA)], |_, _, _| Ok(()));
         assert_eq!(
             result.expect_err("wrong filename for pin").code(),
@@ -1142,8 +1119,7 @@ mod tests {
                </buildinfo>"#
         ))
         .expect("queued Debian buildinfo");
-        let context =
-            BinaryContext::for_offer(&info, true, false).expect("Debian bootstrap context");
+        let context = BinaryContext::for_offer(&info, true).expect("Debian bootstrap context");
         let fixture = |sha| FixedInput {
             name: BOOTSTRAP_PACKAGE.into(),
             prpa: "Upstream/standard/x86_64".parse().expect("boot repository"),
@@ -1187,12 +1163,55 @@ mod tests {
 
         let mut outside_path = info.clone();
         outside_path.paths.clear();
-        assert!(BinaryContext::for_offer(&outside_path, true, false).is_err());
+        assert!(BinaryContext::for_offer(&outside_path, true).is_err());
 
         let mut missing_pin = info;
         missing_pin.build_dependencies[0].annotation = None;
-        let Err(error) = BinaryContext::for_offer(&missing_pin, true, false) else {
+        let Err(error) = BinaryContext::for_offer(&missing_pin, true) else {
             panic!("missing boot pin");
+        };
+        assert_eq!(error.code(), Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn native_rpm_followup_requires_exact_boot_provenance() {
+        let mut info: BuildInfo = xml::from_str(&format!(
+            r#"<buildinfo project="Local" repository="standard" arch="x86_64">
+                 <path project="Upstream" repository="standard"/>
+                 <bdep name="{BOOTSTRAP_PACKAGE}" vminstall="1" project="Upstream"
+                       repository="standard" repoarch="x86_64" arch="x86_64"
+                       version="1" release="1"
+                       package="kernel-producer" binary="kernel-obs-build-1-1.x86_64.rpm"
+                       hdrmd5="{HEADER}" annotation="{RPM_SHA256_ANNOTATION}{SHA}"/>
+               </buildinfo>"#
+        ))
+        .expect("queued RPM buildinfo");
+        let context = BinaryContext::for_offer(&info, true).expect("native RPM boot input");
+        let mut record = FixedInput {
+            name: BOOTSTRAP_PACKAGE.into(),
+            prpa: "Upstream/standard/x86_64".parse().expect("boot repository"),
+            filename: "kernel-obs-build-1-1.x86_64.rpm"
+                .parse()
+                .expect("boot filename"),
+            ..fixed(SHA)
+        };
+        assert_eq!(
+            match_fixed_binaries(&context, std::slice::from_ref(&record), |_, _, _| Ok(()))
+                .expect_err("same RPM bytes from another producer must not resolve")
+                .code(),
+            Code::FailedPrecondition
+        );
+        record.producer = "kernel-producer".parse().expect("boot producer");
+        assert_eq!(
+            match_fixed_binaries(&context, &[record], |_, _, input| {
+                Ok(input.producer.to_string())
+            })
+            .expect("resolve the exact RPM boot object"),
+            ["kernel-producer"]
+        );
+        info.build_dependencies.clear();
+        let Err(error) = BinaryContext::for_offer(&info, true) else {
+            panic!("a native follow-up must not resolve without a boot pin");
         };
         assert_eq!(error.code(), Code::FailedPrecondition);
     }
@@ -1208,7 +1227,7 @@ VMinstall: %{boot}</config>
                </buildinfo>"#,
         )
         .expect("buildinfo with a virtual provider");
-        let Err(error) = BinaryContext::for_offer(&info, false, false) else {
+        let Err(error) = BinaryContext::for_offer(&info, false) else {
             panic!("a declared bootstrap must not accept a virtual provider");
         };
         assert_eq!(error.code(), Code::FailedPrecondition);

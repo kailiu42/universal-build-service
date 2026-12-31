@@ -17,16 +17,16 @@ use ubs_db::build::jobs::{
     ReservedClaim, YoctoClaim,
 };
 use ubs_db::build::reservations::{self as stored_reservations, WorkerReservation};
-use ubs_db::build::workers::WorkerHello;
 use ubs_db::lease::Claim;
 use ubs_model::types::{
-    Arch, ExecutionClass, GrantRecord, IsolationPolicy, JobId, ResourceGrant, ResourceVector,
-    SizingMode, WaitReason,
+    Arch, ExecutionFeature, GrantRecord, JobId, ResourceGrant, ResourceVector, SizingMode,
+    WaitReason,
 };
+use ubs_proto::execution::Selection as ExecutionSelection;
 use ubs_sizing::packing::{self, Candidate, Selection, Window};
 use ubs_sizing::{RetryDimensions, SizingParams};
 
-use crate::matching::JobLane;
+use crate::matching::{JobLane, SessionProfile};
 use crate::{Gateway, lease, matching, pesign, reservations, sizing};
 
 const DB_BACKOFF_BASE_MS: u64 = 1_000;
@@ -41,6 +41,7 @@ enum MatchSkip {
     NoResourceCredit,
     SessionRejected,
     Policy(WaitReason),
+    UnfrozenBootstrap,
     RetryFloorCapacity,
     FixedSpecCapacity,
     RetryFloorGrant,
@@ -52,7 +53,7 @@ enum MatchSkip {
 
 impl MatchSkip {
     // Counts decisions made by this process, not unique jobs or persistent wait classifications.
-    fn record(self) {
+    fn record(&self) {
         macro_rules! count {
             ($reason:literal) => {
                 metrics::counter!("ubs_dispatcher_match_skips_total", "reason" => $reason)
@@ -67,6 +68,7 @@ impl MatchSkip {
             Self::Policy(WaitReason::NoWorker) => count!("no_worker"),
             Self::Policy(WaitReason::Capacity) => count!("capacity"),
             Self::Policy(WaitReason::Combined) => count!("combined"),
+            Self::UnfrozenBootstrap => count!("unfrozen_bootstrap"),
             Self::RetryFloorCapacity => count!("retry_floor_capacity"),
             Self::FixedSpecCapacity => count!("fixed_spec_capacity"),
             Self::RetryFloorGrant => count!("retry_floor_grant"),
@@ -79,12 +81,23 @@ impl MatchSkip {
     }
 }
 
+impl From<matching::RouteError> for MatchSkip {
+    fn from(error: matching::RouteError) -> Self {
+        match error {
+            matching::RouteError::UnfrozenBootstrap => Self::UnfrozenBootstrap,
+            _ => Self::Policy(error.wait_reason()),
+        }
+    }
+}
+
 type Lanes = HashMap<(Arch, JobLane), Weak<Lane>>;
+type LiveProfiles = Arc<Mutex<HashMap<String, (i64, Weak<SessionProfile>)>>>;
 
 /// Routes claims to the local coordinator for their build architecture and job kind.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Coordinator {
     lanes: Arc<Mutex<Lanes>>,
+    profiles: LiveProfiles,
     #[cfg(feature = "testing")]
     suppress_cancel_hints: Arc<AtomicBool>,
     #[cfg(feature = "testing")]
@@ -96,7 +109,8 @@ struct Lane(mpsc::UnboundedSender<Request>);
 
 struct Request {
     gateway: Gateway,
-    profile: Arc<WorkerHello>,
+    profile: Arc<SessionProfile>,
+    worker_generation: i64,
     selector: Arc<BuildJobSelector>,
     cursor: MatchCursor,
     idle_since: Instant,
@@ -117,7 +131,7 @@ pub(crate) enum ClaimResult {
 }
 
 pub(crate) enum Scan {
-    Assigned(Offer, Admission),
+    Assigned(Box<Offer>, Admission),
     Empty,
     /// Rows are scheduled, but may be locked or ineligible for this worker.
     CandidatesRemain,
@@ -126,17 +140,21 @@ pub(crate) enum Scan {
 pub(crate) enum Offer {
     Package {
         claim: Claim<BuildAssignment>,
-        arch: Arch,
-        requires_kvm: bool,
+        selection: ExecutionSelection,
+        grant: ResourceGrant,
     },
-    Yocto(Claim<YoctoClaim>),
+    Yocto {
+        claim: Claim<YoctoClaim>,
+        selection: ExecutionSelection,
+        grant: ResourceGrant,
+    },
 }
 
 impl Offer {
     pub(crate) fn lease(&self) -> JobLease {
         match self {
             Self::Package { claim, .. } => claim.item.lease,
-            Self::Yocto(claim) => claim.item.lease,
+            Self::Yocto { claim, .. } => claim.item.lease,
         }
     }
 }
@@ -156,11 +174,22 @@ impl Admission {
             Self::Granted(grant) => Some(grant.charged),
         }
     }
+}
 
-    pub(crate) fn grant(self) -> Option<ResourceGrant> {
-        match self {
-            Self::Granted(grant) => Some(grant),
-            Self::Slot | Self::StaticFallback(_) => None,
+pub(crate) struct ProfileRegistration {
+    profiles: LiveProfiles,
+    worker_id: String,
+    generation: i64,
+}
+
+impl Drop for ProfileRegistration {
+    fn drop(&mut self) {
+        let mut profiles = self.profiles.lock().expect("live profiles poisoned");
+        if profiles
+            .get(&self.worker_id)
+            .is_some_and(|(generation, _)| *generation == self.generation)
+        {
+            profiles.remove(&self.worker_id);
         }
     }
 }
@@ -171,6 +200,39 @@ struct Answer {
 }
 
 impl Coordinator {
+    pub(crate) fn register_profile(
+        &self,
+        profile: &Arc<SessionProfile>,
+        generation: i64,
+    ) -> ProfileRegistration {
+        let worker_id = profile.worker_id.clone();
+        let mut profiles = self.profiles.lock().expect("live profiles poisoned");
+        if profiles
+            .get(&worker_id)
+            .is_none_or(|(current, _)| *current < generation)
+        {
+            profiles.insert(worker_id.clone(), (generation, Arc::downgrade(profile)));
+        }
+        ProfileRegistration {
+            profiles: Arc::clone(&self.profiles),
+            worker_id,
+            generation,
+        }
+    }
+
+    pub(crate) fn live_profiles(&self) -> HashMap<String, (i64, Arc<SessionProfile>)> {
+        self.profiles
+            .lock()
+            .expect("live profiles poisoned")
+            .iter()
+            .filter_map(|(id, (generation, profile))| {
+                profile
+                    .upgrade()
+                    .map(|profile| (id.clone(), (*generation, profile)))
+            })
+            .collect()
+    }
+
     fn lane(&self, gateway: &Gateway, arch: &Arch, kind: JobLane) -> Arc<Lane> {
         let mut lanes = self
             .lanes
@@ -257,7 +319,13 @@ async fn run_lane(
             if request.reply.is_closed() {
                 continue;
             }
-            let capable = kind == JobLane::Package && pesign::capable(&request.profile);
+            let capable = kind == JobLane::Package
+                && request
+                    .profile
+                    .execution
+                    .offers()
+                    .iter()
+                    .any(|offer| offer.features.contains(&ExecutionFeature::PesignFollowup));
             let skipped = if request.withdrawn.is_cancelled() {
                 Some(ClaimResult::Skipped)
             } else if deferred {
@@ -280,11 +348,7 @@ async fn run_lane(
 
             let settings = &request.gateway.0.settings;
             let sizing = &request.gateway.0.sizing;
-            let mode = sizing.mode(
-                &settings.sizing,
-                &request.profile.pool,
-                request.profile.protocol_revision,
-            );
+            let mode = sizing.mode(&settings.sizing, &request.profile.pool);
             if mode == SizingMode::Enforce && !lease::has_resource_credit(request.free) {
                 MatchSkip::NoResourceCredit.record();
                 let _ = request.reply.send(Answer {
@@ -304,7 +368,9 @@ async fn run_lane(
                 dimensions: sizing::dimensions(&settings.sizing, &request.profile.pool),
             };
             let cursor = &mut request.cursor;
-            let queue = if capable { &followup_queue } else { &queue };
+            let queue = if capable { &followup_queue } else { &queue }
+                .clone()
+                .with_worker_registration(request.worker_generation);
             // Pause and cutoff only prevent starting a scan. Cancelling a running
             // scan could lose a claim whose transaction has already committed.
             let completed = tokio::select! {
@@ -315,13 +381,13 @@ async fn run_lane(
                     #[cfg(feature = "testing")]
                     test_hooks.record_scan();
                     let claim = match kind {
-                        JobLane::Package => claim_package(queue, &round, cursor).await?,
-                        JobLane::Yocto => claim_yocto(queue, &round, cursor).await?,
+                        JobLane::Package => claim_package(&queue, &round, cursor).await?,
+                        JobLane::Yocto => claim_yocto(&queue, &round, cursor).await?,
                     };
                     if let Some((claim, admission)) = claim {
                         #[cfg(feature = "testing")]
                         test_hooks.after_claim().await;
-                        return Ok(Scan::Assigned(claim, admission));
+                        return Ok(Scan::Assigned(Box::new(claim), admission));
                     }
                     // A worker-specific miss or SKIP LOCKED does not
                     // establish that the next worker will find nothing.
@@ -341,7 +407,7 @@ async fn run_lane(
                 } => result,
             };
             // Avoid making each waiting session incur the same pool timeout.
-            deferred = completed.is_err();
+            deferred = completed.is_err() && !matches!(completed, Err(BuildError::Fenced));
             // If the session disappeared after commit, the reaper owns recovery.
             let _ = request.reply.send(Answer {
                 cursor: request.cursor,
@@ -354,10 +420,11 @@ async fn run_lane(
 }
 
 type Assignment = (Offer, Admission);
+type Quote = (GrantRecord, Option<u64>, ExecutionSelection);
 
 struct Round<'a> {
     gateway: &'a Gateway,
-    profile: &'a WorkerHello,
+    profile: &'a SessionProfile,
     selector: &'a BuildJobSelector,
     rejections: &'a Mutex<Rejections>,
     kind: JobLane,
@@ -367,70 +434,90 @@ struct Round<'a> {
 }
 
 impl Round<'_> {
-    fn supports_format<P>(&self, candidate: &PricedCandidate<P>, arch: &Arch) -> bool {
-        self.kind != JobLane::Package
-            || candidate.pesign_followup
-            || matching::supports_package_candidate(
-                candidate.recipe_type.as_deref(),
-                arch,
-                &candidate.policy,
-                self.profile,
-            )
+    fn quote_package(
+        &self,
+        candidate: &PricedCandidate,
+        arch: &Arch,
+        snapshot: &sizing::PageSnapshot<'_>,
+    ) -> Result<Quote, MatchSkip> {
+        if !matching::supports_package_candidate(
+            candidate.recipe_type.as_deref(),
+            arch,
+            self.profile,
+        ) {
+            return Err(MatchSkip::Policy(WaitReason::Capabilities));
+        }
+        let info = candidate
+            .buildinfo
+            .as_ref()
+            .ok_or(MatchSkip::UnfrozenBootstrap)?;
+        let requires_pesign =
+            pesign::required_for_info(self.gateway, info, candidate.pesign_followup)
+                .ok_or(MatchSkip::Policy(WaitReason::Capabilities))?;
+        let (mut record, duration_ms) = self.quote(candidate, arch, snapshot)?;
+        let max_disk = self
+            .gateway
+            .0
+            .sizing
+            .max_disk(self.profile, &candidate.policy, self.mode);
+        let selection = matching::PackageRoute::from_info(info, arch).admit_priced(
+            arch,
+            &candidate.policy,
+            self.profile,
+            &mut record.actual.charged,
+            max_disk,
+            requires_pesign,
+        )?;
+        self.check_floor(candidate, record.actual.charged)?;
+        Ok((record, duration_ms, selection))
     }
 
     fn quote<P>(
         &self,
         candidate: &PricedCandidate<P>,
+        arch: &Arch,
         snapshot: &sizing::PageSnapshot<'_>,
-    ) -> Option<(GrantRecord, Option<u64>)> {
-        if !self.supports_format(candidate, &self.selector.arch) {
-            MatchSkip::Policy(WaitReason::Capabilities).record();
-            return None;
-        }
-        self.quote_supported(candidate, snapshot)
-    }
-
-    fn quote_supported<P>(
-        &self,
-        candidate: &PricedCandidate<P>,
-        snapshot: &sizing::PageSnapshot<'_>,
-    ) -> Option<(GrantRecord, Option<u64>)> {
+    ) -> Result<(GrantRecord, Option<u64>), MatchSkip> {
         if self
             .rejections
             .lock()
             .expect("rejections poisoned")
             .contains(candidate.id)
         {
-            MatchSkip::SessionRejected.record();
-            return None;
+            return Err(MatchSkip::SessionRejected);
         }
-        if let Err(reason) = self.kind.admit(&candidate.policy, self.profile) {
-            MatchSkip::Policy(reason).record();
-            return None;
-        }
+        self.kind.admit(arch, &candidate.policy, self.profile)?;
         let floor = candidate
             .resource_floor
             .filter(|_| self.mode == SizingMode::Enforce)
             .map(|floor| matching::retry_floor(&candidate.policy, floor));
         if floor.is_some_and(|floor| !matching::has_retry_capacity(self.profile, floor)) {
-            MatchSkip::RetryFloorCapacity.record();
-            return None;
+            return Err(MatchSkip::RetryFloorCapacity);
         }
-        let Some(quote) = self.gateway.0.sizing.quote(
-            candidate,
-            self.profile,
-            self.mode,
-            self.dimensions,
-            snapshot,
-        ) else {
-            MatchSkip::FixedSpecCapacity.record();
-            return None;
-        };
-        if floor.is_some_and(|floor| !lease::fits(floor, quote.0.actual.charged)) {
-            MatchSkip::RetryFloorGrant.record();
-            return None;
+        self.gateway
+            .0
+            .sizing
+            .quote(
+                candidate,
+                self.profile,
+                self.mode,
+                self.dimensions,
+                snapshot,
+            )
+            .ok_or(MatchSkip::FixedSpecCapacity)
+    }
+
+    fn check_floor<P>(
+        &self,
+        candidate: &PricedCandidate<P>,
+        charged: ResourceVector,
+    ) -> Result<(), MatchSkip> {
+        if candidate.resource_floor.is_some_and(|floor| {
+            !lease::fits(matching::retry_floor(&candidate.policy, floor), charged)
+        }) {
+            return Err(MatchSkip::RetryFloorGrant);
         }
-        Some(quote)
+        Ok(())
     }
 
     fn fits_now(&self, record: &GrantRecord) -> bool {
@@ -454,7 +541,13 @@ impl Round<'_> {
         &self,
         queue: &PgBuildJobQueue,
         hold: &WorkerReservation,
-    ) -> Result<(ReservedClaim, Admission, bool), BuildError> {
+    ) -> Result<
+        (
+            ReservedClaim,
+            Option<(ExecutionSelection, ResourceGrant, Admission)>,
+        ),
+        BuildError,
+    > {
         let worker = &self.profile.worker_id;
         // The worker's hold takes precedence even if it belongs to a different
         // architecture than the current lane, including before native backfill.
@@ -464,13 +557,8 @@ impl Round<'_> {
             session_id: self.selector.session_id.clone(),
             worker_incarnation: self.selector.worker_incarnation.clone(),
         };
-        let snapshot = self.gateway.0.sizing.snapshot(
-            self.mode,
-            &selector.arch,
-            self.profile.protocol_revision,
-        );
-        let mut admission = Admission::Slot;
-        let mut requires_kvm = false;
+        let snapshot = self.gateway.0.sizing.snapshot(self.mode, &selector.arch);
+        let mut admitted = None;
         let mut format_mismatch = false;
         let claim = queue
             .claim_reserved(
@@ -478,29 +566,29 @@ impl Round<'_> {
                 self.gateway.0.settings.lease_duration.as_std(),
                 worker,
                 |_, candidate| {
-                    if !candidate.pesign_followup
-                        && candidate.policy.isolation_policy == IsolationPolicy::Kvm
-                        && matching::execution_class(self.profile) != ExecutionClass::Kvm
-                    {
-                        format_mismatch = true;
-                        MatchSkip::Policy(WaitReason::Isolation).record();
-                        return None;
-                    }
-                    if !self.supports_format(candidate, &selector.arch) {
-                        format_mismatch = true;
-                        MatchSkip::Policy(WaitReason::Capabilities).record();
-                        return None;
-                    }
                     let snapshot = snapshot.for_page(
                         std::slice::from_ref(candidate),
                         &self.gateway.0.sizing.params,
                     );
-                    let (record, _) = self.quote_supported(candidate, &snapshot)?;
+                    let (record, _, selection) = self
+                        .quote_package(candidate, &selector.arch, &snapshot)
+                        .inspect_err(|reason| {
+                            format_mismatch = matches!(
+                                reason,
+                                MatchSkip::UnfrozenBootstrap
+                                    | MatchSkip::Policy(
+                                        WaitReason::Isolation
+                                            | WaitReason::WorkerPool
+                                            | WaitReason::Capabilities
+                                    )
+                            );
+                        })
+                        .inspect_err(MatchSkip::record)
+                        .ok()?;
                     if !self.fits_now(&record) {
                         return None;
                     }
-                    admission = self.admission(&record);
-                    requires_kvm = candidate.policy.isolation_policy == IsolationPolicy::Kvm;
+                    admitted = Some((selection, record.actual, self.admission(&record)));
                     Some(record)
                 },
             )
@@ -513,10 +601,10 @@ impl Round<'_> {
             tx.commit().await?;
             if released {
                 reservations::record(&hold.pool, "released");
-                return Ok((ReservedClaim::None, admission, false));
+                return Ok((ReservedClaim::None, None));
             }
         }
-        Ok((claim, admission, requires_kvm))
+        Ok((claim, admitted))
     }
 }
 
@@ -531,11 +619,7 @@ async fn claim_package(
     } else {
         None
     };
-    let snapshot = sizing.snapshot(
-        round.mode,
-        &round.selector.arch,
-        round.profile.protocol_revision,
-    );
+    let snapshot = sizing.snapshot(round.mode, &round.selector.arch);
     let mut allow_create = true;
     let mut packer = Packer::default();
     loop {
@@ -549,18 +633,19 @@ async fn claim_package(
             .iter()
             .find(|hold| hold.worker_id == round.profile.worker_id)
         {
-            let (reserved, admission, requires_kvm) = round.reserved(queue, hold).await?;
+            let (reserved, admitted) = round.reserved(queue, hold).await?;
             match reserved {
                 ReservedClaim::None => None,
                 ReservedClaim::Held(hold) => Some(hold),
                 ReservedClaim::Claimed(claim) => {
+                    let (selection, grant, admission) = admitted.ok_or(BuildError::InvalidInput)?;
                     reservations::record(&round.profile.pool, "dispatched");
                     *cursor = MatchCursor::default();
                     return Ok(Some((
                         Offer::Package {
                             claim,
-                            arch: hold.arch.clone(),
-                            requires_kvm,
+                            selection,
+                            grant,
                         },
                         admission,
                     )));
@@ -586,8 +671,7 @@ async fn claim_package(
             return Ok(None);
         }
         let mut requested = None;
-        let mut admission = Admission::Slot;
-        let mut requires_kvm = false;
+        let mut admitted = None;
         let claim = queue
             .claim_priced(
                 round.selector,
@@ -601,21 +685,21 @@ async fn claim_package(
                     let snapshot = snapshot.for_page(page, &sizing.params);
                     let Some(capacity) = capacity else {
                         return page.iter().find_map(|candidate| {
-                            let (record, _) = round.quote(candidate, &snapshot)?;
+                            let (record, _, selection) = round
+                                .quote_package(candidate, &round.selector.arch, &snapshot)
+                                .inspect_err(MatchSkip::record)
+                                .ok()?;
                             if !round.fits_now(&record) {
                                 return None;
                             }
-                            admission = round.admission(&record);
-                            requires_kvm =
-                                candidate.policy.isolation_policy == IsolationPolicy::Kvm;
+                            admitted = Some((selection, record.actual, round.admission(&record)));
                             Some((candidate.id, record))
                         });
                     };
                     match packer.choose(page, round, &snapshot, capacity, &mut window) {
                         Selection::Dispatch(index) => {
-                            let (id, record, kvm) = packer.records.swap_remove(index);
-                            admission = round.admission(&record);
-                            requires_kvm = kvm;
+                            let (id, record, selection) = packer.records.swap_remove(index);
+                            admitted = Some((selection, record.actual, round.admission(&record)));
                             Some((id, record))
                         }
                         Selection::Reserve(index) => {
@@ -629,14 +713,15 @@ async fn claim_package(
             )
             .await?;
         if let Some(claim) = claim {
+            let (selection, grant, admission) = admitted.ok_or(BuildError::InvalidInput)?;
             if let Some(hold) = holds.iter().find(|hold| hold.job_id.get() == claim.id) {
                 reservations::record(&hold.pool, "dispatched");
             }
             return Ok(Some((
                 Offer::Package {
                     claim,
-                    arch: round.selector.arch.clone(),
-                    requires_kvm,
+                    selection,
+                    grant,
                 },
                 admission,
             )));
@@ -666,11 +751,7 @@ async fn claim_yocto(
     cursor: &mut MatchCursor,
 ) -> Result<Option<Assignment>, BuildError> {
     let sizing = &round.gateway.0.sizing;
-    let snapshot = sizing.snapshot(
-        round.mode,
-        &round.selector.arch,
-        round.profile.protocol_revision,
-    );
+    let snapshot = sizing.snapshot(round.mode, &round.selector.arch);
     let mut selected = None;
     let claim = queue
         .claim_yocto_priced(
@@ -683,11 +764,32 @@ async fn claim_yocto(
                 let snapshot =
                     snapshot.for_candidates(page.iter().map(|row| &row.candidate), &sizing.params);
                 page.iter().find_map(|row| {
-                    let (record, _) = round.quote(&row.candidate, &snapshot)?;
+                    let candidate = &row.candidate;
+                    let arch = &round.selector.arch;
+                    let (mut record, _) = round
+                        .quote(candidate, arch, &snapshot)
+                        .inspect_err(MatchSkip::record)
+                        .ok()?;
+                    let max_disk = sizing.max_disk(round.profile, &candidate.policy, round.mode);
+                    let selection = matching::admit_yocto_spec(
+                        &row.task_spec,
+                        arch,
+                        &candidate.policy,
+                        round.profile,
+                        &mut record.actual.charged,
+                        max_disk,
+                    )
+                    .map_err(MatchSkip::from)
+                    .inspect_err(MatchSkip::record)
+                    .ok()?;
+                    round
+                        .check_floor(candidate, record.actual.charged)
+                        .inspect_err(MatchSkip::record)
+                        .ok()?;
                     if !round.fits_now(&record) {
                         return None;
                     }
-                    selected = Some(round.admission(&record));
+                    selected = Some((selection, record.actual, round.admission(&record)));
                     Some((row.candidate.id, record))
                 })
             },
@@ -695,13 +797,22 @@ async fn claim_yocto(
         .await?;
     Ok(claim
         .zip(selected)
-        .map(|(claim, admission)| (Offer::Yocto(claim), admission)))
+        .map(|(claim, (selection, grant, admission))| {
+            (
+                Offer::Yocto {
+                    claim,
+                    selection,
+                    grant,
+                },
+                admission,
+            )
+        }))
 }
 
 #[derive(Default)]
 struct Packer {
     candidates: Vec<Candidate>,
-    records: Vec<(JobId, GrantRecord, bool)>,
+    records: Vec<(JobId, GrantRecord, ExecutionSelection)>,
 }
 
 impl Packer {
@@ -720,7 +831,10 @@ impl Packer {
             self.candidates.clear();
             self.records.clear();
             for candidate in tier {
-                let Some((record, duration_ms)) = round.quote(candidate, snapshot) else {
+                let Ok((record, duration_ms, selection)) = round
+                    .quote_package(candidate, &round.selector.arch, snapshot)
+                    .inspect_err(MatchSkip::record)
+                else {
                     continue;
                 };
                 if !lease::fits(record.actual.charged, capacity) {
@@ -734,11 +848,7 @@ impl Packer {
                     demand: record.actual.charged,
                     duration_ms,
                 });
-                self.records.push((
-                    candidate.id,
-                    record,
-                    candidate.policy.isolation_policy == IsolationPolicy::Kvm,
-                ));
+                self.records.push((candidate.id, record, selection));
             }
             match select_packed(
                 &self.candidates,
@@ -837,7 +947,8 @@ impl DbBackoff {
 
 /// A session can have at most one claim in flight, even with several eligible architectures.
 pub(crate) struct SessionClaims {
-    profile: Arc<WorkerHello>,
+    profile: Arc<SessionProfile>,
+    worker_generation: i64,
     rejections: Arc<Mutex<Rejections>>,
     slots: Vec<Slot>,
     order: ArchOrder,
@@ -853,34 +964,43 @@ pub(crate) struct SessionClaims {
 impl SessionClaims {
     pub(crate) fn new(
         gateway: &Gateway,
-        profile: Arc<WorkerHello>,
+        profile: Arc<SessionProfile>,
         session: &str,
+        worker_generation: i64,
         worker_incarnation: Option<String>,
         claim_until: Instant,
     ) -> Self {
         let now = Instant::now();
-        let kind = JobLane::for_worker(&profile);
-        let slots = profile
-            .build_arches
-            .iter()
-            .map(|arch| Slot {
-                lane: gateway.0.claims.lane(gateway, arch, kind),
-                selector: Arc::new(BuildJobSelector {
-                    arch: arch.clone(),
-                    host_arch: profile.host_arch.clone(),
-                    session_id: session.to_owned(),
-                    worker_incarnation: worker_incarnation.clone(),
-                }),
-                cursor: MatchCursor::default(),
-                idle_since: now,
-            })
-            .collect();
-        let order = ArchOrder::new(
-            profile.build_arches.len(),
-            profile.build_arches.first() == Some(&profile.host_arch),
-        );
+        let mut slots = Vec::new();
+        let mut lanes = [false; JobLane::ALL.len()];
+        for arch in &profile.build_arches {
+            for (index, kind) in JobLane::ALL.into_iter().enumerate() {
+                if kind.supports(arch, &profile) {
+                    lanes[index] = true;
+                    slots.push(Slot {
+                        lane: gateway.0.claims.lane(gateway, arch, kind),
+                        selector: Arc::new(BuildJobSelector {
+                            arch: arch.clone(),
+                            host_arch: profile.host_arch.clone(),
+                            session_id: session.to_owned(),
+                            worker_incarnation: worker_incarnation.clone(),
+                        }),
+                        cursor: MatchCursor::default(),
+                        idle_since: now,
+                    });
+                }
+            }
+        }
+        // A single-lane worker keeps native preference. A mixed worker rotates
+        // all slots so a busy native package lane cannot starve Yocto (or vice versa).
+        let native = !lanes.into_iter().all(|lane| lane)
+            && slots
+                .first()
+                .is_some_and(|slot| slot.selector.arch == profile.host_arch);
+        let order = ArchOrder::new(slots.len(), native);
         Self {
             profile,
+            worker_generation,
             rejections: Arc::default(),
             slots,
             order,
@@ -901,7 +1021,7 @@ impl SessionClaims {
     }
 
     pub(crate) fn supports(&self, arch: &Arch) -> bool {
-        self.profile.build_arches.contains(arch)
+        self.slots.iter().any(|slot| &slot.selector.arch == arch)
     }
 
     pub(crate) fn reject(&mut self, job: JobId, until_ready: bool) {
@@ -1027,6 +1147,7 @@ impl SessionClaims {
         let request = Request {
             gateway: gateway.clone(),
             profile: self.profile.clone(),
+            worker_generation: self.worker_generation,
             selector: slot.selector.clone(),
             cursor: std::mem::take(&mut slot.cursor),
             idle_since: slot.idle_since,

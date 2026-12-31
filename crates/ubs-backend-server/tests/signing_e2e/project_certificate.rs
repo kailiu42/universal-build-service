@@ -16,6 +16,7 @@ use ubs_dispatcher::testing::{
     rpc_request, settings,
 };
 use ubs_dispatcher::{Clock, ManualClock};
+use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::worker::v1::{
     AssignJob, ProjectCertificateGetRequest, Ready, session_request::Message as WorkerMessage,
     session_response::Message as Reply,
@@ -157,9 +158,10 @@ async fn assign(dispatcher: &Loopback) -> Result<(FakeWorker, AssignJob)> {
         hello("certificate-worker", 1),
     )
     .await?;
-    if !matches!(worker.recv().await?, Some(Reply::Welcome(_))) {
-        bail!("expected the gateway to welcome the worker");
-    }
+    let Some(Reply::Welcome(welcome)) = worker.recv().await? else {
+        bail!("expected the gateway to welcome the rev4 worker");
+    };
+    assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
     worker
         .send(WorkerMessage::Ready(Ready {
             free_slots: 1,
