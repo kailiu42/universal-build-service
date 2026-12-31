@@ -1310,9 +1310,14 @@ and the local RPM consumer directives. Leap retains its
 
 The helper reads binary metadata from the two upstream OBS build
 repositories and resolves the VM-free bootstrap recipe, the five Leap
-recipes and the SLFO C++ toolchain in repository path order. It verifies
-the selected RPM signatures and rechecks the offline closure, with only
-the not-yet-built boot RPM omitted from the offline Leap solve. `base.lock`
+recipes and the SLFO C++ toolchain in repository path order. The
+generated bootstrap and Leap configs select installable providers for
+the native RPM build root; OBS dependency ignores alone cannot satisfy
+an RPM transaction. The helper verifies the selected RPM signatures,
+rechecks each closure from the downloaded RPM headers, and runs a
+dependency-checked `rpm --test` in an empty root with no scriptlets.
+Only the not-yet-built boot RPM is omitted from the offline Leap solve.
+`base.lock`
 records each RPM's owning project, download path and SHA-256; it must
 not contain the stock `kernel-obs-build` from either upstream layer.
 The source lock still uses signed Leap OSS metadata and RPMs. The

@@ -6,7 +6,7 @@ use Build::Rpmmd;
 use Digest::SHA;
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
-use JSON::PP qw(decode_json);
+use JSON::XS qw(decode_json);
 
 my ($out, $boot_spec) = @ARGV;
 my $cdn = 'https://downloadcontentcdn.opensuse.org';
@@ -322,6 +322,12 @@ for my $target (@targets) {
         keys(%$only) == keys(%$all) && !grep { ($only->{$_} // '') ne $all->{$_} } keys %$all
             or die "Build dependency result for $case differs against the locked repository\n";
         print STDERR "$target->{name} $case: verified locked closure\n";
+        # Match the worker's dependency check before any scriptlets run.
+        my $root = tempdir(DIR => $work);
+        run('rpm', '--noplugins', '--root', $root, '--initdb');
+        run('rpm', '--noplugins', '--root', $root, qw(--test --noscripts --notriggers
+            --install --nosignature --), map { "$work/$_" } sort values %$only);
+        print STDERR "$target->{name} $case: verified empty-root RPM transaction\n";
     }
 }
 

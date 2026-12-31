@@ -498,7 +498,16 @@ boot_ready() {
             if (target) repo = code($0)
         }
         /^\/result>/ { target = 0 }
-        target && /^status[[:space:]]/ && index($0, " package=\"" package "\"") { build = code($0) }
+        /^\/status>/ { selected = 0 }
+        target && /^status[[:space:]]/ {
+            selected = index($0, " package=\"" package "\"")
+            if (selected) build = code($0)
+        }
+        target && selected && build == "broken" && /^details>no recipe file$/ {
+            # The last scheduler snapshot may still describe the empty
+            # package that existed before commitfilelist, even on a retry.
+            build = "awaiting-recipe"
+        }
         END { print repo, build }
     ' "$response")
     waiting="$bootstrap/$boot_package build=$package_code repository=$repository_code"

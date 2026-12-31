@@ -273,6 +273,14 @@ fn raw_staging_layers_keep_the_bootstrap_and_project_precedence() {
                 assert!(config.vminstall.is_empty(), "{label}: VM-free build root");
             }
             assert_eq!(
+                config
+                    .required
+                    .iter()
+                    .any(|name| name.as_slice() == b"polkit"),
+                matches!(project, BOOTSTRAP | LEAP | HOME),
+                "{label}: native RPM transactions require the real polkit provider"
+            );
+            assert_eq!(
                 config.release_templates.as_deref(),
                 Some(release.as_slice()),
                 "{label}: the nearest release directive must win"
@@ -343,6 +351,12 @@ fn raw_staging_layers_select_the_locked_shell_and_slfo_build_compiler() {
           P:gcc-build-PIE.x86_64-0/0/0: gcc-build-PIE gcc-PIE\n\
           P:libstdc++-devel.x86_64-0/0/0: libstdc++-devel\n\
           P:libstdc++-build-devel.x86_64-0/0/0: libstdc++-build-devel libstdc++-devel\n\
+          P:ALP-dummy-release.noarch-0/0/0: ALP-dummy-release distribution-release\n\
+          P:dbus-1.x86_64-0/0/0: dbus-1\n\
+          P:info.x86_64-0/0/0: info\n\
+          P:polkit.x86_64-0/0/0: polkit\n\
+          P:gettext-runtime.x86_64-0/0/0: gettext-runtime gettext-runtime(x86-64)\n\
+          P:gettext-tools.x86_64-0/0/0: gettext-tools gettext-tools(x86-64)\n\
           P:rpm-build.x86_64-0/0/0: rpm-build\n",
         IntrepoOptions::default(),
     );
@@ -354,17 +368,32 @@ fn raw_staging_layers_select_the_locked_shell_and_slfo_build_compiler() {
     assert_eq!(
         expanded.packages,
         [
+            "ALP-dummy-release",
             "bash-sh",
             "cpp-build",
+            "dbus-1",
             "gcc-build",
             "gcc-build-PIE",
+            "gettext-runtime",
+            "gettext-tools",
+            "info",
             "libstdc++-build-devel",
+            "polkit",
             "rpm-build",
         ]
         .map(BString::from)
     );
     let locked = locked_owners();
-    for name in ["bash-sh", "rpm-build"] {
+    for name in [
+        "ALP-dummy-release",
+        "bash-sh",
+        "dbus-1",
+        "gettext-runtime",
+        "gettext-tools",
+        "info",
+        "polkit",
+        "rpm-build",
+    ] {
         assert!(
             locked.contains_key(name.as_bytes()),
             "{name} is absent from base.lock"
