@@ -16,7 +16,6 @@ def main():
     lab = Path(os.environ["UBS_QA_CHECK_LAB"])
     fixtures = Path(__file__).resolve().parent
     env = os.environ.copy()
-    env.setdefault("UBS_QA_CONTRACT_PRE_MIGRATION", str(lab / "contract-before.json"))
     env["UBS_QA_CONTRACT_BROWSER_CONFIG"] = str(lab / "browser-config.json")
     os.umask(0o077)
     with TemporaryDirectory(prefix="contract-", dir=lab) as private:
@@ -29,7 +28,7 @@ def main():
             )
         env["UBS_QA_CONTRACT_BROWSER"] = str(browser)
         subprocess.run(
-            [sys.executable, fixtures / "contract/collect.py", "contract", run],
+            [sys.executable, fixtures / "contract/collect.py", run],
             env=env,
             check=True,
         )

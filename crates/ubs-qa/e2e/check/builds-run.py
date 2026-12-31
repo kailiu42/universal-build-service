@@ -222,7 +222,7 @@ class CellRun:
         id = f"local-{uuid.uuid4()}"
         prepare = self.target_call("prepare-local", id=id)
         command = [
-            prepare["osc"], *prepare.get("global_args", []), "build",
+            prepare["ubsc"], *prepare.get("global_args", []), "build",
             "--backend", self.cell["backend"], "--clean", *flags,
             self.target["repository"], self.cell["arch"], RECIPE[self.cell["format"]],
         ]

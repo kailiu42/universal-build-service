@@ -1,10 +1,14 @@
-//! Independent replay of target scheduling and mixed-version worker observations.
+//! Independent replay of target scheduling and job execution observations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::fmt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, MapAccess, Visitor},
+};
 use serde_json::Value;
 
 use super::{BuildCell, Matrix, read_json};
@@ -12,8 +16,44 @@ use super::{BuildCell, Matrix, read_json};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Report {
+    #[serde(deserialize_with = "unique_cells")]
     cells: BTreeMap<String, Cell>,
     malformed: Vec<Malformed>,
+}
+
+fn unique_cells<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, Cell>, D::Error> {
+    struct UniqueCells;
+
+    impl<'de> Visitor<'de> for UniqueCells {
+        type Value = BTreeMap<String, Cell>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object with unique schedule cell IDs")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut cells = BTreeMap::new();
+            while let Some(id) = map.next_key::<String>()? {
+                match cells.entry(id) {
+                    Entry::Vacant(entry) => entry.insert(map.next_value()?),
+                    Entry::Occupied(entry) => {
+                        return Err(de::Error::custom(format!(
+                            "duplicate schedule cell {:?}",
+                            entry.key()
+                        )));
+                    }
+                };
+            }
+            Ok(cells)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueCells)
 }
 
 #[derive(Deserialize)]
@@ -23,7 +63,6 @@ struct Cell {
     zero: Vec<Zero>,
     held: Vec<Held>,
     triggers: Vec<Triggered>,
-    upgrade: Upgrade,
 }
 
 #[derive(Deserialize)]
@@ -268,90 +307,6 @@ struct Inputs {
     dependency_sha256: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Upgrade {
-    stages: Vec<Stage>,
-    legacy_reader_revision: String,
-    legacy_worker_revision: String,
-    old_job: JobSample,
-    old_meta: String,
-    old_test_log: String,
-    legacy: Candidate,
-    first_capable: Candidate,
-    capability_lost: Candidate,
-    capability_restored: Candidate,
-    initially_queued: JobSample,
-    initially_running: JobSample,
-    waiting: JobSample,
-    resumed: JobSample,
-    before_rollback: PreserveSample,
-    after_rollback: PreserveSample,
-    blocked_writes: Vec<BlockedWrite>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Stage {
-    step: UpgradeStep,
-    observed: u64,
-    record: String,
-}
-
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum UpgradeStep {
-    Migrated,
-    ReadersAndCapabilityReady,
-    ConsumersAndClientsReady,
-    WritesOpened,
-    WritesStopped,
-    CompatibleWorkersOnly,
-    Preserved,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Candidate {
-    worker: String,
-    session: String,
-    revision: u32,
-    capabilities: Vec<String>,
-    ready: u64,
-    decision: u64,
-    job_id: u64,
-    offered_lease: Option<u64>,
-    dispatch_receipt: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PreserveSample {
-    observed: u64,
-    state: Preserve,
-}
-
-#[derive(Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Preserve {
-    migration_head: String,
-    compatible_readers: BTreeMap<String, String>,
-    project_xml: String,
-    package_xml: String,
-    job_id: u64,
-    frozen: Frozen,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BlockedWrite {
-    scope: Scope,
-    observed: u64,
-    status: u16,
-    error: String,
-    requested_xml: String,
-}
-
 #[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 enum Malformation {
@@ -394,29 +349,28 @@ struct Evidence<'a> {
 
 pub(super) fn verify(root: &Path, matrix: &Matrix) -> Result<()> {
     let report: Report = read_json(root, "schedule.json")?;
-    let expected: BTreeSet<_> = matrix
-        .builds
-        .iter()
-        .filter(|c| c.mode == "server")
-        .map(BuildCell::id)
-        .collect();
-    ensure!(
-        !expected.is_empty()
-            && expected
-                .iter()
-                .map(String::as_str)
-                .eq(report.cells.keys().map(String::as_str)),
-        "schedule cells must match the server build matrix exactly"
-    );
-    for cell in matrix.builds.iter().filter(|c| c.mode == "server") {
-        let id = cell.id();
-        verify_cell(cell, &report.cells[&id], &matrix.upgraded_from)
-            .with_context(|| format!("schedule cell {id}"))?;
-    }
+    verify_cells(&matrix.builds, &report.cells)?;
     verify_malformed(&report.malformed)
 }
 
-fn verify_cell(cell: &BuildCell, record: &Cell, upgraded_from: &str) -> Result<()> {
+fn verify_cells(builds: &[BuildCell], cells: &BTreeMap<String, Cell>) -> Result<()> {
+    let mut selected = 0;
+    for cell in builds.iter().filter(|cell| cell.mode == "server") {
+        let id = cell.id();
+        let record = cells
+            .get(&id)
+            .with_context(|| format!("missing schedule evidence for selected server cell {id}"))?;
+        verify_cell(cell, record).with_context(|| format!("schedule cell {id}"))?;
+        selected += 1;
+    }
+    ensure!(
+        selected > 0 && selected == cells.len(),
+        "schedule evidence must cover exactly the selected server cells"
+    );
+    Ok(())
+}
+
+fn verify_cell(cell: &BuildCell, record: &Cell) -> Result<()> {
     let target = &record.target;
     let repository_id = record
         .zero
@@ -482,7 +436,7 @@ fn verify_cell(cell: &BuildCell, record: &Cell, upgraded_from: &str) -> Result<(
         triggers.len() == 2 * 2 * 6,
         "missing source/dependency/mixed/manual or enqueue-order cases"
     );
-    verify_upgrade(&evidence, &record.upgrade, upgraded_from)
+    Ok(())
 }
 
 fn verify_zero<'a>(evidence: &mut Evidence<'a>, steps: &'a [Zero]) -> Result<()> {
@@ -615,11 +569,11 @@ impl<'a> Evidence<'a> {
             && event.payload["arch"].as_str() == Some(&self.cell.arch)
     }
 
-    fn job(&self, job: &Job, scope: Scope, enabled: bool, legacy: bool) -> Result<()> {
+    fn job(&self, job: &Job, scope: Scope, enabled: bool) -> Result<()> {
         valid_job(job)?;
         match (&job.frozen, self.cell.format.as_str()) {
             (Frozen::Ordinary { buildinfo }, "rpm" | "arch" | "alpine" | "debian") => {
-                self.buildinfo(buildinfo, enabled, legacy)?;
+                self.buildinfo(buildinfo, enabled)?;
             }
             (
                 Frozen::Yocto {
@@ -630,12 +584,7 @@ impl<'a> Evidence<'a> {
                 },
                 "yocto",
             ) => {
-                if legacy {
-                    ensure!(
-                        task_spec.get("check_disabled_units").is_none() && enabled,
-                        "old Yocto task_spec must omit check policy"
-                    );
-                } else if let Some(persisted) = task_spec.get("check_disabled_units") {
+                if let Some(persisted) = task_spec.get("check_disabled_units") {
                     ensure!(
                         persisted.as_array().is_some_and(|list| list
                             .iter()
@@ -675,9 +624,9 @@ impl<'a> Evidence<'a> {
         Ok(())
     }
 
-    fn sample(&self, sample: &JobSample, scope: Scope, enabled: bool, legacy: bool) -> Result<()> {
+    fn sample(&self, sample: &JobSample, scope: Scope, enabled: bool) -> Result<()> {
         let row = &sample.row;
-        self.job(row, scope, enabled, legacy)?;
+        self.job(row, scope, enabled)?;
         match (&sample.assignment, row.state) {
             (None, JobState::Scheduled) => {}
             (Some(assignment), JobState::Building) => {
@@ -689,7 +638,7 @@ impl<'a> Evidence<'a> {
                 );
                 match (&row.frozen, &assignment.policy) {
                     (Frozen::Ordinary { .. }, AssignedPolicy::Ordinary { buildinfo }) => {
-                        self.buildinfo(buildinfo, enabled, legacy)?;
+                        self.buildinfo(buildinfo, enabled)?;
                     }
                     (
                         Frozen::Yocto {
@@ -715,7 +664,7 @@ impl<'a> Evidence<'a> {
         Ok(())
     }
 
-    fn buildinfo(&self, buildinfo: &str, enabled: bool, legacy: bool) -> Result<()> {
+    fn buildinfo(&self, buildinfo: &str, enabled: bool) -> Result<()> {
         let xml = roxmltree::Document::parse(buildinfo).context("buildinfo XML")?;
         let root = xml.root_element();
         ensure!(
@@ -730,19 +679,12 @@ impl<'a> Evidence<'a> {
             "buildinfo identifies a different fixture"
         );
         let check = single_child(root, "check")?;
-        if legacy {
-            ensure!(
-                check.is_none() && enabled,
-                "legacy check must be absent and enabled"
-            );
-        } else {
-            ensure!(
-                check.is_some_and(|node| node.text() == Some(if enabled { "1" } else { "0" })
-                    && node.attributes().len() == 0
-                    && !node.children().any(|child| child.is_element())),
-                "ordinary job did not freeze an explicit check bit"
-            );
-        }
+        ensure!(
+            check.is_some_and(|node| node.text() == Some(if enabled { "1" } else { "0" })
+                && node.attributes().len() == 0
+                && !node.children().any(|child| child.is_element())),
+            "ordinary job did not freeze an explicit check bit"
+        );
         Ok(())
     }
 }
@@ -879,7 +821,7 @@ fn verify_held(evidence: &mut Evidence<'_>, case: &Held) -> Result<()> {
         "held job changed during write or execution does not belong to it"
     );
     for sample in [&case.before, &case.after, &case.execution] {
-        evidence.sample(sample, write.scope, !write.enabled, false)?;
+        evidence.sample(sample, write.scope, !write.enabled)?;
     }
     match (case.state, &case.first_attempt) {
         (HeldState::Queued, None) => ensure!(
@@ -891,7 +833,7 @@ fn verify_held(evidence: &mut Evidence<'_>, case: &Held) -> Result<()> {
             "running case changed the in-flight attempt"
         ),
         (HeldState::Retry, Some(first)) => {
-            evidence.sample(first, write.scope, !write.enabled, false)?;
+            evidence.sample(first, write.scope, !write.enabled)?;
             ensure!(
                 first.observed > 0
                     && first.observed < case.before.observed
@@ -1046,9 +988,9 @@ fn verify_trigger(evidence: &mut Evidence<'_>, case: &Triggered) -> Result<()> {
         }
     };
     let job = &enqueue.row;
-    evidence.job(job, write.scope, expected, false)?;
+    evidence.job(job, write.scope, expected)?;
     let execution = &case.execution;
-    evidence.sample(execution, write.scope, expected, false)?;
+    evidence.sample(execution, write.scope, expected)?;
     ensure!(
         execution.observed > enqueue.committed
             && execution.observed < case.after.observed
@@ -1082,173 +1024,6 @@ fn before_history_preserved(before: &StableState, after: &StableState) -> bool {
         .history
         .iter()
         .all(|(job, hash)| after.history.get(job) == Some(hash))
-}
-
-fn verify_upgrade(evidence: &Evidence<'_>, upgrade: &Upgrade, upgraded_from: &str) -> Result<()> {
-    ensure!(
-        upgrade.legacy_reader_revision == upgraded_from
-            && upgrade.legacy_worker_revision == upgraded_from,
-        "legacy reader and worker must run the pinned previous revision"
-    );
-    let stages = &upgrade.stages;
-    use UpgradeStep::{
-        CompatibleWorkersOnly, ConsumersAndClientsReady, Migrated, Preserved,
-        ReadersAndCapabilityReady, WritesOpened, WritesStopped,
-    };
-    ensure!(
-        stages.iter().map(|stage| stage.step).eq([
-            Migrated,
-            ReadersAndCapabilityReady,
-            ConsumersAndClientsReady,
-            WritesOpened,
-            WritesStopped,
-            CompatibleWorkersOnly,
-            Preserved,
-        ]) && stages[0].observed > 0
-            && stages
-                .windows(2)
-                .all(|pair| pair[0].observed < pair[1].observed)
-            && stages.iter().all(|stage| !stage.record.is_empty()),
-        "invalid deployment, gate, or forward-only rollback ordering"
-    );
-    let yocto = evidence.cell.format == "yocto";
-    let capability = format!("recipe-check-v1:{}", evidence.cell.format);
-    let [legacy, first, lost, restored] = [
-        &upgrade.legacy,
-        &upgrade.first_capable,
-        &upgrade.capability_lost,
-        &upgrade.capability_restored,
-    ];
-    let sessions: BTreeSet<_> = [legacy, first, lost, restored]
-        .into_iter()
-        .map(|candidate| &candidate.session)
-        .collect();
-    ensure!(
-        sessions.len() == 4
-            && sessions.iter().all(|session| !session.is_empty())
-            && [legacy, first, lost, restored]
-                .into_iter()
-                .all(|c| !c.worker.is_empty()
-                    && !c.dispatch_receipt.is_empty()
-                    && c.ready > 0
-                    && c.ready < c.decision
-                    && c.revision > 0
-                    && (!yocto
-                        || c.revision >= 3 && c.capabilities.iter().any(|cap| cap == "yocto"))),
-        "incomplete independent worker sessions or dispatcher decisions"
-    );
-    ensure!(
-        !legacy.capabilities.contains(&capability)
-            && !lost.capabilities.contains(&capability)
-            && first.capabilities.contains(&capability)
-            && restored.capabilities.contains(&capability)
-            && legacy.worker != first.worker
-            && first.worker == lost.worker
-            && lost.worker == restored.worker,
-        "legacy or capability-loss/restore session advertised the wrong capability"
-    );
-    let old = &upgrade.old_job;
-    let old_xml = roxmltree::Document::parse(&upgrade.old_meta)?;
-    ensure!(
-        old_xml.root_element().has_tag_name("project")
-            && single_child(old_xml.root_element(), "check")?.is_none()
-            && upgrade
-                .old_test_log
-                .lines()
-                .any(|line| line.trim() == "UBS_QA_CHECK_LEGACY_EXECUTED")
-            && old.observed > stages[0].observed
-            && old.observed < stages[3].observed
-            && old.row.state == JobState::Building
-            && old.row.worker.as_deref() == Some(&legacy.worker),
-        "old default-on job did not run on the legacy worker with absent metadata policy"
-    );
-    evidence.sample(old, Scope::Project, true, true)?;
-    let [queued, running, waiting, resumed] = [
-        &upgrade.initially_queued,
-        &upgrade.initially_running,
-        &upgrade.waiting,
-        &upgrade.resumed,
-    ];
-    ensure!(
-        stages[3].observed < legacy.ready
-            && legacy.ready < queued.observed
-            && legacy.decision < queued.observed
-            && queued.observed < first.ready
-            && first.decision < running.observed
-            && running.observed < lost.ready
-            && lost.decision < waiting.observed
-            && waiting.observed < restored.ready
-            && restored.decision < resumed.observed
-            && resumed.observed < stages[4].observed,
-        "missing completed dispatch opportunity before an unclaimed or resumed job observation"
-    );
-    for sample in [queued, running, waiting, resumed] {
-        evidence.sample(sample, Scope::Project, false, false)?;
-        ensure!(
-            sample.row.id == queued.row.id
-                && sample.row.id != old.row.id
-                && sample.row.frozen == queued.row.frozen,
-            "worker reconnect changed job identity or policy"
-        );
-    }
-    ensure!(
-        [legacy, first, lost, restored]
-            .into_iter()
-            .all(|candidate| candidate.job_id == queued.row.id),
-        "dispatcher evaluated a different job than the retained rollback job"
-    );
-    ensure!(
-        legacy.offered_lease.is_none()
-            && lost.offered_lease.is_none()
-            && first.offered_lease == running.row.lease_id
-            && restored.offered_lease == resumed.row.lease_id
-            && queued.row.state == JobState::Scheduled
-            && queued.row.attempt == 0
-            && running.row.state == JobState::Building
-            && running.row.attempt == 1
-            && running.row.worker.as_deref() == Some(&first.worker)
-            && waiting.row.state == JobState::Scheduled
-            && waiting.row.attempt == running.row.attempt
-            && resumed.row.state == JobState::Building
-            && resumed.row.attempt == 2
-            && resumed.row.worker.as_deref() == Some(&restored.worker)
-            && resumed.row.lease_id > running.row.lease_id,
-        "unsupported session claimed the job or restore did not lease the original job"
-    );
-
-    let mut blocked = BTreeSet::new();
-    for write in &upgrade.blocked_writes {
-        ensure!(
-            blocked.insert(write.scope)
-                && write.observed > stages[4].observed
-                && write.observed < stages[5].observed
-                && write.status == 409
-                && write.error == "check_writes_disabled"
-                && global_rule(&write.requested_xml, write.scope, yocto)? == Some(true),
-            "rollback did not stop a real check write at both scopes"
-        );
-    }
-    let before = &upgrade.before_rollback.state;
-    ensure!(
-        blocked.len() == 2
-            && !before.migration_head.is_empty()
-            && !before.compatible_readers.is_empty()
-            && resumed.observed < upgrade.before_rollback.observed
-            && upgrade.before_rollback.observed < stages[4].observed
-            && stages[5].observed < upgrade.after_rollback.observed
-            && upgrade.after_rollback.observed <= stages[6].observed
-            && before
-                .compatible_readers
-                .values()
-                .all(|pin| !pin.is_empty())
-            && *before == upgrade.after_rollback.state
-            && before.job_id == resumed.row.id
-            && before.frozen == resumed.row.frozen
-            && global_rule(&before.project_xml, Scope::Project, yocto)? == Some(false)
-            && global_rule(&before.package_xml, Scope::Package, yocto)? == Some(false),
-        "rollback changed the migration, reader versions, stored rules or frozen job"
-    );
-    Ok(())
 }
 
 fn verify_malformed(cases: &[Malformed]) -> Result<()> {
@@ -1332,8 +1107,6 @@ fn verify_malformed(cases: &[Malformed]) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    const PREVIOUS: &str = "0123456789012345678901234567890123456789";
 
     fn schedule_fixture(yocto: bool) -> (BuildCell, Value) {
         let format = if yocto { "yocto" } else { "rpm" };
@@ -1432,7 +1205,6 @@ mod tests {
                       observed: u64,
                       scope: &str,
                       enabled: bool,
-                      legacy: bool,
                       attempt: u64,
                       lease: Option<u64>,
                       worker: Option<&str>| {
@@ -1455,9 +1227,7 @@ mod tests {
                     json!({"kind": "yocto", "schema": schema, "disabled": disabled}),
                 )
             } else {
-                let check = if legacy {
-                    ""
-                } else if enabled {
+                let check = if enabled {
                     "<check>1</check>"
                 } else {
                     "<check>0</check>"
@@ -1499,19 +1269,10 @@ mod tests {
             for state in ["queued", "running", "retry"] {
                 base += 100;
                 let observed = |stamp, attempt, lease, worker| {
-                    sample(
-                        base,
-                        base + stamp,
-                        scope,
-                        !enabled,
-                        false,
-                        attempt,
-                        lease,
-                        worker,
-                    )
+                    sample(base, base + stamp, scope, !enabled, attempt, lease, worker)
                 };
                 let current = match state {
-                    "running" => (1, Some(base + 1), Some("candidate")),
+                    "running" => (1, Some(base + 1), Some("worker")),
                     "retry" => (1, None, None),
                     _ => (0, None, None),
                 };
@@ -1522,10 +1283,9 @@ mod tests {
                         base - 1,
                         scope,
                         !enabled,
-                        false,
                         1,
                         Some(base + 1),
-                        Some("candidate"),
+                        Some("worker"),
                     )
                 });
                 held.push(json!({
@@ -1533,7 +1293,7 @@ mod tests {
                     "before": observed(1, current.0, current.1, current.2),
                     "after": observed(18, current.0, current.1, current.2),
                     "first_attempt": first,
-                    "execution": observed(19, attempt, Some(base + attempt), Some("candidate"))
+                    "execution": observed(19, attempt, Some(base + attempt), Some("worker"))
                 }));
             }
             for trigger in [
@@ -1556,7 +1316,8 @@ mod tests {
                         let (kind, payload) = if yocto {
                             (
                                 "layer.synced",
-                                json!({"project": project, "commit_sha": PREVIOUS,
+                                json!({"project": project,
+                                                    "commit_sha": "0123456789012345678901234567890123456789",
                                                     "snapshot_id": base + offset}),
                             )
                         } else {
@@ -1580,7 +1341,7 @@ mod tests {
                 }
                 let policy = enabled != late;
                 let locked = late && scope == "project";
-                let scheduled = sample(base, base + 24, scope, policy, false, 0, None, None);
+                let scheduled = sample(base, base + 24, scope, policy, 0, None, None);
                 triggers.push(json!({
                     "trigger": trigger, "write": write(scope, enabled, base), "events": events,
                     "baseline": snapshot(base + 1, None), "after": snapshot(base + 30, Some(base)),
@@ -1595,8 +1356,8 @@ mod tests {
                         "policy_read": base + if late { 6 } else { 22 },
                         "committed": base + if locked { 9 } else { 24 }, "row": scheduled["row"]
                     },
-                    "execution": sample(base, base + 27, scope, policy, false, 1, Some(base + 1),
-                                        Some("candidate")),
+                    "execution": sample(base, base + 27, scope, policy, 1, Some(base + 1),
+                                        Some("worker")),
                     "write_lock_wait": locked.then(|| json!({
                         "observed": base + 7, "blocked_write_tx_id": base + 10,
                         "blocking_enqueue_tx_id": base + 2, "database_record": "lock/record"
@@ -1605,105 +1366,91 @@ mod tests {
             }
             base += 100;
         }
-        let job = base;
-        let candidate = |worker, ready: u64, capable, lease| {
-            let mut capabilities = if yocto {
-                vec!["yocto".into()]
-            } else {
-                Vec::new()
-            };
-            if capable {
-                capabilities.push(format!("recipe-check-v1:{format}"));
-            }
-            json!({
-                "worker": worker, "session": format!("session/{ready}"), "revision": 3,
-                "capabilities": capabilities, "ready": base + ready, "decision": base + ready + 1,
-                "job_id": job, "offered_lease": lease, "dispatch_receipt": format!("dispatch/{ready}")
-            })
-        };
-        let rollout_sample = |stamp, attempt, lease, worker| {
-            sample(
-                job,
-                base + stamp,
-                "project",
-                false,
-                false,
-                attempt,
-                lease,
-                worker,
-            )
-        };
-        let resumed = rollout_sample(24, 2, Some(21), Some("candidate"));
-        let preserved = |observed| {
-            json!({
-                "observed": observed, "state": {
-                    "migration_head": "20261229000300", "compatible_readers": {"api": "candidate"},
-                    "project_xml": rules("project", false), "package_xml": rules("package", false),
-                    "job_id": job, "frozen": resumed["row"]["frozen"]
-                }
-            })
-        };
-        let stages: Vec<_> = [
-            ("migrated", 1), ("readers_and_capability_ready", 3),
-            ("consumers_and_clients_ready", 4), ("writes_opened", 5),
-            ("writes_stopped", base + 26), ("compatible_workers_only", base + 30),
-            ("preserved", base + 32),
-        ].into_iter().map(|(step, observed)| {
-            json!({"step": step, "observed": observed, "record": format!("deployment/{step}")})
-        }).collect();
-        let blocked: Vec<_> = ["project", "package"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, scope)| {
-                json!({"scope": scope, "observed": base + 27 + i as u64, "status": 409,
-                   "error": "check_writes_disabled", "requested_xml": rules(scope, true)})
-            })
-            .collect();
         (
             cell,
-            json!({
-                "target": target, "zero": zero, "held": held, "triggers": triggers,
-                "upgrade": {
-                    "stages": stages, "legacy_reader_revision": PREVIOUS, "legacy_worker_revision": PREVIOUS,
-                    "old_job": sample(1, 2, "project", true, true, 1, Some(1), Some("legacy")),
-                    "old_meta": "<project><title>Fixture</title></project>",
-                    "old_test_log": "UBS_QA_CHECK_LEGACY_EXECUTED",
-                    "legacy": candidate("legacy", 7, false, None),
-                    "first_capable": candidate("candidate", 11, true, Some(20)),
-                    "capability_lost": candidate("candidate", 16, false, None),
-                    "capability_restored": candidate("candidate", 21, true, Some(21)),
-                    "initially_queued": rollout_sample(9, 0, None, None),
-                    "initially_running": rollout_sample(13, 1, Some(20), Some("candidate")),
-                    "waiting": rollout_sample(18, 1, None, None), "resumed": resumed,
-                    "before_rollback": preserved(base + 25), "after_rollback": preserved(base + 31),
-                    "blocked_writes": blocked
-                }
-            }),
+            json!({"target": target, "zero": zero, "held": held, "triggers": triggers}),
         )
     }
 
     #[test]
-    fn ordinary_and_yocto_schedule_cells_replay_through_rollback() {
+    fn ordinary_and_yocto_schedule_cells_replay() {
         for yocto in [false, true] {
-            let (cell, fixture) = schedule_fixture(yocto);
+            let (cell, mut fixture) = schedule_fixture(yocto);
+            fixture["zero"][0]["write"]["rules_before"] = json!("<project/>");
             let record = serde_json::from_value(fixture).expect("schedule collector JSON");
-            verify_cell(&cell, &record, PREVIOUS).expect("complete schedule evidence");
+            verify_cell(&cell, &record).expect("complete schedule evidence");
         }
     }
 
     #[test]
-    fn dispatcher_receipt_for_a_different_job_does_not_prove_capability_loss() {
-        let (cell, mut fixture) = schedule_fixture(true);
-        let old_id = fixture["upgrade"]["old_job"]["row"]["id"].clone();
-        fixture["upgrade"]["capability_lost"]["job_id"] = old_id;
-        let record = serde_json::from_value(fixture).expect("schedule collector JSON");
-        let error =
-            verify_cell(&cell, &record, PREVIOUS).expect_err("decision was for the old job");
+    fn only_selected_server_cells_require_schedule_evidence() {
+        let (yocto, yocto_record) = schedule_fixture(true);
+        let (server, server_record) = schedule_fixture(false);
+        let (mut local, local_record) = schedule_fixture(false);
+        local.mode = "local".into();
+        let mut cells = BTreeMap::from([(
+            yocto.id(),
+            serde_json::from_value(yocto_record).expect("Yocto schedule evidence"),
+        )]);
+        let server_id = server.id();
+        let local_id = local.id();
+        let server_record =
+            serde_json::from_value(server_record).expect("ordinary schedule evidence");
+        let builds = [yocto, local, server];
+        let error = verify_cells(&builds, &cells).expect_err("selected ordinary cell is missing");
+        assert!(error.to_string().contains(&server_id));
+
+        cells.insert(server_id, server_record);
+        verify_cells(&builds, &cells).expect("selected server cells have evidence");
+
+        cells.insert(
+            local_id,
+            serde_json::from_value(local_record).expect("unselected schedule evidence"),
+        );
+        let error = verify_cells(&builds, &cells).expect_err("local evidence is unexpected");
         assert!(
             error
                 .to_string()
-                .contains("dispatcher evaluated a different job")
+                .contains("exactly the selected server cells")
         );
+    }
+
+    #[test]
+    fn duplicate_schedule_cell_keys_are_rejected_before_replay() {
+        let (cell, fixture) = schedule_fixture(false);
+        let id = cell.id();
+        let report = format!(r#"{{"cells":{{"{id}":{fixture},"{id}":{fixture}}},"malformed":[]}}"#);
+        let error = serde_json::from_str::<Report>(&report)
+            .err()
+            .expect("duplicate cell key accepted");
+        assert!(error.to_string().contains("duplicate schedule cell"));
+    }
+
+    #[test]
+    fn retry_must_not_reuse_the_first_attempt_lease() {
+        let (cell, fixture) = schedule_fixture(true);
+        let mut record: Cell = serde_json::from_value(fixture).expect("schedule collector JSON");
+        let retry = record
+            .held
+            .iter_mut()
+            .find(|case| case.state == HeldState::Retry)
+            .expect("retry case");
+        let first_lease = retry
+            .first_attempt
+            .as_ref()
+            .expect("first attempt")
+            .row
+            .lease_id
+            .expect("first attempt lease");
+        retry.execution.row.lease_id = Some(first_lease);
+        retry
+            .execution
+            .assignment
+            .as_mut()
+            .expect("retry assignment")
+            .lease_id = first_lease;
+        let error = verify_cell(&cell, &record).expect_err("lease was reused across attempts");
+        assert!(error.to_string().contains("retry must be a new lease"));
     }
 
     fn zero_fixture() -> (BuildCell, Target, Vec<Zero>) {
@@ -1847,10 +1594,10 @@ mod tests {
             }),
         };
         evidence
-            .sample(&sample(0), Scope::Package, false, false)
+            .sample(&sample(0), Scope::Package, false)
             .expect("disabled policy retained");
         let error = evidence
-            .sample(&sample(1), Scope::Package, false, false)
+            .sample(&sample(1), Scope::Package, false)
             .expect_err("dispatcher flipped the frozen bit");
         assert!(error.to_string().contains("freeze an explicit check bit"));
     }

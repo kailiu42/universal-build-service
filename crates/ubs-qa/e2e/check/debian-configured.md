@@ -1,13 +1,13 @@
 # Debian configured builder control
 
-Ordinary jobs use the actual UBS worker or local `osc` path with no
+Ordinary jobs use the actual UBS worker or local `ubsc` path with no
 `tools.debian` configuration. Pin the effective native job budget to 2.
 The verifier requires `parallel=2` in `debian/rules`, `nocheck` exactly
 when check is disabled, and no synthetic custom options. It does not
 expect any particular inherited `DEB_BUILD_PROFILES` value.
 
 The separate control exercises an explicitly configured **native builder
-session**, not a project setting, worker assignment, or `osc` flag. It
+session**, not a project setting, worker assignment, or `ubsc` flag. It
 reuses the ordinary enabled-pass source snapshot and dependency objects.
 It sets the typed options `NOOPT` and `TERSE`, profiles `stage1` and
 `pkg.ubs.probe`, and the same job cap in two independent Start requests

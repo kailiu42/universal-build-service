@@ -21,13 +21,13 @@ they use the same `ubs-dev` cluster name and `deploy/kind/.state` directory.
 
 ## Run from the repository root
 
-### RFC-0009 recipe check policy qualification
+### RFC-0009 recipe check policy
 
-Run only on an **isolated, disposable** lab. This suite changes flag writers,
-upgrades an old database, interrupts workers, rebuilds packages, and exercises
-rollback. Never point it at a shared instance. Keep check writes disabled
-outside the lab (`UBS_API_CHECK_WRITES`); a successful replay is not
-authorization to enable writes.
+#### Isolated lab capture and replay
+
+Run live collection only in an **isolated, disposable** lab. It changes
+project policy, interrupts workers, rebuilds packages, and injects failures.
+Do not point it at staging or any shared instance.
 
 ```sh
 cargo run --locked -p ubs-qa -- mcp inventory
@@ -37,21 +37,18 @@ cargo run --locked -p ubs-qa -- e2e check replay --input "$RUN"
 
 `LAB` holds `matrix.json`, `browser-config.json`, and the reviewed
 `schedule-lab` and `builds-lab` executables that connect to the disposable
-services. `RUN` must not already exist. The matrix has `schema_version: 1`,
-`ubs_revision` and
-`upgraded_from` (distinct full Git commits), and a `builds` array. Each row has
+services. `RUN` must not already exist. The matrix has `schema_version: 2`,
+`ubs_revision` (the full Git commit), and a `builds` array. Each row has
 `format`, `version`, `arch`, `backend`, `mode`, `wave`, and `cache`:
 
-- `rpm`, `debian`, `arch`, `alpine`: record the pinned target distribution
-  version and at least one `server` and `local` cell per format. `wave` and
-  `cache` are `none`.
-- `yocto`: `mode` is `server`. For **each** deployed arch/backend pair include
-  `kirkstone` (BitBake 2.0) and `scarthgap` (BitBake 2.8), each with both
-  `precise` and `batch`, and both `cold` and `warm`.
-- Enumerate **all** in-use combinations before collecting, not just successful
-  ones. Review the matrix against the deployment inventory; the validator
-  cannot discover an omitted deployment. A cell identifier joins those seven
-  values in order with `--`.
+- `rpm`, `debian`, `arch`, `alpine`: record the target distribution version.
+  `mode` is `server` or `local`; `wave` and `cache` are `none`.
+- `yocto`: select `kirkstone` or `scarthgap`, `server`, `precise` or `batch`,
+  and `cold` or `warm`. Include at least one Yocto cell for malformed policy
+  probes.
+- Choose representative cells before collecting. Replay requires evidence for
+  every selected cell, not a cross-product of formats, releases and cache
+  modes. A cell ID joins the seven values in order with `--`.
 
 The runner invokes the checked-in `contract-run.py`, `schedule-run.py`, and
 `builds-run.py` once each with `ABSOLUTE_RUN_DIR`, from `LAB`.
@@ -60,11 +57,11 @@ archived matrix, and `UBS_QA_CHECK_FIXTURES` points to the fixture directory.
 The drivers own the scenario sequence and evidence assembly; provisioning,
 authentication, and deployment-specific observation/control remain with the
 lab adapters. See the inputs and capture contracts for
-[metadata/clients](check/contract.md), [scheduling/upgrade](check/schedule.md),
-and [builds](check/builds.md). Pin the candidate server, worker, UI and Rust
-`osc`, the pre-RFC reader/worker, image/base digests, and the native BitBake
+[metadata/clients](check/contract.md), [scheduling](check/schedule.md),
+and [builds](check/builds.md). Pin the server, Worker, UI and `ubsc` to the
+recorded revision, as well as the image/base digests and native BitBake
 reference. Collect from fresh isolated projects and pools and retain each
-run/attempt identifier. No upstream `osc` support for `<check>` is assumed.
+job/attempt identifier.
 
 Live collection is bounded by `--timeout` seconds per slice. Command output
 is kept out of the evidence archive. A failing driver leaves a log in a
@@ -75,12 +72,46 @@ cleanup against a reused environment. Store credentials, browser sessions
 and unredacted logs privately. Export only reviewed evidence and use restrictive
 permissions on lab and archive directories.
 
-Missing or failed captures fail qualification. Keep the archive and record
-which deployment cells were **unverified**, including unavailable environments.
-Replay checks evidence consistency and coverage, not the origin or authenticity
-of captures. Report the pinned deployment, cell IDs, log and artifact evidence,
-and native cache observations from real runs. Do not open writes while any
-in-use combination is failed or unverified.
+Missing or failed captures fail replay. Replay checks consistency and
+coverage for the selected cells, not the origin or authenticity of the
+captures. It is not staging evidence.
+
+#### Staging smoke test
+
+Use a dedicated QA project and authorized credentials, an online Native KVM
+Worker and a Yocto Worker that match the targets, and a deployment containing
+the check policy changes. Record the deployed revisions before writing.
+Use the failing probe from [the fixtures](check/recipes/) on each route.
+
+1. From a state without a disabling rule, explicitly rebuild and confirm
+   the probe runs and fails. Hold source and dependency inputs fixed for
+   subsequent trials, and rule out a higher-priority package override.
+2. Test each writer from a fresh enabled state: send the complete project
+   `_meta` with `<check><disable/></check>` and a strong `If-Match`, or run
+   `ubsc flag check <project> --set disable`. For each, GET the saved rule
+   and wait for the scheduler to consume the policy change. Compare jobs
+   and attempts to the pre-write baseline; a rule-only edit must not
+   enqueue a build. Restore the rule between the two writer checks.
+3. Explicitly rebuild after disabling the probe. For Yocto, set the rule on the
+   project or package that owns the target recipe; verify the selected units
+   before submitting the build. Record the job ID,
+   `scheduled` to claimed transition, attempt, Worker, terminal result,
+   complete log and artifact list. Confirm the same probe now succeeds
+   without running the target test and publishes the expected outputs.
+   For Yocto use a fresh workspace without matching execution sstate, and
+   record task dispositions and a non-target test that still executes.
+   A missing log or a cache hit is not evidence of a policy skip.
+4. Re-enable the test and explicitly rebuild the same source. Confirm the
+   test runs again. For ordinary probes, expect `UBS_CHECK_POLICY_FIXTURE_ENTER`
+   and `UBS_CHECK_POLICY_FIXTURE_FAIL` on the enabled failing trials and
+   neither marker on the disabled trial. Restore the initial metadata
+   against a freshly read ETag; stop on concurrent edits instead of
+   overwriting them.
+
+Record source revision and cache observations alongside job IDs, log
+markers and artifacts. Report unavailable workers, permissions, deployment
+or fixtures as unverified. Track bad input digests, fatal post-build
+checks and Yocto QA failures using the separate domain regressions.
 
 ### Worker drain and `/build/_workerstatus` (UBS-641)
 

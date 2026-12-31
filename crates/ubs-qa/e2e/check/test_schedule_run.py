@@ -11,6 +11,21 @@ Cell = schedule_run["Cell"]
 
 
 class ScheduleRunTest(unittest.TestCase):
+    def test_ready_worker_must_support_yocto_before_dispatch(self):
+        lab = Mock(spec=schedule_run["Lab"])
+        lab.fixtures = FIXTURES
+        fixture = dict.fromkeys(schedule_run["PARTS"], "fixture") | {"format": "yocto"}
+        cell = Cell(lab, None, fixture, "current")
+
+        for revision, capabilities in ((2, ["yocto"]), (3, [])):
+            with self.subTest(revision=revision, capabilities=capabilities):
+                lab.call.side_effect = [
+                    {"session": "session"},
+                    dict(worker="worker", revision=revision, capabilities=capabilities, ready=1),
+                ]
+                with self.assertRaisesRegex(ValueError, "not eligible for Yocto"):
+                    cell.connect_worker()
+
     def test_mixed_trigger_keeps_policy_write_separate_from_ordered_inputs(self):
         write_cursor = (21, 4)
         source_cursor = (22, 5)
@@ -71,7 +86,7 @@ class ScheduleRunTest(unittest.TestCase):
         lab.call.side_effect = observe
         fixture = dict.fromkeys(schedule_run["PARTS"], "fixture")
         with ThreadPoolExecutor(max_workers=1) as executor:
-            cell = Cell(lab, executor, fixture, "old", "new")
+            cell = Cell(lab, executor, fixture, "current")
             cell.target = dict(project="target", package="probe", repository="repo",
                                dependency_project="dep", consumer_layer=None)
             cell.floor = 0

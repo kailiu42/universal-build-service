@@ -1,16 +1,18 @@
-# Scheduling, dispatch and forward-only rollback
+# Scheduling and dispatch
 
 The `schedule` collector writes `RUN/schedule.json`. The same Rust validator
 checks live and replay. `cells` is an object keyed by **every and only** server
-build cell ID in `UBS_QA_CHECK_MATRIX`; `malformed` is one shared Yocto
-protocol-negative suite. The field names and JSON enum values are in
+build cell ID in `UBS_QA_CHECK_MATRIX`; `malformed` uses the matrix's first
+Yocto server cell for one shared protocol-negative suite. The field names and JSON enum values are in
 [`schedule.rs`](../../src/e2e/check/schedule.rs). Build and protocol behavior
 comes from the deployed services; the acceptance oracle does not call the
 production policy resolver, task validator, scheduler, or worker library.
 
 ## Lab setup and recording
 
-Use isolated disposable targets and pinned service, client and worker images.
+Use isolated disposable targets and pin the services, clients and workers to
+the matrix's `ubs_revision`. Use the current build's default configuration for
+recipe-check writes.
 Run the production binaries in the lab, with launch/trace controls for the
 scheduler and dispatcher and independent capture of HTTP, worker protocol,
 artifact downloads and read-only PostgreSQL transactions. The lab must be able
@@ -46,7 +48,7 @@ redirect target. `UBS_QA_SCHEDULE_PSQL` defaults to `psql`; if DB routing
 needs a wrapper, it must accept the same arguments and SQL on stdin, select
 the cell's current **read-only** connection using `-v cell=ID`, and print
 only the single JSON result. Plain `psql` is suitable if its connection
-remains bound to the active isolated cell throughout rollover.
+remains bound to the active isolated cell.
 
 Supply an executable `$UBS_QA_CHECK_LAB/schedule-lab`. The driver calls
 `schedule-lab OP` once per primitive with a JSON object on stdin containing
@@ -54,25 +56,23 @@ Supply an executable `$UBS_QA_CHECK_LAB/schedule-lab`. The driver calls
 Return a single JSON object on stdout; put diagnostics on stderr. Exit
 nonzero on failure or an unmet deadline. Commands with no result fields can
 return `{}`. The adapter operates the real lab and returns observations, not
-a completed report. Retain cell-wide traces across case labels and service
-restarts. Allow another operation while an HTTP request or guard is held.
+a completed report. Retain cell-wide traces across case labels and worker
+reconnections. Allow another operation while an HTTP request or guard is held.
 
 **Platform operations** (`mutate`, input `action`):
 
 | Action | Input beyond `action` | Operation/result |
 | --- | --- | --- |
-| `deploy_previous` | `revision`, `matrix_cell` | Boot the pinned previous release with writes closed, isolate traffic and bind DB routing. |
-| `install_fixture` | `materializer` | Run `sh MATERIALIZER FORMAT NEW_DEST`. Install the marked passing sources, configure the actual provider edge and pinned runner, and return `project`, `repository`, `package`, `dependency_project`, `consumer_layer` (null for ordinary). For Yocto use a logical package that is also a rebuildable unit in the installed plan. |
-| `block_dispatch`, `allow_dispatch` | — | Hold/release new leases for the consumer repository/arch only. Leave the scheduler, an in-flight build, and dependency jobs able to progress. |
-| `migrate_forward` | `revision` | Run the candidate migration while retaining the old job, prior reader compatibility and the closed check-write gate. |
-| `roll_service` | `service`, `revision` | Roll `readers` (including capability-aware dispatch) or `consumers_clients` at the pinned revision. Observe completion separately. |
-| `set_check_writes` | `enabled` | Change the real API write gate only. Do not change compatible reader versions or migrate down. |
-| `connect_worker` | `identity`, `recipe_check` | Connect `legacy` using the previous executable or `candidate` using the new executable. Set the requested capability without dropping baseline protocol support; return the actual new `session`. |
-| `disconnect_worker`, `disconnect_all_workers` | `session` for one | Withdraw that session or all consumer sessions without rewriting the job, attempt or history. |
+| `deploy_current` | `revision`, `matrix_cell` | Initialize a fresh isolated cell with the pinned current services and clients; bind DB routing and enable the scheduler and trace controls. Leave consumer workers for the driver to connect. |
+| `install_fixture` | `materializer` | For ordinary formats, run `sh MATERIALIZER FORMAT pass NEW_DEST`. For Yocto, use `yocto/` beside the materializer and a logical package that is also a rebuildable unit in the installed plan. Install the sources with neutral check policy at both scopes, configure the actual provider edge and pinned runner, and return `project`, `repository`, `package`, `dependency_project`, `consumer_layer` (null for ordinary). Do not wait for the consumer to publish before its worker is connected. |
+| `block_dispatch`, `allow_dispatch` | — | Hold/release new leases for the consumer repository/arch only. Leave worker Ready traffic, the scheduler, in-flight builds, and dependency jobs able to progress. |
+| `connect_worker` | `identity`, `revision` | Start the worker at the pinned revision, configured for this target, and return the actual new `session`. A retry reconnects the same worker identity on a fresh session. |
+| `disconnect_worker` | `session` | Withdraw that session without rewriting the job, attempt or history. |
 | `expire_lease` | `job_id`, `lease_id` | Expire that lease through the real recovery path; the driver waits for durable requeue. |
 | `scan` | — | Issue a target non-rebuilding scan after the Yocto package write; return the committed outbox `cursor`. |
 | `wake_full_evaluation` | `cursor`, `epoch` | Wake the real full path after quick completion in the same epoch. |
 | `change_input` | `role` = `source` or `dependency` | Commit actual new input bytes and return the causal outbox `cursor`. |
+| `prepare_protocol_peer` | `revision`, `matrix_cell` | Start a separate isolated Yocto setup at the pinned revision for the malformed probes. Return `closure`, two valid `disabled` units in that closure, and an `outside_unit` not in it. |
 | `close_cell` | — | Release guards and shut down the cell, retaining private evidence. |
 
 `access` returns `api`, a bare isolated `http` or `https` origin. HTTP
@@ -85,7 +85,6 @@ private scratch, not paths exported in the report:
 | `published` | `snapshot` | `artifacts` and `served`, maps of artifact/metadata names to files downloaded for that published pointer. |
 | `inputs` | — | `source` and `dependency`, maps of names to concrete installed input files, excluding volatile or private config. |
 | `build_meta` | `group`, `package_name`, `srcmd5`, `meta_md5` | `path` for external metadata when the durable row has no inline content. |
-| `check_log` | `job_id`, `attempt` | `path` for that assignment's completed native check-phase log. Only the exact marker line is exported. |
 
 **Guards**: `arm` takes `point` and returns `gate`; `release` takes `gate`.
 `execution_after_start` additionally takes `job_id` and pauses the real
@@ -112,7 +111,6 @@ monotone observation sequence after the driver's synchronous reads.
 | `rebuild_committed` | `ticket` | Committed rebuild event `cursor`. |
 | `event_consumed` | `cursor` | `observed` (event visibility), `consumer`, `cursor_before`, `cursor_after`, `consumed` (ack). |
 | `evaluation` | `cursor`, `branch`, `epoch` only for the full pass | `started`, `completed`, `repository_id`, `epoch`, `branch`, `trace`. |
-| `legacy_enqueued` | `cursor` | Prior release's actual `job_id` for the rebuild, without the new policy snapshot probe. |
 | `enqueue_committed` | `cursors` | Consumer `job_id`, `tx_id`, `began`, `policy_read`, `committed`; for mixed input, correlate both events. |
 | `write_commit_or_lock` | `ticket`, `enqueue_gate` | `outcome` = `committed` or `blocked`. If blocked include `observed`, `blocked_write_tx_id`, `blocking_enqueue_tx_id`, `writer_pid`, `enqueue_pid`, `trace` for the real waiter. The driver also checks `pg_blocking_pids`. |
 | `input_installed` | `role`, `cursor` | Concrete input available to the target; no result fields. |
@@ -121,11 +119,7 @@ monotone observation sequence after the driver's synchronous reads.
 | `task_closure` | `job_id`, `plan_id` | `units` in the retained task's execution closure, not the current plan's root list. |
 | `published` | optional `job_id` | `status` from the successful target and completed publication. If given a job, wait for its own result, not a prior pointer. |
 | `cancellation_records` | — | `records`, stable chronological cancellation observations for this target since cell setup, including `job_id` for each. |
-| `legacy_release` | — | `legacy_reader_revision`, `legacy_worker_revision`: running artifacts' full source revision pins, matching matrix `upgraded_from`. |
-| `deployment` | `stage`; also `session` for `readers_and_capability_ready`, or `job_id`, `after` for `preserved` | `observed`, `record` proving stage completion with that session or job. |
-| `worker_ready` | `session` | `worker`, negotiated `revision`, `capabilities`, `ready`. |
-| `dispatch_decision` | `session`, `job_id` | `job_id`, `decision`, `offered_lease` (null if refused), `dispatch_receipt` for the exact evaluated job and session. |
-| `reader_versions` | — | `components`, a name-to-version map of the active compatible readers. |
+| `worker_ready` | `session` | `worker`, negotiated protocol `revision`, `capabilities`, and positive `ready` stamp for actual worker readiness. Yocto requires revision >= 3 and the `yocto` capability. |
 
 Correlate traces with real commits, build/plan identities and worker sessions,
 not request order. If a probe cannot observe an operation, fail the cell.
@@ -150,8 +144,8 @@ stamp the identified transition when it occurs, not when an old record is
 exported. Tie HTTP commit and SQL policy-snapshot stamps to server-side traces,
 not client receipt timestamps or a clock comparison between machines. Capture
 trace records in real time (for example with guarded debug probes on a lab
-build of the same revision); each `trace` and `dispatch_receipt` is a reference
-into retained positive observation records. Do not use a fixed sleep, an
+build of the same revision); each `trace` is a reference into retained
+positive observation records. Do not use a fixed sleep, an
 unchanged status result, a scrape of an aggregate metric, or a consumer cursor
 alone as a substitute for scheduler/dispatcher completion.
 
@@ -240,11 +234,12 @@ Hash deterministically serialized, ordered source records with SHA-256:
 ### Frozen existing and new jobs (`held`, `triggers`)
 
 Run each case for both scopes and directions. Each `held` case starts a fresh
-job under the old policy. For queued, hold dispatch before Ready; for running,
-block the real worker after Start; for retry, first observe a running attempt,
-then force loss/requeue of that **same** job by a lab-controlled disconnect and
-lease expiry, holding further leases. Capture the durable row before the
-write, after both evaluation paths, and at execution. The current qualifying
+job under the pre-write policy. For queued, block dispatch before enqueue;
+for running, block the real worker after Start; for retry, first observe a
+running attempt, then force loss/requeue of that **same** job by a
+lab-controlled disconnect and lease expiry. Wait for the replacement worker
+session to reach Ready before releasing dispatch. Capture the durable row
+before the write, after both evaluation paths, and at execution. The qualifying
 assignment must corroborate every building sample. Record the previous
 building attempt in `first_attempt` only for retry. Report cancellations from
 scheduler/DB observation, not from client silence. The required attempt/lease
@@ -295,68 +290,36 @@ Before an assignment exists, project the schema from list presence (empty = 1,
 nonempty = 2), but do not invent an assignment on a scheduled row. Job state,
 attempt and lease ID must come from durable observations.
 
-### Rolling deployment and rollback (`upgrade`)
-
-Pin and deploy a genuine prior reader/worker release. After the forward
-migration but before enabling writes, claim a retained old assignment with
-old XML/task_spec (no `check` element/field), and capture the old engine
-running the fixture's `UBS_QA_CHECK_LEGACY_EXECUTED` line in its real recipe
-check phase. Capture the project XML with no `check` container. Preserve the
-actual previous reader and worker revision pins with those observations.
-Record completion of `migrated`, `readers_and_capability_ready` (with a real
-capable Ready session), `consumers_and_clients_ready`, and
-`writes_opened` from live deployment status/feature configuration. Do not
-allow an old parser to handle an already-written new enum.
-
-With check disabled, allow only the old worker positive Ready at first; after
-its real dispatch decision, the target job must still be scheduled with no
-attempt or lease. Bring up the capable session and observe the first lease.
-Withdraw the session and expire/requeue its original lease while there is no
-capable worker. Reconnect the same worker identity on a **new** session with
-the recipe-check capability removed: record actual Ready, completed scheduling
-opportunity and the durable row still unclaimed. Restore the capability on
-another session and require a fresh lease and incremented attempt on the same
-job. For Yocto preserve `yocto` and negotiated protocol revision >= 3 during
-all these tests so that the recipe-check capability, not loss of basic Yocto
-support, controls the outcome. Record actual Hello/Ready and dispatcher
-completion/eligibility records, including evaluated job ID and offered lease
-ID (`null` if ineligible). An independently runnable enabled control can
-add confidence but is not a substitute for a completed eligibility decision
-for the disabled job itself.
-
-Before closing the gate capture both explicit disabled global rules, frozen
-job, migration head and the version pins of compatible readers. Stop writes
-and attempt real enable writes at both scopes with otherwise valid
-permissions and fresh conditional headers. Require the actual HTTP 409 and
-OBS XML `<status code="check_writes_disabled">`. Drain eligible work or leave
-only compatible workers able to run it; record completion. Re-read both raw
-XML documents and the frozen data from the **same job ID**, using the same
-compatible readers and migration head. Do not issue a down migration, delete flags, rewrite a
-job policy or switch to an incompatible writer as a rollback action.
-
 ### Malformed Yocto tasks (`malformed`)
 
-Run four paired controls, following the documented v1 worker wire protocol,
-with otherwise authentic session/data and a capable worker. Use independent
-encoding/decoding from the checked-in protobuf schema; the Rust replay does
-not invoke the production codec. Create over-budget input through the real
-scheduling boundary, comparing the normal accepted estimate and the rejected
+Run four paired controls against the current build, following the documented
+v1 worker wire protocol, with otherwise authentic session/data and a worker
+that supports Yocto. Use independent encoding/decoding from the checked-in
+protobuf schema; the Rust replay does not invoke the production codec. Create
+over-budget input through the real scheduling boundary, comparing the normal
+accepted estimate and the rejected
 estimate with the documented encoded task budget (16 MiB minus 16 KiB). On a
 separate isolated protocol boundary, send a real schema-2 assignment with a
 permutation of two valid exclusions, one sorted exclusion outside the actual
 closure, and an unknown schema carrying the original valid exclusions. For
 these, a harness may act as the worker's protocol peer to deliver the invalid
 input, but must observe the **real** decoder/executor's behavior; don't bypass
-validation with a mock receiver or patch the candidate. Record the unmodified
+validation with a mock receiver or patch the current build. Record the unmodified
 response in private scratch and normalize the verified refusal reason to
 `budget`, `order`, `closure`, or `schema`. A transport failure, timeout or
 worker that was never ready is not a correct rejection. Verify zero new
 scheduler jobs (budget), zero execution starts for the bad task and one real
 executor start for its corrected control; retain the matched decision logs.
 
+`probe` takes `boundary` (`scheduler` for budget, `worker` otherwise) and
+`envelope` (`schema`, `disabled`, plus `min_task_bytes` only for the
+over-budget stimulus). Return the observed `schema`, `disabled`, `task_bytes`,
+`refused`, `reason`, `receipt`, `jobs_created`, and `executor_starts`. Measure
+job creation and executor starts for that probe only, not the combined pair.
+
 ## Read-only DB capture
 
-From the repository root (for post-migration observations), for example:
+From the repository root, for example:
 
 ```sh
 psql -X -q -A -t --set=ON_ERROR_STOP=1 \
@@ -370,5 +333,5 @@ Use the read-only lab connection from the current deployment. This exports
 raw target DB observations; it does not open writes, create controls, observe
 scheduler completion, fetch artifacts, or replace the lab adapter and checked-in
 driver that collect the observations and write `schedule.json`. Keep that raw
-file private. Missing stage, deadline, lane, trace, or a mismatched observation
-is a failure, not a waived run. Replay alone never authorizes rollout.
+file private. A missed deadline, missing lane or trace, or mismatched
+observation fails collection.

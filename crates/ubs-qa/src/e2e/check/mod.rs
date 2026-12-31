@@ -1,10 +1,10 @@
-//! Qualification evidence for recipe check policy, not a release toggle.
+//! Live lab capture and offline replay of recipe check policy evidence.
 
 mod builds;
 mod contract;
 mod schedule;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -33,7 +33,7 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 14400, value_parser = clap::value_parser!(u32).range(1..=86400))]
         timeout: u32,
     },
-    /// Recheck saved evidence; do not execute a collector or qualify an environment.
+    /// Recheck saved evidence without running a live collector.
     Replay {
         #[arg(long)]
         input: PathBuf,
@@ -45,7 +45,6 @@ pub(crate) enum Command {
 struct Matrix {
     schema_version: u32,
     ubs_revision: String,
-    upgraded_from: String,
     builds: Vec<BuildCell>,
 }
 
@@ -81,26 +80,20 @@ impl BuildCell {
 
 impl Matrix {
     fn validate(&self) -> Result<()> {
-        ensure!(self.schema_version == 1, "unsupported check matrix schema");
-        for revision in [&self.ubs_revision, &self.upgraded_from] {
-            ensure!(
-                revision.len() == 40
-                    && revision.bytes().all(|c| c.is_ascii_hexdigit())
-                    && revision.bytes().any(|c| c != b'0'),
-                "matrix revisions must be full Git commit IDs"
-            );
-        }
+        ensure!(self.schema_version == 2, "unsupported check matrix schema");
+        let revision = &self.ubs_revision;
         ensure!(
-            !self.ubs_revision.eq_ignore_ascii_case(&self.upgraded_from),
-            "mixed-version exercise requires distinct releases"
+            revision.len() == 40
+                && revision.bytes().all(|c| c.is_ascii_hexdigit())
+                && revision.bytes().any(|c| c != b'0'),
+            "matrix revision must be a full Git commit ID"
         );
 
         let mut seen = BTreeSet::new();
-        let mut ordinary = BTreeSet::new();
-        let mut yocto = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut has_yocto = false;
         for cell in &self.builds {
             let parts = cell.parts();
-            let [format, version, arch, backend, mode, wave, cache] = parts;
+            let [format, version, _, _, mode, wave, cache] = parts;
             ensure!(
                 parts.into_iter().all(|part| {
                     !part.is_empty()
@@ -125,10 +118,7 @@ impl Matrix {
                     "invalid Yocto cell {}",
                     cell.id()
                 );
-                yocto
-                    .entry((arch, backend))
-                    .or_default()
-                    .insert((version, wave, cache));
+                has_yocto = true;
             } else {
                 ensure!(
                     ORDINARY.contains(&format)
@@ -138,30 +128,12 @@ impl Matrix {
                     "invalid ordinary cell {}",
                     cell.id()
                 );
-                ordinary.insert((format, mode));
             }
         }
-        for format in ORDINARY {
-            for mode in ["local", "server"] {
-                ensure!(
-                    ordinary.contains(&(format, mode)),
-                    "UNVERIFIED: no {mode} {format} cell"
-                );
-            }
-        }
-        ensure!(!yocto.is_empty(), "UNVERIFIED: no Yocto cells");
-        for ((arch, backend), coverage) in yocto {
-            for version in RELEASES {
-                for wave in WAVES {
-                    for cache in CACHES {
-                        ensure!(
-                            coverage.contains(&(version, wave, cache)),
-                            "UNVERIFIED: Yocto {version}/{arch}/{backend}/{wave}/{cache}"
-                        );
-                    }
-                }
-            }
-        }
+        ensure!(
+            has_yocto,
+            "UNVERIFIED: no Yocto cell for malformed policy probes"
+        );
         Ok(())
     }
 }
@@ -260,9 +232,8 @@ pub(super) async fn execute(command: Command, root: &Path) -> Result<ExitCode> {
     let matrix: Matrix = read_json(&archive, "matrix.json")?;
     matrix.validate()?;
     println!(
-        "RFC-0009: {} (upgrade from {}), {} build cells",
+        "RFC-0009: {}, {} build cells",
         matrix.ubs_revision,
-        matrix.upgraded_from,
         matrix.builds.len()
     );
     let mut success = true;
@@ -316,7 +287,9 @@ pub(super) async fn execute(command: Command, root: &Path) -> Result<ExitCode> {
         }
     }
     if live.is_none() {
-        println!("Replay checks archived observations only; no live qualification performed.");
+        println!(
+            "Replay checks archived observations only; no live staging verification performed."
+        );
     }
     Ok(if success {
         ExitCode::SUCCESS

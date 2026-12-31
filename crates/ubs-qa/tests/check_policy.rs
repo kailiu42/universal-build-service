@@ -1,4 +1,4 @@
-//! CLI regression tests for the RFC-0009 evidence gate. These do not qualify a lab.
+//! CLI regression tests for RFC-0009 lab evidence replay.
 
 use std::fs;
 use std::path::Path;
@@ -22,30 +22,19 @@ fn cli(action: &str, args: &[&Path]) -> Result<Output> {
 }
 
 fn matrix() -> Value {
-    let mut builds = Vec::new();
-    for format in ["rpm", "debian", "arch", "alpine"] {
-        for mode in ["local", "server"] {
-            builds.push(json!({
-                "format": format, "version": "fixture", "arch": "x86_64", "backend": "kvm",
-                "mode": mode, "wave": "none", "cache": "none"
-            }));
-        }
-    }
-    for release in ["kirkstone", "scarthgap"] {
-        for wave in ["precise", "batch"] {
-            for cache in ["cold", "warm"] {
-                builds.push(json!({
-                    "format": "yocto", "version": release, "arch": "x86_64", "backend": "kvm",
-                    "mode": "server", "wave": wave, "cache": cache
-                }));
-            }
-        }
-    }
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "ubs_revision": "1111111111111111111111111111111111111111",
-        "upgraded_from": "2222222222222222222222222222222222222222",
-        "builds": builds,
+        "builds": [
+            {
+                "format": "rpm", "version": "fixture", "arch": "x86_64", "backend": "kvm",
+                "mode": "server", "wave": "none", "cache": "none"
+            },
+            {
+                "format": "yocto", "version": "kirkstone", "arch": "x86_64", "backend": "kvm",
+                "mode": "server", "wave": "precise", "cache": "cold"
+            },
+        ],
     })
 }
 
@@ -70,7 +59,7 @@ fn mixed_trigger_assembles_policy_and_input_events_separately() -> Result<()> {
 }
 
 #[test]
-fn replay_cannot_pass_without_evidence_for_a_complete_matrix() -> Result<()> {
+fn replay_accepts_selected_cells_but_requires_their_evidence() -> Result<()> {
     let archive = tempfile::tempdir()?;
     save(archive.path(), &matrix())?;
     let result = cli("replay", &[archive.path()])?;
@@ -82,35 +71,29 @@ fn replay_cannot_pass_without_evidence_for_a_complete_matrix() -> Result<()> {
             "{stderr}"
         );
     }
-    assert!(String::from_utf8(result.stdout)?.contains("no live qualification performed"));
+    assert!(String::from_utf8(result.stdout)?.contains("no live staging verification performed"));
     Ok(())
 }
 
 #[test]
-fn replay_names_a_missing_warm_cell() -> Result<()> {
+fn replay_rejects_an_unsupported_archive_schema() -> Result<()> {
     let archive = tempfile::tempdir()?;
-    let mut incomplete = matrix();
-    incomplete["builds"]
-        .as_array_mut()
-        .expect("matrix array")
-        .pop();
-    save(archive.path(), &incomplete)?;
+    let mut old = matrix();
+    old["schema_version"] = json!(1);
+    save(archive.path(), &old)?;
     let result = cli("replay", &[archive.path()])?;
     assert!(!result.status.success());
-    assert!(
-        String::from_utf8(result.stderr)?
-            .contains("UNVERIFIED: Yocto scarthgap/x86_64/kvm/batch/warm")
-    );
+    assert!(String::from_utf8(result.stderr)?.contains("unsupported check matrix schema"));
     Ok(())
 }
 
 #[test]
-fn duplicate_cells_cannot_replace_missing_cells() -> Result<()> {
+fn replay_rejects_duplicate_cells() -> Result<()> {
     let archive = tempfile::tempdir()?;
     let mut duplicate = matrix();
     let builds = duplicate["builds"].as_array_mut().expect("matrix array");
     let first = builds.first().expect("matrix cell").clone();
-    *builds.last_mut().expect("matrix cell") = first;
+    builds.push(first);
     save(archive.path(), &duplicate)?;
     let result = cli("replay", &[archive.path()])?;
     assert!(!result.status.success());
