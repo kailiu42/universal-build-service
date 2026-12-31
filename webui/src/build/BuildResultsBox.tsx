@@ -261,7 +261,6 @@ export function BuildResultsBox({
               target={{ repository: target.repository, arch: target.arch }}
               canWrite={canWrite}
               running={row?.codes[column] === "building"}
-              wipe
             />
           </>
         )}

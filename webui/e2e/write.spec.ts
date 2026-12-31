@@ -542,77 +542,57 @@ test("aborts only the running package target after confirmation and submits once
   ]);
 });
 
-for (const scope of ["target", "package"] as const) {
-  test(`wipes ${scope} binaries without retaining cached artifacts`, async ({
-    page,
-    writes,
-  }) => {
-    writes.seedFactory();
-    for (const target of [factoryTarget, otherFactoryTarget]) {
-      writes.seedBuild(
-        "Factory",
-        "hello",
-        target,
-        scope === "target" && target === factoryTarget
-          ? "building"
-          : "succeeded",
-        [
-          {
-            filename: `hello.${target.arch}.rpm`,
-            size: 1024,
-            mtime: 1_700_000_000,
-          },
-        ],
-      );
-    }
-    await page.goto(factoryPackage);
-    const binariesLink = (arch: string) =>
-      page.getByRole("link", { name: `Binaries: standard ${arch}` });
-    const artifact = (arch: string) =>
-      page.getByRole("rowheader", { name: `hello.${arch}.rpm` });
-    for (const arch of ["x86_64", "aarch64"]) {
-      await binariesLink(arch).click();
-      await expect(artifact(arch)).toBeVisible();
-      await page.goBack();
-    }
-    const area =
-      scope === "target"
-        ? factoryResult(page, "x86_64")
-        : page.locator(".core-toolbar");
-    await area.getByRole("button", { name: "Wipe binaries" }).click();
-    const dialog = page.getByRole("dialog", { name: "Wipe binaries" });
-    await expect(dialog).toContainText(
-      scope === "target"
-        ? "hello in Factory for standard / x86_64"
-        : "hello in Factory across all repositories and architectures",
-    );
-    await dialog.getByRole("button", { name: "Wipe binaries" }).click();
-    await expect(area.getByText(acceptedControl)).toBeVisible();
-    if (scope === "target") {
-      await expect(
-        area.getByRole("link", { name: /^building:/ }),
-      ).toBeVisible();
-    }
-    expect(writes.buildRequests).toEqual([
+test("wipes package binaries from the toolbar without retaining cached artifacts", async ({
+  page,
+  writes,
+}) => {
+  writes.seedFactory();
+  for (const target of [factoryTarget, otherFactoryTarget]) {
+    writes.seedBuild("Factory", "hello", target, "succeeded", [
       {
-        project: "Factory",
-        packageName: "hello",
-        action: "wipebinaries",
-        body: scope === "target" ? factoryTarget : {},
-        csrf: authenticated.csrf_token,
+        filename: `hello.${target.arch}.rpm`,
+        size: 1024,
+        mtime: 1_700_000_000,
       },
     ]);
-    for (const arch of ["x86_64", "aarch64"]) {
-      await binariesLink(arch).click();
-      if (scope === "package" || arch === "x86_64") {
-        await expect(
-          page.getByText("No binaries are available for this build target."),
-        ).toBeVisible();
-        await expect(artifact(arch)).toHaveCount(0);
-      } else {
-        await expect(artifact(arch)).toBeVisible();
-      }
-      await page.goBack();
-    }
-  });
-}
+  }
+  await page.goto(factoryPackage);
+  const binariesLink = (arch: string) =>
+    page.getByRole("link", { name: `Binaries: standard ${arch}` });
+  const artifact = (arch: string) =>
+    page.getByRole("rowheader", { name: `hello.${arch}.rpm` });
+  for (const arch of ["x86_64", "aarch64"]) {
+    await binariesLink(arch).click();
+    await expect(artifact(arch)).toBeVisible();
+    await page.goBack();
+  }
+  await expect(binariesLink("aarch64")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Wipe binaries" })).toHaveCount(
+    1,
+  );
+  const toolbar = page.locator(".core-toolbar");
+  await toolbar.getByRole("button", { name: "Wipe binaries" }).click();
+  const dialog = page.getByRole("dialog", { name: "Wipe binaries" });
+  await expect(dialog).toContainText(
+    "hello in Factory across all repositories and architectures",
+  );
+  await dialog.getByRole("button", { name: "Wipe binaries" }).click();
+  await expect(toolbar.getByText(acceptedControl)).toBeVisible();
+  expect(writes.buildRequests).toEqual([
+    {
+      project: "Factory",
+      packageName: "hello",
+      action: "wipebinaries",
+      body: {},
+      csrf: authenticated.csrf_token,
+    },
+  ]);
+  for (const arch of ["x86_64", "aarch64"]) {
+    await binariesLink(arch).click();
+    await expect(
+      page.getByText("No binaries are available for this build target."),
+    ).toBeVisible();
+    await expect(artifact(arch)).toHaveCount(0);
+    await page.goBack();
+  }
+});
