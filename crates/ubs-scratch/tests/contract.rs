@@ -10,7 +10,7 @@ use ubs_scratch::{
     admission::KATA_RUNTIME,
     kata::{Process, Session},
     ledger::{Allocation, Device, Ledger, Phase, Target},
-    protocol::{Bytes, Error, Id, Release, Reserve, Role},
+    protocol::{Bytes, Error, Id, InodePool, Pressure, Release, Reserve, Role},
     volume::Geometry,
 };
 
@@ -74,6 +74,32 @@ fn canonical_wire_types_reject_invalid_and_duplicate_fields() -> anyhow::Result<
         );
     }
     assert!(serde_json::from_str::<Reserve>(&FIRST.replace("0f\"", "0F\"")).is_err());
+    Ok(())
+}
+
+#[test]
+fn scratch_pressure_requires_explicit_supported_inode_evidence() -> anyhow::Result<()> {
+    let wire = r#"{"allocatedBytes":"4194304","totalBytes":"8388608","inodePool":"not_shared"}"#;
+    let evidence: Pressure = serde_json::from_str(wire)?;
+    assert_eq!(
+        evidence,
+        Pressure {
+            allocated_bytes: Bytes(4 << 20),
+            total_bytes: Bytes(8 << 20),
+            inode_pool: InodePool::NotShared,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(evidence)?,
+        serde_json::from_str::<serde_json::Value>(wire)?
+    );
+    for invalid in [
+        r#"{"allocatedBytes":"4194304","totalBytes":"8388608"}"#,
+        r#"{"allocatedBytes":"4194304","totalBytes":"8388608","inodePool":"unknown"}"#,
+        r#"{"allocatedBytes":4194304,"totalBytes":"8388608","inodePool":"not_shared"}"#,
+    ] {
+        assert!(serde_json::from_str::<Pressure>(invalid).is_err());
+    }
     Ok(())
 }
 

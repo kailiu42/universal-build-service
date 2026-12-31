@@ -126,6 +126,22 @@ async fn native_preflight_requires_reservation_and_erases_its_scratch() -> Resul
 }
 
 #[tokio::test]
+async fn pool_pressure_reads_the_pinned_broker_not_the_controller_filesystem() -> Result<()> {
+    let api = Api::start().await?;
+    let root = tempfile::tempdir()?;
+    let config = api.config(root.path())?;
+    let controller = api
+        .controller(
+            config.kubernetes().context("Kubernetes settings")?,
+            root.path(),
+        )
+        .await?;
+    let sample = controller.pool_pressure().await?;
+    assert_eq!((sample.allocated, sample.total), (85_000, 100_000));
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_preserves_matching_reservation_and_refuses_unrecorded_owned_jobs() -> Result<()> {
     let api = Api::start().await?;
     let root = tempfile::tempdir()?;
@@ -1187,6 +1203,14 @@ impl Listener for Https {
 async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
+    if parts.method == Method::GET && path == "/v1/pressure" {
+        return Json(json!({
+            "allocatedBytes": "85000",
+            "totalBytes": "100000",
+            "inodePool": "not_shared",
+        }))
+        .into_response();
+    }
     if path.starts_with("/v1/reservations") {
         let bytes = match body::to_bytes(body, 16 * 1024).await {
             Ok(bytes) => bytes,

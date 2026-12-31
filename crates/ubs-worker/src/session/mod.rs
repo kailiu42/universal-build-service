@@ -46,6 +46,7 @@ const RETRY_MIN: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+const POOL_SAMPLE_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MIN_REPORT_GRACE: Duration = Duration::from_secs(1);
 const MINIMUM_VERSION_LOG_LIMIT: usize = 80;
@@ -514,7 +515,17 @@ impl Supervisor {
         }
     }
 
-    fn sample_disk(&mut self) -> bool {
+    async fn sample_disk(&mut self) -> bool {
+        let pool = match &self.runtime.kube {
+            Some(controller) => {
+                match time::timeout(POOL_SAMPLE_TIMEOUT, controller.pool_pressure()).await {
+                    Ok(Ok(sample)) => Ok(Some(sample)),
+                    Ok(Err(_)) => Err(rustix::io::Errno::IO),
+                    Err(_) => Err(rustix::io::Errno::TIMEDOUT),
+                }
+            }
+            None => Ok(None),
+        };
         let config = &self.runtime.config;
         let path = config
             .yocto()
@@ -524,7 +535,7 @@ impl Supervisor {
         self.slots
             .disk
             .as_mut()
-            .is_some_and(|disk| disk.sample(path))
+            .is_some_and(|disk| disk.sample(path, pool))
     }
 
     async fn recover(&mut self) -> Result<()> {
@@ -593,7 +604,6 @@ impl Supervisor {
             Ok(session) => session,
             Err(error) => return Some(Err(error.into())),
         };
-        self.sample_disk();
         let opening = match self.slots.queue_hello(hello.clone()) {
             Ok(opening) => opening,
             Err(error) => return Some(Err(error.into())),
@@ -635,9 +645,6 @@ impl Supervisor {
             tokio::select! {
                 biased;
                 _ = until(deadline) => {},
-                _ = self.disk_ticks.tick(), if self.slots.disk.is_some() => {
-                    self.sample_disk();
-                }
                 Some(event) = self.events.recv() => { self.event(event); }
                 _ = terminate.recv() => self.terminate(),
                 result = &mut connecting => return Some(result),
@@ -682,7 +689,7 @@ impl Supervisor {
         let resume_deadline = now + heartbeat * 2;
         let mut ticks = time::interval_at(now + heartbeat, heartbeat);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        self.sample_disk();
+        self.sample_disk().await;
         let mut advertise = true;
         let mut withdrawn = false;
         loop {
@@ -742,16 +749,20 @@ impl Supervisor {
                 }
                 Some(event) = self.events.recv() => advertise |= self.event(event),
                 _ = self.disk_ticks.tick(), if self.slots.disk.is_some() => {
-                    advertise |= self.sample_disk();
+                    advertise |= self.sample_disk().await;
                 }
                 _ = ticks.tick() => {
                     self.slots.send_heartbeat(sink.outbox)?;
                 }
                 message = receive_message(stream) => {
                     let message = message?.context("worker session stream ended")?;
-                    let disk_was_paused = self.slots.disk_paused();
+                    if let Incoming::AssignJob(assign) = &message
+                        && self.mode == Mode::Accepting
+                        && self.slots.find(assign.job_id, assign.attempt).is_none()
+                    {
+                        advertise |= self.sample_disk().await;
+                    }
                     self.control(sink, message)?;
-                    advertise |= self.slots.disk_paused() != disk_was_paused;
                 }
                 Some(update) = self.progress.recv() => self.slots.progress(sink, update),
             }
@@ -761,12 +772,6 @@ impl Supervisor {
     fn control(&mut self, sink: SessionSink<'_>, message: Incoming) -> Result<()> {
         match message {
             Incoming::AssignJob(assign) => {
-                if self.mode == Mode::Accepting
-                    && self.slots.disk.is_some()
-                    && self.slots.find(assign.job_id, assign.attempt).is_none()
-                {
-                    self.sample_disk();
-                }
                 self.slots.assign(
                     sink,
                     &self.runtime.resources,

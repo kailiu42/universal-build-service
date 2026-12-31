@@ -24,8 +24,8 @@ impl DiskPressure {
     }
 
     /// Sample the build filesystem, returning whether admission changed.
-    pub(crate) fn sample(&mut self, path: &Path) -> bool {
-        self.sample_with(path, |path| {
+    pub(crate) fn sample(&mut self, path: &Path, pool: io::Result<Option<PoolUsage>>) -> bool {
+        self.sample_with_pool(path, pool, |path| {
             let stats = statvfs(path)?;
             Ok((
                 stats.f_blocks,
@@ -37,16 +37,32 @@ impl DiskPressure {
         })
     }
 
-    /// The reader returns (total blocks, available blocks, fragment size,
-    /// total inodes, available inodes).
+    #[cfg(test)]
     pub(crate) fn sample_with(
         &mut self,
         path: &Path,
         read: impl FnOnce(&Path) -> io::Result<(u64, u64, u64, u64, u64)>,
     ) -> bool {
+        self.sample_with_pool(path, Ok(None), read)
+    }
+
+    /// All backing stores must be at or below low before admission resumes.
+    /// The reader returns (total blocks, available blocks, fragment size,
+    /// total inodes, available inodes).
+    fn sample_with_pool(
+        &mut self,
+        path: &Path,
+        pool: io::Result<Option<PoolUsage>>,
+        read: impl FnOnce(&Path) -> io::Result<(u64, u64, u64, u64, u64)>,
+    ) -> bool {
         let was_paused = self.paused;
-        match read(path) {
-            Ok((blocks, available_blocks, fragment_size, inodes, available_inodes))
+        match pool.and_then(|pool| {
+            if pool.is_some_and(|pool| pool.total == 0 || pool.allocated > pool.total) {
+                return Err(io::Errno::INVAL);
+            }
+            read(path).map(|sample| (sample, pool))
+        }) {
+            Ok(((blocks, available_blocks, fragment_size, inodes, available_inodes), pool))
                 if blocks > 0
                     && available_blocks <= blocks
                     && fragment_size > 0
@@ -62,16 +78,21 @@ impl DiskPressure {
                 let inodes = u128::from(inodes);
                 self.paused = if was_paused {
                     let low = u128::from(self.low);
-                    used_blocks > blocks * low || used_inodes > inodes * low
+                    used_blocks > blocks * low
+                        || used_inodes > inodes * low
+                        || pool.is_some_and(|pool| pool.usage() > u128::from(pool.total) * low)
                 } else {
                     let high = u128::from(self.high);
-                    used_blocks >= blocks * high || used_inodes >= inodes * high
+                    used_blocks >= blocks * high
+                        || used_inodes >= inodes * high
+                        || pool.is_some_and(|pool| pool.usage() >= u128::from(pool.total) * high)
                 };
                 if !was_paused && self.paused {
                     tracing::warn!(
                         path = %path.display(),
                         available_bytes,
                         available_inodes,
+                        ?pool,
                         high_percent = self.high,
                         "pausing build admission at the disk high watermark"
                     );
@@ -80,12 +101,13 @@ impl DiskPressure {
                         path = %path.display(),
                         available_bytes,
                         available_inodes,
+                        ?pool,
                         low_percent = self.low,
                         "resuming build admission at or below the disk low watermark"
                     );
                 }
             }
-            Ok((blocks, available_blocks, fragment_size, inodes, available_inodes)) => {
+            Ok(((blocks, available_blocks, fragment_size, inodes, available_inodes), _)) => {
                 self.paused = true;
                 metrics::counter!("ubs_worker_disk_sample_errors_total").increment(1);
                 if !was_paused {
@@ -114,6 +136,19 @@ impl DiskPressure {
         }
         metrics::gauge!("ubs_worker_disk_pressure_paused").set(if self.paused { 1.0 } else { 0.0 });
         self.paused != was_paused
+    }
+}
+
+/// A thick-provisioned pool whose volumes have independent inode budgets.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PoolUsage {
+    pub(crate) allocated: u64,
+    pub(crate) total: u64,
+}
+
+impl PoolUsage {
+    fn usage(self) -> u128 {
+        u128::from(self.allocated) * 100
     }
 }
 
@@ -181,6 +216,37 @@ mod tests {
             assert!(pressure.paused());
             assert!(pressure.sample_with(path, |_| Ok((100, 25, 4096, 100, 25))));
             assert!(!pressure.paused());
+        }
+    }
+
+    #[test]
+    fn kubernetes_requires_fresh_pool_evidence_and_both_stores_below_low() {
+        let path = Path::new("/controller-state");
+        let mut pressure = DiskPressure::new(75, 85);
+        for (pool, blocks_free, inodes_free, paused) in [
+            (Ok(30), 100, 100, false),
+            (Ok(85), 100, 100, true),
+            (Ok(75), 24, 100, true),
+            (Ok(75), 25, 24, true),
+            (Ok(75), 25, 25, false),
+            (Ok(30), 100, 15, true),
+            (Ok(76), 100, 100, true),
+            (Ok(75), 100, 100, false),
+            (Err(io::Errno::TIMEDOUT), 100, 100, true),
+            (Ok(76), 100, 100, true),
+            (Ok(75), 100, 100, false),
+            (Ok(101), 100, 100, true),
+        ] {
+            let pool = pool.map(|allocated| {
+                Some(PoolUsage {
+                    total: 100,
+                    allocated,
+                })
+            });
+            pressure.sample_with_pool(path, pool, |_| {
+                Ok((100, blocks_free, 4096, 100, inodes_free))
+            });
+            assert_eq!(pressure.paused(), paused);
         }
     }
 

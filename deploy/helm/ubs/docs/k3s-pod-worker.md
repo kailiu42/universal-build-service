@@ -2,6 +2,10 @@
 
 `podWorker` is off by default. It uses an UBS controller Deployment and a
 dedicated native build Job per attempt for RPM, Debian, Arch, and Alpine.
+Upgrade the scratch node broker before the controller. The controller pauses
+new assignments if it cannot read fresh VG pressure from `GET /v1/pressure`.
+The VG has no shared inode pool: each scratch filesystem has its own enforced
+inode budget. The controller also checks bytes and inodes on its state PVC.
 Install and certify the [dedicated scratch platform](../../../ubs-scratch/README.md)
 before enabling it, including the [Kata setup](../../../ubs-scratch/kata/README.md)
 for Kata. Do not enable a pool before independent security signoff for the

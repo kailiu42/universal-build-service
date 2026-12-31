@@ -123,6 +123,10 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
+    // Invert the 3/4 workspace split (before charging downloaded inputs).
+    pub(crate) const DISK_MIN: u64 = GUEST_DISK_MIN.div_ceil(3) * 4;
+    pub(crate) const DISK_MAX: u64 = i64::MAX as u64;
+
     pub(crate) fn from_grant(grant: &ResourceGrant) -> Result<Self> {
         let charged = grant
             .charged
@@ -132,8 +136,7 @@ impl Budget {
             (1..=255).contains(&grant.jobs)
                 && grant.cpu_limit_millis > 0
                 && charged.memory_bytes >= GUEST_MEMORY_MIN
-                && charged.disk_bytes / 4 * 3 >= GUEST_DISK_MIN
-                && charged.disk_bytes <= i64::MAX as u64,
+                && (Self::DISK_MIN..=Self::DISK_MAX).contains(&charged.disk_bytes),
             "Yocto grant cannot be fulfilled by a KVM guest"
         );
         Ok(Self {
@@ -546,6 +549,25 @@ mod tests {
         let mut bytes = [0; 15];
         backend.kernel.read_exact_at(&mut bytes, 0)?;
         assert_eq!(&bytes, b"verified kernel");
+        Ok(())
+    }
+
+    #[test]
+    fn minimum_whole_mib_grant_can_back_a_guest_disk() -> Result<()> {
+        let grant = |disk_bytes| ResourceGrant {
+            charged: Some(ResourceVector {
+                cpu_millis: 1000,
+                memory_bytes: 128 * MIB,
+                disk_bytes,
+            }),
+            cpu_limit_millis: 1000,
+            jobs: 1,
+        };
+        assert!(Budget::from_grant(&grant(170 * MIB)).is_err());
+        let budget = Budget::from_grant(&grant(171 * MIB))?;
+        assert_eq!(budget.disk_split(0), Some((128 * MIB, 27 * MIB)));
+        assert!(Budget::from_grant(&grant(i64::MAX as u64)).is_ok());
+        assert!(Budget::from_grant(&grant(i64::MAX as u64 + 1)).is_err());
         Ok(())
     }
 
