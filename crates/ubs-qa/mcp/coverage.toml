@@ -25,6 +25,13 @@ entries = [
 ]
 
 [[exclusions]]
+reason = "Package build reasons are served by the OBS HTTP API, not as a v1 MCP tool operation."
+ref = "api:GET /build/{project}/{repository}/{arch}/{package}/_reason"
+entries = [
+    "api:GET /build/{project}/{repository}/{arch}/{package}/_reason",
+]
+
+[[exclusions]]
 reason = "Trusted-client secret handoff; this endpoint is not available through MCP."
 ref = "api:GET /ubs/v1/handoffs/{id}"
 entries = [
