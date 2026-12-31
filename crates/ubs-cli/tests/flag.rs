@@ -60,13 +60,21 @@ fn get(path: &str, body: &str) -> ScriptedStep {
 }
 
 fn tagged(path: &str, body: &str) -> ScriptedStep {
-    get(path, body).with_response_header("ETag", TAG)
+    tagged_version(path, body, TAG)
 }
 
 fn put(path: &str, body: &str, status: u16) -> ScriptedStep {
+    put_version(path, body, status, TAG)
+}
+
+fn tagged_version(path: &str, body: &str, tag: &str) -> ScriptedStep {
+    get(path, body).with_response_header("ETag", tag)
+}
+
+fn put_version(path: &str, body: &str, status: u16, tag: &str) -> ScriptedStep {
     ScriptedStep::new("PUT", path, status, "")
         .with_body(body, false)
-        .with_header("If-Match", TAG)
+        .with_header("If-Match", tag)
 }
 
 #[tokio::test]
@@ -116,6 +124,64 @@ async fn flags_replace_append_and_remove_only_the_exact_scope() {
             server.verify().expect("exact scoped edits");
         }
     }
+}
+
+#[tokio::test]
+async fn project_and_package_check_rules_round_trip_with_current_etags() {
+    let project = r#"<project name="P"><person userid="alice" role="maintainer"/><build><disable repository="Other"/></build></project>"#;
+    let package = r#"<package name="K" project="P"><person userid="bob" role="bugowner"/><publish><disable arch="A"/></publish></package>"#;
+    let project_disabled = project.replace("</project>", "<check><disable/></check></project>");
+    let project_enabled = project.replace("</project>", "<check><enable/></check></project>");
+    let package_enabled = package.replace("</package>", "<check><enable/></check></package>");
+    let [project_v1, project_v2, project_v3, project_v4] = [
+        "\"project-1\"",
+        "\"project-2\"",
+        "\"project-3\"",
+        "\"project-4\"",
+    ];
+    let [package_v1, package_v2, package_v3] = ["\"package-1\"", "\"package-2\"", "\"package-3\""];
+    let server = ScriptedServer::start([
+        tagged_version(PROJECT, project, project_v1),
+        put_version(PROJECT, &project_disabled, 200, project_v1),
+        tagged_version(PROJECT, &project_disabled, project_v2),
+        tagged_version(PACKAGE, package, package_v1),
+        put_version(PACKAGE, &package_enabled, 200, package_v1),
+        tagged_version(PACKAGE, &package_enabled, package_v2),
+        tagged_version(PACKAGE, &package_enabled, package_v2),
+        put_version(PACKAGE, package, 200, package_v2),
+        tagged_version(PACKAGE, package, package_v3),
+        tagged_version(PROJECT, &project_disabled, project_v2),
+        tagged_version(PROJECT, &project_disabled, project_v2),
+        put_version(PROJECT, &project_enabled, 200, project_v2),
+        tagged_version(PROJECT, &project_enabled, project_v3),
+        tagged_version(PROJECT, &project_enabled, project_v3),
+        put_version(PROJECT, project, 200, project_v3),
+        tagged_version(PROJECT, project, project_v4),
+        tagged_version(PROJECT, project, project_v4),
+    ])
+    .await;
+
+    let package_scope = ["P", "K", "--repo", "R", "--arch", "A"];
+    let project_scope = ["P", "--repo", "R", "--arch", "A"];
+    for (args, expected) in [
+        (&["P", "--set", "disable"][..], ""),
+        (&["P"][..], "project: disable global\n"),
+        (&["P", "K", "--set", "enable"][..], ""),
+        (
+            &package_scope[..],
+            "package: enable global\neffective: enable (package, global)\n",
+        ),
+        (&["P", "K", "--set", "inherit"][..], ""),
+        (&package_scope[..], "effective: disable (project, global)\n"),
+        (&["P", "--set", "enable"][..], ""),
+        (&["P"][..], "project: enable global\n"),
+        (&["P", "--set", "inherit"][..], ""),
+        (&["P"][..], ""),
+        (&project_scope[..], "effective: enable (default, global)\n"),
+    ] {
+        assert_eq!(success(run(&server, args).await), expected, "{args:?}");
+    }
+    server.verify().expect("conditional metadata round trip");
 }
 
 #[tokio::test]
@@ -247,15 +313,24 @@ async fn flag_writes_do_not_follow_links_retry_conflicts_or_replace_duplicates()
     let duplicate = r#"<project name="P"><check><disable/><enable/></check></project>"#;
     let before = r#"<project name="P"><person userid="old" role="maintainer"/></project>"#;
     let after = r#"<project name="P"><person userid="old" role="maintainer"/><check><disable/></check></project>"#;
+    let concurrent = r#"<project name="P"><person userid="new" role="maintainer"/><check><enable/></check></project>"#;
+    let concurrent_tag = "\"changed-maintainer\"";
     let server = ScriptedServer::start([
         tagged(PACKAGE, r#"<package project="Other" name="K"/>"#),
         tagged(PACKAGE, r#"<package project="P" name="Other"/>"#),
         tagged(PACKAGE, r#"<package name="K"/>"#),
         tagged(PROJECT, duplicate),
         tagged(PROJECT, before),
-        put(PROJECT, after, 412).with_response_header("ETag", "\"changed-maintainer\""),
-        tagged(PROJECT, before),
-        put(PROJECT, after, 307).with_response_header("Location", "/source/Other/_meta"),
+        put(PROJECT, after, 412).with_response_header("ETag", concurrent_tag),
+        tagged_version(PROJECT, concurrent, concurrent_tag),
+        tagged_version(PROJECT, concurrent, concurrent_tag),
+        put_version(
+            PROJECT,
+            &concurrent.replace("<enable/>", "<disable/>"),
+            307,
+            concurrent_tag,
+        )
+        .with_response_header("Location", "/source/Other/_meta"),
         ScriptedStep::new("GET", PACKAGE, 403, r#"<status code="forbidden"/>"#),
         ScriptedStep::new("GET", PACKAGE, 404, r#"<status code="unknown_project"/>"#),
     ])
@@ -273,6 +348,10 @@ async fn flag_writes_do_not_follow_links_retry_conflicts_or_replace_duplicates()
     failure(
         run(&server, &["P", "--set", "disable"]).await,
         "reread the rules",
+    );
+    assert_eq!(
+        success(run(&server, &["P"]).await),
+        "project: enable global\n"
     );
     failure(run(&server, &["P", "--set", "disable"]).await, "307");
     failure(run(&server, &["P", "K", "--set", "disable"]).await, "403");
