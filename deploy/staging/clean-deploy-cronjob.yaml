@@ -153,6 +153,7 @@ data:
       fail "Selected manifests are invalid or would manage a protected Secret or site/proxy ConfigMap."
     fi
     preflight_pesign "$policy_mode"
+    prepare_mcp_secrets
     check_required_secrets "$chart_json" "$staging_json"
 
     status=$(release_status)
@@ -229,7 +230,8 @@ spec:
               type: RuntimeDefault
           containers:
             - name: deployer
-              image: docker.io/dtzar/helm-kubectl:4.3.3@sha256:b59634a14004a56692a2e6d8f3946883f05eb33e9a1f57d12f54c57c9e727bbf
+              # Same OpenSSL-enabled build as the nightly deployer.
+              image: docker.io/dtzar/helm-kubectl:main@sha256:c578354e5357afebcaffa8debb821ab2141e5dc725ff318dcafb409eab8242b6
               command: [/bin/bash, /etc/ubs-deployer/clean-deploy.sh]
               workingDir: /work
               envFrom:

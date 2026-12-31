@@ -1,5 +1,6 @@
 """Exercise both extracted deployment entrypoints against a local Git repo."""
 
+from base64 import b64decode, b64encode, urlsafe_b64encode
 from contextlib import contextmanager
 import json
 import os
@@ -62,6 +63,38 @@ PVC_NAMES = [
     "data-ubs-postgresql-0", "data-ubs-valkey-0",
     "data-ubs-srcstore-main-0", "data-ubs-repostore-main-0",
 ]
+MCP_HOST = "ubs-api-mcp.ubs-staging.svc"
+MCP_LISTENER, MCP_CLIENT, MCP_CURSOR = MCP_SECRETS = (
+    "ubs-api-mcp-listener", "ubs-mcp-api-client", "ubs-mcp-cursor-keys",
+)
+MCP_REFS = (
+    ("mcp-listener", MCP_LISTENER, {"client-ca.crt": "client-ca.crt", "tls.crt": "tls.crt", "tls.key": "tls.key"}),
+    ("mcp-api", MCP_CLIENT, {"ca.crt": "ca.crt", "tls.crt": "tls.crt", "tls.key": "tls.key"}),
+    ("mcp-cursor", MCP_CURSOR, {"keys": "cursor_keys"}),
+)
+
+
+def mcp_resources(refs=MCP_REFS):
+    workloads = {"api": [], "mcp": []}
+    for volume, secret, paths in refs:
+        workloads["mcp" if volume == "mcp-api" else "api"].append({
+            "name": volume,
+            "secret": {"secretName": secret, "items": [{"key": key, "path": path} for path, key in paths.items()]},
+        })
+    return [{
+        "kind": "Deployment", "metadata": {"name": f"fixture-{container}"},
+        "spec": {"template": {"spec": {
+            "containers": [{
+                "name": container, "volumeMounts": [{"name": volume["name"]} for volume in volumes],
+                **({"args": [f"--api-origin=https://{MCP_HOST}:8443"]} if container == "mcp" else {}),
+            }],
+            "volumes": volumes,
+        }}},
+    } for container, volumes in workloads.items()]
+
+
+def encoded(value):
+    return b64encode(value).decode("ascii")
 
 
 def write_contract(repo, *, targets=TARGETS, roles=ROLES, policies=(LEGACY_POLICY, FULL_POLICY)):
@@ -83,6 +116,7 @@ def write_checker(repo, version, targets):
 # This stub records what the deployer would send to Helm or GHCR. Unknown
 # commands are errors, including Helm 3's --all (Helm 4 removed it).
 STUB = """#!/usr/bin/env python3
+from base64 import b64encode
 import json
 import os
 from pathlib import Path
@@ -167,7 +201,9 @@ elif kind == "helm" and args[0] == "template":
             **scenario.get("dispatcher_container", {}),
         }]}}},
     }
-    print(json.dumps([config, deployment, *scenario.get("extra_resources", [])]))
+    revision = event[-1]
+    extra = scenario.get("extra_resources_by_revision", {}).get(revision, scenario.get("extra_resources", []))
+    print(json.dumps([config, deployment, *extra]))
 elif kind == "helm" and args[:3] == ["get", "manifest", "ubs"]:
     print("installed")
 elif kind == "helm" and args[:2] == ["uninstall", "ubs"]:
@@ -176,6 +212,7 @@ elif kind == "kubectl" and args[:2] == ["-n", "ubs-staging"]:
     args = args[2:]
     lock = log_path.with_suffix(".lock")
     lock_name = "ubs-staging-deploy-lock"
+    secret_store = log_path.with_suffix(".secrets")
     if args[:2] == ["get", "jobs"]:
         count = sum(json.loads(line)[3:5] == ["get", "jobs"]
                     for line in log_path.read_text().splitlines())
@@ -221,9 +258,39 @@ elif kind == "kubectl" and args[:2] == ["-n", "ubs-staging"]:
         }
         print(json.dumps({"kind": "List", "items": [resource, *candidate]}))
     elif args[:2] == ["get", "secret"]:
-        if scenario.get("missing_secret") == args[2]:
+        name = args[2]
+        if name == scenario.get("denied_secret"):
+            print(scenario["secret_error"], file=sys.stderr)
             sys.exit(1)
-        print(json.dumps({"data": {"password": "dGVzdA==", "client-secret": "dGVzdA=="}}))
+        if name in scenario["tracked_secrets"]:
+            secrets = json.loads(secret_store.read_text())
+            if name in secrets:
+                print(json.dumps({"data": secrets[name]}))
+            elif "--ignore-not-found" not in args:
+                sys.exit(1)
+        elif scenario.get("missing_secret") == name:
+            sys.exit(1)
+        else:
+            print(json.dumps({"data": {"password": "dGVzdA==", "client-secret": "dGVzdA=="}}))
+    elif args[:3] == ["create", "secret", "generic"]:
+        name = args[3]
+        secrets = json.loads(secret_store.read_text())
+        assert name in scenario["tracked_secrets"], name
+        if name == scenario.get("conflict_secret"):
+            secrets.update(scenario["conflicting_secrets"])
+            secret_store.write_text(json.dumps(secrets))
+        if name in secrets or name == scenario.get("deny_create_secret"):
+            print(scenario.get("secret_error", "already exists"), file=sys.stderr)
+            sys.exit(1)
+        data = {}
+        for arg in args[4:]:
+            flag, name, path = arg.split("=", 2)
+            assert flag == "--from-file", arg
+            file = Path(path)
+            assert file.stat().st_mode & 0o077 == 0, file
+            data[name] = b64encode(file.read_bytes()).decode("ascii")
+        secrets[args[3]] = data
+        secret_store.write_text(json.dumps(secrets))
     elif args[:2] == ["get", "job"]:
         if args[2] == os.environ["DEPLOY_JOB_NAME"]:
             result = {"metadata": {
@@ -362,10 +429,13 @@ class DeployerContract(unittest.TestCase):
 
     def deploy(self, *, clean=False, images=None, current=None, status=None,
                upgrade_exit=0, seed_exit=0, seed_secret=True, proxy_env=None,
-               seed_data=None, seed_recipe=None, repo=None, raw_reports=None, **scenario):
+               seed_data=None, seed_recipe=None, repo=None, raw_reports=None, secrets=None,
+               tracked_secrets=MCP_SECRETS, **scenario):
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
             scratch_path = Path(scratch)
             log = scratch_path / "calls.jsonl"
+            secret_store = log.with_suffix(".secrets")
+            secret_store.write_text(json.dumps(secrets or {}), encoding="utf-8")
             secret = scratch_path / "seed-secret"
             if seed_secret:
                 secret.write_text("fixture\n", encoding="utf-8")
@@ -407,6 +477,7 @@ class DeployerContract(unittest.TestCase):
                         },
                         "upgrade_exit": upgrade_exit,
                         "seed_exit": seed_exit,
+                        "tracked_secrets": sorted(set(tracked_secrets) | (secrets or {}).keys()),
                         "proxy_keys": PROXY_KEYS,
                         **scenario,
                     }),
@@ -416,6 +487,7 @@ class DeployerContract(unittest.TestCase):
                 timeout=10,
             )
             self.calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.secrets = json.loads(secret_store.read_text())
         self.result = result
 
     def assert_checked(self, *commits, expanded=None):
@@ -1081,6 +1153,191 @@ class DeployerContract(unittest.TestCase):
         self.assertNotEqual(self.result.returncode, 0)
         self.assertIn("retaining", self.result.stderr)
         self.assertFalse(self.kube_calls("delete", "configmap", LOCK))
+
+    def deploy_mcp(self, **overrides):
+        self.deploy(**({"images": {self.head: TARGETS}, "extra_resources": mcp_resources()} | overrides))
+
+    def assert_mcp_failure(self, diagnostic, *, sensitive=()):
+        self.assert_rejected(diagnostic)
+        self.assert_no_cleanup()
+        self.assertFalse(self.kube_calls("apply"))
+        self.assertFalse(any(call[0] == "seed" for call in self.calls))
+        output = self.result.stdout + self.result.stderr
+        for value in sensitive:
+            self.assertNotIn(value, output)
+
+    def test_mcp_first_deploy_and_repeats_preserve_all_credentials(self):
+        self.deploy_mcp()
+        self.assert_deployed(self.head)
+        self.assertEqual([args[3] for args in self.kube_calls("create", "secret", "generic")], list(MCP_SECRETS))
+        self.assertEqual({name: set(self.secrets[name]) for _, name, paths in MCP_REFS}, {
+            name: set(paths.values()) for _, name, paths in MCP_REFS
+        })
+        self.assertEqual(self.secrets[MCP_LISTENER]["client-ca.crt"], self.secrets[MCP_CLIENT]["ca.crt"])
+        cursor, = b64decode(self.secrets[MCP_CURSOR]["cursor_keys"]).splitlines()
+        self.assertEqual(len(b64decode(cursor, validate=True)), 32)
+        original = self.secrets | {MCP_CURSOR: {"cursor_keys": encoded(
+            cursor + b"\n" + urlsafe_b64encode(bytes(range(224, 256))).rstrip(b"=") + b"\n"
+        )}}
+        for clean in (False, True):
+            with self.subTest(clean=clean):
+                self.deploy_mcp(clean=clean, current=self.previous, secrets=original)
+                self.assert_deployed(self.head, clean=clean)
+                self.assertEqual(self.secrets, original)
+                self.assertFalse(self.kube_calls("create", "secret"))
+                if clean:
+                    self.assertTrue(self.kube_calls("delete", "pvc"))
+                    self.assert_restored_and_unlocked()
+
+    def test_mcp_clean_first_install_prepares_required_secrets_before_delete(self):
+        self.deploy_mcp(clean=True, current=self.previous)
+        self.assert_deployed(self.head, clean=True)
+        first_delete = next(index for index, call in enumerate(self.calls) if call[:3] == ["helm", "uninstall", "ubs"])
+        self.assertEqual([call[5] for call in self.calls[:first_delete]
+                          if call[3:5] == ["get", "secret"] and "--ignore-not-found" not in call
+                          and call[5] in MCP_SECRETS],
+                         list(MCP_SECRETS))
+
+    def test_mcp_older_selected_chart_does_not_touch_secrets(self):
+        # The current checkout's head renders MCP references; the older
+        # chosen revision still has a release contract but no MCP mounts.
+        self.deploy(images={self.head: {name: digest for name, digest in TARGETS.items() if name != "mcp"},
+                            self.previous: TARGETS},
+                    extra_resources_by_revision={self.head: mcp_resources()})
+        self.assert_checked(self.head, self.previous)
+        self.assert_deployed(self.previous)
+        self.assertFalse(self.kube_calls("get", "secret"))
+        self.assertFalse(self.kube_calls("create", "secret"))
+
+    def test_mcp_incomplete_rendered_refs_stop_before_clean_deletes(self):
+        self.deploy_mcp(clean=True, extra_resources=mcp_resources(MCP_REFS[:-1]))
+        self.assert_mcp_failure("Could not determine the MCP Secret references")
+        self.assertFalse(self.kube_calls("get", "secret"))
+        self.assert_restored_and_unlocked()
+
+    def test_mcp_pesign_preflight_runs_before_credential_preparation(self):
+        for clean, diagnostic in ((False, "First install requires"), (True, "Clean deploy requires")):
+            with self.subTest(clean=clean):
+                self.deploy_mcp(clean=clean, pesign_policy=[PESIGN_TARGET])
+                self.assert_mcp_failure(diagnostic)
+                self.assertFalse(self.kube_calls("get", "secret"))
+                self.assertFalse(self.kube_calls("create", "secret"))
+
+    def test_mcp_uses_rendered_names_and_keys_without_claiming_site_secrets(self):
+        self.deploy_mcp()
+        self.assert_deployed(self.head)
+        refs = [(volume, f"site-{name}", {path: f"site.{key}" for path, key in paths.items()})
+                for volume, name, paths in MCP_REFS]
+        own = {f"site-{name}": {f"site.{key}": value for key, value in self.secrets[name].items()}
+               for name in MCP_SECRETS}
+        self.deploy_mcp(clean=True, extra_resources=mcp_resources(refs), secrets=own)
+        self.assert_deployed(self.head, clean=True)
+        self.assertEqual(self.secrets, own)
+        self.assertFalse(self.kube_calls("create", "secret"))
+        self.assertFalse(set(MCP_SECRETS) & {args[2] for args in self.kube_calls("get", "secret")})
+
+        self.deploy_mcp(clean=True, extra_resources=mcp_resources(refs), tracked_secrets=own)
+        self.assert_mcp_failure("Site MCP cursor Secret")
+        self.assertFalse(self.kube_calls("create", "secret"))
+
+        # One site-managed certificate cannot be paired with newly generated
+        # material, even when its peer still has the standard managed name.
+        mixed = (refs[0], MCP_REFS[1], MCP_REFS[2])
+        self.deploy_mcp(clean=True, extra_resources=mcp_resources(mixed),
+                        secrets={refs[0][1]: own[refs[0][1]]})
+        self.assert_mcp_failure("Restore the matching pair")
+        self.assertFalse(self.kube_calls("create", "secret"))
+
+    def test_mcp_reuses_conflict_winners_without_mixing_tls_pairs(self):
+        self.deploy_mcp()
+        self.assert_deployed(self.head)
+        winner = self.secrets
+        for name, initial, conflicts in (
+            (MCP_LISTENER, {}, {key: winner[key] for key in (MCP_LISTENER, MCP_CLIENT)}),
+            (MCP_CURSOR, {key: winner[key] for key in (MCP_LISTENER, MCP_CLIENT)},
+             {MCP_CURSOR: winner[MCP_CURSOR]}),
+        ):
+            with self.subTest(name=name):
+                self.deploy_mcp(secrets=initial, conflict_secret=name, conflicting_secrets=conflicts)
+                self.assert_deployed(self.head)
+                self.assertEqual({key: self.secrets[key] for key in conflicts}, conflicts)
+                self.assertFalse(any(args[3] == MCP_CLIENT for args in self.kube_calls("create", "secret")))
+        self.deploy_mcp(clean=True, conflict_secret=MCP_LISTENER,
+                        conflicting_secrets={MCP_LISTENER: winner[MCP_LISTENER]})
+        self.assert_mcp_failure("Restore the matching pair")
+        self.assertEqual([args[3] for args in self.kube_calls("create", "secret")], [MCP_LISTENER])
+
+    def test_mcp_read_denial_and_interrupted_pair_fail_closed_without_leaking(self):
+        sensitive = "do-not-log-mcp-secret-data"
+        for args, diagnostic in (
+            ({"denied_secret": MCP_CLIENT}, f"Could not read MCP Secret {MCP_CLIENT}"),
+            ({"deny_create_secret": MCP_CLIENT}, "Restore the matching pair"),
+        ):
+            with self.subTest(args=args):
+                self.deploy_mcp(clean=True, secret_error=sensitive, **args)
+                self.assert_mcp_failure(diagnostic, sensitive=(sensitive,))
+                self.assert_restored_and_unlocked()
+                self.assertNotIn(MCP_CURSOR, self.secrets)
+        half_pair = self.secrets
+        self.assertEqual(set(half_pair), {MCP_LISTENER})
+        self.deploy_mcp(secrets=half_pair)
+        self.assert_mcp_failure("Restore the matching pair")
+        self.assertEqual(self.secrets, half_pair)
+        self.assertFalse(self.kube_calls("create", "secret"))
+
+    def test_mcp_rejects_invalid_cursor_keys_without_rotating_them(self):
+        first = bytes(range(224, 256))
+        keys = [b64encode(bytes([n]) * 32) for n in range(5)]
+        for invalid in (b"sensitive-invalid-key", b64encode(bytes(31)), b" ".join(keys),
+                        b64encode(first) + b"\n" + urlsafe_b64encode(first).rstrip(b"="),
+                        b"A" * 42 + b"B="):
+            with self.subTest(invalid=invalid):
+                originals = {MCP_CURSOR: {"cursor_keys": encoded(invalid)}}
+                self.deploy_mcp(clean=True, secrets=originals)
+                self.assert_mcp_failure(f"MCP cursor Secret {MCP_CURSOR} is missing or invalid",
+                                        sensitive=(invalid.decode(), encoded(invalid)))
+                self.assertEqual(self.secrets, originals)
+                self.assertFalse(self.kube_calls("create", "secret"))
+
+    def test_mcp_rejects_invalid_san_eku_expiry_trust_or_private_key(self):
+        self.deploy_mcp()
+        self.assert_deployed(self.head)
+        originals = self.secrets
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            def openssl(*args):
+                subprocess.run(["openssl", *args], cwd=tmp, check=True, capture_output=True)
+
+            work = Path(tmp)
+            openssl("req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                    "-noenc", "-subj", "/CN=Contract CA", "-days", "3",
+                    "-addext", "basicConstraints=critical,CA:true", "-keyout", "ca.key", "-out", "ca.crt")
+            openssl("req", "-new", "-key", "ca.key", "-subj", f"/CN={MCP_HOST}", "-out", "server.csr")
+            valid_san = f"DNS:{MCP_HOST},DNS:{MCP_HOST}.cluster.local"
+            for fault, eku, san, days in (
+                ("san", "serverAuth", f"DNS:{MCP_HOST}", "2"),
+                ("eku", "clientAuth", valid_san, "2"),
+                ("expired", "serverAuth", valid_san, "0"),
+                ("untrusted", "serverAuth", valid_san, "2"),
+                ("wrong-key", "serverAuth", valid_san, "2"),
+            ):
+                with self.subTest(fault=fault):
+                    (work / "extensions").write_text(
+                        f"basicConstraints=CA:false\nextendedKeyUsage={eku}\nsubjectAltName={san}\n", encoding="utf-8")
+                    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+                            "-days", days, "-extfile", "extensions", "-out", "server.crt")
+                    certificate = (work / "server.crt").read_bytes()
+                    key = (work / "ca.key").read_bytes()
+                    secrets = originals | {MCP_LISTENER: originals[MCP_LISTENER] | {
+                        "tls.crt": encoded(certificate),
+                        "tls.key": originals[MCP_LISTENER]["tls.key"] if fault == "wrong-key" else encoded(key),
+                    }}
+                    if fault != "untrusted":
+                        secrets[MCP_CLIENT] = originals[MCP_CLIENT] | {"ca.crt": encoded((work / "ca.crt").read_bytes())}
+                    self.deploy_mcp(clean=True, secrets=secrets)
+                    self.assert_mcp_failure("Restore the matching pair",
+                                            sensitive=(certificate.decode(), key.decode(), encoded(key)))
+                    self.assertEqual(self.secrets, secrets)
+                    self.assertFalse(self.kube_calls("create", "secret"))
 
 
 if __name__ == "__main__":

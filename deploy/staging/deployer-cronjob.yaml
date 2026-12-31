@@ -6,7 +6,9 @@ metadata:
 data:
   deploy.sh: |
     #!/usr/bin/env bash
+    set +x
     set -euo pipefail
+    umask 077
 
     # shellcheck source=common.sh
     source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
@@ -24,6 +26,7 @@ data:
     select_revision "$deployed"
     render_selected_chart
     preflight_pesign "$mode"
+    prepare_mcp_secrets
     install_ubs
   common.sh: |
     # shellcheck shell=bash
@@ -378,6 +381,198 @@ data:
       done <<< "$projects"
     }
 
+    rendered_mcp_refs() {
+      # null is the valid result for a selected chart without MCP volumes.
+      jq -cs --arg ns "$namespace" '
+        def resources: if .kind == "List" then .items[] | resources else . end;
+        def volumes($container; $volume):
+          .[] | . as $pod
+          | .containers[]? | select(.name == $container)
+          | .volumeMounts[]? | select(.name == $volume)
+          | $pod.volumes[]? | select(.name == $volume) | .secret;
+        def secret_ref($paths):
+          if length != 1 then error("expected one volume") else .[0] end
+          | .secretName as $name
+          | ([.items[]? | select(.path as $p | $paths | index($p) != null)] | sort_by(.path)) as $items
+          | {name: $name, keys: ($items | map(.key))}
+          | if ($items | map(.path)) == $paths
+              and (.name | type == "string" and test("\\A[a-z0-9][a-z0-9.-]*\\z"))
+              and all(.keys[]; type == "string" and test("\\A[A-Za-z0-9_.-]+\\z"))
+            then . else error("invalid MCP Secret reference") end;
+        [.[] | resources | select(.kind == "Deployment" and (.metadata.namespace // $ns) == $ns)
+          | .spec.template.spec] as $pods
+        | [$pods | volumes("api"; "mcp-listener")] as $listener
+        | [$pods | volumes("mcp"; "mcp-api")] as $client
+        | [$pods | volumes("api"; "mcp-cursor")] as $cursor
+        | if $listener == [] and $client == [] and $cursor == [] then null
+          else {
+            listener: ($listener | secret_ref(["client-ca.crt", "tls.crt", "tls.key"])),
+            client: ($client | secret_ref(["ca.crt", "tls.crt", "tls.key"])),
+            cursor: ($cursor | secret_ref(["keys"])),
+            host: ([$pods[] | .containers[]? | select(.name == "mcp") | .args[]?
+              | capture("^--api-origin=https://(?<host>[a-z0-9-]+\\." + $ns + "\\.svc):8443$").host]
+              | if length == 1 then .[0] else error("expected one MCP API origin") end)
+          } end
+      ' "$chart_json" 2>/dev/null
+    }
+
+    read_mcp_secret() {
+      local name=$1 output=$2
+      kube get secret "$name" --ignore-not-found -o json > "$output" 2>/dev/null ||
+        fail "Could not read MCP Secret $name; check Staging Secret access."
+    }
+
+    decode_mcp_keys() {
+      local ref=$1 dir=$2 path index=0
+      shift 2
+      for path in "$@"; do
+        jq -er --argjson ref "$ref" --argjson index "$index" \
+          '.data[$ref.keys[$index]] | strings | select(length > 0)' "$dir/secret.json" |
+          base64 -d > "$dir/$path" || return 1
+        index=$((index + 1))
+      done
+    }
+
+    create_mcp_secret() {
+      local name=$1 dir=$2 path
+      shift 2
+      local -a files=()
+      for path in "$@"; do
+        files+=("--from-file=$path=$dir/$path")
+      done
+      kube create secret generic "$name" "${files[@]}" > /dev/null 2>&1
+    }
+
+    issue_mcp_tls() {
+      local work=$1 host=$2
+      local listener=$work/listener client=$work/client san
+      san="DNS:ubs-api-mcp.$namespace.svc,DNS:ubs-api-mcp.$namespace.svc.cluster.local"
+      if [[ "$host" != "ubs-api-mcp.$namespace.svc" ]]; then
+        san+=",DNS:$host,DNS:$host.cluster.local"
+      fi
+      openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+        -subj '/CN=UBS Staging MCP CA' -days 1825 \
+        -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+        -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+        -keyout "$work/ca.key" -out "$listener/client-ca.crt" &&
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+          -subj "/CN=$host" -keyout "$listener/tls.key" -out "$work/listener.csr" &&
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+          -subj '/CN=UBS Staging MCP client' -keyout "$client/tls.key" -out "$work/client.csr" &&
+        printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' \
+          "$san" > "$work/listener.ext" &&
+        printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' \
+          > "$work/client.ext" &&
+        openssl x509 -req -in "$work/listener.csr" -CA "$listener/client-ca.crt" -CAkey "$work/ca.key" \
+          -days 365 -extfile "$work/listener.ext" -out "$listener/tls.crt" &&
+        openssl x509 -req -in "$work/client.csr" -CA "$listener/client-ca.crt" -CAkey "$work/ca.key" \
+          -days 365 -extfile "$work/client.ext" -out "$client/tls.crt" &&
+        rm -- "$work/ca.key" &&
+        cp -- "$listener/client-ca.crt" "$client/ca.crt"
+    }
+
+    validate_mcp_leaf() {
+      local dir=$1 ca=$2 purpose=$3 eku=$4
+      shift 4
+      openssl verify -purpose "$purpose" -partial_chain -trusted "$ca" \
+        -untrusted "$dir/tls.crt" "$@" "$dir/tls.crt" &&
+        openssl x509 -in "$dir/tls.crt" -noout -ext extendedKeyUsage | grep -F "$eku" &&
+        openssl x509 -in "$dir/tls.crt" -noout -pubkey > "$dir/cert.pub" &&
+        openssl pkey -in "$dir/tls.key" -passin pass: -pubout > "$dir/key.pub" &&
+        cmp -s "$dir/cert.pub" "$dir/key.pub"
+    }
+
+    mcp_listener_san() {
+      local cert=$1 dns=$2
+      openssl x509 -in "$cert" -noout -ext subjectAltName |
+        tr ',' '\n' | grep -Ex "[[:space:]]*DNS:${dns//./\\.}[[:space:]]*"
+    }
+
+    mcp_tls_problem() {
+      fail "MCP TLS Secrets $1 and $2 are incomplete, incompatible, or invalid. Restore the matching pair; see deploy/staging/README.md."
+    }
+
+    prepare_mcp_secrets() {
+      local refs listener_ref client_ref cursor_ref listener_name client_name cursor_name host work listener client cursor
+      local default_host="ubs-api-mcp.$namespace.svc"
+      refs=$(rendered_mcp_refs) && [[ -n "$refs" ]] ||
+        fail "Could not determine the MCP Secret references in the selected Staging chart."
+      [[ "$refs" != null ]] || return 0
+      command -v openssl > /dev/null || fail "The Staging deployer image requires openssl for MCP."
+      listener_ref=$(jq -c '.listener' <<< "$refs")
+      client_ref=$(jq -c '.client' <<< "$refs")
+      cursor_ref=$(jq -c '.cursor' <<< "$refs")
+      listener_name=$(jq -r '.listener.name' <<< "$refs")
+      client_name=$(jq -r '.client.name' <<< "$refs")
+      cursor_name=$(jq -r '.cursor.name' <<< "$refs")
+      host=$(jq -r '.host' <<< "$refs")
+      work=$(mktemp -d "$scratch/mcp.XXXXXX") || fail "Could not create private MCP scratch space."
+      listener=$work/listener client=$work/client cursor=$work/cursor
+      mkdir -- "$listener" "$client" "$cursor"
+
+      read_mcp_secret "$listener_name" "$listener/secret.json"
+      read_mcp_secret "$client_name" "$client/secret.json"
+      read_mcp_secret "$cursor_name" "$cursor/secret.json"
+      if [[ -s "$cursor/secret.json" ]]; then
+        validate_mcp_cursor_secret "$cursor_name" "$cursor_ref" "$cursor"
+      elif [[ "$cursor_ref" != '{"name":"ubs-mcp-cursor-keys","keys":["cursor_keys"]}' ]]; then
+        fail "Site MCP cursor Secret $cursor_name is missing; restore it with the rendered key."
+      fi
+      if [[ ! -s "$listener/secret.json" && ! -s "$client/secret.json" &&
+        "$listener_ref" == '{"name":"ubs-api-mcp-listener","keys":["client-ca.crt","tls.crt","tls.key"]}' &&
+        "$client_ref" == '{"name":"ubs-mcp-api-client","keys":["ca.crt","tls.crt","tls.key"]}' ]]; then
+        issue_mcp_tls "$work" "$host" > /dev/null 2>&1 ||
+          fail "Could not issue the Staging MCP TLS pair."
+        # When another writer wins the first create, do not mix its listener
+        # with our client. Re-read and verify the persisted pair in either case.
+        if create_mcp_secret "$listener_name" "$listener" client-ca.crt tls.crt tls.key; then
+          create_mcp_secret "$client_name" "$client" ca.crt tls.crt tls.key || :
+        fi
+        read_mcp_secret "$listener_name" "$listener/secret.json"
+        read_mcp_secret "$client_name" "$client/secret.json"
+      fi
+      if ! {
+        [[ -s "$listener/secret.json" && -s "$client/secret.json" ]] &&
+          decode_mcp_keys "$listener_ref" "$listener" client-ca.crt tls.crt tls.key &&
+          decode_mcp_keys "$client_ref" "$client" ca.crt tls.crt tls.key &&
+          validate_mcp_leaf "$listener" "$client/ca.crt" sslserver 'TLS Web Server Authentication' -verify_hostname "$host" &&
+          mcp_listener_san "$listener/tls.crt" "$host" &&
+          validate_mcp_leaf "$client" "$listener/client-ca.crt" sslclient 'TLS Web Client Authentication' &&
+          { [[ "$listener_name" != ubs-api-mcp-listener ]] ||
+            { mcp_listener_san "$listener/tls.crt" "$default_host" &&
+              mcp_listener_san "$listener/tls.crt" "$default_host.cluster.local"; }; }
+      } > /dev/null 2>&1; then
+        mcp_tls_problem "$listener_name" "$client_name"
+      fi
+
+      if [[ ! -s "$cursor/secret.json" ]]; then
+        openssl rand -base64 32 > "$cursor/cursor_keys" 2>/dev/null ||
+          fail "Could not generate the Staging MCP cursor key."
+        create_mcp_secret "$cursor_name" "$cursor" cursor_keys || :
+        read_mcp_secret "$cursor_name" "$cursor/secret.json"
+        validate_mcp_cursor_secret "$cursor_name" "$cursor_ref" "$cursor"
+      fi
+      rm -rf -- "$work"
+    }
+
+    validate_mcp_cursor_secret() {
+      local name=$1 ref=$2 dir=$3
+      if ! {
+        decode_mcp_keys "$ref" "$dir" cursor_keys &&
+          jq -ne --rawfile ring "$dir/cursor_keys" '
+            # Exactly 32 bytes in either base64 alphabet, with optional
+            # padding and canonical trailing bits. Compare normalized keys.
+            ($ring | gsub("[\\s\\p{Z}\u0085]+"; " ") | split(" ") | map(select(length > 0))) as $keys
+            | ($keys | length) >= 1 and ($keys | length) <= 4
+            and all($keys[]; test("\\A([A-Za-z0-9+/]{42}|[A-Za-z0-9_-]{42})[AEIMQUYcgkosw048]=?\\z"))
+            and ($keys | length) ==
+              ($keys | map(gsub("-"; "+") | gsub("_"; "/") | sub("=$"; "")) | unique | length)
+          '
+      } > /dev/null 2>&1; then
+        fail "MCP cursor Secret $name is missing or invalid. Restore the existing cursor key ring; see deploy/staging/README.md."
+      fi
+    }
+
     install_ubs() {
       printf 'Deploying %s to %s.\n' "$selected" "$namespace"
       if helm upgrade --install ubs "$chart" "${chart_args[@]}" --reset-values --wait --timeout 10m \
@@ -428,7 +623,8 @@ spec:
               type: RuntimeDefault
           containers:
             - name: deployer
-              image: docker.io/dtzar/helm-kubectl:4.3.3@sha256:b59634a14004a56692a2e6d8f3946883f05eb33e9a1f57d12f54c57c9e727bbf
+              # The 4.3.3 release lacks the openssl CLI; this upstream build includes it.
+              image: docker.io/dtzar/helm-kubectl:main@sha256:c578354e5357afebcaffa8debb821ab2141e5dc725ff318dcafb409eab8242b6
               command: [/bin/bash, /etc/ubs-deployer/deploy.sh]
               workingDir: /work
               envFrom:

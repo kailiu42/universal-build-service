@@ -2,6 +2,7 @@
 # the site overlay, Keycloak setup, and Secret provisioning.
 global:
   domain: ubs-stag.jcsmt.com
+  environment: staging
 
 rbac:
   create: false
@@ -52,6 +53,7 @@ routing:
   hosts:
     build: ubs-stag.jcsmt.com
     worker: grpc.ubs-stag.jcsmt.com
+    mcp: mcp.ubs-stag.jcsmt.com
   gateway:
     parentRefs:
       - name: infra-ubs-staging-gateway
@@ -68,6 +70,21 @@ routing:
       component: repostore
       kind: http
       host: repostore
+
+mcp:
+  enabled: true
+  endpoints: both
+  listenerTls:
+    existingSecret: ubs-api-mcp-listener
+  apiTls:
+    existingSecret: ubs-mcp-api-client
+  cursorKeys:
+    existingSecret: ubs-mcp-cursor-keys
+  devDebug:
+    enabled: false
+  resources:
+    limits:
+      cpu: 75m
 
 migrations:
   enabled: true

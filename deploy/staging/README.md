@@ -8,7 +8,7 @@ normal releases run inside the cluster.
 
 - Kubernetes 1.33+, Standard Gateway API CRDs (including v1 `GRPCRoute`),
   `restricted` Pod Security Admission, and the `longhorn-1r-del`
-  StorageClass. The bundle peaks at 5.8/11.95 CPU cores and 9.1875/22 GiB
+  StorageClass. The bundle peaks at 6.25/25.975 CPU cores and 9.375/28.25 GiB
   memory (requests/limits), with 130 GiB of PVCs. PostgreSQL, Valkey and
   Keycloak are single replicas. Back up both PostgreSQL databases and
   Valkey, and plan for maintenance downtime.
@@ -22,6 +22,13 @@ normal releases run inside the cluster.
   same-namespace traffic, including seed requests. Its gRPC listener
   supports long-lived HTTP/2 streams to the dispatcher's h2c Service, and
   its storage listeners support long-running GET and 8 MiB PATCH bodies.
+- The same Gateway terminates TLS for `mcp.ubs-stag.jcsmt.com`. Preserve
+  `Authorization` and MCP headers and keep SSE buffering, retries and caching
+  off on this host. Keep any edge timeout above the MCP service's 30s request
+  budget; the route sets a 60s request timeout. In the external NetworkPolicies,
+  allow Gateway → MCP TCP 8080, MCP → API TCP 8443, and required DNS. Restrict
+  API TCP 8443 to MCP Pod traffic even if other same-namespace traffic is
+  allowed. Neither API TCP 8443 nor MCP's admin port is a Gateway backend.
 - NetworkPolicies allow DNS and the required app traffic, including API
   and dispatcher access to the public HTTPS issuer. The data services do
   not use TLS here. Restrict TCP 5432 to UBS and Keycloak and TCP 6379 to
@@ -596,10 +603,12 @@ can_i delete configmaps/ubs-staging-deploy-lock
 can_i get cronjobs.batch/ubs-staging-deployer
 can_i patch cronjobs.batch/ubs-staging-deployer
 can_i get secrets/ubs-staging-seed-oidc
+can_i create secrets
 for secret in ubs-postgresql-admin ubs-database ubs-keycloak-database ubs-redis \
   ubs-valkey-auth ubs-keycloak-admin ubs-keycloak-test-users ubs-oidc \
   ubs-oidc-introspection ubs-api-session ubs-signer-kek \
-  ubs-capability-private ubs-capability-public; do
+  ubs-capability-private ubs-capability-public \
+  ubs-api-mcp-listener ubs-mcp-api-client ubs-mcp-cursor-keys; do
   can_i get "secrets/$secret"
 done
 
@@ -618,6 +627,9 @@ done
 ```
 
 ### Install the Job templates
+
+The OpenSSL-enabled deployer image ships `kubectl` v1.38; use the Jobs
+with a Kubernetes API server within one minor version of that client.
 
 Wait for `.github/workflows/images.yml` to publish every image required
 by `deploy/staging/deployer-contract.json` for a `main` commit that
@@ -1139,6 +1151,63 @@ have the release operator back up and recover the stale revision after
 checking which migrations ran. Do not blindly delete Helm release
 Secrets, uninstall, or roll back against an upgraded database. Fix the
 cause and advance to a compatible release.
+
+### Enable and verify MCP
+
+Staging publishes `https://mcp.ubs-stag.jcsmt.com/` and
+`https://mcp.ubs-stag.jcsmt.com/readonly` through the existing wildcard TLS
+Gateway. Both use the `https://sso.ubs-stag.jcsmt.com/realms/ubs-staging`
+issuer. Register the appropriate public client with authorization code,
+PKCE S256, and the exact callback `http://127.0.0.1:8765/callback`:
+
+| Endpoint | Client ID | Sole access-token audience |
+| --- | --- | --- |
+| Read/write | `ubs-mcp-agent` | `https://mcp.ubs-stag.jcsmt.com` |
+| Read-only | `ubs-mcp-agent-readonly` | `https://mcp.ubs-stag.jcsmt.com/readonly` |
+
+A new realm imports both clients. For an existing realm, drain deployment
+Jobs and suspend nightly as described in [Coordinate deployments](#coordinate-deployments).
+Apply the updated `deploy/staging/keycloak.yaml` and wait for the running
+Pod's projected realm file to update. Keep the Pod shell open after signing
+in as the existing permanent administrator using the protected `kcadm`
+configuration from [Manage Keycloak](#3-manage-keycloak). From a trusted
+workstation with `kubectl` and `jq`, run:
+
+```sh
+bash deploy/staging/sync-mcp-clients.sh "$pod" "$pod_kcadm_config"
+```
+
+Here `pod` is the signed-in Keycloak Pod name and `pod_kcadm_config` is
+the absolute path to `$work/kcadm.config` inside that Pod. Exit the shell
+to remove the admin session file. The sync adds missing definitions,
+rejects conflicting definitions, and does not recreate the realm.
+
+After checking Gateway and NetworkPolicy prerequisites, apply **both**
+updated Job templates (keep nightly suspended during this rollout). Wait for
+the selected `main` revision's image set, including `ubs-mcp`, then run a
+non-destructive release Job. Run `bash deploy/staging/check-mcp.sh` from a
+workstation that can reach the public ingress. It checks both RFC 9728
+discovery responses and anonymous 401 challenges. Also sign in using each
+client and confirm its token is rejected on the other endpoint, read-only
+rejects writes, and authenticated SSE events arrive incrementally. Check Web
+login, API and CLI access and the existing seed build path. Do not reset an
+existing cluster just to verify MCP.
+
+The deployer creates the internal server and client TLS Secrets and the
+shared cursor key ring only if needed, independently of the public TLS
+certificate. Clean deploy and normal releases retain them. If preflight
+stops for a missing half of the TLS pair or corrupt or expired credentials,
+pause deployments. Restore **both** `ubs-api-mcp-listener` and
+`ubs-mcp-api-client` from the same approved backup, or coordinate replacement
+of the pair and restart both API and MCP together. Do not delete just one
+TLS Secret or one key from the cursor ring. Restore
+`ubs-mcp-cursor-keys` from a trusted backup if it is damaged; replacing it
+invalidates outstanding cursors. Never copy Secret contents to logs.
+
+To withdraw the write endpoint, set `mcp.endpoints: readonly` in the
+site overlay and run a non-destructive release Job. Set `mcp.enabled: false`
+to withdraw both endpoints and the internal listener. Leave the credentials
+in place for subsequent rollouts.
 
 ### Recover a stale deploy lock
 
