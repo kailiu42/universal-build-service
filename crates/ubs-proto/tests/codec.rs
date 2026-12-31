@@ -1,10 +1,7 @@
 use std::fmt::Debug;
 
 use prost::Message;
-use ubs_proto::recipe_check::{
-    AssignmentPayload, AssignmentPayloadError, RecipeCheckFormat, assignment_payload,
-    supports_ordinary,
-};
+use ubs_proto::recipe_check::{AssignmentPayload, AssignmentPayloadError, assignment_payload};
 use ubs_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, BootFailure, CancelJob,
     CancelMode, CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain,
@@ -515,49 +512,6 @@ fn assignment_requires_exactly_one_payload() {
 }
 
 #[test]
-fn recipe_check_capability_labels_are_exact_and_format_specific() {
-    use RecipeCheckFormat::{Alpine, Arch, Debian, Rpm, Yocto};
-
-    let labels = [
-        (Rpm, "recipe-check-v1:rpm"),
-        (Debian, "recipe-check-v1:debian"),
-        (Arch, "recipe-check-v1:arch"),
-        (Alpine, "recipe-check-v1:alpine"),
-        (Yocto, "recipe-check-v1:yocto"),
-    ];
-    for (format, label) in labels {
-        assert_eq!(format.capability(), label);
-        assert_eq!(RecipeCheckFormat::from_capability(label), Some(format));
-    }
-    for unknown in [
-        "recipe-check-v1",
-        "recipe-check-v1:RPM",
-        "recipe-check-v1:rpm ",
-        "recipe-check-v2:rpm",
-        "recipe-check-v1:*",
-        "yocto",
-    ] {
-        assert_eq!(RecipeCheckFormat::from_capability(unknown), None);
-    }
-
-    for format in [Rpm, Debian, Arch, Alpine] {
-        for check in [None, Some(true), Some(false)] {
-            assert_eq!(
-                supports_ordinary(format, check, |_| false),
-                check != Some(false)
-            );
-            for (advertised_format, label) in labels {
-                assert_eq!(
-                    supports_ordinary(format, check, |capability| capability == label),
-                    check != Some(false) || format == advertised_format,
-                    "{format:?} with {check:?} and only {label}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn yocto_task_is_an_additive_assign_job_field() {
     let legacy = b"\x08\x13\x10\x02\x18\x14\x20\x15\x2a\x01j\x3a\x01t\
                    \x42\x0c\x0a\x06\x08\x07\x10\x08\x18\x09\x10\x02\x18\x0a";
@@ -771,14 +725,11 @@ fn yocto_task_schemas_require_the_same_base_session_support() {
     };
     for (revision, labels, permitted) in [
         (1, &["yocto"][..], false),
-        (2, &["yocto", "recipe-check-v1:yocto"], false),
+        (2, &["yocto"], false),
         (3, &[], false),
         (3, &["Yocto"], false),
-        (3, &["recipe-check-v1:yocto"], false),
+        (3, &["yocto-extra"], false),
         (3, &["yocto"], true),
-        (3, &["yocto", "recipe-check-v1:rpm"], true),
-        (3, &["yocto", "recipe-check-v1:Yocto"], true),
-        (3, &["yocto", "recipe-check-v1:yocto"], true),
         (4, &["yocto"], true),
     ] {
         let has_capability = |capability: &str| labels.contains(&capability);

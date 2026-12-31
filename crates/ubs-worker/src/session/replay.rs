@@ -316,8 +316,6 @@ impl Port {
             revision: REVISION,
             advertised_pesign: false,
             advertised_yocto: false,
-            advertised_yocto_checks: false,
-            recipe_checks: None,
             persistence: None,
             yocto: None,
         }

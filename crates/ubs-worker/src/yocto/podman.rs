@@ -45,6 +45,14 @@ pub(crate) struct Podman {
 }
 
 impl Podman {
+    #[cfg(test)]
+    pub(super) fn for_validation(image_id: String, hooks_dir: PathBuf) -> Self {
+        Self {
+            image_id,
+            hooks_dir,
+        }
+    }
+
     pub(crate) async fn preflight(image: &str, digest: &str, hooks_dir: &Path) -> Result<Self> {
         ensure!(valid_digest(digest), "invalid executor manifest digest");
         let uid = rustix::process::geteuid();

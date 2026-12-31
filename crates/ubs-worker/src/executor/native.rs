@@ -54,10 +54,6 @@ const HEARTBEAT_MS: u64 = 15_000;
 #[error("creating native KVM job cgroup")]
 struct CgroupSetup;
 
-#[derive(Debug, thiserror::Error)]
-#[error("{}", crate::recipe_checks::NATIVE_REQUIRED)]
-struct RecipeChecksUnavailable;
-
 pub(crate) fn reserved_capability(label: &str) -> bool {
     FORMATS.iter().any(|(_, capability)| *capability == label)
 }
@@ -195,11 +191,7 @@ pub(crate) async fn execute(
                     }
                 }
                 Err(error) => {
-                    let mut settlement = if error.is::<RecipeChecksUnavailable>() {
-                        boot::Settlement::plain(JobOutcome::Failed)
-                    } else {
-                        boot::classify(&error)
-                    };
+                    let mut settlement = boot::classify(&error);
                     if observed.oom_kills.is_some() {
                         settlement.outcome = JobOutcome::Failed;
                         settlement.stage = None;
@@ -401,14 +393,6 @@ fn build(
         |objects, spec| {
             let selected = boot::select(spec, objects, remaining, cancellation, group_path)?;
             boot::record(&run_id, spec, &selected);
-            if attempt.info.check == Some(false)
-                && !crate::recipe_checks::accepted_native_boot(
-                    runtime,
-                    &selected.identity().composition_sha256,
-                )
-            {
-                return Err(RecipeChecksUnavailable.into());
-            }
             qemu_oom_before.set(group.oom_kills());
             Ok(selected)
         },

@@ -461,10 +461,33 @@ async fn checked(cmd: &mut Command, operation: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(super) fn test_manifest(dir: &Path, release: &str, digest: &str) -> Result<PathBuf> {
+    use serde_json::json;
+
+    let artifact = |name: &str, bytes: &[u8]| -> Result<_> {
+        fs::write(dir.join(name), bytes)?;
+        Ok(json!({"file": name, "sha256": hex::encode(Sha256::digest(bytes))}))
+    };
+    let manifest = dir.join("manifest.json");
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&json!({
+            "schema_version": 1, "release": release, "platform": "linux/amd64",
+            "oci": {"digest": digest},
+            "guest": {
+                "kernel": artifact("kernel", b"verified kernel")?,
+                "initramfs": artifact("initrd", b"verified initramfs")?,
+                "rootfs": artifact("rootfs", b"verified rootfs")?,
+            },
+        }))?,
+    )?;
+    Ok(manifest)
+}
+
+#[cfg(test)]
 mod tests {
     use std::os::unix::fs::FileExt as _;
 
-    use serde_json::json;
     use ubs_proto::worker::v1::ResourceVector;
 
     use super::*;
@@ -472,24 +495,8 @@ mod tests {
     #[test]
     fn refuses_mismatched_bundle_and_never_reopens_verified_files_by_name() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let artifact = |name: &str, bytes: &[u8]| -> Result<_> {
-            fs::write(dir.path().join(name), bytes)?;
-            Ok(json!({"file": name, "sha256": hex::encode(Sha256::digest(bytes))}))
-        };
         let digest = format!("sha256:{}", "a".repeat(64));
-        let manifest = dir.path().join("manifest.json");
-        fs::write(
-            &manifest,
-            serde_json::to_vec(&json!({
-                "schema_version": 1, "release": "kirkstone", "platform": "linux/amd64",
-                "oci": {"digest": digest},
-                "guest": {
-                    "kernel": artifact("kernel", b"verified kernel")?,
-                    "initramfs": artifact("initrd", b"verified initramfs")?,
-                    "rootfs": artifact("rootfs", b"verified rootfs")?,
-                },
-            }))?,
-        )?;
+        let manifest = test_manifest(dir.path(), "kirkstone", &digest)?;
         let load = |release, digest| Kvm::load(&manifest, digest, release, PathBuf::new());
         assert!(load(Release::Scarthgap, &digest).is_err());
         assert!(load(Release::Kirkstone, "different digest").is_err());

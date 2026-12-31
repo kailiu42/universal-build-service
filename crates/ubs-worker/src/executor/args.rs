@@ -151,10 +151,6 @@ impl<'a> BuildPlan<'a> {
             .context("missing build configuration")?;
         let config = prjconf::read_config(arch.as_str().as_bytes(), text.as_bytes());
         check_format(kind, &config)?;
-        ensure!(
-            info.check != Some(false) || kind == RecipeType::Spec,
-            crate::recipe_checks::NATIVE_REQUIRED
-        );
         ensure!(config.modules.is_none(), "modularity is not supported");
         let name = if mode.is_followup() {
             ensure!(
@@ -307,22 +303,17 @@ mod tests {
             let mut info = job();
             info.file = Some(recipe.into());
             info.config = Some(config.into());
-            let plan = validate_pod_for_arch(ARCH, &info)?;
-            assert_eq!((plan.name, plan.dependencies), (recipe, kind));
-            validate_kvm_for_arch(ARCH, &info, false)
-                .with_context(|| format!("native x86_64 KVM rejected {recipe}"))?;
-            info.check = Some(false);
-            assert_eq!(
-                validate_pod_for_arch(ARCH, &info).is_ok(),
-                kind == RecipeType::Spec,
-                "{recipe}: only certified RPM may disable checks"
-            );
-            assert_eq!(
-                validate_kvm_for_arch(ARCH, &info, false).is_ok(),
-                kind == RecipeType::Spec,
-                "{recipe}: only certified RPM may disable checks on KVM"
-            );
-            info.check = None;
+            for check in [None, Some(true), Some(false)] {
+                info.check = check;
+                let pod = validate_pod_for_arch(ARCH, &info).with_context(|| {
+                    format!("native Pod rejected {recipe} with check={check:?}")
+                })?;
+                let kvm = validate_kvm_for_arch(ARCH, &info, false).with_context(|| {
+                    format!("native x86_64 KVM rejected {recipe} with check={check:?}")
+                })?;
+                assert_eq!((pod.name, pod.dependencies), (recipe, kind));
+                assert_eq!((kvm.name, kvm.dependencies), (recipe, kind));
+            }
             info.arch = Some("aarch64".parse()?);
             assert_eq!(
                 validate_kvm_for_arch("aarch64", &info, false).is_ok(),

@@ -103,14 +103,6 @@ after launch. The serial console is for diagnostics, not settlement.
   Per-unit logs distinguish `skipped_by_policy` from `covered by setscene`.
   For excluded dependencies outside the reported units, those decisions
   appear with the unit and task name in the job log.
-  To advertise `recipe-check-v1:yocto`, configure the accepted BitBake commits
-  in `yocto.executors.<release>.check_bitbake_commits` and point
-  `yocto.recipe_check_acceptance` to a protected JSON array of acceptance
-  records. Each record identifies `release`, `executor_image` (manifest
-  digest), `bitbake_commit`, and `backend` (`podman` or `kvm`) and includes
-  distinct `enabled_failure_run`, `disabled_success_run`, and
-  `enabled_success_run` evidence IDs. Leave the capability disabled until
-  every configured release and commit has evidence for that worker's backend.
   With an explicit `units` list, build may also connect to a job-local Unix
   stream at `/ubs/sockets/progress`. Each UTF-8 JSON line contains a `unit`,
   its `completed` and `total` runqueue task counts (including final skips

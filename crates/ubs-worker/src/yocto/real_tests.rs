@@ -86,7 +86,7 @@ async fn podman_and_kvm_cold_warm_isolation_and_cancel_recovery() -> Result<()> 
         let object = format!("uninative/{checksum}/x86_64-nativesdk-libc-{version}.tar.xz");
         let seed = fs::read(mirrors.join(&object))
             .with_context(|| format!("reading the seeded {name} {object}"))?;
-        let worker = format!("yocto-acceptance-{name}-{}", std::process::id());
+        let worker = format!("yocto-test-{name}-{}", std::process::id());
         let prefix = format!("UBS_YOCTO_{}", name.to_ascii_uppercase());
         let digest = env::var(format!("{prefix}_DIGEST"))?;
         let image = env::var(format!("{prefix}_IMAGE"))?;
@@ -161,7 +161,7 @@ async fn podman_and_kvm_cold_warm_isolation_and_cancel_recovery() -> Result<()> 
             }
             .exercise(&root, task)
             .await
-            .with_context(|| format!("{name} worker acceptance"))?;
+            .with_context(|| format!("{name} worker build contract"))?;
             if let Some(expected) = &reference_manifest {
                 ensure!(
                     &manifest == expected,
