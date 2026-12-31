@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let (local, pod, profile_id, bootstrap_id, digest) = match args.as_slice() {
         [flag, runtime, grant] if flag == "--pod-preflight" => {
-            close_inherited_fds()?;
+            close_inherited_fds("Pod")?;
             return runtime::run_pod_preflight(runtime.parse()?, grant.parse()?);
         }
         [flag, runtime, grant, profile, bootstrap, digest] if flag == "--pod" => (
@@ -57,7 +57,7 @@ fn main() -> anyhow::Result<()> {
         }),
     };
     if let Some((runtime, grant)) = pod {
-        close_inherited_fds()?;
+        close_inherited_fds("Pod")?;
         let result = runtime::run_pod(runtime, grant, &profile);
         if let Err(error) = &result
             && error.is::<PodPreflightError>()
@@ -70,6 +70,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(mode) = local {
         return runtime::run_local_container(mode, &profile);
     }
+    close_inherited_fds("container")?;
     let objects = File::from(open(
         "/objects",
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
@@ -85,7 +86,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn close_inherited_fds() -> anyhow::Result<()> {
+fn close_inherited_fds(launch: &str) -> anyhow::Result<()> {
     use std::{env, fs, io, os::unix::process::CommandExt as _, process::Command};
 
     use anyhow::{Context, ensure};
@@ -103,7 +104,7 @@ fn close_inherited_fds() -> anyhow::Result<()> {
         if fd > 2 && !fs::read_link(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
             ensure!(
                 env::var_os(CLOSED).is_none(),
-                "could not close inherited Pod descriptors"
+                "could not close inherited {launch} descriptors"
             );
             // Run bounded, fixed shell builtins without startup files or inherited
             // environment. The exec preserves only the three standard streams.
@@ -124,7 +125,7 @@ fn close_inherited_fds() -> anyhow::Result<()> {
                 .arg(env::current_exe()?)
                 .args(env::args_os().skip(1))
                 .exec())
-            .context("close inherited Pod descriptors");
+            .with_context(|| format!("close inherited {launch} descriptors"));
         }
     }
     Ok(())

@@ -10,6 +10,8 @@
 //! OCI image IDs used for the evidence.
 //!
 //! `cargo test -p ubs-builder --test local_root native_debian:: -- --ignored --nocapture --test-threads=1`
+//! Use filter `native_debian::debian_service_entry_matches_local` for just the
+//! service comparison; it needs capacity for two native roots.
 
 use super::{
     ARCH, CheckCase, Dependency, File, Harness, ID_MAP, InputObject, InstallFlags, LocalBudget,
@@ -495,5 +497,131 @@ fn collects_debian_artifacts_after_recipe_writes_home_cache() -> Result<()> {
         log_tail(&log)
     );
     assert_check_marker(&log, MARKER, false)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires rootless Podman, a capped root filesystem, and the pinned Debian patch fixture"]
+fn debian_service_entry_matches_local() -> Result<()> {
+    use super::{
+        IsolationClass, OciRoot, TrustedProfile, assert_artifacts, assert_check_marker,
+        compare_native, inspect_offline,
+    };
+
+    const BUILDINFO: &str = "patch_2.7.6-7_amd64.buildinfo";
+
+    ensure!(
+        !rustix::process::geteuid().is_root(),
+        "run this fixture as the rootless Podman user"
+    );
+    let TestSetup {
+        fixture,
+        mounts,
+        budget,
+        profile,
+        staging,
+        mut harness,
+    } = setup()?;
+    let image = env::var("UBS_DEBIAN_INSTALL_IMAGE")?;
+    let comparison = compare_native(
+        &mut harness,
+        staging.path(),
+        &mounts,
+        (
+            profile,
+            TrustedProfile {
+                id: "bookworm-local-root-fixture".into(),
+                bootstrap_id: "bookworm-dpkg".into(),
+                bootstrap_sha256: Sha256::digest(fs::read(fixture.join("inputs.tsv"))?).into(),
+                architecture: ARCH.into(),
+                isolation: IsolationClass::Container,
+            },
+        ),
+        budget,
+        inputs(&fixture)?,
+    )?;
+    for log in &comparison.logs {
+        for marker in [
+            "recipe_checks=enabled format=debian action=tool-decides",
+            "dpkg-buildpackage: info: source package patch",
+        ] {
+            assert_check_marker(log, marker, true)?;
+        }
+    }
+    assert_artifacts(&comparison.local, &[PATCH_DEB, DSC, BUILDINFO])?;
+
+    // dpkg's own buildinfo supplies independently generated environment
+    // fields. Compare the stable target and dependency fields, not build time.
+    let buildinfo = |path: &Path| -> Result<Vec<String>> {
+        let info = fs::read_to_string(path.join(BUILDINFO))?;
+        let mut selected = Vec::new();
+        let mut dependencies = false;
+        for line in info.lines() {
+            if !line.starts_with(' ') {
+                dependencies = line.starts_with("Installed-Build-Depends:");
+            }
+            if dependencies
+                || [
+                    "Source:",
+                    "Version:",
+                    "Architecture:",
+                    "Build-Architecture:",
+                ]
+                .iter()
+                .any(|field| line.starts_with(field))
+            {
+                selected.push(line.to_owned());
+            }
+        }
+        for field in [
+            "Source: patch",
+            "Version: 2.7.6-7",
+            "Build-Architecture: amd64",
+        ] {
+            ensure!(selected.iter().any(|line| line == field), "missing {field}");
+        }
+        ensure!(
+            selected
+                .iter()
+                .any(|line| line.trim_start().starts_with("gcc (=")),
+            "missing gcc from installed build dependencies"
+        );
+        Ok(selected)
+    };
+    assert_eq!(
+        buildinfo(comparison.local.path())?,
+        buildinfo(comparison.service.path())?
+    );
+
+    let inspect = |root: &OciRoot, outputs: &Path| {
+        inspect_offline(
+            &image,
+            &[
+                (root.0.path(), "/fixture"),
+                (&outputs.join(PATCH_DEB), "/patch.deb"),
+            ],
+            r#"
+            for alias in bin sbin lib; do
+                test "$(readlink "/fixture/$alias")" = "usr/$alias"
+            done
+            test "$(dpkg-query --admindir=/fixture/var/lib/dpkg -W -f='${Status}' usrmerge)" = 'install ok installed'
+            dpkg-query --admindir=/fixture/var/lib/dpkg -W -f='${Package}\t${Version}\t${Architecture}\t${Status}\n'
+            dpkg-deb -f /patch.deb Package Version Architecture Depends
+            dpkg -i /patch.deb >&2
+            test "$(dpkg-query -W -f='${Package} ${Version} ${Architecture} ${Status}' patch)" = 'patch 2.7.6-7 amd64 install ok installed'
+            printf 'old\n' >/tmp/value
+            printf '%s\n' '--- /tmp/value' '+++ /tmp/value' '@@ -1 +1 @@' '-old' '+new' |
+                patch /tmp/value >&2
+            grep -Fxq new /tmp/value
+            "#,
+        )
+    };
+    assert_eq!(
+        String::from_utf8(inspect(&comparison.local_root, comparison.local.path())?)?,
+        String::from_utf8(inspect(
+            &comparison.service_root,
+            comparison.service.path()
+        )?)?
+    );
     Ok(())
 }

@@ -120,9 +120,10 @@ pub fn fuzz_apk_pkginfo(input: &[u8]) -> Result<()> {
 
 /// Execute a single framed Start as PID 1 in a disposable OCI container.
 ///
-/// The launcher must supply the read-only object file, private namespaces, a
-/// read-only tooling image and a fresh size-capped tmpfs at `root`. It must
-/// destroy the whole container if runtime cleanup cannot be confirmed.
+/// The launcher must supply a Container profile, private namespaces, a
+/// read-only tooling image and `/objects` bind, and a fresh, exclusively
+/// writable, capacity-capped filesystem at `/buildroot`. It must destroy the
+/// whole container if runtime cleanup cannot be confirmed.
 ///
 /// # Errors
 /// Returns an error if Start is invalid, the transport breaks or cleanup fails.
@@ -133,6 +134,10 @@ pub fn run_once(
     root: &Path,
     profile: &TrustedProfile,
 ) -> Result<()> {
+    ensure!(
+        profile.isolation == IsolationClass::Container,
+        "container service requires a container profile"
+    );
     let frame = read_frame(&mut input)?;
     ensure!(
         frame.seq == 1 && frame.minor == PROTOCOL_MINOR,
@@ -140,7 +145,7 @@ pub fn run_once(
     );
     let meta = objects.metadata()?;
     ensure!(meta.is_file(), "invalid object table file");
-    run_session(
+    run_session_with_identity(
         input,
         frame,
         Outputs {
@@ -161,6 +166,7 @@ pub fn run_once(
                 Ok(guest::ToolLauncher::Direct)
             },
         },
+        StartIdentity::ServerOnly,
     )
 }
 
@@ -347,6 +353,23 @@ fn validate_start(
 }
 
 fn run_session(
+    input: impl Read + Send + 'static,
+    frame: Envelope,
+    outputs: Outputs<'_>,
+    startup: StartContext<
+        '_,
+        impl FnOnce(Budget, bool, &mut dyn FnMut() -> Result<()>) -> Result<guest::ToolLauncher>,
+    >,
+) -> Result<()> {
+    run_session_with_identity(input, frame, outputs, startup, StartIdentity::FromLaunch)
+}
+
+enum StartIdentity {
+    FromLaunch,
+    ServerOnly,
+}
+
+fn run_session_with_identity(
     mut input: impl Read + Send + 'static,
     frame: Envelope,
     outputs: Outputs<'_>,
@@ -354,6 +377,7 @@ fn run_session(
         '_,
         impl FnOnce(Budget, bool, &mut dyn FnMut() -> Result<()>) -> Result<guest::ToolLauncher>,
     >,
+    identity: StartIdentity,
 ) -> Result<()> {
     let StartContext {
         objects,
@@ -370,6 +394,12 @@ fn run_session(
         anyhow::bail!("expected Start");
     };
     let spec = validate_start(&start, &frame.run_id, profile, object_bytes, local)?;
+    if matches!(identity, StartIdentity::ServerOnly) {
+        ensure!(
+            matches!(spec.spec().identity, Some(Identity::Server(_))),
+            "container service requires a server Start identity"
+        );
+    }
     let mode = local.map(|start| start.mode);
     let mut state = SessionState::default();
     let digest: [u8; 32] = start.spec_sha256.as_slice().try_into()?;
@@ -1640,8 +1670,8 @@ mod tests {
     use anyhow::{Context as _, Result, bail, ensure};
     use prost::Message;
     use ubs_proto::builder::v1::{
-        Accepted, BuildLane, BuildSpec, Outcome, ServerIdentity, Start, build_spec::Identity,
-        envelope::Body,
+        Accepted, BuildLane, BuildSpec, IsolationClass, Outcome, ServerIdentity, Start,
+        build_spec::Identity, envelope::Body,
     };
 
     use super::{
@@ -1785,6 +1815,55 @@ mod tests {
             output.is_empty(),
             "service emitted a response to a local prefix"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn container_service_rejects_local_identity_before_acceptance() -> Result<()> {
+        let objects = tempfile::tempfile()?;
+        objects.set_len(1)?;
+        let root = tempfile::tempdir()?;
+        let mut output = Vec::new();
+        let mut input = Vec::new();
+        write_frame(
+            &mut input,
+            &mut Vec::new(),
+            &envelope(RUN, 1, Body::Start(start(candidate().encode_to_vec()))),
+        )?;
+        let error = run_once(
+            Cursor::new(input),
+            &mut output,
+            &objects,
+            root.path(),
+            &profile(),
+        )
+        .expect_err("local Start accepted by the container service");
+        assert!(
+            error
+                .to_string()
+                .contains("requires a server Start identity")
+        );
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn container_service_rejects_non_container_profile_before_reading_start() -> Result<()> {
+        let objects = tempfile::tempfile()?;
+        let root = tempfile::tempdir()?;
+        let mut profile = profile();
+        profile.isolation = IsolationClass::Kata;
+        let mut output = Vec::new();
+        let error = run_once(
+            Cursor::new(Vec::<u8>::new()),
+            &mut output,
+            &objects,
+            root.path(),
+            &profile,
+        )
+        .expect_err("non-container profile accepted by the container service");
+        assert!(error.to_string().contains("requires a container profile"));
+        assert!(output.is_empty());
         Ok(())
     }
 

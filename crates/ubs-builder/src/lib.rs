@@ -2,6 +2,8 @@
 
 //! Offline build planning, host-side result verification and isolated execution.
 
+#[cfg(target_os = "linux")]
+pub mod container;
 pub mod core;
 pub mod driver;
 #[cfg(target_os = "linux")]

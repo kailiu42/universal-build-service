@@ -68,9 +68,11 @@ use tempfile::{TempDir, tempdir};
 use ubs_proto::builder::{
     PROTOCOL_MAJOR, PROTOCOL_MINOR, decode_frame, encode_frame, frame_body_len,
     v1::{
-        BuildReport, Cancel, CheckOutcome, Envelope, ExecutionProfile, FileEntry, FileRole,
-        IsolationClass, Manifest, Outcome, Phase, Start, StopReason, VerifiedAck, WindowAck,
+        BuildLane, BuildReport, Cancel, CheckOutcome, Envelope, ExecutionProfile, FileEntry,
+        FileRole, IsolationClass, Manifest, Outcome, Phase, ServerIdentity, Start, StopReason,
+        VerifiedAck, WindowAck,
         build_limits::Budget,
+        build_spec::Identity,
         envelope::Body,
         tool_status::Status,
         window_ack::{LogStream, Stream},
@@ -255,6 +257,12 @@ fn run(fixture: &mut Fixture, variant: Variant) -> Result<Run> {
             |recipe| variant.recipe(recipe),
         )?,
     };
+    spec.identity = Some(Identity::Server(ServerIdentity {
+        job_id: 1,
+        attempt: 1,
+        lease_generation: 1,
+        lane: BuildLane::Primary.into(),
+    }));
     let limits = spec.limits.as_mut().context("missing fixture limits")?;
     match variant {
         Variant::Capacity => {
@@ -317,6 +325,12 @@ fn run(fixture: &mut Fixture, variant: Variant) -> Result<Run> {
         &fixture.work.path().join("objects"),
         "/objects",
     )?;
+    // Do not let Docker install its writable network configuration binds.
+    let network_config = fixture.work.path().join("offline-network-config");
+    fs::write(&network_config, "")?;
+    for target in ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"] {
+        mount_readonly(&mut docker, &network_config, target)?;
+    }
     let child = docker
         .args([
             "--entrypoint",
