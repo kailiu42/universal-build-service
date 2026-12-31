@@ -148,7 +148,7 @@ impl Probed {
             // cannot be empty. Fail startup rather than register an unusable worker.
             let disk_class = resources
                 .yocto_disk_class()
-                .context("Yocto disk capacity cannot provide an executable disk class")?;
+                .context("nominal Yocto disk budget cannot provide an executable disk class")?;
             let profile = config
                 .yocto_profile_digest()
                 .context("missing Yocto profile")?;
@@ -185,7 +185,11 @@ impl Probed {
                 });
             }
         } else {
-            let disk_classes = resources.disk_classes();
+            let disk_classes = resources.package_disk_classes();
+            ensure!(
+                !disk_classes.is_empty(),
+                "nominal Package disk budget cannot provide an executable disk class"
+            );
             let profile = config
                 .package_profile_digest()
                 .context("missing Package profile")?;

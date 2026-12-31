@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".ubs.worker.v1.CommitResultRequest",
             ".ubs.worker.v1.JobProgress",
             ".ubs.worker.v1.LeaseRenewed",
+            ".ubs.worker.v1.ResumeJob",
             ".ubs.worker.v1.ResourceTelemetry",
             ".ubs.worker.v1.YoctoTask",
             ".ubs.worker.v1.YoctoLayerSnapshot",

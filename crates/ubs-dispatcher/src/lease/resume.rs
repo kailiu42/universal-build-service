@@ -5,29 +5,41 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use ubs_db::build::jobs::JobLease;
 use ubs_model::types::{Attempt, JobId, LeaseId, ResourceGrant};
-use ubs_proto::execution::Selection;
+use ubs_proto::execution::{RECOVERY_PROOF_BYTES, Selection};
 use ubs_proto::worker::v1::ResumeJob;
+use uuid::Uuid;
 
 // Bound outstanding evidence even if many workers disconnect before lease expiry.
 const MAX_BINDINGS: usize = 65_536;
 
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
     pub(crate) worker_id: String,
     pub(crate) subject: String,
     pub(crate) incarnation: String,
 }
 
-#[derive(Debug)]
 pub(crate) struct Original {
     pub(crate) owner: Arc<Owner>,
     pub(crate) selection: Selection,
     pub(crate) digest: [u8; 32],
     pub(crate) grant: ResourceGrant,
     pub(crate) inputs_digest: [u8; 32],
+    pub(crate) recovery_proof_digest: Option<[u8; 32]>,
+}
+
+pub(crate) fn mint_recovery_proof() -> (Vec<u8>, [u8; 32]) {
+    // Two independent random UUIDs provide 244 random bits after version and
+    // variant bits. Only the digest is retained by the dispatcher.
+    let mut proof = Vec::with_capacity(RECOVERY_PROOF_BYTES);
+    proof.extend_from_slice(Uuid::new_v4().as_bytes());
+    proof.extend_from_slice(Uuid::new_v4().as_bytes());
+    let digest = Sha256::digest(&proof).into();
+    (proof, digest)
 }
 
 struct Entry {
@@ -98,13 +110,33 @@ impl Bindings {
         lease: JobLease,
         owner: &Owner,
         digest: &[u8],
+        recovery_proof: &[u8],
         now: OffsetDateTime,
     ) -> Option<Arc<Original>> {
         let mut entries = self.0.lock().expect("resume bindings poisoned");
         entries.expire(now);
-        let entry = entries.by_lease.get(&key(lease))?;
-        (entry.original.owner.as_ref() == owner && entry.original.digest.as_slice() == digest)
-            .then(|| Arc::clone(&entry.original))
+        let original = &entries.by_lease.get(&key(lease))?.original;
+        if original.owner.worker_id != owner.worker_id
+            || original.owner.subject != owner.subject
+            || original.digest.as_slice() != digest
+        {
+            return None;
+        }
+        original
+            .selection
+            .validate_recovery_proof(recovery_proof)
+            .ok()?;
+        if original.owner.incarnation != owner.incarnation {
+            if recovery_proof.is_empty() {
+                return None;
+            }
+            let expected = original.recovery_proof_digest.as_ref()?;
+            let provided: [u8; 32] = Sha256::digest(recovery_proof).into();
+            if !bool::from(expected.ct_eq(&provided)) {
+                return None;
+            }
+        }
+        Some(Arc::clone(original))
     }
 
     /// Refresh or rotate only the proven lease. Call after the database commits.
@@ -239,6 +271,7 @@ mod tests {
                 cpu_limit_millis: 1_000,
             },
             inputs_digest: [1; 32],
+            recovery_proof_digest: None,
         })
     }
 
@@ -259,7 +292,7 @@ mod tests {
             let other = JobLease::from_wire(job, attempt, generation).unwrap();
             assert!(
                 bindings
-                    .get(other, &original.owner, &original.digest, now)
+                    .get(other, &original.owner, &original.digest, &[], now)
                     .is_none()
             );
         }
@@ -273,12 +306,20 @@ mod tests {
                 subject: subject.into(),
                 incarnation: incarnation.into(),
             };
-            assert!(bindings.get(lease, &other, &original.digest, now).is_none());
+            assert!(
+                bindings
+                    .get(lease, &other, &original.digest, &[], now)
+                    .is_none()
+            );
         }
-        assert!(bindings.get(lease, &original.owner, &[], now).is_none());
         assert!(
             bindings
-                .get(lease, &original.owner, &original.digest, now)
+                .get(lease, &original.owner, &[], &[], now)
+                .is_none()
+        );
+        assert!(
+            bindings
+                .get(lease, &original.owner, &original.digest, &[], now)
                 .is_some()
         );
     }
@@ -294,7 +335,7 @@ mod tests {
         assert!(bindings.update(old, new, now + Duration::minutes(2), now));
         assert!(
             bindings
-                .get(old, &original.owner, &original.digest, now)
+                .get(old, &original.owner, &original.digest, &[], now)
                 .is_none()
         );
         bindings.remove(old);
@@ -304,6 +345,7 @@ mod tests {
                     new,
                     &original.owner,
                     &original.digest,
+                    &[],
                     now + Duration::minutes(1)
                 )
                 .is_some()
@@ -314,6 +356,7 @@ mod tests {
                     new,
                     &original.owner,
                     &original.digest,
+                    &[],
                     now + Duration::minutes(2)
                 )
                 .is_none()
@@ -326,6 +369,7 @@ mod tests {
             attempt,
             lease_id,
             selection_digest: Vec::new(),
+            recovery_proof: Vec::new(),
         }
     }
 

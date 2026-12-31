@@ -624,6 +624,7 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
     let assignment = assign(&mut worker).await;
     assert_eq!(assignment.job_id, typed.get().cast_unsigned());
     assert!(assignment.buildinfo.is_empty());
+    assert!(assignment.recovery_proof.is_empty());
     assert_eq!(
         assignment
             .grant

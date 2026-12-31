@@ -1,4 +1,6 @@
 //! The controller's private PVC is authoritative for resume. It never stores tickets.
+//! The immutable assignment includes its recovery proof; lease rotation changes
+//! only the separate generation record.
 
 use std::{
     fs,
@@ -166,6 +168,7 @@ mod tests {
             job_id: 11,
             attempt: 2,
             lease_id: 3,
+            recovery_proof: vec![7; ubs_proto::execution::RECOVERY_PROOF_BYTES],
             selection: Some(ubs_proto::worker::v1::ExecutionSelection {
                 pool: "trusted-package".into(),
                 ..Default::default()

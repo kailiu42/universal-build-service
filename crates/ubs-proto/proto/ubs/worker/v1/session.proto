@@ -39,7 +39,7 @@ message Hello {
   string worker_version = 9;
   uint32 protocol_revision = 10;
   uint32 slots = 11;
-  // Outstanding assignments the worker wishes to resume, not proof of ownership.
+  // Outstanding assignments the worker wishes to resume.
   repeated ResumeJob resume = 12;
   // Twelve lowercase hexadecimal digits of the build commit, or empty if absent.
   // Build information is not used for matching or leases.
@@ -176,6 +176,9 @@ message ResumeJob {
   uint64 lease_id = 3;
   // Raw 32-byte canonical SHA-256 of the original selection.
   bytes selection_digest = 4;
+  // The original 32-byte recovery proof from a validated private Kubernetes
+  // Package handle, if available. Not an RPC credential. Do not log.
+  bytes recovery_proof = 5;
 }
 
 // Reports state for this session. Only the current owner of an assignment may
@@ -298,6 +301,9 @@ message AssignJob {
   YoctoTask yocto_task = 9;
   // Required in every revision 4 assignment, including reassignment.
   ExecutionSelection selection = 10;
+  // Opaque 32-byte proof issued only for recoverable Kubernetes Package
+  // attempts. Persist only in the private handle; do not log.
+  bytes recovery_proof = 11;
 }
 
 message YoctoTask {

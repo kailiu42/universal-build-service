@@ -233,6 +233,7 @@ pub fn resume(assignment: &AssignJob) -> ResumeJob {
         attempt: assignment.attempt,
         lease_id: assignment.lease_id,
         selection_digest: selection.digest().to_vec(),
+        recovery_proof: Vec::new(),
     }
 }
 

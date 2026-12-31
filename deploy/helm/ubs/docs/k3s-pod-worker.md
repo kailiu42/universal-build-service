@@ -134,9 +134,13 @@ selector and image digest to one controller; `owner` is its stable worker ID. Se
 Install only one Pod worker controller release for the cluster's scratch
 namespace. Do not share the owner or OIDC client with another controller.
 Keep the owner and its claim unchanged through restarts and upgrades.
-A `ReadWriteOnce` claim holds controller state and cache, not Job volumes. For recovery across
-loss of the controller node, use a StorageClass that can reattach its
-volume on another eligible node; K3s `local-path` cannot do that.
+A `ReadWriteOnce` claim holds private controller state and cache, not Job
+volumes. Do not expose its recovery records to build Pods. On restart the
+controller can resume only if its saved job still matches the certified
+environment and the original dispatcher replica still has the live lease
+binding. For recovery across loss of the controller node, use a StorageClass
+that can reattach the volume on another eligible node; K3s `local-path` cannot
+do that.
 All three capacity fields are required. Memory and disk are quoted binary
 size strings and must be exact multiples of MiB. CPU stays an integer in
 millicores. Budget scratch and runtime overhead for each concurrent build,
