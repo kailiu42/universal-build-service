@@ -10,7 +10,6 @@ use ubs_db::build::jobs::{
 };
 use ubs_db::build::resolve_target;
 use ubs_db::build::scc::{SccError, ledger, roots, views};
-use ubs_db::build::workers::WorkerHello;
 use ubs_db::source::packages::{PackageRepository, PgPackages};
 use ubs_db::source::projects::{PgProjects, ProjectRepository};
 use ubs_db::source::revisions::{PgSources, SourceRepository, TreeEntry};
@@ -19,7 +18,6 @@ use ubs_model::types::{
     Arch, ExecutionClass, FileName, Md5, PackageName, Producer, Prp, Prpa, Sha256,
 };
 use ubs_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
-use ubs_proto::recipe_check::{RecipeCheckFormat, supports_ordinary};
 use ubs_proto::worker::v1::{BinaryInput, ResolveInputsResponse, SourceInput};
 use ubs_storage_client::ShardId;
 use ubs_storage_client::routes::{worker_binary_url, worker_followup_url, worker_source_url};
@@ -232,25 +230,8 @@ fn bootstrap_binding<'info>(
     Some((dep, DigestPin { hdrmd5, sha256 }))
 }
 
-pub(crate) fn buildinfo_for_session(
-    buildinfo: &str,
-    worker: &WorkerHello,
-) -> Result<BuildInfo, Status> {
-    let info = BuildInfo::from_job_xml(buildinfo).map_err(invalid_buildinfo)?;
-    if info.check == Some(false) {
-        let format = match repository_format(&info, capability::build_arch(&info)?)? {
-            RepositoryFormat::Rpm => RecipeCheckFormat::Rpm,
-            RepositoryFormat::Debian => RecipeCheckFormat::Debian,
-            RepositoryFormat::Arch => RecipeCheckFormat::Arch,
-            RepositoryFormat::Apk => RecipeCheckFormat::Alpine,
-        };
-        if !supports_ordinary(format, info.check, |cap| worker.capabilities.contains(cap)) {
-            return Err(Status::failed_precondition(
-                "worker cannot disable recipe checks for this format",
-            ));
-        }
-    }
-    Ok(info)
+pub(crate) fn parse_job_buildinfo(buildinfo: &str) -> Result<BuildInfo, Status> {
+    BuildInfo::from_job_xml(buildinfo).map_err(invalid_buildinfo)
 }
 
 pub(crate) async fn prepare_offer(
@@ -767,10 +748,6 @@ async fn resolve_binaries(
         },
     )
     .await
-}
-
-fn repository_format(info: &BuildInfo, arch: &Arch) -> Result<RepositoryFormat, Status> {
-    config_format(repository_config(info, arch)?.as_ref())
 }
 
 fn repository_config(

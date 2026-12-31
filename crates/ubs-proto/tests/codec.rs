@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use prost::Message;
 use ubs_proto::recipe_check::{
     AssignmentPayload, AssignmentPayloadError, RecipeCheckFormat, assignment_payload,
-    supports_ordinary, supports_yocto,
+    supports_ordinary,
 };
 use ubs_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, BootFailure, CancelJob,
@@ -762,49 +762,35 @@ fn yocto_execution_fixture() -> YoctoTask {
 }
 
 #[test]
-fn yocto_recipe_checks_use_the_current_session_on_assignment_and_resume() {
-    const YOCTO: &[&str] = &["yocto"];
-    const CHECKS: &[&str] = &["recipe-check-v1:yocto"];
-    const BOTH: &[&str] = &["yocto", "recipe-check-v1:yocto"];
+fn yocto_task_schemas_require_the_same_base_session_support() {
     let v1 = yocto_execution_fixture();
     let v2 = YoctoTask {
         schema_version: 2,
         check_disabled_units: vec!["core-image-minimal".into()],
         ..v1.clone()
     };
-    validate_task_for_session(&v2, 3, |capability| BOTH.contains(&capability))
-        .expect("the original session could start this assignment");
-
-    for (revision, labels, permits_v1, permits_v2) in [
-        (1, BOTH, false, false),
-        (2, BOTH, false, false),
-        (3, &[][..], false, false),
-        (3, CHECKS, false, false),
-        (3, YOCTO, true, false),
-        (3, &["yocto", "recipe-check-v1:rpm"], true, false),
-        (3, &["yocto", "recipe-check-v1:Yocto"], true, false),
-        (3, BOTH, true, true),
-        (4, BOTH, true, true),
+    for (revision, labels, permitted) in [
+        (1, &["yocto"][..], false),
+        (2, &["yocto", "recipe-check-v1:yocto"], false),
+        (3, &[], false),
+        (3, &["Yocto"], false),
+        (3, &["recipe-check-v1:yocto"], false),
+        (3, &["yocto"], true),
+        (3, &["yocto", "recipe-check-v1:rpm"], true),
+        (3, &["yocto", "recipe-check-v1:Yocto"], true),
+        (3, &["yocto", "recipe-check-v1:yocto"], true),
+        (4, &["yocto"], true),
     ] {
         let has_capability = |capability: &str| labels.contains(&capability);
-        // Apply the same gate to fresh dispatch and to the current Hello and
-        // Welcome when resuming an assignment that passed the original gate.
-        for (checks_disabled, task, allowed) in [(false, &v1, permits_v1), (true, &v2, permits_v2)]
-        {
-            assert_eq!(
-                supports_yocto(revision, checks_disabled, has_capability),
-                allowed,
-                "revision {revision}, labels {labels:?}, schema {}",
-                task.schema_version
-            );
+        for task in [&v1, &v2] {
             assert_eq!(
                 validate_task_for_session(task, revision, has_capability),
-                if allowed {
+                if permitted {
                     Ok(())
                 } else {
                     Err(YoctoTaskError::UnsupportedSession)
                 },
-                "resume at revision {revision}, labels {labels:?}, schema {}",
+                "revision {revision}, labels {labels:?}, schema {}",
                 task.schema_version
             );
         }

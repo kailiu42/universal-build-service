@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use ubs_db::build::{
-    jobs::{CheckFormat, FrozenCheck, WaitingJob, WaitingYoctoJob},
+    jobs::{WaitingJob, WaitingYoctoJob},
     scheduling::WaitDiagnostic,
     workers::WorkerHello,
 };
@@ -10,7 +10,6 @@ use ubs_model::types::{
     Arch, EffectivePolicy, ExecutionClass, IsolationPolicy, ResourceVector, SizingMode, WaitReason,
 };
 use ubs_model::xml::BuildInfo;
-use ubs_proto::recipe_check::{RecipeCheckFormat, supports_ordinary, supports_yocto};
 use ubs_proto::{PROJECT_BOOT_PROTOCOL_REVISION, YOCTO_CAPABILITY};
 
 use crate::{Gateway, capability, inputs, lease};
@@ -179,22 +178,6 @@ impl JobLane {
     }
 }
 
-pub(crate) fn supports_check(check: FrozenCheck, worker: &WorkerHello) -> bool {
-    let has_capability = |cap: &str| worker.capabilities.contains(cap);
-    let format = match check {
-        FrozenCheck::Enabled => return true,
-        FrozenCheck::Invalid => return false,
-        FrozenCheck::Disabled(CheckFormat::Yocto) => {
-            return supports_yocto(worker.protocol_revision, true, has_capability);
-        }
-        FrozenCheck::Disabled(CheckFormat::Rpm) => RecipeCheckFormat::Rpm,
-        FrozenCheck::Disabled(CheckFormat::Debian) => RecipeCheckFormat::Debian,
-        FrozenCheck::Disabled(CheckFormat::Arch) => RecipeCheckFormat::Arch,
-        FrozenCheck::Disabled(CheckFormat::Alpine) => RecipeCheckFormat::Alpine,
-    };
-    supports_ordinary(format, Some(false), has_capability)
-}
-
 pub(crate) fn execution_class(worker: &WorkerHello) -> ExecutionClass {
     if worker.protocol_revision == 1 && worker.sandbox == "kvm" {
         ExecutionClass::Kvm
@@ -247,7 +230,7 @@ pub(crate) fn wait_reason(
     g: &Gateway,
 ) -> Option<WaitDiagnostic> {
     classify_wait(
-        (JobLane::Package, job.check),
+        JobLane::Package,
         &job.arch,
         &job.policy,
         false,
@@ -277,7 +260,7 @@ pub(crate) fn yocto_wait_reason(
 ) -> Option<WaitDiagnostic> {
     job.domain.as_ref()?;
     classify_wait(
-        (JobLane::Yocto, job.check),
+        JobLane::Yocto,
         &job.arch,
         &job.policy,
         job.domain_full,
@@ -311,7 +294,7 @@ fn retry_capacity<'a>(
 }
 
 pub(super) fn classify_wait(
-    (lane, check): (JobLane, FrozenCheck),
+    lane: JobLane,
     target: &Arch,
     policy: &EffectivePolicy,
     domain_full: bool,
@@ -331,10 +314,7 @@ pub(super) fn classify_wait(
     {
         arch = true;
         let (i, p, c) = checks(policy, worker);
-        let c = c
-            && lane.supports(worker)
-            && supports_check(check, worker)
-            && supports_and_fits.0(worker);
+        let c = c && lane.supports(worker) && supports_and_fits.0(worker);
         if i && p && c {
             if domain_full {
                 return Some(WaitReason::Capacity.into());

@@ -11,12 +11,11 @@ use ubs_model::yocto::{
 };
 
 use crate::capability::{IssueError, encoded_claims_len, valid_claims};
-use crate::recipe_check::supports_yocto;
 use crate::worker::v1::{
     AssignJob, CacheGrant, CapabilityClaims, LayerGrant, YoctoBitbakeSnapshot, YoctoExecution,
     YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoTask,
 };
-use crate::{MAX_MESSAGE_BYTES, MAX_WORKER_ID_BYTES};
+use crate::{MAX_MESSAGE_BYTES, MAX_WORKER_ID_BYTES, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
 
 const DEFAULT_CORE_PROJECT: &str = "ubs:oe-core";
 const MAX_IDENTIFIER_BYTES: usize = 255;
@@ -459,6 +458,7 @@ pub fn validate_task(task: &YoctoTask) -> Result<(), YoctoTaskError> {
 
 /// Validates a decoded Yocto task against the current negotiated session.
 ///
+/// Both supported schemas require revision 3 or later and the `yocto` capability.
 /// Recheck on resume or reassignment with the session's effective capabilities.
 /// This validates structure, not membership in the actual execution closure.
 ///
@@ -472,11 +472,7 @@ pub fn validate_task_for_session(
     has_capability: impl Fn(&str) -> bool,
 ) -> Result<(), YoctoTaskError> {
     validate_task_payload(task)?;
-    if supports_yocto(
-        revision,
-        task.schema_version == TASK_SCHEMA_V2,
-        has_capability,
-    ) {
+    if revision >= YOCTO_PROTOCOL_REVISION && has_capability(YOCTO_CAPABILITY) {
         Ok(())
     } else {
         Err(YoctoTaskError::UnsupportedSession)

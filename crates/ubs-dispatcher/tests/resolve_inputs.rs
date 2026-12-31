@@ -32,7 +32,6 @@ use ubs_dispatcher::testing::{
 };
 use ubs_model::types::{Attempt, IsolationPolicy, JobId, Producer, Prpa, ResourcePolicy, Rev};
 use ubs_model::xml::{self, BuildInfo};
-use ubs_proto::recipe_check::RecipeCheckFormat;
 use ubs_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use ubs_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BinaryInput, ExecutionClass, Hello, Ready, ResolveInputsRequest,
@@ -167,28 +166,28 @@ async fn startup_rpms_require_exact_objects_before_and_after_offer() -> anyhow::
     )
     .await?;
     let mut client = loopback.client();
-    let cap = RecipeCheckFormat::Rpm.capability();
-    let missing_worker = ready_worker(&mut client, "missing-rpm-worker", &[cap]).await?;
+    let missing_worker = ready_profile(&mut client, hello("missing-rpm-worker", 1)).await?;
     let attempt = released_claim(db.db(), job_id, 0)
         .await
         .context("dispatcher did not release the claim with a missing startup RPM")?;
     drop(missing_worker);
 
     index(db.db(), &far, PRODUCER, &[tar(CURRENT_SHA)?], true).await?;
-    let stale_worker = ready_worker(&mut client, "stale-rpm-worker", &[cap]).await?;
-    released_claim(db.db(), job_id, attempt)
+    let stale_worker = ready_profile(&mut client, hello("stale-rpm-worker", 1)).await?;
+    let last_rejected_attempt = released_claim(db.db(), job_id, attempt)
         .await
         .context("dispatcher did not release the claim with a replaced startup RPM")?;
     drop(stale_worker);
 
     index(db.db(), &far, PRODUCER, &[tar(PIN_SHA)?], true).await?;
-    let mut worker = ready_worker(&mut client, "exact-rpm-worker", &[cap]).await?;
+    let mut worker = ready_profile(&mut client, hello("exact-rpm-worker", 1)).await?;
     let Some(session_response::Message::AssignJob(assigned)) =
         timeout(Duration::from_secs(5), worker.recv()).await??
     else {
         anyhow::bail!("expected the job with the exact RPM to be assigned");
     };
     assert_eq!(assigned.job_id, u64::try_from(job_id.get())?);
+    assert!(assigned.attempt > last_rejected_attempt);
     let native: BuildInfo = xml::from_str(std::str::from_utf8(&assigned.buildinfo)?)?;
     let mut expected_offer: BuildInfo = xml::from_str(&buildinfo)?;
     // Keep all worker-visible metadata, including the startup flags, target
@@ -304,6 +303,7 @@ async fn deb_bootstrap_is_bound_at_offer_and_resolve_inputs() -> anyhow::Result<
             <arch>x86_64</arch>
             <srcmd5>{TREE}</srcmd5>
             <file>demo.dsc</file>
+            <check>0</check>
             <config>Type: dsc
 VMinstall: {BOOT}</config>
             <path project="Repo:Far" repository="standard"/>
@@ -635,22 +635,6 @@ async fn released_claim(db: &Db, job: JobId, after: u32) -> anyhow::Result<u32> 
         }
     })
     .await?
-}
-
-async fn ready_worker(
-    client: &mut WorkerGatewayClient<Channel>,
-    worker_id: &str,
-    capabilities: &[&str],
-) -> anyhow::Result<FakeWorker> {
-    let mut profile = hello(worker_id, 1);
-    if !capabilities.is_empty() {
-        profile.protocol_revision = RESOURCE_PROTOCOL_REVISION;
-        profile.execution_class = ExecutionClass::Kvm.into();
-    }
-    profile
-        .capabilities
-        .extend(capabilities.iter().map(ToString::to_string));
-    ready_profile(client, profile).await
 }
 
 async fn ready_profile(

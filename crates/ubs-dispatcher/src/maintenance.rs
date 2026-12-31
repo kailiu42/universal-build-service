@@ -244,10 +244,9 @@ async fn package_wait_reasons(
     if !package_arches.is_empty() {
         let mut cursor = after.map(|after| QueueCursor { after });
         let mut remaining = WAIT_LIMIT;
-        // The wait-reason callback cannot do I/O, and its view exposes only
-        // check policy. Read at most one wait page of ordinary jobs' frozen
-        // inputs ahead of that call, in the same job-ID order. PESIGN is
-        // intentionally absent from the ordinary diagnostic queue.
+        // Load the frozen routing inputs in job-ID order before the wait-reason
+        // callback, which cannot do I/O. The ordinary diagnostic queue excludes
+        // PESIGN.
         while remaining > 0 {
             let page = queue
                 .diagnostic_queue(

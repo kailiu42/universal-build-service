@@ -3,16 +3,22 @@
 mod common;
 
 use common::{Fixture, assign, reply, resume};
-use ubs_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
+use ubs_db::build::jobs::BuildJobState;
+use ubs_db::testing::expire_build_job_lease;
+use ubs_dispatcher::reaper;
 use ubs_dispatcher::testing::{WORKER_BEARER, hello};
-use ubs_model::types::JobId;
-use ubs_model::xml::{self, BuildInfo};
+use ubs_model::types::{IsolationPolicy, JobId, ResourcePolicy};
+use ubs_model::xml::BuildInfo;
 use ubs_proto::RESOURCE_PROTOCOL_REVISION;
-use ubs_proto::recipe_check::RecipeCheckFormat;
 use ubs_proto::worker::v1::{CancelMode, ExecutionClass, Hello, session_response::Message};
 
-async fn enqueue_rpm(fixture: &Fixture, package: &str, check: bool) -> anyhow::Result<JobId> {
-    let check = u8::from(check);
+async fn enqueue(
+    fixture: &Fixture,
+    package: &str,
+    recipe: &str,
+    config: &str,
+    check: &str,
+) -> anyhow::Result<JobId> {
     fixture
         .jobs
         .enqueue_with_buildinfo(
@@ -21,105 +27,209 @@ async fn enqueue_rpm(fixture: &Fixture, package: &str, check: bool) -> anyhow::R
             &format!(
                 r#"<buildinfo project="Test" repository="standard" package="{package}">
                 <arch>x86_64</arch><srcmd5>0123456789abcdef0123456789abcdef</srcmd5>
-                <file>{package}.spec</file><check>{check}</check>
+                <file>{recipe}</file><config>{config}</config>{check}
             </buildinfo>"#
             ),
         )
         .await
 }
 
-fn check_worker(id: &str, format: RecipeCheckFormat) -> Hello {
+fn container(id: &str) -> Hello {
     Hello {
         protocol_revision: RESOURCE_PROTOCOL_REVISION,
-        execution_class: ExecutionClass::Kvm.into(),
-        capabilities: vec![format.capability().into()],
+        execution_class: ExecutionClass::Container.into(),
+        sandbox: "podman".into(),
         ..hello(id, 1)
     }
 }
 
 #[tokio::test]
-async fn mixed_workers_skip_disabled_rpm_checks_without_taking_a_lease() -> anyhow::Result<()> {
+async fn disabled_checks_need_no_extra_capability_in_any_native_format() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
-    let disabled = enqueue_rpm(&fixture, "disabled", false).await?;
-    let enabled_first = enqueue_rpm(&fixture, "enabled-first", true).await?;
-    let enabled_second = enqueue_rpm(&fixture, "enabled-second", true).await?;
-    sqlx::query("UPDATE build_jobs SET dispatch_score = 100 WHERE id = $1")
-        .bind(disabled.get())
-        .execute(fixture.db().pool())
+    fixture
+        .jobs
+        .set_policy(&ResourcePolicy {
+            isolation_policy: Some(IsolationPolicy::Any),
+            ..ResourcePolicy::default()
+        })
         .await?;
     let replica = fixture.replica(None).await;
-    let (mut legacy, _) = replica.connect(WORKER_BEARER, hello("legacy", 1)).await;
-    let (mut wrong, _) = replica
-        .connect(
-            WORKER_BEARER,
-            check_worker("debian", RecipeCheckFormat::Debian),
-        )
-        .await;
-
-    for (worker, expected) in [(&mut legacy, enabled_first), (&mut wrong, enabled_second)] {
-        let offer = assign(worker).await;
-        assert_eq!(offer.job_id, expected.get().cast_unsigned());
-        let info: BuildInfo = xml::from_str(str::from_utf8(&offer.buildinfo)?)?;
-        assert_eq!(info.check, Some(true));
-
-        let mut conn = fixture.db().pool().acquire().await?;
-        let skipped = PgBuildJobs
-            .dispatch_inputs(&mut conn, disabled)
-            .await?
-            .expect("disabled job remains queued");
-        assert_eq!(skipped.state, BuildJobState::Scheduled);
-        assert_eq!(skipped.job.attempt.get(), 0);
-        assert!(skipped.lease_id.is_none());
+    for (package, recipe, config) in [
+        ("rpm", "demo.spec", "Type: spec"),
+        ("debian", "demo.dsc", "Type: dsc"),
+        ("arch", "PKGBUILD", "Preinstall: pacman"),
+        ("alpine", "APKBUILD", "Preinstall: apk-tools\nRepotype: apk"),
+    ] {
+        let job = enqueue(&fixture, package, recipe, config, "<check>0</check>").await?;
+        let (mut worker, _) = replica.connect(WORKER_BEARER, container(package)).await;
+        let offer = assign(&mut worker).await;
+        assert_eq!(offer.job_id, job.get().cast_unsigned());
+        assert_eq!(offer.attempt, 1);
+        let info = BuildInfo::from_job_xml(str::from_utf8(&offer.buildinfo)?)?;
+        assert_eq!(info.check, Some(false));
     }
 
-    let (mut rpm, _) = replica
-        .connect(WORKER_BEARER, check_worker("rpm", RecipeCheckFormat::Rpm))
-        .await;
-    let offer = assign(&mut rpm).await;
-    assert_eq!(offer.job_id, disabled.get().cast_unsigned());
-    assert_eq!(offer.attempt, 1);
-    let info: BuildInfo = xml::from_str(str::from_utf8(&offer.buildinfo)?)?;
-    assert_eq!(info.check, Some(false));
-
-    drop((legacy, wrong, rpm, replica));
+    drop(replica);
     fixture.close().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn losing_the_frozen_recipe_capability_does_not_rotate_the_live_lease() {
+async fn the_highest_scoring_valid_job_wins_with_checks_disabled() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
+    let enabled = enqueue(
+        &fixture,
+        "enabled",
+        "demo.spec",
+        "Type: spec",
+        "<check>1</check>",
+    )
+    .await?;
+    let disabled = enqueue(
+        &fixture,
+        "disabled",
+        "demo.spec",
+        "Type: spec",
+        "<check>0</check>",
+    )
+    .await?;
+    let mut invalid = Vec::new();
+    for (package, check) in [
+        ("invalid-boolean", "<check>not-a-boolean</check>"),
+        ("duplicate-check", "<check>1</check><check>0</check>"),
+    ] {
+        invalid.push(enqueue(&fixture, package, "demo.spec", "Type: spec", check).await?);
+    }
+    sqlx::query("UPDATE build_jobs SET dispatch_score = 100 WHERE id = $1")
+        .bind(disabled.get())
+        .execute(fixture.db().pool())
+        .await?;
+    for job in &invalid {
+        sqlx::query("UPDATE build_jobs SET dispatch_score = 200 WHERE id = $1")
+            .bind(job.get())
+            .execute(fixture.db().pool())
+            .await?;
+    }
     let replica = fixture.replica(None).await;
-    enqueue_rpm(&fixture, "recoverable", false)
-        .await
-        .expect("enqueue frozen check policy");
+    for (worker_id, expected, check) in [
+        ("first-legacy-worker", disabled, false),
+        ("second-legacy-worker", enabled, true),
+    ] {
+        let mut worker = replica.worker(worker_id, 1).await;
+        let offer = assign(&mut worker).await;
+        assert_eq!(offer.job_id, expected.get().cast_unsigned());
+        assert_eq!(offer.attempt, 1);
+        let info = BuildInfo::from_job_xml(str::from_utf8(&offer.buildinfo)?)?;
+        assert_eq!(info.check, Some(check));
+    }
+    for job in invalid {
+        let location = fixture.location(job).await;
+        assert_eq!(location.state, BuildJobState::Scheduled);
+        assert_eq!(location.job.attempt.get(), 0);
+    }
 
-    let mut capable = check_worker("original", RecipeCheckFormat::Rpm);
-    let (mut first, _) = replica.connect(WORKER_BEARER, capable.clone()).await;
+    drop(replica);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_format_mismatch_cannot_offer_or_resume_a_disabled_job() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    fixture
+        .jobs
+        .set_policy(&ResourcePolicy {
+            isolation_policy: Some(IsolationPolicy::Any),
+            ..ResourcePolicy::default()
+        })
+        .await?;
+    let debian = enqueue(
+        &fixture,
+        "debian",
+        "demo.dsc",
+        "Type: dsc",
+        "<check>0</check>",
+    )
+    .await?;
+    let rpm = enqueue(
+        &fixture,
+        "rpm",
+        "demo.spec",
+        "Type: spec",
+        "<check>0</check>",
+    )
+    .await?;
+    let replica = fixture.replica(None).await;
+
+    let mut legacy = replica.worker("rpm-only", 1).await;
+    assert_eq!(assign(&mut legacy).await.job_id, rpm.get().cast_unsigned());
+    assert_eq!(
+        fixture.location(debian).await.state,
+        BuildJobState::Scheduled
+    );
+
+    let (mut first, _) = replica.connect(WORKER_BEARER, container("original")).await;
     let original = assign(&mut first).await;
-    let info: BuildInfo = xml::from_str(str::from_utf8(&original.buildinfo).expect("UTF-8"))
-        .expect("worker-facing buildinfo");
+    assert_eq!(original.job_id, debian.get().cast_unsigned());
+    let info = BuildInfo::from_job_xml(str::from_utf8(&original.buildinfo)?)?;
     assert_eq!(info.check, Some(false));
 
-    let mut downgraded = capable.clone();
-    downgraded.capabilities = vec![RecipeCheckFormat::Debian.capability().into()];
-    downgraded.resume.push(resume(&original));
-    let (mut rejected, _) = replica.connect(WORKER_BEARER, downgraded).await;
+    let mut incompatible = hello("original", 1);
+    incompatible.resume.push(resume(&original));
+    let (mut rejected, _) = replica.connect(WORKER_BEARER, incompatible).await;
     let Message::CancelJob(cancel) = reply(&mut rejected).await else {
-        panic!("a different recipe capability must not suffice for RPM");
+        panic!("a legacy RPM worker cannot resume a Debian attempt");
     };
     assert_eq!(cancel.job_id, original.job_id);
+    assert_eq!(cancel.attempt, original.attempt);
     assert_eq!(cancel.mode, CancelMode::Discard as i32);
 
-    capable.resume.push(resume(&original));
-    let (mut successor, _) = replica.connect(WORKER_BEARER, capable).await;
+    let mut compatible = container("original");
+    compatible.resume.push(resume(&original));
+    let (mut successor, _) = replica.connect(WORKER_BEARER, compatible).await;
     let Message::LeaseRenewed(replacement) = reply(&mut successor).await else {
-        panic!("a capable session must still be able to resume the original attempt");
+        panic!("a compatible worker must still be able to resume the original attempt");
     };
     assert_eq!(replacement.job_id, original.job_id);
     assert_eq!(replacement.attempt, original.attempt);
     assert_eq!(replacement.lease_id, original.lease_id + 1);
 
-    drop((first, rejected, successor, replica));
+    drop((legacy, first, rejected, successor, replica));
     fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reaped_disabled_job_keeps_its_check_policy_on_reassignment() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let id = enqueue(
+        &fixture,
+        "recoverable",
+        "demo.spec",
+        "Type: spec",
+        "<check>0</check>",
+    )
+    .await?;
+    let replica = fixture.replica(None).await;
+    let mut first = replica.worker("original", 1).await;
+    let original = assign(&mut first).await;
+    assert_eq!(original.job_id, id.get().cast_unsigned());
+    drop(first);
+
+    assert!(expire_build_job_lease(fixture.db().pool(), id).await?);
+    let (leader, fence) = fixture.elect_reaper("check-recovery").await;
+    reaper::tick(&replica.gateway, &fence).await?;
+    assert_eq!(fixture.location(id).await.state, BuildJobState::Scheduled);
+
+    let mut successor = replica.worker("successor", 1).await;
+    let replacement = assign(&mut successor).await;
+    assert_eq!(replacement.job_id, original.job_id);
+    assert_eq!(replacement.attempt, original.attempt + 1);
+    assert!(replacement.lease_id > original.lease_id);
+    let info = BuildInfo::from_job_xml(str::from_utf8(&replacement.buildinfo)?)?;
+    assert_eq!(info.check, Some(false));
+
+    drop((leader, successor, replica));
+    fixture.close().await;
+    Ok(())
 }

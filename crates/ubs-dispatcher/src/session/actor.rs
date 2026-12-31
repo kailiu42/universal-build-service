@@ -26,7 +26,6 @@ use ubs_model::types::{
     Arch, ExecutionClass, IsolationPolicy, JobId, ResourceGrant, ResourceVector, SizingMode,
 };
 use ubs_model::xml::BuildInfo;
-use ubs_proto::recipe_check;
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message as Response;
 use ubs_proto::worker::v1::{
@@ -860,7 +859,7 @@ impl Actor<'_> {
         let Some(phase) = Phase::from_active_state(inputs.state) else {
             return Ok(Err(CancelMode::Discard));
         };
-        let buildinfo = match inputs::buildinfo_for_session(&inputs.buildinfo, &self.profile) {
+        let buildinfo = match inputs::parse_job_buildinfo(&inputs.buildinfo) {
             Ok(buildinfo) => buildinfo,
             Err(reason) => {
                 tracing::warn!(job = ?previous.job, %reason, "cannot resume package job");
@@ -1005,13 +1004,6 @@ impl Actor<'_> {
         ) else {
             return Ok(Err(CancelMode::Discard));
         };
-        if !recipe_check::supports_yocto(
-            self.profile.protocol_revision,
-            !job.task_spec.check_disabled_units.is_empty(),
-            |cap| self.profile.capabilities.contains(cap),
-        ) {
-            return Ok(Err(CancelMode::Discard));
-        }
         let Some(context) = PgBuildJobs
             .retry_context(&mut tx, previous.job)
             .await
@@ -1123,8 +1115,7 @@ impl Actor<'_> {
         let prepared = pesign::prepare_offer(self.gateway, &self.profile, lease, &mut buildinfo)
             .await
             .and_then(|followup| {
-                inputs::buildinfo_for_session(&buildinfo, &self.profile)
-                    .map(|info| (followup, info))
+                inputs::parse_job_buildinfo(&buildinfo).map(|info| (followup, info))
             });
         let (followup, mut info) = match prepared {
             Ok(prepared) => prepared,
