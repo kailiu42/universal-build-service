@@ -37,7 +37,6 @@ use ubs_model::yocto::{
     YoctoPackageKind, YoctoPlanUnit, YoctoRole, YoctoSchemaVersion,
 };
 use ubs_proto::capability::{StorageAccess, VerifiedCapability};
-use ubs_proto::recipe_check::RecipeCheckFormat;
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message as Reply;
 use ubs_proto::worker::v1::{
@@ -151,14 +150,14 @@ impl Composition {
     }
 
     async fn schedule(&self, fixture: &Fixture, count: usize) -> anyhow::Result<Vec<JobId>> {
-        self.schedule_with(fixture, count, false, |_| {}).await
+        self.schedule_with(fixture, count, |_| false, |_| {}).await
     }
 
     async fn schedule_with(
         &self,
         fixture: &Fixture,
         count: usize,
-        disable_first_unit_checks: bool,
+        disable_checks: impl Fn(usize) -> bool,
         edit: impl FnOnce(&mut YoctoExecution),
     ) -> anyhow::Result<Vec<JobId>> {
         let mut tx = fixture.db().pool().begin().await?;
@@ -249,13 +248,16 @@ impl Composition {
                 sha256: B.parse()?,
             }],
             ignore_sstate: vec!["recipe-0".into()],
-            check_disabled_units: if disable_first_unit_checks {
-                vec![units[0].unit.clone()]
-            } else {
-                Vec::new()
-            },
+            check_disabled_units: Vec::new(),
+        };
+        let set_check_policy = |spec: &mut YoctoJobSpec, index| {
+            spec.check_disabled_units.clear();
+            if disable_checks(index) {
+                spec.check_disabled_units.push(units[index].unit.clone());
+            }
         };
         let jobs = if let [unit] = units.as_slice() {
+            set_check_policy(&mut spec, 0);
             enqueue_wave(
                 &mut tx,
                 arch_epoch,
@@ -273,6 +275,7 @@ impl Composition {
             let mut jobs = Vec::with_capacity(units.len());
             for (index, unit) in units.iter().enumerate() {
                 let name = unit.unit.as_str();
+                set_check_policy(&mut spec, index);
                 let id = PgBuildJobs
                     .create_yocto(
                         &mut tx,
@@ -291,7 +294,6 @@ impl Composition {
                         },
                     )
                     .await?;
-                spec.check_disabled_units.clear();
                 let inserted = sqlx::query(
                     "INSERT INTO yocto_job_units (job_id, plan_id, unit, expected_signature)
                      SELECT $1, plan_id, unit, signature FROM yocto_plan_units
@@ -836,89 +838,101 @@ fn scoped(fixture: &Fixture, composition: &Composition, job: &AssignJob) -> anyh
 }
 
 #[tokio::test]
-async fn mixed_workers_skip_disabled_yocto_checks_without_taking_a_lease() -> anyhow::Result<()> {
+async fn baseline_yocto_worker_gets_the_frozen_check_policy_offer() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
-    let jobs = composition.schedule_with(&fixture, 3, true, |_| {}).await?;
-    let (disabled, enabled_first, enabled_second) = (jobs[0], jobs[1], jobs[2]);
+    let jobs = composition
+        .schedule_with(&fixture, 2, |index| index == 0, |_| {})
+        .await?;
+    let (disabled, enabled) = (jobs[0], jobs[1]);
     let mut settings = settings();
-    settings.yocto.domain_concurrency.default = NonZeroU32::new(3).expect("three test slots");
+    settings.yocto.domain_concurrency.default = NonZeroU32::new(2).expect("two test slots");
     let replica = fixture.replica_with(fixture.db().clone(), settings).await;
     let (mut baseline, _) = replica
         .connect(WORKER_BEARER, yocto_worker("baseline", ExecutionClass::Kvm))
         .await;
-    let mut wrong = yocto_worker("rpm-only-checks", ExecutionClass::Kvm);
-    wrong
-        .capabilities
-        .push(RecipeCheckFormat::Rpm.capability().into());
-    let (mut wrong, _) = replica.connect(WORKER_BEARER, wrong).await;
-
-    for (worker, expected) in [(&mut baseline, enabled_first), (&mut wrong, enabled_second)] {
-        let offer = assign(worker).await;
-        assert_eq!(offer.job_id, expected.get().cast_unsigned());
-        let task = offer.yocto_task.expect("typed assignment");
-        assert!(task.check_disabled_units.is_empty());
-
-        let skipped = yocto_job(&fixture, disabled).await?;
-        assert_eq!(skipped.state, BuildJobState::Scheduled);
-        assert_eq!(skipped.job.attempt.get(), 0);
-        assert!(skipped.lease_id.is_none());
-    }
-
-    let mut capable = yocto_worker("yocto-checks", ExecutionClass::Kvm);
-    capable
-        .capabilities
-        .push(RecipeCheckFormat::Yocto.capability().into());
-    let (mut capable, _) = replica.connect(WORKER_BEARER, capable).await;
-    let offer = assign(&mut capable).await;
+    let offer = assign(&mut baseline).await;
     assert_eq!(offer.job_id, disabled.get().cast_unsigned());
     assert_eq!(offer.attempt, 1);
     let task = offer.yocto_task.expect("typed assignment");
+    assert_eq!(task.schema_version, 2);
     assert_eq!(task.check_disabled_units, ["recipe:slot-0"]);
 
-    drop((baseline, wrong, capable, replica));
+    let (mut other, _) = replica
+        .connect(WORKER_BEARER, yocto_worker("second", ExecutionClass::Kvm))
+        .await;
+    let offer = assign(&mut other).await;
+    assert_eq!(offer.job_id, enabled.get().cast_unsigned());
+    let task = offer.yocto_task.expect("typed assignment");
+    assert_eq!(task.schema_version, 1);
+    assert!(task.check_disabled_units.is_empty());
+
+    drop((baseline, other, replica));
     fixture.close().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn resuming_yocto_with_disabled_units_requires_the_current_capability() -> anyhow::Result<()>
-{
+async fn baseline_yocto_session_resumes_v2_without_changing_the_attempt() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
-    let job = composition.schedule_with(&fixture, 1, true, |_| {}).await?[0];
+    let job = composition
+        .schedule_with(&fixture, 1, |_| true, |_| {})
+        .await?[0];
     let replica = fixture.replica(None).await;
-    let mut profile = yocto_worker("dedicated", ExecutionClass::Kvm);
-    profile
-        .capabilities
-        .push(RecipeCheckFormat::Yocto.capability().into());
-    let (mut worker, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
+    let mut baseline = yocto_worker("dedicated", ExecutionClass::Kvm);
+    let (mut worker, _) = replica.connect(WORKER_BEARER, baseline.clone()).await;
     let assignment = assign(&mut worker).await;
     assert_eq!(assignment.job_id, job.get().cast_unsigned());
     assert!(assignment.buildinfo.is_empty());
     let task = assignment.yocto_task.as_ref().expect("typed assignment");
+    assert_eq!(task.schema_version, 2);
     assert_eq!(task.check_disabled_units, ["recipe:slot-0"]);
-    validate_task_for_session(task, profile.protocol_revision, |cap| {
-        profile.capabilities.iter().any(|entry| entry == cap)
+
+    validate_task_for_session(task, baseline.protocol_revision, |cap| {
+        baseline.capabilities.iter().any(|entry| entry == cap)
     })?;
+    let original = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)?;
 
-    let mut downgraded = yocto_worker("dedicated", ExecutionClass::Kvm);
-    downgraded.resume.push(resume(&assignment));
-    let (mut unsupported, _) = replica.connect(WORKER_BEARER, downgraded).await;
-    let Reply::CancelJob(cancel) = reply(&mut unsupported).await else {
-        panic!("baseline Yocto capability must not suffice to resume this attempt");
-    };
-    assert_eq!(cancel.job_id, assignment.job_id);
-    assert_eq!(cancel.mode, CancelMode::Discard as i32);
+    for mut mismatched in [
+        Hello {
+            protocol_revision: RESOURCE_PROTOCOL_REVISION,
+            ..baseline.clone()
+        },
+        Hello {
+            capabilities: Vec::new(),
+            ..baseline.clone()
+        },
+        yocto_worker("dedicated", ExecutionClass::Kata),
+    ] {
+        mismatched.resume.push(resume(&assignment));
+        let (mut unsupported, _) = replica.connect(WORKER_BEARER, mismatched).await;
+        let Reply::CancelJob(cancel) = reply(&mut unsupported).await else {
+            panic!("a mismatched session must not resume the attempt");
+        };
+        assert_eq!(cancel.job_id, assignment.job_id);
+        assert_eq!(cancel.attempt, assignment.attempt);
+        assert_eq!(cancel.mode(), CancelMode::Discard);
+        let current = yocto_job(&fixture, job).await?;
+        assert_eq!(current.job, original.job);
+        assert_eq!(current.lease_id, Some(original.lease_id));
+    }
 
-    profile.resume.push(resume(&assignment));
-    let (mut successor, _) = replica.connect(WORKER_BEARER, profile).await;
+    baseline.resume.push(resume(&assignment));
+    let (mut successor, _) = replica.connect(WORKER_BEARER, baseline).await;
     let Reply::LeaseRenewed(renewed) = reply(&mut successor).await else {
-        panic!("a worker retaining the recipe capability can resume");
+        panic!("a baseline Yocto worker can resume the attempt");
     };
+    assert_eq!(renewed.job_id, assignment.job_id);
     assert_eq!(renewed.attempt, assignment.attempt);
     assert_eq!(renewed.lease_id, assignment.lease_id + 1);
-    drop((worker, unsupported, successor, replica));
+    let current = yocto_job(&fixture, job).await?;
+    assert_eq!(current.job, original.job);
+    assert_eq!(
+        current.lease_id.map(|lease| lease.get()),
+        Some(renewed.lease_id)
+    );
+    drop((worker, successor, replica));
     fixture.close().await;
     Ok(())
 }
@@ -929,9 +943,14 @@ async fn missing_source_route_releases_the_lease_without_offering_the_job() -> a
     let composition = Composition::create(&fixture).await?;
     let missing = "ubs:missing-source".parse()?;
     let id = composition
-        .schedule_with(&fixture, 1, false, |execution| {
-            execution.bitbake.project = missing;
-        })
+        .schedule_with(
+            &fixture,
+            1,
+            |_| false,
+            |execution| {
+                execution.bitbake.project = missing;
+            },
+        )
         .await?[0];
     let replica = fixture.replica(None).await;
     let (mut worker, _) = replica
@@ -1049,7 +1068,9 @@ async fn domain_cap_applies_across_replicas_and_accepts_a_named_override() -> an
     let redis = TestRedis::start().await;
     let redis_client = redis.redis();
     let composition = Composition::create(&fixture).await?;
-    let jobs = composition.schedule(&fixture, 2).await?;
+    let jobs = composition
+        .schedule_with(&fixture, 2, |_| true, |_| {})
+        .await?;
     let a = fixture.replica(Some(redis_client.clone())).await;
     let b = fixture.replica(Some(redis_client.clone())).await;
     let (worker_a, _) = a
@@ -1114,10 +1135,11 @@ async fn domain_cap_applies_across_replicas_and_accepts_a_named_override() -> an
     let (mut worker, _) = other
         .connect(WORKER_BEARER, yocto_worker("override", ExecutionClass::Kvm))
         .await;
-    assert_eq!(
-        assign(&mut worker).await.job_id,
-        queued.job.id.get().cast_unsigned()
-    );
+    let assignment = assign(&mut worker).await;
+    assert_eq!(assignment.job_id, queued.job.id.get().cast_unsigned());
+    let task = assignment.yocto_task.expect("typed assignment");
+    assert_eq!(task.schema_version, 2);
+    assert_eq!(task.check_disabled_units, task.units);
     assert_eq!(wait_reason().await?, None);
     drop((worker_a, worker_b, worker, a, b, other));
     redis.close().await;
@@ -1157,12 +1179,17 @@ async fn badhost_requeues_without_output_and_excludes_the_reporting_worker() -> 
     let redis = TestRedis::start().await;
     let cache = redis.redis();
     let composition = Composition::create(&fixture).await?;
-    let id = composition.schedule(&fixture, 1).await?[0];
+    let id = composition
+        .schedule_with(&fixture, 1, |_| true, |_| {})
+        .await?[0];
     let replica = fixture.replica(Some(cache.clone())).await;
     let (mut worker, _) = replica
         .connect(WORKER_BEARER, yocto_worker("bad", ExecutionClass::Kvm))
         .await;
     let first = assign(&mut worker).await;
+    let task = first.yocto_task.as_ref().expect("typed assignment");
+    assert_eq!(task.schema_version, 2);
+    assert_eq!(task.check_disabled_units, ["recipe:slot-0"]);
     started(&worker, &first).await?;
     worker
         .send(Request::JobProgress(JobProgress {
@@ -1224,6 +1251,7 @@ async fn badhost_requeues_without_output_and_excludes_the_reporting_worker() -> 
     let next = assign(&mut replacement).await;
     assert_eq!(next.job_id, first.job_id);
     assert_eq!(next.attempt, first.attempt + 1);
+    assert_eq!(next.yocto_task.as_ref(), Some(task));
     assert!(read_progress(cache, &next).await?.is_none());
     started(&replacement, &next).await?;
     replacement

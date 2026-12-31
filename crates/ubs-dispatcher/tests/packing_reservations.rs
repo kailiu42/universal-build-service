@@ -20,7 +20,7 @@ use ubs_dispatcher::testing::{
 use ubs_model::types::{
     BuildOutcome, IsolationPolicy, ResourcePolicy, ResourceTelemetry, ResourceVector as Resources,
 };
-use ubs_proto::recipe_check::RecipeCheckFormat;
+use ubs_model::xml::BuildInfo;
 use ubs_proto::worker::v1::session_request::Message;
 use ubs_proto::worker::v1::{
     AssignJob, ExecutionClass, Heartbeat, Hello, JobStarted, Ready, ResourceVector,
@@ -277,9 +277,10 @@ async fn expired_hold_survives_replica_exit_until_deadline_and_rev_one_uses_slot
 }
 
 #[tokio::test]
-async fn incompatible_check_reservation_does_not_block_the_next_job() {
+async fn a_disabled_job_uses_its_resource_reservation_without_extra_capabilities() {
     let fixture = setup().await;
     let replica = fixture.replica_with(fixture.db().clone(), config()).await;
+    let available = fixture.enqueue("available").await;
     let disabled = fixture
         .jobs
         .enqueue_with_buildinfo(
@@ -292,15 +293,14 @@ async fn incompatible_check_reservation_does_not_block_the_next_job() {
         )
         .await
         .unwrap();
-    let enabled = fixture.enqueue("available").await;
-    let mut worker = connect(&replica, "downgraded").await;
+    let mut worker = connect(&replica, "reserved-worker").await;
     let mut tx = fixture.db().pool().begin().await.unwrap();
     let now = OffsetDateTime::now_utc();
     assert!(
         reservations::reserve(
             &mut tx,
             &reservations::ReservationRequest {
-                worker_id: "downgraded",
+                worker_id: "reserved-worker",
                 worker_incarnation: None,
                 job_id: disabled,
                 reserved: CAPACITY,
@@ -315,31 +315,25 @@ async fn incompatible_check_reservation_does_not_block_the_next_job() {
     tx.commit().await.unwrap();
 
     ready(&worker, CAPACITY).await;
+    let assignment = assigned(&mut worker).await;
+    assert_eq!(assignment.job_id, disabled.get().cast_unsigned());
+    assert!(assignment.grant.is_some());
+    let info = BuildInfo::from_job_xml(str::from_utf8(&assignment.buildinfo).unwrap()).unwrap();
+    assert_eq!(info.check, Some(false));
     assert_eq!(
-        assigned(&mut worker).await.job_id,
-        enabled.get().cast_unsigned()
+        fixture.location(available).await.state,
+        BuildJobState::Scheduled
     );
-    assert_eq!(fixture.location(disabled).await.job.attempt.get(), 0);
     let mut conn = fixture.db().pool().acquire().await.unwrap();
     assert!(
-        reservations::active_for_worker(&mut conn, "downgraded")
+        reservations::active_for_worker(&mut conn, "reserved-worker")
             .await
             .unwrap()
             .is_none()
     );
     drop(conn);
 
-    let mut capable = worker_hello("capable", 2);
-    capable
-        .capabilities
-        .push(RecipeCheckFormat::Rpm.capability().into());
-    let (mut capable, _) = replica.connect(WORKER_BEARER, capable).await;
-    ready(&capable, CAPACITY).await;
-    assert_eq!(
-        assigned(&mut capable).await.job_id,
-        disabled.get().cast_unsigned()
-    );
-    drop((worker, capable, replica));
+    drop((worker, replica));
     fixture.close().await;
 }
 

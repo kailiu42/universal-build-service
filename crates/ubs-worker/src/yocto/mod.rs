@@ -1709,15 +1709,7 @@ mod tests {
 
         task.schema_version = 2;
         task.check_disabled_units = vec!["hello".into(), "lib:native".into()];
-        assert_eq!(
-            V1_SESSION.validate(&task),
-            Err(YoctoTaskError::UnsupportedSession)
-        );
-        let session = Session {
-            checks: true,
-            ..V1_SESSION
-        };
-        let v2 = validate_context(&task, &origins, session)?;
+        let v2 = validate_context(&task, &origins, V1_SESSION)?;
         let actual: serde_json::Value =
             serde_json::from_slice(&request(&task, v2, 3, Some([4321, 4322, 4323]))?)?;
         expected["schema_version"] = 2.into();
@@ -1726,7 +1718,7 @@ mod tests {
 
         task.check_disabled_units.swap(0, 1);
         assert_eq!(
-            session.validate(&task),
+            V1_SESSION.validate(&task),
             Err(YoctoTaskError::CheckDisabledUnitOrder)
         );
         Ok(())
