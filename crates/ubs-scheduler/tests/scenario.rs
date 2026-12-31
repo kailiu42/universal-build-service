@@ -6,7 +6,11 @@ mod dispatch_tail;
 #[path = "scenario/recipe_check.rs"]
 mod recipe_check;
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::Mutex,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, HDR, NEW_SOURCE, OLD_SOURCE, REPO, binary};
@@ -21,6 +25,12 @@ use ubs_db::{
         meta::{BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5},
         provenance::{BinaryEvidence, PgBinaryProvenance, ProvenanceMatch},
         prpa_state::{PgPrpaState, PrpaStateRepository},
+        reasons::{BuildReason, PackageChange, current_build_reason},
+        scc::{
+            ledger::{self, Run},
+            policy::write_policy,
+            roots,
+        },
         success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository},
     },
     leader::LeaderElector,
@@ -32,10 +42,15 @@ use ubs_db::{
     testing::terminate_advisory_lock_holder,
 };
 use ubs_model::{
+    scc::{ArtifactRef, OnLimit, PolicyMode, PolicyOptions, PolicyRevision, WaveLimit},
     types::{BuildOutcome, JobId, MultibuildName, PackageCode, RepoStateCode},
     xml::{self, BuildInfo},
 };
-use ubs_scheduler::conflict::ConflictCause;
+use ubs_scheduler::{conflict::ConflictCause, core::rebuild::RebuildReason};
+use ubs_storage_client::{
+    ShardId, routes,
+    scc::{PrepareResponse, SCC_SCHEDULER_VERSION, SCC_SCHEDULER_VERSION_HEADER, Snapshot},
+};
 use wiremock::{
     Mock, ResponseTemplate,
     matchers::{body_json, method, path},
@@ -90,6 +105,38 @@ async fn assert_recipe(f: &Fixture, job: JobId, file: &str) -> Result<()> {
     assert_eq!(
         info.srcmd5.as_ref().map(|src| src.as_str()),
         Some(OLD_SOURCE)
+    );
+    Ok(())
+}
+
+async fn reason_for(f: &Fixture, project: &str, package: &str) -> Result<Option<BuildReason>> {
+    let target = f.target(project);
+    let mut conn = f.pool().acquire().await?;
+    let base = package.split_once(':').map_or(package, |(base, _)| base);
+    let source = PgPackages
+        .get_by_name(&mut conn, target.project_id, &base.parse()?)
+        .await?
+        .with_context(|| format!("source package for {project}/{package}"))?;
+    Ok(current_build_reason(&mut conn, &target.target, source.id, &package.parse()?).await?)
+}
+
+async fn assert_reason_job(
+    f: &Fixture,
+    reason: &BuildReason,
+    job: JobId,
+    expected: RebuildReason,
+) -> Result<()> {
+    let mut conn = f.pool().acquire().await?;
+    let inputs = PgBuildJobs
+        .dispatch_inputs(&mut conn, job)
+        .await?
+        .context("scheduled build inputs")?;
+    let info: BuildInfo = xml::from_str(&inputs.buildinfo)?;
+    assert_eq!(reason.explain, expected.as_str());
+    assert_eq!(info.reason.as_deref(), Some(reason.explain.as_str()));
+    assert_eq!(
+        i64::try_from(info.readytime.context("job ready time")?)?,
+        reason.time
     );
     Ok(())
 }
@@ -267,12 +314,20 @@ async fn invalid_success_meta_only_breaks_its_consumer() -> Result<()> {
 #[tokio::test]
 async fn first_build_pins_inputs_and_import_does_not_loop() -> Result<()> {
     let mut f = Fixture::start("first_build").await?;
+    assert!(reason_for(&f, STARTER, APP).await?.is_none());
     assert_eq!(f.check(STARTER).await?.created, 1);
     f.assert_expected(STARTER, "initial").await?;
     assert!(f.events("repo.finished").await?.is_empty());
 
     let lease = f.claim(STARTER, APP).await?;
+    let reason = reason_for(&f, STARTER, APP)
+        .await?
+        .context("initial build reason")?;
+    assert_reason_job(&f, &reason, lease.job.id, RebuildReason::NewBuild).await?;
+    assert_eq!(reason.oldsource, None);
+    assert!(reason.packagechange.is_empty());
     f.import(lease, BuildOutcome::Succeeded).await?;
+    assert_eq!(reason_for(&f, STARTER, APP).await?, Some(reason.clone()));
     assert_eq!(f.check(STARTER).await?.created, 0);
     f.assert_expected(STARTER, "imported").await?;
     let event = f.finished_event(STARTER, None);
@@ -296,6 +351,7 @@ async fn first_build_pins_inputs_and_import_does_not_loop() -> Result<()> {
     f.update_solv(STARTER, []).await?;
     assert_eq!(f.check(STARTER).await?.created, 0);
     assert_eq!(f.check(STARTER).await?.created, 0);
+    assert_eq!(reason_for(&f, STARTER, APP).await?, Some(reason));
     assert_eq!(f.events("repo.finished").await?, [event.clone(), event]);
     f.close().await;
     Ok(())
@@ -528,11 +584,16 @@ projects:
     assert_eq!(initial.created, 2);
     let packages = &initial.state.packstatus.packages;
     assert_eq!(packages[&base].code, PackageCode::Excluded);
+    assert!(reason_for(&f, STARTER, base.as_str()).await?.is_none());
     for (package, recipe) in flavors {
         let name: MultibuildName = package.parse()?;
         assert_eq!(packages[&name].code, PackageCode::Scheduled);
         let lease = f.claim(STARTER, package).await?;
         assert_recipe(&f, lease.job.id, recipe).await?;
+        let reason = reason_for(&f, STARTER, package)
+            .await?
+            .with_context(|| format!("build reason for {package}"))?;
+        assert_reason_job(&f, &reason, lease.job.id, RebuildReason::NewBuild).await?;
     }
     assert_eq!(f.job_count(STARTER).await?, 2);
 
@@ -938,21 +999,57 @@ async fn meta_change_propagates_according_to_repository_rebuild_policy() -> Resu
             RepositoryFormat::Rpm,
         )
         .await?;
+        if project == "Transitive" {
+            // Older imported metadata can contain repeated rows. Keep a
+            // realistic build baseline with two copies of a retired input.
+            let consumer = "consumer".parse()?;
+            let target = &f.target(project).target;
+            let mut tx = f.pool().begin().await?;
+            let mut previous = PgBuildMeta
+                .get(&mut tx, target, &consumer)
+                .await?
+                .context("imported consumer metadata")?
+                .metadata;
+            let BuildMetaContents::Inline(text) = &mut previous.contents else {
+                anyhow::bail!("the fixture's consumer metadata must be inline");
+            };
+            text.push_str(&format!(
+                "{HDR}  provider-lib/archived\n{HDR}  provider-lib/archived\n"
+            ));
+            previous.meta_md5 = meta_md5(text);
+            PgBuildMeta
+                .put(&mut tx, target, &consumer, &previous)
+                .await?;
+            tx.commit().await?;
+        }
         let checked = f.check(project).await?;
         if project == "Transitive" {
             assert_eq!(checked.created, 1);
             f.assert_expected(project, "consumer_changed").await?;
-            let checkpoint = checked
-                .state
-                .lastcheck
-                .context("persisted metadata comparison")?;
+            let lease = f.claim(project, "consumer").await?;
+            let reason = reason_for(&f, project, "consumer")
+                .await?
+                .context("consumer dependency change reason")?;
+            assert_reason_job(&f, &reason, lease.job.id, RebuildReason::MetaChange).await?;
+            assert_eq!(reason.oldsource, None);
             assert_eq!(
-                checkpoint["packagechange"]["consumer"],
-                json!([{ "change": "md5sum", "key": "provider-lib/foundation" }]),
-                "the nested foundation input, not the provider's source, changed",
+                reason.packagechange,
+                [
+                    PackageChange {
+                        change: "removed".into(),
+                        key: "provider-lib/archived".into(),
+                    },
+                    PackageChange {
+                        change: "removed".into(),
+                        key: "provider-lib/archived".into(),
+                    },
+                    PackageChange {
+                        change: "md5sum".into(),
+                        key: "provider-lib/foundation".into(),
+                    },
+                ],
             );
-            f.import(f.claim(project, "consumer").await?, BuildOutcome::Succeeded)
-                .await?;
+            f.import(lease, BuildOutcome::Succeeded).await?;
             assert_eq!(
                 f.check(project).await?.created,
                 0,
@@ -979,10 +1076,12 @@ async fn fake_meta_waits_on_database_time_and_success_metadata_detects_source_ch
 {
     let mut f = Fixture::start("first_build").await?;
     f.check(STARTER).await?;
+    let initial_reason = reason_for(&f, STARTER, APP).await?;
     f.import(f.claim(STARTER, APP).await?, BuildOutcome::Failed)
         .await?;
     assert_eq!(f.check(STARTER).await?.created, 0);
     f.assert_expected(STARTER, "failed").await?;
+    assert_eq!(reason_for(&f, STARTER, APP).await?, initial_reason);
     assert_eq!(
         f.job_count(STARTER).await?,
         1,
@@ -1002,8 +1101,20 @@ async fn fake_meta_waits_on_database_time_and_success_metadata_detects_source_ch
         .await?;
     assert_eq!(f.check(STARTER).await?.created, 1);
     f.assert_expected(STARTER, "retry").await?;
-    f.import(f.claim(STARTER, APP).await?, BuildOutcome::Succeeded)
-        .await?;
+    let retry = f.claim(STARTER, APP).await?;
+    let retry_reason = reason_for(&f, STARTER, APP)
+        .await?
+        .context("new build after the retry grace period")?;
+    assert_reason_job(
+        &f,
+        &retry_reason,
+        retry.job.id,
+        RebuildReason::RetryingBadBuild,
+    )
+    .await?;
+    assert_eq!(retry_reason.oldsource, None);
+    assert!(retry_reason.packagechange.is_empty());
+    f.import(retry, BuildOutcome::Succeeded).await?;
     f.change_source(STARTER, APP).await?;
     assert_eq!(f.check(STARTER).await?.created, 1);
     f.assert_expected(STARTER, "source_change").await?;
@@ -1014,6 +1125,16 @@ async fn fake_meta_waits_on_database_time_and_success_metadata_detects_source_ch
     .fetch_one(f.pool())
     .await?;
     assert_eq!(source, NEW_SOURCE);
+    let lease = f.claim(STARTER, APP).await?;
+    let reason = reason_for(&f, STARTER, APP)
+        .await?
+        .context("source change reason")?;
+    assert_reason_job(&f, &reason, lease.job.id, RebuildReason::SourceChange).await?;
+    assert_eq!(
+        reason.oldsource.as_ref().map(|src| src.as_str()),
+        Some(OLD_SOURCE)
+    );
+    assert!(reason.packagechange.is_empty());
     f.close().await;
     Ok(())
 }
@@ -1106,7 +1227,19 @@ async fn leased_supersession_reserves_until_worker_cancellation() -> Result<()> 
 async fn restart_reschedules_the_same_source_under_a_new_job_id() -> Result<()> {
     let mut f = Fixture::start("first_build").await?;
     f.check(STARTER).await?;
+    let original = f.claim(STARTER, APP).await?;
+    let reason = reason_for(&f, STARTER, APP)
+        .await?
+        .context("original build reason")?;
+
+    let mut tx = f.pool().begin().await?;
+    PgBuildJobs.release(&mut tx, original).await?;
+    tx.commit().await?;
+    assert_eq!(f.check(STARTER).await?.created, 0);
     let lease = f.claim(STARTER, APP).await?;
+    assert_eq!(lease.job.id, original.job.id);
+    assert_ne!(lease.job.attempt, original.job.attempt);
+    assert_eq!(reason_for(&f, STARTER, APP).await?, Some(reason.clone()));
 
     // Exercise the checker from the committed cancellation requested by a restart event.
     let mut tx = f.pool().begin().await?;
@@ -1133,10 +1266,12 @@ async fn restart_reschedules_the_same_source_under_a_new_job_id() -> Result<()> 
     assert_eq!(check.created, 0, "the worker still holds the runnable key");
     let lastcheck = check.state.lastcheck.context("restart checkpoint")?;
     assert_eq!(lastcheck["reserved"][APP], OLD_SOURCE);
+    assert_eq!(reason_for(&f, STARTER, APP).await?, Some(reason.clone()));
 
     let mut tx = f.pool().begin().await?;
     PgBuildJobs.release(&mut tx, lease).await?;
     tx.commit().await?;
+    assert_eq!(reason_for(&f, STARTER, APP).await?, Some(reason));
     assert_eq!(f.check(STARTER).await?.created, 1);
     assert_eq!(
         job_rows(&f).await?,
@@ -1147,6 +1282,16 @@ async fn restart_reschedules_the_same_source_under_a_new_job_id() -> Result<()> 
     );
     let replacement = f.claim(STARTER, APP).await?;
     assert_ne!(replacement.job.id, lease.job.id);
+    let replacement_reason = reason_for(&f, STARTER, APP)
+        .await?
+        .context("build reason after restart")?;
+    assert_reason_job(
+        &f,
+        &replacement_reason,
+        replacement.job.id,
+        RebuildReason::NewBuild,
+    )
+    .await?;
     f.close().await;
     Ok(())
 }
@@ -1267,6 +1412,11 @@ projects:
         initial.state.packstatus.packages[&flavor].code,
         PackageCode::Scheduled
     );
+    f.import(f.claim(PROJECT, APP).await?, BuildOutcome::Succeeded)
+        .await?;
+    let flavor_reason = reason_for(&f, PROJECT, FLAVOR)
+        .await?
+        .context("initial flavor reason")?;
     Mock::given(method("POST"))
         .and(path(format!("/v1/repo/{PROJECT}/{REPO}/{ARCH}/_wipe")))
         .and(body_json(json!({ "packages": [FLAVOR] })))
@@ -1290,6 +1440,15 @@ projects:
             "removed flavor remained in the persisted packstatus"
         );
     }
+    let base_reason = reason_for(&f, PROJECT, APP)
+        .await?
+        .context("base package source change")?;
+    assert_eq!(base_reason.explain, RebuildReason::SourceChange.as_str());
+    assert_eq!(
+        reason_for(&f, PROJECT, FLAVOR).await?,
+        Some(flavor_reason),
+        "redeciding the base must not replace the flavor's reason",
+    );
     let cancellations = f.events("build.cancelled").await?;
     assert_eq!(
         cancellations
@@ -1336,6 +1495,135 @@ projects:
         ],
         "re-adding the flavor must schedule a fresh job at the new revision"
     );
+    f.server.verify().await;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_scc_jobs_do_not_publish_build_reasons() -> Result<()> {
+    const PROJECT: &str = "Bounded";
+    const MEMBERS: [&str; 2] = ["a", "b"];
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Bounded:
+    config: "Type: spec"
+    block: never
+    rebuild: local
+    packages:
+      a:
+        files: { a.spec: "Name: a\nVersion: 1\nRelease: 1\nBuildRequires: b-lib\n" }
+      b:
+        files: { b.spec: "Name: b\nVersion: 1\nRelease: 1\nBuildRequires: a-lib\n" }
+    binaries:
+      a-lib: { source: a }
+      b-lib: { source: b }
+"#,
+    )
+    .await?;
+    let target = f.target(PROJECT).target.clone();
+    let mut tx = f.pool().begin().await?;
+    write_policy(
+        &mut tx,
+        f.target(PROJECT).project_id,
+        PolicyRevision(0),
+        PolicyOptions {
+            mode: Some(PolicyMode::Bounded),
+            max_waves: Some(WaveLimit::try_from(1u8)?),
+            on_limit: Some(OnLimit::Held),
+            ..PolicyOptions::default()
+        },
+        &"scheduler-test".parse()?,
+    )
+    .await?;
+    tx.commit().await?;
+
+    Mock::given(method("GET"))
+        .and(path(routes::SCC_READINESS_PATH))
+        .respond_with(
+            ResponseTemplate::new(204)
+                .insert_header(SCC_SCHEDULER_VERSION_HEADER, SCC_SCHEDULER_VERSION),
+        )
+        .mount(&f.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(routes::SCC_SNAPSHOT_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(Snapshot {
+            shard: ShardId(f.target(PROJECT).repo_shard_id),
+            stable: None,
+            candidate: None,
+            changed: Default::default(),
+            packages: Default::default(),
+            last: Default::default(),
+        }))
+        .mount(&f.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(routes::SCC_RELEASE_PREPARE_PATH))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&f.server)
+        .await;
+
+    assert_eq!(f.check(PROJECT).await?.created, 0);
+    let mut conn = f.pool().acquire().await?;
+    let [run]: [Run; 1] = ledger::active_runs(&mut conn, &target)
+        .await?
+        .try_into()
+        .expect("one active cyclic component");
+    drop(conn);
+
+    let sha256 = "ab".repeat(32);
+    let reference = ArtifactRef {
+        key: format!("scc/inputs/{sha256}"),
+        sha256,
+        size_bytes: 2,
+    };
+    let mut preparations = VecDeque::new();
+    for _ in MEMBERS {
+        let pin = roots::begin_prepare(f.pool(), &reference).await?;
+        preparations.push_back(
+            serde_json::to_string(&PrepareResponse {
+                reference: reference.clone(),
+                pin_id: pin.0,
+            })? + "\n",
+        );
+    }
+    let preparations = Mutex::new(preparations);
+    Mock::given(method("POST"))
+        .and(path(routes::SCC_PREPARE_PATH))
+        .respond_with(move |_: &wiremock::Request| {
+            let body = preparations
+                .lock()
+                .expect("prepare response queue")
+                .pop_front()
+                .expect("one preparation per member");
+            ResponseTemplate::new(200).set_body_string(body)
+        })
+        .expect(2)
+        .mount(&f.server)
+        .await;
+
+    assert_eq!(f.check(PROJECT).await?.created, MEMBERS.len());
+    let mut conn = f.pool().acquire().await?;
+    let slots = ledger::spent_slots(&mut conn, &target, run.version.generation).await?;
+    drop(conn);
+    assert_eq!(slots.len(), MEMBERS.len());
+    for member in MEMBERS {
+        assert!(reason_for(&f, PROJECT, member).await?.is_none(), "{member}");
+    }
+
+    f.restart_checker();
+    assert_eq!(f.check(PROJECT).await?.created, 0);
+    let mut conn = f.pool().acquire().await?;
+    assert_eq!(
+        ledger::spent_slots(&mut conn, &target, run.version.generation).await?,
+        slots,
+    );
+    drop(conn);
+    for member in MEMBERS {
+        assert!(reason_for(&f, PROJECT, member).await?.is_none(), "{member}");
+    }
     f.server.verify().await;
     f.close().await;
     Ok(())

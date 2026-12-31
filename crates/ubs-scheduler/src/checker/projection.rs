@@ -8,9 +8,10 @@ use sha2::{Digest as _, Sha256 as Hasher};
 use sqlx::PgTransaction;
 use ubs_db::build::{
     BuildError, SchedulerEpoch, Target,
-    diagnostics::{DecisionEvidence, DecisionInput, SchedulerReason, store_decisions},
+    diagnostics::{DecisionEvidence, DecisionInput, SchedulerReason, store_decisions_with_reasons},
     jobs::JobAttempt,
     prpa_state::{DecisionGeneration, PrpaStateUpdate},
+    reasons::{BuildReason, PackageChange, ReasonWrite},
     scheduling::SchedulingTarget,
 };
 use ubs_db::source::meta::FlagSpec;
@@ -18,14 +19,62 @@ use ubs_model::types::{Attempt, JobId, MultibuildName, PackageCode, Rev, Sha256}
 
 use crate::{
     conflict::{CheckConflict, ConflictCause},
-    core::{LinkOrigin, check::Blockers},
+    core::{
+        JobRequest, LinkOrigin,
+        check::Blockers,
+        rebuild::{ChangeKind, RebuildReason},
+    },
     expand::Expanded,
+    meta::Comparison,
     sources::Prepared,
 };
 
 use super::{States, build_info};
 
 const CHECKPOINT_KEY: &str = "diagnostics_v1";
+
+pub(super) struct EnqueueReason<'a> {
+    pub package_id: i64,
+    pub package_name: &'a MultibuildName,
+    pub job_id: JobId,
+    pub reason: BuildReason,
+}
+
+pub(super) fn build_reason(
+    request: &JobRequest,
+    time: i64,
+    comparison: &Comparison,
+) -> BuildReason {
+    let oldsource = match (request.reason, comparison) {
+        (RebuildReason::SourceChange, Comparison::SourceChanged { oldsource }) => {
+            Some(oldsource.clone())
+        }
+        _ => None,
+    };
+    let packagechange = if request.reason == RebuildReason::MetaChange {
+        request
+            .packagechange
+            .iter()
+            .map(|entry| PackageChange {
+                change: match entry.change {
+                    ChangeKind::Md5sum => "md5sum",
+                    ChangeKind::Added => "added",
+                    ChangeKind::Removed => "removed",
+                }
+                .to_owned(),
+                key: entry.key.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    BuildReason {
+        explain: request.reason.as_str().to_owned(),
+        time,
+        oldsource,
+        packagechange,
+    }
+}
 
 pub(super) fn clear(lastcheck: &mut Option<Value>) {
     if let Some(checkpoint) = lastcheck.as_mut().and_then(Value::as_object_mut) {
@@ -42,8 +91,18 @@ pub(super) async fn store(
     base: Option<DecisionGeneration>,
     update: &PrpaStateUpdate,
     evidence: &BTreeMap<MultibuildName, DecisionEvidence<'_>>,
+    reasons: &[EnqueueReason<'_>],
 ) -> Result<()> {
-    store_decisions(tx, epoch, target, base, update, evidence)
+    let reasons: Vec<_> = reasons
+        .iter()
+        .map(|entry| ReasonWrite {
+            package_id: entry.package_id,
+            package_name: entry.package_name,
+            job_id: entry.job_id,
+            reason: &entry.reason,
+        })
+        .collect();
+    store_decisions_with_reasons(tx, epoch, target, base, update, evidence, &reasons)
         .await
         .map(|_| ())
         .map_err(|error| match error {

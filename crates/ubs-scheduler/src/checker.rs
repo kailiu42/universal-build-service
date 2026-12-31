@@ -14,7 +14,7 @@ use crate::{
         repo_state::{Publication, PublicationChanges, publication},
     },
     expand::{Expanded, expand},
-    jobs::{QueuedConfig, Writer},
+    jobs::{Enqueued, QueuedConfig, Writer},
     meta::{Compared, MetaBatch, MetaRequest, MetaSnapshot, Metadata, QuickChecks},
     policy::{self, PackageSigning, ResolvedKey},
     sources::{Prepared, SetupError, Sources, base_name},
@@ -732,6 +732,7 @@ impl Checker {
             previous.map(|old| old.generation),
             &state,
             &BTreeMap::new(),
+            &[],
         )
         .await?;
         tx.commit().await?;
@@ -1335,6 +1336,7 @@ impl Checker {
         let mut digests = BTreeMap::new();
         let mut exhausted = BTreeMap::new();
         let mut reasons = Vec::new();
+        let mut enqueue_reasons = Vec::new();
         let mut scc_reasons = Vec::new();
         for (name, decision) in result.decisions {
             let status = match decision {
@@ -1403,21 +1405,39 @@ impl Checker {
                         };
                         let reason = request.reason.as_str();
                         let bounded = scc.bounded_job(&name);
-                        let (id, revision) = writer
+                        let enqueued = writer
                             .enqueue(&mut tx, &name, info, meta, reason, bounded)
                             .await?;
-                        scc.bind(&mut tx, &name, revision).await?;
-                        if revision.is_some() {
-                            scc_reasons.push(reason);
-                        }
-                        let job = JobAttempt {
-                            id,
-                            attempt: Attempt::new(0),
-                        };
                         let (prepared_name, _) = prepared
                             .packages
                             .get_key_value(&name)
                             .expect("enqueued package was prepared");
+                        let id = match enqueued {
+                            Enqueued::Public { id, producer_id } => {
+                                enqueue_reasons.push(projection::EnqueueReason {
+                                    package_id: producer_id,
+                                    package_name: prepared_name,
+                                    job_id: id,
+                                    reason: projection::build_reason(
+                                        &request,
+                                        writer.now,
+                                        &comparison.comparison,
+                                    ),
+                                });
+                                id
+                            }
+                            Enqueued::Scc { id, revision } => {
+                                scc.bind(&mut tx, &name, revision).await?;
+                                if revision.is_some() {
+                                    scc_reasons.push(reason);
+                                }
+                                id
+                            }
+                        };
+                        let job = JobAttempt {
+                            id,
+                            attempt: Attempt::new(0),
+                        };
                         observed_jobs.insert(prepared_name, job);
                         queued_inputs.insert(
                             prepared_name,
@@ -1605,6 +1625,7 @@ impl Checker {
             persisted.as_ref().map(|old| old.generation),
             &state,
             &evidence,
+            &enqueue_reasons,
         )
         .await?;
         if aggregate_ready {
