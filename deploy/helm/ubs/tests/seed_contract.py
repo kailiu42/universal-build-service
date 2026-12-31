@@ -178,6 +178,7 @@ class State:
         self.writes = []
         self.policies = POLICIES.copy()
         self.boot_result = ("published", "succeeded")
+        self.boot_results = []
         self.boot_binaries = {BOOT_RPM: 42}
         self.boot_origin = BOOTSTRAP_NAME
         self.boot_vm_install = "1"
@@ -300,11 +301,13 @@ class State:
             assert BOOT_PACKAGE in self.committed
             assert query == {"repository": ["standard"], "arch": ["x86_64"], "package": [BOOT_PACKAGE]}
             self.gate_probes.append(route)
-            repo, package = self.boot_result
+            repo, package, *details = self.boot_results.pop(0) if self.boot_results else self.boot_result
             root = ET.Element("resultlist", {"state": "fixture"})
             result = ET.SubElement(root, "result", project=BOOTSTRAP_NAME, repository="standard",
                                    arch="x86_64", code=repo)
-            ET.SubElement(result, "status", package=BOOT_PACKAGE, code=package)
+            entry = ET.SubElement(result, "status", package=BOOT_PACKAGE, code=package)
+            for detail in details:
+                ET.SubElement(entry, "details").text = detail
             return 200, ET.tostring(root)
         if route == BOOT_BINARIES:
             assert not query and self.gate_probes[-1:] == [BOOT_RESULT]
@@ -586,7 +589,6 @@ class SeedLockContract(unittest.TestCase):
                     self.assertEqual(vm_install.count(BOOT_PACKAGE), 1)
                 else:
                     self.assertEqual(vm_install, [])
-        self.assertEqual(PROJECT_CONFIGS[BOOTSTRAP], (RECIPE / "bootstrap.prjconf").read_bytes())
 
 
 class SeedContract(unittest.TestCase):
@@ -700,7 +702,7 @@ curl() {
                               text=True, capture_output=True, timeout=10, check=False)
 
     def seed(self, expected=None, *, issuer="fixture", expected_token_url=None,
-             proxy=None, default_obs=False, options=(), reports=None):
+             proxy=None, default_obs=False, options=(), reports=None, publish_wait=0):
         self.state.begin_run()
         url = f"http://127.0.0.1:{self.server.server_port}"
         root = Path("/fixture") if IMAGE else self.root
@@ -715,7 +717,7 @@ curl() {
             "UBS_SEED_DATA_DIR": str(root),
             "UBS_SEED_RECIPE_DIR": str(root / "recipe"),
             "UBS_SEED_POLICY_WAIT_SECONDS": "0",
-            "UBS_SEED_PUBLISH_WAIT_SECONDS": "0",
+            "UBS_SEED_PUBLISH_WAIT_SECONDS": str(publish_wait),
         }
         if proxy is None:
             env["no_proxy"] = env["NO_PROXY"]
@@ -867,6 +869,17 @@ curl() {
                 self.assertTrue(all(route.startswith("/cdn/") for route in self.state.downloads))
                 self.assertEqual(self.state.committed, self.state.expected_sources)
 
+    def test_initial_seed_waits_through_stale_empty_package_status(self):
+        self.state.boot_results = [
+            ("finished", "broken", "no recipe file"),
+            ("building", "scheduled"),
+        ]
+        self.seed(publish_wait=15)
+        self.assertEqual(self.state.gate_probes, [*POLICIES, BOOT_RESULT, BOOT_RESULT,
+                                                 BOOT_RESULT, BOOT_BINARIES, BOOT_BUILDINFO])
+        self.assertEqual(self.state.writes.count(("POST", f"{BOOTSTRAP}/{BOOT_PACKAGE}")), 1)
+        self.assertEqual(self.state.committed, self.state.expected_sources)
+
     def test_restart_after_bootstrap_build_and_solver_readiness(self):
         self.state.boot_result = ("unpublished", "succeeded")
         self.seed("bootstrap publication not ready")
@@ -878,7 +891,8 @@ curl() {
 
         self.state.writes.clear()
         self.state.downloads.clear()
-        for result in (("finished", "failed"), ("publishfailed", "succeeded")):
+        for result in (("finished", "failed"), ("publishfailed", "succeeded"),
+                       ("finished", "broken", "invalid recipe")):
             with self.subTest(result=result):
                 self.state.boot_result = result
                 self.seed("inspect _result and _log")

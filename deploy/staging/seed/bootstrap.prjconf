@@ -1,3 +1,15 @@
 # Use an RPM binary base whose inherited configuration does not select
 # kernel-obs-build. Keep the base's distribution macros and build root setup.
 Type: spec
+
+# The worker validates the complete RPM transaction. SLFO's mini providers
+# intentionally have requirements that OBS ignores but RPM cannot satisfy.
+Prefer: !envsubst-mini !gettext-runtime-mini !gettext-tools-mini !krb5-mini
+Prefer: !libsystemd0-mini !libudev-mini1 !systemd-mini !systemd-mini-container !udev-mini
+Prefer: envsubst gettext-runtime gettext-tools krb5 libsystemd0 libudev1 systemd udev
+Ignore: !systemd:kbd !systemd:dbus-1 !systemd:pam-config !systemd:systemd-presets-branding
+# Supply dependencies omitted by the distribution's OBS build-cycle rules.
+Required: ALP-dummy-release dbus-1 info polkit
+# The kernel recipe ignores the package names, but rpm-build still needs
+# gettext. Select the native RPM capabilities for this x86_64 build root.
+Required: gettext-runtime(x86-64) gettext-tools(x86-64)

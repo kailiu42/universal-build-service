@@ -22,6 +22,25 @@ for project in "$slfo" "$backports" "$leap"; do
     [[ -s "$out/config/$project.conf" ]]
 done
 
+append_native_rpm_config() {
+    # Both upstream configs prefer mini providers. Add this after each project's
+    # own directives so Leap cannot reintroduce the Bootstrap exclusions.
+    cat >> "$1" <<'CONFIG'
+
+# The worker validates the complete RPM transaction. SLFO's mini providers
+# intentionally have requirements that OBS ignores but RPM cannot satisfy.
+Prefer: !envsubst-mini !gettext-runtime-mini !gettext-tools-mini !krb5-mini
+Prefer: !libsystemd0-mini !libudev-mini1 !systemd-mini !systemd-mini-container !udev-mini
+Prefer: envsubst gettext-runtime gettext-tools krb5 libsystemd0 libudev1 systemd udev
+Ignore: !systemd:kbd !systemd:dbus-1 !systemd:pam-config !systemd:systemd-presets-branding
+# Supply dependencies omitted by the distribution's OBS build-cycle rules.
+Required: ALP-dummy-release dbus-1 info polkit
+# The kernel recipe ignores the package names, but rpm-build still needs
+# gettext. Select the native RPM capabilities for this x86_64 build root.
+Required: gettext-runtime(x86-64) gettext-tools(x86-64)
+CONFIG
+}
+
 # Leap's config already has the non-boot VM packages and VM filesystem
 # settings. Keep those in Leap rather than inheriting them in Bootstrap.
 sed -i -E '/^[[:blank:]]*VMinstall:/Id; /^[[:blank:]]*BuildFlags:[[:blank:]]+vmfs(type|options):/Id' \
@@ -35,6 +54,8 @@ perl -i -pe '
 printf '\n' >> "$out/config/$leap.conf"
 cat "$recipe/consumer.prjconf" >> "$out/config/$leap.conf"
 cp -- "$recipe/bootstrap.prjconf" "$out/config/$bootstrap.conf"
+append_native_rpm_config "$out/config/$bootstrap.conf"
+append_native_rpm_config "$out/config/$leap.conf"
 
 effective_config() {
     local name=$1 target=$2 path
@@ -71,12 +92,13 @@ effective_config leap-offline "$leap" "$bootstrap" "$backports" "$slfo"
         "${zypp[@]}" addrepo https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/ leap
         "${zypp[@]}" refresh
         "${zypp[@]}" install --no-recommends \
-            build cpio libsolv-tools perl-IO-Compress perl-libwww-perl perl-XML-Parser zstd
+            build cpio libsolv-tools perl-IO-Compress perl-JSON-XS perl-libwww-perl perl-XML-Parser zstd
         rpm -q build libsolv-tools >&2
         exec perl -I /usr/lib/build /seed/refresh-lock.pl /out /recipe/kernel-obs-build.spec
     '
 
 mv -- "$out/config/$slfo.conf" "$seed/slfo.prjconf"
 mv -- "$out/config/$backports.conf" "$seed/backports.prjconf"
+mv -- "$out/config/$bootstrap.conf" "$seed/bootstrap.prjconf"
 mv -- "$out/leap-config.prjconf" "$seed/prjconf"
 mv -- "$out/base.lock" "$out/sources.lock" "$seed/"
