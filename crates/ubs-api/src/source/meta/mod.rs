@@ -347,8 +347,7 @@ async fn write_project_spec(
         }
         Err(denial) => return Err(denial.into()),
     };
-    check_flag_write(
-        state.check_writes,
+    check_flag_schema(
         schema_v2,
         previous.as_ref().map(|meta| meta.children.flags.as_slice()),
         &spec.children.flags,
@@ -830,8 +829,7 @@ async fn write_package_spec(
             }
             Err(denial) => return Err(denial.into()),
         };
-    check_flag_write(
-        state.check_writes,
+    check_flag_schema(
         schema_v2,
         previous.as_ref().map(|meta| meta.children.flags.as_slice()),
         &spec.children.flags,
@@ -1031,32 +1029,17 @@ pub(crate) async fn set_lock(
     Ok(api_ok())
 }
 
-fn check_flag_write(
-    check_writes: bool,
+fn check_flag_schema(
     schema_v2: bool,
     previous: Option<&[FlagSpec]>,
     proposed: &[FlagSpec],
 ) -> Result<(), ApiError> {
-    if check_writes && schema_v2 {
-        return Ok(());
-    }
-    let previous = previous
-        .unwrap_or_default()
-        .iter()
-        .filter(|flag| flag.kind == FlagKind::Check);
-    let proposed = proposed.iter().filter(|flag| flag.kind == FlagKind::Check);
-    if !schema_v2 && proposed.clone().next().is_none() && previous.clone().next().is_some() {
+    let has_check = |flags: &[FlagSpec]| flags.iter().any(|flag| flag.kind == FlagKind::Check);
+    if !schema_v2 && previous.is_some_and(has_check) && !has_check(proposed) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "flag_schema_outdated",
             "Refresh before saving build flags to avoid removing check rules",
-        ));
-    }
-    if !check_writes && !previous.eq(proposed) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "check_writes_disabled",
-            "Changes to check rules are disabled",
         ));
     }
     Ok(())

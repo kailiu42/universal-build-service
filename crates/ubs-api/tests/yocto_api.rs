@@ -124,12 +124,28 @@ async fn browser_request(api: &SourceApi, uri: &str, cookie: &str) -> TestRespon
     .await
 }
 
+async fn browser_session(api: &SourceApi, actor: &str) -> (String, String) {
+    let cookie = api.session(actor).await;
+    let session = browser_request(api, "/ui-api/v1/session", &cookie).await;
+    session.assert_status(StatusCode::OK);
+    let csrf = response_json(&session)["csrf_token"]
+        .as_str()
+        .expect("CSRF token")
+        .to_owned();
+    (cookie, csrf)
+}
+
 fn etag(response: &TestResponse) -> &str {
     response.headers[header::ETAG].to_str().expect("ETag")
 }
 
 fn response_json(response: &TestResponse) -> Value {
     serde_json::from_slice(&response.body).expect("JSON API response")
+}
+
+fn assert_browser_error(response: &TestResponse, status: StatusCode, code: &str) {
+    response.assert_status(status);
+    assert_eq!(response_json(response)["code"], code);
 }
 
 async fn check_fixture(api: &SourceApi) -> Value {
@@ -247,7 +263,7 @@ async fn install_check_plan(
 
 #[tokio::test]
 async fn logical_check_xml_and_bff_share_one_conditional_replacement() {
-    let api = SourceApi::configured(None, |api, _| api.with_check_writes(true)).await;
+    let api = SourceApi::start().await;
     let inputs = check_fixture(&api).await;
     let read = || api.call(Method::GET, PACKAGE_CHECK, Some(BOB), "");
     let initial = read().await;
@@ -257,10 +273,8 @@ async fn logical_check_xml_and_bff_share_one_conditional_replacement() {
     let original = etag(&initial);
     assert!(original.starts_with('"') && original.ends_with('"'));
 
-    let cookie = api.session(ALICE).await;
-    let session = browser_request(&api, "/ui-api/v1/session", &cookie).await;
-    let session = response_json(&session);
-    let csrf = session["csrf_token"].as_str().expect("CSRF token");
+    let (cookie, csrf) = browser_session(&api, ALICE).await;
+    let csrf = csrf.as_str();
     let browser_flags = browser_request(&api, UI_PACKAGE_FLAGS, &cookie).await;
     browser_flags.assert_status(StatusCode::OK);
     assert_eq!(etag(&browser_flags), original);
@@ -281,12 +295,36 @@ async fn logical_check_xml_and_bff_share_one_conditional_replacement() {
     let disabled = json!({"flags": [
         {"kind": "check", "state": "disable", "repository": null, "arch": null}
     ]});
-    api.send(put_browser_flags(&cookie, None, Some(original), &disabled))
-        .await
-        .assert_status(StatusCode::FORBIDDEN);
-    api.send(put_browser_flags(&cookie, Some(csrf), None, &disabled))
-        .await
-        .assert_status(StatusCode::PRECONDITION_REQUIRED);
+    let denied = api
+        .send(put_browser_flags(&cookie, None, Some(original), &disabled))
+        .await;
+    assert_browser_error(&denied, StatusCode::FORBIDDEN, "csrf_failed");
+    let denied = api
+        .send(put_browser_flags("", None, Some(original), &disabled))
+        .await;
+    assert_browser_error(&denied, StatusCode::UNAUTHORIZED, "authentication_required");
+    let (bob_cookie, bob_csrf) = browser_session(&api, BOB).await;
+    let denied = api
+        .send(put_browser_flags(
+            &bob_cookie,
+            Some(&bob_csrf),
+            Some(original),
+            &disabled,
+        ))
+        .await;
+    assert_browser_error(
+        &denied,
+        StatusCode::FORBIDDEN,
+        "change_project_no_permission",
+    );
+    let missing = api
+        .send(put_browser_flags(&cookie, Some(csrf), None, &disabled))
+        .await;
+    assert_browser_error(
+        &missing,
+        StatusCode::PRECONDITION_REQUIRED,
+        "precondition_required",
+    );
     api.send(put_check(ALICE, None, CHECK_ENABLE))
         .await
         .assert_error(StatusCode::PRECONDITION_REQUIRED, "precondition_required");
@@ -302,8 +340,11 @@ async fn logical_check_xml_and_bff_share_one_conditional_replacement() {
             &disabled,
         ))
         .await;
-    failed.assert_status(StatusCode::PRECONDITION_FAILED);
-    assert_eq!(response_json(&failed)["code"], "precondition_failed");
+    assert_browser_error(
+        &failed,
+        StatusCode::PRECONDITION_FAILED,
+        "precondition_failed",
+    );
     assert_eq!(etag(&failed), original);
     api.send(put_check(BOB, Some(original), CHECK_ENABLE))
         .await
@@ -320,14 +361,15 @@ async fn logical_check_xml_and_bff_share_one_conditional_replacement() {
             .assert_error(StatusCode::BAD_REQUEST, "invalid_check_rules");
     }
     let invalid = json!({"flags": [{"kind": "build", "state": "enable"}]});
-    api.send(put_browser_flags(
-        &cookie,
-        Some(csrf),
-        Some(original),
-        &invalid,
-    ))
-    .await
-    .assert_status(StatusCode::BAD_REQUEST);
+    let invalid = api
+        .send(put_browser_flags(
+            &cookie,
+            Some(csrf),
+            Some(original),
+            &invalid,
+        ))
+        .await;
+    assert_browser_error(&invalid, StatusCode::BAD_REQUEST, "invalid_check_rules");
 
     let (xml, browser) = tokio::join!(
         api.send(put_check(ALICE, Some(original), CHECK_ENABLE)),
@@ -359,6 +401,18 @@ async fn logical_check_xml_and_bff_share_one_conditional_replacement() {
         disabled
     };
     assert_eq!(response_json(&browser_flags), expected_flags);
+
+    let unchanged = api
+        .send(put_browser_flags(
+            &cookie,
+            Some(csrf),
+            Some(saved),
+            &expected_flags,
+        ))
+        .await;
+    unchanged.assert_status(StatusCode::OK);
+    assert_eq!(etag(&unchanged), saved);
+    assert_eq!(response_json(&unchanged), expected_flags);
 
     meta(
         &api,
@@ -401,7 +455,16 @@ async fn logical_check_xml_and_bff_share_one_conditional_replacement() {
     let unknown = api
         .send(put_check(ALICE, Some(original), CHECK_ENABLE))
         .await;
-    unknown.assert_status(StatusCode::NOT_FOUND);
+    unknown.assert_error(StatusCode::NOT_FOUND, "unknown_package");
+    let unknown = api
+        .send(put_browser_flags(
+            &cookie,
+            Some(csrf),
+            Some(original),
+            &expected_flags,
+        ))
+        .await;
+    assert_browser_error(&unknown, StatusCode::NOT_FOUND, "unknown_package");
     meta(
         &api,
         "Recipes",
@@ -426,26 +489,66 @@ async fn logical_check_xml_and_bff_share_one_conditional_replacement() {
 }
 
 #[tokio::test]
-async fn logical_check_gates_changes_but_allows_an_identical_document() {
+async fn logical_check_failed_replacements_preserve_saved_rules() {
     let api = SourceApi::start().await;
     check_fixture(&api).await;
-    let initial = api.call(Method::GET, PACKAGE_CHECK, Some(ALICE), "").await;
+    let read = || api.call(Method::GET, PACKAGE_CHECK, Some(ALICE), "");
+    let initial = read().await;
     initial.assert_status(StatusCode::OK);
-    let original = etag(&initial);
-    api.send(put_check(ALICE, Some(original), CHECK_ENABLE))
-        .await
-        .assert_error(StatusCode::CONFLICT, "check_writes_disabled");
-    let unchanged = api
-        .send(put_check(ALICE, Some(original), "<check></check>"))
+    let saved = api
+        .send(put_check(ALICE, Some(etag(&initial)), CHECK_ENABLE))
         .await;
-    unchanged.assert_status(StatusCode::OK);
-    assert_eq!(etag(&unchanged), original);
+    saved.assert_status(StatusCode::OK);
+    let tag = etag(&saved);
+    let (cookie, csrf) = browser_session(&api, ADMIN).await;
+
+    // A failed replacement must neither remove the old rules nor keep any
+    // earlier valid rule from the rejected document.
+    let duplicate = "<check><disable/><enable/></check>";
+    api.send(put_check(ALICE, Some(tag), duplicate))
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "invalid_check_rules");
+    let after_duplicate = read().await;
+    after_duplicate.assert_status(StatusCode::OK);
+    assert_eq!(etag(&after_duplicate), tag);
+    assert_eq!(after_duplicate.body, saved.body);
+
+    let invalid_scope = json!({"flags": [
+        {"kind": "check", "state": "disable"},
+        {"kind": "check", "state": "enable", "repository": "missing"}
+    ]});
+    let invalid = api
+        .send(put_browser_flags(
+            &cookie,
+            Some(&csrf),
+            Some(tag),
+            &invalid_scope,
+        ))
+        .await;
+    assert_browser_error(&invalid, StatusCode::BAD_REQUEST, "invalid_check_rules");
+    let after_invalid = read().await;
+    after_invalid.assert_status(StatusCode::OK);
+    assert_eq!(etag(&after_invalid), tag);
+    assert_eq!(after_invalid.body, saved.body);
 
     let locked = CHECK_PROJECT_META.replace("</project>", "<lock><enable/></lock></project>");
     meta(&api, "Compose", &locked).await;
-    api.send(put_check(ADMIN, Some(original), "<check/>"))
+    api.send(put_check(ADMIN, Some(tag), CHECK_ENABLE))
         .await
         .assert_error(StatusCode::FORBIDDEN, "change_project_no_permission");
+    let denied = api
+        .send(put_browser_flags(
+            &cookie,
+            Some(&csrf),
+            Some(tag),
+            &json!({"flags": []}),
+        ))
+        .await;
+    assert_browser_error(
+        &denied,
+        StatusCode::FORBIDDEN,
+        "change_project_no_permission",
+    );
     api.close().await;
 }
 

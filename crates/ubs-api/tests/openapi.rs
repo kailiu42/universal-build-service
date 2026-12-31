@@ -447,11 +447,22 @@ fn check_rule_contract_documents_legacy_client_conflicts_and_baseline() {
         assert_eq!(schema_header["in"], "header");
         assert_ne!(schema_header["required"], true);
         assert!(put["responses"]["412"]["headers"]["ETag"].is_object());
+        let conflict = &put["responses"]["409"];
+        assert!(
+            conflict["description"]
+                .as_str()
+                .is_some_and(|description| description.contains("flag_schema_outdated"))
+        );
         assert_eq!(
-            put["responses"]["409"]["content"]["application/problem+json"]["schema"]["$ref"],
+            conflict["content"]["application/problem+json"]["schema"]["$ref"],
             "#/components/schemas/Problem"
         );
     }
+    let yocto_put = &api["paths"]["/ui-api/v1/projects/{project}/yocto/packages/{package}/flags"]["put"]
+        ["responses"];
+    assert!(yocto_put.get("409").is_none());
+    assert!(yocto_put["412"]["headers"]["ETag"].is_object());
+    assert!(yocto_put["428"].is_object());
     let schemas = &api["components"]["schemas"];
     assert!(
         schemas["BuildFlag"]["enum"]

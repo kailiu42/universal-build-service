@@ -519,7 +519,7 @@ section_routes!(
     put_project_flags,
     "putProjectFlags",
     "project";
-    "X-UBS-Flags-Schema", "Flags schema is outdated or changes to check rules are disabled", "ETag"
+    "X-UBS-Flags-Schema", "Existing check rules were omitted without flags schema 2 (flag_schema_outdated)", "ETag"
 );
 section_routes!(
     "/ui-api/v1/projects/{project}/packages/{package}/roles",
@@ -540,5 +540,5 @@ section_routes!(
     "putPackageFlags",
     "project",
     "package";
-    "X-UBS-Flags-Schema", "Flags schema is outdated or changes to check rules are disabled", "ETag"
+    "X-UBS-Flags-Schema", "Existing check rules were omitted without flags schema 2 (flag_schema_outdated)", "ETag"
 );
