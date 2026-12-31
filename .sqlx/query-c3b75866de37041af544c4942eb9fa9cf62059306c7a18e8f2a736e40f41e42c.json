@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO package_build_reasons\n             (repository_id, arch, package_id, package_name, decision_generation,\n              explain, time, oldsource, packagechange)\n         SELECT j.repository_id, j.arch, producer.package_id, j.package_name,\n                s.decision_generation, $8, $9, $10, $11\n         FROM build_jobs j\n         JOIN build_job_producers producer ON producer.job_id = j.id\n         JOIN prpa_state s USING (repository_id, arch)\n         JOIN repositories r ON r.id = j.repository_id\n         JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL\n         JOIN packages k ON k.id = producer.package_id AND k.deleted_at IS NULL AND k.name = $7\n         JOIN projects src ON src.id = k.project_id AND src.deleted_at IS NULL\n         WHERE j.id = $1 AND j.repository_id = $2 AND j.arch = $3\n           AND producer.package_id = $4 AND j.package_name = $5 AND j.epoch = $6\n           AND producer.enqueue_txid = pg_current_xact_id()\n           AND j.kind = 'package' AND j.scc_generation IS NULL\n           AND j.state = 'scheduled' AND j.attempt = 0 AND j.cancel_requested_at IS NULL\n         ON CONFLICT (repository_id, arch, package_id, package_name) DO UPDATE\n         SET decision_generation = EXCLUDED.decision_generation,\n             explain = EXCLUDED.explain, time = EXCLUDED.time,\n             oldsource = EXCLUDED.oldsource, packagechange = EXCLUDED.packagechange",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c3b75866de37041af544c4942eb9fa9cf62059306c7a18e8f2a736e40f41e42c"
+}

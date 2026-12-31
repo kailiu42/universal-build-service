@@ -1,0 +1,68 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.explain, b.time, b.oldsource,\n                  b.packagechange AS \"packagechange: Json<Vec<PackageChange>>\"\n           FROM package_build_reasons b\n           JOIN repository_architectures a USING (repository_id, arch)\n           JOIN repositories r ON r.id = a.repository_id\n           JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL\n           JOIN packages k ON k.id = b.package_id AND k.deleted_at IS NULL AND k.name = $5\n           JOIN projects src ON src.id = k.project_id AND src.deleted_at IS NULL\n           WHERE b.repository_id = $1 AND b.arch = $2\n             AND b.package_id = $3 AND b.package_name = $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "explain",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "package_build_reasons",
+            "name": "explain"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "time",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "package_build_reasons",
+            "name": "time"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "oldsource",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "package_build_reasons",
+            "name": "oldsource"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "packagechange: Json<Vec<PackageChange>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "package_build_reasons",
+            "name": "packagechange"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "3614af13590000f2d366c0c417d8f8ce7a293da32f87a31221cbfcbaaed29250"
+}
