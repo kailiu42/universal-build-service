@@ -5,8 +5,7 @@ use sqlx::types::Json;
 use ubs_model::types::{Arch, EffectivePolicy, JobId, ResourceVector};
 
 use super::super::{
-    BuildError, FrozenCheck, PgBuildJobQueue, ReaperEpoch, check, policies, pool,
-    waiting::store_reasons,
+    BuildError, PgBuildJobQueue, ReaperEpoch, check, policies, pool, waiting::store_reasons,
 };
 use super::claim::{YoctoDomainCaps, YoctoDomainRef, domain_load};
 use crate::build::scheduling::WaitDiagnostic;
@@ -21,8 +20,8 @@ pub struct WaitingYoctoJob {
     pub arch: Arch,
     /// Repository of the build destination.
     pub repository_id: i64,
-    /// Check setting from the frozen task specification, including invalid payloads.
-    pub check: FrozenCheck,
+    /// Whether the frozen spec is valid, independent of whether its domain still exists.
+    pub snapshot_valid: bool,
     /// Bounds from resource failures of this job, if any.
     pub resource_floor: Option<ResourceVector>,
     /// Parallelism ceiling on the next retry, if any.
@@ -98,11 +97,11 @@ async fn refresh_in_tx(
         return Ok(None);
     };
     let next = (rows.len() == limit as usize).then(|| JobId::new(last.id));
-    let checks: Vec<_> = rows
+    let write_domains: Vec<_> = rows
         .iter_mut()
-        .map(|row| check::yocto(row.task_spec.take().as_deref()))
+        .map(|row| check::yocto_write_domain(row.task_spec.take().as_deref()))
         .collect();
-    let mut domain_ids: Vec<_> = checks.iter().filter_map(|&(_, id)| id).collect();
+    let mut domain_ids: Vec<_> = write_domains.iter().copied().flatten().collect();
     domain_ids.sort_unstable();
     domain_ids.dedup();
     let domains: HashMap<_, _> = domain_load(tx, &domain_ids)
@@ -123,13 +122,13 @@ async fn refresh_in_tx(
     let mut ids = Vec::with_capacity(rows.len());
     let mut attempts = Vec::with_capacity(rows.len());
     let mut diagnostics = Vec::with_capacity(rows.len());
-    for ((row, (check, domain_id)), policy) in rows.into_iter().zip(checks).zip(policies) {
+    for ((row, domain_id), policy) in rows.into_iter().zip(write_domains).zip(policies) {
         let domain = domain_id.and_then(|id| domains.get(&id));
         let job = WaitingYoctoJob {
             id: JobId::new(row.id),
             arch: row.arch.try_into()?,
             repository_id: row.repository_id,
-            check,
+            snapshot_valid: domain_id.is_some(),
             resource_floor: row.resource_floor.map(|value| value.0),
             retry_jobs_cap: row
                 .retry_jobs_cap

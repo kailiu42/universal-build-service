@@ -1,51 +1,19 @@
-//! Check admission inputs read from immutable job payloads.
+//! Admission validation for immutable job payloads.
 
 use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use ubs_model::{types::FileName, xml::BuildInfo, yocto::YoctoJobSpec};
 
-/// Build format a worker must support to honor disabled recipe checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckFormat {
-    /// RPM spec build.
-    Rpm,
-    /// Debian source build.
-    Debian,
-    /// Arch PKGBUILD build.
-    Arch,
-    /// Alpine APKBUILD build.
-    Alpine,
-    /// Yocto job with disabled check units.
-    Yocto,
-}
-
-/// Check policy frozen when the job was enqueued.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrozenCheck {
-    /// Checks run as usual, including for valid older payloads with no setting.
-    Enabled,
-    /// Checks are disabled for the indicated format.
-    Disabled(CheckFormat),
-    /// The payload cannot establish a valid policy; the job is not priceable.
-    Invalid,
-}
-
-pub(super) fn package(buildinfo: Option<&str>, recipe_type: Option<&str>) -> FrozenCheck {
+pub(super) fn package_snapshot_valid(buildinfo: Option<&str>, recipe_type: Option<&str>) -> bool {
     let Some(info) = buildinfo.and_then(|xml| BuildInfo::from_job_xml(xml).ok()) else {
-        return FrozenCheck::Invalid;
+        return false;
     };
-    if info.check != Some(false) {
-        return FrozenCheck::Enabled;
-    }
-    let Some((format, recipe)) = disabled_format(info) else {
-        return FrozenCheck::Invalid;
-    };
-    if recipe_type.is_some_and(|kind| kind != recipe.recipe()) {
-        return FrozenCheck::Invalid;
-    }
-    FrozenCheck::Disabled(format)
+    // Legacy and pesign inputs need not name a recipe unless they disable checks.
+    info.check != Some(false)
+        || native_recipe_format(info)
+            .is_some_and(|format| recipe_type.is_none_or(|kind| kind == format.recipe()))
 }
 
-fn disabled_format(info: BuildInfo) -> Option<(CheckFormat, RepositoryFormat)> {
+fn native_recipe_format(info: BuildInfo) -> Option<RepositoryFormat> {
     let file = FileName::try_from(
         info.file
             .filter(|name| !name.is_empty())
@@ -65,35 +33,19 @@ fn disabled_format(info: BuildInfo) -> Option<(CheckFormat, RepositoryFormat)> {
         return None;
     }
     match RecipeType::from_recipe_name(name.as_bytes())? {
-        RecipeType::Spec => Some((CheckFormat::Rpm, RepositoryFormat::Rpm)),
-        RecipeType::Dsc => Some((CheckFormat::Debian, RepositoryFormat::Debian)),
-        RecipeType::Arch => Some((CheckFormat::Arch, RepositoryFormat::Arch)),
-        RecipeType::Apk => Some((CheckFormat::Alpine, RepositoryFormat::Apk)),
+        RecipeType::Spec => Some(RepositoryFormat::Rpm),
+        RecipeType::Dsc => Some(RepositoryFormat::Debian),
+        RecipeType::Arch => Some(RepositoryFormat::Arch),
+        RecipeType::Apk => Some(RepositoryFormat::Apk),
         _ => None,
     }
 }
 
-/// Projects both admission and the write domain from the same validated spec.
-pub(super) fn yocto(task_spec: Option<&str>) -> (FrozenCheck, Option<i64>) {
-    let Some(spec) = task_spec.and_then(|json| serde_json::from_str::<YoctoJobSpec>(json).ok())
-    else {
-        return (FrozenCheck::Invalid, None);
-    };
-    if spec.validate().is_err() {
-        return (FrozenCheck::Invalid, None);
-    }
-    let Some(domain_id) = spec
-        .execution
-        .and_then(|exec| exec.domain_chain.first().copied())
-    else {
-        return (FrozenCheck::Invalid, None);
-    };
-    let check = if spec.check_disabled_units.is_empty() {
-        FrozenCheck::Enabled
-    } else {
-        FrozenCheck::Disabled(CheckFormat::Yocto)
-    };
-    (check, Some(domain_id))
+/// Returns the write domain fixed in a valid execution snapshot.
+pub(super) fn yocto_write_domain(task_spec: Option<&str>) -> Option<i64> {
+    let spec = serde_json::from_str::<YoctoJobSpec>(task_spec?).ok()?;
+    spec.validate().ok()?;
+    spec.execution?.domain_chain.first().copied()
 }
 
 #[cfg(test)]
@@ -107,7 +59,7 @@ mod tests {
             "<?xml version=\"1.0\"?>\n<buildinfo><legacy/></buildinfo>\n",
             "<buildinfo/><!-- saved by old scheduler -->\n",
         ] {
-            assert_eq!(package(Some(xml), None), FrozenCheck::Enabled, "{xml}");
+            assert!(package_snapshot_valid(Some(xml), None), "{xml}");
         }
         for xml in [
             "",
@@ -118,7 +70,7 @@ mod tests {
             "<buildinfo><check/></buildinfo>",
             "<buildinfo><check>1</check><check>0</check></buildinfo>",
         ] {
-            assert_eq!(package(Some(xml), None), FrozenCheck::Invalid, "{xml}");
+            assert!(!package_snapshot_valid(Some(xml), None), "{xml}");
         }
     }
 }

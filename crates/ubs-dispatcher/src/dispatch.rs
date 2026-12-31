@@ -13,8 +13,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use ubs_db::build::BuildError;
 use ubs_db::build::jobs::{
-    BuildAssignment, BuildJobSelector, FrozenCheck, JobLease, MatchCursor, PgBuildJobQueue,
-    PricedCandidate, ReservedClaim, YoctoClaim,
+    BuildAssignment, BuildJobSelector, JobLease, MatchCursor, PgBuildJobQueue, PricedCandidate,
+    ReservedClaim, YoctoClaim,
 };
 use ubs_db::build::reservations::{self as stored_reservations, WorkerReservation};
 use ubs_db::build::workers::WorkerHello;
@@ -368,15 +368,14 @@ struct Round<'a> {
 
 impl Round<'_> {
     fn supports_format<P>(&self, candidate: &PricedCandidate<P>, arch: &Arch) -> bool {
-        candidate.check != FrozenCheck::Invalid
-            && (self.kind != JobLane::Package
-                || candidate.pesign_followup
-                || matching::supports_package_candidate(
-                    candidate.recipe_type.as_deref(),
-                    arch,
-                    &candidate.policy,
-                    self.profile,
-                ))
+        self.kind != JobLane::Package
+            || candidate.pesign_followup
+            || matching::supports_package_candidate(
+                candidate.recipe_type.as_deref(),
+                arch,
+                &candidate.policy,
+                self.profile,
+            )
     }
 
     fn quote<P>(
@@ -684,7 +683,6 @@ async fn claim_yocto(
                 let snapshot =
                     snapshot.for_candidates(page.iter().map(|row| &row.candidate), &sizing.params);
                 page.iter().find_map(|row| {
-                    row.domain.as_ref()?;
                     let (record, _) = round.quote(&row.candidate, &snapshot)?;
                     if !round.fits_now(&record) {
                         return None;

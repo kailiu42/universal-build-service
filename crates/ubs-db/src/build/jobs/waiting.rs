@@ -7,9 +7,7 @@ use sqlx::types::Json;
 use ubs_model::types::{Arch, EffectivePolicy, JobId, MultibuildName, ResourceVector};
 
 use super::super::scheduling::WaitDiagnostic;
-use super::{
-    BuildError, FrozenCheck, PgBuildJobQueue, ReaperEpoch, check, job_write, policies, pool,
-};
+use super::{BuildError, PgBuildJobQueue, ReaperEpoch, check, job_write, policies, pool};
 
 /// A scheduled job and the effective policy a worker must satisfy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,8 +21,8 @@ pub struct WaitingJob {
     pub repository_id: i64,
     /// Source package, with its flavor if applicable.
     pub package_name: MultibuildName,
-    /// Check setting from the frozen buildinfo, including invalid payloads.
-    pub check: FrozenCheck,
+    /// Whether the frozen buildinfo passes queue admission validation.
+    pub snapshot_valid: bool,
     /// Bounds from resource failures of this job, if any.
     pub resource_floor: Option<ResourceVector>,
     /// Parallelism ceiling on the next retry, if any.
@@ -112,7 +110,10 @@ async fn refresh_in_tx(
             arch: row.arch.try_into()?,
             repository_id: row.repository_id,
             package_name,
-            check: check::package(row.buildinfo.as_deref(), row.recipe_type.as_deref()),
+            snapshot_valid: check::package_snapshot_valid(
+                row.buildinfo.as_deref(),
+                row.recipe_type.as_deref(),
+            ),
             resource_floor: row.resource_floor.map(|value| value.0),
             retry_jobs_cap: row
                 .retry_jobs_cap
