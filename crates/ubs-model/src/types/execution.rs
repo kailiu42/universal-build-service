@@ -1,0 +1,466 @@
+//! Session-scoped execution capabilities and pure admission (RFC-0011).
+//!
+//! A capability is a validated declaration, not proof that a runtime is safe or
+//! online. Authentication, deployment allowlists, evidence collection, capacity
+//! accounting, and lease fencing belong to the caller.
+
+use std::{
+    collections::{BTreeSet, HashSet},
+    hash::Hash,
+};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::yocto::{YoctoRelease, YoctoSchemaVersion};
+
+use super::{Arch, EffectivePolicy, ExecutionClass, ResourceVector, Sha256};
+
+/// Runtime backend, independent of the workload and its package format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionProvider {
+    Kvm,
+    Podman,
+    Kubernetes,
+}
+
+/// Package format matched against both the frozen repository and recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageFormat {
+    Rpm,
+    Deb,
+    Arch,
+    Apk,
+}
+
+/// An explicit offer feature, independent of administrator policy labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionFeature {
+    /// The restricted two-stage RPM signing workflow.
+    PesignFollowup,
+}
+
+/// Identity of the pinned Yocto executor release and its OCI manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct YoctoExecutor {
+    pub release: YoctoRelease,
+    pub manifest_digest: Sha256,
+}
+
+/// A package format or a fixed Yocto executor; Yocto has no package format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OfferedWorkload {
+    Package {
+        format: PackageFormat,
+    },
+    Yocto {
+        executor: YoctoExecutor,
+        task_schemas: Vec<YoctoSchemaVersion>,
+    },
+}
+
+impl OfferedWorkload {
+    const fn format(&self) -> Option<PackageFormat> {
+        match self {
+            Self::Package { format } => Some(*format),
+            Self::Yocto { .. } => None,
+        }
+    }
+
+    fn matches(&self, required: FrozenWorkload<'_>) -> bool {
+        match (self, required) {
+            (
+                Self::Package { format },
+                FrozenWorkload::Package {
+                    format: required, ..
+                },
+            ) => *format == required,
+            (
+                Self::Yocto {
+                    executor,
+                    task_schemas,
+                },
+                FrozenWorkload::Yocto {
+                    executor: required,
+                    task_schema,
+                },
+            ) => executor == required && task_schemas.contains(&task_schema),
+            _ => false,
+        }
+    }
+}
+
+/// A declared disk allocation, validated when collected in [`ExecutionCapabilities`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DiskClass {
+    /// The entire slot is charged, even if the workload uses less.
+    Fixed { bytes: u64 },
+    /// Exact allocations at `min_bytes + n * step_bytes`, up to `max_bytes`.
+    Dynamic {
+        min_bytes: u64,
+        max_bytes: u64,
+        step_bytes: u64,
+    },
+}
+
+impl DiskClass {
+    const fn valid_for(self, provider: ExecutionProvider) -> bool {
+        match self {
+            Self::Fixed { bytes } => bytes != 0,
+            Self::Dynamic {
+                min_bytes,
+                max_bytes,
+                step_bytes,
+            } => {
+                !matches!(provider, ExecutionProvider::Podman)
+                    && min_bytes != 0
+                    && min_bytes <= max_bytes
+                    && step_bytes != 0
+            }
+        }
+    }
+
+    fn admits(self, charged: u64) -> bool {
+        match self {
+            Self::Fixed { bytes } => charged == bytes,
+            Self::Dynamic {
+                min_bytes,
+                max_bytes,
+                step_bytes,
+            } => {
+                (min_bytes..=max_bytes).contains(&charged)
+                    && (charged - min_bytes).is_multiple_of(step_bytes)
+            }
+        }
+    }
+}
+
+/// A single capability declaration. Only a validated session can admit from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionOffer {
+    pub arch: Arch,
+    pub workload: OfferedWorkload,
+    /// Digest of the certified workload profile, including probe version.
+    pub profile_digest: Sha256,
+    pub features: Vec<ExecutionFeature>,
+    pub disk_classes: Vec<DiskClass>,
+}
+
+/// All offers from one Provider and isolation profile, valid for one session.
+///
+/// The key within a session is `(arch, workload/format, profile_digest)`.
+/// Repeating a key is invalid, even if its features or disk classes differ.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "CapabilityDeclaration")]
+pub struct ExecutionCapabilities {
+    provider: ExecutionProvider,
+    execution_class: ExecutionClass,
+    host_arch: Arch,
+    build_arches: Vec<Arch>,
+    offers: Vec<ExecutionOffer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilityDeclaration {
+    provider: ExecutionProvider,
+    execution_class: ExecutionClass,
+    host_arch: Arch,
+    build_arches: Vec<Arch>,
+    offers: Vec<ExecutionOffer>,
+}
+
+impl TryFrom<CapabilityDeclaration> for ExecutionCapabilities {
+    type Error = InvalidExecutionCapabilities;
+
+    fn try_from(value: CapabilityDeclaration) -> Result<Self, Self::Error> {
+        Self::new(
+            value.provider,
+            value.execution_class,
+            value.host_arch,
+            value.build_arches,
+            value.offers,
+        )
+    }
+}
+
+/// Why a declaration cannot be used as session capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum InvalidExecutionCapabilities {
+    #[error("invalid provider and execution class combination")]
+    ProviderClass,
+    #[error("execution capabilities must include at least one offer")]
+    EmptyOffers,
+    #[error("duplicate build architecture")]
+    DuplicateBuildArch,
+    #[error("offer architecture is outside the worker's build architectures")]
+    OfferArch,
+    #[error("duplicate execution offer key")]
+    DuplicateOffer,
+    #[error("duplicate execution feature")]
+    DuplicateFeature,
+    #[error("PESIGN is only allowed on native KVM RPM offers")]
+    Pesign,
+    #[error("Yocto offers need nonempty, unique task schemas")]
+    TaskSchemas,
+    #[error("execution offer needs nonempty, unique disk classes valid for its provider")]
+    DiskClasses,
+}
+
+impl ExecutionCapabilities {
+    /// Validate a declaration before using it for admission.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid provider/class combinations, missing or duplicate offers,
+    /// out-of-scope architectures, and invalid features, schemas, or disk classes.
+    pub fn new(
+        provider: ExecutionProvider,
+        execution_class: ExecutionClass,
+        host_arch: Arch,
+        build_arches: Vec<Arch>,
+        offers: Vec<ExecutionOffer>,
+    ) -> Result<Self, InvalidExecutionCapabilities> {
+        use InvalidExecutionCapabilities as Invalid;
+
+        if !matches!(
+            (provider, execution_class),
+            (ExecutionProvider::Kvm, ExecutionClass::Kvm)
+                | (ExecutionProvider::Podman, ExecutionClass::Container)
+                | (
+                    ExecutionProvider::Kubernetes,
+                    ExecutionClass::Container | ExecutionClass::Kata
+                )
+        ) {
+            return Err(Invalid::ProviderClass);
+        }
+        if offers.is_empty() {
+            return Err(Invalid::EmptyOffers);
+        }
+        let arches: HashSet<_> = build_arches.iter().collect();
+        if arches.len() != build_arches.len() {
+            return Err(Invalid::DuplicateBuildArch);
+        }
+        let mut keys = HashSet::with_capacity(offers.len());
+        for offer in &offers {
+            if !arches.contains(&offer.arch) {
+                return Err(Invalid::OfferArch);
+            }
+            let format = offer.workload.format();
+            if !keys.insert((&offer.arch, format, &offer.profile_digest)) {
+                return Err(Invalid::DuplicateOffer);
+            }
+            if has_duplicates(&offer.features) {
+                return Err(Invalid::DuplicateFeature);
+            }
+            if offer.features.contains(&ExecutionFeature::PesignFollowup)
+                && (provider != ExecutionProvider::Kvm
+                    || format != Some(PackageFormat::Rpm)
+                    || !supports_native_package(&host_arch, &offer.arch, PackageFormat::Rpm))
+            {
+                return Err(Invalid::Pesign);
+            }
+            if let OfferedWorkload::Yocto { task_schemas, .. } = &offer.workload
+                && (task_schemas.is_empty() || has_duplicates(task_schemas))
+            {
+                return Err(Invalid::TaskSchemas);
+            }
+            if offer.disk_classes.is_empty()
+                || !offer
+                    .disk_classes
+                    .iter()
+                    .all(|class| class.valid_for(provider))
+                || has_duplicates(&offer.disk_classes)
+            {
+                return Err(Invalid::DiskClasses);
+            }
+        }
+        Ok(Self {
+            provider,
+            execution_class,
+            host_arch,
+            build_arches,
+            offers,
+        })
+    }
+
+    #[must_use]
+    pub const fn provider(&self) -> ExecutionProvider {
+        self.provider
+    }
+
+    #[must_use]
+    pub const fn execution_class(&self) -> ExecutionClass {
+        self.execution_class
+    }
+
+    #[must_use]
+    pub const fn host_arch(&self) -> &Arch {
+        &self.host_arch
+    }
+
+    #[must_use]
+    pub fn build_arches(&self) -> &[Arch] {
+        &self.build_arches
+    }
+
+    #[must_use]
+    pub fn offers(&self) -> &[ExecutionOffer] {
+        &self.offers
+    }
+}
+
+fn has_duplicates<T: Eq + Hash>(values: &[T]) -> bool {
+    if let [first, second] = values {
+        return first == second;
+    }
+    if values.len() < 2 {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(values.len());
+    values.iter().any(|value| !seen.insert(value))
+}
+
+fn supports_native_package(host: &Arch, target: &Arch, format: PackageFormat) -> bool {
+    host == target
+        && (target.as_str() == "x86_64"
+            || (target.as_str() == "aarch64" && format == PackageFormat::Rpm))
+}
+
+/// The workload identity and evidence from the frozen job inputs.
+#[derive(Debug, Clone, Copy)]
+pub enum FrozenWorkload<'a> {
+    Package {
+        format: PackageFormat,
+        /// True only after verifying the frozen project's KVM boot inputs.
+        project_boot_verified: bool,
+    },
+    Yocto {
+        executor: &'a YoctoExecutor,
+        task_schema: YoctoSchemaVersion,
+    },
+}
+
+/// Complete requirements derived from frozen inputs and effective policy.
+#[derive(Debug)]
+pub struct ExecutionRequirement<'a> {
+    pub arch: &'a Arch,
+    pub workload: FrozenWorkload<'a>,
+    pub profile_digest: &'a Sha256,
+    pub required_features: &'a [ExecutionFeature],
+    /// The grant charge; only its disk class is checked here.
+    pub charged: ResourceVector,
+    /// Pool authorized for this worker identity by the caller.
+    pub authorized_pool: &'a str,
+    pub policy: &'a EffectivePolicy,
+}
+
+/// Admission inputs for one authenticated, live session.
+#[derive(Debug)]
+pub struct ExecutionSession<'a> {
+    pub capabilities: &'a ExecutionCapabilities,
+    pub pool: &'a str,
+    /// Administrator-authorized labels, not arbitrary workload claims.
+    pub policy_labels: &'a BTreeSet<String>,
+    /// Whether a badhost exclusion applies to this session's current generation.
+    pub badhost: bool,
+}
+
+/// Internal rejection details; not part of the public wait-reason contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum ExecutionRejection {
+    #[error("session does not satisfy the authorized or required pool")]
+    Pool,
+    #[error("session is missing a required policy label")]
+    PolicyLabels,
+    #[error("session is excluded by badhost")]
+    Badhost,
+    #[error("session does not meet the minimum isolation")]
+    Isolation,
+    #[error("KVM package execution requires a supported native architecture")]
+    NonNativePackage,
+    #[error("KVM package execution requires verified project boot inputs")]
+    ProjectBoot,
+    #[error("no single offer matches the frozen workload requirements")]
+    NoMatchingOffer,
+    #[error("no otherwise matching offer can honor the charged disk allocation")]
+    DiskClass,
+}
+
+impl<'a> ExecutionSession<'a> {
+    /// Borrow an offer that meets every requirement in this session.
+    ///
+    /// # Errors
+    ///
+    /// Rejects disallowed sessions and jobs without a complete matching offer.
+    /// This neither reserves capacity nor claims a lease.
+    pub fn select(
+        &self,
+        required: &ExecutionRequirement<'_>,
+    ) -> Result<&'a ExecutionOffer, ExecutionRejection> {
+        use ExecutionRejection as Rejection;
+
+        let policy = required.policy;
+        if self.pool != required.authorized_pool
+            || policy
+                .worker_pool
+                .as_deref()
+                .is_some_and(|pool| self.pool != pool)
+        {
+            return Err(Rejection::Pool);
+        }
+        if !policy.capabilities.is_subset(self.policy_labels) {
+            return Err(Rejection::PolicyLabels);
+        }
+        if self.badhost {
+            return Err(Rejection::Badhost);
+        }
+        let capabilities = self.capabilities;
+        if !policy.isolation_policy.admits(capabilities.execution_class) {
+            return Err(Rejection::Isolation);
+        }
+        if let FrozenWorkload::Package {
+            format,
+            project_boot_verified,
+        } = required.workload
+            && capabilities.provider == ExecutionProvider::Kvm
+        {
+            if !supports_native_package(&capabilities.host_arch, required.arch, format) {
+                return Err(Rejection::NonNativePackage);
+            }
+            if !project_boot_verified {
+                return Err(Rejection::ProjectBoot);
+            }
+        }
+        let mut rejection = Rejection::NoMatchingOffer;
+        for offer in &capabilities.offers {
+            if &offer.arch == required.arch
+                && &offer.profile_digest == required.profile_digest
+                && offer.workload.matches(required.workload)
+                && required
+                    .required_features
+                    .iter()
+                    .all(|feature| offer.features.contains(feature))
+            {
+                if offer
+                    .disk_classes
+                    .iter()
+                    .any(|class| class.admits(required.charged.disk_bytes))
+                {
+                    return Ok(offer);
+                }
+                rejection = Rejection::DiskClass;
+            }
+        }
+        Err(rejection)
+    }
+}
