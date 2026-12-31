@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use time::{Duration, OffsetDateTime};
 use tokio::time::timeout;
 use ubs_db::build::jobs::{
-    BuildJobRepository, BuildJobSelector, CancelMode, CancelOutcome, CheckFormat, FrozenCheck,
-    MatchCursor, PgBuildJobs, PricedCandidate, ReservedClaim,
+    BuildJobRepository, BuildJobSelector, CancelMode, CancelOutcome, MatchCursor, PgBuildJobs,
+    PricedCandidate, ReservedClaim,
 };
 use ubs_db::build::reservations::{self, ReservationRequest, WorkerReservation};
 use ubs_model::types::{
@@ -184,7 +184,6 @@ async fn declined_reserved_claim_returns_the_hold_and_allows_backfill() {
             priced = true;
             assert_same_hold(actual, &hold);
             assert_eq!(job.id, id);
-            assert_eq!(job.check, FrozenCheck::Disabled(CheckFormat::Rpm));
             None
         })
         .await
@@ -265,7 +264,6 @@ async fn concurrent_reserved_claims_price_and_assign_only_once() {
         pricing_calls.fetch_add(1, Ordering::Relaxed);
         assert_same_hold(actual, &hold);
         assert_eq!(job.id, id);
-        assert_eq!(job.check, FrozenCheck::Disabled(CheckFormat::Rpm));
         Some(grant())
     };
     let first = selector("first-session");

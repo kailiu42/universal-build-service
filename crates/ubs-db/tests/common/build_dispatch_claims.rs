@@ -4,8 +4,8 @@ use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use ubs_db::build::BuildError;
 use ubs_db::build::jobs::{
-    BuildJobRepository, CancelMode, CheckFormat, CommitStatus, FailureStage, FrozenCheck, JobLease,
-    MatchCursor, PgBuildJobQueue, PgBuildJobs,
+    BuildJobRepository, CancelMode, CommitStatus, FailureStage, JobLease, MatchCursor,
+    PgBuildJobQueue, PgBuildJobs,
 };
 use ubs_db::build::workers::PgWorkers;
 use ubs_db::dispatch::DispatchQueue;
@@ -26,67 +26,76 @@ const DEBIAN_DISABLED: &str =
 const MALFORMED_XML: &str = "<buildinfo><file>recipe.spec</file><check>0</check></broken>";
 
 #[tokio::test]
-async fn priced_claims_project_frozen_check_policy_and_hide_invalid_payloads() {
+async fn priced_claims_only_expose_valid_frozen_package_snapshots() {
     let fixture = Fixture::start().await;
-    let cases = [
-        (None, "<buildinfo/>", FrozenCheck::Enabled),
-        (
-            Some("spec"),
-            "<buildinfo><file>recipe.spec</file><check>1</check></buildinfo>",
-            FrozenCheck::Enabled,
-        ),
-        (
-            Some("spec"),
-            RPM_DISABLED,
-            FrozenCheck::Disabled(CheckFormat::Rpm),
-        ),
-        (
-            Some("dsc"),
-            DEBIAN_DISABLED,
-            FrozenCheck::Disabled(CheckFormat::Debian),
-        ),
-        (
-            Some("arch"),
-            "<buildinfo><file>PKGBUILD</file><config>Type: arch</config><check>0</check></buildinfo>",
-            FrozenCheck::Disabled(CheckFormat::Arch),
-        ),
-        (
-            Some("apk"),
-            "<buildinfo><file>APKBUILD</file><config>Type: apk</config><check>0</check></buildinfo>",
-            FrozenCheck::Disabled(CheckFormat::Alpine),
-        ),
-        (
-            None,
-            "<buildinfo><file/><specfile>legacy.spec</specfile><check>0</check></buildinfo>",
-            FrozenCheck::Disabled(CheckFormat::Rpm),
-        ),
-        (
-            Some("arch"),
-            "<buildinfo><file>_service:obs_scm:PKGBUILD</file><specfile>legacy.spec</specfile><check>0</check></buildinfo>",
-            FrozenCheck::Disabled(CheckFormat::Arch),
-        ),
-        (Some("dsc"), RPM_DISABLED, FrozenCheck::Invalid),
-        (
-            Some("unknown"),
-            "<buildinfo><file>recipe.unknown</file><check>0</check></buildinfo>",
-            FrozenCheck::Invalid,
-        ),
-        (Some("spec"), MALFORMED_XML, FrozenCheck::Invalid),
-        (
-            Some("spec"),
-            "<buildinfo><file>recipe.spec</file><check>2</check></buildinfo>",
-            FrozenCheck::Invalid,
-        ),
-    ];
-    let ids = fixture.seed(i32::try_from(cases.len()).unwrap()).await;
-    let mut eligible = Vec::new();
-    for (&id, (recipe_type, buildinfo, check)) in ids.iter().zip(cases) {
-        let id = JobId::new(id);
-        set_frozen_payload(&fixture, id, recipe_type, buildinfo).await;
-        if check != FrozenCheck::Invalid {
-            eligible.push((id, check));
+    let mut ids = Vec::new();
+    for (format, recipe_type, file) in [
+        ("rpm", "spec", "recipe.spec"),
+        ("debian", "dsc", "recipe.dsc"),
+        ("arch", "arch", "PKGBUILD"),
+        ("alpine", "apk", "APKBUILD"),
+    ] {
+        for (setting, check) in [
+            ("default", ""),
+            ("enabled", "<check>1</check>"),
+            ("disabled", "<check>0</check>"),
+        ] {
+            let name = format!("{format}-{setting}");
+            let id = fixture.schedule(&name, false).await;
+            let buildinfo = format!(
+                "<buildinfo><file>{file}</file><config>Type: {recipe_type}</config>{check}</buildinfo>"
+            );
+            set_frozen_payload(&fixture, id, Some(recipe_type), &buildinfo).await;
+            ids.push(id.get());
         }
     }
+    for (name, recipe_type, buildinfo) in [
+        ("legacy-default", None, "<buildinfo/>"),
+        (
+            "legacy-specfile",
+            None,
+            "<buildinfo><file/><specfile>legacy.spec</specfile><check>0</check></buildinfo>",
+        ),
+        (
+            "prefixed-file-takes-precedence",
+            Some("arch"),
+            "<buildinfo><file>_service:obs_scm:PKGBUILD</file><specfile>legacy.spec</specfile><check>0</check></buildinfo>",
+        ),
+    ] {
+        let id = fixture.schedule(name, false).await;
+        set_frozen_payload(&fixture, id, recipe_type, buildinfo).await;
+        ids.push(id.get());
+    }
+    let eligible_count = ids.len();
+    for (name, recipe_type, buildinfo) in [
+        ("mismatched-recipe", Some("dsc"), RPM_DISABLED),
+        (
+            "unknown-recipe",
+            Some("unknown"),
+            "<buildinfo><file>recipe.unknown</file><check>0</check></buildinfo>",
+        ),
+        (
+            "non-native-recipe",
+            None,
+            "<buildinfo><file>Dockerfile</file><check>0</check></buildinfo>",
+        ),
+        (
+            "missing-recipe",
+            Some("spec"),
+            "<buildinfo><check>0</check></buildinfo>",
+        ),
+        ("malformed-xml", Some("spec"), MALFORMED_XML),
+        (
+            "invalid-check",
+            Some("spec"),
+            "<buildinfo><file>recipe.spec</file><check>2</check></buildinfo>",
+        ),
+    ] {
+        let id = fixture.schedule(name, false).await;
+        set_frozen_payload(&fixture, id, recipe_type, buildinfo).await;
+        ids.push(id.get());
+    }
+    let eligible = &ids[..eligible_count];
 
     let mut pages = 0;
     let claim = fixture
@@ -100,15 +109,15 @@ async fn priced_claims_project_frozen_check_policy_and_hide_invalid_payloads() {
                 pages += 1;
                 assert!(
                     page.iter()
-                        .map(|candidate| (candidate.id, candidate.check))
+                        .map(|candidate| candidate.id.get())
                         .eq(eligible.iter().copied()),
-                    "pricing saw the wrong jobs or check requirements: {page:?}",
+                    "pricing expected jobs {eligible:?}, got {page:?}",
                 );
                 None
             },
         )
         .await
-        .expect("inspect scheduled check policies");
+        .expect("inspect priceable package jobs");
     assert!(claim.is_none());
     assert_eq!(pages, 1);
     assert_unassigned(&fixture, &ids).await;
@@ -122,8 +131,8 @@ async fn priced_claim_skips_full_rejected_pages_and_keeps_retry_payload_frozen()
     let (&eligible, rejected) = ids.split_last().unwrap();
     let eligible = JobId::new(eligible);
     let (invalid, unsupported) = rejected.split_at(64);
-    // The first page is wholly invalid. The next full page is valid but
-    // requires Debian support. The RPM job ties both pages on score.
+    // The first page is wholly invalid. The next full page contains valid
+    // Debian jobs. The RPM job ties both pages on score.
     sqlx::query(
         "UPDATE build_jobs
          SET dispatch_score = 100, buildinfo = $2, recipe_type = 'spec'
@@ -139,7 +148,7 @@ async fn priced_claim_skips_full_rejected_pages_and_keeps_retry_payload_frozen()
         .bind(DEBIAN_DISABLED)
         .execute(fixture.test.db().pool())
         .await
-        .expect("give the second page a check requirement the worker cannot meet");
+        .expect("route the second page to Debian workers");
     set_frozen_payload(&fixture, eligible, Some("spec"), RPM_DISABLED).await;
 
     let mut first = None;
@@ -153,20 +162,20 @@ async fn priced_claim_skips_full_rejected_pages_and_keeps_retry_payload_frozen()
                 worker,
                 &mut MatchCursor::default(),
                 |page| {
-                    if let [job] = page
-                        && job.check == FrozenCheck::Disabled(CheckFormat::Rpm)
+                    if let Some(job) = page
+                        .iter()
+                        .find(|job| job.recipe_type.as_deref() == Some("spec"))
                     {
+                        assert_eq!(page.len(), 1);
                         assert_eq!(job.id, eligible);
                         return Some((job.id, rpm_grant()));
                     }
                     rejected_pages += 1;
                     assert!(
                         page.iter()
-                            .map(|job| (job.id.get(), job.check))
-                            .eq(unsupported
-                                .iter()
-                                .map(|&id| (id, FrozenCheck::Disabled(CheckFormat::Debian)))),
-                        "pricing must skip the invalid page and expose only the Debian jobs: {page:?}",
+                            .map(|job| (job.id.get(), job.recipe_type.as_deref()))
+                            .eq(unsupported.iter().map(|&id| (id, Some("dsc")))),
+                        "pricing must skip the invalid page and reject the Debian jobs: {page:?}",
                     );
                     None
                 },

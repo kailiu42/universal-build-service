@@ -1,7 +1,7 @@
 use std::sync::mpsc;
 
 use tokio::sync::oneshot;
-use ubs_db::build::jobs::{CheckFormat, FrozenCheck, MatchCursor};
+use ubs_db::build::jobs::MatchCursor;
 use ubs_db::build::scheduling::WaitDiagnostic;
 use ubs_db::build::{BuildError, ReaperEpoch};
 use ubs_db::dispatch::DispatchQueue;
@@ -203,15 +203,16 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
             assert!(!job.domain_full);
             if job.id == legacy {
                 assert_eq!(job.arch.as_str(), OTHER_ARCH);
+                assert!(!job.snapshot_valid);
                 assert!(job.domain.is_none());
                 Some(WaitReason::NoWorker.into())
             } else if job.id == invalid_domain {
-                assert_eq!(job.check, FrozenCheck::Invalid);
+                assert!(!job.snapshot_valid);
                 assert!(job.domain.is_none());
                 Some(WaitReason::Isolation.into())
             } else {
                 assert_eq!(job.id, first);
-                assert_eq!(job.check, FrozenCheck::Enabled);
+                assert!(job.snapshot_valid);
                 Some(WaitReason::Capacity.into())
             }
         })
@@ -225,12 +226,11 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
         .queue
         .refresh_yocto_wait_reasons(&fence, cursor, 3, &caps(), |job| {
             seen.push(job.id);
+            assert!(job.snapshot_valid);
             if job.id == explicit {
-                assert_eq!(job.check, FrozenCheck::Enabled);
                 assert_eq!(job.domain.as_ref().map(|domain| domain.id), Some(f.primary));
             } else {
                 assert_eq!(job.id, last);
-                assert_eq!(job.check, FrozenCheck::Disabled(CheckFormat::Yocto));
                 assert_eq!(
                     job.domain.as_ref().map(|domain| domain.id),
                     Some(f.fallback)

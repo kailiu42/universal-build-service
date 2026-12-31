@@ -2,7 +2,6 @@ use std::sync::mpsc;
 
 use tokio::sync::oneshot;
 use tokio::time::timeout;
-use ubs_db::build::jobs::{CheckFormat, FrozenCheck};
 use ubs_db::build::{BuildError, ReaperEpoch};
 use ubs_db::dispatch::DispatchQueue;
 use ubs_model::types::{JobId, WaitReason};
@@ -90,12 +89,7 @@ async fn wait_reason_pages_skip_locked_rows_and_do_not_rewrite_unchanged_rows() 
             assert_eq!(job.arch, fixture.target.arch);
             assert_eq!(job.repository_id, fixture.target.repository_id);
             assert_eq!(job.policy.worker_pool.as_deref(), Some("preferred"));
-            let check = if job.id == set {
-                FrozenCheck::Disabled(CheckFormat::Rpm)
-            } else {
-                FrozenCheck::Enabled
-            };
-            assert_eq!(job.check, check);
+            assert!(job.snapshot_valid, "invalid snapshot for {job:?}");
             if job.id == same {
                 Some(WaitReason::Isolation.into())
             } else {
@@ -127,11 +121,11 @@ async fn wait_reason_pages_skip_locked_rows_and_do_not_rewrite_unchanged_rows() 
             seen.push(job.id);
             match job.package_name.as_str() {
                 "clear" => {
-                    assert_eq!(job.check, FrozenCheck::Invalid);
+                    assert!(!job.snapshot_valid, "the check value is not 0 or 1");
                     None
                 }
                 "later" => {
-                    assert_eq!(job.check, FrozenCheck::Enabled);
+                    assert!(job.snapshot_valid, "the legacy snapshot omits check");
                     Some(WaitReason::Capabilities.into())
                 }
                 package => panic!("unexpected package in second page: {package}"),

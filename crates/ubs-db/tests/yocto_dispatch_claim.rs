@@ -14,9 +14,9 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use ubs_db::advisory;
 use ubs_db::build::jobs::{
-    BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, CancelOutcome, CheckFormat,
-    FrozenCheck, JobAttempt, MatchCursor, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs,
-    YoctoClaim, YoctoCommit, YoctoDomainCaps, kill_building_job, yocto_control_jobs,
+    BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, CancelOutcome, JobAttempt,
+    MatchCursor, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, YoctoClaim, YoctoCommit,
+    YoctoDomainCaps, kill_building_job, yocto_control_jobs,
 };
 use ubs_db::build::reservations::{self, ReservationRequest};
 use ubs_db::build::workers::PgWorkers;
@@ -242,7 +242,7 @@ async fn queues_reservations_resume_and_retry_use_the_correct_kind_and_scope() {
                     first.candidate.policy.worker_pool.as_deref(),
                     Some("composition-pool"),
                 );
-                let domain = first.domain.as_ref().unwrap();
+                let domain = &first.domain;
                 assert_eq!((domain.id, domain.name.as_str()), (f.primary, "limited"));
                 Some((first.candidate.id, grant()))
             },
@@ -454,21 +454,17 @@ async fn precise_wave_preserves_each_jobs_frozen_payload_through_claim() {
 }
 
 #[tokio::test]
-async fn frozen_check_projection_preserves_legacy_empty_and_disabled_payloads_on_retry() {
+async fn valid_snapshots_preserve_legacy_empty_and_disabled_check_payloads_on_retry() {
     let f = Fixture::new().await;
     let (leader, fence) = f.reaper().await;
     let selector = selector(ARCH);
     let cases = [
-        (f.primary, None, FrozenCheck::Enabled),
-        (f.fallback, Some(json!([])), FrozenCheck::Enabled),
-        (
-            f.fallback,
-            Some(json!(["alpha:variant", "beta"])),
-            FrozenCheck::Disabled(CheckFormat::Yocto),
-        ),
+        (f.primary, None),
+        (f.fallback, Some(json!([]))),
+        (f.fallback, Some(json!(["alpha:variant", "beta"]))),
     ];
 
-    for (slot, (domain, units, expected)) in (1..).zip(cases) {
+    for (slot, (domain, units)) in (1..).zip(cases) {
         let id = f.schedule(ARCH, slot, domain, 0, 0.0).await;
         f.set_task_field(id, &["check_disabled_units"], units).await;
         let frozen: Json<Value> =
@@ -482,12 +478,12 @@ async fn frozen_check_projection_preserves_legacy_empty_and_disabled_payloads_on
         f.queue
             .refresh_yocto_wait_reasons(&fence, None, 10, &caps(), |job| {
                 assert_eq!(job.domain.as_ref().map(|domain| domain.id), Some(domain));
-                waiting = Some((job.id, job.check));
+                waiting = Some((job.id, job.snapshot_valid));
                 None
             })
             .await
             .unwrap();
-        assert_eq!(waiting, Some((id, expected)));
+        assert_eq!(waiting, Some((id, true)));
 
         for attempt in 1..=2 {
             let lease = f
@@ -501,8 +497,7 @@ async fn frozen_check_projection_preserves_legacy_empty_and_disabled_payloads_on
                     |page| {
                         let entry = &page[0];
                         assert_eq!(entry.candidate.id, id);
-                        assert_eq!(entry.candidate.check, expected);
-                        assert_eq!(entry.domain.as_ref().map(|domain| domain.id), Some(domain));
+                        assert_eq!(entry.domain.id, domain);
                         Some((id, grant()))
                     },
                 )
@@ -531,8 +526,10 @@ async fn frozen_check_projection_preserves_legacy_empty_and_disabled_payloads_on
 }
 
 #[tokio::test]
-async fn invalid_frozen_checks_are_diagnosable_but_never_priced() {
+async fn invalid_snapshots_and_removed_domains_are_diagnosable_but_never_priced() {
     let f = Fixture::new().await;
+    // Each target is valid on its own, but the execution limit is 256.
+    let too_many_targets: Vec<_> = (0..257).map(|i| format!("target-{i}")).collect();
     let malformed = [
         (&["check_disabled_units"][..], Some(json!("alpha"))),
         (&["check_disabled_units"], Some(json!(null))),
@@ -543,6 +540,7 @@ async fn invalid_frozen_checks_are_diagnosable_but_never_priced() {
         (&["execution", "domain_chain"], Some(json!([]))),
         (&["execution", "domain_chain"], Some(json!([0]))),
         (&["execution", "domain_chain"], Some(json!(["not an ID"]))),
+        (&["execution", "targets"], Some(json!(too_many_targets))),
         (&["execution"], None),
         (&["version"], None),
         (&["version"], Some(json!(2))),
@@ -551,7 +549,7 @@ async fn invalid_frozen_checks_are_diagnosable_but_never_priced() {
     for (slot, (path, value)) in (1..).zip(malformed) {
         let id = f.schedule(ARCH, slot, f.primary, 0, 10.0).await;
         f.set_task_field(id, path, value).await;
-        expected.push((id, FrozenCheck::Invalid));
+        expected.push((id, false));
     }
     let removed = f.schedule(ARCH, 100, f.fallback, 0, 0.0).await;
     sqlx::query("DELETE FROM yocto_domains WHERE id = $1")
@@ -559,24 +557,21 @@ async fn invalid_frozen_checks_are_diagnosable_but_never_priced() {
         .execute(f.pool())
         .await
         .expect("remove an unreferenced domain after freezing its ID");
-    expected.push((removed, FrozenCheck::Enabled));
+    expected.push((removed, true));
 
     let (leader, fence) = f.reaper().await;
     let mut waiting = Vec::new();
     f.queue
         .refresh_yocto_wait_reasons(&fence, None, 32, &caps(), |job| {
-            waiting.push((job.id, job.check));
-            if job.id == removed {
-                assert!(job.domain.is_none());
-                assert!(!job.domain_full);
-            }
+            waiting.push((job.id, job.snapshot_valid));
+            assert!(job.domain.is_none());
+            assert!(!job.domain_full);
             None
         })
         .await
         .expect("diagnose corrupt persisted jobs without aborting the page");
     assert_eq!(waiting, expected);
 
-    let mut priced = Vec::new();
     let claim = f
         .queue
         .claim_yocto_priced(
@@ -585,17 +580,10 @@ async fn invalid_frozen_checks_are_diagnosable_but_never_priced() {
             WORKER,
             &mut MatchCursor::default(),
             &caps(),
-            |page| {
-                for entry in page {
-                    priced.push((entry.candidate.id, entry.candidate.check));
-                    assert!(entry.domain.is_none());
-                }
-                Some((removed, grant()))
-            },
+            |_| panic!("invalid snapshots and removed domains must not be priced"),
         )
         .await
-        .expect("reject the attempt to select the removed domain");
-    assert_eq!(priced, [(removed, FrozenCheck::Enabled)]);
+        .expect("skip all ineligible rows without attempting a claim");
     assert!(claim.is_none());
     drop(leader);
     f.db.close().await;

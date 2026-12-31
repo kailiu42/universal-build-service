@@ -8,9 +8,9 @@ use ubs_model::types::{Arch, GrantRecord, JobId};
 use crate::{advisory, lease::Claim, pool};
 
 use super::super::{
-    BuildError, BuildJobSelector, CandidateRow, DispatchKind, DispatchWorker, FrozenCheck,
-    JobLease, MATCH_BATCH, MATCH_BUDGET, MatchCursor, PgBuildJobQueue, PricedCandidate,
-    assign_rows, assignment_args, badhost, candidate_page, check, policies, profiles,
+    BuildError, BuildJobSelector, CandidateRow, DispatchKind, DispatchWorker, JobLease,
+    MATCH_BATCH, MATCH_BUDGET, MatchCursor, PgBuildJobQueue, PricedCandidate, assign_rows,
+    assignment_args, badhost, candidate_page, check, policies, profiles,
 };
 
 /// Worker payload of a claimed Yocto job.
@@ -60,8 +60,8 @@ pub struct YoctoDomainRef {
 pub struct YoctoPricedCandidate {
     /// Resource policy, profile, and retry inputs.
     pub candidate: PricedCandidate<String>,
-    /// Write domain, or `None` for a legacy row or a removed domain.
-    pub domain: Option<YoctoDomainRef>,
+    /// Write domain that exists in the pricing snapshot.
+    pub domain: YoctoDomainRef,
 }
 
 impl PgBuildJobQueue {
@@ -91,9 +91,8 @@ impl PgBuildJobQueue {
     /// block, and may choose only from its current page. It may be called again if
     /// the chosen domain filled concurrently. The grant is stamped with the new attempt.
     ///
-    /// Jobs with invalid specs are skipped before pricing. Candidates without a
-    /// domain are never leased. For these rows, or a scheduled
-    /// job that fails execution or routing preflight, use
+    /// Jobs with invalid specs or missing write domains are skipped before pricing.
+    /// For these rows, or a scheduled job that fails execution or routing preflight, use
     /// [`PgBuildJobs::fail_unassignable`](super::super::PgBuildJobs::fail_unassignable)
     /// on the observed scheduled attempt after this call returns. Preflight is
     /// available through
@@ -169,11 +168,7 @@ async fn claim_in_tx(
                 .iter()
                 .position(|candidate| candidate.candidate.id == id)
                 .ok_or(BuildError::InvalidInput)?;
-            let Some(domain) = &candidates[index].domain else {
-                candidates.remove(index);
-                continue;
-            };
-            let domain_id = domain.id;
+            let domain_id = candidates[index].domain.id;
             // Keep job-row -> domain lock ordering. Roll back the savepoint
             // before trying another domain, so no claim holds two domain locks.
             let mut gate = tx.begin().await?;
@@ -185,12 +180,7 @@ async fn claim_in_tx(
                 .is_some_and(|load| load.active < caps.cap(&load.name))
             {
                 gate.rollback().await?;
-                candidates.retain(|candidate| {
-                    candidate
-                        .domain
-                        .as_ref()
-                        .is_none_or(|domain| domain.id != domain_id)
-                });
+                candidates.retain(|candidate| candidate.domain.id != domain_id);
                 continue;
             }
             let mut rows = assign_rows(
@@ -257,56 +247,52 @@ async fn priceable_page(
     page: Vec<CandidateRow>,
     caps: &YoctoDomainCaps,
 ) -> Result<Vec<YoctoPricedCandidate>, BuildError> {
-    let mut page: Vec<_> = page
+    let page: Vec<_> = page
         .into_iter()
         .filter_map(|mut row| {
-            let (check, domain_id) = check::yocto(row.task_spec.take().as_deref());
-            (check != FrozenCheck::Invalid).then_some((row, check, domain_id))
+            let domain_id = check::yocto_write_domain(row.task_spec.take().as_deref())?;
+            Some((row, domain_id))
         })
         .collect();
-    let ids: Vec<_> = page
-        .iter()
-        .filter_map(|(_, _, domain_id)| *domain_id)
-        .collect();
+    let ids: Vec<_> = page.iter().map(|&(_, domain_id)| domain_id).collect();
     let loads: HashMap<_, _> = domain_load(conn, &ids)
         .await?
         .into_iter()
         .map(|load| (load.id, load))
         .collect();
-    page.retain(|&(_, _, domain_id)| {
-        domain_id
-            .and_then(|id| loads.get(&id))
-            .is_none_or(|load| load.active < caps.cap(&load.name))
-    });
+    let page: Vec<_> = page
+        .into_iter()
+        .filter_map(|(row, domain_id)| {
+            let load = loads.get(&domain_id)?;
+            (load.active < caps.cap(&load.name)).then_some((row, load))
+        })
+        .collect();
     if page.is_empty() {
         return Ok(Vec::new());
     }
     let policies = policies::load_effective_scopes(
         conn,
-        page.iter().map(|(row, _, _)| (row.repository_id, None)),
+        page.iter().map(|(row, _)| (row.repository_id, None)),
     )
     .await?;
     let profiles = profiles::load_pricing_batch(
         conn,
         arch,
         page.iter()
-            .map(|(row, _, _)| (row.repository_id, row.package_name.as_str())),
+            .map(|(row, _)| (row.repository_id, row.package_name.as_str())),
     )
     .await?;
     page.into_iter()
         .zip(policies)
         .zip(profiles)
-        .map(|(((mut row, check, domain_id), policy), profiles)| {
-            let domain = domain_id
-                .and_then(|id| loads.get(&id))
-                .map(|load| YoctoDomainRef {
-                    id: load.id,
-                    name: load.name.clone(),
-                });
+        .map(|(((mut row, load), policy), profiles)| {
             let profile_name = std::mem::take(&mut row.package_name);
             Ok(YoctoPricedCandidate {
-                candidate: row.price(profile_name, check, policy, profiles)?,
-                domain,
+                candidate: row.price(profile_name, policy, profiles)?,
+                domain: YoctoDomainRef {
+                    id: load.id,
+                    name: load.name.clone(),
+                },
             })
         })
         .collect()

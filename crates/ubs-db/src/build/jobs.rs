@@ -41,7 +41,6 @@ mod saved;
 mod sysrq;
 mod waiting;
 mod yocto;
-pub use check::{CheckFormat, FrozenCheck};
 pub use imports::{ClaimedImport, ImportKey, ImportOwnership, PrivateImport};
 pub use reads::{
     ActiveJob, BuildingJob, ControlJob, DispatchInputs, ExpiredLease, QueueStats, WorkerGrants,
@@ -1984,8 +1983,6 @@ pub struct PricedCandidate<P = MultibuildName> {
     pub versrel: String,
     /// Recipe type selected at scheduling time, if known.
     pub recipe_type: Option<String>,
-    /// Check policy frozen in this job's execution inputs.
-    pub check: FrozenCheck,
     /// Recipe-specified parallelism ceiling, if any.
     pub recipe_max_jobs: Option<u32>,
     /// Scheduler order, including its priority and fairness fields.
@@ -2462,35 +2459,36 @@ async fn priced_page(
     let rows = page
         .into_iter()
         .filter_map(|mut row| {
-            let check = check::package(row.buildinfo.take().as_deref(), row.recipe_type.as_deref());
-            (check != FrozenCheck::Invalid).then(|| {
+            check::package_snapshot_valid(
+                row.buildinfo.take().as_deref(),
+                row.recipe_type.as_deref(),
+            )
+            .then(|| {
                 let package = std::mem::take(&mut row.package_name).try_into()?;
-                Ok((row, package, check))
+                Ok((row, package))
             })
         })
-        .collect::<Result<Vec<(_, MultibuildName, FrozenCheck)>, BuildError>>()?;
+        .collect::<Result<Vec<(_, MultibuildName)>, BuildError>>()?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
     let policies = policies::load_effective_scopes(
         connection,
         rows.iter()
-            .map(|(row, package, _)| (row.repository_id, Some(package))),
+            .map(|(row, package)| (row.repository_id, Some(package))),
     )
     .await?;
     let profiles = profiles::load_pricing_batch(
         connection,
         arch,
         rows.iter()
-            .map(|(row, package, _)| (row.repository_id, package.as_str())),
+            .map(|(row, package)| (row.repository_id, package.as_str())),
     )
     .await?;
     rows.into_iter()
         .zip(policies)
         .zip(profiles)
-        .map(|(((row, package, check), policy), profiles)| {
-            row.price(package, check, policy, profiles)
-        })
+        .map(|(((row, package), policy), profiles)| row.price(package, policy, profiles))
         .collect()
 }
 
@@ -2498,7 +2496,6 @@ impl CandidateRow {
     fn price<P>(
         self,
         package_name: P,
-        check: FrozenCheck,
         policy: EffectivePolicy,
         (profile, sibling_profile): profiles::PricingProfiles,
     ) -> Result<PricedCandidate<P>, BuildError> {
@@ -2509,7 +2506,6 @@ impl CandidateRow {
             pesign_followup: self.pesign_followup,
             versrel: self.versrel,
             recipe_type: self.recipe_type,
-            check,
             recipe_max_jobs: self
                 .recipe_max_jobs
                 .map(u32::try_from)
