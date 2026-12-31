@@ -9,8 +9,8 @@ pub(crate) mod session;
 #[cfg(test)]
 mod tests;
 
-pub use crate::driver::ReapError;
-pub use container::{ContainerConnection, ContainerLaunch, ContainerLauncher};
+pub use crate::{container::ContainerConnection, driver::ReapError};
+pub use container::{ContainerLaunch, ContainerLauncher};
 pub use inputs::{Dependency, InputObject, InstallFlags, PublicInputs, PublicOrigin, Source};
 pub use root::{CleanInstall, FreshRoot, RootIdentity, WorkRoot};
 pub use session::{PtyInput, PtyIo, PtySignal, ShellExit};
@@ -714,13 +714,8 @@ pub fn enter(
                 false,
                 cancellation,
             )?;
-            let result = session::enter(
-                &container.output,
-                &container.input,
-                tty,
-                cancellation,
-                deadline,
-            );
+            let (input, output) = container.pipes();
+            let result = session::enter(output, input, tty, cancellation, deadline);
             container.finish(result.is_ok()).map_err(ReapError::new)?;
             result
         }

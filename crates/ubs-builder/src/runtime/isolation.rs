@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::HashSet,
     fs::{self, File},
     os::{
         fd::AsRawFd,
@@ -145,103 +146,18 @@ pub(super) fn preflight(
         cgroup_number(CGROUP, "pids.max").is_some_and(|max| (2..=4096).contains(&max)),
         "missing bounded process budget"
     );
-    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    let mut root_mount = false;
-    let mut proc_mount = false;
-    let mut outer_mount = false;
-    let mut object_mount = false;
-    let mut private_pty = false;
-    let mut temporary_mounts = 0;
-    for line in mounts.lines() {
-        let (identity, filesystem) = line.split_once(" - ").context("invalid mount info")?;
-        let parts: Vec<_> = identity.split_ascii_whitespace().collect();
-        let [_, _, _, _, path, options, propagation @ ..] = parts.as_slice() else {
-            anyhow::bail!("incomplete mount info");
-        };
-        let has = |option: &str| options.split(',').any(|value| value == option);
+    let service = local.is_none();
+    if service {
+        let objects = objects.context("missing service object file")?;
+        let opened = objects.metadata()?;
+        let bound = fs::symlink_metadata("/objects")?;
         ensure!(
-            !propagation
-                .iter()
-                .any(|field| field.starts_with("shared:") || field.starts_with("master:")),
-            "mounts must not share propagation"
+            bound.is_file() && (opened.dev(), opened.ino()) == (bound.dev(), bound.ino()),
+            "object file does not match the /objects mount"
         );
-        let fs_type = filesystem
-            .split_ascii_whitespace()
-            .next()
-            .context("missing filesystem type")?;
-        match *path {
-            "/" => outer_mount = has("ro"),
-            "/objects" => {
-                ensure!(objects.is_some() && has("ro"), "unexpected object mount");
-                object_mount = true;
-            }
-            "/sys/fs/cgroup" => ensure!(
-                has("ro") && fs_type == "cgroup2",
-                "writable or non-v2 cgroup mount"
-            ),
-            "/buildroot" => {
-                root_mount = (local.is_some() || fs_type == "tmpfs")
-                    && has("rw")
-                    && has("nosuid")
-                    && has("nodev")
-                    && !has("noexec")
-            }
-            "/buildroot/proc" => {
-                proc_mount =
-                    fs_type == "proc" && has("ro") && has("nosuid") && has("nodev") && has("noexec")
-            }
-            "/buildroot/dev/pts" => {
-                private_pty = fs_type == "devpts"
-                    && has("nosuid")
-                    && has("noexec")
-                    && fs::metadata(path)?.dev() != fs::metadata("/dev/pts")?.dev();
-            }
-            "/buildroot/dev/shm" | "/buildroot/run" => {
-                let capacity = statvfs(*path)?;
-                ensure!(
-                    fs_type == "tmpfs"
-                        && has("nosuid")
-                        && has("nodev")
-                        && has("noexec")
-                        && capacity
-                            .f_blocks
-                            .checked_mul(capacity.f_frsize)
-                            .is_some_and(|bytes| bytes <= 16 * 1024 * 1024),
-                    "unbounded temporary mount at {path}"
-                );
-                temporary_mounts += 1;
-            }
-            path if path.starts_with("/buildroot/dev/") => {
-                let name = path
-                    .strip_prefix("/buildroot/dev/")
-                    .context("unknown device")?;
-                let (_, expected_major, expected_minor) = DEVICES
-                    .iter()
-                    .find(|(device, ..)| *device == name)
-                    .context("unexpected device mount")?;
-                let meta = fs::symlink_metadata(path)?;
-                ensure!(
-                    meta.file_type().is_char_device()
-                        && major(meta.rdev()) == *expected_major
-                        && minor(meta.rdev()) == *expected_minor,
-                    "incorrect device for {name}"
-                );
-            }
-            path if path.starts_with("/buildroot/") => {
-                anyhow::bail!("unexpected mount in buildroot: {path}")
-            }
-            _ => {}
-        }
     }
-    ensure!(
-        outer_mount
-            && root_mount
-            && object_mount == objects.is_some()
-            && proc_mount
-            && private_pty
-            && temporary_mounts == 2,
-        "required isolation mounts not found"
-    );
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    check_mounts(&mounts, objects.is_some(), service)?;
     let pid_namespace = fs::read_link("/proc/self/ns/pid")?;
     ensure!(
         fs::read_link("/proc/1/ns/pid")? == pid_namespace
@@ -274,10 +190,177 @@ pub(super) fn preflight(
             .is_char_device(),
         "private /dev/null is missing"
     );
-    let capacity = statvfs(root)?;
+    // The launcher owns quota enforcement and the backing filesystem. Check
+    // the usable capacity visible to the runner, regardless of filesystem type.
     ensure!(
-        capacity.f_blocks.checked_mul(capacity.f_frsize) == Some(budget.disk_bytes),
+        mount_capacity(root)? == Some(budget.disk_bytes),
         "buildroot capacity does not match build budget"
+    );
+    Ok(())
+}
+
+const MIB: u64 = 1024 * 1024;
+
+fn check_mounts(mounts: &str, objects: bool, service: bool) -> Result<()> {
+    let mut service_mounts = HashSet::new();
+    let mut root_mount = false;
+    let mut proc_mount = false;
+    let mut outer_mount = false;
+    let mut outer_proc_mount = false;
+    let mut cgroup_mount = false;
+    let mut object_mount = false;
+    let mut private_pty = false;
+    let mut temporary_mounts = 0;
+    for line in mounts.lines() {
+        let (identity, filesystem) = line.split_once(" - ").context("invalid mount info")?;
+        let mut fields = identity.split_ascii_whitespace();
+        let path = fields.nth(4).context("missing mount path")?;
+        let options = fields.next().context("missing mount options")?;
+        if service
+            && (matches!(
+                path,
+                "/" | "/objects" | "/buildroot" | "/proc" | CGROUP | "/dev"
+            ) || path.starts_with("/buildroot/")
+                || path.starts_with("/dev/"))
+        {
+            ensure!(
+                service_mounts.insert(path),
+                "stacked isolation mount at {path}"
+            );
+        }
+        let has = |option: &str| options.split(',').any(|value| value == option);
+        ensure!(
+            !fields.any(|field| field.starts_with("shared:") || field.starts_with("master:")),
+            "mounts must not share propagation"
+        );
+        let fs_type = filesystem
+            .split_ascii_whitespace()
+            .next()
+            .context("missing filesystem type")?;
+        match path {
+            "/" => outer_mount = has("ro"),
+            "/objects" => {
+                ensure!(objects && has("ro"), "unexpected object mount");
+                object_mount = true;
+            }
+            CGROUP => {
+                ensure!(
+                    has("ro") && fs_type == "cgroup2",
+                    "writable or non-v2 cgroup mount"
+                );
+                cgroup_mount = true;
+            }
+            "/proc" if service => {
+                ensure!(
+                    fs_type == "proc" && has("nosuid") && has("nodev") && has("noexec"),
+                    "invalid OCI proc mount"
+                );
+                outer_proc_mount = true;
+            }
+            "/buildroot" => {
+                root_mount = has("rw") && has("nosuid") && has("nodev") && !has("noexec")
+            }
+            "/buildroot/proc" => {
+                proc_mount =
+                    fs_type == "proc" && has("ro") && has("nosuid") && has("nodev") && has("noexec")
+            }
+            "/buildroot/dev/pts" => {
+                private_pty = fs_type == "devpts"
+                    && has("nosuid")
+                    && has("noexec")
+                    && fs::metadata(path)?.dev() != fs::metadata("/dev/pts")?.dev();
+            }
+            "/buildroot/dev/shm" | "/buildroot/run" => {
+                ensure!(
+                    fs_type == "tmpfs"
+                        && has("nosuid")
+                        && has("nodev")
+                        && has("noexec")
+                        && mount_capacity(path)?
+                            .is_some_and(|bytes| (!service || bytes != 0) && bytes <= 16 * MIB),
+                    "unbounded temporary mount at {path}"
+                );
+                temporary_mounts += 1;
+            }
+            "/buildroot/dev" if service => {
+                check_writable_mount(path, fs_type, has)?;
+            }
+            path if path.starts_with("/buildroot/dev/") => {
+                let name = path
+                    .strip_prefix("/buildroot/dev/")
+                    .context("unknown device")?;
+                let (_, expected_major, expected_minor) = DEVICES
+                    .iter()
+                    .find(|(device, ..)| *device == name)
+                    .context("unexpected device mount")?;
+                check_device(path, *expected_major, *expected_minor)?;
+            }
+            path if path.starts_with("/buildroot/") => {
+                anyhow::bail!("unexpected mount in buildroot: {path}")
+            }
+            path if service && !has("ro") => check_writable_mount(path, fs_type, has)?,
+            _ => {}
+        }
+    }
+    ensure!(
+        outer_mount
+            && root_mount
+            && object_mount == objects
+            && proc_mount
+            && private_pty
+            && temporary_mounts == 2
+            && (!service || (outer_proc_mount && cgroup_mount)),
+        "required isolation mounts not found"
+    );
+    Ok(())
+}
+
+fn mount_capacity(path: impl AsRef<Path>) -> Result<Option<u64>> {
+    let path = path.as_ref();
+    let capacity = statvfs(path)?;
+    Ok(capacity.f_blocks.checked_mul(capacity.f_frsize))
+}
+
+fn check_writable_mount(path: &str, fs_type: &str, has: impl Fn(&str) -> bool) -> Result<()> {
+    // The outer OCI system mounts are not build storage. The trusted launcher
+    // supplies private PID/IPC namespaces and the standard device nodes.
+    let restricted = || has("nosuid") && has("noexec");
+    let device_tmpfs = || {
+        Ok::<_, anyhow::Error>(
+            fs_type == "tmpfs"
+                && mount_capacity(path)?.is_some_and(|bytes| (1..=64 * MIB).contains(&bytes)),
+        )
+    };
+    let valid = match path {
+        "/dev/pts" => fs_type == "devpts" && restricted(),
+        "/dev/mqueue" => fs_type == "mqueue" && restricted() && has("nodev"),
+        "/dev" => has("nosuid") && device_tmpfs()?,
+        "/buildroot/dev" => restricted() && device_tmpfs()?,
+        "/dev/shm" => restricted() && has("nodev") && device_tmpfs()?,
+        "/dev/full" => return check_device(path, 1, 7),
+        "/dev/ptmx" => return check_device(path, 5, 2),
+        // OCI runtimes may implement masked proc files as rw /dev/null binds.
+        path if path.starts_with("/proc/") => return check_device(path, 1, 3),
+        _ => {
+            if let Some(name) = path.strip_prefix("/dev/")
+                && let Some((_, major, minor)) = DEVICES.iter().find(|(device, ..)| *device == name)
+            {
+                return check_device(path, *major, *minor);
+            }
+            false
+        }
+    };
+    ensure!(valid, "unexpected writable mount at {path}");
+    Ok(())
+}
+
+fn check_device(path: &str, expected_major: u32, expected_minor: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.file_type().is_char_device()
+            && major(meta.rdev()) == expected_major
+            && minor(meta.rdev()) == expected_minor,
+        "incorrect device at {path}"
     );
     Ok(())
 }
@@ -451,6 +534,55 @@ pub(super) fn reap_children_in(procfs: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_rejects_mounts_that_bypass_isolation_or_disk_limits() {
+        for (mounts, expected) in [
+            (
+                "42 1 8:1 /objects /objects rw - ext4 /dev/vda rw",
+                "unexpected object mount",
+            ),
+            (
+                "42 1 8:1 / /buildroot rw,nosuid,nodev - ext4 /dev/vda rw\n\
+                 43 42 0:1 / /buildroot rw,nosuid,nodev - tmpfs tmpfs rw",
+                "stacked isolation mount at /buildroot",
+            ),
+            (
+                "43 42 8:1 /usr /buildroot/usr ro - ext4 /dev/vda rw",
+                "unexpected mount in buildroot: /buildroot/usr",
+            ),
+            (
+                "43 42 8:1 /scratch /scratch rw - ext4 /dev/vda rw",
+                "unexpected writable mount at /scratch",
+            ),
+            (
+                "43 42 8:1 / /buildroot/run rw,nosuid,nodev,noexec - ext4 /dev/vda rw",
+                "unbounded temporary mount at /buildroot/run",
+            ),
+            (
+                "43 42 0:1 / /buildroot rw,nosuid,nodev master:1 - tmpfs tmpfs rw",
+                "mounts must not share propagation",
+            ),
+        ] {
+            let error = check_mounts(mounts, true, true).expect_err("unsafe mount accepted");
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn fresh_buildroot_rejects_leftover_files_and_symlinked_mountpoints() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("proc"))?;
+        fs::create_dir(root.path().join("dev"))?;
+        require_fresh_root(root.path())?;
+        let leftover = root.path().join("usr");
+        fs::create_dir(&leftover)?;
+        assert!(require_fresh_root(root.path()).is_err());
+        fs::remove_dir(&leftover)?;
+        std::os::unix::fs::symlink("dev", root.path().join("run"))?;
+        assert!(require_fresh_root(root.path()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn oom_events_without_a_kill_are_distinct() -> Result<()> {

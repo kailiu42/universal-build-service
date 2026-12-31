@@ -13,6 +13,9 @@
 //!
 //! Run the matching acceptance test by name with
 //! `cargo test -p ubs-builder --test local_root <filter> -- --ignored --nocapture --test-threads=1`.
+//! The plain service comparisons are `rpm_service_entry_matches_local` and
+//! `native_debian::debian_service_entry_matches_local`. Allow room for two
+//! native roots on the capped filesystem; see the Debian module for its inputs.
 //! The project KVM acceptance runs separately as `--test local_root_kvm`.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -31,10 +34,11 @@ use std::{
     borrow::Cow,
     collections::VecDeque,
     env,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufReader, Read, Seek as _, Write},
     os::fd::OwnedFd,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -42,9 +46,13 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use fixture::{ARCH, BOOTSTRAP, DISK, Fixture, IMAGE, LOCK, MEMORY, has_log_line, log_tail};
+use prost::Message as _;
 use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir, tempdir_in};
 use ubs_builder::{
+    container,
+    core::{TrustedProfile, debian_arch, recipe_format},
+    driver::{Cancellation, RunRequest},
     kvm::BootPlan,
     local::{
         Backend, ContainerConnection, ContainerLaunch, ContainerLauncher, Dependency, FreshRoot,
@@ -53,7 +61,7 @@ use ubs_builder::{
         Source, VerifiedOutputs, WorkRoot, enter,
     },
 };
-use ubs_proto::builder::v1::{Blob, ExecutionProfile, IsolationClass};
+use ubs_proto::builder::v1::{self, Blob, ExecutionProfile, IsolationClass, envelope::Body};
 
 const PROFILE: &str = "leap16-local-root-fixture";
 const PROJECT: &str = "openSUSE:Leap:16.0";
@@ -522,7 +530,39 @@ impl ContainerLauncher for Podman {
             request.objects.is_none() == (request.args[1] == "enter"),
             "only install and build may receive the object file"
         );
-        let cpu = request.budget.cpu_millis;
+        let (input, output, attached) = self.attach(PodmanLaunch {
+            args: request.args,
+            root: request.root,
+            objects: request.objects,
+            offline_config: None,
+            setfcap: request.setfcap,
+            cpu: request.budget.cpu_millis,
+            memory: request.budget.memory_bytes,
+            run_id: request.run_id,
+        })?;
+        Ok(ContainerConnection::new(input, output, move |clean| {
+            attached.reap(clean)
+        }))
+    }
+}
+
+struct PodmanLaunch<'a, A> {
+    args: A,
+    root: &'a Path,
+    objects: Option<&'a Path>,
+    offline_config: Option<&'a Path>,
+    setfcap: bool,
+    cpu: u64,
+    memory: u64,
+    run_id: &'a str,
+}
+
+impl Podman {
+    fn attach(
+        &self,
+        request: PodmanLaunch<'_, impl IntoIterator<Item = impl AsRef<OsStr>>>,
+    ) -> Result<(File, File, AttachedPodman)> {
+        let cpu = request.cpu;
         let cpus = format!("{}.{:03}", cpu / 1000, cpu % 1000);
         let mut command = Command::new("podman");
         command.args([
@@ -544,9 +584,9 @@ impl ContainerLauncher for Podman {
             "--cgroupns=private",
             "--pids-limit=256",
             "--memory",
-            &request.budget.memory_bytes.to_string(),
+            &request.memory.to_string(),
             "--memory-swap",
-            &request.budget.memory_bytes.to_string(),
+            &request.memory.to_string(),
             "--cpus",
             &cpus,
             "--http-proxy=false",
@@ -598,6 +638,11 @@ impl ContainerLauncher for Podman {
         if let Some(objects) = request.objects {
             bind(&mut command, objects, "/objects", "ro,private,Z")?;
         }
+        if let Some(config) = request.offline_config {
+            for target in ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"] {
+                bind(&mut command, config, target, "ro,private,Z")?;
+            }
+        }
         let child = command
             .args([
                 "--entrypoint",
@@ -618,10 +663,10 @@ impl ContainerLauncher for Podman {
         };
         let input = attached.child.stdin.take().context("Podman stdin")?;
         let output = attached.child.stdout.take().context("Podman stdout")?;
-        Ok(ContainerConnection::new(
+        Ok((
             File::from(OwnedFd::from(input)),
             File::from(OwnedFd::from(output)),
-            move |clean| attached.reap(clean),
+            attached,
         ))
     }
 }
@@ -657,6 +702,410 @@ impl Harness<'_> {
         });
         (result, log)
     }
+}
+
+fn service_start(
+    inputs: &PublicInputs,
+    profile: &TrustedProfile,
+    budget: LocalBudget,
+    run_id: &str,
+    spool: &mut File,
+) -> Result<v1::Start> {
+    let format = recipe_format(&inputs.recipe).context("unsupported native fixture recipe")?;
+    let mut objects = Vec::new();
+    let mut offset = 0;
+    let mut pack = |object: &InputObject| -> Result<u64> {
+        let mut reader = &object.file;
+        reader.rewind()?;
+        ensure!(
+            io::copy(&mut reader, spool)? == object.size_bytes,
+            "fixture object size changed"
+        );
+        let id = u64::try_from(objects.len())? + 1;
+        objects.push(Blob {
+            id,
+            disk_offset: offset,
+            size_bytes: object.size_bytes,
+            sha256: object.sha256.to_vec(),
+        });
+        offset += object.size_bytes;
+        Ok(id)
+    };
+    let dependencies = inputs
+        .dependencies
+        .iter()
+        .map(|dep| {
+            let arch = dep.arch.as_deref().map(|arch| {
+                let arch = if format == v1::RecipeFormat::Debian {
+                    debian_arch(arch)
+                } else {
+                    arch
+                };
+                arch.to_owned()
+            });
+            let flags = &dep.flags;
+            Ok(v1::Dependency {
+                object_id: pack(&dep.object)?,
+                nevra: Some(v1::Nevra {
+                    name: dep.name.clone(),
+                    epoch: dep.epoch.clone(),
+                    version: dep.version.clone(),
+                    release: dep.release.clone(),
+                    arch,
+                }),
+                binary: dep.binary.clone(),
+                hdrmd5: dep.hdrmd5.map(|hash| hash.to_vec()),
+                origin: Some(v1::InputOrigin {
+                    kind: v1::InputOriginKind::PublicObs.into(),
+                    project: dep.origin.project.clone(),
+                    repository: dep.origin.repository.clone(),
+                    package: dep.origin.package.clone(),
+                    repository_arch: dep.origin.architecture.clone(),
+                    ..Default::default()
+                }),
+                flags: Some(v1::DependencyFlags {
+                    preinstall: flags.preinstall.then_some(true),
+                    vminstall: flags.vminstall.then_some(true),
+                    noinstall: flags.noinstall.then_some(true),
+                    installonly: flags.installonly.then_some(true),
+                    notmeta: flags.notmeta.then_some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let runscripts = inputs
+        .runscripts
+        .as_ref()
+        .map(|names| {
+            names
+                .iter()
+                .map(|name| {
+                    dependencies
+                        .iter()
+                        .find(|dep| dep.nevra.as_ref().is_some_and(|nevra| nevra.name == *name))
+                        .map(|dep| dep.object_id)
+                        .with_context(|| format!("missing runscripts fixture dependency {name}"))
+                })
+                .collect::<Result<_>>()
+                .map(|object_ids| v1::BootstrapList { object_ids })
+        })
+        .transpose()?;
+    let config = inputs.config.as_ref().map(&mut pack).transpose()?;
+    let sources = inputs
+        .sources
+        .iter()
+        .map(|source| {
+            Ok(v1::Source {
+                object_id: pack(&source.object)?,
+                name: source.name.clone(),
+                md5: source.md5.map(|hash| hash.to_vec()),
+                origin: None,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let spec = v1::BuildSpec {
+        run_id: run_id.into(),
+        identity: Some(v1::build_spec::Identity::Server(v1::ServerIdentity {
+            job_id: 1,
+            attempt: 1,
+            lease_generation: 1,
+            lane: v1::BuildLane::Primary.into(),
+        })),
+        target: Some(v1::BuildTarget {
+            project: inputs.project.clone(),
+            repository: inputs.repository.clone(),
+            package: inputs.package.clone(),
+            flavor: inputs.flavor.clone(),
+        }),
+        build_arch: inputs.architecture.clone(),
+        target_arch: inputs.architecture.clone(),
+        format: format.into(),
+        recipe: inputs.recipe.clone(),
+        inputs: Some(v1::BuildInputs {
+            sources: Some(v1::SourceList { entries: sources }),
+            expanded_config_object_id: config,
+            dependencies: Some(v1::DependencyList {
+                entries: dependencies,
+            }),
+            install: Some(v1::InstallPlan {
+                order_basis: v1::InstallOrderBasis::PackageMetadata.into(),
+                bootstrap_profile: Some(v1::BootstrapProfile {
+                    profile_id: profile.bootstrap_id.clone(),
+                    sha256: profile.bootstrap_sha256.to_vec(),
+                }),
+                runscripts,
+                ..Default::default()
+            }),
+            objects,
+            ..Default::default()
+        }),
+        checks: Some(v1::CheckPolicy {
+            recipe_checks: Some(true),
+            ..Default::default()
+        }),
+        profile: Some(ExecutionProfile {
+            profile_id: profile.id.clone(),
+            isolation: profile.isolation.into(),
+        }),
+        limits: Some(v1::BuildLimits {
+            budget: Some(v1::build_limits::Budget::StaticBudget(v1::StaticBudget {
+                cpu_limit_millis: budget.cpu_millis,
+                disk_bytes: budget.disk_bytes,
+                memory_bytes: budget.memory_bytes,
+                jobs: budget.jobs,
+            })),
+            wall_timeout_ms: budget.wall_timeout.as_millis().try_into()?,
+            log_idle_timeout_ms: budget.log_idle_timeout.as_millis().try_into()?,
+            max_log_bytes: budget.max_log_bytes,
+            max_output_bytes: budget.max_output_bytes,
+            max_output_files: budget.max_output_files,
+            handshake_timeout_ms: budget.handshake_timeout.as_millis().try_into()?,
+            heartbeat_timeout_ms: budget.heartbeat_timeout.as_millis().try_into()?,
+        }),
+        required_features: vec!["input-v1".into()],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    Ok(v1::Start {
+        spec_sha256: Sha256::digest(&spec).to_vec(),
+        spec,
+    })
+}
+
+#[derive(Default)]
+struct NativeTrace {
+    log: Vec<u8>,
+    phases: Vec<&'static str>,
+}
+
+impl NativeTrace {
+    fn local(&mut self, event: LocalEvent<'_>) {
+        match event {
+            LocalEvent::Log(bytes) => self.log.extend_from_slice(bytes),
+            LocalEvent::PhaseEnded(phase) => self.phases.push(phase),
+            LocalEvent::PhaseStarted(_) => {}
+        }
+    }
+}
+
+struct NativeComparison {
+    local: VerifiedOutputs,
+    service: TempDir,
+    local_root: OciRoot,
+    service_root: OciRoot,
+    logs: [Vec<u8>; 2],
+}
+
+fn compare_native(
+    harness: &mut Harness<'_>,
+    staging: &Path,
+    mounts: &Path,
+    (local_profile, service_profile): (LocalProfile, TrustedProfile),
+    budget: LocalBudget,
+    inputs: PublicInputs,
+) -> Result<NativeComparison> {
+    // Keep the bound object file separate from the unmounted verification staging.
+    let mut spool = tempfile::NamedTempFile::new()?;
+    let run_id = format!(
+        "native-service-{}",
+        spool
+            .path()
+            .file_name()
+            .context("object spool name")?
+            .to_string_lossy()
+    );
+    let start = service_start(
+        &inputs,
+        &service_profile,
+        budget,
+        &run_id,
+        spool.as_file_mut(),
+    )?;
+    let object_path = spool.into_temp_path();
+    let objects = File::open(&object_path)?;
+
+    let run = LocalRun::new(inputs, local_profile, budget)?;
+    let baseline = OciRoot::new(mounts)?;
+    let local_root = OciRoot::new(mounts)?;
+    let mut install = NativeTrace::default();
+    let mut local = NativeTrace::default();
+    let identity = run
+        .install(
+            FreshRoot::directory(baseline.0.path()),
+            Session {
+                backend: harness.backend(),
+                cancellation: &LocalCancellation::default(),
+                events: &mut |event| install.local(event),
+                staging,
+            },
+        )
+        .with_context(|| format!("local install:\n{}", log_tail(&install.log)))?
+        .identity();
+    checked(
+        podman_unshare()
+            .args(["cp", "-a", "--reflink=auto", "--"])
+            .arg(baseline.0.path().join("."))
+            .arg(local_root.0.path()),
+    )?;
+    drop(baseline);
+    let local_outputs = run
+        .build(
+            WorkRoot::directory(local_root.0.path(), identity),
+            Session {
+                backend: harness.backend(),
+                cancellation: &LocalCancellation::default(),
+                events: &mut |event| local.local(event),
+                staging,
+            },
+        )
+        .with_context(|| format!("local build:\n{}", log_tail(&local.log)))?;
+
+    let Harness::Oci(launcher) = harness else {
+        bail!("service comparison requires the rootless Podman harness");
+    };
+    let service_root = OciRoot::new(mounts)?;
+    let offline_config = tempfile::NamedTempFile::new()?;
+    let cancellation = Cancellation::default();
+    let mut service = NativeTrace::default();
+    let result = container::execute_container(
+        RunRequest {
+            run_id: &run_id,
+            start,
+            objects: &objects,
+            profile: &service_profile,
+            staging,
+            cancellation: &cancellation,
+        },
+        |launch| {
+            let fd = launch.objects.metadata()?;
+            let path = fs::metadata(&object_path)?;
+            ensure!(
+                (fd.dev(), fd.ino()) == (path.dev(), path.ino()),
+                "read-only bind must name the supplied object inode"
+            );
+            let (input, output, attached) = launcher.attach(PodmanLaunch {
+                args: launch.args,
+                root: service_root.0.path(),
+                objects: Some(&object_path),
+                offline_config: Some(offline_config.path()),
+                setfcap: launch.setfcap,
+                cpu: launch.budget.cpu_limit_millis,
+                memory: launch.budget.memory_bytes,
+                run_id: launch.run_id,
+            })?;
+            Ok(container::ContainerConnection::new(
+                input,
+                output,
+                move |clean| attached.reap(clean),
+            ))
+        },
+        |event| match event {
+            Body::Log(chunk) => service.log.extend_from_slice(&chunk.data),
+            Body::PhaseEnded(phase) => service.phases.push(phase.phase().as_str_name()),
+            _ => {}
+        },
+    )
+    .with_context(|| format!("plain service:\n{}", log_tail(&service.log)))?;
+    assert_eq!(
+        result.report.outcome(),
+        v1::Outcome::Success,
+        "plain service failed:\n{}",
+        log_tail(&service.log)
+    );
+
+    // The worker owns the XML files. At the builder boundary compare the
+    // completed phases that feed statistics, not durations of independent builds.
+    assert_eq!(
+        local.phases.first(),
+        Some(&v1::Phase::Prepare.as_str_name())
+    );
+    let phases: Vec<_> = install
+        .phases
+        .into_iter()
+        .chain(local.phases.into_iter().skip(1)) // a local build has its own Prepare
+        .collect();
+    assert_eq!(
+        service.phases,
+        [
+            v1::Phase::Prepare,
+            v1::Phase::Bootstrap,
+            v1::Phase::Install,
+            v1::Phase::Build,
+            v1::Phase::Check,
+            v1::Phase::Collect,
+            v1::Phase::Finish,
+        ]
+        .map(|phase| phase.as_str_name())
+    );
+    assert_eq!(phases, service.phases);
+    let sample = result
+        .report
+        .observations
+        .last()
+        .context("missing final service resource observation")?;
+    assert_eq!(sample.kind(), v1::SampleKind::Final);
+    assert_eq!(sample.provenance(), v1::SampleProvenance::Guest);
+    assert!(sample.elapsed_millis.is_some_and(|ms| ms > 0));
+    assert!(
+        sample
+            .root_used_peak_bytes
+            .is_some_and(|bytes| bytes > 0 && bytes <= budget.disk_bytes)
+    );
+    assert!(sample.memory_peak_bytes.is_none_or(|bytes| bytes > 0));
+
+    let service_outputs = result
+        .artifacts
+        .context("missing verified service artifacts")?;
+    let inventory = |path: &Path| -> Result<Vec<OsString>> {
+        let mut entries = fs::read_dir(path)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<Result<Vec<_>>>()?;
+        entries.sort_unstable();
+        Ok(entries)
+    };
+    assert_eq!(
+        inventory(local_outputs.path())?,
+        inventory(service_outputs.path())?
+    );
+    for name in ["_buildenv", "_statistics"] {
+        assert!(!service_outputs.path().join(name).exists());
+    }
+    Ok(NativeComparison {
+        local: local_outputs,
+        service: service_outputs,
+        local_root,
+        service_root,
+        logs: [local.log, service.log],
+    })
+}
+
+fn inspect_offline(image: &str, binds: &[(&Path, &str)], script: &str) -> Result<Vec<u8>> {
+    let mut command = Command::new("timeout");
+    command.args([
+        "--kill-after=5s",
+        "45s",
+        "podman",
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network=none",
+        "--entrypoint",
+        "/bin/sh",
+    ]);
+    for &(path, target) in binds {
+        bind(&mut command, path, target, "ro,private,Z")?;
+    }
+    let output = command.args([image, "-ec", script]).output()?;
+    ensure!(
+        output.status.success(),
+        "offline inspection failed ({}):\n{}\n{}",
+        output.status,
+        log_tail(&output.stdout),
+        log_tail(&output.stderr)
+    );
+    Ok(output.stdout)
 }
 
 #[derive(Clone, Copy)]
@@ -1119,6 +1568,124 @@ fn container_profile(mapping: &[u8]) -> LocalProfile {
         ARCH.into(),
         fingerprint.finalize().into(),
     )
+}
+
+#[test]
+#[ignore = "requires rootless Podman, a capped root filesystem, and the pinned Leap patch fixture"]
+fn rpm_service_entry_matches_local() -> Result<()> {
+    ensure!(
+        !rustix::process::geteuid().is_root(),
+        "run this fixture as the rootless Podman user"
+    );
+    let mounts = required_path("UBS_LOCAL_PODMAN_ROOTS")?;
+    let cap = rustix::fs::statvfs(&mounts)?;
+    let bytes = cap
+        .f_blocks
+        .checked_mul(cap.f_frsize)
+        .context("root size overflow")?;
+    ensure!(bytes >= DISK, "Leap fixture requires at least 1 GiB");
+    let runner = tempdir()?;
+    let runner_path = runner.path().join("runner");
+    fs::copy(env!("CARGO_BIN_EXE_ubs-builder-runner"), &runner_path)?;
+    let mapping = podman_unshare()
+        .args(["cat", "/proc/self/uid_map", "/proc/self/gid_map"])
+        .output()?;
+    ensure!(
+        mapping.status.success(),
+        "could not read Podman UID/GID maps: {}",
+        String::from_utf8_lossy(&mapping.stderr)
+    );
+    let mut harness = Harness::Oci(Podman {
+        runner: runner_path,
+        image: IMAGE.into(),
+    });
+    let mut fixture = Fixture::prepare(false)?;
+    let staging = tempdir()?;
+    let comparison = compare_native(
+        &mut harness,
+        staging.path(),
+        &mounts,
+        (
+            container_profile(&mapping.stdout),
+            TrustedProfile {
+                id: PROFILE.into(),
+                bootstrap_id: BOOTSTRAP.into(),
+                bootstrap_sha256: Sha256::digest(LOCK).into(),
+                architecture: ARCH.into(),
+                isolation: IsolationClass::Container,
+            },
+        ),
+        LocalBudget {
+            disk_bytes: bytes,
+            root_bytes: bytes,
+            ..budget(false)
+        },
+        inputs(&mut fixture)?,
+    )?;
+    for log in &comparison.logs {
+        for marker in [
+            "recipe_checks=enabled format=rpm action=tool-decides",
+            "# TOTAL: 45",
+            "# FAIL:  0",
+        ] {
+            assert_check_marker(log, marker, true)?;
+        }
+    }
+    assert_artifacts(&comparison.local, &[&fixture.binary, &fixture.source_rpm])?;
+    let mut has_debuginfo = false;
+    for entry in fs::read_dir(comparison.local.path())? {
+        if entry?
+            .file_name()
+            .to_string_lossy()
+            .starts_with("patch-debuginfo-")
+        {
+            has_debuginfo = true;
+            break;
+        }
+    }
+    ensure!(has_debuginfo, "missing GNU patch debuginfo package");
+
+    let inspect = |root: &OciRoot, outputs: &Path| {
+        inspect_offline(
+            IMAGE,
+            &[
+                (root.0.path(), "/fixture"),
+                (&outputs.join(&fixture.binary), "/result.rpm"),
+                (&outputs.join(&fixture.source_rpm), "/result.src.rpm"),
+            ],
+            r#"
+            for alias in bin sbin lib; do
+                target=$(readlink "/fixture/$alias")
+                case "$target" in "usr/$alias"|"/usr/$alias") ;; *) exit 1;; esac
+                printf '%s\n' "$target"
+            done
+            test "$(rpm -qp --qf '%{NAME}:%{SOURCEPACKAGE}' /result.src.rpm)" = 'patch:1'
+            rpm -qp --qf '%{NAME} %{EPOCH} %{VERSION} %{RELEASE} %{ARCH}\n' /result.rpm
+            rpm -qp --qf '%{NAME} %{EPOCH} %{VERSION} %{RELEASE}\n' /result.src.rpm
+            rpm --noplugins --root /fixture -q filesystem gcc rpm-build >&2
+            installed=$(rpm --noplugins --root /fixture -qa --qf '%{NAME} %{EPOCH} %{VERSION} %{RELEASE} %{ARCH}\n')
+            printf '%s\n' "$installed" | sort
+            if rpm -q patch >&2; then exit 1; fi
+            rpm -i /result.rpm >&2
+            rpm -V patch >&2
+            test "$(stat -c '%a:%U:%G' /usr/bin/patch)" = '755:root:root'
+            printf 'old\n' >/tmp/value
+            printf '%s\n' '--- /tmp/value' '+++ /tmp/value' '@@ -1 +1 @@' '-old' '+new' |
+                /usr/bin/patch /tmp/value >&2
+            grep -Fxq new /tmp/value
+            "#,
+        )
+    };
+    // Compare installed NEVRA inventory and native output metadata, not the
+    // build timestamps or the byte streams of independently produced RPMs.
+    assert_eq!(
+        String::from_utf8(inspect(&comparison.local_root, comparison.local.path())?)?,
+        String::from_utf8(inspect(
+            &comparison.service_root,
+            comparison.service.path()
+        )?)?
+    );
+    Ok(())
 }
 
 #[test]
