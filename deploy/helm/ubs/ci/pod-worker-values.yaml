@@ -21,8 +21,8 @@ podWorker:
       trusted_origins: [https://storage-build.example.test]
     capacity:
       cpu_millis: 4000
-      memory: 8192
-      disk: 65536
+      memory: "8GiB"
+      disk: "64GiB"
     kubernetes:
       namespace: ubs-scratch-builds
       owner: ci-pod-build

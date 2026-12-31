@@ -96,7 +96,7 @@ impl Resources {
             return Ok(Self {
                 capacity,
                 overhead: ResourceVector {
-                    disk_bytes: kube.disk_overhead_mib * MIB,
+                    disk_bytes: kube.disk_overhead * MIB,
                     ..Default::default()
                 },
                 native: None,
@@ -136,7 +136,7 @@ impl Resources {
             config
                 .yocto
                 .as_ref()
-                .map_or(0, |settings| settings.disk_reserve_bytes),
+                .map_or(0, |settings| settings.disk_reserve),
         );
         let explicit = config.capacity.as_ref();
         let capacity = ResourceVector {
@@ -164,9 +164,9 @@ impl Resources {
             .native_kvm
             .as_ref()
             .map(|profile| -> Result<_> {
-                let disk_overhead = (u64::from(profile.input_mib)
-                    + u64::from(profile.output_mib)
-                    + u64::from(profile.filesystem_mib))
+                let disk_overhead = (u64::from(profile.input)
+                    + u64::from(profile.output)
+                    + u64::from(profile.filesystem))
                     * MIB;
                 let memory_overhead = crate::executor::native::memory_overhead(config, profile);
                 Ok(NativeCharge {

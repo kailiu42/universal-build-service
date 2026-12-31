@@ -84,8 +84,10 @@ pub(crate) struct Settings {
     executors: BTreeMap<Release, Image>,
     /// Absolute path to protected JSON acceptance records for the exact v2 executor tuples.
     recipe_check_acceptance: Option<PathBuf>,
-    #[serde(default = "disk_reserve")]
-    pub(crate) disk_reserve_bytes: u64,
+    /// Minimum free workspace disk space, from 1 byte to `u64::MAX` bytes.
+    #[serde(default = "disk_reserve", with = "crate::config::size_text::bytes_u64")]
+    #[schemars(schema_with = "crate::config::size_text::bytes_u64_schema")]
+    pub(crate) disk_reserve: u64,
     #[serde(default = "free_inodes")]
     min_free_inodes: u64,
     #[serde(default = "cache_age")]
@@ -577,7 +579,7 @@ impl Host {
             executors,
             workspaces: settings.workspace_dir.clone(),
             cache_dir: settings.cache_dir.clone(),
-            disk_reserve_bytes: settings.disk_reserve_bytes,
+            disk_reserve_bytes: settings.disk_reserve,
             min_free_inodes: settings.min_free_inodes,
             _workspace_lock: workspace_lock,
             _cache_lock: cache_lock,
@@ -1056,7 +1058,7 @@ async fn execute_job(
             group: &group,
             build_timeout: config.build.timeout,
             kill_grace: config.build.kill_grace,
-            reserve_bytes: settings.disk_reserve_bytes,
+            reserve_bytes: settings.disk_reserve,
             reserve_inodes: settings.min_free_inodes,
             log_limit: config.build.logsizelimit,
         }, channels.as_ref(), job.cancel.clone());

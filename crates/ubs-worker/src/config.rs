@@ -49,11 +49,13 @@ pub(crate) struct Capacity {
     /// CPU capacity in millicores; omitted dimensions are inferred at startup.
     #[schemars(range(min = 1))]
     pub(crate) cpu_millis: Option<u64>,
-    /// Build memory capacity in MiB, including executor overhead.
-    #[schemars(range(min = 1))]
+    /// Build memory capacity, including executor overhead.
+    #[serde(default, deserialize_with = "size_text::optional_mib_u64")]
+    #[schemars(schema_with = "size_text::optional_mib_u64_schema")]
     pub(crate) memory: Option<u64>,
-    /// Build disk capacity in MiB, including executor overhead.
-    #[schemars(range(min = 1))]
+    /// Build disk capacity, including executor overhead.
+    #[serde(default, deserialize_with = "size_text::optional_mib_u64")]
+    #[schemars(schema_with = "size_text::optional_mib_u64_schema")]
     pub(crate) disk: Option<u64>,
 }
 
@@ -145,9 +147,9 @@ pub(crate) struct Build {
     /// Absolute path for disposable build roots.
     pub(crate) root_dir: PathBuf,
     pub(crate) vm_type: VmType,
-    /// Maximum logfile size, in bytes.
-    #[serde(default = "default_log_size")]
-    #[schemars(range(min = 1))]
+    /// Maximum logfile size.
+    #[serde(default = "default_log_size", with = "size_text::bytes_u64")]
+    #[schemars(schema_with = "size_text::bytes_u64_schema")]
     pub(crate) logsizelimit: u64,
     #[serde(default = "seconds::<28800>", with = "duration_text")]
     #[schemars(with = "String")]
@@ -167,22 +169,26 @@ pub(crate) struct Build {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeKvm {
-    /// Aggregate allowance for staged inputs, the immutable object disk and boot files (MiB).
-    #[serde(default = "default_native_input_mib")]
-    #[schemars(range(min = 1))]
-    pub(crate) input_mib: u32,
-    /// Host staging limit for all returned package files (MiB).
-    #[serde(default = "default_native_output_mib")]
-    #[schemars(range(min = 1))]
-    pub(crate) output_mib: u32,
-    /// Filesystem and metadata reservation for the native path (MiB).
-    #[serde(default = "default_native_filesystem_mib")]
-    #[schemars(range(min = 2))]
-    pub(crate) filesystem_mib: u32,
-    /// Guest system memory reserved in addition to `build.vm.overhead` (MiB).
-    #[serde(default = "default_native_guest_reserved_mib")]
-    #[schemars(range(min = 1))]
-    pub(crate) guest_reserved_mib: u32,
+    /// Aggregate allowance for staged inputs, the immutable object disk and boot files.
+    #[serde(default = "default_native_input_mib", with = "size_text::mib_u32")]
+    #[schemars(schema_with = "size_text::mib_u32_schema")]
+    pub(crate) input: u32,
+    /// Host staging limit for all returned package files.
+    #[serde(default = "default_native_output_mib", with = "size_text::mib_u32")]
+    #[schemars(schema_with = "size_text::mib_u32_schema")]
+    pub(crate) output: u32,
+    /// Filesystem and metadata reservation for the native path. At least 2 MiB,
+    /// with at least 1 MiB remaining after the log and staging metadata allowances.
+    #[serde(default = "default_native_filesystem_mib", with = "size_text::mib_u32")]
+    #[schemars(schema_with = "size_text::mib_u32_schema")]
+    pub(crate) filesystem: u32,
+    /// Guest system memory reserved in addition to `build.vm.overhead`.
+    #[serde(
+        default = "default_native_guest_reserved_mib",
+        with = "size_text::mib_u32"
+    )]
+    #[schemars(schema_with = "size_text::mib_u32_schema")]
+    pub(crate) guest_reserved: u32,
     /// Maximum number of returned files for one build.
     #[serde(default = "default_native_max_output_files")]
     #[schemars(range(min = 1))]
@@ -204,11 +210,17 @@ pub(crate) struct NativeKvm {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Vm {
-    /// VM memory in MiB.
+    /// VM memory.
+    #[serde(with = "size_text::mib_u32")]
+    #[schemars(schema_with = "size_text::mib_u32_schema")]
     pub(crate) memory: u32,
-    /// VM disk size in MiB.
+    /// VM disk size.
+    #[serde(with = "size_text::mib_u32")]
+    #[schemars(schema_with = "size_text::mib_u32_schema")]
     pub(crate) disk: u32,
-    /// Reserved host memory per KVM build in MiB.
+    /// Reserved host memory per KVM build.
+    #[serde(with = "size_text::mib_u32")]
+    #[schemars(schema_with = "size_text::mib_u32_schema")]
     pub(crate) overhead: u32,
 }
 
@@ -217,9 +229,9 @@ pub(crate) struct Vm {
 pub(crate) struct Cache {
     /// Absolute path to the shared cache, outside the build root directory.
     pub(crate) dir: PathBuf,
-    /// Maximum cache size, in bytes.
-    #[serde(default = "default_cache_size")]
-    #[schemars(range(min = 1))]
+    /// Maximum cache size.
+    #[serde(default = "default_cache_size", with = "size_text::bytes_u64")]
+    #[schemars(schema_with = "size_text::bytes_u64_schema")]
     pub(crate) size: u64,
 }
 
@@ -342,6 +354,14 @@ impl WorkerConfig {
                     Cow::Borrowed("expected one document")
                 }
                 serde_saphyr::Error::UnsupportedTag { .. } => Cow::Borrowed("unsupported YAML tag"),
+                serde_saphyr::Error::Message { msg, .. }
+                    if matches!(
+                        msg.as_str(),
+                        size_text::SIZE | size_text::BYTE_RANGE | size_text::ALIGNMENT | size_text::MIB_RANGE
+                    ) =>
+                {
+                    Cow::Borrowed(msg.as_str())
+                }
                 serde_saphyr::Error::SerdeUnknownVariant { expected, .. } => {
                     Cow::Owned(format!("expected one of: {}", expected.join(", ")))
                 }
@@ -381,7 +401,7 @@ impl WorkerConfig {
                 } => Cow::Borrowed("Kubernetes package workers require kubernetes.native"),
                 serde_saphyr::Error::SerdeUnknownField {
                     field, expected, ..
-                } if expected.contains(&"input_mib")
+                } if expected.contains(&"input")
                     && matches!(
                         field.as_str(),
                         "policy"
@@ -496,12 +516,6 @@ impl WorkerConfig {
                 capacity.cpu_millis != Some(0),
                 "capacity.cpu_millis must be positive"
             );
-            for (field, value) in [("memory", capacity.memory), ("disk", capacity.disk)] {
-                ensure!(
-                    value.is_none_or(|mib| (1..=u64::MAX / crate::resources::MIB).contains(&mib)),
-                    "capacity.{field} must be positive and representable in bytes"
-                );
-            }
         }
         ensure!(
             !self.oidc.scope.trim().is_empty() && !self.oidc.scope.chars().any(char::is_control),
@@ -541,20 +555,10 @@ impl WorkerConfig {
             self.storage.retry.initial_backoff <= self.storage.retry.max_backoff,
             "storage.retry.initial_backoff must not exceed max_backoff"
         );
-        ensure!(self.cache.size > 0, "cache.size must be positive");
-        ensure!(
-            self.build.logsizelimit > 0,
-            "build.logsizelimit must be positive"
-        );
         if self.build.vm_type == VmType::Kvm && self.yocto.is_none() {
             ensure!(
                 self.build.native_kvm.is_some(),
                 "KVM package workers require build.native_kvm (use {{}} for defaults)"
-            );
-            let vm = &self.build.vm;
-            ensure!(
-                vm.memory > 0 && vm.disk > 0,
-                "build.vm memory and disk must be positive for KVM"
             );
         }
         if let Some(native) = &self.build.native_kvm {
@@ -563,12 +567,7 @@ impl WorkerConfig {
                 "build.native_kvm requires build.vm_type: kvm"
             );
             ensure!(
-                native.input_mib > 0
-                    && native.output_mib > 0
-                    && native.filesystem_mib > 1
-                    && native.guest_reserved_mib > 0
-                    && self.build.vm.overhead > 0
-                    && native.max_output_files > 0,
+                native.filesystem > 1 && native.max_output_files > 0,
                 "invalid build.native_kvm storage, memory or file budget"
             );
             ensure!(
@@ -814,6 +813,160 @@ fn prospective_directory(field: &str, path: &Path) -> Result<PathBuf> {
     bail!("{field} has no existing parent directory")
 }
 
+pub(crate) mod size_text {
+    use super::*;
+    use crate::resources::MIB;
+    use schemars::{Schema, SchemaGenerator, json_schema};
+
+    const KIB: u64 = 1 << 10;
+    const GIB: u64 = 1 << 30;
+    const TIB: u64 = 1 << 40;
+    const PATTERN: &str = r"^0*[1-9][0-9]*(B|[KMGT](iB?)?)$";
+    pub(super) const SIZE: &str = "use a positive integer with a size unit, such as 512MiB";
+    pub(super) const BYTE_RANGE: &str = "size must be a positive integer fitting in u64 bytes";
+    pub(super) const ALIGNMENT: &str = "size must be a whole number of MiB";
+    pub(super) const MIB_RANGE: &str = "size must fit in u32 MiB";
+
+    fn deserialize_bytes<'de, D: Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = u64;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a positive size with a binary unit, such as 512MiB")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<u64, E> {
+                let (digits, unit) = value.split_at(
+                    value
+                        .find(|ch: char| !ch.is_ascii_digit())
+                        .unwrap_or(value.len()),
+                );
+                let scale = match unit {
+                    "B" => 1,
+                    "K" | "Ki" | "KiB" => KIB,
+                    "M" | "Mi" | "MiB" => MIB,
+                    "G" | "Gi" | "GiB" => GIB,
+                    "T" | "Ti" | "TiB" => TIB,
+                    _ => return Err(E::custom(SIZE)),
+                };
+                digits
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(scale))
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| E::custom(BYTE_RANGE))
+            }
+        }
+
+        de.deserialize_str(Visitor)
+    }
+
+    fn deserialize_mib<'de, D: Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
+        let bytes = deserialize_bytes(de)?;
+        if bytes.is_multiple_of(MIB) {
+            Ok(bytes / MIB)
+        } else {
+            Err(de::Error::custom(ALIGNMENT))
+        }
+    }
+
+    fn serialize_bytes<S: Serializer>(bytes: u64, s: S) -> Result<S::Ok, S::Error> {
+        let (scale, suffix) = [(TIB, "TiB"), (GIB, "GiB"), (MIB, "MiB"), (KIB, "KiB")]
+            .into_iter()
+            .find(|&(scale, _)| bytes != 0 && bytes.is_multiple_of(scale))
+            .unwrap_or((1, "B"));
+        s.collect_str(&format_args!("{}{suffix}", bytes / scale))
+    }
+
+    pub(crate) mod bytes_u64 {
+        use super::*;
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
+            deserialize_bytes(de)
+        }
+
+        pub(crate) fn serialize<S: Serializer>(value: &u64, s: S) -> Result<S::Ok, S::Error> {
+            serialize_bytes(*value, s)
+        }
+    }
+
+    pub(crate) mod mib_u64 {
+        use super::*;
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
+            deserialize_mib(de)
+        }
+
+        pub(crate) fn serialize<S: Serializer>(value: &u64, s: S) -> Result<S::Ok, S::Error> {
+            let bytes = value
+                .checked_mul(MIB)
+                .ok_or_else(|| serde::ser::Error::custom("size does not fit in u64 bytes"))?;
+            serialize_bytes(bytes, s)
+        }
+    }
+
+    pub(super) mod mib_u32 {
+        use super::*;
+
+        pub(in crate::config) fn deserialize<'de, D: Deserializer<'de>>(
+            de: D,
+        ) -> Result<u32, D::Error> {
+            u32::try_from(deserialize_mib(de)?).map_err(|_| de::Error::custom(MIB_RANGE))
+        }
+
+        pub(in crate::config) fn serialize<S: Serializer>(
+            value: &u32,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            serialize_bytes(u64::from(*value) * MIB, s)
+        }
+    }
+
+    pub(super) fn optional_mib_u64<'de, D: Deserializer<'de>>(
+        de: D,
+    ) -> Result<Option<u64>, D::Error> {
+        #[derive(Deserialize)]
+        struct MiB(#[serde(deserialize_with = "deserialize_mib")] u64);
+
+        Ok(Option::<MiB>::deserialize(de)?.map(|MiB(size)| size))
+    }
+
+    pub(crate) fn bytes_u64_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": PATTERN,
+            "examples": ["1B", "512MiB", "16GiB"],
+            "$comment": "1 to 18446744073709551615 bytes. All suffixes use powers of 1024."
+        })
+    }
+
+    pub(crate) fn mib_u64_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": PATTERN,
+            "examples": ["1024KiB", "512MiB", "16GiB"],
+            "$comment": "1 to 17592186044415 whole MiB. All suffixes use powers of 1024."
+        })
+    }
+
+    pub(super) fn mib_u32_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": PATTERN,
+            "examples": ["1024KiB", "512MiB", "16GiB"],
+            "$comment": "1 to 4294967295 whole MiB. All suffixes use powers of 1024."
+        })
+    }
+
+    pub(super) fn optional_mib_u64_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = mib_u64_schema(generator);
+        schema.insert("type".into(), serde_json::json!(["string", "null"]));
+        schema
+    }
+}
+
 mod duration_text {
     use super::*;
 
@@ -933,6 +1086,220 @@ cache: {dir: /var/cache/ubs-worker}
             schema["$defs"]["Storage"]["properties"]["trusted_origins"]["minItems"],
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn size_units_and_integer_limits() -> Result<()> {
+        let size = |value: &str| -> Result<u64> {
+            Ok(WorkerConfig::parse(
+                &YAML.replace("cache: {", &format!("cache: {{size: {value}, ")),
+            )?
+            .cache
+            .size)
+        };
+        assert_eq!(size("1B")?, 1);
+        for (prefix, scale) in [
+            ("K", 1 << 10),
+            ("M", 1 << 20),
+            ("G", 1 << 30),
+            ("T", 1 << 40),
+        ] {
+            for suffix in ["", "i", "iB"] {
+                assert_eq!(size(&format!("16{prefix}{suffix}"))?, 16 * scale);
+            }
+        }
+        assert_eq!(size("500MiB")?, 500 * crate::resources::MIB);
+        assert_eq!(size("18446744073709551615B")?, u64::MAX);
+        assert_eq!(size("16777215TiB")?, 16777215 << 40);
+        for invalid in [
+            "512",
+            "'512'",
+            "0B",
+            "00MiB",
+            "-1MiB",
+            "+1MiB",
+            "1.5GiB",
+            "1GB",
+            "1mib",
+            "'1 MiB'",
+            "'1MiB '",
+            "16777216TiB",
+            "18446744073709551616B",
+        ] {
+            assert!(size(invalid).is_err(), "accepted {invalid}");
+        }
+
+        let vm = |value: &str| {
+            WorkerConfig::parse(&YAML.replace(
+                "native_kvm: {}",
+                &format!("native_kvm: {{}}, vm: {{memory: {value}}}"),
+            ))
+        };
+        assert_eq!(vm("1024KiB")?.build.vm.memory, 1);
+        assert_eq!(vm("1048576B")?.build.vm.memory, 1);
+        assert_eq!(vm("4294967295MiB")?.build.vm.memory, u32::MAX);
+        for invalid in ["1B", "1025KiB", "4294967296MiB"] {
+            assert!(vm(invalid).is_err(), "accepted {invalid}");
+        }
+        let capacity =
+            |value: &str| WorkerConfig::parse(&format!("{YAML}\ncapacity: {{disk: {value}}}"));
+        let maximum = capacity("17592186044415MiB")?.capacity.unwrap();
+        assert_eq!(maximum.disk, Some(u64::MAX / crate::resources::MIB));
+        assert_eq!(maximum.memory, None);
+        assert!(capacity("17592186044416MiB").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn size_properties_accept_strings_and_publish_migrated_defaults() -> Result<()> {
+        let kube = r#"
+kubernetes:
+  namespace: ubs-build-native
+  owner: worker-1
+  image: registry.example/worker
+  storage_ip: 192.0.2.1
+  storage_hostname: storage.example
+  node_selector: {}
+  native:
+    {runtime: kata, profile_digest: test, node_name: node, node_uid: uid, broker_url: 'https://example',
+     ca: /ca, identity: /identity, cpu_request_millis: 1, cpu_limit_millis: 1,
+     memory_bytes: 1, input_bytes: 1, output_bytes: 1, preflight_bytes: 1, geometry: {}}
+"#;
+        let yocto = r#"
+yocto:
+  workspace_dir: /workspaces
+  cache_dir: /cache
+  cachestore_url: https://cache.example
+  trusted_origins: ['https://source.example']
+  executors: {}
+"#;
+        let schema = serde_json::to_value(schemars::schema_for!(WorkerConfig))?;
+        let defs = &schema["$defs"];
+        let cases = [
+            (
+                "Vm",
+                "memory",
+                "2GiB",
+                "",
+                "native_kvm: {}",
+                "native_kvm: {}, vm: {SIZE}",
+            ),
+            (
+                "Vm",
+                "disk",
+                "16GiB",
+                "",
+                "native_kvm: {}",
+                "native_kvm: {}, vm: {SIZE}",
+            ),
+            (
+                "Vm",
+                "overhead",
+                "512MiB",
+                "",
+                "native_kvm: {}",
+                "native_kvm: {}, vm: {SIZE}",
+            ),
+            ("Capacity", "memory", "", "\ncapacity: {SIZE}\n", "", ""),
+            ("Capacity", "disk", "", "\ncapacity: {SIZE}\n", "", ""),
+            (
+                "NativeKvm",
+                "input",
+                "4GiB",
+                "",
+                "native_kvm: {}",
+                "native_kvm: {SIZE}",
+            ),
+            (
+                "NativeKvm",
+                "output",
+                "2GiB",
+                "",
+                "native_kvm: {}",
+                "native_kvm: {SIZE}",
+            ),
+            (
+                "NativeKvm",
+                "filesystem",
+                "1GiB",
+                "",
+                "native_kvm: {}",
+                "native_kvm: {SIZE}",
+            ),
+            (
+                "NativeKvm",
+                "guest_reserved",
+                "512MiB",
+                "",
+                "native_kvm: {}",
+                "native_kvm: {SIZE}",
+            ),
+            (
+                "Build",
+                "logsizelimit",
+                "500000000B",
+                "",
+                "build: {",
+                "build: {SIZE, ",
+            ),
+            ("Cache", "size", "20GiB", "", "cache: {", "cache: {SIZE, "),
+            (
+                "Kubernetes",
+                "disk_overhead",
+                "4GiB",
+                kube,
+                "  node_selector:",
+                "  SIZE\n  node_selector:",
+            ),
+            (
+                "Settings",
+                "disk_reserve",
+                "8GiB",
+                yocto,
+                "  workspace_dir:",
+                "  SIZE\n  workspace_dir:",
+            ),
+        ];
+        for (section, key, default, extra, from, to) in cases {
+            let yaml = format!("{YAML}{extra}");
+            let config_with = |setting: &str| {
+                if from.is_empty() {
+                    yaml.replace("SIZE", setting)
+                } else {
+                    yaml.replace(from, &to.replace("SIZE", setting))
+                }
+            };
+            let property = &defs[section]["properties"][key];
+            assert!(
+                property["pattern"].is_string(),
+                "{section}.{key}: {property}"
+            );
+            let ty = &property["type"];
+            if section == "Capacity" {
+                assert_eq!(*ty, serde_json::json!(["string", "null"]));
+            } else {
+                assert_eq!(ty, "string");
+                assert_eq!(property["default"], default, "{section}.{key}");
+                WorkerConfig::parse(&config_with(&format!("{key}: {default}")))?;
+            }
+            for size in ["16G", "16Gi", "16GiB", "512M", "512Mi", "500MiB"] {
+                WorkerConfig::parse(&config_with(&format!("{key}: {size}")))?;
+            }
+            assert!(
+                WorkerConfig::parse(&config_with(&format!("{key}: 512"))).is_err(),
+                "{section}.{key}"
+            );
+
+            let old_unit = match section {
+                "NativeKvm" | "Kubernetes" => "mib",
+                "Settings" => "bytes",
+                _ => continue,
+            };
+            let old_key = format!("{key}_{old_unit}");
+            assert!(defs[section]["properties"].get(&old_key).is_none());
+            assert!(WorkerConfig::parse(&config_with(&format!("{old_key}: 512MiB"))).is_err());
+        }
         Ok(())
     }
 
@@ -1092,10 +1459,7 @@ yocto:
 
         // Invalid budgets and disk pressure settings are rejected.
         for bad in [
-            "input_mib: 0",
-            "output_mib: 0",
-            "filesystem_mib: 1",
-            "guest_reserved_mib: 0",
+            "filesystem: 1MiB",
             "max_output_files: 0",
             "max_output_files: 4294967295",
             "root_overcommit_ratio: 0",
@@ -1118,17 +1482,17 @@ yocto:
         let base_yaml = YAML.replace(
             "native_kvm: {}",
             &format!(
-                "logsizelimit: {exact_log}, native_kvm: {{\
+                "logsizelimit: {exact_log}B, native_kvm: {{\
                  root_overcommit_ratio: 4, disk_low_percent: 98, disk_high_percent: 99, \
-                 filesystem_mib: {fs_mib}, max_output_files: {max_files}}}"
+                 filesystem: {fs_mib}MiB, max_output_files: {max_files}}}"
             ),
         );
         prepare(&base_yaml)?.validate()?;
 
         // One byte more log leaves 1 MiB - 1 B, which must fail.
         let over_yaml = base_yaml.replace(
-            &format!("logsizelimit: {exact_log}"),
-            &format!("logsizelimit: {}", exact_log + 1),
+            &format!("logsizelimit: {exact_log}B"),
+            &format!("logsizelimit: {}B", exact_log + 1),
         );
         assert!(
             prepare(&over_yaml)?

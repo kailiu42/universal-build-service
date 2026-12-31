@@ -382,8 +382,8 @@ worker:
     # the generated memory limit also reserves 1 GiB for the worker.
     # capacity:
     #   cpu_millis: 4000
-    #   memory: 8192  # MiB
-    #   disk: 65536   # MiB
+    #   memory: "8GiB"
+    #   disk: "64GiB"
     worker:
       pool: default
     gateway:
@@ -429,8 +429,9 @@ podWorker:
       trusted_origins: []
     build:
       vm_type: kube
-    # All three dimensions are required when enabled: CPU in millicores,
-    # memory and disk in MiB, including scratch volumes and ephemeral storage.
+    # All three dimensions are required when enabled: CPU in millicores and
+    # memory and disk as binary size strings aligned to MiB. Budget scratch
+    # volumes and ephemeral storage in disk.
     capacity: {}
     kubernetes:
       namespace: ""
@@ -440,7 +441,7 @@ podWorker:
       storage_ip: ""
       storage_hostname: ""
       node_selector: {}
-      disk_overhead_mib: 4096
+      disk_overhead: "4GiB"
       # Required when enabled; use a certified profile (see docs/k3s-pod-worker.md).
       native: null
 planner:

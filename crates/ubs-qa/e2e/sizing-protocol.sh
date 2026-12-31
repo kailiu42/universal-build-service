@@ -175,7 +175,6 @@ deploy_worker() {
         --set-string worker.image.pullPolicy=Never \
         --set-string worker.config.worker.pool=qa-sizing-protocol \
         --set worker.config.worker.slots=1 --set "worker.config.worker.jobs=$jobs" \
-        --set worker.config.cache.size=268435456 \
         "$@"
     kubectl -n ubs-workers rollout status daemonset/ubs-worker --timeout=300s
 }
@@ -205,7 +204,9 @@ SCRIPT
     )
     require_workspace_size "$node:$workspace" "$stats" >"$report/old-worker-workspace.txt"
     "$kind_script" load-image "ubs-worker:$tag"
+    # The pinned worker predates unit-suffixed sizes.
     deploy_worker "$legacy/ubs-kind.sh" "$tag" 1 \
+        --set worker.config.cache.size=268435456 \
         --set-string "worker.workspace.hostPath=$workspace"
     stats=$(kubectl -n ubs-workers exec ds/ubs-worker -c worker -- \
         stat -f -c '%T %S %b' -- /var/lib/ubs-worker/roots)
@@ -217,12 +218,13 @@ SCRIPT
 restore_worker() {
     owned_cluster
     deploy_worker "$kind_script" smoke 1 \
+        --set-string worker.config.cache.size=256MiB \
         --set worker.config.capacity.cpu_millis=2000 \
-        --set worker.config.capacity.memory=2048 \
-        --set worker.config.capacity.disk=9216 \
-        --set worker.config.build.vm.memory=768 \
-        --set worker.config.build.vm.disk=640 \
-        --set worker.config.build.logsizelimit=16777216
+        --set-string worker.config.capacity.memory=2GiB \
+        --set-string worker.config.capacity.disk=9GiB \
+        --set-string worker.config.build.vm.memory=768MiB \
+        --set-string worker.config.build.vm.disk=640MiB \
+        --set-string worker.config.build.logsizelimit=16MiB
     record_pod ubs-workers worker ubs-worker:smoke "$report/restored-worker.json"
     "$engine" exec -i "$node" sh -se -- "$workspace" <<'SCRIPT'
 mountpoint -q -- "$1"
@@ -267,10 +269,14 @@ old_dispatcher() (
         --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443"
     kubectl -n ubs rollout status statefulset --timeout=300s
     kubectl -n ubs rollout status deployment --timeout=300s
-    deploy_worker "$legacy/ubs-kind.sh" smoke 2 \
+    # Keep the control plane pinned, but use the chart matching the current
+    # worker; the pinned chart emits legacy Worker settings.
+    deploy_worker "$kind_script" smoke 2 \
+        --set-string worker.config.cache.size=256MiB \
         --set-string worker.config.build.vm_type=kvm \
-        --set worker.config.build.native_kvm.input_mib=4096 \
-        --set worker.config.build.vm.disk=512 --set worker.config.build.vm.memory=1024
+        --set-string worker.config.build.native_kvm.input=4GiB \
+        --set-string worker.config.build.vm.disk=512MiB \
+        --set-string worker.config.build.vm.memory=1GiB
     record_pod ubs api "ubs-api:$tag" "$report/old-dispatcher-api.json"
     record_pod ubs dispatcher "ubs-backend:$tag" "$report/old-dispatcher-dispatcher.json"
     record_pod ubs scheduler "ubs-backend:$tag" "$report/old-dispatcher-scheduler.json"

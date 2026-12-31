@@ -64,7 +64,7 @@
     : quantity(c.resources.requests['cpu']).compareTo(quantity({{ printf "%dm" (int64 $native.cpu_request_millis) | mustToJson }})) == 0 &&
       quantity(c.resources.limits['cpu']).compareTo(quantity({{ printf "%dm" (int64 $native.cpu_limit_millis) | mustToJson }})) == 0 &&
       quantity(c.resources.limits['memory']).compareTo(quantity({{ printf "%d" (int64 $native.memory_bytes) | mustToJson }})) == 0 &&
-      quantity(c.resources.limits['ephemeral-storage']).compareTo(quantity({{ printf "%dMi" (int64 $kube.disk_overhead_mib) | mustToJson }})) == 0) &&
+      quantity(c.resources.limits['ephemeral-storage']).compareTo(quantity({{ printf "%sMi" .diskOverheadMiB | mustToJson }})) == 0) &&
   {{ if .build -}}
   size(c.volumeMounts) == 3 &&
   {{ include "ubs.podWorker.mount" (dict "index" 0 "name" "work" "path" "/work" "readOnly" false) }} &&

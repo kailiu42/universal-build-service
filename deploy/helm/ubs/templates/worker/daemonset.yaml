@@ -16,7 +16,8 @@
     {{- if hasKey $limits "memory" }}
       {{- fail "worker.config.capacity.memory conflicts with worker.resources.limits.memory" }}
     {{- end }}
-    {{- $_ := set $limits "memory" (printf "%dMi" (add $capacity.memory 1024)) }}
+    {{- $memory := include "ubs.worker.size" (dict "value" $capacity.memory "path" "worker.config.capacity.memory" "maxMiB" "8796093021183") }}
+    {{- $_ := set $limits "memory" (printf "%dMi" (add $memory 1024)) }}
   {{- end }}
   {{- $_ := set $resources "limits" $limits }}
 {{- end }}

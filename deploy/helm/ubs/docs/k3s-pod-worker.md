@@ -108,8 +108,8 @@ podWorker:
       trusted_origins: [https://storage-build.example.net]
     capacity:
       cpu_millis: 4000
-      memory: 8192
-      disk: 65536
+      memory: "8GiB"
+      disk: "64GiB"
     kubernetes:
       namespace: ubs-scratch-builds
       owner: k3s-pilot-controller
@@ -118,7 +118,7 @@ podWorker:
       storage_hostname: storage-build.example.net
       node_selector:
         ubs.io.node-restriction.kubernetes.io/build: userns
-      disk_overhead_mib: 4096
+      disk_overhead: "4GiB"
       # Fill native with the exact certified settings listed below.
 ```
 
@@ -133,10 +133,11 @@ Keep the owner and its claim unchanged through restarts and upgrades.
 A `ReadWriteOnce` claim holds controller state and cache, not Job volumes. For recovery across
 loss of the controller node, use a StorageClass that can reattach its
 volume on another eligible node; K3s `local-path` cannot do that.
-All three capacity fields are required. Memory and disk are in MiB, CPU
-in millicores. Budget scratch and runtime overhead for each concurrent
-build, including Kata VM overhead. Budget `podWorker.resources` separately
-for the controller.
+All three capacity fields are required. Memory and disk are quoted binary
+size strings and must be exact multiples of MiB. CPU stays an integer in
+millicores. Budget scratch and runtime overhead for each concurrent build,
+including Kata VM overhead. Budget `podWorker.resources` separately for the
+controller.
 
 When restricting release egress with `networkPolicy.egress.enabled`,
 set `networkPolicy.allow.podWorker.egress` to the DNS, Kubernetes API,
@@ -164,9 +165,12 @@ native pool; do not reuse its build namespace. Set
 | `preflight_bytes` | Certified allocatable ext4 capacity of each of D, I and A during startup preflight. |
 | `geometry` | Map keyed by quoted decimal allocatable bytes. Include I, A, preflight and every admissible D (the grant's charged disk). Each entry pins measured `length` (bytes), `free_blocks` (4 KiB blocks), `inodes` and `journal_blocks` (4 KiB blocks). |
 
-For every native build phase, `disk_overhead_mib` configures **E**, the
+For every native build phase, `disk_overhead` configures **E**, the
 Kubernetes ephemeral-storage request and limit; it is not D, I or A.
-`capacity.disk` must account for the measured full lengths of D, I and A
+Use a quoted binary size string aligned to MiB. Replace the old
+`disk_overhead_mib` key, for example `4096` MiB becomes `disk_overhead: "4GiB"`.
+`capacity.disk` must exceed `disk_overhead` and account for the measured
+full lengths of D, I and A
 plus E for each concurrent job. This is a conservative budget assigned to
 the controller, not the node's live free-space measurement. Budget dedicated
 capacity or partition it conservatively by owner. The broker remains authoritative

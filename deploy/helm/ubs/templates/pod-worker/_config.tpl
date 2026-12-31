@@ -25,15 +25,20 @@
           (and (eq $native.runtime "ubs-scratch-kata") $kube.apparmor_profile) -}}
   {{- fail "podWorker native userns requires the shipped AppArmor profile; native Kata must omit it" -}}
 {{- end -}}
+{{- include "ubs.worker.checkSizes" (dict "config" $config "path" "podWorker.config") -}}
+{{- $memoryMiB := include "ubs.worker.size" (dict "value" $config.capacity.memory "path" "podWorker.config.capacity.memory" "maxMiB" "17592186044415") | int64 -}}
+{{- $diskMiB := include "ubs.worker.size" (dict "value" $config.capacity.disk "path" "podWorker.config.capacity.disk" "maxMiB" "17592186044415") | int64 -}}
+{{- $diskOverheadMiB := include "ubs.podWorker.diskOverheadMiB" $kube.disk_overhead | int64 -}}
+{{- $nativeMemoryMiB := add 1 (div (sub $native.memory_bytes 1) 1048576) -}}
 {{- if or (gt (int64 $native.cpu_request_millis) (int64 $native.cpu_limit_millis))
           (gt (int64 $native.cpu_limit_millis) (int64 $config.capacity.cpu_millis))
-          (gt (int64 $native.memory_bytes) (mul (int64 $config.capacity.memory) 1048576)) -}}
+          (gt $nativeMemoryMiB $memoryMiB) -}}
   {{- fail "podWorker native certified CPU and memory must fit the controller's capacity" -}}
 {{- end -}}
 {{- $_ := set $native "ca" "/etc/ubs/secrets/scratch/ca.crt" -}}
 {{- $_ := set $native "identity" "/etc/ubs/secrets/scratch/identity.pem" -}}
-{{- if ge (int64 $kube.disk_overhead_mib) (int64 $config.capacity.disk) -}}
-  {{- fail "podWorker.config.capacity.disk must exceed kubernetes.disk_overhead_mib" -}}
+{{- if ge $diskOverheadMiB $diskMiB -}}
+  {{- fail "podWorker.config.capacity.disk must exceed kubernetes.disk_overhead" -}}
 {{- end -}}
 {{- if not (regexMatch `^[a-z0-9][a-z0-9.-]*[.:][a-z0-9][a-z0-9.:-]*$` (first (splitList "/" .root.Values.global.image.registry))) -}}
   {{- fail "podWorker requires global.image.registry to include a fully qualified registry" -}}
@@ -65,4 +70,8 @@
     "key_file" "/etc/ubs/secrets/gateway/tls.key")) -}}
 {{- end -}}
 {{- mustMergeOverwrite $config $mounts | toYaml -}}
+{{- end -}}
+
+{{- define "ubs.podWorker.diskOverheadMiB" -}}
+{{- include "ubs.worker.size" (dict "value" . "path" "podWorker.config.kubernetes.disk_overhead" "maxMiB" "8796093021183") -}}
 {{- end -}}

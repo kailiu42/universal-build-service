@@ -31,6 +31,12 @@ def check(rendered, native_runtime):
     assert container["image"] == kube["image"] and "@sha256:" in kube["image"]
     assert config["build"]["vm_type"] == "kube" and config["worker"]["id"] == kube["owner"]
     assert kube["namespace"] == sandbox and "runtime_class" not in kube
+    kata = native_runtime == "ubs-scratch-kata"
+    assert config["capacity"] == {
+        "cpu_millis": 4000, "memory": "1073741824B" if kata else "8GiB", "disk": "64GiB",
+    }
+    assert kube["disk_overhead"] == ("4194304KiB" if kata else "4GiB")
+    assert "disk_overhead_mib" not in kube
     assert kube.get("apparmor_profile") == (
         None if native_runtime == "ubs-scratch-kata" else "ubs-pod-build"
     )
@@ -44,6 +50,7 @@ def check(rendered, native_runtime):
     assert volumes["oidc"]["secret"]["defaultMode"] == 0o600
     native = kube["native"]
     assert native["runtime"] == native_runtime
+    assert native["memory_bytes"] == native["input_bytes"] == native["output_bytes"] == native["preflight_bytes"] == 1073741824
     assert native["ca"] == "/etc/ubs/secrets/scratch/ca.crt"
     assert native["identity"] == "/etc/ubs/secrets/scratch/identity.pem"
     assert native["geometry"]["1073741824"]["length"] == 1140850688
@@ -119,6 +126,7 @@ def check(rendered, native_runtime):
             assert f'runtimeClassName == "{native_runtime}"' in affinity_rule
             build = next(expression for expression in validations if "variables.build].all" in expression)
             assert "(variables.preflight ? 'preflight' : 'build')" in build
+            assert sum('quantity("4096Mi")' in expression for expression in validations) == 3
             assert ".items" not in build and 'm.name == "ticket"' not in build
             assert 'm.mountPath == "/work"' in build and 'm.mountPath == "/output"' in build
             assert ("variables.preflight ?" in build.split("size(c.volumeMounts)", 1)[1]) == (

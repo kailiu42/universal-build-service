@@ -17,6 +17,58 @@ fronting storage must support **8 MiB PATCH request bodies** and
 **long-running GET requests**. The WorkerGateway needs long-lived gRPC
 streams over HTTP/2.
 
+## Size settings and migration
+
+Worker YAML sizes are strings with a positive decimal integer followed
+immediately by a case-sensitive unit: `B`, `K`/`Ki`/`KiB`, `M`/`Mi`/`MiB`,
+`G`/`Gi`/`GiB`, or `T`/`Ti`/`TiB`. Every step multiplies by 1024, so `2G`,
+`2Gi`, and `2GiB` mean the same size. For these settings, naked numbers
+(even quoted), zero, signs, fractions, whitespace, and units such as `MB`
+or `GB` are invalid.
+
+Migrate explicit settings as follows. Defaults are unchanged; keep omitted
+settings omitted unless you intend to override them.
+
+| Setting | Before | After | What it controls |
+| --- | --- | --- | --- |
+| `capacity` | `memory: 8192` | `memory: 8GiB` | Total worker build memory budget |
+| `capacity` | `disk: 65536` | `disk: 64GiB` | Total worker build disk budget |
+| `build.vm` | `memory: 2048` | `memory: 2GiB` | Static guest RAM |
+| `build.vm` | `disk: 16384` | `disk: 16GiB` | Static guest disk size |
+| `build.vm` | `overhead: 512` | `overhead: 512MiB` | Host memory reserved per KVM build |
+| `build.native_kvm` | `input_mib: 4096` | `input: 4GiB` | Staging, input disk, and temporary boot files |
+| `build.native_kvm` | `output_mib: 2048` | `output: 2GiB` | Limit for returned package files |
+| `build.native_kvm` | `filesystem_mib: 1024` | `filesystem: 1GiB` | Log, staging metadata, and filesystem allowance |
+| `build.native_kvm` | `guest_reserved_mib: 512` | `guest_reserved: 512MiB` | Guest system RAM in addition to VM overhead |
+| `kubernetes` | `disk_overhead_mib: 512` | `disk_overhead: 512MiB` | Per-build ephemeral storage overhead, separate from the build disk |
+| `yocto` | `disk_reserve_bytes: 8589934592` | `disk_reserve: 8GiB` | Free disk space to leave for Yocto |
+| `cache` | `size: 10737418240` | `size: 10GiB` | Shared binary cache limit |
+| `build` | `logsizelimit: 500000000` | `logsizelimit: 500000000B` | Maximum build log size |
+
+The old keys are rejected, so replace them rather than adding the new keys
+alongside them. Only `yocto.disk_reserve`, `cache.size`, and
+`build.logsizelimit` accept any positive byte count. All the other sizes in
+the table must be exact multiples of `1MiB`: `1024KiB` works, but `1025KiB`
+does not, and nothing is rounded. Every size must fit in an unsigned
+64-bit byte count. `build.vm` and `build.native_kvm` sizes are additionally
+limited to 4,294,967,295 MiB each. Kubernetes disk overhead plus native Pod
+disk overhead must be below the signed 64-bit byte limit. Backend checks
+still apply, including the native KVM filesystem headroom requirement and
+capacity checks at startup. Counts, percentages, and other settings not
+listed in the table keep their existing syntax.
+
+Before restarting systemd, validate each updated file with the binary that
+will run it. Replace `/usr/bin/ubs-worker` with the path to the new binary
+if it has not been installed yet:
+
+```sh
+sudo /usr/bin/ubs-worker config validate --config /etc/ubs/worker.yaml
+```
+
+For a template unit, use `/etc/ubs/worker-<instance>.yaml` instead. Fix any
+errors before restarting. Validation is local and does not check gateway
+connectivity or guarantee that the host can satisfy the configured budget.
+
 ## Worker isolation
 
 Projects without an explicit isolation policy require a VM (`vm`).
@@ -82,6 +134,7 @@ to Podman.
 yocto:
   workspace_dir: /srv/ubs/yocto-work
   cache_dir: /srv/ubs/yocto-cache
+  disk_reserve: 8GiB
   trusted_origins: [https://source.example.net]
   cachestore_url: https://cache.example.net
   # cachestore_ca_file: /etc/ubs/ca/cache.crt
@@ -105,7 +158,7 @@ own trust roots.
 Create the cache and workspace directories with mode `0700` on the same local
 ext4 or XFS NVMe filesystem, separate from `build.root_dir`. Each attempt gets
 a private writable workspace; it cannot write the shared trees or download
-mirror. Reserve free space and inodes with `disk_reserve_bytes` and
+mirror. Reserve free space and inodes with `yocto.disk_reserve` and
 `min_free_inodes`. Podman disk limits are enforced by sampling, not hard
 filesystem quotas. Tune `capacity` for the local disk and memory budget;
 when the dispatcher omits a grant, each slot uses its share of that budget.
@@ -186,18 +239,18 @@ boot phase, and authority (for example, `project` versus `storage`).
   delegated cgroup v2 `cpu` and `memory` controllers (`Delegate=yes` with
   systemd). The device permissions must allow the unprivileged QEMU process,
   including when the worker itself runs as root.
-* Default native budgets are `input_mib: 4096`, `output_mib: 2048`,
-  `filesystem_mib: 1024`, `guest_reserved_mib: 512`, and
+* Default native budgets are `input: 4GiB`, `output: 2GiB`,
+  `filesystem: 1GiB`, `guest_reserved: 512MiB`, and
   `max_output_files: 4096`. The input budget covers both staging and the
   immutable object disk as well as temporary boot files. These defaults
   reserve `7168 MiB` of disk per concurrent slot
-  (`input_mib + output_mib + filesystem_mib`),
+  (`input + output + filesystem`),
   separate from recipe usable disk, and require at least `1 MiB` of
-  remaining `filesystem_mib` headroom after deducting `build.logsizelimit`,
+  remaining `filesystem` headroom after deducting `build.logsizelimit`,
   `4096 B` per output file, and `2 MiB` metadata. Tune budgets upward for
   extra-large packages (such as `kernel`) based on measured peak usage,
-  for example `input_mib: 8192`, `output_mib: 8192`, `filesystem_mib: 2048`,
-  and `guest_reserved_mib: 1024`.
+  for example `input: 8GiB`, `output: 8GiB`, `filesystem: 2GiB`,
+  and `guest_reserved: 1GiB`.
 
 ## Project signing certificate in KVM builds
 
@@ -240,17 +293,17 @@ RPMs byte for byte. Do not install signing credentials on workers.
 
 Size each slot for the larger round:
 
-* `input_mib` covers the staged inputs, immutable guest input disk, and
+* `input` covers the staged inputs, immutable guest input disk, and
   temporary boot files at their combined peak. Include the frozen boot
   RPMs and tools, build-root dependencies, configuration and sources.
   In the follow-up, also include every first-round RPM and both archives.
-* `output_mib` and `max_output_files` must cover all exported RPMs and,
-  in the first round, the BRP files. `filesystem_mib` provides separate
+* `output` and `max_output_files` must cover all exported RPMs and,
+  in the first round, the BRP files. `filesystem` provides separate
   space for logfile, staging metadata and filesystem overhead.
 * The job's disk grant must fit the installed root, build tree and
   outputs. Allow space for expanded payloads in the follow-up,
-  even when its input RPMs are small. Add `input_mib + output_mib +
-  filesystem_mib` to the disk grant for worker admission, and leave room
+  even when its input RPMs are small. Add `input + output + filesystem`
+  to the disk grant for worker admission, and leave room
   for the cache and host overhead. Add guest system memory, VM overhead,
   and project boot preparation memory to the recipe memory grant as
   described under [build capacity](#build-capacity-and-cgroup-delegation).
@@ -345,20 +398,16 @@ Ordinary `podman`, `chroot`, `lxc`, and `qemu` worker configurations no
 longer start. Move Debian, Arch, and Alpine repositories to a compatible
 native Pod pool without relaxing existing VM requirements.
 
-Validate each updated configuration with the new binary:
-
-```sh
-sudo /path/to/new/ubs-worker config validate --config /etc/ubs/worker.yaml
-```
-
-For an instance unit, pass its `/etc/ubs/worker-<instance>.yaml` instead.
-Restart and check `/readyz`. Do not downgrade the dispatcher while native
+Migrate [size settings](#size-settings-and-migration) and validate each
+updated configuration with the new binary before restarting. Check
+`/readyz` after restart. Do not downgrade the dispatcher while native
 workers can still reconnect.
 
 ## Build capacity and cgroup delegation
 
 The optional `capacity` block sets the worker's total build budget:
-`cpu_millis` (1000 per CPU), `memory` (MiB), and `disk` (MiB). Omit any
+`cpu_millis` (1000 per CPU), `memory`, and `disk`. Use whole-MiB sizes
+such as `8GiB` for memory and `64GiB` for disk. Omit any
 dimension to infer it at startup. Inference uses host CPU and memory,
 reserves at least 1 GiB or 5% of host memory (whichever is larger), and
 budgets disk from the space available after startup cleanup, minus 5% and
@@ -370,7 +419,7 @@ capacity that exceeds available resources.
 `worker.slots` remains the maximum number of concurrent builds, but builds
 with a resource grant must also fit the remaining budget. When sizing a
 KVM worker for full concurrency, add `build.vm.overhead` (default 512 MiB)
-to each guest's memory. Native KVM charges `build.native_kvm.guest_reserved_mib`
+to each guest's memory. Native KVM charges `build.native_kvm.guest_reserved`
 separately from QEMU overhead, and reserves additional memory
 for preparing the project kernel and initrd.
 For static builds, use `build.vm.memory` and `build.vm.disk` as the
@@ -380,7 +429,8 @@ and are admitted by slot count. Set `worker.capabilities` to the list of
 capabilities the worker should advertise to the dispatcher.
 
 Install the systemd unit with `Delegate=yes`, run `systemctl daemon-reload`,
-and restart the drained worker. Native KVM requires writable cgroup v2
+and validate the configuration before restarting the drained worker.
+Native KVM requires writable cgroup v2
 delegation for CPU and memory and worker protocol revision 3; it does not
 fall back to a less restrictive setup.
 
@@ -397,7 +447,7 @@ full.
 Let `B` be the worker's `capacity.disk` budget after accounting for host
 headroom and other startup reservations, `D` the per-build logical disk
 grant, `R` the root overcommit ratio, and `I`, `O`, and `F` the per-build
-`input_mib`, `output_mib`, and `filesystem_mib` reservations, all expressed
+`input`, `output`, and `filesystem` reservations, all expressed
 in the same units. Each full build must fit: `D + I + O + F ≤ B`.
 For 24 concurrent equal-sized native builds, also check
 `24 × (ceil(D/R) + I + O + F) ≤ B`; the worker rounds up in bytes.
@@ -424,7 +474,7 @@ pause and resume transitions. Start with a conservative ratio on a
 dedicated filesystem and monitor actual write peaks. Watermarks protect
 admission, not existing writers: a burst from running guests or other
 processes can still exhaust space. To roll back overcommit, drain the
-worker, set `root_overcommit_ratio: 1`, and restart. Root images remain
+worker, set `root_overcommit_ratio: 1`, validate, and restart. Root images remain
 sparse and watermark protection remains active.
 
 ## Single worker
@@ -454,6 +504,7 @@ the storage `client_identity_file` (certificate chain and private key in one
 PEM). Install private keys and the combined identity with mode `0600`.
 
 ```sh
+sudo /usr/bin/ubs-worker config validate --config /etc/ubs/worker.yaml
 sudo install -m 0644 deploy/worker/ubs-worker.service \
   /etc/systemd/system/ubs-worker.service
 sudo systemctl daemon-reload
@@ -511,11 +562,11 @@ build:
   vm_type: kvm
   native_kvm: {}
   vm:
-    memory: 2048
-    disk: 16384
+    memory: 2GiB
+    disk: 16GiB
 cache:
   dir: /var/cache/ubs-worker-staging
-  size: 10737418240
+  size: 10GiB
 telemetry:
   listen: 127.0.0.1:9464
 ```
@@ -543,11 +594,11 @@ build:
   vm_type: kvm
   native_kvm: {}
   vm:
-    memory: 2048
-    disk: 16384
+    memory: 2GiB
+    disk: 16GiB
 cache:
   dir: /var/cache/ubs-worker-prod
-  size: 10737418240
+  size: 10GiB
 telemetry:
   listen: 127.0.0.1:9465
 ```

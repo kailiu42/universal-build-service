@@ -1,7 +1,7 @@
 {{- if .Values.podWorker.enabled -}}
-{{- $ctx := dict "root" . "component" "podWorker" -}}
 {{- $kube := .Values.podWorker.config.kubernetes -}}
 {{- $native := $kube.native -}}
+{{- $ctx := dict "root" . "component" "podWorker" "diskOverheadMiB" (include "ubs.podWorker.diskOverheadMiB" $kube.disk_overhead) -}}
 {{- range $kind := list "job" "pod" "input" "ticket" "access" }}
 {{- $job := eq $kind "job" }}
 {{- $access := eq $kind "access" }}

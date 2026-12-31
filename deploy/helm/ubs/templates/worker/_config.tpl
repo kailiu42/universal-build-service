@@ -13,6 +13,11 @@
   {{- fail "worker.config.storage.trusted_origins must list the trusted HTTPS storage origins" -}}
 {{- end -}}
 
+{{- include "ubs.worker.checkSizes" (dict "config" $worker.config "path" "worker.config") -}}
+{{- $capacity := $worker.config.capacity | default dict -}}
+{{- if hasKey $capacity "disk" -}}
+  {{- $_ := include "ubs.worker.size" (dict "value" $capacity.disk "path" "worker.config.capacity.disk" "maxMiB" "17592186044415") -}}
+{{- end -}}
 {{- $config := deepCopy $worker.config -}}
 {{- $mounts := dict
     "oidc" (dict "client_secret_file" "/etc/ubs/secrets/oidc/client-secret")

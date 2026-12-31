@@ -689,18 +689,33 @@
               "required": ["vm_type", "native_kvm"],
               "properties": {
                 "vm_type": { "const": "kvm" },
-                "native_kvm": { "type": "object" },
+                "native_kvm": {
+                  "type": "object",
+                  "properties": {
+                    "input": { "$ref": "#/$defs/workerSize" },
+                    "output": { "$ref": "#/$defs/workerSize" },
+                    "filesystem": { "$ref": "#/$defs/workerSize" },
+                    "guest_reserved": { "$ref": "#/$defs/workerSize" },
+                    "input_mib": false,
+                    "output_mib": false,
+                    "filesystem_mib": false,
+                    "guest_reserved_mib": false
+                  }
+                },
                 "obs_build": false,
-                "vm": { "properties": { "swap": false, "filesystem": false } }
+                "vm": { "$ref": "#/$defs/workerVm" },
+                "logsizelimit": { "$ref": "#/$defs/workerSize" }
               }
             },
+            "cache": { "$ref": "#/$defs/workerCache" },
+            "yocto": { "$ref": "#/$defs/workerYocto" },
             "capacity": {
               "type": "object",
               "additionalProperties": false,
               "properties": {
                 "cpu_millis": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
-                "memory": { "type": "integer", "minimum": 1, "maximum": 8796093021183 },
-                "disk": { "type": "integer", "minimum": 1, "maximum": 17592186044415 }
+                "memory": { "$ref": "#/$defs/workerSize" },
+                "disk": { "$ref": "#/$defs/workerSize" }
               }
             }
           }
@@ -807,9 +822,12 @@
                 "vm_type": { "const": "kube" },
                 "obs_build": false,
                 "native_kvm": false,
-                "vm": { "properties": { "swap": false, "filesystem": false } }
+                "vm": { "$ref": "#/$defs/workerVm" },
+                "logsizelimit": { "$ref": "#/$defs/workerSize" }
               }
             },
+            "cache": { "$ref": "#/$defs/workerCache" },
+            "yocto": { "$ref": "#/$defs/workerYocto" },
             "rollout": false,
             "worker": { "not": { "required": ["threads"] } },
             "capacity": {
@@ -817,14 +835,14 @@
               "additionalProperties": false,
               "properties": {
                 "cpu_millis": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
-                "memory": { "type": "integer", "minimum": 1, "maximum": 8796093021183 },
-                "disk": { "type": "integer", "minimum": 1, "maximum": 8796093021183 }
+                "memory": { "$ref": "#/$defs/workerSize" },
+                "disk": { "$ref": "#/$defs/workerSize" }
               }
             },
             "kubernetes": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["namespace", "owner", "storage_ip", "storage_hostname", "node_selector", "disk_overhead_mib"],
+              "required": ["namespace", "owner", "storage_ip", "storage_hostname", "node_selector", "disk_overhead"],
               "properties": {
                 "namespace": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
                 "owner": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
@@ -832,7 +850,7 @@
                 "storage_ip": { "$ref": "#/$defs/optionalIpv4" },
                 "storage_hostname": { "$ref": "#/$defs/optionalReference" },
                 "node_selector": { "$ref": "#/$defs/stringMap" },
-                "disk_overhead_mib": { "type": "integer", "minimum": 1, "maximum": 8796093021183 },
+                "disk_overhead": { "$ref": "#/$defs/workerSize" },
                 "native": {
                   "type": ["object", "null"],
                   "additionalProperties": false,
@@ -1163,6 +1181,28 @@
     }
   },
   "$defs": {
+    "workerSize": { "type": "string", "pattern": "^0*[1-9][0-9]*(B|[KMGT](iB?)?)$" },
+    "workerVm": {
+      "type": "object",
+      "properties": {
+        "memory": { "$ref": "#/$defs/workerSize" },
+        "disk": { "$ref": "#/$defs/workerSize" },
+        "overhead": { "$ref": "#/$defs/workerSize" },
+        "swap": false,
+        "filesystem": false
+      }
+    },
+    "workerCache": {
+      "type": "object",
+      "properties": { "size": { "$ref": "#/$defs/workerSize" } }
+    },
+    "workerYocto": {
+      "type": ["object", "null"],
+      "properties": {
+        "disk_reserve": { "$ref": "#/$defs/workerSize" },
+        "disk_reserve_bytes": false
+      }
+    },
     "nativeScratchQuantity": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
     "runnerDuration": { "type": "string", "pattern": "^[1-9][0-9]{0,8}(ms|s|m|h|d)$" },
     "runnerCaBundle": { "type": "string", "pattern": "^\\s*(-----BEGIN CERTIFICATE-----\\r?\\n[A-Za-z0-9+/=\\r\\n]+-----END CERTIFICATE-----\\s*)+$" },
