@@ -328,6 +328,106 @@ async fn sharded_api(shard: &MockServer) -> Result<(SourceApi, NamedTempFile)> {
     Ok((api, token))
 }
 
+#[tokio::test]
+async fn build_reason_is_reserved_and_requires_target_download_permission() -> Result<()> {
+    let shard = MockServer::start().await;
+    let (api, _token) = sharded_api(&shard).await?;
+    for (uri, meta) in [
+        ("/source/Factory/hello/_meta", "<package/>"),
+        (
+            "/source/Hidden/_meta",
+            r#"<project>
+                <access><disable/></access>
+                <repository name="standard"><arch>x86_64</arch></repository>
+            </project>"#,
+        ),
+        ("/source/Hidden/hello/_meta", "<package/>"),
+    ] {
+        api.call(Method::PUT, uri, Some(ADMIN), meta)
+            .await
+            .assert_ok();
+    }
+    let producer = Producer::Package("hello".parse()?);
+    let artifact = binary("_reason", None, b"not a build reason", JOB)?;
+    for target in [TARGET, "Hidden/standard/x86_64"] {
+        index(
+            api.db(),
+            &target.parse()?,
+            &producer,
+            std::slice::from_ref(&artifact),
+            &[],
+        )
+        .await?;
+    }
+
+    for name in ["_reason", "%5Freason"] {
+        let response = api
+            .call(Method::GET, &format!("{PACKAGE}/{name}"), Some(BOB), "")
+            .await;
+        response.assert_backend_wire_xml(StatusCode::OK);
+        assert_eq!(response.text(), "<reason/>\n");
+    }
+
+    for (uri, summary) in [
+        (
+            "/build/Factory/missing/x86_64/hello/_reason",
+            "project 'Factory' has no repository 'missing'",
+        ),
+        (
+            "/build/Factory/standard/aarch64/hello/_reason",
+            "repository 'Factory/standard' has no architecture 'aarch64'",
+        ),
+    ] {
+        api.call(Method::GET, uri, Some(BOB), "")
+            .await
+            .assert_backend_error(StatusCode::NOT_FOUND, summary);
+    }
+    api.call(
+        Method::PUT,
+        "/source/Factory/_meta",
+        Some(ADMIN),
+        r#"<project>
+            <binarydownload><disable repository="standard" arch="x86_64"/></binarydownload>
+            <repository name="standard"><arch>x86_64</arch></repository>
+            <repository name="updates"><arch>x86_64</arch></repository>
+        </project>"#,
+    )
+    .await
+    .assert_ok();
+    api.call(Method::GET, &format!("{PACKAGE}/_reason"), Some(BOB), "")
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "download_binary_no_permission");
+    api.call(
+        Method::GET,
+        "/build/Factory/updates/x86_64/hello/_reason",
+        Some(BOB),
+        "",
+    )
+    .await
+    .assert_backend_wire_xml(StatusCode::OK);
+    for (uri, code) in [
+        (
+            "/build/Factory/standard/x86_64/missing/_reason",
+            "unknown_package",
+        ),
+        (
+            "/build/Hidden/standard/x86_64/hello/_reason",
+            "unknown_project",
+        ),
+    ] {
+        api.call(Method::GET, uri, Some(BOB), "")
+            .await
+            .assert_error(StatusCode::NOT_FOUND, code);
+    }
+    let calls = shard
+        .received_requests()
+        .await
+        .context("recorded repository shard requests")?;
+    assert!(calls.is_empty(), "_reason must not reach the shard");
+    api.close().await;
+    Ok(())
+}
+
 fn binary(
     filename: &str,
     header_name: Option<&str>,

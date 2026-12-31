@@ -102,6 +102,7 @@ fn is_artifact(name: &FileName) -> bool {
             | "_history"
             | "_jobhistory"
             | "_log"
+            | "_reason"
             | "_repository"
             | "_result"
             | "_statistics"

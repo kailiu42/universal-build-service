@@ -6,6 +6,7 @@ mod history;
 mod listing;
 mod log;
 pub(crate) mod query;
+mod reason;
 pub(crate) mod repository;
 mod results;
 
@@ -58,6 +59,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/build/{project}/{repository}/{arch}/{package}/_history",
             get(history::package),
+        )
+        .route(
+            "/build/{project}/{repository}/{arch}/{package}/_reason",
+            get(reason::get),
         )
         .route(BUILDINFO, get(buildinfo::get))
         .route(FILE, get(binaries::download).delete(repository::delete))

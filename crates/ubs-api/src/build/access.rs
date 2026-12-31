@@ -162,6 +162,7 @@ fn yocto_control_file(path: &str) -> bool {
             | "_history"
             | "_jobhistory"
             | "_log"
+            | "_reason"
             | "_repository"
             | "_result"
             | "_statistics"

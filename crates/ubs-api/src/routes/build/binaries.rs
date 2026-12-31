@@ -568,6 +568,12 @@ pub(super) async fn download(
         .await;
     }
     let file = BuildFile::parse(path)?;
+    if file.file.as_str() == "_reason"
+        && let Some(package) = &file.package
+    {
+        // The static route does not match percent-encoded filenames.
+        return super::reason::response(&state, &subject, &file.target, package).await;
+    }
     if let Some(package) = &file.package
         && let Some(files) = yocto_package_files(&state, &principal, &file.target, package)
             .await
