@@ -122,8 +122,8 @@ pub struct MetaRequest<'a> {
 pub enum Comparison {
     /// No previous build metadata exists.
     Missing,
-    /// The source checksum changed.
-    SourceChanged,
+    /// The source checksum changed from the one in the compared metadata.
+    SourceChanged { oldsource: SrcMd5 },
     /// The last attempt produced fake metadata after a setup failure.
     Fake { updated_at: i64 },
     /// The metadata matched under the target's rebuild mode.
@@ -141,7 +141,7 @@ impl Comparison {
     pub fn as_core(&self) -> MetaComparison<'_> {
         match self {
             Self::Missing => MetaComparison::Missing,
-            Self::SourceChanged => MetaComparison::SourceChanged,
+            Self::SourceChanged { .. } => MetaComparison::SourceChanged,
             Self::Fake { updated_at } => MetaComparison::Fake {
                 updated_at: *updated_at,
             },
@@ -344,7 +344,9 @@ impl Metadata {
                 (None, Comparison::Missing)
             } else if let Some(last) = candidate.and_then(|view| candidate_last(view, package)) {
                 let comparison = if &last.srcmd5 != request.source {
-                    Comparison::SourceChanged
+                    Comparison::SourceChanged {
+                        oldsource: last.srcmd5.clone(),
+                    }
                 } else if last.is_fake {
                     // A private attempt without real metadata cannot certify convergence.
                     Comparison::Missing
@@ -372,7 +374,7 @@ impl Metadata {
                 comparison == Comparison::Unchanged && mode != RebuildMode::Local;
             let generate = request.force_generate
                 || match comparison {
-                    Comparison::Missing | Comparison::SourceChanged => true,
+                    Comparison::Missing | Comparison::SourceChanged { .. } => true,
                     Comparison::Fake { updated_at } => {
                         retry_due(batch.now.unix_timestamp(), updated_at)
                     }
@@ -739,7 +741,9 @@ fn classify(
 ) -> Comparison {
     match previous {
         None => Comparison::Missing,
-        Some(previous) if &previous.srcmd5 != source => Comparison::SourceChanged,
+        Some(previous) if &previous.srcmd5 != source => Comparison::SourceChanged {
+            oldsource: previous.srcmd5.clone(),
+        },
         // OBS meta only describes source/dependency checksums. Identical text does
         // not prove a result exists for the current format, even in local mode.
         Some(_) if imported_binary != Some(format.binary()) => Comparison::Missing,

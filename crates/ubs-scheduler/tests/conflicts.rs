@@ -6,7 +6,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use common::{ARCH, Fixture, HDR, binary};
+use common::{ARCH, Fixture, HDR, NEW_SOURCE, OLD_SOURCE, binary};
 use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
 use ubs_buildrecipe::prjconf::RepositoryFormat;
@@ -19,18 +19,24 @@ use ubs_db::{
             BuildJobRepository, BuildJobSelector, JobLease, MatchCursor, PgBuildJobQueue,
             PgBuildJobs,
         },
-        meta::{BuildMetaRepository, PgBuildMeta},
         prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate},
+        reasons::{BuildReason, current_build_reason},
     },
     leader::LeaderElector,
-    source::prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository},
+    source::{
+        packages::{PackageRepository, PgPackages},
+        prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository},
+    },
     testing::expire_build_job_lease,
 };
 use ubs_model::{
     types::{Arch, BuildOutcome, JobId, MultibuildName, PackageCode, RepoStateCode},
     xml::{self, BuildInfo},
 };
-use ubs_scheduler::conflict::{CheckConflict, ConflictCause};
+use ubs_scheduler::{
+    conflict::{CheckConflict, ConflictCause},
+    core::rebuild::RebuildReason,
+};
 use ubs_solv::{DistType, Pool};
 
 const CHANGED_HDR: &str = "fedcba9876543210fedcba9876543210";
@@ -115,11 +121,35 @@ fn diagnostic_input(state: &PrpaStateUpdate, package: &str) -> Result<DecisionIn
 #[tokio::test]
 async fn a_superseded_snapshot_rolls_back_enqueued_jobs_and_is_retried() -> Result<()> {
     let mut f = Fixture::start("first_build").await?;
-    let project = "Starter";
+    let project = STARTER;
     let target = f.target(project).target.clone();
+    assert_eq!(f.check(project).await?.created, 1);
+    f.import(f.claim(project, APP).await?, BuildOutcome::Succeeded)
+        .await?;
+    f.change_source(project, APP).await?;
     let mut winner = f.check(project).await?.state;
-    let input = diagnostic_input(&winner, "app")?;
-    f.change_source(project, "app").await?;
+    let winner_reason = assert_scheduled_reason(
+        &f,
+        project,
+        APP,
+        RebuildReason::SourceChange,
+        Some(OLD_SOURCE),
+    )
+    .await?;
+    f.import(f.claim(project, APP).await?, BuildOutcome::Succeeded)
+        .await?;
+    let input = diagnostic_input(&winner, APP)?;
+    f.replace_source(
+        project,
+        APP,
+        3,
+        CHANGED_HDR,
+        &[(
+            "app.spec",
+            include_str!("scenarios/first_build/specs/app.spec"),
+        )],
+    )
+    .await?;
     winner.details = Some("another writer won".to_owned());
     f.race_snapshot(project, winner.clone());
 
@@ -136,8 +166,13 @@ async fn a_superseded_snapshot_rolls_back_enqueued_jobs_and_is_retried() -> Resu
     );
     assert_eq!(
         f.job_count(project).await?,
-        1,
+        2,
         "rolled back the replacement job"
+    );
+    assert_eq!(
+        current_reason(&f, project, APP).await?,
+        Some(winner_reason),
+        "a superseded check must preserve the winning snapshot's enqueue reason"
     );
     let mut conn = f.pool().acquire().await?;
     assert_eq!(
@@ -148,7 +183,7 @@ async fn a_superseded_snapshot_rolls_back_enqueued_jobs_and_is_retried() -> Resu
             .content,
         winner,
     );
-    let package = "app".parse()?;
+    let package = APP.parse()?;
     assert!(
         read_decision(&mut conn, &target, &package, &input)
             .await?
@@ -157,15 +192,24 @@ async fn a_superseded_snapshot_rolls_back_enqueued_jobs_and_is_retried() -> Resu
 
     let checked = f.check(project).await?;
     assert_eq!(checked.created, 1);
-    let next = diagnostic_input(&checked.state, "app")?;
+    let retry_reason = assert_scheduled_reason(
+        &f,
+        project,
+        APP,
+        RebuildReason::SourceChange,
+        Some(NEW_SOURCE),
+    )
+    .await?;
+    let next = diagnostic_input(&checked.state, APP)?;
     assert_ne!(next.version, input.version, "source inputs changed");
-    let lease = f.claim(project, "app").await?;
+    let lease = f.claim(project, APP).await?;
     let checked = f.check(project).await?;
     assert_eq!(
-        diagnostic_input(&checked.state, "app")?,
+        diagnostic_input(&checked.state, APP)?,
         next,
         "dispatch is not a solve input"
     );
+    assert_eq!(current_reason(&f, project, APP).await?, Some(retry_reason));
     let evidence = read_decision(&mut conn, &target, &package, &next)
         .await?
         .context("clean evidence")?;
@@ -180,6 +224,8 @@ async fn claim_wins_scheduled_refresh_and_requeued_job_is_refreshed() -> Result<
     let mut f = Fixture::start("first_build").await?;
     let checkpoint = f.check(STARTER).await?.state;
     let old = scheduled_app_id(&f).await?;
+    let prior_reason =
+        assert_scheduled_reason(&f, STARTER, APP, RebuildReason::NewBuild, None).await?;
     change_preinstall(&f).await?;
 
     let pool = f.pool().clone();
@@ -237,6 +283,11 @@ async fn claim_wins_scheduled_refresh_and_requeued_job_is_refreshed() -> Result<
         ("dispatched".into(), None, false)
     );
     assert_eq!(f.job_count(STARTER).await?, 1);
+    assert_eq!(
+        current_reason(&f, STARTER, APP).await?.as_ref(),
+        Some(&prior_reason),
+        "the rolled-back cancellation must not change the prior reason"
+    );
     let mut conn = pool.acquire().await?;
     assert_eq!(
         PgPrpaState
@@ -257,6 +308,19 @@ async fn claim_wins_scheduled_refresh_and_requeued_job_is_refreshed() -> Result<
         ("building".into(), None, false)
     );
 
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.release(&mut tx, lease).await?;
+    tx.commit().await?;
+    assert_eq!(scheduled_app_id(&f).await?, old);
+    assert_eq!(
+        current_reason(&f, STARTER, APP).await?.as_ref(),
+        Some(&prior_reason),
+        "releasing an attempt does not enqueue a new job"
+    );
+    let lease = f.claim(STARTER, APP).await?;
+    assert_eq!(lease.job.id, old);
+    assert_eq!(f.check(STARTER).await?.created, 0);
+
     assert!(expire_build_job_lease(&pool, old).await?);
     let reaper = LeaderElector::new(f.db.db())
         .acquire(ReaperEpoch::ELECTION_NAME, "refresh-race")
@@ -273,11 +337,17 @@ async fn claim_wins_scheduled_refresh_and_requeued_job_is_refreshed() -> Result<
     assert_eq!(recovered.len(), 1);
     drop(reaper);
     assert_eq!(scheduled_app_id(&f).await?, old);
+    assert_eq!(
+        current_reason(&f, STARTER, APP).await?,
+        Some(prior_reason),
+        "reaping an attempt does not enqueue a new job"
+    );
 
     assert_eq!(f.check(STARTER).await?.created, 1);
     let replacement = scheduled_app_id(&f).await?;
     assert_ne!(replacement, old);
     assert_eq!(f.job_count(STARTER).await?, 2);
+    assert_scheduled_reason(&f, STARTER, APP, RebuildReason::NewBuild, None).await?;
     assert!(claim_job(&queue, &arch, old).await?.is_none());
     assert_eq!(f.claim(STARTER, APP).await?.job.id, replacement);
     f.close().await;
@@ -509,19 +579,24 @@ projects:
 async fn repeated_imports_during_checks_never_block_job_creation() -> Result<()> {
     let mut f = Fixture::start("busy").await?;
     let consumer: MultibuildName = CONSUMER.parse()?;
-    let work: MultibuildName = WORK.parse()?;
     assert_eq!(f.check(BUSY).await?.created, PROVIDERS.len() + 1);
     f.import(f.claim(BUSY, WORK).await?, BuildOutcome::Succeeded)
         .await?;
 
-    for provider in PROVIDERS {
+    let mut old_source = OLD_SOURCE.to_owned();
+    for (revision, provider) in (2_i64..).zip(PROVIDERS) {
         // An independent rebuild must make progress even while one of the
-        // consumer's providers imports atomically inside every check.
-        let mut tx = f.pool().begin().await?;
-        PgBuildMeta
-            .delete_many(&mut tx, &f.target(BUSY).target, std::slice::from_ref(&work))
-            .await?;
-        tx.commit().await?;
+        // consumer's providers imports atomically inside every check. Use a
+        // different source each time so even same-second reasons are distinct.
+        let source = format!("{revision:032x}");
+        f.replace_source(
+            BUSY,
+            WORK,
+            revision,
+            &source,
+            &[("work.spec", include_str!("scenarios/busy/specs/work.spec"))],
+        )
+        .await?;
         f.race_import(
             BUSY,
             f.claim(BUSY, provider).await?,
@@ -538,17 +613,27 @@ async fn repeated_imports_during_checks_never_block_job_creation() -> Result<()>
             "independent job during {provider} import"
         );
         assert!(checked.state.dirty);
+        assert_scheduled_reason(
+            &f,
+            BUSY,
+            WORK,
+            RebuildReason::SourceChange,
+            Some(old_source.as_str()),
+        )
+        .await?;
         assert_eq!(
             checked.state.packstatus.packages[&consumer].code,
             PackageCode::Blocked,
             "consumer must wait for {provider}'s new binary",
         );
+        assert_eq!(current_reason(&f, BUSY, CONSUMER).await?, None);
         assert!(
             f.events("repo.finished").await?.is_empty(),
             "completion during {provider} import",
         );
         f.import(f.claim(BUSY, WORK).await?, BuildOutcome::Succeeded)
             .await?;
+        old_source = source;
     }
 
     let ready = f.check(BUSY).await?;
@@ -557,6 +642,7 @@ async fn repeated_imports_during_checks_never_block_job_creation() -> Result<()>
         ready.created, 1,
         "all providers settled; enqueue the consumer"
     );
+    assert_scheduled_reason(&f, BUSY, CONSUMER, RebuildReason::NewBuild, None).await?;
     f.import(f.claim(BUSY, CONSUMER).await?, BuildOutcome::Succeeded)
         .await?;
     assert_eq!(f.check(BUSY).await?.created, 0);
@@ -620,9 +706,15 @@ async fn replaced_binary_of_idle_producer_retries() -> Result<()> {
         1,
         "the stale consumer job was not queued"
     );
+    assert_eq!(
+        current_reason(&f, project, CONSUMER).await?,
+        None,
+        "the rolled-back job did not leave an orphan reason"
+    );
     let clean = f.check(project).await?;
     assert!(clean.stale.is_empty());
     assert_eq!(clean.created, 1);
+    assert_scheduled_reason(&f, project, CONSUMER, RebuildReason::NewBuild, None).await?;
     assert_consumer_pins_replacement(&f, project, "provider-lib", "provider").await?;
     f.close().await;
     Ok(())
@@ -633,6 +725,8 @@ async fn new_job_using_replaced_binary_retries() -> Result<()> {
     let mut f = Fixture::start("policies").await?;
     let project = "Never";
     assert_eq!(f.check(project).await?.created, 2);
+    let prior_reason =
+        assert_scheduled_reason(&f, project, CONSUMER, RebuildReason::NewBuild, None).await?;
     f.import(f.claim(project, CONSUMER).await?, BuildOutcome::Succeeded)
         .await?;
     f.change_source(project, CONSUMER).await?;
@@ -645,9 +739,21 @@ async fn new_job_using_replaced_binary_retries() -> Result<()> {
         2,
         "the new job would use the old binary"
     );
+    assert_eq!(
+        current_reason(&f, project, CONSUMER).await?,
+        Some(prior_reason)
+    );
     let clean = f.check(project).await?;
     assert!(clean.stale.is_empty());
     assert_eq!(clean.created, 1);
+    assert_scheduled_reason(
+        &f,
+        project,
+        CONSUMER,
+        RebuildReason::SourceChange,
+        Some(OLD_SOURCE),
+    )
+    .await?;
     assert_consumer_pins_replacement(&f, project, "chain-lib", "producer").await?;
     f.close().await;
     Ok(())
@@ -964,4 +1070,37 @@ async fn scheduled_buildinfo(f: &Fixture, project: &str, package: &str) -> Resul
     .fetch_one(f.pool())
     .await?;
     Ok(xml::from_str(&buildinfo)?)
+}
+
+async fn current_reason(f: &Fixture, project: &str, package: &str) -> Result<Option<BuildReason>> {
+    let target = f.target(project);
+    let mut conn = f.pool().acquire().await?;
+    let source = PgPackages
+        .get_by_name(&mut conn, target.project_id, &package.parse()?)
+        .await?
+        .with_context(|| format!("missing source package {project}/{package}"))?;
+    Ok(current_build_reason(&mut conn, &target.target, source.id, &package.parse()?).await?)
+}
+
+async fn assert_scheduled_reason(
+    f: &Fixture,
+    project: &str,
+    package: &str,
+    explain: RebuildReason,
+    oldsource: Option<&str>,
+) -> Result<BuildReason> {
+    let info = scheduled_buildinfo(f, project, package).await?;
+    let readytime = i64::try_from(info.readytime.context("missing scheduled ready time")?)?;
+    let reason = current_reason(f, project, package)
+        .await?
+        .with_context(|| format!("missing durable reason for {project}/{package}"))?;
+    assert_eq!(reason.explain, explain.as_str(), "{project}/{package}");
+    assert_eq!(reason.time, readytime, "{project}/{package}");
+    assert_eq!(
+        reason.oldsource.as_ref().map(|source| source.as_str()),
+        oldsource,
+        "{project}/{package}"
+    );
+    assert!(reason.packagechange.is_empty(), "{project}/{package}");
+    Ok(reason)
 }

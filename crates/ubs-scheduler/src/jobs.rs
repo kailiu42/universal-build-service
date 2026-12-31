@@ -174,8 +174,19 @@ pub(super) struct BoundedJob<'a> {
     pub actual: &'a ArtifactRef,
 }
 
+pub(super) enum Enqueued {
+    Public {
+        id: JobId,
+        producer_id: i64,
+    },
+    Scc {
+        id: JobId,
+        revision: Option<ledger::RunVersion>,
+    },
+}
+
 impl Writer<'_> {
-    pub async fn enqueue(
+    pub(super) async fn enqueue(
         &self,
         tx: &mut PgTransaction<'_>,
         name: &MultibuildName,
@@ -183,7 +194,7 @@ impl Writer<'_> {
         meta: &JobMeta,
         reason: &str,
         bounded: Option<BoundedJob<'_>>,
-    ) -> Result<(JobId, Option<ledger::RunVersion>)> {
+    ) -> Result<Enqueued> {
         let package = &self.prepared.packages[name];
         // The checker has already locked the prepared source project and base package.
         let producer_id = package.producer_id()?;
@@ -261,15 +272,16 @@ impl Writer<'_> {
                 },
             )
             .await?;
-            return Ok(match result {
+            let (id, revision) = match result {
                 Dispatched::New(id, version) => (id, Some(version)),
                 Dispatched::Existing(id) => (id, None),
-            });
+            };
+            return Ok(Enqueued::Scc { id, revision });
         }
         let id = PgBuildJobs
             .create_with_producer(tx, self.epoch, job, producer_id)
             .await?;
-        Ok((id, None))
+        Ok(Enqueued::Public { id, producer_id })
     }
 }
 
