@@ -108,6 +108,103 @@ async fn help_lists_delivered_commands() {
 }
 
 #[tokio::test]
+async fn help_describes_config_discovery_and_overrides() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = osc(&dir)
+        .env("UBSC_CONFIG", dir.path().join("missing"))
+        .arg("--help")
+        .output()
+        .await
+        .expect("osc --help");
+    success(&output);
+    let text = String::from_utf8(output.stdout).expect("UTF-8 help");
+    let help = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        help.contains(
+            "--config, UBSC_CONFIG, OSC_CONFIG, $XDG_CONFIG_HOME/ubsc/config, \
+             $XDG_CONFIG_HOME/osc/oscrc, then ~/.oscrc"
+        ),
+        "{text}"
+    );
+    assert!(help.contains("an empty override disables configuration loading"));
+}
+
+#[tokio::test]
+async fn api_selects_configured_host_in_discovery_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let xdg = dir.path().join("xdg");
+    let config_paths = [
+        dir.path().join("explicit"),
+        dir.path().join("ubsc-env"),
+        dir.path().join("osc-env"),
+        xdg.join("ubsc/config"),
+        xdg.join("osc/oscrc"),
+        dir.path().join(".oscrc"),
+    ];
+    let mut servers = Vec::new();
+    for (index, config) in config_paths.iter().enumerate() {
+        let server = MockServer::start().await;
+        let api = server.uri();
+        std::fs::create_dir_all(config.parent().expect("config parent"))
+            .expect("create config directory");
+        std::fs::write(
+            config,
+            format!("[general]\napiurl={api}\n[{api}]\nallow_http=1\noidc_token_store=file\n"),
+        )
+        .expect("write config");
+        Mock::given(method("GET"))
+            .and(path("/selected"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(index.to_string()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        servers.push(server);
+    }
+
+    for (index, config) in config_paths.iter().enumerate() {
+        let mut command = osc(&dir);
+        command
+            .env_remove("OSC_CONFIG")
+            .env("XDG_CONFIG_HOME", &xdg);
+        if index == 0 {
+            command.arg("--config").arg(&config_paths[0]);
+        }
+        if index <= 1 {
+            command.env("UBSC_CONFIG", &config_paths[1]);
+        }
+        if index <= 2 {
+            command.env("OSC_CONFIG", &config_paths[2]);
+        }
+        let output = command
+            .args(["api", "selected"])
+            .output()
+            .await
+            .expect("osc api");
+        success(&output);
+        assert_eq!(output.stdout, index.to_string().as_bytes(), "{config:?}");
+        std::fs::remove_file(config).expect("remove selected config");
+    }
+}
+
+#[tokio::test]
+async fn missing_config_override_fails_without_using_legacy_config() {
+    let server = MockServer::start().await;
+    let dir = setup(&server, "");
+    let missing = dir.path().join("missing-ubsc-config");
+    let output = osc(&dir)
+        .env("UBSC_CONFIG", &missing)
+        .args(["api", "selected"])
+        .output()
+        .await
+        .expect("osc api");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing-ubsc-config"), "{stderr}");
+    assert_no_requests(&server).await;
+}
+
+#[tokio::test]
 async fn api_streams_binary_upload_download_and_redacts_debug() {
     let server = MockServer::start().await;
     let dir = setup(&server, "");

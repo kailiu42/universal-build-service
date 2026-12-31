@@ -110,6 +110,12 @@ impl fmt::Debug for Config {
 impl Config {
     /// Load configuration using the supplied overrides and the process environment.
     ///
+    /// File selection uses the explicit path, `UBSC_CONFIG`, then `OSC_CONFIG`.
+    /// An empty override disables file loading. With no override, the search
+    /// tries `ubsc/config` and `osc/oscrc` under `$XDG_CONFIG_HOME` (or
+    /// `~/.config` if unset or empty), then `~/.oscrc`. Only missing implicit
+    /// files are skipped.
+    ///
     /// URL precedence is `-A`, `--setopt apiurl`, working copy, `OSC_APIURL`, then
     /// `[general] apiurl`. Host-specific `--setopt` entries apply only to the selected host.
     ///
