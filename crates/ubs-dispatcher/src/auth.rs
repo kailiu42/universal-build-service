@@ -239,6 +239,11 @@ mod tests {
                 json!({"roles": "builder"}),
                 Code::Unauthenticated,
             ),
+            (
+                "expired",
+                json!({"roles": "builder"}),
+                Code::Unauthenticated,
+            ),
         ] {
             let mut body = json!({
                 "active": credential != "inactive",
@@ -247,7 +252,11 @@ mod tests {
                 "realm_access": response,
             });
             if credential != "no-expiry" {
-                body["exp"] = json!(expiry);
+                body["exp"] = json!(if credential == "expired" {
+                    expiry - 600
+                } else {
+                    expiry
+                });
             }
             if credential == "other-audience" {
                 body["aud"] = json!("other-service");

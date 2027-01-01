@@ -164,13 +164,9 @@ owned_cluster || die 'kind ownership verification failed'
 export KUBECONFIG=$state/kubeconfig
 bash "$UBS_DRAIN_HOOK" lifecycle prepare-idp
 "$kind_script" load-image "${images[@]}"
-cargo test --locked -p ubs-qa --test worker_drain -- \
-    --ignored --exact protocol::render_wire_enrollment
-workers=$UBS_E2E_WORK/private/wire-workers.json
 route_args=()
 if (( expect_kvm )); then
-    # Qualify the real workload on this exact node/config before deploying the
-    # gateway. Keep the worker's hostname unrouted until after the wire tests.
+    # Keep the real worker's hostname unrouted until after the wire tests.
     "$kind_script" deploy-worker --set-string global.image.registry= \
         --set-string "worker.image.tag=$control_tag" \
         --set-string worker.config.worker.pool=qa-drain-build \
@@ -178,19 +174,10 @@ if (( expect_kvm )); then
         --set-string worker.config.capacity.disk=48GiB
     kubectl -n ubs-workers set env daemonset/ubs-worker -c worker \
         RUST_LOG=info,ubs_worker::session=debug
-    bash "$UBS_DRAIN_HOOK" lifecycle qualify-worker "$node"
-    jq -en --slurpfile wire "$workers" \
-        --slurpfile native "$UBS_E2E_WORK/private/native-worker.json" \
-        '{dispatcher: {config: {dispatcher: {workers: ($wire[0] + $native[0])}}}}' \
-        >"$UBS_E2E_WORK/private/dispatcher-enrollment.json"
     route_args+=(--set-string "routing.hosts.worker=drain-closed.$domain")
-else
-    jq -e '{dispatcher: {config: {dispatcher: {workers: .}}}}' "$workers" \
-        >"$UBS_E2E_WORK/private/dispatcher-enrollment.json"
 fi
 "$kind_script" deploy -f "$control_values/values-storage.yaml" -f "$control_values/values-build.yaml" \
-    -f "$here/values-e2e.yaml" \
-    -f "$UBS_E2E_WORK/private/dispatcher-enrollment.json" "${route_args[@]}" \
+    -f "$here/values-e2e.yaml" "${route_args[@]}" \
     --set-string global.image.registry= \
     --set-string "migrations.image.tag=$control_tag" --set-string "api.image.tag=$control_tag" \
     --set-string "dispatcher.image.tag=$control_tag" --set-string "scheduler.image.tag=$control_tag" \
@@ -246,9 +233,9 @@ run_cases() {
 
 test_status=0
 case $mode in
-    current-wire) run_cases protocol:: --skip protocol::render_wire_enrollment; exit ;;
+    current-wire) run_cases protocol::; exit ;;
     # Wire work is routed only to qa-drain-protocol.
-    current) run_cases protocol:: --skip protocol::render_wire_enrollment || test_status=$? ;;
+    current) run_cases protocol:: || test_status=$? ;;
 esac
 
 deadline=$((SECONDS + UBS_DRAIN_LEASE_SECONDS + 30))

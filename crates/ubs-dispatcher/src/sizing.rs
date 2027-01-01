@@ -20,8 +20,8 @@ use ubs_db::build::{
     workers::WorkerHello,
 };
 use ubs_model::types::{
-    Arch, DiskClass, EffectivePolicy, GrantRecord, OfferedWorkload, ResourceGrant, ResourceProfile,
-    ResourceVector, SizingMode,
+    Arch, DiskClass, EffectivePolicy, ExecutionProvider, GrantRecord, OfferedWorkload,
+    ResourceGrant, ResourceProfile, ResourceVector, SizingMode,
 };
 use ubs_sizing::{
     ClusterLoad, ColdStart, MODEL_VERSION, PriceInput, PricedGrant, RetryDimensions, SizingParams,
@@ -219,20 +219,22 @@ impl Sizing {
         dimensions: RetryDimensions,
         snapshot: &PageSnapshot<'_>,
     ) -> Option<(GrantRecord, Option<u64>)> {
-        let fixed = candidate
-            .buildinfo
-            .as_ref()
-            .and(worker.fixed_package_resources);
+        let package = candidate.buildinfo.is_some();
+        let fixed = if package {
+            worker.fixed_package_resources
+        } else {
+            None
+        };
         let floor = matching::retry_floor(
             &candidate.policy,
             candidate.resource_floor.unwrap_or_default(),
         );
+        if package && !fixed_package_fits(worker, &candidate.policy, mode, floor) {
+            return None;
+        }
         let configured = static_grant(&self.params, worker, candidate.recipe_max_jobs);
         let available = worker.effective_capacity();
         let actual = if let Some(shape) = fixed {
-            if !fixed_package_fits(worker, &candidate.policy, mode, floor) {
-                return None;
-            }
             let disk_mode = if dimensions.disk {
                 mode
             } else {
@@ -467,12 +469,13 @@ impl Sizing {
         worker: &matching::SessionProfile,
         policy: &EffectivePolicy,
         package: bool,
+        floor: ResourceVector,
     ) -> Option<ResourceVector> {
+        if package && !fixed_package_fits(worker, policy, SizingMode::Off, floor) {
+            return None;
+        }
         let configured = static_grant(&self.params, worker, None);
         if package && let Some(shape) = worker.fixed_package_resources {
-            if !fixed_package_fits(worker, policy, SizingMode::Off, ResourceVector::default()) {
-                return None;
-            }
             return fixed_static(
                 shape,
                 configured.jobs,
@@ -634,7 +637,16 @@ pub(crate) fn fixed_package_fits(
     floor: ResourceVector,
 ) -> bool {
     let Some(shape) = worker.fixed_package_resources else {
-        return true;
+        // A Kubernetes scratch profile advertises fixed workspace classes and
+        // requires an exact Pod CPU and memory grant supplied by the pool.
+        return worker.execution.provider() != ExecutionProvider::Kubernetes
+            || !worker.execution.offers().iter().any(|offer| {
+                matches!(offer.workload, OfferedWorkload::Package { .. })
+                    && offer
+                        .disk_classes
+                        .iter()
+                        .any(|class| matches!(class, DiskClass::Fixed { .. }))
+            });
     };
     let Some(total) = worker.effective_capacity() else {
         return false;
@@ -976,11 +988,21 @@ mod tests {
     #[test]
     fn certified_pod_charges_cpu_request_without_clipping_limit_or_memory() -> anyhow::Result<()> {
         let arch: Arch = "x86_64".parse()?;
-        let shape: FixedPackageResources = serde_json::from_value(json!({
-            "cpu_request_millis": 500,
-            "cpu_limit_millis": 1000,
-            "memory_bytes": 8_u64 << 30,
+        let mut settings: SizingSettings = serde_json::from_value(json!({
+            "pools": {
+                "fixed": {
+                    "mode": "off",
+                    "fixed_package_resources": {
+                        "cpu_request_millis": 500,
+                        "cpu_limit_millis": 1000,
+                        "memory_bytes": 8_u64 << 30,
+                    }
+                }
+            }
         }))?;
+        let shape = settings.pools["fixed"]
+            .fixed_package_resources
+            .context("fixture Pod shape")?;
         let offer = ExecutionOffer {
             arch: arch.clone(),
             workload: OfferedWorkload::Package {
@@ -997,7 +1019,7 @@ mod tests {
                 },
             ],
         };
-        let sizing = Sizing::new(&mut SizingSettings::default())?;
+        let sizing = Sizing::new(&mut settings)?;
         for class in [ExecutionClass::Container, ExecutionClass::Kata] {
             let mut hello = worker(
                 "certified",
@@ -1009,20 +1031,30 @@ mod tests {
                 }),
             );
             hello.slots = 2;
-            let profile = matching::SessionProfile {
-                worker: hello,
-                execution: ExecutionCapabilities::new(
-                    ExecutionProvider::Kubernetes,
-                    class,
-                    arch.clone(),
-                    vec![arch.clone()],
-                    vec![offer.clone()],
-                )?,
-                fixed_package_resources: Some(shape),
-            };
+            let execution = ExecutionCapabilities::new(
+                ExecutionProvider::Kubernetes,
+                class,
+                arch.clone(),
+                vec![arch.clone()],
+                vec![offer.clone()],
+            )?;
             let policy = EffectivePolicy::default();
+            let floor = ResourceVector::default();
+            let unconfigured =
+                matching::SessionProfile::new(hello.clone(), execution.clone(), &settings);
+            assert_eq!(
+                sizing.static_charge(&unconfigured, &policy, true, floor),
+                None
+            );
+            assert!(
+                sizing
+                    .static_charge(&unconfigured, &policy, false, floor)
+                    .is_some()
+            );
+            hello.pool = "fixed".into();
+            let profile = matching::SessionProfile::new(hello, execution, &settings);
             let static_charge = sizing
-                .static_charge(&profile, &policy, true)
+                .static_charge(&profile, &policy, true, floor)
                 .context("static Pod fits")?;
             assert_eq!(
                 static_charge,

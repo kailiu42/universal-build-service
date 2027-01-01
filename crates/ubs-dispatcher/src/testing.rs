@@ -59,7 +59,7 @@ use ubs_storage_client::v1::{CommitRequest, CommitResponse};
 use crate::auth::{Authenticator, Identity};
 use crate::liveness::{Heartbeat, HeartbeatDocument, Liveness, Readiness};
 use crate::upload::ResultCommitter;
-use crate::{Clock, Gateway, GatewayDependencies, authorization, capability, server, unavailable};
+use crate::{Clock, Gateway, GatewayDependencies, capability, server, unavailable};
 
 const ARCH: &str = "x86_64";
 const PROJECT: &str = "Test";
@@ -302,12 +302,7 @@ pub async fn gateway(
         clock,
         live,
     };
-    let mode = if settings.workers.is_empty() {
-        authorization::Mode::Fixture
-    } else {
-        authorization::Mode::Configured
-    };
-    Gateway::new_with_authorization(settings, db, redis, dependencies, shutdown, mode).await
+    Gateway::new(settings, db, redis, dependencies, shutdown).await
 }
 
 /// Runs one leader reservation pass without waiting for its timer.

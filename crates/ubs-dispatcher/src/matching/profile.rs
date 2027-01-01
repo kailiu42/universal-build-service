@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 use std::ops::Deref;
 
-use ubs_config::components::FixedPackageResources;
+use ubs_config::components::{FixedPackageResources, SizingSettings};
 use ubs_db::build::workers::{WorkerHardware, WorkerHello, WorkerLinux};
-use ubs_model::types::{Arch, ExecutionCapabilities, ResourceVector};
+use ubs_model::types::{Arch, ExecutionCapabilities, ExecutionProvider, ResourceVector};
 use ubs_proto::MAX_WORKER_ID_BYTES;
 use ubs_proto::execution::decode_capabilities;
 use ubs_proto::worker::v1::Hello;
@@ -16,11 +16,30 @@ const MAX_JOBS: u32 = 65_536;
 pub(crate) struct SessionProfile {
     pub(crate) worker: WorkerHello,
     pub(crate) execution: ExecutionCapabilities,
-    // Populated from the dispatcher's enrollment only after authorization.
     pub(crate) fixed_package_resources: Option<FixedPackageResources>,
 }
 
 impl SessionProfile {
+    pub(crate) fn new(
+        worker: WorkerHello,
+        execution: ExecutionCapabilities,
+        sizing: &SizingSettings,
+    ) -> Self {
+        let fixed_package_resources = if execution.provider() == ExecutionProvider::Kubernetes {
+            sizing
+                .pools
+                .get(&worker.pool)
+                .and_then(|pool| pool.fixed_package_resources)
+        } else {
+            None
+        };
+        Self {
+            worker,
+            execution,
+            fixed_package_resources,
+        }
+    }
+
     pub(crate) fn effective_capacity(&self) -> Option<ResourceVector> {
         self.capacity
             .filter(|cap| cap.cpu_millis != 0 && cap.memory_bytes != 0 && cap.disk_bytes != 0)
@@ -35,11 +54,18 @@ impl Deref for SessionProfile {
     }
 }
 
-pub(crate) fn session_profile(hello: &Hello) -> Option<SessionProfile> {
+pub(crate) fn session_profile(hello: &Hello, sizing: &SizingSettings) -> Option<SessionProfile> {
     if !valid_worker_id(&hello.worker_id) || hello.slots == 0 {
         return None;
     }
     let execution = decode_capabilities(hello).ok()?;
+    if execution
+        .build_arches()
+        .iter()
+        .any(|arch| !execution.offers().iter().any(|offer| &offer.arch == arch))
+    {
+        return None;
+    }
     let labels: BTreeSet<_> = hello.capabilities.iter().cloned().collect();
     if labels.len() != hello.capabilities.len() {
         return None;
@@ -84,11 +110,7 @@ pub(crate) fn session_profile(hello: &Hello) -> Option<SessionProfile> {
         protocol_revision: hello.protocol_revision,
         slots: hello.slots,
     };
-    Some(SessionProfile {
-        worker,
-        execution,
-        fixed_package_resources: None,
-    })
+    Some(SessionProfile::new(worker, execution, sizing))
 }
 
 // Sizing treats zero as unknown; don't turn implausible reports into real capacity.

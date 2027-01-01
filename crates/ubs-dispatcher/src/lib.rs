@@ -6,7 +6,6 @@
 //! RFC-0001 §§4, 8; UBS-20.
 
 pub mod auth;
-mod authorization;
 pub mod capability;
 mod clock;
 mod dispatch;
@@ -39,9 +38,10 @@ use std::{fmt::Display, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use ubs_config::components::{DispatcherConfig, DispatcherSettings};
-use ubs_db::build::jobs::YoctoDomainCaps;
+use ubs_db::build::{jobs::YoctoDomainCaps, policies};
 use ubs_db::{pool::Db, redis::Redis, wakeup::PgWakeupBus};
 use ubs_proto::capability::{CapabilityKeyring, CapabilitySigner};
+use ubs_proto::execution::RESERVED_WORKLOAD_LABELS;
 use ubs_storage_client::StorageClient;
 
 pub use clock::Clock;
@@ -57,7 +57,6 @@ struct Inner {
     db: Db,
     redis: Option<Redis>,
     settings: DispatcherSettings,
-    authorization: authorization::Mode,
     auth: Arc<dyn auth::Authenticator>,
     signer: CapabilitySigner,
     keys: CapabilityKeyring,
@@ -88,7 +87,8 @@ impl Gateway {
     /// Set up the authenticated gateway and start competing for reaper leadership.
     ///
     /// # Errors
-    /// Returns an error if key loading, identity verification setup or PG subscription fails.
+    /// Returns an error for retired routing policies or if key loading,
+    /// identity verification setup, or PostgreSQL subscription fails.
     pub async fn production(
         config: DispatcherConfig,
         db: Db,
@@ -96,6 +96,7 @@ impl Gateway {
         storage: StorageClient,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Self> {
+        check_routing_policies(&db).await?;
         let (signer, keys) = capability::load(&config)?;
         let dependencies = GatewayDependencies {
             auth: Arc::new(auth::Oidc::new(&config).await?),
@@ -113,36 +114,14 @@ impl Gateway {
     /// Start listening for dispatch events without starting the reaper.
     ///
     /// # Errors
-    /// Returns an error for invalid sizing parameters or a PG listener failure.
+    /// Returns an error for invalid sizing parameters or a PostgreSQL listener failure.
     pub async fn new(
-        settings: DispatcherSettings,
-        db: Db,
-        redis: Option<Redis>,
-        dependencies: GatewayDependencies,
-        shutdown: CancellationToken,
-    ) -> anyhow::Result<Self> {
-        Self::new_with_authorization(
-            settings,
-            db,
-            redis,
-            dependencies,
-            shutdown,
-            authorization::Mode::Configured,
-        )
-        .await
-    }
-
-    async fn new_with_authorization(
         mut settings: DispatcherSettings,
         db: Db,
         redis: Option<Redis>,
         dependencies: GatewayDependencies,
         shutdown: CancellationToken,
-        authorization: authorization::Mode,
     ) -> anyhow::Result<Self> {
-        if matches!(authorization, authorization::Mode::Configured) {
-            authorization::preflight(&db, &settings.workers).await?;
-        }
         let sizing = sizing::Sizing::new(&mut settings.sizing)?;
         let bus = PgWakeupBus::connect(&db).await?;
         let caps = &mut settings.yocto.domain_concurrency;
@@ -161,7 +140,6 @@ impl Gateway {
             db,
             redis,
             settings,
-            authorization,
             auth: dependencies.auth,
             signer: dependencies.signer,
             keys: dependencies.keys,
@@ -187,6 +165,16 @@ impl Gateway {
     }
 }
 
+async fn check_routing_policies(db: &Db) -> anyhow::Result<()> {
+    let mut conn = db.pool().acquire().await?;
+    if let Some(label) = policies::capability_in_use(&mut conn, RESERVED_WORKLOAD_LABELS).await? {
+        anyhow::bail!(
+            "active resource policy still requires retired routing label {label}; aborting revision 4 cutover"
+        );
+    }
+    Ok(())
+}
+
 // Pass only credential-safe errors here; dependency diagnostics stay server-side.
 fn unavailable<E: Display>(error: E) -> Status {
     tracing::warn!(%error, "dispatcher dependency unavailable");
@@ -202,6 +190,35 @@ mod tests {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn live_policy_with_a_retired_constraint_blocks_cutover() -> anyhow::Result<()> {
+        use ubs_db::testing::TestDb;
+        use ubs_model::types::{IsolationPolicy, ResourcePolicy};
+
+        let test = TestDb::start().await;
+        let fixture = testing::JobFixture::seed(test.db()).await?;
+        let mut tx = test.db().pool().begin().await?;
+        policies::register_capability(&mut tx, "native-kvm-rpm-v1").await?;
+        tx.commit().await?;
+        check_routing_policies(test.db()).await?;
+
+        fixture
+            .set_policy(&ResourcePolicy {
+                isolation_policy: Some(IsolationPolicy::Kvm),
+                capabilities: ["native-kvm-rpm-v1".into()].into(),
+                ..ResourcePolicy::default()
+            })
+            .await?;
+        let error = check_routing_policies(test.db())
+            .await
+            .expect_err("cutover must retain the resource-policy restriction");
+        assert!(error.to_string().contains("native-kvm-rpm-v1"));
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
 
     struct BufferWriter(Arc<Mutex<Vec<u8>>>);
 

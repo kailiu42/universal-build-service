@@ -371,59 +371,64 @@ fn dispatcher_rejects_removed_secure_sandboxes_in_environment() {
 }
 
 #[test]
+fn dispatcher_rejects_unknown_worker_map() {
+    let yaml = format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}  workers: {{}}\n");
+    let error = check_yaml(Component::Dispatcher, &yaml).expect_err("unknown dispatcher setting");
+    let [issue] = error.issues() else {
+        panic!("expected one issue for the removed setting, got: {error}");
+    };
+    assert_eq!(issue.path(), "dispatcher.workers");
+    assert_eq!(issue.reason(), "unknown field");
+}
+
+#[test]
 fn dispatcher_validates_fixed_kubernetes_package_resources() {
-    let yaml = |provider: &str, class: &str, request: u64, limit: u64, memory: u64| {
-        let digest = "a".repeat(64);
+    let yaml = |request: u64, limit: u64, memory: u64| {
         format!(
-            "{DATABASE}{REDIS}{OIDC}{DISPATCHER}  workers:
-    node:
-      subject: node
-      pool: certified
-      provider: {provider}
-      execution_class: {class}
-      host_arch: x86_64
-      offer_digests: ['{digest}']
-      fixed_package_resources:
-        cpu_request_millis: {request}
-        cpu_limit_millis: {limit}
-        memory_bytes: {memory}
+            "{DATABASE}{REDIS}{OIDC}{DISPATCHER}  sizing:
+    pools:
+      native:
+        mode: off
+        fixed_package_resources:
+          cpu_request_millis: {request}
+          cpu_limit_millis: {limit}
+          memory_bytes: {memory}
 "
         )
     };
-    for class in ["container", "kata"] {
-        let (_file, mut options) = write_config(&yaml("kubernetes", class, 500, 1000, 1 << 33));
-        options.env = EnvSource::Vars(vec![dispatcher_signing_key_env()]);
-        let config = load::<DispatcherConfig>(&options).expect("certified native Pod enrollment");
-        let shape = config.dispatcher.workers["node"]
-            .fixed_package_resources
-            .expect("exact Pod shape");
-        assert_eq!(
-            (shape.cpu_request_millis, shape.cpu_limit_millis),
-            (500, 1000)
-        );
-    }
-    for (provider, class, request, limit, memory) in [
-        ("kvm", "kvm", 500, 1000, 1 << 33),
-        ("kubernetes", "kvm", 500, 1000, 1 << 33),
-        ("kubernetes", "container", 0, 1000, 1 << 33),
-        ("kubernetes", "kata", 1000, 500, 1 << 33),
-        ("kubernetes", "kata", 500, u64::MAX, 1 << 33),
-    ] {
-        assert_failure(
-            check_yaml(
-                Component::Dispatcher,
-                &yaml(provider, class, request, limit, memory),
-            ),
-            "dispatcher.workers.node.fixed_package_resources",
-        );
-    }
-    assert_failure(
-        check_yaml(
-            Component::Dispatcher,
-            &yaml("kubernetes", "container", 500, 1000, 0),
-        ),
-        "dispatcher.workers.node.fixed_package_resources.memory_bytes",
+    let cpu_max = u64::MAX / 1000;
+    let memory_max = i64::MAX as u64;
+    let (_file, mut options) = write_config(&yaml(1, cpu_max, memory_max));
+    options.env = EnvSource::Vars(vec![dispatcher_signing_key_env()]);
+    let config = load::<DispatcherConfig>(&options).expect("load exact Pod shape");
+    assert_eq!(
+        serde_json::to_value(&config.dispatcher.sizing.pools["native"]).expect("serialize pool"),
+        json!({
+            "mode": "off",
+            "enforce": [],
+            "fixed_package_resources": {
+                "cpu_request_millis": 1,
+                "cpu_limit_millis": cpu_max,
+                "memory_bytes": memory_max,
+            },
+        })
     );
+    let path = "dispatcher.sizing.pools.native.fixed_package_resources";
+    let memory_path = format!("{path}.memory_bytes");
+    for (request, limit, memory, expected_path) in [
+        (0, 1000, 1, path),
+        (1000, 500, 1, path),
+        (500, cpu_max + 1, 1, path),
+        (500, 1000, 0, memory_path.as_str()),
+        (500, 1000, memory_max + 1, memory_path.as_str()),
+    ] {
+        let error = check_yaml(Component::Dispatcher, &yaml(request, limit, memory))
+            .expect_err("reject out-of-range fixed resources");
+        let [issue] = error.issues() else {
+            panic!("expected one issue for the fixed resources, got: {error}");
+        };
+        assert_eq!(issue.path(), expected_path);
+    }
 }
 
 #[test]
@@ -461,6 +466,8 @@ fn dispatcher_sizing_loads_pool_overrides_without_enforcing_unlisted_pools() {
         ],
     );
     assert_eq!(sizing.mode_for_pool("observation"), SizingMode::Shadow);
+    let observation = serde_json::to_value(&sizing.pools["observation"]).expect("serialize pool");
+    assert!(observation.get("fixed_package_resources").is_none());
     assert_eq!(sizing.mode_for_pool("unlisted"), SizingMode::Off);
     assert!(sizing.params.is_empty());
 }

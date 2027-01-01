@@ -43,17 +43,6 @@ const CAPABILITY_METADATA_KEY: &str = "ubs-capability";
 const WIRE_POOL: &str = "qa-drain-protocol";
 const WIRE_ARCH: &str = "x86_64";
 const SHORT_IDENTITY_CASE: &str = "expiry-control";
-const WIRE_CASES: &[&str] = &[
-    "active",
-    "away",
-    "control",
-    "crash",
-    "down",
-    "dropped",
-    SHORT_IDENTITY_CASE,
-    "generation",
-    "immediate",
-];
 
 const RPC: Duration = Duration::from_secs(6);
 const POLL: Duration = Duration::from_millis(300);
@@ -71,8 +60,7 @@ fn wire_offer() -> ExecutionOffer {
         arch: WIRE_ARCH.into(),
         workload: ExecutionWorkload::Package.into(),
         format: PackageFormat::Rpm.into(),
-        // This is the profile of the synthetic wire participant, which does
-        // not run recipes. It is never used to enroll the native worker.
+        // The synthetic wire participant advertises a profile but does not run recipes.
         profile_digest: lowercase_hex(&Sha256::digest(b"ubs-qa/worker-drain/kata-rpm/v1")),
         disk_classes: vec![ExecutionDiskClass {
             fixed_bytes: 0,
@@ -84,66 +72,6 @@ fn wire_offer() -> ExecutionOffer {
         }],
         ..Default::default()
     }
-}
-
-fn wire_offer_digest() -> String {
-    // Canonical rev4 preimage for this RPM offer, not encoded protobuf bytes.
-    let offer = wire_offer();
-    let range = offer.disk_classes[0]
-        .dynamic
-        .as_ref()
-        .expect("dynamic disk");
-    let mut hash = Sha256::new();
-    hash.update(b"ubs.worker.v1/offer/rev4\0");
-    hash.update((offer.arch.len() as u64).to_be_bytes());
-    hash.update(offer.arch.as_bytes());
-    hash.update(offer.workload.to_be_bytes());
-    hash.update(offer.format.to_be_bytes());
-    hash.update((offer.profile_digest.len() as u64).to_be_bytes());
-    hash.update(offer.profile_digest.as_bytes());
-    hash.update(0u64.to_be_bytes()); // No optional features.
-    hash.update(1u64.to_be_bytes()); // One disk class.
-    hash.update([2]); // Dynamic class.
-    hash.update(range.min_bytes.to_be_bytes());
-    hash.update(range.max_bytes.to_be_bytes());
-    hash.update(range.step_bytes.to_be_bytes());
-    lowercase_hex(&hash.finalize())
-}
-
-#[test]
-#[ignore = "renders pre-deployment enrollment for e2e/worker-drain.sh"]
-fn render_wire_enrollment() -> Result<()> {
-    let private =
-        PathBuf::from(env::var_os("UBS_E2E_WORK").context("UBS_E2E_WORK")?).join("private");
-    let long = std::fs::read_to_string(private.join("wire-subject"))?;
-    let short = std::fs::read_to_string(private.join("lifecycle-subject"))?;
-    let digest = wire_offer_digest();
-    let workers: serde_json::Map<_, _> = WIRE_CASES
-        .iter()
-        .map(|&case| {
-            let subject = if case == SHORT_IDENTITY_CASE {
-                &short
-            } else {
-                &long
-            };
-            (
-                worker_id(case),
-                serde_json::json!({
-                    "subject": subject.trim(),
-                    "pool": WIRE_POOL,
-                    "provider": "kubernetes",
-                    "execution_class": "kata",
-                    "host_arch": WIRE_ARCH,
-                    "offer_digests": [digest],
-                }),
-            )
-        })
-        .collect();
-    std::fs::write(
-        private.join("wire-workers.json"),
-        serde_json::to_vec(&workers)?,
-    )?;
-    Ok(())
 }
 
 fn hook(args: &[&str]) -> Result<Command> {
@@ -347,7 +275,7 @@ impl Worker {
                         && selection.pool == WIRE_POOL
                         && selection.offer.as_ref() == Some(&wire_offer())
                         && selection.required_features.is_empty(),
-                    "assignment did not select the enrolled wire offer: {selection:?}"
+                    "assignment did not select the advertised wire offer: {selection:?}"
                 );
                 Ok(job)
             }

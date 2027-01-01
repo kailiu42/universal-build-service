@@ -315,9 +315,12 @@ authentication, not builds or artifact signing.
 After `up`, [build the worker image](../container/README.md) and load its
 local tag. The worker runs in a separate privileged `ubs-workers`
 namespace; the `ubs` namespace stays restricted. The command selects the
-disposable kind node and projects its generated OIDC credential and
-development CA. The node needs `/dev/kvm`, `/dev/vhost-vsock`, and writable
-cgroup v2 CPU and memory controllers. The chart mounts a read-only RPM
+disposable kind node and projects the `ubs-worker-default` credential and
+development CA. Kind uses the shared `ubs-api` audience, but the worker
+token still needs the `ubs-worker` role; do not substitute the API or CI
+credential. The worker ID is the node name and must be distinct at the
+gateway. The node needs `/dev/kvm`, `/dev/vhost-vsock`, and writable cgroup
+v2 CPU and memory controllers. The chart mounts a read-only RPM
 profile declaring project boot for the KVM provider. Supply a compatible
 boot RPM via the build project's `VMinstall` inputs, not as a host boot mount.
 

@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use proptest::prelude::*;
+use ubs_config::components::SizingSettings;
 use ubs_db::build::scheduling::WaitDiagnostic;
 use ubs_model::{
     types::{
@@ -18,7 +19,11 @@ use ubs_proto::{
 };
 
 use super::policy::classify_wait;
-use super::{JobLane, PackageRoute, RouteError, SessionProfile, admit_yocto, session_profile};
+use super::{JobLane, PackageRoute, RouteError, SessionProfile, admit_yocto};
+
+fn session_profile(hello: &Hello) -> Option<SessionProfile> {
+    super::session_profile(hello, &SizingSettings::default())
+}
 
 fn package(arch: &str, format: PackageFormat, profile: char, disk: u64) -> ExecutionOffer {
     ExecutionOffer {
@@ -442,6 +447,10 @@ fn hello_prioritizes_native_arch_and_rejects_malformed_declarations() {
         },
         Hello {
             buildarch: vec!["x86_64".into()],
+            ..valid.clone()
+        },
+        Hello {
+            offers: vec![encode_offer(&offers[0])],
             ..valid.clone()
         },
         Hello {

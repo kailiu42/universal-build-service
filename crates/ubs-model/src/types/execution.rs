@@ -439,7 +439,7 @@ pub struct ExecutionRequirement<'a> {
 pub struct ExecutionSession<'a> {
     pub capabilities: &'a ExecutionCapabilities,
     pub pool: &'a str,
-    /// Administrator-authorized labels, not arbitrary workload claims.
+    /// Worker labels matched against the administrator's resource policy.
     pub policy_labels: &'a BTreeSet<String>,
     /// Whether a badhost exclusion applies to this session's current generation.
     pub badhost: bool,

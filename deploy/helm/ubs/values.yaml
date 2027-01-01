@@ -308,6 +308,8 @@ dispatcher:
   enabled: false
   replicas: 2
   image: {}
+  # Set dispatcher.config.dispatcher.sizing.pools.<pool>.fixed_package_resources
+  # for each native Kubernetes Package pool; see docs/k3s-pod-worker.md.
   config: {}
   capability:
     signingKid: ""
@@ -364,7 +366,7 @@ worker:
     # Leave empty to use emptyDir.
     hostPath: ""
   oidc:
-    # A separate client credential from the API's oidc.existingSecret.
+    # A worker-role client credential, separate from the API's oidc.existingSecret.
     existingSecret: ""
     key: client-secret
   gatewayMtls:
@@ -414,6 +416,7 @@ podWorker:
     size: 32Gi
     storageClassName: ""
   oidc:
+    # A worker-role client credential, separate from the API's oidc.existingSecret.
     existingSecret: ""
     key: client-secret
   gatewayMtls:

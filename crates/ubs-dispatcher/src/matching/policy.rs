@@ -597,10 +597,12 @@ fn diagnostic_disk(
 ) -> Result<GrantDisk, RouteError> {
     let floor = retry_floor(policy, floor.unwrap_or_default());
     let mode = g.0.sizing.mode(&g.0.settings.sizing, &worker.pool);
-    if lane == JobLane::Package && !crate::sizing::fixed_package_fits(worker, policy, mode, floor) {
-        return Err(RouteError::Policy(WaitReason::Capacity));
-    }
     if mode == SizingMode::Enforce {
+        if lane == JobLane::Package
+            && !crate::sizing::fixed_package_fits(worker, policy, mode, floor)
+        {
+            return Err(RouteError::Policy(WaitReason::Capacity));
+        }
         let capacity = worker
             .effective_capacity()
             .filter(|&capacity| lease::fits(floor, capacity))
@@ -612,7 +614,7 @@ fn diagnostic_disk(
     } else {
         let charged =
             g.0.sizing
-                .static_charge(worker, policy, lane == JobLane::Package)
+                .static_charge(worker, policy, lane == JobLane::Package, floor)
                 .filter(|&charge| lease::fits(floor, charge))
                 .ok_or(RouteError::Policy(WaitReason::Capacity))?;
         Ok(GrantDisk::Bounds {

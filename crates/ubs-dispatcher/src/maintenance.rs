@@ -290,14 +290,11 @@ async fn wait_workers(g: &Gateway) -> Option<Vec<Arc<matching::SessionProfile>>>
                 {
                     return None;
                 }
-                online.push(Arc::new(matching::SessionProfile {
-                    fixed_package_resources: crate::authorization::fixed_package_resources(
-                        g,
-                        &worker.hello.worker_id,
-                    ),
-                    worker: worker.hello,
+                online.push(Arc::new(matching::SessionProfile::new(
+                    worker.hello,
                     execution,
-                }));
+                    &g.0.settings.sizing,
+                )));
             }
         }
     }

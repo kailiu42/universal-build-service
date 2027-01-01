@@ -14,7 +14,8 @@ gateway:
 
 oidc:
   issuer: https://id.example.invalid/realms/ubs
-  client_id: ubs-worker-staging-bootstrap
+  # Use a worker-role client, not the API or seed client.
+  client_id: ubs-worker
   client_secret_file: /etc/ubs/secrets/staging-bootstrap/client-secret
 
 storage:
