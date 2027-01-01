@@ -221,12 +221,10 @@ async fn edit_round_trips_yaml_and_can_create_the_first_config() {
                 .set_body_string(YAML)
                 .insert_header("ETag", "\"original\"")
         } else {
-            ResponseTemplate::new(404)
-                .set_body_raw(
-                    r#"<status code="unknown_yocto_config"/>"#,
-                    "application/xml",
-                )
-                .insert_header("x-opensuse-errorcode", "unknown_yocto_config")
+            ResponseTemplate::new(404).set_body_raw(
+                r#"<status code="unknown_yocto_config"/>"#,
+                "application/xml",
+            )
         };
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -356,7 +354,7 @@ fn assert_safe(text: &str) {
 async fn authorization_errors_do_not_trigger_retries_or_leak_terminal_controls() {
     let server = ScriptedServer::start([
         ScriptedStep::new("GET", CONFIG, 401, r#"<status code="authentication_required"><summary>sign in required</summary></status>"#),
-        ScriptedStep::new("POST", PLAN, 403, r#"<status code="permission_denied"><summary>planning forbidden&#x9b;31m&#x0d;</summary><details>requires maintainer&#x9b;</details></status>"#),
+        ScriptedStep::new("POST", PLAN, 403, r#"<status code="permission_denied"><summary>planning forbidden&#x9b;31m&#x0d;</summary></status>"#),
     ])
     .await;
     let dir = sandbox(&server.uri());
@@ -366,10 +364,9 @@ async fn authorization_errors_do_not_trigger_retries_or_leak_terminal_controls()
             .args(["config", "P"]))
         .await,
     );
-    assert!(
-        stderr.contains("401") || stderr.contains("authentication_required"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("401"), "{stderr}");
+    assert!(stderr.contains("authentication_required"), "{stderr}");
+    assert!(stderr.contains("sign in required"), "{stderr}");
     let stderr = failure(run(osc(&dir).args(["plan", "P", "--wait", "--xml"])).await);
     assert!(
         stderr.contains("403") || stderr.contains("permission_denied"),

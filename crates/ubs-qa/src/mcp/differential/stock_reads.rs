@@ -21,10 +21,7 @@ fn json_body(body: &Representation) -> Result<Value> {
 }
 
 fn xml_body(body: &Representation) -> Result<Document<'_>> {
-    ensure!(
-        matches!(body.mime.as_str(), "application/xml" | "text/xml"),
-        "expected direct XML"
-    );
+    ensure!(body.mime == "application/xml", "expected direct XML");
     Ok(Document::parse(std::str::from_utf8(&body.bytes)?)?)
 }
 

@@ -173,7 +173,11 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
             Some("nostream=1") => {}
             _ => return StatusCode::BAD_REQUEST.into_response(),
         }
-        return "Wrote: ubs-e2e-hello-2.0-1.noarch.rpm\n".into_response();
+        return (
+            [(header::CONTENT_TYPE, "text/plain")],
+            "Wrote: ubs-e2e-hello-2.0-1.noarch.rpm\n",
+        )
+            .into_response();
     } else if path.ends_with("/_jobhistory") {
         "<jobhistlist><jobhist package=\"ubs-e2e-hello\" srcmd5=\"abcd\" code=\"succeeded\"/></jobhistlist>".to_owned()
     } else if path.ends_with("/_result") {

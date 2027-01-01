@@ -723,7 +723,7 @@ async fn package_command(
             let definition =
                 services::project_services(&state, &subject, &project, &package).await?;
             Ok((
-                [(header::CONTENT_TYPE, crate::xml::BACKEND_XML_CONTENT_TYPE)],
+                [(header::CONTENT_TYPE, crate::xml::XML_CONTENT_TYPE)],
                 definition,
             )
                 .into_response())

@@ -533,7 +533,7 @@ pub(super) async fn diff(
     )
     .await?;
     let content_type = if options.xml && !options.unified {
-        "text/xml"
+        "application/xml"
     } else {
         "text/plain"
     };

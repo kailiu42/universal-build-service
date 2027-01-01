@@ -6,7 +6,7 @@ use ubs_model::xml::{
 
 use super::{
     ADMIN, ALICE, BOB, Method, PACKAGE, PACKAGE_ATTRIBUTES, PACKAGE_META, PROJECT_ATTRIBUTES,
-    SourceApi, StatusCode, current, define, get, history, identify, parse_attributes, rejected,
+    SourceApi, StatusCode, current, define, get, history, identify, parse_attributes,
     setup_catalog, snapshot, sources, write, xml,
 };
 
@@ -264,10 +264,9 @@ async fn upstream_attribute_workflow_preserves_wire_order_defaulting_and_scope()
     )
     .await;
     let before = history(&api, PKG).await;
-    rejected(
-        &api.call(Method::DELETE, BINARY, Some(ALICE), "").await,
-        StatusCode::NOT_FOUND,
-    );
+    api.call(Method::DELETE, BINARY, Some(ALICE), "")
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "not_found");
     assert_eq!(history(&api, PKG).await, before);
 
     write(
@@ -325,59 +324,78 @@ async fn instance_validation_rejects_the_entire_request_and_preserves_history() 
     let original = r#"<attributes><attribute namespace="Catalog" name="Text"><value/></attribute><attribute namespace="Catalog" name="Flag"/></attributes>"#;
     write(&api, Method::POST, PACKAGE_ATTRIBUTES, ALICE, original).await;
     let before = history(&api, PACKAGE).await;
-    for (path, body) in [
-        (PACKAGE_ATTRIBUTES, "<attributes/>"),
+    let invalid = "invalid_attribute_error";
+    for (path, body, code) in [
+        (PACKAGE_ATTRIBUTES, "<attributes/>", invalid),
         (
             PACKAGE_ATTRIBUTES,
             r#"<package><attribute namespace="Catalog" name="Flag"/></package>"#,
+            "validation_failed",
         ),
         (
             PACKAGE_ATTRIBUTES,
             r#"<attributes><attribute namespace="Catalog" name="Text"><value>replace</value></attribute><attribute namespace="Catalog" name="Flag"><value/></attribute></attributes>"#,
+            "has 1 values, but only 0 are allowed",
         ),
         (
             PACKAGE_ATTRIBUTES,
             r#"<attributes><attribute namespace="Catalog" name="Text"/><attribute namespace="Catalog" name="Text"/></attributes>"#,
+            invalid,
         ),
         (
             PACKAGE_ATTRIBUTES,
             r#"<attributes><attribute namespace="Catalog" name="Text"><issue name="1" tracker="bsc"/></attribute></attributes>"#,
+            invalid,
         ),
         (
             PACKAGE_ATTRIBUTES,
             r#"<attributes><attribute namespace="Catalog" name="Issues"><issue name="" tracker="bsc"/></attribute></attributes>"#,
+            invalid,
         ),
         (
             "/source/home:alice:attrs/pkg/_attribute/Catalog:Text",
             r#"<attributes><attribute namespace="Catalog" name="Flag"/></attributes>"#,
+            invalid,
         ),
-        ("/source/home:alice:attrs/pkg/_attribute/Catalog", original),
+        (
+            "/source/home:alice:attrs/pkg/_attribute/Catalog",
+            original,
+            invalid,
+        ),
         (
             "/source/home:alice:attrs/pkg/_attribute/Catalog:Text:Extra",
             original,
+            invalid,
         ),
-        ("/source/home:alice:attrs/pkg/_attribute/Catalog:", original),
+        (
+            "/source/home:alice:attrs/pkg/_attribute/Catalog:",
+            original,
+            invalid,
+        ),
         (
             "/source/home:alice:attrs/pkg/real/_attribute/Catalog:Text",
             r#"<attributes><attribute namespace="Catalog" name="Text" binary="other"/></attributes>"#,
+            invalid,
         ),
         (
             "/source/home:alice:attrs/pkg/real/_attribute",
             r#"<attributes><attribute namespace="Catalog" name="Text"/><attribute namespace="Catalog" name="Text" binary="real"/></attributes>"#,
+            invalid,
         ),
         (
             PROJECT_ATTRIBUTES,
             r#"<attributes><attribute namespace="Catalog" name="Text" binary="other"/></attributes>"#,
+            invalid,
         ),
         (
             "/source/home:alice:attrs/_project/bin/_attribute",
             r#"<attributes><attribute namespace="Catalog" name="Text"/></attributes>"#,
+            invalid,
         ),
     ] {
-        rejected(
-            &api.call(Method::POST, path, Some(ALICE), body).await,
-            StatusCode::BAD_REQUEST,
-        );
+        api.call(Method::POST, path, Some(ALICE), body)
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, code);
     }
     api.call(
         Method::POST,
@@ -477,16 +495,14 @@ async fn binary_query_selects_the_same_instance_for_reads_replacements_and_delet
             (Method::POST, UPDATE),
             (Method::DELETE, ""),
         ] {
-            rejected(
-                &api.call(method, &path, Some(ALICE), body).await,
-                StatusCode::BAD_REQUEST,
-            );
+            api.call(method, &path, Some(ALICE), body)
+                .await
+                .assert_error(StatusCode::BAD_REQUEST, "invalid_attribute_error");
         }
     }
-    rejected(
-        &api.call(Method::POST, &query, Some(ALICE), OTHER).await,
-        StatusCode::BAD_REQUEST,
-    );
+    api.call(Method::POST, &query, Some(ALICE), OTHER)
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "invalid_attribute_error");
     assert_eq!(history(&api, PACKAGE).await, before);
     assert_eq!(current(&api, NAMED).await, all);
     write(&api, Method::DELETE, &query, ALICE, "").await;
@@ -571,7 +587,7 @@ async fn attribute_history_shares_meta_revisions_without_using_current_values() 
     for rev in ["1", "999", "11111111111111111111111111111111"] {
         get(&api, &format!("{NAMED}?rev={rev}"))
             .await
-            .assert_status(StatusCode::NOT_FOUND);
+            .assert_error(StatusCode::NOT_FOUND, "404");
     }
     assert_eq!(current(&api, NAMED).await, parse_attributes(EMPTY_TEXT));
     write(&api, Method::DELETE, NAMED, ALICE, "").await;

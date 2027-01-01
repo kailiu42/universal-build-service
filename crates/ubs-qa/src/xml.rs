@@ -20,6 +20,32 @@ use crate::rewrite::Rewrites;
 const MASKED: &str = "{{masked}}";
 static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn check_error_status<'a>(root: roxmltree::Node<'a, '_>) -> Result<&'a str> {
+    ensure!(
+        root.has_tag_name("status")
+            && root.tag_name().namespace().is_none()
+            && root.attributes().len() == 1,
+        "expected an XML status with only a code attribute"
+    );
+    let code = root
+        .attribute("code")
+        .filter(|code| !code.is_empty())
+        .context("missing XML status code")?;
+    let mut children = root
+        .children()
+        .filter(|node| !node.is_text() || node.text().is_some_and(|text| !text.trim().is_empty()));
+    ensure!(
+        children.next().is_some_and(|summary| {
+            summary.has_tag_name("summary")
+                && summary.tag_name().namespace().is_none()
+                && summary.attributes().next().is_none()
+                && summary.children().all(|node| node.is_text())
+        }) && children.next().is_none(),
+        "expected an XML status with only a text summary"
+    );
+    Ok(code)
+}
+
 /// Normalization exceptions scoped to one XML response.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]

@@ -2,36 +2,27 @@ use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
-use crate::error::{ApiError, XML_CONTENT_TYPE};
+use crate::error::ApiError;
 
-pub(crate) const BACKEND_XML_CONTENT_TYPE: &str = "text/xml";
+pub(crate) const XML_CONTENT_TYPE: &str = "application/xml";
 
-/// XML rendered by the Rails frontend rather than forwarded from the backend.
 pub(crate) fn response<T: Serialize>(value: &T) -> Result<Response, ApiError> {
-    let content = ubs_model::xml::to_string(value).map_err(ApiError::internal)?;
-    Ok(([(CONTENT_TYPE, XML_CONTENT_TYPE)], content).into_response())
+    response_with(value, std::convert::identity)
 }
 
-pub(crate) fn backend_response<T: Serialize>(value: &T) -> Result<Response, ApiError> {
-    backend_response_with(value, std::convert::identity)
-}
-
-pub(crate) fn backend_response_with<T: Serialize>(
+pub(crate) fn response_with<T: Serialize>(
     value: &T,
     rewrite: impl FnOnce(String) -> String,
 ) -> Result<Response, ApiError> {
     let content = ubs_model::xml::to_string(value).map_err(ApiError::internal)?;
-    Ok(([(CONTENT_TYPE, BACKEND_XML_CONTENT_TYPE)], rewrite(content)).into_response())
+    Ok(([(CONTENT_TYPE, XML_CONTENT_TYPE)], rewrite(content)).into_response())
 }
 
-pub(crate) fn backend_list_response<T: Serialize>(
-    value: &T,
-    is_empty: bool,
-) -> Result<Response, ApiError> {
+pub(crate) fn list_response<T: Serialize>(value: &T, is_empty: bool) -> Result<Response, ApiError> {
     if !is_empty {
-        return backend_response(value);
+        return response(value);
     }
-    backend_response_with(value, |mut content| {
+    response_with(value, |mut content| {
         // XML::Structured keeps a newline inside empty directory and revisionlist roots.
         if let Some(open) = content.strip_suffix("/>\n") {
             let end = open.find(' ').unwrap_or(open.len());
@@ -52,32 +43,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn xml_origin_changes_only_the_media_type() {
-        let directory = Directory::default();
-        let rails = response(&directory).expect("render Rails directory");
-        let backend = backend_response(&directory).expect("render backend directory");
-
-        assert_eq!(
-            rails.headers()[CONTENT_TYPE],
-            "application/xml; charset=utf-8"
-        );
-        assert_eq!(backend.headers()[CONTENT_TYPE], "text/xml");
-        assert_eq!(
-            to_bytes(rails.into_body(), 4096).await.expect("Rails body"),
-            to_bytes(backend.into_body(), 4096)
-                .await
-                .expect("backend body")
-        );
-    }
-
-    #[tokio::test]
-    async fn only_empty_backend_lists_expand_the_root() {
+    async fn only_empty_lists_expand_the_root() {
         let mut directory = Directory {
             name: Some("a&b".into()),
             ..Default::default()
         };
-        let response = backend_list_response(&directory, true).unwrap();
-        assert_eq!(response.headers()[CONTENT_TYPE], BACKEND_XML_CONTENT_TYPE);
+        let response = list_response(&directory, true).unwrap();
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/xml");
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(body, "<directory name=\"a&amp;b\">\n</directory>\n");
 
@@ -85,7 +57,7 @@ mod tests {
             name: Some("file".into()),
             ..Default::default()
         }));
-        let response = backend_list_response(&directory, false).unwrap();
+        let response = list_response(&directory, false).unwrap();
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(body, ubs_model::xml::to_string(&directory).unwrap());
     }

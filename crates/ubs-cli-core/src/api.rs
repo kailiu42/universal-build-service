@@ -9,14 +9,15 @@ use std::time::Duration;
 
 use ::url::Url;
 use bytes::Bytes;
+use quick_xml::{NsReader, de::Deserializer};
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION,
     PROXY_AUTHORIZATION, TRANSFER_ENCODING,
 };
 use reqwest::{Certificate, Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode};
+use serde::Deserialize;
 use thiserror::Error;
-use ubs_model::xml::status::StatusItem;
-use ubs_model::xml::{self, ApiStatus};
+use ubs_model::xml;
 
 pub use self::retry::RetryPolicy;
 pub use self::url::{ApiUrl, QueryValue};
@@ -46,12 +47,10 @@ pub enum ApiError {
         code: StatusCode,
         /// Origin of the server, with no credentials or query.
         origin: String,
-        /// Parsed OBS error document, if present.
-        status: Option<Box<ApiStatus>>,
+        /// Code and short summary from the OBS XML error body, if present.
+        status: Option<Box<HttpErrorStatus>>,
         /// Complete response bytes, if available within the error body limit.
         body: Option<HttpErrorBody>,
-        /// OBS-specific error code reported in the response headers.
-        error_code: Option<String>,
     },
     /// TLS setup or HTTP transport failed.
     #[error(transparent)]
@@ -76,6 +75,21 @@ impl std::fmt::Debug for HttpErrorBody {
     }
 }
 
+/// OBS error status whose debug representation does not expose server text.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpErrorStatus {
+    #[serde(rename = "@code")]
+    code: String,
+    summary: Option<String>,
+}
+
+impl std::fmt::Debug for HttpErrorStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpErrorStatus([redacted])")
+    }
+}
+
 impl From<reqwest::Error> for ApiError {
     fn from(error: reqwest::Error) -> Self {
         Self::Transport(error.without_url())
@@ -94,31 +108,27 @@ impl ApiError {
         }
     }
 
-    /// Return the `X-Opensuse-Errorcode` value if it is valid text.
+    /// Return the OBS-specific code from the XML error body.
     #[must_use]
     pub fn error_code(&self) -> Option<&str> {
         match self {
-            Self::Http { error_code, .. } => error_code.as_deref(),
+            Self::Http {
+                status: Some(status),
+                ..
+            } => Some(&status.code),
             _ => None,
         }
     }
 
     /// Return the short summary from an OBS error document.
     pub fn summary(&self) -> Option<&str> {
-        let Self::Http {
-            status: Some(status),
-            ..
-        } = self
-        else {
-            return None;
-        };
-        status.items.iter().find_map(|item| {
-            if let StatusItem::Summary(summary) = item {
-                Some(summary.as_str())
-            } else {
-                None
-            }
-        })
+        match self {
+            Self::Http {
+                status: Some(status),
+                ..
+            } => status.summary.as_deref(),
+            _ => None,
+        }
     }
 }
 
@@ -635,11 +645,6 @@ fn validate_url(url: &Url) -> Result<(), ApiError> {
 async fn http_error(mut response: Response) -> ApiError {
     let code = response.status();
     let origin = response.url().origin().ascii_serialization();
-    let error_code = response
-        .headers()
-        .get("x-opensuse-errorcode")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
     let mut bytes = Vec::new();
     let body = loop {
         match response.chunk().await {
@@ -650,17 +655,44 @@ async fn http_error(mut response: Response) -> ApiError {
             _ => break None,
         }
     };
-    let status = body.as_ref().and_then(|body| {
-        std::str::from_utf8(&body.0)
-            .ok()
-            .and_then(|text| xml::from_str(text).ok())
-            .map(Box::new)
-    });
+    let status = body
+        .as_ref()
+        .and_then(|body| error_status(&body.0))
+        .map(Box::new);
     ApiError::Http {
         code,
         origin,
         status,
         body,
-        error_code,
     }
+}
+
+fn error_status(body: &[u8]) -> Option<HttpErrorStatus> {
+    #[derive(Deserialize)]
+    enum ErrorDocument {
+        #[serde(rename = "status")]
+        Status(HttpErrorStatus),
+    }
+
+    let text = str::from_utf8(body)
+        .ok()?
+        .trim_matches([' ', '\t', '\r', '\n']);
+    if !text.chars().all(xml_character) {
+        return None;
+    }
+    let mut reader = NsReader::from_str(text);
+    reader.config_mut().enable_all_checks(true);
+    let mut parser = Deserializer::borrowing(reader);
+    let ErrorDocument::Status(mut status) = ErrorDocument::deserialize(&mut parser).ok()?;
+    if !parser.is_empty() || status.code.is_empty() || !status.code.chars().all(xml_character) {
+        return None;
+    }
+    status.summary = status
+        .summary
+        .filter(|summary| !summary.trim().is_empty() && summary.chars().all(xml_character));
+    Some(status)
+}
+
+fn xml_character(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
 }

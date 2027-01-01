@@ -398,8 +398,9 @@ async fn enforces_visibility_and_validates_subject_query_and_target_before_the_r
         "",
     )
     .await
-    .assert_backend_error(
+    .assert_error_summary(
         StatusCode::BAD_REQUEST,
+        "400",
         "packid '_repository:bad:flavor' is illegal",
     );
     for (method, path, param) in [
@@ -443,7 +444,7 @@ async fn enforces_visibility_and_validates_subject_query_and_target_before_the_r
     ] {
         api.call(Method::GET, path, Some(BOB), "")
             .await
-            .assert_backend_error(StatusCode::NOT_FOUND, summary);
+            .assert_error_summary(StatusCode::NOT_FOUND, "404", summary);
     }
     scheduler.assert_no_call();
 
@@ -475,23 +476,31 @@ async fn maps_scheduler_failures_and_a_missing_architecture_endpoint() {
     })
     .await;
 
-    for (scenario, status, detail) in [
-        ("invalid", StatusCode::BAD_REQUEST, "no such package"),
-        ("missing", StatusCode::NOT_FOUND, "Not found"),
+    for (scenario, status, code, summary) in [
+        (
+            "invalid",
+            StatusCode::BAD_REQUEST,
+            "400",
+            Some("no such package"),
+        ),
+        ("missing", StatusCode::NOT_FOUND, "404", Some("Not found")),
         (
             "unavailable",
             StatusCode::SERVICE_UNAVAILABLE,
             "build_service_unavailable",
+            None,
         ),
         (
             "deadline",
             StatusCode::SERVICE_UNAVAILABLE,
             "build_service_unavailable",
+            None,
         ),
         (
             "internal",
             StatusCode::INTERNAL_SERVER_ERROR,
             "uncaught_exception",
+            None,
         ),
     ] {
         let response = api
@@ -502,10 +511,10 @@ async fn maps_scheduler_failures_and_a_missing_architecture_endpoint() {
                 "",
             )
             .await;
-        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
-            response.assert_backend_error(status, detail);
+        if let Some(summary) = summary {
+            response.assert_error_summary(status, code, summary);
         } else {
-            response.assert_error(status, detail);
+            response.assert_error(status, code);
         }
         assert!(!response.text().contains(PRIVATE_DETAIL), "{scenario}");
         scheduler.next_call();

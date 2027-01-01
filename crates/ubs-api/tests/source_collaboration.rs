@@ -104,7 +104,7 @@ async fn copy_targets_url_package_pins_old_revision_and_expands_links() {
     assert!(linkdiff.text().contains("+link only\n"));
     post(&api, &format!("{ORIGIN}/linked?cmd=linkdiff&rev=0"), BOB)
         .await
-        .assert_status(StatusCode::BAD_REQUEST);
+        .assert_error_summary(StatusCode::BAD_REQUEST, "not_link", "not a link");
     let expanded = post(
         &api,
         &format!("{DEST}/flat?cmd=copy&oproject=home:alice:origin&opackage=linked&expand=1"),

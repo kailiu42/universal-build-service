@@ -731,7 +731,13 @@ fn has_media_type(response: &Response, mime: &str) -> bool {
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
+        .map(|value| {
+            if mime == XML {
+                value
+            } else {
+                value.split(';').next().unwrap_or_default()
+            }
+        })
         == Some(mime)
 }
 

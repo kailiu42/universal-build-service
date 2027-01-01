@@ -24,7 +24,7 @@ use crate::{
     build::{access::source_package, target},
     error::ApiError,
     source::invalid,
-    xml::backend_response,
+    xml,
 };
 
 pub(super) async fn get(
@@ -80,8 +80,8 @@ pub(super) async fn response(
             .load_meta(&mut tx, project.id())
             .await
             .map_err(ApiError::internal)?;
-        target::check(&meta, prpa).map_err(|missing| missing.backend(prpa))?;
-        return Err(ApiError::backend(
+        target::check(&meta, prpa).map_err(|missing| missing.into_api_error(prpa))?;
+        return Err(ApiError::numeric(
             StatusCode::NOT_FOUND,
             format!("unknown build target '{prpa}'"),
         ));
@@ -90,7 +90,7 @@ pub(super) async fn response(
         .await
         .map_err(ApiError::internal)?;
     tx.commit().await.map_err(ApiError::internal)?;
-    backend_response(
+    xml::response(
         &reason
             .as_ref()
             .map_or_else(Reason::default, |reason| Reason {

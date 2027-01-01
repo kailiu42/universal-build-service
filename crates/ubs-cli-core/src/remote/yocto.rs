@@ -210,17 +210,12 @@ impl Remote<'_> {
             )
             .await;
         let response = match response {
-            Err(ApiError::Http {
-                code: StatusCode::NOT_FOUND,
-                error_code,
-                status,
-                ..
-            }) if rev.is_none()
-                && error_code
-                    .as_deref()
-                    .or_else(|| status.as_ref().map(|xml| xml.code.as_str()))
-                    == Some("unknown_yocto_config") =>
-            {
+            Err(
+                error @ ApiError::Http {
+                    code: StatusCode::NOT_FOUND,
+                    ..
+                },
+            ) if rev.is_none() && error.error_code() == Some("unknown_yocto_config") => {
                 return Ok(None);
             }
             response => response?,

@@ -250,6 +250,93 @@ async fn retries_get_but_does_not_replay_post_on_gateway_errors() {
 }
 
 #[tokio::test]
+async fn xml_error_body_overrules_the_legacy_header_and_stays_redacted_in_debug() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = client(&server.uri(), &dir, "allow_http=1");
+    let body = concat!(
+        r#"<?xml version="1.0"?>"#,
+        r#"<status code="source_changed"><summary>sensitive-summary &amp; more</summary></status>"#,
+        "\n",
+    );
+    Mock::given(path("/"))
+        .respond_with(
+            ResponseTemplate::new(409)
+                .set_body_raw(body, "application/xml")
+                .insert_header("x-opensuse-errorcode", "sensitive-legacy-header"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = client
+        .send(
+            Method::GET,
+            Url::parse(&server.uri()).expect("parse URL"),
+            &HeaderMap::new(),
+            &RequestBody::Empty,
+            None,
+        )
+        .await
+        .expect_err("non-success HTTP response");
+    assert_eq!(error.error_code(), Some("source_changed"));
+    assert_eq!(error.summary(), Some("sensitive-summary & more"));
+    assert_eq!(error.http_body(), Some(body.as_bytes()));
+    assert_eq!(error.to_string(), "HTTP Error 409: Conflict");
+    assert!(!format!("{error:?}").contains("sensitive-"));
+}
+
+#[tokio::test]
+async fn unusable_xml_error_bodies_never_fall_back_to_the_legacy_header() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = client(&server.uri(), &dir, "allow_http=1");
+    const STATUS: &str = r#"<status code="source_changed"><summary>sensitive-summary</summary>"#;
+    for (route, body, bounded) in [
+        ("/header-only", String::new(), true),
+        ("/unclosed", STATUS.into(), true),
+        ("/wrong-root", "<error code='source_changed'/>".into(), true),
+        ("/extra-root", format!("{STATUS}</status><extra/>"), true),
+        (
+            "/unexpected-element",
+            format!("{STATUS}<details>unexpected</details></status>"),
+            true,
+        ),
+        (
+            "/oversize",
+            format!(
+                "{STATUS}<details>{}</details></status>",
+                "x".repeat(64 * 1024)
+            ),
+            false,
+        ),
+    ] {
+        Mock::given(path(route))
+            .respond_with(
+                ResponseTemplate::new(409)
+                    .set_body_raw(body, "application/xml")
+                    .insert_header("x-opensuse-errorcode", "source_changed"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = client
+            .send(
+                Method::GET,
+                Url::parse(&format!("{}{route}", server.uri())).expect("parse URL"),
+                &HeaderMap::new(),
+                &RequestBody::Empty,
+                None,
+            )
+            .await
+            .expect_err("non-success HTTP response");
+        assert_eq!(error.error_code(), None, "{route}");
+        assert_eq!(error.summary(), None, "{route}");
+        assert_eq!(error.http_body().is_some(), bounded, "{route}");
+        assert_eq!(error.to_string(), "HTTP Error 409: Conflict", "{route}");
+    }
+}
+
+#[tokio::test]
 async fn persistent_gateway_errors_use_capped_exponential_backoff() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().expect("tempdir");

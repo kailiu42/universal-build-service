@@ -7,6 +7,7 @@
   ],
   "stdin": "f\n",
   "editor": "meta",
+  "rust_stderr": "BuildService API error: error (400)\nRepository is linked\n",
   "requests": [
     {
       "request": {

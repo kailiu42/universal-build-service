@@ -58,7 +58,7 @@ async fn get_reason(api: &SourceApi, name: &str) -> TestResponse {
 
 fn reason_xml(response: &TestResponse) -> Document<'_> {
     response.assert_status(StatusCode::OK);
-    assert_eq!(response.headers[header::CONTENT_TYPE], "text/xml");
+    assert_eq!(response.headers[header::CONTENT_TYPE], "application/xml");
     let document = Document::parse(response.text()).expect("well-formed reason XML");
     let root = document.root_element();
     assert!(root.has_tag_name("reason"), "{}", response.text());

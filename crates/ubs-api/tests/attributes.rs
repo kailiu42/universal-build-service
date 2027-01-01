@@ -95,11 +95,3 @@ async fn history(api: &SourceApi, owner: &str) -> RevisionList {
     response.assert_backend_wire_xml(StatusCode::OK);
     xml::from_str(response.text()).expect("owner metadata history")
 }
-
-fn rejected(response: &TestResponse, status: StatusCode) {
-    let code = response
-        .headers
-        .get("x-opensuse-errorcode")
-        .unwrap_or_else(|| panic!("expected an OBS error receipt: {}", response.text()));
-    response.assert_error(status, code.to_str().expect("HTTP error header"));
-}

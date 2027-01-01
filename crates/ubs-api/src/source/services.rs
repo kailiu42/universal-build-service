@@ -566,14 +566,6 @@ pub(crate) fn error(error: SourceServiceError) -> ApiError {
             "validation_failed",
             "Invalid source service definition",
         ),
-        SourceErrorKind::BadRequest
-            if matches!(
-                error.code.as_str(),
-                "source_service_failed" | "source_service_running"
-            ) =>
-        {
-            ApiError::from(error).with_backend_origin()
-        }
         _ => error.into(),
     }
 }

@@ -36,9 +36,6 @@ pub struct TriggerRing<'a> {
     pub keys: &'a [(&'a str, [u8; 32])],
 }
 
-const API_XML: &str = "application/xml; charset=utf-8";
-// See crates/ubs-qa/recordings/upstream/p1/{build-results,buildinfo}/manifest.json.
-const BACKEND_XML: &str = "text/xml";
 const API_OK: &[u8] = include_bytes!(
     "../../../ubs-qa/recordings/upstream/p1/package-meta/001-create-package.body.xml"
 );
@@ -273,7 +270,7 @@ impl TestResponse {
     /// Parse a create receipt without dumping the credential on failure.
     pub fn issued_trigger_token(&self) -> (i64, String) {
         assert_eq!(self.status, StatusCode::OK, "{}", self.context);
-        assert!(self.headers[header::CONTENT_TYPE] == API_XML);
+        assert!(self.headers[header::CONTENT_TYPE] == xml::CONTENT_TYPE);
         assert!(self.headers[header::CACHE_CONTROL] == "no-store");
         let receipt: ApiStatus = model_xml::from_str_strict(self.text())
             .unwrap_or_else(|_| panic!("{}: invalid token create receipt", self.context));
@@ -318,23 +315,21 @@ impl TestResponse {
     }
 
     pub fn assert_api_xml(&self, status: StatusCode, schema: &str) {
-        self.assert_response_type(status, API_XML);
+        self.assert_response_type(status, xml::CONTENT_TYPE);
         xml::validate(&self.body, schema);
     }
 
     pub fn assert_backend_xml(&self, status: StatusCode, schema: &str) {
-        self.assert_response_type(status, BACKEND_XML);
-        xml::validate(&self.body, schema);
+        self.assert_api_xml(status, schema);
     }
 
     pub fn assert_api_wire_xml(&self, status: StatusCode) {
-        self.assert_response_type(status, API_XML);
+        self.assert_response_type(status, xml::CONTENT_TYPE);
         xml::well_formed(&self.body);
     }
 
     pub fn assert_backend_wire_xml(&self, status: StatusCode) {
-        self.assert_response_type(status, BACKEND_XML);
-        xml::well_formed(&self.body);
+        self.assert_api_wire_xml(status);
     }
 
     fn assert_response_type(&self, status: StatusCode, content_type: &str) {
@@ -347,91 +342,28 @@ impl TestResponse {
         );
     }
 
+    #[track_caller]
     pub fn assert_error(&self, status: StatusCode, code: &str) {
-        self.rails_error(status, code);
+        self.assert_status(status);
+        xml::assert_error(&self.headers, &self.body, code, None);
     }
 
+    #[track_caller]
     pub fn assert_error_summary(&self, status: StatusCode, code: &str, summary: &str) {
-        let response = self.rails_error(status, code);
-        self.assert_only_summary(&response.items, summary);
-    }
-
-    /// Checks the API's XML wrapper for a rescued backend error.
-    pub fn assert_rescued_backend_error(&self, status: StatusCode, summary: &str) {
-        self.assert_response_type(status, API_XML);
-        assert_eq!(
-            self.headers.get("x-opensuse-errorcode"),
-            None,
-            "{}: rescued backend error must not carry X-Opensuse-Errorcode",
-            self.context
-        );
-        let response: ApiStatus =
-            model_xml::from_str_strict(self.text()).expect("strict OBS backend error status");
-        assert_eq!(
-            response.code,
-            status.as_u16().to_string(),
-            "{}",
-            self.context
-        );
-        assert_eq!(
-            response.origin.as_deref(),
-            Some("backend"),
-            "{}",
-            self.context
-        );
-        self.assert_only_summary(&response.items, summary);
-    }
-
-    fn assert_only_summary(&self, items: &[StatusItem], summary: &str) {
-        assert!(
-            matches!(items, [StatusItem::Summary(actual)] if actual == summary),
-            "{}: expected only summary {summary:?}, got {}",
-            self.context,
-            self.text()
-        );
-    }
-
-    pub fn assert_backend_error(&self, status: StatusCode, summary: &str) {
-        self.assert_backend_xml(status, "status.rng");
-        assert!(
-            !self.headers.contains_key("x-opensuse-errorcode"),
-            "{}: backend error must not carry X-Opensuse-Errorcode",
-            self.context
-        );
-        let code = status.as_u16().to_string();
-        let response = self.assert_status_body(&code);
-        let [StatusItem::Summary(actual), StatusItem::Details(details)] = response.items.as_slice()
-        else {
-            panic!(
-                "{}: expected backend summary and details, got {}",
-                self.context,
-                self.text()
-            );
-        };
-        assert_eq!(actual, summary, "{}", self.context);
-        assert_eq!(details, &format!("{code} {summary}"), "{}", self.context);
-    }
-
-    fn rails_error(&self, status: StatusCode, code: &str) -> ApiStatus {
-        self.assert_api_xml(status, "status.rng");
-        assert_eq!(
-            self.headers["x-opensuse-errorcode"], code,
-            "{}",
-            self.context
-        );
-        self.assert_status_body(code)
+        self.assert_status(status);
+        xml::assert_error(&self.headers, &self.body, code, Some(summary));
     }
 
     pub fn assert_ok(&self) {
-        self.assert_ok_receipt(API_XML, API_OK);
+        self.assert_ok_receipt(API_OK);
     }
 
     pub fn assert_backend_ok(&self) {
-        self.assert_ok_receipt(BACKEND_XML, BACKEND_OK);
+        self.assert_ok_receipt(BACKEND_OK);
     }
 
-    fn assert_ok_receipt(&self, content_type: &str, expected: &[u8]) {
-        self.assert_response_type(StatusCode::OK, content_type);
+    fn assert_ok_receipt(&self, expected: &[u8]) {
+        self.assert_response_type(StatusCode::OK, xml::CONTENT_TYPE);
         assert_eq!(
             self.body.as_ref(),
             expected,
@@ -439,12 +371,6 @@ impl TestResponse {
             self.context,
             String::from_utf8_lossy(&self.body)
         );
-    }
-
-    fn assert_status_body(&self, code: &str) -> ApiStatus {
-        let response: ApiStatus = model_xml::from_str(self.text()).expect("OBS status");
-        assert_eq!(response.code, code, "{}", self.context);
-        response
     }
 }
 

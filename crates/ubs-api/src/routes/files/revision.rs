@@ -110,9 +110,9 @@ pub(super) fn history_response(list: &RevisionList) -> Result<Response, ApiError
         revisions: &list.revisions,
     };
     if wire.revisions.is_empty() {
-        xml::backend_list_response(&wire, true)
+        xml::list_response(&wire, true)
     } else {
-        xml::backend_response_with(&wire, expand_empty_text_fields)
+        xml::response_with(&wire, expand_empty_text_fields)
     }
 }
 
@@ -145,7 +145,7 @@ fn expand_empty_text_fields(body: String) -> String {
 }
 
 fn named_revision(rev: &str, srcmd5: &str) -> Result<Response, ApiError> {
-    xml::backend_response(&WireRevision::named(rev, srcmd5))
+    xml::response(&WireRevision::named(rev, srcmd5))
 }
 
 pub(in crate::routes) fn committed_response(revision: &Revision) -> Result<Response, ApiError> {
@@ -153,7 +153,7 @@ pub(in crate::routes) fn committed_response(revision: &Revision) -> Result<Respo
     // Write receipts include even an empty comment or request ID.
     wire.comment = Some(revision.comment.as_deref().unwrap_or_default());
     wire.request_id = Some(revision.request_id);
-    xml::backend_response_with(&wire, expand_empty_text_fields)
+    xml::response_with(&wire, expand_empty_text_fields)
 }
 
 pub(super) fn repository() -> Result<Response, ApiError> {
@@ -184,7 +184,7 @@ pub(super) async fn write_response(
         .await
         .map_err(SourceServiceError::from)?
         .ok_or_else(|| ApiError::internal("committed source revision disappeared"))?;
-    xml::backend_response_with(&WireRevision::commit(&revision)?, expand_empty_text_fields)
+    xml::response_with(&WireRevision::commit(&revision)?, expand_empty_text_fields)
 }
 
 async fn project_id(conn: &mut PgConnection, project: &ProjectName) -> Result<i64, ApiError> {
@@ -260,7 +260,7 @@ mod tests {
     #[tokio::test]
     async fn empty_history_expands_the_root() {
         let response = history_response(&RevisionList::default()).expect("empty history reply");
-        assert_eq!(response.headers()[CONTENT_TYPE], "text/xml");
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/xml");
         let body = to_bytes(response.into_body(), 4096)
             .await
             .expect("empty history XML");
@@ -296,7 +296,7 @@ mod tests {
             revisions: vec![first, second, third],
         })
         .expect("nonempty history reply");
-        assert_eq!(response.headers()[CONTENT_TYPE], "text/xml");
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/xml");
         let body = to_bytes(response.into_body(), 4096)
             .await
             .expect("history XML");
@@ -341,9 +341,9 @@ mod tests {
             comment: Some(""),
             request_id: Some(None),
         };
-        let response = xml::backend_response_with(&revision, expand_empty_text_fields)
+        let response = xml::response_with(&revision, expand_empty_text_fields)
             .expect("numbered revision reply");
-        assert_eq!(response.headers()[CONTENT_TYPE], "text/xml");
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/xml");
         let body = to_bytes(response.into_body(), 4096)
             .await
             .expect("numbered revision XML");
@@ -364,7 +364,7 @@ mod tests {
     #[tokio::test]
     async fn named_reply_has_no_numbered_revision_fields() {
         let response = repository().expect("repository revision reply");
-        assert_eq!(response.headers()[CONTENT_TYPE], "text/xml");
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/xml");
         let body = to_bytes(response.into_body(), 4096)
             .await
             .expect("named revision XML");

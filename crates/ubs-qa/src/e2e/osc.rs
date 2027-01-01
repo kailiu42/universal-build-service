@@ -4,6 +4,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use reqwest::{Method, header};
 use roxmltree::Document;
 use tokio::process::Command;
 
@@ -237,8 +238,18 @@ impl Run {
             "/build/{PROJECT}/{}/{}/{PACKAGE}/_log?nostream=1&last=1",
             TARGET[0], TARGET[1]
         );
+        let response = self.request(Method::GET, &path).send().await?;
         ensure!(
-            self.get(&path).await?.contains(".rpm"),
+            response.status().is_success()
+                && response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .is_some_and(|value| value == "text/plain"),
+            "GET {path}: expected a successful plain-text build log, got HTTP {}",
+            response.status()
+        );
+        ensure!(
+            response.text().await?.contains(".rpm"),
             "HTTP build log does not mention an RPM"
         );
         let output = self

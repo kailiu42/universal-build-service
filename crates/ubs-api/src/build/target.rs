@@ -23,8 +23,8 @@ impl MissingTarget {
         }
     }
 
-    pub(crate) fn backend(self, target: &Prpa) -> ApiError {
-        ApiError::backend(StatusCode::NOT_FOUND, self.summary(target))
+    pub(crate) fn into_api_error(self, target: &Prpa) -> ApiError {
+        ApiError::numeric(StatusCode::NOT_FOUND, self.summary(target))
     }
 }
 

@@ -127,7 +127,7 @@ fn check_direct(before: &Representation, action: &str, expected: &Expected<'_>) 
             let doc = roxmltree::Document::parse(std::str::from_utf8(&before.bytes)?)?;
             let root = doc.root_element();
             let mut revisions = root.children().filter(|node| node.is_element());
-            matches!(before.mime.as_str(), "text/xml" | "application/xml")
+            before.mime == "application/xml"
                 && root.has_tag_name("history")
                 && root.attribute("next_before").is_none()
                 && ["2", "1"]

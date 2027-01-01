@@ -15,9 +15,8 @@ use ubs_db::{
     source::projects::{PgProjects, ProjectRepository},
 };
 use ubs_model::xml::{
-    self, ApiStatus,
+    self,
     keyinfo::{KeyInfo, PublicKey},
-    status::StatusItem,
 };
 
 const FACTORY: &str = "Factory";
@@ -157,10 +156,7 @@ async fn read_only_keys_keep_scope_and_armor_without_a_signer() {
             )
             .await;
         response.assert_status(StatusCode::OK);
-        let content_type = response.headers[header::CONTENT_TYPE]
-            .to_str()
-            .expect("keyinfo content type");
-        assert_eq!(content_type.split(';').next(), Some("application/xml"));
+        assert_eq!(response.headers[header::CONTENT_TYPE], "application/xml");
         let info: KeyInfo = xml::from_str_strict(response.text()).expect("OBS keyinfo");
         assert_eq!(
             info,
@@ -194,13 +190,10 @@ async fn read_only_keys_keep_scope_and_armor_without_a_signer() {
             assert_eq!(response.headers[header::CONTENT_TYPE], "text/plain");
             assert_eq!(response.text(), key.armored, "pubkey for {project}");
         } else {
-            response.assert_error(StatusCode::NOT_FOUND, "not_found");
-            let status: ApiStatus = xml::from_str(response.text()).expect("OBS status");
-            assert!(
-                status.items.contains(&StatusItem::Summary(format!(
-                    "{project}: no pubkey available"
-                ))),
-                "pubkey error for {project}: {status:?}"
+            response.assert_error_summary(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                &format!("{project}: no pubkey available"),
             );
         }
     }
@@ -311,7 +304,7 @@ async fn enforced_deletion_uses_the_real_parent_key_before_requiring_a_signer() 
 
     api.call(Method::DELETE, ROLLING_PUBKEY, Some(ADMIN), "")
         .await
-        .assert_rescued_backend_error(StatusCode::BAD_REQUEST, KEY_REQUIRED);
+        .assert_error_summary(StatusCode::BAD_REQUEST, "400", KEY_REQUIRED);
 
     seed_keys(&api, &[(Some(FACTORY), &ANCESTOR_KEY)]).await;
     api.call(Method::DELETE, ROLLING_PUBKEY, Some(ADMIN), "")
@@ -322,6 +315,6 @@ async fn enforced_deletion_uses_the_real_parent_key_before_requiring_a_signer() 
         );
     api.call(Method::DELETE, FACTORY_PUBKEY, Some(ADMIN), "")
         .await
-        .assert_rescued_backend_error(StatusCode::BAD_REQUEST, KEY_REQUIRED);
+        .assert_error_summary(StatusCode::BAD_REQUEST, "400", KEY_REQUIRED);
     api.close().await;
 }

@@ -31,7 +31,7 @@ use crate::{
     build::{access::source_package, target, yocto},
     error::ApiError,
     source::invalid,
-    xml::backend_response,
+    xml,
 };
 
 const DEFAULT_LIMIT: u32 = 100;
@@ -73,7 +73,7 @@ pub(crate) async fn package(
                 })
             })
             .collect::<Result<_, ApiError>>()?;
-        return backend_response(&BuildHistory { entries });
+        return xml::response(&BuildHistory { entries });
     }
     let id = state
         .authz
@@ -93,7 +93,7 @@ pub(crate) async fn package(
         .rev()
         .map(package_entry)
         .collect::<Result<_, _>>()?;
-    backend_response(&BuildHistory { entries })
+    xml::response(&BuildHistory { entries })
 }
 
 pub(crate) async fn jobs(
@@ -117,7 +117,7 @@ pub(crate) async fn jobs(
     } else {
         rows.rev().map(entry).collect()
     }?;
-    backend_response(&JobHistList { jobs })
+    xml::response(&JobHistList { jobs })
 }
 
 pub(crate) async fn project_jobs(
@@ -173,7 +173,7 @@ pub(crate) async fn project_jobs(
         .skip(skip)
         .map(|(row, repo, arch)| job_entry(row, Some((repo, arch))))
         .collect::<Result<_, _>>()?;
-    backend_response(&JobHistList { jobs })
+    xml::response(&JobHistList { jobs })
 }
 
 async fn configured_target(
@@ -194,7 +194,7 @@ async fn configured_target(
             ProjectError::NotFound => Denial::UnknownProject(prpa.project().clone()).into(),
             other => ApiError::internal(other),
         })?;
-    target::check(&meta, prpa).map_err(|missing| missing.backend(prpa))?;
+    target::check(&meta, prpa).map_err(|missing| missing.into_api_error(prpa))?;
     // The target appeared between the lookup and the metadata read.
     Err(ApiError::new(
         StatusCode::NOT_FOUND,

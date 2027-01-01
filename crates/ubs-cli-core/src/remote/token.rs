@@ -48,21 +48,10 @@ pub enum TokenError {
 impl TokenError {
     fn from_api(error: ApiError) -> Self {
         match error {
-            ApiError::Http {
-                code: status,
-                error_code,
-                status: document,
-                ..
-            } => {
-                let code = error_code
-                    .as_deref()
-                    .and_then(known_code)
-                    .or_else(|| known_code(&document?.code));
-                match code {
-                    Some(code) => Self::Obs { status, code },
-                    None => Self::Http(status),
-                }
-            }
+            ApiError::Http { code: status, .. } => match error.error_code().and_then(known_code) {
+                Some(code) => Self::Obs { status, code },
+                None => Self::Http(status),
+            },
             ApiError::Auth(error) => Self::Auth(error),
             _ => Self::Transport,
         }

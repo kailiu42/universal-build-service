@@ -390,7 +390,7 @@ async fn get(api: &SourceApi, path: &str) -> TestResponse {
 
 fn binaries(response: &TestResponse) -> BinaryList {
     response.assert_status(StatusCode::OK);
-    assert_eq!(response.headers[header::CONTENT_TYPE], "text/xml");
+    assert_eq!(response.headers[header::CONTENT_TYPE], "application/xml");
     xml::from_str(response.text()).expect("OBS binary list")
 }
 

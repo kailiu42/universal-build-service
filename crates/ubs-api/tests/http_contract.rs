@@ -117,20 +117,10 @@ async fn bytes(response: Response) -> Bytes {
 }
 
 async fn assert_status(response: Response, expected: StatusCode, code: &str) {
-    assert_eq!(response.status(), expected);
-    assert_eq!(
-        response.headers()[header::CONTENT_TYPE],
-        "application/xml; charset=utf-8"
-    );
-    if expected.is_client_error() || expected.is_server_error() {
-        assert_eq!(response.headers()["x-opensuse-errorcode"], code);
-    }
-    let doc = bytes(response).await;
-    validate(&doc, "status.rng");
-    let status: ubs_model::xml::ApiStatus =
-        ubs_model::xml::from_str(std::str::from_utf8(&doc).expect("status is UTF-8"))
-            .expect("OBS status");
-    assert_eq!(status.code, code);
+    let (parts, body) = response.into_parts();
+    assert_eq!(parts.status, expected);
+    let doc = to_bytes(body, 1 << 20).await.expect("read API response");
+    xml::assert_error(&parts.headers, &doc, code, None);
 }
 
 #[tokio::test]
@@ -483,7 +473,13 @@ async fn authenticated_identity_routes_and_unsupported_operations_match_obs_xml(
         profile,
     )
     .await;
-    assert_status(response, StatusCode::OK, "ok").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], xml::CONTENT_TYPE);
+    let doc = bytes(response).await;
+    let status: ubs_model::xml::ApiStatus =
+        ubs_model::xml::from_str_strict(std::str::from_utf8(&doc).expect("UTF-8 status"))
+            .expect("OBS status");
+    assert_eq!(status.code, "ok");
 }
 
 #[tokio::test]

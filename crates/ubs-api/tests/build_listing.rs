@@ -54,7 +54,7 @@ async fn walk_visible_targets_and_list_scheduler_flavors() {
     ] {
         api.call(Method::GET, path, None, "")
             .await
-            .assert_status(StatusCode::UNAUTHORIZED);
+            .assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
         let response = api.call(Method::GET, path, Some(BOB), "").await;
         if path == "/build" {
             response.assert_api_xml(StatusCode::OK, "directory.xsd");
@@ -99,19 +99,22 @@ async fn walk_visible_targets_and_list_scheduler_flavors() {
         .await
         .assert_error(StatusCode::BAD_REQUEST, "unsupported");
     }
-    for path in [
-        "/build/Hidden/standard/x86_64?view=status",
-        "/build/Core/standard/i586?view=status",
-        "/build/Hidden",
-        "/build/Hidden/standard",
-        "/build/Hidden/standard/x86_64",
-        "/build/Missing",
-        "/build/Core/missing",
-        "/build/Core/standard/i586",
+    for (path, code) in [
+        (
+            "/build/Hidden/standard/x86_64?view=status",
+            "unknown_project",
+        ),
+        ("/build/Core/standard/i586?view=status", "not_found"),
+        ("/build/Hidden", "unknown_project"),
+        ("/build/Hidden/standard", "unknown_project"),
+        ("/build/Hidden/standard/x86_64", "unknown_project"),
+        ("/build/Missing", "unknown_project"),
+        ("/build/Core/missing", "not_found"),
+        ("/build/Core/standard/i586", "not_found"),
     ] {
         api.call(Method::GET, path, Some(BOB), "")
             .await
-            .assert_api_xml(StatusCode::NOT_FOUND, "status.rng");
+            .assert_error(StatusCode::NOT_FOUND, code);
     }
     api.close().await;
 }

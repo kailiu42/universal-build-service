@@ -19,9 +19,9 @@ use crate::{
     app::AppState,
     auth::Principal,
     authz::{Authorized, Denial, LockMode, ModifyProject, Subject},
-    error::{ApiError, XML_CONTENT_TYPE},
+    error::ApiError,
     signing,
-    source::{BACKEND_OK_BODY, meta::key_write_lock, unsupported, xml},
+    source::{backend_ok, meta::key_write_lock, unsupported, xml},
 };
 
 pub(super) fn router() -> Router<AppState> {
@@ -120,7 +120,7 @@ async fn delete_pubkey(
     let keys = service(&state)?;
     check_retirement(&state, keys, &authorized.target().name).await?;
     retire_key_locked(keys, &authorized.target().name).await?;
-    Ok(([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], BACKEND_OK_BODY).into_response())
+    Ok(backend_ok())
 }
 
 pub(crate) async fn retirement_allowed(
@@ -144,7 +144,7 @@ pub(crate) async fn check_retirement(
     project: &ProjectName,
 ) -> Result<(), ApiError> {
     if !retirement_allowed(state, keys, project).await? {
-        return Err(ApiError::rescued_backend(
+        return Err(ApiError::numeric(
             StatusCode::BAD_REQUEST,
             "must have a key for signing in this or upper project",
         ));
@@ -256,8 +256,7 @@ impl KeyCommand<&str> {
             .validate()?
             .apply_locked(keys, &authorized)
             .await?;
-        // The frontend renders the backend receipt as application/xml.
-        Ok(([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], BACKEND_OK_BODY).into_response())
+        Ok(backend_ok())
     }
 }
 

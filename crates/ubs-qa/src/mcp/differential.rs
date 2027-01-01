@@ -274,15 +274,21 @@ impl Api<'_> {
             "direct HTTP {}",
             response.status()
         );
-        let mime = response
+        let content_type = response
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .to_owned();
+            .unwrap_or_default();
+        let mime = content_type.split(';').next().unwrap_or_default();
+        if mime.trim().eq_ignore_ascii_case("application/xml")
+            || mime.trim().eq_ignore_ascii_case("text/xml")
+        {
+            ensure!(
+                content_type == "application/xml",
+                "expected direct XML Content-Type application/xml"
+            );
+        }
+        let mime = mime.to_owned();
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()

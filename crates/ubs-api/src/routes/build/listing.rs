@@ -26,7 +26,7 @@ use crate::{
     error::ApiError,
     routes::projects::{directory, entry},
     source::{self, invalid},
-    xml::backend_response,
+    xml,
 };
 
 fn entries<T: Into<String>>(names: impl Iterator<Item = T>) -> Vec<DirectoryItem> {
@@ -56,7 +56,7 @@ pub(super) async fn repositories(
     state.authz.project(&subject, &project).await?;
     Query::parse(raw.as_deref(), &[], &[], &[])?;
     let meta = state.sources.project_meta(&project).await?;
-    backend_response(&Directory {
+    xml::response(&Directory {
         items: entries(meta.children.repositories.into_iter().map(|repo| repo.name)),
         ..Directory::default()
     })
@@ -84,7 +84,7 @@ pub(super) async fn architectures(
                 format!("unknown repository '{repository}'"),
             )
         })?;
-    backend_response(&Directory {
+    xml::response(&Directory {
         items: entries(repo.architectures.into_iter()),
         ..Directory::default()
     })
@@ -134,7 +134,7 @@ pub(super) async fn packages(
                     let dirty = state.dirty || state.state == RepoStateCode::Scheduling;
                     (state.state, dirty.then_some(true), state.details)
                 });
-            return backend_response(&BuildRepoStatus {
+            return xml::response(&BuildRepoStatus {
                 code,
                 dirty,
                 details,
@@ -142,7 +142,7 @@ pub(super) async fn packages(
             });
         }
         let target = Prpa::new(project, repository, arch);
-        return backend_response(&build::reads(&state)?.repository_status(&target).await?);
+        return xml::response(&build::reads(&state)?.repository_status(&target).await?);
     }
     let target = Prpa::new(project, repository, arch);
     if let Some(composition) = build::yocto::select(&state, &principal, &target, None).await? {
@@ -163,7 +163,7 @@ pub(super) async fn packages(
             filter.after = page.last().map(|row| row.unit.clone());
             items.extend(entries(page.into_iter().map(|row| row.unit)));
             if done {
-                return backend_response(&Directory {
+                return xml::response(&Directory {
                     items,
                     ..Directory::default()
                 });
@@ -180,7 +180,7 @@ pub(super) async fn packages(
         .into_iter()
         .next()
         .ok_or_else(ApiError::missing)?;
-    backend_response(&Directory {
+    xml::response(&Directory {
         items: entries(target.entries.into_iter().filter_map(|entry| match entry {
             ResultEntry::Status(status) => status.package,
             _ => None,

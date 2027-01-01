@@ -483,33 +483,3 @@ const GROUP_TEMPLATE: &str = r#"<group>
   </person>
 </group>
 "#;
-
-#[cfg(test)]
-mod tests {
-    use ubs_model::xml::ApiStatus;
-    use ubs_model::xml::status::StatusItem;
-
-    use super::*;
-
-    #[test]
-    fn meta_edit_error_keeps_server_text_but_removes_controls() {
-        let error = ApiError::Http {
-            code: StatusCode::BAD_REQUEST,
-            origin: "https://example.test".into(),
-            error_code: Some("bad\u{1b}_request\r".into()),
-            body: None,
-            status: Some(Box::new(ApiStatus {
-                code: "400".into(),
-                origin: None,
-                items: vec![StatusItem::Summary("Invalid\u{7} metadata\r".into())],
-            })),
-        };
-        assert_eq!(
-            api_error_lines(&error),
-            [
-                "BuildService API error: bad_request (400)",
-                "Invalid metadata"
-            ]
-        );
-    }
-}

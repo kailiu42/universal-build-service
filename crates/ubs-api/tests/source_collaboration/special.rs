@@ -251,9 +251,11 @@ async fn aggregate_writes_recheck_binary_permission_before_publishing_any_tree()
     api.call(Method::DELETE, AGGREGATE, Some(ALICE), "")
         .await
         .assert_ok();
-    get(&api, AGGREGATE)
-        .await
-        .assert_backend_error(StatusCode::NOT_FOUND, "_aggregate: no such file");
+    get(&api, AGGREGATE).await.assert_error_summary(
+        StatusCode::NOT_FOUND,
+        "unknown_file",
+        "_aggregate: no such file",
+    );
     // Reusing the stored object is denied even when the current head no
     // longer has an aggregate to check.
     api.call(
@@ -494,9 +496,11 @@ async fn multibuild_keeps_authored_declarations_and_never_creates_flavored_sourc
     api.call(Method::DELETE, MULTIBUILD, Some(ALICE), "")
         .await
         .assert_ok();
-    get(&api, MULTIBUILD)
-        .await
-        .assert_backend_error(StatusCode::NOT_FOUND, "_multibuild: no such file");
+    get(&api, MULTIBUILD).await.assert_error_summary(
+        StatusCode::NOT_FOUND,
+        "unknown_file",
+        "_multibuild: no such file",
+    );
     assert_file(&api, &format!("{MULTIBUILD}?rev=1"), DUPLICATES_NO_BASE).await;
     assert_eq!(revisions(&api).await, [1, 2, 3]);
     api.close().await;

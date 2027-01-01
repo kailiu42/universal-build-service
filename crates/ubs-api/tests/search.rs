@@ -17,7 +17,7 @@ use url::form_urlencoded;
 const PROJECT_ID: &str = "/search/project/id";
 const PACKAGE_ID: &str = "/search/package/id";
 const REPOSITORY_ID: &str = "/search/repository/id";
-const API_XML: &str = "application/xml; charset=utf-8";
+const API_XML: &str = "application/xml";
 
 fn form(params: &[(&str, &str)]) -> String {
     form_urlencoded::Serializer::new(String::new())

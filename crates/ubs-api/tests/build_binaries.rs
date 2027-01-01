@@ -404,6 +404,7 @@ async fn lists_flavor_artifacts_and_repository_aliases_and_downloads_ranges() {
             .await;
         reply.assert_status(StatusCode::OK);
         assert_eq!(reply.headers[header::CONTENT_TYPE], content_type);
+        assert_eq!(reply.body.as_ref(), b"<entry/>", "{file}");
     }
     api.close().await;
 }
@@ -464,7 +465,11 @@ async fn repository_lists_upload_names_in_package_order() {
 
         api.call(Method::GET, &format!("{REPOSITORY}/{short}"), Some(BOB), "")
             .await
-            .assert_backend_error(StatusCode::NOT_FOUND, &format!("no such binary '{short}'"));
+            .assert_error_summary(
+                StatusCode::NOT_FOUND,
+                "404",
+                &format!("no such binary '{short}'"),
+            );
     }
     assert_eq!(
         fake.repository_file_calls(),
@@ -486,7 +491,11 @@ async fn repository_lists_upload_names_in_package_order() {
         "",
     )
     .await
-    .assert_backend_error(StatusCode::NOT_FOUND, "no such binary 'unselected.rpm'");
+    .assert_error_summary(
+        StatusCode::NOT_FOUND,
+        "404",
+        "no such binary 'unselected.rpm'",
+    );
     assert_eq!(
         fake.repository_file_calls().len(),
         2,
@@ -529,7 +538,11 @@ async fn repository_prefers_build_when_upload_has_same_listed_name() {
     for name in ["bar.rpm", "bar", "zsh"] {
         api.call(Method::GET, &format!("{REPOSITORY}/{name}"), Some(BOB), "")
             .await
-            .assert_backend_error(StatusCode::NOT_FOUND, &format!("no such binary '{name}'"));
+            .assert_error_summary(
+                StatusCode::NOT_FOUND,
+                "404",
+                &format!("no such binary '{name}'"),
+            );
     }
     assert_archive(&api, REPOSITORY, BOB, "", &[]).await;
     assert_archive(&api, REPOSITORY, BOB, "&binary=bar&binary=zsh", &[]).await;
@@ -573,7 +586,11 @@ async fn repository_rejects_a_stale_shard_resolution_and_uses_the_exact_target()
     fake.set_file(target, None, APK.parse().expect("filename"), RESIGNED);
     api.call(Method::GET, &path, Some(BOB), "")
         .await
-        .assert_backend_error(StatusCode::NOT_FOUND, &format!("no such binary '{APK}'"));
+        .assert_error_summary(
+            StatusCode::NOT_FOUND,
+            "404",
+            &format!("no such binary '{APK}'"),
+        );
 
     seed_catalog(
         &api,
@@ -933,8 +950,9 @@ async fn package_lists_downloads_and_archives_share_source_access_filtering() {
     for &(name, _) in SOURCE_FILES {
         api.call(Method::GET, &format!("{PACKAGE}/{name}"), Some(BOB), "")
             .await
-            .assert_backend_error(
+            .assert_error_summary(
                 StatusCode::NOT_FOUND,
+                "404",
                 &format!("{name}: No such file or directory"),
             );
     }
@@ -949,8 +967,9 @@ async fn package_lists_downloads_and_archives_share_source_access_filtering() {
     );
     api.call(Method::GET, &format!("{ORPHAN}/{DDEB}"), Some(BOB), "")
         .await
-        .assert_backend_error(
+        .assert_error_summary(
             StatusCode::NOT_FOUND,
+            "404",
             &format!("{DDEB}: No such file or directory"),
         );
     assert_downloads(&api, ORPHAN, ALICE, &[(DDEB, DDEB_BYTES)]).await;
@@ -970,8 +989,9 @@ async fn package_lists_downloads_and_archives_share_source_access_filtering() {
     for &(name, _) in hidden_debian {
         api.call(Method::GET, &format!("{DEBIAN}/{name}"), Some(BOB), "")
             .await
-            .assert_backend_error(
+            .assert_error_summary(
                 StatusCode::NOT_FOUND,
+                "404",
                 &format!("{name}: No such file or directory"),
             );
     }
@@ -990,8 +1010,9 @@ async fn package_lists_downloads_and_archives_share_source_access_filtering() {
         "",
     )
     .await
-    .assert_backend_error(
+    .assert_error_summary(
         StatusCode::NOT_FOUND,
+        "404",
         &format!("{missing}: No such file or directory"),
     );
     assert_archive(
@@ -1066,8 +1087,9 @@ async fn project_reader_can_download_restricted_debian_source_as_maintainer() {
     let source_path = format!("{PACKAGE}/{source}");
     api.call(Method::GET, &source_path, Some(BOB), "")
         .await
-        .assert_backend_error(
+        .assert_error_summary(
             StatusCode::NOT_FOUND,
+            "404",
             &format!("{source}: No such file or directory"),
         );
     assert_downloads(&api, PACKAGE, ALICE, &[DEBIAN_SOURCE]).await;
@@ -1101,8 +1123,9 @@ async fn project_reader_can_download_restricted_debian_source_as_maintainer() {
         .assert_ok();
     api.call(Method::GET, &source_path, Some(ALICE), "")
         .await
-        .assert_backend_error(
+        .assert_error_summary(
             StatusCode::NOT_FOUND,
+            "404",
             &format!("{source}: No such file or directory"),
         );
     api.close().await;
@@ -1152,8 +1175,9 @@ async fn repository_filters_the_actual_producer_before_selecting_archive_members
             "",
         )
         .await
-        .assert_backend_error(
+        .assert_error_summary(
             StatusCode::NOT_FOUND,
+            "404",
             &format!("no such binary '{requested}'"),
         );
     }
@@ -1244,7 +1268,7 @@ async fn cpio_requires_download_permission_and_a_visible_known_target() {
     ] {
         api.call(Method::GET, &format!("{path}?view=cpio"), Some(BOB), "")
             .await
-            .assert_backend_error(StatusCode::NOT_FOUND, summary);
+            .assert_error_summary(StatusCode::NOT_FOUND, "404", summary);
     }
     for package in ["app", "_repository"] {
         assert_inventory(
@@ -1460,7 +1484,7 @@ async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_
     let (api, _) = fixture().await;
     for path in [PACKAGE, REPOSITORY, RPM, FULL, BUILDINFO] {
         let reply = api.call(Method::GET, path, None, "").await;
-        reply.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        reply.assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
         assert!(
             reply.headers[header::WWW_AUTHENTICATE]
                 .to_str()
@@ -1514,7 +1538,7 @@ async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_
     ] {
         api.call(Method::GET, path, Some(BOB), "")
             .await
-            .assert_backend_error(StatusCode::NOT_FOUND, summary);
+            .assert_error_summary(StatusCode::NOT_FOUND, "404", summary);
     }
     for (path, query, code) in [
         (REPOSITORY, "view=names", "unsupported"),
@@ -1544,8 +1568,9 @@ async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_
         "",
     )
     .await
-    .assert_backend_error(
+    .assert_error_summary(
         StatusCode::NOT_FOUND,
+        "404",
         "project 'Core' has no repository 'missing'",
     );
     api.close().await;

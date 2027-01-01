@@ -130,11 +130,11 @@ async fn respond(
         options.upload = Some(bytes.into());
     }
     let info = backend.buildinfo(&prpa, target, options).await?;
-    xml::backend_response(&info)
+    xml::response(&info)
 }
 
 fn illegal_package(package: &str) -> ApiError {
-    ApiError::backend(
+    ApiError::numeric(
         StatusCode::BAD_REQUEST,
         format!("packid '{package}' is illegal"),
     )

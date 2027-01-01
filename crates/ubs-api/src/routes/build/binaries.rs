@@ -52,7 +52,7 @@ use crate::{
     error::ApiError,
     routes::files,
     source::invalid,
-    xml::backend_response,
+    xml,
 };
 
 #[derive(Deserialize)]
@@ -217,7 +217,7 @@ pub(crate) async fn list(
     } else {
         repository_files(&access, backend.list_repository(&target).await?).await?
     };
-    backend_response(&BinaryList {
+    xml::response(&BinaryList {
         package: None,
         binaries,
     })
@@ -316,7 +316,7 @@ async fn yocto_list(
                     mtime: files.finished_at.map(wire_mtime),
                 });
             }
-            return backend_response(&BinaryList {
+            return xml::response(&BinaryList {
                 package: None,
                 binaries,
             });
@@ -360,7 +360,7 @@ async fn yocto_list(
             size_kib: (file.size >> 10) + u64::from((file.size & 1023) >= 512),
         });
     }
-    backend_response(&BinaryVersions { binaries })
+    xml::response(&BinaryVersions { binaries })
 }
 
 async fn yocto_cpio(state: &AppState, mut files: YoctoBinaries) -> Result<Response, ApiError> {
@@ -617,7 +617,7 @@ pub(super) async fn download(
         } else {
             format!("no such binary '{name}'")
         };
-        ApiError::backend(StatusCode::NOT_FOUND, summary)
+        ApiError::numeric(StatusCode::NOT_FOUND, summary)
     };
     let map_error = |error: crate::build::BuildReadError| {
         if error.kind() == BackendErrorKind::NotFound {
@@ -722,7 +722,7 @@ fn selected_file<'a>(entries: &'a [FullBinary], name: &FileName) -> Option<&'a F
 
 fn build_content_type(name: &str) -> &'static str {
     match name {
-        "_buildenv" | "_statistics" => "application/xml",
+        "_buildenv" | "_statistics" => xml::XML_CONTENT_TYPE,
         name => package_content_type(name),
     }
 }

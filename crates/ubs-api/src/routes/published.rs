@@ -146,7 +146,7 @@ async fn repository(
                 return Err(unsupported("medium"));
             }
             let settings = state.authz.settings().await?;
-            xml::backend_response(&published_path(
+            xml::response(&published_path(
                 project,
                 repository,
                 settings.download_url.as_deref(),
@@ -165,7 +165,7 @@ async fn repository(
                 },
                 Err(error) => return Err(error.into()),
             };
-            xml::backend_response(&status)
+            xml::response(&status)
         }
         Some(_) => Err(unsupported("view")),
         None if query.one("medium").is_some() => Err(ApiError::new(
@@ -243,7 +243,7 @@ async fn descendant(
     {
         Ok(PublishedDownload::File(download)) => {
             let content_type = if path.path.ends_with(".xml") {
-                "text/xml"
+                xml::XML_CONTENT_TYPE
             } else {
                 package_content_type(&path.path)
             };
@@ -273,7 +273,7 @@ async fn list(
 ) -> Result<Response, ApiError> {
     let children = backend.list(target, path).await.map_err(|error| {
         if error.kind() == BackendErrorKind::NotFound {
-            ApiError::backend(StatusCode::NOT_FOUND, "no such file")
+            ApiError::numeric(StatusCode::NOT_FOUND, "no such file")
         } else {
             error.into()
         }

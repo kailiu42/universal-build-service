@@ -16,10 +16,7 @@ use published::FakePublished;
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 use ubs_model::{
     types::PublishCode,
-    xml::{
-        self, ApiStatus, Directory, PublishedPath, PublishedRepoStatus, directory::DirectoryItem,
-        status::StatusItem,
-    },
+    xml::{self, Directory, PublishedPath, PublishedRepoStatus, directory::DirectoryItem},
 };
 
 const REPO: &str = "/published/Core/standard";
@@ -107,14 +104,6 @@ fn names(response: &TestResponse) -> Vec<String> {
         .collect()
 }
 
-fn assert_summary(response: &TestResponse, expected: &str) {
-    let status: ApiStatus = xml::from_str(response.text()).expect("status XML");
-    assert!(matches!(
-        status.items.as_slice(),
-        [StatusItem::Summary(summary)] if summary == expected
-    ));
-}
-
 #[tokio::test]
 async fn browses_publications_and_downloads_conditional_ranges() {
     let api = fixture().await;
@@ -131,7 +120,7 @@ async fn browses_publications_and_downloads_conditional_ranges() {
     let full = api.call(Method::GET, XML, Some(BOB), "").await;
     full.assert_status(StatusCode::OK);
     assert_eq!(full.body.as_ref(), b"<repo/>");
-    assert_eq!(full.headers[header::CONTENT_TYPE], "text/xml");
+    assert_eq!(full.headers[header::CONTENT_TYPE], "application/xml");
     let etag = &full.headers[header::ETAG];
     assert_eq!(etag, TestFile::ETAG);
 
@@ -144,6 +133,7 @@ async fn browses_publications_and_downloads_conditional_ranges() {
         .send(request().body(Body::empty()).expect("ranged request"))
         .await;
     partial.assert_status(StatusCode::PARTIAL_CONTENT);
+    assert_eq!(partial.headers[header::CONTENT_TYPE], "application/xml");
     assert_eq!(partial.headers[header::CONTENT_RANGE], "bytes 5-6/7");
     assert_eq!(partial.headers[header::CONTENT_LENGTH], "2");
     assert_eq!(partial.body.as_ref(), b"/>");
@@ -275,7 +265,7 @@ async fn published_endpoints_require_bearer_and_hide_inaccessible_resources() {
     let api = fixture().await;
     for path in ["/published", "/published/Core", REPO, REPODATA, XML] {
         let response = api.call(Method::GET, path, None, "").await;
-        response.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        response.assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
         assert!(
             response.headers[header::WWW_AUTHENTICATE]
                 .to_str()
@@ -304,9 +294,9 @@ async fn published_endpoints_require_bearer_and_hide_inaccessible_resources() {
         "/published/Restricted/standard/file",
     ] {
         let response = api.call(Method::GET, path, Some(BOB), "").await;
-        response.assert_error(StatusCode::FORBIDDEN, "download_binary_no_permission");
-        assert_summary(
-            &response,
+        response.assert_error_summary(
+            StatusCode::FORBIDDEN,
+            "download_binary_no_permission",
             "No permission for binaries from project Restricted",
         );
     }
@@ -317,7 +307,7 @@ async fn published_endpoints_require_bearer_and_hide_inaccessible_resources() {
         "/published/Core/standard/repodata/missing",
     ] {
         let response = api.call(Method::GET, path, Some(BOB), "").await;
-        response.assert_backend_error(StatusCode::NOT_FOUND, "no such file");
+        response.assert_error_summary(StatusCode::NOT_FOUND, "404", "no such file");
     }
     for (path, code) in [
         ("/published/Core?view=ymp", "unsupported"),
@@ -335,8 +325,7 @@ async fn published_endpoints_require_bearer_and_hide_inaccessible_resources() {
     let unknown = api
         .call(Method::GET, "/published?other=1", Some(BOB), "")
         .await;
-    unknown.assert_error(StatusCode::BAD_REQUEST, "400");
-    assert_summary(&unknown, "unknown parameter 'other'");
+    unknown.assert_error_summary(StatusCode::BAD_REQUEST, "400", "unknown parameter 'other'");
     api.call(
         Method::GET,
         "/published/Core/standard?medium=install.iso",
