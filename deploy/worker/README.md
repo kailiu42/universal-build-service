@@ -108,9 +108,10 @@ Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
   Install the supported rootless Podman runtime and its host-provided
   `newuidmap` and `newgidmap` helpers. Give the account nonoverlapping
   `/etc/subuid` and `/etc/subgid` ranges sufficient for the configured
-  `userns_size` in **every** slot plus a simultaneous startup probe.
-  Qualification needs two concurrent automatic mappings even for a
-  one-slot worker. Budget contiguous ranges the runtime can actually
+  `userns_size` for every configured slot at once (at least two mappings
+  even for a one-slot worker). Before advertising capacity, the worker
+  holds that many startup probes live and checks their UID and GID maps
+  for overlap. Budget ranges the runtime can actually
   allocate, not merely a sum of free IDs. Do not share the account or
   its Podman stores with another service. Preload and inspect the exact
   certified `linux/amd64` image in

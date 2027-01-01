@@ -54,6 +54,7 @@ struct Inner {
     engine: probe::Engine,
     owner: String,
     userns_size: u32,
+    slots: u32,
     // An occupied entry is either live or quarantined. Only a verified reap
     // clears it, including when the builder drops a connection without finish.
     occupied: Mutex<HashSet<u32>>,
@@ -92,6 +93,7 @@ impl Podman {
                 engine,
                 owner,
                 userns_size: settings.userns_size,
+                slots,
                 occupied: Mutex::new(HashSet::new()),
                 yocto_images: Mutex::new(HashSet::new()),
             });
@@ -589,7 +591,6 @@ impl Inner {
     }
 
     fn probe_automatic_namespaces(self: &Arc<Self>, image: &str, python: bool) -> Result<()> {
-        let deadline = Instant::now() + PROBE_TIMEOUT;
         let budget = Budget {
             cpu_limit_millis: 100,
             memory_bytes: 64 << 20,
@@ -597,6 +598,7 @@ impl Inner {
             jobs: 1,
         };
         let launch = |slot| -> Result<YoctoAttached> {
+            let deadline = Instant::now() + PROBE_TIMEOUT;
             let mut create = self.create(slot, budget, deadline)?;
             create
                 .arg(format!("--userns=auto:size={}", self.userns_size))
@@ -618,31 +620,36 @@ impl Inner {
                     "printf 1; read -r _",
                 ]);
             }
-            self.start(slot, create, deadline, Stdio::inherit())
-        };
-        // Both identities remain active, on any configured slot count. They
-        // have no quota or relay mounts and cannot collide with real slots.
-        let mut first = launch(u32::MAX)?;
-        let mut second = match launch(u32::MAX - 1) {
-            Ok(second) => second,
-            Err(error) => {
-                first.reap(false)?;
+            let mut attached = self.start(slot, create, deadline, Stdio::inherit())?;
+            if let Err(error) = attached.wait_ready(deadline) {
+                attached.reap(false)?;
                 return Err(error);
             }
+            Ok(attached)
         };
-        let check = (|| {
-            first.wait_ready(deadline)?;
-            second.wait_ready(deadline)?;
-            let left = self.maps(first.id.as_deref().context("missing first probe ID")?)?;
-            let right = self.maps(second.id.as_deref().context("missing second probe ID")?)?;
-            probe::disjoint(&left.0, &right.0)?;
-            probe::disjoint(&left.1, &right.1)?;
-            self.engine.check_active()
-        })();
-        let second_reap = second.reap(false);
-        first.reap(false)?;
-        second_reap?;
-        check
+        // These run before registration, with neither quota nor relay mounts.
+        qualify_namespace_capacity(
+            self.slots,
+            launch,
+            |running| {
+                let mut uids = Vec::new();
+                let mut gids = Vec::new();
+                for attached in running {
+                    let (uid, gid) = self.maps(
+                        attached
+                            .id
+                            .as_deref()
+                            .context("missing namespace probe ID")?,
+                    )?;
+                    uids.extend(uid);
+                    gids.extend(gid);
+                }
+                probe::disjoint(&mut uids)?;
+                probe::disjoint(&mut gids)?;
+                self.engine.check_active()
+            },
+            |attached| attached.reap(false),
+        )
     }
 
     fn maps(&self, id: &str) -> Result<(Vec<probe::IdRange>, Vec<probe::IdRange>)> {
@@ -902,6 +909,27 @@ impl YoctoAttached {
         stop.and(removal)?;
         self.inner.release(self.slot)
     }
+}
+
+fn qualify_namespace_capacity<T>(
+    slots: u32,
+    mut launch: impl FnMut(u32) -> Result<T>,
+    verify: impl FnOnce(&[T]) -> Result<()>,
+    mut reap: impl FnMut(T) -> Result<()>,
+) -> Result<()> {
+    let mut running = Vec::new();
+    let result = (|| {
+        for offset in 0..slots.max(2) {
+            running.push(launch(u32::MAX - offset)?);
+        }
+        verify(&running)
+    })();
+    let mut cleanup = Ok(());
+    for probe in running.into_iter().rev() {
+        let reaped = reap(probe);
+        cleanup = cleanup.and(reaped);
+    }
+    cleanup.and(result)
 }
 
 impl Drop for YoctoAttached {
@@ -1183,6 +1211,81 @@ else:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn namespace_capacity_holds_every_probe_and_reaps_even_on_failure() -> Result<()> {
+        for (slots, available, overlap, failed_reap) in [
+            (1, 2, None, None),
+            (4, 4, None, None),
+            (4, 2, None, None),
+            (4, 4, Some(3), None),
+            (4, 2, None, Some(1)),
+        ] {
+            let live = RefCell::new(HashSet::new());
+            let reaped = RefCell::new(Vec::new());
+            let result = qualify_namespace_capacity(
+                slots,
+                |id| {
+                    let mut live = live.borrow_mut();
+                    ensure!(live.len() < available, "subordinate IDs exhausted");
+                    assert!(live.insert(id));
+                    Ok(id)
+                },
+                |probes| {
+                    assert_eq!(probes.len(), slots.max(2) as usize);
+                    assert!(probes.iter().all(|id| live.borrow().contains(id)));
+                    // Insert a late GID overlap, leaving every UID unique.
+                    let mut groups = Vec::new();
+                    for (index, _) in probes.iter().enumerate() {
+                        let outside = 100_000
+                            + if overlap == Some(index) {
+                                0
+                            } else {
+                                index * 2000
+                            };
+                        groups.extend(probe::mapped_ranges(
+                            &format!("0 {outside} 2000"),
+                            2000,
+                            1000,
+                        )?);
+                    }
+                    probe::disjoint(&mut groups)
+                },
+                |id| {
+                    reaped.borrow_mut().push(id);
+                    if failed_reap == Some((u32::MAX - id) as usize) {
+                        bail!("reap failed");
+                    }
+                    assert!(live.borrow_mut().remove(&id));
+                    Ok(())
+                },
+            );
+            if let Some(diagnostic) = if failed_reap.is_some() {
+                Some("reap failed")
+            } else if available < slots.max(2) as usize {
+                Some("subordinate IDs exhausted")
+            } else if overlap.is_some() {
+                Some("share host IDs")
+            } else {
+                None
+            } {
+                assert!(result.unwrap_err().to_string().contains(diagnostic));
+            } else {
+                result?;
+            }
+            let count = available.min(slots.max(2) as usize) as u32;
+            assert_eq!(
+                *reaped.borrow(),
+                (0..count)
+                    .rev()
+                    .map(|offset| u32::MAX - offset)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(live.borrow().len(), usize::from(failed_reap.is_some()));
+        }
+        Ok(())
+    }
 
     #[test]
     fn rejects_bind_argument_injection() -> Result<()> {
