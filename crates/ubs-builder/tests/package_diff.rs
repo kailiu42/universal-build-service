@@ -23,6 +23,28 @@ const OTHER_PAYLOAD: &str = "private payload marker: modified";
 const PRIVATE_DIR: &str = "private-package-diff-fixture";
 const MAIN_NAME: &str = "fixture";
 
+fn diagnostic_command() -> Command {
+    // Cargo forwards the runner's inheritable descriptors to test executables.
+    // Start the CLI with just stdio, as required by its isolation contract.
+    // The shell is test-only; arguments never enter the script. Only numeric
+    // descriptors from the shell's own procfs inventory enter a redirection.
+    let mut command = Command::new("/bin/bash");
+    command.env_clear().args([
+        "-c",
+        r#"
+for descriptor in /proc/$$/fd/*; do
+    fd=${descriptor##*/}
+    case "$fd" in 0|1|2|''|*[!0-9]*) continue ;; esac
+    eval "exec $fd>&-" || exit 1
+done
+exec "$@"
+"#,
+        "package-diff-fixture",
+        env!("CARGO_BIN_EXE_ubs-package-diff"),
+    ]);
+    command
+}
+
 #[derive(Clone, Copy)]
 enum Format {
     Rpm,
@@ -345,7 +367,7 @@ impl Comparison<'_> {
         let left = side("left", self.left);
         let right = side("right", self.right);
         let before = snapshot(root);
-        let output = Command::new(env!("CARGO_BIN_EXE_ubs-package-diff"))
+        let output = diagnostic_command()
             .current_dir(&scratch)
             .env("HOME", &scratch)
             .env("TMPDIR", &scratch)
@@ -968,7 +990,7 @@ fn unlisted_and_linked_inputs_cannot_supply_evidence() {
         .join(&files[0].name);
     let extra = left_dir.join("undeclared");
     let assert_unsound_input = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_ubs-package-diff"))
+        let output = diagnostic_command()
             .arg("--left")
             .arg(&left)
             .arg("--right")
@@ -991,4 +1013,33 @@ fn unlisted_and_linked_inputs_cannot_supply_evidence() {
         fs::read(right_file).expect("read symlink target"),
         files[0].bytes
     );
+}
+
+#[test]
+fn inherited_descriptor_is_rejected_before_inspecting_inputs() {
+    let dir = tempfile::tempdir().expect("create fixture root");
+    let format = Format::Arch;
+    let bytes = format.package(MAIN_NAME, BASE);
+    let files = [format.main(&bytes)];
+    let left = manifest(dir.path(), "left", format, "build", &files, &Value::Null);
+    let right = manifest(dir.path(), "right", format, "build", &files, &Value::Null);
+    let output = Command::new("/bin/bash")
+        .env_clear()
+        .args([
+            "-c",
+            r#"exec 9</dev/null; exec "$@""#,
+            "package-diff-fixture",
+            env!("CARGO_BIN_EXE_ubs-package-diff"),
+        ])
+        .arg("--left")
+        .arg(left)
+        .arg("--right")
+        .arg(right)
+        .output()
+        .expect("run CLI with an inheritable descriptor");
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).expect("read report");
+    assert_eq!(report["class"], "Unknown");
+    assert_eq!(report["reason"], "isolation");
+    assert!(report["left"].is_null() && report["right"].is_null());
 }
