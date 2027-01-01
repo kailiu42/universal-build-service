@@ -30,7 +30,6 @@ mod yocto;
 pub use aggregate::check_aggregate_conditions;
 pub use ondemand::BuildInfoServer;
 pub use runtime::Scheduler;
-pub use ubs_yocto::wave::PreciseLimits;
 pub use yocto::{ExecutorImage, ExecutorImages, YoctoOptions};
 
 async fn clock(conn: &mut sqlx::PgConnection) -> anyhow::Result<time::OffsetDateTime> {

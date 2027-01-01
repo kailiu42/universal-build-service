@@ -1,16 +1,11 @@
-use std::{
-    io,
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{io, path::Path, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::stream;
 use reqwest::{
-    Body, Client, Method, RequestBuilder, Response, StatusCode, Upgraded, Version,
+    Body, Response, StatusCode,
     header::{
-        ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap,
-        HeaderValue, IF_NONE_MATCH, UPGRADE,
+        ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, IF_NONE_MATCH,
     },
 };
 use tokio::{
@@ -18,42 +13,24 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, Take},
 };
 use ubs_model::types::Sha256;
-use ubs_proto::dataplane::REPR_DIGEST;
+use ubs_proto::{capability::CapabilityToken, dataplane::REPR_DIGEST};
 use url::Url;
 
 use super::{
-    CapabilitySource, DataPlaneError, TrustedOrigins, WorkerDataPlane, WorkerDataPlaneBuilder,
-    capability::authorization, decimal,
+    CapabilitySource, ConflictKind, DataPlaneError, TrustedOrigins, WorkerDataPlane,
+    WorkerDataPlaneBuilder, capability::authorization, decimal,
 };
 use crate::{
     ServiceToken, ServiceTokenError,
     cache::{
-        CONTENT_DIGEST, CacheBody, CacheBodyError, CacheClass, CacheCreation, CacheKey,
-        CacheMetadata, identity_encoding, single_header,
+        CACHE_CAPABILITY, CONTENT_DIGEST, CacheBody, CacheBodyError, CacheClass, CacheCommitStatus,
+        CacheCreation, CacheDelta, CacheKey, CacheMetadata, CacheQuery, CacheQueryResult,
+        MAX_CACHE_TASKS, identity_encoding, single_header,
     },
-    routes::{BBSERV_DEADLINE, BBSERV_UPGRADE},
     v1::{decode_repr_digest, lower_hex, matches_sha256, repr_digest_header},
 };
 
 const BUFFER_BYTES: usize = 64 * 1024;
-
-/// The BitBake service carried over an upgraded HTTP connection.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BbservService {
-    /// BitBake hash equivalence.
-    Hashequiv,
-    /// BitBake package revision allocation.
-    Prserv,
-}
-
-impl BbservService {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Hashequiv => "hashequiv",
-            Self::Prserv => "prserv",
-        }
-    }
-}
 
 /// Cache request failures. URLs, credentials and server-supplied text are omitted.
 #[derive(Debug, thiserror::Error)]
@@ -102,7 +79,6 @@ impl From<CacheBodyError> for CacheError {
 pub struct CacheClient {
     origin: Url,
     http: WorkerDataPlane,
-    http1: Client,
 }
 
 impl CacheClient {
@@ -120,29 +96,95 @@ impl CacheClient {
         })
     }
 
-    /// Opens a raw BitBake service stream over the cachestore's authenticated
-    /// HTTPS origin using HTTP/1.1 Upgrade.
-    ///
-    /// The capability must grant read access to the domain and every ancestor.
-    /// A write grant for the selected domain permits writes in this session.
+    /// Looks up structured cache state under the active assignment's signed lease.
     ///
     /// # Errors
     ///
-    /// Rejects invalid domains, authorization failures and unexpected upgrade
-    /// responses. Network failures use the ordinary cache transfer errors.
-    pub async fn connect_bbserv(
+    /// Returns an error for an unauthorized or stale job, a busy feed, or an
+    /// unsuccessful or invalid response.
+    pub async fn query_cache(
         &self,
         domain: i64,
-        service: BbservService,
+        query: &CacheQuery,
         cap: &impl CapabilitySource,
-    ) -> Result<Upgraded, CacheError> {
-        let request = self.bbserv_request("bbserv", domain, service)?;
-        let mut requests = 0;
-        let response = self
-            .http
-            .send_with(&self.http1, request, cap, &mut requests)
+    ) -> Result<CacheQueryResult, CacheError> {
+        if let CacheQuery::Tasks(keys) = query
+            && keys.len() > MAX_CACHE_TASKS
+        {
+            return Err(DataPlaneError::TooLarge.into());
+        }
+        let result = self
+            .staged_request("cache-query", domain, query, cap)
             .await?;
-        upgrade_response(response).await
+        match (query, &result) {
+            (CacheQuery::Begin, CacheQueryResult::Begun)
+            | (CacheQuery::Task { .. }, CacheQueryResult::Task(_))
+            | (CacheQuery::Output { .. }, CacheQueryResult::Output(_))
+            | (CacheQuery::Pr { .. }, CacheQueryResult::Pr(_)) => Ok(result),
+            (CacheQuery::Tasks(keys), CacheQueryResult::Tasks(values))
+                if keys.len() == values.len() =>
+            {
+                Ok(result)
+            }
+            _ => Err(DataPlaneError::Protocol.into()),
+        }
+    }
+
+    /// Atomically applies the job-local hash and PR delta under the current lease.
+    ///
+    /// An identical retry is safe while the same job lease is still active.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unauthorized or stale lease, a different prior
+    /// commit, a stale revision observation, or an unsuccessful transfer.
+    pub async fn commit_cache(
+        &self,
+        domain: i64,
+        delta: &CacheDelta,
+        cap: &impl CapabilitySource,
+    ) -> Result<CacheCommitStatus, CacheError> {
+        self.staged_request("cache-commit", domain, delta, cap)
+            .await
+    }
+
+    async fn staged_request<T: serde::de::DeserializeOwned>(
+        &self,
+        operation: &str,
+        domain: i64,
+        value: &impl serde::Serialize,
+        cap: &impl CapabilitySource,
+    ) -> Result<T, CacheError> {
+        const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+        if domain <= 0 {
+            return Err(DataPlaneError::InvalidName.into());
+        }
+        let mut url = self.origin.clone();
+        url.path_segments_mut()
+            .map_err(|()| DataPlaneError::UntrustedUrl)?
+            .clear()
+            .extend(["v1", operation, &domain.to_string()]);
+        let bytes = serde_json::to_vec(value).map_err(|_| DataPlaneError::Protocol)?;
+        let request = self
+            .http
+            .client
+            .post(url)
+            .header(CONTENT_TYPE, "application/json")
+            .timeout(self.http.request_timeout)
+            .body(bytes);
+        let mut requests = 0;
+        let mut response = self.http.send(request, cap, &mut requests).await?;
+        if response.status() != StatusCode::OK {
+            return Err(DataPlaneError::response(response).await.into());
+        }
+        let mut body = BytesMut::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+                return Err(DataPlaneError::Protocol.into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).map_err(|_| DataPlaneError::Protocol.into())
     }
 
     /// Streams and verifies the full representation against a pinned SHA-256.
@@ -302,8 +344,19 @@ impl CacheClient {
             }
         }
         let url = self.url(key, "cache")?;
+        self.create_object(&url, metadata, None, cap, src).await
+    }
+
+    async fn create_object(
+        &self,
+        url: &Url,
+        metadata: &CacheMetadata,
+        credential: Option<&ServiceToken>,
+        cap: &impl CapabilitySource,
+        src: &Path,
+    ) -> Result<CacheCreation, CacheError> {
         let token = cap.current();
-        let response = self.put(&url, metadata, authorization(&token)?, src).await;
+        let response = self.put(url, metadata, credential, &token, src).await;
         // An early authorization rejection can close the connection while the
         // body is still being sent, before HTTP delivers the 401. Reopen once
         // only if the capability changed; conditional creation is replay-safe.
@@ -316,17 +369,15 @@ impl CacheClient {
             let renewed = cap.current();
             if renewed != token {
                 drop(response);
-                let response = self
-                    .put(&url, metadata, authorization(&renewed)?, src)
-                    .await?;
+                let response = self.put(url, metadata, credential, &renewed, src).await?;
                 return create_result(response).await;
             }
         }
         create_result(response?).await
     }
 
-    /// Ingests a download using the trusted fetch service credential, not a
-    /// worker capability. The token projection is read for each request.
+    /// Ingests a download using both the trusted fetch service credential and the
+    /// current fetch assignment's capability. A worker capability alone cannot ingest.
     ///
     /// The supervisor must verify the source and stage a stable regular file
     /// without following sandbox symlinks before using this method. The source
@@ -341,38 +392,37 @@ impl CacheClient {
         key: &CacheKey,
         metadata: &CacheMetadata,
         credential: &ServiceToken,
+        cap: &impl CapabilitySource,
         src: &Path,
     ) -> Result<CacheCreation, CacheError> {
         if key.class() != CacheClass::Download {
             return Err(DataPlaneError::InvalidName.into());
         }
         let url = self.url(key, "cache-fetch")?;
-        let response = self
-            .put(&url, metadata, credential.authorization().await?, src)
-            .await?;
-        create_result(response).await
+        self.create_object(&url, metadata, Some(credential), cap, src)
+            .await
     }
 
-    fn bbserv_request(
+    /// Creates a verified immutable plan or attribution using the internal service
+    /// credential and the current plan assignment's capability.
+    ///
+    /// # Errors
+    ///
+    /// Rejects other classes, invalid source metadata, rejected access and key conflicts.
+    pub async fn create_artifact(
         &self,
-        namespace: &str,
-        domain: i64,
-        service: BbservService,
-    ) -> Result<RequestBuilder, DataPlaneError> {
-        if domain <= 0 {
-            return Err(DataPlaneError::Protocol);
+        key: &CacheKey,
+        metadata: &CacheMetadata,
+        credential: &ServiceToken,
+        cap: &impl CapabilitySource,
+        src: &Path,
+    ) -> Result<CacheCreation, CacheError> {
+        if !matches!(key.class(), CacheClass::Plan | CacheClass::Attribution) {
+            return Err(DataPlaneError::InvalidName.into());
         }
-        let mut url = self.origin.clone();
-        url.path_segments_mut()
-            .map_err(|()| DataPlaneError::UntrustedUrl)?
-            .clear()
-            .extend(["v1", namespace, &domain.to_string(), service.as_str()]);
-        Ok(self
-            .http1
-            .get(url)
-            .version(Version::HTTP_11)
-            .header(CONNECTION, "upgrade")
-            .header(UPGRADE, BBSERV_UPGRADE))
+        let url = self.url(key, "cache-internal")?;
+        self.create_object(&url, metadata, Some(credential), cap, src)
+            .await
     }
 
     fn url(&self, key: &CacheKey, namespace: &str) -> Result<Url, DataPlaneError> {
@@ -395,7 +445,8 @@ impl CacheClient {
         &self,
         url: &Url,
         metadata: &CacheMetadata,
-        auth: HeaderValue,
+        credential: Option<&ServiceToken>,
+        cap: &CapabilityToken,
         src: &Path,
     ) -> Result<Response, CacheError> {
         let file = File::open(src).await?;
@@ -407,12 +458,18 @@ impl CacheClient {
             .http
             .client
             .put(url.clone())
-            .header(AUTHORIZATION, auth)
             .header(IF_NONE_MATCH, "*")
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(CONTENT_LENGTH, metadata.size)
             .header(CONTENT_DIGEST, repr_digest_header(&metadata.sha256))
             .timeout(self.http.request_timeout);
+        request = if let Some(credential) = credential {
+            request
+                .header(AUTHORIZATION, credential.authorization().await?)
+                .header(CACHE_CAPABILITY, authorization(cap)?)
+        } else {
+            request.header(AUTHORIZATION, authorization(cap)?)
+        };
         if metadata.size != 0 {
             request = request.body(Body::wrap_stream(stream::try_unfold(
                 file.take(metadata.size),
@@ -421,204 +478,6 @@ impl CacheClient {
         }
         Ok(request.send().await?)
     }
-}
-
-/// Trusted planner cache operations against one explicitly configured HTTPS origin.
-#[derive(Clone)]
-pub struct PlannerCacheClient(CacheClient);
-
-impl PlannerCacheClient {
-    /// Configures the trusted cache origin and network policy.
-    ///
-    /// # Errors
-    ///
-    /// Rejects anything other than a root HTTPS URL.
-    pub fn builder<'a>(origin: &str) -> Result<CacheClientBuilder<'a>, DataPlaneError> {
-        CacheClient::builder(origin)
-    }
-
-    /// Creates a plan artifact from a privately staged file.
-    ///
-    /// # Errors
-    ///
-    /// Rejects other classes, unsafe source metadata, rejected access, and conflicts.
-    pub async fn create(
-        &self,
-        key: &CacheKey,
-        metadata: &CacheMetadata,
-        credential: &ServiceToken,
-        src: &Path,
-    ) -> Result<CacheCreation, CacheError> {
-        if !matches!(key.class(), CacheClass::Plan | CacheClass::Attribution) {
-            return Err(DataPlaneError::InvalidName.into());
-        }
-        let url = self.0.url(key, "cache-plan")?;
-        let response = self
-            .0
-            .put(&url, metadata, credential.authorization().await?, src)
-            .await?;
-        create_result(response).await
-    }
-
-    /// Reads a previous plan or attribution with the separately scoped internal reader credential.
-    ///
-    /// Pass the installed plan digest for a plan. Attribution has no independent
-    /// installed digest; its bytes are verified against cachestore's representation
-    /// digest. Discard the private sink on error.
-    ///
-    /// # Errors
-    ///
-    /// Rejects other classes, unsuccessful responses, invalid metadata, over-limit
-    /// objects and mismatched digests.
-    pub async fn read_internal(
-        &self,
-        key: &CacheKey,
-        expected: Option<&Sha256>,
-        credential: &ServiceToken,
-        max_bytes: u64,
-        sink: &mut (impl AsyncWrite + Unpin + Send),
-    ) -> Result<CacheMetadata, CacheError> {
-        if key.class() == CacheClass::Plan && expected.is_none() {
-            return Err(DataPlaneError::InvalidName.into());
-        }
-        self.0
-            .read_internal_object(key, expected, credential, max_bytes, sink)
-            .await
-    }
-
-    /// Opens an inherited sstate archive for relay, or fetches just its headers.
-    ///
-    /// The returned response is a streaming HTTP 200 or 404; the 200 body is
-    /// not buffered or verified by this relay client.
-    ///
-    /// # Errors
-    ///
-    /// Rejects other classes, methods besides GET and HEAD, and other statuses.
-    pub async fn read_sstate(
-        &self,
-        key: &CacheKey,
-        method: Method,
-        credential: &ServiceToken,
-    ) -> Result<Response, CacheError> {
-        if key.class() != CacheClass::Sstate || !matches!(method, Method::GET | Method::HEAD) {
-            return Err(DataPlaneError::InvalidName.into());
-        }
-        let response = self
-            .0
-            .http
-            .client
-            .request(method, self.0.url(key, "cache-plan")?)
-            .header(ACCEPT_ENCODING, "identity")
-            .header(AUTHORIZATION, credential.authorization().await?)
-            .send()
-            .await?;
-        match response.status() {
-            StatusCode::OK | StatusCode::NOT_FOUND => Ok(response),
-            _ => Err(DataPlaneError::response(response).await.into()),
-        }
-    }
-
-    /// Looks up an inherited download's size and digest without fetching its bytes.
-    ///
-    /// Returns `None` when the download is not in the mirror.
-    ///
-    /// # Errors
-    ///
-    /// Rejects non-download keys, invalid credentials or response metadata, and
-    /// failed requests or unexpected statuses.
-    pub async fn head_download(
-        &self,
-        key: &CacheKey,
-        credential: &ServiceToken,
-    ) -> Result<Option<CacheMetadata>, CacheError> {
-        if key.class() != CacheClass::Download {
-            return Err(DataPlaneError::InvalidName.into());
-        }
-        let response = self
-            .0
-            .http
-            .client
-            .head(self.0.url(key, "cache-plan")?)
-            .header(ACCEPT_ENCODING, "identity")
-            .header(AUTHORIZATION, credential.authorization().await?)
-            .timeout(self.0.http.request_timeout)
-            .send()
-            .await?;
-        head_metadata(response).await
-    }
-
-    /// Opens a read-only, ancestry-aware hash equivalence stream, bounded by `deadline`.
-    ///
-    /// # Errors
-    ///
-    /// Rejects invalid domains, deadlines or credentials, and unsuccessful upgrades.
-    pub async fn connect_hashserv(
-        &self,
-        domain: i64,
-        deadline: SystemTime,
-        credential: &ServiceToken,
-    ) -> Result<Upgraded, CacheError> {
-        self.connect_bbserv(domain, BbservService::Hashequiv, deadline, credential)
-            .await
-    }
-
-    /// Opens a read-only, ancestry-aware BitBake package revision stream, bounded by
-    /// `deadline`. The service may predict a revision but never allocates one.
-    ///
-    /// # Errors
-    ///
-    /// Rejects invalid domains, deadlines or credentials, and unsuccessful upgrades.
-    pub async fn connect_prserv(
-        &self,
-        domain: i64,
-        deadline: SystemTime,
-        credential: &ServiceToken,
-    ) -> Result<Upgraded, CacheError> {
-        self.connect_bbserv(domain, BbservService::Prserv, deadline, credential)
-            .await
-    }
-
-    async fn connect_bbserv(
-        &self,
-        domain: i64,
-        service: BbservService,
-        deadline: SystemTime,
-        credential: &ServiceToken,
-    ) -> Result<Upgraded, CacheError> {
-        let deadline = deadline
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| DataPlaneError::Protocol)?
-            .as_millis();
-        let response = self
-            .0
-            .bbserv_request("planner-bbserv", domain, service)?
-            .header(BBSERV_DEADLINE, deadline.to_string())
-            .header(AUTHORIZATION, credential.authorization().await?)
-            .timeout(self.0.http.request_timeout)
-            .send()
-            .await?;
-        upgrade_response(response).await
-    }
-}
-
-async fn upgrade_response(response: Response) -> Result<Upgraded, CacheError> {
-    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-        return Err(DataPlaneError::response(response).await.into());
-    }
-    let headers = response.headers();
-    let connection_upgrade = headers
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
-    if response.version() != Version::HTTP_11
-        || !connection_upgrade
-        || !single_header(headers, UPGRADE).is_some_and(|value| value == BBSERV_UPGRADE)
-    {
-        return Err(DataPlaneError::Protocol.into());
-    }
-    Ok(response.upgrade().await?)
 }
 
 async fn head_metadata(response: Response) -> Result<Option<CacheMetadata>, CacheError> {
@@ -703,7 +562,10 @@ async fn create_result(response: Response) -> Result<CacheCreation, CacheError> 
     match response.status() {
         StatusCode::CREATED => Ok(CacheCreation::Created),
         StatusCode::NO_CONTENT => Ok(CacheCreation::AlreadyPresent),
-        StatusCode::CONFLICT => Err(CacheError::Conflict),
+        StatusCode::CONFLICT => match DataPlaneError::response(response).await {
+            DataPlaneError::Conflict(ConflictKind::Unknown) => Err(CacheError::Conflict),
+            error => Err(error.into()),
+        },
         StatusCode::UNPROCESSABLE_ENTITY => Err(DataPlaneError::DigestMismatch.into()),
         _ => Err(DataPlaneError::response(response).await.into()),
     }
@@ -753,27 +615,9 @@ impl<'a> CacheClientBuilder<'a> {
     ///
     /// Returns an error if the HTTP client or configured TLS material is invalid.
     pub fn build(self) -> Result<CacheClient, DataPlaneError> {
-        // Request version alone does not prevent TLS ALPN or a pooled
-        // connection from choosing HTTP/2.
-        let http1 = self
-            .http
-            .client_builder()?
-            .http1_only()
-            .build()
-            .map_err(|_| DataPlaneError::Configuration)?;
         Ok(CacheClient {
             origin: self.origin,
             http: self.http.build()?,
-            http1,
         })
-    }
-
-    /// Builds a trusted planner client with the configured TLS settings.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the HTTP client or configured TLS material is invalid.
-    pub fn build_planner(self) -> Result<PlannerCacheClient, DataPlaneError> {
-        self.build().map(PlannerCacheClient)
     }
 }

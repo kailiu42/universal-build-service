@@ -232,10 +232,10 @@ async fn unpublish_clears_yocto_plan_pins_only_if_pointer_commit_succeeds() -> R
              INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
              VALUES ($1, $2, repeat('a', 64), '{}') RETURNING id
          ), task AS (
-             INSERT INTO yocto_tasks
+             INSERT INTO yocto_preparations
                  (kind, context_id, repository_id, arch, state, attempt,
-                  max_attempts, generation, settled_at)
-             SELECT 'plan', id, $1, $2, 'succeeded', 1, 1, 1, 0 FROM context
+                  generation, settled_at)
+             SELECT 'plan', id, $1, $2, 'succeeded', 1, 1, 0 FROM context
              RETURNING id, context_id
          )
          INSERT INTO yocto_plans

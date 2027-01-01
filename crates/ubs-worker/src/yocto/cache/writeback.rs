@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     fs::Permissions,
     os::{
         fd::{AsRawFd as _, OwnedFd},
@@ -39,15 +38,13 @@ const CONFINED: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_XDEV);
 const MAX_DEPTH: usize = 16;
 
-/// Snapshot and publish finalized sstate objects, retaining successful and
-/// immutable-conflict keys in `sent` across periodic sweeps of this job.
+/// Snapshot and publish finalized sstate objects after the sandbox has stopped.
 pub(in crate::yocto) async fn writeback(
     client: &CacheClient,
     cap: &impl CapabilitySource,
     task: &YoctoTask,
     work: &Path,
     spool: &Path,
-    sent: &mut HashSet<String>,
     max_bytes: u64,
 ) -> Result<()> {
     let domain = domains(task)?[0];
@@ -63,9 +60,6 @@ pub(in crate::yocto) async fn writeback(
     let mut buffer = vec![0; CHUNK_BYTES];
     let mut rejected = None;
     while let Some(path) = paths.recv().await {
-        if sent.contains(&path) {
-            continue;
-        }
         let Ok(key) = CacheKey::new(domain, CacheClass::Sstate, &path) else {
             continue;
         };
@@ -74,18 +68,15 @@ pub(in crate::yocto) async fn writeback(
             continue;
         };
         match client.create(&key, &metadata, cap, &temp).await {
-            Ok(_) => {
-                sent.insert(path);
-            }
+            Ok(_) => {}
             Err(CacheError::Conflict) => {
                 // A different representation already owns the immutable key.
                 // Do not retry it or write it to another domain.
                 tracing::debug!("Yocto sstate writeback found an immutable key conflict");
-                sent.insert(path);
             }
             Err(error @ CacheError::Transfer(DataPlaneError::DigestMismatch)) => {
-                // This is distinct from a conflict. Keep it unsent and let the
-                // next sweep retry; it need not block other objects in this one.
+                // This is distinct from a conflict. Finish the other objects
+                // but report that publication was incomplete.
                 rejected.get_or_insert(error);
             }
             Err(error) => return Err(error).context("publish Yocto sstate object"),

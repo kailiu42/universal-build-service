@@ -41,7 +41,6 @@ pub struct CallerAuthenticator {
     inner: Arc<Inner>,
     runner: Option<Arc<dyn RunnerTokenVerifier>>,
     fetch: Option<Arc<dyn ServiceTokenVerifier>>,
-    planner: Option<Arc<dyn ServiceTokenVerifier>>,
     artifact_reader: Option<Arc<dyn ServiceTokenVerifier>>,
 }
 
@@ -67,7 +66,6 @@ impl CallerAuthenticator {
             }),
             runner: None,
             fetch: None,
-            planner: None,
             artifact_reader: None,
         }
     }
@@ -91,13 +89,6 @@ impl CallerAuthenticator {
         self
     }
 
-    /// Enables plan-cache operations or layer reads for a dedicated planner identity.
-    #[must_use]
-    pub fn with_planner_service(mut self, verifier: impl ServiceTokenVerifier + 'static) -> Self {
-        self.planner = Some(Arc::new(verifier));
-        self
-    }
-
     /// Enables plan and attribution reads for a dedicated artifact reader identity.
     #[must_use]
     pub fn with_artifact_reader(mut self, verifier: impl ServiceTokenVerifier + 'static) -> Self {
@@ -112,16 +103,6 @@ impl CallerAuthenticator {
             return Err(AuthError::Forbidden);
         }
         Ok(bearer)
-    }
-
-    async fn deny_planner(&self, bearer: &str, error: AuthError) -> AuthError {
-        if matches!(error, AuthError::InvalidToken | AuthError::Unavailable)
-            && let Some(planner) = &self.planner
-            && planner.verify(bearer).await.is_ok()
-        {
-            return AuthError::Forbidden;
-        }
-        error
     }
 
     async fn deny_artifact_reader(&self, bearer: &str, error: AuthError) -> AuthError {
@@ -143,6 +124,19 @@ impl CallerAuthenticator {
             .keyring
             .verify(bearer, now)
             .map_err(|_| AuthError::InvalidToken)
+    }
+
+    /// Authenticates the supplemental job capability on a trusted cache write.
+    ///
+    /// This does not verify the independent service bearer or authorize the
+    /// operation. Use it only after the route authenticates the service caller.
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing, ambiguous, invalid, and expired capabilities.
+    pub fn cache_publish_caller(&self, headers: &HeaderMap) -> Result<WorkerCaller, AuthError> {
+        let token = bearer_from(headers, crate::cache::CACHE_CAPABILITY)?;
+        self.verify_capability(token).map(WorkerCaller)
     }
 }
 
@@ -180,7 +174,11 @@ impl IntoResponse for AuthError {
 }
 
 fn bearer(headers: &HeaderMap) -> Result<&str, AuthError> {
-    let mut values = headers.get_all(AUTHORIZATION).iter();
+    bearer_from(headers, AUTHORIZATION.as_str())
+}
+
+fn bearer_from<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, AuthError> {
+    let mut values = headers.get_all(name).iter();
     let (scheme, token) = values
         .next()
         .and_then(|value| value.to_str().ok())
@@ -214,7 +212,6 @@ where
         let auth = CallerAuthenticator::from_ref(state);
         let bearer = auth.service_bearer(&parts.headers)?;
         if let Err(error) = auth.inner.service.verify(bearer).await {
-            let error = auth.deny_planner(bearer, error).await;
             return Err(auth.deny_artifact_reader(bearer, error).await);
         }
         Ok(Self)
@@ -251,18 +248,16 @@ where
         {
             return Ok(Self::ArtifactReader);
         }
-        Err(auth.deny_planner(bearer, error).await)
+        Err(error)
     }
 }
 
-/// Extractor for internal layer reads by services, planners and workers.
+/// Extractor for internal layer reads by services and workers.
 /// The route must still check the worker's grant.
 #[derive(Debug)]
 pub enum LayerReadCaller {
     /// An authorized internal service.
     Service,
-    /// An authorized planner using its dedicated service credential.
-    Planner,
     /// A verified worker capability that still needs route-specific authorization.
     Worker(VerifiedCapability),
 }
@@ -279,22 +274,8 @@ where
         if bearer.starts_with("ubscap.") {
             return auth.verify_capability(bearer).map(Self::Worker);
         }
-        match auth.inner.service.verify(bearer).await {
-            Ok(()) => Ok(Self::Service),
-            // Kubernetes can report a mismatched audience in status.error,
-            // which the primary TokenReview verifier maps to Unavailable.
-            Err(primary @ (AuthError::InvalidToken | AuthError::Unavailable)) => {
-                let planner = auth.planner.as_ref().ok_or(primary)?;
-                match planner.verify(bearer).await {
-                    Ok(()) => Ok(Self::Planner),
-                    Err(AuthError::Forbidden) if primary == AuthError::InvalidToken => {
-                        Err(AuthError::Forbidden)
-                    }
-                    Err(_) => Err(primary),
-                }
-            }
-            Err(error) => Err(error),
-        }
+        auth.inner.service.verify(bearer).await?;
+        Ok(Self::Service)
     }
 }
 
@@ -313,36 +294,9 @@ where
         let bearer = auth.service_bearer(&parts.headers)?;
         let fetch = auth.fetch.as_ref().ok_or(AuthError::Forbidden)?;
         if let Err(error) = fetch.verify(bearer).await {
-            let error = auth.deny_planner(bearer, error).await;
             return Err(auth.deny_artifact_reader(bearer, error).await);
         }
         Ok(Self(()))
-    }
-}
-
-/// Extractor restricted to the planner's scoped service credential.
-#[derive(Debug)]
-pub struct PlannerServiceCaller(());
-
-impl<S: Send + Sync> FromRequestParts<S> for PlannerServiceCaller
-where
-    CallerAuthenticator: FromRef<S>,
-{
-    type Rejection = AuthError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let auth = CallerAuthenticator::from_ref(state);
-        let bearer = auth.service_bearer(&parts.headers)?;
-        let planner = auth.planner.as_ref().ok_or(AuthError::Forbidden)?;
-        match planner.verify(bearer).await {
-            Ok(()) => Ok(Self(())),
-            Err(AuthError::InvalidToken | AuthError::Unavailable)
-                if auth.inner.service.verify(bearer).await.is_ok() =>
-            {
-                Err(AuthError::Forbidden)
-            }
-            Err(error) => Err(auth.deny_artifact_reader(bearer, error).await),
-        }
     }
 }
 
@@ -368,10 +322,7 @@ where
         let auth = CallerAuthenticator::from_ref(state);
         let bearer = auth.service_bearer(&parts.headers)?;
         let runner = auth.runner.as_ref().ok_or(AuthError::Forbidden)?;
-        match runner.verify_runner(bearer).await {
-            Ok(owner) => Ok(Self(owner)),
-            Err(error) => Err(auth.deny_planner(bearer, error).await),
-        }
+        runner.verify_runner(bearer).await.map(Self)
     }
 }
 
@@ -522,7 +473,7 @@ mod tests {
             ),
         )])
         .expect("keyring");
-        let auth = CallerAuthenticator::new(keys, NeverReview).with_planner_service(NeverReview);
+        let auth = CallerAuthenticator::new(keys, NeverReview);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time since epoch")
@@ -569,12 +520,6 @@ mod tests {
 
     impl ServiceTokenVerifier for Reject {
         fn verify<'a>(&'a self, _: &'a str) -> Verification<'a> {
-            Box::pin(async { Err(self.0) })
-        }
-    }
-
-    impl RunnerTokenVerifier for Reject {
-        fn verify_runner<'a>(&'a self, _: &'a str) -> RunnerVerification<'a> {
             Box::pin(async { Err(self.0) })
         }
     }
@@ -660,157 +605,6 @@ mod tests {
                 service
             );
         }
-    }
-
-    struct PlannerCredential;
-
-    impl ServiceTokenVerifier for PlannerCredential {
-        fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a> {
-            Box::pin(async move {
-                match bearer {
-                    "planner-credential" => Ok(()),
-                    "wrong-planner-account" => Err(AuthError::Forbidden),
-                    _ => Err(AuthError::InvalidToken),
-                }
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn planner_credential_is_opt_in_and_rejected_by_other_extractors() {
-        let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
-        let invalid = AuthError::InvalidToken;
-        let auth = CallerAuthenticator::new(keys, Reject(invalid))
-            .with_runner(Reject(invalid))
-            .with_fetch_service(Reject(invalid));
-        let (mut parts, ()) = Request::builder()
-            .header(AUTHORIZATION, "Bearer planner-credential")
-            .body(())
-            .expect("planner request")
-            .into_parts();
-        assert_eq!(
-            LayerReadCaller::from_request_parts(&mut parts, &auth)
-                .await
-                .expect_err("planner authorization not configured"),
-            invalid
-        );
-
-        let auth = auth.with_planner_service(PlannerCredential);
-        assert!(matches!(
-            LayerReadCaller::from_request_parts(&mut parts, &auth).await,
-            Ok(LayerReadCaller::Planner)
-        ));
-        for (header, expected) in [
-            ("Bearer planner-credential", AuthError::Forbidden),
-            ("Bearer unknown", invalid),
-        ] {
-            parts
-                .headers
-                .insert(AUTHORIZATION, HeaderValue::from_static(header));
-            assert_eq!(
-                ServiceCaller::from_request_parts(&mut parts, &auth)
-                    .await
-                    .expect_err("not a service"),
-                expected
-            );
-            assert_eq!(
-                RunnerCaller::from_request_parts(&mut parts, &auth)
-                    .await
-                    .expect_err("not a runner"),
-                expected
-            );
-            assert_eq!(
-                FetchServiceCaller::from_request_parts(&mut parts, &auth)
-                    .await
-                    .expect_err("not a fetch supervisor"),
-                expected
-            );
-        }
-        assert_eq!(
-            LayerReadCaller::from_request_parts(&mut parts, &auth)
-                .await
-                .expect_err("unknown token"),
-            invalid
-        );
-        parts.headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_static(concat!("Bearer ", "wrong-planner-account")),
-        );
-        assert_eq!(
-            LayerReadCaller::from_request_parts(&mut parts, &auth)
-                .await
-                .expect_err("planner account not allowed"),
-            AuthError::Forbidden
-        );
-    }
-
-    #[tokio::test]
-    async fn only_positive_planner_verification_overrides_primary_unavailability() {
-        let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
-        let unavailable = AuthError::Unavailable;
-        let auth = CallerAuthenticator::new(keys, Reject(unavailable))
-            .with_runner(Reject(unavailable))
-            .with_planner_service(PlannerCredential);
-        let (mut parts, ()) = Request::builder()
-            .header(AUTHORIZATION, concat!("Bearer ", "planner-credential"))
-            .body(())
-            .expect("planner request")
-            .into_parts();
-        assert!(matches!(
-            LayerReadCaller::from_request_parts(&mut parts, &auth).await,
-            Ok(LayerReadCaller::Planner)
-        ));
-        assert_eq!(
-            ServiceCaller::from_request_parts(&mut parts, &auth)
-                .await
-                .expect_err("planner is not an ordinary service"),
-            AuthError::Forbidden
-        );
-        assert_eq!(
-            RunnerCaller::from_request_parts(&mut parts, &auth)
-                .await
-                .expect_err("planner is not a runner"),
-            AuthError::Forbidden
-        );
-        parts
-            .headers
-            .insert(AUTHORIZATION, HeaderValue::from_static("Bearer unknown"));
-        assert_eq!(
-            LayerReadCaller::from_request_parts(&mut parts, &auth)
-                .await
-                .expect_err("no verifier accepted the credential"),
-            unavailable
-        );
-        assert_eq!(
-            ServiceCaller::from_request_parts(&mut parts, &auth)
-                .await
-                .expect_err("no verifier accepted the credential"),
-            unavailable
-        );
-    }
-
-    #[tokio::test]
-    async fn planner_does_not_override_definitive_service_denial() {
-        let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
-        let error = AuthError::Forbidden;
-        let auth = CallerAuthenticator::new(keys, Reject(error)).with_planner_service(NeverReview);
-        let (mut parts, ()) = Request::builder()
-            .header(AUTHORIZATION, concat!("Bearer ", "planner-credential"))
-            .body(())
-            .expect("planner request")
-            .into_parts();
-        assert_eq!(
-            LayerReadCaller::from_request_parts(&mut parts, &auth)
-                .await
-                .expect_err("service credential forbidden"),
-            error
-        );
-        assert_eq!(
-            ServiceCaller::from_request_parts(&mut parts, &auth)
-                .await
-                .expect_err("service credential forbidden"),
-            error
-        );
     }
 
     #[tokio::test]

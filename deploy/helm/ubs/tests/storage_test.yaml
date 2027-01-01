@@ -32,6 +32,65 @@ tests:
           path: spec.template.spec.volumes
           content: {name: redis}
           any: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: cache-fetch-token}
+          any: true
+
+  - it: mounts the dedicated fetch credential only in repostore and preserves the storage credential
+    values: [../ci/storage-values.yaml]
+    set:
+      publisher.enabled: true
+      repostore.config.plan_cache.endpoint: https://cache.example.test/
+      repostore.fetchTokenSecret: ci-fetch-credential
+    asserts:
+      - equal:
+          path: data["repostore.yaml"]
+          parse: yaml
+          innerPath: fetch_token_file
+          value: /var/run/secrets/ubs/cache-fetch/token
+        documentSelector:
+          path: metadata.name
+          value: check-repostore-main-config
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: cache-fetch-token
+            secret:
+              secretName: ci-fetch-credential
+              defaultMode: 288
+              items: [{key: token, path: token}]
+        documentSelector: &repostoreMain
+          path: spec.template.metadata.labels["ubs.io/storage-shard"]
+          value: main
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: cache-fetch-token, mountPath: /var/run/secrets/ubs/cache-fetch, readOnly: true}
+        documentSelector: *repostoreMain
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "storage-client-token")].projected.sources[0].serviceAccountToken.audience
+          value: ci-storage
+        documentSelector: *repostoreMain
+      - notContains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content: {name: cache-fetch-token}
+          any: true
+        documentSelector: *repostoreMain
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: cache-fetch-token}
+          any: true
+        documentSelector:
+          path: spec.template.metadata.labels["ubs.io/storage-shard"]
+          value: primary
+
+  - it: rejects a fetch credential without a plan cache
+    values: [../ci/storage-values.yaml]
+    set:
+      repostore.fetchTokenSecret: ci-fetch-credential
+    asserts:
+      - failedTemplate:
+          errorPattern: repostore.fetchTokenSecret requires cachestore.enabled or repostore.config.plan_cache
 
   - it: configures authenticated Valkey heartbeats for both stores and their publisher
     values: [../ci/storage-values.yaml]

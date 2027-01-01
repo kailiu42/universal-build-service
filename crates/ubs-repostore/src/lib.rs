@@ -80,6 +80,13 @@ pub struct VolumeSettings {
 pub struct PlanCache {
     client: CacheClient,
     credential: ServiceToken,
+    prepare: Option<PrepareCredentials>,
+}
+
+#[derive(Clone)]
+struct PrepareCredentials {
+    artifact_writer: ServiceToken,
+    fetch_writer: ServiceToken,
 }
 
 impl std::fmt::Debug for PlanCache {
@@ -92,7 +99,25 @@ impl PlanCache {
     /// Binds one explicitly configured cache client to the projected service credential.
     #[must_use]
     pub fn new(client: CacheClient, credential: ServiceToken) -> Self {
-        Self { client, credential }
+        Self {
+            client,
+            credential,
+            prepare: None,
+        }
+    }
+
+    /// Enables preparation publication using two independently projected service tokens.
+    #[must_use]
+    pub fn with_prepare_credentials(
+        mut self,
+        artifact_writer: ServiceToken,
+        fetch_writer: ServiceToken,
+    ) -> Self {
+        self.prepare = Some(PrepareCredentials {
+            artifact_writer,
+            fetch_writer,
+        });
+        self
     }
 }
 

@@ -60,6 +60,12 @@ pub struct YoctoPlanUnit {
     /// Task names for which sstate is missing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_sstate: Vec<String>,
+    /// Native shared-state candidates keyed by BitBake `do_*` task name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sstate: BTreeMap<String, YoctoPlanSstate>,
+    /// Native package revision series used by `do_packagedata`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_series: Vec<YoctoPlanPrSeries>,
     /// Downloads required by this unit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub downloads: Vec<YoctoDownloadRequirement>,
@@ -69,6 +75,24 @@ pub struct YoctoPlanUnit {
     /// Attribution of a signature change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<YoctoCause>,
+}
+
+/// The signature and native archive path for a shared-state candidate.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct YoctoPlanSstate {
+    pub method: String,
+    pub taskhash: Sha256,
+    pub unihash: Sha256,
+    pub path: LayerPath,
+}
+
+/// A native package revision series.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct YoctoPlanPrSeries {
+    pub version: String,
+    pub pkgarch: String,
 }
 
 /// An applied `.bbappend` and the layer whose source tree contains it.

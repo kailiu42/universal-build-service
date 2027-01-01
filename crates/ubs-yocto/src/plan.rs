@@ -179,6 +179,7 @@ pub enum PlanError {
     InvalidAppend,
     InvalidSkipReason,
     Downloads,
+    InvalidCacheMetadata,
     UnknownDependency,
     DuplicateDependency,
     DependencyCycle,
@@ -211,6 +212,7 @@ impl fmt::Display for PlanError {
             }
             Self::InvalidSkipReason => "plan contains an invalid skip reason",
             Self::Downloads => "plan contains invalid or incompatible download requirements",
+            Self::InvalidCacheMetadata => "plan contains invalid native cache metadata",
             Self::UnknownDependency => "plan dependency does not identify a reported unit",
             Self::DuplicateDependency => "plan contains a duplicate dependency edge",
             Self::DependencyCycle => "plan dependencies contain a cycle",
@@ -333,6 +335,19 @@ fn validate_skip(reason: &YoctoSkipReason, is_target: bool) -> Result<(), PlanEr
 fn validate_unit(unit: &YoctoPlanUnit, context: Option<&PlanContext>) -> Result<(), PlanError> {
     if !recipe_name(&unit.pn) || unit.kind == YoctoPackageKind::Append {
         return Err(PlanError::InvalidUnit);
+    }
+    if unit.sstate.iter().any(|(task, candidate)| {
+        !task.strip_prefix("do_").is_some_and(|name| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }) || candidate.method.trim().is_empty()
+            || candidate.method.chars().any(char::is_control)
+            || !candidate.path.as_str().ends_with(".tar.zst")
+    }) || unit.pr_series.iter().any(|series| {
+        [&series.version, &series.pkgarch]
+            .into_iter()
+            .any(|field| field.trim().is_empty() || field.chars().any(char::is_control))
+    }) {
+        return Err(PlanError::InvalidCacheMetadata);
     }
     if !has_extension(&unit.recipe_path, "bb")
         || context.is_some_and(|ctx| !regular_file(ctx, &unit.layer, &unit.recipe_path))

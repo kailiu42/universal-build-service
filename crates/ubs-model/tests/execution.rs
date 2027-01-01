@@ -59,6 +59,7 @@ fn yocto_offer() -> ExecutionOffer {
                 manifest_digest: digest(42),
             },
             task_schemas: vec![YoctoTaskSchema::V1],
+            prepare_schemas: vec![],
         },
         ..package(PackageFormat::Rpm)
     }
@@ -415,27 +416,69 @@ fn yocto_requires_the_exact_frozen_executor_and_task_schema() {
             .expect_err("V2 is not offered"),
         ExecutionRejection::NoMatchingOffer
     );
-    for changed in [
-        YoctoExecutor {
-            release: YoctoRelease::Kirkstone,
-            ..executor.clone()
+    let changed = YoctoExecutor {
+        manifest_digest: digest(2),
+        ..executor.clone()
+    };
+    let changed_job = ExecutionRequirement {
+        workload: FrozenWorkload::Yocto {
+            executor: &changed,
+            task_schema: YoctoTaskSchema::V1,
         },
-        YoctoExecutor {
-            manifest_digest: digest(2),
-            ..executor.clone()
+        ..job
+    };
+    assert_eq!(
+        worker
+            .select(&changed_job)
+            .expect_err("frozen executor mismatch"),
+        ExecutionRejection::NoMatchingOffer
+    );
+}
+
+#[test]
+fn yocto_preparation_requires_the_frozen_executor_and_an_explicit_schema_offer() {
+    let offer = yocto_offer();
+    let policy = EffectivePolicy::default();
+    let labels = BTreeSet::new();
+    let job = requirement(&offer, &policy);
+    let FrozenWorkload::Yocto { executor, .. } = job.workload else {
+        unreachable!("Yocto fixture")
+    };
+    let prepare_job = |executor, schema_version| ExecutionRequirement {
+        workload: FrozenWorkload::YoctoPrepare {
+            executor,
+            schema_version,
         },
-    ] {
-        let changed_job = ExecutionRequirement {
-            workload: FrozenWorkload::Yocto {
-                executor: &changed,
-                task_schema: YoctoTaskSchema::V1,
-            },
-            ..job
-        };
+        ..job
+    };
+    let build_only_caps = kvm(vec![offer.clone()]);
+    assert_eq!(
+        session(&build_only_caps, &labels)
+            .select(&prepare_job(executor, 1))
+            .expect_err("a build schema does not advertise preparation"),
+        ExecutionRejection::NoMatchingOffer
+    );
+
+    let mut prepare_offer = offer.clone();
+    let OfferedWorkload::Yocto {
+        prepare_schemas, ..
+    } = &mut prepare_offer.workload
+    else {
+        unreachable!("Yocto fixture")
+    };
+    prepare_schemas.push(1);
+    let prepare_caps = kvm(vec![prepare_offer]);
+    let worker = session(&prepare_caps, &labels);
+    assert!(worker.select(&prepare_job(executor, 1)).is_ok());
+    let wrong_executor = YoctoExecutor {
+        manifest_digest: digest(2),
+        ..executor.clone()
+    };
+    for job in [prepare_job(executor, 2), prepare_job(&wrong_executor, 1)] {
         assert_eq!(
             worker
-                .select(&changed_job)
-                .expect_err("frozen executor mismatch"),
+                .select(&job)
+                .expect_err("frozen preparation mismatch"),
             ExecutionRejection::NoMatchingOffer
         );
     }
@@ -527,7 +570,8 @@ fn wire_capabilities() -> Value {
                 "workload": {
                     "kind": "yocto",
                     "executor": {"release": "scarthgap", "manifest_digest": digest(42)},
-                    "task_schemas": [1]
+                    "task_schemas": [1],
+                    "prepare_schemas": [1]
                 },
                 "features": [],
                 "disk_classes": [{"kind": "fixed", "bytes": 64}]
@@ -545,6 +589,15 @@ fn capability_serde_preserves_the_validated_wire_shape() {
         serde_json::to_value(decoded).expect("serialize capabilities"),
         wire
     );
+}
+
+#[test]
+fn capability_serde_rejects_invalid_preparation_schemas() {
+    for schemas in [json!([0]), json!([2]), json!([1, 1])] {
+        let mut wire = wire_capabilities();
+        wire["offers"][1]["workload"]["prepare_schemas"] = schemas;
+        assert!(serde_json::from_value::<ExecutionCapabilities>(wire).is_err());
+    }
 }
 
 #[test]

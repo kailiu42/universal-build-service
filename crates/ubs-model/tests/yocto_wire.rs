@@ -37,7 +37,8 @@ fn dispatch_spec_wire() -> Value {
             "local_conf": "# sensitive literal",
             "targets": ["virtual/kernel", "core-image-minimal:do_populate_sdk"],
             "revisions": {"zlib": COMMIT},
-            "domain_chain": [4, 1]
+            "domain_chain": [4, 1],
+            "feed_enabled": true
         },
         "inputs": [{"domain": 1, "kind": "sstate", "path": "zlib/cache.tgz", "sha256": SIGNATURE}],
         "ignore_sstate": ["zlib"]
@@ -49,6 +50,12 @@ fn pins_dispatch_inputs_without_logging_local_conf_or_persisting_routes() {
     let wire = dispatch_spec_wire();
     let spec: YoctoJobSpec = from_value(wire.clone()).expect("decode execution spec");
     spec.validate().expect("valid dispatch inputs");
+    assert!(
+        spec.execution
+            .as_ref()
+            .expect("frozen execution")
+            .feed_enabled
+    );
     let debug = format!("{spec:?}");
     assert!(debug.contains("<redacted 19 bytes>"));
     assert!(!debug.contains("sensitive literal"));
@@ -56,6 +63,17 @@ fn pins_dispatch_inputs_without_logging_local_conf_or_persisting_routes() {
     let mut with_route = wire;
     with_route["execution"]["layers"][0]["storage_url"] = json!("https://storage.example/");
     assert!(from_value::<YoctoJobSpec>(with_route).is_err());
+}
+
+#[test]
+fn historical_execution_without_feed_flag_is_readable_but_not_pr_enabled() {
+    let mut wire = dispatch_spec_wire();
+    wire["execution"]
+        .as_object_mut()
+        .expect("execution object")
+        .remove("feed_enabled");
+    let spec: YoctoJobSpec = from_value(wire).expect("decode historical execution");
+    assert!(!spec.execution.expect("frozen execution").feed_enabled);
 }
 
 #[test]
@@ -223,6 +241,33 @@ fn scm_fixture() -> Value {
         "../../ubs-yocto/tests/fixtures/scm-mirror-v1.json"
     ))
     .expect("SCM mirror vector")
+}
+
+#[test]
+fn native_plan_metadata_preserves_cache_identity_and_rejects_traversal() {
+    let wire = json!({
+        "schema_version": 1,
+        "units": [{
+            "unit": "app", "pn": "app", "kind": "recipe", "layer": "Acme:meta",
+            "recipe_path": "recipes/app.bb", "signature": SIGNATURE,
+            "sstate": {"do_package": {
+                "method": "oe.sstatesig.OEOuthashBasic",
+                "taskhash": SIGNATURE,
+                "unihash": "a".repeat(64),
+                "path": "aa/bb/sstate:app:package.tar.zst",
+            }},
+            "pr_series": [{"version": "1.0-r0", "pkgarch": "x86_64"}],
+        }],
+    });
+    let report: YoctoPlanOutput = from_value(wire.clone()).expect("native cache metadata");
+    assert_eq!(
+        to_value(report).expect("encode native cache metadata"),
+        wire
+    );
+
+    let mut invalid = wire;
+    invalid["units"][0]["sstate"]["do_package"]["path"] = json!("aa/../app.tar.zst");
+    assert!(from_value::<YoctoPlanOutput>(invalid).is_err());
 }
 
 #[test]

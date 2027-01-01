@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use sqlx::{Acquire, PgConnection, PgTransaction};
 use ubs_model::types::{Arch, GrantRecord, JobId};
-use ubs_model::yocto::YoctoJobSpec;
 
 use crate::{advisory, lease::Claim, pool};
 
@@ -13,6 +12,7 @@ use super::super::{
     MATCH_BATCH, MATCH_BUDGET, MatchCursor, PgBuildJobQueue, PricedCandidate, assign_rows,
     assignment_args, badhost, candidate_page, check, claim_policy_is_current, policies, profiles,
 };
+use super::{YoctoDispatchKind, YoctoDispatchSpec};
 
 /// Worker payload of a claimed Yocto job.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub struct YoctoClaim {
     pub lease: JobLease,
     /// Scheduler-supplied name of the job's staging area.
     pub job_name: String,
+    /// Execution contract for the assignment identified by this lease.
+    pub kind: YoctoDispatchKind,
 }
 
 /// Concurrent active jobs allowed per Yocto write domain.
@@ -64,7 +66,7 @@ pub struct YoctoPricedCandidate {
     /// Write domain that exists in the pricing snapshot.
     pub domain: YoctoDomainRef,
     /// Frozen task inputs under the same row lock used for claiming.
-    pub task_spec: YoctoJobSpec,
+    pub task_spec: YoctoDispatchSpec,
 }
 
 impl PgBuildJobQueue {
@@ -77,13 +79,14 @@ impl PgBuildJobQueue {
     ///
     /// Returns a database error if the hint cannot be read.
     pub async fn has_claimable_yocto(&self, arch: &Arch) -> Result<bool, BuildError> {
-        Ok(sqlx::query_scalar!(
-            r#"SELECT EXISTS (
-                   SELECT 1 FROM build_jobs WHERE arch = $1 AND kind = 'yocto_build'
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                   SELECT 1 FROM build_jobs WHERE arch = $1
+                     AND kind IN ('yocto_build', 'yocto_prepare')
                      AND state = 'scheduled' AND attempt < max_attempts
-               ) AS "claimable!""#,
-            arch.as_str(),
+               )",
         )
+        .bind(arch.as_str())
         .fetch_one(self.db.pool())
         .await?)
     }
@@ -98,7 +101,7 @@ impl PgBuildJobQueue {
     /// Jobs with invalid specs or missing write domains are skipped before pricing.
     /// For these rows, or a scheduled job that fails execution or routing preflight, use
     /// [`PgBuildJobs::fail_unassignable`](super::super::PgBuildJobs::fail_unassignable)
-    /// on the observed scheduled attempt after this call returns. Preflight is
+    /// on the observed scheduled attempt after this call returns. Build preflight is
     /// available through
     /// [`PgBuildJobs::yocto_assignment_preflight`](super::super::PgBuildJobs::yocto_assignment_preflight);
     /// it is separate from the active lease view used after claiming.
@@ -211,7 +214,14 @@ async fn claim_in_tx(
                 candidates.remove(index);
                 continue;
             };
-            let claim = row.claim(|lease, job_name, _| Ok(YoctoClaim { lease, job_name }))?;
+            let kind = candidates[index].task_spec.kind();
+            let claim = row.claim(|lease, job_name, _| {
+                Ok(YoctoClaim {
+                    lease,
+                    job_name,
+                    kind,
+                })
+            })?;
             gate.commit().await?;
             return Ok((Some(claim), MatchCursor::default()));
         }
@@ -226,6 +236,7 @@ async fn claim_in_tx(
     ))
 }
 
+#[derive(sqlx::FromRow)]
 pub(super) struct DomainLoad {
     pub(super) id: i64,
     pub(super) name: String,
@@ -239,17 +250,18 @@ pub(super) async fn domain_load(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(sqlx::query_as!(
-        DomainLoad,
-        r#"SELECT d.id, d.name, count(j.id) AS "active!"
+    Ok(sqlx::query_as::<_, DomainLoad>(
+        "SELECT d.id, d.name, count(j.id) AS active
            FROM yocto_domains d
-           LEFT JOIN build_jobs j ON j.kind = 'yocto_build'
-             AND j.state IN ('dispatched', 'building')
-             AND j.task_spec #> '{execution,domain_chain,0}' = to_jsonb(d.id)
+           LEFT JOIN build_jobs j ON j.state IN ('dispatched', 'building')
+             AND j.kind IN ('yocto_build', 'yocto_prepare')
+             AND ((j.kind = 'yocto_build'
+                   AND j.task_spec #> '{execution,domain_chain,0}' = to_jsonb(d.id))
+                 OR (j.kind = 'yocto_prepare' AND j.task_spec -> 'domain_id' = to_jsonb(d.id)))
            WHERE d.id = ANY($1)
-           GROUP BY d.id"#,
-        ids,
+           GROUP BY d.id",
     )
+    .bind(ids)
     .fetch_all(conn)
     .await?)
 }
@@ -263,7 +275,8 @@ async fn priceable_page(
     let page: Vec<_> = page
         .into_iter()
         .filter_map(|mut row| {
-            let (spec, domain_id) = check::yocto_snapshot(row.task_spec.take().as_deref())?;
+            let kind = YoctoDispatchKind::from_prepare(row.prepare);
+            let (spec, domain_id) = check::yocto_snapshot(kind, row.task_spec.take().as_deref())?;
             Some((row, spec, domain_id))
         })
         .collect();

@@ -1,8 +1,7 @@
-use std::fs;
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,12 +23,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
-use ubs_egress::{
-    BridgeSessionSpec, InterceptRule, PrivateOrigin, Proxy, SessionGrant, SessionSpec, Sessions,
-};
 use url::Url;
 
-use super::{OTHER_REPO, REDIRECT_REPO, REPO, UPSTREAM_SECRET, bounded_command, run_client};
+use crate::proxy::{PrivateOrigin, Proxy, SessionGrant, SessionSpec, Sessions};
+
+use super::{OTHER_REPO, REDIRECT_REPO, REPO, UPSTREAM_SECRET, bounded_command};
 
 const PUBLIC_HOST: &str = "public.example.test";
 const PRIVATE_HOST: &str = "private.example.test";
@@ -43,7 +41,6 @@ pub(super) enum Route {
     AdvertisesUpgrade,
     Bridge {
         authorization: Option<String>,
-        lfs: bool,
         extra_response: ExtraResponse,
     },
 }
@@ -97,45 +94,20 @@ impl GitHttps {
             ca_bundle: upstream_ca.clone(),
         };
         let lifetime = Duration::from_secs(120);
-        let grant = match &route {
-            Route::Public => sessions.create(SessionSpec {
-                tunnels: vec![origin(PUBLIC_HOST)],
-                intercepts: vec![],
-                private_origins: vec![],
+        let (tunnels, private_origins) = match &route {
+            Route::Public => (vec![origin(PUBLIC_HOST)], vec![]),
+            _ => (
+                vec![origin(PRIVATE_HOST), origin(SECONDARY_HOST)],
+                vec![private_origin()],
+            ),
+        };
+        let grant = sessions
+            .create(SessionSpec {
+                tunnels,
+                private_origins,
                 lifetime,
-            }),
-            Route::Authenticated | Route::AdvertisesUpgrade => sessions.create(SessionSpec {
-                tunnels: vec![origin(SECONDARY_HOST)],
-                intercepts: [REPO, REDIRECT_REPO]
-                    .into_iter()
-                    .map(|repo| InterceptRule {
-                        origin: origin(PRIVATE_HOST),
-                        path_prefix: repo.to_owned(),
-                        authorization: format!("Bearer {UPSTREAM_SECRET}"),
-                    })
-                    .collect(),
-                private_origins: vec![private_origin()],
-                lifetime,
-            }),
-            Route::Bridge {
-                authorization, lfs, ..
-            } => sessions.create_bridge(BridgeSessionSpec {
-                repository: origin(PRIVATE_HOST).join(REPO).expect("valid fixture URL"),
-                authorization: authorization.clone(),
-                lfs: *lfs,
-                asset_origins: vec![origin(SECONDARY_HOST)],
-                private_origins: vec![
-                    private_origin(),
-                    PrivateOrigin {
-                        origin: origin(SECONDARY_HOST),
-                        cidrs: vec!["8.8.8.8/32".parse().expect("valid fixture CIDR")],
-                        ca_bundle: upstream_ca.clone(),
-                    },
-                ],
-                lifetime,
-            }),
-        }
-        .expect("create Git proxy session");
+            })
+            .expect("create Git proxy session");
 
         let (proxy_tls, proxy_ca) = tls(["127.0.0.1"]);
         let redirects = Arc::new(AtomicUsize::new(0));
@@ -201,7 +173,17 @@ impl GitHttps {
     }
 
     pub(super) fn client_origin_ca(&self) -> &str {
-        self.grant.ca_pem.as_deref().unwrap_or(&self.upstream_ca)
+        &self.upstream_ca
+    }
+
+    pub(super) fn authorization(&self, repo: &str) -> Option<String> {
+        match &self.route {
+            Route::Bridge { authorization, .. } => authorization.clone(),
+            Route::Authenticated | Route::AdvertisesUpgrade if repo != OTHER_REPO => {
+                Some(format!("Bearer {UPSTREAM_SECRET}"))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn requests(&self) -> Vec<Seen> {
@@ -214,34 +196,6 @@ impl GitHttps {
 
     pub(super) fn redirect_lookups(&self) -> usize {
         self.redirects.load(Ordering::Relaxed)
-    }
-
-    pub(super) async fn push(&self, source: &Path, repo: &str, refspec: &str) -> Output {
-        let mut proxy = self.proxy_url.clone();
-        proxy.set_username("ubs").expect("valid proxy username");
-        proxy
-            .set_password(Some(self.session_token()))
-            .expect("valid proxy password");
-        let ca = self.state.root.join("push-origin.pem");
-        let proxy_ca = self.state.root.join("push-proxy.pem");
-        fs::write(&ca, self.client_origin_ca()).expect("write push origin CA");
-        fs::write(&proxy_ca, self.proxy_ca()).expect("write push proxy CA");
-        let mut command = git(source);
-        command
-            .args([
-                "-c",
-                "http.version=HTTP/1.1",
-                "-c",
-                "http.proxyAuthMethod=basic",
-            ])
-            .arg("-c")
-            .arg(format!("http.proxy={proxy}"))
-            .arg("-c")
-            .arg(format!("http.proxySSLCAInfo={}", proxy_ca.display()))
-            .arg("-c")
-            .arg(format!("http.sslCAInfo={}", ca.display()))
-            .args(["push", "--", self.repository(repo).as_str(), refspec]);
-        run_client(command).await
     }
 }
 

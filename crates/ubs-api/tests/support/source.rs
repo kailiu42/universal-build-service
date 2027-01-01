@@ -31,6 +31,50 @@ pub const BOB: &str = "source-bob";
 pub const ADMIN: &str = "source-admin";
 pub const XML_BODY_LIMIT: usize = 4096;
 
+pub async fn complete_yocto_plan(
+    tx: &mut sqlx::PgTransaction<'_>,
+    epoch: &ubs_db::build::SchedulerEpoch,
+    target: &ubs_db::build::Target,
+    preparation_id: i64,
+    index: ubs_db::yocto::plans::PlanIndex<'_>,
+    stats: &serde_json::Value,
+) -> anyhow::Result<i64> {
+    use ubs_db::{
+        build::jobs::{JobAttempt, JobLease},
+        yocto::plans::{self, PlanCompletion},
+    };
+    use ubs_model::types::{Attempt, JobId, LeaseId};
+    let (id, attempt, lease): (i64, i32, i64) = sqlx::query_as(
+        "UPDATE build_jobs j
+         SET state = 'dispatched', attempt = j.attempt + 1,
+             lease_id = nextval('build_job_lease_seq'), worker_id = 'api-fixture',
+             session_id = 'api-fixture', dispatched_at = clock_timestamp(),
+             lease_expires_at = clock_timestamp() + interval '60 seconds'
+         FROM yocto_preparations p
+         WHERE p.id = $1 AND p.job_id = j.id AND j.kind = 'yocto_prepare'
+           AND j.state = 'scheduled'
+         RETURNING j.id, j.attempt, j.lease_id",
+    )
+    .bind(preparation_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let lease = JobLease {
+        job: JobAttempt {
+            id: JobId::from(id),
+            attempt: Attempt::new(u32::try_from(attempt)?),
+        },
+        lease_id: LeaseId::new(u64::try_from(lease)?),
+    };
+    Ok(plans::complete_and_ingest(
+        tx,
+        epoch,
+        target,
+        lease,
+        PlanCompletion::Planned { index, stats },
+    )
+    .await?)
+}
+
 pub struct TriggerRing<'a> {
     pub active: &'a str,
     pub keys: &'a [(&'a str, [u8; 32])],

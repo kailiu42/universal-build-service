@@ -41,6 +41,7 @@ pub(crate) enum Commit {
 pub(crate) enum ResultKind<'a> {
     Outcome(JobOutcome),
     ProjectBootFailure(BootFailure),
+    YoctoPrepare(JobOutcome),
     Yocto {
         outcome: JobOutcome,
         output: Option<&'a YoctoBuildOutput>,
@@ -50,7 +51,9 @@ pub(crate) enum ResultKind<'a> {
 impl<'a> ResultKind<'a> {
     pub(crate) fn outcome(self) -> JobOutcome {
         match self {
-            Self::Outcome(outcome) | Self::Yocto { outcome, .. } => outcome,
+            Self::Outcome(outcome) | Self::Yocto { outcome, .. } | Self::YoctoPrepare(outcome) => {
+                outcome
+            }
             Self::ProjectBootFailure(_) => JobOutcome::Failed,
         }
     }
@@ -69,6 +72,7 @@ impl<'a> ResultKind<'a> {
         matches!(
             self,
             Self::Outcome(JobOutcome::Succeeded | JobOutcome::Genbuildreqs | JobOutcome::Unchanged)
+                | Self::YoctoPrepare(JobOutcome::Succeeded)
         ) || self.yocto_output().is_some()
     }
 
@@ -78,7 +82,7 @@ impl<'a> ResultKind<'a> {
             Self::Yocto {
                 outcome: JobOutcome::Failed,
                 output: None,
-            }
+            } | Self::YoctoPrepare(_)
         )
     }
 
@@ -252,13 +256,13 @@ impl CommitPayload<'_> {
         };
         match self.kind {
             ResultKind::ProjectBootFailure(phase) => request.boot_failure = Some(phase.into()),
-            ResultKind::Outcome(_) | ResultKind::Yocto { .. }
+            ResultKind::Outcome(_) | ResultKind::Yocto { .. } | ResultKind::YoctoPrepare(_)
                 if cancel == CancelMode::Unspecified =>
             {
                 request.telemetry = self.telemetry.cloned();
                 request.yocto_output = self.kind.yocto_output().cloned();
             }
-            ResultKind::Outcome(_) | ResultKind::Yocto { .. } => {}
+            ResultKind::Outcome(_) | ResultKind::Yocto { .. } | ResultKind::YoctoPrepare(_) => {}
         }
         Ok(request)
     }

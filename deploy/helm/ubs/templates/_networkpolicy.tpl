@@ -33,9 +33,6 @@
 {{- if and (eq .component "srcstore") .root.Values.serviceRunner.enabled -}}
   {{- $components = append $components "serviceRunner" | mustUniq -}}
 {{- end -}}
-{{- if and (eq .component "srcstore") .root.Values.planner.enabled -}}
-  {{- $components = append $components "planner" | mustUniq -}}
-{{- end -}}
 {{- if eq .component "srcstore" -}}
   {{- $components = append $components "srcstore" | mustUniq -}}
 {{- end -}}

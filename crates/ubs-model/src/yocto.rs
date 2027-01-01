@@ -28,8 +28,8 @@ pub use self::job::{
 };
 pub use self::plan::{
     YoctoAppend, YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoDownloadRequirement,
-    YoctoFetchOutput, YoctoFetchedDownload, YoctoPlanOutput, YoctoPlanUnit, YoctoResolveOutput,
-    YoctoSkipReason, YoctoSourceRevision,
+    YoctoFetchOutput, YoctoFetchedDownload, YoctoPlanOutput, YoctoPlanPrSeries, YoctoPlanSstate,
+    YoctoPlanUnit, YoctoResolveOutput, YoctoSkipReason, YoctoSourceRevision,
 };
 
 const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
@@ -227,8 +227,6 @@ fn is_layer_path(value: &str) -> bool {
 string_enum!(
     /// Supported Yocto release series.
     YoctoRelease, YoctoConfigError, YoctoConfigError::Schema;
-    /// Yocto 4.0 LTS.
-    Kirkstone = "kirkstone",
     /// Yocto 5.0 LTS.
     Scarthgap = "scarthgap",
 );

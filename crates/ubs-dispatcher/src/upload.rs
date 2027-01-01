@@ -66,6 +66,7 @@ pub trait ResultCommitter: Send + Sync {
         shard: ShardId,
         job: JobAttempt,
         result: &CommitRequest,
+        capability: Option<&str>,
     ) -> Result<CommitResponse, Status>;
 }
 
@@ -107,8 +108,9 @@ impl ResultCommitter for StorageClient {
         shard: ShardId,
         job: JobAttempt,
         result: &CommitRequest,
+        capability: Option<&str>,
     ) -> Result<CommitResponse, Status> {
-        self.commit_result(shard, job.id, job.attempt, result)
+        self.commit_result_with_capability(shard, job.id, job.attempt, result, capability)
             .await
             .map_err(|error| commit_error(error, job, result.lease_id))
     }
@@ -183,7 +185,7 @@ pub(crate) async fn commit(
     // identical retries, including after an attempt no longer has a live lease.
     let response =
         g.0.committer
-            .commit_result(ShardId(a.inputs.repo_shard_id), a.inputs.job, &result)
+            .commit_result(ShardId(a.inputs.repo_shard_id), a.inputs.job, &result, None)
             .await?;
     if let CommitResponse::Mismatch { mismatched } = &response {
         tracing::warn!(
@@ -350,9 +352,36 @@ pub(crate) async fn commit_yocto<'a>(
     let grant = apply_telemetry(g, job, JobLane::Yocto, &mut result, disk_evictions).await;
     let response =
         g.0.committer
-            .commit_result(ShardId(shard), job, &result)
+            .commit_result(ShardId(shard), job, &result, None)
             .await?;
     record_settlement(job, arch, &response, &result, grant);
+    commit_response(response)
+}
+
+pub(crate) async fn commit_preparation(
+    g: &Gateway,
+    job: JobAttempt,
+    shard: i64,
+    mut request: CommitResultRequest,
+    capability: &str,
+) -> Result<CommitResultResponse, Status> {
+    if request.yocto_output.is_some() || request.boot_failure.is_some() {
+        return Err(Status::invalid_argument(
+            "unexpected build report for preparation",
+        ));
+    }
+    request.telemetry = None;
+    let result = manifest(request)?;
+    if !matches!(
+        result.outcome,
+        BuildOutcome::Succeeded | BuildOutcome::Failed | BuildOutcome::BadHost
+    ) {
+        return Err(Status::invalid_argument("invalid preparation outcome"));
+    }
+    let response =
+        g.0.committer
+            .commit_result(ShardId(shard), job, &result, Some(capability))
+            .await?;
     commit_response(response)
 }
 
@@ -574,7 +603,7 @@ mod tests {
     use ubs_storage_client::{
         CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardRouter,
     };
-    use wiremock::matchers::{body_json, method, path};
+    use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -621,8 +650,8 @@ mod tests {
     #[test]
     fn yocto_result_preserves_partial_success_at_the_file_limit() -> anyhow::Result<()> {
         use ubs_proto::worker::v1::{
-            YoctoBlocked, YoctoBuildArtifact, YoctoBuildOutput, YoctoFailed, YoctoSucceeded,
-            YoctoUnitResult,
+            YoctoBlocked, YoctoBuildArtifact as WireArtifact, YoctoBuildOutput as WireOutput,
+            YoctoFailed, YoctoSucceeded, YoctoUnitResult as WireUnitResult,
         };
         use yocto_unit_result::Status::{Blocked, Failed, Succeeded};
 
@@ -632,7 +661,7 @@ mod tests {
         let units = members
             .iter()
             .enumerate()
-            .map(|(index, unit)| YoctoUnitResult {
+            .map(|(index, unit)| WireUnitResult {
                 unit: unit.as_str().to_owned(),
                 status: Some(match index {
                     0 => Failed(YoctoFailed {
@@ -658,14 +687,14 @@ mod tests {
                 sha256: SHA256.into(),
                 md5: MD5.into(),
             });
-            artifacts.push(YoctoBuildArtifact {
+            artifacts.push(WireArtifact {
                 path,
                 size: 5,
                 sha256: SHA256.into(),
                 unit: "recipe-2".into(),
             });
         }
-        req.yocto_output = Some(YoctoBuildOutput {
+        req.yocto_output = Some(WireOutput {
             schema_version: 1,
             units,
             artifacts,
@@ -705,7 +734,7 @@ mod tests {
             );
         }
 
-        let invalid_output: [fn(&mut YoctoBuildOutput); 7] = [
+        let invalid_output: [fn(&mut WireOutput); 7] = [
             |output| output.units[1].unit = output.units[0].unit.clone(),
             |output| output.units[1].unit = "outside-job".into(),
             |output| output.artifacts[0].unit = "outside-job".into(),
@@ -815,12 +844,33 @@ mod tests {
                 .expect(1)
                 .mount_as_scoped(&storage)
                 .await;
-            let error = ResultCommitter::commit_result(&client, shard, job, &req)
+            let error = ResultCommitter::commit_result(&client, shard, job, &req, None)
                 .await
                 .expect_err("map storage failure");
             assert_eq!(error.code(), code);
             drop(mock);
         }
+        let preparation_cap = "fixture-preparation-capability";
+        let preparation = commit_mock()
+            .and(header("authorization", "Bearer fixture-token"))
+            .and(header(
+                ubs_storage_client::cache::CACHE_CAPABILITY,
+                format!("Bearer {preparation_cap}"),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "already_committed"
+            })))
+            .expect(1)
+            .mount_as_scoped(&storage)
+            .await;
+        let response =
+            ResultCommitter::commit_result(&client, shard, job, &req, Some(preparation_cap))
+                .await?;
+        assert_eq!(
+            commit_response(response)?.status(),
+            CommitResultStatus::AlreadyCommitted,
+        );
+        drop(preparation);
         commit_mock()
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "status": "mismatch",
@@ -829,8 +879,9 @@ mod tests {
             .expect(1)
             .mount(&storage)
             .await;
-        let response =
-            commit_response(ResultCommitter::commit_result(&client, shard, job, &req).await?)?;
+        let response = commit_response(
+            ResultCommitter::commit_result(&client, shard, job, &req, None).await?,
+        )?;
         assert_eq!(response.status(), CommitResultStatus::Mismatch);
         assert_eq!(response.mismatched, ["logfile", "products/missing.rpm"]);
 
@@ -870,8 +921,9 @@ mod tests {
             .expect(1)
             .mount(&storage)
             .await;
-        let response =
-            commit_response(ResultCommitter::commit_result(&client, shard, job, &typed).await?)?;
+        let response = commit_response(
+            ResultCommitter::commit_result(&client, shard, job, &typed, None).await?,
+        )?;
         assert_eq!(response.status(), CommitResultStatus::AlreadyCommitted);
         Ok(())
     }

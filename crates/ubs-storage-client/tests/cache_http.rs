@@ -16,22 +16,16 @@ use std::{
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{FromRef, Path, Request, State},
-    http::{HeaderMap, Method, StatusCode, Version, header},
+    extract::{FromRef, State},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{any, get, head, put},
+    routing::{any, get, put},
     serve::Listener as _,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
-use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
-    sync::Barrier,
-    task::JoinHandle,
-    time::timeout,
-};
+use tokio::{sync::Barrier, task::JoinHandle};
 use ubs_proto::{
     capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken},
     dataplane::REPR_DIGEST,
@@ -39,20 +33,17 @@ use ubs_proto::{
 };
 use ubs_storage_client::{
     ServiceToken,
-    cache::{CacheClass, CacheCreation, CacheKey, CacheMetadata},
-    routes::{
-        BBSERV_PATH, BBSERV_UPGRADE, CACHE_FETCH_PATH, CACHE_INTERNAL_PATH, CACHE_OBJECT_PATH,
-        CACHE_PLAN_PATH, PLANNER_BBSERV_PATH, PLANNER_PRSERV_PATH,
-    },
+    cache::{CACHE_CAPABILITY, CacheClass, CacheCreation, CacheKey, CacheMetadata},
+    routes::{CACHE_FETCH_PATH, CACHE_INTERNAL_PATH, CACHE_OBJECT_PATH},
     server::{
         auth::{
-            AuthError, CallerAuthenticator, FetchServiceCaller, PlannerServiceCaller,
-            ServiceCaller, ServiceTokenVerifier, Verification, WorkerCaller,
+            AuthError, CallerAuthenticator, FetchServiceCaller, ServiceCaller,
+            ServiceTokenVerifier, Verification, WorkerCaller,
         },
         cache::{CacheCreate, authorize_read, read_response},
         response::ApiError,
     },
-    worker::{BbservService, CacheClient, CacheError, DataPlaneError, PlannerCacheClient},
+    worker::{CacheClient, CacheError, DataPlaneError},
 };
 
 use tls::{Protocol, TlsListener};
@@ -62,8 +53,6 @@ const ANCESTOR: i64 = 3;
 const MAX_SIZE: u64 = 1024 * 1024;
 const KEY_ID: &str = "cache-fixture";
 const FETCH_TOKEN: &str = "fetch-supervisor";
-const PLANNER_TOKEN: &str = "cache-planner";
-const PLANNER_DEADLINE: Duration = Duration::from_millis(4_102_444_800_123);
 const PUBLIC_PEM: &str = "\
 -----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=
@@ -114,16 +103,6 @@ async fn internal_read(State(store): State<Store>, _: ServiceCaller, key: CacheK
         return AuthError::Forbidden.into_response();
     }
     read_object(&store, &key)
-}
-
-async fn planner_head(
-    State(store): State<Store>,
-    _: PlannerServiceCaller,
-    key: CacheKey,
-    headers: HeaderMap,
-) -> Response {
-    assert_eq!(key.class(), CacheClass::Download);
-    head_response(&store, &key, &headers)
 }
 
 async fn internal_head(
@@ -208,69 +187,23 @@ async fn fetch_create(
     key: CacheKey,
     headers: HeaderMap,
     body: Body,
-) -> Result<Response, ApiError> {
-    let create = CacheCreate::download(&caller, key, &headers, MAX_SIZE)?;
-    store.create(create, body).await
-}
-
-async fn bbserv(
-    caller: WorkerCaller,
-    Path((domain, service)): Path<(i64, String)>,
-    request: Request,
-) -> Result<Response, AuthError> {
-    authorize_read(&caller, &key(domain, CacheClass::Sstate, "archive"))?;
-    Ok(bbserv_upgrade(domain, service, request))
-}
-
-async fn planner_bbserv(
-    _: PlannerServiceCaller,
-    Path(domain): Path<i64>,
-    request: Request,
-) -> Response {
-    let service = match request.uri().path().rsplit('/').next() {
-        Some("hashequiv") => "hashequiv",
-        Some("prserv") => "prserv",
-        path => panic!("unexpected Planner service: {path:?}"),
-    };
-    let target = format!("/v1/planner-bbserv/{domain}/{service}");
-    let request_target = request.uri().path_and_query().expect("request target");
-    assert_eq!(request_target.as_str(), target);
-    assert_eq!(
-        request.headers()["ubs-bbserv-deadline"],
-        PLANNER_DEADLINE.as_millis().to_string().as_str()
-    );
-    bbserv_upgrade(domain, service, request)
-}
-
-fn bbserv_upgrade(
-    domain: i64,
-    service: impl AsRef<str> + Send + 'static,
-    request: Request,
-) -> Response {
-    assert_eq!(request.method(), Method::GET);
-    assert_eq!(request.version(), Version::HTTP_11);
-    assert_eq!(request.headers()[header::CONNECTION], "upgrade");
-    assert_eq!(request.headers()[header::UPGRADE], BBSERV_UPGRADE);
-    let protocol = if domain == ANCESTOR {
-        "wrong-protocol"
-    } else {
-        BBSERV_UPGRADE
-    };
-    let upgrade = hyper::upgrade::on(request);
-    tokio::spawn(async move {
-        let mut stream = TokioIo::new(upgrade.await.expect("upgrade"));
-        let banner = service.as_ref().as_bytes();
-        stream.write_all(banner).await.expect("send banner");
-        let mut chunk = [0; 4];
-        if stream.read_exact(&mut chunk).await.is_ok() {
-            stream.write_all(&chunk).await.expect("echo raw data");
-        }
-    });
-    (
-        StatusCode::SWITCHING_PROTOCOLS,
-        [(header::CONNECTION, "Upgrade"), (header::UPGRADE, protocol)],
-    )
-        .into_response()
+) -> Result<Response, Response> {
+    let create = CacheCreate::download(&caller, key, &headers, MAX_SIZE)
+        .map_err(IntoResponse::into_response)?;
+    let lease = store
+        .auth
+        .cache_publish_caller(&headers)
+        .map_err(IntoResponse::into_response)?;
+    lease
+        .0
+        .authorize(&ubs_proto::capability::StorageAccess::WriteCache {
+            domain: create.key().domain(),
+        })
+        .map_err(|_| AuthError::Forbidden.into_response())?;
+    store
+        .create(create, body)
+        .await
+        .map_err(IntoResponse::into_response)
 }
 
 impl Store {
@@ -299,7 +232,6 @@ impl Store {
 struct Fixture {
     store: Store,
     origin: String,
-    pem: String,
     client: CacheClient,
     raw: reqwest::Client,
     temp: TempDir,
@@ -311,8 +243,7 @@ impl Fixture {
         let keys = CapabilityKeyring::from_pem_entries([(KEY_ID, PUBLIC_PEM)]).expect("keyring");
         let store = Store {
             auth: CallerAuthenticator::new(keys, Service("generic-storage-service"))
-                .with_fetch_service(Service(FETCH_TOKEN))
-                .with_planner_service(Service(PLANNER_TOKEN)),
+                .with_fetch_service(Service(FETCH_TOKEN)),
             objects: Arc::default(),
             race: Arc::new(Barrier::new(2)),
             followed_redirects: Arc::default(),
@@ -321,10 +252,6 @@ impl Fixture {
             .route(CACHE_OBJECT_PATH, get(read).put(worker_create))
             .route(CACHE_FETCH_PATH, put(fetch_create))
             .route(CACHE_INTERNAL_PATH, get(internal_read).head(internal_head))
-            .route(CACHE_PLAN_PATH, head(planner_head))
-            .route(BBSERV_PATH, get(bbserv))
-            .route(PLANNER_BBSERV_PATH, get(planner_bbserv))
-            .route(PLANNER_PRSERV_PATH, get(planner_bbserv))
             .route(
                 "/redirect-target",
                 any(|State(state): State<Store>| async move {
@@ -353,21 +280,11 @@ impl Fixture {
         Self {
             store,
             origin,
-            pem,
             client,
             raw,
             temp: tempfile::tempdir().expect("temp dir"),
             task,
         }
-    }
-
-    fn planner(&self) -> PlannerCacheClient {
-        PlannerCacheClient::builder(&self.origin)
-            .expect("trusted origin")
-            .ca_pem(self.pem.as_bytes())
-            .create_timeout(Duration::from_secs(3))
-            .build_planner()
-            .expect("planner client")
     }
 
     fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
@@ -800,10 +717,10 @@ async fn only_trusted_fetch_credentials_can_ingest_downloads() {
         let lookup = fixture
             .raw
             .head(format!(
-                "{}/v1/cache-plan/{DOMAIN}/download/{path}",
+                "{}/v1/cache-internal/{DOMAIN}/download/{path}",
                 fixture.origin
             ))
-            .bearer_auth(PLANNER_TOKEN)
+            .bearer_auth("generic-storage-service")
             .send()
             .await
             .expect("HEAD rejection");
@@ -814,7 +731,7 @@ async fn only_trusted_fetch_credentials_can_ingest_downloads() {
     assert!(matches!(
         fixture
             .client
-            .create_download(&key, &meta, &credential, &src)
+            .create_download(&key, &meta, &credential, &worker, &src)
             .await,
         Err(CacheError::Transfer(DataPlaneError::Forbidden))
     ));
@@ -823,10 +740,45 @@ async fn only_trusted_fetch_credentials_can_ingest_downloads() {
         &token_file,
     )
     .expect("rotate projected token");
+    let no_write = capability(&[(DOMAIN, true, false)], false);
+    assert!(matches!(
+        fixture
+            .client
+            .create_download(&key, &meta, &credential, &no_write, &src)
+            .await,
+        Err(CacheError::Transfer(DataPlaneError::Forbidden))
+    ));
+    let put = fixture
+        .raw
+        .put(format!(
+            "{}/v1/cache-fetch/{DOMAIN}/download/{path}",
+            fixture.origin
+        ))
+        .bearer_auth(FETCH_TOKEN)
+        .header(header::IF_NONE_MATCH, "*")
+        .header(
+            "content-digest",
+            format!("sha-256=:{}:", STANDARD.encode(Sha256::digest(bytes))),
+        )
+        .body(bytes.as_slice());
+    let missing = put
+        .try_clone()
+        .expect("clone static test body")
+        .send()
+        .await
+        .expect("missing job capability response");
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    let duplicate = put
+        .header(CACHE_CAPABILITY, format!("Bearer {}", worker.as_str()))
+        .header(CACHE_CAPABILITY, format!("Bearer {}", worker.as_str()))
+        .send()
+        .await
+        .expect("ambiguous job capability response");
+    assert_eq!(duplicate.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         fixture
             .client
-            .create_download(&key, &meta, &credential, &src)
+            .create_download(&key, &meta, &credential, &worker, &src)
             .await
             .expect("fetch ingest"),
         CacheCreation::Created,
@@ -838,8 +790,6 @@ async fn only_trusted_fetch_credentials_can_ingest_downloads() {
 async fn download_head_returns_only_valid_metadata_and_never_follows_redirects() {
     for protocol in Protocol::ALL {
         let fixture = Fixture::start(protocol).await;
-        let planner = fixture.planner();
-        let credential = ServiceToken::new(fixture.file("planner-token", PLANNER_TOKEN.as_bytes()));
         let service = ServiceToken::new(fixture.file("service", b"generic-storage-service"));
         let bytes = Bytes::from_static(b"download mirror object");
         let meta = metadata(&bytes);
@@ -864,45 +814,12 @@ async fn download_head_returns_only_valid_metadata_and_never_follows_redirects()
                 .expect("download in exact domain"),
             Some(meta.clone()),
         );
-        assert_eq!(
-            planner
-                .head_download(&archive, &credential)
-                .await
-                .expect("mirrored download"),
-            Some(meta),
-        );
-        assert_eq!(
-            planner
-                .head_download(
-                    &key(ANCESTOR, CacheClass::Download, "sources/archive.tar"),
-                    &credential,
-                )
-                .await
-                .expect("absent download"),
-            None,
-        );
         for key in invalid {
-            assert!(
-                matches!(
-                    planner.head_download(&key, &credential).await,
-                    Err(CacheError::Transfer(DataPlaneError::Protocol))
-                ),
-                "{key:?}"
-            );
             assert!(matches!(
                 fixture.client.head_internal(&key, &service).await,
                 Err(CacheError::Transfer(DataPlaneError::Protocol))
             ));
         }
-        assert!(matches!(
-            planner
-                .head_download(&key(DOMAIN, CacheClass::Download, "redirect"), &credential)
-                .await,
-            Err(CacheError::Transfer(DataPlaneError::Status {
-                status: StatusCode::TEMPORARY_REDIRECT,
-                ..
-            }))
-        ));
         assert!(matches!(
             fixture
                 .client
@@ -914,20 +831,6 @@ async fn download_head_returns_only_valid_metadata_and_never_follows_redirects()
             }))
         ));
         assert_eq!(fixture.store.followed_redirects.load(Ordering::SeqCst), 0);
-
-        let missing_credential = ServiceToken::new(fixture.temp.path().join("missing-token"));
-        for class in [
-            CacheClass::Sstate,
-            CacheClass::Plan,
-            CacheClass::Attribution,
-        ] {
-            assert!(matches!(
-                planner
-                    .head_download(&key(DOMAIN, class, "archive"), &missing_credential)
-                    .await,
-                Err(CacheError::Transfer(DataPlaneError::InvalidName))
-            ));
-        }
     }
 }
 
@@ -981,7 +884,7 @@ async fn rotated_capabilities_restart_the_request_and_redirects_are_never_follow
                 .map(|_| ()),
             fixture
                 .client
-                .create_download(&download, &meta, &service, &src)
+                .create_download(&download, &meta, &service, &valid, &src)
                 .await
                 .map(|_| ()),
         ] {
@@ -1111,99 +1014,4 @@ async fn malformed_server_keys_and_nonconditional_put_are_rejected() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(response.version(), Protocol::Http1.version());
     assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
-}
-
-#[tokio::test]
-async fn bbserv_uses_tls_http1_upgrade_and_exposes_the_raw_stream() {
-    let fixture = Fixture::start(Protocol::H2).await;
-    let token = capability(&[(DOMAIN, true, false), (ANCESTOR, true, false)], false);
-    let foreign = capability(&[(ANCESTOR, true, true)], false);
-    assert!(matches!(
-        fixture
-            .client
-            .connect_bbserv(DOMAIN, BbservService::Hashequiv, &foreign)
-            .await,
-        Err(CacheError::Transfer(DataPlaneError::Forbidden))
-    ));
-    assert!(matches!(
-        fixture
-            .client
-            .connect_bbserv(ANCESTOR, BbservService::Hashequiv, &token)
-            .await,
-        Err(CacheError::Transfer(DataPlaneError::Protocol))
-    ));
-    for (service, banner) in [
-        (BbservService::Hashequiv, b"hashequiv".as_slice()),
-        (BbservService::Prserv, b"prserv"),
-    ] {
-        let stream = fixture
-            .client
-            .connect_bbserv(DOMAIN, service, &token)
-            .await
-            .expect("authenticated Upgrade");
-        assert_bbserv_round_trip(stream, banner).await;
-    }
-}
-
-#[tokio::test]
-async fn planner_bbserv_upgrades_exact_routes_over_same_origin_https() {
-    let fixture = Fixture::start(Protocol::H2).await;
-    let planner = fixture.planner();
-    let credential = ServiceToken::new(fixture.file("planner-token", PLANNER_TOKEN.as_bytes()));
-    let deadline = UNIX_EPOCH + PLANNER_DEADLINE;
-
-    let hashserv = planner
-        .connect_hashserv(DOMAIN, deadline, &credential)
-        .await
-        .expect("authenticated hashequiv Upgrade");
-    assert_bbserv_round_trip(hashserv, b"hashequiv").await;
-
-    let prserv = planner
-        .connect_prserv(DOMAIN, deadline, &credential)
-        .await
-        .expect("authenticated prserv Upgrade");
-    assert_bbserv_round_trip(prserv, b"prserv").await;
-}
-
-#[tokio::test]
-async fn planner_prserv_rejects_invalid_domain_http_errors_and_malformed_upgrade() {
-    let fixture = Fixture::start(Protocol::H2).await;
-    let planner = fixture.planner();
-    let credential = ServiceToken::new(fixture.file("planner-token", PLANNER_TOKEN.as_bytes()));
-    let foreign = ServiceToken::new(fixture.file("fetch-token", FETCH_TOKEN.as_bytes()));
-    let deadline = UNIX_EPOCH + PLANNER_DEADLINE;
-
-    for domain in [0, -1] {
-        assert!(matches!(
-            planner.connect_prserv(domain, deadline, &credential).await,
-            Err(CacheError::Transfer(DataPlaneError::Protocol))
-        ));
-    }
-    assert!(matches!(
-        planner.connect_prserv(DOMAIN, deadline, &foreign).await,
-        Err(CacheError::Transfer(DataPlaneError::Forbidden))
-    ));
-    assert!(matches!(
-        planner
-            .connect_prserv(ANCESTOR, deadline, &credential)
-            .await,
-        Err(CacheError::Transfer(DataPlaneError::Protocol))
-    ));
-}
-
-async fn assert_bbserv_round_trip(mut stream: reqwest::Upgraded, banner: &[u8]) {
-    timeout(Duration::from_secs(2), async {
-        let mut bytes = [0; 9];
-        let received = &mut bytes[..banner.len()];
-        stream.read_exact(received).await.expect("receive banner");
-        assert_eq!(received, banner);
-        stream.write_all(b"ping").await.expect("send raw data");
-        stream
-            .read_exact(&mut bytes[..4])
-            .await
-            .expect("receive echo");
-        assert_eq!(&bytes[..4], b"ping");
-    })
-    .await
-    .expect("raw stream round trip");
 }

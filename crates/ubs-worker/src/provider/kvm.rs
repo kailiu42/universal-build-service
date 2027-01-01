@@ -2,6 +2,7 @@
 
 mod shares;
 mod supervision;
+mod tap;
 mod vsock;
 
 use std::{
@@ -36,6 +37,8 @@ use crate::{
 };
 use supervision::{End, cancelled, control_stat, finish, monitor_disk, open_log, stream_log};
 
+use super::{SourceNetwork, stage_network};
+
 pub(crate) use vsock::Channels;
 
 const QEMU: &str = "/usr/bin/qemu-system-x86_64";
@@ -44,6 +47,7 @@ const ALLOCATE: &str = "/usr/bin/fallocate";
 const GUEST_MEMORY_MIN: u64 = 128 * MIB;
 const GUEST_DISK_MIN: u64 = 128 * MIB;
 const MANIFEST_LIMIT: u64 = 64 * 1024;
+const SOURCE_NETWORK_VERSION: &str = "static-ipv4-v1";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MEMORY_OVERHEAD: u64 = 512 * MIB;
 
@@ -53,7 +57,40 @@ pub(crate) struct Mount {
     pub readonly: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    Resolve,
+    Plan,
+    Fetch,
+    Build,
+}
+
+impl Stage {
+    pub(crate) const fn needs_source_network(self) -> bool {
+        matches!(self, Self::Resolve | Self::Fetch)
+    }
+
+    pub(super) const fn report_limit(self) -> usize {
+        match self {
+            // Keep in sync with PlanLimits::default().max_bytes and guest/send-output.py.
+            Self::Plan => 16 * 1024 * 1024,
+            _ => crate::yocto::MAX_REPORT_BYTES,
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Resolve => "resolve",
+            Self::Plan => "plan",
+            Self::Fetch => "fetch",
+            Self::Build => "build",
+        }
+    }
+}
+
 pub(crate) struct Run<'a> {
+    pub stage: Stage,
+    pub network: Option<&'a SourceNetwork>,
     pub root: &'a Path,
     pub workspace: &'a Path,
     pub mounts: &'a [Mount],
@@ -95,6 +132,7 @@ struct Oci {
 
 #[derive(Deserialize)]
 struct Guest {
+    source_network: Option<String>,
     kernel: Artifact,
     initramfs: Artifact,
     rootfs: Artifact,
@@ -113,6 +151,7 @@ pub(crate) struct Kvm {
     kernel: File,
     initramfs: File,
     rootfs: File,
+    preparation: bool,
 }
 
 #[derive(Debug)]
@@ -216,11 +255,41 @@ impl Kvm {
             kernel: verify(dir, &spec.guest.kernel)?,
             initramfs: verify(dir, &spec.guest.initramfs)?,
             rootfs: verify(dir, &spec.guest.rootfs)?,
+            preparation: spec.guest.source_network.as_deref() == Some(SOURCE_NETWORK_VERSION),
         })
     }
 
     pub(crate) fn digest(&self) -> &str {
         &self.digest
+    }
+
+    pub(crate) fn check_source_network(&self, network: &SourceNetwork) -> Result<()> {
+        self.require_preparation_bundle()?;
+        Self::source_attachment(network)?;
+        Ok(())
+    }
+
+    fn require_preparation_bundle(&self) -> Result<()> {
+        ensure!(
+            self.preparation,
+            "Yocto KVM requires a guest bundle with {SOURCE_NETWORK_VERSION} preparation support"
+        );
+        Ok(())
+    }
+
+    fn source_attachment(network: &SourceNetwork) -> Result<tap::Attachment> {
+        let SourceNetwork::Kvm {
+            tap,
+            address,
+            prefix,
+            gateway,
+            dns,
+        } = network
+        else {
+            bail!("Yocto KVM requires a KVM source network")
+        };
+        network.validate()?;
+        tap::Attachment::open(tap, *address, *prefix, *gateway, *dns)
     }
 
     pub(crate) async fn run(
@@ -229,6 +298,10 @@ impl Kvm {
         channels: &Channels,
         mut stop: watch::Receiver<CancelMode>,
     ) -> Result<RunResult> {
+        let network = stage_network(spec.stage, spec.network)?;
+        if spec.stage != Stage::Build {
+            self.require_preparation_bundle()?;
+        }
         let budget = Budget::from_grant(spec.grant)?;
         let started = Instant::now();
         let mut stats = ResourceTelemetry::default();
@@ -239,18 +312,21 @@ impl Kvm {
             };
             let drive = prepare_disk(&spec, disk).await?;
             let mut shares = shares::start(&spec, &self.virtiofsd).await?;
-            let mut qemu = self.qemu(&spec, &budget, channels, drive.as_file());
+            let attachment = network.map(Self::source_attachment).transpose()?;
+            let mut qemu = self.qemu(&spec, &budget, channels, drive.as_file(), attachment);
             shares.qemu_args(&mut qemu);
             let (serial_log, log_budget) = open_log(&spec)?;
             let (diagnostic_log, _) = open_log(&spec)?;
             let mut vm = qemu.spawn().context("starting Yocto QEMU")?;
+            drop(qemu); // Only the child should own the attached TAP queue now.
             let serial = vm.stdout.take().context("missing QEMU serial console")?;
             let stderr = vm.stderr.take().context("missing QEMU stderr")?;
             let diagnostics = (log_budget / 4).min(16 * 1024);
             let workspace = spec.workspace;
+            let stage = spec.stage;
             let session = async move {
                 let work = workspace.join("work");
-                let wire = channels.serve(workspace, &work, output);
+                let wire = channels.serve(stage, workspace, &work, output);
                 tokio::pin!(wire);
                 let guest = tokio::select! {
                     biased;
@@ -331,8 +407,26 @@ impl Kvm {
         Ok(finish(end, stats))
     }
 
-    fn qemu(&self, spec: &Run<'_>, budget: &Budget, channels: &Channels, drive: &File) -> Command {
+    fn qemu(
+        &self,
+        spec: &Run<'_>,
+        budget: &Budget,
+        channels: &Channels,
+        drive: &File,
+        attachment: Option<tap::Attachment>,
+    ) -> Command {
         let mut cmd = job_command(Path::new(QEMU), spec.group);
+        let progress = if spec.stage == Stage::Build {
+            format!(" ubs.progress={}", channels.progress_port())
+        } else {
+            String::new()
+        };
+        let network = attachment.map_or_else(String::new, |attachment| attachment.add_to(&mut cmd));
+        let extra = spec
+            .mounts
+            .iter()
+            .find_map(|mount| shares::extra_name(&mount.destination))
+            .map_or_else(String::new, |name| format!(" ubs.share={name}"));
         cmd.current_dir(spec.workspace)
             .args([
                 "-no-user-config", "-nodefaults", "-no-reboot", "-display", "none",
@@ -348,9 +442,10 @@ impl Kvm {
             .arg("-initrd").arg(fd_path(&self.initramfs))
             .args(["-append", &format!(
                 "root=/dev/vda rootfstype=ext4 ro init=/opt/ubs/guest/init console=ttyS0 quiet loglevel=4 panic=1 \
-                ubs.mode=build ubs.share=layers ubs.share=bitbake ubs.share=downloads \
-                ubs.output={} ubs.progress={}",
-                channels.output_port(), channels.progress_port(),
+                net.ifnames=0 ipv6.disable=1 \
+                ubs.mode={} ubs.share=layers ubs.share=bitbake ubs.share=downloads ubs.share=sstate-mirror \
+                ubs.output={}{progress}{network}{extra}",
+                spec.stage.name(), channels.output_port(),
             )])
             .stdout(Stdio::piped()).stderr(Stdio::piped());
         block(&mut cmd, "rootfs", &self.rootfs, true);
@@ -438,6 +533,18 @@ fn block(cmd: &mut Command, name: &str, file: &File, readonly: bool) {
 async fn prepare_disk(spec: &Run<'_>, bytes: u64) -> Result<tempfile::NamedTempFile> {
     let seed = tempfile::tempdir_in(spec.workspace)?;
     tokio::fs::write(seed.path().join("request.json"), spec.request).await?;
+    if matches!(spec.stage, Stage::Build | Stage::Plan) {
+        match tokio::fs::copy(
+            spec.workspace.join("work/cache-seed.json"),
+            seed.path().join("cache-seed.json"),
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("seeding the Yocto guest cache metadata"),
+        }
+    }
     // Drop the block device with the VM, before the common collector makes a
     // verified upload copy of its staged artifacts.
     let file = tempfile::NamedTempFile::new_in(spec.workspace)?;
@@ -517,6 +624,7 @@ pub(crate) fn test_manifest(dir: &Path, release: &str, digest: &str) -> Result<P
             "schema_version": 1, "release": release, "platform": "linux/amd64",
             "oci": {"digest": digest},
             "guest": {
+                "source_network": SOURCE_NETWORK_VERSION,
                 "kernel": artifact("kernel", b"verified kernel")?,
                 "initramfs": artifact("initrd", b"verified initramfs")?,
                 "rootfs": artifact("rootfs", b"verified rootfs")?,
@@ -538,17 +646,32 @@ mod tests {
     fn refuses_mismatched_bundle_and_never_reopens_verified_files_by_name() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let digest = format!("sha256:{}", "a".repeat(64));
-        let manifest = test_manifest(dir.path(), "kirkstone", &digest)?;
+        let manifest = test_manifest(dir.path(), "scarthgap", &digest)?;
         let load = |release, digest| Kvm::load(&manifest, digest, release, PathBuf::new());
-        assert!(load(Release::Scarthgap, &digest).is_err());
-        assert!(load(Release::Kirkstone, "different digest").is_err());
-        let backend = load(Release::Kirkstone, &digest)?;
+        assert!(load(Release::Scarthgap, "different digest").is_err());
+        let backend = load(Release::Scarthgap, &digest)?;
         fs::rename(dir.path().join("kernel"), dir.path().join("old"))?;
         fs::write(dir.path().join("kernel"), b"replacement kernel")?;
-        assert!(load(Release::Kirkstone, &digest).is_err());
+        assert!(load(Release::Scarthgap, &digest).is_err());
         let mut bytes = [0; 15];
         backend.kernel.read_exact_at(&mut bytes, 0)?;
         assert_eq!(&bytes, b"verified kernel");
+        Ok(())
+    }
+
+    #[test]
+    fn older_guest_bundle_is_loadable_but_cannot_attach_a_source_network() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let manifest = test_manifest(dir.path(), "scarthgap", &digest)?;
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        legacy["guest"]
+            .as_object_mut()
+            .context("test guest manifest")?
+            .remove("source_network");
+        fs::write(&manifest, serde_json::to_vec(&legacy)?)?;
+        let backend = Kvm::load(&manifest, &digest, Release::Scarthgap, PathBuf::new())?;
+        assert!(backend.require_preparation_bundle().is_err());
         Ok(())
     }
 

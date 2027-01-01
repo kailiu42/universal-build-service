@@ -20,7 +20,7 @@ const HISTORY: &str = "/source/Compose/_yocto/history";
 const COMPOSE_META: &str = r#"<project><person userid="alice" role="maintainer"/></project>"#;
 const BASE_YAML: &str = "\
 version: 1
-release: kirkstone
+release: scarthgap
 bitbake: { project: Tool }
 distro: poky
 repositories: { standard: { machine: qemux86 } }
@@ -172,7 +172,7 @@ async fn check_fixture(api: &SourceApi) -> Value {
     let inputs = json!({
         "schema_version": 1,
         "domain_id": 1,
-        "release": "kirkstone",
+        "release": "scarthgap",
         "executor_image": format!("sha256:{}", "a".repeat(64)),
         "bitbake": {"project": "Tool", "snapshot_id": tool, "commit": COMMIT},
         "core_snapshot": {"project": "Recipes", "snapshot_id": recipes, "commit": COMMIT},
@@ -222,9 +222,9 @@ async fn install_check_plan(
              VALUES ($1, 'x86_64', lpad($2::bigint::text, 64, '0'), $3)
              RETURNING id, repository_id, arch
          ), task AS (
-             INSERT INTO yocto_tasks
-                 (kind, context_id, repository_id, arch, state, max_attempts, attempt, generation, settled_at)
-             SELECT 'plan', id, repository_id, arch, 'succeeded', 1, 1, $2, 0 FROM context
+             INSERT INTO yocto_preparations
+                 (kind, context_id, repository_id, arch, state, attempt, generation, settled_at)
+             SELECT 'plan', id, repository_id, arch, 'succeeded', 1, $2, 0 FROM context
              RETURNING context_id, repository_id, arch, id, generation
          )
          INSERT INTO yocto_plans

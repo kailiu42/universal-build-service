@@ -234,8 +234,8 @@ pub(super) async fn checkpoint(
         target,
         plan,
         &state.packstatus,
-        current,
-        context_id,
+        (context_id, current),
+        installed.id,
         feed_format,
     )
     .await?;
@@ -329,11 +329,11 @@ async fn capture<'a>(
     target: &SchedulingTarget,
     plan: &'a ValidatedPlan,
     statuses: &PackStatusSnapshot,
-    current: (Sha256, ContextInputs),
-    context_id: i64,
+    current: (i64, (Sha256, ContextInputs)),
+    plan_id: i64,
     feed_format: Option<YoctoFeedFormat>,
 ) -> Result<Capture<'a>> {
-    let (digest, input) = current;
+    let (context_id, (digest, input)) = current;
     let domain = input.domain_id;
     let current = Context::new(digest, input);
     let mut units = plan
@@ -357,16 +357,23 @@ async fn capture<'a>(
         .into_iter()
         .filter_map(|row| {
             let name = units.get(&row.result.unit)?;
-            let signature = &plan.unit(name)?.signature;
+            let expected = &plan.unit(name)?.signature;
+            let actual = row.result.actual_signature?;
+            // A review can confirm this plan's result without replacing the
+            // frozen graph. Reused results must still match that graph.
+            let matches = &actual == expected
+                || (row.plan_id == plan_id
+                    && row.expected_signature == *expected
+                    && row.last_success_signature.as_ref() == Some(&actual));
             (statuses.packages.get(*name)?.code == PackageCode::Succeeded
                 && row.result.state == YoctoResultState::Succeeded
-                && row.result.actual_signature.as_ref() == Some(signature))
-            .then_some((*name, (row.plan_id, row.job, signature)))
+                && matches)
+                .then_some((*name, (row.plan_id, row.job, actual)))
         })
         .collect();
     let plan_ids = matching
         .values()
-        .map(|&(plan_id, _, _)| plan_id)
+        .map(|(plan_id, _, _)| *plan_id)
         .collect::<BTreeSet<_>>();
     let plan_ids: Vec<_> = plan_ids.into_iter().collect();
     let origin_ids = plans::context_ids(tx, &target.target, &plan_ids).await?;
@@ -384,10 +391,10 @@ async fn capture<'a>(
         }
     }
     let origin = |name: &MultibuildName| {
-        let &(plan_id, job, signature) = matching.get(name)?;
-        let context_digest = digests.get(origin_ids.get(&plan_id)?)?.as_ref()?;
+        let (plan_id, job, signature) = matching.get(name)?;
+        let context_digest = digests.get(origin_ids.get(plan_id)?)?.as_ref()?;
         Some(Origin {
-            plan_id,
+            plan_id: *plan_id,
             context_digest: context_digest.clone(),
             job: job.id,
             attempt: job.attempt,

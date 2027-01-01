@@ -29,10 +29,11 @@ use tokio::{
     time::{self, Instant},
 };
 
+use super::Stage;
+
 const HOST_CID: u32 = 2;
 const ANY_PORT: u32 = u32::MAX;
 const CONNECT_TIME: Duration = Duration::from_secs(30);
-const SSTATE_TIME: Duration = Duration::from_secs(600);
 const RELAY_IDLE: Duration = Duration::from_secs(900);
 const FRAME_HEADER_TIME: Duration = Duration::from_secs(30);
 const PAYLOAD_IDLE: Duration = Duration::from_secs(60);
@@ -40,7 +41,6 @@ const MAX_PATH: usize = 4095;
 const MAX_DEPTH: usize = 17;
 const MAX_FRAMES: usize = 65_536;
 const MAX_DIRECTORIES: usize = MAX_FRAMES;
-const MAX_REPORT: u64 = 8 * 1024 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -52,7 +52,6 @@ const CONFINED: ResolveFlags = ResolveFlags::BENEATH
 
 pub(crate) struct Channels {
     output: Listener,
-    cache: [Listener; 3],
     progress: Listener,
 }
 
@@ -74,21 +73,12 @@ impl Channels {
         );
         Ok(Self {
             output,
-            cache: [
-                Listener::bind(32).context("bind Yocto sstate vsock")?,
-                Listener::bind(8).context("bind Yocto hashserv vsock")?,
-                Listener::bind(8).context("bind Yocto prserv vsock")?,
-            ],
             progress: Listener::bind(4).context("bind Yocto progress vsock")?,
         })
     }
 
     pub(super) fn cid(&self) -> u32 {
         self.output.port
-    }
-
-    pub(crate) fn cache_ports(&self) -> [u32; 3] {
-        self.cache.each_ref().map(|listener| listener.port)
     }
 
     pub(super) fn output_port(&self) -> u32 {
@@ -101,29 +91,25 @@ impl Channels {
 
     pub(super) async fn serve(
         &self,
+        stage: Stage,
         root: &Path,
         work: &Path,
         disk_limit: u64,
     ) -> Result<GuestResult> {
-        let sockets = open_dir(&root.join("sockets")).context("open Yocto relay directory")?;
         let cid = self.cid();
         let output = async {
             let mut guest = Vsock::new(self.output.accept(cid).await?);
-            receive(&mut guest, work, disk_limit).await
+            receive(&mut guest, work, disk_limit, stage).await
         };
-        let relays = async {
-            tokio::try_join!(
-                self.cache[0].bridge(cid, &sockets, "sstate.sock", Some(SSTATE_TIME)),
-                self.cache[1].bridge(cid, &sockets, "hashserv.sock", None),
-                self.cache[2].bridge(cid, &sockets, "prserv.sock", None),
-                self.progress.bridge(cid, &sockets, "progress", None),
-            )
-        };
+        if stage != Stage::Build {
+            return output.await;
+        }
+        let sockets = open_dir(&root.join("sockets")).context("open Yocto progress directory")?;
         tokio::select! {
             result = output => result,
-            result = relays => match result {
-                Err(error) => Err(error).context("serve Yocto vsock relays"),
-                Ok((never, _, _, _)) => match never {},
+            result = self.progress.bridge(cid, &sockets) => match result {
+                Err(error) => Err(error).context("serve Yocto vsock progress"),
+                Ok(never) => match never {},
             }
         }
     }
@@ -174,14 +160,8 @@ impl Listener {
         }
     }
 
-    async fn bridge(
-        &self,
-        cid: u32,
-        sockets: &OwnedFd,
-        name: &str,
-        deadline: Option<Duration>,
-    ) -> io::Result<Infallible> {
-        let path = format!("{}/{name}", fd_path(sockets));
+    async fn bridge(&self, cid: u32, sockets: &OwnedFd) -> io::Result<Infallible> {
+        let path = Path::new(&fd_path(sockets)).join("progress");
         // Local futures, not detached tasks: cancellation closes every active
         // socket even when the receiving stream does not finish.
         let mut active = Vec::with_capacity(self.cap);
@@ -191,7 +171,7 @@ impl Listener {
                     drop(active.swap_remove(index));
                 }
                 incoming = self.accept(cid), if active.len() < self.cap => {
-                    active.push(Box::pin(relay(incoming?, Path::new(&path), deadline)));
+                    active.push(Box::pin(relay(incoming?, &path)));
                 }
             }
         }
@@ -223,7 +203,7 @@ async fn completed<F: Future>(active: &mut [Pin<Box<F>>]) -> usize {
     .await
 }
 
-async fn relay(socket: AsyncFd<Socket>, path: &Path, deadline: Option<Duration>) {
+async fn relay(socket: AsyncFd<Socket>, path: &Path) {
     let Ok(Ok(mut host)) = time::timeout(CONNECT_TIME, UnixStream::connect(path)).await else {
         return;
     };
@@ -235,16 +215,9 @@ async fn relay(socket: AsyncFd<Socket>, path: &Path, deadline: Option<Duration>)
         socket,
         activity: Some(&activity),
     };
-    let absolute = async {
-        match deadline {
-            Some(duration) => time::sleep_until(activity.start + duration).await,
-            None => std::future::pending().await,
-        }
-    };
     tokio::select! {
         _ = copy_bidirectional(&mut guest, &mut host) => {}
         _ = activity.idle() => {}
-        _ = absolute => {}
     }
 }
 
@@ -353,6 +326,7 @@ async fn receive(
     guest: &mut (impl AsyncRead + Unpin),
     work: &Path,
     mut remaining: u64,
+    stage: Stage,
 ) -> Result<GuestResult> {
     let work = open_dir(work).context("open Yocto output directory")?;
     let mut stdout: Option<Vec<u8>> = None;
@@ -404,15 +378,16 @@ async fn receive(
             .map_err(frame_timeout)??;
         let path = std::str::from_utf8(path).map_err(|_| invalid("non-UTF-8 Yocto output path"))?;
         if path == "result.json" {
-            if stdout.is_some() || length > MAX_REPORT {
+            if stdout.is_some() || length > stage.report_limit() as u64 {
                 return Err(invalid("duplicate or oversized Yocto result.json").into());
             }
             let mut report = vec![0; length as usize];
             read_payload(guest, &mut report).await?;
             stdout = Some(report);
         } else {
-            let (parent, name) = file_destination(&work, path, &mut directories)?;
-            match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            let (parent, name) = file_destination(&work, path, &mut directories, stage)?;
+            let parent = parent.as_ref().unwrap_or(&work);
+            match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(_) => return Err(invalid("duplicate or occupied Yocto output path").into()),
                 Err(Errno::NOENT) => {}
                 Err(error) => return Err(error).context("check Yocto output path"),
@@ -431,7 +406,7 @@ async fn receive(
                 left -= chunk.len() as u64;
             }
             file.flush().await.context("flush Yocto output")?;
-            let target = Path::new(&fd_path(&parent)).join(name);
+            let target = Path::new(&fd_path(parent)).join(name);
             temp.persist_noclobber(target)
                 .context("publish complete Yocto output")?;
         }
@@ -461,13 +436,24 @@ fn file_destination<'a>(
     work: &OwnedFd,
     path: &'a str,
     directories: &mut usize,
-) -> Result<(OwnedFd, &'a str)> {
+    stage: Stage,
+) -> Result<(Option<OwnedFd>, &'a str)> {
     let invalid_path = || invalid("invalid Yocto output path");
+    if matches!(
+        (stage, path),
+        (Stage::Build, "cache-delta.json") | (Stage::Plan, "targets.json")
+    ) {
+        return Ok((None, path));
+    }
     let (kind, tail) = path.split_once('/').ok_or_else(invalid_path)?;
-    let depth = tail.split('/').count();
-    if !matches!(kind, "logs" | "artifacts" | "sstate-cache")
-        || depth > MAX_DEPTH
-        || (kind == "logs" && (depth != 1 || !tail.ends_with(".log")))
+    let allowed = match (stage, kind) {
+        (Stage::Build, "artifacts" | "sstate-cache") | (Stage::Fetch, "downloads") => true,
+        (Stage::Build, "logs") => !tail.contains('/') && tail.ends_with(".log"),
+        (Stage::Plan, "tmp") => tail.starts_with("ubs-sigdata/"),
+        _ => false,
+    };
+    if !allowed
+        || tail.split('/').count() > MAX_DEPTH
         || tail.split('/').any(|part| {
             part.is_empty()
                 || part.len() > 255
@@ -496,7 +482,7 @@ fn file_destination<'a>(
             Err(error) => return Err(error).context("open confined Yocto output directory"),
         });
     }
-    Ok((parent.ok_or_else(invalid_path)?, name))
+    Ok((parent, name))
 }
 
 fn open_dir(path: &Path) -> rustix::io::Result<OwnedFd> {
@@ -537,7 +523,7 @@ mod tests {
     }
 
     async fn reject(work: &Path, mut bytes: &[u8], limit: u64, kind: io::ErrorKind) {
-        let error = receive(&mut bytes, work, limit)
+        let error = receive(&mut bytes, work, limit, Stage::Build)
             .await
             .expect_err("invalid guest stream");
         assert_eq!(
@@ -611,10 +597,40 @@ mod tests {
             invalid_data,
         )
         .await;
-        let mut oversized = header(11, MAX_REPORT + 1);
+        let limit = Stage::Build.report_limit() as u64;
+        let mut oversized = header(11, limit + 1);
         oversized.extend_from_slice(b"result.json");
-        reject(work.path(), &oversized, MAX_REPORT + 1, invalid_data).await;
+        reject(work.path(), &oversized, limit + 1, invalid_data).await;
         assert!(fs::read_dir(work.path())?.next().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_accepts_reports_above_the_source_report_limit() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let limit = Stage::Plan.report_limit();
+        let mut bytes = header(11, limit as u64);
+        bytes.extend_from_slice(b"result.json");
+        bytes.resize(bytes.len() + limit, b' ');
+        bytes.extend_from_slice(&header(0, 0));
+        let result = receive(
+            &mut bytes.as_slice(),
+            work.path(),
+            limit as u64,
+            Stage::Plan,
+        )
+        .await?;
+        assert_eq!(result.stdout.len(), limit);
+        for stage in [Stage::Resolve, Stage::Fetch] {
+            let mut header_and_name = &bytes[..23];
+            let error = receive(&mut header_and_name, work.path(), limit as u64, stage)
+                .await
+                .expect_err("source report exceeds its stage limit");
+            assert_eq!(
+                error.downcast_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::InvalidData),
+            );
+        }
         Ok(())
     }
 
@@ -642,7 +658,7 @@ mod tests {
             header(0, 0),
         ]
         .concat();
-        let result = receive(&mut bytes.as_slice(), work.path(), 1024).await?;
+        let result = receive(&mut bytes.as_slice(), work.path(), 1024, Stage::Build).await?;
         assert_eq!(result.status, 0);
         assert_eq!(result.stdout, b"{}");
         assert_eq!(fs::read(work.path().join(object))?, b"archive");
@@ -671,7 +687,7 @@ mod tests {
         let work = tempfile::tempdir()?;
         let explicit = header(0, 73);
         for (mut bytes, status) in [(&b""[..], 1), (explicit.as_slice(), 73)] {
-            let result = receive(&mut bytes, work.path(), 1024).await?;
+            let result = receive(&mut bytes, work.path(), 1024, Stage::Build).await?;
             assert_eq!(result.status, status);
             assert!(result.stdout.is_empty());
         }
@@ -686,7 +702,7 @@ mod tests {
         let (rx, tx) = std::os::unix::net::UnixStream::pair()?;
         let mut rx = Vsock::new(register(rx.into())?);
         let mut tx = Vsock::new(register(tx.into())?);
-        let receiver = receive(&mut rx, work.path(), 1024);
+        let receiver = receive(&mut rx, work.path(), 1024, Stage::Build);
         let sender = async {
             tx.write_all(&frame("result.json", b"{}")).await?;
             tx.write_all(&header(0, 0)).await?;
@@ -699,6 +715,35 @@ mod tests {
         .await??;
         assert_eq!(result.status, 0);
         assert_eq!(result.stdout, b"{}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn output_files_are_confined_to_their_stage() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        for (stage, path, wrong_stage) in [
+            (Stage::Build, "cache-delta.json", Stage::Plan),
+            (Stage::Plan, "targets.json", Stage::Resolve),
+            (Stage::Plan, "tmp/ubs-sigdata/object.sigdata", Stage::Fetch),
+            (Stage::Fetch, "downloads/archive.tar", Stage::Build),
+        ] {
+            let frames = [
+                frame(path, b"output"),
+                frame("result.json", b"{}"),
+                header(0, 0),
+            ]
+            .concat();
+            let error = receive(&mut frames.as_slice(), work.path(), 1024, wrong_stage)
+                .await
+                .expect_err("another stage must not write this file");
+            assert_eq!(
+                error.downcast_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::InvalidData)
+            );
+            assert!(!work.path().join(path).exists());
+            receive(&mut frames.as_slice(), work.path(), 1024, stage).await?;
+            assert_eq!(fs::read(work.path().join(path))?, b"output");
+        }
         Ok(())
     }
 }

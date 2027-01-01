@@ -194,36 +194,6 @@
         }
       ]
     },
-    "PreciseOverrideConfig": {
-      "additionalProperties": false,
-      "description": "Limits for precise scheduling of one repository.",
-      "properties": {
-        "max_remaining": {
-          "description": "Maximum remaining units; defaults to max_roots when omitted.",
-          "format": "uint",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "max_roots": {
-          "default": 8,
-          "description": "Maximum number of roots eligible for precise scheduling.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_waves": {
-          "default": 3,
-          "description": "Maximum precise waves per cycle; 0 disables precise scheduling.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "type": "object"
-    },
     "ProbesConfig": {
       "additionalProperties": false,
       "description": "Bind address for health, readiness, and metrics probes.",
@@ -365,24 +335,6 @@
           "minimum": 1,
           "type": "integer"
         },
-        "kirkstone": {
-          "$ref": "#/$defs/YoctoExecutorConfig",
-          "description": "Trusted Kirkstone executor and OE-Core source snapshot."
-        },
-        "max_batch_rounds": {
-          "default": 3,
-          "description": "Maximum number of batch waves before a context is considered nonconvergent.",
-          "format": "uint32",
-          "minimum": 1,
-          "type": "integer"
-        },
-        "precise_overrides": {
-          "additionalProperties": {
-            "$ref": "#/$defs/PreciseOverrideConfig"
-          },
-          "description": "Precise scheduling limits for opted-in project/repository pairs.",
-          "type": "object"
-        },
         "scarthgap": {
           "$ref": "#/$defs/YoctoExecutorConfig",
           "description": "Trusted Scarthgap executor and OE-Core source snapshot."
@@ -397,7 +349,6 @@
       },
       "required": [
         "endpoint",
-        "kirkstone",
         "scarthgap"
       ],
       "type": "object"

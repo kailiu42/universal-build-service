@@ -158,6 +158,7 @@ pub const RESERVED_WORKLOAD_LABELS: &[&str] = &[
 pub enum AssignmentPayload<'a> {
     Package(&'a [u8]),
     Yocto(&'a wire::YoctoTask),
+    YoctoPrepare(&'a wire::YoctoPrepareTask),
 }
 
 impl fmt::Debug for AssignmentPayload<'_> {
@@ -168,6 +169,7 @@ impl fmt::Debug for AssignmentPayload<'_> {
                 .field("buildinfo_bytes", &xml.len())
                 .finish(),
             Self::Yocto(task) => f.debug_tuple("Yocto").field(task).finish(),
+            Self::YoctoPrepare(task) => f.debug_tuple("YoctoPrepare").field(task).finish(),
         }
     }
 }
@@ -182,11 +184,16 @@ pub fn assignment_payload(
 ) -> Result<AssignmentPayload<'_>, crate::recipe_check::AssignmentPayloadError> {
     use crate::recipe_check::AssignmentPayloadError as E;
 
-    match (assignment.buildinfo.is_empty(), &assignment.yocto_task) {
-        (false, None) => Ok(AssignmentPayload::Package(&assignment.buildinfo)),
-        (true, Some(task)) => Ok(AssignmentPayload::Yocto(task)),
-        (true, None) => Err(E::Missing),
-        (false, Some(_)) => Err(E::Conflicting),
+    match (
+        assignment.buildinfo.is_empty(),
+        &assignment.yocto_task,
+        &assignment.yocto_prepare,
+    ) {
+        (false, None, None) => Ok(AssignmentPayload::Package(&assignment.buildinfo)),
+        (true, Some(task), None) => Ok(AssignmentPayload::Yocto(task)),
+        (true, None, Some(task)) => Ok(AssignmentPayload::YoctoPrepare(task)),
+        (true, None, None) => Err(E::Missing),
+        _ => Err(E::Conflicting),
     }
 }
 
@@ -202,6 +209,7 @@ pub fn encode_offer(offer: &ExecutionOffer) -> wire::ExecutionOffer {
         OfferedWorkload::Yocto {
             executor,
             task_schemas,
+            prepare_schemas,
         } => (
             wire::ExecutionWorkload::Yocto,
             wire::PackageFormat::Unspecified,
@@ -209,6 +217,7 @@ pub fn encode_offer(offer: &ExecutionOffer) -> wire::ExecutionOffer {
                 release: encode_release(executor.release).into(),
                 manifest_digest: executor.manifest_digest.as_str().into(),
                 task_schemas: task_schemas.iter().copied().map(u32::from).collect(),
+                prepare_schemas: prepare_schemas.clone(),
             }),
         ),
     };
@@ -276,6 +285,7 @@ fn decode_offer(value: &wire::ExecutionOffer) -> Result<ExecutionOffer, Executio
                             .map_err(|_| E::InvalidField("yocto.task_schemas"))
                     })
                     .collect::<Result<_, _>>()?,
+                prepare_schemas: yocto.prepare_schemas.clone(),
             }
         }
         _ => return Err(E::InvalidField("workload")),
@@ -359,14 +369,12 @@ fn decode_isolation(value: i32) -> Result<IsolationPolicy, ExecutionWireError> {
 
 pub(crate) const fn encode_release(value: YoctoRelease) -> wire::YoctoRelease {
     match value {
-        YoctoRelease::Kirkstone => wire::YoctoRelease::Kirkstone,
         YoctoRelease::Scarthgap => wire::YoctoRelease::Scarthgap,
     }
 }
 
 fn decode_release(value: i32) -> Result<YoctoRelease, ExecutionWireError> {
     match wire::YoctoRelease::try_from(value) {
-        Ok(wire::YoctoRelease::Kirkstone) => Ok(YoctoRelease::Kirkstone),
         Ok(wire::YoctoRelease::Scarthgap) => Ok(YoctoRelease::Scarthgap),
         Ok(wire::YoctoRelease::Unspecified) | Err(_) => {
             Err(ExecutionWireError::InvalidField("yocto.release"))

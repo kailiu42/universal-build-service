@@ -250,7 +250,9 @@ impl YoctoImportHandle<'_> {
     /// The caller owns graph policy (including blocker evaluation) and must
     /// verify artifact contents against their claims. Only `Succeeded` updates
     /// the last confirmed signature. `Finished` retains the claimed outputs for
-    /// later confirmation. The outer transaction still controls durability.
+    /// later confirmation. An adopted signature that differs from the current
+    /// job's pinned signature requests a read-only review of that plan. The
+    /// outer transaction still controls durability.
     ///
     /// # Errors
     ///
@@ -261,7 +263,7 @@ impl YoctoImportHandle<'_> {
         units: &[YoctoAppliedUnit],
         artifacts: &[YoctoBuildArtifact],
     ) -> Result<(), BuildError> {
-        self.validate(units, artifacts)?;
+        let review_required = self.validate(units, artifacts)?;
         let submission = serde_json::to_value(&self.report)?;
         let tx = &mut self.tx;
         let plan_id = self.view.pinned_plan.id;
@@ -310,6 +312,7 @@ impl YoctoImportHandle<'_> {
             self.attempt,
             plan_id,
             Some((self.lease, submission)),
+            review_required,
         )
         .await?;
         sqlx::query(
@@ -333,7 +336,7 @@ impl YoctoImportHandle<'_> {
         &self,
         units: &[YoctoAppliedUnit],
         artifacts: &[YoctoBuildArtifact],
-    ) -> Result<(), BuildError> {
+    ) -> Result<bool, BuildError> {
         if !units.is_empty()
             && self
                 .view
@@ -343,6 +346,12 @@ impl YoctoImportHandle<'_> {
         {
             return Err(BuildError::Conflict);
         }
+        let originating_plan_is_current = self
+            .view
+            .current_plan
+            .as_ref()
+            .is_some_and(|plan| plan.id == self.view.pinned_plan.id);
+        let mut signature_drift = false;
         let mut seen = BTreeSet::new();
         let mut successful = BTreeSet::new();
         for unit in units {
@@ -352,6 +361,16 @@ impl YoctoImportHandle<'_> {
             };
             if !seen.insert(name) || !matches_report(unit, &report.status) {
                 return Err(BuildError::InvalidInput);
+            }
+            if originating_plan_is_current
+                && !signature_drift
+                && let Some(actual) = &unit.actual_signature
+                && let Ok(index) = self
+                    .view
+                    .members
+                    .binary_search_by(|member| member.unit.as_str().cmp(name))
+            {
+                signature_drift = *actual != self.view.members[index].expected_signature;
             }
             if let Ok(index) = self
                 .view
@@ -383,7 +402,7 @@ impl YoctoImportHandle<'_> {
         }) {
             return Err(BuildError::InvalidInput);
         }
-        Ok(())
+        Ok(signature_drift)
     }
 }
 

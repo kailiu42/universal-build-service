@@ -132,7 +132,7 @@ pub(super) struct Sbom {
 pub(super) fn sbom(release: &str) -> Option<Sbom> {
     // The pinned scarthgap oe-core still inherits create-spdx-2.2 by default.
     match release {
-        "kirkstone" | "scarthgap" => Some(Sbom {
+        "scarthgap" => Some(Sbom {
             format: "SPDX-2.2".to_owned(),
         }),
         _ => None,

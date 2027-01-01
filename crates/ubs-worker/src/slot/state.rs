@@ -73,6 +73,7 @@ impl<'a> Publication<'a> {
                         outcome,
                         output: None,
                     },
+                    ResultKind::YoctoPrepare(_) => ResultKind::YoctoPrepare(outcome),
                     _ => Outcome(outcome),
                 };
                 match mode {

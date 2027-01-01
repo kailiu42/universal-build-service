@@ -344,10 +344,6 @@ class CellRun:
     def yocto_workspace(self, name, layer, fragment, runtime, config=None):
         workspace = self.target_call(
             "fresh-yocto-workspace", runtime=runtime, layer=str(layer), fragment=fragment,
-            # Precise mode may need a scheduler baseline, but its execution
-            # cache must not be shared with the measured workspace.
-            baseline=self.cell["wave"] == "precise" and runtime == "worker"
-            and name != "manual-fail",
         )
         if self.cell["cache"] == "cold":
             self.target_call("clear-sstate", workspace=workspace)

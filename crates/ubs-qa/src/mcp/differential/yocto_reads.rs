@@ -45,7 +45,7 @@ async fn seed<'a>(
 
     // No SCM source, repositories or packages are needed to validate these references.
     let yaml = format!(
-        "version: 1\nrelease: kirkstone\nbitbake: {{ project: {bitbake} }}\ndistro: poky\n\
+        "version: 1\nrelease: scarthgap\nbitbake: {{ project: {bitbake} }}\ndistro: poky\n\
          repositories: {{ standard: {{ machine: qemux86 }} }}\ntargets: [core-image-minimal]\n"
     );
     let source = format!("/source/{composition}/_yocto");

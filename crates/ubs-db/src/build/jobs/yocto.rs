@@ -14,7 +14,7 @@ use futures_util::TryStreamExt as _;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgTransaction};
 use ubs_model::types::{JobId, LeaseId, MultibuildName, Sha256};
-use ubs_model::yocto::{YoctoJobMode, YoctoJobSpec};
+use ubs_model::yocto::{YoctoJobMode, YoctoJobSpec, YoctoRelease, YoctoSchemaVersion};
 
 use super::{
     BuildError, BuildJobState, CancelMode, CancelOutcome, JobAttempt, PgBuildJobs, SchedulerEpoch,
@@ -82,6 +82,61 @@ pub(super) struct LockedYoctoCancellation {
     pub(super) attempt: i32,
     pub(super) state: String,
     pub(super) cancel_mode: Option<String>,
+}
+
+/// Which execution contract a Yocto job uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YoctoDispatchKind {
+    /// Execute an existing plan.
+    Build,
+    /// Discover or refresh the plan for a frozen context.
+    Prepare,
+}
+
+impl YoctoDispatchKind {
+    pub(super) fn from_prepare(prepare: bool) -> Self {
+        if prepare { Self::Prepare } else { Self::Build }
+    }
+
+    pub(super) fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "yocto_build" => Some(Self::Build),
+            "yocto_prepare" => Some(Self::Prepare),
+            _ => None,
+        }
+    }
+}
+
+/// Immutable execution inputs needed to price and route a Yocto preparation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[non_exhaustive]
+pub struct YoctoPrepareSpec {
+    #[serde(rename = "schema_version")]
+    _schema_version: YoctoSchemaVersion,
+    /// Pinned OCI manifest digest.
+    pub executor_image: String,
+    /// Frozen write domain ID.
+    pub domain_id: i64,
+    /// Yocto release supported by the pinned image.
+    pub release: YoctoRelease,
+}
+
+/// The frozen pricing and routing inputs for either type of Yocto job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YoctoDispatchSpec {
+    /// Execute an existing plan.
+    Build(Box<YoctoJobSpec>),
+    /// Discover or refresh the plan for a frozen context.
+    Prepare(YoctoPrepareSpec),
+}
+
+impl YoctoDispatchSpec {
+    pub(super) fn kind(&self) -> YoctoDispatchKind {
+        match self {
+            Self::Build(_) => YoctoDispatchKind::Build,
+            Self::Prepare(_) => YoctoDispatchKind::Prepare,
+        }
+    }
 }
 
 pub(super) async fn lock_for_cancel(

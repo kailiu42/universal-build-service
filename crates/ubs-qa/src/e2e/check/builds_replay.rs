@@ -282,7 +282,7 @@ fn yocto_queue(
     disabled: &[&str],
     native: bool,
     warm: bool,
-) -> Result<(Value, String, String)> {
+) -> Result<(Value, BTreeMap<&'static str, String>, String)> {
     let tasks: [(_, _, &[_]); 11] = [
         (
             ROOT,
@@ -302,13 +302,14 @@ fn yocto_queue(
     ];
     let mut rows = Vec::new();
     let mut cache = Vec::new();
-    let mut hashes = BTreeMap::new();
+    let mut hashes = BTreeMap::<_, BTreeMap<_, _>>::new();
     let mut job = String::from("BitBake runqueue started\n");
     for (unit, name, deps) in tasks.into_iter().chain([(B, TEST, &[][..])]) {
         let unihash = task_hash(id, unit, name);
-        if unit == ROOT {
-            hashes.insert(name, unihash.clone());
-        }
+        hashes
+            .entry(unit)
+            .or_default()
+            .insert(name, unihash.clone());
         let skipped = disabled.contains(&unit) && matches!(name, CHECK | PTEST | TEST);
         let failed = unit == A
             && ((name == CHECK && case == "manual-fail") || (name == QA && case == "bad-qa"));
@@ -357,14 +358,20 @@ fn yocto_queue(
             "result": result, "output": output,
         }));
     }
-    let signature = digest(serde_json::to_vec(&hashes.into_iter().collect::<Vec<_>>())?);
+    let signatures = hashes
+        .into_iter()
+        .map(|(unit, tasks)| {
+            let sorted = tasks.into_iter().collect::<Vec<_>>();
+            Ok((unit, digest(serde_json::to_vec(&sorted)?)))
+        })
+        .collect::<Result<_>>()?;
     Ok((
         save(
             dir,
             "queue.json",
             &json!({"id": id, "tasks": rows, "cache": cache}),
         )?,
-        signature,
+        signatures,
         job,
     ))
 }
@@ -433,7 +440,7 @@ fn yocto(root: &Path, cell: &BuildCell) -> Result<Value> {
             &scope,
             "frozen.json",
             &json!({
-                "mode": "precise", "units": [ROOT], "check_disabled_units": disabled,
+                "mode": "batch", "units": [ROOT, A, B, NATIVE], "check_disabled_units": disabled,
                 "targets": [conflict.map_or("ubs-check-root:ubs_report", |(target, _)| target)],
                 "ignore_sstate": if case == "manual-fail" { &[ROOT][..] } else { &[] },
             }),
@@ -443,12 +450,21 @@ fn yocto(root: &Path, cell: &BuildCell) -> Result<Value> {
         let (queue, receipt, output) = if let Some((_, diagnostic)) = conflict {
             (Value::Null, Value::Null, diagnostic.into())
         } else {
-            let (queue, signature, output) = yocto_queue(&scope, &id, case, disabled, false, warm)?;
-            let status = if success {
-                json!({"code": "succeeded", "actual_signature": signature})
-            } else {
-                json!({"code": "blocked", "dependency": A})
-            };
+            let (queue, signatures, output) =
+                yocto_queue(&scope, &id, case, disabled, false, warm)?;
+            let units = signatures
+                .iter()
+                .map(|(&unit, signature)| {
+                    let status = if success || matches!(unit, B | NATIVE) {
+                        json!({"code": "succeeded", "actual_signature": signature})
+                    } else if unit == A {
+                        json!({"code": "failed", "actual_signature": signature})
+                    } else {
+                        json!({"code": "blocked", "dependency": A})
+                    };
+                    json!({"unit": unit, "status": status})
+                })
+                .collect::<Vec<_>>();
             let mut deployments = Vec::new();
             if success {
                 let data = file(&scope, "ubs-check-root.txt", b"ubs-check-root deployment\n")?;
@@ -461,7 +477,7 @@ fn yocto(root: &Path, cell: &BuildCell) -> Result<Value> {
                     "sha256": data["sha256"], "size": data["bytes"],
                 }));
                 if case == "a-disabled" {
-                    baseline = Some((id.clone(), signature, data["sha256"].clone()));
+                    baseline = Some((id.clone(), signatures[ROOT].clone(), data["sha256"].clone()));
                 }
                 let control = scope.join("native");
                 fs::create_dir(&control)?;
@@ -477,7 +493,7 @@ fn yocto(root: &Path, cell: &BuildCell) -> Result<Value> {
                 &scope,
                 "receipt.json",
                 &json!({
-                    "schema_version": 1, "units": [{"unit": ROOT, "status": status}],
+                    "schema_version": 1, "units": units,
                     "artifacts": deployments,
                 }),
             )?;
@@ -505,7 +521,7 @@ fn yocto(root: &Path, cell: &BuildCell) -> Result<Value> {
     state["check_enabled"] = json!(true);
     let after = save(&toggle, "after.json", &state)?;
     let evidence = json!({
-        "cell": cell.id(), "bitbake_version": "2.0.5", "attempts": attempts,
+        "cell": cell.id(), "bitbake_version": "2.8.5", "attempts": attempts,
         "toggle": {
             "source_job": source, "rebuild_job": format!("{}-manual-fail", cell.cache),
             "change_event": 30, "consumed_event": 30, "quick_event": 31, "full_event": 31,
@@ -656,7 +672,7 @@ fn replays_ordinary_local_attempts_and_rejects_cross_case_log_attribution() -> R
 fn replays_yocto_native_and_scheduler_comparisons_and_rejects_an_added_job() -> Result<()> {
     let root = tempfile::tempdir()?;
     for cache in ["cold", "warm"] {
-        let cell = cell("yocto", "kirkstone", "server", "precise", cache);
+        let cell = cell("yocto", "scarthgap", "server", "batch", cache);
         let mut evidence = yocto(root.path(), &cell)?;
         let scope = Scope {
             root: root.path(),
@@ -683,7 +699,7 @@ fn replays_yocto_native_and_scheduler_comparisons_and_rejects_an_added_job() -> 
 #[test]
 fn yocto_replay_rejects_missing_artifacts_and_cache_in_place_of_policy_skip() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let cell = cell("yocto", "kirkstone", "server", "precise", "warm");
+    let cell = cell("yocto", "scarthgap", "server", "batch", "warm");
     let mut evidence = yocto(root.path(), &cell)?;
     let scope = Scope {
         root: root.path(),

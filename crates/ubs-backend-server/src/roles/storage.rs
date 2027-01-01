@@ -72,6 +72,7 @@ enum StorageRole {
         evidence: Option<EvidenceSettings>,
         pesign: PesignPolicy,
         plan_cache: Option<RepostorePlanCacheConfig>,
+        fetch_token_file: Option<PathBuf>,
     },
 }
 
@@ -113,6 +114,7 @@ impl Config {
                         .context("configure signer endpoint")?,
                         pesign: config.pesign,
                         plan_cache: config.plan_cache,
+                        fetch_token_file: config.fetch_token_file,
                         evidence: config.evidence.map(|evidence| EvidenceSettings {
                             root: evidence.root,
                             max_bytes: evidence.max_bytes,
@@ -459,13 +461,7 @@ async fn initialize(
             ShardDefault::Keep
         },
     };
-    let auth = load_authenticator(
-        kind,
-        storage.capability_keys,
-        storage.service_auth,
-        storage.planner_auth,
-    )
-    .await?;
+    let auth = load_authenticator(kind, storage.capability_keys, storage.service_auth).await?;
     let db_options = DbOptions::from(&database).application_name(component.name());
     let db = Db::connect(&db_options)
         .await
@@ -524,6 +520,7 @@ async fn initialize(
             evidence,
             pesign,
             plan_cache,
+            fetch_token_file,
         } => {
             let peers = StorageClient::new(
                 ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone()))),
@@ -542,7 +539,7 @@ async fn initialize(
                     evidence,
                     pesign,
                     plan_cache: match plan_cache {
-                        Some(config) => Some(open_plan_cache(config).await?),
+                        Some(config) => Some(open_plan_cache(config, fetch_token_file).await?),
                         None => None,
                     },
                 },
@@ -597,7 +594,10 @@ async fn initialize(
     })
 }
 
-async fn open_plan_cache(config: RepostorePlanCacheConfig) -> Result<PlanCache> {
+async fn open_plan_cache(
+    config: RepostorePlanCacheConfig,
+    fetch_token_file: Option<PathBuf>,
+) -> Result<PlanCache> {
     let builder = CacheClient::builder(config.endpoint.as_str())
         .context("configure repository plan cache endpoint")?;
     let ca = match config.ca_file {
@@ -616,7 +616,13 @@ async fn open_plan_cache(config: RepostorePlanCacheConfig) -> Result<PlanCache> 
     let client = builder
         .build()
         .context("configure repository plan cache TLS")?;
-    Ok(PlanCache::new(client, ServiceToken::default()))
+    let cache = PlanCache::new(client, ServiceToken::default());
+    Ok(match fetch_token_file {
+        Some(path) => {
+            cache.with_prepare_credentials(ServiceToken::default(), ServiceToken::new(path))
+        }
+        None => cache,
+    })
 }
 
 async fn sample_space(volume: &Volume, metrics: StorageMetrics) -> Result<SpaceSample, StoreError> {
@@ -681,17 +687,7 @@ async fn load_authenticator(
     kind: ShardKind,
     capability_keys: Vec<CapabilityPublicKeyConfig>,
     auth: ServiceAuthConfig,
-    planner_auth: Option<ServiceAuthConfig>,
 ) -> Result<CallerAuthenticator> {
-    if let Some(config) = &planner_auth {
-        ensure!(
-            config
-                .allowed_service_accounts
-                .iter()
-                .all(|account| !is_runner_account(account)),
-            "planner allowlist must not contain source service runners"
-        );
-    }
     let keyring = load_capability_keyring(capability_keys).await?;
     let reviewer = auth.token_review;
     ServiceToken::new(&reviewer.token_file)
@@ -736,15 +732,6 @@ async fn load_authenticator(
     if let Some(runner) = runner {
         auth = auth.with_runner(runner);
     }
-    // Only the ordinary service allowlist participates in runner classification.
-    if kind == ShardKind::Source
-        && let Some(config) = planner_auth
-    {
-        let planner = load_service_verifier(config)
-            .await
-            .context("configure source planner TokenReview")?;
-        auth = auth.with_planner_service(planner);
-    }
     Ok(auth)
 }
 
@@ -769,30 +756,6 @@ mod tests {
         let (runners, services) = storage_accounts(vec![runner.into(), plain.into(), api.into()]);
         assert_eq!(runners, HashSet::from([runner.into(), plain.into()]));
         assert_eq!(services, HashSet::from([api.into()]));
-    }
-
-    #[tokio::test]
-    async fn source_runner_cannot_be_configured_as_planner() {
-        let dir = tempfile::tempdir().expect("temporary storage configuration");
-        let config = storage_config(dir.path(), "main");
-        let planner = serde_json::from_value(serde_json::json!({
-            "audience": "ubs.planner.service.v1",
-            "allowed_service_accounts": ["system:serviceaccount:build:ubs-service-runner"],
-        }))
-        .expect("planner authentication config");
-        let error = load_authenticator(
-            ShardKind::Source,
-            config.capability_keys,
-            config.service_auth,
-            Some(planner),
-        )
-        .await
-        .expect_err("runner identity must not acquire planner permissions");
-        assert!(
-            error
-                .to_string()
-                .contains("planner allowlist must not contain source service runners")
-        );
     }
 
     fn storage_config(dir: &Path, shard: &str) -> StorageConfig {

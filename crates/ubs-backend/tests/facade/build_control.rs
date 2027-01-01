@@ -62,9 +62,9 @@ async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch
              INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
              VALUES ($1, $2, $3, '{}') RETURNING id
          ), task AS (
-             INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
-                                      max_attempts, attempt, generation, settled_at, output)
-             SELECT 'plan', id, $1, $2, 'succeeded', 2, 1, 1, 0, '{}' FROM context
+             INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, state,
+                                             attempt, generation, settled_at, output)
+             SELECT 'plan', id, $1, $2, 'succeeded', 1, 1, 0, '{}' FROM context
              RETURNING id, context_id
          ), plan AS (
              INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,

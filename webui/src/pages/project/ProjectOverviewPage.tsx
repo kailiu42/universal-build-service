@@ -11,7 +11,6 @@ import {
 import { FolderPlus, LockKeyhole, PackagePlus, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
-import { documentOptions } from "../../api/queries/meta";
 import { packagesOptions, projectOptions } from "../../api/queries/projects";
 import { yoctoRoleOptions } from "../../api/queries/yocto";
 import { useSession } from "../../auth";
@@ -42,7 +41,6 @@ import { useCreationReturnFocus } from "../CreationDialog";
 import { isLayerProject } from "./isLayerProject";
 import { PackageBuildStatus } from "./PackageBuildStatus";
 import { packageListUrl, readPackageListSearch } from "./packageListSearch";
-import { isKirkstone, kirkstoneAdvisory } from "./yoctoRelease";
 
 type PackageItem = Schema["SourceSummary"];
 const overview = "/project/show/$project";
@@ -299,10 +297,6 @@ export function ProjectOverviewPage() {
   const composition = role === "composition";
   const results = useProjectResultsStream(project, !layer);
   const buildResults = layer ? undefined : results.data;
-  const { data: config, isSuccess: configReadable } = useQuery({
-    ...documentOptions(project, undefined, "yocto"),
-    enabled: composition,
-  });
   const {
     create_package,
     create_subproject,
@@ -341,11 +335,6 @@ export function ProjectOverviewPage() {
             )}
           </CardContent>
         </Card>
-      )}
-      {configReadable && isKirkstone(config.content) && (
-        <p className="core-panel browse-note browse-note-warning">
-          {kirkstoneAdvisory}
-        </p>
       )}
       <ScmsyncStatus key={project} project={project} />
       {!layer && (

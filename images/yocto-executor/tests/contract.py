@@ -3,9 +3,7 @@
 
 from contextlib import contextmanager
 import hashlib
-from functools import partial
 from graphlib import TopologicalSorter
-from http.server import SimpleHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -16,18 +14,10 @@ import subprocess
 import sys
 from threading import Thread
 
-from source_contract import source_contract
+from source_contract import authenticated_archive_contract, source_contract
 
 
 HERE = Path(__file__).resolve().parent
-
-
-class CacheHandler(SimpleHTTPRequestHandler):
-    def address_string(self):
-        return "unix"
-
-    def log_message(self, _format, *_args):
-        pass
 
 
 class ProgressHandler(StreamRequestHandler):
@@ -77,9 +67,12 @@ class Contract:
         }
 
     def invoke(self, name, layer, mode="plan", error=None, mirror=None, previous_dir=None,
-               socket_dir=None, mount_bitbake=True, timeout=180, **overrides):
+               socket_dir=None, sstate=None, seed=None, mount_bitbake=True, timeout=180,
+               https_fixture=None, **overrides):
         work = self.scratch / name
         work.mkdir()
+        if seed is not None:
+            (work / "cache-seed.json").write_text(json.dumps(seed), encoding="utf-8")
         request = self.request | overrides
         if mode != "plan" and "cache" not in overrides:
             request["cache"] = {}
@@ -87,6 +80,7 @@ class Contract:
             "podman", "run", "--rm", "-i", "--pull=never", "--network=none",
             "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--userns=keep-id:uid=1000,gid=1000",
+            "--env=UBS_PODMAN_WORKSPACE=1",
             "--user=1000:1000", "-v", f"{work}:/ubs/work:rw",
             "-v", f"{layer}:/ubs/layers/test:ro",
             "-v", f"{self.cache}:/ubs/parse-cache:rw",
@@ -96,13 +90,31 @@ class Contract:
             command += ["-v", f"{previous_dir}:/ubs/previous:ro"]
         if socket_dir is not None:
             command += ["-v", f"{socket_dir}:/ubs/sockets:ro"]
+        if sstate is not None:
+            command += ["-v", f"{self.scratch / sstate / 'sstate-cache'}:/ubs/sstate-mirror:ro"]
         if mount_bitbake:
             command += ["-v", f"{self.scratch / 'bitbake'}:/ubs/bitbake:ro"]
-        command += [self.image, mode]
-        with (work / "runner.log").open("wb") as log:
-            result = subprocess.run(command, input=json.dumps(request).encode(),
-                                    stdout=subprocess.PIPE, stderr=log, timeout=timeout)
-        log = (work / "runner.log").read_text(errors="replace")
+        if https_fixture:
+            cert, grants = https_fixture
+            command += [
+                "--entrypoint=/usr/bin/python3",
+                "-v", f"{cert}:/ubs/previous:ro",
+                "-v", f"{cert / 'cert.pem'}:/etc/ssl/certs/ca-certificates.crt:ro",
+                "-v", f"{grants}:/ubs/source-auth:ro",
+                self.image, "/ubs/layers/test/https_fixture.py",
+            ]
+        else:
+            command += [self.image, mode]
+        log_path = work / "runner.log"
+        try:
+            with log_path.open("wb") as log:
+                result = subprocess.run(command, input=json.dumps(request).encode(),
+                                        stdout=subprocess.PIPE, stderr=log, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError(
+                f"{name}: runner exceeded {timeout}s\n{log_path.read_text(errors='replace')}"
+            ) from error
+        log = log_path.read_text(errors="replace")
         if error is not None:
             if result.returncode == 0 or result.stdout or not re.search(error, log, re.I):
                 raise AssertionError(f"{name}: expected clean failure matching {error!r}\n{log}")
@@ -237,12 +249,8 @@ class Contract:
         assert b"contract test failure" in (logs / "ubs-fail.log").read_bytes()
         self.image_build(layer)
 
-        deployed, _ = self.invoke("deploy", layer, "build", targets=["ubs-deploy:deploy"])
-        [artifact] = deployed["artifacts"]
-        payload = (self.scratch / "deploy/artifacts" / artifact["path"]).read_bytes()
-        assert artifact["unit"] == "ubs-deploy" and payload == b"deploy payload\n"
-        assert artifact["size"] == len(payload) and artifact["sha256"] == hashlib.sha256(payload).hexdigest()
-        self.restore_sstate(layer, deployed)
+        self.cache_contract(layer)
+        self.private_pr(layer)
         self.native_pair(layer)
         self.check_policy(layer)
         self.check_dependency_receipts(layer)
@@ -252,6 +260,17 @@ class Contract:
         self.autorev(layer)
         source_contract(self, layer)
         self.spdx_image_and_sdk(layer)
+
+    def cache_contract(self, layer):
+        deployed, _ = self.invoke(
+            "deploy", layer, "build", targets=["ubs-fail:ubs_report", "ubs-deploy:deploy"],
+            units=["ubs-fail", "ubs-deploy"],
+        )
+        [artifact] = deployed["artifacts"]
+        payload = (self.scratch / "deploy/artifacts" / artifact["path"]).read_bytes()
+        assert artifact["unit"] == "ubs-deploy" and payload == b"deploy payload\n"
+        assert artifact["size"] == len(payload) and artifact["sha256"] == hashlib.sha256(payload).hexdigest()
+        self.restore_sstate(layer, deployed)
 
     def image_build(self, layer):
         partial, _ = self.invoke(
@@ -298,33 +317,79 @@ class Contract:
                 expected = runpath[1]
             else:
                 assert runpath[1] == expected, (runpath[1], expected)
-        with self.sstate_server("native-first") as socket_dir:
-            warm, _ = self.invoke("native-cache-plan", layer, targets=targets, socket_dir=socket_dir,
-                                  cache={"sstate": {"unix": "sstate.sock"}})
+        delta = json.loads((self.scratch / "native-first/cache-delta.json").read_text())
+        hashes = [{key: row[key] for key in ("method", "taskhash", "unihash", "outhash")}
+                  for row in delta["hashes"] if row["kind"] == "output"]
+        assert hashes and not delta["pr"], delta
+        warm, _ = self.invoke("native-cache-plan", layer, targets=targets, sstate="native-first",
+                              seed={"schema_version": 1, "hashes": hashes})
         unit = keyed(warm)["ubs-tool:native"]
         assert "do_deploy" not in unit.get("missing_sstate", ()), unit
-
-    @contextmanager
-    def sstate_server(self, producer):
-        socket_dir = self.scratch / f"{producer}-sockets"
-        socket_dir.mkdir()
-        source = self.scratch / producer / "sstate-cache"
-        with unix_server(socket_dir, "sstate.sock", partial(CacheHandler, directory=source)):
-            yield socket_dir
+        entry = unit["sstate"]["do_deploy"]
+        assert (self.scratch / "native-first/sstate-cache" / entry["path"]).is_file(), entry
+        assert any(all(row[k] == entry[k] for k in ("method", "taskhash", "unihash"))
+                   for row in hashes), (entry, hashes)
 
     def restore_sstate(self, layer, cold):
-        with self.sstate_server("deploy") as socket_dir:
-            with unix_server(socket_dir, "progress", ProgressHandler) as records:
-                warm, log = self.invoke("sstate-restored", layer, "build", socket_dir=socket_dir,
-                                        cache={"sstate": {"unix": "sstate.sock"}},
-                                        targets=["ubs-deploy:deploy"], units=["ubs-deploy"])
+        expected = {"ubs-deploy": "succeeded", "ubs-fail": "failed"}
+        assert {unit: item["status"]["code"] for unit, item in keyed(cold).items()} == expected, cold
+        delta = json.loads((self.scratch / "deploy/cache-delta.json").read_text())
+        hashes = [{k: row[k] for k in ("method", "taskhash", "unihash", "outhash") if k in row}
+                  for row in delta["hashes"]]
+        assert any("outhash" in row for row in hashes) and not delta["pr"], delta
+        socket_dir = self.scratch / "sstate-progress"
+        socket_dir.mkdir()
+        with unix_server(socket_dir, "progress", ProgressHandler) as records:
+            warm, log = self.invoke("sstate-restored", layer, "build", socket_dir=socket_dir,
+                                    sstate="deploy", targets=["ubs-fail:ubs_report", "ubs-deploy:deploy"],
+                                    units=["ubs-fail", "ubs-deploy"],
+                                    seed={"schema_version": 1, "hashes": hashes})
         assert re.search(r"ubs-deploy.*do_deploy_setscene.*Succeeded", log), log
         assert warm["artifacts"] == cold["artifacts"], warm
-        progress = [json.loads(line) for line in records]
+        assert {unit: item["status"]["code"] for unit, item in keyed(warm).items()} == expected, warm
+        refreshed = json.loads((self.scratch / "sstate-restored/cache-delta.json").read_text())
+        assert not refreshed["pr"], refreshed
+        assert not any(
+            {key: value for key, value in row.items() if key not in {"kind", "source"}} in hashes
+            for row in refreshed["hashes"]
+        ), refreshed
+        progress = [frame for line in records if (frame := json.loads(line))["unit"] == "ubs-deploy"]
         assert progress[-1]["unit"] == "ubs-deploy", progress
         assert progress[-1]["completed"] == progress[-1]["total"] > 0, progress
         path = self.scratch / "sstate-restored/logs/ubs-deploy.log"
         assert b"[do_deploy] setscene completed\n" in path.read_bytes()
+
+    def private_pr(self, layer):
+        layer = self.snapshot(layer, "private-pr-layer")
+        (layer / "recipes-test/leaf/ubs-fail.bbappend").write_text(
+            'PACKAGES = ""\n'
+            'python () {\n'
+            '    for task in tuple(d.getVar("__BBTASKS", False) or []):\n'
+            '        if task != "do_ubs_report":\n'
+            '            bb.build.deltask(task, d)\n'
+            '}\n'
+        )
+        targets = ["ubs-pr-cache:packagedata", "ubs-fail:ubs_report"]
+        conf = 'BBMASK += "/opt/ubs/oe-core/meta/recipes-"\n'
+        plan, _ = self.invoke("pr-plan", layer, targets=targets, local_conf=conf)
+        [series] = keyed(plan)["ubs-pr-cache"]["pr_series"]
+        current = None
+        for name, value in (("pr-cold", 0), ("pr-warm", 2)):
+            seed = {"schema_version": 1, "hashes": [], "pr": [series | {"current": current}]}
+            report, log = self.invoke(name, layer, "build", targets=targets, seed=seed, local_conf=conf)
+            assert {unit: item["status"]["code"] for unit, item in keyed(report).items()} == {
+                "ubs-pr-cache": "succeeded", "ubs-fail": "failed",
+            }, (report, log)
+            delta = json.loads((self.scratch / name / "cache-delta.json").read_text())
+            first = {"checksum": "a" * 64, "value": value}
+            second = {"checksum": "b" * 64, "value": value + 1}
+            assert delta["pr"] == [
+                series | {"expected": current, "append": first},
+                series | {"expected": first, "append": None},
+                series | {"expected": first, "append": second},
+                series | {"expected": second, "append": None},
+            ], delta
+            current = delta["pr"][-2]["append"]
 
     def check_dependency_receipts(self, layer):
         root, dependency = "ubs-check-root", "ubs-check-dependency"
@@ -333,9 +398,8 @@ class Contract:
         marker = f"UBS check policy: [{dependency}:do_check]"
         cold, log = self.invoke("check-dependency-cold", layer, "build", **args)
         assert f"{marker} skipped_by_policy" in log, log
-        with self.sstate_server("check-dependency-cold") as sockets:
-            warm, log = self.invoke("check-dependency-warm", layer, "build", **args,
-                                    socket_dir=sockets, cache={"sstate": {"unix": "sstate.sock"}})
+        warm, log = self.invoke("check-dependency-warm", layer, "build", **args,
+                                sstate="check-dependency-cold")
         assert f"{marker} covered by setscene" in log and f"{marker} skipped_by_policy" not in log, log
         for report in (cold, warm):
             assert {unit: item["status"]["code"] for unit, item in keyed(report).items()} == {
@@ -429,9 +493,7 @@ class Contract:
             ("check-v1-cold", "check-v2-warm", policy, True, disabled),
             ("check-v2-cold", "check-v1-warm", {}, False, enabled),
         ):
-            with self.sstate_server(producer) as socket_dir:
-                warm, _ = self.invoke(name, layer, "build", **args, **profile,
-                                      socket_dir=socket_dir, cache={"sstate": {"unix": "sstate.sock"}})
+            warm, _ = self.invoke(name, layer, "build", **args, **profile, sstate=producer)
             assert inspect(name, warm, disabled=skip, warm=True) == expected
             assert warm["artifacts"] == cold["artifacts"], (warm, cold)
 
@@ -453,17 +515,15 @@ class Contract:
             'do_ubs_report() {\n    :\n}\naddtask ubs_report after do_fetch\n'
         )
         targets = ["ubs-autorev:ubs_report"]
-        # A local file-protocol Git source works without any egress. A dead
-        # proxy must not allow falling back to a network route.
-        proxy = "http://127.0.0.1:9"
-        resolved, _ = self.invoke("resolve", layer, "resolve", targets=targets, proxy=proxy)
+        # A local file-protocol Git source works without any egress.
+        resolved, _ = self.invoke("resolve", layer, "resolve", targets=targets)
         assert resolved["revisions"]["ubs-autorev"] == commit, resolved
         self.invoke("unfrozen", layer, error="AUTOREV|SRCREV", targets=targets)
         pinned, _ = self.invoke("pinned", layer, targets=targets, revisions=resolved["revisions"])
         required = keyed(pinned)["ubs-autorev"].get("downloads", [])
         assert len(required) == 1 and required[0]["filename"].startswith("git2_"), required
         fetched, _ = self.invoke("fetch", layer, "fetch", targets=targets,
-                                 proxy=proxy, revisions=resolved["revisions"],
+                                 revisions=resolved["revisions"],
                                  downloads={"ubs-autorev": required})
         assert [record["filename"] for record in fetched["downloads"]] == [
             required[0]["filename"]
@@ -494,6 +554,24 @@ def signatures(report):
 
 
 if __name__ == "__main__":
-    image, scratch, mirror, bitbake_commit = sys.argv[1:]
-    Contract(image, Path(scratch).resolve(), Path(mirror).resolve(), bitbake_commit).execute()
-    print("Offline resolve, plan, fetch and build contracts passed")
+    image, scratch, mirror, bitbake_commit, *cases = sys.argv[1:]
+    contract = Contract(image, Path(scratch).resolve(), Path(mirror).resolve(), bitbake_commit)
+    if cases:
+        # Scoped acceptance fixtures cold-parse the stock layer on each build.
+        # The full suite separately checks that changing jobs leaves signatures unchanged.
+        contract.request["jobs"] = min(16, len(os.sched_getaffinity(0)))
+        layer = contract.snapshot(HERE / "meta-ubs-test", "layer-original")
+        if cases == ["cache"]:
+            contract.cache_contract(layer)
+        elif cases == ["pr"]:
+            contract.private_pr(layer)
+        elif cases == ["source"]:
+            contract.autorev(layer)
+            source_contract(contract, layer)
+        elif cases == ["https"]:
+            authenticated_archive_contract(contract, layer)
+        else:
+            raise ValueError("expected cache, pr, source, or https fixture")
+    else:
+        contract.execute()
+    print("Offline Yocto executor contract passed")

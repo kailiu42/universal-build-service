@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use proptest::prelude::*;
 use ubs_config::components::SizingSettings;
+use ubs_db::build::jobs::YoctoDispatchSpec;
 use ubs_db::build::scheduling::WaitDiagnostic;
 use ubs_model::{
     types::{
@@ -16,10 +17,11 @@ use ubs_proto::{
     WORKER_PROTOCOL_REVISION,
     execution::{encode_offer, encode_provider},
     worker::v1::{self as wire, Hello},
+    yocto::PREPARE_SCHEMA_V1,
 };
 
 use super::policy::classify_wait;
-use super::{JobLane, PackageRoute, RouteError, SessionProfile, admit_yocto};
+use super::{JobLane, PackageRoute, RouteError, SessionProfile, admit_yocto, admit_yocto_spec};
 
 fn session_profile(hello: &Hello) -> Option<SessionProfile> {
     super::session_profile(hello, &SizingSettings::default())
@@ -42,6 +44,7 @@ fn yocto(arch: &str, schema: YoctoTaskSchema) -> ExecutionOffer {
             manifest_digest: "a".repeat(64).parse().expect("fixture digest"),
         },
         task_schemas: vec![schema],
+        prepare_schemas: Vec::new(),
     };
     offer
 }
@@ -271,6 +274,7 @@ fn mixed_worker_is_eligible_for_both_lanes_but_yocto_requires_exact_schema_and_e
     );
     let mut task = wire::YoctoTask {
         schema_version: 2,
+        mode: wire::YoctoMode::Batch.into(),
         execution: Some(wire::YoctoExecution {
             release: wire::YoctoRelease::Scarthgap as i32,
             executor_image: format!("sha256:{}", "a".repeat(64)),
@@ -302,6 +306,48 @@ fn mixed_worker_is_eligible_for_both_lanes_but_yocto_requires_exact_schema_and_e
     assert_eq!(
         matches(&task),
         Err(RouteError::Policy(WaitReason::Capabilities))
+    );
+}
+
+#[test]
+fn preparation_matching_requires_the_independently_advertised_schema() {
+    let target = "x86_64".parse().expect("fixture architecture");
+    let executor_image = format!("sha256:{}", "a".repeat(64));
+    let spec = YoctoDispatchSpec::Prepare(
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "executor_image": &executor_image,
+            "domain_id": 7,
+            "release": YoctoRelease::Scarthgap,
+        }))
+        .expect("fixture preparation spec"),
+    );
+    // A worker supporting build schema 1 alone cannot receive preparation.
+    let mut offer = yocto("x86_64", YoctoTaskSchema::V1);
+    let build_only = container(&[offer.clone()]);
+    let policy = any_isolation();
+    let admit = |session: &SessionProfile| {
+        admit_yocto_spec(&spec, &target, &policy, session, &mut charged(128), 128)
+    };
+    assert_eq!(
+        admit(&build_only),
+        Err(RouteError::Policy(WaitReason::Capabilities))
+    );
+
+    let OfferedWorkload::Yocto {
+        prepare_schemas,
+        task_schemas,
+        ..
+    } = &mut offer.workload
+    else {
+        panic!("fixture Yocto offer")
+    };
+    prepare_schemas.push(PREPARE_SCHEMA_V1);
+    task_schemas[0] = YoctoTaskSchema::V2;
+    let session = container(std::slice::from_ref(&offer));
+    assert_eq!(
+        admit(&session).expect("preparation-capable worker").offer,
+        offer
     );
 }
 

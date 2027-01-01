@@ -1,7 +1,7 @@
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use axum::{Extension, Router};
+use axum::Router;
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -20,7 +20,7 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use ubs_cachestore::{
-    BbservSessions, CacheStore,
+    CacheStore,
     gc::{self, GcOptions},
 };
 use ubs_config::components::{CacheGcConfig, CachestoreConfig, CachestoreTlsConfig};
@@ -42,7 +42,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONNECTIONS: usize = 1024;
-const MAX_BBSERV_SESSIONS: usize = 1024;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -161,15 +160,13 @@ async fn serve(
         listener,
         tls,
         router,
-        sessions,
         volume,
         store,
         db,
     } = running;
     let service_shutdown = shutdown.child_token();
-    let router = router.layer(Extension(service_shutdown.clone()));
     let (result, (), ()) = tokio::join!(
-        serve_http(listener, tls, router, &sessions, &service_shutdown),
+        serve_http(listener, tls, router, &service_shutdown),
         checks.monitor(&volume, &db, &service_shutdown),
         gc::run(
             store,
@@ -185,7 +182,6 @@ struct RunningCache {
     listener: TcpListener,
     tls: Option<TlsAcceptor>,
     router: Router,
-    sessions: BbservSessions,
     volume: Volume,
     store: CacheStore,
     db: Db,
@@ -218,12 +214,6 @@ async fn initialize(config: CachestoreConfig, checks: &Checks) -> Result<Running
         .await
         .context("configure cache fetch supervisor TokenReview")?;
     let mut auth = CallerAuthenticator::new(keyring, service).with_fetch_service(fetch);
-    if let Some(config) = storage.planner_auth {
-        let planner = storage::load_service_verifier(config)
-            .await
-            .context("configure cache planner TokenReview")?;
-        auth = auth.with_planner_service(planner);
-    }
     if let Some(config) = storage.artifact_read_auth {
         let reader = storage::load_service_verifier(config)
             .await
@@ -261,16 +251,11 @@ async fn initialize(config: CachestoreConfig, checks: &Checks) -> Result<Running
         .context("register cache shard")?;
     tx.commit().await.context("commit cache registration")?;
     let store = CacheStore::new(volume.clone());
-    let mut sessions = BbservSessions::new(MAX_BBSERV_SESSIONS);
-    if let Some(limit) = storage.planner_bbserv_max_session {
-        sessions = sessions.with_planner_max_session(limit.as_std());
-    }
     let router = ubs_cachestore::router(
         store.clone(),
         db.pool().clone(),
         auth,
         storage.max_object_bytes.get(),
-        sessions.clone(),
     );
     checks.registration.set(true);
     tracing::info!(
@@ -282,7 +267,6 @@ async fn initialize(config: CachestoreConfig, checks: &Checks) -> Result<Running
         listener,
         tls,
         router,
-        sessions,
         volume,
         store,
         db,
@@ -361,7 +345,6 @@ async fn serve_http(
     mut listener: impl Accept,
     tls: Option<TlsAcceptor>,
     router: Router,
-    sessions: &BbservSessions,
     shutdown: &CancellationToken,
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
@@ -406,8 +389,6 @@ async fn serve_http(
                 result = joined.context("join cachestore connection on shutdown");
             }
         }
-        // HTTP handlers can still spawn upgrades until all connection tasks have stopped.
-        sessions.drain().await;
     })
     .await;
     if drained.is_err() {
@@ -444,8 +425,7 @@ async fn serve_connection(
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
-        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
-        .with_upgrades();
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router));
     tokio::pin!(connection);
     tokio::select! {
         () = shutdown.cancelled() => {
@@ -601,10 +581,8 @@ mod tests {
         };
         let router = Router::new().route("/", get(|| async { "recovered" }));
         let shutdown = CancellationToken::new();
-        let sessions = BbservSessions::new(MAX_BBSERV_SESSIONS);
-        let (served, response) = tokio::join!(
-            serve_http(listener, None, router, &sessions, &shutdown),
-            async {
+        let (served, response) =
+            tokio::join!(serve_http(listener, None, router, &shutdown), async {
                 let response = time::timeout(Duration::from_secs(2), async {
                     let mut client = TcpStream::connect(address).await?;
                     client
@@ -619,8 +597,7 @@ mod tests {
                 .await;
                 shutdown.cancel();
                 response
-            },
-        );
+            },);
         served?;
         let response = response??;
         assert!(response.starts_with("HTTP/1.1 200 "), "{response:?}");
@@ -635,10 +612,9 @@ mod tests {
             errors: [libc::EINVAL].into(),
         };
         let shutdown = CancellationToken::new();
-        let sessions = BbservSessions::new(MAX_BBSERV_SESSIONS);
         let error = time::timeout(
             Duration::from_secs(2),
-            serve_http(listener, None, Router::new(), &sessions, &shutdown),
+            serve_http(listener, None, Router::new(), &shutdown),
         )
         .await?
         .expect_err("EINVAL should stop the listener");
@@ -660,9 +636,8 @@ mod tests {
             errors: [libc::EMFILE].into(),
         };
         let shutdown = CancellationToken::new();
-        let sessions = BbservSessions::new(MAX_BBSERV_SESSIONS);
         let start = Instant::now();
-        let server = serve_http(listener, None, Router::new(), &sessions, &shutdown);
+        let server = serve_http(listener, None, Router::new(), &shutdown);
         tokio::pin!(server);
         poll_fn(|cx| {
             assert!(server.as_mut().poll(cx).is_pending());

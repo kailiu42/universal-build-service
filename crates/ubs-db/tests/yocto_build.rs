@@ -27,12 +27,13 @@ use ubs_db::yocto::planning::{
     self, Input, InputAction, PlanReceipt, Reconcile, Snapshot, Version,
 };
 use ubs_db::yocto::plans::{self, PlanIndex};
+use ubs_db::yocto::rebuilds::request_rebuild;
 use ubs_db::yocto::results::{
     YoctoAppliedUnit, YoctoImport, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import,
     enqueue_precise_wave, enqueue_wave, import_committed, job_units, reject_import, settle_lost,
     unit_results, unsettled_lost,
 };
-use ubs_db::yocto::tasks::{self, Completion, TaskKind};
+use ubs_db::yocto::tasks::{self, Completion};
 use ubs_db::yocto::views::unit_history;
 use ubs_model::types::{
     Attempt, BuildOutcome, FailureResolution, JobId, LeaseId, MultibuildName, RepoStateCode,
@@ -50,8 +51,12 @@ const LEASE: LeaseId = LeaseId::new(7);
 const DEADLINE: Duration = Duration::from_secs(5);
 const MD5: &str = "0123456789abcdef0123456789abcdef";
 
+#[path = "common/yocto_preparations.rs"]
+mod preparations;
 #[path = "common/yocto_rebuild_requests.rs"]
 mod rebuild_requests;
+
+use preparations::lease_preparation;
 
 #[tokio::test]
 async fn precise_wave_rejects_invalid_members_and_contexts_without_dispatching() {
@@ -233,8 +238,8 @@ async fn a_wave_waits_for_a_plan_started_after_settlement() {
     tx.rollback().await.expect("close lost receipt check");
     assert_eq!(
         f.watermarks().await,
-        (3, 1),
-        "loss must request exactly one new plan"
+        (2, 1),
+        "loss advances settlement without creating a request"
     );
     assert_eq!(f.result("a").await, ("failed".into(), A.into(), None, None));
     assert!(matches!(
@@ -249,7 +254,7 @@ async fn a_wave_waits_for_a_plan_started_after_settlement() {
 }
 
 #[tokio::test]
-async fn settlement_and_explicit_requests_start_same_digest_plans() {
+async fn signature_drift_reviews_original_inputs_and_does_not_consume_a_rebuild() {
     let f = Fixture::new().await;
     // The installed plan predates the cursor. Recovery must use that plan's
     // context, not the newest immutable context for the target.
@@ -269,6 +274,8 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
     let before = f.planning_snapshot().await;
     let installed = before.current_plan.expect("recover the legacy plan");
     assert_eq!((installed.id, &installed.context_digest), (first, &digest));
+    assert!(installed.dispatched);
+    assert!(!installed.review_required);
     let mut tx = f.pool().begin().await.expect("begin result import");
     tasks::store_context(&mut tx, &f.target, &signature(B), &json!({"other": true}))
         .await
@@ -305,7 +312,14 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
     let after = f.planning_snapshot().await;
     assert_eq!(
         (after.state.requested_generation, after.state.settle_seq),
-        (2, 1)
+        (1, 1)
+    );
+    assert!(
+        after
+            .current_plan
+            .as_ref()
+            .expect("originating plan")
+            .review_required
     );
     let legacy = after
         .effective
@@ -322,17 +336,13 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
         Reconcile::Stale
     );
     let Reconcile::PlanStarted(task_id) = f.reconcile(&mut tx, after.version, fixed).await else {
-        panic!("a settlement must start another plan without changing the context");
+        panic!("signature drift must start a read-only review");
     };
     tx.commit().await.expect("commit post-settlement planning");
 
     let mut tx = f.pool().begin().await.expect("begin planner completion");
-    let task = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(30))
-        .await
-        .expect("claim the post-settlement plan")
-        .pop()
-        .expect("post-settlement task is pending");
-    assert_eq!((task.lease.task_id, task.context_id), (task_id, f.context));
+    let task = lease_preparation(&mut tx, task_id).await;
+    assert_eq!(task.context_id, f.context);
     let blob = signature(B);
     tasks::complete(
         &mut tx,
@@ -352,8 +362,9 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
         .expect("recover the planner completion without a task ID");
     assert_eq!(
         (ready.task_id, ready.generation, ready.settled_at),
-        (task_id, 2, 1)
+        (task_id, 1, 1)
     );
+    assert!(ready.review_only);
     assert_eq!(ready.input.context_id, f.context);
     assert_eq!(ready.input.digest, digest);
     assert_eq!(ready.input.inputs, inputs);
@@ -361,7 +372,7 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
 
     let units = [plan_unit("a", B)];
     let mut tx = f.pool().begin().await.expect("begin plan installation");
-    plans::ingest(
+    let review = plans::ingest(
         &mut tx,
         &f.epoch,
         &f.target,
@@ -372,14 +383,23 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
         }),
     )
     .await
-    .expect("install the settlement replan");
-    tx.commit().await.expect("commit replan installation");
+    .expect("record the signature review");
+    tx.commit().await.expect("commit the signature review");
     assert_eq!(
         f.result("a").await,
         ("succeeded".into(), A.into(), Some(B.into()), Some(B.into()))
     );
 
     let clean = f.planning_snapshot().await;
+    let installed = clean.current_plan.as_ref().expect("installed build plan");
+    assert_eq!(installed.id, first);
+    assert!(installed.dispatched);
+    assert!(!installed.review_required);
+    assert!(clean.ready_plan.is_none());
+    assert!(matches!(
+        f.enqueue(review, &[job("batch", &[unit("a")])]).await,
+        Err(BuildError::Conflict)
+    ));
     let mut tx = f
         .pool()
         .begin()
@@ -406,7 +426,7 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
     tx.commit().await.expect("commit the clean check");
 
     let mut tx = f.pool().begin().await.expect("begin rebuild request");
-    plans::request(&mut tx, &f.target)
+    request_rebuild(&mut tx, &f.epoch, &f.target, &[unit("a")])
         .await
         .expect("request an explicit rebuild");
     assert_eq!(
@@ -422,7 +442,7 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
     let pending = f.planning_snapshot().await;
     assert_eq!(
         (pending.state.requested_generation, pending.state.settle_seq),
-        (3, 1)
+        (2, 1)
     );
     let mut tx = f.pool().begin().await.expect("begin rebuild reconcile");
     assert!(
@@ -434,10 +454,13 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
             .content
             .dirty
     );
-    assert!(matches!(
-        f.reconcile(&mut tx, pending.version, InputAction::Resume).await,
-        Reconcile::PlanStarted(rebuild) if rebuild != task_id
-    ));
+    let Reconcile::PlanStarted(rebuild) = f
+        .reconcile(&mut tx, pending.version, InputAction::Resume)
+        .await
+    else {
+        panic!("the explicit rebuild must start its own preparation");
+    };
+    assert_ne!(rebuild, task_id);
     let projection = PrpaStateUpdate {
         state: RepoStateCode::Scheduling,
         ..projection
@@ -451,7 +474,7 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
         .expect("commit the rebuild and projection");
     assert_eq!(
         f.watermarks().await,
-        (3, 1),
+        (2, 1),
         "reconcile must use the requested generation"
     );
     {
@@ -468,6 +491,171 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
         assert_eq!(state.content.state, RepoStateCode::Scheduling);
         assert!(!state.content.dirty);
     }
+    let mut tx = f
+        .pool()
+        .begin()
+        .await
+        .expect("begin rebuild planning completion");
+    let task = lease_preparation(&mut tx, rebuild).await;
+    tasks::complete(
+        &mut tx,
+        task.lease,
+        Completion::Planned {
+            blob_sha256: &blob,
+            stats: &json!({}),
+        },
+    )
+    .await
+    .expect("complete the rebuild's preparation");
+    let rebuilt = plans::ingest(
+        &mut tx,
+        &f.epoch,
+        &f.target,
+        rebuild,
+        Some(PlanIndex {
+            blob_sha256: &blob,
+            units: &units,
+        }),
+    )
+    .await
+    .expect("install the rebuild's plan");
+    tx.commit().await.expect("commit the rebuild's plan");
+    f.enqueue(rebuilt, &[job("batch", &[unit("a")])])
+        .await
+        .expect("a fresh rebuild request can dispatch");
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM yocto_rebuild_requests WHERE repository_id = $1 AND arch = $2",
+    )
+    .bind(f.target.repository_id)
+    .bind(f.target.arch.as_str())
+    .fetch_one(f.pool())
+    .await
+    .expect("read unconsumed manual rebuild requests");
+    assert_eq!(pending, 0);
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn a_new_source_request_supersedes_a_ready_signature_review() {
+    let f = Fixture::new().await;
+    let original = f.install_plan(1, 0, &[("a", A)]).await;
+    let units = [unit("a")];
+    let batch = [job("batch", &units)];
+    let id = f
+        .enqueue(original, &batch)
+        .await
+        .expect("enqueue original build")[0];
+    let attempt = f.committed(id, false).await;
+    let output = report(vec![YoctoUnitResult {
+        unit: unit("a"),
+        status: YoctoUnitStatus::Failed {
+            actual_signature: Some(signature(B)),
+            details: None,
+        },
+    }]);
+    let mut tx = f.pool().begin().await.expect("begin drift settlement");
+    let YoctoImportStart::Pending(handle) =
+        begin_import(&mut tx, f.repo_shard, &f.target, attempt, LEASE, &output)
+            .await
+            .expect("import failed build with signature drift")
+    else {
+        panic!("first import must be pending");
+    };
+    handle
+        .apply(
+            &[applied("a", YoctoResultState::Failed, Some(B), None)],
+            &[],
+        )
+        .await
+        .expect("settle the failed build");
+    tx.commit().await.expect("commit drift settlement");
+
+    let after = f.planning_snapshot().await;
+    let mut tx = f.pool().begin().await.expect("begin review");
+    let Reconcile::PlanStarted(review) = f
+        .reconcile(&mut tx, after.version, InputAction::Resume)
+        .await
+    else {
+        panic!("failure with a different actual signature must trigger review");
+    };
+    let task = lease_preparation(&mut tx, review).await;
+    let blob = signature(B);
+    tasks::complete(
+        &mut tx,
+        task.lease,
+        Completion::Planned {
+            blob_sha256: &blob,
+            stats: &json!({}),
+        },
+    )
+    .await
+    .expect("complete read-only preparation");
+    tx.commit().await.expect("commit the review receipt");
+    assert!(
+        f.planning_snapshot()
+            .await
+            .ready_plan
+            .is_some_and(|ready| ready.review_only && ready.task_id == review)
+    );
+
+    let mut tx = f.pool().begin().await.expect("begin source request");
+    assert_eq!(
+        plans::request(&mut tx, &f.target)
+            .await
+            .expect("request a new source generation"),
+        2
+    );
+    assert!(matches!(
+        plans::ingest(
+            &mut tx,
+            &f.epoch,
+            &f.target,
+            review,
+            Some(PlanIndex {
+                blob_sha256: &blob,
+                units: &[plan_unit("a", B)],
+            }),
+        )
+        .await,
+        Err(plans::PlanError::Superseded)
+    ));
+    tx.commit().await.expect("commit source request");
+
+    let pending = f.planning_snapshot().await;
+    assert!(pending.ready_plan.is_none());
+    assert_eq!(pending.state.current_plan_id, Some(original));
+    let mut tx = f.pool().begin().await.expect("begin fresh source plan");
+    let Reconcile::PlanStarted(fresh) = f
+        .reconcile(
+            &mut tx,
+            pending.version,
+            InputAction::Fixed(Input {
+                digest: &signature(B),
+                inputs: &json!({"sources": "changed"}),
+            }),
+        )
+        .await
+    else {
+        panic!("the source request must start a planning task");
+    };
+    let task = lease_preparation(&mut tx, fresh).await;
+    assert_ne!(task.context_id, f.context);
+    tasks::complete(
+        &mut tx,
+        task.lease,
+        Completion::Planned {
+            blob_sha256: &blob,
+            stats: &json!({}),
+        },
+    )
+    .await
+    .expect("complete fresh source preparation");
+    tx.commit().await.expect("commit fresh source preparation");
+    let ready = f.planning_snapshot().await.ready_plan.expect("fresh plan");
+    assert_eq!(
+        (ready.task_id, ready.generation, ready.review_only),
+        (fresh, 2, false)
+    );
     f.db.close().await;
 }
 
@@ -657,7 +845,7 @@ async fn expired_yocto_leases_retry_then_fail_and_require_a_fresh_plan() {
     assert_eq!(lost[0].unit, units[0]);
     assert_eq!(lost[0].state, YoctoResultState::Failed);
     tx.commit().await.expect("commit lost job settlement");
-    assert_eq!(f.watermarks().await, (3, 1));
+    assert_eq!(f.watermarks().await, (2, 1));
     assert!(matches!(
         f.enqueue(premature, &wave).await,
         Err(BuildError::Conflict)
@@ -704,7 +892,7 @@ async fn a_yocto_job_released_on_its_final_attempt_can_settle_as_lost() {
             .await
             .expect("commit the settlement transaction");
     }
-    assert_eq!(f.watermarks().await, (2, 1));
+    assert_eq!(f.watermarks().await, (1, 1));
     assert_eq!(f.result("a").await, ("failed".into(), A.into(), None, None));
     f.db.close().await;
 }
@@ -873,7 +1061,7 @@ async fn import_fences_attempt_and_lease_and_replays_a_partial_batch_once() {
         Err(BuildError::Conflict)
     ));
     tx.commit().await.expect("commit replay transaction");
-    assert_eq!(f.watermarks().await, (2, 1));
+    assert_eq!(f.watermarks().await, (1, 1));
     f.db.close().await;
 }
 
@@ -2456,9 +2644,9 @@ impl Fixture {
             .expect("begin plan fixture transaction");
         let plan = sqlx::query_scalar(
             "WITH task AS (
-                 INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
-                     max_attempts, attempt, generation, settled_at, output)
-                 VALUES ('plan', $1, $2, $3, 'succeeded', 2, 1, $4, $5, '{}') RETURNING id
+                 INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, state,
+                     attempt, generation, settled_at, output)
+                 VALUES ('plan', $1, $2, $3, 'succeeded', 1, $4, $5, '{}') RETURNING id
              ) INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
                  settled_at, task_id, blob_sha256)
                SELECT $1, $2, $3, $6, $4, $5, id, $7 FROM task RETURNING id",

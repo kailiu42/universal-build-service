@@ -15,7 +15,6 @@ from adapters import (
 
 
 PREVIOUS = Path("/ubs/previous")
-OUTPUT = Path("/ubs/out")
 SDK_TASKS = {
     "do_populate_sdk": "sdk",
     "do_populate_sdk_ext": "sdk-ext",
@@ -271,8 +270,9 @@ def _recipes(s, t, tree, deps, details):
     )
     by_file = {info["filename"]: info for info in tree["pn"].values()}
     outputs = defaultdict(list)
+    download_checksums = {}
     for fn, tasks in files.items():
-        pn, bpn, appended, sources = metadata[fn]
+        pn, bpn, appended, sources, pr_series = metadata[fn]
         realfile, variant, mc = virtualfn2realfn(fn)
         project, path = _source(s, realfile)
         inherits = {Path(name).stem for name in by_file[fn]["inherits"] or ()}
@@ -283,7 +283,7 @@ def _recipes(s, t, tree, deps, details):
             {"layer": layer, "path": append}
             for layer, append in (_source(s, name) for name in appended)
         ]
-        needed = download_requirements(s, sources) if sources else []
+        needed = download_requirements(s, sources, download_checksums) if sources else []
         for task in tasks:
             sdk = SDK_TASKS.get(task)
             unit = _flavor(base, sdk) if sdk else base
@@ -296,12 +296,20 @@ def _recipes(s, t, tree, deps, details):
                     "unit": unit, "pn": pn, "kind": kind, "layer": project,
                     "recipe_path": path, "appends": appends, "dependencies": [],
                     "missing_sstate": [], "downloads": needed if not sdk else [],
+                    "sstate": {}, "pr_series": [],
                 }
             elif owners[unit] != fn:
                 raise ValueError(f"multiple BitBake recipes map to OBS unit {unit}")
             tid = f"{fn}:{task}"
             tids[tid] = (unit, task)
             signatures[unit][task] = unihashes[tid]
+            if tid in archives:
+                reports[unit]["sstate"][task] = archives[tid]
+            if task == "do_packagedata":
+                reports[unit]["pr_series"] = [
+                    {"version": version, "pkgarch": pkgarch}
+                    for version, pkgarch in sorted(set(pr_series))
+                ]
             if details:
                 output = s.tmp / "ubs-sigdata" / unit / (task + ".sigdata")
                 paths[unit][task] = output
@@ -498,9 +506,8 @@ def snapshot(s, targets=None, *, details=False):
 
 def run(s):
     report, graph = snapshot(s, details=True)
-    if OUTPUT.is_dir():
-        (OUTPUT / "targets.json").write_text(
-            json.dumps({"schema_version": 1, "targets": graph["targets"]}),
-            encoding="utf-8",
-        )
+    (s.top / "targets.json").write_text(
+        json.dumps({"schema_version": 1, "targets": graph["targets"]}),
+        encoding="utf-8",
+    )
     return report

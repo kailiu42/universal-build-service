@@ -7,7 +7,7 @@ use ubs_model::types::{MultibuildName, ProjectName};
 use ubs_model::yocto::YoctoJobSpec;
 
 use super::super::{
-    BuildError, JobAttempt, JobLease, PgBuildJobs, SchedulerEpoch, fence_updated, job_write,
+    BuildError, JobAttempt, JobLease, PgBuildJobs, SchedulerEpoch, job_write, notify_scheduler,
 };
 
 /// Immutable worker inputs and the current source routes needed to dispatch a Yocto job.
@@ -93,20 +93,25 @@ impl PgBuildJobs {
         }
         let (id, attempt) = job.db()?;
         epoch.fence(tx).await?;
-        let updated = sqlx::query!(
+        let (kind, repository_id) = sqlx::query_as::<_, (String, i64)>(
             "UPDATE build_jobs SET state = 'failed', failure_reason = $4,
                  finished_at = clock_timestamp(), updated_at = clock_timestamp()
              WHERE id = $1 AND attempt = $2 AND arch = $3
-                 AND kind = 'yocto_build' AND state = 'scheduled'",
-            id,
-            attempt,
-            epoch.arch.as_str(),
-            reason,
+                 AND kind IN ('yocto_build', 'yocto_prepare') AND state = 'scheduled'
+             RETURNING kind, repository_id",
         )
-        .execute(&mut **tx)
+        .bind(id)
+        .bind(attempt)
+        .bind(epoch.arch.as_str())
+        .bind(reason)
+        .fetch_optional(&mut **tx)
         .await
-        .map_err(job_write)?;
-        fence_updated(updated.rows_affected())
+        .map_err(job_write)?
+        .ok_or(BuildError::Fenced)?;
+        if kind == "yocto_prepare" {
+            notify_scheduler(tx, epoch.arch.as_str(), repository_id).await?;
+        }
+        Ok(())
     }
 }
 

@@ -1,4 +1,4 @@
-//! Durable scheduler coordination for composition planning. Planner leases stay in [`tasks`].
+//! Durable scheduler coordination for composition planning.
 
 use std::num::NonZeroU16;
 
@@ -9,10 +9,10 @@ use ubs_model::types::Sha256;
 
 use super::{
     plans::{self, PlanError, PlanningState},
-    tasks::{self, TaskKind},
+    tasks::{self, Completion, TaskKind},
 };
 use crate::{
-    build::{SchedulerEpoch, Target},
+    build::{SchedulerEpoch, Target, jobs::JobLease},
     pool,
 };
 
@@ -175,6 +175,8 @@ pub struct CompletedPlan {
     pub generation: i64,
     /// Settlement watermark captured when planning started.
     pub settled_at: i64,
+    /// Whether this receipt is a read-only review of the current plan.
+    pub review_only: bool,
     /// Terminal status, artifact reference or failure classification.
     pub receipt: PlanReceipt,
 }
@@ -197,6 +199,12 @@ pub struct InstalledPlan {
     pub blob_sha256: Option<Sha256>,
     /// Failure classification, absent for a successful plan.
     pub failure: Option<Value>,
+    /// Whether this plan has already been dispatched.
+    pub dispatched: bool,
+    /// Whether an adopted result's signature needs read-only review.
+    pub review_required: bool,
+    /// Whether this record is a read-only review.
+    pub review_only: bool,
 }
 
 /// One statement's consistent view of scheduling inputs and terminal receipts.
@@ -272,6 +280,107 @@ pub async fn reconcile(
     pool::finish(savepoint, result).await
 }
 
+/// Validated resolve output and, on success, the resulting fixed inputs.
+#[derive(Debug, Clone, Copy)]
+pub enum ResolveCompletion<'a> {
+    /// The trusted caller validated the report against the original context.
+    Resolved {
+        /// Sanitized resolve receipt.
+        output: &'a Value,
+        /// Frozen inputs with the verified revisions.
+        input: Input<'a>,
+    },
+    /// Sanitized terminal resolve failure.
+    Failed(&'a Value),
+}
+
+/// Settles a resolve lease, installs its fixed inputs, and starts planning atomically.
+///
+/// # Errors
+///
+/// Rejects stale leadership, a superseded input, a fenced lease, or failure to
+/// persist the fixed inputs or enqueue planning. All writes roll back together.
+pub async fn complete_resolve(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    lease: JobLease,
+    completion: ResolveCompletion<'_>,
+    max_attempts: NonZeroU16,
+) -> Result<Reconcile, PlanError> {
+    let mut savepoint = tx.begin().await?;
+    let result = async {
+        plans::fence_target(&mut savepoint, epoch, target).await?;
+        plans::lock_target(&mut savepoint, target).await?;
+        let locked = tasks::lock_for_target(&mut savepoint, target, lease).await?;
+        if locked.task.kind != TaskKind::Resolve {
+            return Err(tasks::TaskError::InvalidKind.into());
+        }
+        let id = locked.task.id;
+        let attempt =
+            i32::try_from(lease.job.attempt.get()).map_err(|_| tasks::TaskError::LeaseLost)?;
+        let receipt = ResolveAttempt {
+            task_id: id,
+            attempt,
+        };
+        let (completed, action) = match completion {
+            ResolveCompletion::Resolved { output, input } => (
+                Completion::Succeeded(output),
+                InputAction::Resolved { receipt, input },
+            ),
+            ResolveCompletion::Failed(failure) => (
+                Completion::Failed(failure),
+                InputAction::ResolveFailed(receipt),
+            ),
+        };
+        if locked.replay {
+            tasks::complete_locked(&mut savepoint, &locked, completed).await?;
+            match completion {
+                ResolveCompletion::Failed(_) => return Ok(Reconcile::Unchanged),
+                ResolveCompletion::Resolved { input, .. } => {
+                    let resolved_id = locked
+                        .resolved_context_id
+                        .ok_or(PlanError::ArtifactMismatch)?;
+                    let effective = tasks::context(&mut savepoint, resolved_id)
+                        .await?
+                        .ok_or(PlanError::ArtifactMismatch)?;
+                    if &effective.digest == input.digest && &effective.inputs == input.inputs {
+                        return Ok(Reconcile::Unchanged);
+                    }
+                    return Err(PlanError::ArtifactMismatch);
+                }
+            }
+        }
+        locked.require_live(false)?;
+        let row = load(&mut savepoint, target, false)
+            .await?
+            .ok_or(PlanError::Superseded)?;
+        if !row.cursor.as_ref().is_some_and(|cursor| {
+            cursor.accepts(id) && cursor.desired_context_id == locked.task.context_id
+        }) || !matches_watermarks(row.state, locked.generation, locked.settled_at)
+        {
+            return Err(PlanError::Superseded);
+        }
+        tasks::complete_locked(&mut savepoint, &locked, completed).await?;
+        let observed = snapshot(&mut savepoint, target).await?.map(|s| s.version);
+        match reconcile_locked(
+            &mut savepoint,
+            epoch,
+            target,
+            observed,
+            action,
+            max_attempts,
+        )
+        .await?
+        {
+            Reconcile::Stale => Err(PlanError::Superseded),
+            result => Ok(result),
+        }
+    }
+    .await;
+    pool::finish(savepoint, result).await
+}
+
 async fn reconcile_locked(
     tx: &mut PgTransaction<'_>,
     epoch: &SchedulerEpoch,
@@ -323,12 +432,20 @@ async fn reconcile_locked(
                 "failed"
             };
             if !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM yocto_tasks
-                 WHERE id = $1 AND kind = 'resolve' AND attempt = $2 AND state = $3)",
+                "SELECT EXISTS (
+                     SELECT 1 FROM yocto_preparations q JOIN yocto_targets t USING (repository_id, arch)
+                     WHERE q.id = $1 AND q.kind = 'resolve' AND q.attempt = $2 AND q.state = $3
+                       AND q.context_id = $4 AND q.repository_id = $5 AND q.arch = $6
+                       AND (q.generation IS NULL OR (q.generation = t.requested_generation
+                                                    AND q.settled_at = t.settle_seq))
+                 )",
             )
             .bind(receipt.task_id)
             .bind(receipt.attempt)
             .bind(state)
+            .bind(cursor.desired_context_id)
+            .bind(target.repository_id)
+            .bind(target.arch.as_str())
             .fetch_one(&mut **tx)
             .await?
             {
@@ -339,11 +456,31 @@ async fn reconcile_locked(
         InputAction::Poll | InputAction::Resume => {}
     }
     if cursor.input_round == 0 {
+        if matches!(action, InputAction::Resume)
+            && let Some(row) = &row
+            && let Some(effective) = &row.effective
+            && let Some(id) = plans::start_review(
+                tx,
+                epoch,
+                target,
+                row.state.requested_generation,
+                effective.input.id,
+                max_attempts,
+            )
+            .await?
+        {
+            return Ok(Reconcile::PlanStarted(id));
+        }
         return Ok(Reconcile::Unchanged);
     }
     let next = match action {
         InputAction::Resolved { input, .. } => {
             let id = tasks::store_context(tx, target, input.digest, input.inputs).await?;
+            sqlx::query("UPDATE yocto_preparations SET resolved_context_id = $2 WHERE id = $1")
+                .bind(cursor.resolve_task_id)
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
             start_fixed(
                 tx,
                 epoch,
@@ -379,14 +516,20 @@ async fn reconcile_locked(
                     || if cursor.resolve_consumed {
                         poll
                     } else {
-                        resolve_cancelled(tx, cursor.resolve_task_id).await?
+                        resolve_obsolete(tx, cursor.resolve_task_id).await?
                     });
             if can_queue {
-                let id = tasks::enqueue(
+                let state = plans::state(tx, target)
+                    .await?
+                    .ok_or(PlanError::Superseded)?;
+                let id = tasks::enqueue_locked(
                     tx,
+                    target,
                     TaskKind::Resolve,
                     cursor.desired_context_id,
                     max_attempts,
+                    Some((state.requested_generation, state.settle_seq)),
+                    false,
                 )
                 .await?;
                 cursor.resolve_task_id = Some(id);
@@ -443,16 +586,36 @@ async fn start_fixed(
     cursor.effective_round = Some(cursor.input_round);
     let started =
         plans::start_plan(tx, epoch, target, generation, context_id, max_attempts).await?;
+    let started = match started {
+        Some(id) => Some(id),
+        None => {
+            plans::start_review(tx, epoch, target, generation, context_id, max_attempts).await?
+        }
+    };
     Ok(started.map_or(Reconcile::Unchanged, Reconcile::PlanStarted))
 }
 
-async fn resolve_cancelled(conn: &mut PgConnection, id: Option<i64>) -> Result<bool, sqlx::Error> {
+async fn resolve_obsolete(conn: &mut PgConnection, id: Option<i64>) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM yocto_tasks WHERE id = $1 AND state = 'cancelled')",
+        "SELECT EXISTS (
+             SELECT 1 FROM yocto_preparation_state q JOIN yocto_targets t USING (repository_id, arch)
+             WHERE q.id = $1 AND (q.state = 'cancelled'
+                 OR (q.state IN ('succeeded', 'failed') AND
+                     (q.generation <> t.requested_generation OR q.settled_at <> t.settle_seq)))
+         )",
     )
     .bind(id)
     .fetch_one(conn)
     .await
+}
+
+fn matches_watermarks(
+    state: PlanningState,
+    generation: Option<i64>,
+    settled_at: Option<i64>,
+) -> bool {
+    generation.is_none_or(|value| value == state.requested_generation)
+        && settled_at.is_none_or(|value| value == state.settle_seq)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -475,6 +638,7 @@ impl Cursor {
         self.desired_resolve
             && self.resolve_task_id == Some(id)
             && self.resolve_round == Some(self.input_round)
+            && self.resolve_context_id == Some(self.desired_context_id)
             && !self.resolve_consumed
     }
 
@@ -527,7 +691,7 @@ struct SnapshotRow {
     active_resolve_id: Option<i64>,
     latest_plan_task_id: Option<i64>,
     active_resolve: Option<Json<ResolveTask>>,
-    completed_resolve: Option<Json<ResolveTask>>,
+    completed_resolve: Option<Json<ResolveRow>>,
 }
 
 impl SnapshotRow {
@@ -537,11 +701,12 @@ impl SnapshotRow {
 
     fn decode(self, target: &Target) -> Result<Snapshot, PlanError> {
         let resolve_consumable = self.completed_resolve.as_ref().is_some_and(|task| {
-            matches!(task.state, TaskState::Succeeded | TaskState::Failed)
+            matches!(task.task.state, TaskState::Succeeded | TaskState::Failed)
+                && matches_watermarks(self.state, task.generation, task.settled_at)
                 && self
                     .cursor
                     .as_ref()
-                    .is_some_and(|cursor| cursor.accepts(task.receipt.task_id))
+                    .is_some_and(|cursor| cursor.accepts(task.task.receipt.task_id))
         });
         Ok(Snapshot {
             version: Version {
@@ -558,10 +723,18 @@ impl SnapshotRow {
             ready_plan: self.ready_plan.map(|v| v.0.decode()).transpose()?,
             plan_active: self.plan_active,
             active_resolve: self.active_resolve.map(|v| v.0),
-            completed_resolve: self.completed_resolve.map(|v| v.0),
+            completed_resolve: self.completed_resolve.map(|v| v.0.task),
             resolve_consumable,
         })
     }
+}
+
+#[derive(Deserialize)]
+struct ResolveRow {
+    #[serde(flatten)]
+    task: ResolveTask,
+    generation: Option<i64>,
+    settled_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -570,6 +743,7 @@ struct PlanRow {
     attempt: i32,
     generation: i64,
     settled_at: i64,
+    review_only: bool,
     #[serde(flatten)]
     input: TaskInput,
     state: TaskState,
@@ -595,6 +769,7 @@ impl PlanRow {
             input: self.input,
             generation: self.generation,
             settled_at: self.settled_at,
+            review_only: self.review_only,
             receipt,
         })
     }

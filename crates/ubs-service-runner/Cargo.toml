@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
+autotests = false
 
 [dependencies]
 anyhow.workspace = true
@@ -15,11 +16,11 @@ bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+ipnet.workspace = true
 md-5.workspace = true
 metrics.workspace = true
 ubs-config.workspace = true
 ubs-db = { workspace = true, features = ["redis"] }
-ubs-egress.workspace = true
 ubs-kube.workspace = true
 ubs-model.workspace = true
 ubs-storage-client.workspace = true
@@ -32,6 +33,7 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tempfile.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "signal", "sync"] }
 tokio-rustls.workspace = true
 tokio-util = { workspace = true, features = ["io", "io-util", "rt"] }
@@ -40,8 +42,6 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-ubs-egress = { workspace = true, features = ["testing"] }
-proptest.workspace = true
 rcgen.workspace = true
 
 [build-dependencies]

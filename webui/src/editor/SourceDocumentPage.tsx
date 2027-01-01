@@ -14,7 +14,6 @@ import { Button } from "../components/ui/button";
 import { Textarea } from "../components/ui/textarea";
 import { isLayerProject } from "../pages/project/isLayerProject";
 import { SccPolicySettings } from "../pages/project/SccPolicySettings";
-import { isKirkstone, kirkstoneAdvisory } from "../pages/project/yoctoRelease";
 import { YoctoSettings } from "../pages/project/YoctoSettings";
 import { PackageScmsync } from "../scmsync/PackageScmsync";
 import { ScmsyncSettings } from "../scmsync/ScmsyncSettings";
@@ -135,11 +134,6 @@ function SourceDocumentPage({
             This project has no saved <code>_yocto</code> configuration.
           </p>
         ) : null)}
-      {yocto && isKirkstone(source.data.content) && (
-        <p className="core-panel browse-note browse-note-warning">
-          {kirkstoneAdvisory}
-        </p>
-      )}
       {conflict ? (
         <div className="tw:space-y-3 tw:rounded-lg tw:border tw:border-border tw:bg-muted tw:p-4 tw:text-sm">
           <div role="alert">

@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use ubs_db::build::{
-    jobs::{WaitingJob, WaitingYoctoJob},
+    jobs::{WaitingJob, WaitingYoctoJob, YoctoDispatchSpec},
     scheduling::WaitDiagnostic,
 };
 use ubs_model::{
@@ -12,11 +12,12 @@ use ubs_model::{
         ResourceVector, SizingMode, WaitReason, YoctoExecutor, YoctoTaskSchema,
     },
     xml::BuildInfo,
-    yocto::{YoctoJobSpec, YoctoRelease},
+    yocto::{YoctoExecution, YoctoJobMode, YoctoRelease},
 };
 use ubs_proto::{
     execution::{Selection, is_reserved_workload_label},
     worker::v1::{self as wire, YoctoTask},
+    yocto::PREPARE_SCHEMA_V1,
 };
 
 use super::SessionProfile;
@@ -274,33 +275,77 @@ pub(crate) fn admit_yocto(
     charged: ResourceVector,
     badhost: bool,
 ) -> Result<Selection, RouteError> {
+    if task.mode() != wire::YoctoMode::Batch {
+        return Err(RouteError::Policy(WaitReason::Capabilities));
+    }
     let context = task
         .execution
         .as_ref()
         .ok_or(RouteError::UnfrozenBootstrap)?;
     let release = match wire::YoctoRelease::try_from(context.release) {
-        Ok(wire::YoctoRelease::Kirkstone) => YoctoRelease::Kirkstone,
         Ok(wire::YoctoRelease::Scarthgap) => YoctoRelease::Scarthgap,
         _ => return Err(RouteError::UnfrozenBootstrap),
     };
     let executor = executor(release, &context.executor_image)?;
     let schema = YoctoTaskSchema::try_from(task.schema_version)
         .map_err(|_| RouteError::UnfrozenBootstrap)?;
-    let query = Query {
+    admit_active_yocto(
+        FrozenWorkload::Yocto {
+            executor: &executor,
+            task_schema: schema,
+        },
+        target,
+        policy,
+        worker,
+        charged,
+        badhost,
+    )
+}
+
+pub(crate) fn admit_preparation(
+    execution: &YoctoExecution,
+    target: &Arch,
+    policy: &EffectivePolicy,
+    worker: &SessionProfile,
+    charged: ResourceVector,
+    badhost: bool,
+) -> Result<Selection, RouteError> {
+    let executor = executor(execution.release, &execution.executor_image)?;
+    admit_active_yocto(
+        FrozenWorkload::YoctoPrepare {
+            executor: &executor,
+            schema_version: PREPARE_SCHEMA_V1,
+        },
+        target,
+        policy,
+        worker,
+        charged,
+        badhost,
+    )
+}
+
+fn admit_active_yocto(
+    workload: FrozenWorkload<'_>,
+    target: &Arch,
+    policy: &EffectivePolicy,
+    worker: &SessionProfile,
+    charged: ResourceVector,
+    badhost: bool,
+) -> Result<Selection, RouteError> {
+    Query {
         target,
         policy,
         worker,
         disk: GrantDisk::Exact(charged),
         features: &[],
         badhost,
-    };
-    query
-        .yocto(&executor, schema)
-        .map(|(offer, _)| selection(worker, offer, policy, &[]))
+    }
+    .yocto(workload)
+    .map(|(offer, _)| selection(worker, offer, policy, &[]))
 }
 
 pub(crate) fn admit_yocto_spec(
-    spec: &YoctoJobSpec,
+    spec: &YoctoDispatchSpec,
     target: &Arch,
     policy: &EffectivePolicy,
     worker: &SessionProfile,
@@ -369,29 +414,38 @@ struct Query<'a, 'requirements> {
 }
 
 impl<'a> Query<'a, '_> {
-    fn yocto_spec(&self, spec: &YoctoJobSpec) -> Result<(&'a ExecutionOffer, u64), RouteError> {
-        let context = spec
-            .execution
-            .as_ref()
-            .ok_or(RouteError::UnfrozenBootstrap)?;
-        let schema = if spec.check_disabled_units.is_empty() {
-            YoctoTaskSchema::V1
-        } else {
-            YoctoTaskSchema::V2
-        };
-        self.yocto(&executor(context.release, &context.executor_image)?, schema)
+    fn yocto_spec(
+        &self,
+        spec: &YoctoDispatchSpec,
+    ) -> Result<(&'a ExecutionOffer, u64), RouteError> {
+        match spec {
+            YoctoDispatchSpec::Build(spec) => {
+                if spec.mode != YoctoJobMode::Batch {
+                    return Err(RouteError::Policy(WaitReason::Capabilities));
+                }
+                let context = spec
+                    .execution
+                    .as_ref()
+                    .ok_or(RouteError::UnfrozenBootstrap)?;
+                self.yocto(FrozenWorkload::Yocto {
+                    executor: &executor(context.release, &context.executor_image)?,
+                    task_schema: if spec.check_disabled_units.is_empty() {
+                        YoctoTaskSchema::V1
+                    } else {
+                        YoctoTaskSchema::V2
+                    },
+                })
+            }
+            YoctoDispatchSpec::Prepare(spec) => self.yocto(FrozenWorkload::YoctoPrepare {
+                executor: &executor(spec.release, &spec.executor_image)?,
+                schema_version: PREPARE_SCHEMA_V1,
+            }),
+        }
     }
 
-    fn yocto(
-        &self,
-        executor: &YoctoExecutor,
-        task_schema: YoctoTaskSchema,
-    ) -> Result<(&'a ExecutionOffer, u64), RouteError> {
+    fn yocto(&self, workload: FrozenWorkload<'_>) -> Result<(&'a ExecutionOffer, u64), RouteError> {
         JobLane::Yocto.admit(self.target, self.policy, self.worker)?;
-        self.check(FrozenWorkload::Yocto {
-            executor,
-            task_schema,
-        })
+        self.check(workload)
     }
 
     fn check(&self, workload: FrozenWorkload<'_>) -> Result<(&'a ExecutionOffer, u64), RouteError> {

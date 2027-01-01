@@ -101,6 +101,7 @@ fn rejects_ambiguous_yaml_and_unknown_fields_without_echoing_input() {
 fn validates_targets_identifiers_versions_and_booleans() {
     for (old, new) in [
         ("version: 1", "version: 2"),
+        ("scarthgap", "kirkstone"),
         ("scarthgap", "dunfell"),
         ("scarthgap", "{scarthgap: null}"),
         ("distro: poky", "distro: '-poky'"),
@@ -262,12 +263,26 @@ fn yocto_job_check_exclusions_keep_v1_and_accept_non_root_units() {
     let legacy = legacy_job_json();
     let spec = serde_json::from_value::<YoctoJobSpec>(legacy.clone()).expect("legacy job");
     assert!(spec.check_disabled_units.is_empty());
+    assert!(
+        !spec
+            .execution
+            .as_ref()
+            .expect("legacy execution")
+            .feed_enabled
+    );
     assert_eq!(spec.validate(), Ok(()));
     assert_eq!(serde_json::to_value(spec).unwrap(), legacy);
 
     let mut input = legacy;
+    input["execution"]["feed_enabled"] = json!(true);
     input["check_disabled_units"] = json!(["dep", "shared:native"]);
     let spec = serde_json::from_value::<YoctoJobSpec>(input.clone()).expect("job with exclusions");
+    assert!(
+        spec.execution
+            .as_ref()
+            .expect("feed execution")
+            .feed_enabled
+    );
     assert_eq!(spec.validate(), Ok(()));
     assert_eq!(serde_json::to_value(spec).unwrap(), input);
 

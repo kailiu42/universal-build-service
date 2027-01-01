@@ -108,6 +108,7 @@ fn same_context(execution: &YoctoExecution, other: &YoctoExecution) -> bool {
         machine,
         distro,
         local_conf,
+        feed_enabled,
         targets: _,
         revisions,
         domain_chain,
@@ -121,6 +122,7 @@ fn same_context(execution: &YoctoExecution, other: &YoctoExecution) -> bool {
         && *machine == other.machine
         && *distro == other.distro
         && *local_conf == other.local_conf
+        && *feed_enabled == other.feed_enabled
         && *revisions == other.revisions
         && *domain_chain == other.domain_chain
 }
@@ -172,7 +174,7 @@ async fn enqueue_locked(
          FROM yocto_targets AS target, yocto_contexts AS context
          WHERE target.repository_id = $1 AND target.arch = $2
            AND plan.id = target.current_plan_id AND plan.id = $3
-           AND NOT plan.dispatched AND plan.settled_at = target.settle_seq
+           AND NOT plan.dispatched AND NOT plan.review_only AND plan.settled_at = target.settle_seq
            AND plan.failure IS NULL AND plan.blob_sha256 IS NOT NULL
            AND context.id = plan.context_id
          RETURNING plan.blob_sha256, plan.generation, context.id, context.digest",
@@ -552,8 +554,8 @@ pub async fn unsettled_lost(
 
 /// Accounts for a cancelled, failed, or retry-exhausted job with no importable output.
 ///
-/// Applies failure at each expected signature that is still relevant, advances
-/// the settlement watermark, and requests another plan. Replays are a no-op.
+/// Applies failure at each expected signature that is still relevant and advances
+/// the settlement watermark without requesting another plan. Replays are a no-op.
 ///
 /// # Errors
 ///
@@ -614,7 +616,7 @@ pub async fn settle_lost(
     }
     let plan_id = row.task_spec.plan_id;
     write_results(&mut lost, target, job, row.attempt, plan_id, &applied).await?;
-    record_settlement(&mut lost, target, job.id, row.attempt, plan_id, None).await?;
+    record_settlement(&mut lost, target, job.id, row.attempt, plan_id, None, false).await?;
     lost.commit().await?;
     Ok(YoctoImport::Applied(applied))
 }
@@ -687,6 +689,7 @@ async fn record_settlement(
     attempt: i32,
     plan_id: i64,
     imported: Option<(i64, Value)>,
+    review_required: bool,
 ) -> Result<(), BuildError> {
     let (lease, submission) = imported.map_or((None, None), |(lease, value)| {
         (Some(lease), Some(Json(value)))
@@ -697,21 +700,24 @@ async fn record_settlement(
              VALUES ($1, $2, $3, $4)
          )
          UPDATE yocto_plans SET
-             wave_settled_job_count = wave_settled_job_count + 1,
-             wave_completed_at = CASE WHEN wave_settled_job_count + 1 = dispatched_job_count
+             review_required = review_required OR $6,
+             wave_settled_job_count = CASE WHEN wave_enqueued_at IS NOT NULL
+                                           THEN wave_settled_job_count + 1 ELSE wave_settled_job_count END,
+             wave_completed_at = CASE WHEN wave_enqueued_at IS NOT NULL
+                                      AND wave_settled_job_count + 1 = dispatched_job_count
                                       THEN clock_timestamp() END
-         WHERE id = $5 AND wave_enqueued_at IS NOT NULL",
+         WHERE id = $5 AND (wave_enqueued_at IS NOT NULL OR $6)",
     )
     .bind(job.get())
     .bind(attempt)
     .bind(lease)
     .bind(submission)
     .bind(plan_id)
+    .bind(review_required)
     .execute(&mut **tx)
     .await?;
     let advanced = sqlx::query(
-        "UPDATE yocto_targets SET settle_seq = settle_seq + 1,
-                                  requested_generation = requested_generation + 1
+        "UPDATE yocto_targets SET settle_seq = settle_seq + 1
          WHERE repository_id = $1 AND arch = $2",
     )
     .bind(target.repository_id)

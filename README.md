@@ -128,6 +128,6 @@ UBS launchers with upstream GPL-2.0 and MIT source service packages and is
 provided under `Apache-2.0 AND GPL-2.0-only AND MIT`. All other workspace
 binaries and runtime OCI images built from `deploy/container/Containerfile`
 (`ubsc`, `ubs-webui`, `ubs-mcp`, `ubs-builder-runner`, `ubs-guest-agent`,
-`ubs-admin`, `ubs-planner`, `ubs-service-runner`, etc.) are provided under
+`ubs-admin`, `ubs-service-runner`, etc.) are provided under
 `Apache-2.0`. The standalone `ubs-yocto-executor` image built from
 `images/yocto-executor` remains under `GPL-2.0-only`.

@@ -19,6 +19,7 @@ pub(crate) struct BridgeRequest {
     pub(crate) proxy_ca: String,
     pub(crate) session_token: String,
     pub(crate) origin_ca: Option<String>,
+    pub(crate) authorization: Option<String>,
     pub(crate) rewritten_ssh: bool,
 }
 

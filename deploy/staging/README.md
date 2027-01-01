@@ -717,7 +717,7 @@ or site values.
    the reported commit, run
    `bash deploy/container/check-image-tags.sh "${UBS_IMAGE_REGISTRY#ghcr.io/}" "sha-$commit" --report-missing` (using `UBS_IMAGE_REGISTRY` / `image_registry` from `deploy/staging/deployer-cronjob.yaml`)
    with `commit` set to the full SHA. Expect one digest per target and
-   no `missing` entries. The planner is pinned by digest only. Confirm the
+   no `missing` entries. Confirm the
    deploy lock is gone once the Job's Pods have stopped, and that no
    clean Job or Pod is live:
 

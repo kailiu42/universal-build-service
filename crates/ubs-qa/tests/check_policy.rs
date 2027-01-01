@@ -31,8 +31,8 @@ fn matrix() -> Value {
                 "mode": "server", "wave": "none", "cache": "none"
             },
             {
-                "format": "yocto", "version": "kirkstone", "arch": "x86_64", "backend": "kvm",
-                "mode": "server", "wave": "precise", "cache": "cold"
+                "format": "yocto", "version": "scarthgap", "arch": "x86_64", "backend": "kvm",
+                "mode": "server", "wave": "batch", "cache": "cold"
             },
         ],
     })

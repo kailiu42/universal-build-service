@@ -27,7 +27,7 @@ ubs-kube.workspace = true
 ubs-model.workspace = true
 ubs-proto.workspace = true
 ubs-scratch = { path = "../ubs-scratch" }
-ubs-storage-client = { workspace = true, features = ["layer-tree"] }
+ubs-storage-client = { workspace = true, features = ["attribution", "layer-tree"] }
 ubs-telemetry.workspace = true
 percent-encoding.workspace = true
 pgp.workspace = true
@@ -35,12 +35,14 @@ prost.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 rustix = { workspace = true, features = ["thread"] }
+ruzstd.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 socket2 = { workspace = true, features = ["all"] }
+tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "process", "signal", "io-util", "sync"] }
