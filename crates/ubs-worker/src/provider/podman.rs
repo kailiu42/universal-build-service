@@ -106,7 +106,7 @@ impl Podman {
             for slot in 0..slots {
                 inner.clear(slot)?;
             }
-            inner.workspace.check()?;
+            inner.workspace.check(|_| false)?;
             let mut provider = Self {
                 inner,
                 package: HashMap::new(),
@@ -136,7 +136,9 @@ impl Podman {
     }
 
     pub(crate) fn check_workspace(&self) -> Result<()> {
-        self.inner.workspace.check()
+        // Keep the reservation state stable throughout the layout check.
+        let occupied = self.inner.occupied()?;
+        self.inner.workspace.check(|slot| occupied.contains(&slot))
     }
 
     pub(crate) fn slot_root(&self, slot: u32) -> Result<&Path> {
@@ -165,20 +167,14 @@ impl Podman {
             self.inner.workspace.path(slot)?;
             self.inner.reserve(slot)?;
             require_absent(&self.inner.engine, &self.inner.name(slot))?;
-            let root = self.inner.workspace.slot(slot)?;
-            let work = root.join("root/yocto");
-            ensure!(
-                fs::symlink_metadata(&work)?.is_dir()
-                    && work.canonicalize()?.as_os_str() == work.as_os_str(),
-                "Yocto output directory was replaced",
-            );
+            let work = self.inner.workspace.yocto_work(slot)?;
             // The OCI process is gone. In the rootless storage namespace 0:0
-            // denotes the worker's host UID/GID. Keep the walk within the
-            // already-verified mount and never dereference workload symlinks.
-            let mut shell = self.inner.cleanup_command();
+            // denotes the worker's host UID/GID. Walk only private work, not
+            // staged inputs or shared objects, and never follow symlinks.
             probe::capture(
-                workspace::guard(&mut shell, root)
-                    .args(["/usr/bin/find", "-P"])
+                self.inner
+                    .find_in_storage_namespace()
+                    .arg("-P")
                     .arg(&work)
                     .args([
                         "-xdev",
@@ -577,14 +573,14 @@ impl Inner {
     }
 
     fn clear(&self, slot: u32) -> Result<()> {
-        self.workspace.reset(slot, self.cleanup_command())
+        self.workspace.reset(slot, self.find_in_storage_namespace())
     }
 
-    fn cleanup_command(&self) -> Command {
+    fn find_in_storage_namespace(&self) -> Command {
         // The ordinary rootless storage namespace maps automatic subuids
         // which may own staged files, without granting host privileges.
         let mut command = self.engine.command_for(Duration::from_secs(30));
-        command.args(["unshare", "/usr/bin/sh"]);
+        command.args(["unshare", "/usr/bin/find"]);
         command
     }
 }

@@ -185,13 +185,17 @@ For an end-to-end check, see the
 ### Disk budget and pressure
 
 The worker advertises a single `Fixed` disk class of
-`floor(certified disk budget in bytes / worker.slots)` per slot. Set
-`capacity.disk` to pin the total certified budget. When omitted, the
-worker infers it from nominal build filesystem capacity, leaving
-headroom for the high watermark and accounting for the Yocto disk
-reserve on Yocto workers. A filesystem resize or change to the high
-watermark can change the advertised disk class; fluctuating free
-space affects live capacity, not the certified disk class.
+`floor(disk budget in bytes / worker.slots)` per slot. Set
+`capacity.disk` to pin the total budget. It cannot exceed the nominal
+size of the `build.root_dir` filesystem minus the Yocto `disk_reserve`
+(when applicable). If omitted, the budget is `floor((nominal bytes
+minus that reserve) * provider.disk_high_percent / 100)`: by default
+85% of the nominal size after reserve. A filesystem resize or change to
+the high watermark can change the inferred budget at startup.
+
+Running grants consume this logical budget. Changes in free space and
+estimated cache growth do not resize the budget or the fixed disk class.
+Filesystem pressure pauses new admissions separately.
 
 The worker monitors its build filesystem. It pauses new builds when
 space or inode usage reaches `provider.disk_high_percent` (default 85),

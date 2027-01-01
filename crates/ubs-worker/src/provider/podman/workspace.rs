@@ -1,7 +1,12 @@
 //! Private staging directories for the worker's rootless Podman slots.
+//!
+//! Host slot trees contain only private staging data. Shared directories are
+//! not mounted into these trees; container binds do not propagate back into
+//! them. `find -xdev` stays on one filesystem but does not stop same-filesystem
+//! bind mounts, so recursive cleanup relies on this invariant.
 
 use std::{
-    fs::{self, File},
+    fs::File,
     os::{fd::AsFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     process::Command,
@@ -9,7 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use rustix::{
-    fs::{CWD, Mode, OFlags, ResolveFlags, fchmod, mkdirat, openat2},
+    fs::{CWD, Dir, Mode, OFlags, ResolveFlags, fchmod, mkdirat, openat2},
     io::Errno,
 };
 
@@ -64,11 +69,14 @@ impl Workspace {
             .context("unknown Podman slot")
     }
 
-    pub(super) fn check(&self) -> Result<()> {
+    pub(super) fn check(&self, occupied: impl Fn(u32) -> bool) -> Result<()> {
         let root = self.open_root()?;
-        check_mounts(&self.root)?;
-        for path in &self.slots {
-            Self::open_slot(&root, path)?;
+        for (index, path) in (0..).zip(&self.slots) {
+            let slot = Self::open_slot(&root, path)?;
+            // A reserved slot can be between deletion and recreation.
+            if !occupied(index) {
+                Self::check_layout(&slot, path)?;
+            }
         }
         Ok(())
     }
@@ -76,9 +84,27 @@ impl Workspace {
     pub(super) fn slot(&self, index: u32) -> Result<&Path> {
         let path = self.path(index)?;
         let root = self.open_root()?;
-        check_mounts(path)?;
-        Self::open_slot(&root, path)?;
+        let slot = Self::open_slot(&root, path)?;
+        Self::check_layout(&slot, path)?;
         Ok(path)
+    }
+
+    pub(super) fn yocto_work(&self, index: u32) -> Result<PathBuf> {
+        let path = self.path(index)?;
+        let root = self.open_root()?;
+        let slot = Self::open_slot(&root, path)?;
+        Self::check_layout(&slot, path)?;
+        let work = path.join("root/yocto");
+        // O_PATH also works before ownership of this directory is restored.
+        openat2(
+            &slot,
+            "root/yocto",
+            DIRECTORY | OFlags::PATH,
+            Mode::empty(),
+            CONFINED,
+        )
+        .with_context(|| format!("open Yocto output directory {}", work.display()))?;
+        Ok(work)
     }
 
     fn open_root(&self) -> Result<File> {
@@ -86,59 +112,52 @@ impl Workspace {
         open_private(&self.locked_root, "podman", &self.root, 0o700)
     }
 
-    fn open_slot(root: &File, path: &Path) -> Result<()> {
-        let slot = open_private(root, slot_name(path)?, path, 0o700)?;
+    fn open_slot(root: &File, path: &Path) -> Result<File> {
+        open_private(root, slot_name(path)?, path, 0o700)
+    }
+
+    fn check_layout(slot: &File, path: &Path) -> Result<()> {
         for (name, mode) in DIRECTORIES {
-            open_private(&slot, name, &path.join(name), mode)?;
+            open_private(slot, name, &path.join(name), mode)?;
         }
         Ok(())
     }
 
     /// Clear this exact slot only. The caller has already verified the
     /// container and its cgroup are gone and holds the slot reservation.
-    pub(super) fn reset(&self, index: u32, mut shell: Command) -> Result<()> {
+    pub(super) fn reset(&self, index: u32, mut find: Command) -> Result<()> {
         let path = self.path(index)?;
         let root = self.open_root()?;
-        check_mounts(path)?;
         let slot = open_or_create(&root, slot_name(path)?, path, 0o700)?;
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let name = entry.file_name();
+        if !is_empty(&slot)? {
+            // Clean from the verified outer directory: descendants may have
+            // been replaced or left with ownership in the container userns.
+            probe::capture(
+                find.arg("-P")
+                    .arg(path)
+                    .args(["-xdev", "-mindepth", "1", "-delete"]),
+                "clear verified Podman slot",
+            )?;
             ensure!(
-                DIRECTORIES.iter().any(|(allowed, _)| name == *allowed),
-                "unexpected entry in Podman slot: {}",
-                entry.path().display()
+                is_empty(&slot)?,
+                "Podman slot is not empty: {}",
+                path.display()
             );
         }
-        let mut nonempty = Vec::new();
         for (name, mode) in DIRECTORIES {
-            let leaf = path.join(name);
-            open_or_create(&slot, name, &leaf, mode)?;
-            if fs::read_dir(&leaf)?.next().transpose()?.is_some() {
-                nonempty.push(leaf);
-            }
-        }
-        if !nonempty.is_empty() {
-            // GNU find never follows workload symlinks. Also check mounts in
-            // the namespace actually running find: -xdev alone does not stop
-            // traversal of a bind mount on the same filesystem.
-            probe::capture(
-                guard(&mut shell, path)
-                    .args(["/usr/bin/find", "-P"])
-                    .args(&nonempty)
-                    .args(["-xdev", "-mindepth", "1", "-delete"]),
-                "clear verified Podman staging directories",
-            )?;
-            for leaf in nonempty {
-                ensure!(
-                    fs::read_dir(&leaf)?.next().transpose()?.is_none(),
-                    "Podman staging directory is not empty: {}",
-                    leaf.display()
-                );
-            }
+            open_or_create(&slot, name, &path.join(name), mode)?;
         }
         Ok(())
     }
+}
+
+fn is_empty(dir: &File) -> Result<bool> {
+    for entry in Dir::read_from(dir)? {
+        if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn slot_name(path: &Path) -> Result<&str> {
@@ -206,53 +225,16 @@ fn verify_private(dir: &File, path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn check_mounts(path: &Path) -> Result<()> {
-    reject_nested_mounts(path, &fs::read("/proc/self/mountinfo")?)
-}
-
-fn reject_nested_mounts(path: &Path, mounts: &[u8]) -> Result<()> {
-    // bind_path only accepts characters that mountinfo prints unescaped.
-    let path = path.as_os_str().as_encoded_bytes();
-    for entry in mounts
-        .split(|&byte| byte == b'\n')
-        .filter(|entry| !entry.is_empty())
-    {
-        let mount = entry
-            .split(|&byte| byte == b' ')
-            .nth(4)
-            .context("missing mount target")?;
-        ensure!(
-            mount != path
-                && !mount
-                    .strip_prefix(path)
-                    .is_some_and(|suffix| suffix.starts_with(b"/")),
-            "nested mount in Podman workspace: {}",
-            String::from_utf8_lossy(mount)
-        );
-    }
-    Ok(())
-}
-
-pub(super) fn guard<'a>(shell: &'a mut Command, path: &Path) -> &'a mut Command {
-    const CHECK_MOUNTS: &str = r#"
-while IFS=' ' read -r id parent device root target options; do
-    case "$target" in
-        "$1"|"$1/"*) printf '%s\n' "nested mount in Podman workspace: $target" >&2; exit 1 ;;
-    esac
-done </proc/self/mountinfo
-shift
-exec "$@"
-"#;
-    shell.args(["-ec", CHECK_MOUNTS, "ubs-workspace"]).arg(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
-    fn shell() -> Command {
-        probe::timed("/usr/bin/sh")
+    fn find() -> Command {
+        probe::timed("/usr/bin/find")
     }
 
     fn open_workspace(path: &Path, slots: u32) -> Result<Workspace> {
@@ -271,11 +253,8 @@ mod tests {
         fs::create_dir(&root)?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         let workspace = open_workspace(&root, 1)?;
-        workspace.reset(0, shell())?;
-        let result = workspace.slot(0)?.join("root/result");
-        fs::write(&result, b"result")?;
-        workspace.reset(0, shell())?;
-        assert!(!result.exists());
+        workspace.reset(0, find())?;
+        workspace.check(|_| false)?;
         Ok(())
     }
 
@@ -285,14 +264,14 @@ mod tests {
         let root = dir.path().join("worker");
         fs::create_dir(&root)?;
         let original = open_workspace(&root, 1)?;
-        original.reset(0, shell())?;
+        original.reset(0, find())?;
         fs::rename(&root, dir.path().join("original"))?;
         fs::create_dir(&root)?;
         let replacement = open_workspace(&root, 1)?;
-        replacement.reset(0, shell())?;
+        replacement.reset(0, find())?;
         let result = replacement.slot(0)?.join("root/result");
         fs::write(&result, b"keep")?;
-        assert!(original.reset(0, shell()).is_err());
+        assert!(original.reset(0, find()).is_err());
         assert_eq!(fs::read(result)?, b"keep");
         Ok(())
     }
@@ -308,53 +287,108 @@ mod tests {
         fs::remove_file(dir.path().join("podman"))?;
 
         let workspace = open_workspace(dir.path(), 1)?;
-        workspace.reset(0, shell())?;
+        symlink(dir.path(), workspace.path(0)?)?;
+        assert!(workspace.reset(0, find()).is_err());
+        fs::remove_file(workspace.path(0)?)?;
+        workspace.reset(0, find())?;
         assert!(workspace.slot(1).is_err());
-        let input = workspace.slot(0)?.join("input");
-        fs::set_permissions(input, fs::Permissions::from_mode(0o755))?;
+        assert!(workspace.reset(1, find()).is_err());
+        fs::set_permissions(workspace.path(0)?, fs::Permissions::from_mode(0o755))?;
         assert!(workspace.slot(0).is_err());
-        assert!(workspace.reset(0, shell()).is_err());
+        assert!(workspace.reset(0, find()).is_err());
         Ok(())
     }
 
     #[test]
-    fn reset_does_not_cross_slots_or_follow_symlinks() -> Result<()> {
+    fn host_check_validates_only_the_outer_directory_of_an_occupied_slot() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let workspace = open_workspace(dir.path(), 2)?;
-        workspace.reset(0, shell())?;
-        workspace.reset(1, shell())?;
-        let a = workspace.slot(0)?.join("root");
-        let b = workspace.slot(1)?.join("root");
-        fs::write(b.join("output"), b"keep")?;
-        symlink(&b, a.join("external-directory"))?;
-        fs::create_dir(a.join("subdir"))?;
-        fs::write(a.join("subdir/temporary"), b"discard")?;
-
-        workspace.reset(0, shell())?;
-        assert!(fs::read_dir(&a)?.next().is_none());
-        assert_eq!(fs::read(b.join("output"))?, b"keep");
-
-        fs::remove_dir(&a)?;
-        symlink(&b, &a)?;
-        assert!(workspace.reset(0, shell()).is_err());
-        assert_eq!(fs::read(b.join("output"))?, b"keep");
+        workspace.reset(0, find())?;
+        workspace.reset(1, find())?;
+        let slot = workspace.slot(1)?;
+        fs::remove_dir(slot.join("input"))?;
+        workspace.check(|index| index == 1)?;
+        assert!(workspace.check(|_| false).is_err());
+        assert!(workspace.slot(1).is_err());
+        fs::set_permissions(slot, fs::Permissions::from_mode(0o755))?;
+        assert!(workspace.check(|index| index == 1).is_err());
         Ok(())
     }
 
     #[test]
-    fn refuses_bind_mounts_on_or_below_slot_but_not_siblings() {
-        let slot = Path::new("/build/podman/1");
-        let base = "21 10 8:4 / /build rw - ext4 /dev/sda4 rw";
-        for (target, allowed) in [
-            ("/build/podman/10/root", true),
-            ("/build/podman/1", false),
-            ("/build/podman/1/input/hidden", false),
-        ] {
-            let mountinfo = format!("{base}\n22 21 8:4 /foreign {target} rw - ext4 /dev/sda4 rw\n");
-            assert_eq!(
-                reject_nested_mounts(slot, mountinfo.as_bytes()).is_ok(),
-                allowed
-            );
+    fn reset_recreates_empty_layout_without_crossing_slots_or_following_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workspace = open_workspace(dir.path(), 2)?;
+        workspace.reset(0, find())?;
+        workspace.reset(1, find())?;
+        let a = workspace.slot(0)?;
+        let neighbor = workspace.slot(1)?.join("root/result");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("result"), b"outside")?;
+        fs::write(&neighbor, b"neighbor")?;
+        fs::write(a.join("leftover"), b"discard")?;
+        fs::create_dir(a.join("input/nested"))?;
+        fs::write(a.join("input/nested/temporary"), b"discard")?;
+        symlink(&outside, a.join("input/nested/external-directory"))?;
+        fs::remove_dir(a.join("root"))?;
+        symlink(&outside, a.join("root"))?;
+        fs::set_permissions(a.join("output"), fs::Permissions::from_mode(0o755))?;
+
+        for _ in 0..2 {
+            workspace.reset(0, find())?;
+            assert_eq!(fs::metadata(a)?.mode() & 0o7777, 0o700);
+            let mut names = fs::read_dir(a)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            names.sort_unstable();
+            assert_eq!(names, ["input", "output", "root", "tmp"]);
+            for (name, mode) in [
+                ("root", 0o777),
+                ("input", 0o700),
+                ("output", 0o700),
+                ("tmp", 0o700),
+            ] {
+                let leaf = a.join(name);
+                let metadata = leaf.symlink_metadata()?;
+                assert!(metadata.is_dir());
+                assert_eq!(metadata.mode() & 0o7777, mode);
+                assert!(fs::read_dir(leaf)?.next().is_none());
+            }
+            assert_eq!(fs::read(&neighbor)?, b"neighbor");
+            assert_eq!(fs::read(outside.join("result"))?, b"outside");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reset_refuses_to_recreate_layout_when_cleanup_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workspace = open_workspace(dir.path(), 1)?;
+        workspace.reset(0, find())?;
+        let slot = workspace.slot(0)?;
+        let residue = slot.join("leftover");
+        fs::write(&residue, b"keep")?;
+        fs::remove_dir(slot.join("input"))?;
+        for command in ["/usr/bin/false", "/usr/bin/true"] {
+            assert!(workspace.reset(0, probe::timed(command)).is_err());
+            assert_eq!(fs::read(&residue)?, b"keep");
+            assert!(!slot.join("input").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_symlinked_yocto_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workspace = open_workspace(dir.path(), 1)?;
+        workspace.reset(0, find())?;
+        let work = workspace.slot(0)?.join("root/yocto");
+        symlink(dir.path(), &work)?;
+        assert!(workspace.yocto_work(0).is_err());
+        fs::remove_file(&work)?;
+        fs::create_dir(&work)?;
+        assert_eq!(workspace.yocto_work(0)?, work);
+        Ok(())
     }
 }
