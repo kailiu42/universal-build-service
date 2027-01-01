@@ -30,6 +30,7 @@ pub(super) enum Kind {
     Special,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Entry<'a> {
     pub(super) name: &'a [u8],
     pub(super) kind: Kind,
@@ -57,13 +58,34 @@ pub(super) struct Digests {
     pub(super) tree: [u8; 32],
 }
 
+pub(super) struct MemberEvidence {
+    pub(super) mode: u64,
+    pub(super) uid: u64,
+    pub(super) gid: u64,
+    pub(super) mtime: i128,
+    pub(super) sha256: [u8; 32],
+    pub(super) md5: Option<[u8; 16]>,
+}
+
+type Observer<'a> = dyn FnMut(Entry<'_>, MemberEvidence) -> Result<()> + 'a;
+
 /// Hash raw headers, extension records and bodies in wire order within each
 /// route. End markers and padding are validated; the outer raw hash covers them.
 pub(super) fn walk(
     reader: &mut dyn Read,
     budget: &mut Budget<'_>,
     format: Format,
+    visit: impl FnMut(Entry<'_>, &mut dyn Read) -> Result<Route>,
+) -> Result<Digests> {
+    walk_members(reader, budget, format, visit, None)
+}
+
+pub(super) fn walk_members(
+    reader: &mut dyn Read,
+    budget: &mut Budget<'_>,
+    format: Format,
     mut visit: impl FnMut(Entry<'_>, &mut dyn Read) -> Result<Route>,
+    mut observe: Option<&mut Observer<'_>>,
 ) -> Result<Digests> {
     let mut metadata = Sha256::new();
     let mut tree = Sha256::new();
@@ -167,6 +189,7 @@ pub(super) fn walk(
         let mut body = Body {
             reader: (&mut *reader).take(size),
             sha256: Sha256::new(),
+            md5: (observe.is_some() && kind == Kind::File && name != b".MTREE").then(Md5::new),
             expected: extensions.checksum.take(),
         };
         if kind == Kind::Symlink {
@@ -175,22 +198,43 @@ pub(super) fn walk(
         } else if kind != Kind::File && body.expected.is_some() {
             return Err(Reason::Malformed);
         }
-        let route = visit(
-            Entry {
-                name,
-                kind,
-                size,
-                target,
-            },
-            &mut body,
-        )?;
+        let entry = Entry {
+            name,
+            kind,
+            size,
+            target,
+        };
+        let route = visit(entry, &mut body)?;
         while body.reader.limit() != 0 {
             if read_some(&mut body, &mut buf)? == 0 {
                 return Err(Reason::Truncated);
             }
         }
         record.update(block);
-        record.update(body.finish()?);
+        let (sha256, md5) = body.finish()?;
+        if let Some(observe) = &mut observe {
+            observe(
+                entry,
+                MemberEvidence {
+                    mode: number(&block[100..108], false, false)?,
+                    uid: match extensions.uid {
+                        Some(uid) => uid,
+                        None => number(&block[108..116], false, false)?,
+                    },
+                    gid: match extensions.gid {
+                        Some(gid) => gid,
+                        None => number(&block[116..124], false, false)?,
+                    },
+                    mtime: match extensions.mtime.transpose()? {
+                        Some(time) => time,
+                        None => header_time(&block[136..148])?,
+                    },
+                    sha256,
+                    md5,
+                },
+            )?;
+        }
+        record.update(sha256);
         let digest = record.finalize_reset();
         match route {
             Route::Metadata => metadata.update(digest),
@@ -423,11 +467,56 @@ fn decimal(bytes: &[u8]) -> Result<u64> {
     })
 }
 
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+fn header_time(bytes: &[u8]) -> Result<i128> {
+    let seconds = if bytes[0] == 0xff && bytes[..4] == [0xff; 4] {
+        let tail = bytes[4..].try_into().map_err(|_| Reason::Malformed)?;
+        let seconds = i64::from_be_bytes(tail);
+        if seconds >= 0 {
+            return Err(Reason::Malformed);
+        }
+        i128::from(seconds)
+    } else {
+        i128::from(number(bytes, false, true)?)
+    };
+    Ok(seconds * NANOS_PER_SECOND)
+}
+
+fn timestamp(value: &[u8]) -> Result<i128> {
+    let negative = value.starts_with(b"-");
+    let value = value.strip_prefix(b"-").unwrap_or(value);
+    let dot = value
+        .iter()
+        .position(|&byte| byte == b'.')
+        .unwrap_or(value.len());
+    let seconds = i128::from(decimal(&value[..dot])?);
+    let nanos = if dot == value.len() {
+        0
+    } else {
+        let fraction = &value[dot + 1..];
+        if fraction.len() > 9 {
+            return Err(Reason::Unsupported);
+        }
+        i128::from(decimal(fraction)?) * 10_i128.pow(9 - fraction.len() as u32)
+    };
+    let time = seconds * NANOS_PER_SECOND + nanos;
+    // Negative fractional PAX times are not written consistently across
+    // producers. Do not treat either interpretation as proven MTREE evidence.
+    if negative && nanos != 0 {
+        return Err(Reason::Unsupported);
+    }
+    Ok(if negative { -time } else { time })
+}
+
 #[derive(Default)]
 struct Extensions {
     name: Option<Vec<u8>>,
     link: Option<Vec<u8>>,
     size: Option<u64>,
+    uid: Option<u64>,
+    gid: Option<u64>,
+    mtime: Option<Result<i128>>,
     local: bool,
     checksum: Option<Checksum>,
 }
@@ -495,8 +584,10 @@ impl Extensions {
                     set(slot, value.to_vec())?;
                 }
                 b"size" if format == Format::Standard => self.size = Some(decimal(value)?),
-                b"uid" | b"gid" | b"SCHILY.devmajor" | b"SCHILY.devminor" | b"SCHILY.dev"
-                | b"SCHILY.ino" | b"SCHILY.nlink" => {
+                b"uid" => self.uid = Some(decimal(value)?),
+                b"gid" => self.gid = Some(decimal(value)?),
+                b"SCHILY.devmajor" | b"SCHILY.devminor" | b"SCHILY.dev" | b"SCHILY.ino"
+                | b"SCHILY.nlink" => {
                     decimal(value)?;
                 }
                 b"mtime"
@@ -504,14 +595,20 @@ impl Extensions {
                 | b"ctime"
                 | b"LIBARCHIVE.creationtime"
                 | b"SCHILY.birthtime" => {
-                    let value = value.strip_prefix(b"-").unwrap_or(value);
-                    let dot = value.iter().position(|&b| b == b'.').unwrap_or(value.len());
-                    decimal(&value[..dot])?;
-                    if dot != value.len()
-                        && (dot + 1 == value.len()
-                            || !value[dot + 1..].iter().all(u8::is_ascii_digit))
+                    let magnitude = value.strip_prefix(b"-").unwrap_or(value);
+                    let dot = magnitude
+                        .iter()
+                        .position(|&b| b == b'.')
+                        .unwrap_or(magnitude.len());
+                    decimal(&magnitude[..dot])?;
+                    if dot != magnitude.len()
+                        && (dot + 1 == magnitude.len()
+                            || !magnitude[dot + 1..].iter().all(u8::is_ascii_digit))
                     {
                         return Err(Reason::Malformed);
+                    }
+                    if key == b"mtime" {
+                        self.mtime = Some(timestamp(value));
                     }
                 }
                 b"hdrcharset" if matches!(value, b"BINARY" | b"ISO-IR 10646 2000 UTF-8") => {}
@@ -563,6 +660,7 @@ enum Checksum {
 struct Body<'a, 'reader> {
     reader: std::io::Take<&'a mut (dyn Read + 'reader)>,
     sha256: Sha256,
+    md5: Option<Md5>,
     expected: Option<Checksum>,
 }
 
@@ -575,7 +673,7 @@ impl Body<'_, '_> {
         }
     }
 
-    fn finish(self) -> Result<[u8; 32]> {
+    fn finish(self) -> Result<([u8; 32], Option<[u8; 16]>)> {
         let bound = match self.expected {
             Some(Checksum::Sha1(hash, expected)) => hash.finalize()[..] == expected,
             Some(Checksum::Md5(hash, expected)) => hash.finalize()[..] == expected,
@@ -584,7 +682,10 @@ impl Body<'_, '_> {
         if !bound {
             return Err(Reason::BindingMismatch);
         }
-        Ok(self.sha256.finalize().into())
+        Ok((
+            self.sha256.finalize().into(),
+            self.md5.map(|hash| hash.finalize().into()),
+        ))
     }
 }
 
@@ -593,6 +694,9 @@ impl Read for Body<'_, '_> {
         let n = self.reader.read(bytes)?;
         let read = &bytes[..n];
         self.sha256.update(read);
+        if let Some(md5) = &mut self.md5 {
+            md5.update(read);
+        }
         self.hash_extra(read);
         Ok(n)
     }

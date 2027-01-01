@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -178,16 +179,67 @@ fn arch_tar(name: &str, input: Fixture<'_>) -> Vec<u8> {
     tar_archive(|tar| arch_entries(tar, name, input))
 }
 
-fn arch_entries(tar: &mut tar::Builder<Vec<u8>>, name: &str, input: Fixture<'_>) {
-    let metadata = format!(
+fn arch_pkginfo(name: &str, input: Fixture<'_>) -> String {
+    format!(
         "pkgname = {name}\npkgver = 1-1\narch = x86_64\npkgdesc = {}\n",
         input.description
-    );
-    regular(tar, ".PKGINFO", metadata.as_bytes(), 0o644);
+    )
+}
+
+fn arch_entries(tar: &mut tar::Builder<Vec<u8>>, name: &str, input: Fixture<'_>) {
+    regular(tar, ".PKGINFO", arch_pkginfo(name, input).as_bytes(), 0o644);
     if let Some(script) = input.script {
         regular(tar, ".INSTALL", script.as_bytes(), 0o644);
     }
     payload(tar, input);
+}
+
+fn mtree_file(mtree: &mut String, path: &str, data: &[u8], mode: u32) {
+    write!(mtree, "./{path}").expect("write mtree path");
+    if mode != 0o644 {
+        write!(mtree, " mode={mode:o}").expect("write mtree mode");
+    }
+    writeln!(
+        mtree,
+        " time=0 size={} sha256digest={}",
+        data.len(),
+        hex::encode(Sha256::digest(data))
+    )
+    .expect("write mtree file declaration");
+}
+
+fn arch_mtree(input: Fixture<'_>) -> String {
+    let mut mtree = String::from("#mtree\n/set type=file uid=0 gid=0 mode=644\n");
+    mtree_file(
+        &mut mtree,
+        ".PKGINFO",
+        arch_pkginfo(MAIN_NAME, input).as_bytes(),
+        0o644,
+    );
+    if let Some(script) = input.script {
+        mtree_file(&mut mtree, ".INSTALL", script.as_bytes(), 0o644);
+    }
+    mtree_file(
+        &mut mtree,
+        "usr/bin/fixture",
+        input.content.as_bytes(),
+        input.mode,
+    );
+    if let Some(target) = input.link {
+        writeln!(
+            mtree,
+            "./usr/bin/fixture-link type=link mode=777 time=0 link={target}"
+        )
+        .expect("write mtree symlink declaration");
+    }
+    mtree
+}
+
+fn arch_tar_with_mtree(input: Fixture<'_>, mtree: &[u8]) -> Vec<u8> {
+    tar_archive(|tar| {
+        arch_entries(tar, MAIN_NAME, input);
+        regular(tar, ".MTREE", mtree, 0o644);
+    })
 }
 
 fn deb_sections(name: &str, input: Fixture<'_>) -> (Vec<u8>, Vec<u8>) {
@@ -540,6 +592,124 @@ fn arch_acceptance() {
 }
 
 #[test]
+fn arch_mtree_binds_the_package_before_classifying_outer_gzip_mtime() {
+    let input = Fixture {
+        link: Some("fixture"),
+        ..BASE
+    };
+    let mtree = gzip(arch_mtree(input).as_bytes(), 0);
+    let tar = arch_tar_with_mtree(input, &mtree);
+    let original = gzip(&tar, 0);
+    let later = gzip(&tar, 17);
+    single(
+        Format::Arch,
+        &original,
+        &original,
+        Value::Null,
+        "Exact",
+        "exact",
+    );
+    single(
+        Format::Arch,
+        &original,
+        &later,
+        Value::Null,
+        "ContainerOnly",
+        "gzip_mtime",
+    );
+}
+
+fn assert_invalid_arch_mtree(tar: &[u8], reason: &str) {
+    let original = gzip(tar, 0);
+    let later = gzip(tar, 17);
+    for other in [&original, &later] {
+        single(
+            Format::Arch,
+            &original,
+            other,
+            Value::Null,
+            "Unknown",
+            reason,
+        );
+    }
+}
+
+#[test]
+fn arch_mtree_with_stale_sha256_or_truncated_gzip_is_unknown() {
+    let mtree = gzip(arch_mtree(BASE).as_bytes(), 0);
+    let stale = Fixture {
+        content: OTHER_PAYLOAD,
+        ..BASE
+    };
+    assert_invalid_arch_mtree(&arch_tar_with_mtree(stale, &mtree), "binding_mismatch");
+    assert_invalid_arch_mtree(
+        &arch_tar_with_mtree(BASE, &mtree[..mtree.len() - 1]),
+        "truncated",
+    );
+}
+
+#[test]
+fn arch_mtree_must_match_package_metadata_paths_and_link_targets() {
+    let input = Fixture {
+        link: Some("fixture"),
+        ..BASE
+    };
+    let mut declared = arch_mtree(input);
+    let mtree = gzip(declared.as_bytes(), 0);
+    for changed in [
+        Fixture {
+            description: "Changed package",
+            ..input
+        },
+        Fixture {
+            mode: 0o755,
+            ..input
+        },
+        Fixture {
+            link: Some("../lib/fixture"),
+            ..input
+        },
+    ] {
+        assert_invalid_arch_mtree(&arch_tar_with_mtree(changed, &mtree), "binding_mismatch");
+    }
+
+    let missing = arch_mtree(Fixture {
+        link: None,
+        ..input
+    });
+    let missing = gzip(missing.as_bytes(), 0);
+    assert_invalid_arch_mtree(&arch_tar_with_mtree(input, &missing), "binding_mismatch");
+
+    mtree_file(&mut declared, "usr/bin/not-in-package", b"absent", 0o644);
+    let extra = gzip(declared.as_bytes(), 0);
+    assert_invalid_arch_mtree(&arch_tar_with_mtree(input, &extra), "binding_mismatch");
+}
+
+#[test]
+fn arch_mtree_expansion_and_entries_use_the_shared_budget() {
+    let mtree = arch_mtree(BASE);
+    let tar = arch_tar_with_mtree(BASE, &gzip(mtree.as_bytes(), 0));
+    let left = gzip(&tar, 0);
+    let right = gzip(&tar, 17);
+    for (limits, reason) in [
+        (json!({"expanded_bytes": 2 * tar.len()}), "limit_bytes"),
+        // Both inventories and outer tar files use eight entries. Eleven
+        // leaves room for the inner declarations on only one side.
+        (json!({"entries": 11}), "limit_entries"),
+    ] {
+        single(Format::Arch, &left, &right, limits, "Unknown", reason);
+    }
+    single(
+        Format::Arch,
+        &left,
+        &right,
+        json!({"expanded_bytes": 2 * (tar.len() + mtree.len()), "entries": 16}),
+        "ContainerOnly",
+        "gzip_mtime",
+    );
+}
+
+#[test]
 fn apk_acceptance() {
     format_acceptance(Format::Apk);
 }
@@ -690,6 +860,67 @@ fn arch_source_archive_is_parsed_and_its_unbound_gzip_mtime_can_change() {
         limits: Value::Null,
     }
     .expect("ContainerOnly", "gzip_mtime");
+
+    let [main, source] = inventory(&original);
+    let wrong_source_name = [
+        main,
+        Artifact {
+            name: format.artifact("fixture-source"),
+            ..source
+        },
+    ];
+    let wrong_binary_name = [Artifact {
+        name: "fixture-1-1.src.tar.gz".into(),
+        ..format.main(&binary)
+    }];
+    for wrong_name in [wrong_source_name.as_slice(), wrong_binary_name.as_slice()] {
+        Comparison {
+            format,
+            stage: "build",
+            left: wrong_name,
+            right: wrong_name,
+            limits: Value::Null,
+        }
+        .expect("Unknown", "invalid_identity");
+    }
+}
+
+#[test]
+fn arch_binary_nested_srcinfo_is_an_install_file() {
+    let package = |contents: &[u8]| {
+        let tar = tar_archive(|tar| {
+            regular(tar, "opt/.SRCINFO", contents, 0o644);
+            arch_entries(tar, MAIN_NAME, BASE);
+        });
+        gzip(&tar, 0)
+    };
+    let cases: [(&[u8], &[u8]); 2] = [
+        (b"\0opaque install data", b"\0changed install data"),
+        (
+            b"pkgbase = opt\n\tpkgver = 1\n\tpkgrel = 1\n\npkgname = opt\n",
+            b"pkgbase = opt\n\tpkgver = 2\n\tpkgrel = 1\n\npkgname = opt\n",
+        ),
+    ];
+    for (original, changed) in cases {
+        let original = package(original);
+        let changed = package(changed);
+        single(
+            Format::Arch,
+            &original,
+            &original,
+            Value::Null,
+            "Exact",
+            "exact",
+        );
+        single(
+            Format::Arch,
+            &original,
+            &changed,
+            Value::Null,
+            "Changed",
+            "tree_changed",
+        );
+    }
 }
 
 #[test]

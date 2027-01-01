@@ -377,20 +377,10 @@ fn inspect(side: &mut Side, budget: &mut Budget<'_>) -> Result<BTreeMap<Vec<u8>,
             {
                 return Err(Reason::InvalidIdentity);
             }
-            let source_name = match side.format {
-                Format::Rpm => name.ends_with(b".src.rpm") || name.ends_with(b".nosrc.rpm"),
-                Format::Arch => [
-                    b".src.tar".as_slice(),
-                    b".src.tar.gz",
-                    b".src.tar.bz2",
-                    b".src.tar.xz",
-                    b".src.tar.zst",
-                ]
-                .iter()
-                .any(|suffix| name.ends_with(suffix)),
-                Format::Deb | Format::Apk => view.identity.source,
-            };
-            if source_name != view.identity.source {
+            if side.format == Format::Rpm
+                && view.identity.source
+                    != (name.ends_with(b".src.rpm") || name.ends_with(b".nosrc.rpm"))
+            {
                 return Err(Reason::InvalidIdentity);
             }
             if bound.contains(name) {
@@ -451,7 +441,7 @@ fn native_parser(format: Format, name: &[u8], role: Role) -> Result<Option<Parse
     let package: Option<Parser> = match format {
         Format::Rpm if ends(&[b".rpm"]) => Some(rpm::parse),
         Format::Deb if ends(&[b".deb", b".udeb", b".ddeb"]) => Some(deb::parse),
-        Format::Arch if arch::archive_name(name) => Some(arch::parse),
+        Format::Arch => arch::parser(name),
         Format::Apk if ends(&[b".apk"]) => Some(apk::parse),
         _ => None,
     };
