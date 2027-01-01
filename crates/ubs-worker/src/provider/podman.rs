@@ -1108,6 +1108,7 @@ const ROOT_SETUP: &str = r#"umask 022
 test -p /proc/self/fd/0
 test -p /proc/self/fd/1
 test -p /proc/self/fd/2
+mount --make-rprivate /
 for dir in /buildroot/proc /buildroot/run /buildroot/dev; do
     mkdir -- "$dir"
 done
@@ -1182,6 +1183,26 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn root_setup_makes_mounts_private_before_buildroot_mounts_and_privilege_drop() {
+        let private = ROOT_SETUP
+            .lines()
+            .position(|line| line.trim() == "mount --make-rprivate /")
+            .expect("missing recursive private mount propagation setup");
+        let first_buildroot_mount = ROOT_SETUP
+            .lines()
+            .position(|line| {
+                line.trim_start().starts_with("mount ") && line.contains(" /buildroot/")
+            })
+            .expect("missing buildroot mount");
+        let drop_privileges = ROOT_SETUP
+            .lines()
+            .position(|line| line.trim_start().starts_with("exec /usr/bin/setpriv "))
+            .expect("missing privilege drop");
+
+        assert!(private < first_buildroot_mount && first_buildroot_mount < drop_privileges);
+    }
 
     #[test]
     fn podman_cgroup_argv_preserves_isolation_and_limits_with_or_without_delegation() -> Result<()>
