@@ -4,7 +4,7 @@ pub(crate) mod kvm;
 pub(crate) mod podman;
 pub(crate) mod podman_yocto;
 
-use std::{collections::BTreeSet, ffi::OsStr, sync::Arc};
+use std::{collections::BTreeSet, ffi::OsStr, fs::File, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256 as Hasher};
@@ -64,10 +64,10 @@ impl Runtime {
 }
 
 impl Probed {
-    pub(crate) async fn open(config: &WorkerConfig) -> Result<Self> {
+    pub(crate) async fn open(config: &WorkerConfig, build_root: &File) -> Result<Self> {
         let native_kvm = native::load(config)?;
         let podman = if config.podman().is_some() {
-            Some(Arc::new(podman::Podman::open(config).await?))
+            Some(Arc::new(podman::Podman::open(config, build_root).await?))
         } else {
             None
         };

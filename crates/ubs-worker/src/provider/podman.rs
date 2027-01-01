@@ -66,12 +66,13 @@ pub(crate) fn slot_workspace_path(build_root: &Path, slot: u32) -> PathBuf {
 }
 
 impl Podman {
-    pub(crate) async fn open(config: &WorkerConfig) -> Result<Self> {
+    pub(super) async fn open(config: &WorkerConfig, locked_root: &File) -> Result<Self> {
         let userns_size = config
             .podman()
             .context("missing Podman provider settings")?
             .userns_size;
         let build_root = config.build.root_dir.clone();
+        let locked_root = locked_root.try_clone()?;
         let slots = config.worker.slots;
         let package = [
             PackageFormat::Rpm,
@@ -88,7 +89,7 @@ impl Podman {
         .collect::<Vec<_>>();
         tokio::task::spawn_blocking(move || {
             let engine = probe::Engine::open()?;
-            let workspace = workspace::Workspace::open(build_root, slots)?;
+            let workspace = workspace::Workspace::open(build_root, locked_root, slots)?;
             let owner = format!(
                 "ubs-{}",
                 hex::encode(Sha256::digest(workspace.root().as_os_str().as_encoded_bytes()))
