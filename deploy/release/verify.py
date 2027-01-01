@@ -360,6 +360,8 @@ def verify(args):
         collect(args)
         return
     release = args.mode == "release"
+    if release and args.nightly and args.bundle is not None:
+        raise ValueError("--bundle is only supported for formal releases")
     architectures = ARCHES if release else (args.arch,)
     expected = {arch: archive_names(args.version, arch) for arch in architectures}
     inventory = {filename for pair in expected.values() for filename in pair}

@@ -20,6 +20,41 @@ rather than assuming a version. On the target Linux host, `uname -m` must
 match the archive architecture and `getconf GNU_LIBC_VERSION` must report
 glibc at least as new as that floor.
 
+## Nightly builds
+
+The [rolling `nightly` prerelease](https://github.com/kailiu42/universal-build-service/releases/tag/nightly)
+provides the same four package archives and `SHA256SUMS` for Staging and
+developer testing. **Release packages** builds `main` at 01:17 Beijing
+time (17:17 UTC the previous day). To publish on demand, choose `main`
+under **Actions → Release packages → Run workflow** in the upstream
+repository. Ordinary pushes do not publish binaries. A manual run on
+another branch only builds and verifies packages, without publishing.
+
+The `nightly` tag moves to the built commit. Archive names use the
+numeric Cargo version at that commit; manifests use `tag: nightly`.
+Unlike formal releases, nightly builds do not ship signed provenance
+and are not marked Latest. Use a protected version tag and the formal
+verification procedure below when signed provenance is required.
+
+From a trusted checkout of the expected build commit, run:
+
+```bash
+set -euo pipefail
+repo=kailiu42/universal-build-service
+commit=$(git rev-parse HEAD)
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+release_dir=$(mktemp -d)
+gh release download nightly --repo "$repo" --dir "$release_dir" \
+  --pattern 'ubs-cli-*.tar.gz' --pattern 'ubs-worker-*.tar.gz' --pattern SHA256SUMS
+python3 -B deploy/release/verify.py release --nightly \
+  --version "$version" --repo "$repo" --tag nightly --commit "$commit" "$release_dir"
+(cd "$release_dir" && sha256sum -c SHA256SUMS)
+```
+
+Never install from an incomplete or mismatched set. If a download
+overlaps a nightly update, check the tag again and download the complete
+expected set into a new directory before retrying verification.
+
 ## Verify before unpacking
 
 Obtain the exact tag and full commit SHA independently of the downloaded
@@ -242,9 +277,9 @@ restoring traffic.
 
 Run from a clean checkout on native Linux `x86_64` or `aarch64` with Docker
 Buildx, Git, and Python 3.11 or later. Use a new output directory for each
-build. The **Release packages** workflow can also be run manually to build
-and verify unsigned packages using the workspace version. Neither method
-publishes a release or creates an attestation.
+build. Local builds and manual **Release packages** runs from non-`main`
+branches build and verify unsigned packages using the workspace version
+without publishing a release or creating an attestation.
 
 ```bash
 set -euo pipefail

@@ -59,15 +59,20 @@ def identity_flags(parser):
     parser.add_argument("--repo", required=True)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--commit", required=True)
+    parser.add_argument("--nightly", action="store_true",
+                        help="use the rolling nightly tag instead of a version tag")
 
 
 def validate_identity(args):
-    if not re.fullmatch(VERSION, args.version) or args.tag != f"v{args.version}":
+    if args.nightly:
+        if not re.fullmatch(VERSION, args.version) or args.tag != "nightly":
+            raise ValueError("expected version X.Y.Z and tag nightly in nightly mode")
+    elif not re.fullmatch(VERSION, args.version) or args.tag != f"v{args.version}":
         raise ValueError("expected version X.Y.Z and corresponding tag vX.Y.Z")
     if (not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", args.repo)
             or args.repo.split("/")[1] in (".", "..")):
         raise ValueError("expected repository owner/name")
-    if not re.fullmatch(COMMIT, args.commit):
+    if not re.fullmatch(COMMIT, args.commit) or (args.nightly and args.commit == "0" * 40):
         raise ValueError("expected a full lowercase git commit SHA")
 
 
