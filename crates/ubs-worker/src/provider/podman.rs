@@ -5,9 +5,10 @@ mod workspace;
 
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io,
+    io::{self, BufRead as _, BufReader, Read},
     net::Ipv4Addr,
     os::{
         fd::OwnedFd,
@@ -18,6 +19,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    rc::Rc,
     sync::{Arc, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
@@ -207,7 +209,7 @@ impl Podman {
         image: &str,
         objects_path: &Path,
         launch: ContainerLaunch<'_>,
-    ) -> Result<ContainerConnection> {
+    ) -> Result<(ContainerConnection, Rc<OnceCell<String>>)> {
         let (_, id) = self
             .package
             .values()
@@ -225,16 +227,37 @@ impl Podman {
             argv: &launch.args,
             deadline: launch.deadline,
         })?;
-        let pipes = attached.take_stdin().zip(attached.take_stdout());
-        let Some((input, output)) = pipes else {
+        let (Some(input), Some(output), Some(stderr)) = (
+            attached.take_stdin(),
+            attached.take_stdout(),
+            attached.take_stderr(),
+        ) else {
             attached.reap(false)?;
             bail!("Podman runner did not supply private pipes");
         };
-        Ok(ContainerConnection::new(
+        let reader = match thread::Builder::new().spawn(move || read_capacity_reason(stderr)) {
+            Ok(reader) => reader,
+            Err(error) => {
+                attached.reap(false)?;
+                return Err(error).context("start Podman runner stderr reader");
+            }
+        };
+        let diagnosis = Rc::new(OnceCell::new());
+        let reaped_diagnosis = Rc::clone(&diagnosis);
+        let connection = ContainerConnection::new(
             File::from(OwnedFd::from(input)),
             File::from(OwnedFd::from(output)),
-            move |clean| attached.reap(clean),
-        ))
+            move |clean| {
+                // Reap first so the attach process cannot keep the pipe open.
+                // If reap fails, do not wait on a potentially live boundary.
+                attached.reap(clean)?;
+                if let Ok(Ok(Some(reason))) = reader.join() {
+                    let _ = reaped_diagnosis.set(reason);
+                }
+                Ok(())
+            },
+        );
+        Ok((connection, diagnosis))
     }
 
     fn start_package(&self, start: PackageStart<'_>) -> Result<YoctoAttached> {
@@ -280,7 +303,7 @@ impl Podman {
             .args(["--", image, "-ec", ROOT_SETUP, "ubs-setup"])
             .args(argv);
         self.inner
-            .start(slot, image, command, deadline, Stdio::null())
+            .start(slot, image, command, deadline, Stdio::piped())
     }
 
     pub(super) async fn resolve_yocto_image(&self, reference: &str) -> Result<(String, String)> {
@@ -486,15 +509,6 @@ impl Inner {
         deadline: Instant,
         source: Option<&VerifiedNetwork>,
     ) -> Result<Command> {
-        let cpu = budget
-            .cpu_limit_millis
-            .checked_mul(100)
-            .context("CPU quota overflow")?;
-        ensure!(
-            cpu >= 1000 && budget.memory_bytes != 0,
-            "invalid Podman CPU/memory budget"
-        );
-        let memory = budget.memory_bytes.to_string();
         let mut command = self.engine.command_until(deadline)?;
         command.args([
             "create",
@@ -505,16 +519,8 @@ impl Inner {
             "--pid=private",
             "--ipc=private",
             "--uts=private",
-            "--cgroupns=private",
-            "--cpu-period=100000",
-            "--cpu-quota",
-            &cpu.to_string(),
-            "--pids-limit=256",
-            "--memory",
-            &memory,
-            "--memory-swap",
-            &memory,
         ]);
+        cgroup_args(&mut command, budget, self.engine.cgroup_parent())?;
         shared_memory_args(&mut command);
         command.args([
             "--http-proxy=false",
@@ -729,6 +735,66 @@ fn hex_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn cgroup_args(command: &mut Command, budget: Budget, parent: Option<&str>) -> Result<()> {
+    let cpu = budget
+        .cpu_limit_millis
+        .checked_mul(100)
+        .context("CPU quota overflow")?;
+    ensure!(
+        cpu >= 1000 && budget.memory_bytes != 0,
+        "invalid Podman CPU/memory budget"
+    );
+    let memory = budget.memory_bytes.to_string();
+    command.args([
+        "--cgroupns=private",
+        "--cpu-period=100000",
+        "--cpu-quota",
+        &cpu.to_string(),
+        "--pids-limit=256",
+        "--memory",
+        &memory,
+        "--memory-swap",
+        &memory,
+    ]);
+    if let Some(parent) = parent {
+        command.args(["--cgroups=no-conmon", "--cgroup-parent", parent]);
+    }
+    Ok(())
+}
+
+fn read_capacity_reason(stderr: impl Read) -> io::Result<Option<String>> {
+    const LIMIT: usize = 1024;
+    const PREFIX: &[u8] = b"refusing isolation or capacity: ";
+    let mut stderr = BufReader::new(stderr);
+    let mut line = Vec::with_capacity(LIMIT);
+    while (&mut stderr)
+        .take(LIMIT as u64)
+        .read_until(b'\n', &mut line)?
+        != 0
+    {
+        let truncated = line.len() == LIMIT && !line.ends_with(b"\n");
+        if let Some(reason) = line.strip_prefix(PREFIX) {
+            let reason = reason.strip_suffix(b"\n").unwrap_or(reason);
+            if !reason.is_empty() {
+                let mut reason: String = String::from_utf8_lossy(reason)
+                    .chars()
+                    .flat_map(char::escape_debug)
+                    .collect();
+                if truncated {
+                    reason.push('…');
+                }
+                io::copy(&mut stderr, &mut io::sink())?;
+                return Ok(Some(reason));
+            }
+        }
+        if truncated {
+            stderr.skip_until(b'\n')?;
+        }
+        line.clear();
+    }
+    Ok(None)
 }
 
 pub(crate) struct YoctoAttached {
@@ -1107,9 +1173,86 @@ os.execv('/usr/bin/python3', ('/usr/bin/python3', '-E', '-B', '/opt/ubs/runner/m
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
+    use std::{
+        io::Write as _,
+        os::unix::{
+            fs::PermissionsExt as _,
+            net::{UnixListener, UnixStream},
+        },
+    };
 
     use super::*;
+
+    #[test]
+    fn podman_cgroup_argv_preserves_isolation_and_limits_with_or_without_delegation() -> Result<()>
+    {
+        let parent = r"/system.slice/ubs\x2dworker.service";
+        for delegated in [None, Some(parent)] {
+            let mut command = Command::new("podman");
+            cgroup_args(
+                &mut command,
+                Budget {
+                    cpu_limit_millis: 1500,
+                    memory_bytes: 4096,
+                    disk_bytes: 4096,
+                    jobs: 1,
+                },
+                delegated,
+            )?;
+            let mut expected = vec![
+                "--cgroupns=private",
+                "--cpu-period=100000",
+                "--cpu-quota",
+                "150000",
+                "--pids-limit=256",
+                "--memory",
+                "4096",
+                "--memory-swap",
+                "4096",
+            ];
+            if delegated.is_some() {
+                expected.extend(["--cgroups=no-conmon", "--cgroup-parent", parent]);
+            }
+            assert!(command.get_args().eq(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn podman_stderr_only_returns_a_nonempty_runner_diagnosis() -> Result<()> {
+        let stderr = b"unrelated\nnot refusing isolation or capacity: ignored\n\
+                       refusing isolation or capacity: \n\
+                       refusing isolation or capacity: cpu.max\x1b\r missing\n";
+        assert_eq!(
+            read_capacity_reason(&stderr[..])?.as_deref(),
+            Some(r"cpu.max\u{1b}\r missing")
+        );
+        assert_eq!(read_capacity_reason(&b"stderr only\n"[..])?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn podman_stderr_drains_large_lines_before_and_after_a_bounded_reason() -> Result<()> {
+        let (reader, mut writer) = UnixStream::pair()?;
+        reader.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let worker = thread::spawn(move || -> io::Result<()> {
+            let noise = [b'x'; 4096];
+            for _ in 0..64 {
+                writer.write_all(&noise)?;
+            }
+            writer.write_all(b"\nrefusing isolation or capacity: memory.max ")?;
+            for _ in 0..64 {
+                writer.write_all(&noise)?;
+            }
+            Ok(())
+        });
+        let reason = read_capacity_reason(reader)?.context("missing runner diagnosis")?;
+        worker.join().expect("stderr writer panicked")?;
+        assert!(reason.starts_with("memory.max "));
+        assert!(reason.ends_with('…'));
+        assert!(reason.len() <= 1024);
+        Ok(())
+    }
 
     #[test]
     fn podman_shared_memory_args_keep_supported_mount_options() {

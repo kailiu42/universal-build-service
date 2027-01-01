@@ -344,7 +344,7 @@ fn build(
     let mut log =
         log::open_append(&attempt.root).context(HostFailure("opening Podman build log"))?;
     let mut log_error = None;
-    let mut launched = false;
+    let mut startup_diagnosis = None;
     let mut started = false;
     let run = execute_container(
         RunRequest {
@@ -357,10 +357,10 @@ fn build(
         },
         |launch| {
             super::record_package_budget(launch.run_id, launch.budget);
-            let connection = podman
+            let (connection, diagnosis) = podman
                 .launch_package(attempt.slot, image, &objects_path, launch)
                 .context(HostFailure("starting qualified rootless Podman boundary"))?;
-            launched = true;
+            startup_diagnosis = Some(diagnosis);
             Ok(connection)
         },
         |event| match event {
@@ -379,12 +379,18 @@ fn build(
             _ => {}
         },
     );
-    let run = if launched && !started {
+    let run = if let Some(diagnosis) = startup_diagnosis.filter(|_| !started) {
         // The trusted runner checks isolation and capacity before entering
         // Prepare, where it first unpacks or executes assignment inputs.
         let run = run.context(HostFailure("rootless Podman runner startup failed"))?;
-        if run.report.outcome() == Outcome::Capacity {
-            return Err(HostFailure("rootless Podman runner refused isolation or capacity").into());
+        let outcome = run.report.outcome();
+        if let Some(error) = startup_capacity_error(outcome, diagnosis.get().map(String::as_str)) {
+            tracing::warn!(
+                ?outcome,
+                error = %format_args!("{error:#}"),
+                "rootless Podman runner refused isolation or capacity"
+            );
+            return Err(error);
         }
         run
     } else {
@@ -396,6 +402,19 @@ fn build(
     let result = collect(run, &plan, &profile.architecture, &attempt.root)?;
     let recipe = (result.outcome == JobOutcome::Succeeded).then(|| plan.name.to_owned());
     Ok((result, recipe))
+}
+
+fn startup_capacity_error(outcome: Outcome, diagnosis: Option<&str>) -> Option<anyhow::Error> {
+    if outcome != Outcome::Capacity {
+        return None;
+    }
+    let error = anyhow::Error::new(HostFailure(
+        "rootless Podman runner refused isolation or capacity",
+    ));
+    Some(match diagnosis {
+        Some(reason) => error.context(reason.to_owned()),
+        None => error,
+    })
 }
 
 async fn write_metadata(
@@ -537,4 +556,28 @@ fn collect(run: RunResult, plan: &BuildPlan<'_>, arch: &str, output: &Path) -> R
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn podman_capacity_error_keeps_host_failure_and_reports_the_runner_reason() -> Result<()> {
+        let reason = "open /sys/fs/cgroup/cpu.max: No such file or directory";
+        let error = startup_capacity_error(Outcome::Capacity, Some(reason))
+            .context("capacity should be classified as a host failure")?;
+        assert!(error.is::<HostFailure>());
+        assert!(format!("{error:#}").contains(reason));
+
+        let error = startup_capacity_error(Outcome::Capacity, None)
+            .context("capacity should be classified even without stderr")?;
+        assert!(error.is::<HostFailure>());
+        assert_eq!(
+            error.to_string(),
+            "rootless Podman runner refused isolation or capacity"
+        );
+        assert!(startup_capacity_error(Outcome::Canceled, Some(reason)).is_none());
+        Ok(())
+    }
 }
