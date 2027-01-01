@@ -357,6 +357,11 @@ fn assignment(job_id: u64) -> AssignJob {
         capability_token: "ubscap.lifecycle".into(),
         buildinfo: tests::buildinfo("sample.spec", "Type: spec"),
         selection: Some(tests::package_selection(VmType::Kvm, POOL).to_wire()),
+        grant: Some(ResourceGrant {
+            charged: Some(SLOT_RESOURCES),
+            jobs: 1,
+            cpu_limit_millis: SLOT_RESOURCES.cpu_millis,
+        }),
         ..Default::default()
     }
 }
@@ -396,14 +401,11 @@ cache: {{dir: "{root}/cache"}}
         ),
     )?;
     let config = crate::config::WorkerConfig::load(&config_path)?;
-    let resources = resources::Resources::fixture(
-        ResourceVector {
-            cpu_millis: 2_000,
-            memory_bytes: 2 * resources::MIB,
-            disk_bytes: 2 * resources::MIB,
-        },
-        SLOT_RESOURCES,
-    );
+    let resources = resources::Resources::fixture(ResourceVector {
+        cpu_millis: 2_000,
+        memory_bytes: 2 * resources::MIB,
+        disk_bytes: 2 * resources::MIB,
+    });
     Ok(Arc::new(Runtime {
         gateway: gateway::Gateway::new(&config).await?,
         plane: config.plane()?,

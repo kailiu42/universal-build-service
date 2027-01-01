@@ -36,8 +36,8 @@ use ubs_proto::{
         BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
         ExecutionClass, ExecutionDiskClass, ExecutionOffer, ExecutionProvider, ExecutionSelection,
         ExecutionWorkload, IsolationPolicy, JobOutcome, PackageFormat, ResolveInputsRequest,
-        ResolveInputsResponse, ResourceGrant, SessionRequest, SessionResponse, StreamLogRequest,
-        StreamLogResponse,
+        ResolveInputsResponse, ResourceGrant, ResourceTelemetry, SessionRequest, SessionResponse,
+        StreamLogRequest, StreamLogResponse,
         worker_gateway_server::{WorkerGateway, WorkerGatewayServer},
     },
 };
@@ -64,6 +64,8 @@ const BUILDINFO: &[u8] = br#"<buildinfo project="home:test" repository="standard
 </buildinfo>"#;
 const LIVE_LOG: &[u8] = b"build running\n";
 const FINAL_LOG: &[u8] = b"final build bytes \xff\n";
+const MEMORY_PEAK: u64 = 96 * MIB;
+const DISK_PEAK: u64 = 224 * MIB;
 
 fn config(runtime_class: Option<&str>) -> Kubernetes {
     Kubernetes {
@@ -454,11 +456,20 @@ async fn restart_and_reconnect_require_the_original_started_job_and_pod() -> Res
 enum PackageCase {
     RecipeFailure,
     Fenced,
+    BuildExit,
+    BuildOom,
+    TransferOom,
 }
 
 #[tokio::test]
-async fn package_adapter_preserves_build_log_and_does_not_publish_on_storage_fence() -> Result<()> {
-    for scenario in [PackageCase::RecipeFailure, PackageCase::Fenced] {
+async fn package_adapter_preserves_build_peaks_and_honors_storage_fences() -> Result<()> {
+    for scenario in [
+        PackageCase::RecipeFailure,
+        PackageCase::Fenced,
+        PackageCase::BuildExit,
+        PackageCase::BuildOom,
+        PackageCase::TransferOom,
+    ] {
         let api = Api::start().await?;
         api.state().package = Some(scenario);
         let root = tempfile::tempdir()?;
@@ -472,10 +483,7 @@ async fn package_adapter_preserves_build_log_and_does_not_publish_on_storage_fen
             plane: config.plane()?,
             gateway: Gateway::new(&config).await?,
             cache: BinaryCache::open(&config.cache).await?,
-            resources: resources::Resources::fixture(
-                ResourceVector::default(),
-                ResourceVector::default(),
-            ),
+            resources: resources::Resources::fixture(ResourceVector::default()),
             cgroups: None,
             native_kvm: None,
             ready: watch::channel(false).0,
@@ -496,27 +504,47 @@ async fn package_adapter_preserves_build_log_and_does_not_publish_on_storage_fen
             controller.execute_with_clock(&job, BUILDINFO, &events, state::now, Duration::ZERO),
         )
         .await?;
-        match (scenario, completion) {
-            (PackageCase::RecipeFailure, Completion::Report(report)) => {
-                assert_eq!(JobOutcome::try_from(report.outcome)?, JobOutcome::Failed);
+        match completion {
+            Completion::Report(report) if !matches!(scenario, PackageCase::Fenced) => {
+                let expected = match scenario {
+                    PackageCase::BuildExit | PackageCase::TransferOom => JobOutcome::Badhost,
+                    _ => JobOutcome::Failed,
+                };
+                assert_eq!(JobOutcome::try_from(report.outcome)?, expected);
                 assert!(report.files.is_empty());
+                let telemetry = report.telemetry.as_ref().context("missing build sample")?;
+                assert_eq!(telemetry.memory_peak_bytes, Some(MEMORY_PEAK));
+                assert_eq!(telemetry.disk_peak_bytes, Some(DISK_PEAK));
+                assert_eq!(
+                    telemetry.oom_kills,
+                    matches!(scenario, PackageCase::BuildOom).then_some(1)
+                );
                 assert_eq!(
                     fs::read(job.root.join(state::RESULT))?,
                     report.encode_to_vec()
                 );
             }
-            (PackageCase::Fenced, Completion::Discard) => {
+            Completion::Discard if matches!(scenario, PackageCase::Fenced) => {
                 assert!(!job.root.join(state::RESULT).exists());
             }
             _ => anyhow::bail!("unexpected Package completion"),
         }
-        assert_eq!(
-            fs::read(job.root.join(".build.log"))?,
-            [LIVE_LOG, FINAL_LOG].concat()
-        );
+        let archived = fs::read(job.root.join(".build.log"))?;
+        let expected = [LIVE_LOG, FINAL_LOG].concat();
+        if matches!(scenario, PackageCase::BuildExit | PackageCase::TransferOom) {
+            assert!(archived.starts_with(&expected));
+        } else {
+            assert_eq!(archived, expected);
+        }
         api.assert_clean();
         let state = api.state();
-        assert!(state.upload_projected);
+        assert_eq!(
+            state.upload_projected,
+            matches!(
+                scenario,
+                PackageCase::RecipeFailure | PackageCase::Fenced | PackageCase::TransferOom
+            )
+        );
         assert_eq!(state.creates, 1);
         assert_eq!(state.log_requests, [(1, true), (2, false)]);
     }
@@ -950,6 +978,15 @@ impl Cluster {
                 1 => json!({
                     "phase":"Running", "initContainerStatuses":[{"name":"build","state":{"running":{}}}]
                 }),
+                _ if matches!(package, PackageCase::BuildExit | PackageCase::BuildOom) => {
+                    let mut build = terminated("build", 137);
+                    if matches!(package, PackageCase::BuildOom) {
+                        build["state"]["terminated"]["reason"] = json!("OOMKilled");
+                    } else {
+                        build["state"]["terminated"]["message"] = json!("OOMKilled");
+                    }
+                    json!({"phase":"Failed", "initContainerStatuses":[build]})
+                }
                 2 | 3 => json!({
                     "phase":"Running", "initContainerStatuses":[terminated("build", 0)],
                     "containerStatuses":[{"name":"transfer","state":{"running":{}}}]
@@ -958,6 +995,12 @@ impl Cluster {
                 _ if matches!(package, PackageCase::Fenced) => json!({
                     "phase":"Failed", "reason":"NodeLost",
                     "containerStatuses":[terminated("transfer", crate::pod::PHASE_FENCED_EXIT_CODE)]
+                }),
+                _ if matches!(package, PackageCase::TransferOom) => json!({
+                    "phase":"Failed",
+                    "containerStatuses":[{"name":"transfer","state":{"terminated":{
+                        "reason":"OOMKilled","exitCode":137
+                    }}}]
                 }),
                 _ => json!({"phase":"Succeeded"}),
             }
@@ -1067,6 +1110,16 @@ impl Cluster {
                         "UBS_WORKER_LOG_V1 {} {}\n",
                         LIVE_LOG.len(),
                         STANDARD.encode(FINAL_LOG)
+                    ));
+                    let sample = ResourceTelemetry {
+                        memory_peak_bytes: Some(MEMORY_PEAK),
+                        disk_peak_bytes: Some(DISK_PEAK),
+                        sample_count: Some(1),
+                        ..ResourceTelemetry::default()
+                    };
+                    frames.push_str(&format!(
+                        "UBS_WORKER_SAMPLE_V1 0 {}\n",
+                        STANDARD.encode(sample.encode_to_vec())
                     ));
                 }
                 frames.into_response()

@@ -42,11 +42,10 @@ function attempt(outcome: string): Schema["CompletedAttempt"] {
     job_id: 123,
     attempt: 1,
     grant: null,
-    shadow_grant: null,
-    reasons: null,
     finished_at: Date.parse("2026-12-20T14:00:00Z") / 1000,
     outcome,
     failure_class: null,
+    resolution_reason: null,
     main_wall_ms: null,
     main_cpu_ms: null,
     setup_ms: null,
@@ -55,14 +54,13 @@ function attempt(outcome: string): Schema["CompletedAttempt"] {
     memory_peak: null,
     disk_peak: null,
     oom_kills: null,
-    quality: null,
   };
 }
 
 function resources(
   build: Schema["CompletedAttempt"],
 ): Schema["BuildResources"] {
-  return { current: null, profile: null, builds: [build] };
+  return { current: null, profile: null, resource_retries: 0, builds: [build] };
 }
 
 function RetainX86Request() {
@@ -157,7 +155,6 @@ test("signing out removes administrator data and reset access even while anonymo
           resources({
             ...base,
             worker_id: "private-worker",
-            inputs: { snapshot: "private-input" },
           }),
         );
       }
@@ -172,14 +169,12 @@ test("signing out removes administrator data and reset access even while anonymo
     const detail = await screen.findByText("Details", { selector: "summary" });
     await userEvent.click(detail);
     expect(screen.getByText("private-worker")).toBeVisible();
-    expect(screen.getByText(/private-input/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Reset profile" })).toBeVisible();
 
     admin = false;
     await act(recordLogout);
     expect(await screen.findByText("Loading build resources…")).toBeVisible();
     expect(screen.queryByText("private-worker")).not.toBeInTheDocument();
-    expect(screen.queryByText(/private-input/)).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Reset profile" }),
     ).not.toBeInTheDocument();
@@ -187,7 +182,6 @@ test("signing out removes administrator data and reset access even while anonymo
     release();
     expect(await screen.findByText("anonymous outcome")).toBeVisible();
     expect(screen.queryByText("private-worker")).not.toBeInTheDocument();
-    expect(screen.queryByText(/private-input/)).not.toBeInTheDocument();
   } finally {
     release();
   }

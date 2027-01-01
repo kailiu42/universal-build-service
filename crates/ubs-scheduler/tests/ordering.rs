@@ -1,24 +1,14 @@
 use proptest::prelude::*;
 use ubs_scheduler::core::{
     lookat::{Lookat, Priority},
-    score::{dispatch_score, tail_bucket, with_tail},
+    score::dispatch_score,
 };
 
-fn expected_bucket(seconds: u64) -> u64 {
-    if seconds == 0 {
-        return 0;
-    }
-    let exponent = seconds.ilog2();
-    let sixteenths = (u128::from(seconds) * 16) / (1_u128 << exponent);
-    u64::from(exponent) * 16 + (sixteenths as u64 - 16)
-}
-
-fn score_inputs() -> impl Strategy<Value = (i8, u16, bool, u64, u64)> {
+fn score_inputs() -> impl Strategy<Value = (i8, u16, bool, u64)> {
     (
         any::<i8>(),
         any::<u16>(),
         any::<bool>(),
-        prop_oneof![0..=86_400_u64, any::<u64>()],
         prop_oneof![0..=131_071_u64, any::<u64>()],
     )
 }
@@ -40,24 +30,19 @@ proptest! {
 
     #[test]
     fn lexicographic_score(a in score_inputs(), b in score_inputs()) {
-        let rank = |(priority, load, changed, tail, wait): (i8, u16, bool, u64, u64)| {
-            (priority, std::cmp::Reverse(load), changed, expected_bucket(tail), wait.min(131_071))
+        let rank = |(priority, load, changed, wait): (i8, u16, bool, u64)| {
+            (priority, std::cmp::Reverse(load), changed, wait.min(131_071))
         };
-        let score = |(p, load, changed, tail, wait)| dispatch_score(p, load, changed, tail, wait);
-        // Hold successively longer prefixes equal to exercise all five levels.
+        let score = |(p, load, changed, wait)| dispatch_score(p, load, changed, wait);
+        // Hold successively longer prefixes equal to exercise all four levels.
         for rhs in [
             b,
-            (a.0, b.1, b.2, b.3, b.4),
-            (a.0, a.1, b.2, b.3, b.4),
-            (a.0, a.1, a.2, b.3, b.4),
-            (a.0, a.1, a.2, a.3, b.4),
+            (a.0, b.1, b.2, b.3),
+            (a.0, a.1, b.2, b.3),
+            (a.0, a.1, a.2, b.3),
         ] {
             prop_assert_eq!(score(a).partial_cmp(&score(rhs)), Some(rank(a).cmp(&rank(rhs))));
         }
-        prop_assert_eq!(tail_bucket(score(a)), expected_bucket(a.3));
-        let later_tail = score((a.0, a.1, a.2, a.3.max(b.3), a.4));
-        prop_assert!(tail_bucket(score(a)) <= tail_bucket(later_tail));
-        prop_assert_eq!(with_tail(score(a), b.3), score((a.0, a.1, a.2, b.3, a.4)));
     }
     #[test]
     fn low_progress(priorities in prop::collection::vec(any::<bool>(),11..66)) {
@@ -73,15 +58,10 @@ proptest! {
 }
 
 #[test]
-fn critical_path_buckets_keep_long_jobs_distinct_and_scores_exact() {
-    let score = |seconds, wait| dispatch_score(i8::MAX, 0, true, seconds, wait);
-    for (seconds, bucket) in [(0, 0), (1, 0), (31, 79), (32, 80), (1200, 162), (2400, 178)] {
-        assert_eq!(tail_bucket(score(seconds, 0)), bucket, "{seconds} seconds");
-    }
-    assert!(score(2400, 0) > score(1200, u64::MAX));
-    assert_eq!(tail_bucket(score(u64::MAX, 0)), 1023);
-    assert_eq!(score(u64::MAX, u64::MAX), ((1_u64 << 52) - 1) as f64);
-    assert_eq!(score(u64::MAX, 1) - score(u64::MAX, 0), 1.0);
+fn adjacent_waits_remain_distinct_at_maximum_priority() {
+    let score = |wait| dispatch_score(i8::MAX, 0, true, wait);
+    assert_eq!(score(131_071) - score(131_070), 1.0);
+    assert_eq!(score(u64::MAX), score(131_071));
 }
 
 #[test]

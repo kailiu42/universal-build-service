@@ -20,7 +20,6 @@ mod pesign;
 mod project_certificate;
 mod project_public_key;
 pub mod reaper;
-mod reservations;
 pub mod server;
 mod service;
 mod session;
@@ -113,7 +112,7 @@ impl Gateway {
     /// Start listening for dispatch events without starting the reaper.
     ///
     /// # Errors
-    /// Returns an error for invalid sizing parameters or a PostgreSQL listener failure.
+    /// Returns an error if the PostgreSQL listener cannot be started.
     pub async fn new(
         mut settings: DispatcherSettings,
         db: Db,
@@ -121,7 +120,7 @@ impl Gateway {
         dependencies: GatewayDependencies,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Self> {
-        let sizing = sizing::Sizing::new(&mut settings.sizing)?;
+        let sizing = sizing::Sizing::new(&settings.sizing);
         let bus = PgWakeupBus::connect(&db).await?;
         let caps = &mut settings.yocto.domain_concurrency;
         let yocto_caps = YoctoDomainCaps {
@@ -154,11 +153,6 @@ impl Gateway {
             yocto_progress,
         }));
         wakeup::start(&gateway).await?;
-        if let Err(error) = sizing::refresh_pools(&gateway).await {
-            tracing::warn!(%error, "could not load initial sizing pool state");
-        }
-        // Fixed-spec workers use recipe medians even when adaptive sizing is off.
-        tokio::spawn(sizing::refresh(gateway.clone()));
         Ok(gateway)
     }
 }

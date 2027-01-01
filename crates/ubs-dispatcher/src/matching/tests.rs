@@ -19,10 +19,17 @@ use ubs_proto::{
 };
 
 use super::policy::classify_wait;
-use super::{JobLane, PackageRoute, RouteError, SessionProfile, admit_yocto};
+use super::{JobLane, PackageRoute, RouteError, SessionProfile, WorkerSnapshot, admit_yocto};
 
 fn session_profile(hello: &Hello) -> Option<SessionProfile> {
     super::session_profile(hello, &SizingSettings::default())
+}
+
+fn snapshot(profile: SessionProfile) -> WorkerSnapshot {
+    WorkerSnapshot {
+        profile: Arc::new(profile),
+        free: ResourceVector::default(),
+    }
 }
 
 fn package(arch: &str, format: PackageFormat, disk: u64) -> ExecutionOffer {
@@ -206,12 +213,12 @@ fn kvm_requires_frozen_project_boot_even_for_default_vm_policy() {
         );
         let no_boot = rpm_route(arch, false);
         assert_eq!(
-            classify_wait(&target, &BTreeMap::new(), &[Arc::new(session)], |worker| {
+            classify_wait(&target, &BTreeMap::new(), &[snapshot(session)], |worker| {
                 no_boot
                     .admit(
                         &target,
                         &EffectivePolicy::default(),
-                        worker,
+                        &worker.profile,
                         charged(128),
                         false,
                         false,
@@ -462,12 +469,12 @@ proptest! {
                     eligible_excluded.insert(worker.worker_id.clone(), index as i64);
                 }
             }
-            Arc::new(worker)
+            snapshot(worker)
         }).collect::<Vec<_>>();
         excluded.insert("offline".into(), 99);
         let policy = EffectivePolicy { capabilities: ["trusted".into()].into(), ..any_isolation() };
         let result = classify_wait(&target, &excluded, &workers, |worker| {
-            JobLane::Package.admit(&target, &policy, worker)
+            JobLane::Package.admit(&target, &policy, &worker.profile)
         });
         if available {
             prop_assert_eq!(result, None);

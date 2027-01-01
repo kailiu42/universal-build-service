@@ -110,6 +110,7 @@ pub fn run_pod(runtime: PodRuntime, profile: &TrustedProfile) -> Result<()> {
             objects: &objects,
             object_bytes: meta.len(),
             root: Path::new(ROOT),
+            disk: super::disk::DiskSource::SharedFilesystem,
             profile,
             cgroup: cgroup.as_deref(),
             procfs: PROC,

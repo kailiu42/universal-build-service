@@ -6,8 +6,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use ubs_db::build::jobs::JobLease;
 use ubs_db::redis::{Redis, RedisOp, best_effort};
-use ubs_model::types::ExecutionCapabilities;
+use ubs_model::types::{ExecutionCapabilities, ResourceVector};
 use uuid::Uuid;
+
+const AVAILABILITY_CACHE: &str = "worker-availability";
+const OFFER_CACHE: &str = "worker-execution-offers";
 
 /// Per-assignment liveness as last reported by a worker session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +31,9 @@ pub struct Readiness<'a> {
     pub generation: i64,
     /// Whether the session has advertised capacity and is still allowed to claim.
     pub accepting: bool,
+    /// Capacity available to a claim scan, when a Ready grants usable credit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free: Option<ResourceVector>,
 }
 
 impl HeartbeatDocument {
@@ -77,12 +83,34 @@ pub(crate) async fn record_readiness(
     let _ = best_effort(
         RedisOp::PutCache,
         redis
-            .put_cache("worker-availability", 1, &key, &value, ttl)
+            .put_cache(AVAILABILITY_CACHE, 1, &key, &value, ttl)
             .await,
     );
 }
 
-const OFFER_CACHE: &str = "worker-execution-offers";
+/// Read the capacity hint for the generation which supplied the offer mirror.
+pub(crate) async fn ready_capacity(
+    redis: Option<&Redis>,
+    worker: &str,
+    generation: i64,
+) -> ResourceVector {
+    #[derive(Deserialize)]
+    struct Capacity {
+        free: Option<ResourceVector>,
+    }
+    let Some(redis) = redis else {
+        return ResourceVector::default();
+    };
+    let key = format!("{worker}:{generation}");
+    best_effort(
+        RedisOp::GetCache,
+        redis.get_cache(AVAILABILITY_CACHE, 1, &key).await,
+    )
+    .flatten()
+    .and_then(|encoded| serde_json::from_slice::<Capacity>(&encoded).ok())
+    .and_then(|hint| hint.free)
+    .unwrap_or_default()
+}
 
 /// Mirror an immutable session declaration solely for wait diagnostics.
 /// An empty value invalidates a finished generation without touching its

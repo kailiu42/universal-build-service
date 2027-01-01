@@ -6,7 +6,7 @@ mod vsock;
 
 use std::{
     ffi::OsStr,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Read as _},
     os::{
         fd::AsRawFd as _,
@@ -34,7 +34,7 @@ use crate::{
     slot::DrainCause,
     yocto::{Release, workspace},
 };
-use supervision::{End, cancelled, control_stat, finish, monitor_disk, open_log, stream_log};
+use supervision::{End, cancelled, finish, monitor_disk, open_log, stream_log};
 
 pub(crate) use vsock::Channels;
 
@@ -136,6 +136,7 @@ impl Budget {
             (1..=255).contains(&grant.jobs)
                 && grant.cpu_limit_millis > 0
                 && charged.memory_bytes >= GUEST_MEMORY_MIN
+                && charged.memory_bytes.is_multiple_of(MIB)
                 && (Self::DISK_MIN..=Self::DISK_MAX).contains(&charged.disk_bytes),
             "Yocto grant cannot be fulfilled by a KVM guest"
         );
@@ -231,6 +232,7 @@ impl Kvm {
     ) -> Result<RunResult> {
         let budget = Budget::from_grant(spec.grant)?;
         let started = Instant::now();
+        let host_oom_before = spec.group.oom_kills();
         let mut stats = ResourceTelemetry::default();
         let result = async {
             let inputs = workspace::usage(spec.workspace)?;
@@ -316,17 +318,15 @@ impl Kvm {
             .await
             .context(UnreapedProcess)?;
         stats.main_wall_ms = u64::try_from(started.elapsed().as_millis()).ok();
-        stats.main_cpu_ms =
-            control_stat(spec.group, "cpu.stat", "usage_usec").map(|usec| usec / 1000);
-        stats.memory_peak_bytes = fs::read_to_string(spec.group.path().join("memory.peak"))
-            .ok()
-            .and_then(|value| value.trim().parse().ok());
-        stats.oom_kills = spec.group.oom_kills();
-        // An observed OOM is a resource failure, not a broken host. Do not
-        // publish reports from an attempt whose VM was forcibly terminated.
+        // The Yocto guest protocol does not report guest memory or OOM
+        // measurements. QEMU cgroup counters describe the host boundary only.
+        let host_oom = host_oom_before
+            .zip(spec.group.oom_kills())
+            .is_some_and(|(before, after)| after > before);
         let end = match end {
-            Err(_) if stats.oom_kills.unwrap_or_default() > 0 => End::InvalidGuestResult,
-            result => result?,
+            Err(_) if host_oom => End::InvalidGuestResult,
+            Err(error) => End::HostFailure(error),
+            Ok(end) => end,
         };
         Ok(finish(end, stats))
     }
@@ -504,6 +504,8 @@ async fn checked(cmd: &mut Command, operation: &str) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) fn test_manifest(dir: &Path, release: &str, digest: &str) -> Result<PathBuf> {
+    use std::fs;
+
     use serde_json::json;
 
     let artifact = |name: &str, bytes: &[u8]| -> Result<_> {
@@ -528,7 +530,7 @@ pub(crate) fn test_manifest(dir: &Path, release: &str, digest: &str) -> Result<P
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::FileExt as _;
+    use std::{fs, os::unix::fs::FileExt as _};
 
     use ubs_proto::worker::v1::ResourceVector;
 
@@ -576,7 +578,7 @@ mod tests {
         let mut grant = ResourceGrant {
             charged: Some(ResourceVector {
                 cpu_millis: 2000,
-                memory_bytes: 512 * MIB + 1,
+                memory_bytes: 512 * MIB,
                 disk_bytes: 1024 * MIB,
             }),
             cpu_limit_millis: 1500,
@@ -591,6 +593,14 @@ mod tests {
         assert_eq!(budget.memory_mib, 512);
         assert_eq!(budget.cpus, 2);
         assert!(budget.disk_split(1024 * MIB).is_none());
+        let fractional_memory = ResourceGrant {
+            charged: grant.charged.map(|mut charged| {
+                charged.memory_bytes += 1;
+                charged
+            }),
+            ..grant
+        };
+        assert!(Budget::from_grant(&fractional_memory).is_err());
         grant.jobs = 256;
         assert!(Budget::from_grant(&grant).is_err());
         Ok(())

@@ -5,6 +5,7 @@ mod log;
 pub(crate) mod meta;
 pub(crate) mod native;
 pub(crate) mod native_inputs;
+pub(crate) mod observations;
 pub(crate) mod pesign;
 pub(crate) mod podman;
 pub(crate) mod recipe;
@@ -24,6 +25,17 @@ pub(crate) use args::BuildPlan;
 pub(crate) use log::note;
 pub(crate) use result_metadata::BuildClock;
 pub(crate) use vm::{VmType, clear_root};
+
+pub(crate) fn record_package_budget(run: &str, budget: ubs_builder::core::Budget) {
+    tracing::debug!(
+        run,
+        memory_bytes = budget.memory_bytes,
+        disk_bytes = budget.disk_bytes,
+        cpu_limit_millis = budget.cpu_limit_millis,
+        jobs = budget.jobs,
+        "applying Package build limits"
+    );
+}
 
 pub(crate) fn validate<'a>(
     config: &WorkerConfig,

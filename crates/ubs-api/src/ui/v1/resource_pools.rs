@@ -72,7 +72,7 @@ struct InFlight {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
-pub(super) struct ResourceRatios {
+struct ResourceRatios {
     /// Null when the CPU denominator is zero.
     #[schema(required)]
     cpu: Option<f64>,
@@ -85,7 +85,7 @@ pub(super) struct ResourceRatios {
 }
 
 impl ResourceRatios {
-    pub(super) fn between(numerator: ResourceVector, denominator: ResourceVector) -> Self {
+    fn between(numerator: ResourceVector, denominator: ResourceVector) -> Self {
         fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
             (denominator != 0).then(|| numerator as f64 / denominator as f64)
         }

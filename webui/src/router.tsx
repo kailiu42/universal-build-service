@@ -228,8 +228,8 @@ const routes = [
     getParentRoute,
     path: "/admin/resources",
     component: lazyRouteComponent(
-      () => import("./pages/admin/ResourceSizingPage"),
-      "ResourceSizingPage",
+      () => import("./pages/admin/WorkerPoolsPage"),
+      "WorkerPoolsPage",
     ),
   }),
   createRoute({

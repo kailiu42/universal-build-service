@@ -10,7 +10,7 @@ use crate::{
     core::{
         CheckResult, Decision, Dependency, PackageInput, PrpaInput, Recipe,
         check::{BlockerSources, Blockers, checkpkgs_with_blockers},
-        critical_path, flags,
+        flags,
         repo_state::{Publication, PublicationChanges, publication},
     },
     expand::{Expanded, expand},
@@ -20,12 +20,11 @@ use crate::{
     sources::{Prepared, SetupError, Sources, base_name},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use moka::future::Cache;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     time::Duration,
 };
@@ -42,7 +41,6 @@ use ubs_db::{
             BuildJobRepository, BuildJobState, CancelMode, CancelOutcome, JobAttempt, PgBuildJobs,
         },
         meta::{BuildMetaRepository, PgBuildMeta},
-        profiles,
         prpa_state::{
             PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaState, PrpaStateRepository,
             PrpaStateUpdate,
@@ -60,22 +58,17 @@ use ubs_db::{
 use ubs_model::{
     events::{EventPayload, RepoFinishedV2, RepoScanV1},
     types::{
-        Arch, Attempt, BlockMode, FlagKind, FlagState, JobId, LinkedBuildMode, MultibuildName,
+        Attempt, BlockMode, FlagKind, FlagState, JobId, LinkedBuildMode, MultibuildName,
         PackageCode, PackageName, ProjectName, Prp, Prpa, RebuildMode, RepoStateCode,
     },
     xml::{BuildInfo, buildinfo::BuildDependency},
 };
-use ubs_sizing::{SizingParams, expected_duration};
 use ubs_storage_client::StorageClient;
 
 const PUBLISH_REQUEST: &str = "publish-request";
-const DURATION_CACHE_CAPACITY: u64 = 100_000;
-const DURATION_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
-const PROFILE_BATCH_SIZE: usize = 500;
 type Targets = BTreeMap<i64, SchedulingTarget>;
 type States = BTreeMap<i64, PrpaStateUpdate>;
 type Comparisons = BTreeMap<MultibuildName, Compared>;
-type DurationKey = (i64, Arch, MultibuildName);
 
 pub struct Checked {
     /// Inputs that changed while solving. Recheck before publishing.
@@ -96,8 +89,6 @@ pub struct Checker {
     storage: StorageClient,
     sources: Sources,
     metadata: Metadata,
-    durations: Cache<DurationKey, u64>,
-    sizing: SizingParams,
     scc_job_timeout: Duration,
 }
 
@@ -310,51 +301,6 @@ fn dependencies<'a>(
             Some((name.clone(), deps))
         })
         .collect()
-}
-
-fn pending(decision: &Decision) -> bool {
-    matches!(
-        decision,
-        Decision::Build(_)
-            | Decision::Status(PackageStatus {
-                code: PackageCode::Scheduled | PackageCode::Blocked | PackageCode::Unresolvable,
-                ..
-            })
-    )
-}
-
-fn pending_edges(
-    names: &[&MultibuildName],
-    expanded: &Expanded,
-    deps: &BTreeMap<MultibuildName, Vec<Dependency<'_>>>,
-) -> Vec<(u32, u32)> {
-    let source_name = |name| expanded.source_names.get(name).unwrap_or(name);
-    let mut producers = HashMap::<_, Vec<u32>>::with_capacity(names.len());
-    for (index, &name) in (0..).zip(names) {
-        producers.entry(source_name(name)).or_default().push(index);
-    }
-
-    let mut edges = Vec::new();
-    let mut seen = HashSet::new();
-    for (downstream, &name) in (0..).zip(names) {
-        let resolved = deps.get(name).into_iter().flatten().map(|dep| dep.source);
-        let unresolved = expanded.unresolved.get(name).into_iter().flatten();
-        seen.clear();
-        for source in resolved.chain(unresolved) {
-            // As in the blocking check, a local producer takes precedence
-            // even if the solver is still supplying a remote binary.
-            if let Some(upstream) = producers.get(source)
-                && seen.insert(source)
-            {
-                edges.extend(
-                    upstream
-                        .iter()
-                        .filter_map(|&node| (node != downstream).then_some((node, downstream))),
-                );
-            }
-        }
-    }
-    edges
 }
 
 fn exhaustion<'a>(previous: &'a Value, name: &MultibuildName, binary: &str) -> Option<&'a Value> {
@@ -603,11 +549,6 @@ impl Checker {
             storage,
             sources,
             metadata,
-            durations: Cache::builder()
-                .max_capacity(DURATION_CACHE_CAPACITY)
-                .time_to_live(DURATION_CACHE_TTL)
-                .build(),
-            sizing: SizingParams::default(),
             scc_job_timeout: crate::runtime::DEFAULT_SCC_JOB_TIMEOUT,
         }
     }
@@ -617,90 +558,6 @@ impl Checker {
         self
     }
 
-    async fn pending_durations(
-        &self,
-        target: &SchedulingTarget,
-        names: &[&MultibuildName],
-    ) -> Result<Vec<u64>> {
-        let repository = target.target.repository_id;
-        let arch = &target.target.arch;
-        let mut seconds = vec![0; names.len()];
-        let mut missing = Vec::new();
-        for (index, &name) in names.iter().enumerate() {
-            let key = (repository, arch.clone(), name.clone());
-            if let Some(duration) = self.durations.get(&key).await {
-                seconds[index] = duration;
-            } else {
-                missing.push(index);
-            }
-        }
-        if !missing.is_empty() {
-            let mut conn = self.pool.acquire().await?;
-            let mut keys = Vec::with_capacity(missing.len().min(PROFILE_BATCH_SIZE));
-            for batch in missing.chunks(PROFILE_BATCH_SIZE) {
-                keys.clear();
-                keys.extend(batch.iter().map(|&index| (repository, names[index])));
-                let profiles = profiles::load_batch(&mut conn, arch, &keys).await?;
-                for (&index, profile) in batch.iter().zip(profiles) {
-                    let duration = profile
-                        .as_ref()
-                        .and_then(|p| expected_duration(p, &self.sizing));
-                    let duration = duration.map_or_else(
-                        || self.sizing.default_duration_seconds(),
-                        |d| {
-                            d.as_secs()
-                                .saturating_add(u64::from(d.subsec_nanos() > 0))
-                                .max(1)
-                        },
-                    );
-                    seconds[index] = duration;
-                    self.durations
-                        .insert((repository, arch.clone(), names[index].clone()), duration)
-                        .await;
-                }
-            }
-        }
-        Ok(seconds)
-    }
-
-    async fn pending_tails(
-        &self,
-        target: &SchedulingTarget,
-        result: &CheckResult,
-        expanded: &Expanded,
-        deps: &BTreeMap<MultibuildName, Vec<Dependency<'_>>>,
-    ) -> Result<HashMap<MultibuildName, u64>> {
-        let names: Vec<_> = result
-            .decisions
-            .iter()
-            .filter_map(|(name, decision)| pending(decision).then_some(name))
-            .collect();
-        if names.is_empty() {
-            return Ok(HashMap::new());
-        }
-        u32::try_from(names.len()).context("too many packages in pending build graph")?;
-        let weights = self.pending_durations(target, &names).await?;
-        let edges = pending_edges(&names, expanded, deps);
-        let tails =
-            tokio::task::spawn_blocking(move || critical_path::tails(&weights, &edges)).await?;
-        Ok(result
-            .decisions
-            .iter()
-            .filter(|(_, decision)| pending(decision))
-            .zip(tails)
-            .filter(|((_, decision), _)| {
-                matches!(
-                    decision,
-                    Decision::Build(_)
-                        | Decision::Status(PackageStatus {
-                            code: PackageCode::Scheduled,
-                            ..
-                        })
-                )
-            })
-            .map(|((name, _), tail)| (name.clone(), tail))
-            .collect())
-    }
     async fn store_without_package_check(
         &self,
         epoch: &SchedulerEpoch,
@@ -1033,19 +890,7 @@ impl Checker {
         let mut scc = self
             .plan_scc(epoch, &evaluation, &path, states, &mut result, now)
             .await?;
-        let Evaluation { deps, .. } = evaluation;
-        let tails = if jobs.iter().any(|job| job.state == BuildJobState::Scheduled)
-            || result
-                .decisions
-                .values()
-                .any(|d| matches!(d, Decision::Build(_)))
-        {
-            self.pending_tails(target, &result, &expanded, &deps)
-                .await?
-        } else {
-            HashMap::new()
-        };
-        drop(deps);
+        drop(evaluation);
         refresh.retain(|name, _| !scc.manages(name));
         imports.work.retain(|name, _| {
             matches!(result.decisions.get(name), Some(Decision::Status(status)) if imports.statuses.get(name) == Some(status))
@@ -1192,7 +1037,6 @@ impl Checker {
             scc.apply(&mut tx, epoch, target).await?;
         }
         let mut reserved = BTreeMap::new();
-        let mut job_tails = Vec::new();
         let mut observed_jobs = BTreeMap::new();
         let mut queued_inputs = BTreeMap::new();
         let refresh_only = |name: &MultibuildName| {
@@ -1280,11 +1124,6 @@ impl Checker {
                     )
                 {
                     observed_jobs.insert(name, job.job);
-                }
-                if job.state == BuildJobState::Scheduled
-                    && let Some(&tail) = tails.get(name)
-                {
-                    job_tails.push((job.job, Some(tail)));
                 }
             } else {
                 let outcome = match job.state {
@@ -1446,7 +1285,6 @@ impl Checker {
                                 fingerprint: Cow::Owned(fingerprint),
                             },
                         );
-                        job_tails.push((job, Some(tails[&name])));
                         reasons.push(reason);
                         digests.insert(name.clone(), Cow::Owned(meta.md5.as_str().to_owned()));
                         if !request.packagechange.is_empty() {
@@ -1461,9 +1299,6 @@ impl Checker {
                 Decision::NeedsMeta => return Err(anyhow!("missing comparison for {name}")),
             };
             statuses.insert(name, status);
-        }
-        if !job_tails.is_empty() {
-            crate::score::apply_tails(&mut tx, epoch, &target.target, &job_tails).await?;
         }
         // A wrong-format job is not a readiness blocker, but it may have
         // imported between our metadata snapshot and the cancellation pass.

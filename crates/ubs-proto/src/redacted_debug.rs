@@ -191,8 +191,6 @@ impl fmt::Debug for ResourceTelemetry {
             .field("io_pressure_us", &self.io_pressure_us)
             .field("sample_interval_ms", &self.sample_interval_ms)
             .field("sample_count", &self.sample_count)
-            .field("log_signals", &self.log_signals)
-            .field("evidence_bytes", &self.evidence.len())
             .finish_non_exhaustive()
     }
 }

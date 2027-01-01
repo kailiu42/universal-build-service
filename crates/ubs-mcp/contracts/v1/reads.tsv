@@ -93,7 +93,6 @@ ubs_resource_read	get_package_resource_policy	page	/ui-api/v1/projects/{project}
 ubs_resource_read	get_project_resource_policy	page	/ui-api/v1/projects/{project}/resource-policy	
 ubs_resource_read	get_resource_options	page	/ui-api/v1/resource-options	
 ubs_resource_read	get_resource_pools	page	/ui-api/v1/resource-pools	
-ubs_resource_read	get_resource_statistics	page	/ui-api/v1/resource-statistics	
 ubs_scm_read	get_package_scmsync	page	/ui-api/v1/projects/{project}/packages/{package}/scmsync	
 ubs_scm_read	get_project_scmsync	page	/ui-api/v1/projects/{project}/scmsync	
 ubs_scm_read	list_egress_origins	page	/ui-api/v1/egress/origins	

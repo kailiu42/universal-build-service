@@ -22,7 +22,7 @@ use ubs_builder::{
 };
 use ubs_proto::{
     builder::{PROTOCOL_MAJOR, PROTOCOL_MINOR, v1 as wire},
-    worker::v1::{JobOutcome, ResourceGrant, ResourceTelemetry},
+    worker::v1::{JobOutcome, ResourceGrant},
 };
 
 use super::{
@@ -33,7 +33,10 @@ use super::{
     storage::{Handoff, open_phase_file, restrict_phase_directory},
 };
 use crate::{
-    executor::{BuildPlan, BuildResult, native_inputs, results::STAGED_RESULTS},
+    executor::{
+        BuildPlan, BuildResult, native_inputs, observations::Observations, record_package_budget,
+        results::STAGED_RESULTS,
+    },
     inputs::PreparedInputs,
 };
 
@@ -240,6 +243,7 @@ fn build() -> Result<()> {
     let objects = open_phase_file(input, OBJECTS)?;
     let cancellation = Cancellation::default();
     let mut samples = Observations::default();
+    let mut sample_offset = 0;
     let result_spec = Cell::new(None);
     let runner_refused = Rc::new(Cell::new(false));
     BuildLog::emit(0, marker);
@@ -259,6 +263,7 @@ fn build() -> Result<()> {
                 .as_ref()
                 .context("missing native Pod limits")?;
             result_spec.set(Some((spec.spec().format(), limits.max_output_bytes)));
+            record_package_budget(&frame.run_id, spec.budget());
             launch(&profile, runtime, Rc::clone(&runner_refused))
         },
         |body| match body {
@@ -269,7 +274,10 @@ fn build() -> Result<()> {
                     offset += chunk.len() as u64;
                 }
             }
-            Body::Sample(sample) => samples.record(sample),
+            Body::Sample(sample) => {
+                BuildSample::emit(sample_offset, samples.record(sample));
+                sample_offset += 1;
+            }
             _ => {}
         },
     );
@@ -295,9 +303,7 @@ fn build() -> Result<()> {
         }
     };
     let mut result = BuildResult::empty(outcome);
-    if samples.count != 0 {
-        result.telemetry = Some(samples.telemetry);
-    }
+    result.telemetry = samples.into_telemetry();
     let results = output.join(STAGED_RESULTS);
     if outcome == JobOutcome::Succeeded {
         let manifest = report.manifest.context("missing verified manifest")?;
@@ -406,88 +412,6 @@ fn generated_requirements(requirements: &[String]) -> Result<Vec<u8>> {
         bytes.push(b'\n');
     }
     Ok(bytes)
-}
-
-#[derive(Default)]
-struct Observations {
-    count: u64,
-    telemetry: ResourceTelemetry,
-    build: Option<Measurement>,
-    check: Option<Measurement>,
-}
-
-struct Measurement {
-    elapsed: Option<u64>,
-    cpu: Option<u64>,
-}
-
-impl Measurement {
-    fn since(&self, start: &Self) -> (Option<u64>, Option<u64>) {
-        let elapsed = start
-            .elapsed
-            .zip(self.elapsed)
-            .and_then(|(start, end)| end.checked_sub(start));
-        let cpu = start
-            .cpu
-            .zip(self.cpu)
-            .and_then(|(start, end)| end.checked_sub(start))
-            .map(|usec| usec / 1000);
-        (elapsed, cpu)
-    }
-}
-
-impl Observations {
-    fn record(&mut self, sample: &wire::Sample) {
-        let telemetry = &mut self.telemetry;
-        telemetry.memory_peak_bytes = telemetry.memory_peak_bytes.max(sample.memory_peak_bytes);
-        telemetry.working_set_peak_bytes = telemetry
-            .working_set_peak_bytes
-            .max(sample.memory_working_set_bytes);
-        telemetry.disk_peak_bytes = telemetry.disk_peak_bytes.max(sample.root_used_peak_bytes);
-        telemetry.oom_kills = telemetry
-            .oom_kills
-            .max(sample.oom_kills.and_then(|count| u32::try_from(count).ok()));
-        if let Some(psi) = &sample.psi {
-            telemetry.cpu_pressure_us = telemetry
-                .cpu_pressure_us
-                .max(psi.cpu.and_then(|cpu| cpu.some_usec));
-            telemetry.memory_pressure_us = telemetry
-                .memory_pressure_us
-                .max(psi.memory.and_then(|memory| memory.some_usec));
-            telemetry.io_pressure_us = telemetry
-                .io_pressure_us
-                .max(psi.io.and_then(|io| io.some_usec));
-        }
-        let point = Measurement {
-            elapsed: sample.elapsed_millis,
-            cpu: sample.cpu_usage_usec,
-        };
-        let phase = sample
-            .phase
-            .and_then(|phase| wire::Phase::try_from(phase).ok());
-        match (sample.kind(), phase) {
-            (wire::SampleKind::PhaseBoundary, Some(wire::Phase::Build)) => {
-                telemetry.setup_wall_ms = point.elapsed;
-                telemetry.setup_cpu_ms = point.cpu.map(|usec| usec / 1000);
-                self.build = Some(point);
-            }
-            (wire::SampleKind::PhaseBoundary, Some(wire::Phase::Check)) => {
-                if let Some(build) = &self.build {
-                    (telemetry.main_wall_ms, telemetry.main_cpu_ms) = point.since(build);
-                }
-                self.check = Some(point);
-            }
-            (wire::SampleKind::Final, _) => {
-                if let Some(check) = &self.check {
-                    (telemetry.post_wall_ms, telemetry.post_cpu_ms) = point.since(check);
-                }
-            }
-            _ => {}
-        }
-        telemetry.sample_count = Some(u32::try_from(self.count + 1).unwrap_or(u32::MAX));
-        BuildSample::emit(self.count, telemetry);
-        self.count += 1;
-    }
 }
 
 #[cfg(test)]

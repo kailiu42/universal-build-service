@@ -1,36 +1,26 @@
 use std::collections::{BTreeMap, HashMap};
 
 use sqlx::PgTransaction;
-use sqlx::types::Json;
-use ubs_model::types::{Arch, EffectivePolicy, JobId, ResourceVector};
+use ubs_model::types::{Arch, JobId};
 use ubs_model::yocto::YoctoJobSpec;
 
 use super::super::{
-    BuildError, PgBuildJobQueue, ReaperEpoch, check, policies, pool, waiting::store_reasons,
+    BuildError, PgBuildJobQueue, PricedCandidate, ReaperEpoch, check, policies, pool, profiles,
+    waiting::{store_reasons, waiting_rows},
 };
 use super::claim::{YoctoDomainCaps, YoctoDomainRef, domain_load};
 use crate::build::scheduling::WaitDiagnostic;
 
 /// A scheduled Yocto job and its current inputs for wait-reason classification.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct WaitingYoctoJob {
-    /// Job ID.
-    pub id: JobId,
     /// Target architecture.
     pub arch: Arch,
-    /// Repository of the build destination.
-    pub repository_id: i64,
-    /// Whether the frozen spec is valid, independent of whether its domain still exists.
-    pub snapshot_valid: bool,
-    /// Frozen task inputs, when valid.
+    /// The same resource pricing inputs used for a Yocto claim.
+    pub candidate: PricedCandidate<String>,
+    /// Frozen task inputs, when valid, independent of whether the domain still exists.
     pub task_spec: Option<YoctoJobSpec>,
-    /// Bounds from resource failures of this job, if any.
-    pub resource_floor: Option<ResourceVector>,
-    /// Parallelism ceiling on the next retry, if any.
-    pub retry_jobs_cap: Option<u32>,
-    /// Effective control-plane policy for the composition, not a source package.
-    pub policy: EffectivePolicy,
     /// Frozen write domain, or `None` when validation fails or the domain was removed.
     pub domain: Option<YoctoDomainRef>,
     /// Whether the write domain's active job count meets its cap in this snapshot.
@@ -81,28 +71,14 @@ async fn refresh_in_tx(
     mut classify: impl FnMut(&WaitingYoctoJob) -> Option<WaitDiagnostic> + Send,
 ) -> Result<Option<JobId>, BuildError> {
     fence.fence(tx).await?;
-    let mut rows = sqlx::query!(
-        r#"SELECT id, attempt, arch, repository_id,
-                  resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
-                  task_spec::text AS task_spec,
-                  CASE WHEN badhosts <> '{}'::jsonb
-                       THEN active_badhost_generations(badhosts, badhost_generations) END
-                      AS "active_badhosts: Json<BTreeMap<String, i64>>"
-           FROM build_jobs
-           WHERE id > $1 AND kind = 'yocto_build' AND state = 'scheduled' AND attempt < max_attempts
-           ORDER BY id LIMIT $2"#,
-        after.map_or(0, JobId::get),
-        i64::from(limit),
-    )
-    .fetch_all(&mut **tx)
-    .await?;
+    let mut rows = waiting_rows(tx, "yocto_build", after, limit).await?;
     let Some(last) = rows.last() else {
         return Ok(None);
     };
-    let next = (rows.len() == limit as usize).then(|| JobId::new(last.id));
+    let next = (rows.len() == limit as usize).then(|| JobId::new(last.candidate.id));
     let snapshots: Vec<_> = rows
         .iter_mut()
-        .map(|row| check::yocto_snapshot(row.task_spec.take().as_deref()))
+        .map(|row| check::yocto_snapshot(row.candidate.task_spec.take().as_deref()))
         .collect();
     let mut domain_ids: Vec<_> = snapshots
         .iter()
@@ -123,34 +99,41 @@ async fn refresh_in_tx(
             (load.id, (domain, full))
         })
         .collect();
-    let policies =
-        policies::load_effective_scopes(tx, rows.iter().map(|row| (row.repository_id, None)))
-            .await?;
+    let policies = policies::load_effective_scopes(
+        tx,
+        rows.iter().map(|row| (row.candidate.repository_id, None)),
+    )
+    .await?;
+    let profiles = profiles::load_pricing_batch(
+        tx,
+        "yocto_build",
+        rows.iter().map(|row| {
+            (
+                row.candidate.repository_id,
+                row.arch.as_str(),
+                row.candidate.package_name.as_str(),
+            )
+        }),
+    )
+    .await?;
     let mut ids = Vec::with_capacity(rows.len());
     let mut attempts = Vec::with_capacity(rows.len());
     let mut diagnostics = Vec::with_capacity(rows.len());
-    for ((row, snapshot), policy) in rows.into_iter().zip(snapshots).zip(policies) {
+    for (((mut row, snapshot), policy), profile) in
+        rows.into_iter().zip(snapshots).zip(policies).zip(profiles)
+    {
         let domain = snapshot.as_ref().and_then(|(_, id)| domains.get(id));
-        let job = WaitingYoctoJob {
-            id: JobId::new(row.id),
+        let name = std::mem::take(&mut row.candidate.package_name);
+        ids.push(row.candidate.id);
+        attempts.push(row.attempt);
+        diagnostics.push(classify(&WaitingYoctoJob {
             arch: row.arch.try_into()?,
-            repository_id: row.repository_id,
-            snapshot_valid: snapshot.is_some(),
+            candidate: row.candidate.price(name, policy, profile, None)?,
             task_spec: snapshot.map(|(spec, _)| spec),
-            resource_floor: row.resource_floor.map(|value| value.0),
-            retry_jobs_cap: row
-                .retry_jobs_cap
-                .map(u32::try_from)
-                .transpose()
-                .map_err(|_| BuildError::InvalidInput)?,
-            policy,
             domain: domain.map(|(domain, _)| domain.clone()),
             domain_full: domain.is_some_and(|(_, full)| *full),
             active_badhosts: row.active_badhosts.map(|value| value.0).unwrap_or_default(),
-        };
-        ids.push(row.id);
-        attempts.push(row.attempt);
-        diagnostics.push(classify(&job));
+        }));
     }
     store_reasons(tx, &ids, &attempts, &diagnostics).await?;
     Ok(next)

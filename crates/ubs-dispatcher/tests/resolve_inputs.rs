@@ -644,6 +644,7 @@ async fn ready_profile(
     client: &mut WorkerGatewayClient<Channel>,
     profile: Hello,
 ) -> anyhow::Result<FakeWorker> {
+    let free = profile.capacity;
     let mut worker = FakeWorker::connect(client, WORKER_BEARER, profile).await?;
     assert!(matches!(
         timeout(Duration::from_secs(5), worker.recv()).await??,
@@ -652,7 +653,7 @@ async fn ready_profile(
     worker
         .send(session_request::Message::Ready(Ready {
             free_slots: 1,
-            free: None,
+            free,
         }))
         .await?;
     Ok(worker)

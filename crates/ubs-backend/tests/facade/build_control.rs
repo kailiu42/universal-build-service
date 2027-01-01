@@ -1345,7 +1345,7 @@ async fn status_reports_badhost_countdown_without_identifying_workers() -> Resul
     ] {
         queue
             .refresh_wait_reasons(&fence, None, 1, |job| {
-                assert_eq!(job.id, id);
+                assert_eq!(job.candidate.id, id);
                 assert_eq!(
                     job.active_badhosts,
                     [("early-host".into(), 3), ("later-host".into(), 0)].into()

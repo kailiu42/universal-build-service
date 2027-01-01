@@ -25,12 +25,13 @@ use ubs_proto::{
     builder::v1::{
         self as wire, IsolationClass, Outcome, Phase, ServerIdentity, StopReason, envelope::Body,
     },
-    worker::v1::{CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry},
+    worker::v1::{CancelMode, JobOutcome, ResourceGrant},
 };
 use ubs_storage_client::{v1::MAX_RESULT_FILES, worker::DataPlaneError};
 
 use super::{
     BuildClock, BuildDrain, BuildPlan, BuildResult, VmType, args, log, native_inputs,
+    observations::Observations,
     result_metadata::{Metadata, ObsStatistics},
 };
 use crate::{
@@ -136,7 +137,7 @@ pub(crate) struct Attempt {
     pub(crate) info: BuildInfo,
     pub(crate) inputs: PreparedInputs,
     pub(crate) identity: ServerIdentity,
-    pub(crate) grant: Option<ResourceGrant>,
+    pub(crate) grant: ResourceGrant,
     pub(crate) slot: u32,
 }
 
@@ -154,8 +155,9 @@ pub(crate) async fn execute(
     let root = attempt.root.clone();
     let identity = attempt.identity;
     let mut task = tokio::task::spawn_blocking(move || {
-        let result = build(&attempt, &signal);
-        (attempt, result)
+        let mut samples = Observations::default();
+        let result = build(&attempt, &signal, &mut samples);
+        (attempt, result, samples.into_telemetry())
     });
     let joined = tokio::select! {
         biased;
@@ -183,7 +185,7 @@ pub(crate) async fn execute(
             )
             .await
         }
-        Ok((_, Err(error))) => {
+        Ok((_, Err(error), telemetry)) => {
             let retain = error.is::<ReapError>();
             let (reason, outcome) = if retain {
                 ("podman_reap", JobOutcome::Badhost)
@@ -203,15 +205,18 @@ pub(crate) async fn execute(
             } else {
                 ("podman_build", JobOutcome::Failed)
             };
-            fail(&root, identity, reason, error, outcome, retain).await
+            let mut result = fail(&root, identity, reason, error, outcome, retain).await;
+            result.telemetry = telemetry;
+            result
         }
-        Ok((attempt, Ok((mut result, recipe)))) => {
+        Ok((attempt, Ok((mut result, recipe)), telemetry)) => {
+            result.telemetry = telemetry;
             if let Some(recipe) = recipe
                 && *stop.borrow() == CancelMode::Unspecified
                 && stop.has_changed().is_ok()
                 && let Err(error) = write_metadata(&attempt, &recipe, clock, &mut result).await
             {
-                fail(
+                let mut failed = fail(
                     &root,
                     identity,
                     "podman_metadata",
@@ -219,7 +224,9 @@ pub(crate) async fn execute(
                     JobOutcome::Badhost,
                     false,
                 )
-                .await
+                .await;
+                failed.telemetry = result.telemetry;
+                failed
             } else {
                 result
             }
@@ -290,7 +297,11 @@ async fn fail(
     }
 }
 
-fn build(attempt: &Attempt, cancellation: &Cancellation) -> Result<(BuildResult, Option<String>)> {
+fn build(
+    attempt: &Attempt,
+    cancellation: &Cancellation,
+    samples: &mut Observations,
+) -> Result<(BuildResult, Option<String>)> {
     let config = &attempt.runtime.config;
     let plan = BuildPlan::with_mode(&attempt.info, super::pesign::Mode::Normal)?;
     let PackageProvider::Podman(podman) = attempt
@@ -353,7 +364,6 @@ fn build(attempt: &Attempt, cancellation: &Cancellation) -> Result<(BuildResult,
     let mut log =
         log::open_append(&attempt.root).context(HostFailure("opening Podman build log"))?;
     let mut log_error = None;
-    let mut telemetry = None;
     let mut launched = false;
     let mut started = false;
     let run = execute_container(
@@ -366,6 +376,7 @@ fn build(attempt: &Attempt, cancellation: &Cancellation) -> Result<(BuildResult,
             cancellation,
         },
         |launch| {
+            super::record_package_budget(launch.run_id, launch.budget);
             let connection = podman
                 .launch_package(attempt.slot, image, &objects_path, launch)
                 .context(HostFailure("starting qualified rootless Podman boundary"))?;
@@ -379,10 +390,9 @@ fn build(attempt: &Attempt, cancellation: &Cancellation) -> Result<(BuildResult,
                     cancellation.stop(StopReason::Canceled);
                 }
             }
-            Body::Sample(sample) => record_sample(
-                telemetry.get_or_insert_with(ResourceTelemetry::default),
-                sample,
-            ),
+            Body::Sample(sample) => {
+                samples.record(sample);
+            }
             Body::PhaseStarted(event) if event.phase == Phase::Prepare as i32 => {
                 started = true;
             }
@@ -403,8 +413,7 @@ fn build(attempt: &Attempt, cancellation: &Cancellation) -> Result<(BuildResult,
     if let Some(error) = log_error {
         return Err(error).context(HostFailure("writing Podman build log"));
     }
-    let mut result = collect(run, &plan, &profile.architecture, &attempt.root)?;
-    result.telemetry = telemetry;
+    let result = collect(run, &plan, &profile.architecture, &attempt.root)?;
     let recipe = (result.outcome == JobOutcome::Succeeded).then(|| plan.name.to_owned());
     Ok((result, recipe))
 }
@@ -416,6 +425,7 @@ async fn write_metadata(
     result: &mut BuildResult,
 ) -> Result<()> {
     let worker = &attempt.runtime.config.worker;
+    let statistics = ObsStatistics::from_sample(result.telemetry.as_ref());
     Metadata {
         info: &attempt.info,
         config: attempt
@@ -430,17 +440,16 @@ async fn write_metadata(
         recipe,
         clock,
     }
-    .write(&attempt.root, result, &ObsStatistics::default())
+    .write(&attempt.root, result, &statistics)
     .await
 }
 
 fn limits(
     config: &WorkerConfig,
     info: &BuildInfo,
-    grant: Option<ResourceGrant>,
+    grant: ResourceGrant,
     slot_bytes: u64,
 ) -> Result<wire::BuildLimits> {
-    let grant = grant.context("rootless Podman requires an admitted resource grant")?;
     let charged = grant.charged.context("missing Podman resource charge")?;
     ensure!(
         charged.disk_bytes == slot_bytes,
@@ -548,13 +557,4 @@ fn collect(run: RunResult, plan: &BuildPlan<'_>, arch: &str, output: &Path) -> R
         }
     }
     Ok(result)
-}
-
-fn record_sample(telemetry: &mut ResourceTelemetry, sample: &wire::Sample) {
-    telemetry.memory_peak_bytes = telemetry.memory_peak_bytes.max(sample.memory_peak_bytes);
-    telemetry.working_set_peak_bytes = telemetry
-        .working_set_peak_bytes
-        .max(sample.memory_working_set_bytes);
-    telemetry.disk_peak_bytes = telemetry.disk_peak_bytes.max(sample.root_used_peak_bytes);
-    telemetry.sample_count = Some(telemetry.sample_count.unwrap_or_default().saturating_add(1));
 }

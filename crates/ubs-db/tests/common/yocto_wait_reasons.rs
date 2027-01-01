@@ -95,14 +95,14 @@ async fn wait_reasons_follow_capacity_in_the_frozen_write_domain() {
         let next = f
             .queue
             .refresh_yocto_wait_reasons(&fence, None, 3, &caps, |job| {
-                seen.push(job.id);
+                seen.push(job.candidate.id);
                 let domain = job.domain.as_ref().expect("a known frozen write domain");
-                if job.id == primary_waiting {
+                if job.candidate.id == primary_waiting {
                     assert_eq!((domain.id, domain.name.as_str()), (f.primary, "limited"));
                     assert!(job.domain_full, "one active job fills the named override");
                     Some(WaitReason::Capacity.into())
                 } else {
-                    assert_eq!(job.id, fallback_waiting);
+                    assert_eq!(job.candidate.id, fallback_waiting);
                     assert_eq!((domain.id, domain.name.as_str()), (f.fallback, "fallback"));
                     assert_eq!(job.domain_full, fallback_full, "the default cap is two");
                     fallback_full.then_some(WaitReason::NoWorker.into())
@@ -188,7 +188,7 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
     let (leader, fence) = elect_reaper(&f).await;
     f.queue
         .refresh_wait_reasons(&fence, None, 10, |job| {
-            assert_eq!(job.id, package);
+            assert_eq!(job.candidate.id, package);
             Some(WaitReason::Isolation.into())
         })
         .await
@@ -198,21 +198,21 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
     let cursor = f
         .queue
         .refresh_yocto_wait_reasons(&fence, None, 3, &caps(), |job| {
-            seen.push(job.id);
-            assert_eq!(job.repository_id, f.repository);
+            seen.push(job.candidate.id);
+            assert_eq!(job.candidate.repository_id, f.repository);
             assert!(!job.domain_full);
-            if job.id == legacy {
+            if job.candidate.id == legacy {
                 assert_eq!(job.arch.as_str(), OTHER_ARCH);
-                assert!(!job.snapshot_valid);
+                assert!(!job.task_spec.is_some());
                 assert!(job.domain.is_none());
                 Some(WaitReason::NoWorker.into())
-            } else if job.id == invalid_domain {
-                assert!(!job.snapshot_valid);
+            } else if job.candidate.id == invalid_domain {
+                assert!(!job.task_spec.is_some());
                 assert!(job.domain.is_none());
                 Some(WaitReason::Isolation.into())
             } else {
-                assert_eq!(job.id, first);
-                assert!(job.snapshot_valid);
+                assert_eq!(job.candidate.id, first);
+                assert!(job.task_spec.is_some());
                 Some(WaitReason::Capacity.into())
             }
         })
@@ -225,12 +225,12 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
     let cursor = f
         .queue
         .refresh_yocto_wait_reasons(&fence, cursor, 3, &caps(), |job| {
-            seen.push(job.id);
-            assert!(job.snapshot_valid);
-            if job.id == explicit {
+            seen.push(job.candidate.id);
+            assert!(job.task_spec.is_some());
+            if job.candidate.id == explicit {
                 assert_eq!(job.domain.as_ref().map(|domain| domain.id), Some(f.primary));
             } else {
-                assert_eq!(job.id, last);
+                assert_eq!(job.candidate.id, last);
                 assert_eq!(
                     job.domain.as_ref().map(|domain| domain.id),
                     Some(f.fallback)
@@ -246,7 +246,7 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
 
     f.queue
         .refresh_wait_reasons(&fence, None, 10, |job| {
-            assert_eq!(job.id, package);
+            assert_eq!(job.candidate.id, package);
             Some(WaitReason::WorkerPool.into())
         })
         .await
@@ -307,7 +307,7 @@ async fn wait_reason_refresh_does_not_stamp_a_concurrently_claimed_and_requeued_
     let mut classifying = Some(classifying);
     f.queue
         .refresh_yocto_wait_reasons(&fence, None, 2, &caps(), move |job| {
-            assert_eq!(job.id, id);
+            assert_eq!(job.candidate.id, id);
             classifying
                 .take()
                 .expect("classify the old attempt once")

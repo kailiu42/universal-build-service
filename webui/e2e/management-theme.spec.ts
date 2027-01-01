@@ -7,10 +7,10 @@ import { expectHighlight } from "./support/editor";
 import { expect, test } from "./support/mockApi";
 import {
   mockPackageResources,
-  mockResourceSizing,
+  mockWorkerPools,
   packageResourcesUrl,
   resourcePolicy,
-  resourceSizingUrl,
+  workerPoolsUrl,
 } from "./support/resourceFixtures";
 import {
   auditVisual,
@@ -488,7 +488,7 @@ for (const visual of visualCases) {
       await mockPackageResources(page, { policy: resourcePolicy("admin") });
       await page.goto(packageResourcesUrl);
       await expect(
-        page.getByText("Recommended (not applied)", { exact: true }),
+        page.getByRole("heading", { name: "Actual grant", exact: true }),
       ).toBeVisible();
       await expect(
         page.getByRole("table", { name: "Recent build attempts" }),
@@ -500,11 +500,11 @@ for (const visual of visualCases) {
       await auditVisual(page, info, visual, "package-resources");
     });
 
-    test("administrator resource sizing", async ({ page }, info) => {
-      await mockResourceSizing(page);
-      await page.goto(resourceSizingUrl);
+    test("administrator worker pools", async ({ page }, info) => {
+      await mockWorkerPools(page);
+      await page.goto(workerPoolsUrl);
       await expect(
-        page.getByRole("heading", { name: "Resource Sizing", exact: true }),
+        page.getByRole("heading", { name: "Worker Pools", exact: true }),
       ).toBeVisible();
       const builders = page.getByRole("region", {
         name: "Pool builders",
@@ -513,8 +513,7 @@ for (const visual of visualCases) {
       await expect(
         builders.getByRole("table", { name: "Capacity and in-flight jobs" }),
       ).toBeVisible();
-      await expect(builders.getByText(/latest observed mode/i)).toBeVisible();
-      await auditVisual(page, info, visual, "resource-sizing");
+      await auditVisual(page, info, visual, "worker-pools");
     });
   });
 }

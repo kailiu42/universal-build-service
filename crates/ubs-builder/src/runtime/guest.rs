@@ -571,6 +571,7 @@ fn run_authenticated(profile: &TrustedProfile, tools: &EarlyTools, disks: BootDi
             objects: &objects,
             object_bytes,
             root: Path::new(ROOT),
+            disk: super::disk::DiskSource::DedicatedFilesystem,
             profile,
             cgroup: Some(BUILD_CGROUP),
             procfs: "/proc",

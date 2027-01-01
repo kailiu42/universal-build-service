@@ -3,7 +3,7 @@
 use sqlx::PgConnection;
 use sqlx::postgres::PgTransaction;
 use time::OffsetDateTime;
-use ubs_model::types::{Arch, JobId, LeaseId, MultibuildName, Prpa, ResourceVector};
+use ubs_model::types::{Arch, JobId, LeaseId, MultibuildName, Prpa, ResourceVector, WaitReason};
 
 use crate::build::diagnostic_queue::{
     AttemptEvidence, AttemptSource, LeaseEvidence, MAX_QUEUE_PAGE, QueueCursor, QueueFilter,
@@ -11,8 +11,8 @@ use crate::build::diagnostic_queue::{
 };
 
 use super::{
-    BuildError, BuildJobState, JobAttempt, JobLease, PgBuildJobQueue, Target, from_db_attempt,
-    from_db_lease,
+    BuildError, BuildJobState, JobAttempt, JobLease, PgBuildJobQueue, PgBuildJobs, Target,
+    from_db_attempt, from_db_lease,
 };
 
 // Keep the unlocked dispatch eligibility tests in step without changing the
@@ -763,32 +763,61 @@ pub(super) async fn scheduled_counts(
     .collect()
 }
 
-/// Site-wide dispatch-eligible queue depth and longest known critical path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Current or most recent dispatch status for one package flavor.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct QueueStats {
-    /// Number of scheduled jobs with attempts remaining.
-    pub scheduled_jobs: u64,
-    /// Maximum estimated critical-path duration, in seconds, if any job has an estimate.
-    pub max_tail_seconds: Option<u64>,
+pub struct PackageDispatchStatus {
+    /// Current or most recent attempt.
+    pub job: JobAttempt,
+    /// State of the selected attempt.
+    pub state: BuildJobState,
+    /// Current worker, if this job is assigned.
+    pub worker_id: Option<String>,
+    /// Last dispatch diagnostic for a scheduled job.
+    pub wait_reason: Option<WaitReason>,
+    /// Number of resource retries consumed by the selected job.
+    pub resource_retries: u32,
 }
 
-pub(super) async fn queue_stats(connection: &mut PgConnection) -> Result<QueueStats, BuildError> {
-    let row = dispatch_eligible_query!(
-        query,
-        r#"SELECT count(*) AS "scheduled_jobs!", max(tail_seconds) AS "max_tail_seconds?"
-           FROM build_jobs
-           WHERE kind = 'package' AND "#,
-        "",
-    )
-    .fetch_one(connection)
-    .await?;
-    Ok(QueueStats {
-        scheduled_jobs: u64::try_from(row.scheduled_jobs).map_err(|_| BuildError::InvalidInput)?,
-        max_tail_seconds: row
-            .max_tail_seconds
-            .map(u64::try_from)
-            .transpose()
-            .map_err(|_| BuildError::InvalidInput)?,
-    })
+impl PgBuildJobs {
+    /// Reads the active attempt for this flavor, or its latest retained job if inactive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query or decoding fails.
+    pub async fn package_dispatch_status(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        package: &MultibuildName,
+    ) -> Result<Option<PackageDispatchStatus>, BuildError> {
+        type StatusRow = (i64, i32, String, Option<String>, Option<String>, i32);
+        sqlx::query_as::<_, StatusRow>(
+            "SELECT id, attempt, state,
+                    CASE WHEN state IN ('dispatched', 'building') THEN worker_id END,
+                    CASE WHEN state = 'scheduled' THEN wait_reason END, resource_retries
+             FROM build_jobs WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+               AND kind = 'package'
+             ORDER BY (state IN ('scheduled', 'dispatched', 'building')) DESC, id DESC LIMIT 1",
+        )
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .bind(package.as_str())
+        .fetch_optional(conn)
+        .await?
+        .map(|(id, attempt, state, worker_id, wait_reason, retries)| {
+            Ok(PackageDispatchStatus {
+                job: from_db_attempt(id, attempt)?,
+                state: BuildJobState::parse(&state)?,
+                worker_id,
+                wait_reason: wait_reason
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|_| BuildError::InvalidInput)?,
+                resource_retries: u32::try_from(retries).map_err(|_| BuildError::InvalidInput)?,
+            })
+        })
+        .transpose()
+    }
 }

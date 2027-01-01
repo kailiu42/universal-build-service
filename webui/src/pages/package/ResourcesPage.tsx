@@ -28,14 +28,11 @@ import {
   formatCores,
   formatDuration,
   formatNumber,
-  formatPercent,
   groupAttempts,
   isMemoryFailure,
-  isResourceRetry,
   noData,
 } from "../../resources/format";
 import "../core.css";
-import { ParallelismChart } from "./ParallelismChart";
 import { ResourceLimits } from "./ResourceLimits";
 
 type CompletedAttempt = Schema["CompletedAttempt"];
@@ -73,58 +70,50 @@ function GrantValues({ grant }: { grant: Grant | null }) {
   );
 }
 
-function Reasons({ reasons }: { reasons: string[] | null }) {
-  return (
-    <div className="tw:text-sm">
-      <p className="tw:mb-1 tw:font-medium">Sizing reasons</p>
-      {reasons?.length ? (
-        <ul className="tw:m-0 tw:list-disc tw:ps-5">
-          {reasons.map((reason, index) => (
-            <li key={index}>{reason}</li>
-          ))}
-        </ul>
-      ) : (
-        <p className="core-muted tw:m-0">{noData}</p>
-      )}
-    </div>
-  );
-}
+const waitReasons: Record<string, string> = {
+  no_worker: "No worker is available for this architecture.",
+  isolation: "No worker meets the isolation policy.",
+  worker_pool: "No worker is in the required pool.",
+  capabilities: "No worker provides the required capabilities.",
+  capacity: "No worker has enough capacity for this build.",
+  combined: "No single worker meets all build requirements.",
+};
 
-function Recommendation({ data }: { data: Schema["BuildResources"] }) {
-  const current = data.current;
-  const hasRecommendation = (attempt: Schema["AttemptResources"]) =>
-    attempt.shadow_grant !== null || attempt.reasons !== null;
-  const active = current !== null && hasRecommendation(current);
-  const attempt = active ? current : data.builds.find(hasRecommendation);
+const failureReasons: Record<string, string> = {
+  memory_strong: "Memory exhausted",
+  disk_strong: "Disk exhausted",
+  other: "Other failure",
+};
 
+function DispatchSummary({ data }: { data: Schema["BuildResources"] }) {
+  const attempt = data.current ?? data.builds[0];
   return (
     <section className="tw:grid tw:min-w-0 tw:gap-2">
-      <h3 className="tw:m-0">Current recommendation</h3>
-      {attempt ? (
-        <>
-          <p className="core-muted tw:m-0 tw:text-sm">
-            {active ? "In progress" : "Latest completed with a recommendation"}
-            {`: job ${attempt.job_id}, attempt ${attempt.attempt}.`}
+      <h3 className="tw:m-0">Build resources</h3>
+      <dl className="tw:m-0 tw:flex tw:flex-wrap tw:gap-4 tw:text-sm">
+        <Datum label="Resource retries">
+          {formatNumber(data.resource_retries)}
+        </Datum>
+        {data.current?.state === "scheduled" && (
+          <Datum label="Wait reason">
+            {data.current.wait_reason === null
+              ? noData
+              : (waitReasons[data.current.wait_reason] ??
+                data.current.wait_reason)}
+          </Datum>
+        )}
+      </dl>
+      <div className="core-panel tw:min-w-0 tw:p-3">
+        <h4 className="tw:mb-2 tw:text-sm tw:font-semibold">Actual grant</h4>
+        {attempt && (
+          <p className="core-muted tw:mt-0 tw:text-sm">
+            {data.current?.state ?? "Latest completed"}: job {attempt.job_id}
+            {data.current?.state !== "scheduled" &&
+              `, attempt ${attempt.attempt}`}
           </p>
-          <div className="tw:flex tw:flex-wrap tw:gap-3">
-            <div className="core-panel tw:min-w-0 tw:flex-[1_1_15rem] tw:p-3">
-              <h4 className="tw:mb-2 tw:text-sm tw:font-semibold">Granted</h4>
-              <GrantValues grant={attempt.grant} />
-            </div>
-            {attempt.shadow_grant && (
-              <div className="core-panel tw:min-w-0 tw:flex-[1_1_15rem] tw:border-dashed! tw:p-3">
-                <h4 className="tw:mb-2 tw:text-sm tw:font-semibold">
-                  Recommended (not applied)
-                </h4>
-                <GrantValues grant={attempt.shadow_grant} />
-              </div>
-            )}
-          </div>
-          <Reasons reasons={attempt.reasons} />
-        </>
-      ) : (
-        <p className="core-muted tw:m-0">No recommendation yet</p>
-      )}
+        )}
+        <GrantValues grant={attempt?.grant ?? null} />
+      </div>
     </section>
   );
 }
@@ -162,7 +151,7 @@ function ResetProfile({
           <AlertDialogHeader>
             <AlertDialogTitle>Reset resource profile?</AlertDialogTitle>
             <AlertDialogDescription>
-              This clears the learned profile for {target.package} on{" "}
+              This clears the resource high-water marks for {target.package} on{" "}
               {target.repository} / {target.arch}. Build history is kept.
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -199,7 +188,7 @@ function ResetProfile({
   );
 }
 
-function LearnedProfile({
+function HighWaterMarks({
   profile,
   target,
   adminLogin,
@@ -211,33 +200,21 @@ function LearnedProfile({
   return (
     <section className="tw:grid tw:min-w-0 tw:gap-2">
       <header className="core-header">
-        <h3>Learned profile</h3>
+        <h3>Package high-water marks</h3>
         {adminLogin && (
           <div className="core-toolbar">
             <ResetProfile target={target} login={adminLogin} />
           </div>
         )}
       </header>
-      {profile ? (
-        <dl className="core-panel tw:m-0 tw:flex tw:flex-wrap tw:gap-x-6 tw:gap-y-3 tw:p-3 tw:text-sm">
-          <Datum label="Samples">{formatNumber(profile.sample_count)}</Datum>
-          <Datum label="Model version">
-            {formatNumber(profile.model_version)}
-          </Datum>
-          <Datum label="Confidence">{formatPercent(profile.confidence)}</Datum>
-          <Datum label="Base memory">{formatBytes(profile.mem_base)}</Datum>
-          <Datum label="Memory per job">
-            {formatBytes(profile.mem_per_job)}
-          </Datum>
-          <Datum label="Memory floor">{formatBytes(profile.mem_floor)}</Datum>
-          <Datum label="Estimated disk need">
-            {formatBytes(profile.disk_bound)}
-          </Datum>
-          <Datum label="Race cap (-j)">{formatNumber(profile.race_cap)}</Datum>
-        </dl>
-      ) : (
-        <p className="core-muted tw:m-0">No profile learned yet</p>
-      )}
+      <dl className="core-panel tw:m-0 tw:flex tw:flex-wrap tw:gap-x-6 tw:gap-y-3 tw:p-3 tw:text-sm">
+        <Datum label="Memory high-water mark">
+          {formatBytes(profile?.memory_peak)}
+        </Datum>
+        <Datum label="Disk high-water mark">
+          {formatBytes(profile?.disk_peak)}
+        </Datum>
+      </dl>
     </section>
   );
 }
@@ -259,7 +236,16 @@ function AttemptDetails({
       </summary>
       <div className="tw:mt-2 tw:grid tw:w-60 tw:max-w-full tw:gap-3 tw:wrap-anywhere">
         <dl className="tw:m-0 tw:grid tw:grid-cols-2 tw:gap-2">
-          <Datum label="Failure class">{build.failure_class ?? noData}</Datum>
+          <Datum label="Failure reason">
+            {build.failure_class
+              ? (failureReasons[build.failure_class] ?? build.failure_class)
+              : noData}
+          </Datum>
+          {build.resolution_reason !== null && (
+            <Datum label="Retry or stop reason">
+              {build.resolution_reason}
+            </Datum>
+          )}
           <Datum label="CPU time">{formatDuration(build.main_cpu_ms)}</Datum>
           <Datum label="Setup duration">{formatDuration(build.setup_ms)}</Datum>
           <Datum label="Main duration">
@@ -275,52 +261,12 @@ function AttemptDetails({
             )}
           </Datum>
           <Datum label="OOM kills">{formatNumber(build.oom_kills)}</Datum>
-          <Datum label="Observation quality">
-            {formatNumber(build.quality)}
-          </Datum>
           {isAdmin && build.worker_id !== undefined && (
             <Datum label="Worker ID">{build.worker_id ?? noData}</Datum>
           )}
         </dl>
-        {build.shadow_grant && (
-          <div className="core-panel tw:border-dashed! tw:p-2">
-            <p className="tw:mb-2 tw:font-medium">Recommended (not applied)</p>
-            <GrantValues grant={build.shadow_grant} />
-          </div>
-        )}
-        {build.reasons !== null && <Reasons reasons={build.reasons} />}
-        {build.evidence !== undefined && (
-          <DatumBlock label="Evidence" value={build.evidence} />
-        )}
-        {isAdmin && build.inputs !== undefined && (
-          <DatumBlock
-            label="Dispatcher inputs"
-            value={
-              build.inputs === null
-                ? null
-                : JSON.stringify(build.inputs, null, 2)
-            }
-          />
-        )}
       </div>
     </details>
-  );
-}
-
-function DatumBlock({
-  label,
-  value,
-}: {
-  label: string;
-  value: string | null | undefined;
-}) {
-  return (
-    <div>
-      <p className="tw:mb-1 tw:font-medium">{label}</p>
-      <pre className="tw:m-0 tw:whitespace-pre-wrap tw:wrap-anywhere">
-        {value ?? noData}
-      </pre>
-    </div>
   );
 }
 
@@ -408,14 +354,7 @@ function BuildHistory({
                             {finished.format(date)}
                           </time>
                         </td>
-                        <td>
-                          {build.outcome}
-                          {isResourceRetry(jobs.get(job)!, build.attempt) && (
-                            <small className="tw:block tw:font-semibold">
-                              Resource retry
-                            </small>
-                          )}
-                        </td>
+                        <td>{build.outcome}</td>
                         <td>{formatNumber(grant?.jobs)}</td>
                         <td>{formatDuration(build.main_wall_ms)}</td>
                         <UsedAndGranted
@@ -513,8 +452,8 @@ function TargetResources({
   const data = resources.data;
   return (
     <>
-      <Recommendation data={data} />
-      <LearnedProfile
+      <DispatchSummary data={data} />
+      <HighWaterMarks
         profile={data.profile}
         target={target}
         adminLogin={isAdmin ? login : null}
@@ -522,11 +461,6 @@ function TargetResources({
       <BuildHistory
         builds={data.builds}
         isAdmin={isAdmin}
-        historyId={historyId}
-      />
-      <ParallelismChart
-        builds={data.builds}
-        profile={data.profile}
         historyId={historyId}
       />
     </>

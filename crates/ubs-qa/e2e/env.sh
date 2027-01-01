@@ -138,28 +138,12 @@ deploy() {
     done <<<"$nodes"
     kind_kvm_nodes "$engine" "${worker_nodes[@]}"
     local -a p2_args=()
-    local -a sizing_args=()
     local -a worker_args=(
         --set-string "worker.config.worker.pool=${UBS_E2E_KVM_POOL:-qa-kvm}"
         --set "worker.config.worker.slots=${UBS_E2E_KVM_SLOTS:-1}"
     )
     local -a local_images=(ubs-admin:smoke ubs-backend:smoke ubs-api:smoke ubs-publisher:smoke)
     local p2_url registry='' image
-    if [[ ${UBS_E2E_SIZING:-0} == 1 ]]; then
-        [[ -z ${UBS_E2E_P2_RUNNER_VALUES:-} ]] || return 1
-        sizing_args=(-f "$here/values-sizing.yaml")
-        worker_args=(
-            --set-string worker.config.worker.pool=qa-sizing
-            --set worker.config.worker.slots=1 --set worker.config.worker.jobs=1
-            --set worker.config.capacity.cpu_millis=2000
-            --set-string worker.config.capacity.memory=2GiB
-            --set-string worker.config.capacity.disk=9GiB
-            --set-string worker.config.build.vm.memory=768MiB
-            --set-string worker.config.build.vm.disk=640MiB
-            --set-string worker.config.build.logsizelimit=16MiB
-            --set-string worker.config.cache.size=256MiB
-        )
-    fi
     if [[ -n ${UBS_E2E_P2_RUNNER_VALUES:-} ]]; then
         # This overlay is supplied by the owner of the verified sandbox. Stock
         # kind cannot attest to a dedicated, isolated source-service runtime.
@@ -192,7 +176,7 @@ deploy() {
     "$kind_script" load-image "${local_images[@]}" ubs-worker:smoke
     "$kind_script" deploy -f "$repo/deploy/kind/values-storage.yaml" \
         -f "$repo/deploy/kind/values-build.yaml" -f "$here/values-e2e.yaml" \
-        "${p2_args[@]}" "${sizing_args[@]}" \
+        "${p2_args[@]}" \
         --set-string "global.image.registry=$registry" \
         --set-string migrations.image.tag=smoke --set-string api.image.tag=smoke \
         --set-string dispatcher.image.tag=smoke --set-string scheduler.image.tag=smoke \
@@ -211,33 +195,6 @@ deploy() {
     kubectl -n ubs rollout status statefulset --timeout=300s
     kubectl -n ubs rollout status deployment --timeout=300s
     kubectl -n ubs-workers rollout status daemonset/ubs-worker --timeout=300s
-}
-
-sizing() {
-    local api=$1 action=$2 value=${3:-} kind_domain
-    if [[ ${UBS_E2E_SIZING:-0} != 1 || ! -s $state/kubeconfig || ! -s $state/domain ]] ||
-        ! owned_cluster; then
-        printf '%s\n' 'Not an e2e-owned sizing cluster.' >&2
-        return 1
-    fi
-    kind_domain=$(<"$state/domain")
-    [[ $api == "https://api.$kind_domain:8443" ]] || return 1
-    export KUBECONFIG=$state/kubeconfig
-    case $action in
-        mode)
-            case $value in off|shadow|enforce) ;; *) return 2 ;; esac
-            helm -n ubs upgrade ubs "$repo/deploy/helm/ubs" --reuse-values \
-                --set-string "dispatcher.config.dispatcher.sizing.pools.qa-sizing.mode=$value"
-            kubectl -n ubs rollout status deployment/ubs-dispatcher --timeout=300s
-            ;;
-        old-worker) bash "$here/sizing-protocol.sh" switch old-worker ;;
-        restore-worker) bash "$here/sizing-protocol.sh" restore old-worker ;;
-        refresh-scheduler)
-            kubectl -n ubs rollout restart deployment -l app.kubernetes.io/component=scheduler
-            kubectl -n ubs rollout status deployment -l app.kubernetes.io/component=scheduler --timeout=300s
-            ;;
-        *) return 2 ;;
-    esac
 }
 
 collect() {
@@ -266,8 +223,6 @@ collect() {
 
 case ${1:-} in
     admin-login|writer-login|reader-login) kind_login "$2" "$1" ;;
-    sizing) shift; sizing "$@" ;;
-    sizing-protocol-switch) sizing "$2" old-worker ;;
     tools|images|up|deploy) "$1" ;;
     p2-source-url) p2_source_url ;;
     collect) shift; collect "$@" ;;

@@ -49,8 +49,8 @@ errors still in the buffer, even with highlighting off. Turn **Follow**
 back on to return to live output.
 
 Select **Binaries** beside a package build target to see its files or
-**Resources** to compare its granted resources, observed usage, and any
-shadow recommendation. The Resources tab also shows build attempts and the
+**Resources** to compare its actual grants and observed usage. The Resources
+tab also shows build attempts and the
 package's resource limits, with editing available to maintainers and site
 administrators. For a build flavor such as `app:debug`, use that row in the
 project **Monitor**. Its binaries, logs, and resource history belong to the
@@ -129,9 +129,12 @@ open its **Overview** and confirm the name. Resolve any blocking references
 before trying again.
 
 Administrators can open **Site Admin** to change **Site Configuration**,
-refresh **Worker Monitor**, or check worker pool utilization and shadow
-rollout thresholds in **Resource Sizing**. The dashboard shows observations,
-not the current configuration, and does not switch pools to enforce mode.
+refresh **Worker Monitor**, or check live capacity and in-flight charges in
+**Worker Pools**.
+On a package’s **Resources** tab, select a build target to see actual grants,
+memory and disk high-water marks, resource retries, and recorded wait and
+failure reasons. Missing observations are shown as **No data**, not zero.
+The **Resource limits** section shows the effective policy alongside overrides.
 Account registration and password changes are managed by the identity provider.
 
 Under **Site Admin → Source Access**, administrators manage trust domains,

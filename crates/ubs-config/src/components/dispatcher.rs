@@ -1,15 +1,13 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     net::SocketAddr,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroU64},
     path::PathBuf,
     time,
 };
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
-use serde_json::{Map, Value};
-use ubs_model::types::SizingMode;
 
 use super::PesignPolicy;
 use crate::{
@@ -73,7 +71,7 @@ pub struct DispatcherSettings {
     /// Lifetime of a job lease, at least twice the heartbeat TTL.
     #[serde(default = "lease_duration")]
     pub lease_duration: Duration,
-    /// Rollout, parameters, and telemetry retention settings for resource sizing.
+    /// Pool defaults and telemetry retention for resource sizing.
     #[serde(default)]
     pub sizing: SizingSettings,
     /// Concurrent Yocto jobs per trust domain.
@@ -195,22 +193,9 @@ pub struct SizingSettings {
     #[serde(default = "telemetry_retention_days")]
     #[schemars(extend("maximum" = i32::MAX))]
     pub telemetry_retention_days: NonZeroU32,
-    /// Per-pool rollout settings. Unlisted pools remain off.
+    /// Overrides by exact worker pool name; unlisted pools use the defaults.
     #[serde(default)]
     pub pools: BTreeMap<String, PoolSizingConfig>,
-    /// Raw sizing parameters passed through for dispatcher validation.
-    #[serde(default)]
-    pub params: Map<String, Value>,
-}
-
-impl SizingSettings {
-    /// Returns the rollout mode for the exact worker pool name.
-    #[must_use]
-    pub fn mode_for_pool(&self, pool: &str) -> SizingMode {
-        self.pools
-            .get(pool)
-            .map_or(SizingMode::Off, |config| config.mode)
-    }
 }
 
 impl Default for SizingSettings {
@@ -218,7 +203,6 @@ impl Default for SizingSettings {
         Self {
             telemetry_retention_days: telemetry_retention_days(),
             pools: BTreeMap::new(),
-            params: Map::new(),
         }
     }
 }
@@ -232,15 +216,6 @@ impl Validate for SizingSettings {
             );
         }
         for (pool, config) in &self.pools {
-            let mut seen = HashSet::new();
-            for (index, dimension) in config.enforce.iter().enumerate() {
-                if !seen.insert(dimension) {
-                    issues.add(
-                        format!("dispatcher.sizing.pools.{pool}.enforce[{index}]"),
-                        "must be unique",
-                    );
-                }
-            }
             if let Some(shape) = config.fixed_package_resources {
                 shape.validate_for_pool(pool, issues);
             }
@@ -248,35 +223,46 @@ impl Validate for SizingSettings {
     }
 }
 
-/// Resource sizing rollout for one worker pool.
+/// Resource sizing defaults for one worker pool.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct PoolSizingConfig {
-    /// Whether sizing is off, recorded in shadow, or enforced.
-    #[schemars(with = "String", extend("enum" = [
-        SizingMode::Off.as_str(), SizingMode::Shadow.as_str(), SizingMode::Enforce.as_str()
-    ]))]
-    pub mode: SizingMode,
-    /// Dimensions to apply when the pool is in enforce mode.
-    #[serde(default)]
-    #[schemars(extend("uniqueItems" = true))]
-    pub enforce: Vec<SizingDimension>,
+    /// Memory allocation in bytes when no measured peak is known.
+    #[serde(default = "default_memory_bytes")]
+    pub default_memory_bytes: NonZeroU64,
+    /// Disk allocation in bytes when no measured peak is known.
+    #[serde(default = "default_disk_bytes")]
+    pub default_disk_bytes: NonZeroU64,
+    /// Maximum build parallelism (`-j`).
+    #[serde(default = "default_max_jobs")]
+    pub max_jobs: NonZeroU32,
     /// CPU and memory for Package Jobs in the Kubernetes pool.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fixed_package_resources: Option<FixedPackageResources>,
 }
 
-/// A grant dimension that can be rolled out independently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SizingDimension {
-    /// Memory budget.
-    Memory,
-    /// Disk budget.
-    Disk,
-    /// Build parallelism (`-j`).
-    Jobs,
+impl Default for PoolSizingConfig {
+    fn default() -> Self {
+        Self {
+            default_memory_bytes: default_memory_bytes(),
+            default_disk_bytes: default_disk_bytes(),
+            max_jobs: default_max_jobs(),
+            fixed_package_resources: None,
+        }
+    }
+}
+
+const fn default_memory_bytes() -> NonZeroU64 {
+    NonZeroU64::new(8 << 30).expect("default memory must be positive")
+}
+
+const fn default_disk_bytes() -> NonZeroU64 {
+    NonZeroU64::new(20 << 30).expect("default disk must be positive")
+}
+
+const fn default_max_jobs() -> NonZeroU32 {
+    NonZeroU32::new(4).expect("default jobs must be positive")
 }
 
 const fn telemetry_retention_days() -> NonZeroU32 {

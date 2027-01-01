@@ -14,7 +14,6 @@ mod pending;
 mod pod_worker;
 mod publish;
 mod report;
-mod sizing;
 mod steps;
 mod trust;
 mod working_copy;
@@ -106,6 +105,7 @@ enum Scenario {
     Arch,
     Debian,
     Alpine,
+    /// Verify real RPM and Debian grants and resource failure handling on disposable Pods.
     Sizing,
     PodWorker,
     /// Run the Pod lifecycle without claiming independent isolation acceptance.
@@ -125,6 +125,7 @@ impl Scenario {
             Self::Arch
                 | Self::Debian
                 | Self::Alpine
+                | Self::Sizing
                 | Self::PodWorker
                 | Self::PodWorkerLifecycle
                 | Self::PodWorkerVm
@@ -293,7 +294,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
                 config.isolation() == "vm",
                 "{scenario:?} requires Pod isolation vm"
             ),
-            Scenario::PodWorker | Scenario::PodWorkerLifecycle => ensure!(
+            Scenario::Sizing | Scenario::PodWorker | Scenario::PodWorkerLifecycle => ensure!(
                 config.isolation() == "any",
                 "{scenario:?} requires Pod isolation any"
             ),

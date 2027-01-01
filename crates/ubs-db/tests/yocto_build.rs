@@ -1,9 +1,6 @@
 #![cfg(feature = "testing")]
 
-use std::{
-    num::{NonZeroU16, NonZeroU32},
-    time::Duration,
-};
+use std::{num::NonZeroU16, time::Duration};
 
 use serde_json::json;
 use sqlx::postgres::PgListener;
@@ -2196,20 +2193,17 @@ async fn resource_retry_archives_telemetry_without_finishing_or_importing_output
         CommitStatus::AlreadyCommitted
     );
     assert_eq!(receive_hint(&mut listener).await, "job:x86_64");
-    let row: (String, i32, bool, bool, serde_json::Value, i32) = sqlx::query_as(
-        "SELECT state, resource_retries, weak_retry_used, race_retry_used, resource_floor, retry_jobs_cap
+    let row: (String, i32, serde_json::Value) = sqlx::query_as(
+        "SELECT state, resource_retries, resource_floor
          FROM build_jobs WHERE id = $1 AND lease_id IS NULL",
     )
     .bind(lease.job.id.get())
     .fetch_one(f.pool())
     .await
     .expect("read the requeue's effective retry bounds");
-    assert_eq!(
-        row,
-        ("scheduled".into(), 1, true, false, json!(RETRY_FLOOR), 3)
-    );
+    assert_eq!(row, ("scheduled".into(), 1, json!(RETRY_FLOOR)));
     let telemetry: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT oom_kills, decision->'reasons'->>0 FROM build_resource_telemetry
+        "SELECT oom_kills, resolution_reason FROM build_resource_telemetry
          WHERE job_id = $1 AND attempt = 1",
     )
     .bind(lease.job.id.get())
@@ -2794,11 +2788,8 @@ fn resource_retry() -> FailureResolution {
     FailureResolution::Retry {
         state: RetryState {
             resource_retries: 1,
-            weak_used: true,
-            race_used: false,
         },
         floor: RETRY_FLOOR,
-        jobs_cap: NonZeroU32::new(3).expect("valid jobs cap"),
         reason: "increase\0 memory".into(),
     }
 }

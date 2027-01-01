@@ -22,7 +22,7 @@ use tokio::{
 use ubs_proto::worker::v1::{CancelMode, JobOutcome, ResourceTelemetry};
 
 use super::{Run, RunResult};
-use crate::{cgroup::JobCgroup, slot::DrainCause, yocto::workspace};
+use crate::{slot::DrainCause, yocto::workspace};
 
 const DISK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -157,19 +157,10 @@ fn sample_result(
     Ok((bytes > disk_limit).then_some(End::DiskLimit))
 }
 
-pub(super) fn control_stat(group: &JobCgroup, file: &str, field: &str) -> Option<u64> {
-    fs::read_to_string(group.path().join(file))
-        .ok()?
-        .lines()
-        .find_map(|line| {
-            let (key, value) = line.split_once(' ')?;
-            (key == field).then_some(value)?.parse().ok()
-        })
-}
-
 pub(super) enum End {
     Guest(u8, Vec<u8>),
     InvalidGuestResult,
+    HostFailure(anyhow::Error),
     Cancelled(CancelMode),
     Timeout,
     DiskLimit,
@@ -186,6 +177,11 @@ pub(super) fn finish(end: End, mut telemetry: ResourceTelemetry) -> RunResult {
         | End::Timeout
         | End::InvalidGuestResult
         | End::UnaccountableWorkspace => (JobOutcome::Failed, Vec::new(), None),
+        End::HostFailure(error) => (
+            JobOutcome::Badhost,
+            Vec::new(),
+            Some(DrainCause::with_error("yocto_execution", error)),
+        ),
         End::Cancelled(mode) => (
             JobOutcome::Badhost,
             Vec::new(),
@@ -198,14 +194,11 @@ pub(super) fn finish(end: End, mut telemetry: ResourceTelemetry) -> RunResult {
             telemetry.disk_evictions = Some(1);
             (JobOutcome::Failed, Vec::new(), None)
         }
-        End::HostReserve => {
-            telemetry.disk_evictions = Some(1);
-            (
-                JobOutcome::Badhost,
-                Vec::new(),
-                Some(DrainCause::new("yocto_host_reserve")),
-            )
-        }
+        End::HostReserve => (
+            JobOutcome::Badhost,
+            Vec::new(),
+            Some(DrainCause::new("yocto_host_reserve")),
+        ),
     };
     RunResult {
         outcome,

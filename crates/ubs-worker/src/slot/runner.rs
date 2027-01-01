@@ -485,6 +485,14 @@ impl Job {
                 .await);
         };
         drop(bytes);
+        let Some(grant) = self.grant else {
+            return Ok(self
+                .failed(
+                    JobOutcome::Badhost,
+                    "missing admitted Package resource grant",
+                )
+                .await);
+        };
         let execution = if input.is_some() {
             Execution::RootlessPodman
         } else {
@@ -561,7 +569,7 @@ impl Job {
                     info,
                     inputs,
                     identity,
-                    grant: self.grant,
+                    grant,
                     slot: self.slot,
                 },
                 clock,
@@ -578,7 +586,7 @@ impl Job {
                 mode,
                 inputs,
                 identity,
-                grant: self.grant,
+                grant,
                 slot: self.slot,
             },
             clock,

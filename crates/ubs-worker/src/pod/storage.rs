@@ -25,7 +25,7 @@ use ubs_storage_client::worker::{ConflictKind, DataPlaneError, TrustedOrigins, W
 
 use super::{
     PHASE_BADHOST_EXIT_CODE, PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE,
-    frames::{MAX_FRAME_BYTES, Manifest, validate_names, validate_telemetry},
+    frames::{MAX_FRAME_BYTES, Manifest, validate_names},
     local_arch, native, parse_buildinfo,
     payload::{INPUT, OUTPUT, Payload, bounded},
 };
@@ -397,7 +397,6 @@ impl Handoff {
             self.names.iter().map(String::as_str),
             self.names.len(),
         )?;
-        validate_telemetry(self.telemetry.as_ref())?;
         Ok(outcome)
     }
 }

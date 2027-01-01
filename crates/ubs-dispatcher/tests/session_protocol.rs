@@ -6,7 +6,9 @@ use common::{DEADLINE, Fixture, assign, assigned, heartbeat, reply};
 use tokio::time::timeout;
 use ubs_db::build::jobs::BuildJobState;
 use ubs_db::testing::expire_build_job_lease;
-use ubs_dispatcher::testing::{FakeWorker, OTHER_WORKER_BEARER, WORKER_BEARER, hello, lane_hooks};
+use ubs_dispatcher::testing::{
+    FakeWorker, OTHER_WORKER_BEARER, WORKER_BEARER, free_resources, hello,
+};
 use ubs_model::types::{ExecutionClass, ExecutionProvider, OfferedWorkload, PackageFormat};
 use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::execution::Selection;
@@ -36,7 +38,7 @@ async fn ready(worker: &FakeWorker, free_slots: u32) {
     worker
         .send(Request::Ready(Ready {
             free_slots,
-            free: None,
+            free: Some(free_resources(free_slots)),
         }))
         .await
         .expect("send Ready");
@@ -113,25 +115,29 @@ async fn a_shared_worker_credential_can_register_distinct_ids_and_pools() -> any
 }
 
 #[tokio::test]
-async fn sizing_off_dispatches_with_slots_even_if_free_vector_is_empty() {
+async fn a_free_slot_without_resource_credit_cannot_claim() {
     let fixture = Fixture::start().await;
-    fixture.enqueue("container").await;
+    let id = fixture.enqueue("container").await;
     let replica = fixture.replica(None).await;
     let (mut worker, welcome) = replica.connect(WORKER_BEARER, hello("container", 1)).await;
     assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
 
-    worker
-        .send(Request::Ready(Ready {
-            free_slots: 1,
-            free: Some(ResourceVector {
-                cpu_millis: 1_000,
-                memory_bytes: 0,
-                disk_bytes: 0,
-            }),
-        }))
-        .await
-        .expect("send Ready with a free slot");
-    let job = assigned(&mut worker).await;
+    for free in [None, Some(ResourceVector::default())] {
+        worker
+            .send(Request::Ready(Ready {
+                free_slots: 1,
+                free,
+            }))
+            .await
+            .expect("send Ready with a free slot");
+        assert!(
+            timeout(std::time::Duration::from_millis(50), worker.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.location(id).await.job.attempt.get(), 0);
+    }
+    let job = assign(&mut worker).await;
     assert_eq!(job.job_name, "container");
     assert!(
         job.grant
@@ -154,24 +160,19 @@ async fn sizing_off_dispatches_with_slots_even_if_free_vector_is_empty() {
 }
 
 #[tokio::test]
-async fn insufficient_resources_blocks_in_flight_claims_until_next_ready() {
+async fn insufficient_resources_waits_for_fresh_credit_before_reclaiming() {
     let fixture = Fixture::start().await;
     fixture.enqueue("running").await;
     let id = fixture.enqueue("rejected").await;
-    fixture.enqueue("fallback").await;
+    let fallback = fixture.enqueue("fallback").await;
     let replica = fixture.replica(None).await;
     let mut worker = replica.worker("concurrent", 3).await;
     ready(&worker, 2).await;
     let running = assigned(&mut worker).await;
+    start(&worker, &running).await;
+    ready(&worker, 2).await;
     let original = assigned(&mut worker).await;
     assert_eq!(original.job_name, "rejected");
-    start(&worker, &running).await;
-
-    let mut scan = lane_hooks(&replica.gateway).hold_next_batch();
-    ready(&worker, 3).await;
-    timeout(DEADLINE, scan.entered())
-        .await
-        .expect("claim request enters lane before rejection");
 
     for _ in 0..2 {
         reject(
@@ -184,10 +185,8 @@ async fn insufficient_resources_blocks_in_flight_claims_until_next_ready() {
     let released = fixture.location(id).await;
     assert_eq!(released.state, BuildJobState::Scheduled);
     assert_eq!(released.job.attempt.get(), original.attempt);
+    assert_eq!(fixture.location(fallback).await.job.attempt.get(), 0);
 
-    scan.release();
-    let fallback = assigned(&mut worker).await;
-    assert_eq!(fallback.job_name, "fallback");
     ready(&worker, 2).await;
     let retried = assigned(&mut worker).await;
     assert_eq!(retried.job_id, original.job_id);
@@ -248,13 +247,6 @@ async fn wrong_expired_and_started_leases_are_not_released() {
     let mut worker = replica.worker("fenced", 2).await;
     ready(&worker, 2).await;
     let running = assigned(&mut worker).await;
-    let expired = assigned(&mut worker).await;
-    assert_eq!(expired.job_name, "expired");
-    assert!(
-        expire_build_job_lease(fixture.db().pool(), expired_id)
-            .await
-            .expect("backdate the active lease")
-    );
 
     let report = || rejection(&running, RejectReason::InvalidGrant);
     for wrong in [
@@ -274,6 +266,14 @@ async fn wrong_expired_and_started_leases_are_not_released() {
         reject(&worker, wrong).await;
     }
     start(&worker, &running).await;
+    ready(&worker, 1).await;
+    let expired = assigned(&mut worker).await;
+    assert_eq!(expired.job_name, "expired");
+    assert!(
+        expire_build_job_lease(fixture.db().pool(), expired_id)
+            .await
+            .expect("backdate the active lease")
+    );
     reject(&worker, report()).await;
     reject(&worker, rejection(&expired, RejectReason::InvalidGrant)).await;
     renew(&fixture, &mut worker, &running).await;

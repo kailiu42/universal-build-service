@@ -146,7 +146,7 @@ for role in "${roles[@]}"; do images+=("ubs-$role:$control_tag"); done
     >"$UBS_DRAIN_REPORT/images.txt"
 
 # Do not inherit any alternate/multi-node QA topology.
-unset UBS_E2E_P2_KIND_CONFIG UBS_E2E_SIZING_KIND_CONFIG
+unset UBS_E2E_P2_KIND_CONFIG
 if UBS_E2E_EXPECT_KVM=$expect_kvm "${env_script[@]}" up 2>&1 | tee "$UBS_DRAIN_REPORT/startup.log"; then
     cluster_started=1
 else
@@ -186,6 +186,9 @@ fi
     --set-string "srcstore.shards[0].externalOrigin=https://storage.$domain:8443" \
     --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443" \
     --set dispatcher.replicas=2 \
+    --set dispatcher.config.dispatcher.sizing.pools.qa-drain-protocol.fixed_package_resources.cpu_request_millis=1000 \
+    --set dispatcher.config.dispatcher.sizing.pools.qa-drain-protocol.fixed_package_resources.cpu_limit_millis=1000 \
+    --set dispatcher.config.dispatcher.sizing.pools.qa-drain-protocol.fixed_package_resources.memory_bytes=8589934592 \
     --set-string dispatcher.config.dispatcher.max_connection_age=10m \
     --set-string dispatcher.config.dispatcher.heartbeat_ttl=9s \
     --set-string "dispatcher.config.dispatcher.lease_duration=${UBS_DRAIN_LEASE_SECONDS}s"

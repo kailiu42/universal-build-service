@@ -1,11 +1,5 @@
 use ubs_model::types::ResourceVector;
 
-/// Subtracts dispatched but unacknowledged assignments from the reported free slots.
-#[must_use]
-pub const fn credit(ready: u32, pending: u32) -> u32 {
-    ready.saturating_sub(pending)
-}
-
 /// Debits a dispatched grant without trusting an acknowledgement to replace Ready.
 pub(crate) const fn resource_credit(free: ResourceVector, grant: ResourceVector) -> ResourceVector {
     ResourceVector {

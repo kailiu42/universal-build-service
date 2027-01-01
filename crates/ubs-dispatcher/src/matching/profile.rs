@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::ops::Deref;
+use std::sync::Mutex;
 
 use ubs_config::components::{FixedPackageResources, SizingSettings};
 use ubs_db::build::workers::{WorkerHardware, WorkerHello, WorkerLinux};
@@ -17,6 +18,7 @@ pub(crate) struct SessionProfile {
     pub(crate) worker: WorkerHello,
     pub(crate) execution: ExecutionCapabilities,
     pub(crate) fixed_package_resources: Option<FixedPackageResources>,
+    free: Mutex<ResourceVector>,
 }
 
 impl SessionProfile {
@@ -37,7 +39,17 @@ impl SessionProfile {
             worker,
             execution,
             fixed_package_resources,
+            free: Mutex::default(),
         }
+    }
+
+    pub(crate) fn free(&self) -> ResourceVector {
+        *self.free.lock().expect("worker capacity snapshot poisoned")
+    }
+
+    pub(crate) fn set_free(&self, free: ResourceVector) -> bool {
+        let mut current = self.free.lock().expect("worker capacity snapshot poisoned");
+        std::mem::replace(&mut *current, free) != free
     }
 
     pub(crate) fn effective_capacity(&self) -> Option<ResourceVector> {

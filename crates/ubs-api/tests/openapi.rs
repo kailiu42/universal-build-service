@@ -273,14 +273,10 @@ fn configuration_documents_scheduler_architectures_as_read_only() {
 #[test]
 fn resource_pool_reads_document_session_authentication() {
     let api = contract();
-    for (path, operation_id) in [
-        ("/ui-api/v1/resource-pools", "getResourcePools"),
-        ("/ui-api/v1/resource-statistics", "getResourceStatistics"),
-    ] {
-        let operation = &api["paths"][path]["get"];
-        assert_eq!(operation["operationId"], operation_id);
-        assert_eq!(operation["security"], json!([{"sessionCookie": []}]));
-    }
+    let operation = &api["paths"]["/ui-api/v1/resource-pools"]["get"];
+    assert_eq!(operation["operationId"], "getResourcePools");
+    assert_eq!(operation["security"], json!([{"sessionCookie": []}]));
+    assert!(api["paths"].get("/ui-api/v1/resource-statistics").is_none());
 }
 
 #[test]

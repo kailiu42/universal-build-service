@@ -20,7 +20,7 @@ pub(super) async fn generation(
 
 /// Locks the worker against registration, disable, or clear for final assignment.
 ///
-/// Acquire this after the job row locks, in the same order as reservations.
+/// Acquire this after the job row locks.
 pub(super) async fn lock_generation(
     conn: &mut PgConnection,
     worker: &str,

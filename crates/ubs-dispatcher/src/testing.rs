@@ -27,7 +27,7 @@ use ubs_db::build::jobs::{
     BuildJobRepository, CommitStatus, JobAttempt, JobLease, NewBuildJob, PgBuildJobs, ResultFile,
     YoctoCommit,
 };
-use ubs_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target, policies, resolve_target};
+use ubs_db::build::{BuildError, SchedulerEpoch, Target, policies, resolve_target};
 use ubs_db::leader::{LeaderElector, Leadership};
 use ubs_db::pool::Db;
 use ubs_db::redis::Redis;
@@ -305,17 +305,6 @@ pub async fn gateway(
     Gateway::new(settings, db, redis, dependencies, shutdown).await
 }
 
-/// Runs one leader reservation pass without waiting for its timer.
-///
-/// # Errors
-/// Returns a repository error or a fenced leadership token.
-pub async fn maintain_reservations(
-    gateway: &Gateway,
-    fence: &ReaperEpoch,
-) -> Result<(), BuildError> {
-    crate::reservations::maintain(gateway, fence, Duration::from_secs(15)).await
-}
-
 /// Drops cancel notifications on a fixture without changing the database or heartbeat path.
 pub fn suppress_cancel_hints(gateway: &Gateway) {
     gateway.0.claims.suppress_cancel_hints();
@@ -476,6 +465,11 @@ impl LaneHold {
 pub fn settings() -> DispatcherSettings {
     serde_json::from_value(serde_json::json!({
         "listen": "127.0.0.1:0",
+        "sizing": {"pools": {"fixture": {"fixed_package_resources": {
+            "cpu_request_millis": 1000,
+            "cpu_limit_millis": 1000,
+            "memory_bytes": 8_u64 << 30
+        }}}},
         "capability": {
             "signing_kid": "fixture",
             "signing_key": "injected by testing::gateway",
@@ -483,6 +477,15 @@ pub fn settings() -> DispatcherSettings {
         }
     }))
     .expect("valid dispatcher fixture settings")
+}
+
+/// Resource budget for an idle fixture worker with the requested number of slots.
+pub fn free_resources(slots: u32) -> ResourceVector {
+    ResourceVector {
+        cpu_millis: u64::from(slots) * 4_000,
+        memory_bytes: 64 << 30,
+        disk_bytes: 128 << 30,
+    }
 }
 
 /// Returns a revision-4 x86_64 RPM container worker with the requested slot count.
@@ -499,11 +502,7 @@ pub fn hello(worker: &str, slots: u32) -> Hello {
             disk: 128 << 30,
             ..Hardware::default()
         }),
-        capacity: Some(ResourceVector {
-            cpu_millis: u64::from(slots) * 1_000,
-            memory_bytes: 64 << 30,
-            disk_bytes: 128 << 30,
-        }),
+        capacity: Some(free_resources(slots)),
         sandbox: "kube".into(),
         worker_version: "1.0".into(),
         protocol_revision: WORKER_PROTOCOL_REVISION,

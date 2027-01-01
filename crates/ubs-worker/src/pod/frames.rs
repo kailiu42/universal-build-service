@@ -4,7 +4,6 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, display::Base64Display, engine::general_purpose::STANDARD};
 use prost::Message;
 use ubs_proto::{
-    MAX_EVIDENCE_BYTES,
     dataplane::validate_result_name,
     worker::v1::{JobOutcome, ResourceTelemetry, ResultFile},
 };
@@ -66,7 +65,7 @@ impl BuildLog {
 pub struct BuildSample {
     /// Zero-based sequence number; repeated Kubernetes log reads may replay it.
     pub offset: u64,
-    /// Cumulative resource measurements and bounded diagnostic evidence.
+    /// Cumulative workload resource measurements.
     pub telemetry: ResourceTelemetry,
 }
 
@@ -84,7 +83,6 @@ impl BuildSample {
         let offset = offset.parse::<u64>().context("invalid sample sequence")?;
         let data = STANDARD.decode(data).context("invalid telemetry frame")?;
         let telemetry = ResourceTelemetry::decode(data.as_slice())?;
-        validate_telemetry(Some(&telemetry))?;
         Ok(Some(Self { offset, telemetry }))
     }
 
@@ -104,7 +102,7 @@ pub struct Manifest {
     pub outcome: JobOutcome,
     /// Files staged to storage, each with its resulting size and digests.
     pub files: Vec<ResultFile>,
-    /// Bounded resource measurements and diagnostic evidence.
+    /// Workload resource measurements.
     pub telemetry: Option<ResourceTelemetry>,
 }
 
@@ -163,7 +161,6 @@ impl Manifest {
             self.files.iter().map(|file| file.name.as_str()),
             self.files.len(),
         )?;
-        validate_telemetry(self.telemetry.as_ref())?;
         for file in &self.files {
             ensure!(
                 digest(&file.sha256, 64) && digest(&file.md5, 32),
@@ -172,16 +169,6 @@ impl Manifest {
         }
         Ok(())
     }
-}
-
-pub(super) fn validate_telemetry(sample: Option<&ResourceTelemetry>) -> Result<()> {
-    ensure!(
-        sample.is_none_or(|sample| {
-            sample.evidence.len() <= MAX_EVIDENCE_BYTES && !sample.evidence.contains('\0')
-        }),
-        "invalid telemetry evidence"
-    );
-    Ok(())
 }
 
 pub(super) fn validate_names<'a>(
@@ -285,8 +272,8 @@ mod tests {
     }
 
     #[test]
-    fn sample_preserves_high_water_and_rejects_invalid_evidence() {
-        let mut telemetry = ResourceTelemetry {
+    fn sample_preserves_high_water() {
+        let telemetry = ResourceTelemetry {
             memory_peak_bytes: Some(96 * 1024 * 1024),
             oom_kills: Some(2),
             main_cpu_ms: Some(1300),
@@ -302,7 +289,5 @@ mod tests {
         let decoded = BuildSample::decode(&frame(&telemetry)).unwrap().unwrap();
         assert_eq!(decoded.offset, 12);
         assert_eq!(decoded.telemetry, telemetry);
-        telemetry.evidence = "invalid\0evidence".into();
-        assert!(BuildSample::decode(&frame(&telemetry)).is_err());
     }
 }

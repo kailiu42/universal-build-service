@@ -28,6 +28,7 @@ use ubs_proto::{
 
 use super::{
     BuildClock, BuildDrain, BuildPlan, BuildResult, log, native_inputs,
+    observations::Observations,
     pesign::{Mode, RECIPE as PESIGN_SPEC, is_passthrough_rpm, repackage_filter},
     result_metadata::{Metadata, ObsStatistics},
 };
@@ -130,7 +131,7 @@ pub(crate) struct Attempt {
     pub(crate) mode: Mode,
     pub(crate) inputs: PreparedInputs,
     pub(crate) identity: wire::ServerIdentity,
-    pub(crate) grant: Option<ResourceGrant>,
+    pub(crate) grant: ResourceGrant,
     pub(crate) slot: u32,
 }
 
@@ -172,9 +173,13 @@ pub(crate) async fn execute(
     };
     let mut result = match joined {
         Ok((mut attempt, build, observed)) => {
+            let resource_failure = observed.resource_failure();
+            let telemetry = observed.guest.into_telemetry();
             let mut result = match build {
                 Ok(report) => {
-                    if let Some(settlement) = rejected_report(&report, &observed) {
+                    if let Some(settlement) =
+                        rejected_report(&report, resource_failure, observed.guest_started)
+                    {
                         let outcome = Outcome::try_from(report.report.outcome);
                         failure(
                             &root,
@@ -185,7 +190,7 @@ pub(crate) async fn execute(
                         )
                         .await
                     } else {
-                        match collect(&mut attempt, report, clock).await {
+                        match collect(&mut attempt, report, clock, telemetry.as_ref()).await {
                             Ok(result) => result,
                             Err(error) => {
                                 let settlement = boot::classify(&error);
@@ -197,21 +202,19 @@ pub(crate) async fn execute(
                 }
                 Err(error) => {
                     let mut settlement = boot::classify(&error);
-                    if observed.oom_kills.is_some() {
-                        settlement.outcome = JobOutcome::Failed;
-                        settlement.stage = None;
-                        settlement.authority = Some("host");
-                    } else if observed.log_failed {
+                    if observed.log_failed {
                         settlement.outcome = JobOutcome::Badhost;
                         settlement.stage = None;
                         settlement.authority = Some("host");
+                    } else if let Some(resource_failure) = resource_failure {
+                        settlement.outcome = JobOutcome::Failed;
+                        settlement.stage = None;
+                        settlement.authority = resource_failure.authority;
                     }
                     failure(&root, identity, Some(&attempt.info), error, settlement).await
                 }
             };
-            if result.boot_failure.is_none() {
-                result.telemetry = observed.publication_telemetry();
-            }
+            result.telemetry = telemetry;
             result
         }
         Err(error) => {
@@ -302,17 +305,22 @@ async fn failure(
     }
 }
 
-fn rejected_report(run: &RunResult, observed: &Observed) -> Option<boot::Settlement> {
+fn rejected_report(
+    run: &RunResult,
+    resource_failure: Option<boot::Settlement>,
+    guest_started: bool,
+) -> Option<boot::Settlement> {
     let outcome = Outcome::try_from(run.report.outcome).ok()?;
-    if observed.oom_kills.is_some() {
-        Some(boot::Settlement::plain(JobOutcome::Failed).attributed_to("host"))
-    } else if matches!(outcome, Outcome::InfrastructureFailure | Outcome::Capacity)
-        || (outcome == Outcome::Timeout && !observed.guest_started)
-    {
-        // A guest report is not independent evidence of a host fault or sizing error.
-        Some(boot::Settlement::project(BootFailure::Session))
-    } else {
-        None
+    match outcome {
+        // A guest report alone is not independent evidence of a host fault
+        // or sizing error. Streamed job-cgroup samples are distinct from it.
+        Outcome::InfrastructureFailure => {
+            resource_failure.or(Some(boot::Settlement::project(BootFailure::Session)))
+        }
+        Outcome::Capacity | Outcome::Timeout if !guest_started => {
+            resource_failure.or(Some(boot::Settlement::project(BootFailure::Session)))
+        }
+        _ => None,
     }
 }
 
@@ -336,7 +344,7 @@ fn build(
         "{}.{}.{}",
         attempt.identity.job_id, attempt.identity.attempt, attempt.identity.lease_generation
     );
-    let (limits, vm, cpu_limit) = limits(config, native, &attempt.info, attempt.grant.as_ref())?;
+    let (limits, vm) = limits(config, native, &attempt.info, attempt.grant)?;
     let execution = attempt.root.join(EXECUTION_DIR);
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -369,7 +377,11 @@ fn build(
         .cgroups
         .as_ref()
         .context(CgroupSetup)?
-        .create(attempt.slot, Some(cpu_limit), Some(host_memory))
+        .create(
+            attempt.slot,
+            Some(attempt.grant.cpu_limit_millis),
+            Some(host_memory),
+        )
         .context(CgroupSetup)?;
     let mut log = log::open_append(&attempt.root).inspect_err(|_| {
         observed.log_failed = true;
@@ -394,10 +406,12 @@ fn build(
         |objects, spec| {
             let selected = boot::select(spec, objects, remaining, cancellation, group_path)?;
             boot::record(&run_id, spec, &selected);
+            super::record_package_budget(&run_id, spec.budget());
             qemu_oom_before.set(group.oom_kills());
             Ok(selected)
         },
         |body| {
+            observed.record_event(body);
             if let Body::Log(entry) = body
                 && log_error.is_none()
                 && let Err(error) = log.write_all(&entry.data)
@@ -405,20 +419,17 @@ fn build(
                 log_error = Some(error);
                 cancellation.stop(StopReason::Canceled);
             }
-            if matches!(body, Body::PhaseStarted(event) if event.phase == Phase::Prepare as i32) {
-                observed.guest_started = true;
-            }
         },
     );
     // Host accounting is kept separate from the guest measurements.
     if let Some(peak) = read_counter(&group.path().join("memory.peak")) {
         metrics::gauge!("ubs_worker_native_qemu_memory_peak_bytes").set(peak as f64);
     }
-    observed.oom_kills = qemu_oom_before
+    observed.host_oom = qemu_oom_before
         .get()
         .zip(group.oom_kills())
         .and_then(|(before, after)| after.checked_sub(before))
-        .filter(|&count| count != 0);
+        .is_some_and(|count| count > 0);
     observed.log_failed = log_error.is_some();
     let result = result?;
     if let Some(error) = log_error {
@@ -449,47 +460,13 @@ fn limits(
     config: &WorkerConfig,
     native: &NativeKvm,
     info: &BuildInfo,
-    grant: Option<&ResourceGrant>,
-) -> Result<(wire::BuildLimits, VmBudget, u64)> {
+    grant: ResourceGrant,
+) -> Result<(wire::BuildLimits, VmBudget)> {
     use wire::build_limits::Budget;
     let build = &config.build;
-    let (memory_bytes, disk_bytes, jobs, cpu_limit, budget) = if let Some(grant) = grant {
-        let charged = grant
-            .charged
-            .context("missing native KVM grant resources")?;
-        (
-            charged.memory_bytes,
-            charged.disk_bytes,
-            grant.jobs,
-            grant.cpu_limit_millis,
-            Budget::Grant(wire::ResourceGrant {
-                charged: Some(wire::ResourceVector {
-                    cpu_millis: charged.cpu_millis,
-                    memory_bytes: charged.memory_bytes,
-                    disk_bytes: charged.disk_bytes,
-                }),
-                jobs: grant.jobs,
-                cpu_limit_millis: grant.cpu_limit_millis,
-            }),
-        )
-    } else {
-        let memory = u64::from(config.vm().memory) * MIB;
-        let disk = u64::from(config.vm().disk) * MIB;
-        let jobs = config.worker.jobs;
-        let cpu = u64::from(jobs) * 1_000;
-        (
-            memory,
-            disk,
-            jobs,
-            cpu,
-            Budget::StaticBudget(wire::StaticBudget {
-                memory_bytes: memory,
-                disk_bytes: disk,
-                jobs,
-                cpu_limit_millis: cpu,
-            }),
-        )
-    };
+    let charged = grant
+        .charged
+        .context("missing native KVM grant resources")?;
     let max_log_bytes = info
         .logsizelimit
         .filter(|&size| size != 0)
@@ -500,16 +477,26 @@ fn limits(
         .map_or(build.logidlelimit, |seconds| {
             Duration::from_secs(seconds).min(build.logidlelimit)
         });
-    let root_bytes = disk_bytes
+    let root_bytes = charged
+        .disk_bytes
         .checked_add(
             fs_allowance(native, max_log_bytes).context("missing native filesystem allowance")?,
         )
         .context("native root image exceeds disk accounting")?;
-    let memory_bytes = memory_bytes
+    let memory_bytes = charged
+        .memory_bytes
         .checked_add(u64::from(native.guest_reserved) * MIB)
         .context("native guest memory exceeds accounting")?;
     let limits = wire::BuildLimits {
-        budget: Some(budget),
+        budget: Some(Budget::Grant(wire::ResourceGrant {
+            charged: Some(wire::ResourceVector {
+                cpu_millis: charged.cpu_millis,
+                memory_bytes: charged.memory_bytes,
+                disk_bytes: charged.disk_bytes,
+            }),
+            jobs: grant.jobs,
+            cpu_limit_millis: grant.cpu_limit_millis,
+        })),
         wall_timeout_ms: u64::try_from(build.timeout.as_millis())?.max(1),
         log_idle_timeout_ms: u64::try_from(idle.as_millis())?.max(1),
         max_log_bytes,
@@ -523,13 +510,17 @@ fn limits(
         VmBudget {
             memory_bytes,
             root_bytes,
-            jobs,
+            jobs: grant.jobs,
         },
-        cpu_limit,
     ))
 }
 
-async fn collect(attempt: &mut Attempt, run: RunResult, clock: BuildClock) -> Result<BuildResult> {
+async fn collect(
+    attempt: &mut Attempt,
+    run: RunResult,
+    clock: BuildClock,
+    telemetry: Option<&ResourceTelemetry>,
+) -> Result<BuildResult> {
     let report = run.report;
     ensure!(
         !attempt.mode.is_followup() || report.unmet_dynamic_requirements.is_empty(),
@@ -596,7 +587,11 @@ async fn collect(attempt: &mut Attempt, run: RunResult, clock: BuildClock) -> Re
             attempt.identity.job_id,
             clock,
         )?
-        .write(&attempt.root, &mut result, &ObsStatistics::default())
+        .write(
+            &attempt.root,
+            &mut result,
+            &ObsStatistics::from_sample(telemetry),
+        )
         .await?;
     } else if outcome == JobOutcome::Failed && !report.unmet_dynamic_requirements.is_empty() {
         let bytes = generated(&report.unmet_dynamic_requirements)?;
@@ -700,16 +695,33 @@ fn generated(requirements: &[String]) -> Result<Vec<u8>> {
 #[derive(Default)]
 struct Observed {
     log_failed: bool,
-    oom_kills: Option<u32>,
+    host_oom: bool,
+    guest: Observations,
     guest_started: bool,
 }
 
 impl Observed {
-    fn publication_telemetry(&self) -> Option<ResourceTelemetry> {
-        self.oom_kills.map(|oom_kills| ResourceTelemetry {
-            oom_kills: Some(oom_kills),
-            ..Default::default()
-        })
+    fn record_event(&mut self, body: &Body) {
+        match body {
+            Body::PhaseStarted(event) if event.phase() == Phase::Prepare => {
+                self.guest_started = true;
+            }
+            Body::Sample(sample) => {
+                self.guest.record(sample);
+            }
+            _ => {}
+        }
+    }
+
+    fn resource_failure(&self) -> Option<boot::Settlement> {
+        let authority = if self.guest.oom_kill_observed() {
+            "guest"
+        } else if self.host_oom {
+            "host"
+        } else {
+            return None;
+        };
+        Some(boot::Settlement::plain(JobOutcome::Failed).attributed_to(authority))
     }
 }
 
@@ -817,7 +829,7 @@ mod tests {
     }
 
     #[test]
-    fn project_guest_cannot_turn_infrastructure_or_oom_claims_into_host_evidence() {
+    fn report_claims_do_not_substitute_for_streamed_job_measurements() {
         let run = RunResult {
             report: wire::BuildReport {
                 outcome: Outcome::Capacity.into(),
@@ -830,20 +842,57 @@ mod tests {
             artifacts: None,
         };
         let mut observed = Observed::default();
-        let rejected = rejected_report(&run, &observed).expect("not a host resource failure");
+        observed.record_event(&Body::Log(wire::Log {
+            data: b"Out of memory: Killed process; No space left on device".to_vec(),
+            ..Default::default()
+        }));
+        let rejected =
+            rejected_report(&run, observed.resource_failure(), false).expect("session failure");
         assert_eq!(rejected.outcome, JobOutcome::Failed);
         assert_eq!(rejected.stage, Some(BootFailure::Session));
-        assert!(observed.publication_telemetry().is_none());
+        assert!(observed.guest.into_telemetry().is_none());
+    }
 
-        observed.oom_kills = Some(1);
-        let verified = rejected_report(&run, &observed).expect("host resource failure");
-        assert_eq!(verified.outcome, JobOutcome::Failed);
-        assert_eq!(verified.stage, None);
-        assert_eq!(
-            observed
-                .publication_telemetry()
-                .and_then(|sample| sample.oom_kills),
-            Some(1)
-        );
+    #[test]
+    fn only_guest_job_kill_deltas_are_reported_even_when_host_disagrees() {
+        for (host_oom, guest_kills, authority, expected) in [
+            (true, Some(0), Some("host"), None),
+            (true, None, Some("host"), None),
+            (false, None, None, None),
+            (false, Some(2), Some("guest"), Some(2)),
+            (true, Some(2), Some("guest"), Some(2)),
+        ] {
+            let mut observed = Observed {
+                host_oom,
+                ..Observed::default()
+            };
+            observed.record_event(&Body::Sample(wire::Sample {
+                oom_kills: guest_kills,
+                oom_events: Some(5),
+                memory_peak_bytes: Some(128),
+                root_used_peak_bytes: Some(256),
+                ..Default::default()
+            }));
+            assert_eq!(
+                observed.resource_failure().and_then(|s| s.authority),
+                authority
+            );
+            let sample = observed.guest.into_telemetry().expect("guest sample");
+            assert_eq!(sample.oom_kills, expected);
+            assert_eq!(sample.memory_peak_bytes, Some(128));
+            assert_eq!(sample.disk_peak_bytes, Some(256));
+        }
+    }
+
+    #[test]
+    fn capacity_failure_after_prepare_is_a_workload_failure_not_a_boot_failure() {
+        let run = RunResult {
+            report: wire::BuildReport {
+                outcome: Outcome::Capacity.into(),
+                ..Default::default()
+            },
+            artifacts: None,
+        };
+        assert!(rejected_report(&run, None, true).is_none());
     }
 }

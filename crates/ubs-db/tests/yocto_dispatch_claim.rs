@@ -9,7 +9,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::types::Json;
-use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use ubs_db::advisory;
@@ -18,7 +17,6 @@ use ubs_db::build::jobs::{
     MatchCursor, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, YoctoClaim, YoctoCommit,
     YoctoDomainCaps, kill_building_job, yocto_control_jobs,
 };
-use ubs_db::build::reservations::{self, ReservationRequest};
 use ubs_db::build::workers::PgWorkers;
 use ubs_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
 use ubs_db::dispatch::DispatchQueue;
@@ -28,7 +26,7 @@ use ubs_db::testing::{TestDb, expire_build_job_lease, yocto_execution};
 use ubs_db::yocto::results::{YoctoWaveJob, enqueue_precise_wave};
 use ubs_model::types::{
     Attempt, BuildOutcome, ExecutionClass, GrantRecord, IsolationPolicy, JobId, MultibuildName,
-    ProjectName, ResourceGrant, ResourceVector, SizingMode,
+    ProjectName, ResourceGrant, ResourceVector,
 };
 use ubs_model::yocto::{
     YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef, YoctoSchemaVersion,
@@ -108,7 +106,7 @@ async fn late_yocto_badhost_uses_the_generation_at_claim() {
 }
 
 #[tokio::test]
-async fn queues_reservations_resume_and_retry_use_the_correct_kind_and_scope() {
+async fn queues_resume_and_retry_use_the_correct_kind_and_scope() {
     let f = Fixture::new().await;
     let yocto = f.schedule(ARCH, 1, f.primary, 0, 0.0).await;
     let package = f.package().await;
@@ -157,59 +155,13 @@ async fn queues_reservations_resume_and_retry_use_the_correct_kind_and_scope() {
             .is_none()
     );
 
-    let mut tx = f.pool().begin().await.unwrap();
-    let now: OffsetDateTime = sqlx::query_scalar(
-        "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches, sandbox,
-                              host_labels, worker_version, protocol_revision, slots)
-         VALUES ($1, $1, 'pool', $2, ARRAY[$2::text], 'kvm', '{}', 'test', 2, 1)
-         RETURNING clock_timestamp()",
-    )
-    .bind(WORKER)
-    .bind(ARCH)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
-    let request = ReservationRequest {
-        worker_id: WORKER,
-        worker_incarnation: None,
-        job_id: yocto,
-        reserved: GRANT,
-        starts_at: now,
-        expires_at: now + time::Duration::minutes(1),
-    };
-    // Use an unpenalized Yocto row to isolate the kind filter.
     let other = f.schedule(ARCH, 2, f.primary, 0, -1.0).await;
-    assert!(
-        reservations::reserve(
-            &mut tx,
-            &ReservationRequest {
-                job_id: other,
-                ..request
-            }
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
-    assert!(
-        reservations::reserve(
-            &mut tx,
-            &ReservationRequest {
-                job_id: package,
-                ..request
-            }
-        )
-        .await
-        .unwrap()
-        .is_some()
-    );
-    tx.commit().await.unwrap();
-
     sqlx::query(
         "INSERT INTO package_resource_profiles
-             (repository_id, arch, package_name, model_version, samples)
-         VALUES ($1, 'x86_64', '_yocto_build:1', 2, '[]'),
-                ($1, 'aarch64', '_yocto_build:2', 3, '[]')",
+             (repository_id, arch, package_name, kind, memory_peak)
+         VALUES ($1, 'x86_64', '_yocto_build:1', 'yocto_build', 2),
+                ($1, 'aarch64', '_yocto_build:2', 'yocto_build', 3),
+                ($1, 'x86_64', '_yocto_build:2', 'package', 4)",
     )
     .bind(f.repository)
     .execute(f.pool())
@@ -232,11 +184,10 @@ async fn queues_reservations_resume_and_retry_use_the_correct_kind_and_scope() {
                 let first = &page[0];
                 assert_eq!(first.candidate.id, yocto);
                 assert_eq!(first.candidate.package_name, "_yocto_build:1");
-                assert_eq!(first.candidate.profile.as_ref().unwrap().model_version, 2);
+                assert_eq!(first.candidate.profile.unwrap().memory_peak, Some(2));
                 let sibling = &page[1].candidate;
                 assert_eq!(sibling.id, other);
                 assert!(sibling.profile.is_none());
-                assert_eq!(sibling.sibling_profile.as_ref().unwrap().model_version, 3);
                 assert_eq!(first.candidate.policy.isolation_policy, IsolationPolicy::Vm);
                 assert_eq!(
                     first.candidate.policy.worker_pool.as_deref(),
@@ -478,7 +429,7 @@ async fn valid_snapshots_preserve_legacy_empty_and_disabled_check_payloads_on_re
         f.queue
             .refresh_yocto_wait_reasons(&fence, None, 10, &caps(), |job| {
                 assert_eq!(job.domain.as_ref().map(|domain| domain.id), Some(domain));
-                waiting = Some((job.id, job.snapshot_valid));
+                waiting = Some((job.candidate.id, job.task_spec.is_some()));
                 None
             })
             .await
@@ -563,7 +514,7 @@ async fn invalid_snapshots_and_removed_domains_are_diagnosable_but_never_priced(
     let mut waiting = Vec::new();
     f.queue
         .refresh_yocto_wait_reasons(&fence, None, 32, &caps(), |job| {
-            waiting.push((job.id, job.snapshot_valid));
+            waiting.push((job.candidate.id, job.task_spec.is_some()));
             assert!(job.domain.is_none());
             assert!(!job.domain_full);
             None
@@ -1205,14 +1156,13 @@ fn grant() -> GrantRecord {
     GrantRecord {
         attempt: -1,
         pool: "pool".into(),
-        mode: SizingMode::Enforce,
+
         actual: ResourceGrant {
             charged: GRANT,
             jobs: 1,
             cpu_limit_millis: 2000,
         },
-        shadow: None,
-        decision: None,
+
         recipe_type: "bitbake".into(),
         execution_class: ExecutionClass::Kvm,
     }

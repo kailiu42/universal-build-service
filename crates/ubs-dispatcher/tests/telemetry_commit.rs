@@ -2,66 +2,47 @@
 
 mod common;
 
-use std::time::Duration;
-
 use common::{DEADLINE, Fixture, assign, failed_result};
-use tokio::time::{sleep, timeout};
-use ubs_db::build::profiles::load_batch;
+use tokio::time::timeout;
 use ubs_db::build::telemetry::package_history;
-use ubs_db::testing::TestRedis;
-use ubs_dispatcher::reaper;
-use ubs_dispatcher::testing::{WORKER_BEARER, hello, rpc_request, set_provider};
-use ubs_model::types::{BuildOutcome, ExecutionProvider, FailureClass, TelemetryLogFeatures};
+use ubs_dispatcher::testing::{WORKER_BEARER, hello, rpc_request};
+use ubs_model::types::{BuildOutcome, FailureClass};
 use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::worker::v1::{
-    CommitResultRequest, CommitResultStatus, ExecutionClass, Hello, JobOutcome, LogSignal,
-    ResourceTelemetry,
+    CommitResultRequest, CommitResultStatus, JobFinished, JobOutcome, ResourceTelemetry,
+    ResourceVector, session_request::Message,
 };
 
-fn kata_worker(id: &str) -> Hello {
-    let mut worker = hello(id, 1);
-    set_provider(
-        &mut worker,
-        ExecutionProvider::Kubernetes,
-        ExecutionClass::Kata,
-    );
-    worker
-}
+const GIB: u64 = 1 << 30;
+const MAX_STAGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 #[tokio::test]
-async fn malformed_values_do_not_block_commit_or_replace_accepted_evidence() -> anyhow::Result<()> {
+async fn malformed_counters_do_not_block_commit_or_change_on_replay() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
-    let redis = TestRedis::start().await;
-    let replica = fixture.replica(Some(redis.redis().clone())).await;
+    let replica = fixture.replica(None).await;
     let id = fixture.jobs.enqueue_priced("telemetry", 1).await?;
-    // Pod eviction is strong evidence; KVM can only report guest log signals.
     let (mut worker, welcome) = replica
-        .connect(WORKER_BEARER, kata_worker("telemetry-worker"))
+        .connect(WORKER_BEARER, hello("telemetry-worker", 1))
         .await;
     assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
     let job = assign(&mut worker).await;
+    let charged = job.grant.as_ref().unwrap().charged.unwrap();
+    assert_eq!(charged.memory_bytes, 8 * GIB);
+    assert_eq!(charged.disk_bytes, 20 * GIB);
 
-    let mut log_signals = vec![i32::MAX; 12_000];
-    log_signals.extend([
-        LogSignal::KernelOom as i32,
-        LogSignal::KernelOom as i32,
-        LogSignal::ParallelRace as i32,
-    ]);
     let mut submit = failed_result(&job);
     submit.telemetry = Some(ResourceTelemetry {
-        main_wall_ms: Some(u64::MAX),
+        main_wall_ms: Some(MAX_STAGE_MS + 1),
         main_cpu_ms: Some(0),
         setup_cpu_ms: Some(u64::MAX),
-        post_wall_ms: Some(30 * 24 * 60 * 60 * 1000),
+        post_wall_ms: Some(MAX_STAGE_MS),
+        post_cpu_ms: Some(MAX_STAGE_MS),
         working_set_peak_bytes: Some(u64::MAX),
         disk_peak_bytes: Some(1 << 50),
         disk_evictions: Some(1),
         memory_pressure_us: Some(u64::MAX),
-        log_signals,
-        evidence: format!("sen\0sitive{}", "界".repeat(4096)),
         ..ResourceTelemetry::default()
     });
-    assert!(!format!("{submit:?}").contains("sitive"));
 
     let mut client = replica.rpc();
     for (request, expected) in [
@@ -70,10 +51,8 @@ async fn malformed_values_do_not_block_commit_or_replace_accepted_evidence() -> 
             CommitResultRequest {
                 telemetry: Some(ResourceTelemetry {
                     oom_kills: Some(1),
-                    evidence: "different retry evidence".into(),
                     ..ResourceTelemetry::default()
                 }),
-                boot_failure: None,
                 ..failed_result(&job)
             },
             CommitResultStatus::AlreadyCommitted,
@@ -99,170 +78,84 @@ async fn malformed_values_do_not_block_commit_or_replace_accepted_evidence() -> 
     };
     assert_eq!(row.job.id, id);
     assert_eq!(row.outcome, BuildOutcome::Failed);
+    let actual = row.grant.expect("persisted grant").charged;
+    assert_eq!(actual.memory_bytes, charged.memory_bytes);
+    assert_eq!(actual.disk_bytes, charged.disk_bytes);
     let sample = &row.observations;
     assert_eq!(sample.failure_class, Some(FailureClass::DiskStrong));
     assert_eq!(sample.main_wall_ms, None);
     assert_eq!(sample.main_cpu_ms, Some(0));
-    assert_eq!(sample.post_ms, Some(30 * 24 * 60 * 60 * 1000));
+    assert_eq!(sample.post_ms, Some(MAX_STAGE_MS));
     assert_eq!(sample.working_set_peak, None);
     assert_eq!(sample.disk_peak, Some(1 << 50));
-    let metadata = sample.metadata.as_ref().expect("known log features");
+    assert_eq!(sample.oom_kills, None);
+    let metadata = sample.metadata.as_ref().expect("valid post CPU counter");
     assert_eq!(metadata.setup_cpu_ms, None);
+    assert_eq!(metadata.post_cpu_ms, Some(MAX_STAGE_MS));
     assert_eq!(metadata.memory_psi_some_us, None);
-    assert_eq!(
-        metadata.log_features,
-        Some(TelemetryLogFeatures {
-            kernel_oom: Some(true),
-            enospc: Some(false),
-            suspected_race: Some(true),
-        })
-    );
-    let evidence = sample.evidence.as_deref().expect("bounded evidence");
-    assert_eq!(evidence, format!("sensitive{}", "界".repeat(1362)));
-    assert!(!format!("{row:?}").contains("sensitive"));
 
-    // The accepted result is already durable even before a leader folds it.
-    let package = "telemetry".parse()?;
-    let keys = [(fixture.jobs.target.repository_id, &package)];
-    let arch = &fixture.jobs.target.arch;
-    assert!(load_batch(&mut connection, arch, &keys).await?[0].is_none());
-    let leader = tokio::spawn(reaper::run(replica.gateway.clone()));
-    let profile = timeout(DEADLINE, async {
-        loop {
-            if let Some(profile) = load_batch(&mut connection, arch, &keys)
-                .await?
-                .pop()
-                .flatten()
-            {
-                break Ok::<_, ubs_db::build::BuildError>(profile);
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
-    let [folded] = profile.samples.as_slice() else {
-        panic!("expected one folded attempt, got {:?}", profile.samples);
-    };
-    assert_eq!(folded.job_id, id.get());
-    assert_eq!(folded.failure_class, Some(FailureClass::DiskStrong));
-
-    drop(connection);
-    drop(worker);
-    drop(replica);
-    leader.await?;
+    drop((connection, worker, replica));
     fixture.close().await;
-    redis.close().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn oversized_worker_memory_does_not_block_profile_batch() -> anyhow::Result<()> {
-    const OOM_PACKAGE: &str = "oom-build";
-    const VALID_PACKAGE: &str = "valid-build";
-    const MAX_MEM_FLOOR: u64 = (1 << 50) + 1;
-
+async fn successful_peaks_update_the_next_actual_quota_but_failed_peaks_do_not()
+-> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let replica = fixture.replica(None).await;
-    let mut oversized = kata_worker("oversized-memory-worker");
-    oversized
-        .hardware
-        .as_mut()
-        .expect("fixture hardware")
-        .memory = u64::MAX;
-
+    let mut worker = replica.worker("peak-samples", 1).await;
     let mut client = replica.rpc();
-    for (package, hello, outcome, telemetry) in [
-        (
-            OOM_PACKAGE,
-            oversized,
-            JobOutcome::Failed,
-            ResourceTelemetry {
-                oom_kills: Some(1),
-                ..ResourceTelemetry::default()
-            },
-        ),
-        (
-            VALID_PACKAGE,
-            kata_worker("valid-memory-worker"),
-            JobOutcome::Succeeded,
-            ResourceTelemetry {
-                main_wall_ms: Some(1_000),
-                ..ResourceTelemetry::default()
-            },
-        ),
+    let quota = |used: ResourceVector| (used.memory_bytes, used.disk_bytes);
+    for (outcome, granted, used) in [
+        (JobOutcome::Succeeded, (8, 20), (12, 24)),
+        (JobOutcome::Failed, (12, 24), (16, 32)),
     ] {
-        let id = fixture.jobs.enqueue_priced(package, 1).await?;
-        let (mut worker, _) = replica.connect(WORKER_BEARER, hello).await;
+        let id = fixture.jobs.enqueue_priced("peak-samples", 1).await?;
         let job = assign(&mut worker).await;
-        assert_eq!(job.job_id, u64::try_from(id.get())?);
-
+        assert_eq!(job.job_id, id.get().cast_unsigned());
+        assert_eq!(
+            quota(job.grant.as_ref().unwrap().charged.unwrap()),
+            (granted.0 * GIB, granted.1 * GIB)
+        );
         let request = rpc_request(
             CommitResultRequest {
-                outcome: outcome as i32,
-                telemetry: Some(telemetry),
-                boot_failure: None,
+                outcome: outcome.into(),
+                telemetry: Some(ResourceTelemetry {
+                    memory_peak_bytes: Some(used.0 * GIB),
+                    disk_peak_bytes: Some(used.1 * GIB),
+                    ..ResourceTelemetry::default()
+                }),
                 ..failed_result(&job)
             },
             WORKER_BEARER,
             Some(&job.capability_token),
         )?;
-        let result = timeout(DEADLINE, client.commit_result(request))
-            .await??
-            .into_inner();
-        assert_eq!(result.status, CommitResultStatus::Accepted as i32);
+        assert_eq!(
+            timeout(DEADLINE, client.commit_result(request))
+                .await??
+                .into_inner()
+                .status,
+            CommitResultStatus::Accepted as i32,
+        );
+        worker
+            .send(Message::JobFinished(JobFinished {
+                job_id: job.job_id,
+                attempt: job.attempt,
+                outcome: outcome.into(),
+                committed: true,
+            }))
+            .await?;
     }
 
-    let mut connection = fixture.db().pool().acquire().await?;
-    let oom_package = OOM_PACKAGE.parse()?;
-    let valid_package = VALID_PACKAGE.parse()?;
-    let target = &fixture.jobs.target;
-    let keys = [
-        (target.repository_id, &oom_package),
-        (target.repository_id, &valid_package),
-    ];
+    let id = fixture.jobs.enqueue_priced("peak-samples", 1).await?;
+    let job = assign(&mut worker).await;
+    assert_eq!(job.job_id, id.get().cast_unsigned());
     assert_eq!(
-        load_batch(&mut connection, &target.arch, &keys).await?,
-        [None, None]
+        quota(job.grant.as_ref().unwrap().charged.unwrap()),
+        (12 * GIB, 24 * GIB)
     );
-
-    // Both commits are pending when leadership starts, so one failing fit
-    // would roll back both profiles.
-    let leader = tokio::spawn(reaper::run(replica.gateway.clone()));
-    let (oom, valid) = timeout(DEADLINE, async {
-        loop {
-            let [oom, valid] = load_batch(&mut connection, &target.arch, &keys)
-                .await?
-                .try_into()
-                .expect("one profile entry per package");
-            if let (Some(oom), Some(valid)) = (oom, valid) {
-                break Ok::<_, ubs_db::build::BuildError>((oom, valid));
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
-
-    let [attempt] = oom.samples.as_slice() else {
-        panic!("expected one OOM attempt, got {:?}", oom.samples);
-    };
-    assert_eq!(attempt.outcome, BuildOutcome::Failed);
-    assert_eq!(attempt.failure_class, Some(FailureClass::MemoryStrong));
-    let floor = oom.mem_floor.expect("OOM attempt yields a memory floor");
-    assert!(
-        floor <= MAX_MEM_FLOOR,
-        "unbounded OOM memory floor: {floor}"
-    );
-
-    let [attempt] = valid.samples.as_slice() else {
-        panic!("expected one successful attempt, got {:?}", valid.samples);
-    };
-    assert_eq!(attempt.outcome, BuildOutcome::Succeeded);
-    assert_eq!(attempt.main_wall_ms, Some(1_000));
-
-    drop(connection);
-    drop(client);
-    drop(replica);
-    leader.await?;
+    drop((worker, replica));
     fixture.close().await;
     Ok(())
 }

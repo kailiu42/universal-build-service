@@ -28,7 +28,6 @@ use ubs_storage_client::{ClientError, ShardId, StorageClient};
 use crate::capability::Authorized;
 use crate::inputs::{external_url, shards};
 use crate::lease::model_outcome;
-use crate::matching::JobLane;
 use crate::{Gateway, healing, pesign, telemetry, unavailable};
 
 /// Accesses private job artifacts and submits results to the attempt's storage shard.
@@ -151,10 +150,6 @@ pub(crate) async fn commit(
         // Project kernel reports are not evidence of resource pressure.
         req.telemetry = None;
     }
-    let disk_evictions = req
-        .telemetry
-        .as_ref()
-        .and_then(|sample| sample.disk_evictions);
     let mut result = manifest(req)?;
     if let Some(followup) = pesign::for_attempt(g, a.inputs.job).await? {
         a.require_pesign(g, PesignPhase::Followup)?;
@@ -170,14 +165,7 @@ pub(crate) async fn commit(
     let grant = if boot_failure.is_some() {
         None
     } else {
-        apply_telemetry(
-            g,
-            a.inputs.job,
-            JobLane::Package,
-            &mut result,
-            disk_evictions,
-        )
-        .await
+        apply_telemetry(g, a.inputs.job, &mut result).await?
     };
     // Repostore compares the lease atomically with publication and recognizes
     // identical retries, including after an attempt no longer has a live lease.
@@ -225,33 +213,25 @@ fn pesign_marker(path: &str) -> bool {
 async fn apply_telemetry(
     g: &Gateway,
     job: JobAttempt,
-    lane: JobLane,
     result: &mut CommitRequest,
-    disk_evictions: Option<u32>,
-) -> Option<GrantRecord> {
-    let grant = match async {
-        let mut connection = g.0.db.pool().acquire().await?;
-        PgBuildJobs.resource_grant(&mut connection, job).await
-    }
-    .await
+) -> Result<Option<GrantRecord>, Status> {
+    let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
+    if result
+        .telemetry
+        .as_ref()
+        .is_some_and(healing::confirmed_oom)
+        && let Some(context) = PgBuildJobs
+            .retry_context(&mut conn, job)
+            .await
+            .map_err(unavailable)?
     {
-        Ok(grant) => grant?,
-        Err(_) => {
-            tracing::warn!(?job, "could not read attempt grant for telemetry");
-            return None;
-        }
-    };
-    if let Some(sample) = &mut result.telemetry {
-        healing::attribute(&grant, &result.outcome, sample, disk_evictions);
-        result.resolution = match healing::resolution(g, job, lane, &grant, sample).await {
-            Ok(resolution) => resolution,
-            Err(error) => {
-                tracing::warn!(?job, %error, "failed to evaluate build retry");
-                None
-            }
-        };
+        result.resolution = Some(healing::resolution(job, &context).map_err(unavailable)?);
+        return Ok(Some(context.grant));
     }
-    Some(grant)
+    PgBuildJobs
+        .resource_grant(&mut conn, job)
+        .await
+        .map_err(unavailable)
 }
 
 fn record_settlement(
@@ -324,11 +304,12 @@ fn manifest(req: CommitResultRequest) -> Result<CommitRequest, Status> {
         .into_iter()
         .map(commit_file)
         .collect::<Result<_, Status>>()?;
+    let telemetry = req.telemetry.map(|raw| telemetry::cleanse(raw, &outcome));
     Ok(CommitRequest {
         lease_id: LeaseId::new(req.lease_id),
         outcome,
         files,
-        telemetry: req.telemetry.map(telemetry::cleanse),
+        telemetry,
         resolution: None,
         yocto_output: None,
     })
@@ -342,12 +323,8 @@ pub(crate) async fn commit_yocto<'a>(
     req: CommitResultRequest,
     members: impl IntoIterator<Item = &'a MultibuildName>,
 ) -> Result<CommitResultResponse, Status> {
-    let disk_evictions = req
-        .telemetry
-        .as_ref()
-        .and_then(|sample| sample.disk_evictions);
     let mut result = yocto_manifest(req, members)?;
-    let grant = apply_telemetry(g, job, JobLane::Yocto, &mut result, disk_evictions).await;
+    let grant = apply_telemetry(g, job, &mut result).await?;
     let response =
         g.0.committer
             .commit_result(ShardId(shard), job, &result)

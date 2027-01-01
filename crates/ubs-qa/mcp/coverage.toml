@@ -506,7 +506,6 @@ entries = [
 "ubs_resource_read.get_project_resource_policy" = { positive = "ubs_resource_read.get_project_resource_policy.read-equivalence", negative = "ubs_resource_read.get_project_resource_policy.invalid-parameters" }
 "ubs_resource_read.get_resource_options" = { positive = "ubs_resource_read.get_resource_options.read-equivalence", negative = "ubs_resource_read.get_resource_options.invalid-parameters" }
 "ubs_resource_read.get_resource_pools" = { positive = "ubs_resource_read.get_resource_pools.read-equivalence", negative = "ubs_resource_read.get_resource_pools.invalid-parameters" }
-"ubs_resource_read.get_resource_statistics" = { positive = "ubs_resource_read.get_resource_statistics.read-equivalence", negative = "ubs_resource_read.get_resource_statistics.invalid-parameters" }
 "ubs_resource_write.delete_resource_capability" = { positive = "ubs_resource_write.delete_resource_capability.write-equivalence", negative = "ubs_resource_write.delete_resource_capability.unauthorized" }
 "ubs_resource_write.put_package_resource_policy" = { positive = "ubs_resource_write.put_package_resource_policy.write-equivalence", negative = "ubs_resource_write.put_package_resource_policy.unauthorized" }
 "ubs_resource_write.put_project_resource_policy" = { positive = "ubs_resource_write.put_project_resource_policy.write-equivalence", negative = "ubs_resource_write.put_project_resource_policy.unauthorized" }

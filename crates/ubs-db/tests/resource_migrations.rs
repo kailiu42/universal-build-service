@@ -382,8 +382,7 @@ async fn upgrade_preserves_a_live_legacy_attempt_and_accepts_legacy_writes() {
                           WHERE conrelid = 'build_jobs'::regclass AND conname IN
                           ('build_jobs_tail_seconds_check', 'build_jobs_resource_retries_check')";
     let fixture = TestDb::empty().await;
-    let db = fixture.db();
-    let pool = db.pool();
+    let pool = fixture.db().pool();
     MIGRATOR
         .run_to(20261222000100, pool)
         .await
@@ -401,7 +400,8 @@ async fn upgrade_preserves_a_live_legacy_attempt_and_accepts_legacy_writes() {
         .await
         .expect("read checks before validation");
     assert_eq!(checks, [false, false]);
-    migrate::run(db)
+    MIGRATOR
+        .run_to(20261222000202, pool)
         .await
         .expect("complete the resource upgrade");
     let checks: Vec<bool> = sqlx::query_scalar(CHECKS)
@@ -493,6 +493,134 @@ async fn upgrade_preserves_a_live_legacy_attempt_and_accepts_legacy_writes() {
     .await
     .expect("check repository cleanup");
     assert_eq!(remaining, (0, 0, 0));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn peak_cutover_preserves_live_grants_and_backfills_only_known_successes() {
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR.run_to(20261229001000, pool).await.unwrap();
+    let (repository, shard) = seed_repository(pool).await;
+    let job = legacy_create(pool, repository, shard, "live").await;
+    let (attempt, lease) = legacy_claim(pool, job).await;
+    let actual = serde_json::json!({
+        "charged": { "cpu_millis": 2_000, "memory_bytes": 4_096, "disk_bytes": 8_192 },
+        "jobs": 2,
+        "cpu_limit_millis": 2_000,
+    });
+    let grant = serde_json::json!({
+        "attempt": attempt, "pool": "default", "actual": actual,
+        "recipe_type": "spec", "execution_class": "container",
+    });
+    let mut legacy_grant = grant.clone();
+    legacy_grant["mode"] = serde_json::json!("enforce");
+    legacy_grant["decision"] = serde_json::json!({"reasons": ["legacy sizing"]});
+    legacy_grant["shadow"] = actual.clone();
+    let floor = serde_json::json!({"cpu_millis": 2_000, "memory_bytes": 4096, "disk_bytes": 8192});
+    sqlx::query(
+        "UPDATE build_jobs SET resource_grant = $2, resource_floor = $3,
+           resource_retries = 2, weak_retry_used = true, race_retry_used = true,
+           retry_jobs_cap = 1, tail_seconds = 4, dispatch_score = $4
+         WHERE id = $1",
+    )
+    .bind(job)
+    .bind(legacy_grant)
+    .bind(&floor)
+    .bind(((1_u64 << 27) | (4 << 17) | 13) as f64)
+    .execute(pool)
+    .await
+    .unwrap();
+    let samples = serde_json::json!([
+        {"outcome":"succeeded","execution_class":"container","memory_peak":200,"grant":actual},
+        {"outcome":"succeeded","execution_class":"kvm","memory_peak":900,"disk_peak":800,"grant":actual},
+        {"outcome":"failed","execution_class":"container","memory_peak":901,"grant":actual}
+    ]);
+    sqlx::query(
+        "INSERT INTO package_resource_profiles
+           (repository_id, arch, package_name, model_version, samples, mem_floor, disk_bound)
+         VALUES ($1, 'x86_64', 'peak', 1, $2, 999, 999)",
+    )
+    .bind(repository)
+    .bind(samples)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO build_resource_telemetry (
+             finished_at, job_id, attempt, repository_id, arch, package_name, srcmd5,
+             versrel, worker_id, outcome, execution_class, resource_grant, failure_class,
+             evidence, memory_peak, disk_peak, oom_kills, metadata, folded
+         )
+         SELECT statement_timestamp(), v.job, 1, $1, 'x86_64', v.package_name,
+             'checksum', '1-1', 'worker', v.outcome, v.executor, CASE WHEN attributed THEN $2::jsonb END,
+             v.failure_class, 'legacy evidence', v.mem, v.disk, v.oom,
+             '{\"log_features\":{},\"sample_count\":3}', v.folded
+         FROM (VALUES (100, 'peak', 'succeeded', 'kata', true, NULL, 100, 500, NULL, false),
+                      (101, 'peak', 'failed', 'container', true, 'memory_weak', 950, 950, NULL, false),
+                      (102, 'peak', 'succeeded', 'container', false, NULL, 960, 960, NULL, false),
+                      (103, 'peak', 'succeeded', 'kvm', true, NULL, 970, 970, NULL, false),
+                      (104, 'reset', 'succeeded', 'container', true, NULL, 980, 980, NULL, true),
+                      (105, 'host-oom', 'failed', 'kvm', true, 'memory_strong', 990, 990, 1, false))
+             v(job, package_name, outcome, executor, attributed, failure_class, mem, disk, oom, folded)",
+    )
+    .bind(repository)
+    .bind(&actual)
+    .execute(pool)
+    .await
+    .unwrap();
+    migrate::run(fixture.db()).await.unwrap();
+
+    type LiveJob = (i32, i64, i32, serde_json::Value, serde_json::Value, f64);
+    let live: LiveJob = sqlx::query_as(
+        "SELECT attempt, lease_id, resource_retries, resource_grant, resource_floor, dispatch_score
+         FROM build_jobs WHERE id = $1",
+    )
+    .bind(job)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        live,
+        (attempt, lease, 2, grant, floor, ((1_u64 << 27) | 13) as f64)
+    );
+    let peaks: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT package_name, memory_peak, disk_peak FROM package_resource_profiles",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(peaks, [("peak".into(), Some(200), Some(500))]);
+    type HostSample = (
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        serde_json::Value,
+    );
+    let host: HostSample = sqlx::query_as(
+        "SELECT failure_class, memory_peak, disk_peak, oom_kills, metadata
+         FROM build_resource_telemetry WHERE job_id = 105",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        host,
+        (
+            "other".into(),
+            None,
+            None,
+            None,
+            serde_json::json!({"sample_count":3})
+        )
+    );
+    let weak: String =
+        sqlx::query_scalar("SELECT failure_class FROM build_resource_telemetry WHERE job_id = 101")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(weak, "other");
     fixture.close().await;
 }
 

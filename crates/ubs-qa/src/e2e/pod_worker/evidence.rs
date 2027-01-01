@@ -3,11 +3,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Scenario {
     Restart,
     Cancel,
     Success(usize),
+    Oom,
+    Disk,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +104,8 @@ struct Pod {
     running: bool,
     succeeded: bool,
     handed_off: bool,
+    build_oom: bool,
+    disk_evicted: bool,
     deleted: bool,
 }
 
@@ -144,7 +148,8 @@ impl Evidence {
         let job_uid = identity(owner, "uid")?;
         let limits = Limits::from_pod(object, self.budgets)?;
         let status = &object["status"];
-        let build = &named(&status["initContainerStatuses"], "build")["state"];
+        let build_status = named(&status["initContainerStatuses"], "build");
+        let build = &build_status["state"];
         let transfer = &named(&status["containerStatuses"], "transfer")["state"];
         let deleted = event_type == "DELETED";
         let succeeded = status["phase"] == "Succeeded";
@@ -153,6 +158,16 @@ impl Evidence {
             && transfer["terminated"]["exitCode"] == 0;
         let running =
             !deleted && meta["deletionTimestamp"].is_null() && build["running"].is_object();
+        let build_oom = [build, &build_status["lastState"]]
+            .into_iter()
+            .any(|state| state["terminated"]["reason"] == "OOMKilled");
+        let disk_evicted = status["reason"] == "Evicted"
+            && status["message"].as_str().is_some_and(|message| {
+                message.starts_with("Usage of EmptyDir volume \"work\" exceeds the limit ")
+                    || message.starts_with(
+                        "Pod ephemeral local storage usage exceeds the total limit of containers ",
+                    )
+            });
         if let Some(pod) = self.pods.iter_mut().find(|pod| pod.uid == uid) {
             ensure!(
                 pod.job_uid == job_uid && pod.job_name == job_name && pod.limits == limits,
@@ -162,6 +177,8 @@ impl Evidence {
                 pod.running = running;
                 pod.succeeded |= succeeded;
                 pod.handed_off |= handed_off;
+                pod.build_oom |= build_oom;
+                pod.disk_evicted |= disk_evicted;
                 pod.deleted = deleted;
             }
             return Ok(());
@@ -182,6 +199,8 @@ impl Evidence {
             running,
             succeeded,
             handed_off,
+            build_oom,
+            disk_evicted,
             deleted,
         });
         Ok(())
@@ -223,6 +242,25 @@ impl Evidence {
             "missing continuous Pod retirement evidence"
         );
         let mut summary = match scenario {
+            Scenario::Oom => {
+                // A killed child may leave the build runner alive to transfer its
+                // cgroup observations. OBS must confirm an OOM kill in either case.
+                let [pod] = self.pods.as_slice() else {
+                    bail!("expected one Pod for the OOM attempt");
+                };
+                ensure!(
+                    !pod.disk_evicted && (pod.build_oom || pod.handed_off),
+                    "expected a build-phase OOM or handoff of its cgroup observations"
+                );
+                json!({"build_container_oom_killed": pod.build_oom, "retry_started": false})
+            }
+            Scenario::Disk => {
+                ensure!(
+                    matches!(self.pods.as_slice(), [pod] if pod.disk_evicted && !pod.build_oom),
+                    "expected one Pod evicted for exceeding its storage budget without an OOM"
+                );
+                json!({"storage_budget_eviction": true, "retry_started": false})
+            }
             Scenario::Restart => {
                 ensure!(
                     self.restart_started && matches!(self.pods.as_slice(), [pod] if pod.handed_off),
@@ -256,6 +294,8 @@ impl Evidence {
                     "workspace_budget_bytes": pod.limits.work,
                     "ephemeral_storage_bytes": pod.limits.ephemeral_storage,
                     "memory_bytes": pod.limits.memory,
+                    "cpu_request_millis": pod.limits.cpu_request,
+                    "cpu_limit_millis": pod.limits.cpu_limit,
                 }))
                 .collect::<Vec<_>>()
         );
@@ -409,6 +449,43 @@ mod tests {
         assert!(trace.append(&event("ERROR", &Value::Null)).is_err());
         trace.append(&event("DELETED", &original))?;
         assert!(trace.validate(Scenario::Cancel).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exit_137_is_not_a_build_oom() -> Result<()> {
+        for (reason, expected) in [("Error", false), ("OOMKilled", true)] {
+            let mut trace = Evidence::new(BUDGETS);
+            let mut original = pod("7Gi");
+            trace.append(&event("ADDED", &original))?;
+            original["status"] = json!({
+                "phase": "Failed",
+                "initContainerStatuses": [{"name": "build", "state":
+                    {"terminated": {"exitCode": 137, "reason": reason}}}]
+            });
+            trace.append(&event("DELETED", &original))?;
+            assert_eq!(trace.validate(Scenario::Oom).is_ok(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn node_disk_pressure_is_not_a_workspace_budget_eviction() -> Result<()> {
+        for (message, expected) in [
+            ("The node was low on resource: ephemeral-storage.", false),
+            (
+                "Usage of EmptyDir volume \"work\" exceeds the limit \"3Gi\".",
+                true,
+            ),
+        ] {
+            let mut trace = Evidence::new(BUDGETS);
+            let mut original = pod("7Gi");
+            trace.append(&event("ADDED", &original))?;
+            original["status"] =
+                json!({"phase": "Failed", "reason": "Evicted", "message": message});
+            trace.append(&event("DELETED", &original))?;
+            assert_eq!(trace.validate(Scenario::Disk).is_ok(), expected);
+        }
         Ok(())
     }
 }

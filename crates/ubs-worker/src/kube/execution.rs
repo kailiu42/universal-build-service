@@ -171,6 +171,7 @@ impl Controller {
         clock: impl Fn() -> u64 + Send + Sync,
         poll_interval: Duration,
     ) -> Completion {
+        let mut progress = Progress::default();
         let attempt = async {
             if let Some(completion) = cancellation(*job.cancel.borrow()) {
                 return Ok(completion);
@@ -195,7 +196,7 @@ impl Controller {
                 }
                 return Ok(Completion::Report(report));
             }
-            let mut progress = Progress::load(&job.root)?;
+            progress = Progress::load(&job.root)?;
             self.run(job, xml, events, &mut progress, &clock, poll_interval)
                 .await
         };
@@ -208,6 +209,11 @@ impl Controller {
                 Completion::Report(Report::failure(JobOutcome::Badhost))
             }
         };
+        if let Completion::Report(report) = &mut completed
+            && report.telemetry.is_none()
+        {
+            report.telemetry = progress.sample().map(Box::new);
+        }
         let current = job_name(job.id, job.attempt);
         if let Err(error) = self.cancel_job(&job.root, &current).await {
             job.drain_host(events, DrainCause::with_error("kube_cleanup", error));
@@ -577,20 +583,19 @@ impl Controller {
                                 }
                                 _ => {}
                             }
-                            let resource_failure = matches!(
-                                status.outcome,
-                                Outcome::OomKilled { phase: BUILD } | Outcome::DiskLimit
-                            );
-                            let telemetry = resource_failure.then(|| {
-                                let mut sample = progress.sample().unwrap_or_default();
-                                if matches!(status.outcome, Outcome::OomKilled { phase: BUILD }) {
-                                    sample.oom_kills =
-                                        Some(sample.oom_kills.unwrap_or_default().max(1));
-                                } else {
-                                    sample.disk_evictions = Some(1);
+                            let telemetry = match status.outcome {
+                                Outcome::OomKilled { phase: BUILD } => {
+                                    let mut sample = progress.sample().unwrap_or_default();
+                                    sample.oom_kills = sample.oom_kills.max(Some(1));
+                                    Some(sample)
                                 }
-                                sample
-                            });
+                                Outcome::DiskLimit => {
+                                    let mut sample = progress.sample().unwrap_or_default();
+                                    sample.disk_evictions = Some(1);
+                                    Some(sample)
+                                }
+                                _ => None,
+                            };
                             return Ok(Completion::Report(Report {
                                 outcome: outcome.into(),
                                 files: Vec::new(),

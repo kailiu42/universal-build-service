@@ -396,7 +396,6 @@ async fn executor_finishes_and_wakes_import_without_mutating_an_existing_link() 
                     manifest.clone(),
                     Some(ResourceTelemetry {
                         main_wall_ms: Some(50),
-                        evidence: Some("control-plane observation".into()),
                         ..ResourceTelemetry::default()
                     }),
                     None,

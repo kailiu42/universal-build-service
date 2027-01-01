@@ -707,12 +707,10 @@ async fn telemetry_is_archived_on_acceptance_but_excluded_from_the_seal() -> any
     let first = ResourceTelemetry {
         main_wall_ms: Some(75),
         failure_class: Some(FailureClass::DiskStrong),
-        evidence: Some("first observation".into()),
         ..ResourceTelemetry::default()
     };
     let retry = ResourceTelemetry {
         main_wall_ms: Some(100),
-        evidence: Some("retry observation".into()),
         ..ResourceTelemetry::default()
     };
     for (telemetry, expected) in [
@@ -761,14 +759,12 @@ async fn resource_retry_discards_the_seal_and_a_duplicate_finishes_interrupted_c
     let retry = FailureResolution::Retry {
         state: RetryState {
             resource_retries: 1,
-            ..RetryState::default()
         },
         floor: ResourceVector {
             cpu_millis: 2_000,
             memory_bytes: 4 << 30,
             disk_bytes: 8 << 30,
         },
-        jobs_cap: NonZeroU32::new(2).expect("nonzero jobs cap"),
         reason: "increase memory".into(),
     };
     let response = fixture

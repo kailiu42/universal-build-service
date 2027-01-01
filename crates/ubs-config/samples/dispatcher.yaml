@@ -25,11 +25,11 @@ dispatcher:
   lease_duration: "300s"
   sizing:
     telemetry_retention_days: 90
-    params: {} # Sizing parameters are not used until dispatcher sizing is integrated.
     pools:
       example-pool:
-        mode: off # Use shadow to record recommendations without applying them.
-        # To apply only memory recommendations, set mode: enforce and enforce: [memory].
+        default_memory_bytes: 8589934592
+        default_disk_bytes: 21474836480
+        max_jobs: 4
         # Set a CPU and memory shape to dispatch Kubernetes Package Jobs to this pool:
         # fixed_package_resources:
         #   cpu_request_millis: 500

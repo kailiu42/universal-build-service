@@ -63,7 +63,7 @@
     "ubs_project_write": {"structured": ["create_package", "create_project", "delete_empty_project", "delete_package", "delete_project", "lock_package", "lock_project", "put_project_repositories", "undelete_package", "undelete_project", "unlock_package", "unlock_project"]},
     "ubs_resource_read": {
       "structured": ["get_build_resources", "get_package_resource_policy", "get_project_resource_policy", "get_resource_options"],
-      "page": ["get_resource_pools", "get_resource_statistics"]
+      "page": ["get_resource_pools"]
     },
     "ubs_resource_write": {"structured": ["delete_resource_capability", "put_package_resource_policy", "put_project_resource_policy", "put_resource_capability", "reset_build_resource_profile"]},
     "ubs_scm_read": {"structured": ["get_package_scmsync", "get_project_scmsync"], "page": ["list_egress_origins", "list_scm_credentials"]},

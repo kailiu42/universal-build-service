@@ -9,12 +9,11 @@ use common::{
     DEADLINE, Fixture, Replica, assign, assigned, failed_result, heartbeat, reply, resume,
 };
 use serde_json::json;
-use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 use tonic::Code;
 use ubs_db::build::jobs::{BuildJobState, JobLease, NewYoctoBuildJob, PgBuildJobs, YoctoBuildJob};
-use ubs_db::build::{Target, policies, resolve_target, sizing_pools, telemetry};
+use ubs_db::build::{Target, policies, resolve_target};
 use ubs_db::redis::{Redis, RedisOptions};
 use ubs_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use ubs_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
@@ -33,7 +32,7 @@ use ubs_dispatcher::testing::{
 };
 use ubs_model::types::{
     ExecutionProvider, IsolationPolicy, JobId, OfferedWorkload, PackageFormat, Prpa, RepoName,
-    ResourcePolicy, SizingMode, YoctoExecutor, YoctoTaskSchema,
+    ResourcePolicy, YoctoExecutor, YoctoTaskSchema,
 };
 use ubs_model::yocto::{
     YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef,
@@ -387,14 +386,6 @@ async fn scan(replica: &Replica, worker: &FakeWorker) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn enable_enforce(fixture: &Fixture) -> anyhow::Result<()> {
-    let (_leader, epoch) = fixture.elect_reaper("yocto-enforce").await;
-    let mut tx = fixture.db().pool().begin().await?;
-    sizing_pools::reconcile(&mut tx, &epoch, &["fixture".into()]).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 #[tokio::test]
 async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
@@ -411,70 +402,54 @@ async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Res
         .await?;
     let typed = composition.schedule(&fixture, 1).await?[0];
     let package = fixture.enqueue("ordinary").await;
-    let mut config = settings();
-    config.sizing.pools.insert(
-        "fixture".into(),
-        serde_json::from_value(json!({"mode": "shadow"}))?,
-    );
-    let shadow = fixture.replica_with(fixture.db().clone(), config).await;
-    enable_enforce(&fixture).await?;
-    let mut config = settings();
-    config.sizing.pools.insert(
-        "fixture".into(),
-        serde_json::from_value(json!({"mode": "enforce", "enforce": ["disk"]}))?,
-    );
-    let enforce = fixture.replica_with(fixture.db().clone(), config).await;
-
-    for (index, replica) in [&shadow, &enforce].into_iter().enumerate() {
-        for (case, mut profile) in [
-            (
-                "executor",
-                Hello {
-                    offers: vec![yocto_offer(
-                        B,
-                        vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
-                    )],
-                    ..yocto_worker("other-executor", ExecutionClass::Kvm)
-                },
-            ),
-            (
-                "class",
-                yocto_worker("container", ExecutionClass::Container),
-            ),
-            (
-                "pool",
-                Hello {
-                    pool: "other".into(),
-                    ..yocto_worker("other-pool", ExecutionClass::Kvm)
-                },
-            ),
-            (
-                "capability",
-                yocto_worker("missing-cap", ExecutionClass::Kvm),
-            ),
-        ] {
-            profile.worker_id.push_str(&index.to_string());
-            if case != "capability" {
-                profile.capabilities.push("a-feature".into());
-            }
-            let (worker, _) = replica.connect(WORKER_BEARER, profile).await;
-            scan(replica, &worker).await?;
-            assert_eq!(
-                yocto_job(&fixture, typed).await?.state,
-                BuildJobState::Scheduled,
-                "{case}"
-            );
-            assert_eq!(
-                fixture.location(package).await.state,
-                BuildJobState::Scheduled,
-                "{case}"
-            );
+    let replica = fixture.replica(None).await;
+    for (case, mut profile) in [
+        (
+            "executor",
+            Hello {
+                offers: vec![yocto_offer(
+                    B,
+                    vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
+                )],
+                ..yocto_worker("other-executor", ExecutionClass::Kvm)
+            },
+        ),
+        (
+            "class",
+            yocto_worker("container", ExecutionClass::Container),
+        ),
+        (
+            "pool",
+            Hello {
+                pool: "other".into(),
+                ..yocto_worker("other-pool", ExecutionClass::Kvm)
+            },
+        ),
+        (
+            "capability",
+            yocto_worker("missing-cap", ExecutionClass::Kvm),
+        ),
+    ] {
+        if case != "capability" {
+            profile.capabilities.push("a-feature".into());
         }
+        let (worker, _) = replica.connect(WORKER_BEARER, profile).await;
+        scan(&replica, &worker).await?;
+        assert_eq!(
+            yocto_job(&fixture, typed).await?.state,
+            BuildJobState::Scheduled,
+            "{case}"
+        );
+        assert_eq!(
+            fixture.location(package).await.state,
+            BuildJobState::Scheduled,
+            "{case}"
+        );
     }
 
     let mut ordinary = hello("ordinary", 1);
     ordinary.capabilities = vec!["a-feature".into()];
-    let (mut ordinary, _) = shadow.connect(WORKER_BEARER, ordinary).await;
+    let (mut ordinary, _) = replica.connect(WORKER_BEARER, ordinary).await;
     let assignment = assign(&mut ordinary).await;
     assert_eq!(assignment.job_id, package.get().cast_unsigned());
     assert!(assignment.yocto_task.is_none());
@@ -487,7 +462,7 @@ async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Res
         ..failed_result(&assignment)
     };
     assert_eq!(
-        submit(&shadow, &assignment, forged)
+        submit(&replica, &assignment, forged)
             .await
             .unwrap_err()
             .code(),
@@ -496,20 +471,23 @@ async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Res
 
     let mut dedicated = yocto_worker("dedicated", ExecutionClass::Kvm);
     dedicated.capabilities.push("a-feature".into());
-    let (mut dedicated, welcome) = enforce.connect(WORKER_BEARER, dedicated).await;
+    let (mut dedicated, welcome) = replica.connect(WORKER_BEARER, dedicated).await;
     assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
     ready(&dedicated).await?;
     let assignment = assigned(&mut dedicated).await;
     assert_eq!(assignment.job_id, typed.get().cast_unsigned());
-    assert!(assignment.grant.is_some());
+    let actual = assignment.grant.as_ref().unwrap().charged.unwrap();
+    assert_eq!(actual.memory_bytes, 8 << 30);
+    assert_eq!(actual.disk_bytes, 20 << 30);
     let lease = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)?;
     let mut conn = fixture.db().pool().acquire().await?;
     let record = PgBuildJobs
         .resource_grant(&mut conn, lease.job)
         .await?
         .expect("stored grant");
-    assert_eq!(record.mode, SizingMode::Enforce);
-    drop((conn, ordinary, dedicated, shadow, enforce));
+    assert_eq!(record.actual.charged.memory_bytes, actual.memory_bytes);
+    assert_eq!(record.actual.charged.disk_bytes, actual.disk_bytes);
+    drop((conn, ordinary, dedicated, replica));
     fixture.close().await;
     Ok(())
 }
@@ -548,13 +526,7 @@ async fn package_and_yocto_offers_share_the_same_slot_credit() -> anyhow::Result
     let composition = Composition::create(&fixture).await?;
     let package = fixture.enqueue("shared-credit-rpm").await;
     let typed = composition.schedule(&fixture, 1).await?[0];
-    enable_enforce(&fixture).await?;
-    let mut config = settings();
-    config.sizing.pools.insert(
-        "fixture".into(),
-        serde_json::from_value(json!({"mode": "enforce", "enforce": ["disk"]}))?,
-    );
-    let replica = fixture.replica_with(fixture.db().clone(), config).await;
+    let replica = fixture.replica(None).await;
     let mut profile = yocto_worker("mixed-workload", ExecutionClass::Kata);
     profile
         .offers
@@ -619,7 +591,6 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
     let typed = composition.schedule(&fixture, 1).await?[0];
     let replica = fixture.replica(Some(cache.clone())).await;
     let mut profile = yocto_worker("dedicated", ExecutionClass::Kata);
-    profile.hardware.as_mut().unwrap().disk = FREE.disk_bytes;
     let (mut worker, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
     let assignment = assign(&mut worker).await;
     assert_eq!(assignment.job_id, typed.get().cast_unsigned());
@@ -633,8 +604,8 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
             .as_ref()
             .unwrap()
             .disk_bytes,
-        FREE.disk_bytes,
-        "the frozen grant carries the slot's static disk allocation"
+        20 << 30,
+        "the frozen grant carries the actual job disk quota"
     );
     let task = assignment.yocto_task.as_ref().expect("typed assignment");
     validate_task_payload(task)?;
@@ -1406,7 +1377,7 @@ async fn badhost_requeues_without_output_and_excludes_the_reporting_worker() -> 
 }
 
 #[tokio::test]
-async fn disk_eviction_retries_a_no_output_failure_and_records_telemetry() -> anyhow::Result<()> {
+async fn yocto_retries_only_the_oom_failure() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
     composition
@@ -1419,21 +1390,14 @@ async fn disk_eviction_retries_a_no_output_failure_and_records_telemetry() -> an
         )
         .await?;
     let id = composition.schedule(&fixture, 1).await?[0];
-    enable_enforce(&fixture).await?;
-    let mut config = settings();
-    config.sizing.pools.insert(
-        "fixture".into(),
-        serde_json::from_value(json!({"mode": "enforce", "enforce": ["disk", "jobs"]}))?,
-    );
-    let replica = fixture.replica_with(fixture.db().clone(), config).await;
-    let mut profile = yocto_worker("evicted", ExecutionClass::Container);
-    profile.hardware.as_mut().unwrap().jobs = 4;
+    let replica = fixture.replica(None).await;
+    let profile = yocto_worker("oom-then-disk-eviction", ExecutionClass::Container);
     let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
     ready(&worker).await?;
     let first = assigned(&mut worker).await;
     let mut result = diagnostics(&first, JobOutcome::Failed);
     result.telemetry = Some(ResourceTelemetry {
-        disk_evictions: Some(1),
+        oom_kills: Some(1),
         main_wall_ms: Some(200),
         ..Default::default()
     });
@@ -1457,19 +1421,29 @@ async fn disk_eviction_retries_a_no_output_failure_and_records_telemetry() -> an
     let next = assigned(&mut worker).await;
     assert_eq!(next.job_id, first.job_id);
     assert_eq!(next.attempt, first.attempt + 1);
-    let bytes = |job: &AssignJob| job.grant.as_ref().unwrap().charged.unwrap().disk_bytes;
-    assert!(bytes(&next) > bytes(&first));
-    let now = OffsetDateTime::now_utc();
+    let usage = |job: &AssignJob| job.grant.as_ref().unwrap().charged.unwrap();
+    assert_eq!(usage(&next).memory_bytes, 2 * usage(&first).memory_bytes);
+    assert_eq!(usage(&next).disk_bytes, usage(&first).disk_bytes);
+    let lease = JobLease::from_wire(next.job_id, next.attempt, next.lease_id)?;
     let mut conn = fixture.db().pool().acquire().await?;
-    let stats = telemetry::pool_stats(
-        &mut conn,
-        now - time::Duration::minutes(1)..now + time::Duration::minutes(1),
-    )
-    .await?;
-    assert_eq!(stats.len(), 1);
-    assert_eq!(stats[0].samples, 1);
-    assert_eq!(stats[0].mode, SizingMode::Enforce);
-    drop((conn, worker, replica));
+    let context = PgBuildJobs
+        .retry_context(&mut conn, lease.job)
+        .await?
+        .expect("active Yocto retry context");
+    assert_eq!(context.state.resource_retries, 1);
+    drop(conn);
+
+    let mut result = diagnostics(&next, JobOutcome::Failed);
+    result.telemetry = Some(ResourceTelemetry {
+        disk_evictions: Some(1),
+        ..ResourceTelemetry::default()
+    });
+    assert_eq!(
+        submit(&replica, &next, result).await?,
+        CommitResultStatus::Accepted
+    );
+    assert_eq!(yocto_job(&fixture, id).await?.state, BuildJobState::Failed);
+    drop((worker, replica));
     fixture.close().await;
     Ok(())
 }

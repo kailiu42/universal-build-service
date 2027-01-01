@@ -136,7 +136,12 @@ async fn submit_rpm(run: &Run) -> Result<()> {
     // revision from the CLI lifecycle, since it could schedule a second job.
     fs::write(
         work.join(HELLO_SPEC),
-        spec.replacen(FIRST_VERSION, "Version:        2.0", 1),
+        spec.replacen(FIRST_VERSION, "Version:        2.0", 1)
+            .replacen(
+                "\n%build\n",
+                "\n%build\necho 'ubs-qa sizing rpm: %{?_smp_mflags}'\n",
+                1,
+            ),
     )?;
     fs::copy(fixture.join("hello.sh"), work.join("hello.sh"))?;
     run.osc_args(&["add", HELLO_SPEC, "hello.sh"], Some(&work))

@@ -1179,7 +1179,7 @@ system and boot preparation memory, and the native disk reservations for
 each KVM build. KVM builds without grants retain static sizes and slot-only
 admission; native Pod builds always need an explicit grant. See [worker capacity
 and upgrade guidance](../../worker/README.md#build-capacity-and-cgroup-delegation)
-for the inference rules and static sizing.
+for the capacity and admission rules.
 
 A privileged Pod alone does not guarantee delegation. Do not mount the host
 cgroup hierarchy or broaden permissions to supply it. The native KVM daemon
@@ -1361,69 +1361,56 @@ scheduling. Use `dispatcher.config.dispatcher.yocto.domain_concurrency`
 to adjust the default cap of one concurrently leased job per write
 domain, or set an override under `overrides` for a named domain.
 
-### Roll out adaptive build quotas
+### Configure build sizing
 
-Upgrade in this order before enabling `enforce`: database migrations,
-all repostore shards, then all dispatcher replicas. Older repostore
-shards reject commits that include a retry decision. Use revision 4 on
-both sides of WorkerGateway. Static grants apply in `off` or `shadow` mode.
-
-Start a pool in `shadow` and review its sample count, memory coverage,
-and replay measurements before enabling any adaptive quota. Configure
-each pool under `dispatcher.config.dispatcher.sizing.pools` in Helm
-values, for example:
+The dispatcher uses a package's observed memory and disk high-water marks.
+Absent an observation for a dimension, it uses that pool's cold-start
+default. Unlisted pools use the defaults in this example:
 
 ```yaml
 dispatcher:
   config:
     dispatcher:
       sizing:
+        telemetry_retention_days: 90
         pools:
           build-kvm:
-            mode: enforce
-            enforce: [memory]
+            default_memory_bytes: 8589934592  # 8 GiB
+            default_disk_bytes: 21474836480  # 20 GiB
+            max_jobs: 4
 ```
 
-Enable memory, then disk, then `jobs` (`-j`) as separate rollout steps.
-Unlisted pools remain `off`; an empty `enforce` list acts as `shadow`.
-Switch a pool to `shadow` to stop applying quotas to new assignments.
-Builds already running retain their assigned quota.
-For native Kubernetes Package pools, set the
-[certified `fixed_package_resources`](docs/k3s-pod-worker.md#route-builds-to-the-pool)
-regardless of sizing mode. It fixes the CPU request, CPU limit and memory
-for the certified build Pod; it is not a pool or worker capacity budget.
+For native Kubernetes Package pools, set
+[`fixed_package_resources`](docs/k3s-pod-worker.md#route-builds-to-the-pool).
+It sets the CPU request, CPU limit and memory for each build Job; it is
+not a pool or worker capacity budget.
+Configure a compatible cold disk default for the pool.
 
-In `enforce`, workers with known capacity can pack multiple builds
-without exceeding their available CPU, memory, or disk. Pricing uses
-backlog and active quotas for workers that can build the requested
-architecture, including queued builds for other architectures that
-share those workers.
+The queue keeps its scheduler ordering. A grant must fit the selected
+worker's free capacity after active grants are charged. Only a confirmed
+job OOM can retry, with twice the original memory grant as its floor.
+If no compatible worker fits that floor, the retry remains scheduled.
+Disk and ordinary build failures do not consume resource retries.
 
-When a build has waited long enough and fits a worker's total capacity
-but not its currently free capacity, the dispatcher can reserve
-capacity for it. Other builds can run in the meantime only if their
-known predicted duration would let them finish before the reserved
-start. The defaults in `sizing.params` are:
+### Cut over from the previous sizing configuration
 
-| Parameter | Default | Meaning |
-| --- | --- | --- |
-| `starvation_wait_seconds` | `300` | Minimum queue age for a capacity reservation and maximum age difference when passing another build of the same priority. |
-| `reservation_grace_seconds` | `600` | How long a reservation remains valid after its planned start. |
-| `packing_tail_ratio` | `0.5` | Minimum relative critical-path tail for a later fitting build to pass the first fitting build of the same priority. |
+This upgrade changes the sizing schema and telemetry semantics without
+changing WorkerGateway revision 4. Drain and stop **all** old workers
+before deploying the new dispatcher or workers. An old KVM worker
+reports host OOM counters, which the new dispatcher must not interpret
+as guest OOMs.
 
-Track `ubs_dispatcher_reservations_total` by `pool` and `result`:
-`created`, `dispatched`, `released`, or `expired`. Cleanup reports
-expirations with `pool="unknown"`.
+Stop the old schema consumers before running the migration. Upgrade the
+dispatcher, scheduler, repostore shards, API, Web UI, and other database
+consumers as a coordinated cutover; do not serve mixed versions. Start
+only upgraded workers after the new control plane is ready. Do not use
+an automatic rollback that reopens the service on old consumers.
 
-When memory or `jobs` is enforced, the dispatcher checks first-attempt
-OOMs once per minute. By default it suspends enforcement after at least
-5 OOMs and a rate strictly above 3% over the last 7 days. Override these
-limits in `sizing.params` with `suspension_min_oom_attempts`,
-`suspension_oom_percent`, and `suspension_window_seconds`. Alert on
-`max by (pool) (ubs_dispatcher_sizing_pool_suspended) == 1`. The shared
-suspension sends later assignments through `shadow`. To clear it after
-investigating, roll out `mode: shadow`, allow a health check to reconcile
-the change, and only then roll out `mode: enforce` again.
+Before deploying, remove `sizing.params` and pool `mode` and `enforce`
+entries from standalone config, environment overrides, and Helm values
+(including reused release values). Replace any cold-start overrides
+with the per-pool settings above. Remove alerts for retired sizing
+suspension and reservation metrics.
 
 ### Upgrade from `secure_sandboxes`
 

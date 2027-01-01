@@ -14,20 +14,20 @@ use support::{ADMIN, BOB, SourceApi, TestResponse};
 use ubs_backend::testing::TestRepoShard;
 use ubs_db::{
     build::{
-        ReaperEpoch, SchedulerEpoch,
+        SchedulerEpoch,
         jobs::{
             BuildJobRepository, BuildJobSelector, JobLease, MatchCursor, NewBuildJob,
             PgBuildJobQueue, PgBuildJobs,
         },
         meta::meta_md5,
-        profiles, resolve_target,
+        resolve_target,
     },
     dispatch::DispatchQueue as _,
     leader::LeaderElector,
 };
 use ubs_model::types::{
-    BuildOutcome, ExecutionClass, FailureClass, GrantRecord, Prpa, ResourceGrant, ResourceProfile,
-    ResourceTelemetry, ResourceVector, SizingDecision, SizingMode,
+    BuildOutcome, ExecutionClass, FailureClass, FailureResolution, GrantRecord, Prpa,
+    ResourceGrant, ResourceTelemetry, ResourceVector, RetryState,
 };
 
 const RESOURCES: &str =
@@ -35,8 +35,7 @@ const RESOURCES: &str =
 const PROFILE: &str =
     "/ui-api/v1/projects/Core/packages/app:debug/repositories/standard/x86_64/resources/profile";
 const LEASE: Duration = Duration::from_secs(60);
-const EVIDENCE: &str = "<failed> executor log excerpt";
-const OTHER_PROJECT: &str = "Private:Other";
+const RETRY_REASON: &str = "Retry with a higher memory floor";
 
 struct Browser {
     cookie: String,
@@ -113,13 +112,7 @@ fn grant() -> GrantRecord {
     GrantRecord {
         attempt: -1, // The dispatcher stamps the actual attempt.
         pool: "default".into(),
-        mode: SizingMode::Shadow,
         actual,
-        shadow: Some(ResourceGrant { jobs: 1, ..actual }),
-        decision: Some(SizingDecision {
-            inputs: json!({"other_project": OTHER_PROJECT, "pressure": 0.5}),
-            reasons: vec!["memory cap".into()],
-        }),
         recipe_type: "spec".into(),
         execution_class: ExecutionClass::Kvm,
     }
@@ -130,37 +123,18 @@ async fn finish(
     lease: JobLease,
     outcome: &BuildOutcome,
     observations: ResourceTelemetry,
+    resolution: Option<FailureResolution>,
 ) {
     let mut tx = api.db().pool().begin().await.expect("begin result commit");
     PgBuildJobs
-        .commit_result_with_telemetry(&mut tx, lease, outcome, &[], Some(observations), None)
+        .commit_result_with_telemetry(&mut tx, lease, outcome, &[], Some(observations), resolution)
         .await
         .expect("commit observations with fenced result");
     tx.commit().await.expect("publish attempt telemetry");
 }
 
-async fn fold(api: &SourceApi, epoch: &ReaperEpoch) -> u64 {
-    let mut tx = api.db().pool().begin().await.expect("begin profile fold");
-    let count = profiles::fold_pending(&mut tx, epoch, 100, |_| ResourceProfile {
-        model_version: 1,
-        samples: Vec::new(),
-        serial_ms: Some(42.5),
-        parallel_ms: None,
-        mem_base: None,
-        mem_per_job: None,
-        disk_bound: None,
-        mem_floor: None,
-        race_cap: None,
-        confidence: None,
-    })
-    .await
-    .expect("fold stored observations");
-    tx.commit().await.expect("publish profile");
-    count
-}
-
 #[tokio::test]
-async fn grants_and_retry_history_have_separate_admin_and_log_visibility() {
+async fn project_readers_see_actual_grants_retries_and_observations_but_not_worker_ids() {
     let api = SourceApi::start().await;
     let repo = TestRepoShard::start(api.db()).await;
     let admin = Browser::login(&api, ADMIN).await;
@@ -176,7 +150,7 @@ async fn grants_and_retry_history_have_separate_admin_and_log_visibility() {
     let empty = get(&api, RESOURCES, &bob.cookie).await;
     assert_eq!(
         empty,
-        json!({"profile": null, "current": null, "builds": []})
+        json!({"profile": null, "current": null, "resource_retries": null, "builds": []})
     );
     let prpa: Prpa = "Core/standard/x86_64".parse().expect("build target");
     let elector = LeaderElector::new(api.db());
@@ -223,6 +197,16 @@ async fn grants_and_retry_history_have_separate_admin_and_log_visibility() {
         .expect("schedule flavor");
     tx.commit().await.expect("publish scheduled job");
 
+    sqlx::query("UPDATE build_jobs SET wait_reason = 'capacity' WHERE id = $1")
+        .bind(job.get())
+        .execute(api.db().pool())
+        .await
+        .expect("record matching rejection");
+    let waiting = get(&api, RESOURCES, &bob.cookie).await;
+    assert_eq!(waiting["current"]["state"], "scheduled");
+    assert_eq!(waiting["current"]["wait_reason"], "capacity");
+    assert_eq!(waiting["current"].get("grant"), Some(&Value::Null));
+
     let queue = PgBuildJobQueue::new(api.db());
     let first = queue
         .claim_priced(
@@ -246,22 +230,36 @@ async fn grants_and_retry_history_have_separate_admin_and_log_visibility() {
     let running = get(&api, RESOURCES, &admin.cookie).await;
     assert_eq!(running["current"]["attempt"], 1);
     assert_eq!(running["current"]["worker_id"], "worker-one");
-    assert_eq!(running["current"]["inputs"]["other_project"], OTHER_PROJECT);
     assert_eq!(running["current"]["grant"]["jobs"], 2);
-    assert_eq!(running["current"]["shadow_grant"]["jobs"], 1);
     let public = get(&api, RESOURCES, &bob.cookie).await;
     assert!(public["current"].get("worker_id").is_none());
-    assert!(public["current"].get("inputs").is_none());
-    assert_eq!(public["current"]["reasons"], json!(["memory cap"]));
-    assert!(!public.to_string().contains(OTHER_PROJECT));
+    assert_eq!(public["current"]["grant"], running["current"]["grant"]);
 
     finish(
         &api,
         first,
-        &BuildOutcome::BadHost,
-        ResourceTelemetry::default(),
+        &BuildOutcome::Failed,
+        ResourceTelemetry {
+            failure_class: Some(FailureClass::MemoryStrong),
+            ..ResourceTelemetry::default()
+        },
+        Some(FailureResolution::Retry {
+            state: RetryState {
+                resource_retries: 1,
+            },
+            floor: ResourceVector {
+                memory_bytes: 3 << 30,
+                ..grant().actual.charged
+            },
+            reason: RETRY_REASON.into(),
+        }),
     )
     .await;
+    let queued_retry = get(&api, RESOURCES, &bob.cookie).await;
+    assert_eq!(queued_retry["resource_retries"], 1);
+    assert_eq!(queued_retry["current"]["state"], "scheduled");
+    assert_eq!(queued_retry["current"].get("grant"), Some(&Value::Null));
+    assert_eq!(queued_retry["builds"][0]["resolution_reason"], RETRY_REASON);
     let second = queue
         .claim(&selector(&prpa, "worker-two"), 1, LEASE, "worker-two")
         .await
@@ -274,39 +272,29 @@ async fn grants_and_retry_history_have_separate_admin_and_log_visibility() {
     assert_eq!(retry["current"]["job_id"], job.get());
     assert_eq!(retry["current"]["attempt"], 2);
     assert_eq!(retry["current"]["worker_id"], "worker-two");
-    for key in ["grant", "shadow_grant", "reasons", "inputs"] {
-        assert_eq!(retry["current"].get(key), Some(&Value::Null), "{key}");
-    }
+    assert_eq!(retry["current"].get("grant"), Some(&Value::Null));
     finish(
         &api,
         second,
-        &BuildOutcome::Failed,
+        &BuildOutcome::Succeeded,
         ResourceTelemetry {
             recipe_type: Some("spec".into()),
             execution_class: Some(ExecutionClass::Kvm),
-            failure_class: Some(FailureClass::MemoryWeak),
-            evidence: Some(EVIDENCE.into()),
+            disk_peak: Some(4 << 30),
             oom_kills: Some(0),
             ..ResourceTelemetry::default()
         },
+        None,
     )
     .await;
 
-    let reaper = elector
-        .acquire(ReaperEpoch::ELECTION_NAME, "resources")
-        .await
-        .expect("acquire reaper leadership")
-        .expect("reaper elected");
-    let reaper_epoch = ReaperEpoch {
-        epoch: reaper.epoch(),
-    };
-    assert_eq!(fold(&api, &reaper_epoch).await, 2);
-
     let before = get(&api, RESOURCES, &admin.cookie).await;
-    assert_eq!(before["profile"]["sample_count"], 1);
-    assert_eq!(before["profile"]["serial_ms"], 42.5);
-    assert!(before["profile"].get("samples").is_none());
+    assert_eq!(
+        before["profile"],
+        json!({"memory_peak": null, "disk_peak": 4_u64 << 30})
+    );
     assert_eq!(before.get("current"), Some(&Value::Null));
+    assert_eq!(before["resource_retries"], 1);
     let [newest, first] = before["builds"]
         .as_array()
         .expect("builds array")
@@ -317,25 +305,23 @@ async fn grants_and_retry_history_have_separate_admin_and_log_visibility() {
     assert_eq!(newest["job_id"], job.get());
     assert_eq!(first["job_id"], job.get());
     assert_eq!(newest["attempt"], 2);
-    assert_eq!(newest["outcome"], "failed");
-    assert_eq!(newest["failure_class"], "memory_weak");
+    assert_eq!(newest["outcome"], "succeeded");
+    assert_eq!(newest.get("failure_class"), Some(&Value::Null));
     assert_eq!(newest["worker_id"], "worker-two");
-    assert_eq!(newest["evidence"], EVIDENCE);
     assert_eq!(newest["oom_kills"], 0);
     assert_eq!(newest.get("memory_peak"), Some(&Value::Null));
     assert_eq!(newest.get("main_wall_ms"), Some(&Value::Null));
     assert_eq!(newest.get("grant"), Some(&Value::Null));
     assert_eq!(first["attempt"], 1);
-    assert_eq!(first["outcome"], "badhost");
-    assert_eq!(first["inputs"]["other_project"], OTHER_PROJECT);
+    assert_eq!(first["outcome"], "failed");
+    assert_eq!(first["failure_class"], "memory_strong");
+    assert_eq!(first["resolution_reason"], RETRY_REASON);
     assert_eq!(first["worker_id"], "worker-one");
-    assert_eq!(first["shadow_grant"]["jobs"], 1);
+    assert_eq!(first["grant"]["jobs"], 2);
 
     let open = get(&api, &format!("{RESOURCES}?limit=1"), &bob.cookie).await;
     assert_eq!(open["builds"].as_array().expect("limited builds").len(), 1);
-    assert_eq!(open["builds"][0]["evidence"], EVIDENCE);
     assert!(open["builds"][0].get("worker_id").is_none());
-    assert!(open["builds"][0].get("inputs").is_none());
     put_meta(
         &api,
         "/source/Core/app/_meta",
@@ -344,12 +330,11 @@ async fn grants_and_retry_history_have_separate_admin_and_log_visibility() {
     .await;
     let protected = get(&api, RESOURCES, &bob.cookie).await;
     for attempt in protected["builds"].as_array().expect("builds array") {
-        assert!(attempt.get("evidence").is_none());
         assert!(attempt.get("worker_id").is_none());
-        assert!(attempt.get("inputs").is_none());
     }
-    assert_eq!(protected["builds"][1]["reasons"], json!(["memory cap"]));
-    assert!(!protected.to_string().contains(OTHER_PROJECT));
+    assert_eq!(protected["profile"], before["profile"]);
+    assert_eq!(protected["builds"][1]["resolution_reason"], RETRY_REASON);
+    assert_eq!(protected["builds"][1]["grant"], first["grant"]);
     assert_eq!(get(&api, RESOURCES, &admin.cookie).await, before);
     assert_eq!(
         get(&api, &RESOURCES.replace("app:debug", "app"), &admin.cookie).await,
@@ -371,8 +356,7 @@ async fn grants_and_retry_history_have_separate_admin_and_log_visibility() {
         assert_eq!(after.get("profile"), Some(&Value::Null));
         assert_eq!(after["builds"], before["builds"]);
     }
-    assert_eq!(fold(&api, &reaper_epoch).await, 0);
-    drop((scheduler, reaper, repo));
+    drop((scheduler, repo));
     api.close().await;
 }
 

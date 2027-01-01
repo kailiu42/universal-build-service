@@ -30,9 +30,6 @@ pub const YOCTO_CAPABILITY: &str = "yocto";
 /// The only supported WorkerGateway session revision.
 pub const WORKER_PROTOCOL_REVISION: u32 = 4;
 
-/// Maximum length of resource telemetry evidence in UTF-8 bytes.
-pub const MAX_EVIDENCE_BYTES: usize = 4 * 1024;
-
 pub mod worker {
     //! Dispatcher and worker wire protocols.
 

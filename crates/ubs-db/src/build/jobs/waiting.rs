@@ -4,35 +4,22 @@ use std::collections::BTreeMap;
 
 use sqlx::PgTransaction;
 use sqlx::types::Json;
-use ubs_model::types::{Arch, EffectivePolicy, JobId, MultibuildName, ResourceVector, WaitReason};
+use ubs_model::types::{Arch, JobId, MultibuildName, WaitReason};
 
 use super::super::scheduling::WaitDiagnostic;
-use super::{BuildError, PgBuildJobQueue, ReaperEpoch, check, job_write, policies, pool};
+use super::{
+    BuildError, CandidateRow, PgBuildJobQueue, PricedCandidate, ReaperEpoch, check, job_write,
+    policies, pool, profiles,
+};
 
 /// A scheduled job and the effective policy a worker must satisfy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct WaitingJob {
-    /// Job ID.
-    pub id: JobId,
     /// Target architecture.
     pub arch: Arch,
-    /// Repository of the build destination.
-    pub repository_id: i64,
-    /// Source package, with its flavor if applicable.
-    pub package_name: MultibuildName,
-    /// Whether the frozen buildinfo passes queue admission validation.
-    pub snapshot_valid: bool,
-    /// Frozen package payload, when valid.
-    pub buildinfo: Option<ubs_model::xml::BuildInfo>,
-    /// Whether this attempt is for the durable PESIGN repackage phase.
-    pub pesign_followup: bool,
-    /// Bounds from resource failures of this job, if any.
-    pub resource_floor: Option<ResourceVector>,
-    /// Parallelism ceiling on the next retry, if any.
-    pub retry_jobs_cap: Option<u32>,
-    /// Effective control-plane policy for the destination package.
-    pub policy: EffectivePolicy,
+    /// The same pricing inputs used for a package claim.
+    pub candidate: PricedCandidate,
     /// Workers with an active exclusion for their current generation at the database snapshot.
     pub active_badhosts: BTreeMap<String, i64>,
 }
@@ -65,18 +52,37 @@ impl PgBuildJobQueue {
 }
 
 #[derive(sqlx::FromRow)]
-struct WaitingRow {
-    id: i64,
-    attempt: i32,
-    arch: String,
-    repository_id: i64,
-    package_name: String,
-    buildinfo: Option<String>,
-    recipe_type: Option<String>,
-    pesign_followup: bool,
-    resource_floor: Option<Json<ResourceVector>>,
-    retry_jobs_cap: Option<i32>,
-    active_badhosts: Option<Json<BTreeMap<String, i64>>>,
+pub(super) struct WaitingRow {
+    #[sqlx(flatten)]
+    pub(super) candidate: CandidateRow,
+    pub(super) attempt: i32,
+    pub(super) arch: String,
+    pub(super) active_badhosts: Option<Json<BTreeMap<String, i64>>>,
+}
+
+pub(super) async fn waiting_rows(
+    tx: &mut PgTransaction<'_>,
+    kind: &str,
+    after: Option<JobId>,
+    limit: u32,
+) -> Result<Vec<WaitingRow>, BuildError> {
+    Ok(sqlx::query_as::<_, WaitingRow>(
+        "SELECT j.id, j.attempt, j.arch, j.repository_id, j.package_name, j.versrel, j.buildinfo,
+                j.recipe_type, j.recipe_max_jobs, j.dispatch_score, j.ready_at, j.resource_retries,
+                j.resource_floor, j.task_spec::text AS task_spec,
+                EXISTS (SELECT FROM build_followups f WHERE f.job_id = j.id) AS pesign_followup,
+                CASE WHEN j.badhosts <> '{}'::jsonb
+                     THEN active_badhost_generations(j.badhosts, j.badhost_generations) END
+                    AS active_badhosts
+         FROM build_jobs j
+         WHERE j.id > $1 AND j.kind = $2 AND j.state = 'scheduled' AND j.attempt < j.max_attempts
+         ORDER BY j.id LIMIT $3",
+    )
+    .bind(after.map_or(0, JobId::get))
+    .bind(kind)
+    .bind(i64::from(limit))
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 async fn refresh_in_tx(
@@ -87,66 +93,51 @@ async fn refresh_in_tx(
     mut classify: impl FnMut(&WaitingJob) -> Option<WaitDiagnostic> + Send,
 ) -> Result<Option<JobId>, BuildError> {
     fence.fence(tx).await?;
-    let rows = sqlx::query_as::<_, WaitingRow>(
-        "SELECT j.id, j.attempt, j.arch, j.repository_id, j.package_name, j.buildinfo, j.recipe_type,
-                EXISTS (SELECT FROM build_followups f WHERE f.job_id = j.id) AS pesign_followup,
-                j.resource_floor, j.retry_jobs_cap,
-                CASE WHEN j.badhosts <> '{}'::jsonb
-                     THEN active_badhost_generations(j.badhosts, j.badhost_generations) END
-                    AS active_badhosts
-         FROM build_jobs j
-         WHERE j.id > $1 AND j.kind = 'package' AND j.state = 'scheduled' AND j.attempt < j.max_attempts
-         ORDER BY j.id LIMIT $2",
-    )
-    .bind(after.map_or(0, JobId::get))
-    .bind(i64::from(limit))
-    .fetch_all(&mut **tx)
-    .await?;
-    if rows.is_empty() {
+    let rows = waiting_rows(tx, "package", after, limit).await?;
+    let Some(last) = rows.last() else {
         return Ok(None);
-    }
-    let next = rows
-        .last()
-        .filter(|_| rows.len() == limit as usize)
-        .map(|row| JobId::new(row.id));
+    };
+    let next = (rows.len() == limit as usize).then(|| JobId::new(last.candidate.id));
     let rows = rows
         .into_iter()
         .map(|mut row| {
-            let package = std::mem::take(&mut row.package_name).try_into()?;
+            let package = std::mem::take(&mut row.candidate.package_name).try_into()?;
             Ok((row, package))
         })
         .collect::<Result<Vec<(_, MultibuildName)>, BuildError>>()?;
-    let keys: Vec<_> = rows
-        .iter()
-        .map(|(row, package)| (row.repository_id, package))
-        .collect();
-    let policies = policies::load_effective_batch(tx, &keys).await?;
+    let policies = policies::load_effective_scopes(
+        tx,
+        rows.iter()
+            .map(|(row, package)| (row.candidate.repository_id, Some(package))),
+    )
+    .await?;
+    let profiles = profiles::load_pricing_batch(
+        tx,
+        "package",
+        rows.iter().map(|(row, package)| {
+            (
+                row.candidate.repository_id,
+                row.arch.as_str(),
+                package.as_str(),
+            )
+        }),
+    )
+    .await?;
     let mut ids = Vec::with_capacity(rows.len());
     let mut attempts = Vec::with_capacity(rows.len());
     let mut diagnostics = Vec::with_capacity(rows.len());
-    for ((row, package_name), policy) in rows.into_iter().zip(policies) {
-        let buildinfo =
-            check::package_snapshot(row.buildinfo.as_deref(), row.recipe_type.as_deref());
-        let job = WaitingJob {
-            id: JobId::new(row.id),
-            arch: row.arch.try_into()?,
-            repository_id: row.repository_id,
-            package_name,
-            snapshot_valid: buildinfo.is_some(),
-            buildinfo,
-            pesign_followup: row.pesign_followup,
-            resource_floor: row.resource_floor.map(|value| value.0),
-            retry_jobs_cap: row
-                .retry_jobs_cap
-                .map(u32::try_from)
-                .transpose()
-                .map_err(|_| BuildError::InvalidInput)?,
-            policy,
-            active_badhosts: row.active_badhosts.map(|value| value.0).unwrap_or_default(),
-        };
-        ids.push(row.id);
+    for (((row, package), policy), profile) in rows.into_iter().zip(policies).zip(profiles) {
+        let buildinfo = check::package_snapshot(
+            row.candidate.buildinfo.as_deref(),
+            row.candidate.recipe_type.as_deref(),
+        );
+        ids.push(row.candidate.id);
         attempts.push(row.attempt);
-        diagnostics.push(classify(&job));
+        diagnostics.push(classify(&WaitingJob {
+            arch: row.arch.try_into()?,
+            candidate: row.candidate.price(package, policy, profile, buildinfo)?,
+            active_badhosts: row.active_badhosts.map(|value| value.0).unwrap_or_default(),
+        }));
     }
     store_reasons(tx, &ids, &attempts, &diagnostics).await?;
     Ok(next)

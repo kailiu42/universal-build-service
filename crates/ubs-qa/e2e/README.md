@@ -490,7 +490,8 @@ Use a single-node local Buildx builder with OCI export (for example the
 
 The runner owns two KVM guests on a private LAN. It deploys a single controller
 on the trusted node, and admits jobs only on the dedicated build node. Only
-fixture projects use the `qa-pod-worker` pool with enforced disk sizing.
+fixture projects use the `qa-pod-worker` pool with its configured CPU and
+memory shape and per-attempt workspace budgets.
 Each attempt gets a Job and three disk-backed `emptyDir` volumes: work,
 input, and output. The Job namespace is `ubs-builds`. Helm configures
 `podWorker.config.kubernetes.mode` (`userns` or `kata`), `runtime_class` (Kata
@@ -638,28 +639,27 @@ Keycloak checks daily at 04:41 UTC. It is not native-build evidence.
    pins API and dispatcher replicas, and retains the storage smoke account
    on the repostore allowlist.
 
-## Adaptive sizing and B12
+## Resource sizing
 
-Run `bash crates/ubs-qa/e2e/sizing.sh run` from the repository root on
-the same disposable KVM runner, using the locked RPM cache and project boot
-RPM. The native worker is the only worker in the `qa-sizing` test pool.
-Do not run it concurrently with any other `ubs-dev` cluster.
+Run `bash crates/ubs-qa/e2e/sizing.sh run` from the repository root using the
+same prerequisites and local DNS as the
+disposable [Pod worker runner](#per-build-pod-acceptance-k3s). Do not use a
+shared cluster.
 
-The probes trigger guest OOM, filesystem ENOSPC, a parallel file collision,
-and a compiler error under observed grants. Do not inject host mounts or
-manufacture guest failures by filling the host disk. Compare the resources
-API and the guest build logs with allocation and release. Native KVM does
-not report Podman-style guest resource peaks to the dispatcher; the offline
-classification/retry regression is not proof of learned native KVM retries.
-B12 uses real RPMs and compares the retired command against its pinned
-upstream recording.
+The sizing scenario builds and installs real RPM and Debian packages.
+It matches recorded grants to admitted Pod resources, checks that the
+package profiles retain measured memory and disk peaks, and compares the
+granted parallelism with the RPM and Debian recipes' build logs.
+A confirmed OOM queues one retry that waits for compatible capacity
+without starting another Job. A kubelet eviction for exceeding the
+Pod's storage budget fails the build without a retry. Exit 137 alone,
+node `DiskPressure`, and application error text do not establish either
+result. Reports omit credentials
+and are written to `target/compat/e2e-sizing/report/` by default, or a fresh
+directory named by `UBS_QA_POD_REPORT`. This is not an isolation signoff.
 
-The rev 1 dispatcher direction starts a separate cluster from the historical
-schema and control plane, with the current worker. It does not downgrade the
-current cluster's database. In the other direction the rev 1 worker uses a
-bounded build volume: a package with a learned disk requirement above that
-volume stays scheduled while smaller RPMs build. Both phases write evidence under
-`target/compat/e2e/report/`; neither publishes the private login files.
+The retired B12 `checkconstraints` request remains covered separately by
+the upstream compatibility recording in `sizing/checkconstraints`.
 
 ## P2 XML/Web search contract
 

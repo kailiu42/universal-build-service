@@ -1,8 +1,8 @@
 #[expect(dead_code, reason = "the conflict tests use different fixture helpers")]
 mod common;
 
-#[path = "scenario/dispatch_tail.rs"]
-mod dispatch_tail;
+#[path = "scenario/dispatch_order.rs"]
+mod dispatch_order;
 #[path = "scenario/recipe_check.rs"]
 mod recipe_check;
 

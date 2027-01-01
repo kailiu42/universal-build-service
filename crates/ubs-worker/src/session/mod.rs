@@ -20,7 +20,6 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::Streaming;
-use ubs_buildrecipe::recipe::RecipeType;
 use ubs_model::{
     types::{
         EffectivePolicy, ExecutionCapabilities, ExecutionFeature, ExecutionProvider,
@@ -1206,30 +1205,20 @@ impl Slots {
                 RejectReason::InsufficientResources,
             );
         }
-        if (self.deferred_start || cfg.podman().is_some()) && assign.grant.is_none() {
+        let Some(wire_grant) = assign.grant else {
             return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
-        }
-        let wire_grant = assign.grant;
-        let implicit_yocto_grant = assign.grant.is_none() && yocto;
-        if implicit_yocto_grant {
-            assign.grant = Some(resources.yocto_grant(cfg));
-        }
-        let disk_bytes = match &assign.grant {
-            Some(grant) => grant.charged.as_ref().map(|charge| charge.disk_bytes),
-            None => resources.static_disk_bytes(),
         };
-        let execution = match disk_bytes
-            .context("missing execution disk allocation")
-            .and_then(|disk| {
-                validate_selection(
-                    sink.capabilities,
-                    cfg,
-                    &selection,
-                    &assign,
-                    info.as_ref(),
-                    disk,
-                )
-            }) {
+        let Some(granted) = wire_grant.charged else {
+            return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
+        };
+        let execution = match validate_selection(
+            sink.capabilities,
+            cfg,
+            &selection,
+            &assign,
+            info.as_ref(),
+            granted.disk_bytes,
+        ) {
             Ok(execution) => execution,
             Err(error) => {
                 tracing::warn!(job_id = id.job_id, attempt = id.attempt, %error,
@@ -1237,15 +1226,8 @@ impl Slots {
                 return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
             }
         };
-        let charge = match &assign.grant {
-            Some(grant) => resources.charge(grant, execution),
-            None => resources.static_charge(execution),
-        };
-        let charge = match charge {
+        let charge = match resources.charge(&wire_grant, execution) {
             Ok(charge) => charge,
-            Err(RejectReason::InvalidGrant) if implicit_yocto_grant => {
-                return self.reject(sink, resources, mode, id, RejectReason::ExceedsCapacity);
-            }
             Err(reason) => return self.reject(sink, resources, mode, id, reason),
         };
         if yocto
@@ -1279,6 +1261,16 @@ impl Slots {
             drop(started);
             return self.refuse(sink, resources, mode, id);
         }
+        tracing::debug!(
+            job_id = id.job_id,
+            attempt = id.attempt,
+            cpu_millis = granted.cpu_millis,
+            memory_bytes = granted.memory_bytes,
+            disk_bytes = granted.disk_bytes,
+            cpu_limit_millis = wire_grant.cpu_limit_millis,
+            jobs = wire_grant.jobs,
+            "admitted dispatched resource grant"
+        );
         if !yocto {
             tracing::info!(
                 job_id = id.job_id,
@@ -1324,7 +1316,7 @@ impl Slots {
             lease: Lease::Held(expiry),
             charge,
             selection: Some(selection),
-            wire_grant,
+            wire_grant: Some(wire_grant),
             disabled_checks,
             package_input,
             yocto_task,
@@ -1832,13 +1824,8 @@ fn validate_selection(
                 ExecutionProvider::Kubernetes => Execution::NativePod,
                 ExecutionProvider::Podman => Execution::RootlessPodman,
             };
-            let (format, project_boot_verified) = preflight(
-                cfg,
-                info,
-                execution,
-                pesign_admitted(selection),
-                assign.grant.is_some(),
-            )?;
+            let (format, project_boot_verified) =
+                preflight(cfg, info, execution, pesign_admitted(selection))?;
             (
                 execution,
                 info.arch.as_ref().context("missing build architecture")?,
@@ -1919,15 +1906,10 @@ fn preflight(
     info: &BuildInfo,
     execution: Execution,
     pesign_admitted: bool,
-    has_grant: bool,
 ) -> Result<(PackageFormat, bool)> {
     match execution {
         Execution::NativeKvm => {
             let plan = executor::validate(cfg, info, pesign_admitted, execution)?;
-            ensure!(
-                has_grant || plan.dependencies == RecipeType::Spec,
-                "native KVM non-RPM builds require a resource grant"
-            );
             let mut boot = info
                 .build_dependencies
                 .iter()
@@ -1960,10 +1942,7 @@ fn preflight(
             Ok((plan.package_format(), false))
         }
         Execution::RootlessPodman => {
-            ensure!(
-                has_grant && !pesign_admitted,
-                "Podman requires a fixed slot grant and excludes PESIGN"
-            );
+            ensure!(!pesign_admitted, "Podman excludes PESIGN");
             let plan = executor::validate(cfg, info, false, execution)?;
             Ok((plan.package_format(), false))
         }
@@ -2204,7 +2183,7 @@ mod tests {
             lease: Lease::Held(expiry),
             charge: vector(1),
             selection: Some(package_selection(VmType::Kvm, "test")),
-            wire_grant: None,
+            wire_grant: Some(resource_grant()),
             disabled_checks: false,
             package_input: Some(Sha256::digest(buildinfo("sample.spec", "Type: spec")).into()),
             yocto_task: None,
@@ -2228,7 +2207,15 @@ mod tests {
     }
 
     fn resource_fixture() -> Resources {
-        Resources::fixture(vector(2), vector(1))
+        Resources::fixture(vector(2))
+    }
+
+    fn resource_grant() -> ResourceGrant {
+        ResourceGrant {
+            charged: Some(vector(1)),
+            jobs: 1,
+            cpu_limit_millis: 1_000,
+        }
     }
 
     fn config_fixture(vm: VmType) -> WorkerConfig {
@@ -2432,6 +2419,7 @@ workloads:
             capability_token: grant.token,
             buildinfo: buildinfo("sample.spec", "Type: spec"),
             selection: Some(package_selection(VmType::Kvm, "test").to_wire()),
+            grant: Some(resource_grant()),
             ..Default::default()
         }
     }
@@ -2453,28 +2441,19 @@ workloads:
     }
 
     #[test]
-    fn four_format_kvm_admission_keeps_static_rpm_grants_only() -> Result<()> {
+    fn native_kvm_and_pod_preflight_admit_all_four_package_formats() -> Result<()> {
         let kvm = config_fixture(VmType::Kvm);
         let pod = config_fixture(VmType::Kube);
-        for (recipe, config, static_kvm_allowed) in [
-            ("sample.spec", "Type: spec", true),
-            ("sample.dsc", "Type: deb", false),
-            ("PKGBUILD", "Type: arch", false),
-            (
-                "APKBUILD",
-                "Type: apk\nBinarytype: apk\nRepotype: apk",
-                false,
-            ),
+        for (recipe, config) in [
+            ("sample.spec", "Type: spec"),
+            ("sample.dsc", "Type: deb"),
+            ("PKGBUILD", "Type: arch"),
+            ("APKBUILD", "Type: apk\nBinarytype: apk\nRepotype: apk"),
         ] {
             let info = crate::pod::parse_buildinfo(&buildinfo(recipe, config))?;
-            preflight(&kvm, &info, Execution::NativeKvm, false, true)
+            preflight(&kvm, &info, Execution::NativeKvm, false)
                 .with_context(|| format!("native x86_64 KVM rejected {recipe}"))?;
-            assert_eq!(
-                preflight(&kvm, &info, Execution::NativeKvm, false, false).is_ok(),
-                static_kvm_allowed,
-                "{recipe}",
-            );
-            preflight(&pod, &info, Execution::NativePod, false, true)
+            preflight(&pod, &info, Execution::NativePod, false)
                 .with_context(|| format!("native Pod rejected {recipe}"))?;
         }
         Ok(())
@@ -3260,10 +3239,10 @@ workloads:
     }
 
     #[test]
-    fn idle_slot_cannot_claim_an_already_reserved_static_budget() -> Result<()> {
+    fn idle_slot_cannot_claim_an_already_reserved_budget() -> Result<()> {
         let (mut slots, _) = fixture()?;
         slots.entries.push(None);
-        let resources = Resources::fixture(vector(1), vector(1));
+        let resources = Resources::fixture(vector(1));
         let (outbox, mut rx) = mpsc::channel(4);
         let config = config_fixture(VmType::Kvm);
         slots.assign(
@@ -3412,9 +3391,8 @@ workloads:
         });
         let mut changed_grant = duplicate.clone();
         changed_grant.grant = Some(ResourceGrant {
-            charged: Some(vector(1)),
-            jobs: 1,
-            cpu_limit_millis: 1_000,
+            charged: Some(vector(2)),
+            ..resource_grant()
         });
         for changed in [
             AssignJob {
@@ -3537,7 +3515,7 @@ workloads:
         let sink = session_sink(&send);
         let job = JOB + 1;
         let lease = GENERATION + 1;
-        for (charge, token, mode, reason) in [
+        for (grant, token, mode, reason) in [
             (
                 None,
                 TOKEN,
@@ -3545,13 +3523,25 @@ workloads:
                 Some(RejectReason::InvalidGrant),
             ),
             (
-                Some(vector(3)),
+                Some(ResourceGrant {
+                    charged: None,
+                    ..resource_grant()
+                }),
+                TOKEN,
+                Mode::Accepting,
+                Some(RejectReason::InvalidGrant),
+            ),
+            (
+                Some(ResourceGrant {
+                    charged: Some(vector(3)),
+                    ..resource_grant()
+                }),
                 TOKEN,
                 Mode::Accepting,
                 Some(RejectReason::ExceedsCapacity),
             ),
             (
-                Some(vector(1)),
+                Some(resource_grant()),
                 TOKEN,
                 Mode::Accepting,
                 Some(RejectReason::InsufficientResources),
@@ -3560,11 +3550,7 @@ workloads:
             (None, TOKEN, Mode::Draining, None),
         ] {
             let mut new = assign(job, lease, token);
-            new.grant = Some(ResourceGrant {
-                charged: charge,
-                jobs: 1,
-                cpu_limit_millis: 1_000,
-            });
+            new.grant = grant;
             slots.assign(sink, &resources, &config, mode, new, unexpected_start)?;
             let expected = match reason {
                 Some(reason) => Outgoing::RejectJob(RejectJob {
@@ -3595,9 +3581,16 @@ workloads:
     }
 
     #[test]
-    fn static_assignment_retains_its_charge_until_transport_receipt() -> Result<()> {
+    fn assignment_retains_its_grant_charge_until_transport_receipt() -> Result<()> {
         let (mut slots, _) = fixture()?;
-        let new = assign(JOB, GENERATION, TOKEN);
+        let new = AssignJob {
+            grant: Some(ResourceGrant {
+                charged: Some(vector(2)),
+                cpu_limit_millis: 2_000,
+                ..resource_grant()
+            }),
+            ..assign(JOB, GENERATION, TOKEN)
+        };
         let resources = resource_fixture();
         let (send, mut receive) = mpsc::channel(2);
         let handle = take_handle(&mut slots)?;
@@ -3607,10 +3600,7 @@ workloads:
             &config_fixture(VmType::Kvm),
             Mode::Accepting,
             new,
-            |_, request, _, _| {
-                assert!(request.grant.is_none());
-                handle
-            },
+            |_, _, _, _| handle,
         )?;
         assert_eq!(
             receive.try_recv()?.body,
@@ -3620,10 +3610,13 @@ workloads:
                 slot: 0
             }))
         );
-        assert_eq!(receive.try_recv()?.body, ready(0, vector(1)));
+        assert_eq!(
+            receive.try_recv()?.body,
+            ready(0, ResourceVector::default())
+        );
         slots.finished(0, finished(false));
         slots.report(&send)?;
-        assert_eq!(slots.remaining(&resources), vector(1));
+        assert_eq!(slots.remaining(&resources), ResourceVector::default());
         let frame = receive.try_recv()?;
         assert_eq!(frame.body, request(Outgoing::JobFinished(finished(false))));
         let receipt = frame.receipt.context("completion frame lacks receipt")?;
