@@ -30,6 +30,9 @@ jobs:
       proto: ${{ steps.plan.outputs.proto }}
       fuzz: ${{ steps.plan.outputs.fuzz }}
       rust_tests: ${{ steps.plan.outputs.rust_tests }}
+      loom: ${{ steps.plan.outputs.loom }}
+      miri: ${{ steps.plan.outputs.miri }}
+      asan_solv: ${{ steps.plan.outputs.asan_solv }}
     steps:
       - &merge-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -229,10 +232,58 @@ jobs:
       - run: cargo test --locked -p ubs-webui
         if: steps.contracts.outputs.headers == 'true'
 
+  loom:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.loom != 'false') }}
+    runs-on: *test-runner
+    timeout-minutes: 10
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - name: Verify Loom models
+        shell: bash
+        env:
+          LOOM_MAX_PREEMPTIONS: '2'
+        run: |
+          set -euo pipefail
+          plan=$(cargo xtask verify-plan --json | jq -cesf .github/scripts/verify-plan.jq)
+          count=$(jq -e '.loom | length' <<< "$plan")
+          if (( count == 0 )); then
+            echo "Skipped: verify-plan lists no Loom packages (0 packages)"
+            exit 0
+          fi
+          printf 'Verifying Loom models in %s package(s)\n' "$count"
+          packages=$(jq -er '.loom[]' <<< "$plan")
+          while IFS= read -r package; do
+            RUSTFLAGS="--cfg loom" cargo test --release --locked -p "$package" loom_
+          done <<< "$packages"
+
+  miri:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.miri != 'false') }}
+    runs-on: *test-runner
+    timeout-minutes: 30
+    steps:
+      - *test-checkout
+      - uses: ./.github/actions/verify-solv
+        with:
+          mode: miri
+
+  asan-solv:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.asan_solv != 'false') }}
+    runs-on: *test-runner
+    timeout-minutes: 30
+    steps:
+      - *test-checkout
+      - uses: ./.github/actions/verify-solv
+        with:
+          mode: asan-solv
+
   test:
     name: test
     if: ${{ always() }}
-    needs: [changes, test-api, test-backend, test-db, test-storage, test-rest, test-ui-contracts]
+    needs: [changes, test-api, test-backend, test-db, test-storage, test-rest, test-ui-contracts, loom, miri, asan-solv]
     runs-on: *test-runner
     steps:
       - *test-checkout
