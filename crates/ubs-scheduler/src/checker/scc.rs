@@ -28,7 +28,7 @@ use ubs_db::build::scc::{
     roots::{self, PreparePinId},
 };
 use ubs_db::transitions::StateMachine;
-use ubs_model::scc::{Equivalence, PolicyMode, RunState, ViewRevision};
+use ubs_model::scc::{PolicyMode, RunState, ViewRevision};
 use ubs_storage_client::{ClientError, PreparedInputs, ShardId, scc as wire};
 
 #[derive(Default)]
@@ -561,10 +561,6 @@ impl Checker {
                 .await?;
         }
         if wanted.is_empty() {
-            if !evaluation.expanded.sccs.is_empty() {
-                metrics::counter!("scc_equivalence_total", "result" => "outside_coverage")
-                    .increment(1);
-            }
             let mut checkpoint =
                 digest_checkpoint(evaluation, path, &components, policy.effective_revision.0)?;
             if !policy_changed {
@@ -574,22 +570,6 @@ impl Checker {
                 checkpoint.pending = previous.pending;
             }
             plan.checkpoint = Some(checkpoint);
-            return Ok(plan);
-        }
-        let supported = policy.effective.equivalence == Equivalence::Meta;
-        if !supported {
-            for name in wanted {
-                plan.managed.insert(name.clone());
-                suppress(
-                    result,
-                    evaluation.expanded,
-                    &name,
-                    wait_status(
-                        PackageCode::Blocked,
-                        "SCC policy requires unavailable RPM interface evidence".into(),
-                    ),
-                );
-            }
             return Ok(plan);
         }
         let mut candidates = components.clone();

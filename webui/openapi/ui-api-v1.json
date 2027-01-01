@@ -6485,25 +6485,8 @@
               },
               "examples": {
                 "configured": {
-                  "summary": "Enforce a wave limit with explicit edge and seed selectors",
+                  "summary": "Enforce a wave limit with an explicit seed selector",
                   "value": {
-                    "downstream_edges": [
-                      {
-                        "binary": "libdemo-devel",
-                        "consumer": "demo-app",
-                        "producer": "libdemo",
-                        "target": "Demo/standard/x86_64"
-                      }
-                    ],
-                    "equivalence": "rpm-interface-v1",
-                    "internal_edges": [
-                      {
-                        "binary": "libdemo-devel",
-                        "consumer": "demo-tools",
-                        "producer": "libdemo",
-                        "target": "Demo/standard/x86_64"
-                      }
-                    ],
                     "max_waves": 3,
                     "mode": "bounded",
                     "on_limit": "held",
@@ -6512,8 +6495,7 @@
                         "producer": "libdemo",
                         "target": "Demo/standard/x86_64"
                       }
-                    ],
-                    "scope": "internal-and-downstream"
+                    ]
                   }
                 },
                 "reset": {
@@ -6550,7 +6532,7 @@
             }
           },
           "400": {
-            "description": "`invalid_scc_policy`: Invalid body, selector or policy combination; `invalid_request`: Invalid project path",
+            "description": "`invalid_scc_policy`: Invalid body or selector; `invalid_request`: Invalid project path",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6590,7 +6572,7 @@
             }
           },
           "409": {
-            "description": "`scc_capability_unavailable`: The instance cannot activate the requested mode or equivalence",
+            "description": "`scc_capability_unavailable`: The instance cannot activate the requested mode",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -10426,32 +10408,9 @@
           "mode",
           "max_waves",
           "on_limit",
-          "equivalence",
-          "scope",
-          "internal_edges",
-          "downstream_edges",
           "required_local_producers"
         ],
         "properties": {
-          "downstream_edges": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/SccPolicyEdge"
-            },
-            "description": "Configured downstream allowlist; also gated by scope.",
-            "uniqueItems": true
-          },
-          "equivalence": {
-            "$ref": "#/components/schemas/SccEquivalence"
-          },
-          "internal_edges": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/SccPolicyEdge"
-            },
-            "description": "Configured internal allowlist; inert under legacy mode or meta equivalence.",
-            "uniqueItems": true
-          },
           "max_waves": {
             "type": "integer",
             "format": "int32",
@@ -10472,9 +10431,6 @@
             },
             "description": "Local outputs that must replace bootstrap inputs.",
             "uniqueItems": true
-          },
-          "scope": {
-            "$ref": "#/components/schemas/SccScope"
           }
         }
       },
@@ -12164,11 +12120,6 @@
         "type": "string",
         "enum": ["enable", "disable"]
       },
-      "SccEquivalence": {
-        "type": "string",
-        "description": "Evidence used to compare consumed inputs.",
-        "enum": ["meta", "rpm-interface-v1"]
-      },
       "SccOnLimit": {
         "type": "string",
         "description": "Candidate disposition when the wave budget is exhausted.",
@@ -12202,47 +12153,16 @@
         "examples": [
           {
             "effective": {
-              "downstream_edges": [],
-              "equivalence": "meta",
-              "internal_edges": [],
               "max_waves": 2,
               "mode": "legacy",
               "on_limit": "held",
-              "required_local_producers": [],
-              "scope": "internal"
+              "required_local_producers": []
             },
             "effective_revision": 4,
             "explicit": {},
             "revision": 4
           }
         ]
-      },
-      "SccPolicyEdge": {
-        "type": "object",
-        "description": "An exact producer output and consumer in a single build target.",
-        "required": ["target", "producer", "binary", "consumer"],
-        "properties": {
-          "binary": {
-            "type": "string",
-            "description": "Exact RPM header output name, without version or release.",
-            "pattern": "^[A-Za-z0-9._+-]+$"
-          },
-          "consumer": {
-            "type": "string",
-            "description": "Exact consuming package or multibuild member."
-          },
-          "producer": {
-            "type": "string",
-            "description": "Exact producing package or multibuild member."
-          },
-          "target": {
-            "type": "string",
-            "description": "Configured target in this project, as project/repository/architecture.",
-            "example": "Demo/standard/x86_64",
-            "pattern": "^[^/]+/[^/]+/[^/]+$"
-          }
-        },
-        "additionalProperties": false
       },
       "SccPolicyMode": {
         "type": "string",
@@ -12253,30 +12173,6 @@
         "type": "object",
         "description": "Explicit overrides. Omitted or null fields use defaults, but an empty list is an explicit override.",
         "properties": {
-          "downstream_edges": {
-            "type": ["array", "null"],
-            "items": {
-              "$ref": "#/components/schemas/SccPolicyEdge"
-            },
-            "description": "Interface equivalence allowlist for downstream consumers; requires internal-and-downstream scope."
-          },
-          "equivalence": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/SccEquivalence"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "internal_edges": {
-            "type": ["array", "null"],
-            "items": {
-              "$ref": "#/components/schemas/SccPolicyEdge"
-            },
-            "description": "Interface equivalence allowlist within the component."
-          },
           "max_waves": {
             "type": ["integer", "null"],
             "format": "int32",
@@ -12310,16 +12206,6 @@
               "$ref": "#/components/schemas/SccPolicySeed"
             },
             "description": "Local outputs that must replace bootstrap inputs."
-          },
-          "scope": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/SccScope"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "additionalProperties": false
@@ -12341,11 +12227,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "SccScope": {
-        "type": "string",
-        "description": "Where interface equivalence may be used.",
-        "enum": ["internal", "internal-and-downstream"]
       },
       "SchedulerQueue": {
         "type": "object",

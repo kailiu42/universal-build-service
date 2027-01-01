@@ -164,7 +164,6 @@ fn replay() -> Result<()> {
         "compatibility": "checked_capture",
         "builds": trace::verify(root)?,
         "distribution_replay": distributions(root, &manifest)?,
-        "out_of_scope": ["rpm-interface-v1", "authorized edge pruning", "pruning-specific forced rebuild"]
     });
     if let Some(output) = env::var_os("UBS_QA_SCC_REPORT") {
         let file = std::fs::OpenOptions::new()

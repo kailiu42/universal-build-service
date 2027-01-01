@@ -1,7 +1,7 @@
 use ubs_db::build::scc::{
     SccError,
     ledger::{self, Component, Dispatch, Dispatched, Guard, Start, Started},
-    policy,
+    policy, roots,
 };
 use ubs_filestore::VolumePath;
 use ubs_model::{
@@ -95,6 +95,67 @@ async fn await_orphan_collection(
         )
     })??;
     assert_eq!(deleted, 1, "collecting SCC orphan {orphan}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sweep_keeps_shared_reader_objects_until_the_last_pin_is_released() -> anyhow::Result<()> {
+    use crate::importer::candidate::{Manifest, Package, store_view};
+
+    let f = Fixture::start().await?;
+    let state = &f.store.state;
+    let pool = f.db().pool();
+    let prepare = crate::scc::prepare(state).await?;
+    let log = b"log shared by independent readers";
+    let sha256 = hex::encode(Sha256::digest(log));
+    let key = format!("scc/objects/{sha256}");
+    let log_path = key.parse()?;
+    importer::journal::write(&state.volume, &log_path, log).await?;
+    let reference = store_view(
+        &state.volume,
+        &Manifest {
+            packages: [(
+                f.package.clone(),
+                Package {
+                    files: Vec::new(),
+                    metadata: None,
+                    log: Some(ArtifactRef {
+                        key,
+                        sha256,
+                        size_bytes: i64::try_from(log.len())?,
+                    }),
+                },
+            )]
+            .into(),
+            ..Manifest::default()
+        },
+    )
+    .await?;
+    let mut tx = pool.begin().await?;
+    let first = roots::pin_reader(&mut tx, &reference).await?;
+    let second = roots::pin_reader(&mut tx, &reference).await?;
+    prepare.release_in(&mut tx).await?;
+    tx.commit().await?;
+    assert!(roots::release_reader(pool, first).await?);
+
+    // Reclaiming a separate object proves the shared log survived a real sweep,
+    // not merely a busy scanner or a pending prepare pin.
+    let orphan = b"unreferenced log";
+    let orphan_digest = hex::encode(Sha256::digest(orphan));
+    let orphan_path = format!("scc/objects/{orphan_digest}").parse()?;
+    importer::journal::write(&state.volume, &orphan_path, orphan).await?;
+    await_orphan_collection(state, &orphan_path).await?;
+    assert_eq!(
+        state.volume.open_object(&log_path).await?.len(),
+        log.len() as u64
+    );
+
+    assert!(roots::release_reader(pool, second).await?);
+    await_orphan_collection(state, &log_path).await?;
+    assert!(matches!(
+        state.volume.open_object(&log_path).await,
+        Err(ubs_filestore::StoreError::NotFound)
+    ));
     Ok(())
 }
 

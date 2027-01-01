@@ -8,7 +8,7 @@ use ubs_db::build::{
     lock_repository_writer,
     scc::{
         SccError,
-        views::{self, BinaryIdentity, InterfaceEvidence, PinKind, ViewKind},
+        views::{self, PinKind, ViewKind},
     },
 };
 use ubs_db::testing::TestDb;
@@ -322,63 +322,6 @@ async fn gc_preserves_stable_and_both_kinds_of_durable_pins() {
             .is_none()
     );
     assert!(!views::collect_view(pool, &target, new).await.unwrap());
-}
-
-#[tokio::test]
-async fn interface_evidence_is_versioned_and_never_replaced_by_conflicting_evidence() {
-    let db = TestDb::start().await;
-    let mut connection = db.db().pool().acquire().await.unwrap();
-    let binary = BinaryIdentity("1".repeat(64).parse().unwrap());
-    let algorithm = "rpm-interface/v1";
-    let mut bad_reference = artifact("interface");
-    bad_reference.sha256 = "not-a-checksum".to_owned();
-    let invalid = InterfaceEvidence::Verified {
-        digest: "2".repeat(64).parse().unwrap(),
-        evidence: bad_reference,
-    };
-    assert!(matches!(
-        views::record_interface_evidence(&mut connection, &binary, algorithm, &invalid).await,
-        Err(SccError::InvalidInput)
-    ));
-    assert!(
-        views::read_interface_evidence(&mut connection, &binary, algorithm)
-            .await
-            .unwrap()
-            .is_none()
-    );
-
-    let verified = InterfaceEvidence::Verified {
-        digest: "2".repeat(64).parse().unwrap(),
-        evidence: artifact("interface"),
-    };
-    views::record_interface_evidence(&mut connection, &binary, algorithm, &verified)
-        .await
-        .unwrap();
-    views::record_interface_evidence(&mut connection, &binary, algorithm, &verified)
-        .await
-        .unwrap();
-    let unsupported = InterfaceEvidence::Unsupported(None);
-    assert!(matches!(
-        views::record_interface_evidence(&mut connection, &binary, algorithm, &unsupported).await,
-        Err(SccError::Conflict)
-    ));
-    assert_eq!(
-        views::read_interface_evidence(&mut connection, &binary, algorithm)
-            .await
-            .unwrap(),
-        Some(verified)
-    );
-
-    let newer = "rpm-interface/v2";
-    views::record_interface_evidence(&mut connection, &binary, newer, &unsupported)
-        .await
-        .unwrap();
-    assert_eq!(
-        views::read_interface_evidence(&mut connection, &binary, newer)
-            .await
-            .unwrap(),
-        Some(unsupported)
-    );
 }
 
 async fn writer_fixture() -> (TestDb, Target) {

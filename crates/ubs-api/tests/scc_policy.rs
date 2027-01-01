@@ -26,7 +26,6 @@ const TARGET: &str = "Demo/standard/x86_64";
 const FULL: SccPolicyCapabilities = SccPolicyCapabilities {
     observe: true,
     bounded: true,
-    rpm_interface_v1: true,
 };
 
 struct Browser {
@@ -166,16 +165,12 @@ fn defaults() -> Value {
         "mode": "legacy",
         "max_waves": 2,
         "on_limit": "held",
-        "equivalence": "meta",
-        "scope": "internal",
-        "internal_edges": [],
-        "downstream_edges": [],
         "required_local_producers": [],
     })
 }
 
-fn edge(target: &str, consumer: &str) -> Value {
-    json!({"target": target, "producer": "lib:runtime", "binary": "libdemo1", "consumer": consumer})
+fn seed(target: &str, producer: &str) -> Value {
+    json!({"target": target, "producer": producer})
 }
 
 async fn set_meta(api: &SourceApi, project: &str, xml: &'static str) {
@@ -377,11 +372,7 @@ async fn policy_round_trips_across_entries_and_audits_only_real_changes() {
         "mode": "bounded",
         "max_waves": 16,
         "on_limit": "discard",
-        "equivalence": "rpm-interface-v1",
-        "scope": "internal-and-downstream",
-        "internal_edges": [edge(TARGET, "loop-member")],
-        "downstream_edges": [edge(TARGET, "downstream")],
-        "required_local_producers": [{"target": TARGET, "producer": "lib:runtime"}],
+        "required_local_producers": [seed(TARGET, "lib:runtime")],
     });
     let discarded = bearer.replace(&api, &bounded, &discard).await;
     discarded.assert_policy(3, 3, &discard, &discard);
@@ -407,7 +398,7 @@ async fn policy_round_trips_across_entries_and_audits_only_real_changes() {
     );
     assert_eq!(bearer.replace(&api, &reset, &empty).await, reset);
 
-    let pinned_defaults = json!({"mode": "legacy", "internal_edges": []});
+    let pinned_defaults = json!({"mode": "legacy", "required_local_producers": []});
     let explicit_only = ui.replace(&api, &reset, &pinned_defaults).await;
     explicit_only.assert_policy(5, 4, &pinned_defaults, &default);
     assert_ne!(explicit_only.etag, reset.etag);
@@ -452,23 +443,25 @@ async fn policy_rejects_invalid_options_and_requires_a_precondition_on_both_entr
     let foreign = View::read(&api.send(bearer.get("Foreign")).await);
     let weak = format!("W/{}", initial.etag);
     let list = format!("{}, {}", initial.etag, foreign.etag);
+    let previous_schema = format!(
+        "\"scc-policy-{}-{}\"",
+        project_id(&api).await,
+        initial.body["revision"]
+    );
     let invalid = [
         json!([]),
         json!({"max_waves": 0}),
         json!({"max_waves": 17}),
-        json!({"mode": "observe", "scope": "global"}),
-        json!({
-            "mode": "observe", "equivalence": "rpm-interface-v1", "scope": "internal",
-            "downstream_edges": [edge(TARGET, "downstream")],
-        }),
-        json!({"downstream_edges": [edge(TARGET, "downstream")]}),
-        json!({"internal_edges": [edge("Foreign/standard/x86_64", "client")]}),
-        json!({"internal_edges": [edge("Demo/*/x86_64", "client")]}),
-        json!({"internal_edges": [edge(TARGET, "client*")]}),
-        json!({"required_local_producers": [{"target": TARGET, "producer": "lib:*"}]}),
-        json!({"internal_edges": [edge("Demo/standard", "client")]}),
-        json!({"internal_edges": [edge("Demo/standard/aarch64", "client")]}),
-        json!({"internal_edges": [edge("Demo/missing/x86_64", "client")]}),
+        json!({"mode": "bounded", "equivalence": "meta"}),
+        json!({"mode": "bounded", "scope": "internal"}),
+        json!({"mode": "bounded", "internal_edges": []}),
+        json!({"mode": "bounded", "downstream_edges": []}),
+        json!({"required_local_producers": [seed("Foreign/standard/x86_64", "lib")]}),
+        json!({"required_local_producers": [seed("Demo/*/x86_64", "lib")]}),
+        json!({"required_local_producers": [seed(TARGET, "lib:*")]}),
+        json!({"required_local_producers": [seed("Demo/standard", "lib")]}),
+        json!({"required_local_producers": [seed("Demo/standard/aarch64", "lib")]}),
+        json!({"required_local_producers": [seed("Demo/missing/x86_64", "lib")]}),
         json!({"max_wave": 2}),
     ];
     for client in [bearer, Client::Ui(&browser)] {
@@ -488,7 +481,7 @@ async fn policy_rejects_invalid_options_and_requires_a_precondition_on_both_entr
             StatusCode::PRECONDITION_FAILED,
             "scc_policy_conflict",
         );
-        for tag in ["*", &weak, &foreign.etag, &list] {
+        for tag in ["*", &weak, &foreign.etag, &list, &previous_schema] {
             client.assert_error(
                 &api.send(client.put(PROJECT, Some(tag), &json!({"mode": "observe"})))
                     .await,
@@ -519,9 +512,8 @@ async fn unavailable_capabilities_block_activation_but_not_read_retry_or_retreat
     let bearer = Client::Bearer(ALICE);
     let ui = Client::Ui(&browser);
     let config = api.trigger_config(None);
-    let legacy = json!({"mode": "legacy", "equivalence": "rpm-interface-v1"});
-    let mut legacy_effective = defaults();
-    legacy_effective["equivalence"] = json!("rpm-interface-v1");
+    let legacy = json!({"mode": "legacy"});
+    let legacy_effective = defaults();
     let mut current = View::read(&api.send(bearer.get(PROJECT)).await);
 
     let production_default = api.replica(&config).router();
@@ -546,13 +538,6 @@ async fn unavailable_capabilities_block_activation_but_not_read_retry_or_retreat
                 ..FULL
             },
             json!({"mode": "bounded"}),
-        ),
-        (
-            SccPolicyCapabilities {
-                rpm_interface_v1: false,
-                ..FULL
-            },
-            json!({"mode": "bounded", "equivalence": "rpm-interface-v1"}),
         ),
     ] {
         let reduced = api
@@ -586,8 +571,8 @@ async fn unavailable_capabilities_block_activation_but_not_read_retry_or_retreat
     }
 
     let id = project_id(&api).await;
-    assert_eq!(audit(&api, id).await.len(), 6);
-    assert_events(&api, id, &[1, 2, 3, 4, 5, 6]).await;
+    assert_eq!(audit(&api, id).await.len(), 4);
+    assert_events(&api, id, &[1, 2, 3, 4]).await;
     api.close().await;
 }
 
@@ -615,7 +600,7 @@ async fn deployment_evidence_controls_activation_and_revocation_across_entries()
     initial.assert_policy(0, 0, &empty, &default);
 
     let observe = json!({"mode": "observe"});
-    let bounded = json!({"mode": "bounded", "equivalence": "meta"});
+    let bounded = json!({"mode": "bounded"});
     let activation = [&observe, &bounded];
     assert_unavailable(&api, clients, &initial, &activation).await;
     fs::write(&path, b"{").expect("write damaged SCC evidence");
@@ -694,9 +679,6 @@ async fn deployment_evidence_controls_activation_and_revocation_across_entries()
     assert_unavailable(&api, clients, &observed, &[&bounded]).await;
 
     write_evidence(&path, &complete);
-    let bounded_rpm = json!({"mode": "bounded", "equivalence": "rpm-interface-v1"});
-    let observe_rpm = json!({"mode": "observe", "equivalence": "rpm-interface-v1"});
-    assert_unavailable(&api, clients, &observed, &[&bounded_rpm, &observe_rpm]).await;
     let active = ui.replace(&api, &observed, &bounded).await;
     effective["mode"] = json!("bounded");
     active.assert_policy(2, 2, &bounded, &effective);
@@ -710,7 +692,7 @@ async fn deployment_evidence_controls_activation_and_revocation_across_entries()
     assert_events(&api, id, &[1, 2]).await;
 
     fs::remove_file(&path).expect("revoke SCC deployment evidence");
-    let bounded_edit = json!({"mode": "bounded", "max_waves": 1, "equivalence": "meta"});
+    let bounded_edit = json!({"mode": "bounded", "max_waves": 1});
     for client in clients {
         assert_eq!(active, View::read(&api.send(client.get(PROJECT)).await));
         assert_eq!(active, client.replace(&api, &active, &bounded).await);

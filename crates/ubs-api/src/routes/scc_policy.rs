@@ -21,7 +21,7 @@ use ubs_db::build::scc::{
     policy::{self, PolicyRecord},
 };
 use ubs_model::{
-    scc::{EffectivePolicy, Equivalence, PolicyMode, PolicyOptions, PolicyRevision, Scope},
+    scc::{EffectivePolicy, PolicyMode, PolicyOptions, PolicyRevision},
     types::ProjectName,
 };
 
@@ -88,7 +88,8 @@ fn document(tag: String, record: PolicyRecord) -> Response {
 }
 
 fn etag(project_id: i64, revision: PolicyRevision) -> String {
-    format!("\"scc-policy-{project_id}-{}\"", revision.0)
+    // A schema change can alter the document without changing its policy revision.
+    format!("\"scc-policy-v2-{project_id}-{}\"", revision.0)
 }
 
 async fn get_policy(
@@ -199,19 +200,8 @@ pub(crate) async fn replace(
     if new != current.explicit {
         new.validate(project)
             .map_err(|error| invalid_policy(error.to_string()))?;
-        if new.scope.unwrap_or_default() == Scope::Internal
-            && new
-                .downstream_edges
-                .as_ref()
-                .is_some_and(|edges| !edges.is_empty())
-        {
-            return Err(invalid_policy(
-                "downstream SCC edges require internal-and-downstream scope",
-            ));
-        }
         let capabilities = capabilities.current();
         match new.mode.unwrap_or_default() {
-            PolicyMode::Legacy => {}
             PolicyMode::Observe if !capabilities.observe => {
                 return Err(unavailable("Observe mode is not available"));
             }
@@ -219,11 +209,6 @@ pub(crate) async fn replace(
                 return Err(unavailable(
                     "Bounded mode with candidate isolation is not available",
                 ));
-            }
-            _ if new.equivalence == Some(Equivalence::RpmInterfaceV1)
-                && !capabilities.rpm_interface_v1 =>
-            {
-                return Err(unavailable("RPM interface equivalence is not available"));
             }
             _ => {}
         }

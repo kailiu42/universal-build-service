@@ -8,17 +8,14 @@ const name = "SCC convergence policy";
 const meta = "/projects/Factory/meta";
 const projectApi = "/ui-api/v1/projects";
 const target = "Factory/standard/x86_64";
-const edge = { target, producer: "libdemo", binary: "libdemo-devel" };
+const seed = { target, producer: "libdemo:bootstrap" };
 const configured = {
   mode: "bounded",
   max_waves: 3,
   on_limit: "discard",
-  equivalence: "rpm-interface-v1",
-  scope: "internal-and-downstream",
-  internal_edges: [{ ...edge, consumer: "demo-tools" }],
-  downstream_edges: [{ ...edge, consumer: "demo-app" }],
-  required_local_producers: [{ target, producer: "libdemo" }],
+  required_local_producers: [seed],
 } satisfies Schema["SccPolicyOptions"];
+const cleared = { ...configured, required_local_producers: [] };
 
 async function mockPolicy(page: Page, projectName: string) {
   type Options = Schema["SccPolicyOptions"];
@@ -75,8 +72,11 @@ function policy(page: Page) {
   return page.getByRole("form", { name, exact: true });
 }
 
-function list(form: Locator, name: string) {
-  return form.getByRole("group", { name, exact: true });
+function producerList(form: Locator) {
+  return form.getByRole("group", {
+    name: "Required local producers",
+    exact: true,
+  });
 }
 
 function button(container: Locator, name: string) {
@@ -98,7 +98,7 @@ async function enterText(field: Locator, value: string) {
   await field.pressSequentially(value);
 }
 
-async function addRow(group: Locator, producer: string, consumer?: string) {
+async function addRow(group: Locator, producer: string) {
   await button(group, "Add row").press("Enter");
   const targetField = group.getByLabel("Target", { exact: true }).last();
   await expect(targetField).toBeFocused();
@@ -108,19 +108,9 @@ async function addRow(group: Locator, producer: string, consumer?: string) {
   const producerField = group.getByLabel("Producer", { exact: true }).last();
   await expect(producerField).toBeFocused();
   await enterText(producerField, producer);
-  if (consumer) {
-    await enterText(
-      group.getByLabel("Binary", { exact: true }).last(),
-      edge.binary,
-    );
-    await enterText(
-      group.getByLabel("Consumer", { exact: true }).last(),
-      consumer,
-    );
-  }
 }
 
-test("edits SCC lists by keyboard, saves explicit policy, and restores defaults across refreshes", async ({
+test("edits and clears required local producers by keyboard, and restores defaults across refreshes", async ({
   page,
 }) => {
   const server = await mockPolicy(page, "Factory");
@@ -131,34 +121,24 @@ test("edits SCC lists by keyboard, saves explicit policy, and restores defaults 
   const form = policy(page);
   const mode = form.getByLabel("Mode", { exact: true });
   const waves = form.getByLabel("Maximum waves", { exact: true });
+  const onLimit = form.getByLabel("On limit", { exact: true });
   await expect(
     form.getByText("Default", { exact: true }).first(),
   ).toBeVisible();
   await expect(mode).toHaveValue("legacy");
   await expect(waves).toHaveValue("2");
+  await expect(onLimit).toHaveValue("held");
   await mode.selectOption(configured.mode);
   await enterText(waves, "3");
-  await form
-    .getByLabel("On limit", { exact: true })
-    .selectOption(configured.on_limit);
-  await form
-    .getByLabel("Equivalence", { exact: true })
-    .selectOption(configured.equivalence);
-  await form
-    .getByLabel("Scope", { exact: true })
-    .selectOption(configured.scope);
+  await onLimit.selectOption(configured.on_limit);
 
-  const internal = list(form, "Internal edges");
-  const downstream = list(form, "Downstream edges");
-  const seeds = list(form, "Required local producers");
-  await addRow(internal, edge.producer, "demo-tools");
-  await addRow(downstream, edge.producer, "demo-app");
+  const seeds = producerList(form);
   await addRow(seeds, "temporary");
-  await addRow(seeds, edge.producer);
+  await addRow(seeds, seed.producer);
   await button(seeds, "Remove row").first().press("Enter");
   await expect(seeds.getByLabel("Target", { exact: true })).toBeFocused();
   await expect(seeds.getByLabel("Producer", { exact: true })).toHaveValue(
-    edge.producer,
+    seed.producer,
   );
 
   await button(form, "Save SCC policy").press("Enter");
@@ -173,34 +153,37 @@ test("edits SCC lists by keyboard, saves explicit policy, and restores defaults 
   ).toBeVisible();
   await expect(mode).toHaveValue("bounded");
   await expect(waves).toHaveValue("3");
-  await expect(internal.getByLabel("Consumer", { exact: true })).toHaveValue(
-    "demo-tools",
-  );
-  await expect(downstream.getByLabel("Consumer", { exact: true })).toHaveValue(
-    "demo-app",
-  );
+  await expect(onLimit).toHaveValue("discard");
+  await expect(seeds.getByLabel("Target", { exact: true })).toHaveValue(target);
   await expect(seeds.getByLabel("Producer", { exact: true })).toHaveValue(
-    edge.producer,
+    seed.producer,
   );
+
+  await button(seeds, "Set empty list").press("Enter");
+  await button(form, "Save SCC policy").press("Enter");
+  await expect(form.getByRole("status")).toHaveText("SCC policy saved.");
+  await page.reload();
+  await expect(seeds.getByText("Explicit · No entries")).toBeVisible();
+  await expect(seeds.getByLabel("Producer", { exact: true })).toHaveCount(0);
+  await expect(onLimit).toHaveValue("discard");
 
   await confirmWithKeyboard(page, button(form, "Restore defaults"));
   await expect(form.getByRole("status")).toHaveText("SCC policy saved.");
   await expect(form.getByText("Explicit", { exact: true })).toHaveCount(0);
   expect(server.writes).toEqual([
     { etag: '"policy-Factory-r0"', body: configured },
-    { etag: '"policy-Factory-r1"', body: {} },
+    { etag: '"policy-Factory-r1"', body: cleared },
+    { etag: '"policy-Factory-r2"', body: {} },
   ]);
 
   await page.reload();
   await expect(mode).toHaveValue("legacy");
   await expect(waves).toHaveValue("2");
+  await expect(onLimit).toHaveValue("held");
   await expect(
     form.getByText("Default", { exact: true }).first(),
   ).toBeVisible();
-  await expect(internal.getByLabel("Consumer", { exact: true })).toHaveCount(0);
-  await expect(downstream.getByLabel("Consumer", { exact: true })).toHaveCount(
-    0,
-  );
+  await expect(seeds.getByText("Default · No entries")).toBeVisible();
   await expect(seeds.getByLabel("Producer", { exact: true })).toHaveCount(0);
 });
 
@@ -263,7 +246,7 @@ test("shows a project's SCC policy without controls that can write for a read-on
   page,
 }) => {
   const server = await mockPolicy(page, "Factory");
-  server.replace({ mode: "observe" });
+  server.replace({ mode: "observe", required_local_producers: [seed] });
   await page.route(`${projectApi}/Factory`, (route) =>
     route.fulfill({
       json: {
@@ -285,7 +268,18 @@ test("shows a project's SCC policy without controls that can write for a read-on
   ).toBeVisible();
   await expect(button(form, "Save SCC policy")).toHaveCount(0);
   await expect(button(form, "Restore defaults")).toHaveCount(0);
-  await expect(button(form, "Add row")).toHaveCount(0);
+  const seeds = producerList(form);
+  await expect(seeds.getByLabel("Target", { exact: true })).toBeDisabled();
+  const producer = seeds.getByLabel("Producer", { exact: true });
+  await expect(producer).toHaveValue(seed.producer);
+  await expect(producer).not.toBeEditable();
+  for (const action of [
+    "Add row",
+    "Remove row",
+    "Set empty list",
+    "Use default",
+  ])
+    await expect(button(seeds, action)).toHaveCount(0);
   await waves.press("Enter");
   await expect(waves).toHaveValue("2");
   expect(server.writes).toEqual([]);

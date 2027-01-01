@@ -9,9 +9,8 @@ pub(in crate::build) use effective::record_effective_inputs;
 pub use effective::{EffectiveInputOutcome, EffectiveInputs, latest_effective_inputs};
 pub use frozen::{FrozenMember, frozen_members};
 pub use inputs::{
-    JobInputs, Suppression, actual_inputs, collect_actual_inputs, create_with_stable_inputs,
-    inputs_for_lease, inputs_for_worker_download, record_actual_inputs, record_suppression,
-    suppressed,
+    JobInputs, actual_inputs, collect_actual_inputs, create_with_stable_inputs, inputs_for_lease,
+    inputs_for_worker_download, record_actual_inputs,
 };
 pub use settlement::{
     Completion, CompletionStatus, package_job_visibility, retire_terminal, settle,

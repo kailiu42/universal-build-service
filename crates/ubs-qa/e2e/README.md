@@ -53,6 +53,9 @@ observe and bounded available. Install the lab's Playwright/Chromium
 runtime. Use the real Project settings page; a request to `/ui-api` by
 itself is not UI evidence. Compare ETags on the public API and retain the
 separate revision and effective revision on every surface that exposes them.
+Replay requires policy evidence schema 2, which covers the project mode, wave
+limit, limit action, and required local producers. Recapture older policy
+evidence with matching API, UI, and CLI builds.
 
 `scc-lab` is specific to the disposable deployment. Its commands are:
 

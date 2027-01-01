@@ -489,31 +489,6 @@ async fn slot_job_and_inputs_are_atomic_and_epoch_does_not_fence_valid_import() 
         .await?,
         Dispatched::Existing(job)
     );
-    let difference = artifact("suppressed-difference");
-    let comparison = ledger::Suppression {
-        member: &names[0],
-        baseline: job,
-        key: "vector-v1",
-        differences: &difference,
-    };
-    ledger::record_suppression(
-        &mut tx,
-        &fixture.epoch,
-        &fixture.target,
-        guard(dispatched, None),
-        comparison,
-    )
-    .await?;
-    assert_eq!(
-        ledger::suppressed(
-            &mut tx,
-            &fixture.target,
-            guard(dispatched, None),
-            comparison
-        )
-        .await?,
-        Some(difference)
-    );
     assert_eq!(ledger::actual_inputs(&mut tx, job).await?, Some(inputs));
     tx.commit().await?;
     let lease = fixture.finish_job(job).await?;
@@ -608,7 +583,7 @@ async fn slot_job_and_inputs_are_atomic_and_epoch_does_not_fence_valid_import() 
 }
 
 #[tokio::test]
-async fn job_purge_preserves_inputs_until_slots_and_comparisons_are_retired() -> TestResult {
+async fn job_purge_preserves_inputs_until_slots_are_retired() -> TestResult {
     let fixture = Fixture::start(2, OnLimit::Held, PolicyMode::Bounded).await?;
     let names = ["one".parse()?, "two".parse()?];
     let ring = [component("ring", &names)];
@@ -710,14 +685,6 @@ async fn job_purge_preserves_inputs_until_slots_and_comparisons_are_retired() ->
         panic!("new external generation");
     };
     let next = guard(next[0], None);
-    let differences = artifact("suppressed-against-retired-job");
-    let comparison = ledger::Suppression {
-        member: &names[0],
-        baseline: job,
-        key: "recomputed-vector",
-        differences: &differences,
-    };
-    ledger::record_suppression(&mut tx, &fixture.epoch, &fixture.target, next, comparison).await?;
     assert_eq!(
         ledger::retire_terminal(&mut tx, &fixture.target, cutoff).await?,
         1
@@ -729,18 +696,9 @@ async fn job_purge_preserves_inputs_until_slots_and_comparisons_are_retired() ->
     );
     assert_eq!(
         ledger::collect_actual_inputs(&mut tx, &fixture.target).await?,
-        0
+        1
     );
-    assert_eq!(
-        ledger::suppressed(&mut tx, &fixture.target, next, comparison)
-            .await?
-            .as_ref(),
-        Some(&differences)
-    );
-    assert_eq!(
-        ledger::actual_inputs(&mut tx, job).await?.as_ref(),
-        Some(&actual)
-    );
+    assert_eq!(ledger::actual_inputs(&mut tx, job).await?, None);
 
     ledger::stop(
         &mut tx,
@@ -755,11 +713,6 @@ async fn job_purge_preserves_inputs_until_slots_and_comparisons_are_retired() ->
         ledger::retire_terminal(&mut tx, &fixture.target, cutoff).await?,
         1
     );
-    assert_eq!(
-        ledger::collect_actual_inputs(&mut tx, &fixture.target).await?,
-        1
-    );
-    assert_eq!(ledger::actual_inputs(&mut tx, job).await?, None);
     tx.commit().await?;
     fixture.close().await;
     Ok(())

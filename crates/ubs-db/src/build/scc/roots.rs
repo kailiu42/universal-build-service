@@ -45,10 +45,6 @@ pub enum RootKind {
     View,
     /// A job's exact input snapshot, including ordinary jobs.
     ActualInput,
-    /// The stored differences for a suppressed comparison.
-    Suppression,
-    /// A stored interface evidence document.
-    Evidence,
     /// A pending volume write.
     Prepare,
     /// A reader of a manifest independent of repository view retention.
@@ -81,8 +77,6 @@ pub struct RootScan<'a> {
 enum Cursor {
     Views(Option<(i64, String, i64)>),
     Inputs(Option<i64>),
-    Suppressions(Option<(i64, String, i64, String, i64, String)>),
-    Evidence(Option<(String, String)>),
     Pins(Option<i64>),
     Done,
 }
@@ -118,53 +112,6 @@ impl Cursor {
                 query.push(" ORDER BY job_id");
                 query
             }
-            Self::Suppressions(after) => {
-                let mut query = QueryBuilder::new(
-                    "SELECT repository_id, arch, generation, member, baseline_job_id,
-                            comparison_key, differences_ref AS reference FROM scc_suppression",
-                );
-                if let Some((repo, arch, generation, member, job, key)) = after {
-                    query
-                        .push(
-                            " WHERE (repository_id, arch, generation, member, baseline_job_id,
-                                       comparison_key) > (",
-                        )
-                        .push_bind(*repo)
-                        .push(", ")
-                        .push_bind(arch)
-                        .push(", ")
-                        .push_bind(*generation)
-                        .push(", ")
-                        .push_bind(member)
-                        .push(", ")
-                        .push_bind(*job)
-                        .push(", ")
-                        .push_bind(key)
-                        .push(")");
-                }
-                query.push(
-                    " ORDER BY repository_id, arch, generation, member, baseline_job_id,
-                               comparison_key",
-                );
-                query
-            }
-            Self::Evidence(after) => {
-                let mut query = QueryBuilder::new(
-                    "SELECT binary_identity, algorithm, evidence_key AS key,
-                            evidence_sha256 AS sha256, evidence_size_bytes AS size_bytes
-                     FROM binary_interface_evidence WHERE evidence_key IS NOT NULL",
-                );
-                if let Some((binary, algorithm)) = after {
-                    query
-                        .push(" AND (binary_identity, algorithm) > (")
-                        .push_bind(binary)
-                        .push(", ")
-                        .push_bind(algorithm)
-                        .push(")");
-                }
-                query.push(" ORDER BY binary_identity, algorithm");
-                query
-            }
             Self::Pins(after) => {
                 let mut query = QueryBuilder::new(
                     "SELECT id, is_prepare, artifact_key AS key, artifact_sha256 AS sha256,
@@ -184,14 +131,12 @@ impl Cursor {
         let kind = match self {
             Self::Views(_) => RootKind::View,
             Self::Inputs(_) => RootKind::ActualInput,
-            Self::Suppressions(_) => RootKind::Suppression,
-            Self::Evidence(_) => RootKind::Evidence,
             Self::Pins(_) if row.try_get("is_prepare")? => RootKind::Prepare,
             Self::Pins(_) => RootKind::Reader,
             Self::Done => unreachable!("an exhausted cursor returns no rows"),
         };
         let artifact = match kind {
-            RootKind::ActualInput | RootKind::Suppression => {
+            RootKind::ActualInput => {
                 row.try_get::<sqlx::types::Json<ArtifactRef>, _>("reference")?
                     .0
             }
@@ -215,18 +160,6 @@ impl Cursor {
                 last.try_get("revision")?,
             ))),
             Self::Inputs(_) => Self::Inputs(Some(last.try_get("job_id")?)),
-            Self::Suppressions(_) => Self::Suppressions(Some((
-                last.try_get("repository_id")?,
-                last.try_get("arch")?,
-                last.try_get("generation")?,
-                last.try_get("member")?,
-                last.try_get("baseline_job_id")?,
-                last.try_get("comparison_key")?,
-            ))),
-            Self::Evidence(_) => Self::Evidence(Some((
-                last.try_get("binary_identity")?,
-                last.try_get("algorithm")?,
-            ))),
             Self::Pins(_) => Self::Pins(Some(last.try_get("id")?)),
             Self::Done => Self::Done,
         })
@@ -235,9 +168,7 @@ impl Cursor {
     const fn next_kind(&self) -> Self {
         match self {
             Self::Views(_) => Self::Inputs(None),
-            Self::Inputs(_) => Self::Suppressions(None),
-            Self::Suppressions(_) => Self::Evidence(None),
-            Self::Evidence(_) => Self::Pins(None),
+            Self::Inputs(_) => Self::Pins(None),
             Self::Pins(_) | Self::Done => Self::Done,
         }
     }

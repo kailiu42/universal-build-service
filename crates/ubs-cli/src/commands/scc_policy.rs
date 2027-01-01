@@ -6,9 +6,7 @@ use anyhow::Result;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use serde::de::{DeserializeOwned, value};
 use ubs_cli_core::remote::{Remote, scc_policy::PolicyDocument};
-use ubs_model::scc::{
-    Equivalence, OnLimit, PolicyEdge, PolicyMode, PolicyOptions, PolicySelector, Scope, WaveLimit,
-};
+use ubs_model::scc::{OnLimit, PolicyMode, PolicyOptions, PolicySelector, WaveLimit};
 
 use crate::context::Context;
 
@@ -27,12 +25,11 @@ enum Command {
     Show { project: String },
     /// Change the specified settings, retaining all other explicit settings.
     #[command(
-        after_help = r#"Each array replaces its entire list; pass '[]' to clear a list.
-Targets use PROJECT/REPO/ARCH. Scope alone does not authorize downstream edges.
+        after_help = r#"The required local producers array replaces the entire list; pass '[]' to clear it.
+Targets use PROJECT/REPO/ARCH.
 
 Examples:
   osc scc-policy set Project --mode bounded --max-waves 3
-  osc scc-policy set Project --internal-edges '[{"target":"Project/Repo/x86_64","producer":"pkg","binary":"libpkg","consumer":"app"}]'
   osc scc-policy set Project --required-local-producers '[{"target":"Project/Repo/x86_64","producer":"pkg"}]'"#
     )]
     Set {
@@ -70,18 +67,6 @@ struct Options {
     /// feedback, preserve diagnostics, and prevent promotion (default: held).
     #[arg(long, value_parser = enum_parser::<OnLimit>(&["held", "discard"]))]
     on_limit: Option<OnLimit>,
-    /// Input comparison evidence (default: meta).
-    #[arg(long, value_parser = enum_parser::<Equivalence>(&["meta", "rpm-interface-v1"]))]
-    equivalence: Option<Equivalence>,
-    /// Limit where interface equivalence can be authorized (default: internal).
-    #[arg(long, value_parser = enum_parser::<Scope>(&["internal", "internal-and-downstream"]))]
-    scope: Option<Scope>,
-    /// Replace internal edges with this JSON array; '[]' clears the list.
-    #[arg(long, value_name = "JSON", value_parser = parse_array::<PolicyEdge>)]
-    internal_edges: Option<BTreeSet<PolicyEdge>>,
-    /// Replace downstream edges with this JSON array; '[]' clears the list.
-    #[arg(long, value_name = "JSON", value_parser = parse_array::<PolicyEdge>)]
-    downstream_edges: Option<BTreeSet<PolicyEdge>>,
     /// Replace required local producers with this JSON array; '[]' clears the list.
     #[arg(long, value_name = "JSON", value_parser = parse_array::<PolicySelector>)]
     required_local_producers: Option<BTreeSet<PolicySelector>>,
@@ -93,10 +78,6 @@ impl From<Options> for PolicyOptions {
             mode: options.mode,
             max_waves: options.max_waves,
             on_limit: options.on_limit,
-            equivalence: options.equivalence,
-            scope: options.scope,
-            internal_edges: options.internal_edges,
-            downstream_edges: options.downstream_edges,
             required_local_producers: options.required_local_producers,
         }
     }

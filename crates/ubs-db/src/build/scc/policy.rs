@@ -76,7 +76,7 @@ pub(crate) async fn lock_policy(
 /// # Errors
 ///
 /// Requires READ COMMITTED, a live project, a matching revision, and a
-/// configuration whose selectors refer to configured targets in the project.
+/// configuration whose required local producers belong to configured targets in the project.
 pub async fn write_policy(
     tx: &mut PgTransaction<'_>,
     project_id: i64,
@@ -105,7 +105,7 @@ pub async fn write_policy(
     explicit
         .validate(&project)
         .map_err(|_| SccError::InvalidInput)?;
-    validate_targets(tx, project_id, &explicit).await?;
+    validate_seed_targets(tx, project_id, &explicit).await?;
     let effective = explicit.effective();
     let revision = PolicyRevision(expected.0.checked_add(1).ok_or(SccError::InvalidInput)?);
 
@@ -176,7 +176,7 @@ pub async fn reset_policy(
     write_policy(tx, project_id, expected, PolicyOptions::default(), actor).await
 }
 
-async fn validate_targets(
+async fn validate_seed_targets(
     tx: &mut PgTransaction<'_>,
     project_id: i64,
     options: &PolicyOptions,
