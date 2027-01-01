@@ -88,12 +88,8 @@ function TargetSummary({
   );
 }
 
-function wrapTargetDetails(content: ReactNode, open: boolean) {
-  return (
-    <dd className="build-target-details" aria-hidden={!open || undefined}>
-      {content}
-    </dd>
-  );
+function wrapTargetDetails(content: ReactNode) {
+  return <dd className="build-target-details">{content}</dd>;
 }
 
 function ResultsPanel({

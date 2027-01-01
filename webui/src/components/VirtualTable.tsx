@@ -17,7 +17,7 @@ import {
 const features = tableFeatures({});
 const estimatedRowHeight = 40;
 
-type DetailsWrapper = (content: ReactNode, open: boolean) => ReactNode;
+type DetailsWrapper = (content: ReactNode) => ReactNode;
 
 interface VirtualTableProps<T> {
   data: T[];
@@ -99,26 +99,6 @@ export function VirtualTable<T>({
     [data, expandedKey, getKey],
   );
   const baseSizes = useRef(new Map<string | number | bigint, number>());
-  const anchorAllowed = useRef(true);
-  useLayoutEffect(() => {
-    anchorAllowed.current = true;
-  }, [expandedKey]);
-  useLayoutEffect(() => {
-    if (!getKey) return;
-    const releaseAnchor = () => {
-      anchorAllowed.current = false;
-    };
-    window.addEventListener("wheel", releaseAnchor, { passive: true });
-    window.addEventListener("touchmove", releaseAnchor, { passive: true });
-    window.addEventListener("pointerdown", releaseAnchor);
-    window.addEventListener("keydown", releaseAnchor);
-    return () => {
-      window.removeEventListener("wheel", releaseAnchor);
-      window.removeEventListener("touchmove", releaseAnchor);
-      window.removeEventListener("pointerdown", releaseAnchor);
-      window.removeEventListener("keydown", releaseAnchor);
-    };
-  }, [getKey]);
   const virtualizer = useWindowVirtualizer<
     HTMLTableRowElement | HTMLTableSectionElement
   >({
@@ -130,12 +110,16 @@ export function VirtualTable<T>({
     // Hidden rows and non-layout environments must not collapse the entire
     // list into the viewport while waiting for real measurements.
     measureElement: (row, entry, instance) => {
-      if (row instanceof HTMLTableSectionElement && row.rows.length > 1) {
+      if (row instanceof HTMLTableSectionElement) {
         const key = instance.options.getItemKey(instance.indexFromElement(row));
-        baseSizes.current.set(
-          key,
-          row.rows[0]!.offsetHeight || estimatedRowHeight,
-        );
+        if (row.rows.length > 1) {
+          baseSizes.current.set(
+            key,
+            row.rows[0]!.offsetHeight || estimatedRowHeight,
+          );
+        } else {
+          baseSizes.current.delete(key);
+        }
       }
       return measureElement(row, entry, instance) || estimatedRowHeight;
     },
@@ -146,27 +130,8 @@ export function VirtualTable<T>({
     },
   });
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = getKey
-    ? (item, delta, instance) => {
+    ? (item, _delta, instance) => {
         const scrollOffset = instance.scrollOffset ?? window.scrollY;
-        const baseSize = baseSizes.current.get(item.key);
-        if (baseSize !== undefined && item.key !== expandedKey && delta < 0) {
-          if (item.size + delta <= baseSize) baseSizes.current.delete(item.key);
-          if (!anchorAllowed.current) return false;
-          const anchor =
-            expandedKey == null
-              ? undefined
-              : instance.elementsCache.get(expandedKey);
-          // The old disclosure may be below the viewport top but above the
-          // newly activated row. Keep that row still while the old one exits.
-          if (
-            anchor instanceof HTMLTableSectionElement &&
-            item.index < expandedIndex
-          ) {
-            const rect = anchor.rows[0]!.getBoundingClientRect();
-            if (rect.bottom > 0 && rect.top < window.innerHeight) return true;
-          }
-          return item.end <= scrollOffset;
-        }
         return instance.itemSizeCache.has(item.key)
           ? item.end <= scrollOffset && instance.scrollDirection !== "backward"
           : item.start < scrollOffset;
@@ -184,7 +149,7 @@ export function VirtualTable<T>({
     for (const [key, baseSize] of baseSizes.current) {
       if (key === expandedKey || items.some((item) => item.key === key))
         continue;
-      // A virtualized-away exit can't report its collapsed height.
+      // An unmounted row group can't report its collapsed height.
       const index = data.findIndex((item) => getKey(item) === key);
       if (index >= 0) virtualizer.resizeItem(index, baseSize);
       else virtualizer.itemSizeCache.delete(key);
@@ -226,17 +191,20 @@ export function VirtualTable<T>({
     return expandable ? (
       <tbody key={key} data-index={index} ref={virtualizer.measureElement}>
         <tr aria-rowindex={rowIndex}>{cells}</tr>
-        {expandable.renderDetails(item, (content, open) => (
-          <tr
-            className="build-inline-details-row"
-            aria-hidden={!open || undefined}
-            aria-rowindex={open ? rowIndex + 1 : undefined}
-          >
-            <td className="build-inline-details-cell" colSpan={columns.length}>
-              {content}
-            </td>
-          </tr>
-        ))}
+        {index === expandedIndex &&
+          expandable.renderDetails(item, (content) => (
+            <tr
+              className="build-inline-details-row"
+              aria-rowindex={rowIndex + 1}
+            >
+              <td
+                className="build-inline-details-cell"
+                colSpan={columns.length}
+              >
+                {content}
+              </td>
+            </tr>
+          ))}
       </tbody>
     ) : (
       <tr

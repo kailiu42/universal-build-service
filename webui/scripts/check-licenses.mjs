@@ -23,12 +23,6 @@ for (const [name, licensePath = `node_modules/${name}/LICENSE`] of assets) {
   }
 }
 
-packages.push({
-  name: "Motion Primitives (registry source)",
-  identifier: "MIT",
-  text: read("licenses/motion-primitives.txt"),
-});
-
 const label = ({ name, version }) => (version ? `${name}@${version}` : name);
 
 const allowed = new Set([

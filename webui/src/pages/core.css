@@ -236,6 +236,7 @@
   background: var(--muted);
   color: var(--muted-text);
   font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .core-dashboard .core-dashboard-grid {
@@ -248,13 +249,11 @@
 }
 
 .core-dashboard-card {
-  position: relative;
   box-sizing: border-box;
   block-size: 100%;
 }
 
 .core-dashboard-card a {
-  position: relative;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
@@ -285,10 +284,6 @@
   display: block;
   margin-block-start: 0.15rem;
   font-size: 0.8125rem;
-}
-
-.core-dashboard-light {
-  background: radial-gradient(var(--status-success), transparent 66%);
 }
 
 .core-dashboard-empty {
