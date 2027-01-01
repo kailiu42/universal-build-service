@@ -349,17 +349,11 @@ impl Host {
                     let Image::Podman { image } = image else {
                         anyhow::bail!("missing Podman Yocto image");
                     };
-                    match PodmanYocto::qualify(podman, release.name(), image, cache::bind).await {
+                    match PodmanYocto::qualify(podman, image).await {
                         Ok(executor) => {
                             executors.insert(release, Backend::Podman(executor));
                         }
-                        Err(error) if error.is::<ubs_builder::driver::ReapError>() => {
-                            return Err(error).with_context(|| {
-                                format!("qualifying Podman Yocto {}", release.name())
-                            });
-                        }
                         Err(error) => {
-                            podman.check_host()?;
                             tracing::warn!(
                                 release = release.name(),
                                 error = %error,

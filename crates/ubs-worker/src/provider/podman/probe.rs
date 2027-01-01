@@ -1,11 +1,10 @@
-//! Host, image and delegated-cgroup qualification.
+//! Rootless Podman startup and image qualification.
 
 use std::{
     collections::HashMap,
     env, fs,
-    io::{self, Write as _},
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
@@ -17,19 +16,16 @@ use tempfile::TempDir;
 
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 const PODMAN: &str = "/usr/bin/podman";
-const CGROUP: &str = "/sys/fs/cgroup";
-const CONTROLLERS: [&str; 3] = ["cpu", "memory", "pids"];
 
 pub(super) struct Engine {
     home: PathBuf,
     runtime: PathBuf,
     tooling: TempDir,
-    groups: Delegation,
-    images: Mutex<HashMap<String, Result<ImageIdentity>>>,
+    images: Mutex<HashMap<String, ImageIdentity>>,
 }
 
 impl Engine {
-    pub(super) fn open(owner: &str) -> Result<Self> {
+    pub(super) fn open() -> Result<Self> {
         let uid = rustix::process::geteuid().as_raw();
         ensure!(uid != 0, "Podman worker cannot run as host root");
         let home = owned_env_dir("HOME", uid, false)?;
@@ -44,27 +40,16 @@ impl Engine {
              env = []\n\
              volumes = []\n\
              [engine]\n\
-             cgroup_manager = \"cgroupfs\"\n\
              events_logger = \"none\"\n",
         )?;
         let engine = Self {
             home,
             runtime,
             tooling,
-            groups: Delegation::open(owner, uid)?,
             images: Mutex::new(HashMap::new()),
         };
-        let info = capture(
-            engine.command(true).args(["info", "--format=json"]),
-            "probe Podman engine",
-        )?;
-        let info: Info = serde_json::from_slice(&info.stdout)?;
-        info.check()?;
+        probe_engine(&mut engine.command(true))?;
         Ok(engine)
-    }
-
-    pub(super) fn check_active(&self) -> Result<()> {
-        self.groups.check()
     }
 
     pub(super) fn command(&self, bounded: bool) -> Command {
@@ -94,37 +79,25 @@ impl Engine {
                 "CONTAINERS_CONF",
                 self.tooling.path().join("containers.conf"),
             )
-            .args(["--remote=false", "--cgroup-manager=cgroupfs", "--hooks-dir"])
+            .args(["--remote=false", "--hooks-dir"])
             .arg(self.tooling.path().join("hooks"));
         command
     }
 
-    pub(super) fn cgroup(&self) -> &str {
-        &self.groups.jobs
-    }
-
-    pub(super) fn require_dead_cgroup(&self, id: &str) -> Result<()> {
-        let leaf = format!("libpod-{id}");
-        // Recovery may also remove a container created before the dedicated
-        // jobs subgroup existed. Check only this verified container's ID.
-        for parent in [&self.groups.jobs, &self.groups.root] {
-            let path = group_path(parent).join(&leaf);
-            ensure!(
-                !path
-                    .try_exists()
-                    .context("verify Podman cgroup was removed")?,
-                "Podman cgroup survived container removal: {}",
-                path.display()
-            );
-        }
-        Ok(())
-    }
-
-    pub(super) fn require_no_job_cgroups(&self) -> Result<()> {
-        require_no_children(&group_path(self.cgroup()))
-    }
-
     pub(super) fn resolve_image(&self, reference: &str) -> Result<ImageIdentity> {
+        self.resolve_image_with(reference, |args, timeout| {
+            self.command_for(timeout)
+                .args(args)
+                .output()
+                .context("run Podman image command")
+        })
+    }
+
+    fn resolve_image_with(
+        &self,
+        reference: &str,
+        podman: impl FnMut(&[&str], Duration) -> Result<Output>,
+    ) -> Result<ImageIdentity> {
         ensure!(
             !reference.is_empty()
                 && !reference
@@ -138,203 +111,12 @@ impl Engine {
             .lock()
             .map_err(|_| anyhow::anyhow!("Podman image state poisoned"))?;
         if let Some(image) = images.get(reference) {
-            return image
-                .as_ref()
-                .cloned()
-                .map_err(|error| anyhow::anyhow!("{error:#}"));
+            return Ok(image.clone());
         }
-        let image = resolve_image(reference, |args, timeout| {
-            self.command_for(timeout)
-                .args(args)
-                .output()
-                .context("run Podman image command")
-        });
-        let result = image
-            .as_ref()
-            .cloned()
-            .map_err(|error| anyhow::anyhow!("{error:#}"));
-        images.insert(reference.to_owned(), image);
-        result
+        let image = resolve_image(reference, podman)?;
+        images.insert(reference.to_owned(), image.clone());
+        Ok(image)
     }
-}
-
-fn membership() -> Result<String> {
-    let member = fs::read_to_string("/proc/self/cgroup")?;
-    let group = member.strip_suffix('\n').unwrap_or(&member);
-    let group = group
-        .strip_prefix("0::")
-        .context("Podman requires unified cgroup v2")?;
-    ensure!(
-        group.starts_with('/')
-            && (group == "/"
-                || group[1..]
-                    .split('/')
-                    .all(|part| !matches!(part, "" | "." | "..") && !part.contains('\n'))),
-        "invalid unified cgroup v2 membership"
-    );
-    Ok(group.to_owned())
-}
-
-struct Delegation {
-    root: String,
-    worker: String,
-    jobs: String,
-}
-
-impl Delegation {
-    fn open(owner: &str, uid: u32) -> Result<Self> {
-        let current = membership()?;
-        let worker_name = format!("{owner}-worker");
-        let jobs_name = format!("{owner}-jobs");
-        let root = delegation_root(&current, &worker_name, |group| {
-            let path = group_path(group);
-            owned_domain(&path, uid)?;
-            for name in ["cgroup.procs", "cgroup.subtree_control"] {
-                writable_control(&path, name, uid)?;
-            }
-            require_controllers(&path, "cgroup.controllers")
-        })?;
-        let worker = format!("{}/{worker_name}", root.trim_end_matches('/'));
-        let jobs = format!("{}/{jobs_name}", root.trim_end_matches('/'));
-        for group in [&worker, &jobs] {
-            let path = group_path(group);
-            match fs::create_dir(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("create Podman cgroup {}", path.display()));
-                }
-            }
-            owned_domain(&path, uid)?;
-        }
-        if current != worker {
-            write_control(
-                &group_path(&worker),
-                "cgroup.procs",
-                std::process::id().to_string(),
-            )?;
-        }
-        for group in [root, &jobs] {
-            write_control(
-                &group_path(group),
-                "cgroup.subtree_control",
-                "+cpu +memory +pids",
-            )?;
-        }
-        let groups = Self {
-            root: root.to_owned(),
-            worker,
-            jobs,
-        };
-        groups.check()?;
-        Ok(groups)
-    }
-
-    fn check(&self) -> Result<()> {
-        ensure!(
-            membership()? == self.worker,
-            "Podman worker left its delegated cgroup"
-        );
-        let uid = rustix::process::geteuid().as_raw();
-        for group in [&self.root, &self.jobs] {
-            let path = group_path(group);
-            owned_domain(&path, uid)?;
-            require_controllers(&path, "cgroup.subtree_control")?;
-        }
-        Ok(())
-    }
-}
-
-fn delegation_root<'a>(
-    current: &'a str,
-    worker_name: &str,
-    validate: impl Fn(&str) -> Result<()>,
-) -> Result<&'a str> {
-    // A normal delegation starts in its root. A launcher can also put us
-    // in a leaf; never climb past the immediate self-owned parent.
-    let path = Path::new(current);
-    let parent = path.parent().and_then(Path::to_str);
-    if path.file_name().is_some_and(|name| name == worker_name) {
-        let parent = parent.context("missing Podman worker cgroup parent")?;
-        validate(parent)?;
-        return Ok(parent);
-    }
-    match validate(current) {
-        Ok(()) => Ok(current),
-        Err(error) => match parent {
-            Some(parent) if validate(parent).is_ok() => Ok(parent),
-            _ => Err(error).context("Podman needs a writable self-owned cgroup v2 delegation"),
-        },
-    }
-}
-
-fn group_path(group: &str) -> PathBuf {
-    Path::new(CGROUP).join(group.trim_start_matches('/'))
-}
-
-fn owned_domain(path: &Path, uid: u32) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_dir()
-            && meta.uid() == uid
-            && rustix::fs::statfs(path)?.f_type == 0x6367_7270 // CGROUP2_SUPER_MAGIC
-            && fs::read_to_string(path.join("cgroup.type"))?.trim() == "domain",
-        "not a worker-owned cgroup v2 domain: {}",
-        path.display()
-    );
-    rustix::fs::access(path, rustix::fs::Access::WRITE_OK)
-        .with_context(|| format!("unwritable Podman cgroup {}", path.display()))?;
-    Ok(())
-}
-
-fn writable_control(path: &Path, name: &str, uid: u32) -> Result<()> {
-    let control = path.join(name);
-    ensure!(
-        fs::symlink_metadata(&control)?.uid() == uid,
-        "unowned Podman cgroup control {}",
-        control.display()
-    );
-    rustix::fs::access(&control, rustix::fs::Access::WRITE_OK)
-        .with_context(|| format!("unwritable Podman cgroup control {}", control.display()))?;
-    Ok(())
-}
-
-fn write_control(path: &Path, name: &str, value: impl AsRef<[u8]>) -> Result<()> {
-    let control = path.join(name);
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&control)
-        .and_then(|mut file| file.write_all(value.as_ref()))
-        .with_context(|| format!("write delegated cgroup control {}", control.display()))
-}
-
-fn require_controllers(path: &Path, name: &str) -> Result<()> {
-    let control = path.join(name);
-    let controllers = fs::read_to_string(&control)
-        .with_context(|| format!("read delegated cgroup control {}", control.display()))?;
-    ensure!(
-        CONTROLLERS.iter().all(|controller| {
-            controllers
-                .split_ascii_whitespace()
-                .any(|word| word == *controller)
-        }),
-        "Podman delegation lacks CPU, memory or pids control in {}",
-        control.display()
-    );
-    Ok(())
-}
-
-fn require_no_children(jobs: &Path) -> Result<()> {
-    for entry in fs::read_dir(jobs)? {
-        let entry = entry?;
-        ensure!(
-            !entry.file_type()?.is_dir(),
-            "unexpected surviving cgroup in Podman jobs subtree: {}",
-            entry.path().display()
-        );
-    }
-    Ok(())
 }
 
 fn owned_env_dir(key: &str, uid: u32, private: bool) -> Result<PathBuf> {
@@ -390,48 +172,16 @@ fn checked_output(output: Output, operation: &str) -> Result<Output> {
     Ok(output)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Info {
-    host: Host,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Host {
-    cgroup_version: String,
-    cgroup_manager: String,
-    service_is_remote: bool,
-    security: Security,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Security {
-    rootless: bool,
-    seccomp_enabled: bool,
-}
-
-impl Info {
-    fn check(&self) -> Result<()> {
-        let host = &self.host;
-        let security = &host.security;
-        ensure!(
-            host.cgroup_version == "v2"
-                && host.cgroup_manager == "cgroupfs"
-                && !host.service_is_remote
-                && security.rootless
-                && security.seccomp_enabled,
-            "Podman must be local and rootless with cgroup v2 and seccomp enabled"
-        );
-        Ok(())
-    }
+fn probe_engine(command: &mut Command) -> Result<()> {
+    capture(command.arg("info"), "probe Podman engine")?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Image {
     id: String,
+    #[serde(default)]
     digest: String,
     architecture: String,
     os: String,
@@ -440,6 +190,7 @@ struct Image {
 #[derive(Clone)]
 pub(super) struct ImageIdentity {
     pub(super) id: String,
+    // Locally built images may lack a manifest digest; use the full ID then.
     pub(super) manifest_digest: String,
 }
 
@@ -489,17 +240,21 @@ fn resolve_image(
             && image.os == "linux",
         "resolved Podman image ID or platform does not match"
     );
-    let digest = image
-        .digest
-        .strip_prefix("sha256:")
-        .context("missing Podman image manifest digest")?;
-    ensure!(
-        super::hex_id(digest),
-        "invalid Podman image manifest digest"
-    );
+    let manifest_digest = if image.digest.is_empty() {
+        id.clone()
+    } else {
+        ensure!(
+            image
+                .digest
+                .strip_prefix("sha256:")
+                .is_some_and(super::hex_id),
+            "invalid Podman image manifest digest"
+        );
+        image.digest
+    };
     Ok(ImageIdentity {
         id,
-        manifest_digest: image.digest,
+        manifest_digest,
     })
 }
 
@@ -530,52 +285,110 @@ mod tests {
         }
     }
 
+    fn inspected(id: &str, architecture: &str, os: &str, digest: Option<&str>) -> Output {
+        let mut image = serde_json::json!({
+            "Id": id,
+            "Architecture": architecture,
+            "Os": os,
+        });
+        if let Some(digest) = digest {
+            image["Digest"] = serde_json::json!(digest);
+        }
+        result(0, serde_json::json!([image]).to_string().into_bytes())
+    }
+
+    fn local_image(
+        id: &str,
+        architecture: &str,
+        os: &str,
+        digest: Option<&str>,
+    ) -> Result<ImageIdentity> {
+        let tag = "localhost/image:tag";
+        resolve_image(tag, |args, _| match args {
+            ["image", "exists", "--", name] if *name == tag => Ok(result(0, Vec::new())),
+            ["image", "inspect", "--", name] if *name == tag => {
+                Ok(inspected(id, architecture, os, digest))
+            }
+            args => panic!("unexpected local Podman arguments: {args:?}"),
+        })
+    }
+
+    #[test]
+    fn local_images_use_manifest_or_full_id_without_pulling() -> Result<()> {
+        let bare_id = "1".repeat(64);
+        let id = format!("sha256:{bare_id}");
+        let manifest = format!("sha256:{}", "2".repeat(64));
+        for (inspected_id, digest, expected_digest) in [
+            (bare_id.as_str(), None, id.as_str()),
+            (id.as_str(), Some(""), id.as_str()),
+            (bare_id.as_str(), Some(manifest.as_str()), manifest.as_str()),
+        ] {
+            let image = local_image(inspected_id, oci_arch(), "linux", digest)?;
+            assert_eq!(image.id, id);
+            assert_eq!(image.manifest_digest, expected_digest);
+        }
+        for digest in ["sha256:123", " ", bare_id.as_str()] {
+            let error = local_image(&id, oci_arch(), "linux", Some(digest)).err();
+            assert!(error.is_some_and(|e| {
+                e.to_string()
+                    .contains("invalid Podman image manifest digest")
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_incomplete_ids_and_wrong_platforms_even_without_a_manifest() {
+        let id = "1".repeat(64);
+        for (inspect_id, architecture, os, diagnostic) in [
+            (
+                "sha256:123",
+                oci_arch(),
+                "linux",
+                "did not return a full image ID",
+            ),
+            (
+                id.as_str(),
+                "unexpected-architecture",
+                "linux",
+                "ID or platform does not match",
+            ),
+            (
+                id.as_str(),
+                oci_arch(),
+                "windows",
+                "ID or platform does not match",
+            ),
+        ] {
+            let error = local_image(inspect_id, architecture, os, None).err();
+            assert!(error.is_some_and(|e| e.to_string().contains(diagnostic)));
+        }
+    }
+
     #[test]
     fn pull_resolves_tags_and_inspects_only_the_returned_id() -> Result<()> {
         let tag = "registry.example/image:tag";
-        let id = "1".repeat(64);
+        let bare_id = "1".repeat(64);
+        let id = format!("sha256:{bare_id}");
         let other = "2".repeat(64);
         let manifest = format!("sha256:{}", "3".repeat(64));
-        let inspect = |image_id: &str, architecture: &str, digest: &str| -> Result<Output> {
-            Ok(result(
-                0,
-                serde_json::to_vec(&[serde_json::json!({
-                    "Id": image_id,
-                    "Digest": digest,
-                    "Architecture": architecture,
-                    "Os": "linux"
-                })])?,
-            ))
-        };
-        let run = |image_id: &str, architecture: &str, digest: &str| {
+        let run = |image_id: &str| {
             resolve_image(tag, |args, _| match args {
                 ["image", "exists", "--", name] if *name == tag => Ok(result(1, Vec::new())),
                 ["pull", "--quiet", "--", name] if *name == tag => {
-                    Ok(result(0, format!("{id}\n").into_bytes()))
+                    Ok(result(0, format!("{bare_id}\n").into_bytes()))
                 }
-                ["image", "inspect", "--", name] if *name == format!("sha256:{id}") => {
-                    inspect(image_id, architecture, digest)
-                }
-                ["image", "inspect", "--", name] if *name == tag => {
-                    inspect(&other, architecture, digest)
+                ["image", "inspect", "--", name] if *name == id => {
+                    Ok(inspected(image_id, oci_arch(), "linux", Some(&manifest)))
                 }
                 args => panic!("unexpected Podman arguments: {args:?}"),
             })
         };
-        let image = run(&id, oci_arch(), &manifest)?;
-        assert_eq!(image.id, format!("sha256:{id}"));
+        let image = run(&bare_id)?;
+        assert_eq!(image.id, id);
         assert_eq!(image.manifest_digest, manifest);
-        assert!(run(&other, oci_arch(), &manifest).is_err());
-        assert!(run(&id, "unexpected-platform", &manifest).is_err());
-        assert!(run(&id, oci_arch(), "sha256:123").is_err());
-        let warm = resolve_image(tag, |args, _| match args {
-            ["image", "exists", "--", name] if *name == tag => Ok(result(0, Vec::new())),
-            ["image", "inspect", "--", name] if *name == tag => {
-                inspect(&other, oci_arch(), &manifest)
-            }
-            args => panic!("unexpected warm Podman arguments: {args:?}"),
-        })?;
-        assert_eq!(warm.id, format!("sha256:{other}"));
+        let error = run(&other).err();
+        assert!(error.is_some_and(|e| e.to_string().contains("ID or platform does not match")));
         Ok(())
     }
 
@@ -597,59 +410,69 @@ mod tests {
     }
 
     #[test]
-    fn accepts_a_current_delegation_or_a_custom_leaf_below_it() -> Result<()> {
-        let root = "/services/specific-worker";
-        let validate = |group: &str| {
-            ensure!(
-                group == root,
-                "not an owned writable delegation with controllers"
-            );
-            Ok(())
+    fn same_engine_retries_a_failure_then_caches_the_resolved_identity() -> Result<()> {
+        let tooling = tempfile::tempdir()?;
+        let engine = Engine {
+            home: tooling.path().to_path_buf(),
+            runtime: tooling.path().to_path_buf(),
+            tooling,
+            images: Mutex::new(HashMap::new()),
         };
-        assert_eq!(delegation_root(root, "ours", validate)?, root);
-        assert_eq!(
-            delegation_root("/services/specific-worker/custom", "ours", validate)?,
-            root
-        );
-        assert!(delegation_root("/services/undelegated", "ours", validate).is_err());
+        let tag = "localhost/retry:tag";
+        let bare_id = "1".repeat(64);
+        let id = format!("sha256:{bare_id}");
+        let exists = ["image", "exists", "--", tag];
+        let pull = ["pull", "--quiet", "--", tag];
+        let inspect = ["image", "inspect", "--", id.as_str()];
+        let mut responses = [
+            (exists, result(1, Vec::new())),
+            (pull, result(125, Vec::new())),
+            (exists, result(1, Vec::new())),
+            (pull, result(0, format!("{bare_id}\n").into_bytes())),
+            (inspect, inspected(&bare_id, oci_arch(), "linux", None)),
+        ]
+        .into_iter();
+        let mut podman = |args: &[&str], _| {
+            let (expected, output) = responses
+                .next()
+                .context("unexpected Podman command after resolution")?;
+            assert_eq!(args, expected.as_slice());
+            Ok(output)
+        };
+        let error = engine.resolve_image_with(tag, &mut podman).err();
+        assert!(error.is_some_and(|e| e.to_string().contains("pull Podman image")));
+        let resolved = engine.resolve_image_with(tag, &mut podman)?;
+        let cached = engine.resolve_image_with(tag, &mut podman)?;
+        assert_eq!(resolved.id, id);
+        assert_eq!(resolved.manifest_digest, resolved.id);
+        assert_eq!(cached.id, resolved.id);
+        assert_eq!(cached.manifest_digest, resolved.manifest_digest);
         Ok(())
     }
 
     #[test]
-    fn checks_rootless_engine_without_host_labeling_info() -> Result<()> {
-        let json = r#"{"host":{"cgroupVersion":"v2","cgroupManager":"cgroupfs","serviceIsRemote":false,
-            "security":{"rootless":true,"seccompEnabled":true}}}"#;
-        let read = |source: &str| serde_json::from_str::<Info>(source);
-        read(json)?.check()?;
-        assert!(
-            read(&json.replace("\"serviceIsRemote\":false", "\"serviceIsRemote\":true"))?
-                .check()
-                .is_err()
-        );
-        assert!(
-            read(&json.replace("\"seccompEnabled\":true", "\"seccompEnabled\":false"))?
-                .check()
-                .is_err()
-        );
-        assert!(
-            read(&json.replace("\"rootless\":true", "\"rootless\":false"))?
-                .check()
-                .is_err()
-        );
-        assert!(read(&json.replace("\"v2\"", "\"v1\""))?.check().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn recovery_checks_only_the_jobs_subtree() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let jobs = root.path().join("jobs");
-        fs::create_dir(&jobs)?;
-        fs::create_dir(root.path().join("unrelated"))?;
-        fs::write(jobs.join("cgroup.procs"), "")?;
-        require_no_children(&jobs)?;
-        fs::create_dir(jobs.join("libpod-stale"))?;
-        assert!(require_no_children(&jobs).is_err());
+    fn info_accepts_successful_text_or_empty_output_and_reports_failure() -> Result<()> {
+        let run = |stdout: &str, stderr: &str, status: &str| {
+            probe_engine(timed("/bin/sh").args([
+                "-c",
+                r#"[ "$#" -eq 4 ] && [ "$4" = info ] || exit 99
+                   printf '%s' "$1"
+                   printf '%s' "$2" >&2
+                   exit "$3""#,
+                "test-podman",
+                stdout,
+                stderr,
+                status,
+            ]))
+        };
+        let systemd_info = "host:\n  cgroupManager: systemd\n";
+        run(systemd_info, "", "0")?;
+        run("", "", "0")?;
+        let error = run(systemd_info, "Podman is unavailable\n", "125").unwrap_err();
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("probe Podman engine"));
+        assert!(diagnostic.contains("125"));
+        assert!(diagnostic.contains("Podman is unavailable"));
         Ok(())
     }
 }

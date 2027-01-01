@@ -118,19 +118,14 @@ Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
 - Use normal Podman registry authentication for private images. Keep registry
   and other host credentials out of build containers, including any mounts
   supplied by the host's Podman configuration.
-- Require a unified cgroup v2 hierarchy with `cpu`, `memory` and `pids`
-  controllers delegated to the worker. The worker separates its own
-  processes from the job cgroups under that delegation.
-  Podman uses `cgroupfs` and the unit's private `HOME` and `XDG_RUNTIME_DIR`;
-  no user manager, login session, or Podman socket is needed. Do not impose
+- Use a unified cgroup v2 hierarchy with `cpu`, `memory` and `pids`
+  available to rootless Podman. Let systemd and Podman manage the cgroup
+  hierarchy; the worker does not move its own processes. Do not impose
   `NoNewPrivileges=yes` on the **outer service**: it would prevent the
   setuid mapping helpers from installing subordinate ID maps. The
   isolated build runner still runs with no-new-privileges. Do not grant
-  the daemon capabilities or run it as root to work around a failed
-  mapping or delegation check. Keep the worker in the host PID namespace
-  with access to the containers' `/proc/<pid>/uid_map`, `gid_map`
-  and `cgroup` files. Do not add `ProcSubset=pid` or restrictive
-  `ProtectProc` settings to the outer unit.
+  the daemon capabilities or run it as root to work around mapping or
+  delegation failures.
 - Use a local ext4, XFS or btrfs filesystem for `build.root_dir`. Keep it
   private and writable by the service account. The worker manages private
   `build.root_dir/podman/<slot>` workspaces. Worker-owned results and
@@ -161,17 +156,17 @@ Install [`ubs-worker-podman@.service`](ubs-worker-podman@.service) and use
 `ubs-worker-podman@<account>.service` with
 `/etc/ubs/worker-<account>.yaml`. The unit provides `Delegate=yes` and
 validates the file before starting the daemon. To run the worker directly
-with `ubs-worker run --config /path/to/worker.yaml`, launch it as the
-dedicated account in a writable cgroup v2 delegation owned by that account
-with all three controllers available. Set `HOME` and `XDG_RUNTIME_DIR` to
-private directories owned by that account. Running from an ordinary shell
-or switching users alone does not supply delegation.
+with `ubs-worker run --config /path/to/worker.yaml`, use the dedicated
+account in a systemd session or unit where rootless Podman can apply CPU,
+memory and PID limits. Set `HOME` and `XDG_RUNTIME_DIR` to private
+directories owned by that account.
 
-Configuration validation is not host qualification.
-Start the instance for qualification before routing builds. A failed
-`--userns=auto` allocation or any other failed host or image check means
-**keep the pool out of service**. Do not change the isolation policy or
-fall back to another runtime to make it pass.
+Configuration validation is not host qualification. At startup the worker
+checks that `podman info` succeeds and resolves images, but does not launch
+test containers. Run real builds to verify the runner, user namespace and
+resource limits before routing production builds. If these checks fail,
+keep the pool out of service; do not weaken isolation or fall back to
+another runtime.
 
 Have the platform administrator follow
 the [revision-4 cutover procedure](../helm/ubs/README.md#cut-over-workergateway-to-revision-4)
@@ -350,7 +345,8 @@ executors:
 ```
 
 Replace the example image name. The worker advertises the resolved image's
-OCI manifest digest, accepts only tasks frozen to that digest, and launches
+OCI manifest digest, or `sha256:<image ID>` when a local image has no manifest
+digest. It accepts only tasks frozen to that advertised identity and launches
 the immutable local image ID resolved at startup. Enable only releases that
 pass live qualification and independent review. Confirm a matching grant and
 successful Yocto build on this separate pool before returning it to

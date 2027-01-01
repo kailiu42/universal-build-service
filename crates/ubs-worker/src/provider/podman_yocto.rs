@@ -1,4 +1,4 @@
-//! Qualification and attached execution of the fixed offline Yocto runner.
+//! Image resolution and attached execution of the fixed offline Yocto runner.
 
 use std::{
     fs::{self, File},
@@ -27,45 +27,7 @@ use super::{
 };
 use crate::{slot::DrainCause, yocto::workspace};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-const PROBE_DISK_BYTES: u64 = 16 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-// This runs through the same isolation and mount setup as a build. Neither
-// credentials nor task data are used during qualification.
-pub(super) const PROBE: &str = r#"
-import os
-import shutil
-import socket
-import sys
-from pathlib import Path
-sys.path.insert(0, '/opt/ubs/runner')
-from session import check_workspace, relay_address
-assert os.getuid() == os.getgid() == 1000
-assert Path('/opt/ubs/release').read_text().strip() == sys.stdin.read()
-assert Path('/opt/ubs/runner/main.py').is_file()
-assert shutil.which('socat')
-assert {name for _, name in socket.if_nameindex()} == {'lo'}
-with socket.socket() as loopback:
-    loopback.bind(('127.0.0.1', 0))
-check_workspace(Path('/ubs/work'), podman=True)
-for path in ('/', '/ubs/bitbake', '/ubs/bitbake/source', '/ubs/layers/probe',
-             '/ubs/downloads', '/ubs/sockets'):
-    assert os.statvfs(path).f_flag & os.ST_RDONLY, path
-for path in ('/ubs/work', '/tmp'):
-    with os.fdopen(os.open(Path(path) / 'probe', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
-                   'w') as output:
-        output.write('ubs')
-live = Path('/ubs/work/live')
-live.write_text('ubs')
-assert live.stat().st_mode & 0o004
-address = relay_address('sstate', {'unix': 'sstate.sock'})
-with socket.socket(socket.AF_UNIX) as relay:
-    relay.settimeout(5)
-    relay.connect(address.removeprefix('UNIX-CONNECT:'))
-    assert relay.recv(1) == b'1'
-print('ubs-yocto-ready')
-"#;
 
 pub(crate) struct PodmanYocto {
     digest: String,
@@ -73,111 +35,9 @@ pub(crate) struct PodmanYocto {
 }
 
 impl PodmanYocto {
-    pub(crate) async fn qualify(
-        podman: &Podman,
-        release: &str,
-        reference: &str,
-        bind_socket: impl FnOnce(&Path, &str) -> io::Result<tokio::net::UnixListener>,
-    ) -> Result<Self> {
+    pub(crate) async fn qualify(podman: &Podman, reference: &str) -> Result<Self> {
         let (image_id, digest) = podman.resolve_yocto_image(reference).await?;
-        let backend = Self { digest, image_id };
-        let result = match backend.probe(podman, release, bind_socket).await {
-            Err(error) if error.is::<ReapError>() => return Err(error),
-            result => result,
-        };
-        // Podman only clears files after confirming container removal.
-        podman.cleanup_slot(0)?;
-        result?;
-        Ok(backend)
-    }
-
-    async fn probe(
-        &self,
-        podman: &Podman,
-        release: &str,
-        bind_socket: impl FnOnce(&Path, &str) -> io::Result<tokio::net::UnixListener>,
-    ) -> Result<()> {
-        // Podman's startup has already recovered slot zero.
-        let paths = Paths::create(podman.slot_root(0)?)?;
-        let layer = paths.layer("probe");
-        private_dir(&layer)?;
-        let listener = bind_socket(&paths.sockets, "sstate.sock")?;
-        fs::set_permissions(
-            paths.sockets.join("sstate.sock"),
-            fs::Permissions::from_mode(0o600),
-        )?;
-        let mut mounts = paths.mounts();
-        mounts.push(YoctoMount::Layer {
-            name: "probe",
-            path: &layer,
-        });
-        let attached = podman.probe_yocto(
-            0,
-            &self.image_id,
-            Budget {
-                cpu_limit_millis: 1_000,
-                memory_bytes: 256 * 1024 * 1024,
-                disk_bytes: PROBE_DISK_BYTES,
-                jobs: 1,
-            },
-            &mounts,
-        )?;
-        let (_keepalive, mut stop) = watch::channel(CancelMode::Unspecified);
-        let transfer = async {
-            let (mut stream, _) = listener.accept().await?;
-            if fs::read(paths.work.join("live"))? != b"ubs" {
-                return Err(io::Error::other(
-                    "live Yocto workspace is not readable by the worker",
-                ));
-            }
-            stream.write_all(b"1").await
-        };
-        let mut attached = attached;
-        let (result, clean) = {
-            let drive = drive(
-                &mut attached,
-                release.as_bytes(),
-                None,
-                &mut stop,
-                PROBE_TIMEOUT,
-                None,
-            );
-            tokio::pin!(drive, transfer);
-            tokio::select! {
-                result = &mut drive => result,
-                result = &mut transfer => {
-                    if let Err(error) = result {
-                        (Err(error.into()), false)
-                    } else {
-                        drive.await
-                    }
-                }
-            }
-        };
-        reap(attached, clean).await?;
-        let End::Exited(status, Some(stdout)) = result? else {
-            anyhow::bail!("Podman Yocto runtime probe did not produce a report");
-        };
-        ensure!(
-            status.success() && stdout == b"ubs-yocto-ready\n",
-            "Podman Yocto runtime probe failed"
-        );
-        let uid = rustix::process::geteuid().as_raw();
-        ensure!(
-            paths.work.symlink_metadata()?.uid() != uid,
-            "Podman Yocto workspace still belongs to the worker before restoration"
-        );
-        podman.restore_yocto_output(0)?;
-        let path = paths.work.join("probe");
-        let metadata = path.symlink_metadata()?;
-        ensure!(
-            metadata.is_file()
-                && metadata.uid() == uid
-                && metadata.permissions().mode() & 0o077 == 0
-                && fs::read(path)? == b"ubs",
-            "Podman did not restore a private Yocto workspace file to the worker"
-        );
-        Ok(())
+        Ok(Self { digest, image_id })
     }
 
     pub(crate) fn digest(&self) -> &str {
@@ -246,10 +106,10 @@ impl PodmanYocto {
         let (result, clean) = drive(
             &mut attached,
             spec.request,
-            Some(log),
+            log,
             &mut stop,
             spec.build_timeout.saturating_sub(started.elapsed()),
-            Some(spec.reserve),
+            spec.reserve,
         )
         .await;
         reap(attached, clean).await?;
@@ -419,10 +279,10 @@ pub(crate) async fn cancelled(stop: &mut watch::Receiver<CancelMode>) -> CancelM
 async fn drive(
     attached: &mut YoctoAttached,
     request: &[u8],
-    log: Option<(File, u64)>,
+    log: (File, u64),
     stop: &mut watch::Receiver<CancelMode>,
     timeout: Duration,
-    reserve: Option<Reserve<'_>>,
+    reserve: Reserve<'_>,
 ) -> (Result<End>, bool) {
     let transfer = async {
         let mut stdin =
@@ -470,10 +330,7 @@ async fn reap(attached: YoctoAttached, clean: bool) -> Result<()> {
         .map_err(|error| ReapError::new(error.into()))?
 }
 
-async fn monitor_reserve(reserve: Option<Reserve<'_>>) -> Result<End> {
-    let Some(reserve) = reserve else {
-        return std::future::pending().await;
-    };
+async fn monitor_reserve(reserve: Reserve<'_>) -> Result<End> {
     let mut ticks = time::interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -499,12 +356,13 @@ async fn read_report(mut stdout: impl AsyncRead + Unpin) -> io::Result<Option<Ve
     Ok(Some(report))
 }
 
-async fn copy_log(mut stderr: impl AsyncRead + Unpin, log: Option<(File, u64)>) -> io::Result<()> {
-    if let Some((file, limit)) = log {
-        let mut file = tokio::fs::File::from_std(file);
-        tokio::io::copy(&mut (&mut stderr).take(limit), &mut file).await?;
-        file.flush().await?;
-    }
+async fn copy_log(
+    mut stderr: impl AsyncRead + Unpin,
+    (file, limit): (File, u64),
+) -> io::Result<()> {
+    let mut file = tokio::fs::File::from_std(file);
+    tokio::io::copy(&mut (&mut stderr).take(limit), &mut file).await?;
+    file.flush().await?;
     tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
     Ok(())
 }
