@@ -155,15 +155,6 @@ target in CI.
 
 ## Verification
 
-The modules listed under `verification.modules` in `architecture.toml` must
-keep a Kani proof and are covered by property tests (RFC-0002 §§4.2, 5.1).
-
-- Kani harnesses live in `src/<module>/verification.rs`, behind
-  `#[cfg(kani)]`. Each file header lists what is proven, within which input
-  bounds, and what is not. Harnesses gated by `ubs_kani_deep` run nightly.
-- Recipe proofs include `src/recipe/apk/verification.rs`. They cover byte
-  scanners, budget arithmetic and branch transitions, not the full parsers,
-  regex matching, shell expansion, glob translation or floating-point coercion.
 - Property tests live in `tests/properties/`, with unit properties alongside
   private helpers and the document budget. Strategies and renderers in
   `tests/strategies/` are shared with the generative differential tests.
@@ -172,9 +163,6 @@ keep a Kani proof and are covered by property tests (RFC-0002 §§4.2, 5.1).
 From the workspace root:
 
 ```sh
-source .github/verify-tools.env
-cargo kani -p ubs-buildrecipe -j 2 --output-format terse -Z unstable-options --harness-timeout 120s
-RUSTFLAGS="--cfg ubs_kani_deep" cargo kani -p ubs-buildrecipe --harness _deep -Z unstable-options --harness-timeout 30m
 PROPTEST_RNG_SEED=1 cargo test -p ubs-buildrecipe --locked --test properties
 PROPTEST_CASES=20000 cargo test -p ubs-buildrecipe --locked
 ```

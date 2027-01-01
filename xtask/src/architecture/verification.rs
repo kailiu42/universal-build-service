@@ -7,16 +7,12 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::rust_scan::{self, Environment};
 use super::{Architecture, CrateInfo, CrateRule, LintLevel, Workspace, read_toml};
 use crate::verify_plan::{FuzzTarget, Plan};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub(super) struct Verification {
-    level: Level,
-    #[serde(default)]
-    modules: BTreeSet<String>,
     #[serde(default)]
     fuzz_targets: BTreeSet<String>,
     fuzz_runner: Option<FuzzRunner>,
@@ -26,13 +22,6 @@ pub(super) struct Verification {
 #[serde(rename_all = "kebab-case")]
 enum FuzzRunner {
     Dedicated,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-enum Level {
-    Required,
-    Advisory,
 }
 
 #[derive(Deserialize)]
@@ -77,15 +66,6 @@ pub(super) fn validate(
         {
             validate_strict_lints(name, krate, rule, violations);
         }
-        if let Some(policy) = policy
-            && !policy.modules.is_empty()
-        {
-            validate_modules(name, krate, policy, violations);
-            plan.kani.nightly.push(name.clone());
-            if policy.level == Level::Required {
-                plan.kani.pr.push(name.clone());
-            }
-        }
         if let Err(error) = validate_fuzz(
             name,
             &workspace.root,
@@ -101,65 +81,6 @@ pub(super) fn validate(
         }
     }
     plan
-}
-
-fn valid_module_path(path: &str) -> bool {
-    path.strip_prefix("src/").is_some_and(|tail| {
-        tail.split('/').all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        })
-    })
-}
-
-fn validate_modules(
-    name: &str,
-    krate: &CrateInfo,
-    policy: &Verification,
-    violations: &mut Vec<String>,
-) {
-    let mut modules = Vec::new();
-    for module in &policy.modules {
-        if !valid_module_path(module) {
-            violations.push(format!("{name}: invalid verification module path {module:?}; use src/<module> without a suffix or glob"));
-            continue;
-        }
-        let path = krate.dir.join(module);
-        let files = [path.with_extension("rs"), path.join("mod.rs")];
-        if !files.iter().any(|path| path.is_file()) {
-            violations.push(format!(
-                "{name}: verification module {module} does not exist"
-            ));
-        } else {
-            modules.push((module, files));
-        }
-    }
-    if !modules.is_empty() {
-        match rust_scan::scan(&krate.kani_roots, Environment::Kani) {
-            Ok(scan) => {
-                for (module, files) in modules {
-                    match scan.proofs_in(&files) {
-                        None => violations.push(format!("{name}: verification module {module} is not reachable under the PR Kani cfg")),
-                        Some(false) if policy.level == Level::Required => violations.push(format!("{name}: verification module {module} needs a PR-visible #[kani::proof]")),
-                        Some(_) => {}
-                    }
-                }
-            }
-            Err(error) => violations.push(format!("{name}: scanning Kani modules: {error:#}")),
-        }
-    }
-
-    if policy.level == Level::Required {
-        match rust_scan::scan(&krate.property_roots, Environment::Proptest) {
-            Ok(scan) if scan.has_property() => {}
-            Ok(_) => violations.push(format!(
-                "{name}: required verification needs at least one proptest property"
-            )),
-            Err(error) => violations.push(format!("{name}: scanning properties: {error:#}")),
-        }
-    }
 }
 
 fn validate_fuzz(

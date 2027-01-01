@@ -73,6 +73,7 @@ body = { kind = "xml" }
 enum Mode {
     Success,
     InvalidCreation,
+    UnmaskedList,
     InvalidTrigger,
     MalformedRejection,
     Oversize,
@@ -85,9 +86,9 @@ fn creation_xml() -> String {
 }
 
 fn create_fixture(root: &Path, address: std::net::SocketAddr) -> Result<()> {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
     for directory in [
-        "upstream/api/compat",
+        "upstream/api",
+        "schemas",
         "scenarios/p2-source",
         "targets",
         "tools",
@@ -95,10 +96,6 @@ fn create_fixture(root: &Path, address: std::net::SocketAddr) -> Result<()> {
     ] {
         fs::create_dir_all(root.join(directory))?;
     }
-    fs::copy(
-        source.join("upstream/UPSTREAM_REF"),
-        root.join("upstream/UPSTREAM_REF"),
-    )?;
     fs::write(
         root.join("upstream/api/status.rng"),
         r#"<element name="status" xmlns="http://relaxng.org/ns/structure/1.0"><attribute name="code"/><zeroOrMore><element name="summary"><text/></element></zeroOrMore></element>"#,
@@ -108,21 +105,20 @@ fn create_fixture(root: &Path, address: std::net::SocketAddr) -> Result<()> {
         r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="directory"><xs:complexType><xs:sequence><xs:any minOccurs="0" maxOccurs="unbounded" processContents="lax"/></xs:sequence><xs:anyAttribute processContents="lax"/></xs:complexType></xs:element></xs:schema>"#,
     )?;
     fs::write(
-        root.join("upstream/api/compat/token-create.rng"),
-        r#"<element name="status" xmlns="http://relaxng.org/ns/structure/1.0"><attribute name="code"/><zeroOrMore><element name="data"><attribute name="name"/><text/></element></zeroOrMore></element>"#,
+        root.join("schemas/token-create.rng"),
+        include_bytes!("../schemas/token-create.rng"),
     )?;
     fs::write(
         root.join("upstream/api/tokenlist.rng"),
         r#"<element name="directory" xmlns="http://relaxng.org/ns/structure/1.0"><attribute name="count"/><zeroOrMore><element name="entry"><zeroOrMore><attribute><anyName/></attribute></zeroOrMore></element></zeroOrMore></element>"#,
     )?;
     fs::write(root.join("schema-catalog.toml"), "[schemas]\n")?;
-    fs::write(root.join("known-differences.toml"), "")?;
     fs::write(
         root.join("scenarios/p2-source/token-sentinel.toml"),
         SCENARIO,
     )?;
     fs::write(
-        root.join("targets/upstream.toml"),
+        root.join("targets/ubs-kind.toml"),
         format!(
             "base_url = 'http://{address}'\n[identities.alice]\nauth = 'anonymous'\n\
              [identities.anonymous]\nauth = 'anonymous'\n"
@@ -163,10 +159,11 @@ fn scan_artifacts(directory: &Path, forbidden: &[&[u8]]) -> Result<()> {
 }
 
 #[tokio::test]
-async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -> Result<()> {
+async fn contract_never_reports_token_credentials_and_always_revokes_them() -> Result<()> {
     for mode in [
         Mode::Success,
         Mode::InvalidCreation,
+        Mode::UnmaskedList,
         Mode::InvalidTrigger,
         Mode::MalformedRejection,
         Mode::Oversize,
@@ -185,15 +182,20 @@ async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -
                 "/person/alice/token",
                 get(move || async move {
                     let xml = if list.load(Ordering::SeqCst) {
+                        let credential = if matches!(mode, Mode::UnmaskedList) {
+                            SECRET
+                        } else {
+                            "********"
+                        };
                         format!(
-                            "<directory count=\"1\"><entry id=\"17\" string=\"{SECRET}\" \
+                            "<directory count=\"1\"><entry id=\"17\" string=\"{credential}\" \
                              description=\"{SCOPE}\" kind=\"runservice\" enabled=\"true\" \
                              triggered_at=\"\"/></directory>"
                         )
                     } else {
                         "<directory count=\"0\"/>".to_owned()
                     };
-                    ([("content-type", "text/xml")], xml)
+                    ([("content-type", "application/xml")], xml)
                 })
                 .post(move || async move {
                     create.store(true, Ordering::SeqCst);
@@ -201,14 +203,17 @@ async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -
                     if matches!(mode, Mode::InvalidCreation) {
                         xml = xml.replace("</status>", "<summary><unexpected/></summary></status>");
                     }
-                    ([("content-type", "text/xml")], xml)
+                    ([("content-type", "application/xml")], xml)
                 }),
             )
             .route(
                 "/person/alice/token/17",
                 delete(move || async move {
                     revoke.store(false, Ordering::SeqCst);
-                    ([("content-type", "text/xml")], "<status code=\"ok\"/>")
+                    (
+                        [("content-type", "application/xml")],
+                        "<status code=\"ok\"/>",
+                    )
                 }),
             )
             .route(
@@ -223,28 +228,31 @@ async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -
                     trigger.fetch_add(1, Ordering::SeqCst);
                     match mode {
                         Mode::InvalidTrigger => (
-                            [("content-type", "text/xml")],
+                            [("content-type", "application/xml")],
                             format!(
                                 "<status code=\"ok\"><unexpected>{SECRET}</unexpected></status>"
                             ),
                         )
                             .into_response(),
-                        Mode::Success | Mode::InvalidCreation => (
-                            [("content-type", "text/xml"), ("x-gitlab-token", SECRET)],
+                        Mode::Success | Mode::InvalidCreation | Mode::UnmaskedList => (
+                            [
+                                ("content-type", "application/xml"),
+                                ("x-gitlab-token", SECRET),
+                            ],
                             format!("<status code=\"ok\"><summary>{SECRET}</summary></status>"),
                         )
                             .into_response(),
                         Mode::MalformedRejection => (
                             StatusCode::FORBIDDEN,
                             [
-                                ("content-type", "text/xml"),
+                                ("content-type", "application/xml"),
                                 ("x-opensuse-errorcode", "invalid_token"),
                             ],
                             format!("<status code=\"invalid_token\">{SECRET}<"),
                         )
                             .into_response(),
                         Mode::Oversize => (
-                            [("content-type", "text/xml")],
+                            [("content-type", "application/xml")],
                             format!("{SECRET}{}", "x".repeat(65536)),
                         )
                             .into_response(),
@@ -265,15 +273,11 @@ async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -
                     ".",
                     "--report-dir",
                     "report",
-                    "record",
-                    "--target",
-                    "upstream",
+                    "contract",
                     "--suite",
                     "p2-source/token-sentinel",
-                    "--out",
-                    "recordings",
                 ])
-                .env("UBS_COMPAT_TOKEN_ORACLE", "1")
+                .env("UBS_QA_TOKEN_CONTRACTS", "1")
                 .env("TMPDIR", fixture.join("tmp"))
                 .env("TOKEN_TEST_PATH", old_path)
                 .env("PATH", path)
@@ -292,11 +296,11 @@ async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -
         scan_artifacts(root.path(), &forbidden)?;
         assert_eq!(
             attempts.load(Ordering::SeqCst),
-            usize::from(!matches!(mode, Mode::InvalidCreation)),
+            usize::from(!matches!(mode, Mode::InvalidCreation | Mode::UnmaskedList)),
             "{mode:?}"
         );
         let expected_schema = match mode {
-            Mode::InvalidCreation => Some("compat/token-create.rng"),
+            Mode::InvalidCreation => Some("local/token-create.rng"),
             Mode::InvalidTrigger => Some("status.rng"),
             _ => None,
         };
@@ -314,13 +318,8 @@ async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -
             Some(if success { 0 } else { 2 }),
             "{mode:?}"
         );
-        assert_eq!(
-            root.path()
-                .join("recordings/p2-source/token-sentinel/manifest.json")
-                .is_file(),
-            success,
-            "{mode:?}"
-        );
+        let report = fs::read_to_string(root.path().join("report/report.md"))?;
+        assert!(report.contains("**pass** — p2-source/token-sentinel/clean-final"));
     }
     Ok(())
 }

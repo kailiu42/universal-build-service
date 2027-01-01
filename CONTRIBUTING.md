@@ -95,7 +95,7 @@ On PRs, the CI workflow uses `cargo xtask ci-changes` to select jobs. The
 `changes` job summary shows the selection and the first matching path for
 each selected check. The required
 checks are `fmt`, `clippy`, `test`, `arch`, `deny`, `dco`, `sqlx-offline`,
-`webui`, `kani`, and `fuzz-smoke`.
+`webui`, and `fuzz-smoke`.
 
 The `test` check always runs. On PRs that only change `webui/**`, root
 `README.md` or `CONTRIBUTING.md`, or Markdown under `docs/`, it requires the
@@ -107,33 +107,31 @@ change plan requires all Rust test shards to pass.
 
 Paths in the table are relative to the repository root. A crate's
 dependency closure includes the crate itself and its transitive workspace
-dependencies through normal and build dependencies. Kani also follows
-dev dependencies of the crates listed in `verify-plan.kani.pr`.
+dependencies through normal and build dependencies.
 
 | Runs | Changed inputs |
 | --- | --- |
 | All conditional jobs | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, or any path under `crates/` that no longer maps to a workspace member |
 | `helm` | `deploy/helm/**`, `deploy/kind/**`, `deploy/container/*.sh`, or the `ubs-admin` dependency closure |
 | `proto` | `crates/ubs-proto/**` |
-| `kani` | Dependency closures of the crates in `verify-plan.kani.pr`, or `.github/actions/setup-kani/**` |
 | `fuzz-smoke` | Dependency closures of the packages in `verify-plan.fuzz`; changes under a crate's `fuzz/` count as changes to that crate |
-| `kani` and `fuzz-smoke` | `architecture.toml`, `.github/verify-tools.env`, or `.github/scripts/verify-plan.jq` |
-| `helm`, `proto`, `kani`, and `fuzz-smoke` | `.github/workflows/ci.yml` |
+| `fuzz-smoke` | `architecture.toml`, `.github/verify-tools.env`, or `.github/scripts/verify-plan.jq` |
+| `helm`, `proto`, and `fuzz-smoke` | `.github/workflows/ci.yml` |
 
 `fuzz-smoke` reports the combined result of the `fuzz-smoke-run (<package>)`
 matrix, with one job per fuzz project. Each target gets `480s / target count`
 across the full plan; the plan fails if that would give any target less than 20s.
 
 The filters fail open: if `changes` fails or is skipped, eligible jobs run
-without path filtering. CI runs all four conditional jobs on pushes to
+without path filtering. CI runs all three conditional jobs on pushes to
 `main`, nightly runs, and manual runs. A new commit cancels superseded PR
 runs in both **CI** and **Base images**.
 
 **Images**, **Release packages**, **Verify**, and **Solver compatibility**
 do not run automatically on PRs. Image publication runs on `main` pushes
 and version tags. **Release packages** can be run manually on a branch to
-verify `x86_64` archives without publishing. **Verify** runs Loom, Quint,
-and MBT for relevant changes on `main` or on demand. **Solver compatibility**
+verify `x86_64` archives without publishing. **Verify** runs Loom for
+relevant changes on `main` or on demand. **Solver compatibility**
 runs its differential check and long reader fuzz test nightly; run it
 manually for the sanitizer and short fuzz jobs.
 
@@ -146,12 +144,10 @@ printf '%s\0' crates/ubs-proto/src/lib.rs | cargo xtask ci-changes
 
 ## Verification (RFC-0002)
 
-In `architecture.toml`, a crate's `verification` table declares a `level`
-(`required` or `advisory`), `modules`, and `fuzz-targets`. Module paths are
-relative to the crate, such as `src/version/evr`: this covers the corresponding
-`.rs` or `mod.rs` and its Rust module subtree. Do not use globs or `.rs`
-suffixes. Each required module needs a PR-visible Kani proof, and each
-required crate that lists modules needs at least one proptest property.
+Use unit and PostgreSQL integration tests for state transitions. For
+concurrent transitions, synchronize on observable progress instead of
+sleeping. Test public HTTP and CLI behavior and package artifacts against
+independent expectations in [`ubs-qa`](crates/ubs-qa/README.md).
 
 Every crate with a `fuzz/` project declares a verification policy. Shared
 fuzz targets must match the crate's `fuzz/Cargo.toml` and have nonempty
@@ -161,40 +157,19 @@ listing `fuzz-targets`. These targets are not included in `verify-plan`;
 [`solv.yml`](.github/workflows/solv.yml) runs the `ubs-solv` fuzz targets with
 their native sanitizer and toolchain settings.
 
-Declare harness modules with `#[cfg(kani)] mod verification;`. Gate deep-only
-harnesses with `#[cfg(all(kani, ubs_kani_deep))]`; they do not count toward
-the PR requirement. The static check counts literal `#[kani::proof]` free
-functions, not macro-generated harnesses. Feature gating is treated as
-potentially reachable: reviewers must confirm required harnesses and
-properties run with default features. `#[path]` inside inline modules is
-not supported by the check. Use `cfg(loom)`-specific dependencies for loom.
-
-Run these from the repository root, substituting the crate and harness names:
+Use `cfg(loom)`-specific dependencies for Loom. Run these from the repository
+root, substituting the crate name:
 
 ```sh
-source .github/verify-tools.env
-cargo install --locked kani-verifier --version "$KANI_VERSION"
-cargo kani setup
-cargo kani -p <crate> --harness <name>
 PROPTEST_RNG_SEED=1 PROPTEST_CASES=2000 cargo test -p <crate>
 RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 cargo test --release -p <crate> loom_
 cargo xtask verify-plan --json
 ```
 
-For protocol changes, run the [Quint checks](spec/README.md):
-
-```sh
-(cd spec && npm ci --ignore-scripts)
-spec/scripts/quint-ci.sh typecheck
-spec/scripts/quint-ci.sh test
-spec/scripts/quint-ci.sh sim
-spec/scripts/quint-ci.sh transitions --check
-```
-
-For a fuzz target, install `cargo-fuzz` with
+For a fuzz target, source `.github/verify-tools.env` and install `cargo-fuzz` with
 `cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"`, install
-the pinned nightly with `rustup toolchain install "$KANI_TOOLCHAIN"`, then
-run `cargo +"$KANI_TOOLCHAIN" fuzz run <target>` from the crate directory.
+the pinned nightly with `rustup toolchain install "$NIGHTLY_TOOLCHAIN"`, then
+run `cargo +"$NIGHTLY_TOOLCHAIN" fuzz run <target>` from the crate directory.
 Avoid `ProptestConfig::with_cases(n)` in properties expected to honor
 `PROPTEST_CASES`: it overrides the nightly case count.
 
@@ -208,16 +183,16 @@ and Clang's sanitizer runtime installed, run:
 
 ```sh
 source .github/verify-tools.env
-rustup toolchain install "$KANI_TOOLCHAIN" --profile minimal --component miri,rust-src
-cargo +"$KANI_TOOLCHAIN" miri setup
-cargo +"$KANI_TOOLCHAIN" miri test --locked -p ubs-solv-sys
+rustup toolchain install "$NIGHTLY_TOOLCHAIN" --profile minimal --component miri,rust-src
+cargo +"$NIGHTLY_TOOLCHAIN" miri setup
+cargo +"$NIGHTLY_TOOLCHAIN" miri test --locked -p ubs-solv-sys
 CC=clang UBS_SOLV_SANITIZE=address,undefined RUSTFLAGS=-Zsanitizer=address \
-  cargo +"$KANI_TOOLCHAIN" test --locked -p ubs-solv-sys -p ubs-solv --target x86_64-unknown-linux-gnu
+  cargo +"$NIGHTLY_TOOLCHAIN" test --locked -p ubs-solv-sys -p ubs-solv --target x86_64-unknown-linux-gnu
 ```
 
 If a verification tool found the defect your commit fixes, add
 `Found-by: <tool>` alongside `Issue:`, before `Signed-off-by`. Use one of
-`kani`, `proptest`, `fuzz`, `quint`, `mbt`, `loom`, `miri`, `asan`, or `diff`.
+`proptest`, `fuzz`, `loom`, `miri`, `asan`, or `diff`.
 
 ## Database development
 

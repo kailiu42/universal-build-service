@@ -65,7 +65,7 @@ kind = "http"
 name = "project-full"
 identity = "admin"
 request = { method = "GET", path = "/search/project?match=%28%5Bstarts-with%28%40name%2C%27home%3Aalice%3Aq0-search-%27%29%20and%20not%28ends-with%28%40name%2C%27-hidden%27%29%29%5D%29", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-projects.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/project/title", present = true }] }
 body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "1" },
@@ -80,7 +80,7 @@ kind = "http"
 name = "package-full-post"
 identity = "bob"
 request = { method = "POST", path = "/search/package?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20%40name%21%3D%27q0-searchXalpha%27", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-packages.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", equals = "1" }, { selector = "/collection/package/@name", equals = "q0-search_alpha" }, { selector = "/collection/package/title", present = true }] }
 body = { kind = "xml" }
 
 # The substring must ignore case but treat the underscore literally.
@@ -89,7 +89,7 @@ kind = "http"
 name = "contains-literal-underscore"
 identity = "bob"
 request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20contains%28%40name%2C%27Q0-SEARCH_%27%29", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", present = true }] }
 body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "1" },
@@ -103,7 +103,7 @@ kind = "http"
 name = "contains-literal-percent"
 identity = "bob"
 request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20contains%28title%2C%27100%25%27%29", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", present = true }] }
 body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "1" },
@@ -117,7 +117,7 @@ kind = "http"
 name = "project-id-legacy"
 identity = "bob"
 request = { method = "GET", path = "/search/project_id?match=%40name%3D%27home%3Aalice%3Aq0-search-public%27", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", equals = "1" }, { selector = "/collection/project/@name", equals = "home:alice:q0-search-public" }] }
 body = { kind = "xml" }
 
 # Two names match before pagination. An offset past both rows is empty
@@ -127,7 +127,7 @@ kind = "http"
 name = "package-id-legacy-offset"
 identity = "bob"
 request = { method = "GET", path = "/search/package_id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20%28%40name%3D%27q0-search_alpha%27%20or%20%40name%3D%27q0-searchXalpha%27%29&limit=1&offset=2", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", present = true }] }
 body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "2" },
@@ -141,7 +141,7 @@ kind = "http"
 name = "repository-id"
 identity = "bob"
 request = { method = "GET", path = "/search/repository/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20%40name%3D%27q0-search%27", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", present = true }] }
 body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "1" },
@@ -156,7 +156,7 @@ kind = "http"
 name = "role-existence-deduplicates"
 identity = "alice"
 request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20boolean%28person%2F%40role%29", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", present = true }] }
 body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "1" },
@@ -172,7 +172,7 @@ kind = "http"
 name = "role-same-row"
 identity = "alice"
 request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20person%5B%40userid%3D%27bob%27%20and%20%40role%3D%27bugowner%27%5D", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", present = true }] }
 body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "1" },
@@ -186,7 +186,7 @@ kind = "http"
 name = "role-cannot-mix-rows"
 identity = "alice"
 request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20person%5B%40userid%3D%27alice%27%20and%20%40role%3D%27bugowner%27%5D", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", present = true }] }
 body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "0" },
@@ -200,7 +200,7 @@ kind = "http"
 name = "project-matches-exclude-hidden-before-limit"
 identity = "bob"
 request = { method = "GET", path = "/search/project/id?match=starts-with%28%40name%2C%27home%3Aalice%3Aq0-search-%27%29&limit=1", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", present = true }] }
 body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "1" },
@@ -214,7 +214,7 @@ kind = "http"
 name = "package-matches-exclude-hidden-before-limit"
 identity = "bob"
 request = { method = "GET", path = "/search/package/id?match=%40name%3D%27q0-search_alpha%27%20and%20starts-with%28%40project%2C%27home%3Aalice%3Aq0-search-%27%29&limit=1", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", present = true }] }
 body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "1" },
@@ -228,8 +228,8 @@ kind = "http"
 name = "admin-package-matches-include-hidden"
 identity = "admin"
 request = { method = "GET", path = "/search/package/id?match=%40name%3D%27q0-search_alpha%27%20and%20starts-with%28%40project%2C%27home%3Aalice%3Aq0-search-%27%29", headers = { Accept = "application/xml" } }
-expect = { status = 200, schema = "compat/search-ids.rng" }
-body = { kind = "xml", unordered = ["/collection"] }
+expect = { status = 200, xml = [{ selector = "/collection/@matches", present = true }] }
+body = { kind = "xml" }
 until = [
     { selector = "/collection/@matches", equals = "2" },
     { selector = "/collection/package[@project='home:alice:q0-search-hidden']/@name", equals = "q0-search_alpha" },
@@ -245,7 +245,6 @@ identity = "bob"
 request = { method = "GET", path = "/search/package", headers = { Accept = "application/xml" } }
 expect = { status = 400, media_type = "application/xml", error_code = "empty_match", schema = "status.rng" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
@@ -254,7 +253,6 @@ identity = "bob"
 request = { method = "GET", path = "/search/project/id?match=%28", headers = { Accept = "application/xml" } }
 expect = { status = 400, media_type = "application/xml", error_code = "illegal_xpath_error", schema = "status.rng" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
@@ -263,7 +261,6 @@ identity = "bob"
 request = { method = "GET", path = "/search/package/id?match=q0-unknown%28%40name%29", headers = { Accept = "application/xml" } }
 expect = { status = 400, media_type = "application/xml", error_code = "illegal_xpath_error", schema = "status.rng" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
@@ -272,14 +269,13 @@ identity = "bob"
 request = { method = "GET", path = "/search/package/id?match=ancestor%3A%3Aproject%2F%40name%3D%27home%3Aalice%3Aq0-search-public%27", headers = { Accept = "application/xml" } }
 expect = { status = 400, media_type = "application/xml", error_code = "illegal_xpath_error", schema = "status.rng" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[teardown]]
 kind = "http"
 name = "remove-hidden-project"
 identity = "admin"
 request = { method = "DELETE", path = "/source/home:alice:q0-search-hidden?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -287,5 +283,5 @@ kind = "http"
 name = "remove-public-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-search-public?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

@@ -1,5 +1,5 @@
 id = "p1/errors-backend"
-description = "Compare Rails and backend errors for missing source and build resources"
+description = "Check Rails and backend errors for missing source and build resources"
 tags = ["p1", "source"]
 
 [[setup]]
@@ -39,77 +39,69 @@ kind = "http"
 name = "delete-missing-file"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-errors-backend/demo/missing.txt", headers = { Accept = "application/xml" } }
-expect = { status = 404, schema = "status.rng" }
+expect = { status = 404, media_type = "application/xml", schema = "status.rng", error_code = "not_found" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
 name = "filelist-unknown-revision"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors-backend/demo?rev=999", headers = { Accept = "application/xml" } }
-expect = { status = 404, schema = "status.rng" }
+expect = { status = 404, media_type = "application/xml", schema = "status.rng", error_code = "unknown_revision" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
 name = "meta-unknown-revision"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors-backend/demo/_meta?rev=999", headers = { Accept = "application/xml" } }
-expect = { status = 404, schema = "status.rng" }
+expect = { status = 404, media_type = "application/xml", schema = "status.rng", error_code = "unknown_revision" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
 name = "history-unknown-package"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors-backend/missing/_history", headers = { Accept = "application/xml" } }
-expect = { status = 404, schema = "status.rng" }
+expect = { status = 404, media_type = "application/xml", schema = "status.rng", error_code = "unknown_package" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
 name = "build-log-unbuilt"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-errors-backend/standard/x86_64/demo/_log", headers = { Accept = "application/xml" } }
-expect = { status = 404, schema = "status.rng" }
+expect = { status = 404, media_type = "application/xml", schema = "status.rng", error_code = "404", xml = [{ selector = "/status/summary", equals = "remote error: package 'demo' has no logfile" }] }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
 name = "build-history-unknown-repository"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-errors-backend/missing/x86_64/demo/_history", headers = { Accept = "application/xml" } }
-expect = { status = 404, schema = "status.rng" }
+expect = { status = 404, media_type = "application/xml", schema = "status.rng", error_code = "404" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
 name = "build-binary-missing"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-errors-backend/standard/x86_64/demo/missing.rpm", headers = { Accept = "application/xml" } }
-expect = { status = 404, schema = "status.rng" }
+expect = { status = 404, media_type = "application/xml", schema = "status.rng", error_code = "404" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
 name = "published-missing-file"
 identity = "alice"
 request = { method = "GET", path = "/published/home:alice:compat-errors-backend/standard/x86_64/missing.rpm", headers = { Accept = "application/xml" } }
-expect = { status = 404, schema = "status.rng" }
+expect = { status = 404, media_type = "application/xml", schema = "status.rng", error_code = "404" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[teardown]]
 kind = "http"
 name = "delete-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-errors-backend?force=1", headers = { Accept = "application/xml" } }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

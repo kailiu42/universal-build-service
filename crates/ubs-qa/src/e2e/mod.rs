@@ -7,10 +7,8 @@ mod check;
 mod debian;
 mod exec;
 mod obs;
-mod oracle;
 mod osc;
 mod p2_source;
-mod pending;
 mod pod_worker;
 mod publish;
 mod report;
@@ -157,8 +155,6 @@ pub(crate) struct Args {
     ca: Option<PathBuf>,
     #[arg(long, default_value = "docker", value_parser = ["docker", "podman"])]
     engine: String,
-    #[arg(long)]
-    pending: Option<PathBuf>,
     #[arg(long, default_value_t = 5000)]
     poll_ms: u64,
     /// Maximum time to wait for the latest build.
@@ -248,29 +244,9 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
     } else {
         args.scenario
     };
-    let pending = match scenario {
-        Scenario::Rpm => pending::load(
-            &args
-                .pending
-                .unwrap_or_else(|| root.join("e2e/pending.toml")),
-        )?,
-        scenario @ (Scenario::Arch
-        | Scenario::Debian
-        | Scenario::Alpine
-        | Scenario::Sizing
-        | Scenario::PodWorker
-        | Scenario::PodWorkerLifecycle
-        | Scenario::PodWorkerVm
-        | Scenario::P2Source
-        | Scenario::P2Search) => {
-            ensure!(
-                args.pending.is_none(),
-                "--pending is forbidden for {scenario:?}"
-            );
-            ensure!(args.ca.is_some(), "{scenario:?} requires --ca");
-            pending::Pending::new()
-        }
-    };
+    if !matches!(scenario, Scenario::Rpm) {
+        ensure!(args.ca.is_some(), "{scenario:?} requires --ca");
+    }
     let api = http::credential_url(&args.api)?;
     let download_url = http::credential_url(&args.download_url)?;
     let token_url = http::credential_url(&args.token_url)?;
@@ -341,7 +317,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         build_timeout: Duration::from_secs(args.build_timeout_secs),
         cache: std::path::absolute(args.cache)?,
     };
-    run.execute(scenario, &pending).await
+    run.execute(scenario).await
 }
 
 #[cfg(test)]

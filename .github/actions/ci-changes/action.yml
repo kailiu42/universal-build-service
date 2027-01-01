@@ -8,9 +8,6 @@ outputs:
   proto:
     description: Whether to verify the protobuf contract
     value: ${{ steps.plan.outputs.proto }}
-  kani:
-    description: Whether to run Kani verification
-    value: ${{ steps.plan.outputs.kani }}
   fuzz:
     description: Whether to run fuzz smoke verification
     value: ${{ steps.plan.outputs.fuzz }}
@@ -31,7 +28,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        gates='["helm","proto","kani","fuzz","rust_tests"]'
+        gates='["helm","proto","fuzz","rust_tests"]'
         plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
           | jq -ces --argjson gates "$gates" '
               def valid:

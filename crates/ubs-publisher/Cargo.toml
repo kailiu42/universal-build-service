@@ -9,7 +9,6 @@ repository.workspace = true
 
 [features]
 testing = []
-mbt = ["testing"]
 
 [dependencies]
 anyhow.workspace = true
@@ -49,7 +48,6 @@ ubs-db = { workspace = true, features = ["testing"] }
 ubs-storage-client = { workspace = true, features = ["sign-testing"] }
 pgp.workspace = true
 proptest.workspace = true
-quint-connect.workspace = true
 roxmltree.workspace = true
 rpm = { workspace = true, features = ["payload"] }
 tempfile.workspace = true
@@ -85,10 +83,6 @@ required-features = ["testing"]
 [[test]]
 name = "search_projection"
 required-features = ["testing"]
-
-[[test]]
-name = "mbt_publish"
-required-features = ["mbt"]
 
 [lints]
 workspace = true

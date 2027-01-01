@@ -10,7 +10,6 @@ autotests = false
 
 [features]
 testing = []
-mbt = ["testing"]
 
 [dependencies]
 anyhow.workspace = true
@@ -53,15 +52,10 @@ base64.workspace = true
 ubs-db = { workspace = true, features = ["testing"] }
 ubs-storage-client = { workspace = true, features = ["sign-testing"] }
 proptest.workspace = true
-quint-connect.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
-
-[[test]]
-name = "mbt_sign"
-required-features = ["mbt"]
 
 [lints]
 workspace = true

@@ -10,14 +10,14 @@ use roxmltree::Document;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
-use super::{BASE, PROJECT, snapshot};
-use crate::e2e::{Run, exec, oracle};
+use super::PROJECT;
+use crate::e2e::{Run, exec};
 
 const FIXTURE: &str = "e2e/fixtures/arch";
 const SNAPSHOT: &str = "https://archive.archlinux.org/repos/2026/12/01/";
-// Check expiry as of the snapshot, not the day this archival replay is run.
+// Check expiry as of the snapshot, not the day the test runs.
 const SNAPSHOT_END: &str = "1796169600";
-pub(super) const BUILD_PATH: &str = "/build/ubs-e2e:archbase/standard/x86_64/_repository";
+const BUILD_PATH: &str = "/build/ubs-e2e:archbase/standard/x86_64/_repository";
 
 #[derive(Debug)]
 struct LockedBlob<'a> {
@@ -88,18 +88,12 @@ impl<'a> LockedBlob<'a> {
 }
 
 #[derive(Debug)]
-pub(super) struct LockedPackage<'a> {
+struct LockedPackage<'a> {
     path: &'a str,
-    pub(super) filename: &'a str,
+    filename: &'a str,
     package: LockedBlob<'a>,
     signature: LockedBlob<'a>,
     signer: &'a str,
-}
-
-impl LockedPackage<'_> {
-    pub(super) fn sha256(&self) -> &str {
-        self.package.sha256
-    }
 }
 
 fn parse_lock(text: &str) -> Result<Vec<LockedPackage<'_>>> {
@@ -314,8 +308,8 @@ impl SeedCache {
 }
 
 impl Run {
-    /// Seed UBS directly from the signed Arch snapshot without an upstream build instance.
-    pub(in crate::e2e) async fn arch_seed_local(&mut self) -> Result<()> {
+    /// Seed the build base from the signed Arch snapshot.
+    pub(in crate::e2e) async fn arch_seed(&mut self) -> Result<()> {
         let fixture = self.root.join(FIXTURE);
         let lock = fs::read_to_string(fixture.join("lock.tsv"))?;
         let packages = parse_lock(&lock)?;
@@ -324,7 +318,7 @@ impl Run {
         for entry in &packages {
             verified.push(cache.verified(self, entry).await?);
         }
-        // Replay in lock order so the solver sees the same provider ordering.
+        // Preserve lock order for deterministic provider selection.
         self.login_admin().await?;
         for (index, (entry, file)) in packages.iter().zip(&verified).enumerate() {
             let suffix = if index == 0 { "?wipe=1" } else { "" };
@@ -350,46 +344,11 @@ impl Run {
         .await
         .context("waiting for the locked Arch seed repository")??;
         fs::write(
-            self.artifacts.join("pod-arch-seed-binarylist.xml"),
+            self.artifacts.join("arch-seed-binarylist.xml"),
             self.scrub(&listing),
         )?;
-        fs::write(self.artifacts.join("pod-arch-seed.tsv"), lock)?;
+        fs::write(self.artifacts.join("arch-seed.tsv"), lock)?;
         self.pin_project_key(PROJECT, "pacman").await
-    }
-
-    /// Replays the same verified seed into both build roots, observing every snapshot.
-    pub(in crate::e2e) async fn arch_seed(&mut self) -> Result<Vec<PathBuf>> {
-        let fixture = self.root.join(FIXTURE);
-        let lock_path = fixture.join("lock.tsv");
-        let lock = fs::read_to_string(&lock_path).context("reading Arch Archive lock")?;
-        let packages = parse_lock(&lock)?;
-        let cache = SeedCache::open(self, &fixture).await?;
-        let pilot = packages.get(..2).context("need two locked Arch packages")?;
-        let mut verified = Vec::with_capacity(packages.len());
-        for entry in pilot {
-            verified.push(cache.verified(self, entry).await?);
-        }
-
-        let reports = self.artifacts.join("arch-oracle");
-        oracle::prepare(self, &self.private.join("arch-oracle"), &reports).await?;
-        oracle::setup_projects(self, &fixture, BASE, PROJECT).await?;
-        snapshot::replay(self, pilot, &verified, &reports.join("seed-pilot")).await?;
-
-        // The production-sized replay starts from independently recreated repositories.
-        for entry in &packages[pilot.len()..] {
-            verified.push(cache.verified(self, entry).await?);
-        }
-        self.arch_projects()
-            .await
-            .context("recreating UBS projects after the seed pilot")?;
-        oracle::setup_projects(self, &fixture, BASE, PROJECT)
-            .await
-            .context("recreating OBS projects after the seed pilot")?;
-        snapshot::replay(self, &packages, &verified, &reports.join("seed-full")).await?;
-        // The pilot project is gone; pin the key only for the project that builds.
-        self.login_admin().await?;
-        self.pin_project_key(PROJECT, "pacman").await?;
-        Ok(verified)
     }
 }
 

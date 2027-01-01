@@ -17,8 +17,8 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: '0'
-  # Include features required by gated PR test targets in both lint and test jobs.
-  CI_TEST_FEATURES: ubs-publisher/testing
+  # Lint integration targets that require explicit features in the test shards.
+  CI_TEST_FEATURES: ubs-dispatcher/testing,ubs-publisher/testing
   SQLX_OFFLINE: 'true'
 
 jobs:
@@ -28,7 +28,6 @@ jobs:
     outputs:
       helm: ${{ steps.plan.outputs.helm }}
       proto: ${{ steps.plan.outputs.proto }}
-      kani: ${{ steps.plan.outputs.kani }}
       fuzz: ${{ steps.plan.outputs.fuzz }}
       rust_tests: ${{ steps.plan.outputs.rust_tests }}
     steps:
@@ -148,8 +147,10 @@ jobs:
       - *test-deps
       - *test-cache
       - *test-images
-      # Both features were unified into the former backend + DB shard.
-      - run: cargo test --locked -p ubs-db --features ubs-db/testing,ubs-db/redis
+      # Includes the PostgreSQL SCC tests and dispatcher integration tests.
+      - run: >-
+          cargo test --locked -p ubs-db -p ubs-dispatcher
+          --features ubs-db/testing,ubs-db/redis,ubs-dispatcher/testing
 
   test-storage:
     needs: changes
@@ -162,9 +163,10 @@ jobs:
       - *test-deps
       - *test-cache
       - *test-images
+      # Publisher's PostgreSQL crash_consistency test requires its testing feature.
       - run: >-
           cargo test --locked -p ubs-source -p ubs-scheduler -p ubs-publisher
-          --features "$CI_TEST_FEATURES,ubs-source/testing"
+          --features ubs-publisher/testing,ubs-source/testing
 
   test-rest:
     needs: changes
@@ -185,9 +187,10 @@ jobs:
       - run: >-
           cargo test --locked --workspace
           --exclude ubs-api --exclude ubs-backend --exclude ubs-backend-server --exclude ubs-db
-          --exclude ubs-source --exclude ubs-scheduler --exclude ubs-publisher
+          --exclude ubs-dispatcher --exclude ubs-source --exclude ubs-scheduler --exclude ubs-publisher
           --features ubs-storage-client/buildinfo
-      - run: cargo run -p ubs-qa --locked -- check-recordings
+      - uses: ./.github/actions/sync-qa-schemas
+      - run: cargo run --locked -p ubs-qa -- check-contracts
       - run: cargo run -p ubs-qa --locked -- mcp inventory
 
   test-ui-contracts:
@@ -241,47 +244,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           SHARD_RESULTS: ${{ toJSON(needs) }}
         run: jq -e --arg event "$EVENT_NAME" -f .github/scripts/test-gate.jq <<< "$SHARD_RESULTS"
-
-  kani:
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.kani == 'true') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install
-      - name: Plan Kani verification
-        id: plan
-        shell: bash
-        run: |
-          set -euo pipefail
-          packages=$(cargo xtask verify-plan --json \
-            | jq -cesf .github/scripts/verify-plan.jq | jq -ce '.kani.pr')
-          printf 'packages=%s\n' "$packages" >> "$GITHUB_OUTPUT"
-          if [[ "$packages" == '[]' ]]; then
-            echo "Skipped: verify-plan lists no Kani packages"
-          fi
-      - name: Install libsolv build dependencies
-        if: steps.plan.outputs.packages != '[]'
-        run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
-      - uses: ./.github/actions/setup-kani
-        if: steps.plan.outputs.packages != '[]'
-      - name: Verify Kani harnesses
-        if: steps.plan.outputs.packages != '[]'
-        shell: bash
-        env:
-          KANI_PACKAGES: ${{ steps.plan.outputs.packages }}
-        run: |
-          set -euo pipefail
-          package_names=$(jq -er '.[]' <<< "$KANI_PACKAGES")
-          packages=()
-          while IFS= read -r package; do
-            packages+=(-p "$package")
-          done <<< "$package_names"
-          cargo kani "${packages[@]}" -j 2 --output-format terse \
-            -Z unstable-options --harness-timeout 120s
 
   fuzz-plan:
     needs: changes

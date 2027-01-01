@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use reqwest::{Certificate, Client, Method, RequestBuilder, StatusCode, Url, redirect, retry};
-use tokio::process::Command;
 
 use super::Run;
 use crate::http;
@@ -32,8 +31,6 @@ pub(super) async fn get(request: RequestBuilder, path: &str) -> Result<String> {
 }
 
 pub(super) async fn set_download_url(request: RequestBuilder, download_url: &Url) -> Result<()> {
-    // The chart exposes the gateway but the instance setting lives in OBS.
-    // PUT only this setting; replay must still discover it through GET.
     let root = download_url
         .as_str()
         .trim_end_matches('/')
@@ -102,29 +99,6 @@ impl Run {
                 "deleting {project}: {status}"
             );
         }
-        Ok(())
-    }
-
-    pub(super) async fn replay(&self) -> Result<()> {
-        let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.env("UBS_COMPAT_UBS_URL", &self.api)
-            .arg("--root")
-            .arg(&self.root)
-            .arg("--report-dir")
-            .arg(self.private.join("replay"))
-            .args([
-                "replay",
-                "--target",
-                "ubs-kind",
-                "--suite",
-                "smoke",
-                "--recordings",
-            ])
-            .arg(self.root.join("recordings/upstream"));
-        if let Some(ca) = &self.ca {
-            cmd.env("SSL_CERT_FILE", ca);
-        }
-        self.exec(&mut cmd).await?;
         Ok(())
     }
 

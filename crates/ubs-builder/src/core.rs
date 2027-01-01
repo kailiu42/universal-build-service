@@ -13,8 +13,6 @@ mod order;
 mod session;
 mod validate;
 
-#[cfg(kani)]
-mod proofs;
 #[cfg(test)]
 pub(crate) mod tests;
 

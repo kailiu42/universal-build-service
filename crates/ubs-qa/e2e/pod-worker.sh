@@ -149,9 +149,6 @@ cp -- "$work/commit" "$report/commit.txt"
 printf '%s\n' "$mode" >"$work/mode"
 [[ -x $tools/bin/kubectl && -x $tools/bin/helm ]] || bash "$here/env.sh" tools
 cargo build --locked -p ubs-qa -p ubs-cli
-if [[ $scenario != sizing ]]; then
-    cargo build --locked -p ubs-solv --example arch-solv
-fi
 if [[ $mode == userns ]]; then
     "${vm[@]}" up "$work" userns
 fi

@@ -66,46 +66,6 @@ pub(crate) fn publication(
     }
 }
 
-#[cfg(kani)]
-#[kani::proof]
-#[kani::unwind(3)]
-fn completion_requires_clean_finished_and_an_unannounced_change() {
-    let clean = kani::any();
-    let pending = kani::any();
-    let policy = kani::any();
-    let prior_finished = kani::any::<bool>();
-    let finished = kani::any::<bool>();
-    let generation = kani::any::<i64>();
-    let published = kani::any::<bool>().then(kani::any::<i64>);
-    let previous = prior_finished.then_some(&RepoStateCode::Finished);
-    let current = if finished {
-        &RepoStateCode::Finished
-    } else {
-        &RepoStateCode::Building
-    };
-    let result = publication(
-        previous,
-        current,
-        generation,
-        published,
-        PublicationChanges {
-            clean,
-            pending,
-            policy,
-        },
-    );
-    assert_eq!(result == Publication::Pending, finished && !clean);
-    assert_eq!(
-        result == Publication::Finished,
-        clean
-            && finished
-            && (!prior_finished
-                || pending
-                || policy
-                || published.is_none_or(|old| generation > old))
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

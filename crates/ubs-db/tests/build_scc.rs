@@ -719,6 +719,110 @@ async fn job_purge_preserves_inputs_until_slots_are_retired() -> TestResult {
 }
 
 #[tokio::test]
+async fn settled_cycle_can_promote_at_its_budget_without_opening_another_wave() -> TestResult {
+    let fixture = Fixture::start(2, OnLimit::Held, PolicyMode::Bounded).await?;
+    let target = &fixture.target;
+    let names = ["one".parse()?, "two".parse()?];
+    let ring = [component("ring", &names)];
+    let cause = "source:fixed-point";
+    let mut run = fixture.runs(cause, &ring).await?[0];
+    let fixed = fixture.candidate(None, "views/fixed-point").await?;
+    let inputs = artifact("inputs/fixed-point");
+
+    for wave in 1..=2 {
+        for (index, name) in names.iter().enumerate() {
+            let mut tx = fixture.begin().await?;
+            let Dispatched::New(job, dispatched) = ledger::dispatch(
+                &mut tx,
+                &fixture.epoch,
+                guard(run, None),
+                fixture.dispatch(name, index, &inputs, None),
+            )
+            .await?
+            else {
+                panic!("wave {wave} must dispatch {name} once");
+            };
+            tx.commit().await?;
+            let lease = fixture.claim_job(job).await?;
+            let mut tx = fixture.begin().await?;
+            PgBuildJobs
+                .commit_result(&mut tx, lease, &BuildOutcome::Unchanged, &[])
+                .await?;
+            let completion = Completion::Imported {
+                lease,
+                expected: guard(dispatched, None),
+                candidate: (wave == 2 && index == 1).then_some(fixed),
+            };
+            let CompletionStatus::Accepted(settled) =
+                ledger::settle(&mut tx, target, completion).await?
+            else {
+                panic!("the current attempt must settle");
+            };
+            tx.commit().await?;
+            run = settled;
+        }
+        let mut tx = fixture.begin().await?;
+        assert!(
+            views::pin_stable(&mut tx, target, views::PinKind::Reader)
+                .await?
+                .is_none()
+        );
+        let advance = ledger::advance(&mut tx, &fixture.epoch, target, guard(run, None)).await;
+        if wave == 1 {
+            run = advance?;
+        } else {
+            assert!(matches!(advance, Err(SccError::InvalidInput)));
+        }
+        tx.commit().await?;
+    }
+
+    let mut tx = fixture.begin().await?;
+    ledger::promote(
+        &mut tx,
+        &fixture.epoch,
+        target,
+        guard(run, None),
+        fixed,
+        &[],
+        None,
+    )
+    .await?;
+    let stable = ledger::read_run(&mut tx, target, run.id)
+        .await?
+        .expect("promoted run");
+    assert_eq!((stable.state, stable.wave), (RunState::Stable, 2));
+    let serving = views::pin_stable(&mut tx, target, views::PinKind::Reader)
+        .await?
+        .expect("the fixed point is public");
+    assert_eq!(serving.revision, fixed);
+    let spent = ledger::spent_slots(&mut tx, target, run.generation).await?;
+    assert_eq!(spent.len(), 4);
+    assert!(
+        spent
+            .iter()
+            .all(|slot| slot.outcome.as_deref() == Some("succeeded"))
+    );
+    let replay = ledger::start(
+        &mut tx,
+        &fixture.epoch,
+        target,
+        Start {
+            events: &[cause],
+            policy_revision: fixture.revision,
+            stable: Some(fixed),
+            replaces: &[],
+            components: &ring,
+        },
+    )
+    .await?;
+    assert!(matches!(replay, Started::Duplicate));
+    assert!(ledger::active_runs(&mut tx, target).await?.is_empty());
+    tx.commit().await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn exhaustion_keeps_only_held_candidate_and_never_publishes() -> TestResult {
     for (action, state) in [
         (OnLimit::Held, RunState::Held),

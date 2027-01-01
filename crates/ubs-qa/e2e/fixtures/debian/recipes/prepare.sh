@@ -73,16 +73,3 @@ native_source ubs-app 1 amd64 "$output/sources/ubs-app"
 native_source ubs-support 1 all "$output/sources/ubs-support"
 native_source ubs-lib 2 amd64 "$output/v2/ubs-lib"
 native_source ubs-support 2 all "$output/v2/ubs-support"
-
-# Retain the independent buildinfo probes for the historical OBS SCM recipe.
-app="$output/legacy/ubs-app"
-mkdir -p "$app"
-source_tree ubs-app 1.0 "$work/ubs-app"
-install -m644 "$recipes/ubs-app/main.c" "$work/ubs-app/main.c"
-install -m644 "$recipes/ubs-app/control" "$app/debian.control"
-(
-    cd "$work/ubs-app"
-    find . -exec touch -h -d "@$epoch" {} +
-    find . -mindepth 1 -printf '%P\0' | sort -z |
-        cpio --null --reproducible --owner=0:0 --format=newc --create --quiet
-) > "$app/source.obscpio"

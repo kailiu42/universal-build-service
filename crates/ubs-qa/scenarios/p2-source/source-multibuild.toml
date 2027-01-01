@@ -57,9 +57,9 @@ kind = "http"
 name = "write-manifest-without-empty-flavor"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild", body = '<multibuild buildemptyflavor="false"><flavor>extras</flavor><flavor>extras</flavor><flavor>tools</flavor></multibuild>', headers = { "content-type" = "application/xml" } }
-expect = { status = 200, schema = "compat/source-revision.rng" }
+expect = { status = 200, xml = [{ selector = "/revision/@rev", present = true }, { selector = "/revision/srcmd5", present = true }] }
 capture = { named_rev = "/revision/@rev" }
-body = { kind = "xml", mask = ["/revision/time"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -107,7 +107,6 @@ name = "reject-mixed-flavor-and-package"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild", body = "<multibuild><flavor>extras</flavor><package>tools</package></multibuild>", headers = { "content-type" = "application/xml", Accept = "application/xml" } }
 expect = { status = 400, media_type = "application/xml", error_code = "validation_failed", schema = "status.rng" }
-headers = ["x-opensuse-errorcode"]
 body = { kind = "xml" }
 
 [[steps]]
@@ -123,8 +122,8 @@ kind = "http"
 name = "write-manifest-with-empty-flavor"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild", body = '<multibuild buildemptyflavor="true"><package>extras</package></multibuild>', headers = { "content-type" = "application/xml" } }
-expect = { status = 200, schema = "compat/source-revision.rng" }
-body = { kind = "xml", mask = ["/revision/time"] }
+expect = { status = 200, xml = [{ selector = "/revision/@rev", present = true }, { selector = "/revision/srcmd5", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -155,8 +154,7 @@ kind = "http"
 name = "read-deleted-manifest"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild", headers = { Accept = "application/xml" } }
-expect = { status = 404, media_type = "text/xml", schema = "status.rng" }
-headers = ["x-opensuse-errorcode"]
+expect = { status = 404, media_type = "application/xml", schema = "status.rng", error_code = "unknown_file" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -187,5 +185,5 @@ kind = "http"
 name = "remove-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-multibuild?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

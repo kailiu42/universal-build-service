@@ -41,11 +41,6 @@ impl Normalized {
         self.diff_with_checksum_order(other, true)
     }
 
-    /// In an archive manifest, a reorder changes member order, not member contents.
-    pub(crate) fn diff_manifest(&self, other: &Self) -> Vec<Difference> {
-        self.diff_with_checksum_order(other, false)
-    }
-
     fn diff_with_checksum_order(&self, other: &Self, strict_order: bool) -> Vec<Difference> {
         if self.canonical == other.canonical {
             return Vec::new();

@@ -9,6 +9,13 @@ spec.loader.exec_module(apt)
 
 
 class Rejections(unittest.TestCase):
+    def test_signed_index_cannot_override_build_digest(self):
+        path = "amd64/ubs-app_1.0_amd64.deb"
+        build = {Path(path).name: apt.digest(b"built package")[0]}
+        published = b"other package"
+        with self.assertRaisesRegex(apt.Failure, "different from build download"):
+            apt.check_bytes(path, published, apt.digest(published), build)
+
     def test_corrupt_package_requires_apt_hash_rejection(self):
         message = (
             "Err:1 http://mirror ./ ubs-app 1.0\n"

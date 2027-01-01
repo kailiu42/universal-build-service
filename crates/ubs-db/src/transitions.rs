@@ -1,11 +1,6 @@
-//! Durable state machines and their JSON contract for model drift checks.
+//! Allowed transitions of durable database state machines.
 
-use serde::{Deserialize, Serialize};
 use ubs_model::{scc::RunState, types::TransferState};
-
-use crate::build::jobs::BuildJobState;
-use crate::publish::PublishState;
-use crate::sign::SignTaskState;
 
 /// Defines the allowed inserts and state-changing updates for a persisted state.
 pub trait StateMachine: Copy + Eq + 'static {
@@ -93,78 +88,6 @@ impl StateMachine for TransferState {
     }
 }
 
-/// One database state machine in the transition export.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransitionTable {
-    /// Name of the PostgreSQL table.
-    pub machine: String,
-    /// Persisted state names.
-    pub states: Vec<String>,
-    /// State names allowed on insert.
-    pub initial: Vec<String>,
-    /// State changes as `[old, new]` pairs.
-    pub transitions: Vec<[String; 2]>,
-}
-
-impl TransitionTable {
-    /// Builds a lexicographically sorted table from a state machine.
-    #[must_use]
-    pub fn of<S: StateMachine>() -> Self {
-        let names = |states: &[S]| {
-            states
-                .iter()
-                .map(|state| state.as_str().to_owned())
-                .collect()
-        };
-        let mut table = Self {
-            machine: S::MACHINE.to_owned(),
-            states: names(S::STATES),
-            initial: names(S::INITIAL),
-            transitions: S::TRANSITIONS
-                .iter()
-                .map(|&(from, to)| [from.as_str().to_owned(), to.as_str().to_owned()])
-                .collect(),
-        };
-        table.normalize();
-        table
-    }
-
-    /// Sorts the state names and pairs in place for comparison with model exports.
-    pub fn normalize(&mut self) {
-        self.states.sort_unstable();
-        self.initial.sort_unstable();
-        self.transitions.sort_unstable();
-    }
-}
-
-/// Versioned JSON representation of the database state machines.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransitionExport {
-    /// Version of the JSON contract.
-    pub version: u32,
-    /// State machines included in the export.
-    pub machines: Vec<TransitionTable>,
-}
-
-impl TransitionExport {
-    /// Version emitted by [`Self::current`].
-    pub const VERSION: u32 = 1;
-
-    /// Exports the build, sign task, publication, and transfer machines in that order.
-    #[must_use]
-    pub fn current() -> Self {
-        Self {
-            version: Self::VERSION,
-            machines: vec![
-                TransitionTable::of::<BuildJobState>(),
-                TransitionTable::of::<SignTaskState>(),
-                TransitionTable::of::<PublishState>(),
-                TransitionTable::of::<TransferState>(),
-            ],
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -172,6 +95,10 @@ mod tests {
 
     use proptest::prelude::*;
     use proptest::test_runner::RngSeed;
+
+    use crate::build::jobs::BuildJobState;
+    use crate::publish::PublishState;
+    use crate::sign::SignTaskState;
 
     use super::*;
 
@@ -261,74 +188,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn export_matches_the_v1_json_contract() {
-        let expected = serde_json::json!({
-            "version": 1,
-            "machines": [
-                {
-                    "machine": "build_jobs",
-                    "states": ["building", "cancelled", "dispatched", "done", "failed",
-                               "finished", "scheduled", "signing"],
-                    "initial": ["scheduled"],
-                    "transitions": [
-                        ["building", "cancelled"], ["building", "finished"],
-                        ["building", "scheduled"], ["building", "signing"],
-                        ["dispatched", "building"], ["dispatched", "cancelled"],
-                        ["dispatched", "finished"], ["dispatched", "scheduled"],
-                        ["dispatched", "signing"], ["finished", "cancelled"],
-                        ["finished", "done"], ["finished", "failed"],
-                        ["scheduled", "cancelled"], ["scheduled", "dispatched"],
-                        ["scheduled", "failed"], ["signing", "cancelled"], ["signing", "finished"],
-                        ["signing", "scheduled"]
-                    ]
-                },
-                {
-                    "machine": "sign_tasks",
-                    "states": ["cancelled", "failed", "pending", "running", "succeeded"],
-                    "initial": ["pending"],
-                    "transitions": [
-                        ["pending", "cancelled"], ["pending", "running"], ["running", "cancelled"],
-                        ["running", "failed"], ["running", "pending"], ["running", "succeeded"]
-                    ]
-                },
-                {
-                    "machine": "published_repos",
-                    "states": ["failed", "published", "publishing", "unpublished"],
-                    "initial": ["publishing"],
-                    "transitions": [
-                        ["failed", "publishing"], ["failed", "unpublished"],
-                        ["published", "publishing"], ["published", "unpublished"],
-                        ["publishing", "failed"], ["publishing", "published"],
-                        ["publishing", "unpublished"], ["unpublished", "publishing"]
-                    ]
-                },
-                {
-                    "machine": "artifact_transfers",
-                    "states": ["aborted", "committed", "preparing", "verified"],
-                    "initial": ["preparing"],
-                    "transitions": [
-                        ["preparing", "aborted"], ["preparing", "verified"],
-                        ["verified", "aborted"], ["verified", "committed"]
-                    ]
-                }
-            ]
-        });
-        let export = TransitionExport::current();
-        assert_eq!(
-            serde_json::to_value(&export).expect("serialize export"),
-            expected
-        );
-        let mut decoded: TransitionExport =
-            serde_json::from_value(expected).expect("deserialize model fixture");
-        for machine in &mut decoded.machines {
-            machine.states.reverse();
-            machine.initial.reverse();
-            machine.transitions.reverse();
-            machine.normalize();
-        }
-        assert_eq!(decoded, export);
     }
 }

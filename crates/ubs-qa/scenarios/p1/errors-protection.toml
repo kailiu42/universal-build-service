@@ -33,14 +33,13 @@ identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-errors-protection/demo/_meta", body_file = "data/errors-protection/protected.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
 expect = { status = 403, schema = "status.rng" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
 name = "meta-unchanged"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-errors-protection/demo/_meta", headers = { Accept = "application/xml" } }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/package", present = true }, { selector = "/package/sourceaccess", absent = true }] }
 body = { kind = "xml" }
 
 [[teardown]]
@@ -48,5 +47,5 @@ kind = "http"
 name = "delete-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-errors-protection?force=1", headers = { Accept = "application/xml" } }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

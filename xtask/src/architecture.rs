@@ -13,7 +13,6 @@ use verification::{UnsafeLints, Verification};
 
 mod changes;
 mod reexports;
-mod rust_scan;
 mod verification;
 
 const LICENSE: &str = "Apache-2.0";
@@ -104,8 +103,6 @@ struct Workspace {
 
 struct CrateInfo {
     dir: PathBuf,
-    kani_roots: Vec<PathBuf>,
-    property_roots: Vec<PathBuf>,
     license: Option<String>,
     publish_disabled: bool,
     lints: Lints,
@@ -238,22 +235,6 @@ fn load_workspace() -> Result<(Architecture, Workspace)> {
                     .parent()
                     .context("package manifest has no parent directory")?
                     .to_path_buf(),
-                kani_roots: lib
-                    .into_iter()
-                    .chain(package.targets.iter().filter(|target| target.is_bin()))
-                    .map(|target| target.src_path.as_std_path().to_path_buf())
-                    .collect(),
-                property_roots: lib
-                    .into_iter()
-                    .chain(
-                        package
-                            .targets
-                            .iter()
-                            .filter(|target| target.is_test() || target.is_bin()),
-                    )
-                    .filter(|target| target.test)
-                    .map(|target| target.src_path.as_std_path().to_path_buf())
-                    .collect(),
                 license: package.license,
                 publish_disabled: package
                     .publish

@@ -4,8 +4,6 @@ mod budget;
 mod builtin;
 pub(crate) mod lua;
 mod table;
-#[cfg(kani)]
-mod verification;
 
 use std::{collections::HashMap, sync::Arc};
 

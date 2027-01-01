@@ -1,7 +1,6 @@
 //! Alpine 3.22 publishes signed APK v2 through the public repository.
 
 mod build;
-mod oracle;
 mod seed;
 
 use std::fs;
@@ -34,7 +33,6 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("alpine.explicit-repotype", &["alpine.projects"]),
     ("alpine.build-v1", &["alpine.seed", "alpine.key"]),
     ("alpine.install-v1", &["alpine.build-v1"]),
-    ("alpine.oracle", &["alpine.install-v1"]),
     ("alpine.build-v2", &["alpine.install-v1"]),
     ("alpine.install-v2", &["alpine.build-v2"]),
     ("alpine.withdraw", &["alpine.install-v2"]),

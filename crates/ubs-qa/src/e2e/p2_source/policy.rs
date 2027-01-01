@@ -8,8 +8,8 @@ use roxmltree::Document;
 
 use crate::checksum::lowercase_hex;
 use crate::e2e::Run;
-use crate::e2e::oracle::upstream;
 use crate::token::ERROR_CODE;
+use crate::xml;
 
 const REQUEST: Duration = Duration::from_secs(30);
 const SELECTED_STEP_LIMIT: usize = 16;
@@ -27,38 +27,6 @@ const INACTIVE: &str = r#"<services>
 </services>
 "#;
 
-#[derive(Clone, Copy)]
-enum Target {
-    Ubs,
-    Upstream,
-}
-
-impl Target {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Ubs => "UBS",
-            Self::Upstream => "upstream OBS",
-        }
-    }
-
-    fn user(self) -> &'static str {
-        match self {
-            Self::Ubs => "ubs-e2e",
-            Self::Upstream => "alice",
-        }
-    }
-
-    fn request(self, run: &Run, method: Method, path: &str, admin: bool) -> RequestBuilder {
-        match self {
-            Self::Ubs if admin => run.admin_request(method, path),
-            Self::Ubs => run.request(method, path),
-            Self::Upstream => {
-                upstream(run, if admin { "Admin" } else { self.user() }, method, path)
-            }
-        }
-    }
-}
-
 struct Evidence<'a> {
     run: &'a Run,
     lines: Vec<String>,
@@ -66,7 +34,7 @@ struct Evidence<'a> {
 }
 
 impl Evidence<'_> {
-    fn record(&mut self, target: Target, action: &str, result: Result<String>) {
+    fn record(&mut self, action: &str, result: Result<String>) {
         let outcome = match result {
             Ok(detail) => detail,
             Err(error) => {
@@ -74,13 +42,12 @@ impl Evidence<'_> {
                 self.run.scrub(&format!("FAILED: {error:#}"))
             }
         };
-        self.lines
-            .push(format!("{} {action}: {outcome}", target.label()));
+        self.lines.push(format!("{action}: {outcome}"));
     }
 }
 
 impl Run {
-    /// Check inactive service source writes on both servers and UBS-specific rejections.
+    /// Check inactive service source writes and UBS execution policy.
     ///
     /// # Errors
     /// Fails if a source contract or policy check fails, or if cleanup or reporting fails.
@@ -98,14 +65,8 @@ impl Run {
             lines: Vec::new(),
             failures: 0,
         };
-        self.p2_policy_target(Target::Ubs, &format!("ubs-e2e:{name}"), &mut evidence)
+        self.p2_policy_project(&format!("ubs-e2e:{name}"), &mut evidence)
             .await;
-        self.p2_policy_target(
-            Target::Upstream,
-            &format!("home:alice:ubs-e2e-{name}"),
-            &mut evidence,
-        )
-        .await;
         fs::write(
             self.artifacts.join("p2-policy.txt"),
             evidence.lines.join("\n") + "\n",
@@ -118,15 +79,12 @@ impl Run {
         Ok(())
     }
 
-    async fn p2_policy_target(&self, target: Target, project: &str, evidence: &mut Evidence<'_>) {
+    async fn p2_policy_project(&self, project: &str, evidence: &mut Evidence<'_>) {
         let root = format!("/source/{project}");
         let meta = format!("{root}/_meta");
         let preflight = async {
-            let response = send(
-                target.request(self, Method::GET, &meta, true),
-                "project preflight",
-            )
-            .await?;
+            let response =
+                send(self.admin_request(Method::GET, &meta), "project preflight").await?;
             ensure!(
                 response.status() == StatusCode::NOT_FOUND,
                 "refusing to use {project}: preflight returned {}",
@@ -136,68 +94,37 @@ impl Run {
         }
         .await;
         if let Err(error) = preflight {
-            evidence.record(target, "fixture preflight", Err(error));
+            evidence.record("fixture preflight", Err(error));
             return;
         }
         let setup = ok(
-            target
-                .request(self, Method::PUT, &meta, true)
+            self.admin_request(Method::PUT, &meta)
                 .header(CONTENT_TYPE, "application/xml")
                 .body(format!(
                     r#"<project name="{project}"><title>P2 service HTTP</title><description/>
-                       <person userid="{}" role="maintainer"/><publish><disable/></publish></project>"#,
-                    target.user()
+                       <person userid="ubs-e2e" role="maintainer"/><publish><disable/></publish></project>"#
                 )),
             "create P2 policy project",
         )
         .await;
         if let Err(error) = setup {
-            evidence.record(target, "fixture setup", Err(error));
+            evidence.record("fixture setup", Err(error));
         } else {
             let shared = Source {
                 run: self,
-                target,
                 path: format!("{root}/inactive-services"),
             };
-            evidence.record(
-                target,
-                "shared inactive service HTTP",
-                shared.inactive(project).await,
-            );
-            match target {
-                Target::Ubs => {
-                    let policy = Source {
-                        path: format!("{root}/policy-probe"),
-                        ..shared
-                    };
-                    evidence.record(
-                        target,
-                        "UBS-only execution policy",
-                        policy.rejections(project).await,
-                    );
-                }
-                Target::Upstream => {
-                    for (label, package, mode) in [
-                        ("omitted mode (default)", "unknown-default", ""),
-                        ("trylocal", "unknown-trylocal", r#" mode="trylocal""#),
-                    ] {
-                        let active = Source {
-                            path: format!("{root}/{package}"),
-                            ..shared
-                        };
-                        evidence.record(
-                            target,
-                            &format!("unknown active program ({label})"),
-                            active.upstream_active(project, package, mode).await,
-                        );
-                    }
-                }
-            }
+            evidence.record("inactive service HTTP", shared.inactive(project).await);
+            let policy = Source {
+                path: format!("{root}/policy-probe"),
+                ..shared
+            };
+            evidence.record("execution policy", policy.rejections(project).await);
         }
         let path = format!("{root}?force=1");
         let cleanup = async {
             let status = send(
-                target.request(self, Method::DELETE, &path, true),
+                self.admin_request(Method::DELETE, &path),
                 "delete P2 policy fixture",
             )
             .await?
@@ -209,20 +136,18 @@ impl Run {
             Ok("removed disposable project".to_owned())
         }
         .await;
-        evidence.record(target, "fixture cleanup", cleanup);
+        evidence.record("fixture cleanup", cleanup);
     }
 }
 
 struct Source<'a> {
     run: &'a Run,
-    target: Target,
     path: String,
 }
 
 impl Source<'_> {
     fn request(&self, method: Method, suffix: &str) -> RequestBuilder {
-        self.target
-            .request(self.run, method, &format!("{}{suffix}", self.path), false)
+        self.run.request(method, &format!("{}{suffix}", self.path))
     }
 
     async fn create(&self, project: &str, package: &str) -> Result<()> {
@@ -432,88 +357,6 @@ impl Source<'_> {
         Ok(body)
     }
 
-    async fn upstream_active(&self, project: &str, package: &str, mode: &str) -> Result<String> {
-        const PROBE: &str = "upstream active service probe\n";
-        self.create(project, package).await?;
-        ok(
-            self.input_put("/probe.txt", PROBE),
-            "commit upstream active service input",
-        )
-        .await?;
-        let before = self.snapshot().await?;
-        let before_rev = revision(&before.head)?;
-        let definition =
-            format!(r#"<services><service name="{UNKNOWN_PROGRAM}"{mode}/></services>"#);
-        let status = send(
-            self.xml_put("/_service", definition.clone()),
-            "submit unknown active program upstream",
-        )
-        .await?
-        .status();
-        let after = self
-            .snapshot()
-            .await
-            .with_context(|| format!("PUT HTTP {status}; initial HEAD rev {before_rev}"))?;
-        let after_rev = revision(&after.head)?;
-        let history_changed = before.history != after.history;
-        let submission = format!(
-            "PUT HTTP {}; HEAD rev {before_rev} -> {after_rev}; history changed: {history_changed}",
-            status.as_u16()
-        );
-        // Upstream validates name syntax on PUT, but checks for the installed
-        // program in bs_service after the new source revision is committed.
-        ensure!(
-            status == StatusCode::OK
-                && before_rev.checked_add(1) == Some(after_rev)
-                && history_changed,
-            "{submission}; expected upstream to commit before checking program availability"
-        );
-        let result = self
-            .upstream_failed_service(&after, after_rev)
-            .await
-            .with_context(|| submission.clone())?;
-        self.pinned_tree(after_rev, definition.as_bytes(), PROBE.as_bytes())
-            .await
-            .with_context(|| format!("{submission}; {result}"))?;
-        Ok(format!("{submission}; {result}; committed bytes preserved"))
-    }
-
-    async fn upstream_failed_service(&self, committed: &Snapshot, rev: u64) -> Result<String> {
-        let status = send(
-            self.request(Method::POST, "?cmd=waitservice"),
-            "wait for upstream active service",
-        )
-        .await?
-        .status();
-        let settled = self
-            .snapshot()
-            .await
-            .with_context(|| format!("waitservice HTTP {status}"))?;
-        let xml =
-            Document::parse(&settled.head).context("invalid upstream service directory XML")?;
-        let service = xml
-            .root_element()
-            .children()
-            .find(|node| node.has_tag_name("serviceinfo"))
-            .and_then(|node| node.attribute("code"));
-        let result = format!(
-            "waitservice HTTP {}; serviceinfo {}",
-            status.as_u16(),
-            service.unwrap_or("absent")
-        );
-        // The recorded service-failure probe uses 400 plus serviceinfo=failed.
-        // An unavailable executable need not produce the same diagnostic text.
-        ensure!(
-            status == StatusCode::BAD_REQUEST && service == Some("failed"),
-            "{result}; expected a recorded upstream service failure"
-        );
-        ensure!(
-            revision(&settled.head)? == rev && settled.history == committed.history,
-            "{result}; upstream service failure changed committed revision or history"
-        );
-        Ok(result)
-    }
-
     async fn rejections(&self, project: &str) -> Result<String> {
         self.create(project, "policy-probe").await?;
         ok(
@@ -670,6 +513,13 @@ async fn rejected(
     ensure!(
         response
             .headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|value| value == "application/xml"),
+        "{action}: expected application/xml"
+    );
+    ensure!(
+        response
+            .headers()
             .get(ERROR_CODE)
             .and_then(|v| v.to_str().ok())
             == Some(code),
@@ -680,14 +530,12 @@ async fn rejected(
         Document::parse(&body).with_context(|| format!("{action}: invalid status XML"))?;
     let root = document.root_element();
     ensure!(
-        root.has_tag_name("status") && root.attribute("code") == Some(code),
+        xml::check_error_status(root).with_context(|| format!("{action}: invalid error status"))?
+            == code,
         "{action}: expected {code} XML status"
     );
     ensure!(
-        root.children()
-            .find(|node| node.has_tag_name("summary"))
-            .and_then(|node| node.text())
-            == Some(summary),
+        root.first_element_child().and_then(|node| node.text()) == Some(summary),
         "{action}: expected summary {summary:?}"
     );
     Ok(())

@@ -4,196 +4,75 @@ use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Status {
     Pass,
-    Diff,
-    ExpectedDiff,
-    Pending,
-    ChecksumMismatch,
-    SchemaInvalid,
+    Mismatch,
     Error,
-}
-
-impl Status {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Diff => "diff",
-            Self::ExpectedDiff => "expected-diff",
-            Self::Pending => "pending",
-            Self::ChecksumMismatch => "checksum-mismatch",
-            Self::SchemaInvalid => "schema-invalid",
-            Self::Error => "error",
-        }
-    }
 }
 
 #[derive(Serialize)]
 pub(crate) struct StepReport {
-    pub(crate) scenario: String,
-    pub(crate) step: String,
+    scenario: String,
+    step: String,
+    phase: &'static str,
     pub(crate) status: Status,
-    pub(crate) details: Vec<String>,
-    pub(crate) xml_differences: Vec<crate::xml::Difference>,
-    pub(crate) mask_hits: Vec<MaskHits>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct MaskHits {
-    pub(crate) selector: String,
-    pub(crate) left: usize,
-    pub(crate) right: Option<usize>,
+    details: Vec<String>,
 }
 
 impl StepReport {
-    pub(crate) fn defer(&mut self, pending: &crate::scenario::Pending, http: Option<u16>) {
-        if self.status == Status::ChecksumMismatch
-            || pending.only.is_some_and(|expected| self.status != expected)
-            || pending.http.is_some_and(|expected| http != Some(expected))
-        {
-            return;
-        }
-        self.details.push(format!(
-            "{}: {} ({})",
-            self.status.label(),
-            pending.reason,
-            pending.refs.join(", ")
-        ));
-        self.status = Status::Pending;
-    }
-
-    pub(crate) fn new(scenario: &str, step: &str) -> Self {
+    pub(crate) fn new(scenario: &str, phase: &'static str, step: &str) -> Self {
         Self {
             scenario: scenario.to_owned(),
             step: step.to_owned(),
+            phase,
             status: Status::Pass,
             details: Vec::new(),
-            xml_differences: Vec::new(),
-            mask_hits: Vec::new(),
         }
+    }
+
+    pub(crate) fn fail(&mut self, status: Status, detail: impl Into<String>) {
+        self.status = status;
+        self.details.push(detail.into());
     }
 }
 
 #[derive(Default, Serialize)]
 pub(crate) struct Report {
-    pub(crate) breaking: Vec<crate::known::Breaking>,
     pub(crate) steps: Vec<StepReport>,
-    pub(crate) warnings: Vec<String>,
-    pub(crate) provenance: Vec<crate::recording::Provenance>,
 }
 
 impl Report {
-    pub(crate) fn apply_pending(
-        &mut self,
-        result: &mut StepReport,
-        scenario: &crate::scenario::Scenario,
-        step: &crate::scenario::Step,
-        http: u16,
-    ) {
-        if let Some(pending) = step.pending.as_ref().or(scenario.pending.as_ref()) {
-            if !matches!(result.status, Status::Pass | Status::ExpectedDiff) {
-                result.defer(pending, Some(http));
-            } else if step.pending.is_some() {
-                self.warnings.push(format!(
-                    "{}/{} passed: remove pending",
-                    scenario.id, step.name
-                ));
-            }
-        }
-    }
-
     pub(crate) fn exit_code(&self) -> u8 {
         self.steps
             .iter()
             .map(|step| match step.status {
-                Status::Pass | Status::ExpectedDiff | Status::Pending => 0,
+                Status::Pass => 0,
+                Status::Mismatch => 1,
                 Status::Error => 2,
-                _ => 1,
             })
             .max()
             .unwrap_or(0)
     }
 
     pub(crate) fn markdown(&self) -> String {
-        const MAX_XML_PREVIEWS: usize = 50;
-
-        let mut output = String::from("## UBS compatibility report\n\n");
-        if !self.breaking.is_empty() {
-            output.push_str("### Breaking changes\n\n| ID | Change | Reference | Coverage or limitation |\n|---|---|---|---|\n");
-            for item in &self.breaking {
-                let coverage = match &item.covered_by {
-                    Some(steps) => steps.join(", "),
-                    None => format!(
-                        "Untestable: {}",
-                        item.untestable.as_deref().unwrap_or_default()
-                    ),
-                };
-                let _ = writeln!(
-                    output,
-                    "| {} | {} | {} | {} |",
-                    item.id, item.title, item.reference, coverage
-                );
-            }
-            output.push_str("\n### Steps\n\n");
-        }
+        let mut output = String::from("## UBS HTTP contract report\n\n");
         for step in &self.steps {
+            let status = match step.status {
+                Status::Pass => "pass",
+                Status::Mismatch => "mismatch",
+                Status::Error => "error",
+            };
             let _ = writeln!(
                 output,
-                "- **{}** — {}/{}",
-                step.status.label(),
-                step.scenario,
-                step.step
+                "- **{status}** — {}/{} ({})",
+                step.scenario, step.step, step.phase
             );
             for detail in &step.details {
-                for line in detail.lines() {
-                    let _ = writeln!(output, "    {line}");
-                }
-            }
-            for diff in step.xml_differences.iter().take(MAX_XML_PREVIEWS) {
-                let _ = writeln!(output, "    {}: {}", diff.path, diff.kind);
-                if let Some(before) = &diff.before {
-                    let _ = writeln!(output, "    - {before:?}");
-                }
-                if let Some(after) = &diff.after {
-                    let _ = writeln!(output, "    + {after:?}");
-                }
-            }
-            let remaining = step.xml_differences.len().saturating_sub(MAX_XML_PREVIEWS);
-            if remaining != 0 {
-                let _ = writeln!(
-                    output,
-                    "    {remaining} more XML differences in report.json"
-                );
-            }
-            for mask in &step.mask_hits {
-                if let Some(right) = mask.right {
-                    let _ = writeln!(
-                        output,
-                        "    mask {}: left {}, right {}",
-                        mask.selector, mask.left, right
-                    );
-                } else {
-                    let _ = writeln!(output, "    mask {}: {}", mask.selector, mask.left);
-                }
-            }
-        }
-        for warning in &self.warnings {
-            let _ = writeln!(output, "- Warning: {warning}");
-        }
-        for provenance in &self.provenance {
-            let _ = writeln!(
-                output,
-                "- {}: harness {}, upstream {}",
-                provenance.target,
-                provenance.harness,
-                provenance.upstream.as_deref().unwrap_or("not recorded")
-            );
-            if let Some(images) = &provenance.images {
-                let _ = writeln!(output, "    {images}");
+                let _ = writeln!(output, "    {detail}");
             }
         }
         output

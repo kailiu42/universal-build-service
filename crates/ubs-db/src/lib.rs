@@ -9,8 +9,7 @@
 //!
 //! With the `redis` feature, use `redis::RedisConnection` to configure Valkey
 //! credentials and TLS trust from the service's Redis configuration.
-//! [`transitions::TransitionExport`] exposes the durable state machines for
-//! model drift checks. The `testing` feature adds hooks for isolated databases.
+//! The `testing` feature adds hooks for isolated databases.
 //!
 //! RFC-0001 §§4–5; UBS-5, UBS-9, UBS-12, UBS-73, and UBS-89.
 

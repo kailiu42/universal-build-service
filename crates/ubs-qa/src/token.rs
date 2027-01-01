@@ -5,20 +5,20 @@ use std::env;
 use std::str;
 
 use anyhow::{Context, Result, bail, ensure};
-use md5::{Digest, Md5};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Method, RequestBuilder, Url};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 
-use crate::checksum::lowercase_hex;
 use crate::http::Response;
 use crate::scenario::{self, Body, Scenario};
 use crate::schema::Validator;
 use crate::xml;
 
 pub(crate) const ERROR_CODE: &str = "x-opensuse-errorcode";
-const ORACLE_OPT_IN: &str = "UBS_COMPAT_TOKEN_ORACLE";
+const XML_CONTENT_TYPE: &str = "application/xml";
+const TOKEN_OPT_IN: &str = "UBS_QA_TOKEN_CONTRACTS";
+const CREATE_SCHEMA: &str = "local/token-create.rng";
 const CODES: &[&str] = &[
     "ok",
     "bad_request",
@@ -62,6 +62,16 @@ pub(crate) enum Step {
     },
 }
 
+impl Step {
+    pub(crate) fn schemas(&self) -> &[&str] {
+        match self {
+            Self::Cleanup | Self::List { .. } => &["tokenlist.rng", "status.rng"],
+            Self::Create => &[CREATE_SCHEMA, "status.rng"],
+            Self::Update { .. } | Self::Revoke | Self::Trigger { .. } => &["status.rng"],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ListState {
@@ -72,15 +82,12 @@ pub(crate) enum ListState {
 }
 
 impl ListState {
-    fn evidence(self, oracle: bool) -> &'static str {
-        match (self, oracle) {
-            (Self::Fresh, true) => "<token-list state=\"fresh\" credential=\"plaintext\"/>",
-            (Self::Triggered, true) => "<token-list state=\"triggered\" credential=\"plaintext\"/>",
-            (Self::Disabled, true) => "<token-list state=\"disabled\" credential=\"plaintext\"/>",
-            (Self::Fresh, false) => "<token-list state=\"fresh\" credential=\"masked\"/>",
-            (Self::Triggered, false) => "<token-list state=\"triggered\" credential=\"masked\"/>",
-            (Self::Disabled, false) => "<token-list state=\"disabled\" credential=\"masked\"/>",
-            (Self::Absent, _) => "<token-list state=\"absent\"/>",
+    fn evidence(self) -> &'static str {
+        match self {
+            Self::Fresh => "<token-list state=\"fresh\" credential=\"masked\"/>",
+            Self::Triggered => "<token-list state=\"triggered\" credential=\"masked\"/>",
+            Self::Disabled => "<token-list state=\"disabled\" credential=\"masked\"/>",
+            Self::Absent => "<token-list state=\"absent\"/>",
         }
     }
 }
@@ -103,29 +110,23 @@ struct Credential {
 /// Private per-run state; neither credentials nor IDs are template variables.
 pub(crate) struct Session<'a> {
     scope: Option<&'a str>,
-    oracle: bool,
     validator: &'a Validator,
     credential: Option<Credential>,
 }
 
 impl<'a> Session<'a> {
-    pub(crate) fn new(scope: Option<&'a str>, oracle: bool, validator: &'a Validator) -> Self {
+    pub(crate) fn new(scope: Option<&'a str>, validator: &'a Validator) -> Self {
         Self {
             scope,
-            oracle,
             validator,
             credential: None,
         }
     }
 
-    pub(crate) fn check_disposable_target(&self, loopback: bool) -> Result<()> {
+    pub(crate) fn check_disposable_target(&self) -> Result<()> {
         ensure!(
-            env::var(ORACLE_OPT_IN).as_deref() == Ok("1"),
-            "token steps require isolated targets with logging disabled ({ORACLE_OPT_IN}=1)"
-        );
-        ensure!(
-            !self.oracle || loopback,
-            "upstream token steps require a loopback oracle target"
+            env::var(TOKEN_OPT_IN).as_deref() == Ok("1"),
+            "token steps require isolated targets with logging disabled ({TOKEN_OPT_IN}=1)"
         );
         Ok(())
     }
@@ -185,22 +186,17 @@ impl<'a> Session<'a> {
             && wire.status == 200
         {
             self.assert_list(&wire, *state)?;
-            return Ok(evidence(
-                200,
-                wire.media,
-                None,
-                state.evidence(self.oracle).as_bytes(),
-            ));
+            return Ok(evidence(200, None, state.evidence().as_bytes()));
         }
         let creating = matches!(operation, Step::Create) && wire.status == 200;
         let schema = if creating {
-            "compat/token-create.rng"
+            CREATE_SCHEMA
         } else {
             "status.rng"
         };
         self.validator.validate_sensitive(schema, &wire.body)?;
         let doc = parse(&wire.body)?;
-        let code = self.status_code(&wire, doc.root_element())?;
+        let code = wire.status_code(doc.root_element())?;
         if creating {
             let (id, secret) = create_values(doc.root_element())?;
             let mut kind = "runservice";
@@ -228,30 +224,13 @@ impl<'a> Session<'a> {
                 binding: project.zip(package),
             });
         }
-        Ok(status_evidence(wire.status, wire.media, code))
-    }
-
-    fn status_code(&self, wire: &Wire, root: Node<'_, '_>) -> Result<&'static str> {
-        if !self.oracle {
-            ensure!(
-                wire.exact_xml,
-                "candidate token response is not application/xml"
-            );
-            if wire.status >= 400 {
-                xml::check_error_status(root)?;
-            }
-        }
-        wire.status_code(root)
+        Ok(status_evidence(wire.status, code))
     }
 
     fn list<'doc>(&self, wire: &'doc Wire) -> Result<Document<'doc>> {
         ensure!(
             wire.status == 200 && wire.error.is_none(),
             "could not read token directory"
-        );
-        ensure!(
-            self.oracle || wire.exact_xml,
-            "candidate token directory is not application/xml"
         );
         self.validator
             .validate_sensitive("tokenlist.rng", &wire.body)?;
@@ -262,12 +241,6 @@ impl<'a> Session<'a> {
             .and_then(|v| v.parse::<usize>().ok());
         let mut ids = BTreeSet::new();
         for entry in root.children().filter(Node::is_element) {
-            if !self.oracle {
-                ensure!(
-                    entry.attribute("string") == Some("********"),
-                    "candidate token directory did not mask the credential"
-                );
-            }
             ensure!(
                 ids.insert(token_id(entry.attribute("id"))?),
                 "token directory contains duplicate IDs"
@@ -292,10 +265,12 @@ impl<'a> Session<'a> {
         self.validator
             .validate_sensitive("status.rng", &wire.body)
             .and_then(|()| parse(&wire.body))
-            .and_then(|doc| self.status_code(&wire, doc.root_element()))
+            .and_then(|doc| wire.status_code(doc.root_element()))
             .is_ok_and(|code| {
-                matches!((wire.status, code), (200, "ok") | (404, "not_found"))
-                    || (!self.oracle && (wire.status, code) == (403, "invalid_token"))
+                matches!(
+                    (wire.status, code),
+                    (200, "ok") | (404, "not_found") | (403, "invalid_token")
+                )
             })
     }
 
@@ -308,6 +283,13 @@ impl<'a> Session<'a> {
 
     fn assert_list(&self, wire: &Wire, state: ListState) -> Result<()> {
         let doc = self.list(wire)?;
+        ensure!(
+            doc.root_element()
+                .children()
+                .filter(Node::is_element)
+                .all(|entry| entry.attribute("string") == Some("********")),
+            "token directory did not mask the credential"
+        );
         let mut entries = self.scoped(&doc)?;
         if state == ListState::Absent {
             ensure!(
@@ -322,12 +304,6 @@ impl<'a> Session<'a> {
             entries.next().is_none() && token_id(entry.attribute("id"))? == credential.id,
             "token directory did not uniquely identify the created token"
         );
-        if self.oracle {
-            ensure!(
-                entry.attribute("string") == Some(credential.secret.as_str()),
-                "oracle list did not return the created credential"
-            );
-        }
         ensure!(
             entry.attribute("kind") == Some(credential.kind),
             "token kind did not match create request"
@@ -364,8 +340,6 @@ impl<'a> Session<'a> {
 /// Raw token network data. No serialization, debug formatting or raw response digest.
 pub(crate) struct Wire {
     status: u16,
-    media: &'static str,
-    exact_xml: bool,
     error: Option<&'static str>,
     body: Vec<u8>,
 }
@@ -373,14 +347,10 @@ pub(crate) struct Wire {
 impl Wire {
     pub(crate) fn new(status: u16, headers: &HeaderMap, body: Vec<u8>) -> Result<Self> {
         let mut types = headers.get_all(CONTENT_TYPE).iter();
-        let content_type = types.next().and_then(|header| header.to_str().ok());
-        let media = content_type.and_then(|value| {
-            let raw = value.split(';').next()?.trim();
-            ["application/xml", "text/xml"]
-                .into_iter()
-                .find(|allowed| raw.eq_ignore_ascii_case(allowed))
-        });
-        let media = media.context("token response is not XML")?;
+        ensure!(
+            types.next().is_some_and(|value| value == XML_CONTENT_TYPE),
+            "token response is not application/xml"
+        );
         ensure!(
             types.next().is_none(),
             "duplicated token response media type"
@@ -396,17 +366,19 @@ impl Wire {
         );
         Ok(Self {
             status,
-            media,
-            exact_xml: content_type == Some("application/xml"),
             error,
             body,
         })
     }
 
     fn status_code(&self, root: Node<'_, '_>) -> Result<&'static str> {
-        ensure!(root.has_tag_name("status"), "expected token XML status");
-        let code = root
-            .attribute("code")
+        let code = if self.status >= 400 {
+            Some(xml::check_error_status(root)?)
+        } else {
+            ensure!(root.has_tag_name("status"), "expected token XML status");
+            root.attribute("code")
+        };
+        let code = code
             .and_then(|code| known_code(code.as_bytes()))
             .context("unrecognized token XML status code")?;
         ensure!(
@@ -471,127 +443,25 @@ pub(crate) fn id_url(mut url: Url, id: u64) -> Result<Url> {
 }
 
 pub(crate) fn cleanup_response() -> Response {
-    status_evidence(200, "text/xml", "ok")
+    status_evidence(200, "ok")
 }
 
-fn status_evidence(status: u16, media: &'static str, code: &'static str) -> Response {
+fn status_evidence(status: u16, code: &'static str) -> Response {
     let xml = format!("<status code=\"{code}\"/>");
-    evidence(
-        status,
-        media,
-        (status >= 400).then_some(code),
-        xml.as_bytes(),
-    )
+    evidence(status, (status >= 400).then_some(code), xml.as_bytes())
 }
 
-fn evidence(
-    status: u16,
-    media: &'static str,
-    error: Option<&'static str>,
-    body: &[u8],
-) -> Response {
+fn evidence(status: u16, error: Option<&'static str>, body: &[u8]) -> Response {
     let headers = error.map_or_else(BTreeMap::new, |code| {
         BTreeMap::from([(ERROR_CODE.to_owned(), vec![code.to_owned()])])
     });
     Response {
         status,
-        media_type: Some(media.to_owned()),
+        media_type: Some(XML_CONTENT_TYPE.to_owned()),
         headers,
-        md5: lowercase_hex(&Md5::digest(body)),
+        md5: None,
         size: body.len() as u64,
         body: Some(body.to_vec()),
-    }
-}
-
-/// Rejects any recorded token body or metadata that could not be emitted by the assertions.
-pub(crate) fn validate_recording(step: &scenario::Step, response: &Response) -> Result<()> {
-    let Some(operation) = &step.token else {
-        return Ok(());
-    };
-    let media = ["text/xml", "application/xml"]
-        .into_iter()
-        .find(|allowed| response.media_type.as_deref() == Some(*allowed))
-        .context("token evidence has invalid media type")?;
-    let body = response
-        .body
-        .as_deref()
-        .context("token evidence has no body")?;
-    let expected = if let Step::List { state } = operation
-        && response.status == 200
-    {
-        let oracle = response.body.as_deref() == Some(state.evidence(true).as_bytes());
-        evidence(200, media, None, state.evidence(oracle).as_bytes())
-    } else {
-        let doc = parse(body)?;
-        let root = doc.root_element();
-        let code = root
-            .attribute("code")
-            .and_then(|v| known_code(v.as_bytes()));
-        let code = code.context("token evidence has invalid XML status code")?;
-        ensure!(
-            (response.status == 200 && code == "ok") || (response.status >= 400 && code != "ok"),
-            "token evidence has inconsistent HTTP and XML status"
-        );
-        status_evidence(response.status, media, code)
-    };
-    ensure!(
-        response.body == expected.body
-            && response.headers == expected.headers
-            && response.md5 == expected.md5
-            && response.size == expected.size,
-        "token evidence contains data outside its assertions"
-    );
-    Ok(())
-}
-
-/// The masking difference is permissible only after both wire responses passed their own checks.
-pub(crate) fn masking_difference(step: &scenario::Step, left: &Response, right: &Response) -> bool {
-    let Some(Step::List { state }) = step.token else {
-        return false;
-    };
-    state != ListState::Absent
-        && left.status == 200
-        && right.status == 200
-        && left.media_type == right.media_type
-        && left.body.as_deref() == Some(state.evidence(true).as_bytes())
-        && right.body.as_deref() == Some(state.evidence(false).as_bytes())
-}
-
-/// RFC v1 4A/5A observations for the API-only token fixtures.
-///
-/// The release fixture deliberately has no build outputs; `e2e run --p2-source` checks
-/// successful release separately. Do not accept empty success or an unexpected 4xx.
-pub(crate) fn candidate_error(
-    scenario: &Scenario,
-    step: &scenario::Step,
-) -> Option<(u16, &'static str)> {
-    match (scenario.id.as_str(), step.name.as_str()) {
-        (
-            "p2-source/token-lifecycle",
-            "wrong-type-dedicated-route"
-            | "different-project-parameter-ignored"
-            | "revoked-token-rejected",
-        ) => Some((403, "invalid_token")),
-        ("p2-source/token-release", "missing-release-package-empty-success") => {
-            Some((400, "missing_parameter"))
-        }
-        (
-            "p2-source/token-release",
-            "matching-manual-repository-empty-success"
-            | "release-to-configured-manual-target"
-            | "explicit-configured-target",
-        ) => Some((409, "release_source_not_built")),
-        ("p2-source/token-release", "explicit-unconfigured-target") => {
-            Some((404, "no_release_target_found"))
-        }
-        (
-            "p2-source/token-release",
-            "configured-target-first-source"
-            | "unconfigured-target-received-source"
-            | "unselected-configured-target-unchanged"
-            | "configured-target-received-second-source",
-        ) => Some((404, "unknown_package")),
-        _ => None,
     }
 }
 
@@ -648,9 +518,8 @@ pub(crate) fn lint_step(step: &scenario::Step, method: &Method) -> Result<()> {
             && step.capture.is_empty()
             && step.headers.is_empty()
             && step.poll().is_none()
-            && step.pending.is_none()
             && !step.expect.allow_not_found
-            && matches!(&step.body, Body::Xml(options) if options.mask.is_empty() && options.unordered.is_empty()),
+            && matches!(step.body, Body::Xml),
         "token steps require literal requests and unmasked assertion bodies without capture or polling"
     );
     let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
@@ -707,10 +576,8 @@ pub(crate) fn lint_scenario(scenario: &Scenario) -> Result<()> {
     ensure!(
         scope == &scenario.id.replace('/', "-")
             && scope.starts_with("p2-source-token-")
-            && scope.len() <= 64
-            && scenario.pending.is_none()
-            && scenario.unrecorded.is_none(),
-        "token cleanup scope must be unique to the recorded scenario"
+            && scope.len() <= 64,
+        "token cleanup scope must be unique to the scenario"
     );
     let pre = scenario
         .setup
@@ -759,7 +626,7 @@ mod tests {
 
     fn xml(body: String) -> Result<Wire> {
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(XML_CONTENT_TYPE));
         Wire::new(200, &headers, body.into_bytes())
     }
 
@@ -785,7 +652,7 @@ mod tests {
     #[test]
     fn successful_create_and_list_return_only_assertions() -> Result<()> {
         let validator = validator()?;
-        let mut session = Session::new(Some(SCOPE), true, &validator);
+        let mut session = Session::new(Some(SCOPE), &validator);
         let created = create(&mut session)?;
         assert_eq!(
             created.body.as_deref(),
@@ -797,17 +664,12 @@ mod tests {
                 state: ListState::Fresh,
             },
             &url,
-            xml(list(""))?,
+            xml(list("").replace(SECRET, "********"))?,
         )?;
         assert_eq!(
             listed.body.as_deref(),
-            Some(ListState::Fresh.evidence(true).as_bytes())
+            Some(ListState::Fresh.evidence().as_bytes())
         );
-        assert_eq!(
-            listed.md5,
-            lowercase_hex(&Md5::digest(ListState::Fresh.evidence(true)))
-        );
-        assert!(!serde_json::to_string(&listed)?.contains(SECRET));
         assert_eq!(session.created_id(), Some(17));
         Ok(())
     }
@@ -816,7 +678,7 @@ mod tests {
     fn candidate_list_asserts_the_mask_without_disclosing_plaintext_on_failure() -> Result<()> {
         let validator = validator()?;
         let url = Url::parse("http://localhost/person/alice/token")?;
-        let mut candidate = Session::new(Some(SCOPE), false, &validator);
+        let mut candidate = Session::new(Some(SCOPE), &validator);
         create(&mut candidate)?;
         let operation = Step::List {
             state: ListState::Fresh,
@@ -834,16 +696,15 @@ mod tests {
         )?;
         assert_eq!(
             accepted.body.as_deref(),
-            Some(ListState::Fresh.evidence(false).as_bytes())
+            Some(ListState::Fresh.evidence().as_bytes())
         );
-        assert!(!serde_json::to_string(&accepted)?.contains(SECRET));
         Ok(())
     }
 
     #[test]
     fn malformed_xml_or_schema_invalid_list_does_not_disclose_credentials() -> Result<()> {
         let validator = validator()?;
-        let mut session = Session::new(Some(SCOPE), true, &validator);
+        let mut session = Session::new(Some(SCOPE), &validator);
         let url = Url::parse("http://localhost/person/alice/token")?;
         for body in [
             format!("<status code=\"ok\">{SECRET}<"),
@@ -868,7 +729,7 @@ mod tests {
     #[test]
     fn cleanup_selects_only_its_scope_even_without_creation_state() -> Result<()> {
         let validator = validator()?;
-        let session = Session::new(Some(SCOPE), true, &validator);
+        let session = Session::new(Some(SCOPE), &validator);
         let list = format!(
             "<directory count=\"2\">\
              <entry id=\"26\" string=\"{SECRET}\" kind=\"runservice\" enabled=\"true\" triggered_at=\"\" description=\"unrelated\"/>\
@@ -880,30 +741,35 @@ mod tests {
     }
 
     #[test]
-    fn recomputing_recorded_digest_cannot_hide_a_secret_or_same_status_wrong_header() -> Result<()>
-    {
-        let step: scenario::Step = toml::from_str(
-            r#"
-            kind = "http"
-            name = "revoke"
-            identity = "alice"
-            request = { method = "DELETE", path = "/person/alice/token" }
-            body = { kind = "xml" }
-            token = { action = "revoke" }
-            "#,
+    fn rejects_a_mismatched_error_header_without_disclosing_the_body() -> Result<()> {
+        let validator = validator()?;
+        let mut session = Session::new(Some(SCOPE), &validator);
+        let url = Url::parse("http://localhost/trigger")?;
+        let headers = HeaderMap::from_iter([
+            (CONTENT_TYPE, HeaderValue::from_static(XML_CONTENT_TYPE)),
+            (
+                reqwest::header::HeaderName::from_static(ERROR_CODE),
+                HeaderValue::from_static("invalid_token"),
+            ),
+        ]);
+        let wire = Wire::new(
+            403,
+            &headers,
+            format!("<status code=\"not_enabled_token\"><summary>{SECRET}</summary></status>")
+                .into_bytes(),
         )?;
-        let body = format!("<status code=\"ok\"><summary>{SECRET}</summary></status>");
-        let contaminated = evidence(200, "text/xml", None, body.as_bytes());
-        let error = validate_recording(&step, &contaminated)
+        let error = session
+            .assert_response(
+                &Step::Trigger {
+                    header: TriggerHeader::Authorization,
+                },
+                &url,
+                wire,
+            )
             .err()
-            .context("recorded credentials were accepted")?;
+            .context("mismatched token header was accepted")?;
+        assert!(error.to_string().contains("disagree"));
         assert!(!format!("{error:#}").contains(SECRET));
-
-        let mut mismatched = status_evidence(403, "text/xml", "not_enabled_token");
-        mismatched
-            .headers
-            .insert(ERROR_CODE.to_owned(), vec!["invalid_token".to_owned()]);
-        assert!(validate_recording(&step, &mismatched).is_err());
         Ok(())
     }
 

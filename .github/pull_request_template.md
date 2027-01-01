@@ -10,6 +10,6 @@ If `architecture.toml` changed, explain which dependency or ownership rule chang
 
 ## Verification changes
 
-Does this PR remove a Kani harness, proptest property, or Quint invariant, or narrow its bounds? If so, explain why.
+If this PR removes or narrows a regression test, property test, fuzz target, or Loom model, explain why.
 
-For fixes found by a verification tool, include `Found-by: <tool>` before `Signed-off-by` (see [CONTRIBUTING.md](../CONTRIBUTING.md#verification-rfc-0002)).
+For fixes found by a verification tool, include `Found-by: <tool>` before `Signed-off-by`.

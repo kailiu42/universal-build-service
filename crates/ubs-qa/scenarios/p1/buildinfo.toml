@@ -1,5 +1,5 @@
 id = "p1/buildinfo"
-description = "Compare build dependency expansion from a fixed local RPM pool"
+description = "Check build dependency expansion from a fixed local RPM pool"
 tags = ["build", "stateful"]
 
 [[setup]]
@@ -124,14 +124,14 @@ request = { method = "GET", path = "/build/home:alice:compat-base/standard/x86_6
 expect = { status = 200 }
 # Wait for the full pool. Filenames are part of the comparison, not readiness.
 until = [{ selector = "/binarylist/binary[7]", equals = "" }]
-body = { kind = "xml", mask = ["/binarylist/binary/@mtime"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "repository-binary-download"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-alt-b-1-1.noarch.rpm" }
-expect = { status = 200 }
+expect = { status = 200, body_file = "data/buildinfo/fixtures/compat-alt-b-1-1.noarch.rpm" }
 body = { kind = "bytes" }
 
 [[steps]]
@@ -141,15 +141,14 @@ identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-alt-b.rpm", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
 name = "resolved-buildinfo"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-buildinfo/standard/x86_64/resolved/_buildinfo" }
-expect = { status = 200 }
-body = { kind = "xml", unordered = ["/buildinfo"] }
+expect = { status = 200, xml = [{ selector = "/buildinfo", present = true }, { selector = "/buildinfo/bdep[@name=\"compat-libc\"]", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -158,15 +157,15 @@ identity = "alice"
 # The submitted recipe endpoint reports subpack names; GET reports source
 # checksums and release data from the stored revision instead.
 request = { method = "POST", path = "/build/home:alice:compat-buildinfo/standard/x86_64/_repository/_buildinfo", body_file = "data/buildinfo/resolved.spec", headers = { "content-type" = "text/plain" } }
-expect = { status = 200 }
-body = { kind = "xml", unordered = ["/buildinfo"] }
+expect = { status = 200, xml = [{ selector = "/buildinfo", present = true }, { selector = "/buildinfo/bdep[@name=\"compat-libc\"]", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "unresolvable-buildinfo"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-buildinfo/standard/x86_64/unresolvable/_buildinfo" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/buildinfo/error", present = true }] }
 body = { kind = "xml" }
 
 [[teardown]]
@@ -174,7 +173,7 @@ kind = "http"
 name = "remove-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-buildinfo?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -182,5 +181,5 @@ kind = "http"
 name = "remove-base"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-base?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

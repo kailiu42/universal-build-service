@@ -2127,9 +2127,6 @@ impl Assignment {
     }
 }
 
-#[cfg(all(test, feature = "mbt"))]
-mod replay;
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,17 @@
+name: Sync pinned QA schemas
+description: Load the OBS API schemas used to validate UBS contracts without running OBS.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        qa="$GITHUB_WORKSPACE/crates/ubs-qa"
+        pin=$(<"$qa/upstream/UPSTREAM_REF")
+        source=$(mktemp -d)
+        trap 'rm -rf -- "$source"' EXIT
+        git -C "$source" init --quiet
+        git -C "$source" fetch --quiet --depth=1 -- \
+          https://github.com/openSUSE/open-build-service.git "$pin"
+        bash "$qa/scripts/sync-upstream-api.sh" "$source"

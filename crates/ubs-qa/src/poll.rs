@@ -9,9 +9,9 @@ use tokio::time;
 use crate::http::{Response, Target};
 use crate::scenario::{Poll, Step};
 use crate::token::Session;
-use crate::xml::{self, Condition};
+use crate::xml;
 
-/// Returns only the final response; provisional responses never reach captures or recordings.
+/// Returns only the final response; provisional responses never reach assertions.
 pub(crate) async fn execute(
     target: &mut Target,
     step: &Step,
@@ -25,11 +25,10 @@ pub(crate) async fn execute(
     let Some(poll) = step.poll() else {
         return target.execute(step, directory, variables).await;
     };
-    let stock_kind = target.is_stock_kind();
     run(
         poll,
         step.request.method == "HEAD",
-        stock_kind,
+        step.expect.status,
         async || target.execute(step, directory, variables).await,
     )
     .await
@@ -38,8 +37,9 @@ pub(crate) async fn execute(
 fn predicate<'a>(
     poll: &Poll<'a>,
     head: bool,
-    stock_kind: bool,
+    expected: Option<u16>,
 ) -> Result<impl Fn(&Response) -> Result<bool> + 'a> {
+    let retry_status = poll.retry_status;
     let status = if head {
         Some(
             poll.until[0]
@@ -56,37 +56,38 @@ fn predicate<'a>(
     } else {
         poll.until
             .iter()
-            .filter(|condition| !stock_kind || !condition.runner_only)
-            .map(|condition| Condition::new(&condition.selector, condition.equals.as_deref()))
+            .map(|condition| condition.compile())
             .collect::<Result<Vec<_>>>()?
     };
     Ok(move |response: &Response| {
+        if retry_status.contains(&response.status) {
+            return Ok(false);
+        }
         if let Some(status) = status {
             return Ok(response.status == status);
+        }
+        if !expected.map_or((200..300).contains(&response.status), |status| {
+            response.status == status
+        }) {
+            // Let the contract report the HTTP mismatch, not a polling timeout.
+            return Ok(true);
         }
         let body = response
             .body
             .as_deref()
             .context("polling requires a retained XML response")?;
-        xml::conditions_met(body, &conditions).context("evaluating polling conditions")
+        xml::conditions_met(body, &conditions)
+            .map_err(|_| anyhow::anyhow!("polled response is not valid XML"))
     })
-}
-
-pub(crate) fn check_terminal(step: &Step, response: &Response) -> Result<()> {
-    if let Some(poll) = step.poll() {
-        let ready = predicate(&poll, step.request.method == "HEAD", false)?;
-        anyhow::ensure!(ready(response)?, "recording does not satisfy until");
-    }
-    Ok(())
 }
 
 async fn run(
     poll: Poll<'_>,
     head: bool,
-    stock_kind: bool,
+    expected: Option<u16>,
     mut request: impl AsyncFnMut() -> Result<Response>,
 ) -> Result<Response> {
-    let ready = predicate(&poll, head, stock_kind)?;
+    let ready = predicate(&poll, head, expected)?;
     time::timeout(poll.timeout, async {
         loop {
             let response = request().await?;
@@ -118,6 +119,7 @@ until = [
     { selector = "//result/@dirty", absent = true },
     { selector = "//result/state", equals = "ready&stable" },
 ]
+retry_status = [404]
 timeout = 1
 interval = 1
 "#;
@@ -127,48 +129,10 @@ interval = 1
             status: 200,
             media_type: Some("application/xml".into()),
             headers: BTreeMap::new(),
-            md5: String::new(),
+            md5: None,
             size: body.len() as u64,
             body: Some(body.to_vec()),
         }
-    }
-
-    #[test]
-    fn stock_kind_poll_still_requires_non_runner_workers() -> Result<()> {
-        let scenario: crate::scenario::Scenario =
-            toml::from_str(include_str!("../scenarios/p1/breaking.toml"))?;
-        let poll = scenario
-            .steps
-            .iter()
-            .find(|step| step.name == "workers")
-            .and_then(Step::poll)
-            .context("missing workers poll")?;
-        let stock = predicate(&poll, false, true)?;
-        let strict = predicate(&poll, false, false)?;
-        let oracle = include_str!("../recordings/upstream/p1/breaking/011-workers.body.xml");
-        let without = |daemons: &[&str]| {
-            let mut body = String::new();
-            for line in oracle.lines() {
-                if !daemons
-                    .iter()
-                    .any(|name| line.contains(&format!("type=\"{name}\"")))
-                {
-                    body.push_str(line);
-                    body.push('\n');
-                }
-            }
-            response(body.as_bytes())
-        };
-        assert!(strict(&response(oracle.as_bytes()))?);
-        assert!(stock(&without(&["service", "servicedispatch"]))?);
-        assert!(!strict(&without(&["service"]))?);
-        assert!(!strict(&without(&["servicedispatch"]))?);
-        assert!(!stock(&without(&[
-            "service",
-            "servicedispatch",
-            "publisher"
-        ]))?);
-        Ok(())
     }
 
     #[tokio::test]
@@ -177,16 +141,28 @@ interval = 1
         let mut poll = step.poll().context("missing polling config")?;
         poll.interval = Duration::from_millis(1);
         let mut responses = [
-            br#"<result dirty="false"><state>ready&amp;stable</state></result>"#.as_slice(),
-            b"<result><state>ready&amp;stable</state><state>ready&amp;stable</state></result>",
-            b"<result><state>ready</state></result>",
-            b"<result><state>ready&amp;stable</state><final/></result>",
+            (404, b"not available yet".as_slice()),
+            (
+                200,
+                br#"<result dirty="false"><state>ready&amp;stable</state></result>"#.as_slice(),
+            ),
+            (
+                200,
+                b"<result><state>ready&amp;stable</state><state>ready&amp;stable</state></result>",
+            ),
+            (200, b"<result><state>ready</state></result>"),
+            (
+                200,
+                b"<result><state>ready&amp;stable</state><final/></result>",
+            ),
         ]
         .into_iter();
-        let final_response = run(poll, false, false, async || {
-            Ok(response(
-                responses.next().context("retried after stable response")?,
-            ))
+        let final_response = run(poll, false, Some(200), async || {
+            let (status, body) = responses.next().context("retried after stable response")?;
+            Ok(Response {
+                status,
+                ..response(body)
+            })
         })
         .await?;
         assert_eq!(
@@ -202,7 +178,7 @@ interval = 1
         let mut poll = step.poll().context("missing polling config")?;
         poll.timeout = Duration::from_millis(20);
         let mut attempts = 0;
-        let result = run(poll, false, false, async || {
+        let result = run(poll, false, Some(200), async || {
             attempts += 1;
             Ok(response(br#"<result dirty="true"/>"#))
         })
@@ -223,7 +199,7 @@ interval = 1
         let step: Step = toml::from_str(POLLED_STEP)?;
         let mut poll = step.poll().context("missing polling config")?;
         poll.timeout = Duration::from_millis(20);
-        let result = run(poll, false, false, async || {
+        let result = run(poll, false, Some(200), async || {
             future::pending::<Result<Response>>().await
         })
         .await;

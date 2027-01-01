@@ -112,7 +112,6 @@ async fn source_errors_match_obs_status_receipts() {
         .await
         .assert_ok();
 
-    // Expectations from crates/ubs-qa/recordings/upstream/p1/errors/.
     for (path, token, status, code, summary) in [
         (
             "/source/home:alice:compat-errors",

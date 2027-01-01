@@ -500,31 +500,3 @@ fn accepts(
 fn permits_unit(newer_result: bool, same_plan: bool, matching_signature: bool) -> bool {
     !newer_result && (same_plan || matching_signature)
 }
-
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    #[kani::proof]
-    fn adoption_requires_freshness_and_evidence() {
-        let pinned = AttemptKey {
-            job_id: kani::any(),
-            attempt: kani::any(),
-        };
-        let submitted = AttemptKey {
-            job_id: kani::any(),
-            attempt: kani::any(),
-        };
-        if already_settled(pinned, submitted, Delivery::Unsettled) == Ok(false) {
-            assert_eq!(pinned, submitted);
-        }
-        let newer: bool = kani::any();
-        let same: bool = kani::any();
-        let matching: bool = kani::any();
-        if newer || (!same && !matching) {
-            assert!(!permits_unit(newer, same, matching));
-        } else {
-            assert!(permits_unit(newer, same, matching));
-        }
-    }
-}

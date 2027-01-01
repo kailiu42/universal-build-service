@@ -2,9 +2,6 @@
 
 use std::{collections::HashSet, hash::Hash};
 
-#[cfg(kani)]
-mod verification;
-
 /// Tests for whitespace in an unflagged Perl byte string.
 pub fn is_space(byte: u8) -> bool {
     byte.is_ascii_whitespace() || byte == b'\x0b'

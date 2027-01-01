@@ -135,7 +135,7 @@ kind = "http"
 name = "delete-child"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-service-inheritance?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -143,5 +143,5 @@ kind = "http"
 name = "delete-base"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-service-base?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

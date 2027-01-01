@@ -348,16 +348,6 @@ fn missing_packages<'a>(listing: &str, packages: &[Package<'a>]) -> Result<Vec<&
         .collect())
 }
 
-/// Returns the exact Debian input paths populated by the seed step for oracle replay.
-pub(super) fn seed_paths(run: &Run) -> Result<Vec<PathBuf>> {
-    let lock = fs::read_to_string(run.root.join(FIXTURE).join("lock.tsv"))?;
-    let cache = run.cache.join(CACHE);
-    Ok(parse_lock(&lock)?
-        .iter()
-        .map(|package| cache.join(package.filename))
-        .collect())
-}
-
 struct Seed<'a> {
     cache: PathBuf,
     packages: Vec<Package<'a>>,

@@ -31,10 +31,8 @@ kind = "http"
 name = "negotiate-missing"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1", body_file = "data/commitfilelist/filelist.xml", headers = { "Content-Type" = "application/xml" } }
-expect = { status = 200, schema = "compat/commitfilelist-missing.rng" }
-# A prior run may have left the blob in the content store. Only the
-# schema-constrained new/missing marker varies; the requested MD5 stays strict.
-body = { kind = "xml", mask = ["/directory/entry/@hash"] }
+expect = { status = 200, xml = [{ selector = "/directory/@error", equals = "missing" }, { selector = "/directory/entry/@md5", equals = "079e4177b484bec4e47e4d0f352f03f3" }, { selector = "/directory/entry/@hash", present = true }, { selector = "/directory/entry/@name", equals = "payload.txt" }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -49,7 +47,7 @@ kind = "http"
 name = "negotiate-hash"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1", body_file = "data/commitfilelist/filelist.xml", headers = { "Content-Type" = "application/xml" } }
-expect = { status = 200, schema = "compat/commitfilelist-missing.rng" }
+expect = { status = 200, xml = [{ selector = "/directory/@error", equals = "missing" }, { selector = "/directory/entry/@md5", equals = "079e4177b484bec4e47e4d0f352f03f3" }, { selector = "/directory/entry/@hash", equals = "missing" }, { selector = "/directory/entry/@name", equals = "payload.txt" }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -57,15 +55,15 @@ kind = "http"
 name = "commit-complete-filelist"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1&comment=validated%20commit", body_file = "data/commitfilelist/verified-filelist.xml", headers = { "Content-Type" = "application/xml" } }
-expect = { status = 200 }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, xml = [{ selector = "/directory/@rev", equals = "1" }, { selector = "/directory/entry/@name", equals = "payload.txt" }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "download-committed-blob"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commitfilelist/demo/payload.txt?rev=latest" }
-expect = { status = 200 }
+expect = { status = 200, body_file = "data/commitfilelist/payload.txt" }
 body = { kind = "bytes" }
 
 [[teardown]]
@@ -73,5 +71,5 @@ kind = "http"
 name = "delete-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-commitfilelist?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

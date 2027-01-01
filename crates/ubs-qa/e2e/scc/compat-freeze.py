@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run pinned osc and the lab ubsc against genuine, frozen OBS responses."""
+"""Run the lab ubsc against recorded UBS HTTP responses."""
 
 import argparse
 import hashlib
@@ -7,14 +7,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 
-OSC_REVISION = "5471c710af05139f9e39b2fad3b43e425629e69f"
 MODES = ("unconfigured", "legacy", "observe")
 SURFACES = ("reason", "result", "buildinfo", "history", "jobs", "rebuild")
 
@@ -45,7 +43,7 @@ def command_args(surface, target):
     return ["api", f"{path}/{package}/_{surface}"]
 
 
-def run(client, python, checkout, reply, argv, surface):
+def run(client, reply, argv, surface):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -56,12 +54,11 @@ def run(client, python, checkout, reply, argv, surface):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             requests.append({"method": self.command, "path": self.path, "body": body.decode()})
             expected = reply["request"]
-            allow_debug = surface == "buildinfo" and python
             if (
                 len(requests) != 1
                 or self.command != expected["method"]
                 or body
-                or target_key(self.path, allow_debug) != target_key(expected["path"], surface == "buildinfo")
+                or target_key(self.path) != target_key(expected["path"], surface == "buildinfo")
             ):
                 self.send_error(400, "unexpected frozen request")
                 return
@@ -78,10 +75,9 @@ def run(client, python, checkout, reply, argv, surface):
         api = f"http://127.0.0.1:{server.server_port}"
         root = Path(tmp)
         config = root / "oscrc"
-        host = "user=alice\npass=golden-placeholder\n" if python else "oidc_token_store=file\n"
         config.write_text(
             f"[general]\napiurl={api}\ncheck_for_request_on_action=0\nhttp_retries=1\n"
-            f"[{api}]\nallow_http=1\n{host}"
+            f"[{api}]\nallow_http=1\noidc_token_store=file\n"
         )
         config.chmod(0o600)
         env = {
@@ -92,9 +88,6 @@ def run(client, python, checkout, reply, argv, surface):
             "OSC_CONFIG": str(config),
             "XDG_CACHE_HOME": str(root / "cache"),
             "XDG_STATE_HOME": str(root / "state"),
-            "PYTHONPATH": str(checkout),
-            "PYTHONNOUSERSITE": "1",
-            "PYTHONDONTWRITEBYTECODE": "1",
         }
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
@@ -115,49 +108,28 @@ def run(client, python, checkout, reply, argv, surface):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
-    parser.add_argument("osc_checkout", type=Path)
     parser.add_argument("ubsc", type=Path)
     args = parser.parse_args()
-    checkout = args.osc_checkout.resolve(strict=True)
     ubsc_path = args.ubsc.resolve(strict=True)
-    head = subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip()
-    dirty = subprocess.check_output(["git", "-C", checkout, "status", "--porcelain"])
-    if head != OSC_REVISION or dirty:
-        raise SystemExit(f"expected a clean pinned osc checkout at {OSC_REVISION}")
-    osc = [sys.executable, "-c", "import sys; sys.argv[0]='osc'; import osc.babysitter; osc.babysitter.main()"]
     ubsc = [str(ubsc_path)]
-    version_env = {**os.environ, "PYTHONPATH": str(checkout), "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     compat = args.archive / "compat"
     target = json.loads((compat / "target.json").read_text())
     revision = json.loads((args.archive / "manifest.json").read_text())["revision"]
-    clients = {
-        "osc": {
-            "version": subprocess.check_output(
-                [sys.executable, "-c", "from osc.core import get_osc_version; print(get_osc_version())"],
-                cwd=checkout, env=version_env, text=True,
-            ).strip(),
-            "executable_sha256": digest(sys.executable),
-            "revision": head,
-        },
-        "ubsc": {
-            "version": subprocess.check_output([*ubsc, "--version"], text=True).strip(),
-            "executable_sha256": digest(ubsc_path),
-            "revision": revision,
-        },
+    client = {
+        "version": subprocess.check_output([*ubsc, "--version"], text=True).strip(),
+        "executable_sha256": digest(ubsc_path),
+        "revision": revision,
     }
     for mode in MODES:
         directory = compat / mode
-        obs = json.loads((directory / "obs.json").read_text())
+        observations = json.loads((directory / "ubs.json").read_text())
         commands = {}
         for surface in SURFACES:
-            reply = obs[surface]
+            reply = observations[surface]
             argv = command_args(surface, target)
-            commands[surface] = {
-                "osc": run(osc, True, checkout, reply, argv, surface),
-                "ubsc": run(ubsc, False, checkout, reply, argv, surface),
-            }
+            commands[surface] = run(ubsc, reply, argv, surface)
         with (directory / "frozen.json").open("x") as output:
-            json.dump({**clients, "commands": commands}, output, indent=2)
+            json.dump({"ubsc": client, "commands": commands}, output, indent=2)
             output.write("\n")
 
 

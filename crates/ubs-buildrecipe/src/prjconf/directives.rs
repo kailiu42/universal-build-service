@@ -315,7 +315,7 @@ pub(super) enum ListField {
 }
 
 impl ListField {
-    #[cfg(any(test, kani))]
+    #[cfg(test)]
     pub(super) const ALL: [Self; 18] = [
         Self::Preinstall,
         Self::Vminstall,
@@ -363,7 +363,7 @@ impl ListField {
     }
 
     /// The lowercased keyword, including its colon.
-    #[cfg(any(test, kani))]
+    #[cfg(test)]
     pub(super) fn keyword(self) -> &'static [u8] {
         match self {
             Self::Preinstall => b"preinstall:",

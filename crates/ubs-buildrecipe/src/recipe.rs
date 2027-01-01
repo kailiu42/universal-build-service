@@ -5,8 +5,6 @@ pub mod arch;
 pub mod deb;
 mod ifs;
 mod text;
-#[cfg(kani)]
-mod verification;
 
 use std::{collections::BTreeMap, fmt};
 

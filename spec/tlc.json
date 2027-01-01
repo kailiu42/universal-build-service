@@ -1,4 +1,0 @@
-{
-  "workers": 4,
-  "maxHeap": "-Xmx8G"
-}

@@ -323,27 +323,3 @@ pub(crate) fn fuzz(mut data: &[u8]) {
         .as_mut()
         .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
 }
-
-#[cfg(kani)]
-#[kani::proof]
-fn only_hash_sessions_can_enter_stream_modes() {
-    let is_hash: bool = kani::any();
-    let choice: u8 = kani::any();
-    kani::assume(choice < 3);
-    let requested = match choice {
-        0 => Mode::Requests,
-        1 => Mode::Get,
-        _ => Mode::Exists,
-    };
-    let protocol = if is_hash {
-        Protocol::Hash
-    } else {
-        Protocol::Pr
-    };
-    let mode = select_stream(protocol, requested);
-    if is_hash && choice != 0 {
-        assert!(mode == Some(requested));
-    } else {
-        assert!(mode.is_none());
-    }
-}

@@ -52,8 +52,9 @@ kind = "http"
 name = "settle-initial-run"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev=2" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, schema = "directory.xsd" }
+retry_status = [404]
+body = { kind = "xml" }
 capture = { token-initial-mark = "/directory/serviceinfo/@xsrcmd5" }
 until = [
     { selector = "/directory/@rev", equals = "2" },
@@ -67,8 +68,8 @@ kind = "http"
 name = "token-initial-by-mark"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev={{token-initial-mark}}" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -129,8 +130,9 @@ kind = "http"
 name = "generic-run-produced-new-revision"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev=3" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, schema = "directory.xsd" }
+retry_status = [404]
+body = { kind = "xml" }
 capture = { token-generic-mark = "/directory/serviceinfo/@xsrcmd5" }
 until = [
     { selector = "/directory/@rev", equals = "3" },
@@ -144,8 +146,8 @@ kind = "http"
 name = "token-generic-by-mark"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev={{token-generic-mark}}" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -161,8 +163,9 @@ kind = "http"
 name = "dedicated-run-produced-new-revision"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev=4" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, schema = "directory.xsd" }
+retry_status = [404]
+body = { kind = "xml" }
 capture = { token-dedicated-mark = "/directory/serviceinfo/@xsrcmd5" }
 until = [
     { selector = "/directory/@rev", equals = "4" },
@@ -176,8 +179,8 @@ kind = "http"
 name = "token-dedicated-by-mark"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev={{token-dedicated-mark}}" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -185,7 +188,7 @@ name = "token-service-history"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-service/observed/_history" }
 expect = { status = 200, schema = "revisionlist.rng" }
-body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -225,4 +228,5 @@ kind = "http"
 name = "remove-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-token-service?force=1" }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

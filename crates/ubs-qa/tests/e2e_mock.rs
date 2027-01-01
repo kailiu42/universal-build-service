@@ -54,7 +54,6 @@ struct Server {
     bff_port: u16,
     mode: Mode,
     build_polls: Arc<AtomicUsize>,
-    smoke_requests: Arc<AtomicUsize>,
     readonly_log_requests: Arc<AtomicUsize>,
     downloads: Arc<AtomicUsize>,
     corrupt_download: Arc<AtomicBool>,
@@ -103,18 +102,6 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
     let bearer = authorization
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if path == "/about" {
-        if authorization.is_none() {
-            server.smoke_requests.fetch_add(1, Ordering::SeqCst);
-        } else if bearer != Some(TOKEN) {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-        return (
-            [(header::CONTENT_TYPE, "application/xml")],
-            include_str!("../recordings/upstream/smoke/about/001-about.body.xml"),
-        )
-            .into_response();
-    }
     if path.starts_with("/ubs-e2e:/hello/standard/repodata/") {
         assert!(authorization.is_none());
         return "published metadata".into_response();
@@ -146,7 +133,9 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
     if path.ends_with("/base.cpio") && matches!(server.mode, Mode::FailUpload) {
         return (StatusCode::INTERNAL_SERVER_ERROR, "upload failed").into_response();
     }
-    let body = if request.method() == Method::GET && path == "/source" {
+    let body = if request.method() == Method::GET && path == "/about" {
+        "<about/>".to_owned()
+    } else if request.method() == Method::GET && path == "/source" {
         r#"<directory><entry name="ubs-e2e:hello"/></directory>"#.to_owned()
     } else if request.method() == Method::GET && path == "/source/ubs-e2e:hello" {
         r#"<directory><entry name="ubs-e2e-hello"/></directory>"#.to_owned()
@@ -495,7 +484,6 @@ async fn server(mode: Mode) -> Result<Server> {
         bff_port: address.port(),
         mode,
         build_polls: Arc::new(AtomicUsize::new(0)),
-        smoke_requests: Arc::new(AtomicUsize::new(0)),
         readonly_log_requests: Arc::new(AtomicUsize::new(0)),
         downloads: Arc::new(AtomicUsize::new(0)),
         corrupt_download: Arc::new(AtomicBool::new(false)),
@@ -553,7 +541,6 @@ struct Fixture {
     bin: PathBuf,
     cache: PathBuf,
     secret: PathBuf,
-    pending: PathBuf,
 }
 
 impl Fixture {
@@ -659,9 +646,7 @@ esac
         )?;
         executable(&bin.join("cpio"), "#!/bin/sh\nprintf cpio\n")?;
         let secret = temp.path().join("secret");
-        let pending = temp.path().join("pending.toml");
         fs::write(&secret, SECRET)?;
-        fs::write(&pending, "")?;
         Ok(Self {
             report: temp.path().join("report"),
             _temp: temp,
@@ -669,7 +654,6 @@ esac
             bin,
             cache,
             secret,
-            pending,
         })
     }
 
@@ -775,8 +759,6 @@ esac
             .arg(&self.secret)
             .arg("--ca")
             .arg(ca)
-            .arg("--pending")
-            .arg(&self.pending)
             .args(["--engine", "docker", "--osc"])
             .arg(self.bin.join("osc"))
             .arg("--cache")
@@ -931,14 +913,9 @@ async fn all_steps_pass_and_artifacts_are_redacted() -> Result<()> {
     assert_eq!(status(&report, "source.readonly"), "pass");
     assert_eq!(status(&report, "build.readonly"), "pass");
     assert_eq!(status(&report, "build.log"), "pass");
-    assert_eq!(status(&report, "compat.smoke-replay"), "pass");
     assert_eq!(
         fs::read_to_string(fixture.report.join("hello.project.worker-policy.tsv"))?,
         "ubs-e2e:hello\tkvm\tqa-kvm\n"
-    );
-    assert!(
-        server.smoke_requests.load(Ordering::SeqCst) > 0,
-        "smoke replay did not request /about"
     );
     assert!(
         server.build_polls.load(Ordering::SeqCst) >= 4,
@@ -965,32 +942,18 @@ async fn wrong_effective_worker_pool_fails_before_checkout() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn expected_upload_failure_skips_dependents() -> Result<()> {
+async fn upload_failure_skips_only_dependents() -> Result<()> {
     let server = server(Mode::FailUpload).await?;
     let fixture = Fixture::new()?;
-    fs::write(&fixture.pending, "\"base.upload\" = \"UBS-124\"\n")?;
     let output = fixture.run(&server, false)?;
-    assert_exit(&output, 0);
+    assert_exit(&output, 1);
     let report = fixture.report()?;
-    assert_eq!(status(&report, "base.upload"), "xfail");
+    assert_eq!(status(&report, "base.upload"), "fail");
     assert_eq!(status(&report, "base.ready"), "skipped");
     assert_eq!(status(&report, "build.wait"), "skipped");
     assert_eq!(status(&report, "build.readonly"), "skipped");
     assert_eq!(status(&report, "source.readonly"), "pass");
-    assert_eq!(status(&report, "compat.smoke-replay"), "pass");
     assert_redacted(&fixture.report)?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unexpected_success_warns_without_failing() -> Result<()> {
-    let server = server(Mode::Success).await?;
-    let fixture = Fixture::new()?;
-    fs::write(&fixture.pending, "\"base.upload\" = \"UBS-124\"\n")?;
-    let output = fixture.run(&server, false)?;
-    assert_exit(&output, 0);
-    assert_eq!(status(&fixture.report()?, "base.upload"), "xpass");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("::warning::"));
     Ok(())
 }
 

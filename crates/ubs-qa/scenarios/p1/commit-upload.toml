@@ -39,15 +39,15 @@ kind = "http"
 name = "list-uploaded-files"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-commit-upload/demo?rev=upload" }
-expect = { status = 200 }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, xml = [{ selector = "/directory/entry[@name=\"payload.txt\"]", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "list-empty-head"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-upload/demo?rev=latest" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/directory", present = true }, { selector = "/directory/entry", absent = true }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -55,16 +55,16 @@ kind = "http"
 name = "commit-upload"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:compat-commit-upload/demo?cmd=commit&comment=publish%20upload" }
-expect = { status = 200 }
-body = { kind = "xml", mask = ["/revision/time"] }
+expect = { status = 200, xml = [{ selector = "/revision/@rev", equals = "1" }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "list-committed-files"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-upload/demo?rev=latest" }
-expect = { status = 200 }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, xml = [{ selector = "/directory/entry[@name=\"payload.txt\"]", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -88,14 +88,14 @@ name = "list-after-discard"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-commit-upload/demo?rev=upload" }
 expect = { status = 200 }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "download-after-discard"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-upload/demo/payload.txt?rev=latest" }
-expect = { status = 200 }
+expect = { status = 200, body_file = "data/commit-upload/published.txt" }
 body = { kind = "bytes" }
 
 [[teardown]]
@@ -103,5 +103,5 @@ kind = "http"
 name = "delete-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-commit-upload?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

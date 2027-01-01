@@ -82,16 +82,16 @@ name = "wrong-type-dedicated-route"
 identity = "anonymous"
 request = { method = "POST", path = "/trigger/runservice" }
 token = { action = "trigger" }
-expect = { status = 200 }
+expect = { status = 403, error_code = "invalid_token" }
 body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
-name = "different-project-parameter-ignored"
+name = "different-project-parameter-rejected"
 identity = "anonymous"
 request = { method = "POST", path = "/trigger/rebuild?project=home:alice:q0-token-not-a-project&package=missing" }
 token = { action = "trigger" }
-expect = { status = 200 }
+expect = { status = 403, error_code = "invalid_token" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -154,7 +154,7 @@ name = "revoked-token-rejected"
 identity = "anonymous"
 request = { method = "POST", path = "/trigger" }
 token = { action = "trigger" }
-expect = { status = 404, error_code = "not_found" }
+expect = { status = 403, error_code = "invalid_token" }
 body = { kind = "xml" }
 
 [[teardown]]
@@ -170,4 +170,5 @@ kind = "http"
 name = "remove-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-token-rebuild?force=1" }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

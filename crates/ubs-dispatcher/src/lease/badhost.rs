@@ -14,7 +14,7 @@ pub const fn badhost_excluded(until: i64, now: i64) -> bool {
 
 // Executable reference for PostgreSQL's effective-window rule. The stored
 // deadline of an unversioned entry was accepted_at + 24h, not +15m.
-#[cfg(any(test, kani))]
+#[cfg(test)]
 pub(super) fn effective_badhost_excluded(
     deadline: Option<i64>,
     recorded_generation: Option<i64>,

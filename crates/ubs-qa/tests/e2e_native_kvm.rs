@@ -40,14 +40,8 @@ macro_rules! fixture {
     };
 }
 
-macro_rules! p1_buildinfo {
-    ($name:literal) => {
-        include_str!(concat!("../recordings/upstream/p1/buildinfo/", $name))
-    };
-}
-
 #[test]
-fn public_xml_matches_pinned_p1_buildinfo() -> Result<()> {
+fn public_xml_preserves_vminstall_dependency_contract() -> Result<()> {
     let expected = Dependency {
         origin: ("home:alice:compat-base", "standard"),
         epoch: None,
@@ -56,14 +50,8 @@ fn public_xml_matches_pinned_p1_buildinfo() -> Result<()> {
         arch: "noarch",
     };
     for (file, xml) in [
-        (
-            "resolved GET",
-            p1_buildinfo!("004-resolved-buildinfo.body.xml"),
-        ),
-        (
-            "submitted POST",
-            p1_buildinfo!("005-submitted-buildinfo.body.xml"),
-        ),
+        ("resolved GET", fixture!("p1-resolved-buildinfo.xml")),
+        ("submitted POST", fixture!("p1-submitted-buildinfo.xml")),
     ] {
         let document = Document::parse(xml).with_context(|| format!("P1 {file}"))?;
         let vm = resolved_vm_dep(document.root_element(), "compat-libc", "x86_64", true)
@@ -71,7 +59,7 @@ fn public_xml_matches_pinned_p1_buildinfo() -> Result<()> {
         assert_eq!(vm, expected, "P1 {file}: VMinstall dependency identity");
     }
 
-    let document = Document::parse(p1_buildinfo!("006-unresolvable-buildinfo.body.xml"))?;
+    let document = Document::parse(fixture!("p1-unresolvable-buildinfo.xml"))?;
     missing_dep(document.root_element(), "compat-absent", "x86_64").context("P1 unresolved GET")
 }
 

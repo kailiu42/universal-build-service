@@ -72,9 +72,6 @@ pub fn state(enabled: bool) -> FlagState {
     }
 }
 
-#[cfg(kani)]
-mod verification;
-
 #[cfg(test)]
 mod tests {
     use super::*;

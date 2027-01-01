@@ -12,6 +12,7 @@ fn fixture() -> (Workspace, Plan) {
         ("ubs-admin", &[("config", "normal")][..]),
         ("ubs-api", &[]),
         ("ubs-proto", &[]),
+        ("ubs-qa", &[]),
         ("config", &[("model", "normal"), ("unrelated", "dev")]),
         ("recipe", &[("model", "normal"), ("helper", "dev")]),
         ("helper", &[("config", "normal")]),
@@ -32,8 +33,6 @@ fn fixture() -> (Workspace, Plan) {
                         target: None,
                     })
                     .collect(),
-                kani_roots: Vec::new(),
-                property_roots: Vec::new(),
                 license: None,
                 publish_disabled: true,
                 lints: Default::default(),
@@ -43,7 +42,6 @@ fn fixture() -> (Workspace, Plan) {
         );
     }
     let mut plan = Plan::default();
-    plan.kani.pr.push("recipe".into());
     plan.fuzz.push(FuzzTarget {
         package: "recipe".into(),
         dir: "crates/recipe/fuzz".into(),
@@ -59,9 +57,10 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("README.md", ""),
         ("crates/unrelated/lib.rs", ""),
         ("crates/ubs-api/src/lib.rs", ""),
-        ("crates/model/src/lib.rs", "helm kani fuzz"),
-        ("crates/helper/src/lib.rs", "kani"),
-        ("crates/recipe/fuzz/Cargo.toml", "kani fuzz"),
+        ("crates/ubs-qa/src/main.rs", ""),
+        ("crates/model/src/lib.rs", "helm fuzz"),
+        ("crates/helper/src/lib.rs", ""),
+        ("crates/recipe/fuzz/Cargo.toml", "fuzz"),
         ("crates/ubs-proto/x.proto", "proto"),
         ("crates/unrelated/Cargo.toml", ""),
         ("build/component.rs", ""),
@@ -74,19 +73,17 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("deploy/staging/postgresql.yaml", "helm"),
         ("deploy/staging/valkey.yaml", "helm"),
         ("webui/security-headers.json", ""),
-        ("architecture.toml", "kani fuzz"),
-        (".github/actions/setup-kani/action.yml", "kani"),
-        (".github/workflows/ci.yml", "helm proto kani fuzz"),
+        ("architecture.toml", "fuzz"),
+        (".github/workflows/ci.yml", "helm proto fuzz"),
         (".github/workflows/images.yml", ""),
-        ("Cargo.lock", "helm proto kani fuzz"),
-        ("crates/model-old/src/lib.rs", "helm proto kani fuzz"),
-        ("xtask/src/main.rs", "helm proto kani fuzz"),
+        ("Cargo.lock", "helm proto fuzz"),
+        ("crates/model-old/src/lib.rs", "helm proto fuzz"),
+        ("xtask/src/main.rs", "helm proto fuzz"),
     ] {
         let result = select(&workspace, &plan, path)?;
         let selected = [
             ("helm", result.helm),
             ("proto", result.proto),
-            ("kani", result.kani),
             ("fuzz", result.fuzz),
         ]
         .into_iter()
@@ -124,6 +121,14 @@ fn rust_tests_skip_only_known_frontend_and_documentation_paths() -> Result<()> {
             None,
         ),
         ("webui/src/app.ts\0docs/overview.md\0", None),
+        (
+            "crates/ubs-qa/src/main.rs\0",
+            Some("crates/ubs-qa/src/main.rs"),
+        ),
+        (
+            "crates/ubs-api/src/lib.rs\0",
+            Some("crates/ubs-api/src/lib.rs"),
+        ),
         (
             "docs/overview.md\0webui/src/app.ts\0Cargo.lock\0crates/ubs-api/src/lib.rs\0",
             Some("Cargo.lock"),

@@ -88,5 +88,5 @@ pub(crate) fn decide(wave: u32, limit: u32, members: &[Member]) -> Decision {
     }
 }
 
-#[cfg(any(test, kani))]
-mod verification;
+#[cfg(test)]
+mod tests;

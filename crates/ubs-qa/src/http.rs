@@ -12,10 +12,12 @@ use anyhow::{Context, Result, anyhow, ensure};
 use md5::{Digest, Md5};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client, RequestBuilder, Url, redirect, retry};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::checksum::lowercase_hex;
-use crate::rewrite::{self, Rewrites};
+use crate::rewrite;
+#[cfg(test)]
+use crate::rewrite::Rewrites;
 use crate::scenario::{self, Step};
 use crate::token::{self, Session, Wire};
 
@@ -81,10 +83,12 @@ enum Identity {
         password: Secret,
     },
     Bearer {
+        #[cfg(test)]
         login: Option<String>,
         token: Secret,
     },
     ClientCredentials {
+        #[cfg(test)]
         login: Option<String>,
         token_url: Url,
         client_id: String,
@@ -110,18 +114,15 @@ pub(crate) struct Target {
     base_url: Url,
     identities: BTreeMap<String, Identity>,
     client: Client,
-    stock_kind: bool,
 }
 
-/// Raw response metadata and, when under the recording limit, its payload.
-#[derive(Serialize)]
+/// Response metadata and, when below the retention limit, its payload.
 pub(crate) struct Response {
     pub(crate) status: u16,
     pub(crate) media_type: Option<String>,
     pub(crate) headers: BTreeMap<String, Vec<String>>,
-    pub(crate) md5: String,
+    pub(crate) md5: Option<String>,
     pub(crate) size: u64,
-    #[serde(skip)]
     pub(crate) body: Option<Vec<u8>>,
 }
 
@@ -192,24 +193,11 @@ impl Target {
             base_url,
             identities,
             client,
-            stock_kind: false,
         })
     }
 
-    pub(crate) fn enable_stock_kind(&mut self) -> Result<()> {
-        ensure!(
-            is_loopback(&self.base_url),
-            "ubs-stock-kind replay requires a loopback port forward"
-        );
-        self.stock_kind = true;
-        Ok(())
-    }
-
-    pub(crate) fn is_stock_kind(&self) -> bool {
-        self.stock_kind
-    }
-
     /// Returns the public base URL and known logins keyed by scenario identity.
+    #[cfg(test)]
     pub(crate) fn rewrites(&self) -> Rewrites {
         Rewrites {
             base_url: Some(self.base_literal().to_owned()),
@@ -261,7 +249,7 @@ impl Target {
             .await
             .with_context(|| format!("authenticating identity {:?}", step.identity))?;
         let response = send(request).await?;
-        read_response(response, &step.headers).await
+        read_response(response, &step.headers, step.expect.body_md5.is_some()).await
     }
 
     /// Sends token operations through the bounded, assertion-only response path.
@@ -271,7 +259,7 @@ impl Target {
         operation: &token::Step,
         session: &mut Session<'_>,
     ) -> Result<Response> {
-        session.check_disposable_target(is_loopback(&self.base_url))?;
+        session.check_disposable_target()?;
         let url = self.request_url(&step.request.path)?;
         if matches!(operation, token::Step::Cleanup) {
             return self.cleanup_tokens(step, session, url).await;
@@ -399,7 +387,11 @@ impl Identity {
                         anyhow::bail!("Bearer auth requires exactly one of token_env or token_file")
                     }
                 };
-                Ok(Self::Bearer { login, token })
+                Ok(Self::Bearer {
+                    #[cfg(test)]
+                    login,
+                    token,
+                })
             }
             IdentityConfig::ClientCredentials {
                 login,
@@ -414,6 +406,7 @@ impl Identity {
                 require_secure_transport(&token_url).context("invalid token_url")?;
                 ensure!(!client_id.is_empty(), "client_id is empty");
                 Ok(Self::ClientCredentials {
+                    #[cfg(test)]
                     login,
                     token_url,
                     client_id,
@@ -424,6 +417,7 @@ impl Identity {
         }
     }
 
+    #[cfg(test)]
     fn login(&self) -> Option<&str> {
         match self {
             Self::Anonymous => None,
@@ -603,7 +597,11 @@ async fn read_chunk(response: &mut reqwest::Response) -> Result<Option<impl AsRe
         .context("reading HTTP response body")
 }
 
-async fn read_response(mut response: reqwest::Response, selected: &[String]) -> Result<Response> {
+async fn read_response(
+    mut response: reqwest::Response,
+    selected: &[String],
+    checksum: bool,
+) -> Result<Response> {
     let status = response.status().as_u16();
     let media_type = response
         .headers()
@@ -618,19 +616,21 @@ async fn read_response(mut response: reqwest::Response, selected: &[String]) -> 
         .transpose()?;
     let headers = selected_headers(response.headers(), selected)?;
     let mut body = BoundedBody::new(RESPONSE_LIMIT, response.content_length());
-    let mut digest = Md5::new();
+    let mut digest = checksum.then(Md5::new);
     let mut size = 0;
     while let Some(chunk) = read_chunk(&mut response).await? {
         let chunk = chunk.as_ref();
         size += chunk.len() as u64;
-        digest.update(chunk);
+        if let Some(digest) = &mut digest {
+            digest.update(chunk);
+        }
         body.push(chunk);
     }
     Ok(Response {
         status,
         media_type,
         headers,
-        md5: lowercase_hex(&digest.finalize()),
+        md5: digest.map(|digest| lowercase_hex(&digest.finalize())),
         size,
         body: body.bytes,
     })
@@ -972,7 +972,7 @@ mod tests {
         )?;
         let mut target = Target::load(&config)?;
         let validator = crate::schema::Validator::load(Path::new(env!("CARGO_MANIFEST_DIR")))?;
-        let mut session = Session::new(Some("p2-source-token-test"), true, &validator);
+        let mut session = Session::new(Some("p2-source-token-test"), &validator);
         let step: Step = toml::from_str(
             r#"
             kind = "http"

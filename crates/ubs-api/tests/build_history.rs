@@ -396,7 +396,6 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
                 .assert_error(StatusCode::BAD_REQUEST, code);
         }
     }
-    // recordings/upstream/p1/errors-backend/006-build-history-unknown-repository.body.xml
     for (target, summary) in [
         (
             "/build/Core/missing/x86_64",

@@ -21,5 +21,3 @@ pub use token::{from_wire, matches};
 
 #[cfg(test)]
 mod state_machine;
-#[cfg(kani)]
-mod verification;

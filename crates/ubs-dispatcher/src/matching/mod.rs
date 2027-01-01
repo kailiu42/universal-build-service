@@ -4,8 +4,6 @@ mod policy;
 mod profile;
 #[cfg(test)]
 mod tests;
-#[cfg(kani)]
-mod verification;
 
 pub(crate) use policy::{
     JobLane, PackageRoute, RouteError, WorkerSnapshot, admit_yocto, quote_package, quote_yocto,

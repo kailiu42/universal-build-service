@@ -8,6 +8,8 @@ on:
     branches: [main]
     paths:
       - 'crates/ubs-qa/**'
+      - '.github/actions/sync-qa-schemas/**'
+      - '.github/workflows/compat.yml'
 
 permissions:
   contents: read
@@ -23,63 +25,10 @@ defaults:
 env:
   CARGO_INCREMENTAL: '0'
   UBS_REQUIRE_XMLLINT: '1'
-  COMPAT_ROOT: crates/ubs-qa
-  COMMITTED_RECORDINGS: crates/ubs-qa/recordings/upstream
-  FRESH_RECORDINGS: target/compat/recordings/upstream
-  ORACLE_DIR: target/compat-oracle
+  SQLX_OFFLINE: 'true'
 
 jobs:
-  oracle:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Install XML validator
-        run: bash .github/scripts/apt-install.sh --install-recommends libxml2-utils
-      - run: cargo build -p ubs-qa --locked
-      - name: Start the pinned upstream oracle
-        timeout-minutes: 40
-        run: |
-          mkdir -p "$ORACLE_DIR"
-          "$COMPAT_ROOT/oracle/up.sh" 2>&1 | tee "$ORACLE_DIR/startup.log"
-      - name: Record upstream smoke and P1 responses
-        run: |
-          target/debug/ubs-qa --report-dir target/compat/record-report \
-            record --target upstream --suite smoke --suite p1 --suite p2 --out "$FRESH_RECORDINGS" \
-            --oracle-images "$ORACLE_DIR/images.json"
-      - name: Upload new upstream recording
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: upstream-recordings-${{ github.run_attempt }}
-          path: ${{ env.FRESH_RECORDINGS }}
-          if-no-files-found: error
-      - name: Replay against upstream
-        run: |
-          target/debug/ubs-qa --report-dir target/compat/oracle-report \
-            replay --target upstream --suite smoke --suite p1 --suite p2 --recordings "$COMMITTED_RECORDINGS"
-      - name: Check concurrent project deletion
-        timeout-minutes: 3
-        run: bash "$COMPAT_ROOT/oracle/check-project-delete.sh"
-      - name: Stop oracle and collect logs
-        if: always()
-        timeout-minutes: 5
-        run: '"$COMPAT_ROOT/oracle/down.sh"'
-      - name: Upload reports and oracle logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: oracle-reports-and-logs-${{ github.run_attempt }}
-          path: |
-            target/compat/record-report/
-            target/compat/oracle-report/
-            target/compat-oracle/*.log
-            target/compat-oracle/images.json
-
-  ubs-replay:
+  ubs-contract:
     if: github.ref == 'refs/heads/main' && vars.UBS_COMPAT_UBS_URL != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -104,20 +53,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install XML validator
         run: bash .github/scripts/apt-install.sh --install-recommends libxml2-utils
-      - name: Build harness
-        run: cargo build -p ubs-qa --locked
-      - name: Replay against external UBS
+      - uses: ./.github/actions/sync-qa-schemas
+      - name: Check the external UBS contract
         env:
           UBS_COMPAT_UBS_TOKEN: ${{ secrets.UBS_COMPAT_UBS_TOKEN }}
           UBS_COMPAT_UBS_ALICE_TOKEN: ${{ secrets.UBS_COMPAT_UBS_ALICE_TOKEN }}
           UBS_COMPAT_UBS_BOB_TOKEN: ${{ secrets.UBS_COMPAT_UBS_BOB_TOKEN }}
-        run: |
-          target/debug/ubs-qa --report-dir target/compat/ubs-report \
-            replay --target ubs-kind --suite smoke --suite p1 --suite p2 --recordings "$COMMITTED_RECORDINGS"
+        run: cargo run --locked -p ubs-qa -- contract --suite smoke --suite p1 --suite p2
       - name: Upload UBS report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ubs-replay-report-${{ github.run_attempt }}
-          path: target/compat/ubs-report/
+          name: ubs-contract-report-${{ github.run_attempt }}
+          path: target/compat/report/
           retention-days: 14

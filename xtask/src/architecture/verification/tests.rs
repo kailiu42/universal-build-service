@@ -32,7 +32,6 @@ impl Fixture {
         ))?;
         self.architecture.crates.insert(name.to_owned(), rule);
         let dir = self.temp.path().join(name);
-        let lib = dir.join("src/lib.rs");
         let krate = CrateInfo {
             license: None,
             publish_disabled: true,
@@ -41,8 +40,6 @@ impl Fixture {
             lib_name: Some(name.replace('-', "_")),
             sources: BTreeMap::new(),
             dir,
-            kani_roots: vec![lib.clone()],
-            property_roots: vec![lib],
         };
         Ok(self
             .workspace
@@ -73,17 +70,8 @@ fn assert_violation(violations: &[String], expected: &str) {
 }
 
 #[test]
-fn policy_accepts_only_supported_levels_and_fields() -> Result<()> {
-    for (value, expected) in [("required", Level::Required), ("advisory", Level::Advisory)] {
-        let policy: Verification = toml::from_str(&format!("level = {value:?}"))?;
-        assert_eq!(policy.level, expected);
-        assert!(policy.modules.is_empty() && policy.fuzz_targets.is_empty());
-    }
-    for text in [
-        "level = 'optional'",
-        "level = 'required'\nfuzz_target = []",
-        "level = 'advisory'\nfuzz-runner = 'unknown'",
-    ] {
+fn policy_rejects_unknown_fields_and_runners() {
+    for text in ["fuzz_target = []", "fuzz-runner = 'unknown'"] {
         assert!(toml::from_str::<Verification>(text).is_err(), "{text}");
     }
     assert!(
@@ -92,66 +80,6 @@ fn policy_accepts_only_supported_levels_and_fields() -> Result<()> {
         )
         .is_err()
     );
-    Ok(())
-}
-
-#[test]
-fn required_module_checks_distinguish_invalid_missing_unreachable_and_unproved() -> Result<()> {
-    let mut fixture = Fixture::new()?;
-    fixture.add(
-        "parser",
-        r#"
-        [verification]
-        level = "required"
-        modules = ["src", "/src/parser", "src/*", "src/../parser", "src/parser.rs", "src//parser",
-                   "src/missing", "src/orphan", "src/only_test", "src/only_deep", "src/good"]
-    "#,
-    )?;
-    fixture.write(
-        "parser/src/lib.rs",
-        "mod only_deep; mod good; #[cfg(test)] mod only_test;",
-    )?;
-    fixture.write("parser/src/orphan.rs", "#[kani::proof] fn proof() {}")?;
-    fixture.write("parser/src/only_test.rs", "#[kani::proof] fn proof() {}")?;
-    fixture.write(
-        "parser/src/only_deep.rs",
-        "#[cfg(all(kani, ubs_kani_deep))] #[kani::proof] fn proof() {}",
-    )?;
-    fixture.write("parser/src/good/mod.rs", "#[cfg(kani)] mod verification;")?;
-    fixture.write(
-        "parser/src/good/verification.rs",
-        "#[cfg_attr(kani, kani::proof)] fn proof() {}",
-    )?;
-    let (_, violations) = fixture.check();
-    for bad in [
-        "src",
-        "/src/parser",
-        "src/*",
-        "src/../parser",
-        "src/parser.rs",
-        "src//parser",
-    ] {
-        assert_violation(
-            &violations,
-            &format!("invalid verification module path {bad:?}"),
-        );
-    }
-    for message in [
-        "src/missing does not exist",
-        "src/orphan is not reachable",
-        "src/only_test is not reachable",
-        "src/only_deep needs a PR-visible #[kani::proof]",
-        "needs at least one proptest property",
-    ] {
-        assert_violation(&violations, message);
-    }
-    assert!(
-        !violations
-            .iter()
-            .any(|message| message.contains("src/good")),
-        "{violations:#?}"
-    );
-    Ok(())
 }
 
 #[test]
@@ -161,7 +89,6 @@ fn fuzz_policy_checks_both_directions_and_regression_inputs() -> Result<()> {
         "parser",
         r#"
         [verification]
-        level = "advisory"
         fuzz-targets = ["absent", "missing_source", "no_regressions", "empty_regressions", "ready"]
     "#,
     )?;
@@ -214,7 +141,7 @@ fn fuzz_policy_checks_both_directions_and_regression_inputs() -> Result<()> {
 #[test]
 fn dedicated_fuzz_project_does_not_enter_the_shared_plan() -> Result<()> {
     let mut fixture = Fixture::new()?;
-    let policy = "[verification]\nlevel = 'advisory'\nfuzz-runner = 'dedicated'";
+    let policy = "[verification]\nfuzz-runner = 'dedicated'";
     fixture.add("native", policy)?;
     fixture.write(
         "native/fuzz/Cargo.toml",
@@ -312,41 +239,19 @@ fn loom_must_not_be_available_outside_its_cfg() -> Result<()> {
 }
 
 #[test]
-fn plan_uses_sorted_targets_and_only_required_packages_in_prs() -> Result<()> {
+fn loom_plan_lists_only_scoped_dependencies_in_package_order() -> Result<()> {
     let mut fixture = Fixture::new()?;
-    let (plan, violations) = fixture.check();
-    assert!(violations.is_empty(), "{violations:#?}");
-    assert_eq!(
-        serde_json::to_value(plan)?,
-        json!({
-            "schema": 1, "kani": {"pr": [], "nightly": []}, "fuzz": [], "loom": [],
-        })
-    );
-
-    for (name, level) in [
-        ("zeta", "required"),
-        ("beta", "advisory"),
-        ("alpha", "required"),
-    ] {
-        let policy = format!("[verification]\nlevel = {level:?}\nmodules = ['src/token']");
-        fixture.add(name, &policy)?.dependencies = vec![loom("dev", Some("cfg(loom)"))];
-        fixture.write(&format!("{name}/src/lib.rs"), "mod token;")?;
-        let src = if level == "required" {
-            "#[kani::proof] fn proof() {} #[cfg(test)] proptest! {}"
-        } else {
-            ""
-        };
-        fixture.write(&format!("{name}/src/token.rs"), src)?;
-    }
+    fixture.add("zeta", "")?.dependencies = vec![loom("dev", Some("cfg(loom)"))];
+    fixture.add("beta", "")?;
+    fixture.add("alpha", "")?.dependencies = vec![loom("normal", Some("cfg(loom)"))];
     let (plan, violations) = fixture.check();
     assert!(violations.is_empty(), "{violations:#?}");
     assert_eq!(
         serde_json::to_value(plan)?,
         json!({
             "schema": 1,
-            "kani": {"pr": ["alpha", "zeta"], "nightly": ["alpha", "beta", "zeta"]},
             "fuzz": [],
-            "loom": ["alpha", "beta", "zeta"],
+            "loom": ["alpha", "zeta"],
         })
     );
     Ok(())

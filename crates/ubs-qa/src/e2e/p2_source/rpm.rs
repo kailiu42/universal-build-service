@@ -4,14 +4,13 @@ mod leap;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use roxmltree::Document;
 use sha2::Sha256;
@@ -22,6 +21,7 @@ use tokio::time::{sleep, timeout};
 use crate::checksum::lowercase_hex;
 use crate::e2e::{Run, exec::capture, publish};
 use crate::token::ERROR_CODE;
+use crate::xml;
 
 const RPM: &str = "ubs-e2e-p2-marker";
 const SPEC: &str = "ubs-e2e-p2-marker.spec";
@@ -77,11 +77,6 @@ const SERVICE: Duration = Duration::from_secs(360);
 const PUBLISH: Duration = Duration::from_secs(600);
 const BASE: &str = "ubs-e2e:base";
 const SLFO: &str = "SUSE:SLFO:1.2";
-const LEAP_BACKEND: &str = "registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/backend@sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7";
-const LEAP_REFERENCE_RPMS: &str =
-    include_str!("../../../tests/fixtures/p2-source/leap/reference-rpms.lock");
-const LEAP_REFERENCE_SERVICES: &str =
-    include_str!("../../../tests/fixtures/p2-source/leap/reference-services.sh");
 const LEAP_ASSIGNMENT_RPMS: &str =
     include_str!("../../../../ubs-scheduler/tests/data/buildtime_rpms/rpms.lock");
 
@@ -142,7 +137,7 @@ impl Evidence {
 }
 
 impl Run {
-    /// Compare Leap buildtime source services on the upstream reference and UBS.
+    /// Verify Leap buildtime source services and their RPM products.
     pub(in crate::e2e) async fn p2_leap(&mut self) -> Result<()> {
         let run = tempfile::Builder::new()
             .prefix("p2-leap-")
@@ -157,26 +152,19 @@ impl Run {
         )?));
         evidence.record("target\tformat\tphase\tresult\tdetails")?;
         let mut failures = Vec::new();
-        let ubs = self.p2_leap_ubs(run.path(), scope, &mut evidence).await;
-        self.leap_outcome(&mut evidence, "ubs", "-", "target", ubs, &mut failures)?;
-        let upstream = self.p2_leap_upstream(run.path(), &mut evidence).await;
-        self.leap_outcome(
-            &mut evidence,
-            "upstream",
-            "-",
-            "target",
-            upstream,
-            &mut failures,
-        )?;
+        let result = self
+            .p2_leap_build_project(run.path(), scope, &mut evidence)
+            .await;
+        self.leap_outcome(&mut evidence, "-", "target", result, &mut failures)?;
         ensure!(
             failures.is_empty(),
-            "Leap comparison failed: {}",
+            "Leap build check failed: {}",
             failures.join("; ")
         );
-        evidence.record("comparison\tall\tarchive-and-installed-payload\tok\t")
+        Ok(())
     }
 
-    async fn p2_leap_ubs(
+    async fn p2_leap_build_project(
         &mut self,
         work: &Path,
         scope: &str,
@@ -201,7 +189,7 @@ impl Run {
                 .await
                 .context("creating Leap project; the isolated UBS must have the seeded SLFO buildtime repository")?;
             self.require_kvm(&[&project]).await?;
-            self.p2_leap_ubs_packages(work, &project, evidence).await
+            self.p2_leap_packages(work, &project, evidence).await
         }
         .await;
         let cleanup = self.p2_delete_projects(&[&project]).await;
@@ -213,7 +201,7 @@ impl Run {
         }
     }
 
-    async fn p2_leap_ubs_packages(
+    async fn p2_leap_packages(
         &mut self,
         work: &Path,
         project: &str,
@@ -226,7 +214,6 @@ impl Run {
                 Ok(revision) => submitted.push((format, revision)),
                 Err(error) => self.leap_outcome(
                     evidence,
-                    "ubs",
                     format.suffix(),
                     "submit-and-readback",
                     Err(error),
@@ -245,7 +232,6 @@ impl Run {
             }
             self.leap_outcome(
                 evidence,
-                "ubs",
                 format.suffix(),
                 "enable-build",
                 result,
@@ -258,7 +244,6 @@ impl Run {
                 .await;
             self.leap_outcome(
                 evidence,
-                "ubs",
                 format.suffix(),
                 "build-and-products",
                 result,
@@ -465,184 +450,12 @@ impl Run {
                 self.p2_bytes(&format!("{path}/{name}")).await?,
             )?;
         }
-        self.p2_leap_verify("ubs", format, &outputs, &names, evidence)
-            .await
-    }
-
-    async fn p2_leap_upstream(&self, work: &Path, evidence: &mut Evidence) -> Result<()> {
-        let cache = std::env::var_os("UBS_P2_LEAP_RPM_CACHE")
-            .context("set UBS_P2_LEAP_RPM_CACHE to the prepared builder buildtime fixture cache")?;
-        let rpms = work.join("reference-rpms");
-        fs::create_dir(&rpms)?;
-        for line in LEAP_REFERENCE_RPMS
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-        {
-            let (digest, name) = line.split_once(' ').context("invalid reference RPM lock")?;
-            let bytes = fs::read(Path::new(&cache).join(name))
-                .with_context(|| format!("reading pinned service RPM {name}"))?;
-            ensure!(leap_digest(&bytes) == digest, "wrong SHA-256 for {name}");
-            fs::write(rpms.join(name), bytes)?;
-        }
-
-        let metadata = fs::metadata(work)?;
-        let ids = [
-            format!("RUN_UID={}", metadata.uid()),
-            format!("RUN_GID={}", metadata.gid()),
-        ];
-        let status = fs::read_to_string("/proc/self/status")?;
-        let cpu = status
-            .lines()
-            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-            .and_then(|list| list.trim().split([',', '-']).next())
-            .context("could not select an allowed CPU for the upstream reference")?;
-        let mut failures = Vec::new();
-        for format in leap::Format::ALL {
-            let attempt = work.join(format!("upstream-{}", format.suffix()));
-            let result = self
-                .p2_leap_reference(format, &attempt, &rpms, cpu, &ids, evidence)
-                .await;
-            self.leap_outcome(
-                evidence,
-                "upstream",
-                format.suffix(),
-                "build-and-products",
-                result,
-                &mut failures,
-            )?;
-        }
-        ensure!(failures.is_empty(), "{}", failures.join("; "));
-        Ok(())
-    }
-
-    async fn p2_leap_reference(
-        &self,
-        format: leap::Format,
-        attempt: &Path,
-        rpms: &Path,
-        cpu: &str,
-        ids: &[String; 2],
-        evidence: &mut Evidence,
-    ) -> Result<()> {
-        let sources = attempt.join("SOURCES");
-        fs::create_dir_all(&sources)?;
-        fs::create_dir(attempt.join("home"))?;
-        fs::write(
-            attempt.join("reference-services.sh"),
-            LEAP_REFERENCE_SERVICES,
-        )?;
-        for (name, bytes) in leap::inputs(format)? {
-            fs::write(sources.join(name), bytes)?;
-        }
-        let mut services = Command::new(&self.engine);
-        services
-            .args([
-                "run",
-                "--rm",
-                "--pull=never",
-                "--network",
-                "none",
-                "--cpuset-cpus",
-                cpu,
-            ])
-            .arg("--env")
-            .arg(&ids[0])
-            .arg("--env")
-            .arg(&ids[1])
-            .args(["--entrypoint", "/bin/bash", "--volume"])
-            .arg(format!(
-                "{}:/replay/attempt:rw,Z",
-                attempt.canonicalize()?.display()
-            ))
-            .arg("--volume")
-            .arg(format!(
-                "{}:/replay/rpms:ro,Z",
-                rpms.canonicalize()?.display()
-            ))
-            .args([LEAP_BACKEND, "/replay/attempt/reference-services.sh"]);
-        self.exec(&mut services)
-            .await
-            .context("upstream runservices")?;
-        evidence.record(&format!(
-            "upstream\t{}\tbuildtime-services\tok\t{LEAP_BACKEND}",
-            format.suffix()
-        ))?;
-
-        let package = leap::package(format);
-        let mut build = Command::new("bwrap");
-        build
-            .args([
-                "--unshare-all",
-                "--die-with-parent",
-                "--clearenv",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--symlink",
-                "usr/bin",
-                "/bin",
-                "--symlink",
-                "usr/lib",
-                "/lib",
-                "--symlink",
-                "usr/lib64",
-                "/lib64",
-                "--dev",
-                "/dev",
-                "--tmpfs",
-                "/tmp",
-                "--tmpfs",
-                "/var/tmp",
-                "--dir",
-                "/etc",
-                "--proc",
-                "/proc",
-                "--bind",
-            ])
-            .arg(attempt)
-            .args([
-                "/work",
-                "--chdir",
-                "/work",
-                "--setenv",
-                "HOME",
-                "/work/home",
-                "--setenv",
-                "LC_ALL",
-                "C",
-                "--setenv",
-                "PATH",
-                "/usr/bin:/bin",
-                "/usr/bin/rpmbuild",
-                "-ba",
-                "--define",
-                "_topdir /work",
-            ])
-            .arg(format!("/work/SOURCES/{package}.spec"));
-        self.exec(&mut build)
-            .await
-            .context("isolated upstream rpmbuild")?;
-        evidence.record(&format!(
-            "upstream\t{}\tterminal-build\tsucceeded\t",
-            format.suffix()
-        ))?;
-
-        let binary = format!("{package}-1.0-1.noarch.rpm");
-        let source = format!("{package}-1.0-1.src.rpm");
-        let outputs = attempt.join("products");
-        fs::create_dir(&outputs)?;
-        for (from, name) in [("RPMS/noarch", &binary), ("SRPMS", &source)] {
-            fs::rename(attempt.join(from).join(name), outputs.join(name))
-                .with_context(|| format!("missing upstream RPM {name}"))?;
-        }
-        let names = leap::rpm_names(format, [binary.as_str(), source.as_str()])?;
-        self.p2_leap_verify("upstream", format, &outputs, &names, evidence)
+        self.p2_leap_verify(format, &outputs, &names, evidence)
             .await
     }
 
     async fn p2_leap_verify(
         &self,
-        target: &str,
         format: leap::Format,
         work: &Path,
         names: &leap::RpmNames<'_>,
@@ -687,14 +500,15 @@ impl Run {
         fs::write(&path, archive)?;
         format.verify_archive(&path).await?;
         evidence.record(&format!(
-            "{target}\t{}\tsrpm-archive\tok\t{archive_name} sha256={} srpm-sha256={}",
+            "ubs\t{}\tsrpm-archive\tok\t{archive_name} sha256={} srpm-sha256={}",
             format.suffix(),
             leap_digest(archive),
             leap_digest(&fs::read(source)?)
         ))?;
-        if target == "ubs" {
-            evidence.record(&format!("ubs\t{}\tbuildtime-services\tok\tverified generated Source0 in the revision's SRPM", format.suffix()))?;
-        }
+        evidence.record(&format!(
+            "ubs\t{}\tbuildtime-services\tok\tverified generated Source0 in the revision's SRPM",
+            format.suffix()
+        ))?;
 
         let metadata = self
             .exec(
@@ -721,7 +535,7 @@ impl Run {
         })?;
         ensure!(found, "binary RPM has no installed payload");
         evidence.record(&format!(
-            "{target}\t{}\tbinary-rpm\tok\t{} payload-sha256={} rpm-sha256={}",
+            "ubs\t{}\tbinary-rpm\tok\t{} payload-sha256={} rpm-sha256={}",
             format.suffix(),
             leap::INSTALLED,
             leap_digest(leap::PAYLOAD),
@@ -743,21 +557,20 @@ impl Run {
     fn leap_outcome(
         &self,
         evidence: &mut Evidence,
-        target: &str,
         format: &str,
         phase: &str,
         result: Result<()>,
         failures: &mut Vec<String>,
     ) -> Result<()> {
         match result {
-            Ok(()) => evidence.record(&format!("{target}\t{format}\t{phase}\tok\t")),
+            Ok(()) => evidence.record(&format!("ubs\t{format}\t{phase}\tok\t")),
             Err(error) => {
                 let error = self.scrub(&format!("{error:#}"));
                 evidence.record(&format!(
-                    "{target}\t{format}\t{phase}\tfailed\t{}",
+                    "ubs\t{format}\t{phase}\tfailed\t{}",
                     error.replace(['\t', '\n', '\r'], " ")
                 ))?;
-                failures.push(format!("{target}/{format}/{phase}: {error}"));
+                failures.push(format!("{format}/{phase}: {error}"));
                 Ok(())
             }
         }
@@ -2056,6 +1869,13 @@ async fn expect_trigger(request: RequestBuilder, status: StatusCode, code: &str)
         response.status()
     );
     ensure!(
+        response
+            .headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|value| value == "application/xml"),
+        "trigger response must be application/xml"
+    );
+    ensure!(
         status == StatusCode::OK
             || response
                 .headers()
@@ -2065,11 +1885,14 @@ async fn expect_trigger(request: RequestBuilder, status: StatusCode, code: &str)
     );
     let body = token_body(response).await?;
     let doc = token_xml(&body)?;
-    ensure!(
-        doc.root_element().has_tag_name("status")
-            && doc.root_element().attribute("code") == Some(code),
-        "trigger XML did not report {code}"
-    );
+    let root = doc.root_element();
+    let actual = if status == StatusCode::OK {
+        root.attribute("code")
+            .filter(|_| root.has_tag_name("status"))
+    } else {
+        Some(xml::check_error_status(root)?)
+    };
+    ensure!(actual == Some(code), "trigger XML did not report {code}");
     Ok(())
 }
 

@@ -13,7 +13,6 @@ pub(crate) struct ChangePlan<'a> {
     pub(crate) schema: u8,
     pub(crate) helm: bool,
     pub(crate) proto: bool,
-    pub(crate) kani: bool,
     pub(crate) fuzz: bool,
     pub(crate) rust_tests: bool,
     pub(crate) reasons: BTreeMap<&'static str, &'a str>,

@@ -80,7 +80,7 @@ pub(in crate::e2e) async fn step(run: &mut Run, id: &str) -> Result<()> {
         }
         "pod.arch.seed" => {
             run.arch_projects().await?;
-            run.arch_seed_local().await
+            run.arch_seed().await
         }
         "pod.arch.build" => run.arch_build("1.0").await,
         "pod.arch.install" => {
@@ -99,8 +99,7 @@ pub(in crate::e2e) async fn step(run: &mut Run, id: &str) -> Result<()> {
         "pod.alpine.seed" => {
             run.alpine_projects().await?;
             run.alpine_key().await?;
-            run.alpine_seed().await?;
-            Ok(())
+            run.alpine_seed().await
         }
         "pod.alpine.build" => run.alpine_build(false).await,
         "pod.alpine.install" => {
