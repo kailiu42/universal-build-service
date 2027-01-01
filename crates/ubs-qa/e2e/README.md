@@ -21,6 +21,61 @@ they use the same `ubs-dev` cluster name and `deploy/kind/.state` directory.
 
 ## Run from the repository root
 
+### RFC-0011 provider and workload acceptance
+
+Run the independent revision-4 admission and lease probes in the disposable
+wire lab below. Give `current-wire` a reviewed boot RPM and its pinned SHA-256
+so the scheduler can freeze the native KVM positive control. The wire client
+can advertise different execution offers; it does not run a package, a Pod,
+or a VM. The probes do not replace real provider builds.
+
+```sh
+UBS_E2E_KVM_BOOT_RPM=/absolute/path/to/kernel-ubs.rpm \
+UBS_E2E_KVM_BOOT_SHA256="$REVIEWED_BOOT_RPM_SHA256" \
+  bash crates/ubs-qa/e2e/worker-drain.sh current-wire-provider
+```
+
+`current-wire-provider` requires the pin; `current-wire` also runs the full
+set when both variables are provided. Without them, it skips the KVM-policy
+probe and does not qualify the provider matrix.
+
+Run the real scenarios individually on disposable infrastructure, after
+merge or with an operator who volunteers to run them before merge:
+
+```sh
+UBS_QA_PROVIDER_REPORT=/absolute/new/report-dir \
+  bash crates/ubs-qa/e2e/provider.sh <bootstrap|packages|yocto|cancel|local>
+```
+
+Use a different report directory for every invocation and keep the report
+private. Consult the [single-host bootstrap and local build instructions](provider-bootstrap.md)
+and the [RPM, Debian and Kubernetes Yocto instructions](provider-workloads.md)
+before running. Run [the sizing exercise](#resource-sizing)
+separately for dispatch resource behavior. Record the tested deployment and
+client revisions (not just the QA checkout), provider/pool and work environment,
+invocation, outcome, and redacted evidence. Record any omitted scenario as
+not run with its missing prerequisite. Do not archive credentials, auth
+headers, or unreviewed logs. Only remove resources owned by the current test.
+
+The offline checks exercise the evidence oracle (including repeated attempt,
+wrong artifact SHA-256, fake warm cache, and unexpected publication after
+cancel), not the actual infrastructure:
+
+```sh
+cargo test --locked -p ubs-qa --test e2e_provider
+```
+
+To replay a private, already captured Yocto or cancellation report:
+
+```sh
+UBS_QA_PROVIDER_REPLAY=/absolute/report-dir \
+  cargo test --locked -p ubs-qa --test e2e_provider live_yocto -- --ignored --exact
+```
+
+Use `live_cancel` in place of `live_yocto` for the cancellation report. Replay
+checks evidence consistency, not provenance; review the underlying records
+before reporting a real pass.
+
 ### RFC-0008 SCC convergence and compatibility
 
 Use a disposable deployment with the API, UI, `ubsc`, schedulers, publisher,
@@ -272,10 +327,12 @@ and initrd, and `UBS_E2E_KVM_BOOT_SHA256` to its pinned lowercase SHA-256.
 The base import verifies and publishes that RPM; the KVM projects inherit
 it through `VMinstall` so the scheduler can freeze the boot input. A reused
 `UBS_DRAIN_BASE_ARCHIVE` must include the same pinned RPM for these modes.
-`current-wire` needs neither KVM devices nor a boot RPM.
+Neither wire-only mode needs KVM devices. `current-wire` without a boot RPM
+still exercises the legacy drain, lease and non-KVM admission probes.
 
-The independent client uses a synthetic Kubernetes/Kata RPM offer in
-`qa-drain-protocol`; it does not run recipes. The real KVM worker runs in
+The independent client uses a synthetic Kubernetes/Kata RPM offer for
+the drain cases in `qa-drain-protocol` and separate pools for provider
+admission probes; it does not run recipes. The real KVM worker runs in
 the separate `qa-drain-build` pool. Its gateway hostname stays unrouted
 until the wire probes and their cleanup finish. Worker sessions use tokens
 from the disposable Keycloak realm, separate from the API login used to

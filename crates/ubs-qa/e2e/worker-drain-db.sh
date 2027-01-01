@@ -22,7 +22,8 @@ drain_db() {
             [[ $# == 3 && $1 =~ ^ubs-e2e:(qa-drain-|drain-)[a-z0-9-]+$ ]] ||
                 die 'invalid drain policy project'
             case $2/$3 in
-                vm/qa-drain-protocol|kvm/qa-drain-build) ;;
+                vm/qa-drain-protocol|kvm/qa-drain-build|vm/qa-drain-provider-vm|\
+                    kvm/qa-drain-provider-kvm|vm/qa-drain-provider-offer) ;;
                 *) die 'invalid drain fixture policy' ;;
             esac
             vars=(-v "project=$1" -v "isolation=$2" -v "pool=$3")
@@ -40,8 +41,10 @@ drain_db() {
             SELECT COALESCE(json_agg(row_to_json(jobs) ORDER BY id DESC), '[]')
             FROM (
                 SELECT j.id, j.attempt, j.state, j.worker_id, j.session_id, j.lease_id,
+                       (extract(epoch FROM clock_timestamp()) * 1000000)::bigint AS observed_at_us,
                        (extract(epoch FROM j.lease_expires_at) * 1000000)::bigint AS lease_deadline_us,
-                       j.committed_lease_id, j.result, j.srcmd5
+                       (extract(epoch FROM j.committed_at) * 1000000)::bigint AS committed_at_us,
+                       j.committed_lease_id, j.manifest, j.result, j.srcmd5
                 FROM public.build_jobs j
                 JOIN public.repositories r ON r.id = j.repository_id
                 JOIN public.projects p ON p.id = r.project_id
