@@ -529,19 +529,6 @@ fn matching_events(log: &str, message: &str, run: &str) -> Result<Vec<Fields>> {
     Ok(events)
 }
 
-const SHARED: &[&str] = &[
-    "source",
-    "repository",
-    "object",
-    "format",
-    "kernel",
-    "final_initrd",
-    "agent",
-    "profile",
-    "protocol_minor",
-    "composition",
-];
-
 fn selection(fields: &Fields, format: Format, origin: &str, object: &str) -> Result<()> {
     for (name, value) in [
         ("source", "project"),
@@ -551,7 +538,18 @@ fn selection(fields: &Fields, format: Format, origin: &str, object: &str) -> Res
     ] {
         log_field(fields, name, value)?;
     }
-    for name in ["kernel", "final_initrd", "profile", "agent", "composition"] {
+    selection_components(fields)
+}
+
+fn selection_components(fields: &Fields) -> Result<()> {
+    for name in [
+        "kernel",
+        "initrd",
+        "final_initrd",
+        "overlay",
+        "profile",
+        "agent",
+    ] {
         sha256(field(fields, name)?).with_context(|| format!("selected {name}"))?;
     }
     let _: u32 = field(fields, "protocol_minor")?
@@ -956,9 +954,6 @@ fn worker(root: &Path, receipt: &Worker, target: &Target, format: Format) -> Res
     ] {
         log_field(&selected, name, expected)?;
     }
-    for name in ["initrd", "overlay"] {
-        sha256(field(&selected, name)?).with_context(|| format!("selected {name}"))?;
-    }
     ensure!(
         matching_events(&journal, FAILED, &receipt.run)?.is_empty(),
         "successful worker attempt also reports failure"
@@ -1002,12 +997,20 @@ fn local(root: &Path, receipt: &Local, row: &Row, selected: &Fields) -> Result<(
             .collect::<Result<Vec<_>>>()?,
         "osc boot selection",
     )?;
-    for name in SHARED {
+    for name in [
+        "source",
+        "repository",
+        "object",
+        "format",
+        "kernel",
+        "initrd",
+    ] {
         ensure!(
             field(&local, name)? == field(selected, name)?,
             "Debian worker/osc selection differs in {name}"
         );
     }
+    selection_components(&local)?;
     qemu(&receipt.argv.bytes(root)?, &receipt.run, true)?;
     let (probe_line, marker) = probe(&log, &row.target, &row.worker.release, &receipt.run)?;
     let (banner_line, banner) = exactly_one(
@@ -1205,7 +1208,7 @@ fn update(root: &Path, capture: &Update, row: &Row, selected: &Fields) -> Result
         source,
         Some(receipt.object.binary(root, Format::Debian)?),
     )?;
-    for name in ["object", "kernel", "composition"] {
+    for name in ["object", "kernel"] {
         ensure!(
             field(selected, name)? != field(&updated, name)?,
             "Debian update did not change selected {name}"
@@ -1581,14 +1584,27 @@ mod tests {
         let artifact_bytes = native(format, label);
         let object = capture(root, &format!("{label}/{file}"), &boot_bytes);
         let hash = string(&object, "sha256");
-        let agent = "a".repeat(64);
-        let profile = "b".repeat(64);
         let common = format!(
-            "source=project repository=Boot/standard format={recipe} object={hash} kernel={hash} final_initrd={hash} agent={agent} profile={profile} protocol_minor=3 composition={hash}"
+            "source=project repository=Boot/standard format={recipe} object={hash} kernel={hash} initrd={hash}"
+        );
+        let digest = |digit: char| digit.to_string().repeat(64);
+        let worker_components = format!(
+            "final_initrd={} overlay={} agent={} profile={} protocol_minor=3",
+            digest('a'),
+            digest('b'),
+            digest('c'),
+            digest('d'),
+        );
+        let local_components = format!(
+            "final_initrd={} overlay={} agent={} profile={} protocol_minor=4",
+            digest('e'),
+            digest('f'),
+            digest('1'),
+            digest('2'),
         );
         let marker = format!("{PROBE} package={package} release={release} run={run}");
         let journal = format!(
-            "{SELECTED} {common} run=\"{run}\" target_project=\"{project}\" target_repository=\"standard\" target_arch=\"x86_64\" stage=Select isa=\"x86_64\" machine=\"q35\" transport=\"af-vsock-3lane-v1\" initrd={hash} overlay={hash}\n"
+            "{SELECTED} {common} {worker_components} run=\"{run}\" target_project=\"{project}\" target_repository=\"standard\" target_arch=\"x86_64\" stage=Select isa=\"x86_64\" machine=\"q35\" transport=\"af-vsock-3lane-v1\"\n"
         );
         let info = buildinfo(
             target,
@@ -1621,7 +1637,7 @@ mod tests {
         let local_run = "local-run";
         let local_marker = format!("{PROBE} package={package} release={release} run={local_run}");
         let local_log = format!(
-            "{SELECTED}: {common}\nlocal_run={local_run} engine=native-Kvm recipe_check_source=buildinfo\n{local_marker}\n"
+            "{SELECTED}: {common} {local_components}\nlocal_run={local_run} engine=native-Kvm recipe_check_source=buildinfo\n{local_marker}\n"
         );
         let mut local = json!({
             "run":local_run,
@@ -1898,14 +1914,20 @@ mod tests {
         let mut manifest = fixture(root);
         let log = &manifest["rows"][1]["local"]["log"];
         let line = fs::read_to_string(root.join(string(log, "path")))?;
-        let object = string(&manifest["rows"][1]["worker"]["object"], "sha256");
-        let wrong = line.replace(
-            &format!("composition={object}"),
-            &format!("composition={}", "f".repeat(64)),
-        );
-        manifest["rows"][1]["local"]["log"] = capture(root, "wrong-local.log", wrong);
-        let error = replay(root, &manifest).unwrap_err();
-        assert!(format!("{error:#}").contains("worker/osc selection differs in composition"));
+        for name in ["object", "kernel", "initrd"] {
+            let object = string(&manifest["rows"][1]["worker"]["object"], "sha256");
+            let wrong = line.replacen(
+                &format!(" {name}={object}"),
+                &format!(" {name}={}", "f".repeat(64)),
+                1,
+            );
+            manifest["rows"][1]["local"]["log"] =
+                capture(root, &format!("wrong-local-{name}.log"), wrong);
+            let error = replay(root, &manifest).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(&format!("worker/osc selection differs in {name}"))
+            );
+        }
         let mut manifest = fixture(root);
         manifest["rows"][0]["worker"]["artifact"] =
             capture(root, "forged.rpm", native(Format::Debian, "not an RPM"));

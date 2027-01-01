@@ -49,16 +49,16 @@ use root::Target;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalProfile {
     trusted: TrustedProfile,
-    fingerprint: [u8; 32],
+    digest: [u8; 32],
 }
 
 impl LocalProfile {
-    /// Bind a local profile to the exact verified KVM boot plan.
+    /// Bind a local profile to the verified KVM kernel package object.
     #[must_use]
     pub fn kvm(boot: &BootPlan) -> Self {
         Self {
             trusted: boot.profile().clone(),
-            fingerprint: boot.composition_sha256(),
+            digest: boot.object_sha256(),
         }
     }
 
@@ -93,7 +93,7 @@ impl LocalProfile {
                 architecture,
                 isolation: v1::IsolationClass::Container,
             },
-            fingerprint: digest.finalize().into(),
+            digest: digest.finalize().into(),
         }
     }
 
@@ -104,8 +104,7 @@ impl LocalProfile {
                 "container root must be capped at the usable root budget"
             ),
             (v1::IsolationClass::Kvm, Backend::Kvm(bundle)) => ensure!(
-                &self.trusted == bundle.profile()
-                    && self.fingerprint == bundle.composition_sha256(),
+                &self.trusted == bundle.profile() && self.digest == bundle.object_sha256(),
                 "local KVM profile does not match the verified boot plan"
             ),
             _ => bail!("local root profile and backend do not match"),
@@ -327,7 +326,7 @@ impl LocalRun {
         );
         let (recipe_checks, check_source) = resolve_checks(snapshot_checks, override_checks);
         let (inputs, ()) = Inputs::new(inputs, &profile.trusted, budget, recipe_checks, |_, _| {
-            Ok((profile.fingerprint, ()))
+            Ok((profile.digest, ()))
         })?;
         Ok(Self {
             inputs,
@@ -384,7 +383,7 @@ impl LocalRun {
                     cancel,
                     agent,
                 )?;
-                Ok((plan.composition_sha256(), (plan, prepared)))
+                Ok((plan.object_sha256(), (plan, prepared)))
             })?;
         Ok((
             Self {

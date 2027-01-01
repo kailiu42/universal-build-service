@@ -118,7 +118,7 @@ impl<'a> Archive<'a> {
     }
 }
 
-pub(super) fn safe_path(path: &str) -> bool {
+fn safe_path(path: &str) -> bool {
     path.split('/').all(|part| {
         !matches!(part, "" | "." | "..")
             && part.len() <= 255

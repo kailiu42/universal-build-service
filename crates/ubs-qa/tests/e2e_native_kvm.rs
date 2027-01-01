@@ -18,7 +18,6 @@ mod project_boot;
 mod release;
 
 const KERNEL: &str = "kernel-ubs";
-const AGENT: &str = "ubs-guest-agent";
 const INSTALL_ONLY: &str = "install-only-buildinfo.xml";
 const TRACKED: &str = "tracked-buildinfo.xml";
 const MISSING: &str = "missing-buildinfo.xml";
@@ -121,9 +120,9 @@ fn public_buildinfo_rejects_private_native_boot_fields() -> Result<()> {
             r#"<worker:project_boot_capable xmlns:worker="urn:ubs:worker">true</worker:project_boot_capable></buildinfo>"#,
         ),
         (
-            "agent_rpm_sha256",
+            "agent_sha256",
             deps,
-            r#"<bdep agent_rpm_sha256="digest" name="kernel-ubs""#,
+            r#"<bdep agent_sha256="digest" name="kernel-ubs""#,
         ),
     ] {
         let modified = xml.replacen(anchor, replacement, 1);
@@ -173,69 +172,7 @@ fn live_buildinfo() -> Result<()> {
             .map(Cow::Owned)
             .with_context(|| format!("read required live XML capture {}", path.display()))
     };
-    check_kernel_xml(&arch, origin, read)?;
-    check_agent_xml(
-        &arch,
-        &read("leap-buildinfo.xml")?,
-        &read("bootstrap-buildinfo.xml")?,
-    )?;
-    check_missing_xml(
-        &arch,
-        AGENT,
-        "missing-agent-buildinfo.xml",
-        "missing-agent-result.xml",
-        "missing-agent-history.xml",
-        read,
-    )
-}
-
-fn check_agent_xml(arch: &str, leap: &str, bootstrap: &str) -> Result<()> {
-    let leap = Document::parse(leap)?;
-    let leap = leap.root_element();
-    let kernel = resolved_vm_dep(leap, KERNEL, arch, true).context("Leap-based UBS boot input")?;
-    ensure!(
-        kernel.arch == arch,
-        "Leap-based {KERNEL} must target {arch}, got {}",
-        kernel.arch
-    );
-    ensure!(
-        named_deps(leap, AGENT).next().is_none(),
-        "the Leap-based fixture must not gain a synthetic {AGENT} dependency"
-    );
-    let bootstrap = Document::parse(bootstrap)?;
-    let bootstrap = bootstrap.root_element();
-    let dep = exactly_one(named_deps(bootstrap, AGENT), "bootstrap agent dependency")?;
-    let agent = resolved_vm_dep(
-        bootstrap,
-        AGENT,
-        arch,
-        dep.attribute("notmeta") == Some("1"),
-    )
-    .context("bootstrap boot input")?;
-    ensure!(
-        agent.arch == arch,
-        "bootstrap {AGENT} must target {arch}, got {}",
-        agent.arch
-    );
-    Ok(())
-}
-
-#[test]
-fn public_buildinfo_distinguishes_absent_and_declared_agent() -> Result<()> {
-    let leap = fixture!("install-only-buildinfo.xml").replace("x86_64", "aarch64");
-    let bootstrap = leap.replace(KERNEL, AGENT);
-    check_agent_xml("aarch64", &leap, &bootstrap)?;
-    let undeclared = check_agent_xml("aarch64", &leap, &leap)
-        .expect_err("dropping the bootstrap agent must not permit an embedded fallback");
-    assert_eq!(undeclared.to_string(), "missing bootstrap agent dependency");
-    let wrong_isa = bootstrap.replace(r#"arch="aarch64""#, r#"arch="x86_64""#);
-    let wrong_isa = check_agent_xml("aarch64", &leap, &wrong_isa)
-        .expect_err("a resolved wrong-ISA agent is not a valid bootstrap input");
-    assert_eq!(
-        wrong_isa.to_string(),
-        "bootstrap ubs-guest-agent must target aarch64, got x86_64"
-    );
-    Ok(())
+    check_kernel_xml(&arch, origin, read)
 }
 
 fn check_kernel_xml(
@@ -384,10 +321,9 @@ fn public_buildinfo(root: Node<'_, '_>, arch: &str) -> Result<()> {
         "combined_initrd_sha256",
         "overlay_sha256",
         "agent_sha256",
-        "agent_rpm_sha256",
+        "object_sha256",
         "tool_closure_sha256",
         "profile_sha256",
-        "composition_sha256",
         "cmdline_sha256",
         "console_hint",
         "run",
@@ -398,7 +334,6 @@ fn public_buildinfo(root: Node<'_, '_>, arch: &str) -> Result<()> {
         "initrd",
         "overlay",
         "profile",
-        "composition",
         "stage",
         // Private worker protocol fields.
         "boot_failure",

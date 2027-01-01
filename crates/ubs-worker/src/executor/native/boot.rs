@@ -77,9 +77,7 @@ pub(super) fn record(run: &str, spec: &ValidatedSpec, plan: &BootPlan) {
         final_initrd = %hex::encode(boot.final_initrd_sha256),
         profile = %hex::encode(boot.profile_sha256),
         agent = %hex::encode(boot.agent_sha256),
-        agent_object = ?boot.agent_object_sha256.map(hex::encode),
         protocol_minor = boot.protocol_minor,
-        composition = %hex::encode(boot.composition_sha256),
         stage = ?BootStage::Select,
         "selected native KVM boot inputs"
     );

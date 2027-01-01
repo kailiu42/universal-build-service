@@ -129,7 +129,7 @@ impl<'a> FreshRoot<'a> {
                 nonce: nonce()?,
                 root_bytes: budget.root_bytes,
             },
-            profile: profile.fingerprint,
+            profile: profile.digest,
             baseline: [metadata.dev(), metadata.ino()],
         })
     }
@@ -216,7 +216,7 @@ impl<'a> WorkRoot<'a> {
 
     pub(super) fn check(&self, profile: &LocalProfile, budget: LocalBudget) -> Result<()> {
         ensure!(
-            self.identity.profile == profile.fingerprint
+            self.identity.profile == profile.digest
                 && self.identity.stamp.root_bytes == budget.root_bytes,
             "working root profile or capacity mismatch"
         );

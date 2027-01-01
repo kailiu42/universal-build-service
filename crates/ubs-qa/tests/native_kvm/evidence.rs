@@ -59,15 +59,11 @@ impl Rpm {
     }
 
     fn validate(&self) -> Result<()> {
-        self.validate_package(KERNEL)
-    }
-
-    fn validate_package(&self, package: &str) -> Result<()> {
         ensure!(
             self.nevra
                 .rsplit_once('-')
                 .and_then(|(name_version, _)| name_version.rsplit_once('-'))
-                .is_some_and(|(name, _)| name == package)
+                .is_some_and(|(name, _)| name == KERNEL)
                 && !self.nevra.chars().any(char::is_whitespace)
                 && self
                     .repository
@@ -75,7 +71,7 @@ impl Rpm {
                     .is_some_and(|(project, repo)| {
                         !project.is_empty() && !repo.is_empty() && !repo.contains('/')
                     }),
-            "expected {package} NEVRA and project/repository origin"
+            "expected {KERNEL} NEVRA and project/repository origin"
         );
         sha256(&self.sha256)
     }
@@ -90,9 +86,7 @@ pub(super) struct Boot {
     pub(super) combined_initrd_sha256: String,
     pub(super) overlay_sha256: String,
     pub(super) profile_sha256: String,
-    pub(super) composition_sha256: String,
     agent_sha256: String,
-    agent_rpm_sha256: Option<String>,
     tool_closure_sha256: String,
     protocol_minor: u32,
 }
@@ -105,14 +99,10 @@ impl Boot {
             &self.combined_initrd_sha256,
             &self.overlay_sha256,
             &self.profile_sha256,
-            &self.composition_sha256,
             &self.agent_sha256,
             &self.tool_closure_sha256,
         ] {
             sha256(digest)?;
-        }
-        if let Some(rpm) = &self.agent_rpm_sha256 {
-            sha256(rpm)?;
         }
         ensure!(
             self.protocol_minor == 0,
@@ -128,7 +118,6 @@ pub(super) struct ProjectLock {
     pub(super) rpm: Rpm,
     pub(super) boot: Boot,
     pub(super) guest_release: String,
-    agent_package: Option<Rpm>,
     #[serde(default)]
     tool_suppliers: BTreeSet<String>,
 }
@@ -138,7 +127,6 @@ pub(super) struct ProjectLock {
 struct FailureLock {
     rpm: Option<Rpm>,
     boot: Option<Boot>,
-    agent_package: Option<Rpm>,
     tool_suppliers: BTreeSet<String>,
 }
 
@@ -151,7 +139,6 @@ struct Expected {
     project_a: ProjectLock,
     project_b: ProjectLock,
     leap: ProjectLock,
-    bootstrap: ProjectLock,
     partial_tools: ProjectLock,
     all_tools: ProjectLock,
     failures: BTreeMap<FailureKind, FailureLock>,
@@ -272,14 +259,10 @@ enum InitrdCase {
 }
 
 impl InitrdCase {
-    fn check_inventory(self, raw: &RawInputs, declares_agent: bool) -> Result<()> {
+    fn check_inventory(self, raw: &RawInputs) -> Result<()> {
         // Tool closures are validated when the raw inputs are registered.
         match self {
             Self::Leap => {
-                ensure!(
-                    !declares_agent,
-                    "the Leap-based UBS fixture must not declare an agent package"
-                );
                 ensure!(
                     raw.source_url.as_deref().is_some_and(|url| {
                         url.starts_with("https://") && !url.chars().any(char::is_whitespace)
@@ -344,16 +327,6 @@ struct Extraction {
 struct ExtractedMember {
     rpm_sha256: String,
     sha256: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AgentCapture {
-    rpm: Rpm,
-    rpm_file: PathBuf,
-    elf_file: PathBuf,
-    protocol_file: PathBuf,
-    proof: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
@@ -467,7 +440,6 @@ pub(super) struct ServerAttempt {
     pub(super) slot: u32,
     // The boot-eligible resolved candidate, not the repository's latest RPM.
     resolved: Option<Rpm>,
-    declared_agent: Option<Rpm>,
     qemu_launches: u64,
     launch_proof: PathBuf,
     selections: Vec<Selection>,
@@ -517,7 +489,6 @@ struct Failure {
     qemu_exit_before_ready: bool,
     diagnostic: String,
     rpm_file: Option<PathBuf>,
-    agent_rpm_file: Option<PathBuf>,
     proof: PathBuf,
 }
 
@@ -525,7 +496,6 @@ struct Failure {
 #[serde(deny_unknown_fields)]
 struct Local {
     leap: LocalBuild,
-    bootstrap: LocalBuild,
     offline_enter: Selection,
     offline_network_isolated: bool,
     offline_reused_root: bool,
@@ -534,7 +504,7 @@ struct Local {
     offline_proof: PathBuf,
     missing_cache: LocalRejection,
     corrupt_cache: LocalRejection,
-    changed_composition: LocalRejection,
+    changed_kernel_object: LocalRejection,
     old_root: LocalRejection,
     wrong_isa: LocalRejection,
     default_container: DefaultContainer,
@@ -703,15 +673,6 @@ struct FailureCase {
     recovery: Success,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UnresolvedAgent {
-    state: String,
-    diagnostic: String,
-    qemu_launches: u64,
-    ledger: Ledger,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum CaptureKind {
@@ -734,15 +695,12 @@ struct Observed {
     project_b: Success,
     project_a_running: Running,
     leap: Success,
-    bootstrap: Success,
     partial_tools: Success,
     all_tools: Success,
     inputs: Vec<RawInputs>,
-    agents: Vec<AgentCapture>,
     supplier_rpms: BTreeMap<String, PathBuf>,
     local: Local,
     failures: BTreeMap<FailureKind, FailureCase>,
-    unresolved_agent: UnresolvedAgent,
     reconnect: Reconnect,
     host_fault: HostFault,
     recipe_failure: Recipe,
@@ -933,12 +891,11 @@ fn rpm_products(packages: &[Artifact]) -> Result<()> {
     Ok(())
 }
 
-fn candidate(attempt: &ServerAttempt, rpm: Option<&Rpm>, agent: Option<&Rpm>) -> Result<()> {
+fn candidate(attempt: &ServerAttempt, rpm: Option<&Rpm>) -> Result<()> {
     ensure!(
-        attempt.resolved.as_ref() == rpm && attempt.declared_agent.as_ref() == agent,
-        "resolved project boot inputs do not match lock: {:?} {:?}",
-        attempt.resolved,
-        attempt.declared_agent
+        attempt.resolved.as_ref() == rpm,
+        "resolved kernel package does not match lock: {:?}",
+        attempt.resolved
     );
     Ok(())
 }
@@ -948,47 +905,6 @@ struct CheckedInputs<'a> {
     kernel_sha256: String,
     initrd_sha256: String,
     padded_initrd: Sha256,
-}
-
-fn composition(arch: Arch, selection: &Selection) -> Result<String> {
-    let boot = &selection.boot;
-    let mut hash = Sha256::new();
-    hash.update(b"ubs-kvm-boot-composition-v4\0");
-    for field in [
-        arch.as_str(),
-        arch.qemu().1,
-        &selection.transport,
-        &selection.rpm.repository,
-    ] {
-        digest_field(&mut hash, field.as_bytes());
-    }
-    let mut decoded = [0; 32];
-    let mut hex = |value: &str| -> Result<[u8; 32]> {
-        sha256(value)?;
-        for (to, from) in decoded.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
-            *to = u8::from_str_radix(std::str::from_utf8(from)?, 16)?;
-        }
-        Ok(decoded)
-    };
-    for field in [
-        &selection.rpm.sha256,
-        &boot.kernel_sha256,
-        &boot.initrd_sha256,
-        &boot.overlay_sha256,
-        &boot.profile_sha256,
-        &boot.agent_sha256,
-        &boot.tool_closure_sha256,
-    ] {
-        hash.update(hex(field)?);
-    }
-    if let Some(rpm) = &boot.agent_rpm_sha256 {
-        hash.update([1]);
-        hash.update(hex(rpm)?);
-    } else {
-        hash.update([0]);
-    }
-    hash.update(boot.protocol_minor.to_le_bytes());
-    Ok(hex_digest(&hash.finalize()))
 }
 
 fn archive_path(path: &str) -> bool {
@@ -1257,49 +1173,6 @@ fn bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProtocolRange {
-    min: u32,
-    max: u32,
-}
-
-fn inspect_agent(bytes: &[u8], arch: Arch) -> Result<()> {
-    let header = bytes.get(..64).context("truncated agent ELF header")?;
-    let machine = match arch {
-        Arch::X86_64 => 62u16,
-        Arch::Aarch64 => 183u16,
-    };
-    ensure!(
-        &header[..7] == b"\x7fELF\x02\x01\x01"
-            && header[18..20] == machine.to_le_bytes()
-            && matches!(u16::from_le_bytes(header[16..18].try_into()?), 2 | 3),
-        "guest agent is not a native ELF executable"
-    );
-    let offset = usize::try_from(u64::from_le_bytes(header[32..40].try_into()?))?;
-    let size = usize::from(u16::from_le_bytes(header[54..56].try_into()?));
-    let count = usize::from(u16::from_le_bytes(header[56..58].try_into()?));
-    ensure!(
-        size == 56 && count > 0,
-        "agent ELF has no valid program table"
-    );
-    let end = offset
-        .checked_add(size * count)
-        .context("agent ELF table overflow")?;
-    let mut loadable = false;
-    for program in bytes
-        .get(offset..end)
-        .context("truncated agent ELF program table")?
-        .chunks_exact(size)
-    {
-        let kind = u32::from_le_bytes(program[..4].try_into()?);
-        ensure!(kind != 3, "guest agent requires an ELF interpreter");
-        loadable |= kind == 1;
-    }
-    ensure!(loadable, "guest agent has no ELF load segment");
-    Ok(())
-}
-
 fn digest_field(hash: &mut Sha256, data: &[u8]) {
     hash.update((data.len() as u64).to_le_bytes());
     hash.update(data);
@@ -1452,7 +1325,6 @@ pub(super) struct Validator<'a> {
     runs: HashSet<String>,
     worker_slots: u32,
     inputs: BTreeMap<(&'a str, &'a str, &'a str), CheckedInputs<'a>>,
-    agents: BTreeMap<&'a str, &'a AgentCapture>,
     suppliers: BTreeSet<&'a str>,
     worker_agent: &'a str,
     ubsc_agent: &'a str,
@@ -1557,29 +1429,12 @@ impl<'a> Validator<'a> {
                 raw.rpm.sha256
             );
         }
-        for agent in &observed.agents {
-            self.proof(&agent.proof)?;
-            agent.rpm.validate_package("ubs-guest-agent")?;
-            ensure!(
-                agent
-                    .rpm
-                    .nevra
-                    .ends_with(&format!(".{}", self.arch.as_str()))
-                    && digest_file(&self.capture(&agent.rpm_file)?, RPM_LIMIT)? == agent.rpm.sha256,
-                "captured agent RPM differs from its pin or native ISA"
-            );
-            ensure!(
-                self.agents.insert(&agent.rpm.sha256, agent).is_none(),
-                "duplicate agent RPM capture"
-            );
-        }
         Ok(())
     }
 
     fn material(
         &self,
         selection: &Selection,
-        agent_package: Option<&Rpm>,
         suppliers: &BTreeSet<String>,
         local: bool,
     ) -> Result<()> {
@@ -1614,40 +1469,15 @@ impl<'a> Validator<'a> {
                 && hex_digest(&Sha256::digest(profile)) == boot.profile_sha256,
             "overlay agent/profile contents or mode do not match the selected boot"
         );
-        if let Some(rpm) = agent_package {
-            let agent = self
-                .agents
-                .get(rpm.sha256.as_str())
-                .context("missing independent agent RPM capture")?;
-            ensure!(
-                &agent.rpm == rpm && boot.agent_rpm_sha256.as_ref() == Some(&rpm.sha256),
-                "the declared boot agent package was replaced"
-            );
-            let elf = bounded_bytes(&self.capture(&agent.elf_file)?, 16 * 1024 * 1024)?;
-            inspect_agent(&elf, self.arch)?;
-            ensure!(
-                elf == agent_bytes,
-                "overlay agent differs from declared RPM member"
-            );
-            let protocol: ProtocolRange = serde_json::from_slice(&bounded_bytes(
-                &self.capture(&agent.protocol_file)?,
-                4096,
-            )?)?;
-            ensure!(
-                (protocol.min..=protocol.max).contains(&boot.protocol_minor),
-                "agent RPM protocol does not match the selected minor"
-            );
+        let embedded = if local {
+            self.ubsc_agent
         } else {
-            let digest = if local {
-                self.ubsc_agent
-            } else {
-                self.worker_agent
-            };
-            ensure!(
-                boot.agent_rpm_sha256.is_none() && boot.agent_sha256 == digest,
-                "undeclared agent must come from the verified native release binary"
-            );
-        }
+            self.worker_agent
+        };
+        ensure!(
+            boot.agent_sha256 == embedded,
+            "guest agent must come from the verified native release binary"
+        );
         for member in selection.extraction.members.values() {
             ensure!(
                 self.suppliers.contains(member.rpm_sha256.as_str()),
@@ -1664,10 +1494,6 @@ impl<'a> Validator<'a> {
                 early
             )? == boot.tool_closure_sha256,
             "overlay does not reproduce the selected tool closure digest"
-        );
-        ensure!(
-            composition(self.arch, selection)? == boot.composition_sha256,
-            "boot composition digest differs"
         );
         Ok(())
     }
@@ -1726,7 +1552,6 @@ impl<'a> Validator<'a> {
     fn selection(
         &mut self,
         selection: &Selection,
-        agent_package: Option<&Rpm>,
         suppliers: &BTreeSet<String>,
         local: bool,
     ) -> Result<()> {
@@ -1759,7 +1584,7 @@ impl<'a> Validator<'a> {
                 "QEMU descriptors do not match the locked kernel and composed initrd"
             );
         }
-        self.material(selection, agent_package, suppliers, local)?;
+        self.material(selection, suppliers, local)?;
         Ok(())
     }
 
@@ -1836,7 +1661,7 @@ impl<'a> Validator<'a> {
         let attempt = &failure.attempt;
         self.attempt(attempt)?;
         self.proof(&failure.proof)?;
-        candidate(attempt, lock.rpm.as_ref(), lock.agent_package.as_ref())?;
+        candidate(attempt, lock.rpm.as_ref())?;
         ensure!(
             attempt.worker == worker,
             "failure escaped the worker whose slot is being tested"
@@ -1862,22 +1687,20 @@ impl<'a> Validator<'a> {
                         && !failure.qemu_exit_before_ready,
                     "project input rejection unexpectedly selected or launched a kernel"
                 );
-                for (pin, path) in [
-                    (lock.rpm.as_ref(), failure.rpm_file.as_deref()),
-                    (
-                        lock.agent_package.as_ref(),
-                        failure.agent_rpm_file.as_deref(),
-                    ),
-                ] {
-                    if let Some(pin) = pin {
-                        let path = path.context("missing capture of rejected frozen RPM object")?;
-                        ensure!(
-                            digest_file(&self.capture(path)?, RPM_LIMIT)? == pin.sha256,
-                            "rejected RPM capture does not match its pin"
-                        );
-                    } else {
-                        ensure!(path.is_none(), "absent input unexpectedly has a capture");
-                    }
+                if let Some(pin) = &lock.rpm {
+                    let path = failure
+                        .rpm_file
+                        .as_deref()
+                        .context("missing capture of rejected frozen RPM object")?;
+                    ensure!(
+                        digest_file(&self.capture(path)?, RPM_LIMIT)? == pin.sha256,
+                        "rejected RPM capture does not match its pin"
+                    );
+                } else {
+                    ensure!(
+                        failure.rpm_file.is_none(),
+                        "absent input unexpectedly has a capture"
+                    );
                 }
             }
         }
@@ -1895,12 +1718,7 @@ impl<'a> Validator<'a> {
                 attempt.qemu_launches == 1,
                 "missing failed VM's native QEMU argv"
             );
-            self.selection(
-                selection,
-                lock.agent_package.as_ref(),
-                &lock.tool_suppliers,
-                false,
-            )?;
+            self.selection(selection, &lock.tool_suppliers, false)?;
             Stage::Handshake
         } else {
             Stage::Input
@@ -1934,13 +1752,14 @@ impl<'a> Validator<'a> {
         project: &ProjectLock,
         mode: &str,
     ) -> Result<()> {
-        selected(std::slice::from_ref(selection), &project.rpm, &project.boot)?;
-        self.selection(
-            selection,
-            project.agent_package.as_ref(),
-            &project.tool_suppliers,
-            true,
-        )?;
+        ensure!(
+            selection.source == Source::Project
+                && selection.rpm == project.rpm
+                && selection.boot.kernel_sha256 == project.boot.kernel_sha256
+                && selection.boot.initrd_sha256 == project.boot.initrd_sha256,
+            "local selection does not match the locked kernel package, kernel and raw initrd"
+        );
+        self.selection(selection, &project.tool_suppliers, true)?;
         let mut modes = unique_value(&selection.argv, "-append")?
             .split_ascii_whitespace()
             .filter_map(|arg| arg.strip_prefix("ubs.local="));
@@ -1988,16 +1807,16 @@ impl<'a> Validator<'a> {
         Ok(())
     }
 
-    fn local(&mut self, local: &Local, leap: &ProjectLock, bootstrap: &ProjectLock) -> Result<()> {
+    fn local(&mut self, local: &Local, leap: &ProjectLock) -> Result<()> {
         self.local_build(&local.leap, leap)?;
-        self.local_build(&local.bootstrap, bootstrap)?;
         self.proof(&local.offline_proof)?;
         self.local_selection(&local.offline_enter, leap, "enter")?;
         ensure!(
             local.offline_network_isolated
                 && local.offline_reused_root
                 && local.offline_exit_code == 0
-                && local.offline_qemu_launches == 1,
+                && local.offline_qemu_launches == 1
+                && local.offline_enter.boot == local.leap.online_build.boot,
             "offline reentry must reuse the same frozen root without network access"
         );
         for (name, rejected, expected) in [
@@ -2012,8 +1831,8 @@ impl<'a> Validator<'a> {
                 "ubsc build --backend kvm --clean",
             ),
             (
-                "changed_composition",
-                &local.changed_composition,
+                "changed_kernel_object",
+                &local.changed_kernel_object,
                 "ubsc build --backend kvm --clean",
             ),
             (
@@ -2054,7 +1873,7 @@ impl<'a> Validator<'a> {
     }
 
     fn project_control(&mut self, attempt: &ServerAttempt, project: &ProjectLock) -> Result<()> {
-        candidate(attempt, Some(&project.rpm), project.agent_package.as_ref())?;
+        candidate(attempt, Some(&project.rpm))?;
         let selection = selected(&attempt.selections, &project.rpm, &project.boot)?;
         ensure!(
             attempt.qemu_launches == 1
@@ -2063,12 +1882,7 @@ impl<'a> Validator<'a> {
                     .any(|arg| arg.starts_with("ubs.local=")),
             "expected one worker-mode native VM"
         );
-        self.selection(
-            selection,
-            project.agent_package.as_ref(),
-            &project.tool_suppliers,
-            false,
-        )
+        self.selection(selection, &project.tool_suppliers, false)
     }
 
     fn build_budget(
@@ -2093,7 +1907,7 @@ impl<'a> Validator<'a> {
         self.success(&within.run, project)?;
         self.attempt(rejected)?;
         let stage = if before_launch {
-            candidate(rejected, Some(&project.rpm), project.agent_package.as_ref())?;
+            candidate(rejected, Some(&project.rpm))?;
             ensure!(
                 rejected.qemu_launches == 0
                     && rejected.selections.is_empty()
@@ -2173,20 +1987,11 @@ impl<'a> Validator<'a> {
     fn controls(&mut self, expected: &Expected, observed: &Observed) -> Result<()> {
         let host = &observed.host_fault;
         self.attempt(&host.attempt).context("host_fault")?;
-        candidate(
-            &host.attempt,
-            Some(&expected.project_b.rpm),
-            expected.project_b.agent_package.as_ref(),
-        )?;
+        candidate(&host.attempt, Some(&expected.project_b.rpm))?;
         if let Some(selection) = host.attempt.selections.first() {
             let project = &expected.project_b;
             selected(&host.attempt.selections, &project.rpm, &project.boot)?;
-            self.selection(
-                selection,
-                project.agent_package.as_ref(),
-                &project.tool_suppliers,
-                false,
-            )?;
+            self.selection(selection, &project.tool_suppliers, false)?;
         }
         self.proof(&host.proof)
             .with_context(|| format!("independent host evidence for {:?}", host.fault))?;
@@ -2324,24 +2129,18 @@ enum FailureKind {
     CorruptInitrd,
     MissingToolSupplier,
     KernelWrongIsa,
-    AgentBad,
-    AgentWrongIsa,
-    AgentProtocol,
     MissingVsock,
     IncompleteHandshake,
     EarlyExit,
 }
 
 impl FailureKind {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 8] = [
         Self::KernelMissing,
         Self::BadPackage,
         Self::CorruptInitrd,
         Self::MissingToolSupplier,
         Self::KernelWrongIsa,
-        Self::AgentBad,
-        Self::AgentWrongIsa,
-        Self::AgentProtocol,
         Self::MissingVsock,
         Self::IncompleteHandshake,
         Self::EarlyExit,
@@ -2351,13 +2150,6 @@ impl FailureKind {
         matches!(
             self,
             Self::MissingVsock | Self::IncompleteHandshake | Self::EarlyExit
-        )
-    }
-
-    fn agent_negative(self) -> bool {
-        matches!(
-            self,
-            Self::AgentBad | Self::AgentWrongIsa | Self::AgentProtocol
         )
     }
 
@@ -2382,9 +2174,6 @@ impl FailureKind {
                 "kernel is not a native bzImage",
                 "kernel is not an uncompressed little-endian arm64 Image",
             ],
-            Self::AgentBad => &["ubs-guest-agent", "validate project guest agent executable"],
-            Self::AgentWrongIsa => &["expected native ELF64 program", "does not match native ISA"],
-            Self::AgentProtocol => &["guest agent protocol range"],
             Self::MissingVsock | Self::IncompleteHandshake | Self::EarlyExit => &[],
         }
     }
@@ -2454,9 +2243,8 @@ fn validate(
             && a.rpm.repository == b.rpm.repository
             && a.rpm.sha256 != b.rpm.sha256
             && a.boot.kernel_sha256 != b.boot.kernel_sha256
-            && a.boot.composition_sha256 != b.boot.composition_sha256
             && a.guest_release != b.guest_release,
-        "A/B lock must retain origin and NEVRA but distinguish RPM, kernel, composition and guest release"
+        "A/B lock must retain origin and NEVRA but distinguish RPM, kernel and guest release"
     );
     let mut verifier = Validator {
         root,
@@ -2466,7 +2254,6 @@ fn validate(
         runs: HashSet::new(),
         worker_slots: observed.worker_slots,
         inputs: BTreeMap::new(),
-        agents: BTreeMap::new(),
         suppliers: BTreeSet::new(),
         worker_agent: embedded("ubs-worker")?,
         ubsc_agent: embedded("ubs-cli")?,
@@ -2475,10 +2262,6 @@ fn validate(
     validate_install(&mut verifier, &observed.install, &expected.release).context("install")?;
     validate_discovery(&mut verifier, &observed.discovery).context("discovery")?;
     verifier.register_inputs(observed)?;
-    ensure!(
-        expected.bootstrap.agent_package.is_some(),
-        "bootstrap must declare its agent RPM"
-    );
     ensure!(
         expected.partial_tools.boot.initrd_sha256 != expected.leap.boot.initrd_sha256
             && expected.partial_tools.boot.initrd_sha256 != expected.all_tools.boot.initrd_sha256,
@@ -2498,13 +2281,12 @@ fn validate(
             .get(&lock.rpm.key())
             .with_context(|| format!("missing {name} initrd capture"))?
             .raw;
-        kind.check_inventory(raw, lock.agent_package.is_some())?;
+        kind.check_inventory(raw)?;
     }
     for (name, case, lock) in [
         ("project_a", &observed.project_a, a),
         ("project_b", &observed.project_b, b),
         ("leap", &observed.leap, &expected.leap),
-        ("bootstrap", &observed.bootstrap, &expected.bootstrap),
         (
             "partial_tools",
             &observed.partial_tools,
@@ -2550,7 +2332,6 @@ fn validate(
             && observed.failures.len() == FailureKind::ALL.len(),
         "missing negative or recovery scenario"
     );
-    let mut rejected_agents = HashSet::new();
     for kind in FailureKind::ALL {
         let lock = expected
             .failures
@@ -2562,7 +2343,6 @@ fn validate(
             .with_context(|| format!("missing {kind:?} failure/recovery"))?;
         ensure!(
             lock.boot.is_some() == kind.launched()
-                && lock.agent_package.is_some() == kind.agent_negative()
                 && lock.rpm.is_some() == (kind != FailureKind::KernelMissing),
             "{kind:?} has the wrong inputs or launch phase in its lock"
         );
@@ -2581,14 +2361,6 @@ fn validate(
                 );
             }
         }
-        if let Some(agent) = &lock.agent_package {
-            agent.validate_package("ubs-guest-agent")?;
-            ensure!(
-                !verifier.agents.contains_key(agent.sha256.as_str())
-                    && rejected_agents.insert(&agent.sha256),
-                "{kind:?} needs its own defective declared agent RPM"
-            );
-        }
         let sequence = verifier
             .project_failure(&case.failure, lock, kind, worker)
             .with_context(|| format!("{kind:?}"))?;
@@ -2602,21 +2374,10 @@ fn validate(
             .success(&case.recovery, b)
             .with_context(|| format!("recovery after {kind:?}"))?;
     }
-    let unresolved = &observed.unresolved_agent;
-    verifier.proof(&unresolved.ledger.proof)?;
-    ensure!(
-        unresolved.state == "unresolvable"
-            && unresolved.diagnostic.contains("ubs-guest-agent")
-            && unresolved.qemu_launches == 0
-            && ledger_unassigned(&unresolved.ledger),
-        "declared missing guest agent must be unresolvable, never use the embedded agent"
-    );
-
     let modes: HashSet<_> = [
         &observed.project_a.guest,
         &observed.project_b.guest,
         &observed.leap.guest,
-        &observed.bootstrap.guest,
         &observed.partial_tools.guest,
         &observed.all_tools.guest,
     ]
@@ -2633,7 +2394,7 @@ fn validate(
     validate_reconnect(&mut verifier, &observed.reconnect, worker, b).context("reconnect")?;
     verifier.controls(expected, observed)?;
     verifier
-        .local(&observed.local, &expected.leap, &expected.bootstrap)
+        .local(&observed.local, &expected.leap)
         .context("local")?;
     Ok(())
 }
@@ -2655,8 +2416,8 @@ fn check_case_header(
     kind: CaptureKind,
 ) -> Result<()> {
     ensure!(
-        expected == 3 && observed == 3,
-        "expected project-only evidence version 3, got expected={expected} observed={observed}"
+        expected == 4 && observed == 4,
+        "expected project-only evidence version 4, got expected={expected} observed={observed}"
     );
     ensure!(
         locked_arch == host_arch,
@@ -2753,7 +2514,7 @@ mod tests {
             sample.provenance.starts_with("Synthetic"),
             "replay provenance is not labeled"
         );
-        let error = check_case_header(3, sample.version, arch, sample.arch, sample.capture_kind)
+        let error = check_case_header(4, sample.version, arch, sample.arch, sample.capture_kind)
             .expect_err("replay must not satisfy the live gate");
         assert!(error.to_string().contains("replay samples"));
         let raw = RawInputs {
@@ -2774,7 +2535,7 @@ mod tests {
         for (&name, tool) in &raw.tools {
             tool.closure(name, arch, false)?;
         }
-        kind.check_inventory(&raw, false)?;
+        kind.check_inventory(&raw)?;
         let early = serde_json::to_vec(&sample.early_tools)?;
         let mut entries: Vec<(&str, u32, &[u8])> = vec![
             ("ubs", 0o040755, b""),
@@ -2946,10 +2707,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_v2_before_admitting_a_native_case() {
-        let error = check_case_header(2, 2, Arch::X86_64, Arch::X86_64, CaptureKind::Native)
-            .expect_err("v2 fixed/runner evidence cannot pass v3");
-        assert!(error.to_string().contains("version 3"));
+    fn rejects_v3_before_admitting_a_native_case() {
+        let error = check_case_header(3, 3, Arch::X86_64, Arch::X86_64, CaptureKind::Native)
+            .expect_err("previous pool evidence cannot satisfy the current gate");
+        assert!(error.to_string().contains("version 4"));
     }
 
     #[test]

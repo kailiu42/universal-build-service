@@ -79,21 +79,19 @@ unset UBS_NATIVE_KVM_RUNNER UBS_NATIVE_KVM_FALLBACK_KERNEL \
       UBS_NATIVE_KVM_PUBLIC_KEY
 ```
 
-To replace an older KVM root or offline snapshot, or after changing boot
-components, run `ubsc build --backend kvm --clean REPO ARCH` online from the
-same package checkout for the same target. Make sure the executable and
-backend profile have the required replay evidence. An old root is not upgraded
-in place; `ubsc chroot` reenters a compatible registered root using that root's
-own frozen boot inputs, not the current online cache.
+To replace an older KVM root or offline snapshot, run
+`ubsc build --backend kvm --clean REPO ARCH` online from the same package
+checkout for the same target. `ubsc chroot` reenters a compatible registered
+root using that root's own frozen boot inputs, not the current online cache.
 
-Offline KVM replay requires a verified snapshot from an online build that
-recorded the same boot composition. It never downloads missing inputs, uses
-host boot files, or updates the snapshot. If the snapshot lacks a boot identity
-or its boot inputs are missing, damaged, or no longer match, repeat the online
-clean build for that target. `--clean` does not bypass offline verification or
-remove other profiles' roots. To reclaim that space, remove an unused dedicated
-root directory when no operation is using it, or use a new `--root` to keep
-builds separate.
+Offline KVM replay requires a verified snapshot from an online build with the
+target architecture and the exact frozen `kernel-ubs` package. Both the worker
+and local build append their own embedded guest agent. Offline replay never
+downloads missing inputs, uses host boot files, or updates the snapshot. If
+the inputs cannot be verified, repeat the online clean build for that target.
+`--clean` does not bypass offline verification or remove other profiles'
+roots. To reclaim that space, remove an unused dedicated root directory when
+no operation is using it, or use a new `--root` to keep builds separate.
 
 ## Development
 

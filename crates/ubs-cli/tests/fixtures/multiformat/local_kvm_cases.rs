@@ -14,7 +14,7 @@ use super::local_kvm_fixture::{
 #[tokio::test]
 async fn rejects_ineligible_or_invalid_project_boot_inputs() -> Result<()> {
     let artifacts = artifacts(DEB)?;
-    let [kernel, _, missing_initrd, wrong_arch, invalid_agent] = artifacts.as_slice() else {
+    let [kernel, _, missing_initrd, wrong_arch, _] = artifacts.as_slice() else {
         panic!("unexpected Debian fixture contents");
     };
     for (packages, expected) in [
@@ -27,10 +27,6 @@ async fn rejects_ineligible_or_invalid_project_boot_inputs() -> Result<()> {
         (
             vec![(wrong_arch, true)],
             "requires a frozen version and native architecture amd64",
-        ),
-        (
-            vec![(kernel, true), (invalid_agent, true)],
-            "guest agent protocol member missing",
         ),
     ] {
         let mut script = steps(DEB_CONFIG, DSC, &packages);
@@ -62,14 +58,14 @@ async fn rejects_ineligible_or_invalid_project_boot_inputs() -> Result<()> {
     Ok(())
 }
 
-fn cached_object(dir: &Path, digest: &str) -> Result<Option<PathBuf>> {
+fn cached_entry(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            if let Some(path) = cached_object(&entry.path(), digest)? {
+            if let Some(path) = cached_entry(&entry.path(), name)? {
                 return Ok(Some(path));
             }
-        } else if entry.file_name() == digest {
+        } else if entry.file_name() == name {
             return Ok(Some(entry.path()));
         }
     }
@@ -77,13 +73,18 @@ fn cached_object(dir: &Path, digest: &str) -> Result<Option<PathBuf>> {
 }
 
 #[tokio::test]
-async fn offline_rejects_a_changed_cached_boot_object() -> Result<()> {
+async fn offline_rejects_stale_or_changed_kernel_objects() -> Result<()> {
+    const MAGIC: &[u8] = b"OSCNATIVE\0\x02";
     let artifacts = artifacts(DEB)?;
-    let kernel = &artifacts[0];
+    let [kernel, _, _, _, agent_without_protocol] = artifacts.as_slice() else {
+        panic!("unexpected Debian fixture contents");
+    };
+    // A selected agent package without a protocol member is still a normal
+    // VMinstall dependency. It must not be read for boot agent selection.
     let server = ScriptedServer::start(steps(
         DEB_CONFIG,
         DSC,
-        &[(kernel, true), (&artifacts[1], true)],
+        &[(kernel, true), (agent_without_protocol, true)],
     ))
     .await;
     let dir = workspace(&server, "pkg.dsc", DSC)?;
@@ -93,8 +94,60 @@ async fn offline_rejects_a_changed_cached_boot_object() -> Result<()> {
         .unwrap_or_else(|error| panic!("{online}\n{error}"));
     selected(&online)?;
 
-    let digest = hex::encode(Sha256::digest(&kernel.bytes));
-    let object = cached_object(&dir.path().join("cache"), &digest)?
+    let digest: [u8; 32] = Sha256::digest(&kernel.bytes).into();
+    let cache = dir.path().join("cache");
+    let lock = cached_entry(&cache, "snapshot")?.context("KVM must publish a trusted snapshot")?;
+    let original = fs::read(&lock)?;
+    let data = original
+        .strip_prefix(MAGIC)
+        .and_then(|bytes| bytes.get(32..))
+        .context("the native input lock epoch must be unchanged")?;
+    let mut snapshot: serde_json::Value = serde_json::from_slice(data)?;
+    let fields = snapshot.as_object().context("native input lock map")?;
+    assert_eq!(
+        fields["boot_kernel_object_sha256"],
+        serde_json::json!(digest)
+    );
+    let packages = fields["packages"]
+        .as_array()
+        .context("native dependency pins")?;
+    let agent_pin = packages
+        .iter()
+        .find(|package| package["name"] == agent_without_protocol.name)
+        .context("explicit VMinstall agent must still be pinned")?;
+    assert_eq!(agent_pin["vminstall"], serde_json::Value::Bool(true));
+    assert!(!fields.keys().any(|key| key.contains("agent")));
+
+    for (pinned, expected) in [
+        (
+            None,
+            "native KVM input lock has no kernel-ubs object digest",
+        ),
+        (
+            Some([0_u8; 32]),
+            "selected KVM kernel-ubs object differs from the trusted lock",
+        ),
+    ] {
+        let fields = snapshot.as_object_mut().context("native input lock map")?;
+        if let Some(pinned) = pinned {
+            fields.insert(
+                "boot_kernel_object_sha256".into(),
+                serde_json::to_value(pinned)?,
+            );
+        } else {
+            fields.remove("boot_kernel_object_sha256");
+        }
+        let data = serde_json::to_vec(&snapshot)?;
+        fs::write(&lock, [MAGIC, &Sha256::digest(&data), &data].concat())?;
+        let stderr = build(&dir, true).await?;
+        assert!(
+            stderr.contains(expected) && !stderr.contains(SELECTED),
+            "{stderr}"
+        );
+    }
+    fs::write(&lock, original)?;
+
+    let object = cached_entry(&cache, &hex::encode(digest))?
         .context("kernel must be staged as a pinned native object")?;
     let mut corrupted = kernel.bytes.clone();
     corrupted[0] ^= 1;

@@ -20,6 +20,8 @@ use sha2::{Digest as _, Sha256};
 use ubs_builder::kvm::extract::CHILD_ARG;
 use ubs_proto::builder::v1::RecipeFormat;
 
+const AGENT: &[u8] = include_bytes!(env!("UBS_EMBEDDED_AGENT"));
+
 fn entry(out: &mut Vec<u8>, name: &str, mode: u32, data: &[u8]) -> Result<()> {
     let inode = out.len();
     write!(
@@ -53,7 +55,6 @@ fn compose(raw: &[u8], fresh_root: bool) -> Result<(ExitStatus, Vec<u8>, Vec<u8>
     channel.set_write_timeout(Some(Duration::from_secs(10)))?;
     channel.set_read_timeout(Some(Duration::from_secs(10)))?;
     let grant = 16 * 1024 * 1024;
-    let agent = include_bytes!(env!("UBS_EMBEDDED_AGENT"));
     // Cargo may keep jobserver FDs open for the test executable. The worker's
     // restricted child deliberately rejects unexpected inherited descriptors.
     let mut cmd = Command::new("/bin/bash");
@@ -76,6 +77,8 @@ fn compose(raw: &[u8], fresh_root: bool) -> Result<(ExitStatus, Vec<u8>, Vec<u8>
     .arg(std::process::id().to_string())
     .arg((192_u64 * 1024 * 1024).to_string())
     .arg((raw.len() + grant).to_string())
+    .arg((RecipeFormat::Rpm as i32).to_string())
+    .arg(fresh_root.to_string())
     .env_clear()
     .stdin(Stdio::from(OwnedFd::from(child_channel)))
     .stdout(Stdio::from(File::open("/dev/null")?))
@@ -83,18 +86,10 @@ fn compose(raw: &[u8], fresh_root: bool) -> Result<(ExitStatus, Vec<u8>, Vec<u8>
     if rustix::process::geteuid().is_root() {
         cmd.uid(65_534).gid(65_534);
     }
-    let metadata = serde_json::to_vec(&json!({
-        "candidate": null,
-        "format": RecipeFormat::Rpm as i32,
-        "grant": grant,
-        "fresh_root": fresh_root,
-    }))?;
     let mut child = cmd.spawn()?;
     drop(cmd);
     let exchange = (|| -> Result<Vec<u8>> {
-        channel.write_all(&(metadata.len() as u32).to_le_bytes())?;
-        channel.write_all(&metadata)?;
-        channel.write_all(agent)?;
+        channel.write_all(AGENT)?;
         channel.shutdown(Shutdown::Write)?;
         let mut reply = Vec::new();
         channel.take(8192).read_to_end(&mut reply)?;
@@ -131,7 +126,10 @@ fn restricted_child_adds_only_the_runner_profile_and_tool_descriptor() -> Result
             json!(Sha256::digest(overlay).as_slice())
         );
         assert_eq!(reply["overlay_bytes"], json!(overlay.len()));
-        assert_eq!(reply["agent_object_sha256"], Value::Null);
+        assert_eq!(
+            reply["agent_sha256"],
+            json!(Sha256::digest(AGENT).as_slice())
+        );
 
         let fields = |header: &[u8], offset: usize| -> Result<usize> {
             Ok(usize::from_str_radix(
@@ -158,6 +156,12 @@ fn restricted_child_adds_only_the_runner_profile_and_tool_descriptor() -> Result
                 assert_eq!(
                     serde_json::from_slice::<Value>(&overlay[offset..data_end])?,
                     json!({"modprobe": "/sbin/modprobe", "mkfs_ext4": expected_formatter})
+                );
+            }
+            if name == "ubs/runner" {
+                assert!(
+                    &overlay[offset..data_end] == AGENT,
+                    "appended /ubs/runner differs from the worker's embedded agent"
                 );
             }
             offset = data_end.next_multiple_of(4);

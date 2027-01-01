@@ -12,7 +12,7 @@ use super::{cli, pair_reference, run, write_json, write_run};
 
 const CAPTURED: &str = "generation-one";
 const NEXT: &str = "generation-two";
-const COMPOSITION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const KERNEL_OBJECT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SPEC: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const CONFIG: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const QUOTA: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
@@ -49,7 +49,7 @@ fn write_key(path: &Path, pool: &str) -> Result<String> {
             r#""legacy_worker_image":"{}","candidate_engine":"native","candidate_version":"builder-1","#,
             r#""candidate_worker_image":"{}","quota":"{}"}}"#
         ),
-        pool, COMPOSITION, CONFIG, SOURCE, IMAGE, IMAGE, QUOTA,
+        pool, KERNEL_OBJECT, CONFIG, SOURCE, IMAGE, IMAGE, QUOTA,
     );
     fs::write(path, &canonical)?;
     let group = digest(path)?;
@@ -59,7 +59,7 @@ fn write_key(path: &Path, pool: &str) -> Result<String> {
 
 fn server_run(id: usize, engine: &str) -> Value {
     let mut value = run(id, engine, 1_000);
-    let profile = format!("kvm:{COMPOSITION}");
+    let profile = format!("kvm:{KERNEL_OBJECT}");
     value["baseline"] = json!(SOURCE);
     value["configuration"] = json!(CONFIG);
     value["profile"] = json!(profile);
@@ -92,7 +92,7 @@ fn worker_records(id: usize, group: &str, observation: &Value, time: u64) -> (Va
         "outcome": outcome,
         "log_truncated": false,
         "spec_sha256": SPEC,
-        "composition_sha256": COMPOSITION,
+        "kernel_object_sha256": KERNEL_OBJECT,
         "jobs": resources["jobs"],
         "run": {"run_id": format!("{}.1.7.shadow", id + 1), "reaped_ms": 100, "collected_ms": 110},
         "manifest_protobuf": manifest,
@@ -103,7 +103,7 @@ fn worker_records(id: usize, group: &str, observation: &Value, time: u64) -> (Va
         "group": group,
         "generation": CAPTURED,
         "spec_sha256": SPEC,
-        "composition_sha256": COMPOSITION,
+        "kernel_object_sha256": KERNEL_OBJECT,
         "resources": resources,
     });
     (sample, ledger)
@@ -182,8 +182,12 @@ fn shadow_export_seals_original_worker_bytes_and_requires_independent_bindings()
         ("/job_id", json!(2), "job/attempt"),
         ("/attempt", json!(2), "job/attempt"),
         ("/group", json!(CONFIG), "group/generation"),
-        ("/spec_sha256", json!(CONFIG), "spec/composition"),
-        ("/composition_sha256", json!(CONFIG), "spec/composition"),
+        ("/spec_sha256", json!(CONFIG), "spec or kernel object"),
+        (
+            "/kernel_object_sha256",
+            json!(CONFIG),
+            "spec or kernel object",
+        ),
         ("/resources/host_bytes", Value::Null, "resource ledger"),
     ] {
         let mut altered = ledger.clone();

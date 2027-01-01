@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "capture_kind": "replay",
   "provenance": "Synthetic aarch64 controlled partial-tools replay authored for UBS-709; no host, guest, RPM or initrd capture.",
   "arch": "aarch64",

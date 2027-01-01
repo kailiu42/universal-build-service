@@ -636,14 +636,10 @@ fn bootstrap_distinguishes_omitted_and_empty_directives() {
 }
 
 #[test]
-fn only_project_boot_objects_can_repeat_in_kvm_vminstall() {
-    let mut spec = spec();
+fn only_the_kernel_object_can_repeat_in_kvm_vminstall() {
     let mut trusted = profile();
     trusted.isolation = v1::IsolationClass::Kvm;
-    spec.profile.as_mut().unwrap().isolation = trusted.isolation.into();
     let validate = |spec: &v1::BuildSpec| validate(&start(spec.encode_to_vec()), RUN, &trusted, 32);
-    let kernel = add_dep(&mut spec, "kernel-ubs", v1::DependencyFlags::default());
-    let ordinary = add_dep(&mut spec, "libdemo", v1::DependencyFlags::default());
     let set_vminstall = |spec: &mut v1::BuildSpec, ids| {
         spec.inputs
             .as_mut()
@@ -653,16 +649,60 @@ fn only_project_boot_objects_can_repeat_in_kvm_vminstall() {
             .unwrap()
             .vminstall = Some(v1::BootstrapList { object_ids: ids });
     };
-    set_vminstall(&mut spec, vec![kernel, ordinary, kernel]);
-    assert_eq!(
-        validate(&spec).unwrap().bootstrap().vminstall,
-        [kernel, ordinary]
-    );
-    set_vminstall(&mut spec, vec![kernel, ordinary, ordinary]);
-    assert!(matches!(
-        validate(&spec),
-        Err(ValidationError::Duplicate("bootstrap directive"))
-    ));
+    for (format, recipe, native_arch, independent_arch) in [
+        (v1::RecipeFormat::Rpm, "demo.spec", "x86_64", "noarch"),
+        (v1::RecipeFormat::Debian, "demo.dsc", "amd64", "all"),
+        (v1::RecipeFormat::Arch, "PKGBUILD", "x86_64", "any"),
+        (v1::RecipeFormat::Alpine, "APKBUILD", "x86_64", "noarch"),
+    ] {
+        let mut spec = spec();
+        spec.format = format.into();
+        spec.recipe = recipe.into();
+        spec.inputs
+            .as_mut()
+            .unwrap()
+            .sources
+            .as_mut()
+            .unwrap()
+            .entries[0]
+            .name = recipe.into();
+        spec.profile.as_mut().unwrap().isolation = trusted.isolation.into();
+        let kernel = add_dep(&mut spec, "kernel-ubs", v1::DependencyFlags::default());
+        let agent = add_dep(&mut spec, "ubs-guest-agent", v1::DependencyFlags::default());
+        let ordinary = add_dep(&mut spec, "libdemo", v1::DependencyFlags::default());
+        let deps = &mut spec
+            .inputs
+            .as_mut()
+            .unwrap()
+            .dependencies
+            .as_mut()
+            .unwrap()
+            .entries;
+        for (dep, arch) in deps
+            .iter_mut()
+            .zip([native_arch, independent_arch, native_arch])
+        {
+            let nevra = dep.nevra.as_mut().unwrap();
+            nevra.version = Some("2.1".into());
+            nevra.release = Some("1".into());
+            nevra.arch = Some(arch.into());
+        }
+        set_vminstall(&mut spec, vec![kernel, agent, ordinary, kernel]);
+        let validated = validate(&spec).unwrap();
+        assert_eq!(validated.bootstrap().vminstall, [kernel, agent, ordinary]);
+        assert!(
+            validated
+                .recipe_dependencies()
+                .any(|(_, dep)| dep.object_id == agent)
+        );
+        for repeated in [agent, ordinary] {
+            set_vminstall(&mut spec, vec![kernel, agent, ordinary, repeated]);
+            assert!(matches!(
+                validate(&spec),
+                Err(ValidationError::Duplicate("bootstrap directive"))
+            ));
+        }
+    }
 }
 
 #[test]

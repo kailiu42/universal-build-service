@@ -334,7 +334,8 @@ impl Inputs {
         let build = wire.encode_to_vec();
         core::validate(&start(&build, &run_id), &run_id, trusted, table.len)?;
 
-        let (fingerprint, selection) = resolve_profile(&install, &table.inputs[..install_objects])?;
+        let (profile_digest, selection) =
+            resolve_profile(&install, &table.inputs[..install_objects])?;
         let mut digest = Sha256::new();
         if format == v1::RecipeFormat::Rpm {
             digest.update(b"ubs-install-key-v1\0");
@@ -342,7 +343,7 @@ impl Inputs {
             digest.update(b"ubs-install-key-v2\0");
             digest.update(wire.format.to_le_bytes());
         }
-        digest.update(fingerprint);
+        digest.update(profile_digest);
         digest.update(budget.root_bytes.to_le_bytes());
         digest.update(install_key_inputs);
         Ok((
