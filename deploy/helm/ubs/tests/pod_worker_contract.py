@@ -28,6 +28,27 @@ def validate_worker_config(worker, config):
         config["oidc"]["client_secret_file"] = str(secret)
         config["build"]["root_dir"] = str(root / "build")
         config["cache"]["dir"] = str(root / "cache")
+        # The ConfigMap mount does not exist on the CI host. Supply a real
+        # test certificate at a temporary path for the CLI's TLS validation.
+        ca_fields = [
+            (config[section], "ca_file")
+            for section in ("gateway", "oidc", "storage")
+            if "ca_file" in config[section]
+        ]
+        yocto = config["workloads"].get("yocto", {})
+        if "cachestore_ca_file" in yocto:
+            ca_fields.append((yocto, "cachestore_ca_file"))
+        if ca_fields:
+            ca = root / "ca.crt"
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "ec",
+                "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc",
+                "-subj", "/CN=UBS Pod worker test CA", "-days", "1",
+                "-keyout", root / "ca.key", "-out", ca,
+            ], check=True, capture_output=True)
+            for section, field in ca_fields:
+                assert section[field] == "/etc/ubs/ca/ca.crt"
+                section[field] = str(ca)
         path = root / "pod-worker.yaml"
         path.write_text(yaml.safe_dump(config), encoding="utf-8")
         subprocess.run([worker, "config", "validate", "--config", path], check=True)
