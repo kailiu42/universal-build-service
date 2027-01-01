@@ -476,6 +476,16 @@ impl Supervisor {
     }
 
     async fn sample_disk(&mut self) -> bool {
+        if let Some(podman) = &self.runtime.podman
+            && !matches!(self.drain_source, Some(DrainSource::Host))
+            && let Err(error) = podman.check_host()
+        {
+            tracing::error!(%error, "Podman isolation evidence lost; withdrawing capacity");
+            for assignment in self.slots.entries.iter_mut().flatten() {
+                assignment.reject();
+            }
+            return self.drain(DrainSource::Host);
+        }
         let pool = match &self.runtime.kube {
             Some(controller) => {
                 match time::timeout(POOL_SAMPLE_TIMEOUT, controller.pool_pressure()).await {
@@ -486,12 +496,7 @@ impl Supervisor {
             }
             None => Ok(None),
         };
-        let config = &self.runtime.config;
-        let path = config
-            .yocto()
-            .map_or(config.build.root_dir.as_path(), |settings| {
-                settings.workspace_dir.as_path()
-            });
+        let path = self.runtime.config.disk_pressure_path();
         self.slots
             .disk
             .as_mut()
@@ -1209,7 +1214,7 @@ impl Slots {
                 RejectReason::InsufficientResources,
             );
         }
-        if self.deferred_start && assign.grant.is_none() {
+        if (self.deferred_start || cfg.podman().is_some()) && assign.grant.is_none() {
             return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
         }
         let wire_grant = assign.grant;
@@ -1286,10 +1291,11 @@ impl Slots {
             tracing::info!(
                 job_id = id.job_id,
                 attempt = id.attempt,
-                engine = if execution == Execution::NativeKvm {
-                    "native-kvm"
-                } else {
-                    "native-pod"
+                engine = match execution {
+                    Execution::NativeKvm => "native-kvm",
+                    Execution::NativePod => "native-pod",
+                    Execution::RootlessPodman => "rootless-podman",
+                    Execution::Yocto => unreachable!("only Package jobs log recipe check policy"),
                 },
                 recipe_checks = check.unwrap_or(true),
                 recipe_check_source = if check.is_some() {
@@ -1814,6 +1820,10 @@ fn offer_is_current(
         && capabilities.offers().iter().any(|offer| {
             offer.arch == selection.offer.arch
                 && offer.profile_digest == selection.offer.profile_digest
+                && selection
+                    .required_features
+                    .iter()
+                    .all(|feature| offer.features.contains(feature))
                 && (offer == &selection.offer
                     || offer_digest(offer) == offer_digest(&selection.offer))
         })
@@ -1838,7 +1848,7 @@ fn validate_selection(
             let execution = match selection.provider {
                 ExecutionProvider::Kvm => Execution::NativeKvm,
                 ExecutionProvider::Kubernetes => Execution::NativePod,
-                ExecutionProvider::Podman => bail!("Podman execution is not qualified"),
+                ExecutionProvider::Podman => Execution::RootlessPodman,
             };
             let (format, project_boot_verified) = preflight(
                 cfg,
@@ -1858,7 +1868,10 @@ fn validate_selection(
         }
         (None, Some(task)) => {
             ensure!(
-                selection.provider == ExecutionProvider::Kvm,
+                matches!(
+                    selection.provider,
+                    ExecutionProvider::Kvm | ExecutionProvider::Podman
+                ),
                 "unqualified Yocto provider"
             );
             let context = task
@@ -1965,6 +1978,14 @@ fn preflight(
                 cfg.admits_package(plan.package_format()),
                 "recipe format is not enabled in the worker Package profile"
             );
+            Ok((plan.package_format(), false))
+        }
+        Execution::RootlessPodman => {
+            ensure!(
+                has_grant && !pesign_admitted,
+                "Podman requires a fixed slot grant and excludes PESIGN"
+            );
+            let plan = executor::validate(cfg, info, false, execution)?;
             Ok((plan.package_format(), false))
         }
         Execution::Yocto => bail!("Yocto has no Package build plan"),
@@ -2258,7 +2279,7 @@ provider:
 "
             }
             VmType::Podman => {
-                "provider: {kind: podman, podman: {quota_root: /unused/quota, userns_size: 65536}}\n"
+                "provider: {kind: podman, podman: {quota_root: /unused/quota, userns_size: 65536, root: {bytes: 8GiB, inodes: 100000}, input: {bytes: 4GiB, inodes: 100000}, output: {bytes: 2GiB, inodes: 100000}, tmp: {bytes: 1GiB, inodes: 100000}}}\n"
             }
         };
         let yaml = r#"
@@ -2329,7 +2350,14 @@ workloads:
                     bytes: 4 * resources::MIB,
                 },
             ),
-            _ => unreachable!(),
+            VmType::Podman => (
+                ExecutionProvider::Podman,
+                ExecutionClass::Container,
+                IsolationPolicy::Any,
+                DiskClass::Fixed {
+                    bytes: 15 * 1024 * resources::MIB,
+                },
+            ),
         };
         Selection {
             provider,
@@ -3144,10 +3172,38 @@ workloads:
     }
 
     #[test]
-    fn podman_has_no_qualified_runtime() {
+    fn podman_selection_cannot_weaken_policy_or_bypass_qualification() -> Result<()> {
         let config = config_fixture(VmType::Podman);
-        let error = crate::provider::check_supported(&config).unwrap_err();
-        assert!(error.to_string().contains("UBS-763"));
+        let mut selection = package_selection(VmType::Podman, "test");
+        let host: ubs_model::types::Arch = "x86_64".parse()?;
+        let capabilities = ExecutionCapabilities::new(
+            ExecutionProvider::Podman,
+            ExecutionClass::Container,
+            host.clone(),
+            vec![host],
+            vec![selection.offer.clone()],
+        )?;
+        assert!(offer_is_current(
+            &selection,
+            &capabilities,
+            &config.worker.pool
+        ));
+        for policy in [IsolationPolicy::Vm, IsolationPolicy::Kvm] {
+            selection.isolation = policy;
+            assert!(!offer_is_current(
+                &selection,
+                &capabilities,
+                &config.worker.pool
+            ));
+        }
+        selection.isolation = IsolationPolicy::Any;
+        selection.required_features = vec![ExecutionFeature::PesignFollowup];
+        assert!(!offer_is_current(
+            &selection,
+            &capabilities,
+            &config.worker.pool
+        ));
+        Ok(())
     }
 
     #[test]

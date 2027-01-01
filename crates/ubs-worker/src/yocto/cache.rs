@@ -36,6 +36,8 @@ pub(super) use writeback::writeback;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const READ_ONLY: u32 = 0o444;
+pub(in crate::yocto) const SOCKET_NAMES: [&str; 3] =
+    ["sstate.sock", "hashserv.sock", "prserv.sock"];
 
 fn domains(task: &YoctoTask) -> Result<&[i64]> {
     match task.execution.as_ref() {

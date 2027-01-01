@@ -303,7 +303,10 @@ fn start(
         pesign_admitted,
         generation: assign.lease_id,
         root: kube.map_or_else(
-            || runtime.config.build.root_dir.join(slot.to_string()),
+            || match runtime.config.podman() {
+                Some(settings) => settings.slot_root(slot).join("output/job"),
+                None => runtime.config.build.root_dir.join(slot.to_string()),
+            },
             |kube| kube.slot_root(slot),
         ),
         runtime,

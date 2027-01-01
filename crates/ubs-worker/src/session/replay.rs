@@ -420,6 +420,7 @@ cache: {{dir: "{root}/cache"}}
         native_kvm: None,
         cgroups: None,
         kube: None,
+        podman: None,
         yocto: None,
         ready: watch::channel(false).0,
     }))

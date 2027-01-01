@@ -51,6 +51,7 @@ struct Runtime {
     native_kvm: Option<executor::native::Profiles>,
     cgroups: Option<Arc<cgroup::Cgroups>>,
     kube: Option<kube::Controller>,
+    podman: Option<Arc<provider::podman::Podman>>,
     yocto: Option<yocto::Host>,
     ready: watch::Sender<bool>,
 }
@@ -63,7 +64,6 @@ pub fn schema() -> schemars::Schema {
 /// Checks local settings and credentials without contacting the dispatcher.
 pub async fn validate(path: &Path) -> Result<()> {
     let config = WorkerConfig::load(path)?;
-    provider::check_supported(&config)?;
     executor::native::load(&config)?;
     config.plane()?;
     if let Some(settings) = config.yocto() {
@@ -81,7 +81,6 @@ pub async fn run(path: &Path) -> Result<()> {
         filter: None,
     })?;
     let config = WorkerConfig::load(path)?;
-    provider::check_supported(&config)?;
     let health = Health::new();
     let session_ready = health.component("gateway");
     let router = admin_router(health, Some(install_metrics()?));
@@ -100,7 +99,7 @@ pub async fn run(path: &Path) -> Result<()> {
         let mut resources = resources::Resources::discover(
             &config,
             cache.remaining_growth().await,
-            provider.cgroups.is_some(),
+            provider.cgroups.is_some() || provider.podman.is_some(),
         )?;
         provider.qualify(&mut resources).await?;
         let mut hello = hostinfo::hello(&config)?;
@@ -109,6 +108,7 @@ pub async fn run(path: &Path) -> Result<()> {
             native_kvm,
             cgroups,
             kube,
+            podman,
             yocto,
         } = provider;
         session::run(
@@ -121,6 +121,7 @@ pub async fn run(path: &Path) -> Result<()> {
                 native_kvm,
                 cgroups,
                 kube,
+                podman,
                 yocto,
                 ready,
             }),

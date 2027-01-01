@@ -39,7 +39,7 @@ use ubs_storage_client::{
     worker::{BbservService, CacheClient, CacheError, DataPlaneError},
 };
 
-use super::{CHUNK_BYTES, LimitedFile, bind, domains, private_dir};
+use super::{CHUNK_BYTES, LimitedFile, SOCKET_NAMES, bind, domains, private_dir};
 
 const SSTATE_CONNECTIONS: usize = 32;
 const BBSERV_CONNECTIONS: usize = 8;
@@ -54,6 +54,14 @@ type Body = UnsyncBoxBody<Bytes, io::Error>;
 pub(in crate::yocto) struct Relays {
     tasks: JoinSet<()>,
     sockets: Vec<PathBuf>,
+}
+
+impl Relays {
+    pub(in crate::yocto) fn remove_paths_with_slot(&mut self) {
+        // Podman gives the mapped sandbox user ownership of the socket mount.
+        // The named sockets are removed by namespace-aware slot cleanup.
+        self.sockets.clear();
+    }
 }
 
 impl Drop for Relays {
@@ -103,19 +111,12 @@ pub(in crate::yocto) fn relays(
         tasks: JoinSet::new(),
         sockets: Vec::with_capacity(3),
     };
-    for (name, service, limit) in [
-        ("sstate.sock", None, SSTATE_CONNECTIONS),
-        (
-            "hashserv.sock",
-            Some(BbservService::Hashequiv),
-            BBSERV_CONNECTIONS,
-        ),
-        (
-            "prserv.sock",
-            Some(BbservService::Prserv),
-            BBSERV_CONNECTIONS,
-        ),
-    ] {
+    let services = [
+        (None, SSTATE_CONNECTIONS),
+        (Some(BbservService::Hashequiv), BBSERV_CONNECTIONS),
+        (Some(BbservService::Prserv), BBSERV_CONNECTIONS),
+    ];
+    for (name, (service, limit)) in SOCKET_NAMES.into_iter().zip(services) {
         let path = dir.join(name);
         let listener = bind(dir, name).context("bind Yocto relay socket")?;
         relays.sockets.push(path.clone());

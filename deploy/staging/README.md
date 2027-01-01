@@ -1470,6 +1470,93 @@ its `100m` CPU and `512Mi` memory limits. Imports use the existing
    and GCC 13 in `_buildinfo`, GCC 13 in the build log, and successful
    compilation of `timezone/zic.c` without the GCC 15 attribute error.
 
+## Bootstrap Staging with rootless Podman
+
+This optional host-based route seeds an **existing** Staging installation.
+It does not install the control plane, reset Staging, or change the legacy
+Kubernetes procedure. Follow [Rootless Podman RPM worker](../worker/README.md#rootless-podman-rpm-worker)
+to qualify and enroll an independent physical-host pool for
+`UBS:Bootstrap`. Follow [Prepare the Staging build pools](#prepare-the-staging-build-pools)
+for the OIDC authorization and grant checks. Use a different OIDC client,
+worker ID and enrollment for the native KVM pool `staging-primary`.
+Record the current routing, configs, and known-good boot inputs before
+changing anything. If host or offer qualification fails, stop here.
+
+### Seed over HTTPS
+
+Arrange an exclusive seed window with the deployment owner: suspend and
+drain other deployers and seeders, and avoid unrelated project edits. Use
+the installed revision's checkout on an approved runner that can reach
+the public Staging API and issuer and the approved upstream endpoints.
+Use the protected `ubs-staging-seed` credential file, not the Podman or
+KVM worker's credential. Keep TLS verification enabled and shell tracing
+off; run the seed with no mode flags:
+
+```bash
+UBS_SEED_API=https://api.ubs-stag.jcsmt.com \
+UBS_SEED_ISSUER=https://sso.ubs-stag.jcsmt.com/realms/ubs-staging \
+UBS_SEED_SECRET_FILE=/etc/ubs-seed-oidc/client-secret \
+  bash deploy/staging/seed/seed.sh
+```
+
+Use the checked-in locks and recipe. See [Resume a partial seed](#resume-a-partial-seed)
+for `UBS_SEED_RECIPE_DIR`, `UBS_SEED_DATA_DIR`, and the policy and
+publication wait settings. A timeout does not undo existing changes;
+inspect the named stage, correct the cause, and rerun with the same
+HTTPS settings rather than wiping data.
+
+When the seed creates the empty records, have a browser administrator
+follow [Route the Staging builds](#route-the-staging-builds): set
+`UBS:Bootstrap` to `any` and the approved Podman pool, and keep
+`openSUSE:Leap:16.0` on `kvm` and `staging-primary`. Read back **both**
+effective values for `kernel-obs-build` and for each Leap package.
+The seed's bearer check verifies isolation, not pool selection.
+The seed uploads only `kernel-obs-build.spec`, `build-images.sh` and
+`dracut.conf` as bootstrap sources, never a prebuilt boot RPM. Confirm
+the pinned SLFO and Backports inputs match `base.lock`, the bootstrap
+inherits the VM-free SLFO config, and its effective `_buildconfig` and
+`_buildinfo` select the kernel and early tools without `kernel-obs-build`
+or a VM dependency. The nonpersistent Leap solve must select exactly
+one bootstrap `kernel-obs-build` VM-install input.
+
+### Verify publication, boot and pin changes
+
+1. Use [Verify the bootstrap RPM and all five KVM builds](#verify-the-bootstrap-rpm-and-all-five-kvm-builds)
+   to confirm publication from the approved Podman pool, inspect the exact
+   two-file x86_64 boot payload, and record the RPM, kernel and raw initrd
+   SHA-256 values. Keep that RPM and its source/config and dependency
+   baseline as a known-good rollback point after it passes a real boot.
+2. On the same qualified physical host, switch to the separate
+   [native KVM instance](#connect-an-external-worker) after draining the
+   Podman worker if reusing host resources. Use the separately enrolled
+   `staging-primary` client, secret, config, state and cache. Do not
+   change the Leap policy or use a host kernel to bypass project boot.
+   Verify an actual Leap `hello` build: match its frozen VM-install
+   input and the worker's `selected native KVM boot inputs` event to the
+   three recorded hashes, and require successful KVM launch, the guest
+   vsock handshake, the expected running kernel release and downloadable
+   published artifacts. A successful solve or selection log is not boot
+   evidence. Use the linked verification section for the other four packages.
+3. To exercise a changed upper-layer kernel, preserve the old boot RPM
+   and a frozen assignment or isolated consumer pinned to its digest.
+   Select the exact new `kernel-default` from a reviewed upper repository
+   layer in the bootstrap build path. Verify it in bootstrap `_buildinfo`
+   and leave the bootstrap dependencies VM-free. Rebuild and publish
+   `kernel-obs-build` with a distinct artifact version, repeating payload
+   inspection and recording the new hashes and kernel release. Confirm a
+   fresh Leap `hello` solve picks the new pin from `UBS:Bootstrap`, then
+   verify a real KVM boot and build as above. Recheck a build still pinned
+   to the old input and verify it selects and boots the old kernel; do not
+   let a pin silently resolve to whichever RPM was published last.
+4. If publication, selection or boot fails, stop new dispatch for the
+   affected packages and drain or fence attempts before changing
+   inputs. Restore the recorded known-good repository path, boot pin and
+   policy; keep the candidate RPM out of the active path and preserve
+   objects still needed by frozen assignments. Verify the exact old
+   hashes and a successful KVM `hello` boot before resuming. If no
+   certified configuration is available, leave jobs scheduled. Do not
+   weaken isolation or reset Staging to recover.
+
 ## Connect an external Worker
 
 Follow the [Worker systemd guide](../worker/README.md) to configure

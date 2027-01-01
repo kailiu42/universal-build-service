@@ -23,7 +23,9 @@ use super::{
     state::{Effect, Event, Publication},
 };
 use crate::{
-    executor::{self, BuildClock, BuildDrain, BuildPlan, BuildResult, native, pesign::Mode},
+    executor::{
+        self, BuildClock, BuildDrain, BuildPlan, BuildResult, native, pesign::Mode, podman,
+    },
     inputs, kube, logs,
     project_certificate::ProjectCertificate,
     project_public_key::ProjectPublicKey,
@@ -192,8 +194,20 @@ impl Job {
         stop: watch::Sender<CancelMode>,
         events: mpsc::UnboundedSender<super::Event>,
     ) -> Disposition {
-        match self.runtime.package_provider() {
-            Ok(PackageProvider::Kvm) => {}
+        let input = match self.runtime.package_provider() {
+            Ok(PackageProvider::Kvm) => None,
+            Ok(PackageProvider::Podman(_)) => {
+                match podman::SlotInput::new(&self.runtime.config, self.slot) {
+                    Ok(input) => Some(input),
+                    Err(error) => {
+                        self.drain_host(
+                            &events,
+                            DrainCause::with_error("podman_input_quota", error),
+                        );
+                        return Disposition::InvalidGrant;
+                    }
+                }
+            }
             Ok(PackageProvider::Kubernetes(controller)) => {
                 return self.run_package_pod(controller, &xml, &stop, &events).await;
             }
@@ -201,15 +215,29 @@ impl Job {
                 tracing::warn!(job_id = self.id, %error, "Package assignment has no admitted provider");
                 return Disposition::InvalidGrant;
             }
-        }
+        };
         if let Err(error) = self.initialize().await {
             self.drain_host(&events, DrainCause::with_error("job_directory", error));
             return Disposition::Quarantined;
         }
-        let result = match self.follow_build(xml, &stop).await {
+        if let Some(input) = &input
+            && let Err(error) = fs::DirBuilder::new().mode(0o700).create(&input.path).await
+        {
+            self.drain_host(
+                &events,
+                DrainCause::with_error("podman_input_directory", error),
+            );
+            return Disposition::Quarantined;
+        }
+        let result = match self.follow_build(xml, &stop, input.as_ref()).await {
             Ok(mut result) => {
                 if result.outcome == JobOutcome::Badhost && result.drain.is_none() {
-                    result.drain = Some(BuildDrain::ClearRoot(DrainCause::new("native_badhost")));
+                    let reason = if input.is_some() {
+                        "podman_badhost"
+                    } else {
+                        "native_badhost"
+                    };
+                    result.drain = Some(BuildDrain::ClearRoot(DrainCause::new(reason)));
                 }
                 match result.drain.take() {
                     Some(BuildDrain::RetainRoot(cause)) => {
@@ -225,22 +253,24 @@ impl Job {
             }
             Err(Superseded) => Err(Superseded),
         };
-        // Reaping and artifact verification have finished. Retire the runtime
-        // before starting publication; only the trusted staging tree remains.
-        if !self
-            .clear_path(&self.root.join(native::EXECUTION_DIR), &events)
-            .await
+        // KVM also has an execution directory to retire before publication.
+        // Podman has reaped its container and retains quota-backed staging
+        // until publication has finished with those files.
+        if input.is_none()
+            && !self
+                .clear_path(&self.root.join(native::EXECUTION_DIR), &events)
+                .await
         {
             return Disposition::Quarantined;
         }
         let report = match result {
-            Ok(result) => self.publish_result(result, &[]).await,
+            Ok(result) => self.publish_result(result, &[], &events).await,
             Err(Superseded) => Disposition::Finished(
                 JobOutcome::Failed,
                 Err(Uncommitted::new("prepare", "fenced", None)),
             ),
         };
-        if self.clear_path(&self.root, &events).await {
+        if self.clear_job(&events).await {
             report
         } else {
             Disposition::Quarantined
@@ -282,7 +312,7 @@ impl Job {
             kube::Completion::Discard => Disposition::not_committed(JobOutcome::Failed, "discard"),
             kube::Completion::Unschedulable => Disposition::Unschedulable,
             kube::Completion::Quarantined => Disposition::Quarantined,
-            kube::Completion::Report(report) => self.publish_kube(report).await,
+            kube::Completion::Report(report) => self.publish_kube(report, events).await,
         }
     }
 
@@ -341,13 +371,31 @@ impl Job {
                 &files,
                 &[],
                 telemetry.as_ref(),
+                &events,
             )
             .await;
-        if self.clear_path(&self.root, &events).await {
+        if self.clear_job(&events).await {
             report
         } else {
             Disposition::Quarantined
         }
+    }
+
+    async fn clear_job(&self, events: &mpsc::UnboundedSender<super::Event>) -> bool {
+        let Some(podman) = &self.runtime.podman else {
+            return self.clear_path(&self.root, events).await;
+        };
+        let podman = podman.clone();
+        let slot = self.slot;
+        let cleanup = tokio::task::spawn_blocking(move || podman.cleanup_slot(slot))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(std::convert::identity);
+        if let Err(error) = cleanup {
+            self.drain_host(events, DrainCause::with_error("podman_slot_cleanup", error));
+            return false;
+        }
+        true
     }
 
     async fn clear_path(&self, path: &Path, events: &mpsc::UnboundedSender<super::Event>) -> bool {
@@ -367,11 +415,12 @@ impl Job {
         &self,
         xml: Vec<u8>,
         stop: &watch::Sender<CancelMode>,
+        input: Option<&podman::SlotInput>,
     ) -> Result<BuildResult, Superseded> {
         let (done, finished) = watch::channel(false);
         let follow = logs::stream(self, finished, stop);
         tokio::pin!(follow);
-        let build = self.build(xml);
+        let build = self.build(xml, input);
         tokio::pin!(build);
         tokio::select! {
             result = &mut build => {
@@ -406,7 +455,11 @@ impl Job {
         result
     }
 
-    async fn build(&self, bytes: Vec<u8>) -> Result<BuildResult, Superseded> {
+    async fn build(
+        &self,
+        bytes: Vec<u8>,
+        input: Option<&podman::SlotInput>,
+    ) -> Result<BuildResult, Superseded> {
         let clock = BuildClock::start();
         let Some(info) = std::str::from_utf8(&bytes)
             .ok()
@@ -417,17 +470,36 @@ impl Job {
                 .await);
         };
         drop(bytes);
-        let plan = match executor::validate(
-            &self.runtime.config,
-            &info,
-            self.pesign_admitted,
-            Execution::NativeKvm,
-        ) {
+        let execution = if input.is_some() {
+            Execution::RootlessPodman
+        } else {
+            Execution::NativeKvm
+        };
+        let plan = executor::validate(&self.runtime.config, &info, self.pesign_admitted, execution);
+        let plan = match plan {
             Ok(plan) => plan,
+            Err(_) if input.is_some() => {
+                return Ok(self
+                    .failed(
+                        JobOutcome::Failed,
+                        "invalid rootless Podman Package assignment",
+                    )
+                    .await);
+            }
             Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
         };
-        let meta = match executor::meta::render_kvm(&plan) {
+        let meta = if input.is_some() {
+            executor::meta::render(&info)
+        } else {
+            executor::meta::render_kvm(&plan)
+        };
+        let meta = match meta {
             Ok(meta) => meta,
+            Err(_) if input.is_some() => {
+                return Ok(self
+                    .failed(JobOutcome::Failed, "invalid rootless Podman build metadata")
+                    .await);
+            }
             Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
         };
         if let Err(error) = fs::write(self.root.join(".build.meta"), meta).await {
@@ -444,7 +516,7 @@ impl Job {
         let inputs = tokio::select! {
             biased;
             _ = cancel.wait_for(|mode| *mode != CancelMode::Unspecified) => None,
-            result = self.prepare(&plan) => Some(result),
+            result = self.prepare(&plan, input) => Some(result),
         };
         let inputs = match inputs {
             None => {
@@ -459,6 +531,29 @@ impl Job {
             }
             Some(Ok(inputs)) => inputs,
         };
+        let identity = ServerIdentity {
+            job_id: self.id,
+            attempt: self.attempt,
+            lease_generation: self.generation,
+            lane: BuildLane::Primary as i32,
+        };
+        if let Some(input) = input {
+            return Ok(podman::execute(
+                podman::Attempt {
+                    runtime: self.runtime.clone(),
+                    root: self.root.clone(),
+                    input: input.clone(),
+                    info,
+                    inputs,
+                    identity,
+                    grant: self.grant,
+                    slot: self.slot,
+                },
+                clock,
+                self.cancel.clone(),
+            )
+            .await);
+        }
         let mode = plan.mode;
         Ok(native::execute(
             native::Attempt {
@@ -467,12 +562,7 @@ impl Job {
                 info,
                 mode,
                 inputs,
-                identity: ServerIdentity {
-                    job_id: self.id,
-                    attempt: self.attempt,
-                    lease_generation: self.generation,
-                    lane: BuildLane::Primary as i32,
-                },
+                identity,
                 grant: self.grant,
                 slot: self.slot,
             },
@@ -482,7 +572,11 @@ impl Job {
         .await)
     }
 
-    async fn prepare(&self, plan: &BuildPlan<'_>) -> Result<inputs::PreparedInputs, PrepareError> {
+    async fn prepare(
+        &self,
+        plan: &BuildPlan<'_>,
+        input: Option<&podman::SlotInput>,
+    ) -> Result<inputs::PreparedInputs, PrepareError> {
         let mut retries = 0;
         let resolved = loop {
             match self
@@ -513,29 +607,48 @@ impl Job {
             }
         };
         let mut renewed = false;
-        let profile = self.runtime.config.native_kvm().ok_or_else(|| {
-            PrepareError::new(
-                "input_staging",
-                "missing native KVM Package profile",
-                Some(JobOutcome::Badhost),
-            )
-        })?;
-        let input_cap = native::input_stage_cap(profile);
+        let input_cap = match input {
+            Some(input) => input.stage_cap,
+            None => {
+                let profile = self.runtime.config.native_kvm().ok_or_else(|| {
+                    PrepareError::new(
+                        "input_staging",
+                        "missing native KVM Package profile",
+                        Some(JobOutcome::Badhost),
+                    )
+                })?;
+                native::input_stage_cap(profile)
+            }
+        };
         let mut prepared = loop {
             self.connected().await.map_err(|_| {
                 PrepareError::new("input_connection", "input preparation lost its lease", None)
             })?;
             let previous = self.cap.borrow().clone();
-            match inputs::prepare(
-                &self.runtime,
-                &self.root,
-                plan,
-                &resolved,
-                &self.cap,
-                input_cap,
-            )
-            .await
-            {
+            let staged = if let Some(input) = input {
+                // The same strict manifest path as the native Pod: no KVM
+                // startup exceptions, certificate or project key injection.
+                inputs::stage(
+                    &self.runtime.plane,
+                    &input.path,
+                    plan,
+                    &resolved,
+                    &self.cap,
+                    input_cap,
+                )
+                .await
+            } else {
+                inputs::prepare(
+                    &self.runtime,
+                    &self.root,
+                    plan,
+                    &resolved,
+                    &self.cap,
+                    input_cap,
+                )
+                .await
+            };
+            match staged {
                 Ok(inputs) => break inputs,
                 Err(err) if err.unauthorized() && !renewed => {
                     self.refreshed(&previous).await.map_err(|_| PrepareError {
@@ -548,9 +661,26 @@ impl Job {
                     })?;
                     renewed = true;
                 }
-                Err(error) => return Err(PrepareError::input(&error)),
+                Err(error) => {
+                    if input.is_some()
+                        && let inputs::InputError::Storage(
+                            ubs_storage_client::worker::DataPlaneError::Io(cause),
+                        ) = &error
+                        && podman::quota_exhausted(cause)
+                    {
+                        return Err(PrepareError::new(
+                            "input_staging",
+                            "build inputs exceeded the Podman slot quota",
+                            Some(JobOutcome::Failed),
+                        ));
+                    }
+                    return Err(PrepareError::input(&error));
+                }
             }
         };
+        if input.is_some() {
+            return Ok(prepared);
+        }
         let followup = plan.mode.is_followup();
         if (followup || prepared.recipe.needs_project_certificate) && !self.pesign_admitted {
             return Err(PrepareError::new(
@@ -724,7 +854,11 @@ impl Job {
         }
     }
 
-    async fn publish_kube(&self, report: kube::Report) -> Disposition {
+    async fn publish_kube(
+        &self,
+        report: kube::Report,
+        events: &mpsc::UnboundedSender<super::Event>,
+    ) -> Disposition {
         let outcome = JobOutcome::try_from(report.outcome).unwrap_or(JobOutcome::Badhost);
         let files = crate::pod::metadata_paths(&self.root);
         self.publish_result(
@@ -734,17 +868,29 @@ impl Job {
                 ..BuildResult::empty(outcome)
             },
             &report.files,
+            events,
         )
         .await
     }
 
-    async fn publish_result(&self, result: BuildResult, staged: &[ResultFile]) -> Disposition {
+    async fn publish_result(
+        &self,
+        result: BuildResult,
+        staged: &[ResultFile],
+        events: &mpsc::UnboundedSender<super::Event>,
+    ) -> Disposition {
         let kind = result.boot_failure.map_or(
             ResultKind::Outcome(result.outcome),
             ResultKind::ProjectBootFailure,
         );
-        self.publish(kind, &result.files, staged, result.telemetry.as_ref())
-            .await
+        self.publish(
+            kind,
+            &result.files,
+            staged,
+            result.telemetry.as_ref(),
+            events,
+        )
+        .await
     }
 
     async fn publish(
@@ -753,6 +899,7 @@ impl Job {
         files: &BTreeMap<String, PathBuf>,
         staged: &[ResultFile],
         telemetry: Option<&ResourceTelemetry>,
+        events: &mpsc::UnboundedSender<super::Event>,
     ) -> Disposition {
         let mut state = Publication::new(kind);
         let mut cancel = self.cancel.clone();
@@ -784,6 +931,30 @@ impl Job {
                     }),
                 },
                 Effect::Commit(_) => {
+                    if let Some(podman) = &self.runtime.podman {
+                        let podman = podman.clone();
+                        let health = tokio::task::spawn_blocking(move || podman.check_host())
+                            .await
+                            .map_err(anyhow::Error::from)
+                            .and_then(std::convert::identity);
+                        if let Err(error) = health {
+                            self.drain_host(
+                                events,
+                                DrainCause::with_error("podman_host_health", error),
+                            );
+                            return Disposition::not_committed(
+                                JobOutcome::Badhost,
+                                "podman_host_health",
+                            );
+                        }
+                        match cancel.has_changed() {
+                            Ok(true) => continue,
+                            Err(_) => {
+                                return Disposition::not_committed(JobOutcome::Failed, "fenced");
+                            }
+                            Ok(false) => {}
+                        }
+                    }
                     // Check cancellation at dispatch; never abort an issued commit.
                     upload::commit(self, kind, &manifest, telemetry)
                         .await

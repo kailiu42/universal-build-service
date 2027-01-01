@@ -2,6 +2,7 @@
 
 pub(crate) mod kvm;
 pub(crate) mod podman;
+pub(crate) mod podman_yocto;
 
 use std::{collections::BTreeSet, ffi::OsStr, sync::Arc};
 
@@ -33,12 +34,14 @@ pub(crate) struct Probed {
     pub(crate) native_kvm: Option<native::Profiles>,
     pub(crate) cgroups: Option<Arc<cgroup::Cgroups>>,
     pub(crate) kube: Option<kube::Controller>,
+    pub(crate) podman: Option<Arc<podman::Podman>>,
     pub(crate) yocto: Option<yocto::Host>,
 }
 
 pub(crate) enum PackageProvider<'a> {
     Kvm,
     Kubernetes(&'a kube::Controller),
+    Podman(&'a podman::Podman),
 }
 
 impl Runtime {
@@ -50,24 +53,24 @@ impl Runtime {
         match (self.config.vm_type(), &self.kube) {
             (VmType::Kvm, None) if self.native_kvm.is_some() => Ok(PackageProvider::Kvm),
             (VmType::Kube, Some(controller)) => Ok(PackageProvider::Kubernetes(controller)),
+            (VmType::Podman, None) => Ok(PackageProvider::Podman(
+                self.podman
+                    .as_deref()
+                    .context("missing qualified Podman provider")?,
+            )),
             _ => bail!("worker has no qualified Package provider"),
         }
     }
 }
 
-pub(crate) fn check_supported(config: &WorkerConfig) -> Result<()> {
-    ensure!(
-        config.podman().is_none() && config.vm_type() != VmType::Podman,
-        "provider.podman: {}",
-        podman::UNAVAILABLE
-    );
-    Ok(())
-}
-
 impl Probed {
     pub(crate) async fn open(config: &WorkerConfig) -> Result<Self> {
-        check_supported(config)?;
         let native_kvm = native::load(config)?;
+        let podman = if config.podman().is_some() {
+            Some(Arc::new(podman::Podman::open(config).await?))
+        } else {
+            None
+        };
         let (kube, cgroups) = match config.vm_type() {
             VmType::Kvm => {
                 let groups = if config.yocto().is_some() {
@@ -90,10 +93,10 @@ impl Probed {
                 )?;
                 (Some(controller), None)
             }
-            VmType::Podman => unreachable!("unsupported provider rejected"),
+            VmType::Podman => (None, None),
         };
         let yocto = match config.yocto() {
-            Some(settings) => Some(yocto::Host::open(settings, config).await?),
+            Some(settings) => Some(yocto::Host::open(settings, config, podman.as_deref()).await?),
             None => None,
         };
         if let Some(groups) = &cgroups {
@@ -106,6 +109,7 @@ impl Probed {
             native_kvm,
             cgroups,
             kube,
+            podman,
             yocto,
         })
     }
@@ -136,7 +140,13 @@ impl Probed {
                 (ExecutionProvider::Kubernetes, ExecutionClass::Kata)
             }
             VmType::Kube => (ExecutionProvider::Kubernetes, ExecutionClass::Container),
-            VmType::Podman => bail!("provider.podman has no certified workload"),
+            VmType::Podman => {
+                ensure!(
+                    self.podman.is_some(),
+                    "provider.podman has no qualified runtime"
+                );
+                (ExecutionProvider::Podman, ExecutionClass::Container)
+            }
         };
         let mut offers = Vec::new();
         hello.capabilities.clone_from(&config.worker.capabilities);
@@ -149,18 +159,29 @@ impl Probed {
             let disk_class = resources
                 .yocto_disk_class()
                 .context("nominal Yocto disk budget cannot provide an executable disk class")?;
-            let profile = config
-                .yocto_profile_digest()
-                .context("missing Yocto profile")?;
+            let profile = qualified_profile(
+                config,
+                config
+                    .yocto_profile_digest()
+                    .context("missing Yocto profile")?,
+            );
             for (release, digest) in yocto.verified_executors() {
-                let (release, boundary) = match release {
-                    WireRelease::Kirkstone => {
+                let (release, boundary) = match (provider, release) {
+                    (ExecutionProvider::Podman, WireRelease::Kirkstone) => (
+                        YoctoRelease::Kirkstone,
+                        b"podman-yocto-kirkstone".as_slice(),
+                    ),
+                    (ExecutionProvider::Podman, WireRelease::Scarthgap) => (
+                        YoctoRelease::Scarthgap,
+                        b"podman-yocto-scarthgap".as_slice(),
+                    ),
+                    (ExecutionProvider::Kvm, WireRelease::Kirkstone) => {
                         (YoctoRelease::Kirkstone, b"kvm-yocto-kirkstone".as_slice())
                     }
-                    WireRelease::Scarthgap => {
+                    (ExecutionProvider::Kvm, WireRelease::Scarthgap) => {
                         (YoctoRelease::Scarthgap, b"kvm-yocto-scarthgap".as_slice())
                     }
-                    WireRelease::Unspecified => bail!("unrecognized probed Yocto release"),
+                    _ => bail!("unrecognized probed Yocto provider or release"),
                 };
                 let manifest_digest =
                     Sha256::try_from(digest.strip_prefix("sha256:").unwrap_or(digest))?;
@@ -190,12 +211,20 @@ impl Probed {
                 !disk_classes.is_empty(),
                 "nominal Package disk budget cannot provide an executable disk class"
             );
-            let profile = config
-                .package_profile_digest()
-                .context("missing Package profile")?;
-            let boundary = config
-                .kubernetes()
-                .map_or("kvm", kube::Kubernetes::probe_identity);
+            let profile = qualified_profile(
+                config,
+                config
+                    .package_profile_digest()
+                    .context("missing Package profile")?,
+            );
+            let boundary = config.kubernetes().map_or(
+                if provider == ExecutionProvider::Podman {
+                    "podman-package-v1"
+                } else {
+                    "kvm"
+                },
+                kube::Kubernetes::probe_identity,
+            );
             let pesign = offers_pesign(config, EMBEDDED_AGENT);
             for (format, wire_format, key) in [
                 (
@@ -220,6 +249,10 @@ impl Probed {
                 ),
             ] {
                 if !config.admits_package(format)
+                    || self
+                        .podman
+                        .as_ref()
+                        .is_some_and(|podman| !podman.qualifies_package(format))
                     || self
                         .native_kvm
                         .as_ref()
@@ -261,6 +294,21 @@ impl Probed {
         }
         Ok(capabilities)
     }
+}
+
+fn qualified_profile(config: &WorkerConfig, profile: [u8; 32]) -> [u8; 32] {
+    let Some(settings) = config.podman() else {
+        return profile;
+    };
+    let mut hash = Hasher::new();
+    hash.update(b"ubs-worker/podman-geometry/v1\0");
+    hash.update(profile);
+    hash.update(settings.userns_size.to_le_bytes());
+    for (_, quota) in settings.volumes() {
+        hash.update(quota.bytes.to_le_bytes());
+        hash.update(quota.inodes.to_le_bytes());
+    }
+    hash.finalize().into()
 }
 
 pub(crate) fn offers_pesign(config: &WorkerConfig, agent: &[u8]) -> bool {

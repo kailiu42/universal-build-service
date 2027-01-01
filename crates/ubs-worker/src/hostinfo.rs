@@ -5,12 +5,10 @@ use std::{
     fs,
     io::{self, Read},
     iter,
-    path::Path,
     sync::LazyLock,
 };
 
 use anyhow::{Context, Result, bail};
-use rustix::{fs::statvfs, io::Errno};
 use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::worker::v1::{CrateVersion, ExecutionClass, Hardware, Hello, Linux};
 
@@ -25,7 +23,6 @@ static INCARNATION: LazyLock<io::Result<String>> = LazyLock::new(|| {
 /// Probe the host and assemble the initial worker advertisement. The session adds resume entries.
 pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
     let worker = &config.worker;
-    let build = &config.build;
     let cpuinfo = fs::read_to_string("/proc/cpuinfo").context("reading /proc/cpuinfo")?;
     let cpu = parse_cpuinfo(&worker.hostarch, &cpuinfo);
     let version = fs::read_to_string("/proc/version").context("reading /proc/version")?;
@@ -38,8 +35,17 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
             u64::from(config.vm().disk) * MIB,
         ),
         VmType::Podman => {
-            let (memory, swap) = physical_memory()?;
-            (memory, swap, disk_capacity(&build.root_dir)?)
+            let (memory, _) = physical_memory()?;
+            let slot = config
+                .podman()
+                .context("missing Podman settings")?
+                .total_bytes()?;
+            (
+                memory,
+                0,
+                slot.checked_mul(u64::from(worker.slots))
+                    .context("Podman disk capacity overflows")?,
+            )
         }
         VmType::Kube => {
             let capacity = config
@@ -359,17 +365,6 @@ fn parse_meminfo(text: &str) -> Result<(u64, u64)> {
         memory.context("missing MemTotal in /proc/meminfo")?,
         swap.unwrap_or(0),
     ))
-}
-
-fn disk_capacity(root: &Path) -> Result<u64> {
-    for path in root.ancestors() {
-        match statvfs(path) {
-            Ok(stats) => return Ok(stats.f_blocks.saturating_mul(stats.f_frsize)),
-            Err(Errno::NOENT) => {}
-            Err(error) => return Err(error).context("reading build.root_dir filesystem capacity"),
-        }
-    }
-    bail!("no existing build.root_dir filesystem")
 }
 
 #[cfg(test)]
