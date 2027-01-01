@@ -4,7 +4,7 @@ use std::{
     future::Future,
     io::{self, Read as _, Write},
     os::unix::fs::{PermissionsExt as _, symlink},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -132,7 +132,7 @@ impl YoctoPayload {
     }
 }
 
-/// Validated artifact receipts and runner output, for the controller to publish.
+/// Validated result file receipts and runner output, for the controller to publish.
 #[derive(Debug, PartialEq)]
 pub struct YoctoManifest {
     /// The protobuf `JobOutcome` value.
@@ -164,7 +164,7 @@ impl YoctoManifest {
     /// Decode the single bounded manifest emitted by the trusted transfer phase.
     ///
     /// # Errors
-    /// Returns an error for malformed framing or mismatched artifact receipts.
+    /// Returns an error for malformed framing or incomplete or mismatched receipts.
     pub fn parse_logs(bytes: &[u8]) -> Result<Self> {
         ensure!(
             bytes.len() <= MAX_YOCTO_MANIFEST_BYTES,
@@ -232,14 +232,10 @@ impl YoctoManifest {
                 JobOutcome::Succeeded | JobOutcome::Failed
             ) && !self.output.is_empty()
                 && self.output.len() <= results::MAX_REPORT_BYTES
-                && self.files.len() <= MAX_RESULT_FILES - 2,
+                && self.files.len() <= MAX_RESULT_FILES,
             "invalid Yocto result envelope"
         );
         let output = YoctoBuildOutput::decode(self.output.as_slice())?;
-        ensure!(
-            output.artifacts.len() == self.files.len(),
-            "incomplete Yocto artifact receipts"
-        );
         let mut files = BTreeMap::new();
         for file in &self.files {
             validate_result_name(&file.name)?;
@@ -247,9 +243,17 @@ impl YoctoManifest {
                 lower_hex(&file.md5, 32)
                     && lower_hex(&file.sha256, 64)
                     && files.insert(file.name.as_str(), file).is_none(),
-                "invalid Yocto artifact receipt"
+                "invalid Yocto result file receipt"
             );
         }
+        ensure!(
+            files.remove("logfile").is_some() && files.remove("meta").is_some_and(|f| f.size > 0),
+            "missing Yocto logfile or log index receipt"
+        );
+        ensure!(
+            output.artifacts.len() == files.len(),
+            "incomplete Yocto artifact receipts"
+        );
         for artifact in &output.artifacts {
             ensure!(
                 files.remove(artifact.path.as_str()).is_some_and(
@@ -643,6 +647,40 @@ fn ensure_seed_fits_workspace(staging: &Path, allowance: u64) -> Result<(), Phas
     Ok(())
 }
 
+struct TransferResults {
+    collected: results::Collected,
+    diagnostics: [(&'static str, PathBuf); 2],
+}
+
+async fn collect_transfer_results(
+    task: &YoctoTask,
+    work: &Path,
+    staging: &Path,
+    report: &[u8],
+    unit_log_bytes: u64,
+    log_bytes: u64,
+    output_bytes: u64,
+) -> Result<TransferResults, PhaseError> {
+    let log = staging.join(".build.log");
+    File::create_new(&log)
+        .map_err(|_| PhaseError::Infrastructure("opening private Yocto log staging"))?;
+    let collected = results::collect(
+        task,
+        work,
+        staging,
+        report,
+        unit_log_bytes,
+        log_bytes,
+        output_bytes,
+    )
+    .await
+    .map_err(|_| PhaseError::MalformedYoctoReport)?;
+    Ok(TransferResults {
+        collected,
+        diagnostics: [("meta", staging.join(".build.meta")), ("logfile", log)],
+    })
+}
+
 pub(super) async fn transfer() -> Result<(), PhaseError> {
     let (mut payload, task) = YoctoPayload::read()
         .map_err(|_| PhaseError::Infrastructure("reading projected Yocto job payload"))?;
@@ -652,9 +690,10 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
         .map_err(|_| PhaseError::MalformedYoctoReport)?;
     let temp = scratch()?;
     let staging = temp.path();
-    File::create_new(staging.join(".build.log"))
-        .map_err(|_| PhaseError::Infrastructure("opening private Yocto log staging"))?;
-    let result = results::collect(
+    let TransferResults {
+        collected,
+        diagnostics,
+    } = collect_transfer_results(
         &task,
         work,
         staging,
@@ -663,8 +702,7 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
         payload.log_bytes,
         payload.output_bytes,
     )
-    .await
-    .map_err(|_| PhaseError::MalformedYoctoReport)?;
+    .await?;
     drop(report);
     let client = cache_client(&payload)?;
     let plane = storage::data_plane(
@@ -697,21 +735,32 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
         |cap| async move { cache::stage::commit(cache, &cap, task, work).await },
     )
     .await?;
-    let files = tickets
+    let mut files = tickets
         .upload_files(
             &plane,
-            result
+            collected
                 .files
                 .iter()
                 .map(|(name, path)| (name.as_str(), path.as_path())),
         )
         .await?;
+    // Stage the reserved logfile last, after work that could fail before a receipt.
+    files.extend(
+        tickets
+            .upload_files(
+                &plane,
+                diagnostics
+                    .iter()
+                    .map(|(name, path)| (*name, path.as_path())),
+            )
+            .await?,
+    );
     temp.close()
         .map_err(|_| PhaseError::Infrastructure("removing Yocto transfer scratch"))?;
     YoctoManifest {
-        outcome: result.outcome as i32,
+        outcome: collected.outcome as i32,
         files,
-        output: result.output.encode_to_vec(),
+        output: collected.output.encode_to_vec(),
     }
     .write_frame(io::stdout().lock())
     .map_err(|_| PhaseError::Infrastructure("emitting Yocto transfer manifest"))
@@ -719,9 +768,21 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
 
 #[cfg(test)]
 mod tests {
+    use md5::Md5;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use ubs_proto::worker::v1::YoctoBuildArtifact;
 
     use super::*;
+
+    fn receipt(name: &str, bytes: &[u8]) -> ResultFile {
+        ResultFile {
+            name: name.into(),
+            size: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(bytes)),
+            md5: hex::encode(Md5::digest(bytes)),
+        }
+    }
 
     #[test]
     fn yocto_receipt_requires_one_complete_frame() -> Result<()> {
@@ -733,7 +794,10 @@ mod tests {
         let mut frame = Vec::new();
         YoctoManifest {
             outcome: JobOutcome::Failed as i32,
-            files: Vec::new(),
+            files: vec![
+                receipt("logfile", b""),
+                receipt("meta", br#"{"version":1,"logs":[]}"#),
+            ],
             output: output.clone(),
         }
         .write_frame(&mut frame)?;
@@ -742,6 +806,82 @@ mod tests {
         let mut duplicated = frame.clone();
         duplicated.extend(frame);
         assert!(YoctoManifest::parse_logs(&duplicated).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_receipt_keeps_collected_unit_log_and_its_index_together() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let staging = tempfile::tempdir()?;
+        fs::create_dir(work.path().join("logs"))?;
+        fs::create_dir(work.path().join("artifacts"))?;
+        let artifact_name = "image.bin";
+        let artifact = receipt(artifact_name, b"boot image");
+        fs::write(
+            work.path().join("artifacts").join(artifact_name),
+            b"boot image",
+        )?;
+        fs::write(work.path().join("logs/image.log"), b"\xffboot-started\n")?;
+        fs::write(work.path().join("logs/sdk.log"), b"sdk failed\n")?;
+        let task = YoctoTask {
+            units: vec!["image".into(), "sdk".into()],
+            ..Default::default()
+        };
+        let report = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "units": [
+                {"unit": "image", "status": {"code": "succeeded", "actual_signature": "a".repeat(64)}},
+                {"unit": "sdk", "status": {"code": "failed", "details": "compile failed"}}
+            ],
+            "artifacts": [
+                {"unit": "image", "path": artifact_name, "size": artifact.size, "sha256": &artifact.sha256}
+            ]
+        }))?;
+        let TransferResults {
+            collected,
+            diagnostics,
+        } = collect_transfer_results(
+            &task,
+            work.path(),
+            staging.path(),
+            &report,
+            5,
+            9,
+            artifact.size,
+        )
+        .await?;
+        let staged_artifact = receipt(artifact_name, &fs::read(&collected.files[artifact_name])?);
+        let paths: BTreeMap<_, _> = diagnostics.into_iter().collect();
+        let log = fs::read(&paths["logfile"])?;
+        let meta = fs::read(&paths["meta"])?;
+        let index: Value = serde_json::from_slice(&meta)?;
+        assert_eq!(
+            index,
+            json!({
+                "version": 1,
+                "logs": [
+                    {"unit": "image", "offset": 0, "size": 5},
+                    {"unit": "sdk", "offset": 5, "size": 4}
+                ]
+            })
+        );
+        assert_eq!(log, b"\xffbootsdk ");
+        let mut manifest = YoctoManifest {
+            outcome: collected.outcome as i32,
+            files: vec![staged_artifact, receipt("logfile", &log)],
+            output: collected.output.encode_to_vec(),
+        };
+        assert!(manifest.validate().is_err());
+        manifest.files.push(receipt("meta", b""));
+        assert!(manifest.validate().is_err());
+        manifest.files[2] = receipt("meta", &meta);
+        let mut frame = Vec::new();
+        manifest.write_frame(&mut frame)?;
+        let decoded = YoctoManifest::parse_logs(&frame)?;
+        assert_eq!(
+            decoded.files,
+            [artifact, receipt("logfile", &log), receipt("meta", &meta)]
+        );
         Ok(())
     }
 
@@ -759,12 +899,19 @@ mod tests {
         };
         let wire = WireManifest {
             outcome: JobOutcome::Succeeded as i32,
-            files: vec![WireFile {
-                name: output.artifacts[0].path.clone(),
-                size: 12,
+            files: [
+                ("logfile", 0),
+                ("meta", 23),
+                (output.artifacts[0].path.as_str(), 12),
+            ]
+            .into_iter()
+            .map(|(name, size)| WireFile {
+                name: name.into(),
+                size,
                 sha256: "b".repeat(64),
                 md5: "c".repeat(32),
-            }],
+            })
+            .collect(),
             output: STANDARD.encode(output.encode_to_vec()),
         };
         let invalid_frame = format!(

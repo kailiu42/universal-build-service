@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tokio::{
@@ -11,7 +11,7 @@ use tokio::{
     sync::{mpsc, watch},
     time::{self, Instant},
 };
-use ubs_proto::worker::v1::{CancelMode, JobOutcome};
+use ubs_proto::worker::v1::{CancelMode, JobOutcome, ResourceTelemetry};
 
 use crate::{
     executor,
@@ -30,6 +30,55 @@ const FETCH: usize = 0;
 const BUILD: usize = 1;
 const TRANSFER: usize = 2;
 
+#[derive(Debug)]
+pub(crate) enum YoctoCompletion {
+    Unschedulable,
+    Discard,
+    Quarantined(anyhow::Error),
+    Report {
+        outcome: JobOutcome,
+        receipt: Option<YoctoManifest>,
+        telemetry: Option<Box<ResourceTelemetry>>,
+    },
+}
+
+impl YoctoCompletion {
+    fn report(outcome: JobOutcome) -> Self {
+        Self::Report {
+            outcome,
+            receipt: None,
+            telemetry: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Lease {
+    deadline: Option<Instant>,
+}
+
+impl Lease {
+    fn expired(&mut self, job: &Job) -> bool {
+        if let Some(connection) = job.lease_connection() {
+            self.deadline = Some(connection.deadline);
+        }
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn stop(&mut self, job: &Job) -> Option<YoctoCompletion> {
+        if self.expired(job) {
+            return Some(YoctoCompletion::Discard);
+        }
+        match *job.cancel.borrow() {
+            CancelMode::Unspecified => None,
+            CancelMode::Discard => Some(YoctoCompletion::Discard),
+            CancelMode::Kill => Some(YoctoCompletion::report(JobOutcome::Failed)),
+            CancelMode::Badhost => Some(YoctoCompletion::report(JobOutcome::Badhost)),
+        }
+    }
+}
+
 impl Controller {
     pub(crate) async fn execute_yocto(
         &self,
@@ -37,42 +86,80 @@ impl Controller {
         payload: &YoctoPayload,
         image: &str,
         events: &mpsc::UnboundedSender<Event>,
-    ) -> Result<Option<YoctoManifest>> {
+    ) -> YoctoCompletion {
+        self.execute_yocto_with_clock(job, payload, image, events, Instant::now, POLL)
+            .await
+    }
+
+    pub(super) async fn execute_yocto_with_clock(
+        &self,
+        job: &Job,
+        payload: &YoctoPayload,
+        image: &str,
+        events: &mpsc::UnboundedSender<Event>,
+        clock: impl Fn() -> Instant + Send + Sync,
+        poll_interval: Duration,
+    ) -> YoctoCompletion {
         let current = job_name(job.id, job.attempt);
-        let result = self.run_yocto(job, payload, image, events, &current).await;
-        if let Err(error) = self.cancel_job(&job.root, &current).await {
+        let mut lease = Lease::default();
+        let mut result = match self
+            .run_yocto(
+                job,
+                payload,
+                image,
+                events,
+                &current,
+                &mut lease,
+                &clock,
+                poll_interval,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = executor::note(&job.root, &format!("{error:#}")).await;
+                YoctoCompletion::report(JobOutcome::Badhost)
+            }
+        };
+        let retirement = (!matches!(result, YoctoCompletion::Discard))
+            .then(|| self.retire_yocto((job.slot, job.id, job.attempt)));
+        let cleanup = self.cancel_job(&job.root, &current).await;
+        drop(retirement);
+        if let Err(error) = cleanup {
             let _ = executor::note(&job.root, "Kubernetes Yocto cleanup was not confirmed").await;
             if let Err(error) = state::atomic(&job.root, state::QUARANTINE, b"") {
                 tracing::warn!(job_id = job.id, %error, "cannot persist Kubernetes Yocto quarantine");
             }
-            return Err(error);
+            return YoctoCompletion::Quarantined(error);
         }
-        let reason = match result {
-            _ if *job.cancel.borrow() != CancelMode::Unspecified => {
-                "Kubernetes Yocto execution cancelled".to_owned()
+        // Cleanup may finish while the dispatcher is disconnected. Receipts
+        // only exist in this incarnation; wait for a live session, not a new
+        // Pod or a second transfer. Staging is scoped to the attempt.
+        let mut cancel = job.cancel.clone();
+        loop {
+            if let Some(stopped) = lease.stop(job)
+                && !matches!(result, YoctoCompletion::Discard)
+            {
+                result = stopped;
             }
-            _ if job.current_lease().is_none() => {
-                "Kubernetes Yocto lease no longer live".to_owned()
+            if matches!(result, YoctoCompletion::Discard) {
+                return result;
             }
-            Ok(receipt) => {
-                if receipt.outcome == i32::from(JobOutcome::Failed) {
-                    let _ =
-                        executor::note(&job.root, "Kubernetes Yocto build reported failed units")
-                            .await;
-                }
-                // A successful log append is not a publication gate, but the
-                // lease may have changed while writing the diagnostic.
-                if live(job).is_ok() {
-                    return Ok(Some(receipt));
-                }
-                "Kubernetes Yocto execution fenced before publication".to_owned()
+            if job
+                .lease_connection()
+                .is_some_and(|connection| Instant::now() < connection.deadline)
+            {
+                return result;
             }
-            Err(error) => error.to_string(),
-        };
-        let _ = executor::note(&job.root, &reason).await;
-        Ok(None)
+            // A terminal cancel can still commit logs, but only when connected.
+            pause(&mut cancel, poll_interval).await;
+        }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "execution inputs and observation timing"
+    )]
     async fn run_yocto(
         &self,
         job: &Job,
@@ -80,8 +167,20 @@ impl Controller {
         image: &str,
         events: &mpsc::UnboundedSender<Event>,
         current: &str,
-    ) -> Result<YoctoManifest> {
-        live(job)?;
+        lease: &mut Lease,
+        clock: &impl Fn() -> Instant,
+        poll_interval: Duration,
+    ) -> Result<YoctoCompletion> {
+        let mut cancel = job.cancel.clone();
+        loop {
+            if let Some(stopped) = lease.stop(job) {
+                return Ok(stopped);
+            }
+            if job.current_lease().is_some() {
+                break;
+            }
+            pause(&mut cancel, poll_interval).await;
+        }
         ensure!(
             state::JobIdentity::load(&job.root)?.is_none(),
             "Kubernetes Yocto execution cannot reuse a recorded Job"
@@ -125,12 +224,11 @@ impl Controller {
             deadline_seconds: timeout.as_secs().max(1),
         };
         let layout = JobLayout::Yocto { executor: image };
-        let began = Instant::now();
+        let began = clock();
         // Complete all Kubernetes mutations before issuing foreground deletion,
         // even if cancellation or lease loss occurs during the API request.
         let object = self
             .create_job_with_layout(&job.root, &spec, layout, |cfg, spec| {
-                live(job)?;
                 Ok(manifest::yocto_job(
                     cfg,
                     spec,
@@ -143,7 +241,6 @@ impl Controller {
             .context("could not create Kubernetes Yocto Job")?;
         let owner = uid(&object)?;
         layout.validate_images(&object["spec"]["template"]["spec"], &self.cfg.image)?;
-        live(job)?;
         let config = self
             .companion(
                 "configmaps",
@@ -166,23 +263,26 @@ impl Controller {
         let mut wait_since = None;
         let mut pull_since = None;
         let mut projected = None;
-        let mut cancel = job.cancel.clone();
         loop {
-            live(job)?;
-            ensure!(
-                began.elapsed() < timeout,
-                "Kubernetes Yocto build timed out"
-            );
+            if let Some(stopped) = lease.stop(job) {
+                return Ok(stopped);
+            }
+            let now = clock();
+            if now.duration_since(began) >= timeout {
+                return Ok(report_failure(job, Outcome::DeadlineExceeded, &Value::Null).await);
+            }
             let (pod_object, status) = match self.observe_job(&job.root, &object, PHASES).await? {
-                Observation::Missing => bail!("Kubernetes Yocto Job or Pod disappeared"),
-                Observation::DeadlineExceeded => bail!("Kubernetes Yocto build timed out"),
+                Observation::Missing => anyhow::bail!("Kubernetes Yocto Job or Pod disappeared"),
+                Observation::DeadlineExceeded => {
+                    return Ok(report_failure(job, Outcome::DeadlineExceeded, &Value::Null).await);
+                }
                 Observation::WaitingForPod => {
-                    check_wait(
-                        &mut wait_since,
-                        SCHEDULE_SECONDS,
-                        "Kubernetes Yocto Job did not create a Pod",
-                    )?;
-                    pause(&mut cancel).await;
+                    pull_since = None;
+                    ensure!(
+                        !wait_elapsed(&mut wait_since, now, SCHEDULE_SECONDS),
+                        "Kubernetes Yocto Job did not create a Pod"
+                    );
+                    pause(&mut cancel, poll_interval).await;
                     continue;
                 }
                 Observation::Pod(pod, status) => (pod, status),
@@ -192,11 +292,11 @@ impl Controller {
             let fetch = phase_state(&pod_object, PHASES, FETCH);
             let build = phase_state(&pod_object, PHASES, BUILD);
             let transfer = phase_state(&pod_object, PHASES, TRANSFER);
-            ensure!(
-                fetch.exit_code != Some(pod::PHASE_FENCED_EXIT_CODE)
-                    && transfer.exit_code != Some(pod::PHASE_FENCED_EXIT_CODE),
-                "Kubernetes Yocto attempt was fenced by storage"
-            );
+            if [fetch.exit_code, transfer.exit_code].contains(&Some(pod::PHASE_FENCED_EXIT_CODE)) {
+                let _ = executor::note(&job.root, "Kubernetes Yocto attempt was fenced by storage")
+                    .await;
+                return Ok(YoctoCompletion::Discard);
+            }
             if status.scheduled && !started {
                 started = true;
                 let _ = events.send(Event::Started(job.slot, job.id, job.attempt));
@@ -211,7 +311,9 @@ impl Controller {
                     tracing::warn!(job_id = job.id, %error, "could not read Kubernetes Yocto build log");
                 }
             }
-            live(job)?;
+            if let Some(stopped) = lease.stop(job) {
+                return Ok(stopped);
+            }
             match status.outcome {
                 Outcome::Succeeded => {
                     ensure!(
@@ -221,30 +323,52 @@ impl Controller {
                     let receipt = self.yocto_receipt(pod_name).await?;
                     // Log requests identify a Pod by name. Check the recorded
                     // UID again after consuming its receipt.
-                    ensure!(
-                        matches!(
-                            self.observe_job(&job.root, &object, PHASES).await?,
-                            Observation::Pod(observed, state)
-                                if state.outcome == Outcome::Succeeded
-                                    && uid(&observed)? == uid(&pod_object)?
-                        ),
-                        "Kubernetes Yocto Pod identity or status changed after transfer"
-                    );
-                    live(job)?;
-                    return Ok(receipt);
+                    if !matches!(
+                        self.observe_job(&job.root, &object, PHASES).await?,
+                        Observation::Pod(observed, state)
+                            if state.outcome == Outcome::Succeeded
+                                && uid(&observed)? == uid(&pod_object)?
+                    ) {
+                        return Ok(YoctoCompletion::Discard);
+                    }
+                    let outcome = JobOutcome::try_from(receipt.outcome)?;
+                    if outcome == JobOutcome::Failed {
+                        let _ = executor::note(
+                            &job.root,
+                            "Kubernetes Yocto build reported failed units",
+                        )
+                        .await;
+                    }
+                    return Ok(YoctoCompletion::Report {
+                        outcome,
+                        receipt: Some(receipt),
+                        telemetry: None,
+                    });
                 }
-                Outcome::Unschedulable => check_wait(
-                    &mut wait_since,
-                    SCHEDULE_SECONDS,
-                    "Kubernetes Yocto Pod could not be scheduled",
-                )?,
-                Outcome::ImagePull => check_wait(
-                    &mut pull_since,
-                    PULL_SECONDS,
-                    "Kubernetes Yocto image could not be pulled",
-                )?,
+                Outcome::Unschedulable => {
+                    if wait_elapsed(&mut wait_since, now, SCHEDULE_SECONDS) {
+                        let _ = executor::note(
+                            &job.root,
+                            "Kubernetes Yocto Pod could not be scheduled",
+                        )
+                        .await;
+                        return Ok(if started {
+                            YoctoCompletion::report(JobOutcome::Badhost)
+                        } else {
+                            YoctoCompletion::Unschedulable
+                        });
+                    }
+                }
+                Outcome::ImagePull => {
+                    if wait_elapsed(&mut pull_since, now, PULL_SECONDS) {
+                        let _ =
+                            executor::note(&job.root, "Kubernetes Yocto image could not be pulled")
+                                .await;
+                        return Ok(YoctoCompletion::report(JobOutcome::Badhost));
+                    }
+                }
                 Outcome::Running => {}
-                outcome => bail!("{}", failure_reason(outcome, &pod_object)),
+                outcome => return Ok(report_failure(job, outcome, &pod_object).await),
             }
             if status.outcome != Outcome::Unschedulable {
                 wait_since = None;
@@ -252,23 +376,60 @@ impl Controller {
             if status.outcome != Outcome::ImagePull {
                 pull_since = None;
             }
-            let ticket = job.cap.borrow().clone();
-            if projected.as_ref().is_none_or(|(previous, enabled)| {
-                previous != &ticket || *enabled != transfer.started
-            }) {
-                match self
-                    .project(job, current, owner, &ticket, transfer.started)
-                    .await
-                {
-                    Ok(true) => projected = Some((ticket, transfer.started)),
-                    Ok(false) | Err(Failure::Retry) => {}
-                    Err(Failure::Fenced) => bail!("Kubernetes Yocto ticket projection was fenced"),
-                    Err(Failure::Outcome(_)) => {
-                        bail!("could not project Kubernetes Yocto attempt ticket")
+            if let Some(connection) = job.current_lease() {
+                let projection = (connection.id, job.cap.borrow().clone(), transfer.started);
+                if projected.as_ref() != Some(&projection) {
+                    let mut changes = job.lease_changes();
+                    let authorization = tokio::select! {
+                        biased;
+                        // Only authorization can be interrupted. Once a Kubernetes
+                        // write starts it must finish before foreground deletion.
+                        _ = changes.wait_for(|active| *active != Some(connection)) => Err(Failure::Retry),
+                        response = Self::authorize_projection(job) => response,
+                    };
+                    let applied = match authorization {
+                        Ok(upload) if job.current_lease() == Some(connection) => {
+                            self.write_projection(
+                                job,
+                                current,
+                                owner,
+                                &projection.1,
+                                upload,
+                                transfer.started,
+                            )
+                            .await
+                        }
+                        Ok(_) => Ok(false),
+                        Err(error) => Err(error),
+                    };
+                    match applied {
+                        Ok(true) => projected = Some(projection),
+                        Ok(false) | Err(Failure::Retry) => {}
+                        Err(Failure::Fenced) => {
+                            if let Some(stopped) = lease.stop(job) {
+                                return Ok(stopped);
+                            }
+                            if job.current_lease().is_some() {
+                                let _ = executor::note(
+                                    &job.root,
+                                    "Kubernetes Yocto ticket projection was fenced",
+                                )
+                                .await;
+                                return Ok(YoctoCompletion::Discard);
+                            }
+                        }
+                        Err(Failure::Outcome(outcome)) => {
+                            let _ = executor::note(
+                                &job.root,
+                                "could not project Kubernetes Yocto attempt ticket",
+                            )
+                            .await;
+                            return Ok(YoctoCompletion::report(outcome));
+                        }
                     }
                 }
             }
-            pause(&mut cancel).await;
+            pause(&mut cancel, poll_interval).await;
         }
     }
 
@@ -323,30 +484,45 @@ impl Controller {
     }
 }
 
-fn live(job: &Job) -> Result<()> {
-    ensure!(
-        *job.cancel.borrow() == CancelMode::Unspecified,
-        "Kubernetes Yocto execution cancelled"
-    );
-    ensure!(
-        job.current_lease().is_some(),
-        "Kubernetes Yocto lease no longer live"
-    );
-    Ok(())
+fn wait_elapsed(since: &mut Option<Instant>, now: Instant, seconds: u64) -> bool {
+    now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(seconds)
 }
 
-fn check_wait(since: &mut Option<Instant>, seconds: u64, reason: &'static str) -> Result<()> {
-    ensure!(
-        since.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(seconds),
-        "{reason}"
-    );
-    Ok(())
-}
-
-async fn pause(cancel: &mut watch::Receiver<CancelMode>) {
+async fn pause(cancel: &mut watch::Receiver<CancelMode>, interval: Duration) {
     tokio::select! {
-        _ = time::sleep(POLL) => {}
-        Ok(_) = cancel.wait_for(|mode| *mode != CancelMode::Unspecified) => {}
+        _ = time::sleep(interval) => {}
+        Ok(()) = cancel.changed() => {}
+    }
+}
+
+async fn report_failure(job: &Job, failure: Outcome, pod: &Value) -> YoctoCompletion {
+    let (outcome, telemetry) = match failure {
+        Outcome::OomKilled { phase: BUILD } => (
+            JobOutcome::Failed,
+            Some(Box::new(ResourceTelemetry {
+                oom_kills: Some(1),
+                ..Default::default()
+            })),
+        ),
+        Outcome::DiskLimit => (
+            JobOutcome::Failed,
+            Some(Box::new(ResourceTelemetry {
+                disk_evictions: Some(1),
+                ..Default::default()
+            })),
+        ),
+        Outcome::DeadlineExceeded
+        | Outcome::Exited {
+            phase: FETCH | TRANSFER,
+            code: pod::PHASE_FAILED_EXIT_CODE,
+        } => (JobOutcome::Failed, None),
+        _ => (JobOutcome::Badhost, None),
+    };
+    let _ = executor::note(&job.root, failure_reason(failure, pod)).await;
+    YoctoCompletion::Report {
+        outcome,
+        receipt: None,
+        telemetry,
     }
 }
 

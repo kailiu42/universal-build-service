@@ -9,11 +9,12 @@ mod tests;
 mod yocto;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     net::IpAddr,
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -34,6 +35,7 @@ const POLL: Duration = Duration::from_secs(1);
 pub(crate) use execution::{Completion, Report};
 pub(crate) use manifest::{JobSpec, Phase, TemporaryVolume};
 pub(crate) use monitor::{Observation, Outcome, PhaseState, phase_state};
+pub(crate) use yocto::YoctoCompletion;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Kubernetes {
@@ -149,6 +151,22 @@ pub(crate) struct Controller {
     cfg: Kubernetes,
     root: PathBuf,
     _state_writer: fs::File,
+    yocto_retiring: Mutex<HashSet<(u32, u64, u32)>>,
+}
+
+struct YoctoRetirement<'a> {
+    controller: &'a Controller,
+    attempt: (u32, u64, u32),
+}
+
+impl Drop for YoctoRetirement<'_> {
+    fn drop(&mut self) {
+        self.controller
+            .yocto_retiring
+            .lock()
+            .expect("Yocto retirement registry")
+            .remove(&self.attempt);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -237,7 +255,19 @@ impl Controller {
             cfg: cfg.clone(),
             root,
             _state_writer: writer,
+            yocto_retiring: Mutex::default(),
         })
+    }
+
+    fn retire_yocto(&self, attempt: (u32, u64, u32)) -> YoctoRetirement<'_> {
+        self.yocto_retiring
+            .lock()
+            .expect("Yocto retirement registry")
+            .insert(attempt);
+        YoctoRetirement {
+            controller: self,
+            attempt,
+        }
     }
 
     /// Refuse to recover existing executions under a different worker or environment.
@@ -521,10 +551,32 @@ impl Controller {
         // after cleanup. recover() retires these slots on process startup.
         let terminal = state::terminal(&root)?
             || (assignment.yocto_task.is_some()
-                && identity.as_ref().is_some_and(|identity| {
-                    identity.removed && identity.uid.is_some() && identity.pod_uid.is_some()
-                }));
+                && identity.as_ref().is_some_and(|identity| identity.removed));
         let job = self.get_if_present("jobs", name).await?;
+        if assignment.yocto_task.is_some()
+            && !terminal
+            && job.is_none()
+            && let Some(identity) = identity.as_ref()
+            && identity.uid.is_some()
+            && identity.pod_uid.is_some()
+        {
+            // Foreground deletion may remove the API object before the
+            // in-process executor can record confirmed dependent cleanup.
+            // Resuming the lease does not release that publication gate.
+            let retiring = self
+                .yocto_retiring
+                .lock()
+                .expect("Yocto retirement registry")
+                .contains(&(slot, job_id, attempt));
+            if retiring {
+                return Ok(true);
+            }
+            return Ok(state::JobIdentity::load(&root)?.is_some_and(|completed| {
+                completed.removed
+                    && completed.uid == identity.uid
+                    && completed.pod_uid == identity.pod_uid
+            }));
+        }
         self.matches_workload(
             name,
             identity.as_ref(),

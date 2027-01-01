@@ -459,8 +459,16 @@ impl From<Failure> for RpcFailure {
 }
 
 impl Job {
+    pub(crate) fn lease_connection(&self) -> Option<LeaseConnection> {
+        *self.lease.borrow()
+    }
+
+    pub(crate) fn lease_changes(&self) -> watch::Receiver<Option<LeaseConnection>> {
+        self.lease.clone()
+    }
+
     pub(crate) fn current_lease(&self) -> Option<LeaseConnection> {
-        self.lease.borrow().filter(|lease| {
+        self.lease_connection().filter(|lease| {
             Instant::now() < lease.deadline && *self.cancel.borrow() == CancelMode::Unspecified
         })
     }
@@ -471,17 +479,18 @@ impl Job {
         slot: u32,
         assign: AssignJob,
         capability: CapabilityToken,
-    ) -> (Self, watch::Sender<CancelMode>) {
+    ) -> (Self, Handle) {
         let root = runtime
             .kube
             .as_ref()
             .expect("Kubernetes fixture needs a controller")
             .slot_root(slot);
-        let (_, lease) = watch::channel(Some(LeaseConnection {
+        let (lease, lease_rx) = watch::channel(Some(LeaseConnection {
             id: assign.lease_id,
             deadline: Instant::now() + Duration::from_secs(60),
         }));
         let (cancel, cancellation) = watch::channel(CancelMode::Unspecified);
+        let (cap, cap_rx) = watch::channel(capability);
         (
             Self {
                 id: assign.job_id,
@@ -492,11 +501,11 @@ impl Job {
                 generation: assign.lease_id,
                 root,
                 runtime,
-                cap: watch::channel(capability).1,
-                lease,
+                cap: cap_rx,
+                lease: lease_rx,
                 cancel: cancellation,
             },
-            cancel,
+            Handle { cap, lease, cancel },
         )
     }
 

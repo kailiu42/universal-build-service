@@ -210,8 +210,9 @@ pub(super) fn initialize(root: &Path, assign: &AssignJob) -> Result<()> {
     let dir = tempfile::Builder::new()
         .prefix(".pending-")
         .tempdir_in(parent)?;
-    for name in [".build.log", ".build.meta"] {
-        fs::File::create_new(dir.path().join(name))?.sync_all()?;
+    fs::File::create_new(dir.path().join(".build.log"))?.sync_all()?;
+    if assign.yocto_task.is_none() {
+        fs::File::create_new(dir.path().join(".build.meta"))?.sync_all()?;
     }
     atomic(dir.path(), ASSIGNMENT, &assign.encode_to_vec())?;
     ensure!(
