@@ -3,7 +3,10 @@ set -euo pipefail
 
 gate="$(dirname -- "${BASH_SOURCE[0]}")/test-gate.jq"
 full='{
-  "changes":{"result":"success","outputs":{"rust_tests":"true"}},
+  "changes":{"result":"success","outputs":{"rust_tests":"true","loom":"true","miri":"true","asan_solv":"true"}},
+  "loom":{"result":"success"},
+  "miri":{"result":"success"},
+  "asan-solv":{"result":"success"},
   "test-api":{"result":"success"},
   "test-backend":{"result":"success"},
   "test-db":{"result":"success"},
@@ -13,7 +16,7 @@ full='{
 }'
 light=$(jq '
   with_entries(
-    if .key == "changes" then .value.outputs.rust_tests = "false"
+    if .key == "changes" then .value.outputs |= map_values("false")
     elif .key == "test-ui-contracts" then .value.result = "success"
     else .value.result = "skipped"
     end
@@ -34,21 +37,54 @@ expect true pull_request "$light"
 expect false push "$light"
 expect false pull_request "$(jq '.changes.outputs.rust_tests = "false"' <<< "$full")"
 
+for check in loom:loom miri:miri asan-solv:asan_solv; do
+  job=${check%:*}
+  output=${check#*:}
+  enabled=$(jq --arg job "$job" --arg output "$output" '
+    .changes.outputs[$output] = "true" | .[$job].result = "success"
+  ' <<< "$light")
+  expect true pull_request "$enabled"
+  expect true pull_request "$(jq --arg job "$job" --arg output "$output" '
+    .changes.outputs[$output] = "false" | .[$job].result = "skipped"
+  ' <<< "$full")"
+
+  for fallback in \
+    "del(.changes.outputs[\$output])" \
+    ".changes.outputs[\$output] = false" \
+    ".changes.outputs[\$output] = \"unknown\""; do
+    expect true pull_request "$(jq --arg output "$output" "$fallback" <<< "$enabled")"
+    expect false pull_request "$(jq --arg output "$output" "$fallback" <<< "$light")"
+  done
+done
+
 for fallback in \
   '.changes |= {"result":"skipped"}' \
-  '.changes.result = "failure"' \
-  '.changes.result = "cancelled"' \
   'del(.changes.outputs.rust_tests)' \
   '.changes.outputs.rust_tests = false' \
   '.changes.outputs.rust_tests = "unknown"'; do
   expect true pull_request "$(jq "$fallback" <<< "$full")"
   expect false pull_request "$(jq "$fallback" <<< "$light")"
 done
-for event in push schedule workflow_dispatch; do
-  expect true "$event" "$(jq '.changes |= {"result":"skipped"}' <<< "$full")"
+for status in failure cancelled skipped; do
+  fallback=$(jq --arg status "$status" '
+    .changes.result = $status | .changes.outputs |= map_values("false")
+  ' <<< "$full")
+  expect true pull_request "$fallback"
+  for job in loom miri asan-solv; do
+    expect false pull_request "$(jq --arg job "$job" '.[$job].result = "skipped"' <<< "$fallback")"
+  done
 done
 
-for job in test-api test-backend test-db test-rest test-storage test-ui-contracts; do
+non_pr=$(jq '(.loom.result, .miri.result, .["asan-solv"].result) = "skipped"' <<< "$full")
+for event in push schedule workflow_dispatch; do
+  expect true "$event" "$non_pr"
+  expect true "$event" "$(jq '.changes |= {"result":"skipped"}' <<< "$non_pr")"
+  for job in loom miri asan-solv; do
+    expect false "$event" "$(jq --arg job "$job" '.[$job].result = "success"' <<< "$non_pr")"
+  done
+done
+
+for job in test-api test-backend test-db test-rest test-storage test-ui-contracts loom miri asan-solv; do
   expect false pull_request "$(jq --arg job "$job" 'del(.[$job])' <<< "$full")"
   for status in failure cancelled; do
     for input in "$full" "$light"; do
@@ -66,4 +102,4 @@ done
 
 expect false pull_request "$(jq 'del(.changes)' <<< "$full")"
 expect false pull_request "$(jq '.unexpected = {"result":"success"}' <<< "$full")"
-echo 'Test shard gate cases passed'
+echo 'Test gate cases passed'

@@ -13,6 +13,8 @@ fn fixture() -> (Workspace, Plan) {
         ("ubs-api", &[]),
         ("ubs-proto", &[]),
         ("ubs-qa", &[]),
+        ("ubs-solv", &[("ubs-solv-sys", "normal")]),
+        ("ubs-solv-sys", &[("helper", "build"), ("unrelated", "dev")]),
         ("config", &[("model", "normal"), ("unrelated", "dev")]),
         ("recipe", &[("model", "normal"), ("helper", "dev")]),
         ("helper", &[("config", "normal")]),
@@ -58,9 +60,12 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("crates/unrelated/lib.rs", ""),
         ("crates/ubs-api/src/lib.rs", ""),
         ("crates/ubs-qa/src/main.rs", ""),
-        ("crates/model/src/lib.rs", "helm fuzz"),
-        ("crates/helper/src/lib.rs", ""),
+        ("crates/model/src/lib.rs", "helm fuzz miri asan_solv"),
+        ("crates/helper/src/lib.rs", "miri asan_solv"),
         ("crates/recipe/fuzz/Cargo.toml", "fuzz"),
+        ("crates/ubs-solv/src/lib.rs", "asan_solv"),
+        ("crates/ubs-solv-sys/build.rs", "miri asan_solv"),
+        (".github/actions/verify-solv/action.yml", "miri asan_solv"),
         ("crates/ubs-proto/x.proto", "proto"),
         ("crates/unrelated/Cargo.toml", ""),
         ("build/component.rs", ""),
@@ -73,24 +78,65 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("deploy/staging/postgresql.yaml", "helm"),
         ("deploy/staging/valkey.yaml", "helm"),
         ("webui/security-headers.json", ""),
-        ("architecture.toml", "fuzz"),
-        (".github/workflows/ci.yml", "helm proto fuzz"),
+        ("architecture.toml", "fuzz loom miri asan_solv"),
+        (".github/verify-tools.env", "fuzz loom miri asan_solv"),
+        (".github/scripts/verify-plan.jq", "fuzz loom miri asan_solv"),
+        (
+            ".github/workflows/ci.yml",
+            "helm proto fuzz loom miri asan_solv",
+        ),
         (".github/workflows/images.yml", ""),
-        ("Cargo.lock", "helm proto fuzz"),
-        ("crates/model-old/src/lib.rs", "helm proto fuzz"),
-        ("xtask/src/main.rs", "helm proto fuzz"),
+        ("Cargo.lock", "helm proto fuzz loom miri asan_solv"),
+        (
+            "crates/model-old/src/lib.rs",
+            "helm proto fuzz loom miri asan_solv",
+        ),
+        ("xtask/src/main.rs", "helm proto fuzz loom miri asan_solv"),
     ] {
         let result = select(&workspace, &plan, path)?;
         let selected = [
             ("helm", result.helm),
             ("proto", result.proto),
             ("fuzz", result.fuzz),
+            ("loom", result.loom),
+            ("miri", result.miri),
+            ("asan_solv", result.asan_solv),
         ]
         .into_iter()
         .filter_map(|(name, run)| run.then_some(name))
         .collect::<Vec<_>>();
         assert_eq!(selected.join(" "), jobs, "{path}");
     }
+    Ok(())
+}
+
+#[test]
+fn selects_loom_models_and_their_production_dependencies() -> Result<()> {
+    let (workspace, mut plan) = fixture();
+    plan.loom.push("ubs-admin".into());
+    for (path, run) in [
+        ("crates/ubs-admin/src/lib.rs", true),
+        ("crates/config/src/lib.rs", true),
+        ("crates/model/src/lib.rs", true),
+        ("crates/unrelated/src/lib.rs", false),
+    ] {
+        assert_eq!(select(&workspace, &plan, path)?.loom, run, "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn solver_checks_keep_independent_first_reasons_for_renamed_files() -> Result<()> {
+    let (workspace, plan) = fixture();
+    // With --no-renames, both ends of a rename are present.
+    let result = select(
+        &workspace,
+        &plan,
+        "crates/ubs-solv/src/copied.rs\0crates/ubs-solv-sys/src/copied.rs\0Cargo.lock\0",
+    )?;
+    assert_eq!(result.reasons["asan_solv"], "crates/ubs-solv/src/copied.rs");
+    assert_eq!(result.reasons["miri"], "crates/ubs-solv-sys/src/copied.rs");
+    assert_eq!(result.reasons["loom"], "Cargo.lock");
     Ok(())
 }
 

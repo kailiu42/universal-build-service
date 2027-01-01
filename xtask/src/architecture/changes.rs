@@ -46,6 +46,9 @@ pub(super) fn select<'a>(
     }
     let helm = closure(workspace, ["ubs-admin"])?;
     let fuzz = closure(workspace, plan.fuzz.iter().map(|f| f.package.as_str()))?;
+    let loom = closure(workspace, plan.loom.iter().map(String::as_str))?;
+    let miri = closure(workspace, ["ubs-solv-sys"])?;
+    let asan_solv = closure(workspace, ["ubs-solv-sys", "ubs-solv"])?;
     let mut reasons = BTreeMap::new();
     for path in input.split_terminator('\0') {
         ensure!(
@@ -91,6 +94,16 @@ pub(super) fn select<'a>(
         if verify || affected(&fuzz) {
             reasons.entry("fuzz").or_insert(path);
         }
+        if verify || affected(&loom) {
+            reasons.entry("loom").or_insert(path);
+        }
+        let verify_solv = verify || path.starts_with(".github/actions/verify-solv/");
+        if verify_solv || affected(&miri) {
+            reasons.entry("miri").or_insert(path);
+        }
+        if verify_solv || affected(&asan_solv) {
+            reasons.entry("asan_solv").or_insert(path);
+        }
     }
 
     Ok(ChangePlan {
@@ -98,6 +111,9 @@ pub(super) fn select<'a>(
         helm: reasons.contains_key("helm"),
         proto: reasons.contains_key("proto"),
         fuzz: reasons.contains_key("fuzz"),
+        loom: reasons.contains_key("loom"),
+        miri: reasons.contains_key("miri"),
+        asan_solv: reasons.contains_key("asan_solv"),
         rust_tests: reasons.contains_key("rust_tests"),
         reasons,
     })

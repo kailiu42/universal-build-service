@@ -104,6 +104,9 @@ frontend contract job instead of the full Rust test shards. Changes to
 changes to `webui/security-headers.json` run the `ubs-webui` Rust tests.
 Any path outside this allowlist, a non-PR run, or a missing or failed
 change plan requires all Rust test shards to pass.
+On PRs, `test` also requires each selected `loom`, `miri`, and `asan-solv`
+job to pass. Unselected verification jobs are skipped before a runner is
+allocated.
 
 Paths in the table are relative to the repository root. A crate's
 dependency closure includes the crate itself and its transitive workspace
@@ -111,23 +114,33 @@ dependencies through normal and build dependencies.
 
 | Runs | Changed inputs |
 | --- | --- |
-| All conditional jobs | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, or any path under `crates/` that no longer maps to a workspace member |
-| `helm` | `deploy/helm/**`, `deploy/kind/**`, `deploy/container/*.sh`, or the `ubs-admin` dependency closure |
+| All conditional jobs | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, or any path under `crates/` that no longer maps to a workspace member |
+| `helm` | `deploy/helm/**`, `deploy/kind/**`, `deploy/staging/**`, `deploy/container/*.sh`, or the `ubs-admin` dependency closure |
 | `proto` | `crates/ubs-proto/**` |
 | `fuzz-smoke` | Dependency closures of the packages in `verify-plan.fuzz`; changes under a crate's `fuzz/` count as changes to that crate |
-| `fuzz-smoke` | `architecture.toml`, `.github/verify-tools.env`, or `.github/scripts/verify-plan.jq` |
-| `helm`, `proto`, and `fuzz-smoke` | `.github/workflows/ci.yml` |
+| `loom` | Dependency closures of the packages in `verify-plan.loom` |
+| `miri` | `ubs-solv-sys` dependency closure |
+| `asan-solv` | `ubs-solv-sys` and `ubs-solv` dependency closures |
+| `miri` and `asan-solv` | `.github/actions/verify-solv/**` |
+| `fuzz-smoke`, `loom`, `miri`, and `asan-solv` | `architecture.toml`, `.github/verify-tools.env`, or `.github/scripts/verify-plan.jq` |
 
 `fuzz-smoke` reports the combined result of the `fuzz-smoke-run (<package>)`
 matrix, with one job per fuzz project. Each target gets `480s / target count`
 across the full plan; the plan fails if that would give any target less than 20s.
 
 The filters fail open: if `changes` fails or is skipped, eligible jobs run
-without path filtering. CI runs all three conditional jobs on pushes to
-`main`, nightly runs, and manual runs. A new commit cancels superseded PR
-runs in both **CI** and **Base images**.
+without path filtering. An absent verification output also runs the
+corresponding job on a PR. CI runs `helm`, `proto`, and `fuzz-smoke` on
+pushes to `main`, scheduled runs, and manual runs. CI's `loom`, `miri`,
+and `asan-solv` jobs run only on PRs; Loom reports a skip if no crate
+declares a model package. A new commit cancels superseded PR runs in both
+**CI** and **Base images**.
 
-**Images**, **Release packages**, **Verify**, and **Solver compatibility**
+**Verify Nightly** still runs deep property tests, long fuzzing, full Loom,
+Miri, and the solver sanitizers on a schedule or on demand. **RustSec
+advisories** also runs on a schedule or on demand.
+
+**Images**, **Release packages**, and **Solver compatibility**
 do not run automatically on PRs. **Images** and **Release packages** run
 on version tags and nightly at 01:17 Beijing time (17:17 UTC the previous
 day), not on ordinary pushes to `main`. Choose `main` in **Run workflow**
@@ -135,8 +148,7 @@ to publish [commit-tagged images](deploy/container/README.md#ghcr-publication)
 or update the [nightly binary prerelease](deploy/release/README.md#nightly-builds).
 On another branch, **Images** smoke-tests service images and publishes
 only a worker QA candidate, and **Release packages** verifies unsigned
-archives for both architectures without publishing. **Verify** runs Loom for
-relevant changes on `main` or on demand. **Solver compatibility**
+archives for both architectures without publishing. **Solver compatibility**
 runs its differential check and long reader fuzz test nightly; run it
 manually for the sanitizer and short fuzz jobs.
 

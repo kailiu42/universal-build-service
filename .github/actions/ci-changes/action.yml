@@ -11,6 +11,15 @@ outputs:
   fuzz:
     description: Whether to run fuzz smoke verification
     value: ${{ steps.plan.outputs.fuzz }}
+  loom:
+    description: Whether to run Loom verification
+    value: ${{ steps.plan.outputs.loom }}
+  miri:
+    description: Whether to run Miri on ubs-solv-sys
+    value: ${{ steps.plan.outputs.miri }}
+  asan_solv:
+    description: Whether to run the solver sanitizer tests
+    value: ${{ steps.plan.outputs.asan_solv }}
   rust_tests:
     description: Whether to run the heavy Rust test partitions
     value: ${{ steps.plan.outputs.rust_tests }}
@@ -28,7 +37,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        gates='["helm","proto","fuzz","rust_tests"]'
+        gates='["helm","proto","fuzz","loom","miri","asan_solv","rust_tests"]'
         plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
           | jq -ces --argjson gates "$gates" '
               def valid:
