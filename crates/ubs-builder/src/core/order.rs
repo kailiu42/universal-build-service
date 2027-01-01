@@ -77,9 +77,10 @@ fn directive(
         if seen.insert(*id) {
             unique.push(*id);
         } else if !project_boot
-            || !dep.nevra.as_ref().is_some_and(|nevra| {
-                matches!(nevra.name.as_str(), "kernel-ubs" | "ubs-guest-agent")
-            })
+            || !dep
+                .nevra
+                .as_ref()
+                .is_some_and(|nevra| nevra.name == "kernel-ubs")
         {
             return Err(ValidationError::Duplicate("bootstrap directive"));
         }

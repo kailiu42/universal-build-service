@@ -470,8 +470,7 @@ fn binaries<'a>(
 }
 
 pub(crate) fn startup_reference(dep: &BuildDependency) -> bool {
-    dep.vminstall == Some(true)
-        && matches!(dep.name.as_deref(), Some("kernel-ubs" | "ubs-guest-agent"))
+    dep.vminstall == Some(true) && dep.name.as_deref() == Some("kernel-ubs")
 }
 
 /// The assignment no longer includes the scheduler's private digest annotation.
@@ -1076,7 +1075,7 @@ mod tests {
                 binaries: vec![record.clone(), record],
                 ..Default::default()
             };
-            let startup = name != "ordinary";
+            let startup = name == "kernel-ubs";
             assert_eq!(
                 crate::executor::native_inputs::validate(&plan(&info), "x86_64", true).is_ok(),
                 startup,

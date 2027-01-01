@@ -1349,10 +1349,13 @@ the UBS target and API path always say `x86_64`.
    "$UBS_QA_KVM_OSC" build --backend kvm --clean --root "$root" "$repo" x86_64
    ```
 
-   Capture the selected object, component and composition digests and the
-   guest release. Keep the merged `ubsc` output and capture the command line
-   of the **build** VM (`ubs.local=build`), not the install VM. Compare with
-   the worker attempt from step 2 before introducing repository changes.
+   Capture the selected object, component digests and guest release. Keep
+   the merged `ubsc` output and capture the command line of the **build** VM
+   (`ubs.local=build`), not the install VM. Before introducing repository
+   changes, compare the frozen package object, kernel, raw initrd and guest
+   release with the worker attempt from step 2. Validate the final initrd,
+   overlay, embedded agent and runtime profile for each run independently;
+   they need not match between the worker and `ubsc`.
 4. Publish one update to the Debian upstream kernel in the isolated input
    repository. Capture the old and new expanded `linux-image-amd64`
    dependency (the concrete `linux-image-*` binary and its digest), the
@@ -1416,7 +1419,7 @@ projects and pools you provisioned, after retaining the evidence.
 
 Three classes of evidence are required. None substitutes for another:
 
-1. **Offline regression:** public buildinfo and rpmlist, dual-architecture release inventory and ELF/embedded agent checks, and v3 evidence replay. Replay does not prove a VM booted.
+1. **Offline regression:** public buildinfo and rpmlist, dual-architecture release inventory and ELF/embedded agent checks, and v4 evidence replay. Replay does not prove a VM booted.
 2. **Protocol replay:** real dispatcher and disposable PostgreSQL/Valkey; revision 2 legacy compatibility and revision 3 native negotiation, reconnect/lease rotation, settlement, cancellation, stale leases and badhost controls. The protocol client is not a KVM guest.
 3. **Native enablement:** after merge and before enablement, use separate authorized native x86_64 and aarch64 hosts and private evidence directories. On each, install that architecture's verified release binaries and build real RPMs through the worker and explicit local `ubsc` KVM. A run on one architecture never qualifies the other.
 
@@ -1456,7 +1459,7 @@ Check `ubs-worker config validate --config /etc/ubs/worker.yaml`. For migration 
 
 Use a disposable UBS instance, authenticated disposable worker slots (at least two in the same pool for the A/B overlap), fresh `ubs-qa-kvm-*` projects and `qa-kvm-*` packages. Set `UBS_QA_KVM_ISOLATED=1`, `UBS_QA_KVM_API` to the authorized HTTPS endpoint and `UBS_QA_KVM_OSC` to the absolute path to the verified `ubsc`. The command driver can upload RPMs and rebuild or abort jobs in those projects; it does not provision the instance. Repository uploads need an authorized test instance Admin. Never include credentials in the evidence.
 
-Prepare `expected.json` v3 before jobs run, using the project/repository, full NEVRA, and independently measured package/kernel/raw-initrd digests, pinned release identity, host/worker config, slots, resource budgets, input artifacts, recipes and expected kernel releases. See [the v3 schema](../tests/native_kvm/evidence.rs) and [installation evidence](../tests/native_kvm/install.rs), including `release.ubsc_archive_sha256`, `release.ubsc_binary_sha256` and `install.ubsc_binary`. Each native run archives raw read-only captures beneath WORK, then projects them into `observed.json` v3 (`capture_kind: "native"`); v2 and offline examples cannot qualify a live run.
+Prepare `expected.json` v4 before jobs run, using the project/repository, full NEVRA, and independently measured package/kernel/raw-initrd digests, pinned release identity, host/worker config, slots, resource budgets, input artifacts, recipes and expected kernel releases. See [the v4 schema](../tests/native_kvm/evidence.rs) and [installation evidence](../tests/native_kvm/install.rs), including `release.ubsc_archive_sha256`, `release.ubsc_binary_sha256` and `install.ubsc_binary`. Each native run archives raw read-only captures beneath WORK, then projects them into `observed.json` v4 (`capture_kind: "native"`); earlier versions and offline examples cannot qualify a live run.
 
 For every distinct `kernel-ubs` RPM, inventory the bytes served by the frozen repository, not filenames or what the worker says it selected. Compare those bytes with the SHA-256 recorded for the reviewed package, retain the untouched members, and record the actual HTTPS package source URL:
 
@@ -1466,7 +1469,7 @@ bash "$runner" kernel-inventory "$WORK" "$kernel_ubs_rpm" "$kernel_ubs_url" "$ke
 
 Use the archive paths, links, executable modes, ELF interpreter and transitive library closure to decide whether each early tool is usable. The separate [upstream Leap initrd record](fixtures/native-kvm/leap-initrd-samples.md) shows how to reproduce the historical `kernel-obs-build` inspection with `initrd-inventory`; see the [deployment inspection notes](../../../deploy/worker/leap-16-stock-initrd.md) for context. Both historical samples have usable `modprobe` and lack `mkfs.ext4`; neither demonstrates virtio-vsock availability. These observations do not verify `kernel-ubs`. If the Leap-based UBS fixture cannot boot using its frozen inputs, identify the missing tool or driver and report the gate as failed.
 
-Collect a per-attempt extraction record and member diff of the **overlay**, recording the exact frozen supplier and file closure. Use independent host observation of extraction plus the resulting files; merely finding a tool in the final VM does not prove it was reused. Distinguish tool extraction from injection of the agent. A complete initrd must result in no tool extraction or replacement; a partial initrd may add only the missing tool's closure. An unreadable/malformed initrd or a missing declared supplier is not a valid empty inventory.
+Collect a per-attempt extraction record and member diff of the **overlay**, recording the exact frozen supplier and file closure. Use independent host observation of extraction plus the resulting files; merely finding a tool in the final VM does not prove it was reused. Verify that `/ubs/runner` comes from the executing release binary's embedded agent. A complete initrd must result in no tool extraction or replacement; a partial initrd may add only the missing tool's closure. An unreadable/malformed initrd or a missing declared supplier is not a valid empty inventory.
 
 ### Server matrix
 
@@ -1475,13 +1478,11 @@ Use a fresh package and distinct capture for each case. Correlate worker selecti
 | Case | Required outcome |
 | --- | --- |
 | `project_a`, `project_b` | Same kernel RPM NEVRA, different bytes and releases. Freeze A and observe its live marker, replace the package bytes, submit B. B must select before A emits its held marker, and each installed RPM must show its own release. |
-| `leap` | Leap-based UBS project using `kernel-ubs` with no declared agent. Embedded release agent selected; only genuinely missing frozen tools may be added. |
-| `bootstrap` | Effective inherited bootstrap VMinstall selects the declared package agent, not the embedded one. |
+| `leap` | Leap-based UBS project using `kernel-ubs` and the embedded release agent. Only genuinely missing frozen tools may be added. |
 | `all_tools` | Project initrd with complete tool closure, zero tool extraction. |
 | `partial_tools` | Controlled project initrd with exactly one of the two required tools usable. Supply the other through a frozen preinstall RPM; verify only its necessary closure is extracted. Run this even when the Leap-based fixture has both tools. |
 | `kernel_missing` | Dispatched project without a kernel candidate: Failed / ProjectBoot(Select), includes `缺少 VMinstall: kernel-ubs`, no VM/badhost. This differs from a *declared* kernel with no provider, which is unresolvable before assignment. |
 | `bad_package`, `corrupt_initrd`, `missing_tool_supplier`, `kernel_wrong_isa` | Project boot rejection, no VM and no fallback. Keep malformed or wrong-ISA inputs restricted to the disposable test instance. |
-| `agent_bad`, `agent_wrong_isa`, `agent_protocol` | Rejection, never substitute embedded agent for a declared broken/incompatible package. A declared but unresolved agent is unresolvable with zero assignment/VM. |
 | `missing_vsock`, `incomplete_handshake`, `early_exit` | Single launch and Failed / ProjectBoot(Handshake), no Start and no retry with a different kernel. |
 | `host_fault`, `recipe_failure`, `oom`, `cancel`, reconnect | Distinguish genuine host badhost from recipe failure and trusted host cgroup OOM; cancellation fences late result, and reconnect renegotiates native revision and fences stale lease. |
 
@@ -1494,14 +1495,12 @@ Use the driver for public API captures. Upload approved recipe fixtures and prep
 ```sh
 bash "$runner" recipe qa-kvm-a hold >"$WORK/qa-kvm-a.spec"
 bash "$runner" pool rotate "$WORK" "$origin" "$a" "$b" "$rpm_a" "$rpm_b"
-bash "$runner" pool xml "$WORK" "$origin" "$b" "$tracked" "$missing_kernel_supplier" \
-  "$leap" "$bootstrap" "$missing_agent_supplier"
+bash "$runner" pool xml "$WORK" "$origin" "$b" "$tracked" "$missing_kernel_supplier"
 bash "$runner" pool case "$WORK" leap "$leap" succeeded
-bash "$runner" pool case "$WORK" bootstrap "$bootstrap" succeeded
 bash "$runner" pool artifact "$WORK" leap "$leap" "$install_image_id" "$leap_guest_release"
 ```
 
-`origin` is `project/repository`; targets are `project/repository/package`. The tracked probe explicitly BuildRequires the kernel; compare its `vminstall=1` without `notmeta` to the install-only case and check origin and NEVRA. The missing-provider cases must remain unresolvable with empty public build history; confirm no dispatch independently. Capture installs for `project_a`, `project_b`, `leap` and `bootstrap` using a previously loaded same-ISA image by SHA, with no pull or network. See `pool case` for API capture; for agent/ISA faults arrange the frozen dependency set separately and do not import a bad artifact into any shared repository.
+`origin` is `project/repository`; targets are `project/repository/package`. The tracked probe explicitly BuildRequires the kernel; compare its `vminstall=1` without `notmeta` to the install-only case and check origin and NEVRA. A missing kernel provider must remain unresolvable with empty public build history; confirm no dispatch independently. Capture installs for `project_a`, `project_b` and `leap` using a previously loaded same-ISA image by SHA, with no pull or network. See `pool case` for API capture; for ISA faults arrange the frozen dependency set separately and do not import a bad artifact into any shared repository.
 
 ### Resource boundaries
 
@@ -1511,9 +1510,9 @@ For memory, reserve the same idle slot during both phases. Lock physical capacit
 
 ### Explicit local `ubsc` and offline re-entry
 
-From a tracked recipe checkout with the verified release `ubsc`, use a fresh private root and `ubsc build --backend kvm --clean --root "$root" "$repo" "$arch"`. Run the Leap-based and bootstrap cases and capture successful RPM install proof for both; preserve the trust notice, project kernel and agent source, composition and root identity. The local CLI has separate install and build sessions, so the worker's per-job launch count is not a per-command limit for local builds.
+From a tracked recipe checkout with the verified release `ubsc`, use a fresh private root and `ubsc build --backend kvm --clean --root "$root" "$repo" "$arch"`. Run the Leap-based case and capture successful RPM install proof. Preserve the trust notice, exact frozen kernel RPM SHA-256, embedded CLI agent digest and root identity. The local KVM profile is `kvm:<kernel RPM SHA-256>`. The local CLI has separate install and build sessions, so the worker's per-job launch count is not a per-command limit for local builds.
 
-With egress disabled, use the same root and cache for `ubsc chroot --backend kvm --offline --root "$root" "$repo" "$arch"`: prove re-entry uses the same frozen kernel, initrd, tools, agent, protocol, ISA and composition. Use isolated copies to test missing cache, corrupted cache, a changed composition and a pre-migration root. Reject each with a useful rebuild diagnostic, without network, host-kernel lookup or guest start. Reinitializing online with `--clean` must use the new expected composition. Also exercise the removed runner/fallback environment settings and verify the default unqualified local build still uses the container backend.
+With egress disabled, use the same root and cache for `ubsc chroot --backend kvm --offline --root "$root" "$repo" "$arch"`: prove re-entry uses the same frozen kernel object, kernel, initrd, tools, agent, protocol and ISA. Use isolated copies to test missing cache, corrupted cache, a changed frozen kernel object and a pre-migration root. Reject each with a useful rebuild diagnostic, without network, host-kernel lookup or guest start. Reinitializing online with `--clean` must select the newly expected kernel object. Also exercise the removed runner/fallback environment settings and verify the default unqualified local build still uses the container backend.
 
 ### Review and gate
 

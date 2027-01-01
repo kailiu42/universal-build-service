@@ -19,7 +19,7 @@ native-kvm.sh recipe PACKAGE {normal|hold|tracked}
 native-kvm.sh kernel-rpm OUT KERNEL {INITRD|-}
 native-kvm.sh pool rotate WORK ORIGIN A_TARGET B_TARGET RPM_A RPM_B
 native-kvm.sh pool case WORK LABEL TARGET OUTCOME [ORIGIN RPM]
-native-kvm.sh pool xml WORK ORIGIN INSTALL_ONLY TRACKED MISSING_KERNEL LEAP BOOTSTRAP MISSING_AGENT
+native-kvm.sh pool xml WORK ORIGIN INSTALL_ONLY TRACKED MISSING_KERNEL
 native-kvm.sh pool artifact WORK LABEL TARGET INSTALL_IMAGE_ID GUEST_RELEASE
 native-kvm.sh pool verify WORK
 native-kvm.sh project-boot contract WORK
@@ -388,13 +388,11 @@ pool_case() {
             required=failed ;;
         budget_memory_over)
             required=scheduled ;;
-        kernel_missing|missing_tool_supplier|kernel_wrong_isa|\
-        agent_bad|agent_wrong_isa|agent_protocol|recipe_failure|oom)
+        kernel_missing|missing_tool_supplier|kernel_wrong_isa|recipe_failure|oom)
             required=failed ;;
-        leap|bootstrap|all_tools|partial_tools|\
+        leap|all_tools|partial_tools|\
         recovery_kernel_missing|recovery_bad_package|recovery_corrupt_initrd|\
         recovery_missing_tool_supplier|recovery_kernel_wrong_isa|\
-        recovery_agent_bad|recovery_agent_wrong_isa|recovery_agent_protocol|\
         recovery_missing_vsock|recovery_incomplete_handshake|recovery_early_exit)
             required=succeeded ;;
         cancel)
@@ -420,16 +418,16 @@ pool_case() {
 }
 
 pool_xml() {
-    (( $# == 7 )) || die 'xml requires ORIGIN INSTALL_ONLY TRACKED MISSING_KERNEL LEAP BOOTSTRAP MISSING_AGENT'
+    (( $# == 4 )) || die 'xml requires ORIGIN INSTALL_ONLY TRACKED MISSING_KERNEL'
     local origin=$1
     check_origin "$origin"
     shift
     local name target
-    for name in install-only tracked missing leap bootstrap missing-agent; do
+    for name in install-only tracked missing; do
         target=$1
         shift
         check_target "$target"
-        if [[ $name == missing || $name == missing-agent ]]; then
+        if [[ $name == missing ]]; then
             wait_status "$target" unresolvable
             result "$target" >"$work/http/$name-result.xml"
             api "$(build_path "$target")/_history" >"$work/http/$name-history.xml"
@@ -482,8 +480,8 @@ pool() {
     if [[ $phase == verify ]]; then
         (( $# == 0 )) || die 'verify takes only WORK'
         local origin
-        jq -e '.version == 3' "$work/expected.json" >/dev/null ||
-            die 'WORK/expected.json must be a v3 lock (UBS-704)'
+        jq -e '.version == 4' "$work/expected.json" >/dev/null ||
+            die 'WORK/expected.json must be a v4 native pool lock'
         [[ -f "$work/release.json" ]] ||
             die 'WORK/release.json is missing; run native-kvm.sh release first'
         arch=$(jq -er '.arch' "$work/expected.json")
@@ -505,8 +503,8 @@ pool() {
     [[ $arch == x86_64 || $arch == aarch64 ]] || die "unsupported native architecture: $arch"
     [[ -c /dev/kvm && -c /dev/vhost-vsock ]] || die 'run on the native KVM worker host'
     [[ $wait_seconds =~ ^[1-9][0-9]{0,4}$ ]] || die 'invalid UBS_QA_KVM_WAIT_SECONDS'
-    jq -e --arg arch "$arch" '.version == 3 and .arch == $arch' "$work/expected.json" >/dev/null ||
-        die 'WORK/expected.json must be a v3 lock for this architecture'
+    jq -e --arg arch "$arch" '.version == 4 and .arch == $arch' "$work/expected.json" >/dev/null ||
+        die 'WORK/expected.json must be a v4 lock for this architecture'
     local ubsc_digest release_ubsc
     ubsc_digest=$(sha256sum <"$ubsc")
     release_ubsc=$(jq -er --arg arch "$arch" '

@@ -86,16 +86,17 @@ pub(super) fn record_kvm_boot(plan: &BootPlan) {
     // Use the worker's field names and format enum spelling for direct comparison.
     eprintln!(
         "selected native KVM boot inputs: source=project repository={repository} \
-         object={} format={} kernel={} final_initrd={} agent={} profile={} \
-         protocol_minor={} composition={}",
+         object={} format={} kernel={} initrd={} final_initrd={} overlay={} agent={} \
+         profile={} protocol_minor={}",
         hex::encode(object_sha256),
         format.as_str_name(),
         hex::encode(boot.kernel_sha256),
+        hex::encode(boot.initrd_sha256),
         hex::encode(boot.final_initrd_sha256),
+        hex::encode(boot.overlay_sha256),
         hex::encode(boot.agent_sha256),
         hex::encode(boot.profile_sha256),
         boot.protocol_minor,
-        hex::encode(boot.composition_sha256),
     );
 }
 
@@ -115,7 +116,7 @@ impl Runtime {
             expected.strip_prefix("kvm:").is_some_and(|digest| {
                 let mut expected = [0; 32];
                 hex::decode_to_slice(digest, &mut expected).is_ok()
-                    && expected == plan.composition_sha256()
+                    && expected == plan.object_sha256()
             }),
             ProfileMismatch(mismatch)
         );
@@ -145,7 +146,7 @@ impl Runtime {
 
     pub(super) fn profile_id(&self) -> Cow<'_, str> {
         match self {
-            Self::Kvm(plan) => format!("kvm:{}", hex::encode(plan.composition_sha256())).into(),
+            Self::Kvm(plan) => format!("kvm:{}", hex::encode(plan.object_sha256())).into(),
             Self::Podman(podman) => podman.id.as_str().into(),
         }
     }

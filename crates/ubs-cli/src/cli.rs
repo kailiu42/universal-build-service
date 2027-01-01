@@ -155,8 +155,8 @@ pub(crate) enum Command {
     ///
     /// Podman is the default when policy permits it. On x86_64 Linux, KVM
     /// supports RPM, Debian, Arch, and Alpine. The project controls the entire
-    /// guest. Offline KVM builds require the same verified boot composition as
-    /// an earlier online build; a mismatch requires an online rebuild.
+    /// guest. Offline KVM builds require the verified kernel-ubs package and
+    /// other frozen inputs from an earlier online build.
     Build(commands::build::Args),
     /// Enter a registered native build root.
     ///

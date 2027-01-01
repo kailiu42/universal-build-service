@@ -111,7 +111,7 @@ struct Snapshot {
     sources: Vec<SourcePin>,
     packages: Vec<PackagePin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    boot_composition: Option<[u8; 32]>,
+    boot_kernel_object_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,11 +174,9 @@ pub(super) struct BootLock {
 
 impl BootLock {
     pub(super) fn verify(&self, actual: [u8; 32]) -> Result<()> {
-        // The builder's versioned composition covers the selected object,
-        // format, final boot bytes, profile, agent, and protocol version.
         ensure!(
             self.expected.is_none_or(|expected| expected == actual),
-            "--offline: project KVM boot composition differs from the trusted lock"
+            "--offline: selected KVM kernel-ubs object differs from the trusted lock"
         );
         Ok(())
     }
@@ -186,12 +184,12 @@ impl BootLock {
     pub(super) async fn publish(
         self,
         path: &Path,
-        composition: [u8; 32],
+        kernel_object: [u8; 32],
         authenticator: &Authenticator,
         scope: &str,
     ) -> Result<()> {
         if let Some(mut snapshot) = self.pending {
-            snapshot.boot_composition = Some(composition);
+            snapshot.boot_kernel_object_sha256 = Some(kernel_object);
             check_auth_scope(authenticator, scope).await?;
             save_lock(path, &snapshot)?;
         }
@@ -279,7 +277,7 @@ pub(super) async fn inputs(
                 recipe: recipe_name.clone(),
                 sources: sources.iter().map(SourcePin::from).collect(),
                 packages: pins,
-                boot_composition: None,
+                boot_kernel_object_sha256: None,
             };
             if kvm {
                 boot_lock.pending = Some(snapshot);
@@ -319,8 +317,8 @@ pub(super) async fn inputs(
         if kvm {
             boot_lock.expected = Some(
                 snapshot
-                    .boot_composition
-                    .context("--offline: native KVM input lock has no boot composition")?,
+                    .boot_kernel_object_sha256
+                    .context("--offline: native KVM input lock has no kernel-ubs object digest")?,
             );
         }
         let (dependencies, runscripts) = open_cached_packages(&objects, snapshot.packages)?;
@@ -1052,7 +1050,7 @@ mod tests {
                         recipe: "pkg.spec".into(),
                         sources: Vec::new(),
                         packages: Vec::new(),
-                        boot_composition: None,
+                        boot_kernel_object_sha256: None,
                     },
                 )?;
             }
@@ -1138,7 +1136,7 @@ mod tests {
             recipe: "pkg.spec".into(),
             sources: Vec::new(),
             packages: Vec::new(),
-            boot_composition: None,
+            boot_kernel_object_sha256: None,
         };
         let mut value = serde_json::to_value(snapshot)?;
         let fields = value.as_object_mut().context("lock must be an object")?;
@@ -1244,7 +1242,7 @@ mod tests {
             recipe: name,
             sources: sources.iter().map(SourcePin::from).collect(),
             packages: Vec::new(),
-            boot_composition: None,
+            boot_kernel_object_sha256: None,
         };
         save_lock(&lock, &snapshot)?;
         let metadata = offline_metadata(&lock)?;
@@ -1265,22 +1263,26 @@ mod tests {
         save_lock(&lock, &kvm_snapshot)?;
         let error = inputs(kvm_request())
             .await
-            .expect_err("legacy KVM locks have no trusted composition");
-        assert!(error.to_string().contains("has no boot composition"));
+            .expect_err("legacy KVM locks have no selected kernel object digest");
+        assert!(
+            error
+                .to_string()
+                .contains("has no kernel-ubs object digest")
+        );
 
-        let composition = [42; 32];
+        let kernel_object = [42; 32];
         BootLock {
             pending: Some(kvm_snapshot),
             expected: None,
         }
-        .publish(&lock, composition, &authenticator, &auth_scope)
+        .publish(&lock, kernel_object, &authenticator, &auth_scope)
         .await?;
         let (_, boot_lock, checks) = inputs(kvm_request()).await?;
         assert_eq!(checks, Some(false));
-        boot_lock.verify(composition)?;
+        boot_lock.verify(kernel_object)?;
         let error = boot_lock
             .verify([43; 32])
-            .expect_err("a different KVM composition cannot use the lock");
+            .expect_err("a different kernel-ubs object cannot use the lock");
         assert!(error.to_string().contains("differs from the trusted lock"));
 
         snapshot.policy = IsolationPolicy::Any;

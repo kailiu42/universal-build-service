@@ -680,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn kvm_composition_scopes_baseline_and_working_root_lookup() -> Result<()> {
+    fn kvm_kernel_object_scopes_baseline_and_working_root_lookup() -> Result<()> {
         use ubs_cli_core::{config::Config, remote::build::LogTarget};
 
         use super::super::{native_key, scoped_root_key};
@@ -694,8 +694,8 @@ mod tests {
             package: "pkg",
             arch: "x86_64",
         };
-        let context_key = |composition: [u8; 32]| -> Result<String> {
-            let profile = format!("kvm:{}", hex::encode(composition));
+        let context_key = |kernel_object: [u8; 32]| -> Result<String> {
+            let profile = format!("kvm:{}", hex::encode(kernel_object));
             let domain = native_key(&host, target, root.path(), "pkg", &profile, Some("rpm"))?;
             Ok(scoped_root_key(&domain, "test-account", true))
         };
@@ -709,10 +709,10 @@ mod tests {
             pending.publish(destination)
         };
 
-        // Keep the install inputs fixed so only the composition changes the lookup.
+        // Keep the install inputs fixed so only the selected kernel object changes the lookup.
         let install_key = [0x33; 32];
-        let composition = [0x11; 32];
-        let store = Store::open(root.path(), &context_key(composition)?, true)?;
+        let kernel_object = [0x11; 32];
+        let store = Store::open(root.path(), &context_key(kernel_object)?, true)?;
         let baseline = store.baseline(install_key);
         publish(&store, &baseline)?;
         assert!(
@@ -725,7 +725,7 @@ mod tests {
         let changed_key = context_key([0x22; 32])?;
         assert!(
             Store::open(root.path(), &changed_key, false).is_err(),
-            "enter must not see the previous composition's context"
+            "enter must not see the previous kernel object's context"
         );
         let changed = Store::open(root.path(), &changed_key, true)?;
         assert_eq!(read_entry(&changed.baseline(install_key), true)?, None);
@@ -739,7 +739,7 @@ mod tests {
         let (changed_working, _) = changed.working_entry(true)?;
         assert_ne!(changed_working, working);
 
-        let same = Store::open(root.path(), &context_key(composition)?, false)?;
+        let same = Store::open(root.path(), &context_key(kernel_object)?, false)?;
         assert_eq!(
             read_entry(&same.baseline(install_key), true)?,
             Some(identity)

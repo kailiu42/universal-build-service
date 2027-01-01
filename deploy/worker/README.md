@@ -397,11 +397,9 @@ format and native architecture and contain the kernel and raw initrd as
 root-level regular `.build.kernel.kvm` and `.build.initrd.kvm` files. The
 raw initrd must already contain the required early boot tools and their
 loader, libraries, and configuration; the worker no longer imports a
-tool closure from other packages. The agent comes from the pinned native
-`ubs-guest-agent` VM-install input when selected, otherwise from the
-worker binary. Invalid selected agent material does not fall back to the
-embedded agent. The worker does not read host boot files or retry with
-another boot chain.
+tool closure from other packages. The worker appends its embedded
+native-architecture guest agent as `/ubs/runner`. It does not read host boot
+files or retry with another boot chain.
 
 With the current dispatcher, jobs without frozen bootstrap evidence stay
 scheduled. If an assignment reaches the worker but its verified package
@@ -420,12 +418,12 @@ separate `repository` field identifies the boot package's source, not
 necessarily the build target. Other fields are `source`, `format` (the
 builder `RecipeFormat` enum name), `object` (the exact boot package
 SHA-256), `isa`, `machine`, `transport`, and `protocol_minor`.
-`kernel`, `initrd`, `overlay`, `final_initrd`, `profile`, `agent`, and
-optional `agent_object` give the SHA-256 of the kernel, raw initrd,
+`kernel`, `initrd`, `overlay`, `final_initrd`, `profile`, and `agent` give
+the SHA-256 of the kernel, raw initrd,
 generated overlay, final initrd passed to QEMU, trusted profile, agent
-binary, and selected agent package,
-respectively. `composition` is the v5 boot-composition SHA-256. Use these
-fields instead of the former `rpm`, `agent_rpm`, and `tool_closure` fields.
+binary, respectively. Compare the `object` digest with the local build to
+confirm that both selected the same project package; their embedded agents
+and final initrds can differ.
 Selection evidence records host-verified inputs; it does not establish a
 successful launch, guest handshake, or build.
 On failure, the worker records the attempt and, when known, the target,
@@ -549,8 +547,7 @@ virtio-vsock. Do not assume the
 [inspected stock Leap RPM](leap-16-stock-initrd.md) is sufficient.
 Supply native `modprobe` and `mkfs.ext4` in each initrd with their loader,
 libraries, and configuration.
-Do not tag an `ubs-guest-agent` RPM for VM install in this fixture:
-the test exercises the embedded agent. Each `*-native_boot.sha256`
+Each `*-native_boot.sha256`
 lists one `sha256  RPM-basename` row per `vminstall` or `preinstall`
 entry in that stage. These whole-file digests must match the exact RPMs
 served by ResolveInputs; they do not replace the buildinfo header pins.

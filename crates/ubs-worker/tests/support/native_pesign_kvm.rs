@@ -512,10 +512,6 @@ fn verify_boot_pins(
                 "expected one {ARCH} {BOOT_PACKAGE} in VMinstall"
             );
         }
-        ensure!(
-            record.name != "ubs-guest-agent" || dep.vminstall != Some(true),
-            "use the guest agent embedded in the worker under test"
-        );
     }
     ensure!(
         pins.is_empty(),

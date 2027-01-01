@@ -36,7 +36,7 @@ pub(super) struct Sample {
     outcome: String,
     log_truncated: bool,
     spec_sha256: String,
-    composition_sha256: String,
+    kernel_object_sha256: String,
     jobs: u64,
     run: WorkerRun,
     manifest_protobuf: Option<String>,
@@ -57,7 +57,7 @@ struct Ledger {
     group: String,
     generation: String,
     spec_sha256: String,
-    composition_sha256: String,
+    kernel_object_sha256: String,
     resources: Resources,
 }
 
@@ -85,7 +85,7 @@ impl Sample {
                 && !sample.generation.trim().is_empty()
                 && is_digest(&sample.group)
                 && is_digest(&sample.spec_sha256)
-                && is_digest(&sample.composition_sha256),
+                && is_digest(&sample.kernel_object_sha256),
             "invalid worker sample version, completion, identity or digest"
         );
         ensure!(
@@ -98,8 +98,8 @@ impl Sample {
         );
         ensure!(
             sample.spec_sha256 == ledger.spec_sha256
-                && sample.composition_sha256 == ledger.composition_sha256,
-            "worker sample spec/composition does not match the independent ledger"
+                && sample.kernel_object_sha256 == ledger.kernel_object_sha256,
+            "worker sample spec or kernel object does not match the independent ledger"
         );
         ensure!(
             provenance["engine"].as_str() == Some("native")
@@ -107,9 +107,9 @@ impl Sample {
                 && provenance["profile"]
                     .as_str()
                     .and_then(|profile| profile.strip_prefix("kvm:"))
-                    == Some(sample.composition_sha256.as_str())
+                    == Some(sample.kernel_object_sha256.as_str())
                 && provenance["run_id"].as_str() == Some(sample.run.run_id.as_str()),
-            "candidate provenance does not identify the native worker sample and KVM composition"
+            "candidate provenance does not identify the native worker sample and KVM kernel object"
         );
         let prefix = format!("{}.{}.", sample.job_id, sample.attempt);
         ensure!(

@@ -83,8 +83,8 @@ pub(crate) struct Args {
     clean: bool,
     /// Use cached build metadata and dependencies without contacting the API.
     ///
-    /// KVM requires the verified project boot composition from an earlier
-    /// online build. --clean does not bypass this verification.
+    /// KVM requires the verified kernel-ubs package and other frozen inputs
+    /// from an earlier online build. --clean does not bypass verification.
     #[arg(long)]
     offline: bool,
     /// Enable recipe checks for this local build only.
@@ -526,12 +526,12 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
             } else {
                 selected?
             };
-            let composition = plan.composition_sha256();
-            boot_lock.verify(composition).context(KVM_REBUILD)?;
+            let kernel_object = plan.object_sha256();
+            boot_lock.verify(kernel_object).context(KVM_REBUILD)?;
             session::record_kvm_boot(&plan);
             // The lock records verified inputs, not whether this host can launch QEMU.
             boot_lock
-                .publish(&snapshot, composition, cache.authenticator, &cache.scope)
+                .publish(&snapshot, kernel_object, cache.authenticator, &cache.scope)
                 .await?;
             ubs_builder::kvm::check_host()?;
             (session::Runtime::Kvm(plan), run, Some(staging))
@@ -596,8 +596,8 @@ const NATIVE_ENTRY: &str = "_ubs_native_root_v1";
 #[cfg(target_os = "linux")]
 const EMBEDDED_AGENT: &[u8] = include_bytes!(env!("UBS_EMBEDDED_AGENT"));
 
-// Input locks locate the frozen dependency selection before its boot composition is known.
-// Working roots use the selected composition instead.
+// Input locks locate the frozen dependency selection before its kernel object is known.
+// Working roots use the selected kernel object digest instead.
 #[cfg(target_os = "linux")]
 const KVM_CACHE_PROFILE: &str = "kvm:project-v1";
 

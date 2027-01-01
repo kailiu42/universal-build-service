@@ -5,12 +5,12 @@ use std::{env::consts::ARCH, fs::File, os::unix::fs::FileExt as _, path::Path, t
 use anyhow::{Context as _, Result, anyhow};
 use sha2::{Digest as _, Sha256};
 use ubs_proto::builder::{
-    PROTOCOL_MAJOR,
+    PROTOCOL_MINOR,
     v1::{IsolationClass, RecipeFormat},
 };
 
 use super::{
-    bundle::{BLOCK_DEVICE, CPU, Machine, STATIC_BOOT_ARGUMENTS, TRANSPORT, VSOCK_DEVICE, seal},
+    bundle::{Machine, TRANSPORT, seal},
     extract::{self, FrozenObject, ProjectPair, SelectionError},
 };
 use crate::{
@@ -89,14 +89,10 @@ pub struct BootIdentity {
     pub overlay_sha256: [u8; 32],
     /// SHA-256 of the execution and bootstrap profile.
     pub profile_sha256: [u8; 32],
-    /// SHA-256 of the selected static agent.
+    /// SHA-256 of the embedded static runner.
     pub agent_sha256: [u8; 32],
-    /// SHA-256 of the selected agent package, absent for the embedded agent.
-    pub agent_object_sha256: Option<[u8; 32]>,
-    /// Selected guest wire protocol minor version.
+    /// Guest wire protocol minor version of the embedded runner.
     pub protocol_minor: u32,
-    /// Versioned content digest used to distinguish boot generations.
-    pub composition_sha256: [u8; 32],
     /// Optional digest of project cmdline metadata; never forwarded to QEMU.
     pub cmdline_sha256: Option<[u8; 32]>,
     /// Optional project console hint; never forwarded to QEMU.
@@ -112,12 +108,12 @@ pub struct BootPlan {
     initrd: File,
     identity: BootIdentity,
     temporary_peak_bytes: u64,
-    objects: (FrozenObject, Option<FrozenObject>),
+    object: FrozenObject,
 }
 
 impl BootPlan {
-    /// Select the sole eligible project kernel and append the static agent to the
-    /// matching initrd using the restricted extractor.
+    /// Select the sole eligible project kernel and append the embedded static
+    /// runner to the matching initrd using the restricted extractor.
     ///
     /// # Errors
     /// Distinguishes invalid project input, storage integrity, host errors and cancellation.
@@ -162,7 +158,7 @@ impl BootPlan {
         let remaining = grant_bytes.checked_sub(used).ok_or_else(|| {
             SelectionError::Project(anyhow!("kernel and initrd exceed the boot grant"))
         })?;
-        let (material, agent_object) = selection
+        let material = selection
             .material(&initrd, remaining, embedded_agent, fresh_root)
             .map_err(|error| selection.with_target(error))?;
         let actual = initrd.metadata().map_err(host_io)?.len();
@@ -172,7 +168,7 @@ impl BootPlan {
             .map_err(SelectionError::Host)?;
         if appended > remaining || appended != material.overlay_bytes + (4 - initrd_bytes % 4) % 4 {
             return Err(SelectionError::Host(anyhow!(
-                "inconsistent project initrd composition length"
+                "inconsistent project initrd overlay length"
             )));
         }
         seal(&initrd)
@@ -180,7 +176,7 @@ impl BootPlan {
             .map_err(SelectionError::Host)?;
         hash_range(&mut initrd_hash, &initrd, initrd_bytes..actual, cancel)?;
         let final_initrd_sha256 = initrd_hash.finalize().into();
-        let mut identity = BootIdentity {
+        let identity = BootIdentity {
             source: BootSource::Project {
                 repository,
                 object_sha256: object.digest,
@@ -195,20 +191,17 @@ impl BootPlan {
             overlay_sha256: material.overlay_sha256,
             profile_sha256: material.profile_sha256,
             agent_sha256: material.agent_sha256,
-            agent_object_sha256: material.agent_object_sha256,
-            protocol_minor: material.protocol_minor,
-            composition_sha256: [0; 32],
+            protocol_minor: PROTOCOL_MINOR,
             cmdline_sha256,
             console_hint: console,
         };
-        identity.composition_sha256 = identity.composition(machine.console);
         Ok(Self {
             machine,
             profile,
             kernel,
             initrd,
             temporary_peak_bytes: used + appended,
-            objects: (object, agent_object),
+            object,
             identity,
         })
     }
@@ -219,10 +212,10 @@ impl BootPlan {
         &self.profile
     }
 
-    /// Returns the versioned boot composition digest for root reuse and recording.
+    /// Returns the digest of the exact frozen package supplying the kernel and initrd.
     #[must_use]
-    pub fn composition_sha256(&self) -> [u8; 32] {
-        self.identity.composition_sha256
+    pub fn object_sha256(&self) -> [u8; 32] {
+        self.object.digest
     }
 
     /// Returns the extra per-attempt peak of the boot files, including alignment.
@@ -259,76 +252,23 @@ impl BootPlan {
         let BootSource::Project {
             format, repository, ..
         } = self.source();
-        if *format != spec.spec().format()
-            || extract::boot_objects(spec, repository)? != self.objects
+        if *format != spec.spec().format() || extract::boot_object(spec, repository)? != self.object
         {
             return Err(SelectionError::Project(anyhow!(
-                "sealed boot inputs do not match the frozen VMinstall objects"
+                "sealed boot inputs do not match the frozen VMinstall kernel object"
             )));
         }
         Ok(())
     }
 
-    pub(super) fn verify_objects(
+    pub(super) fn verify_object(
         &self,
         objects: &File,
         cancel: &Cancellation,
         deadline: Instant,
     ) -> Result<(), SelectionError> {
-        // Selection seals the boot memfds against all writes and size changes
-        // before hashing them; recheck the original backing objects here.
-        self.objects.0.verify(objects, cancel, deadline)?;
-        if let Some(agent) = self.objects.1 {
-            agent.verify(objects, cancel, deadline)?;
-        }
-        Ok(())
-    }
-}
-
-impl BootIdentity {
-    fn composition(&self, console: &str) -> [u8; 32] {
-        let BootSource::Project {
-            repository,
-            object_sha256,
-            format,
-        } = &self.source;
-        let mut digest = Sha256::new();
-        digest.update(b"ubs-kvm-boot-composition-v5\0");
-        // Only effective, stable boot parameters; run IDs, ports and local
-        // versus service transport details do not define the input generation.
-        for field in [
-            format.as_str_name(),
-            self.architecture,
-            self.machine,
-            CPU,
-            BLOCK_DEVICE,
-            VSOCK_DEVICE,
-            self.transport,
-            console,
-            STATIC_BOOT_ARGUMENTS,
-            repository.as_str(),
-        ] {
-            digest.update((field.len() as u64).to_le_bytes());
-            digest.update(field.as_bytes());
-        }
-        for field in [
-            *object_sha256,
-            self.kernel_sha256,
-            self.final_initrd_sha256,
-            self.profile_sha256,
-            self.agent_sha256,
-        ] {
-            digest.update(field);
-        }
-        if let Some(agent_object) = self.agent_object_sha256 {
-            digest.update([1]);
-            digest.update(agent_object);
-        } else {
-            digest.update([0]);
-        }
-        digest.update(PROTOCOL_MAJOR.to_le_bytes());
-        digest.update(self.protocol_minor.to_le_bytes());
-        digest.finalize().into()
+        // The boot memfds are sealed; recheck their original backing package.
+        self.object.verify(objects, cancel, deadline)
     }
 }
 
@@ -355,60 +295,4 @@ fn hash_range(
         offset += count as u64;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn boot_generation_changes_with_effective_inputs_not_ignored_hints() {
-        let identity = BootIdentity {
-            source: BootSource::Project {
-                repository: "Example/standard".into(),
-                format: RecipeFormat::Rpm,
-                object_sha256: [1; 32],
-            },
-            architecture: "x86_64",
-            machine: "q35",
-            transport: TRANSPORT,
-            kernel_sha256: [2; 32],
-            initrd_sha256: [3; 32],
-            final_initrd_sha256: [4; 32],
-            overlay_sha256: [5; 32],
-            profile_sha256: [6; 32],
-            agent_sha256: [7; 32],
-            agent_object_sha256: None,
-            protocol_minor: 1,
-            composition_sha256: [0; 32],
-            cmdline_sha256: None,
-            console_hint: None,
-        };
-        let digest = identity.composition("ttyS0");
-        assert_eq!(digest, identity.clone().composition("ttyS0"));
-        assert_ne!(digest, identity.composition("ttyAMA0"));
-        for change in [
-            (|input: &mut BootIdentity| input.final_initrd_sha256[0] ^= 1) as fn(&mut BootIdentity),
-            |input| input.profile_sha256[0] ^= 1,
-            |input| input.agent_sha256[0] ^= 1,
-            |input| input.agent_object_sha256 = Some([7; 32]),
-            |input| input.protocol_minor += 1,
-            |input| {
-                let BootSource::Project { format, .. } = &mut input.source;
-                *format = RecipeFormat::Debian;
-            },
-            |input| {
-                let BootSource::Project { repository, .. } = &mut input.source;
-                repository.push_str("-debug");
-            },
-        ] {
-            let mut changed = identity.clone();
-            change(&mut changed);
-            assert_ne!(digest, changed.composition("ttyS0"));
-        }
-        let mut hints = identity;
-        hints.cmdline_sha256 = Some([8; 32]);
-        hints.console_hint = Some("tty0".into());
-        assert_eq!(digest, hints.composition("ttyS0"));
-    }
 }

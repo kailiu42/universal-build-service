@@ -575,7 +575,7 @@ fn launch_vm<'a>(
         }
         disk(&mut command, "ubs-auth", 8, 3, true);
         if let Some(objects) = objects {
-            plan.verify_objects(objects, cancellation, deadlines.boot)
+            plan.verify_object(objects, cancellation, deadlines.boot)
                 .map_err(|error| selection_failure(error.into()))?;
         }
         check_boot_stop(cancellation)?;

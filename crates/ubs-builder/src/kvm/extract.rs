@@ -36,11 +36,8 @@ use ubs_proto::builder::v1::{Blob, Dependency, Nevra, RecipeFormat};
 
 use super::{
     bundle::{boot_memfd, validate_native_kernel},
-    initrd::{INITRD_MAX_BYTES as INITRD, validate_initrd},
-    material::{
-        self, AgentObject, MaterialHostError, MaterialIdentity, MaterialOutputError,
-        MaterialStorageError,
-    },
+    initrd::{INITRD_MAX_BYTES as INITRD, file_len, validate_initrd},
+    material::{self, MaterialHostError, MaterialIdentity, MaterialOutputError},
 };
 use crate::{
     core::{ValidatedSpec, checked_span},
@@ -48,10 +45,9 @@ use crate::{
     runtime::read_boot_rpm,
 };
 
-pub(super) mod packages;
+mod packages;
 
 const PACKAGE: &str = "kernel-ubs";
-const AGENT_PACKAGE: &str = "ubs-guest-agent";
 /// Internal worker mode dispatched before normal worker startup.
 #[doc(hidden)]
 pub const CHILD_ARG: &str = "__ubs-kvm-extract-v1";
@@ -74,11 +70,8 @@ const POLL: Duration = Duration::from_millis(20);
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const HOST_EXIT: i32 = 2;
 const PROJECT_EXIT: i32 = 3;
-const STORAGE_EXIT: i32 = 4;
 const RESPONSE: u64 = (META * 2 + 1024) as u64;
 const MATERIAL_MODE: &str = "material";
-const MAX_REQUEST: u64 = 1024 * 1024;
-const MAX_EMBEDDED_AGENT: u64 = 16 * 1024 * 1024;
 
 /// A project kernel and matching initrd emitted by the restricted extractor.
 #[derive(Debug)]
@@ -117,10 +110,7 @@ pub enum SelectionError {
     },
 }
 
-fn candidate<'a>(
-    spec: &'a ValidatedSpec,
-    name: &str,
-) -> Result<Option<(&'a Dependency, &'a Blob)>, SelectionError> {
+fn kernel_candidate(spec: &ValidatedSpec) -> Result<(&Dependency, &Blob), SelectionError> {
     let inputs = spec
         .spec()
         .inputs
@@ -131,37 +121,34 @@ fn candidate<'a>(
         .dependencies
         .as_ref()
         .map_or(&[][..], |deps| deps.entries.as_slice());
-    candidate_dependency(deps, &inputs.objects, &spec.bootstrap().vminstall, name)
+    candidate_dependency(deps, &inputs.objects, &spec.bootstrap().vminstall)?
+        .ok_or_else(|| SelectionError::Project(anyhow!("缺少 VMinstall: {PACKAGE}")))
 }
 
-pub(super) fn boot_objects(
+pub(super) fn boot_object(
     spec: &ValidatedSpec,
     repository: &str,
-) -> Result<(FrozenObject, Option<FrozenObject>), SelectionError> {
-    let (dep, kernel) = candidate(spec, PACKAGE)?
-        .ok_or_else(|| SelectionError::Project(anyhow!("缺少 VMinstall: {PACKAGE}")))?;
+) -> Result<FrozenObject, SelectionError> {
+    let (dep, kernel) = kernel_candidate(spec)?;
     if source_repository(dep) != repository {
         return Err(SelectionError::Project(anyhow!(
             "sealed kernel provenance does not match the frozen VMinstall source"
         )));
     }
-    let agent = candidate(spec, AGENT_PACKAGE)?
-        .map(|(_, blob)| FrozenObject::try_from(blob))
-        .transpose()?;
-    Ok((FrozenObject::try_from(kernel)?, agent))
+    FrozenObject::try_from(kernel)
 }
 
 fn candidate_dependency<'a>(
     deps: &'a [Dependency],
     blobs: &'a [Blob],
     vminstall: &[u64],
-    name: &str,
 ) -> Result<Option<(&'a Dependency, &'a Blob)>, SelectionError> {
     let mut found: Option<(&Dependency, &Blob)> = None;
-    for dep in deps
-        .iter()
-        .filter(|dep| dep.nevra.as_ref().is_some_and(|nevra| nevra.name == name))
-    {
+    for dep in deps.iter().filter(|dep| {
+        dep.nevra
+            .as_ref()
+            .is_some_and(|nevra| nevra.name == PACKAGE)
+    }) {
         if !vminstall.contains(&dep.object_id) {
             continue;
         }
@@ -180,7 +167,7 @@ fn candidate_dependency<'a>(
                 || first.srcmd5 != dep.srcmd5
             {
                 return Err(SelectionError::Project(anyhow!(
-                    "multiple or conflicting {name} objects in VMinstall"
+                    "multiple or conflicting {PACKAGE} objects in VMinstall"
                 )));
             }
         } else {
@@ -246,7 +233,7 @@ impl FrozenObject {
     }
 }
 
-pub(super) fn package_arch(format: RecipeFormat) -> &'static str {
+fn package_arch(format: RecipeFormat) -> &'static str {
     if format == RecipeFormat::Debian {
         crate::core::debian_arch(std::env::consts::ARCH)
     } else {
@@ -331,52 +318,14 @@ impl<'a> Selection<'a> {
         grant: u64,
         embedded_agent: &[u8],
         fresh_root: bool,
-    ) -> Result<(MaterialIdentity, Option<FrozenObject>), SelectionError> {
-        let format = self.spec.spec().format();
-        let candidate = candidate(self.spec, AGENT_PACKAGE)?
-            .map(|(dep, blob)| -> Result<_, SelectionError> {
-                let object = FrozenObject::try_from(blob)?;
-                object.validate_range(self.objects)?;
-                let nevra = boot_nevra(dep, format)?;
-                Ok((
-                    AgentObject {
-                        name: nevra.name.clone(),
-                        version: nevra.version.clone(),
-                        release: nevra.release.clone(),
-                        epoch: nevra.epoch.clone(),
-                        arch: nevra.arch.clone(),
-                        offset: object.offset,
-                        len: object.length,
-                        sha256: object.digest,
-                    },
-                    object,
-                ))
-            })
-            .transpose()?;
-        let embedded_agent = if candidate.is_some() {
-            &[]
-        } else {
-            embedded_agent
-        };
-        let (candidate, object) = candidate.unzip();
-        let request = MaterialRequest {
-            candidate,
-            format: format as i32,
-            grant: grant.min(material::BOOT_MATERIAL_MAX_BYTES + 3),
-            fresh_root,
-        };
-        if request.grant == 0 {
+    ) -> Result<MaterialIdentity, SelectionError> {
+        let grant = grant.min(material::BOOT_MATERIAL_MAX_BYTES);
+        if grant == 0 {
             return Err(SelectionError::Project(anyhow!(
                 "no space left for the project boot overlay"
             )));
         }
-        let identity = run_material(self, initrd, &request, embedded_agent)?;
-        if identity.agent_object_sha256 != object.map(|object| object.digest) {
-            return Err(SelectionError::Host(anyhow!(
-                "inconsistent boot agent object selection"
-            )));
-        }
-        Ok((identity, object))
+        run_material(self, initrd, grant, embedded_agent, fresh_root)
     }
 }
 
@@ -390,8 +339,7 @@ fn extract_pair(selection: &Selection<'_>) -> Result<ProjectPair, SelectionError
         deadline,
     } = *selection;
     let format = spec.spec().format();
-    let (dep, blob) = candidate(spec, PACKAGE)?
-        .ok_or_else(|| SelectionError::Project(anyhow!("缺少 VMinstall: {PACKAGE}")))?;
+    let (dep, blob) = kernel_candidate(spec)?;
     let object = FrozenObject::try_from(blob)?;
     object.validate_range(objects)?;
     // The streaming extractor authenticates the bytes it consumes. Even an
@@ -771,10 +719,6 @@ fn exchange_child<R: DeserializeOwned, C: ExtractorChild>(
             "{}",
             diagnostic(&response)
         ))),
-        Some(STORAGE_EXIT) => Err(SelectionError::Storage(anyhow!(
-            "{}",
-            diagnostic(&response)
-        ))),
         _ if status.signal() == Some(libc::SIGSYS) => Err(SelectionError::Host(anyhow!(
             "extractor violated its syscall policy"
         ))),
@@ -878,39 +822,22 @@ fn finish_request(
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MaterialRequest {
-    candidate: Option<AgentObject>,
-    format: i32,
-    grant: u64,
-    fresh_root: bool,
-}
-
 fn run_material(
     selection: &Selection<'_>,
     initrd: &File,
-    request: &MaterialRequest,
+    grant: u64,
     agent: &[u8],
+    fresh_root: bool,
 ) -> Result<MaterialIdentity, SelectionError> {
     let Selection {
         spec,
-        objects,
         cancel,
         deadline,
         group,
         ..
     } = *selection;
     check_deadline(cancel, deadline)?;
-    let metadata = serde_json::to_vec(request)
-        .context("encode material extractor request")
-        .map_err(SelectionError::Host)?;
-    if metadata.len() as u64 > MAX_REQUEST {
-        return Err(SelectionError::Project(anyhow!(
-            "too many project boot material inputs"
-        )));
-    }
-    if agent.len() as u64 > MAX_EMBEDDED_AGENT {
+    if agent.len() as u64 > material::EMBEDDED_AGENT_MAX_BYTES {
         return Err(SelectionError::Host(anyhow!(
             "embedded guest agent exceeds its build-time limit"
         )));
@@ -923,12 +850,10 @@ fn run_material(
         .context("configure material extractor channel")
         .map_err(SelectionError::Host)?;
     let memory = spec.budget().memory_bytes.min(ADDRESS_SPACE);
-    let fsize = initrd
-        .metadata()
+    let fsize = file_len(initrd)
         .context("stat material initrd")
         .map_err(SelectionError::Host)?
-        .len()
-        + request.grant;
+        + grant;
     let mut command = Command::new("/proc/self/exe");
     command
         .arg(CHILD_ARG)
@@ -936,15 +861,12 @@ fn run_material(
         .arg(std::process::id().to_string())
         .arg(memory.to_string())
         .arg(fsize.to_string())
+        .arg((spec.spec().format() as i32).to_string())
+        .arg(fresh_root.to_string())
         .env_clear()
         .current_dir("/")
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(input)))
-        .stdout(
-            objects
-                .try_clone()
-                .context("duplicate material object descriptor")
-                .map_err(SelectionError::Host)?,
-        )
+        .stdout(Stdio::null())
         .stderr(
             initrd
                 .try_clone()
@@ -968,15 +890,7 @@ fn run_material(
         cancel,
         REAP_TIMEOUT,
         |control, child| {
-            if write_request(
-                control,
-                &(metadata.len() as u32).to_le_bytes(),
-                cancel,
-                deadline,
-            )? && write_request(control, &metadata, cancel, deadline)?
-            {
-                write_request(control, agent, cancel, deadline)?;
-            }
+            write_request(control, agent, cancel, deadline)?;
             finish_request(control, child, cancel, deadline)
         },
     )
@@ -1091,76 +1005,51 @@ pub fn child_main(args: impl Iterator<Item = OsString>) -> i32 {
 fn material_child(mut args: impl Iterator<Item = OsString>) -> i32 {
     let channel = std::io::stdin();
     let mut response = Descriptor(channel.as_fd());
-    let setup = (|| -> Result<(File, File)> {
-        let mut number = || {
+    let setup = (|| -> Result<_> {
+        let mut next = || {
             args.next()
                 .and_then(|arg| arg.into_string().ok())
                 .context("invalid material extractor argument")
         };
-        let parent = number()?.parse()?;
-        let memory = number()?.parse::<u64>()?;
-        let fsize = number()?.parse()?;
+        let parent = next()?.parse()?;
+        let memory = next()?.parse::<u64>()?;
+        let fsize = next()?.parse::<u64>()?;
+        let format = RecipeFormat::try_from(next()?.parse::<i32>()?)?;
+        let fresh_root = next()?.parse::<bool>()?;
         ensure!(
-            args.next().is_none()
-                && (1..=ADDRESS_SPACE).contains(&memory)
-                && (1..=INITRD + material::BOOT_MATERIAL_MAX_BYTES + 3).contains(&fsize),
+            args.next().is_none() && (1..=ADDRESS_SPACE).contains(&memory),
             "invalid material extractor limits"
         );
-        // Take CLOEXEC duplicates without reopening the parent's paths or
-        // changing access mode under the helper identity.
-        let objects = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+        let profile =
+            super::trusted_profile_for(format).context("unsupported boot material format")?;
+        // Duplicate the output without reopening its path under the helper identity.
         let initrd = File::from(std::io::stderr().as_fd().try_clone_to_owned()?);
-        restrict(
-            parent,
-            memory,
-            fsize,
-            Some([objects.as_raw_fd(), initrd.as_raw_fd()]),
-        )?;
-        Ok((objects, initrd))
+        let raw_len = file_len(&initrd)?;
+        let grant = fsize
+            .checked_sub(raw_len)
+            .context("invalid material grant")?;
+        ensure!(
+            raw_len <= INITRD && (1..=material::BOOT_MATERIAL_MAX_BYTES).contains(&grant),
+            "invalid material extractor limits"
+        );
+        restrict(parent, memory, fsize, Some(initrd.as_raw_fd()))?;
+        Ok((initrd, profile, fresh_root, grant))
     })();
-    let (objects, initrd) = match setup {
-        Ok(files) => files,
+    let (initrd, profile, fresh_root, grant) = match setup {
+        Ok(request) => request,
         Err(error) => {
             report_error(&mut response, &error);
             return HOST_EXIT;
         }
     };
     let result = (|| -> Result<MaterialIdentity> {
-        let mut input = BufReader::with_capacity(BUFFER, Descriptor(channel.as_fd()));
-        let mut length = [0; 4];
-        input.read_exact(&mut length)?;
-        let length = u32::from_le_bytes(length);
-        ensure!(
-            u64::from(length) <= MAX_REQUEST,
-            "oversized boot material request"
-        );
-        let mut metadata = vec![0; length as usize];
-        input.read_exact(&mut metadata)?;
-        let request: MaterialRequest = serde_json::from_slice(&metadata)?;
-        drop(metadata);
-        let format = RecipeFormat::try_from(request.format)?;
-        let profile =
-            super::trusted_profile_for(format).context("unsupported boot material format")?;
-        ensure!(
-            (1..=material::BOOT_MATERIAL_MAX_BYTES + 3).contains(&request.grant),
-            "invalid material grant"
-        );
         let mut agent = Vec::new();
-        input.take(MAX_EMBEDDED_AGENT + 1).read_to_end(&mut agent)?;
-        ensure!(
-            agent.len() as u64 <= MAX_EMBEDDED_AGENT,
-            "oversized embedded guest agent"
-        );
-        material::append(
-            &initrd,
-            &objects,
-            request.candidate.as_ref(),
-            format,
-            &profile,
-            &agent,
-            request.fresh_root,
-            request.grant,
-        )
+        Descriptor(channel.as_fd())
+            .take(material::EMBEDDED_AGENT_MAX_BYTES + 1)
+            .read_to_end(&mut agent)
+            .context("read embedded guest agent")
+            .map_err(MaterialHostError)?;
+        material::append(&initrd, &profile, &agent, fresh_root, grant)
     })();
     match result {
         Ok(reply) => serde_json::to_vec(&reply)
@@ -1169,9 +1058,7 @@ fn material_child(mut args: impl Iterator<Item = OsString>) -> i32 {
             .map_or(HOST_EXIT, |()| 0),
         Err(error) => {
             report_error(&mut response, &error);
-            if error.is::<MaterialStorageError>() {
-                STORAGE_EXIT
-            } else if error.is::<MaterialOutputError>() || error.is::<MaterialHostError>() {
+            if error.is::<MaterialOutputError>() || error.is::<MaterialHostError>() {
                 HOST_EXIT
             } else {
                 PROJECT_EXIT
@@ -1255,7 +1142,7 @@ fn child_setup(mut args: impl Iterator<Item = OsString>) -> Result<ChildRequest>
     })
 }
 
-fn restrict(parent: i32, memory: u64, fsize: u64, material: Option<[RawFd; 2]>) -> Result<()> {
+fn restrict(parent: i32, memory: u64, fsize: u64, material: Option<RawFd>) -> Result<()> {
     ensure!(!geteuid().is_root(), "extractor must not retain root");
     prctl::set_pdeathsig(Some(libc::SIGKILL))?;
     ensure!(
@@ -1272,7 +1159,7 @@ fn restrict(parent: i32, memory: u64, fsize: u64, material: Option<[RawFd; 2]>) 
             .file_name()
             .to_str()
             .and_then(|name| name.parse::<RawFd>().ok())
-            .is_some_and(|n| n > 2 && !material.is_some_and(|fds| fds.contains(&n)))
+            .is_some_and(|n| n > 2 && Some(n) != material)
         {
             ensure!(
                 !dir_seen && std::fs::read_link(item.path())? == Path::new(&own_fd_dir),
@@ -1312,7 +1199,7 @@ fn restrict(parent: i32, memory: u64, fsize: u64, material: Option<[RawFd; 2]>) 
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn sandbox(material: Option<[RawFd; 2]>) -> Result<()> {
+fn sandbox(material: Option<RawFd>) -> Result<()> {
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
         SeccompRule,
@@ -1343,10 +1230,7 @@ fn sandbox(material: Option<[RawFd; 2]>) -> Result<()> {
     .map(|number| (number, Vec::new()))
     .collect::<std::collections::BTreeMap<_, _>>();
     calls.insert(libc::SYS_read, vec![SeccompRule::new(vec![eq(0, 0)?])?]);
-    let material_outputs = material.map(|[_, initrd]| [0, initrd as u64]);
-    let outputs = material_outputs
-        .as_ref()
-        .map_or(&[0, 1, 2][..], |fds| fds.as_slice());
+    let outputs: &[u64] = if material.is_some() { &[0] } else { &[0, 1, 2] };
     calls.insert(
         libc::SYS_write,
         outputs
@@ -1354,35 +1238,24 @@ fn sandbox(material: Option<[RawFd; 2]>) -> Result<()> {
             .map(|&fd| SeccompRule::new(vec![eq(0, fd)?]))
             .collect::<Result<Vec<_>, _>>()?,
     );
-    if let Some([objects, initrd]) = material {
-        let object_fd = objects as u64;
+    if let Some(initrd) = material {
         let initrd_fd = initrd as u64;
         for call in [
             libc::SYS_pread64,
+            libc::SYS_pwrite64,
             libc::SYS_fstat,
-            libc::SYS_lseek,
             libc::SYS_close,
         ] {
-            calls.insert(
-                call,
-                vec![
-                    SeccompRule::new(vec![eq(0, object_fd)?])?,
-                    SeccompRule::new(vec![eq(0, initrd_fd)?])?,
-                ],
-            );
+            calls.insert(call, vec![SeccompRule::new(vec![eq(0, initrd_fd)?])?]);
         }
-        calls.insert(
-            libc::SYS_pwrite64,
-            vec![SeccompRule::new(vec![eq(0, initrd_fd)?])?],
-        );
         // Rust's I/O-safety checks query an owned FD just before closing it in
         // debug builds. Do not grant any mutating fcntl operation.
         calls.insert(
             libc::SYS_fcntl,
-            [object_fd, initrd_fd]
-                .into_iter()
-                .map(|fd| SeccompRule::new(vec![eq(0, fd)?, eq(1, libc::F_GETFD as u64)?]))
-                .collect::<Result<Vec<_>, _>>()?,
+            vec![SeccompRule::new(vec![
+                eq(0, initrd_fd)?,
+                eq(1, libc::F_GETFD as u64)?,
+            ])?],
         );
     }
     calls.insert(
@@ -1413,7 +1286,7 @@ fn sandbox(material: Option<[RawFd; 2]>) -> Result<()> {
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn sandbox(_: Option<[RawFd; 2]>) -> Result<()> {
+fn sandbox(_: Option<RawFd>) -> Result<()> {
     bail!("unsupported extractor architecture")
 }
 
@@ -2012,6 +1885,7 @@ mod tests {
         let deps = [
             dep("kernel-ubs-debug", 2),
             dep("kernel-obs-build", 2),
+            dep("ubs-guest-agent", 3),
             dep(PACKAGE, 2),
             dep(PACKAGE, 2),
             dep(PACKAGE, 3),
@@ -2038,12 +1912,20 @@ mod tests {
             },
         ];
         assert!(
-            candidate_dependency(&deps[..2], &blobs, &[2], PACKAGE)
+            candidate_dependency(&deps[..3], &blobs, &[2, 3])
                 .expect("exact name required")
                 .is_none()
         );
         assert_eq!(
-            candidate_dependency(&deps, &blobs, &[2, 2, 4], PACKAGE)
+            candidate_dependency(&deps[..4], &blobs, &[2, 3])
+                .expect("ordinary agent object must not conflict with the kernel")
+                .expect("project candidate")
+                .0
+                .object_id,
+            2
+        );
+        assert_eq!(
+            candidate_dependency(&deps, &blobs, &[2, 2, 4])
                 .expect("one object")
                 .expect("project candidate")
                 .0
@@ -2051,7 +1933,7 @@ mod tests {
             2
         );
         assert!(matches!(
-            candidate_dependency(&deps, &blobs, &[2, 3], PACKAGE),
+            candidate_dependency(&deps, &blobs, &[2, 3]),
             Err(SelectionError::Project(_))
         ));
     }

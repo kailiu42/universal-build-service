@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "capture_kind": "replay",
   "provenance": "Synthetic x86_64 verifier replay authored for UBS-709; no host, guest, RPM or initrd capture.",
   "arch": "x86_64",

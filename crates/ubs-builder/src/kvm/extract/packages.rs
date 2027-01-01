@@ -20,7 +20,7 @@ use crate::{
 const MAX_METADATA: u64 = 1024 * 1024;
 
 /// Streams package members to a visitor, which must discard its output on error.
-pub(crate) fn visit(
+pub(super) fn visit(
     format: RecipeFormat,
     input: impl BufRead,
     length: u64,

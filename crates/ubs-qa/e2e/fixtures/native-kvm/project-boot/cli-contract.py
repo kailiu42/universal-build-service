@@ -199,10 +199,10 @@ def selection(stderr, format_info, package):
     fields = dict(field.split("=", 1) for field in lines[0][len(SELECTED):].split())
     expected = {"source": "project", "repository": REPOSITORY,
                 "format": f"RECIPE_FORMAT_{format_info[4]}", "object": package["sha256"],
-                "kernel": package["kernel_sha256"]}
+                "kernel": package["kernel_sha256"], "initrd": package["initrd_sha256"]}
     require(all(fields.get(key) == value for key, value in expected.items()),
             f"selected the wrong boot inputs; expected {expected}\n{stderr}")
-    for key in ("final_initrd", "agent", "profile", "composition"):
+    for key in ("final_initrd", "overlay", "agent", "profile"):
         require(DIGEST.fullmatch(fields.get(key, "")), f"missing/invalid {key}\n{stderr}")
     require(fields["final_initrd"] != package["initrd_sha256"],
             f"the reported initrd is the raw input, not the composed initrd\n{stderr}")
@@ -278,7 +278,7 @@ def exercise(ubsc, base, kind, packages):
                 reject(stderr, package["name"], "hdrmd5 mismatch")
                 continue
             offline = selection(build(work, server, [], offline=True), fmt, package)
-            require(offline == boot, "offline changed the verified composition")
+            require(offline == boot, "offline changed the verified boot inputs")
             # The transfer cache can contain a separate copy with the same
             # name; the trusted native lock reads from the native object store.
             (cached,) = (work / "cache").rglob(f"native-objects/*/sha256/{package['sha256']}")
@@ -288,8 +288,8 @@ def exercise(ubsc, base, kind, packages):
             reject(build(work, server, [], offline=True),
                    "--offline", package["filename"], "SHA-256 mismatch")
     require(all(selected[0][key] != selected[1][key] for key in
-                ("object", "kernel", "final_initrd", "composition")),
-            f"{kind}: project object rotation did not change the boot composition")
+                ("object", "kernel", "initrd")),
+            f"{kind}: project object rotation did not change the frozen boot inputs")
 
     for name, deps, download, expected in (
         ("ordinary", [(primary, False)], True, "VMinstall: kernel-ubs"),
