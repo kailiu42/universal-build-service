@@ -275,7 +275,7 @@ impl Probed {
             for (release, digest) in yocto.verified_executors() {
                 let release = match release {
                     WireRelease::Scarthgap => YoctoRelease::Scarthgap,
-                    WireRelease::Unspecified => bail!("unrecognized probed Yocto release"),
+                    _ => bail!("unsupported probed Yocto release"),
                 };
                 let manifest_digest =
                     Sha256::try_from(digest.strip_prefix("sha256:").unwrap_or(digest))?;

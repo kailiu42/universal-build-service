@@ -363,12 +363,11 @@ message YoctoTask {
 }
 
 enum YoctoMode {
-  reserved 2;
-  reserved "YOCTO_MODE_PRECISE";
-
   YOCTO_MODE_UNSPECIFIED = 0;
   // Run the configured targets together.
   YOCTO_MODE_BATCH = 1;
+  // Legacy wire value; no new assignments may use it.
+  YOCTO_MODE_PRECISE = 2 [deprecated = true];
 }
 
 message YoctoLayerSnapshot {
@@ -428,9 +427,9 @@ message YoctoBitbakeSnapshot {
 }
 
 enum YoctoRelease {
-  reserved 1;
-  reserved "YOCTO_RELEASE_KIRKSTONE";
   YOCTO_RELEASE_UNSPECIFIED = 0;
+  // Legacy wire value; no new assignments may use it.
+  YOCTO_RELEASE_KIRKSTONE = 1 [deprecated = true];
   YOCTO_RELEASE_SCARTHGAP = 2;
 }
 

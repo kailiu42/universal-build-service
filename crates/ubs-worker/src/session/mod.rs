@@ -1877,7 +1877,7 @@ fn validate_selection(
             .context("missing Yocto execution context")?;
             let release = match WireYoctoRelease::try_from(context.release)? {
                 WireYoctoRelease::Scarthgap => YoctoRelease::Scarthgap,
-                WireYoctoRelease::Unspecified => bail!("missing Yocto executor release"),
+                _ => bail!("unsupported Yocto executor release"),
             };
             executor = YoctoExecutor {
                 release,
