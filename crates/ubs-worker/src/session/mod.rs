@@ -42,9 +42,7 @@ use ubs_proto::worker::v1::{
 use ubs_proto::{
     WORKER_PROTOCOL_REVISION,
     capability::CapabilityToken,
-    execution::{
-        AssignmentPayload, RECOVERY_PROOF_BYTES, Selection, assignment_payload, offer_digest,
-    },
+    execution::{AssignmentPayload, Selection, assignment_payload},
 };
 
 use crate::config::WorkerConfig;
@@ -605,6 +603,40 @@ impl Supervisor {
             Ok(session) => session,
             Err(error) => return Some(Err(error.into())),
         };
+        if self.runtime.kube.is_some() {
+            let runtime = self.runtime.clone();
+            let controller = runtime.kube.as_ref()?;
+            for index in 0..self.slots.entries.len() {
+                let Some(slot) = self.slots.entries[index].as_ref() else {
+                    continue;
+                };
+                if matches!(slot.lease, Lease::Rejected)
+                    || !slot.offer_is_current(capabilities, &hello.pool)
+                {
+                    continue;
+                }
+                let (index, job_id, attempt, lease_id) =
+                    (index as u32, slot.job_id, slot.attempt, slot.generation);
+                let matching = self
+                    .during_connect(
+                        time::timeout_at(
+                            timeout,
+                            controller.can_resume(index, job_id, attempt, lease_id),
+                        ),
+                        terminate,
+                    )
+                    .await?;
+                match matching.context("checking Kubernetes resume identity") {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => {
+                        if let Some(slot) = self.slots.at(index, job_id, attempt) {
+                            slot.reject();
+                        }
+                    }
+                    Ok(Err(error)) | Err(error) => return Some(Err(error.into())),
+                }
+            }
+        }
         let opening = match self.slots.queue_hello(hello.clone(), capabilities) {
             Ok(opening) => opening,
             Err(error) => return Some(Err(error.into())),
@@ -1009,7 +1041,7 @@ impl Slots {
     fn recover(
         &mut self,
         index: u32,
-        mut assign: AssignJob,
+        assign: AssignJob,
         selection: Option<Selection>,
         charge: ResourceVector,
         start: Start,
@@ -1025,19 +1057,6 @@ impl Slots {
             .get_mut(index as usize)
             .context("recovered slot exceeds configured slot count")?;
         ensure!(entry.is_none(), "duplicate recovered slot {index}");
-        let proof = mem::take(&mut assign.recovery_proof);
-        let recovery_proof: Option<[u8; RECOVERY_PROOF_BYTES]> =
-            selection.as_ref().and_then(|selection| {
-                selection.validate_recovery_proof(&proof).ok()?;
-                proof.try_into().ok()
-            });
-        if selection.is_some() && recovery_proof.is_none() {
-            tracing::warn!(
-                job_id = assign.job_id,
-                attempt = assign.attempt,
-                "discarding Kubernetes assignment without a valid recovery proof"
-            );
-        }
         *entry = Some(Assignment {
             job_id: assign.job_id,
             attempt: assign.attempt,
@@ -1045,8 +1064,7 @@ impl Slots {
             // Recovery persists the latest generation but not its deadline.
             lease: Lease::AwaitingResume(None),
             charge,
-            selection: selection.filter(|_| recovery_proof.is_some()),
-            recovery_proof,
+            selection,
             wire_grant: assign.grant,
             disabled_checks,
             package_input: Some(Sha256::digest(&assign.buildinfo).into()),
@@ -1128,7 +1146,6 @@ impl Slots {
             return self.refuse(sink, resources, mode, id);
         }
         let (selection, info) = match parse_selection(&assign).and_then(|selection| {
-            selection.validate_recovery_proof(&assign.recovery_proof)?;
             let info = match assignment_payload(&assign)? {
                 AssignmentPayload::Package(xml) => Some(crate::pod::parse_buildinfo(xml)?),
                 AssignmentPayload::Yocto(_) => None,
@@ -1181,10 +1198,7 @@ impl Slots {
                     slot.reject();
                     return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
                 }
-                if slot.selection.as_ref().is_none_or(|original| {
-                    original != &selection && original.digest() != selection.digest()
-                }) || slot.wire_grant != assign.grant
-                {
+                if slot.selection.as_ref() != Some(&selection) || slot.wire_grant != assign.grant {
                     return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
                 }
                 if slot.package_input != package_input && slot.yocto_task.is_none() {
@@ -1337,7 +1351,6 @@ impl Slots {
             lease: Lease::Held(expiry),
             charge,
             selection: Some(selection),
-            recovery_proof: None,
             wire_grant,
             disabled_checks,
             package_input,
@@ -1458,11 +1471,7 @@ impl Slots {
     ) -> Result<Opening> {
         let opening = Opening::new(&hello, capabilities);
         for slot in self.entries.iter_mut().flatten() {
-            if slot
-                .selection
-                .as_ref()
-                .is_none_or(|selection| !offer_is_current(selection, capabilities, &hello.pool))
-            {
+            if !slot.offer_is_current(capabilities, &hello.pool) {
                 slot.reject();
             }
         }
@@ -1476,16 +1485,11 @@ impl Slots {
         self.entries
             .iter()
             .flatten()
-            .filter(|slot| !matches!(slot.lease, Lease::Rejected))
-            .filter_map(|slot| {
-                let selection = slot.selection.as_ref()?;
-                Some(ResumeJob {
-                    job_id: slot.job_id,
-                    attempt: slot.attempt,
-                    lease_id: slot.generation,
-                    selection_digest: selection.digest().to_vec(),
-                    recovery_proof: slot.recovery_proof.as_slice().as_flattened().to_vec(),
-                })
+            .filter(|slot| !matches!(slot.lease, Lease::Rejected) && slot.selection.is_some())
+            .map(|slot| ResumeJob {
+                job_id: slot.job_id,
+                attempt: slot.attempt,
+                lease_id: slot.generation,
             })
             .collect()
     }
@@ -1820,20 +1824,20 @@ fn offer_is_current(
     selection: &Selection,
     capabilities: &ExecutionCapabilities,
     pool: &str,
+    disk_bytes: Option<u64>,
 ) -> bool {
     selection.pool == pool
         && selection.provider == capabilities.provider()
         && selection.execution_class == capabilities.execution_class()
         && selection.isolation.admits(capabilities.execution_class())
+        && selection
+            .required_features
+            .iter()
+            .all(|feature| selection.offer.features.contains(feature))
+        && disk_bytes.is_none_or(|bytes| selection.offer.admits_disk(bytes))
         && capabilities.offers().iter().any(|offer| {
-            offer.arch == selection.offer.arch
-                && offer.profile_digest == selection.offer.profile_digest
-                && selection
-                    .required_features
-                    .iter()
-                    .all(|feature| offer.features.contains(feature))
-                && (offer == &selection.offer
-                    || offer_digest(offer) == offer_digest(&selection.offer))
+            offer.same_workload_and_features(&selection.offer)
+                && disk_bytes.is_none_or(|bytes| offer.admits_disk(bytes))
         })
 }
 
@@ -1847,7 +1851,7 @@ fn validate_selection(
 ) -> Result<Execution> {
     let pool = cfg.worker.pool.as_str();
     ensure!(
-        offer_is_current(selection, capabilities, pool),
+        offer_is_current(selection, capabilities, pool, Some(disk_bytes)),
         "selection does not match the local provider, pool, isolation or qualified offer",
     );
     let executor;
@@ -1915,16 +1919,9 @@ fn validate_selection(
         isolation_policy: selection.isolation,
         ..Default::default()
     };
-    ExecutionSession {
-        capabilities,
-        pool,
-        policy_labels: &policy.capabilities,
-        badhost: false,
-    }
-    .select(&ExecutionRequirement {
+    let requirement = ExecutionRequirement {
         arch,
         workload,
-        profile_digest: &selection.offer.profile_digest,
         required_features: &selection.required_features,
         charged: ubs_model::types::ResourceVector {
             disk_bytes,
@@ -1932,14 +1929,18 @@ fn validate_selection(
         },
         authorized_pool: &selection.pool,
         policy: &policy,
-    })
-    .and_then(|matched| {
-        if matched == &selection.offer || offer_digest(matched) == offer_digest(&selection.offer) {
-            Ok(())
-        } else {
-            Err(ubs_model::types::ExecutionRejection::NoMatchingOffer)
-        }
-    })?;
+    };
+    ExecutionSession {
+        capabilities,
+        pool,
+        policy_labels: &policy.capabilities,
+        badhost: false,
+    }
+    .check_session(&requirement)?;
+    ensure!(
+        selection.offer.matches(&requirement),
+        "selection does not match the assignment payload"
+    );
     Ok(execution)
 }
 
@@ -2009,8 +2010,6 @@ struct Assignment {
     // Keep the original selection through terminal reporting and lease rollover.
     // An invalid recovery record is retained only for cleanup.
     selection: Option<Selection>,
-    // Only adopted Kubernetes slots take proof from revalidated private state.
-    recovery_proof: Option<[u8; RECOVERY_PROOF_BYTES]>,
     wire_grant: Option<ResourceGrant>,
     disabled_checks: bool,
     package_input: Option<[u8; 32]>,
@@ -2078,14 +2077,22 @@ impl Grant {
 }
 
 impl Assignment {
-    fn session_compatible(&self, sink: SessionSink<'_>) -> bool {
+    fn offer_is_current(&self, capabilities: &ExecutionCapabilities, pool: &str) -> bool {
         self.selection.as_ref().is_some_and(|selection| {
-            offer_is_current(selection, sink.capabilities, sink.pool)
-                && self
-                    .yocto_task
-                    .as_ref()
-                    .is_none_or(|task| sink.validates_yocto(task))
+            let disk_bytes = self
+                .wire_grant
+                .and_then(|grant| grant.charged)
+                .map(|charge| charge.disk_bytes);
+            offer_is_current(selection, capabilities, pool, disk_bytes)
         })
+    }
+
+    fn session_compatible(&self, sink: SessionSink<'_>) -> bool {
+        self.offer_is_current(sink.capabilities, sink.pool)
+            && self
+                .yocto_task
+                .as_ref()
+                .is_none_or(|task| sink.validates_yocto(task))
     }
 
     fn deadline(&self, resume_deadline: Option<Instant>) -> Option<Instant> {
@@ -2227,7 +2234,6 @@ mod tests {
             lease: Lease::Held(expiry),
             charge: vector(1),
             selection: Some(package_selection(VmType::Kvm, "test")),
-            recovery_proof: None,
             wire_grant: None,
             disabled_checks: false,
             package_input: Some(Sha256::digest(buildinfo("sample.spec", "Type: spec")).into()),
@@ -2373,7 +2379,6 @@ workloads:
             required_features: Vec::new(),
             offer: ExecutionOffer {
                 arch: "x86_64".parse().expect("fixture architecture"),
-                profile_digest: "a".repeat(64).try_into().expect("fixture SHA-256"),
                 workload: OfferedWorkload::Package {
                     format: PackageFormat::Rpm,
                 },
@@ -2425,13 +2430,11 @@ workloads:
         }
     }
 
-    fn resume_tuple(selection: &Selection) -> ResumeJob {
+    fn resume_tuple() -> ResumeJob {
         ResumeJob {
             job_id: JOB,
             attempt: ATTEMPT,
             lease_id: GENERATION,
-            selection_digest: selection.digest().to_vec(),
-            recovery_proof: Vec::new(),
         }
     }
 
@@ -2784,12 +2787,9 @@ workloads:
         Ok(())
     }
 
-    const TEST_RECOVERY_PROOF: [u8; RECOVERY_PROOF_BYTES] = [7; RECOVERY_PROOF_BYTES];
-
     fn kube_assignment(job_id: u64, token: &str) -> AssignJob {
         AssignJob {
             selection: Some(package_selection(VmType::Kube, "test").to_wire()),
-            recovery_proof: TEST_RECOVERY_PROOF.to_vec(),
             grant: Some(ResourceGrant {
                 charged: Some(ResourceVector {
                     cpu_millis: 1_000,
@@ -2908,10 +2908,7 @@ workloads:
 
         slots.report(&send)?;
         assert!(receive.try_recv().is_err());
-        assert_eq!(
-            slots.resume(),
-            [resume_tuple(&package_selection(VmType::Kvm, "test"))]
-        );
+        assert_eq!(slots.resume(), [resume_tuple()]);
         assert_eq!(slots.free(), 0);
 
         slots.renew(renewed(GENERATION + 1, RENEWED), None)?;
@@ -3036,10 +3033,7 @@ workloads:
             let Some(Outgoing::Hello(hello)) = opening.requests.try_recv()?.body.message else {
                 bail!("expected Hello");
             };
-            assert_eq!(
-                hello.resume,
-                [resume_tuple(&package_selection(VmType::Kvm, "test"))]
-            );
+            assert_eq!(hello.resume, [resume_tuple()]);
             assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
 
             slots.assign(
@@ -3192,14 +3186,16 @@ workloads:
         assert!(offer_is_current(
             &selection,
             &capabilities,
-            &config.worker.pool
+            &config.worker.pool,
+            None,
         ));
         for policy in [IsolationPolicy::Vm, IsolationPolicy::Kvm] {
             selection.isolation = policy;
             assert!(!offer_is_current(
                 &selection,
                 &capabilities,
-                &config.worker.pool
+                &config.worker.pool,
+                None,
             ));
         }
         selection.isolation = IsolationPolicy::Any;
@@ -3207,7 +3203,8 @@ workloads:
         assert!(!offer_is_current(
             &selection,
             &capabilities,
-            &config.worker.pool
+            &config.worker.pool,
+            None,
         ));
         Ok(())
     }
@@ -3306,7 +3303,7 @@ workloads:
                     bail!("expected Hello");
                 };
                 if resumes {
-                    assert_eq!(hello.resume, [resume_tuple(&selection)]);
+                    assert_eq!(hello.resume, [resume_tuple()]);
                     assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
                 } else {
                     assert!(hello.resume.is_empty());
@@ -3359,6 +3356,10 @@ workloads:
         assert_eq!(*observed.lease.borrow(), None);
         let mut changed_selection = parse_selection(&duplicate)?;
         changed_selection.isolation = IsolationPolicy::Vm;
+        let mut changed_offer = parse_selection(&duplicate)?;
+        changed_offer.offer.disk_classes.push(DiskClass::Fixed {
+            bytes: 2 * vector(1).disk_bytes,
+        });
         let mut changed_grant = duplicate.clone();
         changed_grant.grant = Some(ResourceGrant {
             charged: Some(vector(1)),
@@ -3368,6 +3369,10 @@ workloads:
         for changed in [
             AssignJob {
                 selection: Some(changed_selection.to_wire()),
+                ..duplicate.clone()
+            },
+            AssignJob {
+                selection: Some(changed_offer.to_wire()),
                 ..duplicate.clone()
             },
             changed_grant,
@@ -3534,10 +3539,7 @@ workloads:
                 );
             }
             assert!(receive.try_recv().is_err());
-            assert_eq!(
-                slots.resume(),
-                [resume_tuple(&package_selection(VmType::Kvm, "test"))]
-            );
+            assert_eq!(slots.resume(), [resume_tuple()]);
         }
         Ok(())
     }
@@ -3658,10 +3660,7 @@ workloads:
             ready(0, POD_FREE_WITH_ONE_STARTED)
         );
         slots.disconnected();
-        assert_eq!(
-            slots.resume(),
-            [resume_tuple(&package_selection(VmType::Kube, "test"))]
-        );
+        assert_eq!(slots.resume(), [resume_tuple()]);
         Ok(())
     }
 
@@ -3679,7 +3678,7 @@ workloads:
             slots.recover(
                 0,
                 persisted,
-                Some(selection.clone()),
+                Some(selection),
                 POD_CHARGE,
                 start,
                 false,
@@ -3689,8 +3688,7 @@ workloads:
             slots.expire(None, Instant::now());
             let (send, mut receive) = mpsc::channel(2);
             let sink = pod_sink(&send);
-            let mut resume = resume_tuple(&selection);
-            resume.recovery_proof = TEST_RECOVERY_PROOF.to_vec();
+            let mut resume = resume_tuple();
             assert_eq!(slots.resume().as_slice(), std::slice::from_ref(&resume));
             slots.renew(renewed(GENERATION, TOKEN), None)?;
             assert_eq!(*observed.lease.borrow(), None);
@@ -3729,42 +3727,31 @@ workloads:
     #[test]
     fn kube_recovery_rejects_invalid_handles_and_holds_capacity() -> Result<()> {
         let resources = pod_resources()?;
-        for persisted in [
-            AssignJob {
-                selection: None,
-                ..kube_assignment(JOB, "")
-            },
-            AssignJob {
-                recovery_proof: Vec::new(),
-                ..kube_assignment(JOB, "")
-            },
-            AssignJob {
-                recovery_proof: vec![7; RECOVERY_PROOF_BYTES - 1],
-                ..kube_assignment(JOB, "")
-            },
-        ] {
-            let (mut slots, observed) = fixture()?;
-            slots.disconnected();
-            let handle = take_handle(&mut slots)?;
-            let selection = parse_selection(&persisted).ok();
-            slots.recover(
-                0,
-                persisted,
-                selection,
-                POD_CHARGE,
-                Start::Pending,
-                false,
-                |_| handle,
-            )?;
-            assert!(slots.resume().is_empty());
-            assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
-            slots.renew(renewed(GENERATION + 1, TOKEN), None)?;
-            assert!(observed.lease.borrow().is_none());
+        let persisted = AssignJob {
+            selection: None,
+            ..kube_assignment(JOB, "")
+        };
+        let (mut slots, observed) = fixture()?;
+        slots.disconnected();
+        let handle = take_handle(&mut slots)?;
+        let selection = parse_selection(&persisted).ok();
+        slots.recover(
+            0,
+            persisted,
+            selection,
+            POD_CHARGE,
+            Start::Pending,
+            false,
+            |_| handle,
+        )?;
+        assert!(slots.resume().is_empty());
+        assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
+        slots.renew(renewed(GENERATION + 1, TOKEN), None)?;
+        assert!(observed.lease.borrow().is_none());
 
-            let (outbox, mut rx) = mpsc::channel(1);
-            slots.advertise(pod_sink(&outbox), &resources, Mode::Accepting)?;
-            assert_eq!(rx.try_recv()?.body, ready(0, POD_FREE_WITH_ONE_STARTED));
-        }
+        let (outbox, mut rx) = mpsc::channel(1);
+        slots.advertise(pod_sink(&outbox), &resources, Mode::Accepting)?;
+        assert_eq!(rx.try_recv()?.body, ready(0, POD_FREE_WITH_ONE_STARTED));
         Ok(())
     }
 

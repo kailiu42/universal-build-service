@@ -3,7 +3,8 @@ module dispatch_mbt {
   import dispatch_bounds.TLC from "./dispatch"
   // The retry keeps the original result in flight, then a duplicate reaches
   // the server before a final delayed delivery on the next attempt.
-  pure val MBT = TLC.with("attempts", 5).with("resourceRetries", 3).with("duplicates", 2).with("faults", 3)
+  pure val MBT = TLC.with("attempts", 5).with("resourceRetries", 3).with("duplicates", 2)
+    .with("faults", 3).with("sessionDrops", 2)
   import dispatch(BOUNDS = MBT, BUGS = Set()) as dispatch from "./dispatch"
 
   var pc: int
@@ -47,18 +48,23 @@ module dispatch_mbt {
     dispatch::init, pc' = 0,
     plan' = ["enqueue", "claim", "assign", "badhost", "clear", "deliverBadhost", "reclaim"]
   }
-  action boundResumeInit = all {
+  action crossReplicaResumeInit = all {
     dispatch::init, pc' = 0,
-    plan' = ["enqueue", "claim", "assign", "commit", "drop", "sameReplica", "resume", "staleCommit"]
+    plan' = ["enqueue", "claim", "assign", "commit", "drop", "reconnect", "resume", "staleCommit"]
   }
-  action rejectedResumeInit(connect: str, reject: str): bool = all {
+  action unsuitableOfferResumeInit = all {
     dispatch::init, pc' = 0,
-    plan' = ["enqueue", "claim", "assign", "drop", connect, reject]
+    plan' = ["enqueue", "claim", "assign", "drop", "debOffer", "rejectResume"]
   }
-  action crossReplicaResumeInit = rejectedResumeInit("reconnect", "rejectBoundDigest")
-  action changedProfileResumeInit = rejectedResumeInit("alternateProfile", "rejectBoundDigest")
-  action unknownDigestResumeInit = rejectedResumeInit("sameReplica", "rejectUnknownDigest")
-  action missingDigestResumeInit = rejectedResumeInit("sameReplica", "rejectMissingDigest")
+  action staleLeaseResumeInit = all {
+    dispatch::init, pc' = 0,
+    plan' = ["enqueue", "claim", "assign", "drop", "reconnect", "resume",
+      "drop", "sameReplica", "rejectStaleLease"]
+  }
+  action expiredLeaseResumeInit = all {
+    dispatch::init, pc' = 0,
+    plan' = ["enqueue", "claim", "assign", "drop", "reconnect", "tick", "tick", "rejectResume"]
+  }
   def at(name: str): bool = pc < plan.length() and plan[pc] == name
   action advance = all { pc' = pc + 1, plan' = plan }
 
@@ -156,12 +162,12 @@ module dispatch_mbt {
   }
   action ReplayConnect = {
     nondet w = Set(1).oneOf()
-    nondet d = Set(if (at("sameReplica") or at("alternateProfile")) 1 else 2).oneOf()
+    nondet d = Set(if (at("sameReplica") or at("debOffer")) 1 else 2).oneOf()
     nondet explicit = Set(not(at("legacyHello"))).oneOf()
-    nondet profile = Set(if (at("alternateProfile")) "alternate" else "primary").oneOf()
+    nondet rpm = Set(not(at("debOffer"))).oneOf()
     all {
-      Set("reconnect", "legacyHello", "sameReplica", "alternateProfile").exists(at),
-      dispatch::connectProfileAt(w, d, explicit, profile), advance
+      Set("reconnect", "legacyHello", "sameReplica", "debOffer").exists(at),
+      dispatch::connectOfferAt(w, d, explicit, rpm), advance
     }
   }
   action Reconnect = {
@@ -170,11 +176,10 @@ module dispatch_mbt {
   }
   action ReplayRejectResume = {
     nondet j = Set(1).oneOf()
-    nondet evidence = Set(if (at("rejectUnknownDigest")) "unknown"
-      else if (at("rejectMissingDigest")) "missing" else "matching").oneOf()
+    nondet t = Set(if (at("rejectStaleLease")) tok else dispatch::token(dispatch::row(j))).oneOf()
     all {
-      Set("rejectBoundDigest", "rejectUnknownDigest", "rejectMissingDigest").exists(at),
-      dispatch::rejectResumeAt(j, evidence), advance
+      at("rejectResume") or at("rejectStaleLease"),
+      dispatch::rejectResumeAt(j, t), advance
     }
   }
   action ClearBadhost = {

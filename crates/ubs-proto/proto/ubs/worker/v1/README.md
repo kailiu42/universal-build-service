@@ -47,9 +47,9 @@ and dependency lists can make an assignment several MiB.
    available for this session. `capabilities` contains only policy labels.
    `git_commit` and `crates` are optional build information for diagnostics,
    not inputs to matching or leasing. When reconnecting, the worker lists
-   outstanding `(job_id, attempt, lease_id, selection_digest)` tuples in
-   `resume`. If `resume` has more entries than `slots`, the dispatcher rejects
-   `Hello` with `INVALID_ARGUMENT`. For each job, only the entry with the highest
+   outstanding `(job_id, attempt, lease_id)` tuples in `resume`. If `resume`
+   has more entries than `slots`, the dispatcher rejects `Hello` with
+   `INVALID_ARGUMENT`. For each job, only the entry with the highest
    attempt and, within that attempt, the highest lease ID is considered for
    resume. The dispatcher discards older attempts and ignores duplicate entries
    for the same attempt. A successful handshake returns `Welcome` with the
@@ -106,10 +106,10 @@ build requirements changed).
 
 ## Execution selection
 
-Each offer identifies one architecture, one workload, a profile SHA-256
-digest, features and disk allocation classes. A Package offer names one of
-RPM, DEB, Arch or APK. A Yocto offer names its exact executor release and
-OCI manifest digest, plus its supported worker task schemas, not a Package
+Each offer identifies one architecture, one workload, features and disk
+allocation classes. A Package offer names one of RPM, DEB, Arch or APK.
+A Yocto offer names its exact executor release and OCI manifest digest,
+plus its supported worker task schemas, not a Package
 format. Match a single complete offer; do not combine attributes from
 different offers. The `sandbox` name is informational and does not determine
 isolation. Reserved legacy workload labels, including `yocto` and
@@ -120,54 +120,12 @@ Every assignment selects the provider and class, exact offer, required
 features, effective isolation and pool. The worker verifies that the
 selection agrees with its qualified offer, the assignment payload and the
 job's resources before execution. The selection is immutable for an attempt.
-`ResumeJob.selection_digest` is the raw 32-byte digest of the original
-selection, not proof of ownership. The dispatcher must recheck the current
-session, policy, frozen inputs, grant and lease and must deny resume if it
-cannot recover and verify the original binding.
-
-For a recoverable Kubernetes Package assignment, `AssignJob.recovery_proof`
-contains an opaque 32-byte value. A replacement worker process may echo it
-as `ResumeJob.recovery_proof` only from a validated private Kubernetes handle.
-This proof is sensitive: do not log it, use it as an RPC bearer, or persist it
-outside that handle. It does not authorize reassignment on its own. The
-dispatcher must still verify the exact live lease and selection against its
-replica-local binding, the registered worker ID and authenticated subject,
-both explicit incarnations, and the current certified execution profile.
-Renewal or handover updates the bound lease without changing the original
-incarnation or proof. A worker running an adopted Pod keeps using the proof
-from its private handle when reconnecting. Resumption by the original
-incarnation does not require a proof; other providers or workloads cannot
-resume across incarnations.
-
-### Canonical SHA-256
-
-Do not hash serialized protobuf. Integers are big-endian, enum numbers and
-Yocto task schema versions are 32-bit, and byte counts and set lengths are
-unsigned 64-bit. A string is its byte length followed by UTF-8 bytes. SHA-256
-strings in offers use 64 lowercase hexadecimal digits. Sets are sorted
-numerically (or by their numeric tuple) and deduplicated before encoding;
-the preimage contains the element count followed by the elements. A
-declaration containing duplicate set members is still invalid.
-
-Selection preimage, in order:
-
-1. ASCII `ubs.worker.v1/selection/rev4` followed by a zero byte.
-2. Provider and execution class enum numbers.
-3. The canonical offer bytes below.
-4. Set of required feature enum numbers, isolation policy enum number, and pool string.
-
-Canonical offer bytes, in order:
-
-1. Architecture string and workload enum number.
-2. For Package, its format enum number. For Yocto, the release enum number,
-   manifest digest string, and set of task schema versions.
-3. Profile digest string and set of offered feature enum numbers.
-4. Set of disk classes. A fixed class is tag byte `1` and its byte count.
-   A dynamic class is tag byte `2` and its minimum, maximum and step byte counts.
-
-A deployment offer fingerprint uses the same canonical offer bytes prefixed
-with ASCII `ubs.worker.v1/offer/rev4` and a zero byte. This fingerprint by itself
-does not bind the offer to a worker, provider, class or pool.
+On reconnect, the worker retains its selection and checks that it can still
+honor it. Any dispatcher replica can resume the attempt from PostgreSQL: it
+checks the authenticated worker and session generation, the current attempt and
+unexpired lease, cancellation, and whether the new Hello can honor the frozen
+inputs, effective policy and existing grant. A successful resume rotates the
+lease and capability token without dispatching or charging the job again.
 
 ## Resource grants
 

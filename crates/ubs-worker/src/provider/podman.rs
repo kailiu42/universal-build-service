@@ -142,8 +142,8 @@ impl Podman {
         .context("join Podman host qualification")?
     }
 
-    pub(super) fn package_image_id(&self, format: PackageFormat) -> Option<&str> {
-        self.package.get(&format).map(|(_, id)| id.as_str())
+    pub(super) fn offers_package(&self, format: PackageFormat) -> bool {
+        self.package.contains_key(&format)
     }
 
     pub(crate) fn check_host(&self) -> Result<()> {

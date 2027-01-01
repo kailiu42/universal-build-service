@@ -192,7 +192,6 @@ async fn exercise_gateway(address: SocketAddr) -> Result<(), Box<dyn Error>> {
                 arch: "x86_64".into(),
                 workload: ExecutionWorkload::Package.into(),
                 format: PackageFormat::Rpm.into(),
-                profile_digest: "ae".repeat(32),
                 disk_classes: vec![ExecutionDiskClass {
                     fixed_bytes: 10 << 30,
                     dynamic: None,

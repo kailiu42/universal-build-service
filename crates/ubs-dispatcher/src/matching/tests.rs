@@ -25,22 +25,17 @@ fn session_profile(hello: &Hello) -> Option<SessionProfile> {
     super::session_profile(hello, &SizingSettings::default())
 }
 
-fn package(arch: &str, format: PackageFormat, profile: char, disk: u64) -> ExecutionOffer {
+fn package(arch: &str, format: PackageFormat, disk: u64) -> ExecutionOffer {
     ExecutionOffer {
         arch: arch.parse().expect("fixture architecture"),
         workload: OfferedWorkload::Package { format },
-        profile_digest: profile
-            .to_string()
-            .repeat(64)
-            .parse()
-            .expect("fixture digest"),
         features: Vec::new(),
         disk_classes: vec![DiskClass::Fixed { bytes: disk }],
     }
 }
 
 fn yocto(arch: &str, schema: YoctoTaskSchema) -> ExecutionOffer {
-    let mut offer = package(arch, PackageFormat::Rpm, 'e', 128);
+    let mut offer = package(arch, PackageFormat::Rpm, 128);
     offer.workload = OfferedWorkload::Yocto {
         executor: YoctoExecutor {
             release: YoctoRelease::Scarthgap,
@@ -124,8 +119,8 @@ fn detects_same_offer_without_combining_format_arch_feature_or_disk() {
     let target = "x86_64".parse().expect("fixture architecture");
     let route = rpm_route("x86_64", false);
     let session = container(&[
-        package("aarch64", PackageFormat::Rpm, 'a', 128),
-        package("x86_64", PackageFormat::Deb, 'b', 128),
+        package("aarch64", PackageFormat::Rpm, 128),
+        package("x86_64", PackageFormat::Deb, 128),
     ]);
     assert_eq!(
         route.admit(
@@ -134,13 +129,12 @@ fn detects_same_offer_without_combining_format_arch_feature_or_disk() {
             &session,
             charged(128),
             false,
-            false,
-            None
+            false
         ),
         Err(RouteError::Policy(WaitReason::Capabilities)),
     );
-    let unqualified = package("x86_64", PackageFormat::Rpm, 'a', 128);
-    let mut qualified = package("x86_64", PackageFormat::Rpm, 'b', 512);
+    let unqualified = package("x86_64", PackageFormat::Rpm, 128);
+    let mut qualified = package("x86_64", PackageFormat::Rpm, 512);
     qualified.features.push(ExecutionFeature::PesignFollowup);
     let kvm = session_profile(&hello(
         ExecutionProvider::Kvm,
@@ -156,8 +150,7 @@ fn detects_same_offer_without_combining_format_arch_feature_or_disk() {
             &kvm,
             charged(128),
             true,
-            false,
-            None
+            false
         ),
         Err(RouteError::Policy(WaitReason::Capacity)),
     );
@@ -169,7 +162,6 @@ fn detects_same_offer_without_combining_format_arch_feature_or_disk() {
             charged(512),
             true,
             false,
-            None,
         )
         .expect("same offer supports signing and charge");
     assert_eq!(selection.offer, qualified);
@@ -185,7 +177,7 @@ fn kvm_requires_frozen_project_boot_even_for_default_vm_policy() {
             ..hello(
                 ExecutionProvider::Kvm,
                 ExecutionClass::Kvm,
-                &[package(arch, PackageFormat::Rpm, 'a', 128)],
+                &[package(arch, PackageFormat::Rpm, 128)],
             )
         })
         .expect("fixture Hello");
@@ -197,7 +189,6 @@ fn kvm_requires_frozen_project_boot_even_for_default_vm_policy() {
                 charged(128),
                 false,
                 false,
-                None,
             ),
             Err(RouteError::UnfrozenBootstrap),
         );
@@ -210,7 +201,6 @@ fn kvm_requires_frozen_project_boot_even_for_default_vm_policy() {
                     charged(128),
                     false,
                     false,
-                    None,
                 )
                 .is_ok()
         );
@@ -225,7 +215,6 @@ fn kvm_requires_frozen_project_boot_even_for_default_vm_policy() {
                         charged(128),
                         false,
                         false,
-                        None,
                     )
                     .map(|_| ())
             }),
@@ -237,7 +226,7 @@ fn kvm_requires_frozen_project_boot_even_for_default_vm_policy() {
 #[test]
 fn a_container_cannot_ignore_declared_unfrozen_boot_or_mismatched_recipe() {
     let target = "x86_64".parse().expect("fixture architecture");
-    let session = container(&[package("x86_64", PackageFormat::Rpm, 'a', 128)]);
+    let session = container(&[package("x86_64", PackageFormat::Rpm, 128)]);
     for (file, config, reason) in [
         (
             "hello.spec",
@@ -262,7 +251,6 @@ fn a_container_cannot_ignore_declared_unfrozen_boot_or_mismatched_recipe() {
                 charged(128),
                 false,
                 false,
-                None,
             ),
             Err(reason),
         );
@@ -273,7 +261,7 @@ fn a_container_cannot_ignore_declared_unfrozen_boot_or_mismatched_recipe() {
 fn mixed_worker_is_eligible_for_both_lanes_but_yocto_requires_exact_schema_and_executor() {
     let target = "x86_64".parse().expect("fixture architecture");
     let session = container(&[
-        package("x86_64", PackageFormat::Rpm, 'a', 128),
+        package("x86_64", PackageFormat::Rpm, 128),
         yocto("x86_64", YoctoTaskSchema::V2),
     ]);
     assert!(
@@ -298,7 +286,6 @@ fn mixed_worker_is_eligible_for_both_lanes_but_yocto_requires_exact_schema_and_e
             &session,
             charged(128),
             false,
-            None,
         )
     };
     assert!(matches(&task).is_ok());
@@ -319,64 +306,28 @@ fn mixed_worker_is_eligible_for_both_lanes_but_yocto_requires_exact_schema_and_e
 }
 
 #[test]
-fn resume_does_not_substitute_either_offer_or_policy() {
+fn recovery_uses_current_offer_and_respects_current_pool_and_badhost() {
     let target = "x86_64".parse().expect("fixture architecture");
-    let mut offer = package("x86_64", PackageFormat::Rpm, 'a', 128);
+    let mut offer = package("x86_64", PackageFormat::Rpm, 128);
     let route = rpm_route("x86_64", false);
     let policy = any_isolation();
-    let original = container(&[offer.clone()]);
-    let selection = route
-        .admit(
-            &target,
-            &policy,
-            &original,
-            charged(128),
-            false,
-            false,
-            None,
-        )
-        .expect("original assignment");
     offer.disk_classes.push(DiskClass::Fixed { bytes: 256 });
     let changed = container(&[offer]);
     assert!(
         route
-            .admit(
-                &target,
-                &policy,
-                &changed,
-                charged(128),
-                false,
-                false,
-                Some(&selection)
-            )
-            .is_err()
+            .admit(&target, &policy, &changed, charged(128), false, false)
+            .is_ok()
     );
     let other_pool = EffectivePolicy {
         worker_pool: Some("new-pool".into()),
         ..policy.clone()
     };
     assert_eq!(
-        route.admit(
-            &target,
-            &other_pool,
-            &original,
-            charged(128),
-            false,
-            false,
-            Some(&selection)
-        ),
+        route.admit(&target, &other_pool, &changed, charged(128), false, false),
         Err(RouteError::Policy(WaitReason::WorkerPool)),
     );
     assert_eq!(
-        route.admit(
-            &target,
-            &policy,
-            &original,
-            charged(128),
-            false,
-            true,
-            Some(&selection)
-        ),
+        route.admit(&target, &policy, &changed, charged(128), false, true),
         Err(RouteError::Badhost),
     );
 }
@@ -384,7 +335,7 @@ fn resume_does_not_substitute_either_offer_or_policy() {
 #[test]
 fn rejects_legacy_revision_and_workload_labels_and_never_trusts_sandbox() {
     let target = "x86_64".parse().expect("fixture architecture");
-    let offers = [package("x86_64", PackageFormat::Rpm, 'a', 128)];
+    let offers = [package("x86_64", PackageFormat::Rpm, 128)];
     let mut hello = hello(
         ExecutionProvider::Podman,
         ExecutionClass::Container,
@@ -421,8 +372,8 @@ fn rejects_legacy_revision_and_workload_labels_and_never_trusts_sandbox() {
 #[test]
 fn hello_prioritizes_native_arch_and_rejects_malformed_declarations() {
     let offers = [
-        package("aarch64", PackageFormat::Rpm, 'a', 128),
-        package("x86_64", PackageFormat::Rpm, 'a', 128),
+        package("aarch64", PackageFormat::Rpm, 128),
+        package("x86_64", PackageFormat::Rpm, 128),
     ];
     let valid = hello(
         ExecutionProvider::Podman,
@@ -471,7 +422,7 @@ fn implausible_hardware_and_capacity_cannot_expand_sizing() {
     let mut hello = hello(
         ExecutionProvider::Podman,
         ExecutionClass::Container,
-        &[package("x86_64", PackageFormat::Rpm, 'a', 128)],
+        &[package("x86_64", PackageFormat::Rpm, 128)],
     );
     hello.hardware = Some(wire::Hardware {
         jobs: u32::MAX,
@@ -499,7 +450,7 @@ proptest! {
         let mut eligible_excluded = BTreeMap::new();
         let mut available = false;
         let workers = candidates.into_iter().enumerate().map(|(index, (qualified, blocked))| {
-            let mut worker = container(&[package("x86_64", PackageFormat::Rpm, 'a', 128)]);
+            let mut worker = container(&[package("x86_64", PackageFormat::Rpm, 128)]);
             worker.worker.worker_id = format!("worker-{index}");
             if qualified {
                 worker.worker.capabilities.insert("trusted".into());

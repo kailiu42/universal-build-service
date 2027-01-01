@@ -32,14 +32,14 @@ const RECORD: &str = "scratch.json";
 const BLOCK: u64 = 4096;
 const MAX_RESPONSE: usize = 16 * 1024;
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub(crate) struct NativePod {
     pub(super) runtime: String,
     #[serde(flatten)]
     volume: NativeVolume,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeVolume {
     pub(super) profile_digest: String,
@@ -76,7 +76,7 @@ impl std::ops::Deref for NativePod {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 struct NativeGeometry {
     length: u64,
@@ -274,6 +274,7 @@ impl NativePod {
             },
             id: None,
             job_uid: None,
+            pod_uid: None,
             release: None,
         }
     }
@@ -299,6 +300,7 @@ pub(super) struct Attempt {
     pub(super) request: Reserve,
     pub(super) id: Option<Id>,
     pub(super) job_uid: Option<String>,
+    pub(super) pod_uid: Option<String>,
     pub(super) release: Option<Release>,
 }
 
@@ -321,6 +323,15 @@ impl Attempt {
 
     pub(super) fn id(&self) -> Result<Id> {
         self.id.context("scratch reservation not durably recorded")
+    }
+
+    pub(super) fn matches_pod(&self, pod: &Value) -> Result<bool> {
+        let uid = uid(pod)?;
+        Ok(self.pod_uid.as_deref().is_none_or(|known| known == uid)
+            && self
+                .release
+                .as_ref()
+                .is_none_or(|release| release.pod_uid == uid))
     }
 
     pub(super) fn owns_job(&self, job: &Value) -> Result<bool> {
@@ -800,6 +811,7 @@ mod tests {
                 request,
                 id: Some(id),
                 job_uid: Some(job_uid.clone()),
+                pod_uid: Some(pod_uid.clone()),
                 release: None,
             };
             let pod = json!({

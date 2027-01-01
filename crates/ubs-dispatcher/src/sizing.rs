@@ -1008,7 +1008,6 @@ mod tests {
             workload: OfferedWorkload::Package {
                 format: PackageFormat::Rpm,
             },
-            profile_digest: "a".repeat(64).parse()?,
             features: Vec::new(),
             disk_classes: vec![
                 DiskClass::Fixed {

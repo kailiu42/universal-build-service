@@ -624,7 +624,6 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
     let assignment = assign(&mut worker).await;
     assert_eq!(assignment.job_id, typed.get().cast_unsigned());
     assert!(assignment.buildinfo.is_empty());
-    assert!(assignment.recovery_proof.is_empty());
     assert_eq!(
         assignment
             .grant
@@ -707,14 +706,21 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
         },
     )?;
 
+    drop((worker, replica));
+    let replica = fixture.replica(Some(cache.clone())).await;
     profile.resume = vec![resume(&assignment)];
     let (mut worker2, _) = replica.connect(WORKER_BEARER, profile).await;
     let Reply::LeaseRenewed(handed) = reply(&mut worker2).await else {
         panic!("handover must renew without resending the assignment");
     };
-    assert_ne!(handed.lease_id, assignment.lease_id);
+    assert_eq!(
+        (handed.job_id, handed.attempt),
+        (assignment.job_id, assignment.attempt)
+    );
+    assert!(handed.lease_id > assignment.lease_id);
     let current = AssignJob {
         lease_id: handed.lease_id,
+        lease_expires_at: handed.lease_expires_at,
         capability_token: handed.capability_token,
         ..assignment.clone()
     };
@@ -744,6 +750,8 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
     let Reply::CancelJob(cancelled) = reply(&mut worker2).await else {
         panic!("Yocto worker must receive cancellation");
     };
+    assert_eq!(cancelled.job_id, current.job_id);
+    assert_eq!(cancelled.attempt, current.attempt);
     assert_eq!(cancelled.mode(), CancelMode::Discard);
     worker2
         .send(Request::JobProgress(progress_report(&current, 2)))
@@ -771,7 +779,7 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
         read_progress(cache, &current).await?.unwrap()["sequence"],
         1
     );
-    drop((worker, worker2, replica));
+    drop((worker2, replica));
     redis.close().await;
     fixture.close().await;
     Ok(())
@@ -971,7 +979,7 @@ async fn baseline_yocto_worker_gets_the_frozen_check_policy_offer() -> anyhow::R
 }
 
 #[tokio::test]
-async fn baseline_yocto_session_resumes_v2_without_changing_the_attempt() -> anyhow::Result<()> {
+async fn another_replica_resumes_v2_only_with_a_compatible_yocto_offer() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
     let job = composition
@@ -989,21 +997,25 @@ async fn baseline_yocto_session_resumes_v2_without_changing_the_attempt() -> any
 
     validate_task_payload(task)?;
     let original = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)?;
+    drop((worker, replica));
 
-    let other_replica = fixture.replica(None).await;
-    for (destination, mut mismatched) in [
-        (&other_replica, baseline.clone()),
-        (
-            &replica,
-            Hello {
-                offers: vec![yocto_offer(A, vec![YoctoTaskSchema::V1])],
-                ..baseline.clone()
-            },
-        ),
-        (&replica, yocto_worker("dedicated", ExecutionClass::Kata)),
+    let replica = fixture.replica(None).await;
+    for mut mismatched in [
+        Hello {
+            offers: vec![yocto_offer(A, vec![YoctoTaskSchema::V1])],
+            ..baseline.clone()
+        },
+        Hello {
+            offers: vec![yocto_offer(
+                B,
+                vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
+            )],
+            ..baseline.clone()
+        },
+        yocto_worker("dedicated", ExecutionClass::Kata),
     ] {
         mismatched.resume.push(resume(&assignment));
-        let (mut unsupported, _) = destination.connect(WORKER_BEARER, mismatched).await;
+        let (mut unsupported, _) = replica.connect(WORKER_BEARER, mismatched).await;
         let Reply::CancelJob(cancel) = reply(&mut unsupported).await else {
             panic!("a mismatched session must not resume the attempt");
         };
@@ -1018,18 +1030,33 @@ async fn baseline_yocto_session_resumes_v2_without_changing_the_attempt() -> any
     baseline.resume.push(resume(&assignment));
     let (mut successor, _) = replica.connect(WORKER_BEARER, baseline).await;
     let Reply::LeaseRenewed(renewed) = reply(&mut successor).await else {
-        panic!("a baseline Yocto worker can resume the attempt");
+        panic!("a compatible Yocto worker can resume on another replica");
     };
     assert_eq!(renewed.job_id, assignment.job_id);
     assert_eq!(renewed.attempt, assignment.attempt);
-    assert_eq!(renewed.lease_id, assignment.lease_id + 1);
+    assert!(renewed.lease_id > assignment.lease_id);
     let current = yocto_job(&fixture, job).await?;
     assert_eq!(current.job, original.job);
     assert_eq!(
         current.lease_id.map(|lease| lease.get()),
         Some(renewed.lease_id)
     );
-    drop((successor, worker, other_replica, replica));
+    let resumed = AssignJob {
+        lease_id: renewed.lease_id,
+        lease_expires_at: renewed.lease_expires_at,
+        capability_token: renewed.capability_token,
+        ..assignment
+    };
+    let result = diagnostics(&resumed, JobOutcome::Failed);
+    assert_eq!(
+        submit(&replica, &resumed, result.clone()).await?,
+        CommitResultStatus::Accepted
+    );
+    assert_eq!(
+        submit(&replica, &resumed, result).await?,
+        CommitResultStatus::AlreadyCommitted
+    );
+    drop((successor, replica));
     fixture.close().await;
     Ok(())
 }

@@ -706,11 +706,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::os::unix::fs::PermissionsExt;
-    use ubs_proto::{
-        WORKER_PROTOCOL_REVISION,
-        execution::{decode_capabilities, offer_digest},
-        worker::v1::Hello,
-    };
+    use ubs_proto::{WORKER_PROTOCOL_REVISION, execution::decode_capabilities, worker::v1::Hello};
 
     fn vector(cpu_millis: u64, memory_bytes: u64, disk_bytes: u64) -> ResourceVector {
         ResourceVector {
@@ -895,8 +891,8 @@ cache: {{dir: {root}/cache}}
                 }]
             );
             assert_eq!(
-                offer_digest(&before_caps.offers()[0]),
-                offer_digest(&after_caps.offers()[0])
+                before_caps.offers()[0].disk_classes,
+                after_caps.offers()[0].disk_classes
             );
             assert!(before.capacity.unwrap().disk_bytes > after.capacity.unwrap().disk_bytes);
             assert!(healthy.static_charge(Execution::NativeKvm).is_ok());
@@ -912,8 +908,8 @@ cache: {{dir: {root}/cache}}
             if capacity.is_empty() {
                 let (_, _, resized) = qualify(&config, 56 * GIB, 48 * GIB, 2 * GIB)?;
                 assert_ne!(
-                    offer_digest(&before_caps.offers()[0]),
-                    offer_digest(&resized.offers()[0])
+                    before_caps.offers()[0].disk_classes,
+                    resized.offers()[0].disk_classes
                 );
             } else {
                 assert!(qualify(&config, 39 * GIB, 19 * GIB, 3 * GIB).is_err());
@@ -921,8 +917,8 @@ cache: {{dir: {root}/cache}}
                 let changed = WorkerConfig::load(&config_path)?;
                 let (_, _, recertified) = qualify(&changed, 64 * GIB, 48 * GIB, 2 * GIB)?;
                 assert_ne!(
-                    offer_digest(&before_caps.offers()[0]),
-                    offer_digest(&recertified.offers()[0])
+                    before_caps.offers()[0].disk_classes,
+                    recertified.offers()[0].disk_classes
                 );
             }
         }

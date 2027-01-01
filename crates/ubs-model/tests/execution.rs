@@ -6,8 +6,8 @@ use ubs_model::{
     types::{
         Arch, DiskClass, EffectivePolicy, ExecutionCapabilities, ExecutionClass, ExecutionFeature,
         ExecutionOffer, ExecutionProvider, ExecutionRejection, ExecutionRequirement,
-        ExecutionSession, FrozenWorkload, IsolationPolicy, OfferedWorkload, PackageFormat,
-        ResourceVector, Sha256, YoctoExecutor, YoctoTaskSchema,
+        ExecutionSession, FrozenWorkload, InvalidExecutionCapabilities, IsolationPolicy,
+        OfferedWorkload, PackageFormat, ResourceVector, Sha256, YoctoExecutor, YoctoTaskSchema,
     },
     yocto::YoctoRelease,
 };
@@ -42,11 +42,10 @@ fn digest(value: usize) -> Sha256 {
         .expect("valid digest fixture")
 }
 
-fn package(format: PackageFormat, profile: usize) -> ExecutionOffer {
+fn package(format: PackageFormat) -> ExecutionOffer {
     ExecutionOffer {
         arch: arch("x86_64"),
         workload: OfferedWorkload::Package { format },
-        profile_digest: digest(profile),
         features: vec![],
         disk_classes: vec![DiskClass::Fixed { bytes: 64 }],
     }
@@ -61,7 +60,7 @@ fn yocto_offer() -> ExecutionOffer {
             },
             task_schemas: vec![YoctoTaskSchema::V1],
         },
-        ..package(PackageFormat::Rpm, 1)
+        ..package(PackageFormat::Rpm)
     }
 }
 
@@ -108,7 +107,6 @@ fn requirement<'a>(
     ExecutionRequirement {
         arch: &offer.arch,
         workload,
-        profile_digest: &offer.profile_digest,
         required_features: &[],
         charged: ResourceVector {
             disk_bytes: 64,
@@ -123,11 +121,7 @@ fn requirement<'a>(
 fn isolation_matrix_applies_to_every_workload() {
     let labels = BTreeSet::new();
     for (provider, class, allowed) in ENVIRONMENTS {
-        // All lanes share a profile digest to exercise the lane and format keys.
-        let offers = FORMATS
-            .into_iter()
-            .map(|format| package(format, 1))
-            .chain([yocto_offer()]);
+        let offers = FORMATS.into_iter().map(package).chain([yocto_offer()]);
         let caps = capabilities(provider, class, offers.collect());
         let worker = session(&caps, &labels);
         for (index, isolation_policy) in POLICIES.into_iter().enumerate() {
@@ -161,7 +155,7 @@ fn isolation_matrix_applies_to_every_workload() {
 
 #[test]
 fn kvm_package_requires_native_arch_and_verified_project_boot() {
-    let mut rpm = package(PackageFormat::Rpm, 1);
+    let mut rpm = package(PackageFormat::Rpm);
     let caps = kvm(vec![rpm.clone()]);
     let policy = EffectivePolicy::default();
     let labels = BTreeSet::new();
@@ -244,7 +238,7 @@ fn kvm_package_requires_native_arch_and_verified_project_boot() {
 
 #[test]
 fn one_session_must_pass_pool_policy_labels_and_badhost_checks() {
-    let caps = kvm(vec![package(PackageFormat::Rpm, 1)]);
+    let caps = kvm(vec![package(PackageFormat::Rpm)]);
     let labels = BTreeSet::from(["trusted".to_owned(), "local".to_owned()]);
     let policy = EffectivePolicy {
         worker_pool: Some(POOL.to_owned()),
@@ -286,10 +280,10 @@ fn one_session_must_pass_pool_policy_labels_and_badhost_checks() {
 
 #[test]
 fn an_architecture_cannot_borrow_a_workload_from_another_offer() {
-    let rpm = package(PackageFormat::Rpm, 1);
+    let rpm = package(PackageFormat::Rpm);
     let arm_deb = ExecutionOffer {
         arch: arch("aarch64"),
-        ..package(PackageFormat::Deb, 1)
+        ..package(PackageFormat::Deb)
     };
     let caps = ExecutionCapabilities::new(
         ExecutionProvider::Kubernetes,
@@ -315,9 +309,9 @@ fn an_architecture_cannot_borrow_a_workload_from_another_offer() {
 }
 
 #[test]
-fn a_profile_cannot_borrow_features_or_disk_classes_from_another_offer() {
-    let plain = package(PackageFormat::Rpm, 1);
-    let mut signing = package(PackageFormat::Rpm, 2);
+fn features_and_disk_classes_must_come_from_the_same_offer() {
+    let plain = package(PackageFormat::Rpm);
+    let mut signing = plain.clone();
     signing.features = vec![PESIGN];
     signing.disk_classes = vec![DiskClass::Fixed { bytes: 32 }];
     let caps = kvm(vec![plain.clone(), signing.clone()]);
@@ -325,31 +319,42 @@ fn a_profile_cannot_borrow_features_or_disk_classes_from_another_offer() {
     let labels = BTreeSet::new();
     let worker = session(&caps, &labels);
     let mut job = requirement(&plain, &policy);
-    assert!(
-        worker.select(&job).is_ok(),
-        "ordinary RPM needs no PESIGN opt-in"
-    );
+    assert_eq!(worker.select(&job), Ok(&plain));
     job.required_features = &[PESIGN];
-    assert_eq!(
-        worker
-            .select(&job)
-            .expect_err("feature on a different profile"),
-        ExecutionRejection::NoMatchingOffer
-    );
-    job.profile_digest = &signing.profile_digest;
-    assert_eq!(
-        worker
-            .select(&job)
-            .expect_err("disk on a different profile"),
-        ExecutionRejection::DiskClass
-    );
+    assert_eq!(worker.select(&job), Err(ExecutionRejection::DiskClass));
     job.charged.disk_bytes = 32;
+    assert_eq!(worker.select(&job), Ok(&signing));
+}
+
+#[test]
+fn reordered_set_members_do_not_make_an_offer_distinct() {
+    let mut offer = yocto_offer();
+    let OfferedWorkload::Yocto { task_schemas, .. } = &mut offer.workload else {
+        unreachable!("Yocto fixture")
+    };
+    task_schemas.push(YoctoTaskSchema::V2);
+    offer.disk_classes.push(DiskClass::Fixed { bytes: 128 });
+
+    let mut reordered = offer.clone();
+    let OfferedWorkload::Yocto { task_schemas, .. } = &mut reordered.workload else {
+        unreachable!("Yocto fixture")
+    };
+    task_schemas.reverse();
+    reordered.disk_classes.reverse();
+    assert!(offer.same_identity(&reordered));
+    let mut different_disk = reordered.clone();
+    different_disk.disk_classes = vec![DiskClass::Fixed { bytes: 256 }];
+    assert!(offer.same_workload_and_features(&different_disk));
+    assert!(!offer.same_identity(&different_disk));
     assert_eq!(
-        worker
-            .select(&job)
-            .expect("one offer now meets all requirements")
-            .profile_digest,
-        signing.profile_digest
+        ExecutionCapabilities::new(
+            ExecutionProvider::Kvm,
+            ExecutionClass::Kvm,
+            offer.arch.clone(),
+            vec![offer.arch.clone()],
+            vec![offer, reordered],
+        ),
+        Err(InvalidExecutionCapabilities::DuplicateOffer),
     );
 }
 
@@ -358,8 +363,8 @@ fn pesign_can_only_be_advertised_for_kvm_rpm() {
     for (provider, class, _) in ENVIRONMENTS {
         let host = arch("x86_64");
         for mut offer in [
-            package(PackageFormat::Rpm, 1),
-            package(PackageFormat::Deb, 1),
+            package(PackageFormat::Rpm),
+            package(PackageFormat::Deb),
             yocto_offer(),
         ] {
             let allowed = provider == ExecutionProvider::Kvm
@@ -386,7 +391,7 @@ fn pesign_can_only_be_advertised_for_kvm_rpm() {
 }
 
 #[test]
-fn yocto_requires_the_frozen_executor_not_just_the_profile() {
+fn yocto_requires_the_exact_frozen_executor_and_task_schema() {
     let offer = yocto_offer();
     let caps = kvm(vec![offer.clone()]);
     let policy = EffectivePolicy::default();
@@ -452,7 +457,7 @@ fn disk_classes_admit_exact_fixed_sizes_and_bounded_steps_without_overflow() {
                 step_bytes: 2,
             },
         ],
-        ..package(PackageFormat::Rpm, 1)
+        ..package(PackageFormat::Rpm)
     };
     let caps = kvm(vec![offer.clone()]);
     let policy = EffectivePolicy::default();
@@ -481,7 +486,7 @@ fn podman_refuses_even_a_valid_dynamic_disk_class() {
             max_bytes: 128,
             step_bytes: 64,
         }],
-        ..package(PackageFormat::Rpm, 1)
+        ..package(PackageFormat::Rpm)
     };
     assert!(
         ExecutionCapabilities::new(
@@ -511,7 +516,6 @@ fn wire_capabilities() -> Value {
             {
                 "arch": "x86_64",
                 "workload": {"kind": "package", "format": "rpm"},
-                "profile_digest": digest(1),
                 "features": ["pesign_followup"],
                 "disk_classes": [
                     {"kind": "fixed", "bytes": 64},
@@ -525,7 +529,6 @@ fn wire_capabilities() -> Value {
                     "executor": {"release": "scarthgap", "manifest_digest": digest(42)},
                     "task_schemas": [1]
                 },
-                "profile_digest": digest(1),
                 "features": [],
                 "disk_classes": [{"kind": "fixed", "bytes": 64}]
             }
@@ -556,7 +559,6 @@ fn serde_rejects_missing_unknown_malformed_and_illegal_capabilities() {
         ("/offers/0", "arch"),
         ("/offers/0", "features"),
         ("/offers/0", "disk_classes"),
-        ("/offers/0", "profile_digest"),
         ("/offers/0/workload", "format"),
         ("/offers/1/workload", "task_schemas"),
         ("/offers/1/workload/executor", "manifest_digest"),
@@ -588,8 +590,6 @@ fn serde_rejects_missing_unknown_malformed_and_illegal_capabilities() {
             "unknown field at {object}"
         );
     }
-    let mut repeated_key = wire["offers"][0].clone();
-    repeated_key["features"] = json!([]);
     for (field, value) in [
         ("/provider", json!("docker")),
         ("/execution_class", json!("kata")),
@@ -597,9 +597,8 @@ fn serde_rejects_missing_unknown_malformed_and_illegal_capabilities() {
         ("/build_arches", json!([])),
         ("/build_arches", json!(["x86_64", "x86_64"])),
         ("/offers", json!([])),
-        ("/offers", json!([wire["offers"][0], repeated_key])),
+        ("/offers", json!([wire["offers"][0], wire["offers"][0]])),
         ("/offers/0/arch", json!("aarch64")),
-        ("/offers/0/profile_digest", json!("not-a-digest")),
         ("/offers/0/workload/kind", json!("unknown")),
         ("/offers/0/workload/format", json!("deb")),
         ("/offers/0/features", json!(["unknown"])),
@@ -655,18 +654,20 @@ proptest! {
         };
         for (env, (provider, class, _)) in ENVIRONMENTS.into_iter().enumerate() {
             // Each environment has two viable offers; only native KVM opts in to PESIGN.
-            let mut opted_in = package(PackageFormat::Rpm, 1);
+            let mut opted_in = package(PackageFormat::Rpm);
             if provider == ExecutionProvider::Kvm {
                 opted_in.features.push(PESIGN);
             }
-            let mut offers = vec![package(PackageFormat::Rpm, 0), opted_in];
+            opted_in.disk_classes.push(DiskClass::Fixed { bytes: 128 });
+            let mut offers = vec![package(PackageFormat::Rpm), opted_in];
             offers.extend(extra.iter().enumerate().map(|(index, &(format, pesign, disk_fits))| {
-                let mut offer = package(FORMATS[format], index + 2);
+                let mut offer = package(FORMATS[format]);
                 if pesign && provider == ExecutionProvider::Kvm && format == 0 {
                     offer.features.push(PESIGN);
                 }
+                offer.disk_classes.push(DiskClass::Fixed { bytes: 129 + index as u64 });
                 if !disk_fits {
-                    offer.disk_classes = vec![DiskClass::Fixed { bytes: 32 }];
+                    offer.disk_classes.remove(0);
                 }
                 offer
             }));
@@ -679,7 +680,7 @@ proptest! {
                 &trusted
             };
             let worker = session(&caps, labels);
-            for (job_index, offer) in caps.offers().iter().enumerate() {
+            for offer in caps.offers() {
                 for (matches, policy, features) in [
                     (&mut any, policy(IsolationPolicy::Any, BTreeSet::new()), &[][..]),
                     (&mut vm, policy(IsolationPolicy::Vm, BTreeSet::new()), &[][..]),
@@ -691,15 +692,15 @@ proptest! {
                     let mut job = requirement(offer, &policy);
                     job.required_features = features;
                     if let Ok(selected) = worker.select(&job) {
-                        prop_assert!(ptr::eq(selected, offer));
-                        matches.insert((env, job_index));
+                        let index = caps.offers().iter().position(|offer| ptr::eq(selected, offer))
+                            .expect("selection must come from the advertised offers");
+                        matches.insert((env, index));
                     }
                 }
             }
         }
         prop_assert!(kvm_only.is_subset(&vm) && vm.is_subset(&any));
         prop_assert!(more_tagged.is_subset(&tagged) && tagged.is_subset(&any));
-        prop_assert!(signing.is_subset(&any));
         prop_assert!(any.contains(&(1, 0)) && !vm.contains(&(1, 0)));
         prop_assert!(vm.contains(&(3, 0)) && !kvm_only.contains(&(3, 0)));
         prop_assert!(tagged.contains(&(0, 0)) && !tagged.contains(&(1, 0)));

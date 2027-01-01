@@ -525,7 +525,6 @@ pub fn offer(arch: &str, format: PackageFormat, pesign: bool) -> ExecutionOffer 
     ExecutionOffer {
         arch: arch.parse().expect("valid fixture architecture"),
         workload: OfferedWorkload::Package { format },
-        profile_digest: "a".repeat(64).parse().expect("valid fixture digest"),
         features: if pesign {
             vec![ExecutionFeature::PesignFollowup]
         } else {

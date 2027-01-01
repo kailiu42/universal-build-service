@@ -24,7 +24,6 @@ use ubs_dispatcher::testing::{
 };
 use ubs_dispatcher::{Clock, Gateway, ManualClock};
 use ubs_model::types::JobId;
-use ubs_proto::execution::Selection;
 use ubs_proto::worker::v1::project_certificate_client::ProjectCertificateClient;
 use ubs_proto::worker::v1::project_public_key_client::ProjectPublicKeyClient;
 use ubs_proto::worker::v1::session_request::Message as WorkerMessage;
@@ -226,14 +225,10 @@ pub async fn assigned(worker: &mut FakeWorker) -> AssignJob {
 }
 
 pub fn resume(assignment: &AssignJob) -> ResumeJob {
-    let selection = Selection::from_wire(assignment.selection.as_ref().expect("typed selection"))
-        .expect("valid selection from dispatcher");
     ResumeJob {
         job_id: assignment.job_id,
         attempt: assignment.attempt,
         lease_id: assignment.lease_id,
-        selection_digest: selection.digest().to_vec(),
-        recovery_proof: Vec::new(),
     }
 }
 

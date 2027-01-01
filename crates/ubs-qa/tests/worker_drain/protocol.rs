@@ -9,7 +9,6 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -20,7 +19,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Streaming, transport::Endpoint};
 use uuid::Uuid;
 
-use crate::checksum::lowercase_hex;
 use crate::wire::{
     AssignJob, BeginUploadRequest, CommitResultRequest, CommitResultStatus, ExecutionClass,
     ExecutionDiskClass, ExecutionDiskRange, ExecutionOffer, ExecutionProvider, ExecutionWorkload,
@@ -60,8 +58,6 @@ fn wire_offer() -> ExecutionOffer {
         arch: WIRE_ARCH.into(),
         workload: ExecutionWorkload::Package.into(),
         format: PackageFormat::Rpm.into(),
-        // The synthetic wire participant advertises a profile but does not run recipes.
-        profile_digest: lowercase_hex(&Sha256::digest(b"ubs-qa/worker-drain/kata-rpm/v1")),
         disk_classes: vec![ExecutionDiskClass {
             fixed_bytes: 0,
             dynamic: Some(ExecutionDiskRange {

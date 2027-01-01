@@ -100,12 +100,13 @@ enum IsolationPolicy {
 }
 
 message ExecutionOffer {
+  reserved 4;
+  reserved "profile_digest";
+
   string arch = 1;
   ExecutionWorkload workload = 2;
   // Required for Package; unspecified for Yocto.
   PackageFormat format = 3;
-  // Lowercase hexadecimal SHA-256 of the profile and probe version.
-  string profile_digest = 4;
   repeated ExecutionFeature features = 5;
   repeated ExecutionDiskClass disk_classes = 6;
   // Required for Yocto; absent for Package.
@@ -168,17 +169,15 @@ message Linux {
 }
 
 message ResumeJob {
+  reserved 4, 5;
+  reserved "selection_digest", "recovery_proof";
+
   uint64 job_id = 1;
   // Attempt numbering starts at 1.
   uint32 attempt = 2;
   // The previous assignment generation. A successful reassignment to a new
   // session gets a new generation and a new capability.
   uint64 lease_id = 3;
-  // Raw 32-byte canonical SHA-256 of the original selection.
-  bytes selection_digest = 4;
-  // The original 32-byte recovery proof from a validated private Kubernetes
-  // Package handle, if available. Not an RPC credential. Do not log.
-  bytes recovery_proof = 5;
 }
 
 // Reports state for this session. Only the current owner of an assignment may
@@ -283,6 +282,9 @@ message Welcome {
 }
 
 message AssignJob {
+  reserved 11;
+  reserved "recovery_proof";
+
   uint64 job_id = 1;
   uint32 attempt = 2;
   // The current assignment generation for this attempt.
@@ -301,9 +303,6 @@ message AssignJob {
   YoctoTask yocto_task = 9;
   // Required in every revision 4 assignment, including reassignment.
   ExecutionSelection selection = 10;
-  // Opaque 32-byte proof issued only for recoverable Kubernetes Package
-  // attempts. Persist only in the private handle; do not log.
-  bytes recovery_proof = 11;
 }
 
 message YoctoTask {

@@ -36,13 +36,13 @@ module dispatch_mbt {
     nondet w = WORKERS.filter(w => not(worker(w).online)).oneOf()
     nondet d = DISPATCHERS.oneOf()
     nondet explicit = Bool.oneOf()
-    nondet profile = PROFILES.oneOf()
-    connectProfileAt(w, d, explicit, profile)
+    nondet rpm = Bool.oneOf()
+    connectOfferAt(w, d, explicit, rpm)
   }
   action ReplayRejectResume = {
     nondet j = JOBS.oneOf()
-    nondet evidence = RESUME_DIGESTS.oneOf()
-    rejectResumeAt(j, evidence)
+    nondet t = Set(token(row(j))).oneOf()
+    rejectResumeAt(j, t)
   }
   action ReplayReap = {
     nondet j = JOBS.filter(j => reapReady(job(j), state.redis)).oneOf()
@@ -73,6 +73,7 @@ module dispatch_mbt {
     nondet j = JOBS.oneOf()
     nondet m = job(j).messages.filter(m => mayResourceRetry(job(j), m)
       and not(worker(m.token.worker).draining)
+      and worker(m.token.worker).rpm
       and (not(state.redis) or job(j).heartbeat > 0)).oneOf()
     nondet keep = Bool.oneOf()
     resourceRetryAt(j, m, keep)

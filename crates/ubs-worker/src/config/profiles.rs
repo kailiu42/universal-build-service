@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Deserialize;
 use ubs_model::types::PackageFormat;
 
 use super::{VmType, optional_section, provider::Provider};
@@ -28,7 +27,7 @@ pub(crate) struct PackageSettings {
     pesign: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PackageImages {
     #[serde(default, deserialize_with = "optional_section")]
@@ -121,12 +120,6 @@ impl PackageSettings {
         }
         Ok(())
     }
-
-    fn digest(&self) -> Result<[u8; 32]> {
-        // Formats form a set; use enum order, not YAML sequence order, for lease identity.
-        let formats = Format::ALL.map(|format| self.formats.contains(&format));
-        workload_digest("package", &(formats, &self.images, self.pesign))
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -156,8 +149,6 @@ impl From<PackageFormat> for Format {
 #[derive(Debug, Default)]
 pub(super) struct Resolved {
     pub(super) kubernetes: Option<Kubernetes>,
-    pub(super) package_digest: Option<[u8; 32]>,
-    pub(super) yocto_digest: Option<[u8; 32]>,
 }
 
 impl Workloads {
@@ -177,31 +168,18 @@ impl Workloads {
 
     pub(super) fn resolve(&self, provider: &Provider) -> Result<Resolved> {
         let mut resolved = Resolved::default();
-        if let Some(package) = &self.package {
-            resolved.package_digest = Some(package.digest()?);
-            if provider.vm_type() == VmType::Kube {
-                let image = package
-                    .formats
-                    .first()
-                    .and_then(|&format| package.images.as_ref()?.get(format))
-                    .context("missing Kubernetes package image")?;
-                resolved.kubernetes = provider.kubernetes(image.to_owned());
-            }
-        }
-        if let Some(yocto) = &self.yocto {
-            resolved.yocto_digest = Some(workload_digest("yocto", yocto)?);
+        if let Some(package) = &self.package
+            && provider.vm_type() == VmType::Kube
+        {
+            let image = package
+                .formats
+                .first()
+                .and_then(|&format| package.images.as_ref()?.get(format))
+                .context("missing Kubernetes package image")?;
+            resolved.kubernetes = provider.kubernetes(image.to_owned());
         }
         Ok(resolved)
     }
-}
-
-fn workload_digest(kind: &str, value: &impl Serialize) -> Result<[u8; 32]> {
-    let mut digest = Sha256::new();
-    digest.update(b"ubs-worker-inline-workload-v1\0");
-    digest.update(kind);
-    digest.update(b"\0");
-    digest.update(serde_json::to_vec(value).context("serializing inline worker workload")?);
-    Ok(digest.finalize().into())
 }
 
 pub(crate) fn pinned_image(value: &str) -> bool {

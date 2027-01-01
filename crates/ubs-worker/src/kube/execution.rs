@@ -475,6 +475,37 @@ impl Controller {
                     return report_note(job, JobOutcome::Failed, "Kubernetes build timed out")
                         .await;
                 }
+                let Some(pod_object) = self.pod(&current, job_uid).await? else {
+                    if attempt.pod_uid.is_some() || attempt.release.is_some() {
+                        return report_note(
+                            job,
+                            JobOutcome::Badhost,
+                            "recorded native Kubernetes Pod disappeared",
+                        )
+                        .await;
+                    }
+                    let waiting_since = *progress.wait_since.get_or_insert(now);
+                    if now.saturating_sub(waiting_since) >= SCHEDULE_SECONDS {
+                        return report_note(
+                            job,
+                            JobOutcome::Badhost,
+                            "Kubernetes Job did not create a Pod",
+                        )
+                        .await;
+                    }
+                    progress.save(&job.root)?;
+                    time::sleep(POLL).await;
+                    continue;
+                };
+                ensure!(
+                    attempt.matches_pod(&pod_object)?,
+                    "Kubernetes Pod identity changed"
+                );
+                if attempt.pod_uid.is_none() {
+                    attempt.pod_uid = Some(uid(&pod_object)?.to_owned());
+                    attempt.save(&job.root)?;
+                }
+                let pod_name = name(&pod_object)?;
                 let ticket = job.cap.borrow().clone();
                 if projected.as_ref().is_none_or(|(previous, enabled)| {
                     previous != &ticket || *enabled != progress.transfer_started
@@ -497,29 +528,6 @@ impl Controller {
                         }
                     }
                 }
-                let Some(pod_object) = self.pod(&current, job_uid).await? else {
-                    if attempt.release.is_some() {
-                        return report_note(
-                            job,
-                            JobOutcome::Badhost,
-                            "native Kubernetes Pod disappeared after scratch evidence was verified",
-                        )
-                        .await;
-                    }
-                    let waiting_since = *progress.wait_since.get_or_insert(now);
-                    if now.saturating_sub(waiting_since) >= SCHEDULE_SECONDS {
-                        return report_note(
-                            job,
-                            JobOutcome::Badhost,
-                            "Kubernetes Job did not create a Pod",
-                        )
-                        .await;
-                    }
-                    progress.save(&job.root)?;
-                    time::sleep(POLL).await;
-                    continue;
-                };
-                let pod_name = name(&pod_object)?;
                 let status = monitor::classify(&pod_object);
                 if status.outcome == Outcome::NativePreflightFailed {
                     self.quarantine_native(job, events, DrainCause::new("kube_native_preflight"));

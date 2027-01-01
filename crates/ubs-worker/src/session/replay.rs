@@ -152,10 +152,6 @@ impl Replay {
                         job_id: JOB,
                         attempt: ATTEMPT,
                         lease_id: 1,
-                        selection_digest: tests::package_selection(VmType::Kvm, POOL)
-                            .digest()
-                            .to_vec(),
-                        recovery_proof: Vec::new(),
                     }],
                 "disconnection lost the resumable assignment",
             ),

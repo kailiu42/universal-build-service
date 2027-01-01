@@ -71,16 +71,16 @@ module dispatch {
   }
   type Job = {
     row: Row,
-    // Session-local acceptance, liveness and replica-local resume evidence.
+    // Session-local acceptance and liveness.
     accepted: bool, informed: str, heartbeat: int, messages: Set[Message],
-    bindingReplica: int, bindingIncarnation: int, bindingProfile: str,
     // A newer revision of the same runnable key may have to wait for discard.
     replaces: int,
     superseded: bool
   }
   type Worker = {
     route: int, session: int, online: bool, draining: bool, restarted: bool,
-    incarnation: int, explicit: bool, badhostGeneration: int, profile: str
+    // Replay can change the offer from RPM to DEB; the modeled jobs are RPM.
+    incarnation: int, badhostGeneration: int, rpm: bool
   }
   type Ghost = {
     issuanceOk: bool, commitOk: bool, monotone: bool, transitionOk: bool, epochOk: bool,
@@ -95,8 +95,6 @@ module dispatch {
   pure val OUTCOMES = Set("succeeded", "failed", "badhost")
   pure val CANCEL_MODES = Set("kill", "discard", "badhost")
   pure val MESSAGE_KINDS = Set("assign", "cancel", "renew", "commit", "finish")
-  pure val PROFILES = Set("primary", "alternate")
-  pure val RESUME_DIGESTS = Set("matching", "unknown", "missing")
   pure val NO_EDGE = ("", "")
   pure val NO_PENALTY = { ticks: 0, replica: 0, generation: 0 }
 
@@ -107,7 +105,6 @@ module dispatch {
       claimedBadhostGeneration: 0, badhosts: WORKERS.mapBy(_ => NO_PENALTY)
     },
     accepted: false, informed: "", heartbeat: 0, messages: Set(),
-    bindingReplica: 0, bindingIncarnation: 0, bindingProfile: "",
     replaces: 0, superseded: false
   }
 
@@ -115,7 +112,7 @@ module dispatch {
     jobs: JOBS.mapBy(_ => emptyJob),
     workers: WORKERS.mapBy(w => {
       route: BOUNDS.routes.get(w), session: 1, online: true, draining: false,
-      restarted: false, incarnation: 1, explicit: true, badhostGeneration: 0, profile: "primary"
+      restarted: false, incarnation: 1, badhostGeneration: 0, rpm: true
     }),
     sequence: 0, epoch: 1, redis: true,
     faults: Map("crash" -> 0, "session" -> 0, "leader" -> 0, "redis" -> 0,
@@ -248,6 +245,7 @@ module dispatch {
     all {
       a.status == "scheduled", a.attempt < cap,
       worker(w).online, not(worker(w).draining), worker(w).route == d,
+      worker(w).rpm,
       incarnation == 0 or incarnation == worker(w).incarnation,
       occupied(w) < SLOTS.get(w),
       effectiveTicks(state, a, w) == 0 or (BUGS.contains("badhost_in_memory") and ban.replica != d)
@@ -264,9 +262,6 @@ module dispatch {
       .with("claimedBadhostGeneration", worker(w).badhostGeneration)
       .with("leaseTicks", LEASE_TICKS).with("committed", "").with("cancel", "")
     val claimed = queued(a.with("row", assigned)
-      .with("bindingReplica", d)
-      .with("bindingIncarnation", if (worker(w).explicit) worker(w).incarnation else 0)
-      .with("bindingProfile", worker(w).profile)
       .with("heartbeat", if (state.redis) HEARTBEAT_TICKS else 0),
       message("assign", token(assigned), ""))
     val updated = writeJob(state, j, claimed).with("sequence", nextLease)
@@ -657,25 +652,24 @@ module dispatch {
   // PgBuildJobs::hand_over. The previous session's messages stay in flight.
   // An omitted incarnation never advances the durable generation or forgets
   // the last explicit incarnation. Reconnecting the same process does neither.
-  action connectProfileAt(w: int, d: int, explicit: bool, profile: str): bool = all {
-    not(worker(w).online), DISPATCHERS.contains(d), PROFILES.contains(profile),
+  action connectOfferAt(w: int, d: int, explicit: bool, rpm: bool): bool = all {
+    not(worker(w).online), DISPATCHERS.contains(d),
     state' = state.with("workers", state.workers.setBy(w, x => {
       val change = if (explicit and x.restarted) 1 else 0
       x.with("online", true).with("route", d).with("session", x.session + 1)
-        .with("explicit", explicit).with("profile", profile)
+        .with("rpm", rpm)
         .with("restarted", x.restarted and not(explicit))
         .with("incarnation", x.incarnation + change)
         .with("badhostGeneration", x.badhostGeneration + change)
     }))
   }
   action connectWithAt(w: int, d: int, explicit: bool): bool =
-    connectProfileAt(w, d, explicit, worker(w).profile)
+    connectOfferAt(w, d, explicit, worker(w).rpm)
   action connectAt(w: int, d: int): bool = connectWithAt(w, d, true)
   action connectFor(w: int): bool = {
     nondet d = DISPATCHERS.oneOf()
     nondet explicit = Bool.oneOf()
-    nondet profile = PROFILES.oneOf()
-    connectProfileAt(w, d, explicit, profile)
+    connectWithAt(w, d, explicit)
   }
   // The admin operation affects only this worker and does not touch leases.
   action clearBadhostAt(w: int): bool = all {
@@ -691,25 +685,16 @@ module dispatch {
     if (active(row(j))) {
       val r = row(j)
       val w = worker(r.worker)
-      job(j).accepted and lockLive(r, token(r)) and w.online and r.session != w.session
+      job(j).accepted and w.online and r.session != w.session
     } else false
 
-  // The digest proves the worker retained the frozen selection; the new
-  // session must also still advertise its execution profile.
-  def hasResumeBinding(j: int): bool =
-    if (active(row(j))) {
-      val a = job(j)
-      val w = worker(a.row.worker)
-      w.route == a.bindingReplica and w.explicit and w.incarnation == a.bindingIncarnation
-    } else false
-
-  // Only proven evidence can expose a persisted cancellation. Otherwise
-  // an incompatible profile or a missing binding returns Discard.
-  def resumeCancel(j: int, evidence: str): str =
-    if (evidence == "matching" and hasResumeBinding(j)) {
-      val a = job(j)
-      if (a.row.cancel != "" or worker(a.row.worker).profile == a.bindingProfile)
-        a.row.cancel
+  // The authenticated worker must present the current attempt and lease.
+  // Return persisted cancellation before rechecking offers or rotating a live lease.
+  def resumeCancel(j: int, t: Token): str =
+    if (current(row(j), t)) {
+      val r = row(j)
+      if (r.cancel != "") r.cancel
+      else if (r.leaseTicks > 0 and worker(r.worker).rpm) ""
       else "discard"
     } else "discard"
 
@@ -718,7 +703,7 @@ module dispatch {
     val session = if (active(a.row)) worker(a.row.worker).session else 0
     val lease = if (BUGS.contains("handover_reuses_lease")) a.row.lastLease else state.sequence + 1
     all {
-      resumeRequested(j), resumeCancel(j, "matching") == "",
+      resumeRequested(j), resumeCancel(j, token(a.row)) == "",
       state' = writeJob(state, j, a.with("row", a.row.with("session", session)
         .with("lastLease", lease).with("leaseTicks", LEASE_TICKS)))
         .with("sequence", lease)
@@ -726,12 +711,11 @@ module dispatch {
   }
 
   // The worker releases its local slot; the durable assignment stays put.
-  action rejectResumeAt(j: int, evidence: str): bool = {
+  action rejectResumeAt(j: int, t: Token): bool = {
     val a = job(j)
     all {
       resumeRequested(j),
-      RESUME_DIGESTS.contains(evidence),
-      resumeCancel(j, evidence) != "",
+      resumeCancel(j, t) != "",
       state' = writeJob(state, j, a.with("accepted", false).with("informed", ""))
     }
   }
@@ -745,8 +729,7 @@ module dispatch {
   }
   action RejectResume = {
     nondet j = JOBS.oneOf()
-    nondet evidence = RESUME_DIGESTS.oneOf()
-    rejectResumeAt(j, evidence)
+    rejectResumeAt(j, token(row(j)))
   }
 
   // LeaderElector::acquire increments the epoch; an old caller can still
