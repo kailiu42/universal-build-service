@@ -295,10 +295,8 @@ elif kind == "kubectl" and args[:2] == ["-n", "ubs-staging"]:
         if args[2] == os.environ["DEPLOY_JOB_NAME"]:
             result = {"metadata": {
                 "ownerReferences": [{"kind": "CronJob", "name": "ubs-staging-clean-deploy"}],
-                "annotations": {
-                    **({"cronjob.kubernetes.io/instantiate": "manual"} if scenario.get("manual", True) else {}),
-                    **({"ubs.io/pesign-init": scenario["pesign_init"]} if "pesign_init" in scenario else {}),
-                },
+                "annotations": ({"cronjob.kubernetes.io/instantiate": "manual"}
+                                if scenario.get("manual", True) else {}),
             }}
         else:
             result = scenario.get("hook_jobs", {}).get(args[2])
@@ -316,9 +314,7 @@ elif kind == "kubectl" and args[:2] == ["-n", "ubs-staging"]:
             sys.exit(25)
     else:
         sys.exit(f"unexpected kubectl command: {args}")
-elif kind == "seed" and args in ([], ["--init-pesign", "--exclusive-write-window"]):
-    if args:
-        subprocess.run(["bash", "deploy/staging/seed/pesign-preflight.sh"], check=True)
+elif kind == "seed" and not args:
     sys.exit(scenario["seed_exit"])
 elif kind == "pesign-preflight":
     if args == ["--check-permissions"]:
@@ -374,7 +370,7 @@ class DeployerContract(unittest.TestCase):
             command.chmod(0o755)
         cls.env = {
             **{key: value for key, value in os.environ.items()
-               if key not in (*PROXY_KEYS, "ALL_PROXY", "all_proxy")},
+               if key not in (*PROXY_KEYS, "ALL_PROXY", "all_proxy", "UBS_SEED_BOOTSTRAP_POOL")},
             "PATH": f"{cls.bin}:{os.environ['PATH']}",
             "HOME": str(cls.root),
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -430,7 +426,7 @@ class DeployerContract(unittest.TestCase):
     def deploy(self, *, clean=False, images=None, current=None, status=None,
                upgrade_exit=0, seed_exit=0, seed_secret=True, proxy_env=None,
                seed_data=None, seed_recipe=None, repo=None, raw_reports=None, secrets=None,
-               tracked_secrets=MCP_SECRETS, **scenario):
+               tracked_secrets=MCP_SECRETS, bootstrap_pool="site-rpm-containers", **scenario):
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
             scratch_path = Path(scratch)
             log = scratch_path / "calls.jsonl"
@@ -459,6 +455,7 @@ class DeployerContract(unittest.TestCase):
                     "DEPLOY_JOB_NAME": JOB,
                     "DEPLOY_POD_UID": "test-pod-uid",
                     "UBS_SEED_SECRET_FILE": str(secret),
+                    **({"UBS_SEED_BOOTSTRAP_POOL": bootstrap_pool} if bootstrap_pool is not None else {}),
                     **({"UBS_SEED_DATA_DIR": str(seed_data)} if seed_data is not None else {}),
                     **({"UBS_SEED_RECIPE_DIR": str(seed_recipe)} if seed_recipe is not None else {}),
                     "DEPLOYER_TEST_LOG": str(log),
@@ -700,37 +697,35 @@ class DeployerContract(unittest.TestCase):
                     self.assert_rejected(diagnostic)
                     self.assert_no_cleanup()
 
-    def test_initial_and_clean_installs_reject_enabled_policy(self):
+    def test_fresh_database_install_accepts_enabled_policy_without_probing_old_keys(self):
         for policy in ([PESIGN_TARGET], FULL_PESIGN_POLICY):
-            for clean, diagnostic in ((False, "First install"), (True, "Clean deploy")):
+            for clean in (False, True):
                 with self.subTest(clean=clean, policy=policy):
                     self.deploy(clean=clean, images={self.head: TARGETS}, pesign_policy=policy,
-                                pesign_init="exclusive-write-window")
-                    self.assert_rejected(f"{diagnostic} requires pesign.allowedPackages: []")
-                    self.assertFalse(any(call[0] == "pesign-preflight" for call in self.calls))
-                    self.assert_no_cleanup()
+                                pesign_exit=9, verify_exit=9)
+                    self.assert_deployed(self.head, clean=clean)
+                    relevant = [call for call in self.calls if call[0] in ("seed", "pesign-preflight")
+                                or call[:2] == ["helm", "upgrade"]]
                     if clean:
-                        self.assert_restored_and_unlocked()
+                        self.assertEqual([call[0] for call in relevant], ["pesign-preflight", "helm", "seed"])
+                        self.assertEqual(relevant[0], ["pesign-preflight", "--check-permissions", self.head])
+                        self.assertEqual(relevant[2], ["seed", self.head])
+                    else:
+                        self.assertEqual([call[0] for call in relevant], ["helm"])
 
-    def test_clean_activation_requires_disabled_site_and_explicit_init_authorization(self):
-        self.deploy(clean=True, images={self.head: TARGETS}, pesign_init="yes")
-        self.assert_rejected("Invalid ubs.io/pesign-init annotation")
-        self.assert_no_cleanup()
-
-        self.deploy(clean=True, images={self.head: TARGETS}, pesign_init="exclusive-write-window",
+    def test_clean_requires_pesign_probe_permissions_before_reset(self):
+        self.deploy(clean=True, images={self.head: TARGETS}, pesign_policy=[PESIGN_TARGET],
                     pesign_permissions_exit=9)
         self.assert_rejected("preflight permissions are unavailable")
         self.assert_no_cleanup()
         self.assert_restored_and_unlocked()
 
-        self.deploy(clean=True, images={self.head: TARGETS}, pesign_init="exclusive-write-window")
-        self.assert_deployed(self.head, clean=True)
-        relevant = [call for call in self.calls if call[0] in ("seed", "pesign-preflight")
-                    or call[:2] == ["helm", "upgrade"]]
-        self.assertEqual([call[0] for call in relevant], ["pesign-preflight", "helm", "seed", "pesign-preflight"])
-        self.assertEqual(relevant[0][1:-1], ["--check-permissions"])
-        self.assertEqual(relevant[2][1:-1], ["--init-pesign", "--exclusive-write-window"])
-        self.assertEqual(relevant[3][1:-1], [])
+    def test_clean_requires_a_distinct_bootstrap_pool_before_reset(self):
+        for pool in (None, "", "  ", "staging-primary"):
+            with self.subTest(pool=pool):
+                self.deploy(clean=True, images={self.head: TARGETS}, bootstrap_pool=pool)
+                self.assert_rejected("Configure a distinct bootstrap-worker-pool")
+                self.assert_no_cleanup()
 
     def test_both_jobs_pass_optional_proxy_settings_to_their_clients(self):
         upper = {"HTTP_PROXY": "http://proxy.example.test:3128",
@@ -1216,9 +1211,12 @@ class DeployerContract(unittest.TestCase):
         self.assert_restored_and_unlocked()
 
     def test_mcp_pesign_preflight_runs_before_credential_preparation(self):
-        for clean, diagnostic in ((False, "First install requires"), (True, "Clean deploy requires")):
-            with self.subTest(clean=clean):
-                self.deploy_mcp(clean=clean, pesign_policy=[PESIGN_TARGET])
+        for overrides, diagnostic in (
+            ({"current": self.previous, "pesign_status": "missing-certificate"}, "active project-owned key"),
+            ({"clean": True, "pesign_permissions_exit": 9}, "preflight permissions are unavailable"),
+        ):
+            with self.subTest(overrides=overrides):
+                self.deploy_mcp(pesign_policy=[PESIGN_TARGET], **overrides)
                 self.assert_mcp_failure(diagnostic)
                 self.assertFalse(self.kube_calls("get", "secret"))
                 self.assertFalse(self.kube_calls("create", "secret"))

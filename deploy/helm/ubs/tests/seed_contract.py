@@ -60,8 +60,6 @@ DIGEST = "ab" * 32
 MISSING_KEY = {"status": "missing-own-key"}
 MISSING_CERT = {"status": "missing-certificate", "fingerprint": FINGERPRINT}
 READY = {"status": "ready", "fingerprint": FINGERPRINT, "certificate_sha256": DIGEST}
-INIT = ("--init-pesign", "--exclusive-write-window")
-SUPPLEMENT = ("--supplement-pesign", "--exclusive-write-window")
 REPOS = {name: f"/build/{name}/standard/x86_64/_repository" for name in (SLFO_NAME, BACKPORTS_NAME)}
 PACKAGES = ("glibc", "kernel", "zlib", "gawk", "hello")
 PACKAGE_ROUTES = {BOOT_SOURCE: BOOT_PACKAGE} | {f"{LEAP}/{pkg}": pkg for pkg in PACKAGES}
@@ -70,6 +68,15 @@ POLICIES = {
     for project, packages, isolation in ((BOOTSTRAP_NAME, (BOOT_PACKAGE,), "any"), (LEAP_NAME, PACKAGES, "kvm"))
     for pkg in packages
 }
+BOOTSTRAP_POOL = "staging-container-fixture"
+LEAP_POOL = "staging-primary"
+BOOTSTRAP_POLICY = f"/ui-api/v1/projects/{BOOTSTRAP_NAME}/resource-policy"
+LEAP_POLICY = f"/ui-api/v1/projects/{LEAP_NAME}/resource-policy"
+PROJECT_POLICIES = {
+    BOOTSTRAP_POLICY: {"isolation_policy": "any", "worker_pool": BOOTSTRAP_POOL},
+    LEAP_POLICY: {"isolation_policy": "kvm", "worker_pool": LEAP_POOL},
+}
+UNKNOWN_POOL = {"code": "invalid_resource_policy", "detail": "Select an existing worker_pool"}
 BOOT_FILES = (f"{BOOT_PACKAGE}.spec", "build-images.sh", "dracut.conf")
 BOOT_RESULT = f"/build/{BOOTSTRAP_NAME}/_result"
 BOOT_BINARIES = f"/build/{BOOTSTRAP_NAME}/standard/x86_64/{BOOT_PACKAGE}"
@@ -91,6 +98,7 @@ INITIAL_WRITES = [
     ("PUT", HOME + "/_meta"),
     ("PUT", REPOS[SLFO_NAME] + "/base.cpio"),
     ("PUT", REPOS[BACKPORTS_NAME] + "/base.cpio"),
+    ("POST", LEAP),
     ("POST", HOME),
 ]
 PACKAGE_WRITES = [("PUT", f"{target}/_meta") for target in PACKAGE_ROUTES]
@@ -177,11 +185,18 @@ class State:
         self.leap_owner = LEAP_NAME
         self.leap_fingerprint = FINGERPRINT
         self.drop_create_response = False
+        self.leap_create_attempts = 0
         self.keyinfo_reads = 0
         self.committed = {}
         self.staged = {}
         self.writes = []
         self.policies = POLICIES.copy()
+        self.project_policies = {route: policy.copy() for route, policy in PROJECT_POLICIES.items()}
+        self.policy_etags = {route: f'"opaque:{i}=+_"' for i, route in enumerate(PROJECT_POLICIES)}
+        self.effective_policies = {}
+        self.pool_delays = {}
+        self.pool_problem = UNKNOWN_POOL
+        self.conflicting_policy = None
         self.boot_result = ("published", "succeeded")
         self.boot_results = []
         self.boot_binaries = {BOOT_RPM: 42}
@@ -203,6 +218,7 @@ class State:
     def begin_run(self):
         self.gate_probes = []
         self.policies_verified = set()
+        self.policy_calls = []
         self.boot_resolved = False
 
     def fixtures(self, root):
@@ -275,6 +291,10 @@ class State:
                 assert self.boot_resolved, "Leap source download before bootstrap resolution"
             self.downloads.append(route)
             self.last_download_token = self.tokens
+        if method == "POST" and route == LEAP:
+            self.leap_create_attempts += 1
+        if route in PROJECT_POLICIES:
+            return self.project_policy(method, route, query, headers, body)
         if code := self.fail.pop((method, route), None):
             # Error response bodies must not be echoed, even if they contain credentials.
             return code, f"{CLIENT_SECRET} {TOKEN_PREFIX}".encode()
@@ -292,9 +312,47 @@ class State:
         self.writes.append((method, route))
         return self.write(method, route, query, body)
 
+    def project_policy(self, method, route, query, headers, body):
+        project = route.split("/")[4]
+        assert not query and f"/source/{project}/_meta" in self.objects
+        etag = self.policy_etags[route]
+        policy = self.project_policies[route]
+        if method == "GET":
+            assert not body and "If-Match" not in headers
+            self.policy_calls.append((method, route, etag))
+            return 200, json.dumps({
+                "policy": policy,
+                "effective": (policy or {"isolation_policy": "any", "worker_pool": None})
+                | self.effective_policies.get(route, {}),
+            }).encode(), {"eTaG": f"\t{etag} "}
+        assert method == "PUT" and headers.get("Content-Type") == "application/json"
+        submitted = json.loads(body)
+        token = headers.get("If-Match")
+        self.policy_calls.append((method, route, token))
+        if token != etag:
+            return 412, b"policy changed"
+        assert submitted == ((policy or {}) | PROJECT_POLICIES[route]), "PUT lost stored policy fields"
+        if code := self.fail.pop((method, route), None):
+            return code, b"not a retryable pool error"
+        pool = submitted["worker_pool"]
+        if self.pool_delays.get(pool, 0) > 0:
+            self.pool_delays[pool] -= 1
+            if self.conflicting_policy == route:
+                self.project_policies[route] = {"max_jobs": 7}
+                self.policy_etags[route] = '"changed-by-admin"'
+            return 400, json.dumps(self.pool_problem).encode()
+        self.project_policies[route] = submitted
+        self.policy_etags[route] = etag.removesuffix('"') + '-changed"'
+        self.writes.append((method, route))
+        # A successful PUT alone is not evidence of the stored/effective read-back.
+        return 200, b"{}"
+
     def read(self, route, query):
         if route in POLICIES:
             assert not query and all(f"{target}/_meta" in self.objects for target in PACKAGE_ROUTES)
+            for project_route in PROJECT_POLICIES:
+                calls = [method for method, policy_route, _ in self.policy_calls if policy_route == project_route]
+                assert calls and calls[-1] == "GET", "isolation check before policy verification"
             self.gate_probes.append(route)
             policy = self.policies.get(route)
             if policy == POLICIES[route]:
@@ -405,8 +463,9 @@ class State:
         for path, parent in zip(repo.findall("path"), parents, strict=True):
             assert path.attrib == {"project": parent, "repository": "standard"} and not len(path)
 
-    def require_home_key(self):
+    def require_signing_keys(self):
         assert HOME in self.keys, "source write before home signing key"
+        assert LEAP in self.keys, "source write before Leap signing key"
 
     def write(self, method, route, query, body):
         if method == "PUT" and route.endswith("/_meta"):
@@ -416,7 +475,7 @@ class State:
             if target in PROJECTS:
                 self.check_project(target, tree)
             else:
-                self.require_home_key()
+                self.require_signing_keys()
                 assert tree.tag == "package" and tree.attrib == {
                     "name": PACKAGE_ROUTES[target], "project": target.split("/")[2]
                 }
@@ -458,7 +517,7 @@ class State:
             target = "/".join(route.split("/")[:4])
             name = route[len(target) + 1:]
             package = PACKAGE_ROUTES[target]
-            self.require_home_key()
+            self.require_signing_keys()
             assert target + "/_meta" in self.objects
             if target == BOOT_SOURCE:
                 assert self.policies_verified == POLICIES.keys(), "bootstrap source write before policy checks"
@@ -507,16 +566,20 @@ class Handler(BaseHTTPRequestHandler):
         state = self.server.state
         try:
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            status, data = self.reply(body)
+            status, data, *response_headers = self.reply(body)
         except (AssertionError, KeyError, ValueError, ET.ParseError) as error:
             state.errors.append(f"{self.describe_request()}: {error}")
             status, data = 500, b"fixture assertion failed"
+            response_headers = []
         if status is None:
             self.close_connection = True
             return
         self.send_response(status)
         if status == 302:
             self.send_header("Location", "/redirect-must-not-be-followed")
+        if response_headers:
+            for name, value in response_headers[0].items():
+                self.send_header(name, value)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -717,22 +780,20 @@ kubectl() {
         *) return 93 ;;
     esac
 }
-sleep() { [[ $# == 1 && $1 == 5 ]]; }
-curl() {
-    local target=${!#}
-    case "$target" in
-        http://ubs-api.ubs-staging.svc:8080/*)
-            command curl "${@:1:$#-1}" "$FIXTURE_API${target#http://ubs-api.ubs-staging.svc:8080}" ;;
-        *) command curl "$@" ;;
-    esac
+sleep() {
+    [[ $# == 1 && $1 =~ ^[1-5]$ ]] || return 1
+    SECONDS=$((SECONDS + $1))
 }
+if [[ -n ${FIXTURE_API:-} ]]; then
+    source "$HOME/curl-fixture.sh"
+fi
+if [[ -n ${FIXTURE_PROXY_SETUP:-} ]]; then
+    source "$FIXTURE_PROXY_SETUP"
+fi
 """)
 
     def probe_objects(self):
         return [json.loads(line) for line in (self.root / "probe-objects").read_text().splitlines()]
-
-    def leap_exists(self):
-        self.state.objects[LEAP + "/_meta"] = (SEED / "leap.xml").read_bytes()
 
     def run_preflight(self, *options, **env):
         return subprocess.run(["bash", str(self.root / "pesign-preflight.sh"), *options],
@@ -740,53 +801,61 @@ curl() {
                                                 "BASH_ENV": str(self.root / "kubectl-fixture.sh")} | env,
                               text=True, capture_output=True, timeout=10, check=False)
 
-    def seed(self, expected=None, *, issuer="fixture", expected_token_url=None,
-             proxy=None, default_obs=False, options=(), reports=None, publish_wait=0):
+    def seed(self, expected=None, *, api=STAGING_API, ui_api=None, issuer="fixture", expected_token_url=None,
+             token_origin=None, proxy=None, default_obs=False, options=(), reports=None,
+             publish_wait=0, pool=BOOTSTRAP_POOL):
         self.state.begin_run()
         url = f"http://127.0.0.1:{self.server.server_port}"
         root = Path("/fixture") if IMAGE else self.root
+        if reports is None:
+            reports = [READY] if LEAP in self.state.keys else [MISSING_KEY, MISSING_KEY, READY]
+        self.preflight_fixtures(reports)
         env = {
             "HOME": str(root),
             "CURL_HOME": str(root),
             "TMPDIR": str(root),
-            "NO_PROXY": "127.0.0.1",
-            "UBS_SEED_API": url,
+            "BASH_ENV": str(root / "kubectl-fixture.sh"),
+            "UBS_SEED_API": api,
             "UBS_SEED_UPSTREAM": f"{url}/cdn",
             "UBS_SEED_SECRET_FILE": str(root / "client-secret"),
             "UBS_SEED_DATA_DIR": str(root),
             "UBS_SEED_RECIPE_DIR": str(root / "recipe"),
-            "UBS_SEED_POLICY_WAIT_SECONDS": "0",
             "UBS_SEED_PUBLISH_WAIT_SECONDS": str(publish_wait),
+            "FIXTURE_API": url,
+            "EXPECTED_TOKEN_URL": expected_token_url or (url if issuer == "fixture" else issuer) + TOKEN_ENDPOINT,
+            "FIXTURE_TOKEN_URL": (token_origin or url) + TOKEN_ENDPOINT,
+            "EXPECTED_OBS_ORIGIN": OBS_ORIGIN if default_obs else "",
+            "FIXTURE_OBS_ORIGIN": url + "/obs",
         }
-        if proxy is None:
-            env["no_proxy"] = env["NO_PROXY"]
-        else:
+        if pool is not None:
+            env["UBS_SEED_BOOTSTRAP_POOL"] = pool
+        if ui_api is not None:
+            env["UBS_SEED_UI_API"] = ui_api
+        if proxy is not None:
             # Clean deploy sources this before starting seed; curl ignores uppercase HTTP_PROXY.
             config_map, _ = yaml.safe_load_all((SEED.parent / "deployer-cronjob.yaml").read_text())
             (self.root / "common.sh").write_text(config_map["data"]["common.sh"], encoding="utf-8")
             env.update(HTTP_PROXY=proxy, UBS_SEED_UPSTREAM=PROXIED_UPSTREAM + "/cdn",
-                       BASH_ENV=str(root / "common.sh"))
+                       FIXTURE_PROXY_SETUP=str(root / "common.sh"))
         if issuer is not None:
             env["UBS_SEED_ISSUER"] = url if issuer == "fixture" else issuer
         if not default_obs:
             obs_upstream = url if proxy is None else PROXIED_UPSTREAM
             env["UBS_SEED_OBS_UPSTREAM"] = f"{obs_upstream}/obs"
-        if reports is not None:
-            self.preflight_fixtures(reports)
-            env["BASH_ENV"] = str(root / "kubectl-fixture.sh")
-            env["FIXTURE_API"] = url
-            env["UBS_SEED_API"] = STAGING_API
-        if expected_token_url is not None or default_obs:
-            # Check the complete default URLs before forwarding to loopback.
-            (self.root / "curl-fixture.sh").write_text("""\
+        # Check complete API and issuer URLs, including the HTTPS option,
+        # before forwarding to loopback with curl's original request options.
+        (self.root / "curl-fixture.sh").write_text("""\
 curl() {
-    local target=${!#}
+    local target=${!#} ui_api=${UBS_SEED_UI_API:-$UBS_SEED_API}
     case "$target" in
         "$EXPECTED_TOKEN_URL")
             command curl "${@:1:$#-1}" "$FIXTURE_TOKEN_URL" ;;
         "$EXPECTED_OBS_ORIGIN"/public/build/*)
             command curl "${@:1:$#-1}" "$FIXTURE_OBS_ORIGIN${target#"$EXPECTED_OBS_ORIGIN"}" ;;
-        "$UBS_SEED_API"/source/* | "$UBS_SEED_API"/build/* | "$UBS_SEED_API"/ubs/v1/* | \
+        "${UBS_SEED_API%/}"/source/* | "${UBS_SEED_API%/}"/build/* | "${UBS_SEED_API%/}"/ubs/v1/*)
+            command curl "${@:1:$#-1}" "$FIXTURE_API${target#"${UBS_SEED_API%/}"}" ;;
+        "${ui_api%/}"/ui-api/v1/projects/*/resource-policy)
+            command curl "${@:1:$#-1}" "$FIXTURE_API${target#"${ui_api%/}"}" ;;
         "$UBS_SEED_UPSTREAM"/* | "${UBS_SEED_OBS_UPSTREAM:-}"/*)
             command curl "$@" ;;
         *)
@@ -795,13 +864,6 @@ curl() {
     esac
 }
 """, encoding="utf-8")
-            env.update({
-                "BASH_ENV": str(root / "curl-fixture.sh"),
-                "EXPECTED_TOKEN_URL": expected_token_url or url + TOKEN_ENDPOINT,
-                "FIXTURE_TOKEN_URL": url + TOKEN_ENDPOINT,
-                "EXPECTED_OBS_ORIGIN": OBS_ORIGIN if default_obs else "",
-                "FIXTURE_OBS_ORIGIN": url + "/obs",
-            })
         args = ["-x", str(root / "seed.sh"), *options]
         if IMAGE:
             # Exercise the pinned image as the fixture owner with no writable
@@ -826,6 +888,8 @@ curl() {
         host_env = {key: value for key, value in os.environ.items() if key.lower() not in PROXY_ENV}
         host_env.pop("UBS_SEED_ISSUER", None)
         host_env.pop("UBS_SEED_OBS_UPSTREAM", None)
+        host_env.pop("UBS_SEED_BOOTSTRAP_POOL", None)
+        host_env.pop("UBS_SEED_UI_API", None)
         host_env.pop("BASH_ENV", None)
         run = subprocess.run(command, env=host_env | env if not IMAGE else host_env,
                              capture_output=True, text=True, timeout=25, check=False)
@@ -846,12 +910,13 @@ curl() {
                 self.seed(issuer=issuer, expected_token_url=target + TOKEN_ENDPOINT)
 
     def test_routes_only_upstream_downloads_through_proxy(self):
-        self.server.allowed_prefixes = ("/source/", "/build/", "/ubs/v1/")
+        self.server.allowed_prefixes = ("/source/", "/build/", "/ubs/v1/", "/ui-api/v1/")
         issuer = self.serve(allowed_prefixes=(TOKEN_ENDPOINT,))
         proxy = self.serve(ProxyHandler)
         proxy.requests = []
 
-        self.seed(issuer=f"http://127.0.0.1:{issuer.server_port}", proxy=f"http://127.0.0.1:{proxy.server_port}")
+        self.seed(issuer=STAGING_ISSUER, token_origin=f"http://127.0.0.1:{issuer.server_port}",
+                  proxy=f"http://127.0.0.1:{proxy.server_port}")
 
         self.assertEqual(proxy.requests, [PROXIED_UPSTREAM + path for path in self.state.upstream])
         self.assertEqual(self.state.repos, self.state.expected_rpms)
@@ -861,17 +926,40 @@ curl() {
         self.seed(default_obs=True)
         self.assertEqual([route for route in self.state.downloads if route.startswith("/obs/")], RPM_ROUTES)
 
-    def test_default_seed_preserves_home_signing_without_leap_createkey(self):
-        output = self.seed()
+    def test_full_seed_sets_project_policies_and_does_not_rotate_on_rerun(self):
+        old_policies = {
+            BOOTSTRAP_POLICY: {"isolation_policy": "kvm", "worker_pool": "prior-pool",
+                               "capabilities": ['large-2026', 'literal "worker_pool": 42'],
+                               "max_jobs": 5, "cap_disk": 9223372036854775807},
+            LEAP_POLICY: {"worker_pool": "prior-kvm", "cap_cpu": 2, "cap_memory": 64000},
+        }
+        self.state.project_policies = old_policies.copy()
+        self.state.effective_policies[LEAP_POLICY] = {"max_jobs": 10}
+        etags = self.state.policy_etags.copy()
+        output = self.seed(api="https://api.ubs-stag.jcsmt.com/", ui_api="https://ubs-stag.jcsmt.com/")
         for project in (SLFO_NAME, BACKPORTS_NAME, BOOTSTRAP_NAME, LEAP_NAME, HOME_NAME):
             self.assertIn(f"seed: created project {project}\n", output)
-        self.assertIn(f"seed: created signing key for {HOME_NAME}\n", output)
+        for project in (HOME_NAME, LEAP_NAME):
+            self.assertIn(f"seed: created signing key for {project}\n", output)
+        self.assertIn(f"fingerprint={FINGERPRINT} certificate_sha256={DIGEST}", output)
         self.assertIn(f"seed: imported sources for {LEAP_NAME}/kernel", output)
         self.assertNotIn(f"{HOME_NAME}/", output)
         self.assertNotIn("no changes", output)
-        bootstrap = INITIAL_WRITES + PACKAGE_WRITES + BOOT_WRITES
+        bootstrap = INITIAL_WRITES + PACKAGE_WRITES + [
+            ("PUT", BOOTSTRAP_POLICY), ("PUT", LEAP_POLICY),
+        ] + BOOT_WRITES
         self.assertEqual(self.state.writes[:len(bootstrap)], bootstrap)
-        self.assertEqual(set(self.state.keys), {HOME})
+        self.assertEqual(set(self.state.keys), {HOME, LEAP})
+        self.assertEqual(self.state.leap_create_attempts, 1)
+        self.assertEqual(self.state.keyinfo_reads, 2)
+        self.assertEqual(len(self.probe_objects()), 3)
+        self.assertEqual(self.state.project_policies, {
+            route: old_policies[route] | policy for route, policy in PROJECT_POLICIES.items()
+        })
+        self.assertEqual(self.state.policy_calls, [
+            (method, route, etag) for route in PROJECT_POLICIES
+            for method, etag in (("GET", etags[route]), ("PUT", etags[route]), ("GET", self.state.policy_etags[route]))
+        ])
         self.assertEqual(self.state.configs, PROJECT_CONFIGS)
         self.assertEqual(self.state.repos, self.state.expected_rpms)
         self.assertEqual(self.state.repo_probes, list(REPOS))
@@ -882,19 +970,95 @@ curl() {
         self.assertGreater(self.state.tokens, 1, "token is only obtained once")
         self.state.writes.clear()
         self.state.downloads.clear()
+        keys = self.state.keys.copy()
         output = self.seed()
         self.assertEqual(self.state.writes, [])
         self.assertEqual(self.state.downloads, [])
+        self.assertEqual(self.state.keys, keys)
+        self.assertEqual(self.state.leap_create_attempts, 1)
+        self.assertEqual(self.state.keyinfo_reads, 2)
+        self.assertEqual(len(self.probe_objects()), 1)
+        self.assertEqual(self.state.policy_calls, [("GET", route, self.state.policy_etags[route])
+                                                   for route in PROJECT_POLICIES])
         self.assertEqual(self.state.gate_probes, [*POLICIES, BOOT_RESULT, BOOT_BINARIES, BOOT_BUILDINFO])
         self.assertIn("seed: no changes; all seed data already present", output)
 
-    def test_policy_must_be_confirmed_for_bootstrap_and_every_leap_package(self):
+    def test_missing_pool_and_arguments_fail_without_contacting_staging(self):
+        for pool in (None, "", " \t", LEAP_POOL):
+            with self.subTest(pool=pool):
+                self.seed("UBS_SEED_BOOTSTRAP_POOL", pool=pool)
+        self.seed("usage: seed.sh", options=("--unexpected",))
+        self.assertEqual(self.state.tokens, 0)
+        self.assertEqual(self.state.writes, [])
+        self.assertEqual(self.probe_objects(), [])
+
+    def test_waits_for_worker_registration_using_original_etag(self):
+        self.state.project_policies[BOOTSTRAP_POLICY] = None
+        self.state.pool_delays[BOOTSTRAP_POOL] = 2
+        etag = self.state.policy_etags[BOOTSTRAP_POLICY]
+        self.seed()
+        self.assertEqual(self.state.policy_calls[:5], [
+            ("GET", BOOTSTRAP_POLICY, etag),
+            *[("PUT", BOOTSTRAP_POLICY, etag)] * 3,
+            ("GET", BOOTSTRAP_POLICY, self.state.policy_etags[BOOTSTRAP_POLICY]),
+        ])
+        self.assertEqual(self.state.project_policies[BOOTSTRAP_POLICY], PROJECT_POLICIES[BOOTSTRAP_POLICY])
+        self.assertEqual(self.state.committed, self.state.expected_sources)
+
+    def test_pool_registration_timeout_does_not_relax_policy_or_upload_sources(self):
+        self.state.project_policies[BOOTSTRAP_POLICY] = None
+        self.state.pool_delays[BOOTSTRAP_POOL] = 100
+        etag = self.state.policy_etags[BOOTSTRAP_POLICY]
+        self.seed(f"worker pool {BOOTSTRAP_POOL} did not register after 300s")
+        self.assertEqual(self.state.policy_calls[0], ("GET", BOOTSTRAP_POLICY, etag))
+        attempts = self.state.policy_calls[1:]
+        self.assertGreater(len(attempts), 1)
+        self.assertLessEqual(len(attempts), 60)
+        self.assertEqual(set(attempts), {("PUT", BOOTSTRAP_POLICY, etag)})
+        self.assertIsNone(self.state.project_policies[BOOTSTRAP_POLICY])
+        self.assertEqual(self.state.writes, INITIAL_WRITES + PACKAGE_WRITES)
+        self.assertEqual(self.state.downloads, RPM_ROUTES)
+        self.assertEqual(self.state.committed, {})
+
+    def test_concurrent_edit_during_registration_conflicts_without_overwriting(self):
+        self.state.project_policies[BOOTSTRAP_POLICY] = None
+        self.state.pool_delays[BOOTSTRAP_POOL] = 1
+        self.state.conflicting_policy = BOOTSTRAP_POLICY
+        etag = self.state.policy_etags[BOOTSTRAP_POLICY]
+        self.seed("HTTP 412")
+        self.assertEqual(self.state.policy_calls, [
+            ("GET", BOOTSTRAP_POLICY, etag), ("PUT", BOOTSTRAP_POLICY, etag), ("PUT", BOOTSTRAP_POLICY, etag),
+        ])
+        self.assertEqual(self.state.project_policies[BOOTSTRAP_POLICY], {"max_jobs": 7})
+        self.assertEqual(self.state.writes, INITIAL_WRITES + PACKAGE_WRITES)
+        self.assertEqual(self.state.committed, {})
+
+    def test_non_pool_bad_request_is_not_retried(self):
+        for problem in (UNKNOWN_POOL | {"code": "other"}, UNKNOWN_POOL | {"detail": "Different validation error"}):
+            with self.subTest(problem=problem):
+                self.reset_state()
+                self.state.project_policies[BOOTSTRAP_POLICY] = None
+                self.state.pool_delays[BOOTSTRAP_POOL] = 1
+                self.state.pool_problem = problem
+                self.seed("HTTP 400")
+                self.assertEqual([method for method, _, _ in self.state.policy_calls], ["GET", "PUT"])
+                self.assertEqual(self.state.committed, {})
+
+    def test_project_policy_must_be_verified_effective_after_write(self):
+        self.state.project_policies[BOOTSTRAP_POLICY] = None
+        self.state.effective_policies[BOOTSTRAP_POLICY] = {"worker_pool": "other-pool"}
+        self.seed("stored or effective resource policy disagrees")
+        self.assertEqual([method for method, _, _ in self.state.policy_calls], ["GET", "PUT", "GET"])
+        self.assertEqual(self.state.gate_probes, [])
+        self.assertEqual(self.state.committed, {})
+
+    def test_isolation_must_be_confirmed_for_bootstrap_and_every_leap_package(self):
         bootstrap_policy, *leap_policies = POLICIES
         for route, policy in ((bootstrap_policy, "kvm"), (leap_policies[-1], None)):
             with self.subTest(route=route, policy=policy):
                 self.reset_state()
                 self.state.policies[route] = policy
-                self.seed("resource policy not ready")
+                self.seed(f"effective isolation is not {POLICIES[route]}")
                 self.assertEqual(self.state.writes, INITIAL_WRITES + PACKAGE_WRITES)
                 self.assertEqual(self.state.downloads, RPM_ROUTES)
                 self.assertEqual(self.state.committed, {})
@@ -1088,54 +1252,27 @@ curl() {
         self.assertIn(f"seed: created signing key for {HOME_NAME}\n", output)
         self.assertEqual(self.state.keys[LEAP], b"custom Leap key")
 
-    def test_authorized_init_creates_leap_key_before_import_and_does_not_rotate_it(self):
-        self.seed(options=INIT, reports=[MISSING_KEY, MISSING_KEY, READY])
-        leap_post = self.state.writes.index(("POST", LEAP))
-        self.assertLess(self.state.writes.index(("PUT", LEAP + "/_config")), leap_post)
-        self.assertLess(leap_post, self.state.writes.index(("POST", BOOT_SOURCE)))
-        self.assertLess(leap_post, self.state.writes.index(("POST", LEAP + "/kernel")))
-        self.state.writes.clear()
-        self.seed(options=INIT, reports=[READY])
-        self.assertEqual(self.state.writes, [])
-        self.assertEqual(self.state.keyinfo_reads, 2)
-
-    def test_failed_init_stops_before_source_import(self):
-        self.seed("pesign preflight failed", options=INIT, reports=["not a valid certificate"])
-        self.assertEqual(self.state.writes, INITIAL_WRITES[:-1])
+    def test_failed_preflight_stops_before_source_import(self):
+        self.seed("pesign preflight failed", reports=["not a valid certificate"])
+        self.assertEqual(self.state.writes, INITIAL_WRITES[:-2])
         self.assertEqual(self.state.committed, {})
         self.assertEqual(self.state.gate_probes, [])
 
-    def test_supplement_requires_window_and_hardcodes_target(self):
-        for options in (("--supplement-pesign",), ("--init-pesign",), SUPPLEMENT + (HOME_NAME,)):
-            with self.subTest(options=options):
-                self.seed("exclusive-write-window", options=options)
-                self.assertEqual(self.state.tokens, 0)
-                self.assertEqual(self.state.writes, [])
-        self.seed("missing target project", options=SUPPLEMENT, reports=[])
-        self.assertEqual(self.probe_objects(), [])
-        self.state.tokens = 0
-        self.seed("requires the Staging in-cluster API", options=SUPPLEMENT)
-        self.assertEqual(self.state.tokens, 0)
-
-    def test_supplement_handles_inherited_and_global_keys_and_a_lost_response(self):
+    def test_seed_handles_inherited_and_global_keys_and_a_lost_response(self):
         for fallback in ("openSUSE:Leap", None):
             with self.subTest(fallback=fallback):
                 self.reset_state()
-                self.leap_exists()
-                for file in ("base.lock", "sources.lock", "recipe/" + BOOT_FILES[0]):
-                    (self.root / file).unlink()
-                self.state.policies.clear()
                 self.state.fallback_owner = fallback
                 self.state.fallback_key = "B" * 40
                 self.state.drop_create_response = True
-                output = self.seed(options=SUPPLEMENT, reports=[MISSING_KEY, MISSING_KEY, MISSING_CERT, READY])
+                output = self.seed(reports=[MISSING_KEY, MISSING_KEY, MISSING_CERT, READY])
                 self.assertIn(f"fingerprint={FINGERPRINT} certificate_sha256={DIGEST}", output)
-                self.assertEqual(self.state.writes, [("POST", LEAP)])
+                self.assertEqual(self.state.leap_create_attempts, 1)
                 self.assertEqual(self.state.keyinfo_reads, 2)
-                self.assertEqual(self.state.downloads, [])
-                self.assertEqual(self.state.gate_probes, [])
+                self.assertEqual(len(self.probe_objects()), 4)
+                self.assertEqual(self.state.committed, self.state.expected_sources)
 
-    def test_supplement_stops_on_conflicting_lineage_ownership_or_permissions(self):
+    def test_seed_stops_on_conflicting_lineage_ownership_or_permissions(self):
         for owner, status, second_report, error in (
             (LEAP_NAME, None, None, "_keyinfo ownership disagrees"),
             ("unrelated", None, None, "_keyinfo ownership disagrees"),
@@ -1144,32 +1281,32 @@ curl() {
         ):
             with self.subTest(owner=owner, status=status, second_report=second_report):
                 self.reset_state()
-                self.leap_exists()
                 self.state.fallback_owner = owner
                 if owner:
                     self.state.fallback_key = FINGERPRINT
                 if status:
                     self.state.fail["GET", LEAP + "/_keyinfo"] = status
-                self.seed(error, options=SUPPLEMENT,
-                          reports=[MISSING_KEY] + ([second_report] if second_report else []))
-                self.assertEqual(self.state.writes, [])
+                self.seed(error, reports=[MISSING_KEY] + ([second_report] if second_report else []))
+                self.assertEqual(self.state.writes, INITIAL_WRITES[:-2])
+                self.assertEqual(self.state.leap_create_attempts, 0)
+                self.assertEqual(self.state.committed, {})
 
-    def test_supplement_does_not_retry_unconfirmed_create(self):
-        self.leap_exists()
+    def test_seed_does_not_retry_unconfirmed_create(self):
         self.state.fail["POST", LEAP] = 503
-        self.seed("not retrying", options=SUPPLEMENT, reports=[MISSING_KEY] * 3)
+        self.seed("not retrying", reports=[MISSING_KEY] * 3)
         self.assertEqual(len(self.probe_objects()), 3)
-        self.assertEqual(self.state.writes, [])
+        self.assertEqual(self.state.leap_create_attempts, 1)
+        self.assertEqual(self.state.writes, INITIAL_WRITES[:-2])
         self.assertNotIn(LEAP, self.state.keys)
+        self.assertEqual(self.state.committed, {})
 
-    def test_supplement_rechecks_api_after_create(self):
-        self.leap_exists()
+    def test_seed_rechecks_api_fingerprint_after_create(self):
         self.state.leap_fingerprint = "B" * 40
-        self.seed("fingerprint disagrees after createkey", options=SUPPLEMENT,
-                  reports=[MISSING_KEY, MISSING_KEY, READY])
-        self.assertEqual(self.state.writes, [("POST", LEAP)])
+        self.seed("fingerprint disagrees after createkey")
+        self.assertEqual(self.state.writes, INITIAL_WRITES[:-1])
+        self.assertEqual(self.state.committed, {})
 
-    def test_supplement_does_not_rotate_existing_key_while_waiting_for_certificate(self):
+    def test_seed_does_not_rotate_existing_key_while_waiting_for_certificate(self):
         for reports, expected in (
             ([MISSING_CERT, READY], None),
             ([MISSING_CERT] * 7, "certificate backfill did not complete"),
@@ -1177,10 +1314,15 @@ curl() {
         ):
             with self.subTest(expected=expected):
                 self.reset_state()
-                self.leap_exists()
                 self.state.keys[LEAP] = b"existing Leap key"
-                self.seed(expected, options=SUPPLEMENT, reports=reports)
-                self.assertEqual(self.state.writes, [])
+                self.seed(expected, reports=reports)
+                if expected is None:
+                    self.assertEqual(self.state.committed, self.state.expected_sources)
+                else:
+                    self.assertEqual(self.state.writes, INITIAL_WRITES[:-2])
+                    self.assertEqual(self.state.committed, {})
+                self.assertEqual(len(self.probe_objects()), len(reports))
+                self.assertEqual(self.state.leap_create_attempts, 0)
                 self.assertEqual(self.state.keyinfo_reads, 0)
                 self.assertEqual(self.state.keys[LEAP], b"existing Leap key")
 
@@ -1272,7 +1414,7 @@ curl() {
                 self.state.fail["GET", HOME + "/_pubkey"] = status
                 self.seed(f"HTTP {status}")
                 self.assertEqual(self.state.writes, INITIAL_WRITES[:-1])
-                self.assertEqual(self.state.keys, {})
+                self.assertEqual(set(self.state.keys), {LEAP})
                 self.assertEqual(self.state.committed, {})
                 self.assertEqual(self.state.downloads, RPM_ROUTES)
 
@@ -1281,7 +1423,7 @@ curl() {
                     self.state.downloads.clear()
                     self.seed()
                     self.assertEqual(self.state.writes[0], ("POST", HOME))
-                    self.assertEqual(set(self.state.keys), {HOME})
+                    self.assertEqual(set(self.state.keys), {HOME, LEAP})
                     self.assertTrue(all(route.startswith("/cdn/src/") for route in self.state.downloads))
                     self.assertEqual(self.state.committed, self.state.expected_sources)
 
