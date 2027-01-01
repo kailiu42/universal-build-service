@@ -361,8 +361,13 @@ mod tests {
     fn rejects_incompatible_modes_before_fetching() -> Result<()> {
         let mut info = job();
         for (file, config) in [
-            ("sample.spec", "Type: spec\nBuildFlags: vmfstype:ext4"),
             ("sample.spec", "Type: spec\nBuildEngine: debbuild"),
+            (
+                "sample.spec",
+                "Type: spec\nBuildFlags: buildengine.spec:external",
+            ),
+            ("sample.spec", "Type: dsc"),
+            ("sample.spec", "Type: spec\nFromScratch:"),
             ("sample.dsc", "Type: dsc\nBuildEngine: debootstrap"),
             (
                 "PKGBUILD",

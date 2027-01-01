@@ -1,6 +1,7 @@
 //! Adapt verified worker inputs to the native builder's private wire format.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, hash_map::Entry},
     fs::{self, File, Permissions},
     io::{self, BufRead as _, BufReader, Read as _, Seek as _, Write as _},
@@ -639,29 +640,8 @@ fn options(
     arch: &str,
     format: v1::RecipeFormat,
 ) -> Result<v1::BuildOptions> {
+    // The dispatcher already resolved scheduler policy into buildinfo.
     let active = |name| config.buildflag(name).filter(|flag| flag.is_truthy());
-    let engine_flag: &[u8] = match format {
-        v1::RecipeFormat::Rpm => b"buildengine.spec",
-        v1::RecipeFormat::Debian => b"buildengine.dsc",
-        v1::RecipeFormat::Arch => b"buildengine.arch",
-        v1::RecipeFormat::Alpine => b"buildengine.apk",
-        _ => bail!("unsupported native recipe format"),
-    };
-    if let Some(warning) = config.warnings.first() {
-        bail!("unsupported native project configuration: {warning}");
-    }
-    for flag in &config.buildflags {
-        let name = flag
-            .as_slice()
-            .split(|&byte| byte == b':')
-            .next()
-            .unwrap_or_default();
-        ensure!(
-            matches!(name, b"maxjobs" | b"nodisturl" | b"setvcs") || name == engine_flag,
-            "unsupported native project build flag: {}",
-            String::from_utf8_lossy(name)
-        );
-    }
     ensure!(
         info.ccache
             .as_deref()
@@ -675,7 +655,6 @@ fn options(
                 .any(|dep| dep.annotation.is_some())
             && config.target.is_none()
             && config.hostarch.is_none()
-            && config.order.is_empty()
             && config
                 .singleexport
                 .as_ref()
@@ -699,7 +678,7 @@ fn options(
                 && config.releaseprg.is_none()
                 && config.releasesuffix.is_none()
                 && (format != v1::RecipeFormat::Arch
-                    || config.buildflag(engine_flag).is_none_or(|flag| {
+                    || config.buildflag(b"buildengine.arch").is_none_or(|flag| {
                         matches!(flag.as_bytes(), b"" | b"0" | b"UNDEFINED" | b"build")
                     })),
             "unsupported native non-RPM build options or engine; use the default build engine"
@@ -745,13 +724,21 @@ fn macros(config: &BuildConfig, arch: &str) -> Result<Vec<v1::MacroDefinition>> 
     static DEFAULT_COUNT: LazyLock<usize> = LazyLock::new(|| BuildConfig::default().macros.len());
     let mut definitions: Vec<v1::MacroDefinition> = Vec::new();
     let mut by_name: HashMap<&str, usize> = HashMap::new();
-    if let Some(value) = config.optflags.get(arch.as_bytes()) {
-        record_macro(
-            &mut definitions,
-            &mut by_name,
-            "optflags",
-            std::str::from_utf8(value.as_slice())?,
-        )?;
+    if let Some(flags) = config.optflags.get(arch.as_bytes()) {
+        let flags = std::str::from_utf8(flags.as_slice())?;
+        let common = config
+            .optflags
+            .get(b"*".as_slice())
+            .map(|value| std::str::from_utf8(value.as_slice()))
+            .transpose()?
+            .unwrap_or_default();
+        // OBS appends the common flags even to an empty architecture entry.
+        let value = match (flags.is_empty(), common.is_empty()) {
+            (true, _) => Cow::Borrowed(common),
+            (_, true) => Cow::Borrowed(flags),
+            _ => Cow::Owned(format!("{flags} {common}")),
+        };
+        record_macro(&mut definitions, &mut by_name, "optflags", value)?;
     }
     for line in &config.macros[*DEFAULT_COUNT..] {
         let line = std::str::from_utf8(line.as_slice())?;
@@ -763,17 +750,32 @@ fn macros(config: &BuildConfig, arch: &str) -> Result<Vec<v1::MacroDefinition>> 
             .strip_prefix("%define ")
             .and_then(|definition| definition.trim_start().split_once(char::is_whitespace))
             .context("unsupported native RPM project macro directive")?;
-        record_macro(&mut definitions, &mut by_name, name, value.trim_start())?;
+        let parameters = name.split_once('(').filter(|(_, args)| {
+            args.strip_suffix(')')
+                .is_some_and(|args| !args.contains(')'))
+        });
+        let name = parameters.map_or(name, |(name, _)| name);
+        check_macro_name(name)?;
+        // The parser has already joined continuations into a single definition.
+        // The builder accepts only ordinary macro names and single-line values.
+        if parameters.is_some() || line.contains('\n') {
+            ensure!(
+                !line.contains(['\r', '\0']),
+                "unsupported native RPM project macro value"
+            );
+            continue;
+        }
+        record_macro(
+            &mut definitions,
+            &mut by_name,
+            name,
+            Cow::Borrowed(value.trim_start()),
+        )?;
     }
     Ok(definitions)
 }
 
-fn record_macro<'a>(
-    definitions: &mut Vec<v1::MacroDefinition>,
-    by_name: &mut HashMap<&'a str, usize>,
-    name: &'a str,
-    value: &str,
-) -> Result<()> {
+fn check_macro_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name
@@ -796,17 +798,29 @@ fn record_macro<'a>(
             ),
         "unsupported native RPM project macro name: {name}"
     );
+    Ok(())
+}
+
+fn record_macro<'a>(
+    definitions: &mut Vec<v1::MacroDefinition>,
+    by_name: &mut HashMap<&'a str, usize>,
+    name: &'a str,
+    value: Cow<'_, str>,
+) -> Result<()> {
     ensure!(
         !value.is_empty() && !value.contains(['\n', '\r', '\0']),
         "unsupported native RPM project macro value"
     );
     if let Some(&index) = by_name.get(name) {
-        value.clone_into(&mut definitions[index].value);
+        match value {
+            Cow::Borrowed(value) => value.clone_into(&mut definitions[index].value),
+            Cow::Owned(value) => definitions[index].value = value,
+        }
     } else {
         by_name.insert(name, definitions.len());
         definitions.push(v1::MacroDefinition {
             name: name.to_owned(),
-            value: value.to_owned(),
+            value: value.into_owned(),
         });
     }
     Ok(())
