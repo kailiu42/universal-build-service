@@ -321,8 +321,6 @@ async fn inspect_recipe(path: &Path) -> Result<RecipeFeatures, InputError> {
     if bytes.len() as u64 > MAX_RECIPE_BYTES {
         return Err(too_large());
     }
-    std::str::from_utf8(&bytes)
-        .map_err(|_| InputError::Recipe(RecipeError("native recipe is not UTF-8")))?;
     RecipeFeatures::inspect(&bytes).map_err(InputError::Recipe)
 }
 
@@ -941,6 +939,20 @@ mod tests {
                 "build recipe is missing from the source manifest"
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn inspects_recipe_features_with_a_latin1_changelog() {
+        let directory = tempfile::tempdir().expect("source staging directory");
+        let recipe = directory.path().join("demo.spec");
+        fs::write(
+            &recipe,
+            b"Name: demo\n# needssslcertforbuild\n%changelog\n\
+              * Wed Jan 01 2025 Andr\xe9 Example <andre@example.com>\n- Initial release\n",
+        )
+        .expect("recipe bytes");
+        let features = inspect_recipe(&recipe).await.expect("inspect recipe bytes");
+        assert!(features.needs_project_certificate);
     }
 
     #[tokio::test]

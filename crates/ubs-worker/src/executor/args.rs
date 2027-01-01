@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result, bail, ensure};
 use ubs_builder::core::recipe_format;
 use ubs_buildrecipe::{
-    prjconf::{self, BuildConfig, FlagValue, RepositoryFormat},
+    prjconf::{self, BuildConfig, FlagValue},
     recipe::RecipeType,
 };
 use ubs_model::{
@@ -78,26 +78,6 @@ fn validate_kvm_for_arch<'a>(
         native::supports_format(arch, plan.format()),
         "native KVM does not support this recipe format on {arch}"
     );
-    if plan.dependencies != RecipeType::Spec {
-        let config = if plan.config.recipe_type == "deb" {
-            Cow::Owned(prjconf::read_ubs_config(
-                arch.as_bytes(),
-                info.config.as_deref().unwrap_or_default().as_bytes(),
-            ))
-        } else {
-            Cow::Borrowed(&plan.config)
-        };
-        let format = prjconf::effective_format(&config).map_err(anyhow::Error::msg)?;
-        ensure!(
-            matches!(
-                (plan.dependencies, format),
-                (RecipeType::Dsc, RepositoryFormat::Debian)
-                    | (RecipeType::Arch, RepositoryFormat::Arch)
-                    | (RecipeType::Apk, RepositoryFormat::Apk)
-            ),
-            "project repository format conflicts with native KVM recipe"
-        );
-    }
     native_inputs::validate(&plan, arch, true)?;
     Ok(plan)
 }
@@ -163,7 +143,6 @@ impl<'a> BuildPlan<'a> {
             .context("missing build configuration")?;
         let config = prjconf::read_config(arch.as_str().as_bytes(), text.as_bytes());
         check_format(kind, &config)?;
-        ensure!(config.modules.is_none(), "modularity is not supported");
         let name = if mode.is_followup() {
             ensure!(
                 kind == RecipeType::Spec,
@@ -226,19 +205,8 @@ fn check_format(kind: RecipeType, config: &BuildConfig) -> Result<()> {
             config.binarytype == "apk",
             "project Binarytype conflicts with APKBUILD"
         );
-        ensure!(
-            matches!(config.repotype.as_slice(), [repo] if repo.as_slice() == b"apk"),
-            "APKBUILD requires explicit Repotype: apk without other repository types"
-        );
         return Ok(());
     }
-    ensure!(
-        !config.repotype.iter().any(|repo| {
-            let name = repo.as_slice();
-            name == b"apk" || name.starts_with(b"apk:")
-        }),
-        "project Repotype conflicts with build recipe"
-    );
     let (recipe_type, binary_type) = match kind {
         RecipeType::Spec => (
             matches!(config.recipe_type.as_slice(), b"spec" | b"UNDEFINED"),
@@ -317,7 +285,7 @@ mod tests {
             ),
             (
                 "_service:scm:APKBUILD",
-                "Type: apk\nBinarytype: apk\nRepotype: apk",
+                "Type: apk\nBinarytype: apk",
                 RecipeType::Apk,
                 "tool.rpm",
             ),
@@ -367,17 +335,16 @@ mod tests {
                 "Type: spec\nBuildFlags: buildengine.spec:external",
             ),
             ("sample.spec", "Type: dsc"),
+            ("sample.spec", "Type: spec\nBinarytype: deb"),
             ("sample.spec", "Type: spec\nFromScratch:"),
             ("sample.dsc", "Type: dsc\nBuildEngine: debootstrap"),
             (
                 "PKGBUILD",
                 "Type: arch\nBuildFlags: buildengine.arch:foreign",
             ),
-            ("APKBUILD", "Type: apk\nBinarytype: apk"),
-            (
-                "APKBUILD",
-                "Type: apk\nBinarytype: apk\nRepotype: apk\nBuildEngine: 0",
-            ),
+            ("APKBUILD", "Type: arch\nBinarytype: apk"),
+            ("APKBUILD", "Type: apk\nBinarytype: rpm"),
+            ("APKBUILD", "Type: apk\nBinarytype: apk\nBuildEngine: 0"),
             ("Dockerfile.spec", "Type: spec"),
             ("debian/control", "Type: dsc"),
         ] {
@@ -397,19 +364,6 @@ mod tests {
         let error = validate_pod_for_arch(ARCH, &info).expect_err("legacy-only Debian recipe");
         assert!(error.to_string().contains("use a .dsc"));
         Ok(())
-    }
-
-    #[test]
-    fn rejects_mismatched_kvm_repository_types() {
-        let mut info = job();
-        for (file, config) in [
-            ("sample.dsc", "Type: deb\nRepotype: rpm-md"),
-            ("PKGBUILD", "Type: arch\nRepotype: debian"),
-        ] {
-            info.file = Some(file.into());
-            info.config = Some(config.into());
-            assert!(validate_kvm_for_arch(ARCH, &info, false).is_err(), "{file}");
-        }
     }
 
     #[test]
