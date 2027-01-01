@@ -954,13 +954,18 @@ mod tests {
         let app = Router::new()
             .route(
                 "/person/alice/token",
-                get(|| async { ([(CONTENT_TYPE, "text/xml")], format!("<directory {SECRET}")) }),
+                get(|| async {
+                    (
+                        [(CONTENT_TYPE, "application/xml")],
+                        format!("<directory {SECRET}"),
+                    )
+                }),
             )
             .route(
                 "/person/alice/token/17",
                 delete(move || async move {
                     observe_delete.fetch_add(1, Ordering::SeqCst);
-                    ([(CONTENT_TYPE, "text/xml")], "<status code=\"ok\"/>")
+                    ([(CONTENT_TYPE, "application/xml")], "<status code=\"ok\"/>")
                 }),
             );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -985,7 +990,7 @@ mod tests {
         )?;
         let url = target.request_url(&step.request.path)?;
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/xml"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
         let created = Wire::new(
             200,
             &headers,
@@ -999,6 +1004,10 @@ mod tests {
         let result = target.cleanup_tokens(&step, &mut session, url).await;
         server.abort();
         let error = result.err().context("malformed token list was accepted")?;
+        assert!(matches!(
+            error.to_string().as_str(),
+            "invalid token response XML" | "token response does not match tokenlist.rng"
+        ));
         assert!(!format!("{error:#}").contains(SECRET));
         assert_eq!(deletions.load(Ordering::SeqCst), 1);
         assert!(session.created_id().is_none());
