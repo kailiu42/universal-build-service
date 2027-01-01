@@ -319,16 +319,20 @@ fn check_root_capacity(path: &Path, required: u64, service: bool) -> Result<()> 
     let stats = statvfs(path)?;
     if service {
         // The service uses a private directory on a shared filesystem.
-        ensure!(
-            stats.f_bavail.saturating_mul(stats.f_frsize) >= required,
-            "not enough space for the buildroot budget"
-        );
-    } else {
-        ensure!(
-            stats.f_blocks.checked_mul(stats.f_frsize) == Some(required),
-            "buildroot capacity does not match build budget"
-        );
+        return check_service_capacity(stats.f_bavail, stats.f_frsize, required);
     }
+    ensure!(
+        stats.f_blocks.checked_mul(stats.f_frsize) == Some(required),
+        "buildroot capacity does not match build budget"
+    );
+    Ok(())
+}
+
+fn check_service_capacity(available_blocks: u64, block_size: u64, required: u64) -> Result<()> {
+    ensure!(
+        available_blocks.saturating_mul(block_size) >= required,
+        "not enough space for the buildroot budget"
+    );
     Ok(())
 }
 
@@ -551,9 +555,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         check_root_capacity(dir.path(), 1, true)?;
         assert!(check_root_capacity(dir.path(), 1, false).is_err());
-        let stats = statvfs(dir.path())?;
-        let free = stats.f_bavail.saturating_mul(stats.f_frsize);
-        assert!(check_root_capacity(dir.path(), free + 1, true).is_err());
+
+        check_service_capacity(2, 4096, 8192)?;
+        assert_eq!(
+            check_service_capacity(2, 4096, 8193)
+                .unwrap_err()
+                .to_string(),
+            "not enough space for the buildroot budget"
+        );
         Ok(())
     }
 
