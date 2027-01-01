@@ -4,7 +4,7 @@ use utoipa::{
     OpenApi as _,
     openapi::{
         Content, OpenApi, Ref, RefOr, Required, ResponseBuilder,
-        security::{ApiKey, ApiKeyValue, SecurityScheme},
+        security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme},
     },
 };
 
@@ -49,6 +49,17 @@ pub fn ui_openapi() -> OpenApi {
     components.add_security_scheme(
         "sessionCookie",
         SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(cookie::SESSION))),
+    );
+    components.add_security_scheme(
+        "oidcBearer",
+        SecurityScheme::Http(
+            HttpBuilder::new()
+                .scheme(HttpAuthScheme::Bearer)
+                .description(Some(
+                    "OIDC access token for site administrators only, on project resource policy operations.",
+                ))
+                .build(),
+        ),
     );
     components.responses.insert(
         "Problem".into(),

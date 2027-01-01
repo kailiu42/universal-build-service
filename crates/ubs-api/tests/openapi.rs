@@ -358,6 +358,15 @@ fn package_diffs_document_only_committed_revision_selectors() {
 fn management_operations_document_browser_guards_and_conflicts() {
     let api = contract();
     let paths = &api["paths"];
+    let project_policy = "projects/{project}/resource-policy";
+    let bearer = &api["components"]["securitySchemes"]["oidcBearer"];
+    assert_eq!(bearer["type"], "http");
+    assert_eq!(bearer["scheme"], "bearer");
+    assert!(bearer.get("bearerFormat").is_none());
+    let description = bearer["description"].as_str().expect("Bearer description");
+    assert!(description.contains("administrators only"));
+    assert!(description.contains("project resource policy"));
+
     let operation = |path: &str, method: &str| {
         let op = &paths[format!("/ui-api/v1/{path}")][method];
         assert_eq!(
@@ -368,24 +377,32 @@ fn management_operations_document_browser_guards_and_conflicts() {
     };
     let write = |path: &str, method: &str| {
         let op = operation(path, method);
-        assert_eq!(
-            op["security"],
-            json!([{"sessionCookie":[]}]),
-            "{method} {path}"
-        );
-        let required = |name: &str| {
+        let accepts_bearer = path == project_policy;
+        let security = if accepts_bearer {
+            json!([{"sessionCookie": []}, {"oidcBearer": []}])
+        } else {
+            json!([{"sessionCookie": []}])
+        };
+        assert_eq!(op["security"], security, "{method} {path}");
+        let header = |name: &str| {
             op["parameters"]
                 .as_array()
                 .expect("parameters")
                 .iter()
-                .any(|p| p["name"] == name && p["in"] == "header" && p["required"] == true)
+                .find(|p| p["name"] == name && p["in"] == "header")
+                .unwrap_or_else(|| panic!("{method} {path} missing {name} header"))
         };
-        assert!(required("X-CSRF-Token"), "{method} {path}");
+        let csrf = header("X-CSRF-Token");
+        assert_eq!(csrf["required"], !accepts_bearer, "{method} {path}");
+        if accepts_bearer {
+            let description = csrf["description"].as_str().expect("CSRF description");
+            assert!(description.contains("only") && description.contains("session"));
+        }
         if path.ends_with("/roles")
             || path.ends_with("/flags")
             || path.ends_with("/resource-policy")
         {
-            assert!(required("If-Match"), "{path}");
+            assert_eq!(header("If-Match")["required"], true, "{path}");
             for status in ["412", "428"] {
                 assert!(
                     op["responses"][status]["content"]["application/problem+json"].is_object(),
@@ -409,7 +426,15 @@ fn management_operations_document_browser_guards_and_conflicts() {
         write(base, "delete");
         for field in ["roles", "flags", "resource-policy"] {
             let path = format!("{base}/{field}");
-            operation(&path, "get");
+            let get = operation(&path, "get");
+            if field == "resource-policy" {
+                let security = if path == project_policy {
+                    json!([{}, {"sessionCookie": []}, {"oidcBearer": []}])
+                } else {
+                    json!([{}, {"sessionCookie": []}])
+                };
+                assert_eq!(get["security"], security, "GET {path}");
+            }
             write(&path, "put");
         }
     }

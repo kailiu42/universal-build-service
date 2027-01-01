@@ -88,6 +88,16 @@ fn put(path: &str, browser: Option<&Browser>, etag: &str, payload: &Value) -> Re
     request(Method::PUT, path, browser, Some(etag), Some(payload))
 }
 
+fn with_authorization(mut request: Request<Body>, values: &[&str]) -> Request<Body> {
+    for &value in values {
+        request.headers_mut().append(
+            header::AUTHORIZATION,
+            value.parse().expect("Authorization header"),
+        );
+    }
+    request
+}
+
 async fn replace(
     api: &SourceApi,
     path: &str,
@@ -203,6 +213,141 @@ async fn register_workers(api: &SourceApi, registrations: &[(&str, &str)]) {
             .expect("register fixture worker");
     }
     tx.commit().await.expect("commit test workers");
+}
+
+#[tokio::test]
+async fn project_policy_bearer_admin_replaces_and_reads_the_audited_snapshot() {
+    let (api, _, _, reader) = fixture().await;
+    register_pools(&api).await;
+    let authorization = format!("Bearer {ADMIN}");
+    let bearer = |request| with_authorization(request, &[&authorization]);
+    let initial = api.call(Method::GET, PROJECT, Some(ADMIN), "").await;
+    let initial_view = success(&initial);
+    assert_eq!(initial_view["policy"], Value::Null);
+    assert_eq!(initial_view["permissions"]["edit"], true);
+    assert_eq!(initial_view["permissions"]["admin_fields"], true);
+
+    let change = json!({"worker_pool": POOL, "max_jobs": 8});
+    let saved = api
+        .send(bearer(put(PROJECT, None, etag(&initial), &change)))
+        .await;
+    let saved_view = success(&saved);
+    audit_time(&saved_view, "admin");
+    assert_eq!(saved_view["policy"]["worker_pool"], POOL);
+    assert_eq!(saved_view["policy"]["max_jobs"], 8);
+    assert_ne!(etag(&saved), etag(&initial));
+    let persisted = api.call(Method::GET, PROJECT, Some(ADMIN), "").await;
+    assert_eq!(success(&persisted), saved_view);
+    assert_eq!(etag(&persisted), etag(&saved));
+
+    let mixed_read = request(Method::GET, PROJECT, Some(&reader), None, None);
+    let mixed_read = api.send(bearer(mixed_read)).await;
+    assert_eq!(success(&mixed_read), saved_view);
+    assert_eq!(etag(&mixed_read), etag(&saved));
+
+    let replacement = json!({"worker_pool": AUX_POOL, "max_jobs": 4});
+    let mut mixed_write = put(PROJECT, Some(&reader), etag(&mixed_read), &replacement);
+    mixed_write.headers_mut().remove("x-csrf-token");
+    let saved = api.send(bearer(mixed_write)).await;
+    let saved_view = success(&saved);
+    audit_time(&saved_view, "admin");
+    assert_eq!(saved_view["policy"]["worker_pool"], AUX_POOL);
+    assert_eq!(saved_view["policy"]["max_jobs"], 4);
+    assert_ne!(etag(&saved), etag(&mixed_read));
+
+    let unknown_pool = json!({"worker_pool": "unknown-pool"});
+    for (tag, payload, status) in [
+        (None, &change, StatusCode::PRECONDITION_REQUIRED),
+        (
+            Some(etag(&initial)),
+            &change,
+            StatusCode::PRECONDITION_FAILED,
+        ),
+        (Some(etag(&saved)), &unknown_pool, StatusCode::BAD_REQUEST),
+    ] {
+        let write = request(Method::PUT, PROJECT, None, tag, Some(payload));
+        let rejected = api.send(bearer(write)).await;
+        problem(&rejected, status);
+        let persisted = api.call(Method::GET, PROJECT, Some(ADMIN), "").await;
+        assert_eq!(success(&persisted), saved_view);
+        assert_eq!(etag(&persisted), etag(&saved));
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn project_policy_bearer_rejection_never_falls_back_to_browser_credentials() {
+    let (api, admin, maintainer, _) = fixture().await;
+    let admin_bearer = format!("Bearer {ADMIN}");
+    let non_admin_bearer = format!("Bearer {ALICE}");
+    let project = get(&api, PROJECT, Some(&admin)).await;
+    let project_view = success(&project);
+    let payload = json!({"cap_cpu": 3000});
+    for (authorization, status) in [
+        (&["Basic dWJz"][..], StatusCode::UNAUTHORIZED),
+        (&["Bearer malformed token"][..], StatusCode::UNAUTHORIZED),
+        // Syntactically valid Bearer credentials, but the JWT has no algorithm.
+        (&["Bearer e30.e30.eA"][..], StatusCode::UNAUTHORIZED),
+        (
+            &[admin_bearer.as_str(), admin_bearer.as_str()][..],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (&[non_admin_bearer.as_str()][..], StatusCode::FORBIDDEN),
+    ] {
+        for request in [
+            request(Method::GET, PROJECT, Some(&admin), None, None),
+            put(PROJECT, Some(&admin), etag(&project), &payload),
+        ] {
+            let rejected = api.send(with_authorization(request, authorization)).await;
+            problem(&rejected, status);
+        }
+    }
+    for path in [PROJECT, PACKAGE] {
+        let anonymous = get(&api, path, None).await;
+        let anonymous_view = success(&anonymous);
+        assert_eq!(anonymous_view["permissions"]["edit"], false, "{path}");
+        assert_eq!(
+            anonymous_view["permissions"]["admin_fields"], false,
+            "{path}",
+        );
+        problem(
+            &api.send(put(path, None, etag(&anonymous), &payload)).await,
+            StatusCode::UNAUTHORIZED,
+        );
+        let mut without_csrf = put(path, Some(&admin), etag(&anonymous), &payload);
+        without_csrf.headers_mut().remove("x-csrf-token");
+        assert_eq!(
+            problem(&api.send(without_csrf).await, StatusCode::FORBIDDEN)["code"],
+            "csrf_failed",
+            "{path}",
+        );
+    }
+    let persisted = get(&api, PROJECT, Some(&admin)).await;
+    assert_eq!(success(&persisted), project_view);
+    assert_eq!(etag(&persisted), etag(&project));
+
+    let package = get(&api, PACKAGE, None).await;
+    let bearer_only = api.call(Method::GET, PACKAGE, Some(ADMIN), "").await;
+    let package_view = success(&package);
+    assert_eq!(success(&bearer_only), package_view);
+    assert_eq!(etag(&bearer_only), etag(&package));
+    let bearer = |request| with_authorization(request, &[&admin_bearer]);
+    problem(
+        &api.send(bearer(put(PACKAGE, None, etag(&package), &payload)))
+            .await,
+        StatusCode::UNAUTHORIZED,
+    );
+    let maintainer_package = get(&api, PACKAGE, Some(&maintainer)).await;
+    let mixed_read = request(Method::GET, PACKAGE, Some(&maintainer), None, None);
+    let mixed_read = api.send(bearer(mixed_read)).await;
+    assert_eq!(success(&mixed_read), success(&maintainer_package));
+    assert_eq!(etag(&mixed_read), etag(&package));
+    let mixed_write = put(PACKAGE, Some(&maintainer), etag(&package), &payload);
+    problem(&api.send(bearer(mixed_write)).await, StatusCode::FORBIDDEN);
+    let persisted = get(&api, PACKAGE, None).await;
+    assert_eq!(success(&persisted), package_view);
+    assert_eq!(etag(&persisted), etag(&package));
+    api.close().await;
 }
 
 #[tokio::test]

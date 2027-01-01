@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 
 use axum::{
     Extension, Json,
-    extract::{OriginalUri, Request, State},
-    http::{HeaderMap, Method, StatusCode},
+    extract::{MatchedPath, OriginalUri, Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -17,6 +17,7 @@ use super::{
     SEARCH_PATH, SESSION_PATH, cookie, csrf, seal,
     session::{self, Account, LiveSession},
     sse,
+    v1::resource_policy::PROJECT_POLICY,
 };
 use crate::{
     app::AppState,
@@ -35,6 +36,18 @@ pub(crate) async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
+    let ip = request.extensions().get::<ClientIp>().and_then(|ip| ip.0);
+    if matches!(*request.method(), Method::GET | Method::PUT)
+        && request.headers().contains_key(header::AUTHORIZATION)
+        && request
+            .extensions()
+            .get::<MatchedPath>()
+            .is_some_and(|path| path.as_str() == PROJECT_POLICY)
+    {
+        // Explicit credentials on this route must not fall back to a browser session.
+        return authenticate_project_bearer(&state, request, next, ip).await;
+    }
+
     let path = request
         .extensions()
         .get::<OriginalUri>()
@@ -65,7 +78,6 @@ pub(crate) async fn authenticate(
             _ if project_read => AuthPolicy::AnonymousIfAllowed,
             _ => AuthPolicy::Authenticated,
         });
-    let ip = request.extensions().get::<ClientIp>().and_then(|ip| ip.0);
     let bff = state.ui.as_ref();
     if !safe && bff.is_some_and(|bff| !csrf::same_origin(request.headers(), &bff.ui_base)) {
         return csrf_error().into_problem();
@@ -141,6 +153,47 @@ pub(crate) async fn authenticate(
     if clear && !logout {
         cookie::clear(response.headers_mut(), cookie::SESSION);
     }
+    response
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ProjectPolicyBearer;
+
+async fn authenticate_project_bearer(
+    state: &AppState,
+    mut request: Request,
+    next: Next,
+    ip: Option<IpAddr>,
+) -> Response {
+    let principal = state
+        .bearer
+        .authenticate(AuthPolicy::Authenticated, request.headers(), &state.authz)
+        .await;
+    if let Err(error) = state.limits.check(principal.as_ref().ok(), ip) {
+        return error.into_problem();
+    }
+    let principal = match principal {
+        Ok(principal) => principal,
+        Err(error) => return error.into_problem(),
+    };
+    let Principal::User { login, .. } = &principal else {
+        return ApiError::authentication_required().into_problem();
+    };
+    let label = LoginLabel(login.clone());
+    let admin = state
+        .authz
+        .subject_uncached(&principal)
+        .await
+        .and_then(|subject| subject.require_admin().map_err(ApiError::from));
+    let mut response = match admin {
+        Ok(()) => {
+            request.extensions_mut().insert(principal);
+            request.extensions_mut().insert(ProjectPolicyBearer);
+            next.run(request).await
+        }
+        Err(error) => error.into_problem(),
+    };
+    response.extensions_mut().insert(label);
     response
 }
 
