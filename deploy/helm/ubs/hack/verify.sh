@@ -781,3 +781,6 @@ done
 if [[ -z ${UBS_ADMIN_BIN:-} ]]; then
   printf '\nSkipped validation of rendered runtime configuration; set UBS_ADMIN_BIN to the ubs-admin binary.\n'
 fi
+if [[ -z ${UBS_WORKER_BIN:-} ]]; then
+  printf '\nSkipped worker CLI validation of the rendered Pod worker config; set UBS_WORKER_BIN to the ubs-worker binary.\n'
+fi

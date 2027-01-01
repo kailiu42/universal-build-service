@@ -1,6 +1,10 @@
 """Check that the controller's credentials and the build boundary stay separate."""
 
+import os
+from pathlib import Path
+import subprocess
 import sys
+import tempfile
 
 import yaml
 
@@ -12,6 +16,21 @@ def load(path):
             for doc in yaml.safe_load_all(rendered)
             if doc
         }
+
+
+def validate_worker_config(worker, config):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        # Replace only host-local paths; preserve the rendered configuration contract.
+        secret = root / "client-secret"
+        secret.write_text("ci-placeholder\n", encoding="utf-8")
+        secret.chmod(0o600)
+        config["oidc"]["client_secret_file"] = str(secret)
+        config["build"]["root_dir"] = str(root / "build")
+        config["cache"]["dir"] = str(root / "cache")
+        path = root / "pod-worker.yaml"
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        subprocess.run([worker, "config", "validate", "--config", path], check=True)
 
 
 def check(rendered, sandbox, runtime_class=None):
@@ -37,7 +56,7 @@ def check(rendered, sandbox, runtime_class=None):
     assert package["images"] == dict.fromkeys(expected_formats, container["image"])
     assert "kubernetes" not in config and "vm_type" not in config["build"]
     assert config["provider"]["kind"] == "kubernetes" and config["worker"]["id"] == kube["owner"]
-    assert kube["namespace"] == sandbox and kube["mode"] == ("kata" if kata else "userns")
+    assert kube["namespace"] == sandbox and "mode" not in kube
     assert kube.get("runtime_class") == runtime_class
     assert config["capacity"] == {
         "cpu_millis": 4000, "memory": "1073741824B" if kata else "8GiB", "disk": "64GiB",
@@ -47,7 +66,7 @@ def check(rendered, sandbox, runtime_class=None):
     assert kube["output_budget"] == ("2GiB" if kata else "1GiB")
     assert kube.get("apparmor_profile") == (None if kata else "ubs-pod-build")
     assert kube.keys() == {
-        "namespace", "owner", "mode", "storage_ip", "storage_hostname", "node_selector",
+        "namespace", "owner", "storage_ip", "storage_hostname", "node_selector",
         "disk_overhead", "input_budget", "output_budget", "runtime_class" if kata else "apparmor_profile",
     }
 
@@ -149,6 +168,9 @@ def check(rendered, sandbox, runtime_class=None):
             "policyName": policy_name, "validationActions": ["Deny"],
             "matchResources": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": sandbox}}},
         }
+
+    if worker := os.environ.get("UBS_WORKER_BIN"):
+        validate_worker_config(worker, config)
 
 
 if __name__ == "__main__":
