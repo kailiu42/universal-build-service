@@ -15,6 +15,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{
@@ -24,7 +25,10 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tower::ServiceExt as _;
 use ubs_cachestore::{CacheStore, router};
-use ubs_db::testing::TestDb;
+use ubs_db::{
+    testing::TestDb,
+    yocto::{domains, hashequiv},
+};
 use ubs_filestore::{Volume, VolumeIdentity, VolumeOptions};
 use ubs_proto::{
     capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken},
@@ -33,7 +37,10 @@ use ubs_proto::{
 };
 use ubs_storage_client::{
     ServiceToken,
-    cache::{CACHE_CAPABILITY, CacheClass, CacheCreation, CacheKey, CacheMetadata},
+    cache::{
+        CACHE_CAPABILITY, CacheClass, CacheCommitStatus, CacheCreation, CacheDelta,
+        CacheHashChange, CacheKey, CacheMetadata, CacheQuery, CacheQueryResult,
+    },
     server::auth::{AuthError, CallerAuthenticator, ServiceTokenVerifier, Verification},
     v1::ErrorBody,
     worker::{CacheClient, CacheError, ConflictKind, DataPlaneError},
@@ -185,7 +192,53 @@ impl PublicationFixture {
     }
 
     async fn lease(&self, phase: &str) -> (i64, i64) {
-        self.lease_with_baseline(phase, None).await
+        if phase == "build" {
+            self.build_lease(phase, &[2], false).await
+        } else {
+            self.lease_with_baseline(phase, None).await
+        }
+    }
+
+    async fn build_lease(&self, name: &str, chain: &[i64], feed: bool) -> (i64, i64) {
+        let spec = json!({
+            "version": 1,
+            "plan_id": 1,
+            "mode": "batch",
+            "execution": {
+                "release": "scarthgap",
+                "executor_image": format!("sha256:{}", "a".repeat(64)),
+                "context_digest": "b".repeat(64),
+                "bitbake": {
+                    "project": "BitBake",
+                    "snapshot_id": 1,
+                    "commit": "c".repeat(40),
+                },
+                "layers": [],
+                "machine": "qemux86-64",
+                "distro": "poky",
+                "local_conf": "",
+                "targets": ["fixture"],
+                "revisions": {},
+                "domain_chain": chain,
+                "feed_enabled": feed,
+            },
+        });
+        sqlx::query_as(
+            "INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id,
+                 job_name, srcmd5, versrel, bcnt, epoch, kind, task_spec, state,
+                 attempt, lease_id, lease_expires_at, session_id, worker_id)
+             VALUES ($1, 'x86_64', $3, $2, $3, 'fixture', '', 0, 1, 'yocto_build', $4,
+                     'building', 1, nextval('build_job_lease_seq'),
+                     clock_timestamp() + interval '5 minutes', 'session', 'build-worker')
+             RETURNING id, lease_id",
+        )
+        .bind(self.repository)
+        .bind(self.shard)
+        .bind(name)
+        .bind(spec)
+        .fetch_one(self.pool())
+        .await
+        .expect("create leased build")
     }
 
     async fn lease_with_baseline(
@@ -203,7 +256,7 @@ impl PublicationFixture {
                  SELECT $1, 'x86_64', encode(sha256(convert_to($3, 'UTF8')), 'hex'),
                         jsonb_build_object('domain_id', 2, 'layers', '[]'::jsonb,
                                            'bitbake', jsonb_build_object('project', 'Composition'))
-                 WHERE $3 <> 'build' RETURNING id, inputs
+                 RETURNING id, inputs
              ), job AS (
                  INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id,
                      job_name, srcmd5, versrel, bcnt, epoch, kind, task_spec, state,
@@ -212,12 +265,6 @@ impl PublicationFixture {
                         'yocto_prepare', inputs, 'building', 1, nextval('build_job_lease_seq'),
                         clock_timestamp() + interval '5 minutes', 'session', 'build-worker'
                  FROM context
-                 UNION ALL
-                 SELECT $1, 'x86_64', $3, $2, $3, 'fixture', '', 0, 1,
-                        'yocto_build', '{\"execution\":{\"domain_chain\":[2],\"feed_enabled\":false}}',
-                        'building', 1, nextval('build_job_lease_seq'),
-                        clock_timestamp() + interval '5 minutes', 'session', 'build-worker'
-                 WHERE $3 = 'build'
                  RETURNING id, lease_id
              ), preparation AS (
                  INSERT INTO yocto_preparations
@@ -254,12 +301,13 @@ impl PublicationFixture {
 
 async fn seed(store: &CacheStore, class: CacheClass, path: &str, body: &[u8]) {
     let key = CacheKey::new(2, class, path).expect("seed key");
+    seed_object(store, &key, body).await;
+}
+
+async fn seed_object(store: &CacheStore, key: &CacheKey, body: &[u8]) {
     let mut writer = store.stage().await.expect("stage");
     writer.write_chunk(body).await.expect("write staged object");
-    store
-        .publish(writer, &key, None)
-        .await
-        .expect("seed object");
+    store.publish(writer, key, None).await.expect("seed object");
 }
 
 #[tokio::test]
@@ -387,7 +435,9 @@ async fn request_as(
     if let Some(capability) = capability {
         request = request.header(CACHE_CAPABILITY, format!("Bearer {}", capability.as_str()));
     }
-    if method == Method::PUT {
+    if method == Method::POST {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+    } else if method == Method::PUT {
         request = request
             .header(header::CONTENT_LENGTH, payload.len())
             .header(header::IF_NONE_MATCH, "*")
@@ -817,13 +867,7 @@ async fn tls() -> (Tls, String) {
     )
 }
 
-#[tokio::test]
-async fn worker_client_transfers_objects_over_tls() {
-    let temp = tempfile::tempdir().expect("volume");
-    let fixture = PublicationFixture::start().await;
-    let build_lease = fixture.lease("build").await;
-    let plan_lease = fixture.lease("plan").await;
-    let app = app(store(temp.path(), 0).await, fixture.pool().clone());
+async fn serve_client(app: Router) -> (CacheClient, tokio::task::JoinHandle<()>) {
     let (listener, ca) = tls().await;
     let origin = format!("https://{}", listener.local_addr().expect("address"));
     let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
@@ -835,6 +879,17 @@ async fn worker_client_transfers_objects_over_tls() {
         .create_timeout(LIMIT)
         .build()
         .expect("TLS client");
+    (client, task)
+}
+
+#[tokio::test]
+async fn worker_client_transfers_objects_over_tls() {
+    let temp = tempfile::tempdir().expect("volume");
+    let fixture = PublicationFixture::start().await;
+    let build_lease = fixture.lease("build").await;
+    let plan_lease = fixture.lease("plan").await;
+    let (client, task) =
+        serve_client(app(store(temp.path(), 0).await, fixture.pool().clone())).await;
     let path = temp.path().join("upload");
     let bytes = b"client transfer";
     std::fs::write(&path, bytes).expect("fixture");
@@ -890,6 +945,300 @@ async fn worker_client_transfers_objects_over_tls() {
             ConflictKind::Fenced
         )))
     ));
+    task.abort();
+    fixture.db.close().await;
+}
+
+const HASH_METHOD: &str = "oe.hash";
+
+fn task_query(taskhash: &str) -> CacheQuery {
+    CacheQuery::Task {
+        method: HASH_METHOD.into(),
+        taskhash: taskhash.into(),
+    }
+}
+
+fn hash_delta(taskhash: &str, unihash: &str) -> CacheDelta {
+    CacheDelta {
+        hashes: vec![CacheHashChange::Equivalence {
+            method: HASH_METHOD.into(),
+            taskhash: taskhash.into(),
+            unihash: unihash.into(),
+        }],
+        ..CacheDelta::default()
+    }
+}
+
+#[tokio::test]
+async fn worker_client_distinguishes_forbidden_domains_from_cache_misses() {
+    let temp = tempfile::tempdir().expect("volume");
+    let fixture = PublicationFixture::start().await;
+    let store = store(temp.path(), 0).await;
+    let mut tx = fixture.pool().begin().await.expect("begin lineage setup");
+    let ancestor = domains::create_domain(&mut tx, "ancestor", None)
+        .await
+        .expect("create ancestor domain")
+        .id;
+    domains::set_parent(&mut tx, 2, Some(ancestor))
+        .await
+        .expect("attach ancestor");
+    for (domain, taskhash, unihash) in [
+        (ancestor, "inherited", "ancestor-uni"),
+        (3, "private", "private-uni"),
+    ] {
+        hashequiv::report_equiv(&mut tx, domain, HASH_METHOD, taskhash, unihash)
+            .await
+            .expect("seed hash evidence");
+    }
+    tx.commit().await.expect("publish lineage");
+
+    let bytes = b"existing sstate bytes";
+    let digest = hex::encode(Sha256::digest(bytes))
+        .try_into()
+        .expect("SHA-256");
+    let ancestor_key =
+        CacheKey::new(ancestor, CacheClass::Sstate, "dir/item").expect("ancestor key");
+    let foreign_key = CacheKey::new(3, CacheClass::Sstate, "dir/item").expect("foreign key");
+    let missing_key =
+        CacheKey::new(ancestor, CacheClass::Sstate, "dir/missing").expect("missing key");
+    seed_object(&store, &ancestor_key, bytes).await;
+    seed_object(&store, &foreign_key, bytes).await;
+    let build = fixture
+        .build_lease("domain-reader", &[2, ancestor], false)
+        .await;
+    let grants = [(2, true, true), (ancestor, true, false)];
+    let cap = leased_token(build, &grants);
+    let current_only = leased_token(build, &[(2, true, true)]);
+    let plan = leased_token(fixture.lease("plan").await, &grants);
+    let (client, task) = serve_client(app(store, fixture.pool().clone())).await;
+
+    assert!(matches!(
+        client.query_cache(3, &task_query("private"), &cap).await,
+        Err(CacheError::Transfer(DataPlaneError::Forbidden))
+    ));
+    assert!(matches!(
+        client
+            .query_cache(2, &task_query("inherited"), &current_only)
+            .await,
+        Err(CacheError::Transfer(DataPlaneError::Forbidden))
+    ));
+    assert_eq!(
+        client
+            .query_cache(2, &task_query("private"), &cap)
+            .await
+            .expect("unrelated evidence is a miss"),
+        CacheQueryResult::Task(None)
+    );
+    for reader in [&cap, &plan] {
+        assert_eq!(
+            client
+                .query_cache(2, &task_query("inherited"), reader)
+                .await
+                .expect("read inherited evidence"),
+            CacheQueryResult::Task(Some("ancestor-uni".into()))
+        );
+    }
+
+    let mut output = Vec::new();
+    assert!(matches!(
+        client.read(&foreign_key, &digest, &cap, &mut output).await,
+        Err(CacheError::Transfer(DataPlaneError::Forbidden))
+    ));
+    assert!(matches!(
+        client.read(&missing_key, &digest, &cap, &mut output).await,
+        Err(CacheError::Transfer(DataPlaneError::NotFound))
+    ));
+    assert!(output.is_empty());
+    let meta = client
+        .read(&ancestor_key, &digest, &cap, &mut output)
+        .await
+        .expect("read ancestor bytes");
+    assert_eq!(output, bytes);
+
+    let upload = temp.path().join("new-object");
+    std::fs::write(&upload, bytes).expect("stage upload");
+    assert!(matches!(
+        client.create(&missing_key, &meta, &cap, &upload).await,
+        Err(CacheError::Transfer(DataPlaneError::Forbidden))
+    ));
+    let current_key = CacheKey::new(2, CacheClass::Sstate, "dir/missing").expect("current key");
+    assert_eq!(
+        client
+            .create(&current_key, &meta, &cap, &upload)
+            .await
+            .expect("write object in the current domain"),
+        CacheCreation::Created
+    );
+    let delta = hash_delta("inherited", "local-uni");
+    assert!(matches!(
+        client.commit_cache(ancestor, &delta, &cap).await,
+        Err(CacheError::Transfer(DataPlaneError::Forbidden))
+    ));
+    // Plan can publish its own artifact, but its lease cannot commit build hash state.
+    assert!(matches!(
+        client
+            .commit_cache(2, &hash_delta("plan-write", "rejected-uni"), &plan)
+            .await,
+        Err(CacheError::Transfer(DataPlaneError::Conflict(
+            ConflictKind::Fenced
+        )))
+    ));
+    assert_eq!(
+        client
+            .query_cache(2, &task_query("plan-write"), &plan)
+            .await
+            .expect("denied Plan commit left no evidence"),
+        CacheQueryResult::Task(None)
+    );
+    assert_eq!(
+        client
+            .commit_cache(2, &delta, &cap)
+            .await
+            .expect("commit only in the current domain"),
+        CacheCommitStatus::Accepted
+    );
+    assert_eq!(
+        client
+            .query_cache(2, &task_query("inherited"), &plan)
+            .await
+            .expect("read the current-domain binding"),
+        CacheQueryResult::Task(Some("local-uni".into()))
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT unihash FROM hashequiv_unihashes
+             WHERE domain_id = $1 AND method = $2 AND taskhash = 'inherited'",
+        )
+        .bind(ancestor)
+        .bind(HASH_METHOD)
+        .fetch_one(fixture.pool())
+        .await
+        .expect("read persisted ancestor binding"),
+        "ancestor-uni"
+    );
+    task.abort();
+    fixture.db.close().await;
+}
+
+#[tokio::test]
+async fn worker_client_fences_expired_and_cancelled_build_leases() {
+    let temp = tempfile::tempdir().expect("volume");
+    let fixture = PublicationFixture::start().await;
+    let stale = fixture.build_lease("expires", &[2], false).await;
+    let cancelled = fixture.build_lease("cancelled", &[2], false).await;
+    let (client, task) =
+        serve_client(app(store(temp.path(), 0).await, fixture.pool().clone())).await;
+
+    let query = task_query("not-published");
+    let delta = hash_delta("not-published", "rejected-uni");
+    for (lease, cancel) in [(stale, false), (cancelled, true)] {
+        let cap = leased_token(lease, &[(2, true, true)]);
+        assert_eq!(
+            client
+                .query_cache(2, &query, &cap)
+                .await
+                .expect("lease starts live"),
+            CacheQueryResult::Task(None)
+        );
+        if cancel {
+            sqlx::query(
+                "UPDATE build_jobs SET cancel_mode = 'discard', cancel_requested_at = clock_timestamp()
+                 WHERE id = $1",
+            )
+            .bind(lease.0)
+            .execute(fixture.pool())
+            .await
+            .expect("request cancellation while the lease is live");
+        } else {
+            fixture.expire(lease.0).await;
+        }
+        assert!(
+            matches!(
+                client.query_cache(2, &query, &cap).await,
+                Err(CacheError::Transfer(DataPlaneError::Conflict(
+                    ConflictKind::Fenced
+                )))
+            ),
+            "query with cancelled={cancel}"
+        );
+        assert!(
+            matches!(
+                client.commit_cache(2, &delta, &cap).await,
+                Err(CacheError::Transfer(DataPlaneError::Conflict(
+                    ConflictKind::Fenced
+                )))
+            ),
+            "commit with cancelled={cancel}"
+        );
+    }
+    let observer = leased_token(
+        fixture.build_lease("observer", &[2], false).await,
+        &[(2, true, true)],
+    );
+    assert_eq!(
+        client
+            .query_cache(2, &query, &observer)
+            .await
+            .expect("check fenced commits left no evidence"),
+        CacheQueryResult::Task(None)
+    );
+    task.abort();
+    fixture.db.close().await;
+}
+
+#[tokio::test]
+async fn overlapping_feed_builds_receive_retryable_backpressure() {
+    let temp = tempfile::tempdir().expect("volume");
+    let fixture = PublicationFixture::start().await;
+    let owner = fixture.build_lease("feed-owner", &[2], true).await;
+    let first = leased_token(owner, &[(2, true, true)]);
+    let second = leased_token(
+        fixture.build_lease("feed-contender", &[2], true).await,
+        &[(2, true, true)],
+    );
+    let router = app(store(temp.path(), 0).await, fixture.pool().clone());
+    let (client, task) = serve_client(router.clone()).await;
+
+    assert_eq!(
+        client
+            .query_cache(2, &CacheQuery::Begin, &first)
+            .await
+            .expect("reserve feed"),
+        CacheQueryResult::Begun
+    );
+    let response = request(
+        &router,
+        Method::POST,
+        "/v1/cache-query/2",
+        second.as_str(),
+        br#"{"kind":"begin"}"#,
+        b"",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let error: ErrorBody = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1024)
+            .await
+            .expect("error body"),
+    )
+    .expect("structured cache error");
+    assert_eq!(error.error, "feed_busy");
+    assert!(matches!(
+        client.query_cache(2, &CacheQuery::Begin, &second).await,
+        Err(CacheError::Transfer(error @ DataPlaneError::Status {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            retry_after: Some(delay),
+        })) if error.is_retryable() && delay == Duration::from_secs(5)
+    ));
+
+    fixture.expire(owner.0).await;
+    assert_eq!(
+        client
+            .query_cache(2, &CacheQuery::Begin, &second)
+            .await
+            .expect("reclaim feed after lease loss"),
+        CacheQueryResult::Begun
+    );
     task.abort();
     fixture.db.close().await;
 }

@@ -97,7 +97,7 @@ fn renamed_dev_edge_uses_package_name() -> Result<()> {
     let (architecture, mut workspace) = fixture()?;
     let dependency: Dependency = toml::from_str(
         r#"
-        name = "ubs-db"
+        name = "ubs-backend"
         rename = "ubs-model"
         req = "*"
         kind = "dev"
@@ -111,7 +111,7 @@ fn renamed_dev_edge_uses_package_name() -> Result<()> {
         .push(dependency.into());
 
     let violations = validate(&architecture, &workspace);
-    assert_diagnostic(&violations, "ubs-worker -> ubs-db is not allowed");
+    assert_diagnostic(&violations, "ubs-worker -> ubs-backend is not allowed");
     assert_diagnostic(&violations, "dev dependency, renamed to ubs-model");
     Ok(())
 }
@@ -261,6 +261,42 @@ fn legal_edges_and_external_dependencies_are_allowed() -> Result<()> {
 #[test]
 fn real_workspace_passes_policy() -> Result<()> {
     check()
+}
+
+#[test]
+fn dev_allowlist_leaves_build_and_runtime_dependencies_forbidden() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    let worker = krate(&mut workspace, "ubs-worker")?;
+    for (package, kind) in [
+        ("ubs-cachestore", "dev"),
+        ("ubs-cachestore", "normal"),
+        ("ubs-db", "build"),
+        ("ubs-backend-server", "dev"),
+    ] {
+        worker.dependencies.push(DepEdge {
+            kind,
+            ..normal_dependency(package)
+        });
+    }
+
+    let violations = validate(&architecture, &workspace);
+    assert_diagnostic(
+        &violations,
+        "ubs-worker -> ubs-cachestore is not allowed (ubs-worker, normal dependency)",
+    );
+    assert_diagnostic(
+        &violations,
+        "ubs-worker -> ubs-db is not allowed (ubs-worker, build dependency)",
+    );
+    assert_diagnostic(
+        &violations,
+        "ubs-worker -> ubs-backend-server is not allowed (ubs-worker, dev dependency)",
+    );
+    assert!(!violations.iter().any(|message| {
+        message.contains("ubs-worker -> ubs-cachestore is not allowed (ubs-worker, dev dependency)")
+            || message.contains("ubs-worker's dependency closure")
+    }));
+    Ok(())
 }
 
 fn rule<'a>(architecture: &'a mut Architecture, name: &str) -> Result<&'a mut CrateRule> {
