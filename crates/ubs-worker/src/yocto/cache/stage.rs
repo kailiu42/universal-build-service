@@ -47,7 +47,7 @@ struct PrSeed<'a> {
 }
 
 /// Prepare a private, immutable mirror and the native services' per-job seeds.
-pub(in crate::yocto) async fn prepare(
+pub(crate) async fn prepare(
     client: &CacheClient,
     cap: &impl CapabilitySource,
     task: &YoctoTask,
@@ -326,7 +326,7 @@ fn archive_path(path: &str, before: &str, after: &str) -> Result<String> {
     Ok(format!("{namespace}{new}/{prefix}{after}{tail}"))
 }
 
-pub(in crate::yocto) async fn commit(
+pub(crate) async fn commit(
     client: &CacheClient,
     cap: &impl CapabilitySource,
     task: &YoctoTask,

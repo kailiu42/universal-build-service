@@ -2,6 +2,7 @@
 {{- $kube := .Values.podWorker.config.kubernetes -}}
 {{- $ctx := dict "root" . "component" "podWorker" -}}
 {{- $kata := eq $kube.mode "kata" -}}
+{{- $yocto := .Values.podWorker.config.workloads.yocto -}}
 {{- range $kind := list "job" "pod" "input" "ticket" "access" }}
 {{- $job := eq $kind "job" }}
 {{- $access := eq $kind "access" }}
@@ -50,6 +51,14 @@ spec:
         has(variables.pod.volumes)
         ? variables.pod.volumes.filter(v, has(v.configMap) || has(v.secret) || has(v.projected)).map(v, v.name)
         : []
+    {{- if $yocto }}
+    - name: fetch
+      expression: variables.pod.initContainers[0]
+    - name: build
+      expression: variables.pod.initContainers[1]
+    - name: transfer
+      expression: variables.pod.containers[0]
+    {{- end }}
   {{- end }}
   validations:
     {{- if $access }}
@@ -182,11 +191,20 @@ spec:
     - expression: >-
         variables.pod.securityContext.seccompProfile.type == 'RuntimeDefault' &&
         (!has(variables.pod.securityContext.appArmorProfile) || variables.pod.securityContext.appArmorProfile.type == 'RuntimeDefault') &&
+        {{- if $yocto }}
+        variables.pod.securityContext.fsGroup == 1000 &&
+        !has(variables.pod.securityContext.fsGroupChangePolicy) &&
+        {{- else }}
         !has(variables.pod.securityContext.fsGroup) &&
+        {{- end }}
         !has(variables.pod.securityContext.seLinuxOptions) && !has(variables.pod.securityContext.windowsOptions) &&
         (!has(variables.pod.securityContext.supplementalGroups) || size(variables.pod.securityContext.supplementalGroups) == 0) &&
         (!has(variables.pod.securityContext.sysctls) || size(variables.pod.securityContext.sysctls) == 0)
+      {{- if $yocto }}
+      message: Yocto Pods require default seccomp, filesystem group 1000, and no custom group or kernel settings.
+      {{- else }}
       message: Build Pods require default seccomp and may not set host group or kernel settings.
+      {{- end }}
     - expression: >-
         !has(variables.pod.volumes) || variables.pod.volumes.all(v,
           (has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
@@ -236,6 +254,77 @@ spec:
             (!(m.name in variables.references) ||
               (m.readOnly && (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0)))))
       message: Build containers may not mount credentials indirectly or pass them to capability-bearing containers.
+    {{- if $yocto }}
+    - expression: >-
+        size(variables.pod.initContainers) == 2 && size(variables.pod.containers) == 1 &&
+        variables.fetch.name == 'fetch' && variables.build.name == 'build' && variables.transfer.name == 'transfer'
+      message: Yocto requires exactly fetch and build init containers followed by the transfer container.
+    - expression: >-
+        size(variables.pod.volumes) == 10 && variables.pod.volumes.all(v,
+          (v.name in ['bitbake', 'layers', 'downloads', 'sstate-mirror', 'work', 'tmp', 'output'] && has(v.emptyDir)) ||
+          (v.name == 'job' && has(v.configMap) && v.configMap.defaultMode == 292 &&
+            size(v.configMap.items) == 1 && v.configMap.items.all(i, i.key == 'input.gz' && i.path == 'input.gz' && !has(i.mode))) ||
+          (v.name in ['fetch-ticket', 'transfer-ticket'] && has(v.secret) && v.secret.defaultMode == 256 &&
+            size(v.secret.items) == (v.name == 'fetch-ticket' ? 1 : 2) &&
+            v.secret.items.exists(i, i.key == 'token' && i.path == 'token' && !has(i.mode)) &&
+            (v.name == 'fetch-ticket' || v.secret.items.exists(i, i.key == 'upload' && i.path == 'upload' && !has(i.mode)))))
+      message: Yocto permits only its bounded data volumes and exact Job input and ticket projections.
+    - expression: >-
+        variables.containers.all(c, c.imagePullPolicy == 'IfNotPresent' &&
+          (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0))
+      message: No Yocto phase may add capabilities or override the image pull policy.
+    {{- range $phase := list "fetch" "transfer" }}
+    - expression: >-
+        variables.{{ $phase }}.image == {{ include "ubs.image" $ctx | mustToJson }} &&
+        variables.{{ $phase }}.command == ['/usr/local/bin/ubs-worker'] &&
+        variables.{{ $phase }}.args == ['pod', 'yocto-{{ $phase }}'] &&
+        variables.{{ $phase }}.workingDir == '/' &&
+        (!has(variables.{{ $phase }}.env) || size(variables.{{ $phase }}.env) == 0) &&
+        variables.{{ $phase }}.securityContext.runAsUser == 0 &&
+        variables.{{ $phase }}.securityContext.runAsGroup == 0
+      message: Yocto {{ $phase }} must run the trusted pod-worker phase.
+    {{- end }}
+    - expression: >-
+        variables.build.image == {{ $yocto.executors.scarthgap.image | mustToJson }} &&
+        variables.build.command == ['/bin/sh', '-c'] &&
+        variables.build.args == ['umask 022; exec /usr/bin/python3 /opt/ubs/runner/main.py build </ubs/bitbake/request.json >/ubs/work/ubs-result.json'] &&
+        variables.build.workingDir == '/ubs/work' &&
+        size(variables.build.env) == 2 &&
+        variables.build.env.exists(e, e.name == 'HOME' && e.value == '/ubs/work') &&
+        variables.build.env.exists(e, e.name == 'UBS_KUBERNETES_WORKSPACE' && e.value == '1') &&
+        variables.build.securityContext.runAsUser == 1000 &&
+        variables.build.securityContext.runAsGroup == 1000 &&
+        variables.build.securityContext.runAsNonRoot
+      message: Yocto builds must run the pinned executor and offline build command as UID 1000.
+    {{- $prepared := list "bitbake" "layers" "downloads" "sstate-mirror" -}}
+    {{- $inputs := dict -}}
+    {{- range $volume := $prepared -}}
+      {{- $_ := set $inputs $volume (printf "/ubs/%s" $volume) -}}
+    {{- end -}}
+    {{- $fetch := merge (dict "work" "/ubs/work" "output" "/output" "job" "/job" "fetch-ticket" "/ticket") $inputs -}}
+    {{- $build := merge (dict "work" "/ubs/work" "tmp" "/tmp") $inputs -}}
+    {{- $transfer := dict "work" "/ubs/work" "output" "/output" "job" "/job" "transfer-ticket" "/ticket" -}}
+    {{- $readOnly := dict
+      "fetch" (list "job" "fetch-ticket")
+      "build" $prepared
+      "transfer" (list "work" "job" "transfer-ticket")
+    -}}
+    {{- range $phase, $mounts := dict "fetch" $fetch "build" $build "transfer" $transfer }}
+    - expression: >-
+        size(variables.{{ $phase }}.volumeMounts) == {{ len $mounts }} &&
+        variables.{{ $phase }}.volumeMounts.all(m,
+        {{- range $volume, $path := $mounts }}
+          (m.name == {{ $volume | mustToJson }} && m.mountPath == {{ $path | mustToJson }} &&
+          {{- if has $volume (get $readOnly $phase) }}
+            m.readOnly) ||
+          {{- else }}
+            (!has(m.readOnly) || !m.readOnly)) ||
+          {{- end }}
+        {{- end }}
+          false)
+      message: Yocto {{ $phase }} may mount only its fixed data and credential paths with approved access.
+    {{- end }}
+    {{- end }}
     - expression: >-
         variables.containers.all(c,
           size(c.resources.requests) == 3 && size(c.resources.limits) == 3 &&

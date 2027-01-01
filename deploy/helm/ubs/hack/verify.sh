@@ -212,6 +212,7 @@ layer_sync_values=("${service_runner_values[@]}" --set serviceRunner.layerSync.e
   --set serviceRunner.proxy.enabled=true --set networkPolicy.egress.enabled=true \
   --set-json 'serviceRunner.controllerEgress=[{"to":[{"podSelector":{"matchLabels":{"app":"ci-dependency"}}}],"ports":[{"protocol":"TCP","port":443}]}]')
 pod_worker_values=(--values "$fixtures/pod-worker-values.yaml")
+pod_worker_yocto_values=("${pod_worker_values[@]}" --values "$fixtures/pod-worker-yocto-values.yaml")
 expect_schema_error_args /podWorker/image --set podWorker.enabled=true
 expect_schema_error_args /podWorker/config/capacity "${pod_worker_values[@]}" --set podWorker.config.capacity.disk=null
 expect_schema_error_args /podWorker/config/kubernetes/apparmor_profile "${pod_worker_values[@]}" \
@@ -236,6 +237,24 @@ expect_schema_error_args /podWorker/config/kubernetes/input_budget "${pod_worker
 expect_schema_error_args /podWorker/config/provider --set podWorker.config.provider.kind=podman
 expect_schema_error_args /podWorker "${pod_worker_values[@]}" \
   --set-string podWorker.scratch.existingSecret=obsolete
+expect_schema_error_args /podWorker/config/workloads "${pod_worker_values[@]}" \
+  --set podWorker.config.workloads.package=null
+expect_schema_error_args /podWorker/config/workloads "${pod_worker_yocto_values[@]}" \
+  --set-json 'podWorker.config.workloads.package={"formats":["rpm"]}'
+expect_schema_error_args /podWorker/config/workloads/yocto "${pod_worker_yocto_values[@]}" \
+  --set-string podWorker.config.workloads.yocto.source_credentials.1=/etc/yocto/credentials.json
+expect_schema_error_args /podWorker/config/workloads/yocto "${pod_worker_yocto_values[@]}" \
+  --set-string podWorker.config.workloads.yocto.source_networks.1.1.network=other-network
+expect_schema_error_args /podWorker/config/workloads/yocto/executors/scarthgap/image "${pod_worker_yocto_values[@]}" \
+  --set-string podWorker.config.workloads.yocto.executors.scarthgap.image=registry.example.test/ubs/yocto-executor:scarthgap
+expect_schema_error_args /podWorker/config/workloads/yocto/workspace_dir "${pod_worker_yocto_values[@]}" \
+  --set-string podWorker.config.workloads.yocto.workspace_dir=/var/lib/ubs-worker/../escape
+expect_schema_error_args /podWorker/config/workloads/yocto/cache_dir "${pod_worker_yocto_values[@]}" \
+  --set-string podWorker.config.workloads.yocto.cache_dir=/tmp/cache
+expect_schema_error_args /podWorker/config/workloads/yocto/trusted_origins "${pod_worker_yocto_values[@]}" \
+  --set-json 'podWorker.config.workloads.yocto.trusted_origins=[]'
+expect_schema_error_args /podWorker/config/workloads/yocto/cachestore_url "${pod_worker_yocto_values[@]}" \
+  --set-string podWorker.config.workloads.yocto.cachestore_url=https://storage-build.example.test/cache
 
 expect_worker_size_render_error() {
   local reason=$1
@@ -247,6 +266,9 @@ expect_worker_size_render_error() {
     exit 1
   fi
 }
+expect_worker_size_render_error 'podWorker Yocto requires the kubernetes.io/arch=amd64 node selector' \
+  "${pod_worker_yocto_values[@]}" \
+  --set-string 'podWorker.config.kubernetes.node_selector.kubernetes\.io/arch=arm64'
 worker_values=(--values "$chart_dir/../../kind/values-worker.yaml")
 expect_worker_size_render_error 'worker.config.capacity.memory must be a whole number of MiB' \
   "${worker_values[@]}" --set-string worker.config.capacity.memory=8193KiB
@@ -599,6 +621,18 @@ expect_version_error 1.33.0 check ubs '^Error: .*: serviceRunner requires Kubern
   "${service_runner_values[@]}"
 expect_version_error 1.35.0 check ubs '^Error: .*: podWorker requires Kubernetes 1\.36 or newer$' \
   "${pod_worker_values[@]}"
+expect_version_error 1.37.0 check ubs 'podWorker Yocto trusted_origins and cachestore_url must use only' \
+  "${pod_worker_yocto_values[@]}" \
+  --set-json 'podWorker.config.workloads.yocto.trusted_origins=["https://source.example.test"]'
+expect_version_error 1.37.0 check ubs 'podWorker Yocto trusted_origins and cachestore_url must use only' \
+  "${pod_worker_yocto_values[@]}" \
+  --set-string podWorker.config.workloads.yocto.cachestore_url=https://storage-build.example.test:8443
+expect_version_error 1.37.0 check ubs 'podWorker Yocto workspace_dir and cache_dir must be disjoint' \
+  "${pod_worker_yocto_values[@]}" \
+  --set-string podWorker.config.workloads.yocto.cache_dir=/var/lib/ubs-worker/yocto-work/cache
+expect_version_error 1.37.0 check ubs 'podWorker Yocto cachestore_ca_file requires global.trustedCA' \
+  "${pod_worker_yocto_values[@]}" \
+  --set-string podWorker.config.workloads.yocto.cachestore_ca_file=/etc/ubs/ca/ca.crt
 
 for version in 1.33.0 1.34.0 1.37.0; do
   printf '\n==> Helm Staging (Kubernetes %s)\n' "$version"
@@ -722,8 +756,20 @@ for version in 1.34.0 1.37.0; do
       --set-string podWorker.config.kubernetes.output_budget=2GiB \
       --set-json 'podWorker.config.workloads.package.formats=["rpm","apk"]' \
       --set-string podWorker.config.capacity.memory=1073741824B
+    render_case "$version" "$render_dir" pod-worker-yocto-userns "${pod_worker_yocto_values[@]}"
+    render_case "$version" "$render_dir" pod-worker-yocto-kata "${pod_worker_yocto_values[@]}" \
+      --set-string podWorker.config.kubernetes.mode=kata \
+      --set-string podWorker.config.kubernetes.runtime_class=ci-build-vm \
+      --set-string podWorker.config.kubernetes.namespace=ci-kata-builds \
+      --set-string podWorker.config.kubernetes.apparmor_profile= \
+      --set-string podWorker.config.kubernetes.disk_overhead=4194304KiB \
+      --set-string podWorker.config.kubernetes.output_budget=2GiB \
+      --set-string podWorker.config.capacity.memory=1073741824B \
+      --set-string global.trustedCA=ci-public-ca \
+      --set-string podWorker.config.workloads.yocto.cachestore_ca_file=/etc/ubs/ca/ca.crt
     python3 "$chart_dir/tests/pod_worker_contract.py" "$render_dir/default.yaml" \
-      "$render_dir/pod-worker-userns.yaml" "$render_dir/pod-worker-kata.yaml"
+      "$render_dir/pod-worker-userns.yaml" "$render_dir/pod-worker-kata.yaml" \
+      "$render_dir/pod-worker-yocto-userns.yaml" "$render_dir/pod-worker-yocto-kata.yaml"
   fi
   validate_signer_policy_selector "$render_dir/dev.yaml" "$signer_policy"
   cp "$signer_policy" "$render_dir/"

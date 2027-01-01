@@ -168,6 +168,11 @@ impl Workloads {
 
     pub(super) fn resolve(&self, provider: &Provider) -> Result<Resolved> {
         let mut resolved = Resolved::default();
+        let worker_image = provider.kubernetes_worker_image();
+        ensure!(
+            worker_image.is_none() || self.yocto.is_some(),
+            "provider.kubernetes.worker_image is only used for Yocto"
+        );
         if let Some(package) = &self.package
             && provider.vm_type() == VmType::Kube
         {
@@ -181,6 +186,16 @@ impl Workloads {
                     .kubernetes(image.to_owned())
                     .context("missing Kubernetes provider settings")?,
             );
+        } else if let Some(yocto) = &self.yocto
+            && provider.vm_type() == VmType::Kube
+        {
+            let image = worker_image
+                .context("Kubernetes Yocto requires provider.kubernetes.worker_image")?;
+            let kube = provider
+                .kubernetes(image.to_owned())
+                .context("missing Kubernetes provider settings")?;
+            yocto.validate_pod_storage(&kube.storage_hostname)?;
+            resolved.kubernetes = Some(kube);
         }
         Ok(resolved)
     }
@@ -231,6 +246,43 @@ fn image_name(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kubernetes_yocto_requires_both_pinned_phase_images_and_local_storage() -> Result<()> {
+        let executor = format!("registry.example/yocto@sha256:{}", "a".repeat(64));
+        let worker = format!("registry.example/worker@sha256:{}", "b".repeat(64));
+        let workloads = |image: &str, cache: &str| {
+            serde_saphyr::from_str::<Workloads>(&format!(
+                "yocto:\n  workspace_dir: /ws\n  cache_dir: /cache\n  trusted_origins: [https://storage.example]\n  cachestore_url: {cache}\n  executors:\n    scarthgap:\n      image: '{image}'\n"
+            ))
+        };
+        let platform = |worker: &str| {
+            serde_saphyr::from_str::<Provider>(&format!(
+                "kind: kubernetes\nkubernetes:\n  namespace: builds\n  owner: yocto\n  storage_ip: 10.0.0.1\n  storage_hostname: storage.example\n  node_selector: {{}}\n{worker}"
+            ))
+        };
+        let config = workloads(&executor, "https://storage.example")?;
+        config.validate(VmType::Kube)?;
+        let without_worker = platform("")?;
+        assert!(config.resolve(&without_worker).is_err());
+        let with_worker = platform(&format!("  worker_image: '{worker}'\n"))?;
+        let resolved = config.resolve(&with_worker)?;
+        assert_eq!(
+            resolved.kubernetes.context("missing Kubernetes")?.image,
+            worker
+        );
+        assert!(
+            workloads("registry.example/yocto:latest", "https://storage.example")?
+                .validate(VmType::Kube)
+                .is_err()
+        );
+        assert!(
+            workloads(&executor, "https://different.example")?
+                .resolve(&with_worker)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn package_images_match_formats_and_provider() -> Result<()> {

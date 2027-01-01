@@ -326,6 +326,16 @@ impl WorkerConfig {
         config.profiles = config.workloads.resolve(&config.provider)?;
         if let Some(kube) = config.kubernetes() {
             kube.validate(&config.storage.trusted_origins)?;
+            if config.yocto().is_some() {
+                ensure!(
+                    config.worker.hostarch == "x86_64"
+                        && kube
+                            .node_selector
+                            .get("kubernetes.io/arch")
+                            .is_some_and(|arch| arch == "amd64"),
+                    "Kubernetes Yocto requires x86_64 and the kubernetes.io/arch=amd64 node selector"
+                );
+            }
         }
         Ok(config)
     }

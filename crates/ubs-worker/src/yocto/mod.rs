@@ -1,8 +1,8 @@
 //! Yocto job preparation and publication inputs, independent of obs-build.
 
-mod cache;
+pub(crate) mod cache;
 mod prepare;
-mod results;
+pub(crate) mod results;
 pub(crate) mod workspace;
 
 use std::{
@@ -16,6 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use prost::Message as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -157,7 +158,7 @@ impl Release {
 #[serde(deny_unknown_fields, untagged)]
 enum Image {
     Kvm { manifest: PathBuf, digest: String },
-    Podman { image: String },
+    Container { image: String },
 }
 
 impl Settings {
@@ -196,7 +197,7 @@ impl Settings {
             VmType::Podman => ensure!(
                 self.executors.values().all(|image| matches!(
                     image,
-                    Image::Podman { image } if !image.contains('@') && crate::config::image_reference(image)
+                    Image::Container { image } if !image.contains('@') && crate::config::image_reference(image)
                 )),
                 "Podman Yocto executors require local image references without a configured digest"
             ),
@@ -209,7 +210,19 @@ impl Settings {
                     )),
                 "KVM Yocto executors require absolute release manifest and virtiofsd paths and SHA-256 OCI manifest digests"
             ),
-            VmType::Kube => anyhow::bail!("Kubernetes is not a Yocto executor backend"),
+            VmType::Kube => {
+                ensure!(
+                    self.executors.values().all(|image| matches!(
+                        image,
+                        Image::Container { image } if crate::config::pinned_image(image)
+                    )),
+                    "Kubernetes Yocto executors require SHA-256 pinned images"
+                );
+                ensure!(
+                    self.source_networks.is_empty() && self.source_credentials.is_empty(),
+                    "Kubernetes Yocto runs build assignments only"
+                );
+            }
         }
         let mut taps = HashSet::new();
         let mut podman_domains = BTreeMap::new();
@@ -253,6 +266,56 @@ impl Settings {
             "invalid Yocto workspace or cache limits"
         );
         Ok(())
+    }
+
+    pub(crate) fn validate_pod_storage(&self, hostname: &str) -> Result<()> {
+        ensure!(
+            std::iter::once(&self.cachestore_url)
+                .chain(&self.trusted_origins)
+                .all(|origin| Url::parse(origin).is_ok_and(|url| {
+                    url.scheme() == "https"
+                        && url.host_str() == Some(hostname)
+                        && url.port_or_known_default() == Some(443)
+                })),
+            "Kubernetes Yocto storage must use the configured HTTPS storage hostname"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn pod_payload(
+        &self,
+        job: &Job,
+        task: &YoctoTask,
+    ) -> Result<crate::pod::YoctoPayload> {
+        let config = &job.runtime.config;
+        let kube = config.kubernetes().context("missing Kubernetes settings")?;
+        let grant = job.grant.as_ref().context("missing Yocto grant")?;
+        let budget = grant
+            .charged
+            .as_ref()
+            .context("missing Yocto resource limits")?;
+        let context = task.execution.as_ref().context("missing Yocto execution")?;
+        let (_, storage_ca) = config.pod_storage()?;
+        Ok(crate::pod::YoctoPayload {
+            task: task.encode_to_vec(),
+            request: serde_json::to_vec(&request(Workload::Build(task), context, grant.jobs)?)?,
+            trusted_origins: self.trusted_origins.clone(),
+            storage_ca,
+            cachestore_url: self.cachestore_url.clone(),
+            cachestore_ca: self
+                .cachestore_ca_file
+                .as_ref()
+                .map(fs::read_to_string)
+                .transpose()?,
+            disk_bytes: budget.disk_bytes,
+            input_bytes: kube.input_bytes(),
+            output_bytes: kube.output_bytes(),
+            log_bytes: config.build.logsizelimit,
+            unit_log_bytes: self.unit_log_bytes,
+            cache_object_bytes: self.cache_object_bytes,
+            job_id: job.id,
+            attempt: job.attempt,
+        })
     }
 
     pub(crate) fn clients(
@@ -319,6 +382,7 @@ pub(crate) struct Host {
 enum Backend {
     Kvm(Kvm),
     Podman(PodmanYocto),
+    Kubernetes { image: String, digest: String },
 }
 
 impl Backend {
@@ -326,6 +390,7 @@ impl Backend {
         match self {
             Self::Kvm(executor) => executor.digest(),
             Self::Podman(executor) => executor.digest(),
+            Self::Kubernetes { digest, .. } => digest,
         }
     }
 }
@@ -375,7 +440,7 @@ impl Host {
             VmType::Podman => {
                 let podman = podman.context("missing qualified Yocto Podman runtime")?;
                 for (&release, image) in &settings.executors {
-                    let Image::Podman { image } = image else {
+                    let Image::Container { image } = image else {
                         anyhow::bail!("missing Podman Yocto image");
                     };
                     match PodmanYocto::qualify(podman, image).await {
@@ -406,7 +471,24 @@ impl Host {
                 fs::DirBuilder::new().mode(0o700).create(&mirrors)?;
                 Some(build_root)
             }
-            VmType::Kube => anyhow::bail!("Kubernetes is not a Yocto executor backend"),
+            VmType::Kube => {
+                for (&release, image) in &settings.executors {
+                    let Image::Container { image } = image else {
+                        anyhow::bail!("missing Kubernetes Yocto image");
+                    };
+                    let (_, digest) = image
+                        .split_once('@')
+                        .context("missing Yocto image digest")?;
+                    executors.insert(
+                        release,
+                        Backend::Kubernetes {
+                            image: image.clone(),
+                            digest: digest.to_owned(),
+                        },
+                    );
+                }
+                None
+            }
         };
         let response = probe
             .get(&settings.cachestore_url)
@@ -455,6 +537,14 @@ impl Host {
     }
 
     pub(crate) fn cleanup_workspaces(&self) -> Result<()> {
+        if self
+            .executors
+            .values()
+            .any(|backend| matches!(backend, Backend::Kubernetes { .. }))
+        {
+            // The Kubernetes controller owns and reaps all attempt workspaces.
+            return Ok(());
+        }
         if self.podman_build_root.is_none() {
             for entry in fs::read_dir(&self.workspaces)? {
                 let entry = entry?;
@@ -514,6 +604,13 @@ impl Host {
                 // to a Podman grant.
                 PodmanYocto::budget(grant, charged_disk).map_err(|_| invalid)?;
             }
+            Backend::Kubernetes { .. } => {
+                return if matches!(task, Workload::Build(_)) {
+                    Ok(())
+                } else {
+                    Err(invalid)
+                };
+            }
         }
         match self.workspace_available(charged_disk) {
             Ok(true) => Ok(()),
@@ -525,6 +622,13 @@ impl Host {
         let context = validate_context(task, &self.trust)?;
         ensure!(self.executor(context).is_some(), "missing Yocto executor");
         Ok(())
+    }
+
+    pub(crate) fn kubernetes_image(&self, task: &YoctoTask) -> Option<&str> {
+        match self.executor(task.execution.as_ref()?)? {
+            Backend::Kubernetes { image, .. } => Some(image),
+            _ => None,
+        }
     }
 
     pub(crate) fn supports_preparation(&self) -> bool {
@@ -938,6 +1042,9 @@ async fn execute_job(
                         )
                     })?
             }
+            Backend::Kubernetes { .. } => {
+                Err(anyhow::anyhow!("Kubernetes Yocto has no source network"))
+            }
         };
         if checked.is_err() {
             let _ = executor::note(&job.root, "Yocto source network is not usable").await;
@@ -958,6 +1065,9 @@ async fn execute_job(
             .await;
         }
         Backend::Kvm(backend) => backend,
+        Backend::Kubernetes { .. } => {
+            return Err("Kubernetes Yocto requires the Job controller".into());
+        }
     };
     let groups = runtime.cgroups.as_ref().ok_or(ExecuteFailure {
         message: "missing Yocto cgroup delegation",

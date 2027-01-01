@@ -398,7 +398,7 @@ worker:
         pesign: false
 podWorker:
   enabled: false
-  # One pinned ubs-pod-worker image, used by the controller and Package Job phases.
+  # Pinned ubs-pod-worker image for the controller, Package Jobs, and trusted Yocto phases.
   image: {}
   resources: {}
   terminationGracePeriodSeconds: 720
@@ -425,6 +425,7 @@ podWorker:
     storage:
       trusted_origins: []
     workloads:
+      # For a Yocto build-only pool, set package: null and supply yocto instead.
       package:
         # The chart supplies the same digest-pinned Pod worker image for each format.
         formats: [rpm, deb, arch, apk]

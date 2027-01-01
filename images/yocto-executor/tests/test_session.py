@@ -40,6 +40,16 @@ class RequestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             unique_object([("targets", []), ("targets", ["different"])])
 
+    def test_kubernetes_rejects_memory_backed_or_xattr_incapable_workspace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("session.mount_type", return_value="tmpfs"), \
+                    self.assertRaisesRegex(RuntimeError, "disk-backed"):
+                check_workspace(Path(directory), podman=False, kubernetes=True)
+            with patch("session.mount_type", return_value="virtiofs"), \
+                    patch("session.os.setxattr", side_effect=OSError), \
+                    self.assertRaisesRegex(RuntimeError, "does not preserve user xattrs"):
+                check_workspace(Path(directory), podman=False, kubernetes=True)
+
     def test_rejects_option_injection_and_escaping_paths(self):
         for target in ["-c", "/some/recipe", "some/../file", "--"]:
             with self.subTest(target=target), self.assertRaisesRegex(ValueError, "target"):

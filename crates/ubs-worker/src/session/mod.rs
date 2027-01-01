@@ -1862,13 +1862,6 @@ fn validate_selection(
             )
         }
         (None, _, _) => {
-            ensure!(
-                matches!(
-                    selection.provider,
-                    ExecutionProvider::Kvm | ExecutionProvider::Podman
-                ),
-                "unqualified Yocto provider"
-            );
             let context = match (&assign.yocto_task, &assign.yocto_prepare) {
                 (Some(task), None) => task.execution.as_ref(),
                 (None, Some(task)) => task.execution.as_ref(),

@@ -803,12 +803,13 @@
             "workloads": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["package"],
+              "oneOf": [{ "required": ["package"] }, { "required": ["yocto"] }],
               "properties": {
                 "package": {
                   "$ref": "#/$defs/workerPackage",
                   "properties": { "pesign": { "const": false } }
-                }
+                },
+                "yocto": { "$ref": "#/$defs/podWorkerYocto" }
               }
             },
             "rollout": false,
@@ -1091,6 +1092,48 @@
         "pesign": { "type": "boolean" }
       }
     },
+    "podWorkerYocto": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_dir", "cache_dir", "trusted_origins", "cachestore_url", "executors"],
+      "properties": {
+        "workspace_dir": { "$ref": "#/$defs/podWorkerStatePath" },
+        "cache_dir": { "$ref": "#/$defs/podWorkerStatePath" },
+        "trusted_origins": {
+          "$ref": "#/$defs/httpsOrigins",
+          "minItems": 1
+        },
+        "cachestore_url": { "$ref": "#/$defs/httpsOrigin" },
+        "cachestore_ca_file": { "const": "/etc/ubs/ca/ca.crt" },
+        "executors": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scarthgap"],
+          "properties": {
+            "scarthgap": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["image"],
+              "properties": {
+                "image": { "$ref": "#/$defs/optionalPinnedImage", "minLength": 1 }
+              }
+            }
+          }
+        },
+        "disk_reserve": { "$ref": "#/$defs/workerSize" },
+        "min_free_inodes": { "$ref": "#/$defs/positiveWorkerInteger" },
+        "cache_max_bytes": { "$ref": "#/$defs/positiveWorkerInteger" },
+        "cache_retention_seconds": { "$ref": "#/$defs/positiveWorkerInteger" },
+        "unit_log_bytes": { "$ref": "#/$defs/positiveWorkerInteger" },
+        "cache_object_bytes": { "$ref": "#/$defs/positiveWorkerInteger" }
+      }
+    },
+    "podWorkerStatePath": {
+      "type": "string",
+      "pattern": "^/var/lib/ubs-worker/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+      "not": { "pattern": "/(\\.|\\.\\.)(/|$)" }
+    },
+    "positiveWorkerInteger": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
     "runnerDuration": { "type": "string", "pattern": "^[1-9][0-9]{0,8}(ms|s|m|h|d)$" },
     "runnerCaBundle": { "type": "string", "pattern": "^\\s*(-----BEGIN CERTIFICATE-----\\r?\\n[A-Za-z0-9+/=\\r\\n]+-----END CERTIFICATE-----\\s*)+$" },
     "httpsOrigins": { "type": "array", "maxItems": 64, "uniqueItems": true, "items": { "$ref": "#/$defs/httpsOrigin" } },

@@ -39,7 +39,7 @@ const CONFINED: ResolveFlags = ResolveFlags::BENEATH
 const MAX_DEPTH: usize = 16;
 
 /// Snapshot and publish finalized sstate objects after the sandbox has stopped.
-pub(in crate::yocto) async fn writeback(
+pub(crate) async fn writeback(
     client: &CacheClient,
     cap: &impl CapabilitySource,
     task: &YoctoTask,

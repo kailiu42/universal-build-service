@@ -33,7 +33,7 @@ def validate_worker_config(worker, config):
         subprocess.run([worker, "config", "validate", "--config", path], check=True)
 
 
-def check(rendered, sandbox, runtime_class=None):
+def check(rendered, sandbox, runtime_class=None, yocto=False, ca=False):
     name = "check-pod-worker"
     kata = runtime_class is not None
     deployment = rendered["Deployment", name]
@@ -42,7 +42,6 @@ def check(rendered, sandbox, runtime_class=None):
     data = rendered["ConfigMap", f"{name}-config"]["data"]
     assert data.keys() == {"pod-worker.yaml"}
     config = yaml.safe_load(data["pod-worker.yaml"])
-    package = config["workloads"]["package"]
     kube = config["provider"]["kubernetes"]
 
     assert deployment["metadata"].get("namespace", "ubs") == "ubs"
@@ -51,9 +50,28 @@ def check(rendered, sandbox, runtime_class=None):
     assert container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
     assert container["securityContext"]["readOnlyRootFilesystem"]
     assert "@sha256:" in container["image"]
-    expected_formats = {"rpm", "apk"} if kata else {"rpm", "deb", "arch", "apk"}
-    assert set(package["formats"]) == expected_formats
-    assert package["images"] == dict.fromkeys(expected_formats, container["image"])
+    if yocto:
+        assert config["workloads"].keys() == {"yocto"}
+        settings = config["workloads"]["yocto"]
+        expected_settings = {
+            "workspace_dir": "/var/lib/ubs-worker/yocto-work",
+            "cache_dir": "/var/lib/ubs-worker/yocto-cache",
+            "trusted_origins": ["https://storage-build.example.test"],
+            "cachestore_url": "https://storage-build.example.test:443/",
+            "executors": {"scarthgap": {
+                "image": "registry.example.test/ubs/yocto-executor@sha256:" + "fedcba9876543210" * 4,
+            }},
+        }
+        if ca:
+            expected_settings["cachestore_ca_file"] = "/etc/ubs/ca/ca.crt"
+        assert settings == expected_settings
+        assert kube["worker_image"] == container["image"]
+    else:
+        assert config["workloads"].keys() == {"package"}
+        package = config["workloads"]["package"]
+        expected_formats = {"rpm", "apk"} if kata else {"rpm", "deb", "arch", "apk"}
+        assert set(package["formats"]) == expected_formats
+        assert package["images"] == dict.fromkeys(expected_formats, container["image"])
     assert "kubernetes" not in config and "vm_type" not in config["build"]
     assert config["provider"]["kind"] == "kubernetes" and config["worker"]["id"] == kube["owner"]
     assert kube["namespace"] == sandbox and "mode" not in kube
@@ -65,13 +83,17 @@ def check(rendered, sandbox, runtime_class=None):
     assert kube["input_budget"] == "1GiB"
     assert kube["output_budget"] == ("2GiB" if kata else "1GiB")
     assert kube.get("apparmor_profile") == (None if kata else "ubs-pod-build")
-    assert kube.keys() == {
+    expected_keys = {
         "namespace", "owner", "storage_ip", "storage_hostname", "node_selector",
         "disk_overhead", "input_budget", "output_budget", "runtime_class" if kata else "apparmor_profile",
     }
+    assert kube.keys() == expected_keys | ({"worker_image"} if yocto else set())
 
     volumes = {volume["name"]: volume for volume in pod["volumes"]}
-    assert volumes.keys() == {"config", "workspace", "kube-api", "oidc"}
+    assert volumes.keys() == {"config", "workspace", "kube-api", "oidc"} | ({"trusted-ca"} if ca else set())
+    if ca:
+        assert volumes["trusted-ca"]["configMap"]["name"] == "ci-public-ca"
+        assert {"name": "trusted-ca", "mountPath": "/etc/ubs/ca", "readOnly": True} in container["volumeMounts"]
     assert volumes["config"]["configMap"]["defaultMode"] == 0o444
     assert [mount for mount in container["volumeMounts"] if mount["name"] == "config"] == [{
         "name": "config", "mountPath": "/etc/ubs/pod-worker.yaml", "subPath": "pod-worker.yaml", "readOnly": True,
@@ -139,7 +161,7 @@ def check(rendered, sandbox, runtime_class=None):
         if subject in {"job", "pod"}:
             assert "matchConditions" not in policy
             validations = [entry["expression"] for entry in policy["validations"]]
-            volume_rule, = (expression for expression in validations if "emptyDir" in expression)
+            volume_rule, = (expression for expression in validations if "v.emptyDir.sizeLimit" in expression)
             assert "v.emptyDir.medium == ''" in volume_rule and "v.emptyDir.sizeLimit" in volume_rule
             assert all(check in volume_rule for check in (
                 "v.configMap.name == variables.jobName",
@@ -159,7 +181,11 @@ def check(rendered, sandbox, runtime_class=None):
             container_rule, = (expression for expression in validations if "c.securityContext.procMount" in expression)
             assert ("c.securityContext.procMount == 'Unmasked'" in container_rule) != kata
             assert "c.securityContext.capabilities.drop == ['ALL']" in container_rule
-            assert not any(container["image"] in expression for expression in validations)
+            if yocto:
+                check_yocto_admission(policy, container["image"], settings["executors"]["scarthgap"]["image"])
+            else:
+                assert not any(container["image"] in expression for expression in validations)
+                assert any("!has(variables.pod.securityContext.fsGroup)" in expression for expression in validations)
         if subject == "access":
             assert rule["operations"] == ["CONNECT"] and rule["apiGroups"] == [""] and rule["scope"] == "Namespaced"
             validation, = policy["validations"]
@@ -173,8 +199,37 @@ def check(rendered, sandbox, runtime_class=None):
         validate_worker_config(worker, config)
 
 
+def check_yocto_admission(policy, worker_image, executor_image):
+    rules = [" ".join(entry["expression"].split()) for entry in policy["validations"]]
+    assert any("variables.pod.securityContext.fsGroup == 1000" in rule for rule in rules)
+    assert any("variables.fetch.name == 'fetch' && variables.build.name == 'build'" in rule for rule in rules)
+    for phase in ("fetch", "transfer"):
+        assert any(f'variables.{phase}.image == "{worker_image}"' in rule for rule in rules)
+    assert any(f'variables.build.image == "{executor_image}"' in rule and "runAsNonRoot" in rule for rule in rules)
+    for phase in ("fetch", "build", "transfer"):
+        mount_rule, = (rule for rule in rules if f"variables.{phase}.volumeMounts.all" in rule)
+        expected = {
+            "build": {
+                "/ubs/bitbake": True, "/ubs/layers": True, "/ubs/downloads": True, "/ubs/sstate-mirror": True,
+                "/ubs/work": False, "/tmp": False,
+            },
+            "fetch": {
+                "/ubs/bitbake": False, "/ubs/layers": False, "/ubs/downloads": False, "/ubs/sstate-mirror": False,
+                "/ubs/work": False, "/output": False, "/job": True, "/ticket": True,
+            },
+            "transfer": {"/ubs/work": True, "/output": False, "/job": True, "/ticket": True},
+        }[phase]
+        assert f"size(variables.{phase}.volumeMounts) == {len(expected)}" in mount_rule
+        for path, read_only in expected.items():
+            mode = "m.readOnly)" if read_only else "(!has(m.readOnly) || !m.readOnly))"
+            assert f'm.mountPath == "{path}" && {mode}' in mount_rule
+        assert ('"/job"' in mount_rule) == ('"/ticket"' in mount_rule) == (phase != "build")
+
+
 if __name__ == "__main__":
-    default, userns, kata = sys.argv[1:]
+    default, userns, kata, yocto_userns, yocto_kata = sys.argv[1:]
     assert all("pod-worker" not in name and not name.startswith("ubs-build-") for _, name in load(default))
     check(load(userns), "ubs-builds")
     check(load(kata), "ci-kata-builds", "ci-build-vm")
+    check(load(yocto_userns), "ci-yocto-builds", yocto=True)
+    check(load(yocto_kata), "ci-kata-builds", "ci-build-vm", yocto=True, ca=True)

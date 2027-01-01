@@ -6,6 +6,7 @@ mod monitor;
 mod state;
 #[cfg(test)]
 mod tests;
+mod yocto;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -38,7 +39,7 @@ pub(crate) use monitor::{Observation, Outcome, PhaseState, phase_state};
 pub(crate) struct Kubernetes {
     pub(crate) namespace: String,
     pub(crate) owner: String,
-    /// Image for the Package adapter; other workloads provide their own image.
+    /// Trusted pod-worker image for Package and the Yocto fetch/transfer phases.
     pub(crate) image: String,
     pub(crate) apparmor_profile: Option<String>,
     pub(crate) storage_ip: IpAddr,
@@ -148,6 +149,43 @@ pub(crate) struct Controller {
     cfg: Kubernetes,
     root: PathBuf,
     _state_writer: fs::File,
+}
+
+#[derive(Clone, Copy)]
+enum JobLayout<'a> {
+    Uniform,
+    Yocto { executor: &'a str },
+}
+
+impl JobLayout<'_> {
+    fn validate_images(self, pod: &Value, trusted_image: &str) -> Result<()> {
+        let init = pod["initContainers"].as_array();
+        let containers = pod["containers"]
+            .as_array()
+            .context("missing Kubernetes Job phases")?;
+        let mut phases = init.into_iter().flatten().chain(containers);
+        let matches = match self {
+            Self::Uniform => phases.all(|phase| phase["image"] == trusted_image),
+            Self::Yocto { executor } => {
+                let expected = [
+                    ("fetch", trusted_image),
+                    ("build", executor),
+                    ("transfer", trusted_image),
+                ];
+                init.is_some_and(|phases| phases.len() == 2)
+                    && containers.len() == 1
+                    && crate::config::pinned_image(executor)
+                    && phases.zip(expected).all(|(phase, (name, image))| {
+                        phase["name"] == name && phase["image"] == image
+                    })
+            }
+        };
+        ensure!(
+            matches,
+            "Kubernetes Job phase does not match its pinned image"
+        );
+        Ok(())
+    }
 }
 
 impl Controller {
@@ -377,8 +415,12 @@ impl Controller {
             );
             let quarantine = root.join(state::QUARANTINE);
             let quarantined = quarantine.try_exists()?;
-            if quarantined || root.join(state::DISCARD).try_exists()? {
-                // These attempts cannot publish. Complete cleanup before dropping their slots.
+            if assign.yocto_task.is_some()
+                || quarantined
+                || root.join(state::DISCARD).try_exists()?
+            {
+                // Yocto receipts are never recovered across an incarnation.
+                // Complete cleanup before dropping any non-resumable slot.
                 self.cancel_job(&root, &current).await?;
                 if quarantined {
                     state::atomic(&root, state::DISCARD, b"")?;
@@ -475,7 +517,13 @@ impl Controller {
             }
         };
         let progress = state::Progress::load(&root)?;
-        let terminal = state::terminal(&root)?;
+        // The running controller may still hold a receipt while reconnecting
+        // after cleanup. recover() retires these slots on process startup.
+        let terminal = state::terminal(&root)?
+            || (assignment.yocto_task.is_some()
+                && identity.as_ref().is_some_and(|identity| {
+                    identity.removed && identity.uid.is_some() && identity.pod_uid.is_some()
+                }));
         let job = self.get_if_present("jobs", name).await?;
         self.matches_workload(
             name,
@@ -586,6 +634,17 @@ impl Controller {
         spec: &JobSpec<'_>,
         render: impl FnOnce(&Kubernetes, &JobSpec<'_>) -> Result<Value>,
     ) -> Result<Value> {
+        self.create_job_with_layout(root, spec, JobLayout::Uniform, render)
+            .await
+    }
+
+    async fn create_job_with_layout(
+        &self,
+        root: &Path,
+        spec: &JobSpec<'_>,
+        layout: JobLayout<'_>,
+        render: impl FnOnce(&Kubernetes, &JobSpec<'_>) -> Result<Value>,
+    ) -> Result<Value> {
         ensure!(dns_label(spec.name), "invalid Kubernetes Job name");
         ensure!(
             spec.phases
@@ -611,7 +670,7 @@ impl Controller {
                     "registered Kubernetes Job disappeared"
                 );
                 let mut body = render(&self.cfg, spec)?;
-                self.validate_job_template(spec, &body)?;
+                self.validate_job_template(spec, &body, layout)?;
                 body["metadata"]["annotations"][INTENT] = json!(identity.intent);
                 self.create("jobs", spec.name, &body).await?
             }
@@ -620,7 +679,12 @@ impl Controller {
         Ok(object)
     }
 
-    fn validate_job_template(&self, spec: &JobSpec<'_>, body: &Value) -> Result<()> {
+    fn validate_job_template(
+        &self,
+        spec: &JobSpec<'_>,
+        body: &Value,
+        layout: JobLayout<'_>,
+    ) -> Result<()> {
         self.own(body, spec.name)?;
         let template = &body["spec"]["template"];
         let pod = &template["spec"];
@@ -646,6 +710,7 @@ impl Controller {
             "Kubernetes Job template does not match its execution limits"
         );
         manifest::validate_pod_mode(&self.cfg, template)?;
+        layout.validate_images(pod, spec.image)?;
         let cpu_request = format!("{}m", spec.charged_cpu_millis);
         let cpu_limit = format!("{}m", spec.cpu_limit_millis);
         let memory = spec.memory_bytes.to_string();
@@ -659,8 +724,7 @@ impl Controller {
             let requests = &container["resources"]["requests"];
             let limits = &container["resources"]["limits"];
             ensure!(
-                container["image"] == spec.image
-                    && requests["cpu"] == cpu_request
+                requests["cpu"] == cpu_request
                     && limits["cpu"] == cpu_limit
                     && requests["memory"] == memory
                     && limits["memory"] == memory
@@ -680,8 +744,14 @@ impl Controller {
                     return None;
                 }
                 let limit = disk["sizeLimit"].as_str()?.parse::<u64>().ok()?;
-                (limit > 0).then_some(())?;
-                total.checked_add(limit)
+                (1..=spec.disk_bytes).contains(&limit).then_some(())?;
+                match layout {
+                    JobLayout::Uniform => total.checked_add(limit),
+                    // Yocto uses separate mounts with shared input and
+                    // transient staging budgets. The Pod storage limit is
+                    // the aggregate ceiling even when volume caps overlap.
+                    JobLayout::Yocto { .. } => Some(total.max(limit)),
+                }
             });
         ensure!(
             temporary_bytes.is_some_and(|bytes| bytes <= spec.disk_bytes),

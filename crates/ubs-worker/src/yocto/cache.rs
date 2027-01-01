@@ -28,10 +28,10 @@ use ubs_storage_client::{
     worker::{CacheClient, CapabilitySource},
 };
 
-pub(super) mod stage;
+pub(crate) mod stage;
 mod writeback;
 
-pub(super) use writeback::writeback;
+pub(crate) use writeback::writeback;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const READ_ONLY: u32 = 0o444;
@@ -57,7 +57,7 @@ pub(super) fn bind(dir: &Path, name: &str) -> io::Result<UnixListener> {
 
 /// Materialize each pinned download at its native BitBake mirror path, sharing only
 /// verified immutable inodes. The caller mounts the mirror read-only into the build.
-pub(super) async fn downloads(
+pub(crate) async fn downloads(
     client: &CacheClient,
     cap: &impl CapabilitySource,
     task: &YoctoTask,
@@ -212,7 +212,7 @@ struct LimitedFile {
 
 #[derive(Debug, thiserror::Error)]
 #[error("Yocto cache transfer exceeds disk limit")]
-pub(super) struct TransferLimit;
+pub(crate) struct TransferLimit;
 
 impl AsyncWrite for LimitedFile {
     fn poll_write(

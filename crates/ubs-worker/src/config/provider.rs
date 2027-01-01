@@ -58,6 +58,10 @@ pub(crate) struct PodmanSettings {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct KubernetesSettings {
+    /// Trusted phase image for a Yocto pool. Package uses its workload image.
+    #[serde(default, deserialize_with = "optional_section")]
+    #[schemars(with = "String")]
+    worker_image: Option<String>,
     /// Omit for user namespaces; set to a Kata RuntimeClass name otherwise.
     #[serde(default, deserialize_with = "optional_section")]
     #[schemars(with = "String")]
@@ -154,5 +158,9 @@ impl Provider {
             output_budget: settings.output_budget,
             disk_overhead: settings.disk_overhead,
         })
+    }
+
+    pub(super) fn kubernetes_worker_image(&self) -> Option<&str> {
+        self.kubernetes.as_ref()?.worker_image.as_deref()
     }
 }
