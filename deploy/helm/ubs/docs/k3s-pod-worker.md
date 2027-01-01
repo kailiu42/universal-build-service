@@ -247,6 +247,7 @@ dispatcher:
       sizing:
         pools:
           k3s-pilot:
+            mode: "off"
             fixed_package_resources:
               cpu_request_millis: 1000
               cpu_limit_millis: 2000
