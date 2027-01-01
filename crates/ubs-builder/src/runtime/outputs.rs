@@ -333,7 +333,12 @@ pub(super) fn collect(
         });
         file.rewind()?;
     }
-    validate_manifest(&manifest, limits.max_output_bytes, limits.max_output_files)?;
+    validate_manifest(
+        &manifest,
+        context.spec,
+        limits.max_output_bytes,
+        limits.max_output_files,
+    )?;
     let seq = context.wire.send(Body::Manifest(manifest.clone()))?;
     for (entry, file) in manifest.files.iter().zip(files.values_mut()) {
         let mut offset = 0;

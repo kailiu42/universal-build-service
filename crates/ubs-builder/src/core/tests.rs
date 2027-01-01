@@ -1003,23 +1003,24 @@ fn file(id: u64, name: &str, size_bytes: u64, role: v1::FileRole) -> v1::FileEnt
 }
 
 #[test]
-fn output_manifest_requires_main_package_and_checks_total_before_staging() {
+fn rpm_output_manifest_requires_binary_and_checks_total_before_staging() {
+    let spec = validate_spec(&spec()).unwrap();
     let mut manifest = v1::Manifest {
         files: vec![file(1, "demo.src.rpm", 2, v1::FileRole::SourcePackage)],
     };
     assert!(matches!(
-        validate_manifest(&manifest, 3, 2),
-        Err(ValidationError::Manifest("missing main package"))
+        validate_manifest(&manifest, &spec, 3, 2),
+        Err(ValidationError::Manifest("missing binary RPM"))
     ));
     manifest
         .files
         .push(file(2, "demo.rpm", 1, v1::FileRole::MainPackage));
-    assert!(validate_manifest(&manifest, 3, 2).is_ok());
-    assert!(validate_manifest(&manifest, 3, 1).is_err());
-    assert!(validate_manifest(&manifest, 2, 2).is_err());
+    assert!(validate_manifest(&manifest, &spec, 3, 2).is_ok());
+    assert!(validate_manifest(&manifest, &spec, 3, 1).is_err());
+    assert!(validate_manifest(&manifest, &spec, 2, 2).is_err());
     manifest.files[1].size_bytes = u64::MAX;
     assert!(matches!(
-        validate_manifest(&manifest, u64::MAX, 2),
+        validate_manifest(&manifest, &spec, u64::MAX, 2),
         Err(ValidationError::Limit("output bytes"))
     ));
     for reserved in [
@@ -1041,6 +1042,54 @@ fn output_manifest_requires_main_package_and_checks_total_before_staging() {
     }
     for upstream_signature in ["p_1.orig.tar.xz.asc", "p_1.orig-docs.tar.gz.asc"] {
         assert!(validate_output_name(upstream_signature).is_ok());
+    }
+}
+
+#[test]
+fn rpm_output_manifest_rejects_empty_or_auxiliary_only_results_and_empty_binaries() {
+    let spec = validate_spec(&spec()).unwrap();
+    for files in [
+        vec![],
+        vec![file(1, "auxiliary", 1, v1::FileRole::Auxiliary)],
+    ] {
+        assert!(matches!(
+            validate_manifest(&v1::Manifest { files }, &spec, 3, 3),
+            Err(ValidationError::Manifest("missing binary RPM"))
+        ));
+    }
+    let manifest = v1::Manifest {
+        files: vec![
+            file(1, "zlib.src.rpm", 1, v1::FileRole::SourcePackage),
+            file(2, "libz1.rpm", 1, v1::FileRole::Package),
+            file(3, "zlib-devel.rpm", 0, v1::FileRole::Package),
+        ],
+    };
+    assert!(matches!(
+        validate_manifest(&manifest, &spec, 3, 3),
+        Err(ValidationError::Manifest("empty binary RPM"))
+    ));
+}
+
+#[test]
+fn non_rpm_and_pesign_output_manifests_still_require_main_package() {
+    let (mut handoff, handoff_profile) = project_material_spec(&["_projectcert.crt"]);
+    handoff
+        .required_features
+        .push(PESIGN_HANDOFF_FEATURE.into());
+    let (repackage, repackage_profile) = pesign_repackage_spec();
+    for (spec, profile, name) in [
+        (debian_spec(), profile(), "libdemo.deb"),
+        (handoff, handoff_profile, "libdemo.rpm"),
+        (repackage, repackage_profile, "libdemo.rpm"),
+    ] {
+        let spec = validate(&start(spec.encode_to_vec()), RUN, &profile, 32).unwrap();
+        let manifest = v1::Manifest {
+            files: vec![file(1, name, 1, v1::FileRole::Package)],
+        };
+        assert!(matches!(
+            validate_manifest(&manifest, &spec, 1, 1),
+            Err(ValidationError::Manifest("missing main package"))
+        ));
     }
 }
 
@@ -1127,6 +1176,7 @@ proptest! {
 
     #[test]
     fn duplicate_manifest_id_is_rejected(id in 1u64..=u64::MAX) {
+        let spec = validate_spec(&spec()).unwrap();
         let mut manifest = v1::Manifest {
             files: vec![
                 file(id, "demo.rpm", 2, v1::FileRole::MainPackage),
@@ -1136,9 +1186,9 @@ proptest! {
         if manifest.files[1].id == 0 {
             manifest.files[1].id = 2;
         }
-        prop_assert!(validate_manifest(&manifest, 3, 2).is_ok());
+        prop_assert!(validate_manifest(&manifest, &spec, 3, 2).is_ok());
         manifest.files[1].id = id;
-        prop_assert!(validate_manifest(&manifest, 3, 2).is_err());
+        prop_assert!(validate_manifest(&manifest, &spec, 3, 2).is_err());
     }
 
     #[test]
