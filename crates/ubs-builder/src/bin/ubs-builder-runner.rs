@@ -10,20 +10,16 @@ fn main() -> anyhow::Result<()> {
     use rustix::fs::{Mode, OFlags, open};
     use ubs_builder::{
         core::TrustedProfile,
-        runtime::{self, POD_PREFLIGHT_EXIT_CODE, PodPreflightError, PodRuntime},
+        runtime::{self, POD_ISOLATION_EXIT_CODE, PodIsolationError, PodRuntime},
     };
     use ubs_proto::builder::v1::IsolationClass;
 
     runtime::dispatch_container_tool()?;
     let args: Vec<_> = env::args().skip(1).collect();
     let (local, pod, profile_id, bootstrap_id, digest) = match args.as_slice() {
-        [flag, runtime, grant] if flag == "--pod-preflight" => {
-            close_inherited_fds("Pod")?;
-            return runtime::run_pod_preflight(runtime.parse()?, grant.parse()?);
-        }
-        [flag, runtime, grant, profile, bootstrap, digest] if flag == "--pod" => (
+        [flag, runtime, profile, bootstrap, digest] if flag == "--pod" => (
             None,
-            Some((runtime.parse::<PodRuntime>()?, grant.parse()?)),
+            Some(runtime.parse::<PodRuntime>()?),
             profile,
             bootstrap,
             digest,
@@ -35,9 +31,8 @@ fn main() -> anyhow::Result<()> {
             (None, None, profile, bootstrap, digest)
         }
         _ => anyhow::bail!(
-            "usage: ubs-builder-runner [--local MODE | --pod userns|kata DISK_BYTES] \
-             PROFILE_ID BOOTSTRAP_ID BOOTSTRAP_SHA256\n\
-             or: ubs-builder-runner --pod-preflight userns|kata DISK_BYTES"
+            "usage: ubs-builder-runner [--local MODE | --pod userns|kata] \
+             PROFILE_ID BOOTSTRAP_ID BOOTSTRAP_SHA256"
         ),
     };
     let mut bootstrap_sha256 = [0; 32];
@@ -52,18 +47,16 @@ fn main() -> anyhow::Result<()> {
             architecture => architecture,
         }
         .into(),
-        isolation: pod.map_or(IsolationClass::Container, |(runtime, _)| {
-            runtime.isolation()
-        }),
+        isolation: pod.map_or(IsolationClass::Container, PodRuntime::isolation),
     };
-    if let Some((runtime, grant)) = pod {
+    if let Some(runtime) = pod {
         close_inherited_fds("Pod")?;
-        let result = runtime::run_pod(runtime, grant, &profile);
+        let result = runtime::run_pod(runtime, &profile);
         if let Err(error) = &result
-            && error.is::<PodPreflightError>()
+            && error.is::<PodIsolationError>()
         {
             eprintln!("{error:#}");
-            std::process::exit(POD_PREFLIGHT_EXIT_CODE);
+            std::process::exit(POD_ISOLATION_EXIT_CODE);
         }
         return result;
     }

@@ -9,7 +9,7 @@ ulimit -c 0
 
 die() { printf 'pod-worker VM: %s\n' "$*" >&2; exit 1; }
 usage() {
-    die 'usage: vm.sh up WORK [userns|kata] | vm.sh {down|broker} WORK | vm.sh ssh WORK {control|build} [COMMAND...] | vm.sh put WORK {control|build} LOCALFILE REMOTEFILE | vm.sh tunnel WORK HOSTPORT CONTROL_PORT'
+    die 'usage: vm.sh up WORK [userns|kata] | vm.sh down WORK | vm.sh ssh WORK {control|build} [COMMAND...] | vm.sh put WORK {control|build} LOCALFILE REMOTEFILE | vm.sh tunnel WORK HOSTPORT CONTROL_PORT'
 }
 
 [[ $# -ge 2 ]] || usage
@@ -141,24 +141,17 @@ EOF
 
 launch() {
     local role=$1 memory=$2 mac=$3 lan_server=$4
-    local forward base=base.img
-    local -a storage=()
+    local forward
     forward="hostfwd=tcp:127.0.0.1:$(<"$role.port")-10.0.2.15:22"
     if [[ $role == control ]]; then
         forward+=",hostfwd=tcp:127.0.0.1:$(<api.port)-10.0.2.15:6443"
-    else
-        base=build.img
-        qemu-img create -q -f qcow2 scratch.qcow2 24G
-        storage=(-drive 'file=scratch.qcow2,format=qcow2,if=none,id=scratch'
-            -device 'virtio-blk-pci,drive=scratch,serial=ubs-qa-scratch')
     fi
-    qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$role.qcow2" 64G
+    qemu-img create -q -f qcow2 -F qcow2 -b base.img "$role.qcow2" 64G
     qemu-system-x86_64 -accel kvm -cpu host \
         -machine q35,vmport=off,dump-guest-core=off,mem-merge=off -smp 4 -m "$memory" \
         -uuid "$(<"$role.uuid")" -name "$role" -daemonize -pidfile "$role.pid" \
         -display none -monitor none -serial "file:$role.console" \
         -drive "file=$role.qcow2,format=qcow2,if=virtio" \
-        "${storage[@]}" \
         -drive "file=$role.seed.iso,format=raw,media=cdrom,readonly=on" \
         -netdev "user,id=access,restrict=on,ipv6=off,$forward" \
         -device virtio-net-pci,netdev=access,mac=52:54:00:00:aa:00 \
@@ -182,13 +175,17 @@ prepare_guest() {
     local role=$1 node=$2 ip=$3
     put "$role" "$vm/k3s" /home/ubuntu/k3s
     put "$role" "$vm/$airgap" "/home/ubuntu/$airgap"
-    if [[ $role == build && $scratch_mode == userns ]]; then
-        put build "$profile" /home/ubuntu/ubs-pod-build.apparmor
+    if [[ $role == build ]]; then
+        if [[ $build_mode == userns ]]; then
+            put build "$profile" /home/ubuntu/ubs-pod-build.apparmor
+        else
+            put build "$kata_archive" /home/ubuntu/kata.tar.xz
+        fi
     fi
-    guest "$role" sudo bash -s -- "$role" "$node" "$ip" "$control_ip" "$storage_ip" "$airgap" "$scratch_mode" <<'GUEST'
+    guest "$role" sudo bash -s -- "$role" "$node" "$ip" "$control_ip" "$storage_ip" "$airgap" "$build_mode" <<'GUEST'
 set -Eeuo pipefail
 umask 077
-role=$1 node=$2 ip=$3 control_ip=$4 storage_ip=$5 airgap=$6 scratch_mode=$7
+role=$1 node=$2 ip=$3 control_ip=$4 storage_ip=$5 airgap=$6 build_mode=$7
 home=/home/ubuntu
 [[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs ]]
 [[ -z $(ip -4 route show default) && -z $(ip -6 route show default) ]]
@@ -198,25 +195,31 @@ modprobe vxlan
 
 # These independent rules load before K3s and do not flush its policy chains.
 if [[ $role == build ]]; then
-    [[ -x /usr/local/libexec/ubs-scratch && -x /usr/sbin/lvm &&
-        -x /usr/sbin/dmsetup && -x /usr/sbin/mke2fs && -x /usr/sbin/dumpe2fs ]]
-    if [[ $scratch_mode == userns ]]; then
-        [[ -x /usr/local/libexec/ubs-scratch-runc &&
-            -x /usr/local/libexec/ubs-scratch-mount-check &&
-            $(/usr/bin/runc --version) == *'v1.3.6-0-g491b69bab9fa'* &&
-            $(cat /sys/module/apparmor/parameters/enabled) == Y ]]
+    if [[ $build_mode == userns ]]; then
+        [[ $(cat /sys/module/apparmor/parameters/enabled) == Y ]]
         install -m 0644 "$home/ubs-pod-build.apparmor" /etc/apparmor.d/ubs-pod-build
         apparmor_parser --replace /etc/apparmor.d/ubs-pod-build
         grep -qx 'ubs-pod-build (enforce)' /sys/kernel/security/apparmor/profiles
     else
-        [[ -c /dev/kvm && -x /opt/ubs-scratch-kata/bin/containerd-shim-kata-v2 ]] ||
-            { printf 'certified patched Kata and nested KVM are required\n' >&2; exit 1; }
+        [[ -c /dev/kvm ]] || { printf 'Kata requires nested KVM\n' >&2; exit 1; }
+        tar -xJf "$home/kata.tar.xz" -C /
+        rm -- "$home/kata.tar.xz"
+        [[ -x /opt/kata/bin/containerd-shim-kata-v2 ]]
+        config=/opt/kata/share/defaults/kata-containers/configuration-qemu.toml
+        [[ -s $config ]]
+        sed -i 's/^disable_guest_seccomp = true$/disable_guest_seccomp = false/' "$config"
+        grep -qx 'disable_guest_seccomp = false' "$config"
+        install -d -m 0755 /var/lib/rancher/k3s/agent/etc/containerd
+        cat > /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl <<EOF
+{{ template "base" . }}
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'kata']
+  runtime_type = "io.containerd.kata.v2"
+  runtime_path = "/opt/kata/bin/containerd-shim-kata-v2"
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'kata'.options]
+  ConfigPath = "$config"
+EOF
     fi
-    scratch=/dev/disk/by-id/virtio-ubs-qa-scratch
-    [[ -b $scratch && $(lsblk -dn -o TYPE "$scratch") == disk &&
-        -z $(wipefs --no-act --noheadings --output TYPE "$scratch") ]]
-    pvcreate -- "$scratch"
-    vgcreate ubs_scratch "$scratch"
     cat > /etc/ubs-qa-firewall.nft <<EOF
 table inet ubs_qa {
     chain pod_egress {
@@ -228,8 +231,6 @@ table inet ubs_qa {
     chain node_input {
         type filter hook input priority filter; policy accept;
         iifname "cni0" counter drop
-        ip saddr $control_ip ip daddr $ip tcp dport 9443 accept
-        tcp dport 9443 counter drop
     }
     chain pod_forward {
         type filter hook forward priority filter; policy accept;
@@ -295,16 +296,7 @@ else
     cat >> /etc/rancher/k3s/config.yaml <<EOF
 server: https://$control_ip:6443
 token-file: /etc/rancher/k3s/join-token
-container-runtime-endpoint: unix:///run/containerd/containerd.sock
 EOF
-    # The native startup hook pins containerd's /run/containerd task paths;
-    # K3s's embedded containerd uses /run/k3s/containerd and cannot substitute.
-    [[ -s /etc/containerd/config.toml ]]
-    systemctl enable --now containerd.service
-    /usr/local/bin/k3s ctr --address /run/containerd/containerd.sock version |
-        awk '$1 == "Server:" {server=1} server && $1 == "Version:" && $2 == "v2.3.4" {ok=1} END {exit !ok}'
-    /usr/local/bin/k3s ctr --address /run/containerd/containerd.sock -n k8s.io images import \
-        "/var/lib/rancher/k3s/agent/images/$airgap"
 fi
 cat > /etc/systemd/system/k3s.service <<EOF
 [Unit]
@@ -342,28 +334,27 @@ await_node() {
 }
 
 bring_up() (
-    scratch_mode=$1
-    certified=$(realpath -- "${UBS_QA_SCRATCH_CERTIFIED:?provide the approved native scratch artifact directory}")
+    build_mode=$1
     for tool in qemu-system-x86_64 qemu-img xorriso ssh ssh-keygen scp curl python3; do
         command -v "$tool" >/dev/null || die "missing dependency: $tool"
     done
     [[ $(uname -m) == x86_64 && -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] ||
         die 'amd64 with readable and writable /dev/kvm is required; TCG is not supported'
-    [[ -r $profile ]] || die 'repository AppArmor profile not found'
+    if [[ $build_mode == userns ]]; then
+        [[ -r $profile ]] || die 'repository AppArmor profile not found'
+    else
+        kata_archive=$(realpath -- "${UBS_QA_KATA_ARCHIVE:?provide a verified upstream Kata static release tar.xz}")
+        [[ -s $kata_archive ]] || die 'Kata release archive is missing'
+        kata_runtime_class=${UBS_QA_KATA_RUNTIME_CLASS:?set the Kata RuntimeClass name}
+        [[ $kata_runtime_class =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ||
+            die 'Kata RuntimeClass must be a DNS label'
+    fi
     mkdir "$vm"
     cd -- "$vm"
 
     printf 'Downloading pinned Ubuntu and K3s artifacts\n' >&2
     fetch "$ubuntu_url/$ubuntu_image" "$ubuntu_sha" base.img
     chmod 0400 base.img
-    # A stock Ubuntu guest is not a certified scratch node. The approved
-    # image contains the host kernel/tools/handler for exactly this mode.
-    image_sha=$(<"$certified/build.img.sha256")
-    [[ $image_sha =~ ^[0-9a-f]{64}$ ]] || die 'invalid approved build image digest'
-    printf '%s  %s\n' "$image_sha" "$certified/build.img" | sha256sum --check --status ||
-        die 'approved build image checksum mismatch'
-    cp --reflink=auto -- "$certified/build.img" build.img
-    chmod 0400 build.img
     fetch "$k3s_url/k3s" "$k3s_sha" k3s
     fetch "$k3s_url/$airgap" "$airgap_sha" "$airgap"
 
@@ -411,6 +402,22 @@ bring_up() (
     guest build sudo systemctl enable --now k3s.service
     await_node "$build_node"
     kube label "node/$build_node" ubs.io.node-restriction.kubernetes.io/build=true
+    if [[ $build_mode == kata ]]; then
+        kube create -f - <<EOF
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: $kata_runtime_class
+handler: kata
+overhead:
+  podFixed:
+    cpu: 250m
+    memory: 256Mi
+scheduling:
+  nodeSelector:
+    ubs.io.node-restriction.kubernetes.io/build: "true"
+EOF
+    fi
     # Keep the admin credential file private and expose only the verified,
     # loopback-bound API endpoint. The serving certificate covers 127.0.0.1.
     guest control sudo cat /etc/rancher/k3s/k3s.yaml |
@@ -424,8 +431,11 @@ CONTROL_IP=$control_ip
 BUILD_IP=$build_ip
 STORAGE_IP=$storage_ip
 K3S_VERSION=$k3s_version
-SCRATCH_MODE=$scratch_mode
+BUILD_MODE=$build_mode
 EOF
+    if [[ $build_mode == kata ]]; then
+        printf 'KATA_RUNTIME_CLASS=%s\n' "$kata_runtime_class" >> nodes.env
+    fi
     mv -- kubeconfig nodes.env "$work/"
     printf 'KUBECONFIG=%q\nNode metadata: %s/nodes.env\n' "$work/kubeconfig" "$work"
 )
@@ -506,13 +516,6 @@ case $action in
     put)
         [[ $# == 3 ]] || usage
         put "$@"
-        ;;
-    broker)
-        [[ $# == 0 && ! -e $vm/broker.sock && ! -L $vm/broker.sock ]] || usage
-        ssh_options control
-        cd -- "$vm"
-        exec ssh "${options[@]}" -p "$port" -o ExitOnForwardFailure=yes \
-            -o StreamLocalBindMask=0177 -N -L "broker.sock:$build_ip:9443" ubuntu@127.0.0.1
         ;;
     tunnel)
         [[ $# == 2 ]] || usage

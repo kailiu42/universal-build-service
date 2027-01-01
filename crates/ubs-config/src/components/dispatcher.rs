@@ -88,7 +88,7 @@ pub struct DispatcherSettings {
     pub pesign: PesignPolicy,
 }
 
-/// Exact CPU request, CPU limit, and memory limit from a native Package scratch profile.
+/// CPU request, CPU limit, and memory limit for Package Jobs in a Kubernetes pool.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -262,7 +262,7 @@ pub struct PoolSizingConfig {
     #[serde(default)]
     #[schemars(extend("uniqueItems" = true))]
     pub enforce: Vec<SizingDimension>,
-    /// CPU and memory from the pool's scratch profile for native Kubernetes Package Pods.
+    /// CPU and memory for Package Jobs in the Kubernetes pool.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fixed_package_resources: Option<FixedPackageResources>,
 }

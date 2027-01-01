@@ -34,7 +34,6 @@ pub(crate) struct Resources {
     certified_disk_budget: u64,
     overhead: ResourceVector,
     native: Option<NativeCharge>,
-    native_pod: Option<crate::kube::NativePod>,
     podman_slot_disk: Option<u64>,
     vm: VmType,
     delegated: bool,
@@ -102,11 +101,10 @@ impl Resources {
                 capacity,
                 certified_disk_budget: capacity.disk_bytes,
                 overhead: ResourceVector {
-                    disk_bytes: kube.disk_overhead * MIB,
+                    disk_bytes: kube.disk_overhead_bytes(),
                     ..Default::default()
                 },
                 native: None,
-                native_pod: Some(kube.native.clone()),
                 podman_slot_disk: None,
                 vm: VmType::Kube,
                 delegated: false,
@@ -272,7 +270,6 @@ impl Resources {
                 ResourceVector::default()
             },
             native,
-            native_pod: None,
             podman_slot_disk,
             vm: config.vm_type(),
             delegated,
@@ -283,14 +280,10 @@ impl Resources {
         if let Some(bytes) = self.podman_slot_disk {
             return vec![DiskClass::Fixed { bytes }];
         }
-        if let Some(native) = &self.native_pod {
-            let budget = self
-                .certified_disk_budget
-                .saturating_sub(self.overhead.disk_bytes);
-            return native
-                .disk_sizes()
-                .filter(|&bytes| bytes <= budget.saturating_sub(native.disk_overhead(Some(bytes))))
-                .map(|bytes| DiskClass::Fixed { bytes })
+        if self.vm == VmType::Kube {
+            // The class is an accounting range, not a storage reservation.
+            return dynamic_disk_class(MIB, self.kube_workspace_budget(self.certified_disk_budget))
+                .into_iter()
                 .collect();
         }
         let overhead = self
@@ -384,7 +377,7 @@ impl Resources {
             || (self.vm == VmType::Kube
                 && (charge.cpu_millis > grant.cpu_limit_millis
                     || charge.memory_bytes > i64::MAX as u64
-                    || charge.disk_bytes > i64::MAX as u64 - self.overhead.disk_bytes))
+                    || charge.disk_bytes > self.kube_workspace_budget(u64::MAX)))
         {
             return Err(RejectReason::InvalidGrant);
         }
@@ -407,17 +400,8 @@ impl Resources {
             return Err(RejectReason::ExceedsCapacity);
         }
         let overhead = match execution {
-            Execution::NativePod => {
-                let native = self.native_pod.as_ref().ok_or(RejectReason::InvalidGrant)?;
-                if !native.accepts(grant) {
-                    return Err(RejectReason::InvalidGrant);
-                }
-                ResourceVector {
-                    disk_bytes: self.overhead.disk_bytes
-                        + native.disk_overhead(Some(charge.disk_bytes)),
-                    ..self.overhead
-                }
-            }
+            Execution::NativePod if self.vm == VmType::Kube => self.overhead,
+            Execution::NativePod => return Err(RejectReason::InvalidGrant),
             Execution::NativeKvm => {
                 let native = self.native.as_ref().ok_or(RejectReason::ExceedsCapacity)?;
                 charge.cpu_millis = charge.cpu_millis.max(grant.cpu_limit_millis);
@@ -466,13 +450,19 @@ impl Resources {
                 .saturating_sub(native.memory_overhead);
             available.disk_bytes = native_disk;
         }
-        if let Some(native) = &self.native_pod {
-            available.disk_bytes = native.advertised_disk(available.disk_bytes);
+        if self.vm == VmType::Kube {
+            available.disk_bytes = self.kube_workspace_budget(remaining.disk_bytes);
         }
         if let Some(slot) = self.podman_slot_disk {
             available.disk_bytes = available.disk_bytes / slot * slot;
         }
         available
+    }
+
+    fn kube_workspace_budget(&self, disk_bytes: u64) -> u64 {
+        disk_bytes
+            .min(i64::MAX as u64)
+            .saturating_sub(self.overhead.disk_bytes)
     }
 
     pub(crate) fn metrics(&self, available: ResourceVector) {
@@ -515,7 +505,6 @@ impl Resources {
                 root_overcommit_ratio: 1,
                 static_budget: static_charge,
             }),
-            native_pod: None,
             podman_slot_disk: None,
             vm: VmType::Podman,
             delegated: true,
@@ -533,40 +522,16 @@ impl Resources {
     }
 
     #[cfg(test)]
-    pub(crate) fn pod_fixture(capacity: ResourceVector, overhead: ResourceVector) -> Result<Self> {
-        let native_pod = serde_json::from_value(serde_json::json!({
-            "runtime": "ubs-scratch-userns",
-            "profile_digest": format!("sha256:{}", "a".repeat(64)),
-            "node_name": "scratch",
-            "node_uid": "20bd5c94-d2ae-47ea-a29e-484dbc03dc26",
-            "broker_url": "https://10.10.0.2:9443",
-            "ca": "/ca.pem",
-            "identity": "/identity.pem",
-            "cpu_request_millis": 1000,
-            "cpu_limit_millis": 2000,
-            "memory_bytes": 2 * MIB,
-            "input_bytes": 4 * MIB,
-            "output_bytes": 8 * MIB,
-            "preflight_bytes": 4 * MIB,
-            "geometry": {
-                ((4 * MIB).to_string()): {
-                    "length": 5 * MIB, "free_blocks": 1000, "inodes": 256, "journal_blocks": 128
-                },
-                ((8 * MIB).to_string()): {
-                    "length": 20 * MIB, "free_blocks": 2000, "inodes": 256, "journal_blocks": 128
-                }
-            }
-        }))?;
-        Ok(Self {
+    pub(crate) fn pod_fixture(capacity: ResourceVector, overhead: ResourceVector) -> Self {
+        Self {
             capacity,
             certified_disk_budget: capacity.disk_bytes,
             overhead,
             native: None,
-            native_pod: Some(native_pod),
             podman_slot_disk: None,
             vm: VmType::Kube,
             delegated: false,
-        })
+        }
     }
 }
 
@@ -1168,9 +1133,9 @@ cache: {{dir: {root}/cache}}
     }
 
     #[test]
-    fn kube_checks_enforceable_cpu_limit_against_capacity() -> Result<()> {
+    fn kube_checks_enforceable_cpu_limit_against_capacity() {
         let capacity = vector(2000, 4 * MIB, 31 * MIB);
-        let mut resources = Resources::pod_fixture(capacity, vector(250, MIB, MIB))?;
+        let mut resources = Resources::pod_fixture(capacity, vector(250, MIB, MIB));
         let grant = ResourceGrant {
             cpu_limit_millis: 2000,
             charged: Some(vector(1000, 2 * MIB, 4 * MIB)),
@@ -1183,62 +1148,59 @@ cache: {{dir: {root}/cache}}
         resources.capacity.cpu_millis = 2250;
         assert_eq!(
             resources.charge(&grant, Execution::NativePod),
-            Ok(vector(1250, 3 * MIB, 31 * MIB))
+            Ok(vector(1250, 3 * MIB, 5 * MIB))
         );
-        Ok(())
     }
 
     #[test]
-    fn native_pod_advertises_only_certified_workspace_that_fits_physical_budget() -> Result<()> {
-        let capacity = vector(3000, 6 * MIB, 77 * MIB - 1);
-        let mut resources = Resources::pod_fixture(capacity, vector(0, 0, MIB))?;
-        let runtime_overhead = vector(250, MIB, 0);
-        // I, A and E cost 5 + 20 + 1 MiB before accounting for either D.
-        for (disk_budget, advertised_disk) in [
-            (31 * MIB - 1, 0),
-            (31 * MIB, 4 * MIB),
-            (46 * MIB - 1, 4 * MIB),
-            (46 * MIB, 8 * MIB),
-        ] {
-            resources.capacity.disk_bytes = disk_budget;
-            resources.include_runtime_overhead(runtime_overhead)?;
-            assert_eq!(
-                resources.package_disk_classes(),
-                [
-                    DiskClass::Fixed { bytes: 4 * MIB },
-                    DiskClass::Fixed { bytes: 8 * MIB },
-                ]
-            );
-            assert_eq!(
-                resources.advertised(resources.remaining([])),
-                vector(2750, 5 * MIB, advertised_disk),
-                "disk budget {disk_budget}"
-            );
-        }
-        resources.certified_disk_budget = 46 * MIB - 1;
+    fn kube_advertises_dynamic_workspace_after_disk_and_runtime_overhead() -> Result<()> {
+        let capacity = vector(3000, 6 * MIB, 15 * MIB - 1);
+        let mut resources = Resources::pod_fixture(capacity, vector(0, 0, 3 * MIB));
+        resources.include_runtime_overhead(vector(250, MIB, 0))?;
         assert_eq!(
             resources.package_disk_classes(),
-            [DiskClass::Fixed { bytes: 4 * MIB }]
+            [DiskClass::Dynamic {
+                min_bytes: MIB,
+                max_bytes: 11 * MIB,
+                step_bytes: MIB,
+            }]
+        );
+        assert_eq!(
+            resources.advertised(resources.remaining([])),
+            vector(2750, 5 * MIB, 12 * MIB - 1)
         );
 
-        resources.capacity = capacity;
-        for (workspace, physical_disk, next_workspace) in
-            [(4 * MIB, 31 * MIB, 4 * MIB), (8 * MIB, 46 * MIB, 0)]
-        {
+        for workspace in [4 * MIB, 7 * MIB, 11 * MIB] {
             let grant = ResourceGrant {
                 charged: Some(vector(1000, 2 * MIB, workspace)),
                 jobs: 1,
                 cpu_limit_millis: 2000,
             };
             let charge = resources.charge(&grant, Execution::NativePod).unwrap();
-            assert_eq!(charge, vector(1250, 3 * MIB, physical_disk));
+            assert_eq!(charge, vector(1250, 3 * MIB, workspace + 3 * MIB));
             assert_eq!(
                 resources.advertised(resources.remaining([charge])),
-                vector(1500, 2 * MIB, next_workspace),
+                vector(1500, 2 * MIB, (9 * MIB - 1).saturating_sub(workspace)),
                 "after admitting workspace {workspace}"
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn kube_workspace_and_overhead_must_fit_a_signed_quantity() {
+        let capacity = vector(3000, 6 * MIB, u64::MAX);
+        let resources = Resources::pod_fixture(capacity, vector(0, 0, MIB));
+        let workspace = i64::MAX as u64 - MIB;
+        assert_eq!(resources.advertised(capacity).disk_bytes, workspace);
+        assert_eq!(
+            resources.charge(&root_grant(workspace), Execution::NativePod),
+            Ok(vector(1000, MIB, i64::MAX as u64))
+        );
+        assert_eq!(
+            resources.charge(&root_grant(workspace + 1), Execution::NativePod),
+            Err(RejectReason::InvalidGrant)
+        );
     }
 
     #[test]

@@ -319,7 +319,7 @@
     },
     "FixedPackageResources": {
       "additionalProperties": false,
-      "description": "Exact CPU request, CPU limit, and memory limit from a native Package scratch profile.",
+      "description": "CPU request, CPU limit, and memory limit for Package Jobs in a Kubernetes pool.",
       "properties": {
         "cpu_limit_millis": {
           "description": "CPU limit enforced by the Pod, in millicores.",
@@ -479,7 +479,7 @@
               "type": "null"
             }
           ],
-          "description": "CPU and memory from the pool's scratch profile for native Kubernetes Package Pods."
+          "description": "CPU and memory for Package Jobs in the Kubernetes pool."
         },
         "mode": {
           "description": "Whether sizing is off, recorded in shadow, or enforced.",

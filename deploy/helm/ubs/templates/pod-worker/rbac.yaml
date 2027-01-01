@@ -35,7 +35,7 @@ rules:
     verbs: [patch]
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
-    resourceNames: [ubs-scratch-builds]
+    resourceNames: [{{ $kube.namespace | quote }}]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -64,18 +64,12 @@ rules:
       - {{ printf "%s-%s" $clusterName $kind }}
       {{- end }}
     verbs: [get]
+  {{- if eq $kube.mode "kata" }}
   - apiGroups: [node.k8s.io]
     resources: [runtimeclasses]
-    resourceNames: [{{ $kube.native.runtime | quote }}]
+    resourceNames: [{{ $kube.runtime_class | quote }}]
     verbs: [get]
-  - apiGroups: [""]
-    resources: [nodes]
-    resourceNames: [{{ $kube.native.node_name | quote }}]
-    verbs: [get]
-  - apiGroups: [admissionregistration.k8s.io]
-    resources: [validatingwebhookconfigurations]
-    resourceNames: [ubs-scratch-native]
-    verbs: [get]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

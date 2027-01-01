@@ -23,26 +23,22 @@ dispatcher:
         pools:
           qa-pod-worker:
             mode: enforce
-            enforce: [disk] # CPU and memory remain at the certified static pin.
+            enforce: [disk]
         params:
           default_resources:
             cpu_millis: 2000
-            memory_bytes: 402653184 # 384 MiB; no higher certified memory grant.
-            disk_bytes: 1073741824 # Cold-start D; first disk retry can use 2 GiB.
+            memory_bytes: 805306368
+            disk_bytes: 1073741824
           default_jobs: 2
           prior_slope_bytes: 67108864
           memory_padding_bytes: 268435456
           disk_multiplier: 1.0
-          # A learned positive peak plus this padding falls back to the
-          # largest calibrated static D, not an uncertified intermediate size.
-          disk_padding_bytes: 2147483648
+          disk_padding_bytes: 268435456
 
 podWorker:
   enabled: true
   oidc:
     existingSecret: ubs-pod-worker-oidc
-  scratch:
-    existingSecret: ubs-pod-worker-scratch
   nodeSelector:
     ubs.io.node-restriction.kubernetes.io/qa-control: "true"
   workspace:
@@ -57,21 +53,17 @@ podWorker:
       client_id: ubs-worker-default
     capacity:
       cpu_millis: 2000
-      memory: 384MiB
-      disk: 6GiB
+      memory: 1GiB
+      disk: 24GiB
     kubernetes:
-      namespace: ubs-scratch-builds
+      namespace: ubs-builds
       owner: qa-pod-worker
-      disk_overhead: 512MiB # E (kubelet ephemeral storage), not D (CSI work).
+      mode: userns
+      disk_overhead: 512MiB
+      input_budget: 1GiB
+      output_budget: 1GiB
       node_selector:
         ubs.io.node-restriction.kubernetes.io/build: "true"
-      native:
-        cpu_request_millis: 2000
-        cpu_limit_millis: 2000
-        memory_bytes: 402653184
-        input_bytes: 1073741824
-        output_bytes: 1073741824
-        preflight_bytes: 1073741824
 
 # The fixture attaches the storage routes exclusively to its storage listener.
 srcstore:

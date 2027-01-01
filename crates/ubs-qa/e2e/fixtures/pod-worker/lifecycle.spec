@@ -3,30 +3,15 @@ Version:        1
 Release:        0
 Summary:        Disposable per-build Pod lifecycle fixture
 License:        MIT
-Source0:        probe.c
-BuildRequires:  gcc
-
 %description
-A short package build with a bounded resource or lifetime probe.
+A package build held long enough to observe restart or cancellation.
 
 %prep
 %setup -q -c -T
 
 %build
-case '@CASE@' in
-    oom|disk)
-        cc -O2 -Wall -Wextra -Werror -o probe %{SOURCE0}
-        case '@CASE@' in
-            oom) ./probe memory ;;
-            disk) ./probe disk ;;
-        esac
-        ;;
-    hold)
-        echo 'ubs-pod-worker: holding live build'
-        sleep 150
-        ;;
-    *) exit 2 ;;
-esac
+echo 'ubs-pod-worker: holding live build'
+sleep 150
 
 %install
 mkdir -p %{buildroot}%{_datadir}/%{name}

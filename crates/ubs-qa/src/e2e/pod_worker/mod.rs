@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio::{process::Command, time::timeout};
 
 use super::Run;
-use evidence::Scenario;
+use evidence::{Budgets, Scenario};
 use watch::Observation;
 
 pub(super) const PACKAGE_STEPS: &[(&str, &[&str])] = packages::STEPS;
@@ -29,15 +29,12 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("base.project", &["pod.preflight"]),
     ("base.upload", &["base.project"]),
     ("base.ready", &["base.upload"]),
-    ("pod.oom", &["base.ready"]),
-    ("pod.disk", &["base.ready"]),
     ("pod.restart", &["base.ready"]),
     ("pod.cancel", &["base.ready"]),
 ];
 
 const MIB: u64 = 1024 * 1024;
 const CONTROL_NS: &str = "ubs";
-const OWNER: &str = "qa-pod-worker";
 const OWNER_SELECTOR: &str = "app.kubernetes.io/name=ubs-build,ubs.build/owner=qa-pod-worker";
 const BUILD_NODE_LABEL: &str = "ubs.io.node-restriction.kubernetes.io/build";
 const CONTROL_NODE_LABEL: &str = "ubs.io.node-restriction.kubernetes.io/qa-control";
@@ -48,49 +45,67 @@ pub(super) struct Config {
     pool: String,
     namespace: String,
     deployment: String,
-    disk_overhead: u64,
-    mode: String,
+    build_node: String,
+    budgets: Budgets,
+    runtime_class: Option<String>,
 }
 
 impl Config {
     pub(super) fn load(work: &Path) -> Result<Self> {
         let work = work.canonicalize()?;
         let env = fs::read_to_string(work.join("deploy.env"))?;
-        let get = |key| {
+        let value = |key: &str| {
             env.lines()
                 .filter_map(|line| line.split_once('='))
                 .find_map(|(name, value)| (name == key).then_some(value))
-                .with_context(|| format!("Pod worker deployment is missing {key}"))
         };
-        let mode = fs::read_to_string(work.join("mode"))?.trim().to_owned();
-        ensure!(
-            matches!(mode.as_str(), "userns" | "kata"),
-            "invalid Pod mode"
-        );
-        let namespace = get("BUILD_NAMESPACE")?;
+        let get = |key: &str| {
+            value(key).with_context(|| format!("Pod worker deployment is missing {key}"))
+        };
+        let dns_label = |name: &str| {
+            let byte_ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+            name.len() <= 63
+                && name.bytes().next().is_some_and(byte_ok)
+                && name.bytes().last().is_some_and(byte_ok)
+                && name.bytes().all(|b| byte_ok(b) || b == b'-')
+        };
+        let mode = fs::read_to_string(work.join("mode"))?;
+        let runtime_class = match (mode.trim(), value("KATA_RUNTIME_CLASS")) {
+            ("userns", None) => None,
+            ("kata", Some(class)) if dns_label(class) => Some(class.to_owned()),
+            _ => bail!("userns must omit RuntimeClass and Kata must set a DNS-label RuntimeClass"),
+        };
+        let namespace = value("BUILD_NAMESPACE").unwrap_or("ubs-builds");
         let deployment = get("POD_WORKER_DEPLOYMENT")?;
         let deployment = deployment.strip_prefix("deployment/").unwrap_or(deployment);
-        for name in [namespace, deployment] {
+        let build_node = get("BUILD_NODE")?;
+        for name in [namespace, deployment, build_node] {
             ensure!(
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-                "invalid namespace or Deployment name"
+                dns_label(name),
+                "invalid namespace, Deployment or build node name"
             );
         }
+        let bytes = |key: &str, default: &str| {
+            value(key)
+                .unwrap_or(default)
+                .parse::<u64>()?
+                .checked_mul(MIB)
+                .filter(|n| *n > 0)
+                .with_context(|| format!("invalid {key}"))
+        };
         Ok(Self {
             work,
             api: crate::http::credential_url(get("API_URL")?)?,
             pool: get("POD_WORKER_POOL")?.to_owned(),
             namespace: namespace.to_owned(),
             deployment: deployment.to_owned(),
-            disk_overhead: get("DISK_OVERHEAD_MIB")?
-                .parse::<u64>()?
-                .checked_mul(MIB)
-                .filter(|n| *n > 0)
-                .context("invalid fixed disk overhead")?,
-            mode,
+            build_node: build_node.to_owned(),
+            budgets: Budgets {
+                input: bytes("INPUT_BUDGET_MIB", "1024")?,
+                output: bytes("OUTPUT_BUDGET_MIB", "1024")?,
+                margin: bytes("DISK_OVERHEAD_MIB", "4096")?,
+            },
+            runtime_class,
         })
     }
 
@@ -103,7 +118,11 @@ impl Config {
     }
 
     pub(super) fn isolation(&self) -> &str {
-        if self.mode == "kata" { "vm" } else { "any" }
+        if self.runtime_class.is_some() {
+            "vm"
+        } else {
+            "any"
+        }
     }
 
     pub(super) fn check_api(&self, api: &Url) -> Result<()> {
@@ -185,6 +204,7 @@ impl Config {
             .partition(|n| n["metadata"]["labels"][BUILD_NODE_LABEL] == "true");
         ensure!(
             build.len() == 1
+                && build[0]["metadata"]["name"] == self.build_node.as_str()
                 && trusted.len() == 1
                 && trusted[0]["metadata"]["labels"][CONTROL_NODE_LABEL] == "true"
                 && build[0]["metadata"]["labels"][CONTROL_NODE_LABEL].is_null()
@@ -198,23 +218,10 @@ impl Config {
                     )),
             "requires a ready build node separate from the ready trusted node"
         );
-        let scratch = watch::ScratchPin::load(&self.work)?;
-        ensure!(
-            build[0]["metadata"]["name"] == scratch.node_name
-                && build[0]["metadata"]["uid"] == scratch.node_uid
-                && build[0]["status"]["nodeInfo"]["bootID"] == scratch.boot_id
-                && scratch.runtime == format!("ubs-scratch-{}", self.mode)
-                && scratch
-                    .profile_digest
-                    .strip_prefix("sha256:")
-                    .is_some_and(|digest| {
-                        digest.len() == 64
-                            && digest
-                                .bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    }),
-            "active build node or runtime differs from the certified scratch scope"
-        );
+        if let Some(class) = &self.runtime_class {
+            self.raw(&format!("/apis/node.k8s.io/v1/runtimeclasses/{class}"))
+                .await?;
+        }
         for pod in pods["items"]
             .as_array()
             .context("missing control plane Pod inventory")?
@@ -285,10 +292,14 @@ impl Config {
                 .as_str()
                 .context("controller image missing")?
                 .into(),
-            mode: self.mode.clone(),
-            node_uid: scratch.node_uid,
-            profile_digest: scratch.profile_digest,
-            runtime: scratch.runtime,
+            mode: if self.runtime_class.is_some() {
+                "kata"
+            } else {
+                "userns"
+            }
+            .into(),
+            node_uid: evidence::identity(&build[0]["metadata"], "uid")?.into(),
+            runtime_class: self.runtime_class.clone(),
         };
         ensure!(
             scope.image.contains("@sha256:"),
@@ -313,8 +324,6 @@ pub(super) async fn step(run: &mut Run, id: &str) -> Result<()> {
     let scenario = match id {
         "pod.preflight" => return config(run)?.preflight(run).await,
         "pod.isolation" => return isolation::verify(run, config(run)?),
-        "pod.oom" => return lifecycle::run(run, Scenario::Oom).await,
-        "pod.disk" => return lifecycle::run(run, Scenario::Disk).await,
         "pod.restart" => return lifecycle::run(run, Scenario::Restart).await,
         "pod.cancel" => return lifecycle::run(run, Scenario::Cancel).await,
         "pod.rpm.build" => Scenario::Success(1),
@@ -325,9 +334,7 @@ pub(super) async fn step(run: &mut Run, id: &str) -> Result<()> {
     };
     let observation = Observation::start(config(run)?).await?;
     packages::step(run, id).await?;
-    let evidence = observation
-        .finish(scenario, config(run)?.disk_overhead, run.poll)
-        .await?;
+    let evidence = observation.finish(scenario, run.poll).await?;
     lifecycle::match_package_attempts(run, id, &evidence).await?;
     save(run, &evidence.summary)
 }

@@ -1,9 +1,8 @@
 //! Kubernetes controller; the API identity never leaves this process.
 
 mod execution;
-mod manifest;
+pub(crate) mod manifest;
 mod monitor;
-mod scratch;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -12,49 +11,45 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
     net::IpAddr,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use reqwest::{Method, StatusCode};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::{self, Instant};
-use ubs_kube::{Client, Error};
+use ubs_kube::{Client, Error, METADATA_LIST};
 use ubs_proto::worker::v1::{AssignJob, ResourceVector};
 use url::Url;
 
-use crate::slot::{DrainCause, Event, Job};
+use crate::resources::MIB;
 
 const OWNER: &str = "ubs.build/owner";
-const PREFLIGHT_JOB: &str = "ubsb-preflight";
+const INTENT: &str = "ubs.build/intent";
 const POLL: Duration = Duration::from_secs(1);
 
 pub(crate) use execution::{Completion, Report};
-pub(crate) use scratch::{CAPABILITY as NATIVE_CAPABILITY, NativePod, NativeVolume};
+pub(crate) use manifest::{JobSpec, Phase, TemporaryVolume};
+pub(crate) use monitor::{Observation, Outcome, PhaseState, phase_state};
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub(crate) struct Kubernetes {
     pub(crate) namespace: String,
     pub(crate) owner: String,
+    /// Image for the Package adapter; other workloads provide their own image.
     pub(crate) image: String,
     pub(crate) apparmor_profile: Option<String>,
     pub(crate) storage_ip: IpAddr,
     pub(crate) storage_hostname: String,
     pub(crate) node_selector: BTreeMap<String, String>,
-    pub(crate) native: NativePod,
-    /// Per-job disk overhead, in whole MiB. With native scratch overhead, the
-    /// total must be less than `i64::MAX` bytes.
-    #[serde(
-        default = "default_disk_overhead",
-        with = "crate::config::size_text::mib_u64"
-    )]
-    #[schemars(schema_with = "crate::config::size_text::mib_u64_schema")]
+    /// A Kata RuntimeClass; omit for Linux user namespaces.
+    pub(crate) runtime_class: Option<String>,
+    /// Per-Job margin for writable layers and logs, in MiB.
     pub(crate) disk_overhead: u64,
+    pub(crate) input_budget: u64,
+    pub(crate) output_budget: u64,
 }
 
 pub(crate) const fn default_disk_overhead() -> u64 {
@@ -72,13 +67,29 @@ fn dns_label(value: &str) -> bool {
 
 impl Kubernetes {
     pub(crate) fn is_kata(&self) -> bool {
-        self.native.runtime == ubs_scratch::admission::KATA_RUNTIME
+        self.runtime_class.is_some()
+    }
+
+    pub(crate) fn input_bytes(&self) -> u64 {
+        self.input_budget * MIB
+    }
+
+    pub(crate) fn output_bytes(&self) -> u64 {
+        self.output_budget * MIB
+    }
+
+    pub(crate) fn disk_overhead_bytes(&self) -> u64 {
+        (self.disk_overhead + self.input_budget + self.output_budget) * MIB
     }
 
     pub(crate) fn validate(&self, origins: &[String]) -> Result<()> {
         ensure!(
             dns_label(&self.namespace) && dns_label(&self.owner),
             "invalid Kubernetes namespace or owner label"
+        );
+        ensure!(
+            self.runtime_class.as_deref().is_none_or(dns_label),
+            "invalid Kubernetes Kata RuntimeClass name"
         );
         ensure!(
             self.is_kata() || self.apparmor_profile.is_some(),
@@ -91,11 +102,6 @@ impl Kubernetes {
             "Kubernetes AppArmor profile must be ubs-pod-build"
         );
         ensure!(
-            self.namespace == scratch::NAMESPACE,
-            "native scratch requires the dedicated namespace"
-        );
-        self.native.validate()?;
-        ensure!(
             crate::config::pinned_image(&self.image),
             "Kubernetes build image must be pinned by SHA-256 digest"
         );
@@ -106,11 +112,15 @@ impl Kubernetes {
             "Kubernetes requires a dedicated build node selector"
         );
         ensure!(
-            (1..=i64::MAX as u64 / crate::resources::MIB).contains(&self.disk_overhead)
-                && (self.disk_overhead * crate::resources::MIB)
-                    .checked_add(self.native.disk_overhead(None))
-                    .is_some_and(|bytes| bytes < i64::MAX as u64),
-            "invalid Kubernetes disk_overhead: total with native scratch must be less than i64::MAX bytes"
+            self.disk_overhead > 0 && self.input_budget >= 2 && self.output_budget > 0,
+            "Kubernetes disk budgets require positive margins and at least 2MiB for input"
+        );
+        ensure!(
+            self.disk_overhead
+                .checked_add(self.input_budget)
+                .and_then(|total| total.checked_add(self.output_budget))
+                .is_some_and(|total| total <= i64::MAX as u64 / MIB),
+            "invalid Kubernetes disk budgets: total must fit in a signed byte quantity"
         );
         ensure!(
             self.storage_ip.is_ipv4() && ubs_kube::usable_ip(self.storage_ip),
@@ -137,9 +147,7 @@ pub(crate) struct Controller {
     client: Client,
     cfg: Kubernetes,
     root: PathBuf,
-    scratch: scratch::Scratch,
-    _scratch_writer: fs::File,
-    native_quarantined: AtomicBool,
+    _state_writer: fs::File,
 }
 
 impl Controller {
@@ -154,15 +162,6 @@ impl Controller {
     }
 
     async fn with_client(cfg: &Kubernetes, build_root: PathBuf, client: Client) -> Result<Self> {
-        Self::with_broker(cfg, build_root, client, scratch::Scratch::new(&cfg.native)?).await
-    }
-
-    async fn with_broker(
-        cfg: &Kubernetes,
-        build_root: PathBuf,
-        client: Client,
-        scratch: scratch::Scratch,
-    ) -> Result<Self> {
         let version = client.get("/version").await?;
         let major = version["major"]
             .as_str()
@@ -185,49 +184,48 @@ impl Controller {
             }
             Err(error) => return Err(error.into()),
         }
-        let scratch_writer = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let writer = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(root.join(".scratch-writer"))?;
-            writer
-                .try_lock()
-                .context("another controller owns the native scratch state")?;
-            writer
-        };
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(root.join(".controller-writer"))?;
+        writer
+            .try_lock()
+            .context("another controller owns this Kubernetes state")?;
         Ok(Self {
             client,
             cfg: cfg.clone(),
             root,
-            scratch,
-            _scratch_writer: scratch_writer,
-            native_quarantined: AtomicBool::new(false),
+            _state_writer: writer,
         })
     }
 
-    pub(crate) fn native_quarantined(&self) -> bool {
-        self.native_quarantined.load(Ordering::Acquire)
-    }
-
-    pub(crate) async fn pool_pressure(&self) -> Result<crate::resources::disk::PoolUsage> {
-        self.scratch.pressure().await
-    }
-
-    /// Refuse to recover existing reservations under a different controller environment.
+    /// Refuse to recover existing executions under a different worker or environment.
     pub(crate) fn bind_identity(&self, worker: &str, pool: &str) -> Result<()> {
         const IDENTITY: &str = "controller-identity.json";
-        let expected = serde_json::to_vec(&(worker, pool, &self.cfg))?;
+        let expected = serde_json::to_vec(&(
+            worker,
+            pool,
+            &self.cfg.namespace,
+            &self.cfg.owner,
+            &self.cfg.runtime_class,
+            &self.cfg.apparmor_profile,
+            &self.cfg.node_selector,
+            &self.cfg.image,
+            self.cfg.storage_ip,
+            &self.cfg.storage_hostname,
+            self.cfg.input_budget,
+            self.cfg.output_budget,
+            self.cfg.disk_overhead,
+        ))?;
         if state::read_optional(&self.root, IDENTITY)?.as_deref() == Some(expected.as_slice()) {
             return Ok(());
         }
         for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
             ensure!(
-                !entry
+                !entry?
                     .file_name()
                     .to_str()
                     .is_some_and(|name| name.parse::<u32>().is_ok()),
@@ -235,17 +233,6 @@ impl Controller {
             );
         }
         state::atomic(&self.root, IDENTITY, &expected)
-    }
-
-    fn quarantine_native(
-        &self,
-        job: &Job,
-        events: &tokio::sync::mpsc::UnboundedSender<Event>,
-        cause: DrainCause,
-    ) {
-        if !self.native_quarantined.swap(true, Ordering::AcqRel) {
-            job.drain_host(events, cause);
-        }
     }
 
     async fn verify_boundary(&self) -> Result<()> {
@@ -275,81 +262,41 @@ impl Controller {
                 "Kubernetes build admission policy is not enforced"
             );
         }
-        {
-            let webhook = self
-                .client
-                .get(&format!(
-                    "{api}/validatingwebhookconfigurations/ubs-scratch-native"
-                ))
-                .await
-                .context("missing native scratch admission webhook")?;
-            let hooks = webhook["webhooks"]
-                .as_array()
-                .context("missing scratch admission hooks")?;
-            let service = json!({
-                "name":"ubs-scratch-webhook", "namespace":"ubs-scratch-system",
-                "port":443, "path":"/validate"
-            });
-            ensure!(
-                hooks.iter().any(|hook| {
-                    hook["name"] == "native.scratch.ubs.build" && hook["failurePolicy"] == "Fail"
-                        && hook["clientConfig"]["service"] == service
-                        && hook["namespaceSelector"].as_object().is_none_or(serde_json::Map::is_empty)
-                        && hook["objectSelector"].as_object().is_none_or(serde_json::Map::is_empty)
-                        && hook["matchPolicy"] == "Exact"
-                        && hook["rules"] == json!([
-                            {"operations":["CREATE","UPDATE"],"apiGroups":["batch"],"apiVersions":["v1"],
-                                "resources":["jobs"],"scope":"Namespaced"},
-                            {"operations":["CREATE","UPDATE"],"apiGroups":[""],"apiVersions":["v1"],
-                                "resources":["pods","pods/ephemeralcontainers","pods/resize"],"scope":"Namespaced"},
-                            {"operations":["CONNECT"],"apiGroups":[""],"apiVersions":["v1"],
-                                "resources":["pods/exec","pods/attach","pods/portforward"],"scope":"Namespaced"}
-                        ])
-                }),
-                "native scratch admission webhook is not enforced"
-            );
-            let policy = self
-                .client
-                .get(&format!(
-                    "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies/{}",
-                    self.cfg.namespace,
-                    scratch::NAMESPACE
-                ))
-                .await
-                .context("missing native scratch workload network policy")?;
-            let policy = &policy["spec"];
-            let cidr = format!("{}/32", self.cfg.storage_ip);
-            ensure!(
-                policy["podSelector"] == json!({})
-                    && policy["policyTypes"] == json!(["Ingress", "Egress"])
-                    && (policy["ingress"].is_null() || policy["ingress"] == json!([]))
-                    && policy["egress"]
-                        == json!([
-                            {"to":[{"ipBlock":{"cidr":cidr}}],"ports":[{"port":443,"protocol":"TCP"}]}
-                        ]),
-                "native scratch workload NetworkPolicy differs from the pinned boundary"
-            );
-        }
+        let namespace = &self.cfg.namespace;
+        let policy = self
+            .client
+            .get(&format!(
+                "/apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies/{namespace}"
+            ))
+            .await
+            .context("missing workload network policy")?;
+        let policy = &policy["spec"];
+        let cidr = format!("{}/32", self.cfg.storage_ip);
+        ensure!(
+            policy["podSelector"] == json!({})
+                && policy["policyTypes"] == json!(["Ingress", "Egress"])
+                && (policy["ingress"].is_null() || policy["ingress"] == json!([]))
+                && policy["egress"]
+                    == json!([
+                        {"to":[{"ipBlock":{"cidr":cidr}}],"ports":[{"port":443,"protocol":"TCP"}]}
+                    ]),
+            "Kubernetes workload NetworkPolicy differs from the pinned boundary"
+        );
         Ok(())
     }
 
     pub(crate) async fn overhead(&self) -> Result<ResourceVector> {
-        let runtime = &self.cfg.native.runtime;
+        let Some(runtime) = &self.cfg.runtime_class else {
+            return Ok(ResourceVector::default());
+        };
         let class = self
             .client
             .get(&format!("/apis/node.k8s.io/v1/runtimeclasses/{runtime}"))
             .await?;
         ensure!(
-            class["handler"] == *runtime,
-            "invalid scratch RuntimeClass handler"
+            class["handler"].as_str().is_some_and(dns_label),
+            "invalid Kata RuntimeClass handler"
         );
-        if !self.cfg.is_kata() {
-            ensure!(
-                class["overhead"]["podFixed"].is_null(),
-                "unexpected userns RuntimeClass overhead"
-            );
-            return Ok(ResourceVector::default());
-        }
         let fixed = &class["overhead"]["podFixed"];
         let memory_bytes = quantity(
             &fixed["memory"],
@@ -375,10 +322,6 @@ impl Controller {
     }
 
     pub(crate) fn initialize(&self, slot: u32, assign: &AssignJob) -> Result<()> {
-        ensure!(
-            !self.native_quarantined(),
-            "native Pod profile is quarantined"
-        );
         state::initialize(&self.slot_root(slot), assign)
     }
 
@@ -389,8 +332,9 @@ impl Controller {
     pub(crate) fn forget(&self, slot: u32) -> Result<()> {
         let path = self.slot_root(slot);
         ensure!(
-            scratch::Attempt::load(&path)?.is_none(),
-            "refusing to retire a slot whose native scratch cleanup is incomplete"
+            state::JobIdentity::load(&path)?.is_none_or(|identity| identity.removed)
+                && !path.join(state::QUARANTINE).try_exists()?,
+            "refusing to retire a slot whose Kubernetes cleanup is incomplete"
         );
         let retired = tempfile::Builder::new()
             .prefix(".retired-")
@@ -419,30 +363,35 @@ impl Controller {
                 name == index.to_string().as_str() && entry.file_type()?.is_dir(),
                 "unexpected Kubernetes slot state entry"
             );
-            let assign = state::load_assignment(&entry.path())?;
-            let progress = state::Progress::load(&entry.path())?;
-            let current = job_name(assign.job_id, assign.attempt);
-            let attempt = scratch::Attempt::load(&entry.path())?;
-            if let Some(attempt) = &attempt {
-                ensure!(
-                    self.cfg.native.matches(&self.cfg, attempt, &current),
-                    "durable scratch attempt no longer matches the configured platform"
-                );
+            let root = entry.path();
+            let assign = state::load_assignment(&root)?;
+            let identity = state::JobIdentity::load(&root)?;
+            let current = identity.as_ref().map_or_else(
+                || job_name(assign.job_id, assign.attempt),
+                |identity| identity.name.clone(),
+            );
+            let quarantine = root.join(state::QUARANTINE);
+            let quarantined = quarantine.try_exists()?;
+            if quarantined || root.join(state::DISCARD).try_exists()? {
+                // These attempts cannot publish. Complete cleanup before dropping their slots.
+                self.cancel_job(&root, &current).await?;
+                if quarantined {
+                    state::atomic(&root, state::DISCARD, b"")?;
+                    fs::remove_file(quarantine)?;
+                }
+                self.forget(index)?;
+                continue;
             }
+            let progress = state::Progress::load(&root)?;
+            let started = progress.started || progress.transfer_started;
+            let terminal = state::terminal(&root)?;
             ensure!(
                 active
-                    .insert(
-                        current,
-                        (
-                            attempt,
-                            progress.started || progress.transfer_started,
-                            state::terminal(&entry.path())?,
-                        ),
-                    )
+                    .insert(current, (index, identity, started, terminal))
                     .is_none(),
                 "duplicate durable Kubernetes execution"
             );
-            slots.push((index, assign, progress.started));
+            slots.push((index, assign, started));
         }
         let selector = format!("{OWNER}={}", self.cfg.owner);
         for job in self
@@ -456,18 +405,21 @@ impl Controller {
         {
             let name = name(&job)?;
             self.own(&job, name)?;
-            let (attempt, pod_required, terminal) = active
+            let (index, identity, started, terminal) = active
                 .remove(name)
-                .context("owned Job has no durable assignment; reconcile on its original node")?;
+                .context("owned Job has no durable assignment")?;
             ensure!(
-                self.matches_workload(name, attempt.as_ref(), pod_required, terminal, Some(&job))
+                self.matches_workload(name, identity.as_ref(), started, terminal, Some(&job))
                     .await?,
-                "owned Job or Pod does not match its recorded identity"
+                "owned Kubernetes Job or Pod does not match its durable identity"
             );
+            // A pre-start creation intent can recover a lost POST response.
+            let mut identity = identity.context("owned Job has no durable creation intent")?;
+            identity.record_uid(&self.slot_root(index), &job)?;
         }
-        for (name, (attempt, pod_required, terminal)) in active {
+        for (name, (_, identity, started, terminal)) in active {
             ensure!(
-                self.matches_workload(&name, attempt.as_ref(), pod_required, terminal, None)
+                self.matches_workload(&name, identity.as_ref(), started, terminal, None)
                     .await?,
                 "recorded Kubernetes Job is missing"
             );
@@ -480,7 +432,7 @@ impl Controller {
         &self,
         slot: u32,
         job_id: u64,
-        attempt_number: u32,
+        attempt: u32,
         lease_id: u64,
     ) -> Result<bool> {
         let root = self.slot_root(slot);
@@ -496,24 +448,33 @@ impl Controller {
             Err(error) => return Err(error),
         };
         if (assignment.job_id, assignment.attempt, assignment.lease_id)
-            != (job_id, attempt_number, lease_id)
+            != (job_id, attempt, lease_id)
+            || root.join(state::DISCARD).try_exists()?
+            || root.join(state::QUARANTINE).try_exists()?
         {
             return Ok(false);
         }
-        let name = job_name(job_id, attempt_number);
-        let attempt = scratch::Attempt::load(&root)?;
-        if attempt
-            .as_ref()
-            .is_some_and(|attempt| !self.cfg.native.matches(&self.cfg, attempt, &name))
-        {
-            return Ok(false);
-        }
+        let identity = state::JobIdentity::load(&root)?;
+        let current;
+        let name = match &identity {
+            Some(identity) => {
+                ensure!(
+                    dns_label(&identity.name),
+                    "invalid durable Kubernetes Job name"
+                );
+                identity.name.as_str()
+            }
+            None => {
+                current = job_name(job_id, attempt);
+                &current
+            }
+        };
         let progress = state::Progress::load(&root)?;
         let terminal = state::terminal(&root)?;
-        let job = self.get("jobs", &name).await?;
+        let job = self.get_if_present("jobs", name).await?;
         self.matches_workload(
-            &name,
-            attempt.as_ref(),
+            name,
+            identity.as_ref(),
             progress.started || progress.transfer_started,
             terminal,
             job.as_ref(),
@@ -523,34 +484,36 @@ impl Controller {
 
     async fn matches_workload(
         &self,
-        name: &str,
-        attempt: Option<&scratch::Attempt>,
-        pod_required: bool,
+        job_name: &str,
+        identity: Option<&state::JobIdentity>,
+        started: bool,
         terminal: bool,
         job: Option<&Value>,
     ) -> Result<bool> {
-        let Some(job) = job else {
-            // Retired terminal handles can still have an unreported result.
-            return Ok(terminal
-                || (!pod_required
-                    && attempt.is_none_or(|attempt| {
-                        attempt.job_uid.is_none()
-                            && attempt.pod_uid.is_none()
-                            && attempt.release.is_none()
-                    })));
-        };
-        let Some(attempt) = attempt else {
-            return Ok(false);
-        };
-        let job_uid = uid(job)?;
-        if attempt.job_uid.as_deref() != Some(job_uid) || !attempt.owns_job(job)? {
+        if started && identity.is_none_or(|id| id.uid.is_none() || id.pod_uid.is_none()) {
             return Ok(false);
         }
-        match self.pod(name, job_uid).await? {
-            Some(pod) => {
-                Ok(attempt.pod_uid.as_deref() == Some(uid(&pod)?) && attempt.matches_pod(&pod)?)
-            }
-            None => Ok(!pod_required && attempt.pod_uid.is_none() && attempt.release.is_none()),
+        if terminal {
+            // A completed attempt can have a result to report after foreground deletion.
+            return Ok(job.is_none() && identity.is_none_or(|id| id.removed));
+        }
+        let Some(job) = job else {
+            return Ok(!started && identity.is_none_or(|id| !id.removed && id.uid.is_none()));
+        };
+        let Some(identity) = identity else {
+            return Ok(false);
+        };
+        if self.own(job, job_name).is_err() || identity.check(job).is_err() {
+            return Ok(false);
+        }
+        let pods = self.job_pods(job_name, uid(job)?).await?;
+        match pods.as_slice() {
+            [pod] => Ok(name(pod).is_ok_and(|name| self.own(pod, name).is_ok())
+                && uid(pod)
+                    .is_ok_and(|uid| identity.pod_uid.as_deref().is_none_or(|id| id == uid))
+                && manifest::validate_pod_mode(&self.cfg, pod).is_ok()),
+            [] => Ok(!started && identity.pod_uid.is_none()),
+            _ => Ok(false),
         }
     }
 
@@ -569,19 +532,23 @@ impl Controller {
 
     fn own(&self, object: &Value, expected: &str) -> Result<()> {
         ensure!(
-            name(object)? == expected
-                && object["metadata"]["labels"][OWNER].as_str() == Some(self.cfg.owner.as_str()),
+            name(object)? == expected && is_owned(object, &self.cfg.owner),
             "Kubernetes object is not owned by this controller"
         );
         Ok(())
     }
 
     async fn get(&self, kind: &str, expected: &str) -> Result<Option<Value>> {
+        let object = self.get_if_present(kind, expected).await?;
+        if let Some(object) = &object {
+            self.own(object, expected)?;
+        }
+        Ok(object)
+    }
+
+    async fn get_if_present(&self, kind: &str, expected: &str) -> Result<Option<Value>> {
         match self.client.get(&self.resource(kind, expected)).await {
-            Ok(object) => {
-                self.own(&object, expected)?;
-                Ok(Some(object))
-            }
+            Ok(object) => Ok(Some(object)),
             Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -606,9 +573,167 @@ impl Controller {
         }
     }
 
-    async fn pod(&self, job: &str, job_uid: &str) -> Result<Option<Value>> {
+    /// Creates one Job, or recovers its original UID. Serialize lifecycle
+    /// operations for each state root, and let creation finish before cancelling.
+    pub(crate) async fn create_job(
+        &self,
+        root: &Path,
+        spec: &JobSpec<'_>,
+        render: impl FnOnce(&Kubernetes, &JobSpec<'_>) -> Result<Value>,
+    ) -> Result<Value> {
+        ensure!(dns_label(spec.name), "invalid Kubernetes Job name");
+        ensure!(
+            spec.phases
+                .iter()
+                .all(|Phase { name, args }| dns_label(name) && args.is_object())
+                && spec.temporary_volumes.iter().all(
+                    |TemporaryVolume {
+                         name,
+                         size_limit_bytes,
+                     }| {
+                        dns_label(name) && (1..=i64::MAX as u64).contains(size_limit_bytes)
+                    }
+                ),
+            "invalid Kubernetes Job phase or temporary volume"
+        );
+        let mut identity = state::JobIdentity::begin(root, spec.name)?;
+        ensure!(!identity.removed, "Kubernetes Job was already removed");
+        let object = match self.get("jobs", spec.name).await? {
+            Some(object) => object,
+            None => {
+                ensure!(
+                    identity.uid.is_none(),
+                    "registered Kubernetes Job disappeared"
+                );
+                let mut body = render(&self.cfg, spec)?;
+                self.validate_job_template(spec, &body)?;
+                body["metadata"]["annotations"][INTENT] = json!(identity.intent);
+                self.create("jobs", spec.name, &body).await?
+            }
+        };
+        identity.record_uid(root, &object)?;
+        Ok(object)
+    }
+
+    fn validate_job_template(&self, spec: &JobSpec<'_>, body: &Value) -> Result<()> {
+        self.own(body, spec.name)?;
+        let template = &body["spec"]["template"];
+        let pod = &template["spec"];
+        let containers = pod["containers"]
+            .as_array()
+            .context("missing Kubernetes Job phases")?;
+        ensure!(
+            body["metadata"]["namespace"] == self.cfg.namespace
+                && body["spec"]["parallelism"] == 1
+                && body["spec"]["completions"] == 1
+                && body["spec"]["backoffLimit"] == 0
+                && body["spec"]["podReplacementPolicy"] == "Failed"
+                && body["spec"]["activeDeadlineSeconds"] == spec.deadline_seconds
+                && (1..=i64::MAX as u64).contains(&spec.deadline_seconds)
+                && pod["restartPolicy"] == "Never"
+                && template["metadata"]["labels"][OWNER] == self.cfg.owner
+                && containers.len() == 1
+                && crate::config::pinned_image(spec.image)
+                && spec.charged_cpu_millis > 0
+                && spec.charged_cpu_millis <= spec.cpu_limit_millis
+                && (1..=i64::MAX as u64).contains(&spec.memory_bytes)
+                && (1..=i64::MAX as u64).contains(&spec.disk_bytes),
+            "Kubernetes Job template does not match its execution limits"
+        );
+        manifest::validate_pod_mode(&self.cfg, template)?;
+        let cpu_request = format!("{}m", spec.charged_cpu_millis);
+        let cpu_limit = format!("{}m", spec.cpu_limit_millis);
+        let memory = spec.memory_bytes.to_string();
+        let disk = spec.disk_bytes.to_string();
+        for container in pod["initContainers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(containers)
+        {
+            let requests = &container["resources"]["requests"];
+            let limits = &container["resources"]["limits"];
+            ensure!(
+                container["image"] == spec.image
+                    && requests["cpu"] == cpu_request
+                    && limits["cpu"] == cpu_limit
+                    && requests["memory"] == memory
+                    && limits["memory"] == memory
+                    && requests["ephemeral-storage"] == disk
+                    && limits["ephemeral-storage"] == disk,
+                "Kubernetes Job phase does not match its resource limits"
+            );
+        }
+        let temporary_bytes = pod["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|volume| !volume["emptyDir"].is_null())
+            .try_fold(0_u64, |total, volume| {
+                let disk = &volume["emptyDir"];
+                if !disk["medium"].is_null() {
+                    return None;
+                }
+                let limit = disk["sizeLimit"].as_str()?.parse::<u64>().ok()?;
+                (limit > 0).then_some(())?;
+                total.checked_add(limit)
+            });
+        ensure!(
+            temporary_bytes.is_some_and(|bytes| bytes <= spec.disk_bytes),
+            "Kubernetes Job temporary storage exceeds its disk budget"
+        );
+        Ok(())
+    }
+
+    /// Observe only the admitted Pod bound to this execution's durable identity.
+    pub(crate) async fn observe_job(
+        &self,
+        root: &Path,
+        job: &Value,
+        phases: &[&str],
+    ) -> Result<Observation> {
+        let job_name = name(job)?;
+        let job_uid = uid(job)?;
+        self.own(job, job_name)?;
+        let mut identity =
+            state::JobIdentity::load(root)?.context("missing Kubernetes Job identity")?;
+        ensure!(
+            identity.name == job_name && identity.uid.as_deref() == Some(job_uid),
+            "Kubernetes Job does not have the recorded UID"
+        );
+        if identity.removed {
+            return Ok(Observation::Missing);
+        }
+        identity.check(job)?;
+        let Some(current) = self.get("jobs", job_name).await? else {
+            return Ok(Observation::Missing);
+        };
+        identity.check(&current)?;
+        if monitor::deadline_exceeded(&current) {
+            return Ok(Observation::DeadlineExceeded);
+        }
+        let mut pods = self.job_pods(job_name, job_uid).await?;
+        ensure!(
+            pods.len() <= 1,
+            "multiple Pods for one Kubernetes execution"
+        );
+        let Some(pod) = pods.pop() else {
+            return Ok(if identity.pod_uid.is_some() {
+                Observation::Missing
+            } else {
+                Observation::WaitingForPod
+            });
+        };
+        self.own(&pod, name(&pod)?)?;
+        manifest::validate_pod_mode(&self.cfg, &pod)?;
+        identity.record_pod_uid(root, &pod)?;
+        let status = monitor::classify(&pod, phases);
+        Ok(Observation::Pod(pod, status))
+    }
+
+    async fn job_pods(&self, job_name: &str, job_uid: &str) -> Result<Vec<Value>> {
         let selector = format!(
-            "batch.kubernetes.io/job-name={job},{OWNER}={}",
+            "batch.kubernetes.io/job-name={job_name},{OWNER}={}",
             self.cfg.owner
         );
         let mut pods = self
@@ -620,293 +745,112 @@ impl Controller {
             )
             .await?;
         pods.retain(|pod| has_owner(pod, job_uid));
-        ensure!(
-            pods.len() <= 1,
-            "multiple Pods for one Kubernetes execution"
-        );
-        Ok(pods.pop())
+        Ok(pods)
     }
 
-    async fn delete_job_uid(&self, name: &str, uid: &str) -> Result<()> {
+    /// Foreground deletion uses the original API UID and retains a tombstone
+    /// so a completed attempt cannot create or adopt another same-name Job.
+    pub(crate) async fn cancel_job(&self, root: &Path, name: &str) -> Result<()> {
+        ensure!(dns_label(name), "invalid Kubernetes Job name");
+        let identity = state::JobIdentity::load(root)?;
+        if let Some(identity) = &identity {
+            ensure!(identity.name == name, "Kubernetes Job name changed");
+            if identity.removed {
+                return Ok(());
+            }
+        }
+        let object = self.get_if_present("jobs", name).await?;
+        let Some(mut identity) = identity else {
+            ensure!(
+                object.is_none_or(|object| !is_owned(&object, &self.cfg.owner)),
+                "owned Job has no durable creation intent"
+            );
+            return Ok(());
+        };
+        if let Some(object) = object {
+            let actual_uid = uid(&object)?;
+            if identity.uid.is_none() {
+                self.own(&object, name)?;
+                identity.record_uid(root, &object)?;
+            }
+            if identity.uid.as_deref() == Some(actual_uid) {
+                self.delete_uid("jobs", name, actual_uid).await?;
+            }
+        }
+        if let Some(uid) = &identity.uid {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !self.cleanup_finished(name, uid).await? {
+                ensure!(
+                    Instant::now() < deadline,
+                    "Kubernetes Job or dependent deletion did not complete"
+                );
+                time::sleep(POLL).await;
+            }
+        }
+        identity.removed = true;
+        identity.save(root)
+    }
+
+    async fn delete_uid(&self, kind: &str, name: &str, uid: &str) -> Result<()> {
         let options = json!({"propagationPolicy":"Foreground", "preconditions":{"uid":uid}});
         match self
             .client
             .request(
                 Method::DELETE,
-                &self.resource("jobs", name),
+                &self.resource(kind, name),
                 &[],
                 Some(&options),
                 None,
             )
             .await
         {
-            Ok(_) | Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(()),
+            Ok(_) | Err(Error::Status(StatusCode::NOT_FOUND | StatusCode::CONFLICT)) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
 
-    async fn wait_removed(&self, name: &str, deadline: Instant) -> Result<()> {
-        while self.get("jobs", name).await?.is_some() {
-            ensure!(
-                Instant::now() < deadline,
-                "Kubernetes Job deletion did not complete"
-            );
-            time::sleep(POLL).await;
+    async fn cleanup_finished(&self, job: &str, job_uid: &str) -> Result<bool> {
+        if let Some(object) = self.get_if_present("jobs", job).await?
+            && uid(&object)? == job_uid
+        {
+            return Ok(false);
         }
-        Ok(())
-    }
-
-    pub(crate) async fn preflight(&self) -> Result<()> {
-        let (profile, broker) = self.native();
-        // A previous shutdown may have left erasure outstanding. Complete
-        // terminal cleanup before asking the broker to reserve canary capacity.
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(slot) = name.to_str().and_then(|slot| slot.parse::<u32>().ok()) else {
-                continue;
-            };
-            ensure!(
-                name == slot.to_string().as_str() && entry.file_type()?.is_dir(),
-                "invalid scratch slot state"
-            );
-            let path = entry.path();
-            if let Some(attempt) = scratch::Attempt::load(&path)? {
-                let terminal = state::terminal(&path)?;
-                let expired = attempt.request.expiry.0 <= state::now();
-                if terminal || expired {
-                    let assignment = state::load_assignment(&path)?;
-                    if expired && !terminal {
-                        // The broker cannot resume an expired reservation. Record that
-                        // before erasing its Job and Pod identities.
-                        state::atomic(&path, state::DISCARD, b"")?;
-                    }
-                    self.retire_scratch(&path, &job_name(assignment.job_id, assignment.attempt))
-                        .await?;
-                }
-            }
-            if path.join(state::QUARANTINE).try_exists()?
-                || path.join(state::DISCARD).try_exists()?
-            {
-                // Clearing this marker is only safe after the broker has
-                // acknowledged retirement. Never offer the attempt for resume.
-                self.forget(slot)?;
-            }
-        }
-        let root = self.root.join(".scratch-preflight");
-        match fs::DirBuilder::new().mode(0o700).create(&root) {
-            Ok(()) => fs::File::open(&self.root)?.sync_all()?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                ensure!(
-                    root.symlink_metadata()?.is_dir(),
-                    "invalid native preflight state"
-                );
-            }
-            Err(error) => return Err(error.into()),
-        }
-        self.retire_scratch(&root, PREFLIGHT_JOB).await?;
-        let deadline = Instant::now() + Duration::from_secs(150);
-        let result = async {
-            let node = self.native_node(profile).await?;
-            profile.boot(&node)?;
-            let mut attempt = profile.plan(
-                &self.cfg,
-                PREFLIGHT_JOB.to_owned(),
-                None,
-                state::now() + 150,
-            );
-            attempt.save(&root)?;
-            attempt.id = Some(broker.reserve(&attempt.request).await?);
-            attempt.save(&root)?;
-            let name = PREFLIGHT_JOB;
-            let reservation = attempt.id()?.to_string();
-            let unreserved = manifest::native_preflight(
-                &self.cfg,
-                &ubs_scratch::protocol::Id::new_random().to_string(),
-            );
-            ensure!(
-                matches!(
-                    self.client
-                        .request(
-                            Method::POST,
-                            &self.collection("jobs"),
-                            &[("dryRun", "All")],
-                            Some(&unreserved),
-                            None
-                        )
-                        .await,
-                    Err(Error::Status(
-                        StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY
-                    ))
-                ),
-                "native scratch admission did not reject an unreserved Job"
-            );
-            let job = self
-                .create(
-                    "jobs",
-                    name,
-                    &manifest::native_preflight(&self.cfg, &reservation),
-                )
-                .await?;
-            self.register_scratch(&root, &mut attempt, &job).await?;
-            let mut consumed = false;
-            loop {
-                if let Some(pod) = self.pod(name, uid(&job)?).await? {
-                    if !consumed {
-                        consumed = self
-                            .scratch_gate(&root, &mut attempt, &pod, state::now(), None)
-                            .await?;
-                    }
-                    match monitor::classify(&pod).outcome {
-                        monitor::Outcome::Succeeded if consumed => return Ok(()),
-                        monitor::Outcome::Running
-                        | monitor::Outcome::Unschedulable
-                        | monitor::Outcome::ImagePull => {}
-                        _ => bail!("native scratch preflight failed"),
-                    }
-                }
-                ensure!(
-                    Instant::now() < deadline,
-                    "native scratch preflight timed out"
-                );
-                time::sleep(POLL).await;
-            }
-        }
-        .await;
-        let cleanup = self.retire_scratch(&root, PREFLIGHT_JOB).await;
-        cleanup?;
-        result
-    }
-
-    fn native(&self) -> (&NativePod, &scratch::Scratch) {
-        (&self.cfg.native, &self.scratch)
-    }
-
-    async fn native_node(&self, profile: &NativePod) -> Result<Value> {
-        Ok(self
+        let selector = format!("batch.kubernetes.io/job-name={job}");
+        let mut done = !self
             .client
-            .get(&format!("/api/v1/nodes/{}", profile.node_name))
-            .await?)
-    }
-
-    async fn register_scratch(
-        &self,
-        root: &std::path::Path,
-        attempt: &mut scratch::Attempt,
-        job: &Value,
-    ) -> Result<()> {
-        ensure!(
-            attempt.owns_job(job)?,
-            "scratch reservation does not own the Job"
-        );
-        let uid = uid(job)?;
-        if attempt.job_uid.is_none() {
-            attempt.job_uid = Some(uid.to_owned());
-            attempt.save(root)?;
-        }
-        self.native().1.register(attempt.id()?, uid).await
-    }
-
-    async fn scratch_gate(
-        &self,
-        root: &std::path::Path,
-        attempt: &mut scratch::Attempt,
-        pod: &Value,
-        now: u64,
-        job: Option<&crate::slot::Job>,
-    ) -> Result<bool> {
-        let (profile, broker) = self.native();
-        let id = attempt.id()?;
-        let status = broker.status(id).await?;
-        let node = self.native_node(profile).await?;
-        let boot = profile.boot(&node)?;
-        if let Some(release) = status.verify(profile, attempt, pod, boot, now)? {
-            attempt.release = Some(release);
-            attempt.save(root)?;
-            let release = attempt
-                .release
-                .as_ref()
-                .context("missing durable scratch release")?;
-            if let Some(job) = job {
-                let lease = job
-                    .current_lease()
-                    .context("scratch release requires a live lease")?;
-                time::timeout_at(lease.deadline, broker.release(id, release))
-                    .await
-                    .context("lease expired while releasing scratch")??;
-            } else {
-                broker.release(id, release).await?;
+            .list(
+                &self.collection("pods"),
+                &[("labelSelector", &selector)],
+                Some(METADATA_LIST),
+            )
+            .await?
+            .iter()
+            .any(|pod| has_owner(pod, job_uid));
+        let owner = format!("{OWNER}={}", self.cfg.owner);
+        for kind in ["configmaps", "secrets"] {
+            for object in self
+                .client
+                .list(
+                    &self.collection(kind),
+                    &[("labelSelector", &owner)],
+                    Some(METADATA_LIST),
+                )
+                .await?
+                .into_iter()
+                .filter(|object| has_owner(object, job_uid))
+            {
+                let name = name(&object)?;
+                self.own(&object, name)?;
+                self.delete_uid(kind, name, uid(&object)?).await?;
+                done = false;
             }
         }
-        Ok(status.consumed)
-    }
-
-    async fn retire_scratch(&self, root: &std::path::Path, name: &str) -> Result<()> {
-        let Some(mut attempt) = scratch::Attempt::load(root)? else {
-            ensure!(
-                self.get("jobs", name).await?.is_none(),
-                "native Job lacks scratch cleanup intent"
-            );
-            return Ok(());
-        };
-        let (profile, broker) = self.native();
-        ensure!(
-            profile.matches(&self.cfg, &attempt, name),
-            "cannot retire scratch on a different platform or Job"
-        );
-        if attempt.id.is_none() {
-            // A cancelled or lost reserve reply is not proof that nothing was allocated.
-            match broker.reserve(&attempt.request).await {
-                Ok(id) => {
-                    attempt.id = Some(id);
-                    attempt.save(root)?;
-                }
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<ubs_scratch::protocol::Error>(),
-                        Some(
-                            ubs_scratch::protocol::Error::Expired
-                                | ubs_scratch::protocol::Error::Capacity
-                                | ubs_scratch::protocol::Error::Geometry
-                        )
-                    ) =>
-                {
-                    ensure!(
-                        self.get("jobs", name).await?.is_none(),
-                        "native Job lacks a reservation"
-                    );
-                    return scratch::Attempt::clear(root);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        let id = attempt.id()?;
-        broker.revoke(id).await?;
-        if let Some(job) = self.get("jobs", name).await? {
-            ensure!(
-                attempt.owns_job(&job)?,
-                "refusing to delete a different native Job"
-            );
-            self.delete_job_uid(name, uid(&job)?).await?;
-            self.wait_removed(name, Instant::now() + Duration::from_secs(60))
-                .await?;
-        }
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !broker.status(id).await?.erased() {
-            ensure!(
-                Instant::now() < deadline,
-                "native scratch erasure has not completed"
-            );
-            time::sleep(POLL).await;
-        }
-        scratch::Attempt::clear(root)
+        Ok(done)
     }
 }
 
-use std::os::unix::fs::DirBuilderExt as _;
-
 fn job_name(job: u64, attempt: u32) -> String {
-    format!("ubsb-{job:x}-{attempt:x}-0")
+    format!("ubsb-{job:x}-{attempt:x}")
 }
 
 fn name(object: &Value) -> Result<&str> {
@@ -921,6 +865,10 @@ fn uid(object: &Value) -> Result<&str> {
         .as_str()
         .filter(|value| !value.is_empty())
         .context("missing Kubernetes object UID")
+}
+
+fn is_owned(object: &Value, controller: &str) -> bool {
+    object["metadata"]["labels"][OWNER].as_str() == Some(controller)
 }
 
 fn has_owner(object: &Value, owner: &str) -> bool {

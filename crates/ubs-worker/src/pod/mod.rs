@@ -28,7 +28,7 @@ use crate::{
 pub(crate) use crate::executor::result_metadata::STAGED_METADATA as METADATA_DIR;
 pub use frames::{BuildLog, BuildSample, MAX_FRAME_BYTES, Manifest};
 pub use payload::{NativeInput, Payload};
-pub(crate) use ubs_builder::runtime::POD_PREFLIGHT_EXIT_CODE as NATIVE_PREFLIGHT_EXIT_CODE;
+pub(crate) use ubs_builder::runtime::POD_ISOLATION_EXIT_CODE as NATIVE_ISOLATION_EXIT_CODE;
 
 // Reserved for the credential-bearing fetch and transfer entry points.
 pub(crate) const PHASE_FAILED_EXIT_CODE: i32 = 71;
@@ -44,8 +44,6 @@ pub enum Phase {
     Build,
     /// Upload the staged result to storage.
     Transfer,
-    /// Check the node's worker sandbox prerequisites.
-    Preflight,
 }
 
 /// Runs the requested container phase.
@@ -55,17 +53,11 @@ pub async fn run(phase: Phase) -> Result<()> {
     match phase {
         Phase::Fetch => storage_result("fetch", storage::fetch().await),
         Phase::Transfer => storage_result("transfer", storage::transfer().await),
-        Phase::Preflight => {
-            if let Err(error) = native::preflight().await {
-                eprintln!("worker sandbox could not start: {error:#}");
-                std::process::exit(NATIVE_PREFLIGHT_EXIT_CODE);
-            }
-        }
         Phase::Build => {
             if let Err(error) = native::run().await {
-                if error.is::<native::PreflightFailure>() {
+                if error.is::<native::IsolationFailure>() {
                     eprintln!("worker native sandbox checks failed: {error:#}");
-                    std::process::exit(NATIVE_PREFLIGHT_EXIT_CODE);
+                    std::process::exit(NATIVE_ISOLATION_EXIT_CODE);
                 }
                 eprintln!("worker build infrastructure failed: {error:#}");
                 std::process::exit(70);

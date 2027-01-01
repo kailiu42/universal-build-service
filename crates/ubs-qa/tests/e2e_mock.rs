@@ -860,37 +860,61 @@ fn assert_redacted(path: &Path) -> Result<()> {
 fn pod_worker_rejects_api_outside_the_managed_cluster() -> Result<()> {
     let fixture = Fixture::new()?;
     let work = tempfile::tempdir()?;
-    fs::write(work.path().join("mode"), "userns")?;
-    fs::write(
-        work.path().join("deploy.env"),
-        "API_URL=https://api.qa-pod-worker.localhost:8443\n\
-         BUILD_NAMESPACE=ubs-scratch-builds\nPOD_WORKER_DEPLOYMENT=ubs-pod-worker\n\
-         POD_WORKER_POOL=qa-pod-worker\nDISK_OVERHEAD_MIB=512\n",
-    )?;
     let url = "https://outside.example.test";
-    let output = Command::new(env!("CARGO_BIN_EXE_ubs-qa"))
-        .args(["--root"])
-        .arg(&fixture.root)
-        .args(["e2e", "run", "--scenario", "pod-worker"])
-        .env("UBS_QA_POD_WORK", work.path())
-        .args([
-            "--api",
-            url,
-            "--download-url",
-            url,
-            "--token-url",
-            url,
-            "--ca",
-        ])
-        .arg(&fixture.secret)
-        .arg("--secret-file")
-        .arg(&fixture.secret)
-        .output()?;
-    assert_exit(&output, 2);
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("API differs from the disposable Pod worker deployment")
-    );
+    for (mode, scenario, runtime, diagnostic) in [
+        ("userns", "pod-worker", "", "API differs"),
+        (
+            "kata",
+            "pod-worker-vm",
+            "KATA_RUNTIME_CLASS=custom-vm\n",
+            "API differs",
+        ),
+        (
+            "userns",
+            "pod-worker",
+            "KATA_RUNTIME_CLASS=custom-vm\n",
+            "userns must omit RuntimeClass",
+        ),
+        (
+            "kata",
+            "pod-worker-vm",
+            "",
+            "Kata must set a DNS-label RuntimeClass",
+        ),
+    ] {
+        fs::write(work.path().join("mode"), mode)?;
+        fs::write(
+            work.path().join("deploy.env"),
+            format!(
+                "API_URL=https://api.qa-pod-worker.localhost:8443\n\
+                 POD_WORKER_DEPLOYMENT=ubs-pod-worker\nPOD_WORKER_POOL=qa-pod-worker\n\
+                 BUILD_NODE=ubs-qa-build\n{runtime}",
+            ),
+        )?;
+        let output = Command::new(env!("CARGO_BIN_EXE_ubs-qa"))
+            .args(["--root"])
+            .arg(&fixture.root)
+            .args(["e2e", "run", "--scenario", scenario])
+            .env("UBS_QA_POD_WORK", work.path())
+            .args([
+                "--api",
+                url,
+                "--download-url",
+                url,
+                "--token-url",
+                url,
+                "--ca",
+            ])
+            .arg(&fixture.secret)
+            .arg("--secret-file")
+            .arg(&fixture.secret)
+            .output()?;
+        assert_exit(&output, 2);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "expected {diagnostic:?} for {mode}"
+        );
+    }
     Ok(())
 }
 

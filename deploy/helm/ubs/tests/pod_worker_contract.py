@@ -14,9 +14,9 @@ def load(path):
         }
 
 
-def check(rendered, native_runtime):
+def check(rendered, sandbox, runtime_class=None):
     name = "check-pod-worker"
-    sandbox = "ubs-scratch-builds"
+    kata = runtime_class is not None
     deployment = rendered["Deployment", name]
     pod = deployment["spec"]["template"]["spec"]
     container, = pod["containers"]
@@ -31,25 +31,28 @@ def check(rendered, native_runtime):
     assert pod["serviceAccountName"] == name and not pod["automountServiceAccountToken"]
     assert container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
     assert container["securityContext"]["readOnlyRootFilesystem"]
-    kata = native_runtime == "ubs-scratch-kata"
-    assert "@sha256:" in container["image"] and "image" not in kube
+    assert "@sha256:" in container["image"]
     expected_formats = {"rpm", "apk"} if kata else {"rpm", "deb", "arch", "apk"}
     assert set(package["formats"]) == expected_formats
     assert package["images"] == dict.fromkeys(expected_formats, container["image"])
     assert "kubernetes" not in config and "vm_type" not in config["build"]
     assert config["provider"]["kind"] == "kubernetes" and config["worker"]["id"] == kube["owner"]
     assert kube["namespace"] == sandbox and kube["mode"] == ("kata" if kata else "userns")
-    assert kube.get("runtime_class") == (native_runtime if kata else None)
+    assert kube.get("runtime_class") == runtime_class
     assert config["capacity"] == {
         "cpu_millis": 4000, "memory": "1073741824B" if kata else "8GiB", "disk": "64GiB",
     }
     assert kube["disk_overhead"] == ("4194304KiB" if kata else "4GiB")
-    assert "disk_overhead_mib" not in kube
-    assert kube.get("apparmor_profile") == (
-        None if native_runtime == "ubs-scratch-kata" else "ubs-pod-build"
-    )
+    assert kube["input_budget"] == "1GiB"
+    assert kube["output_budget"] == ("2GiB" if kata else "1GiB")
+    assert kube.get("apparmor_profile") == (None if kata else "ubs-pod-build")
+    assert kube.keys() == {
+        "namespace", "owner", "mode", "storage_ip", "storage_hostname", "node_selector",
+        "disk_overhead", "input_budget", "output_budget", "runtime_class" if kata else "apparmor_profile",
+    }
 
     volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    assert volumes.keys() == {"config", "workspace", "kube-api", "oidc"}
     assert volumes["config"]["configMap"]["defaultMode"] == 0o444
     assert [mount for mount in container["volumeMounts"] if mount["name"] == "config"] == [{
         "name": "config", "mountPath": "/etc/ubs/pod-worker.yaml", "subPath": "pod-worker.yaml", "readOnly": True,
@@ -60,20 +63,6 @@ def check(rendered, native_runtime):
                       if "serviceAccountToken" in source)
     assert projection["path"] == "token" and projection["expirationSeconds"] == 3600
     assert volumes["oidc"]["secret"]["defaultMode"] == 0o600
-    native = kube["volume"]
-    assert "runtime" not in native and "native" not in kube
-    assert native["memory_bytes"] == native["input_bytes"] == native["output_bytes"] == native["preflight_bytes"] == 1073741824
-    assert native["ca"] == "/etc/ubs/secrets/scratch/ca.crt"
-    assert native["identity"] == "/etc/ubs/secrets/scratch/identity.pem"
-    assert native["geometry"]["1073741824"]["length"] == 1140850688
-    assert volumes["scratch-broker"]["secret"] == {
-        "secretName": "ci-scratch-client",
-        "defaultMode": 0o600,
-        "items": [{"key": key, "path": key} for key in ("ca.crt", "identity.pem")],
-    }
-    assert {
-        "name": "scratch-broker", "mountPath": "/etc/ubs/secrets/scratch", "readOnly": True,
-    } in container["volumeMounts"]
 
     role = rendered["Role", name]
     binding = rendered["RoleBinding", name]
@@ -97,59 +86,66 @@ def check(rendered, native_runtime):
         "resources": ["validatingadmissionpolicies", "validatingadmissionpolicybindings"],
         "resourceNames": [f"ubs-build-{sandbox}-{kind}" for kind in ("job", "pod", "input", "ticket", "access")],
         "verbs": ["get"],
-    }, {
-        "apiGroups": ["node.k8s.io"], "resources": ["runtimeclasses"],
-        "resourceNames": [native_runtime], "verbs": ["get"],
-    }, {
-        "apiGroups": [""], "resources": ["nodes"],
-        "resourceNames": ["ci-scratch-node"], "verbs": ["get"],
-    }, {
-        "apiGroups": ["admissionregistration.k8s.io"], "resources": ["validatingwebhookconfigurations"],
-        "resourceNames": ["ubs-scratch-native"], "verbs": ["get"],
     }]
+    if kata:
+        expected_cluster_rules.append({
+            "apiGroups": ["node.k8s.io"], "resources": ["runtimeclasses"],
+            "resourceNames": [runtime_class], "verbs": ["get"],
+        })
     assert rendered["ClusterRole", f"ubs-build-{sandbox}"]["rules"] == expected_cluster_rules
 
     assert ("Namespace", sandbox) not in rendered
-    assert not any(doc.get("metadata", {}).get("namespace") == sandbox
-                   for (kind, _), doc in rendered.items() if kind == "NetworkPolicy")
-    assert ("ValidatingWebhookConfiguration", "ubs-scratch-native") not in rendered
+    network, = (doc for (kind, _), doc in rendered.items() if kind == "NetworkPolicy"
+                and doc["metadata"].get("namespace") == sandbox)
+    assert network["metadata"]["name"] == sandbox
+    assert network["spec"] == {
+        "podSelector": {},
+        "policyTypes": ["Ingress", "Egress"],
+        "egress": [{
+            "to": [{"ipBlock": {"cidr": f'{kube["storage_ip"]}/32'}}],
+            "ports": [{"protocol": "TCP", "port": 443}],
+        }],
+    }
     for subject, expected in {
         "job": ["jobs"], "pod": ["pods", "pods/ephemeralcontainers", "pods/resize"],
         "input": ["configmaps"], "ticket": ["secrets"],
-        "access": ["pods/exec", "pods/attach", "pods/portforward"],
+        "access": ["pods/exec", "pods/attach", "pods/portforward", "pods/proxy"],
     }.items():
         policy_name = f"ubs-build-{sandbox}-{subject}"
-        policy = rendered["ValidatingAdmissionPolicy", policy_name]
-        policy_binding = rendered["ValidatingAdmissionPolicyBinding", policy_name]
-        assert policy["spec"]["failurePolicy"] == "Fail"
-        rule, = policy["spec"]["matchConstraints"]["resourceRules"]
+        policy = rendered["ValidatingAdmissionPolicy", policy_name]["spec"]
+        policy_binding = rendered["ValidatingAdmissionPolicyBinding", policy_name]["spec"]
+        assert policy["failurePolicy"] == "Fail"
+        rule, = policy["matchConstraints"]["resourceRules"]
         assert rule["resources"] == expected
         if subject in {"job", "pod"}:
-            policy_spec = policy["spec"]
-            assert "matchConditions" not in policy_spec
-            validations = [entry["expression"] for entry in policy_spec["validations"]]
-            assert not any("emptyDir" in expression for expression in validations)
-            volume_rule, = (expression for expression in validations if "reservationID" in expression)
-            assert "size(variables.pod.volumes) == (variables.preflight ? 3 : 5)" in volume_rule
-            assert volume_rule.count("csi.driver == 'scratch.ubs.build'") == 3
-            assert all(f"volumeAttributes['role'] == \"{role}\"" in volume_rule for role in "DIA")
-            affinity_rule, = (expression for expression in validations if "nodeSelectorTerms" in expression)
-            assert 'f.operator == \'In\'' in affinity_rule and 'f.values == ["ci-scratch-node"]' in affinity_rule
-            assert f'runtimeClassName == "{native_runtime}"' in affinity_rule
-            build = next(expression for expression in validations if "variables.build].all" in expression)
-            assert "(variables.preflight ? 'preflight' : 'build')" in build
-            assert sum('quantity("4096Mi")' in expression for expression in validations) == 3
-            assert ".items" not in build and 'm.name == "ticket"' not in build
-            assert 'm.mountPath == "/work"' in build and 'm.mountPath == "/output"' in build
-            assert ("variables.preflight ?" in build.split("size(c.volumeMounts)", 1)[1]) == (
-                native_runtime == "ubs-scratch-userns"
-            )
-            assert sum("UBS_POD_ENGINE" in expression for expression in validations) == 3
+            assert "matchConditions" not in policy
+            validations = [entry["expression"] for entry in policy["validations"]]
+            volume_rule, = (expression for expression in validations if "emptyDir" in expression)
+            assert "v.emptyDir.medium == ''" in volume_rule and "v.emptyDir.sizeLimit" in volume_rule
+            assert all(check in volume_rule for check in (
+                "v.configMap.name == variables.jobName",
+                "v.secret.secretName == variables.jobName",
+                "p.configMap.name == variables.jobName",
+                "p.secret.name == variables.jobName",
+            ))
+            identity_rule, = (expression for expression in validations if "batch.kubernetes.io/controller-uid" in expression)
+            assert "== variables.jobUID" in identity_rule
+            mode_rule, = (expression for expression in validations if "variables.pod.runtimeClassName" in expression)
+            if kata:
+                assert f'runtimeClassName == "{runtime_class}"' in mode_rule
+                assert "!has(variables.pod.hostUsers) || variables.pod.hostUsers" in mode_rule
+            else:
+                assert "!has(variables.pod.runtimeClassName)" in mode_rule
+                assert "has(variables.pod.hostUsers) && !variables.pod.hostUsers" in mode_rule
+            container_rule, = (expression for expression in validations if "c.securityContext.procMount" in expression)
+            assert ("c.securityContext.procMount == 'Unmasked'" in container_rule) != kata
+            assert "c.securityContext.capabilities.drop == ['ALL']" in container_rule
+            assert not any(container["image"] in expression for expression in validations)
         if subject == "access":
             assert rule["operations"] == ["CONNECT"] and rule["apiGroups"] == [""] and rule["scope"] == "Namespaced"
-            validation, = policy["spec"]["validations"]
+            validation, = policy["validations"]
             assert validation["expression"] == "false"
-        assert policy_binding["spec"] == {
+        assert policy_binding == {
             "policyName": policy_name, "validationActions": ["Deny"],
             "matchResources": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": sandbox}}},
         }
@@ -158,5 +154,5 @@ def check(rendered, native_runtime):
 if __name__ == "__main__":
     default, userns, kata = sys.argv[1:]
     assert all("pod-worker" not in name and not name.startswith("ubs-build-") for _, name in load(default))
-    check(load(userns), "ubs-scratch-userns")
-    check(load(kata), "ubs-scratch-kata")
+    check(load(userns), "ubs-builds")
+    check(load(kata), "ci-kata-builds", "ci-build-vm")

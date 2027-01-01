@@ -68,7 +68,7 @@ pub fn check_auth_failure(scenario: &str, last_step: &str) -> Result<()> {
         format!(
             "API_URL={endpoint}\nBUILD_NAMESPACE=qa-builds\n\
              POD_WORKER_DEPLOYMENT=ubs-pod-worker\nPOD_WORKER_POOL=qa-pod-worker\n\
-             DISK_OVERHEAD_MIB=512\n"
+             BUILD_NODE=ubs-qa-build\nDISK_OVERHEAD_MIB=512\n"
         ),
     )?;
     let peer = std::thread::spawn(move || drop(listener.accept()));

@@ -637,16 +637,8 @@ pub(crate) fn fixed_package_fits(
     floor: ResourceVector,
 ) -> bool {
     let Some(shape) = worker.fixed_package_resources else {
-        // A Kubernetes scratch profile advertises fixed workspace classes and
-        // requires an exact Pod CPU and memory grant supplied by the pool.
-        return worker.execution.provider() != ExecutionProvider::Kubernetes
-            || !worker.execution.offers().iter().any(|offer| {
-                matches!(offer.workload, OfferedWorkload::Package { .. })
-                    && offer
-                        .disk_classes
-                        .iter()
-                        .any(|class| matches!(class, DiskClass::Fixed { .. }))
-            });
+        // The Package CPU/memory shape is independent of the workspace class.
+        return worker.execution.provider() != ExecutionProvider::Kubernetes;
     };
     let Some(total) = worker.effective_capacity() else {
         return false;
@@ -686,8 +678,7 @@ fn fixed_static(
     if jobs == 0 {
         return None;
     }
-    // Static sizing spends the largest certified disk class within the
-    // static ceiling. The final matcher still checks the selected offer.
+    // Select the largest advertised workspace budget within the static ceiling.
     let disk_bytes = worker
         .execution
         .offers()
@@ -986,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn certified_pod_charges_cpu_request_without_clipping_limit_or_memory() -> anyhow::Result<()> {
+    fn kubernetes_job_charges_cpu_request_without_clipping_limit_or_memory() -> anyhow::Result<()> {
         let arch: Arch = "x86_64".parse()?;
         let mut settings: SizingSettings = serde_json::from_value(json!({
             "pools": {
@@ -1009,19 +1000,16 @@ mod tests {
                 format: PackageFormat::Rpm,
             },
             features: Vec::new(),
-            disk_classes: vec![
-                DiskClass::Fixed {
-                    bytes: 20_u64 << 30,
-                },
-                DiskClass::Fixed {
-                    bytes: 40_u64 << 30,
-                },
-            ],
+            disk_classes: vec![DiskClass::Dynamic {
+                min_bytes: 20_u64 << 30,
+                max_bytes: 40_u64 << 30,
+                step_bytes: 20_u64 << 30,
+            }],
         };
         let sizing = Sizing::new(&mut settings)?;
         for class in [ExecutionClass::Container, ExecutionClass::Kata] {
             let mut hello = worker(
-                "certified",
+                "kubernetes",
                 &[&arch],
                 Some(ResourceVector {
                     cpu_millis: 1000,
@@ -1062,7 +1050,7 @@ mod tests {
                     memory_bytes: 8_u64 << 30,
                     disk_bytes: 20_u64 << 30
                 },
-                "static disk rounds down to a certified class, not to an unlaunchable per-slot quota",
+                "static disk rounds down to an advertised workspace budget",
             );
             let disk_ceiling = sizing.max_disk(&profile, &policy, SizingMode::Enforce);
             let grant = fixed_static(shape, 4, &profile, disk_ceiling, &policy, Some(1))

@@ -1,13 +1,11 @@
-//! Kubernetes templates for the executor and its credential-free preflight.
+//! Ordinary, single-attempt Kubernetes Job templates.
 
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use ubs_scratch::{admission::USERNS_RUNTIME, csi::DRIVER_NAME, protocol::Role};
 
-use super::{Kubernetes, PREFLIGHT_JOB, scratch::CAPABILITY};
-use crate::resources::MIB;
+use super::Kubernetes;
 
 const JOB_TTL_SECONDS: u64 = 900;
-const PREFLIGHT_DEADLINE_SECONDS: u64 = 120;
 const BUILD_CAPABILITIES: &[&str] = &[
     "SYS_ADMIN",
     "SYS_CHROOT",
@@ -22,10 +20,13 @@ const BUILD_CAPABILITIES: &[&str] = &[
     "NET_ADMIN",
 ];
 
-/// Resource quantities are absolute; disk includes the controller's fixed overhead.
+/// Absolute budgets, excluding RuntimeClass overhead (the API server adds it).
 #[derive(Debug)]
-pub(super) struct JobSpec<'a> {
+pub(crate) struct JobSpec<'a> {
     pub name: &'a str,
+    pub image: &'a str,
+    pub phases: &'a [Phase<'a>],
+    pub temporary_volumes: &'a [TemporaryVolume<'a>],
     pub charged_cpu_millis: u64,
     pub cpu_limit_millis: u64,
     pub memory_bytes: u64,
@@ -33,30 +34,19 @@ pub(super) struct JobSpec<'a> {
     pub deadline_seconds: u64,
 }
 
-#[derive(Clone, Copy)]
-enum Phase {
-    Fetch,
-    Build,
-    Transfer,
-    Preflight,
+/// Trusted container configuration, with the image and resources supplied by the Job.
+#[derive(Debug)]
+pub(crate) struct Phase<'a> {
+    pub name: &'a str,
+    pub args: Value,
 }
 
-impl Phase {
-    fn has_ticket(self) -> bool {
-        matches!(self, Self::Fetch | Self::Transfer)
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Fetch => "fetch",
-            Self::Build => "build",
-            Self::Transfer => "transfer",
-            Self::Preflight => "preflight",
-        }
-    }
+#[derive(Debug)]
+pub(crate) struct TemporaryVolume<'a> {
+    pub name: &'a str,
+    pub size_limit_bytes: u64,
 }
 
-/// Labels shared by the Job, Pod template, and the job's input and ticket objects.
 pub(super) fn labels(cfg: &Kubernetes) -> Value {
     json!({
         "app.kubernetes.io/name": "ubs-build",
@@ -64,54 +54,32 @@ pub(super) fn labels(cfg: &Kubernetes) -> Value {
     })
 }
 
-/// Create the native Job for the node and D/I/A volumes authorized by its reservation.
-pub(super) fn native_job(cfg: &Kubernetes, spec: &JobSpec<'_>, reservation_id: &str) -> Value {
-    let mut pod = pod_spec(cfg);
-    pod["initContainers"] = json!([
-        container(cfg, spec, Phase::Fetch),
-        container(cfg, spec, Phase::Build),
-    ]);
-    pod["containers"] = json!([container(cfg, spec, Phase::Transfer)]);
-    let mut volumes = scratch_volumes(reservation_id);
-    volumes.extend([
-        json!({
-            "name": "job",
-            "configMap": {
-                "name": spec.name,
-                "defaultMode": 0o444,
-                "items": [{"key": "input.gz", "path": "input.gz"}],
-            },
-        }),
-        json!({
-            "name": "ticket",
-            "secret": {
-                "secretName": spec.name,
-                "defaultMode": 0o400,
-                "items": [{"key": "token", "path": "token"}, {"key": "upload", "path": "upload"}],
-            },
-        }),
-    ]);
-    pod["volumes"] = json!(volumes);
-    job_template(cfg, spec, pod)
-}
-
-/// Exercise only the certified native runtime and its reserved D/I/A volumes.
-pub(super) fn native_preflight(cfg: &Kubernetes, reservation_id: &str) -> Value {
-    let spec = JobSpec {
-        name: PREFLIGHT_JOB,
-        charged_cpu_millis: 500,
-        cpu_limit_millis: 1000,
-        memory_bytes: 512 * MIB,
-        disk_bytes: 1024 * MIB,
-        deadline_seconds: PREFLIGHT_DEADLINE_SECONDS,
-    };
-    let mut pod = pod_spec(cfg);
-    pod["containers"] = json!([container(cfg, &spec, Phase::Preflight)]);
-    pod["volumes"] = json!(scratch_volumes(reservation_id));
-    job_template(cfg, &spec, pod)
-}
-
-fn job_template(cfg: &Kubernetes, spec: &JobSpec<'_>, pod: Value) -> Value {
+pub(crate) fn job(cfg: &Kubernetes, spec: &JobSpec<'_>) -> Value {
+    let mut containers = spec.phases.iter().map(|phase| container(spec, phase));
+    let last = containers.next_back();
+    let mut pod = json!({
+        "os": {"name": "linux"},
+        "restartPolicy": "Never",
+        "terminationGracePeriodSeconds": 5,
+        "automountServiceAccountToken": false,
+        "enableServiceLinks": false,
+        "nodeSelector": cfg.node_selector,
+        "dnsPolicy": "None",
+        "dnsConfig": {"nameservers": ["127.0.0.1"]},
+        "hostAliases": [{"ip": cfg.storage_ip.to_string(), "hostnames": [cfg.storage_hostname]}],
+        "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+        "initContainers": containers.collect::<Vec<_>>(),
+        "containers": last.into_iter().collect::<Vec<_>>(),
+        "volumes": spec.temporary_volumes.iter().map(|volume| json!({
+            "name": volume.name,
+            "emptyDir": {"sizeLimit": volume.size_limit_bytes.to_string()},
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(class) = &cfg.runtime_class {
+        pod["runtimeClassName"] = json!(class);
+    } else {
+        pod["hostUsers"] = json!(false);
+    }
     let labels = labels(cfg);
     json!({
         "apiVersion": "batch/v1",
@@ -129,303 +97,194 @@ fn job_template(cfg: &Kubernetes, spec: &JobSpec<'_>, pod: Value) -> Value {
     })
 }
 
-fn pod_spec(cfg: &Kubernetes) -> Value {
-    let mut pod = json!({
-        "os": {"name": "linux"},
-        "restartPolicy": "Never",
-        "terminationGracePeriodSeconds": 5,
-        "automountServiceAccountToken": false,
-        "enableServiceLinks": false,
-        "nodeSelector": cfg.node_selector,
-        "dnsPolicy": "None",
-        "dnsConfig": {"nameservers": ["127.0.0.1"]},
-        "hostAliases": [{"ip": cfg.storage_ip.to_string(), "hostnames": [cfg.storage_hostname]}],
-        "securityContext": {
-            "runAsUser": 0,
-            "runAsGroup": 0,
-            "seccompProfile": {"type": "RuntimeDefault"},
+fn container(spec: &JobSpec<'_>, phase: &Phase<'_>) -> Value {
+    let mut config = phase.args.clone();
+    config["name"] = json!(phase.name);
+    config["image"] = json!(spec.image);
+    config["imagePullPolicy"] = json!("IfNotPresent");
+    config["resources"] = json!({
+        "requests": {
+            "cpu": format!("{}m", spec.charged_cpu_millis),
+            "memory": spec.memory_bytes.to_string(),
+            "ephemeral-storage": spec.disk_bytes.to_string(),
         },
-        "runtimeClassName": cfg.native.runtime,
-        "affinity": {
-            "nodeAffinity": {
-                "requiredDuringSchedulingIgnoredDuringExecution": {
-                    "nodeSelectorTerms": [{"matchFields": [
-                        {"key": "metadata.name", "operator": "In", "values": [cfg.native.node_name]}
-                    ]}],
-                },
-            },
+        "limits": {
+            "cpu": format!("{}m", spec.cpu_limit_millis),
+            "memory": spec.memory_bytes.to_string(),
+            "ephemeral-storage": spec.disk_bytes.to_string(),
         },
     });
-    if cfg.native.runtime == USERNS_RUNTIME {
-        pod["hostUsers"] = json!(false);
-    }
-    pod
+    config
 }
 
-fn scratch_volumes(id: &str) -> Vec<Value> {
-    [("work", Role::D), ("input", Role::I), ("output", Role::A)]
-        .into_iter()
-        .map(|(name, role)| {
-            json!({"name": name, "csi": {
-                "driver": DRIVER_NAME, "fsType": "ext4", "readOnly": false,
-                "volumeAttributes": {"reservationID": id, "role": role}
-            }})
-        })
-        .collect()
-}
-
-fn container(cfg: &Kubernetes, spec: &JobSpec<'_>, phase: Phase) -> Value {
-    let name = phase.name();
-    let memory = spec.memory_bytes.to_string();
-    let disk = spec.disk_bytes.to_string();
-    let userns = cfg.native.runtime == USERNS_RUNTIME;
-    let mount = |name: &str, path: &str, read_only| {
-        let mut mount = json!({"name": name, "mountPath": path});
-        if read_only {
-            mount["readOnly"] = json!(true);
-        }
-        mount
-    };
-    let work = || mount("work", Role::D.destination(), false);
-    let input = |read_only| mount("input", Role::I.destination(), read_only);
-    let output = |read_only| mount("output", Role::A.destination(), read_only);
-    let mut mounts = match phase {
-        Phase::Fetch => vec![input(false)],
-        Phase::Build => vec![work(), input(true), output(false)],
-        Phase::Transfer => vec![output(true)],
-        Phase::Preflight => vec![work(), input(!userns), output(false)],
-    };
-    let capabilities = if phase.has_ticket() {
-        mounts.extend([mount("job", "/job", true), mount("ticket", "/ticket", true)]);
-        json!({"drop": ["ALL"]})
+pub(super) fn validate_pod_mode(cfg: &Kubernetes, pod: &Value) -> Result<()> {
+    let spec = &pod["spec"];
+    let userns = !cfg.is_kata();
+    ensure!(
+        spec["automountServiceAccountToken"] == false
+            && spec["hostNetwork"] != true
+            && spec["hostPID"] != true
+            && spec["hostIPC"] != true
+            && spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault",
+        "Kubernetes Pod departed from the isolation boundary"
+    );
+    if let Some(class) = &cfg.runtime_class {
+        ensure!(
+            spec["runtimeClassName"].as_str() == Some(class.as_str()) && spec["hostUsers"] != false,
+            "Kubernetes Pod is not using the configured VM RuntimeClass"
+        );
     } else {
-        json!({"drop": ["ALL"], "add": BUILD_CAPABILITIES})
+        ensure!(
+            spec["runtimeClassName"].is_null() && spec["hostUsers"] == false,
+            "Kubernetes Pod is not using the configured user namespace"
+        );
+    }
+    for container in spec["initContainers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(
+            spec["containers"]
+                .as_array()
+                .context("missing Pod containers")?,
+        )
+    {
+        let security = &container["securityContext"];
+        let admin = security["capabilities"]["add"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == "SYS_ADMIN"));
+        ensure!(
+            security["privileged"] != true
+                && (security["seccompProfile"].is_null()
+                    || security["seccompProfile"]["type"] == "RuntimeDefault")
+                && if userns && admin {
+                    security["procMount"] == "Unmasked"
+                        && cfg.apparmor_profile.as_deref().is_some_and(|profile| {
+                            security["appArmorProfile"]["type"] == "Localhost"
+                                && security["appArmorProfile"]["localhostProfile"] == profile
+                        })
+                } else {
+                    security["procMount"].is_null() || security["procMount"] == "Default"
+                },
+            "Kubernetes Pod container security context does not match its isolation mode"
+        );
+    }
+    Ok(())
+}
+
+/// Package-specific commands, projections and mount visibility.
+pub(super) fn package_job(cfg: &Kubernetes, spec: &JobSpec<'_>, work_bytes: u64) -> Value {
+    let mount = |name: &str, path: &str, read_only: bool| json!({"name": name, "mountPath": path, "readOnly": read_only});
+    let storage_mounts = |data, ticket| {
+        vec![
+            data,
+            mount("job", "/job", true),
+            mount(ticket, "/ticket", true),
+        ]
     };
-    let mut container = json!({
-        "name": name,
-        "image": cfg.image,
-        "imagePullPolicy": "IfNotPresent",
-        "command": ["/usr/local/bin/ubs-worker"],
-        "args": ["pod", name],
-        "workingDir": if phase.has_ticket() { "/" } else { "/work" },
-        "volumeMounts": mounts,
-        "securityContext": {
+    let phase = |name, volume_mounts: Vec<Value>, build: bool| {
+        let mut security = json!({
+            "runAsUser": 0,
+            "runAsGroup": 0,
             "privileged": false,
             "allowPrivilegeEscalation": false,
             "readOnlyRootFilesystem": true,
-            "capabilities": capabilities,
+            "capabilities": {"drop": ["ALL"]},
+        });
+        let mut env = Vec::new();
+        if cfg.is_kata() {
+            env.push(json!({"name": "UBS_POD_ISOLATION", "value": "kata"}));
+        }
+        if build {
+            security["capabilities"]["add"] = json!(BUILD_CAPABILITIES);
+            if !cfg.is_kata() {
+                security["procMount"] = json!("Unmasked");
+                security["appArmorProfile"] =
+                    json!({"type": "Localhost", "localhostProfile": cfg.apparmor_profile});
+            }
+            env.push(json!({"name": "LIBMOUNT_FORCE_MOUNT2", "value": "always"}));
+        }
+        Phase {
+            name,
+            args: json!({
+                "command": ["/usr/local/bin/ubs-worker"],
+                "args": ["pod", name],
+                "workingDir": if build { "/work" } else { "/" },
+                "volumeMounts": volume_mounts,
+                "securityContext": security,
+                "env": env,
+            }),
+        }
+    };
+    let phases = [
+        phase(
+            "fetch",
+            storage_mounts(mount("input", "/input", false), "fetch-ticket"),
+            false,
+        ),
+        phase(
+            "build",
+            vec![
+                mount("work", "/work", false),
+                mount("input", "/input", true),
+                mount("output", "/output", false),
+            ],
+            true,
+        ),
+        phase(
+            "transfer",
+            storage_mounts(mount("output", "/output", true), "transfer-ticket"),
+            false,
+        ),
+    ];
+    let temporary_volumes = [
+        TemporaryVolume {
+            name: "work",
+            size_limit_bytes: work_bytes,
         },
-        "resources": {
-            "requests": {
-                "cpu": format!("{}m", spec.charged_cpu_millis),
-                "memory": memory,
-                "ephemeral-storage": disk,
-            },
-            "limits": {
-                "cpu": format!("{}m", spec.cpu_limit_millis),
-                "memory": memory,
-                "ephemeral-storage": disk,
-            },
+        TemporaryVolume {
+            name: "input",
+            size_limit_bytes: cfg.input_bytes(),
         },
-    });
-    let mut env = Vec::new();
-    if !phase.has_ticket() {
-        let security = &mut container["securityContext"];
-        if userns {
-            security["procMount"] = json!("Unmasked");
-        }
-        if let Some(profile) = &cfg.apparmor_profile {
-            security["appArmorProfile"] = json!({"type": "Localhost", "localhostProfile": profile});
-        }
-        env.push(json!({"name": "LIBMOUNT_FORCE_MOUNT2", "value": "always"}));
-    }
-    if !userns {
-        env.push(json!({"name": "UBS_POD_ISOLATION", "value": "kata"}));
-    }
-    env.push(json!({"name": "UBS_POD_ENGINE", "value": CAPABILITY}));
-    container["env"] = json!(env);
-    container
-}
-
-#[cfg(test)]
-mod tests {
-    use ubs_scratch::admission::KATA_RUNTIME;
-
-    use super::*;
-
-    fn config() -> Kubernetes {
-        Kubernetes {
-            namespace: super::super::scratch::NAMESPACE.into(),
-            owner: "worker-01".into(),
-            image: "worker:test".into(),
-            apparmor_profile: Some("ubs-pod-build".into()),
-            storage_ip: [192, 0, 2, 10].into(),
-            storage_hostname: "storage.test".into(),
-            node_selector: [("pool".into(), "build".into())].into(),
-            disk_overhead: 4096,
-            native: serde_json::from_value(super::super::tests::native_config())
-                .expect("native profile parses"),
-        }
-    }
-
-    #[test]
-    fn resources_and_single_pinned_attempt() {
-        let spec = JobSpec {
-            name: "ubsb-3-1-0",
-            charged_cpu_millis: 750,
-            cpu_limit_millis: 2000,
-            memory_bytes: 300 * MIB + 1,
-            disk_bytes: 5000 * MIB + 3,
-            deadline_seconds: 3600,
-        };
-        let manifest = native_job(&config(), &spec, "329586a4289a43ffab7a59bfc9ac191b");
-        let job = &manifest["spec"];
-        let pod = &job["template"]["spec"];
-        assert_eq!(job["backoffLimit"], 0);
-        assert_eq!(job["podReplacementPolicy"], "Failed");
-        assert_eq!(job["activeDeadlineSeconds"], 3600);
-        assert_eq!(
-            pod.pointer("/affinity/nodeAffinity/requiredDuringSchedulingIgnoredDuringExecution/nodeSelectorTerms"),
-            Some(&json!([{"matchFields": [
-                {"key": "metadata.name", "operator": "In", "values": ["native-node"]},
-            ]}]))
-        );
-        assert_eq!(pod["nodeSelector"], json!({"pool": "build"}));
-        for container in [
-            &pod["initContainers"][0],
-            &pod["initContainers"][1],
-            &pod["containers"][0],
-        ] {
-            let resources = &container["resources"];
-            assert_eq!(resources["requests"]["cpu"], "750m");
-            assert_eq!(resources["limits"]["cpu"], "2000m");
-            for (resource, bytes) in [
-                ("memory", spec.memory_bytes),
-                ("ephemeral-storage", spec.disk_bytes),
-            ] {
-                assert_eq!(resources["requests"][resource], bytes.to_string());
-                assert_eq!(
-                    resources["requests"][resource],
-                    resources["limits"][resource]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn native_phase_mounts_only_expose_the_approved_roles() {
-        let spec = JobSpec {
-            name: "ubsb-1-1-0",
-            charged_cpu_millis: 1000,
-            cpu_limit_millis: 2000,
-            memory_bytes: 512 * MIB,
-            disk_bytes: 1024 * MIB,
-            deadline_seconds: 60,
-        };
-        let id = "329586a4289a43ffab7a59bfc9ac191b";
-        for runtime in [USERNS_RUNTIME, KATA_RUNTIME] {
-            let mut cfg = config();
-            cfg.apparmor_profile = (runtime == USERNS_RUNTIME).then(|| "ubs-pod-build".into());
-            cfg.native.runtime = runtime.into();
-            let job = native_job(&cfg, &spec, id);
-            let preflight = native_preflight(&cfg, id);
-            let template = &job["spec"]["template"];
-            assert_eq!(job["metadata"]["labels"], template["metadata"]["labels"]);
-            let job = &template["spec"];
-            let preflight = &preflight["spec"]["template"]["spec"];
-            for pod in [job, preflight] {
-                assert_eq!(pod["runtimeClassName"], runtime);
-                assert_eq!(pod["automountServiceAccountToken"], false);
-                assert_eq!(
-                    pod.get("hostUsers"),
-                    (runtime == USERNS_RUNTIME).then_some(&Value::Bool(false))
-                );
-                assert!(pod.get("nodeName").is_none());
-                assert_eq!(
-                    pod.pointer("/affinity/nodeAffinity/requiredDuringSchedulingIgnoredDuringExecution/nodeSelectorTerms"),
-                    Some(&json!([{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["native-node"]}]}]))
-                );
-                for (index, (name, role)) in [("work", "D"), ("input", "I"), ("output", "A")]
-                    .into_iter()
-                    .enumerate()
-                {
-                    assert_eq!(
-                        pod["volumes"][index],
-                        json!({"name": name, "csi": {
-                            "driver": "scratch.ubs.build", "fsType": "ext4", "readOnly": false,
-                            "volumeAttributes": {"role": role, "reservationID": id}
-                        }})
-                    );
-                }
-            }
-            let fetch = &job["initContainers"][0];
-            let build = &job["initContainers"][1];
-            let transfer = &job["containers"][0];
-            assert_eq!(job["volumes"][3]["configMap"]["name"], spec.name);
-            assert_eq!(job["volumes"][4]["secret"]["secretName"], spec.name);
-            assert_eq!(fetch["args"], json!(["pod", "fetch"]));
-            assert_eq!(build["args"], json!(["pod", "build"]));
-            assert_eq!(transfer["args"], json!(["pod", "transfer"]));
-            for trusted in [fetch, transfer] {
-                assert_eq!(
-                    trusted["securityContext"]["capabilities"],
-                    json!({"drop":["ALL"]})
-                );
-            }
-            assert_eq!(
-                fetch["volumeMounts"],
-                json!([
-                    {"name":"input","mountPath":"/input"},
-                    {"name":"job","mountPath":"/job","readOnly":true},
-                    {"name":"ticket","mountPath":"/ticket","readOnly":true}
-                ])
-            );
-            assert_eq!(
-                build["volumeMounts"],
-                json!([
-                    {"name":"work","mountPath":"/work"},
-                    {"name":"input","mountPath":"/input","readOnly":true},
-                    {"name":"output","mountPath":"/output"}
-                ])
-            );
-            assert_eq!(
-                transfer["volumeMounts"],
-                json!([
-                    {"name":"output","mountPath":"/output","readOnly":true},
-                    {"name":"job","mountPath":"/job","readOnly":true},
-                    {"name":"ticket","mountPath":"/ticket","readOnly":true}
-                ])
-            );
-            assert_eq!(build["workingDir"], "/work");
-            assert!(preflight.get("initContainers").is_none());
-            assert_eq!(preflight["volumes"].as_array().expect("volumes").len(), 3);
-            let probe = &preflight["containers"][0];
-            assert_eq!(probe["args"], json!(["pod", "preflight"]));
-            for sandbox in [build, probe] {
-                let security = &sandbox["securityContext"];
-                if runtime == USERNS_RUNTIME {
-                    assert_eq!(security["procMount"], "Unmasked");
-                    assert_eq!(
-                        security["appArmorProfile"]["localhostProfile"],
-                        "ubs-pod-build"
-                    );
-                } else {
-                    assert!(security.get("procMount").is_none());
-                    assert!(security.get("appArmorProfile").is_none());
-                }
-            }
-            assert_eq!(
-                probe["volumeMounts"][1].get("readOnly"),
-                (runtime == KATA_RUNTIME).then_some(&Value::Bool(true))
-            );
-            for phase in [fetch, build, transfer, probe] {
-                let env = phase["env"].as_array().expect("phase env");
-                assert!(env.contains(&json!({"name": "UBS_POD_ENGINE", "value": CAPABILITY})));
-                assert_eq!(
-                    env.contains(&json!({"name": "UBS_POD_ISOLATION", "value": "kata"})),
-                    runtime == KATA_RUNTIME
-                );
-            }
-        }
-    }
+        TemporaryVolume {
+            name: "output",
+            size_limit_bytes: cfg.output_bytes(),
+        },
+    ];
+    let ticket = |name, items| {
+        json!({
+            "name": name,
+            "secret": {"secretName": spec.name, "defaultMode": 0o400, "items": items},
+        })
+    };
+    let mut manifest = job(
+        cfg,
+        &JobSpec {
+            phases: &phases,
+            temporary_volumes: &temporary_volumes,
+            ..*spec
+        },
+    );
+    let Some(volumes) = manifest["spec"]["template"]["spec"]["volumes"].as_array_mut() else {
+        unreachable!("Job manifest always contains a volume array");
+    };
+    volumes.extend([
+        json!({
+            "name": "job",
+            "configMap": {
+                "name": spec.name,
+                "defaultMode": 0o444,
+                "items": [{"key": "input.gz", "path": "input.gz"}],
+            },
+        }),
+        ticket("fetch-ticket", json!([{"key": "token", "path": "token"}])),
+        ticket(
+            "transfer-ticket",
+            json!([
+                {"key": "token", "path": "token"},
+                {"key": "upload", "path": "upload"},
+            ]),
+        ),
+    ]);
+    manifest
 }

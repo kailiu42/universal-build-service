@@ -185,16 +185,17 @@ recorded without applying them. In `enforce`, only dimensions listed in
 `enforce` are applied; the list defaults to empty. The supported dimensions
 are `memory`, `disk`, and `jobs` (`-j`), and each may appear at most once.
 
-For native Kubernetes Package Pods (user namespaces or Kata), set
-`dispatcher.sizing.pools.<pool>.fixed_package_resources` to the exact
-`cpu_request_millis`, `cpu_limit_millis`, and `memory_bytes` from that pool's
-scratch profile. All three values must be positive. The CPU request cannot
+For Kubernetes Package Jobs (user namespaces or Kata), set
+`dispatcher.sizing.pools.<pool>.fixed_package_resources` to the chosen
+`cpu_request_millis`, `cpu_limit_millis`, and `memory_bytes` for that pool.
+A pool without this shape can register but cannot receive Package Jobs.
+All three values must be positive. The CPU request cannot
 exceed the limit, which must be at most `18446744073709551` millicores.
 Memory must fit in a signed 64-bit integer. The exact shape applies in all
 sizing modes; a job whose policy or resource needs cannot accept it waits.
-Disk remains bounded by the offer's disk classes, and the `-j` budget
-remains subject to job and policy limits. Keep the shape consistent across
-dispatcher replicas.
+The disk class describes the workspace budget, not a hard filesystem
+quota. The `-j` budget remains subject to job and policy limits. Keep the
+shape consistent across dispatcher replicas.
 
 `dispatcher.tls` is optional. To terminate TLS at the dispatcher, set both
 `cert_file` and `key_file`. Set `client_ca_file` to require worker client

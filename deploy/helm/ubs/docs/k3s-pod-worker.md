@@ -1,15 +1,10 @@
 # Build workers on K3s
 
-`podWorker` is off by default. It uses an UBS controller Deployment and a
-dedicated native build Job per attempt for RPM, Debian, Arch, and Alpine.
-Upgrade the scratch node broker before the controller. The controller pauses
-new assignments if it cannot read fresh VG pressure from `GET /v1/pressure`.
-The VG has no shared inode pool: each scratch filesystem has its own enforced
-inode budget. The controller also checks bytes and inodes on its state PVC.
-Install and certify the [dedicated scratch platform](../../../ubs-scratch/README.md)
-before enabling it, including the [Kata setup](../../../ubs-scratch/kata/README.md)
-for Kata. Do not enable a pool before independent security signoff for the
-target runtime and cluster.
+`podWorker` is off by default. It runs a UBS controller Deployment and creates
+one ordinary Kubernetes Job per attempt for RPM, Debian, Arch, and Alpine.
+Each build Job uses disk-backed `emptyDir` for work, input and output. No
+Job uses the controller's state claim. Do not enable a pool before independent
+security signoff for the target runtime and cluster.
 
 ## Prerequisites
 
@@ -20,11 +15,11 @@ target runtime and cluster.
   `ubs.io.node-restriction.kubernetes.io/build` label on the selected nodes.
   The runtime, filesystem and kubelet must support the configured Pod
   isolation, ephemeral-storage accounting and Pod PID limits.
-- Use either the certified **Kubernetes user namespace** RuntimeClass or
-  the certified **Kata** RuntimeClass with the expected VM handler and
-  declared `overhead.podFixed` CPU and memory. Select your
-  dedicated node pool with `node_selector` in either case. For a tainted Kata
-  pool, put the necessary toleration in the RuntimeClass scheduling section.
+- Use either the node's normal runtime with **Kubernetes user namespaces**
+  (`hostUsers: false`, no RuntimeClass) or an installed **Kata** RuntimeClass
+  with the expected VM handler and declared `overhead.podFixed` CPU and memory.
+  Select your dedicated node pool with `node_selector` in either case. For a
+  tainted Kata pool, put the necessary toleration in RuntimeClass scheduling.
   Do not use a RuntimeClass that falls back to the node's normal runtime.
 - For user namespaces, AppArmor must be enabled and enforcing on every
   selected worker node. Install the supplied profile on these nodes, not
@@ -40,10 +35,14 @@ target runtime and cluster.
   NetworkPolicy. Storage must support the worker's long-running GETs and
   8 MiB PATCH bodies. Jobs authenticate with their rotating, job-scoped
   tickets, not storage mTLS keys.
-- Use the platform-managed `ubs-scratch-builds` namespace and storage-only
-  NetworkPolicy. Helm does not create or adopt these or the dynamic
-  `ubs-scratch-native` webhook. Do not inject sidecars, service-account
-  tokens, registry credentials, mesh, or cloud workload identity there.
+- Create a dedicated namespace such as `ubs-builds` before installing Helm.
+  It is configurable and must not be a system or release namespace. Allow
+  the UBS build capabilities through Pod Security Admission for this namespace
+  (`pod-security.kubernetes.io/enforce=privileged` when PSA is enabled).
+  Helm installs separate fail-closed admission policies and a storage-only
+  NetworkPolicy there; it does not provision the namespace or Kata RuntimeClass.
+  Do not inject sidecars, service-account tokens, registry credentials, mesh,
+  or cloud workload identity there.
   Give no tenant or unrelated controller direct write access. Audit Job
   inputs, ticket Secrets and Pod data at metadata level, without request
   or response bodies. The release
@@ -95,8 +94,6 @@ podWorker:
     ops.example.net/pool: trusted-services
   oidc:
     existingSecret: build-controller-oidc
-  scratch:
-    existingSecret: build-controller-scratch
   workspace:
     size: 32Gi
   config:
@@ -115,128 +112,87 @@ podWorker:
       memory: "8GiB"
       disk: "64GiB"
     kubernetes:
-      namespace: ubs-scratch-builds
+      namespace: ubs-builds
       owner: k3s-pilot-controller
+      mode: userns
       apparmor_profile: ubs-pod-build
       storage_ip: 192.0.2.17
       storage_hostname: storage-build.example.net
       node_selector:
         ubs.io.node-restriction.kubernetes.io/build: userns
+      input_budget: "1GiB"
+      output_budget: "1GiB"
       disk_overhead: "4GiB"
-      # Fill native with the exact certified settings listed below.
 ```
 
-For Kata, omit `apparmor_profile`, select the Kata node pool, and set
-`native.runtime: ubs-scratch-kata`. Do not set `runtime_class` for either
-runtime; the certified native profile selects it. Match the namespace,
-selector and image digest to one controller; `owner` is its stable worker ID. Set
+For Kata, set `mode: kata` and `runtime_class` to the installed RuntimeClass
+name (a nonempty DNS label), omit `apparmor_profile`, and select the Kata
+node pool. Do not set `runtime_class` in `userns` mode. Match the namespace
+and selector to one controller; `owner` is its stable worker ID. Set
 `podWorker.nodeSelector` to your trusted services node pool separately.
-Install only one Pod worker controller release for the cluster's scratch
-namespace. Use a distinct owner (worker ID) across the gateway's pools.
+Install only one Pod worker controller release per build namespace. Use a
+distinct owner (worker ID) across the gateway's pools.
 Keep the owner and its claim unchanged through restarts and upgrades.
 A `ReadWriteOnce` claim holds private controller state and cache, not Job
 volumes. Do not expose its recovery records to build Pods. On restart the
-controller can resume only if its saved job still matches the certified
+controller can resume only if its saved Job still matches the configured
 environment and the original dispatcher replica still has the live lease
 binding. For recovery across loss of the controller node, use a StorageClass
 that can reattach the volume on another eligible node; K3s `local-path` cannot
 do that.
 All three capacity fields are required. Memory and disk are quoted binary
 size strings and must be exact multiples of MiB. CPU stays an integer in
-millicores. Budget scratch and runtime overhead for each concurrent build,
-including Kata VM overhead. Budget `podWorker.resources` separately for the
-controller.
+millicores. Budget Job storage and runtime overhead for each concurrent
+build, including Kata VM overhead. Budget `podWorker.resources` separately
+for the controller.
 
 When restricting release egress with `networkPolicy.egress.enabled`,
 set `networkPolicy.allow.podWorker.egress` to the DNS, Kubernetes API,
-worker gateway, issuer, storage and scratch broker endpoints. The separate
+worker gateway, issuer, and storage endpoints. The separate
 build namespace always has deny-by-default ingress and egress, with the single
 storage IP exception. Interactive Pod access and port forwarding are denied.
 It uses narrowly scoped fail-closed admission because the build phase
 needs explicit namespace-local build capabilities. Do not grant general
 privileged Pods access to this namespace.
 
-### Certified scratch settings
+### Job storage and migration
 
-If replacing an older Pod worker, drain it and install a separately owned
-native pool; do not reuse its build namespace. Set
-`podWorker.config.kubernetes.native` to the certified settings:
+Stop dispatch to an older pool and let its controller drain. Confirm there
+are no outstanding Jobs or saved attempts before changing the configuration
+or removing the old platform. If cleanup is incomplete, keep dispatch
+stopped and reconcile with the old controller and configuration. Do not
+delete the state claim to force an upgrade. Use a fresh build namespace for
+the new pool; it cannot adopt the older Pod worker's attempts.
 
-| Key | Value |
-|---|---|
-| `runtime` | `ubs-scratch-userns` or `ubs-scratch-kata`; install the corresponding dedicated RuntimeClass and its scheduling settings. |
-| `profile_digest` | The same `sha256:` digest pinned by the node broker and the dynamic webhook. |
-| `node_name`, `node_uid` | The exact Kubernetes Node name and UID; stop and recertify if the Node is recreated. |
-| `broker_url` | The broker's private IPv4 HTTPS origin on port 9443; its certificate must cover that IP. |
-| `cpu_request_millis`, `cpu_limit_millis`, `memory_bytes` | Exact resource grant admitted for a native build. The request and limit for memory are both `memory_bytes`. |
-| `input_bytes`, `output_bytes` | Certified allocatable ext4 capacities of I and A, in bytes. |
-| `preflight_bytes` | Certified allocatable ext4 capacity of each of D, I and A during startup preflight. |
-| `geometry` | Map keyed by quoted decimal allocatable bytes. Include I, A, preflight and every admissible D (the grant's charged disk). Each entry pins measured `length` (bytes), `free_blocks` (4 KiB blocks), `inodes` and `journal_blocks` (4 KiB blocks). |
+Remove the old scratch and native profile configuration and
+`podWorker.config.build.vm_type`; do not supply a separate
+`podWorker.config.provider`. The chart sets `workloads.package.images`
+for `podWorker.config.workloads.package.formats` (RPM, Debian, Arch and Alpine
+by default) using the same digest-pinned image for the controller and all
+Package Job phases. Do not set images per format in Helm values. Pod workers
+do not support Yocto or PESIGN.
 
-The chart uses these settings both for admission and for the controller's
-Kubernetes provider. Remove legacy `podWorker.config.build.vm_type` from
-old values; do not supply a separate `podWorker.config.provider`. The chart
-sets `workloads.package.images` in the controller configuration for
-`podWorker.config.workloads.package.formats` (RPM, Debian, Arch and Alpine
-by default), using the same digest-pinned image for the controller and all
-Job phases. Do not set images per format in Helm values. Scratch
-certification and admission policies still apply. Pod workers do not
-support Yocto or PESIGN.
+The dispatcher grants disk for `/work`. The worker adds `input_budget`
+and `output_budget` (each defaults to `1GiB`) for `/input` and `/output`,
+and `disk_overhead` (defaults to `4GiB`) for writable layers and logs.
+The sum is each build container's ephemeral-storage request and limit;
+the three `emptyDir` volumes have their own size limits. These budgets are
+quoted binary size strings aligned to MiB; `input_budget` must be at least
+`2MiB`. `capacity.disk` must exceed the three configured allowances and
+cover the sum of the complete budgets of concurrent Jobs. This is a budget
+assigned to the controller, not a measurement of node free space.
+Kubelet accounts `emptyDir` as local ephemeral storage and can evict Pods
+under disk pressure; these volumes do not reserve space or inodes.
 
-Before upgrading from a separate package profile to inline settings, stop
-dispatch to the pool and let the old controller drain. Wait for build Jobs
-to finish and verify that the controller has reconciled its saved slots and
-released their scratch reservations. The new configuration has a different
-workload fingerprint even if the formats and image are unchanged, so it
-cannot adopt outstanding recovery state from the old configuration. If
-cleanup is incomplete, keep dispatch stopped and reconcile with the old
-controller and configuration. Do not delete the state claim to force an
-upgrade.
-
-For every native build phase, `disk_overhead` configures **E**, the
-Kubernetes ephemeral-storage request and limit; it is not D, I or A.
-Use a quoted binary size string aligned to MiB. Replace the old
-`disk_overhead_mib` key, for example `4096` MiB becomes `disk_overhead: "4GiB"`.
-`capacity.disk` must exceed `disk_overhead` and account for the measured
-full lengths of D, I and A
-plus E for each concurrent job. This is a conservative budget assigned to
-the controller, not the node's live free-space measurement. Budget dedicated
-capacity or partition it conservatively by owner. The broker remains authoritative
-for free extents and the watermark. Startup preflight uses a 120-second Job,
-500m CPU request, 1 CPU limit, 512 MiB memory and 1 GiB E.
-
-Set `podWorker.scratch.existingSecret` to a Secret in the **release namespace**
-containing the broker's `ca.crt` and `identity.pem` (the worker's client
-certificate chain and private key in PEM). Map its URI SAN to the same namespace
-and owner on the node; map that owner to the release's exact pod-worker service
-account username in webhook admission. Only the controller gets these files;
-only it may contact the broker. When release egress restrictions are enabled,
-allow the broker IP on TCP 9443 in `networkPolicy.allow.podWorker.egress`.
-Do not add broker access to the Job namespace.
-
-Both admission layers must be active. Pin separately reviewed API-defaulted
-Job template and Pod specs for build and startup preflight as described in the
-platform guide. Use the chart's pinned image and the exact worker launch
-commands, resource quantities, scheduling settings and mount order. Each
-volume uses `scratch.ubs.build`, `fsType: ext4`, `readOnly: false`, and an
-uppercase role; strip only the reservation ID from the CSI attributes in the
-profile pins. The live Job is constrained to the reserved Node by
-`metadata.name In [node_name]` affinity; exclude affinity and node binding from
-the pins as required by dynamic admission. Do not let the worker author or
-update the certified profile.
-
-| Phase | Writable CSI mounts | Read-only CSI mounts | Job input and tickets |
+| Package phase | Writable `emptyDir` mounts | Read-only `emptyDir` mounts | Job input and tickets |
 |---|---|---|---|
-| `fetch` init | I `/input` | — | `/job`, `/ticket` read-only |
-| `build` init | D `/work`, A `/output` | I `/input` | None |
-| `transfer` | — | A `/output` | `/job`, `/ticket` read-only |
-| `preflight` (no init containers) | D `/work`, A `/output`; I `/input` on userns | I `/input` on Kata | None |
-
-If a native preflight fails, keep the pool out of rotation and inspect the
-controller logs, workload events and scratch service. Do not switch the profile,
-runtime, or webhook to a permissive mode to make it pass.
+| `fetch` init | `/input` | — | `/job`, download ticket |
+| `build` init | `/work`, `/output` | `/input` | None |
+| `transfer` | — | `/output` | `/job`, download and upload tickets |
 
 ```sh
+kubectl create namespace ubs-builds
+kubectl label namespace ubs-builds pod-security.kubernetes.io/enforce=privileged
 helm upgrade --install pilot deploy/helm/ubs --namespace ubs \
   --values ./pod-worker-values.yaml --wait --timeout 5m
 ```
@@ -246,8 +202,7 @@ helm upgrade --install pilot deploy/helm/ubs --namespace ubs \
 Use the revision-4 dispatcher and follow the
 [cutover procedure](../README.md#cut-over-workergateway-to-revision-4)
 if replacing older workers. Native Kubernetes Package workers require an
-explicit `AssignJob.grant` compatible with certified CPU, memory and disk
-geometry. For each native Package pool, set
+explicit `AssignJob.grant`. For each native Package pool, set
 `dispatcher.sizing.pools.<pool>.fixed_package_resources` in standalone
 configuration, or use the following on the **dispatcher** Helm release:
 
@@ -265,15 +220,13 @@ dispatcher:
               memory_bytes: 1073741824
 ```
 
-Replace the example numbers with the exact values from
-`podWorker.config.kubernetes.native`, preserving a distinct CPU request
-and limit where certified. Do not derive them from `capacity` or `jobs`.
-Keep workers with different certified CPU or memory shapes in separate
-pools. Configure the shape even in sizing mode `off`; verify the complete
-grant, including disk, before directing builds to the pool. Do not treat
-an absent or incompatible grant as permission to use static defaults.
-Drain the pool before changing its certified resource shape and update
-both releases to match the recertified profile before reopening it.
+Replace the example numbers with the pool's reviewed CPU and memory shape,
+preserving a distinct CPU request and limit where needed. The worker's
+`capacity` is aggregate; it does not set per-Job resources. Keep workers
+with different approved CPU or memory shapes in separate pools. Configure
+the shape even in sizing mode `off`; verify the complete grant, including
+disk, before directing builds to the pool. Drain the pool before changing
+its approved resource shape.
 
 Group repositories by intended pool and set `worker_pool` and any
 required policy labels on their project or package policies. The dispatcher
@@ -291,18 +244,16 @@ type-checking warnings and that the controller became ready:
 
 ```sh
 for kind in job pod input ticket access; do
-  kubectl get validatingadmissionpolicy "ubs-build-ubs-scratch-builds-$kind" -o json |
+  kubectl get validatingadmissionpolicy "ubs-build-ubs-builds-$kind" -o json |
     jq -e '.status.typeChecking and ((.status.typeChecking.expressionWarnings // []) | length == 0)'
 done
 kubectl -n ubs rollout status deployment/pilot-pod-worker --timeout=90s
-kubectl -n ubs-scratch-builds get jobs,pods -l ubs.build/owner=k3s-pilot-controller
+kubectl -n ubs-builds get jobs,pods -l ubs.build/owner=k3s-pilot-controller
 ```
 
-The controller starts by running a credential-free preflight Job. The
-preflight has only a build container and scratch space and may be removed
-by the time the controller reports ready. If startup fails, look at the
-controller logs and the Job's scheduling/admission events; do not bypass
-the admission checks or change the pinned profile to get it running.
+If startup or an attempt fails, look at the controller logs and any Job
+scheduling or admission events; do not bypass the admission checks or
+change the isolation mode to get it running.
 
 For a build demonstration, use a test project with a small known-good
 package, select the pilot pool and an isolation policy that permits that
@@ -315,6 +266,9 @@ it should show `fetch` and `build` as init containers and `transfer` as
 the only regular container. Check that successful runs remove their Job
 and companion objects; finished Jobs have a fallback TTL of 15 minutes.
 Do not print ticket data or dump Secret objects as part of validation.
+
+See the [per-build Pod acceptance harness](../../../../crates/ubs-qa/e2e/README.md#per-build-pod-acceptance-k3s)
+for a disposable K3s lifecycle run and the Kata validation procedure.
 
 For RPM acceptance, seed the reviewed Leap patch and file-attributes fixtures
 in a disposable project routed exclusively to the native worker. Set
@@ -348,6 +302,6 @@ and installs the resulting RPMs to verify patch application and file attributes.
 
 Drain the pool and wait for builds to exit before updating the
 isolation contract or uninstalling. Keep the dedicated namespace,
-both admission layers and the storage-only NetworkPolicy active until
+the admission policies and the storage-only NetworkPolicy active until
 the controller and all build Pods and Jobs have stopped. Back up the
 claim if the controller state is needed after uninstall.

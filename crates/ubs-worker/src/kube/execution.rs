@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::{
     fs,
     io::AsyncWriteExt as _,
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{self, Instant},
 };
 use ubs_kube::PodLogs;
@@ -29,16 +29,13 @@ use ubs_storage_client::v1::MAX_RESULT_FILES;
 
 use crate::{
     pod,
-    resources::MIB,
     slot::{DrainCause, Event, Failure, Job},
 };
 
 use super::{
-    Controller, POLL, has_owner, job_name,
-    manifest::{self, JobSpec},
-    monitor::{self, Outcome},
-    name, scratch,
-    state::{self, DISCARD, NATIVE_RESULT, Progress, QUARANTINE, REJECT, RESULT},
+    Controller, JobSpec, Observation, Outcome, POLL, PhaseState, has_owner, job_name, manifest,
+    monitor, name, phase_state,
+    state::{self, DISCARD, Progress, QUARANTINE, REJECT, RESULT},
     uid,
 };
 
@@ -47,6 +44,10 @@ const SCHEDULE_SECONDS: u64 = 600;
 const LOG_POLL: Duration = Duration::from_millis(250);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 const INPUTS: &str = "inputs.pb";
+const FETCH: usize = 0;
+const BUILD: usize = 1;
+const TRANSFER: usize = 2;
+const PACKAGE_PHASES: &[&str] = &["fetch", "build", "transfer"];
 
 pub(crate) enum Completion {
     Report(Report),
@@ -87,7 +88,6 @@ enum Decision {
     Report(JobOutcome),
     Manifest,
     Reject,
-    Discard,
     NodeFailure,
 }
 
@@ -101,12 +101,16 @@ fn decide(outcome: Outcome, progress: &mut Progress, now: u64) -> Decision {
     match outcome {
         Outcome::Running => Decision::Wait,
         Outcome::Succeeded => Decision::Manifest,
-        Outcome::OomKilled | Outcome::DiskLimit | Outcome::DeadlineExceeded => {
+        Outcome::OomKilled { phase: BUILD } | Outcome::DiskLimit | Outcome::DeadlineExceeded => {
             Decision::Report(JobOutcome::Failed)
         }
-        Outcome::PhaseFailed => Decision::Report(JobOutcome::Failed),
-        Outcome::Badhost | Outcome::NativePreflightFailed => Decision::Report(JobOutcome::Badhost),
-        Outcome::Fenced => Decision::Discard,
+        Outcome::Exited {
+            phase: FETCH | TRANSFER,
+            code: pod::PHASE_FAILED_EXIT_CODE,
+        } => Decision::Report(JobOutcome::Failed),
+        Outcome::Exited { .. } | Outcome::OomKilled { .. } | Outcome::Failed => {
+            Decision::Report(JobOutcome::Badhost)
+        }
         Outcome::NodeFailure => Decision::NodeFailure,
         Outcome::Unschedulable
             if now.saturating_sub(*progress.wait_since.get_or_insert(now)) >= SCHEDULE_SECONDS =>
@@ -124,6 +128,28 @@ fn decide(outcome: Outcome, progress: &mut Progress, now: u64) -> Decision {
         }
         Outcome::Unschedulable | Outcome::ImagePull => Decision::Wait,
     }
+}
+
+fn cancellation(mode: CancelMode) -> Option<Completion> {
+    match mode {
+        CancelMode::Unspecified => None,
+        CancelMode::Discard => Some(Completion::Discard),
+        CancelMode::Badhost => Some(Completion::Report(Report::failure(JobOutcome::Badhost))),
+        _ => Some(Completion::Report(Report::failure(JobOutcome::Failed))),
+    }
+}
+
+async fn cancelled(cancel: &mut watch::Receiver<CancelMode>) -> Completion {
+    if let Some(completion) = cancel
+        .wait_for(|mode| *mode != CancelMode::Unspecified)
+        .await
+        .ok()
+        .and_then(|mode| cancellation(*mode))
+    {
+        return completion;
+    }
+    // Shutdown drops the session sender without cancelling the Pod.
+    std::future::pending().await
 }
 
 impl Controller {
@@ -145,8 +171,10 @@ impl Controller {
         clock: impl Fn() -> u64 + Send + Sync,
         poll_interval: Duration,
     ) -> Completion {
-        let mut cancel = job.cancel.clone();
         let attempt = async {
+            if let Some(completion) = cancellation(*job.cancel.borrow()) {
+                return Ok(completion);
+            }
             if state::read_optional(&job.root, DISCARD)?.is_some()
                 || state::read_optional(&job.root, QUARANTINE)?.is_some()
             {
@@ -155,15 +183,15 @@ impl Controller {
             if state::read_optional(&job.root, REJECT)?.is_some() {
                 return Ok(Completion::Unschedulable);
             }
-            if let Some(result) = state::read_optional(&job.root, NATIVE_RESULT)? {
-                let report = Report::decode(result.as_slice())?;
-                ensure!(report.publishable(), "invalid retired native result");
-                return Ok(Completion::Report(report));
-            }
             if let Some(result) = state::read_optional(&job.root, RESULT)? {
                 let report = Report::decode(result.as_slice())?;
                 if report.publishable() {
-                    return Ok(Completion::Discard);
+                    ensure!(
+                        state::JobIdentity::load(&job.root)?.is_some_and(|identity| {
+                            identity.removed && identity.uid.is_some() && identity.pod_uid.is_some()
+                        }),
+                        "publishable Kubernetes result lacks completed Job identity"
+                    );
                 }
                 return Ok(Completion::Report(report));
             }
@@ -171,32 +199,17 @@ impl Controller {
             self.run(job, xml, events, &mut progress, &clock, poll_interval)
                 .await
         };
-        let mut completed = tokio::select! {
-            biased;
-            changed = async { cancel.wait_for(|mode| *mode != CancelMode::Unspecified).await.map(|value| *value) } => {
-                let Ok(mode) = changed else {
-                    // Shutdown drops the session senders without cancelling the Pod.
-                    return std::future::pending().await;
-                };
-                match mode {
-                    CancelMode::Discard => Completion::Discard,
-                    CancelMode::Badhost => Completion::Report(Report::failure(JobOutcome::Badhost)),
-                    _ => Completion::Report(Report::failure(JobOutcome::Failed)),
-                }
-            }
-            result = attempt => match result {
-                Ok(result) => result,
-                Err(error) => {
-                    tracing::warn!(job_id = job.id, %error, "Kubernetes execution did not complete");
-                    let _ = crate::executor::note(&job.root, "Kubernetes execution did not complete").await;
-                    Completion::Report(Report::failure(JobOutcome::Badhost))
-                }
+        let mut completed = match attempt.await {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(job_id = job.id, %error, "Kubernetes execution did not complete");
+                let _ =
+                    crate::executor::note(&job.root, "Kubernetes execution did not complete").await;
+                Completion::Report(Report::failure(JobOutcome::Badhost))
             }
         };
-        let native_success =
-            matches!(&completed, Completion::Report(report) if report.publishable());
         let current = job_name(job.id, job.attempt);
-        if let Err(error) = self.retire_scratch(&job.root, &current).await {
+        if let Err(error) = self.cancel_job(&job.root, &current).await {
             job.drain_host(events, DrainCause::with_error("kube_cleanup", error));
             // Keep the cleanup intent but prevent any recovered completion
             // from publishing, even if retirement succeeds after restart.
@@ -205,8 +218,8 @@ impl Controller {
             }
             return Completion::Quarantined;
         }
-        if native_success
-            && (job.current_lease().is_none() || *cancel.borrow() != CancelMode::Unspecified)
+        if matches!(&completed, Completion::Report(report) if report.publishable())
+            && (job.current_lease().is_none() || *job.cancel.borrow() != CancelMode::Unspecified)
         {
             completed = Completion::Discard;
         }
@@ -241,11 +254,6 @@ impl Controller {
         let Ok(info) = crate::pod::parse_buildinfo(xml) else {
             return report_note(job, JobOutcome::Failed, "invalid buildinfo").await;
         };
-        let native = &self.cfg.native;
-        ensure!(
-            native.accepts(grant),
-            "assignment does not match the native Pod profile"
-        );
         let Ok(plan) = crate::executor::args::validate_pod_for_arch(&config.worker.hostarch, &info)
         else {
             return report_note(job, JobOutcome::Failed, "invalid or unsupported buildinfo").await;
@@ -286,507 +294,384 @@ impl Controller {
                 return report_note(job, JobOutcome::Failed, "Kubernetes build timed out").await;
             }
             let current = job_name(job.id, job.attempt);
+            let disk_bytes = charged
+                .disk_bytes
+                .checked_add(self.cfg.disk_overhead_bytes())
+                .filter(|bytes| i64::try_from(*bytes).is_ok())
+                .context("Kubernetes storage grant exceeds a signed byte quantity")?;
             let spec = JobSpec {
                 name: &current,
+                image: &self.cfg.image,
+                phases: &[],
+                temporary_volumes: &[],
                 charged_cpu_millis: charged.cpu_millis,
                 cpu_limit_millis: grant.cpu_limit_millis,
                 memory_bytes: charged.memory_bytes,
-                disk_bytes: self.cfg.disk_overhead * MIB,
+                disk_bytes,
                 deadline_seconds: remaining,
             };
-            let mut attempt = {
-                let node = self.native_node(native).await?;
-                native.boot(&node)?;
-                let mut attempt = match scratch::Attempt::load(&job.root)? {
-                    Some(attempt) => {
-                        ensure!(
-                            native.matches(&self.cfg, &attempt, &current)
-                                && attempt.request.d.0 == charged.disk_bytes
-                                && attempt.request.i.0 == native.input_bytes
-                                && attempt.request.a.0 == native.output_bytes
-                                && attempt.request.expiry.0 == progress.deadline,
-                            "durable scratch attempt does not match the assigned grant"
-                        );
-                        attempt
-                    }
-                    None => {
-                        ensure!(
-                            !progress.started
-                                && !progress.transfer_started
-                                && self.get("jobs", &current).await?.is_none(),
-                            "cannot create scratch for an existing execution without durable intent"
-                        );
-                        let attempt = native.plan(
-                            &self.cfg,
-                            current.clone(),
-                            Some(charged.disk_bytes),
-                            progress.deadline,
-                        );
-                        attempt.save(&job.root)?;
-                        attempt
-                    }
-                };
-                if attempt.id.is_none() {
-                    attempt.id = Some(match self.scratch.reserve(&attempt.request).await {
-                        Ok(id) => id,
-                        Err(error)
-                            if error.downcast_ref::<ubs_scratch::protocol::Error>()
-                                == Some(&ubs_scratch::protocol::Error::Capacity) =>
-                        {
-                            return Ok(Completion::Unschedulable);
-                        }
-                        Err(error) => return Err(error),
-                    });
-                    attempt.save(&job.root)?;
-                }
-                attempt
-            };
-            let object = match self.get("jobs", &current).await? {
-                Some(object) => object,
-                None if attempt.job_uid.is_some() => {
-                    return report_note(
-                        job,
-                        JobOutcome::Badhost,
-                        "registered native Kubernetes Job disappeared",
-                    )
-                    .await;
-                }
-                None if progress.transfer_started => {
-                    return report_note(
-                        job,
-                        JobOutcome::Badhost,
-                        "Kubernetes Job disappeared after artifact transfer began",
-                    )
-                    .await;
-                }
-                None => {
-                    if job.current_lease().is_none() {
-                        return Ok(Completion::Discard);
-                    }
-                    let manifest =
-                        manifest::native_job(&self.cfg, &spec, &attempt.id()?.to_string());
-                    self.create("jobs", &current, &manifest).await?
-                }
-            };
+            if let Some(completion) = cancellation(*job.cancel.borrow()) {
+                return Ok(completion);
+            }
+            ensure!(
+                !(progress.started || progress.transfer_started)
+                    || state::JobIdentity::load(&job.root)?
+                        .is_some_and(|id| id.uid.is_some() && id.pod_uid.is_some()),
+                "started Kubernetes execution has no durable Job and Pod UIDs"
+            );
+            // Do not drop a POST in flight on cancellation: finish recording
+            // its UID before issuing foreground deletion.
+            let object = self
+                .create_job(&job.root, &spec, |cfg, spec| {
+                    let lease = job
+                        .current_lease()
+                        .context("Kubernetes Job creation requires a live lease")?;
+                    ensure!(
+                        Instant::now() < lease.deadline
+                            && *job.cancel.borrow() == CancelMode::Unspecified,
+                        "Kubernetes Job creation was cancelled"
+                    );
+                    Ok(manifest::package_job(cfg, spec, charged.disk_bytes))
+                })
+                .await;
+            if let Some(completion) = cancellation(*job.cancel.borrow()) {
+                return Ok(completion);
+            }
+            if job.current_lease().is_none() {
+                return Ok(Completion::Discard);
+            }
+            let object = object?;
             let job_uid = uid(&object)?;
-            {
+            let mut cancel = job.cancel.clone();
+            let monitor = async {
                 if job.current_lease().is_none() {
                     return Ok(Completion::Discard);
                 }
-                if attempt.release.is_some() {
-                    if !attempt.owns_job(&object)? {
-                        self.quarantine_native(
-                            job,
-                            events,
-                            DrainCause::new("kube_native_job_ownership"),
-                        );
-                        return Ok(Completion::Discard);
-                    }
-                } else {
-                    self.register_scratch(&job.root, &mut attempt, &object)
-                        .await?;
-                }
-            }
-            if monitor::deadline_exceeded(&object) {
-                return report_note(job, JobOutcome::Failed, "Kubernetes build timed out").await;
-            }
-            {
-                let resolved = match input_manifest(job).await {
-                    Ok(resolved) => resolved,
-                    Err(Failure::Fenced) => return Ok(Completion::Discard),
-                    Err(_) => {
-                        return report_note(
-                            job,
-                            JobOutcome::Badhost,
-                            "cannot resolve Kubernetes build inputs",
-                        )
+                if monitor::deadline_exceeded(&object) {
+                    return report_note(job, JobOutcome::Failed, "Kubernetes build timed out")
                         .await;
-                    }
-                };
-                let (trusted_origins, storage_ca) = config.pod_storage()?;
-                let input = pod::Payload {
-                    buildinfo: xml.to_vec(),
-                    inputs: resolved.encode_to_vec(),
-                    trusted_origins,
-                    storage_ca,
-                    jobs: grant.jobs,
-                    job_id: job.id,
-                    worker_id: config.worker.id.clone(),
-                    native: pod::NativeInput {
-                        attempt: job.attempt,
-                        grant: grant.encode_to_vec(),
-                        wall_timeout_ms: u64::try_from(build.timeout.as_millis())
-                            .unwrap_or(u64::MAX)
-                            .min(remaining.saturating_mul(1000))
-                            .max(1),
-                        max_log_bytes: build.logsizelimit,
-                        input_bytes: native.input_bytes,
-                        output_bytes: native.output_bytes,
-                    },
-                };
-                let input_object = if let Some(object) = self.get("configmaps", &current).await? {
-                    object
-                } else {
-                    let encoded = match input.encode() {
-                        Ok(encoded) => encoded,
+                }
+                {
+                    let resolved = match input_manifest(job).await {
+                        Ok(resolved) => resolved,
+                        Err(Failure::Fenced) => return Ok(Completion::Discard),
                         Err(_) => {
                             return report_note(
                                 job,
-                                JobOutcome::Failed,
-                                "Kubernetes build inputs exceed the ConfigMap limit",
+                                JobOutcome::Badhost,
+                                "cannot resolve Kubernetes build inputs",
                             )
                             .await;
                         }
                     };
-                    self.companion(
-                        "configmaps",
-                        &current,
-                        job_uid,
-                        "ConfigMap",
-                        "binaryData",
-                        json!({"input.gz": STANDARD.encode(encoded)}),
-                    )
-                    .await?
-                };
-                validate_input(&input_object, job_uid, input, progress)?;
-            }
-            let mut projected = None;
-            let mut attempted_final_snapshot = false;
-            let mut consumed = false;
-            let mut next_gate_poll = Instant::now();
-            loop {
-                if job.current_lease().is_none() {
-                    return Ok(Completion::Discard);
-                }
-                let now = clock();
-                if now >= progress.deadline {
-                    return report_note(job, JobOutcome::Failed, "Kubernetes build timed out")
-                        .await;
-                }
-                let Some(current_job) = self.get("jobs", &current).await? else {
-                    return report_note(job, JobOutcome::Badhost, "Kubernetes Job disappeared")
-                        .await;
-                };
-                ensure!(
-                    uid(&current_job)? == job_uid && attempt.owns_job(&current_job)?,
-                    "Kubernetes Job identity changed"
-                );
-                if monitor::deadline_exceeded(&current_job) {
-                    return report_note(job, JobOutcome::Failed, "Kubernetes build timed out")
-                        .await;
-                }
-                let Some(pod_object) = self.pod(&current, job_uid).await? else {
-                    if attempt.pod_uid.is_some() || attempt.release.is_some() {
-                        return report_note(
-                            job,
-                            JobOutcome::Badhost,
-                            "recorded native Kubernetes Pod disappeared",
-                        )
-                        .await;
-                    }
-                    let waiting_since = *progress.wait_since.get_or_insert(now);
-                    if now.saturating_sub(waiting_since) >= SCHEDULE_SECONDS {
-                        return report_note(
-                            job,
-                            JobOutcome::Badhost,
-                            "Kubernetes Job did not create a Pod",
-                        )
-                        .await;
-                    }
-                    progress.save(&job.root)?;
-                    time::sleep(POLL).await;
-                    continue;
-                };
-                ensure!(
-                    attempt.matches_pod(&pod_object)?,
-                    "Kubernetes Pod identity changed"
-                );
-                if attempt.pod_uid.is_none() {
-                    attempt.pod_uid = Some(uid(&pod_object)?.to_owned());
-                    attempt.save(&job.root)?;
-                }
-                let pod_name = name(&pod_object)?;
-                let ticket = job.cap.borrow().clone();
-                if projected.as_ref().is_none_or(|(previous, enabled)| {
-                    previous != &ticket || *enabled != progress.transfer_started
-                }) {
-                    match self
-                        .project(job, &current, job_uid, &ticket, progress.transfer_started)
-                        .await
-                    {
-                        Ok(true) => projected = Some((ticket, progress.transfer_started)),
-                        Ok(false) => {}
-                        Err(Failure::Fenced) => return Ok(Completion::Discard),
-                        Err(Failure::Retry) => {}
-                        Err(Failure::Outcome(outcome)) => {
-                            return report_note(
-                                job,
-                                outcome,
-                                "could not project Kubernetes job ticket",
-                            )
-                            .await;
-                        }
-                    }
-                }
-                let status = monitor::classify(&pod_object);
-                if status.outcome == Outcome::NativePreflightFailed {
-                    self.quarantine_native(job, events, DrainCause::new("kube_native_preflight"));
-                }
-                {
-                    if status.outcome == Outcome::Succeeded
-                        || (consumed
-                            && status.outcome == Outcome::Running
-                            && Instant::now() >= next_gate_poll)
-                    {
-                        if !self
-                            .accept_scratch_evidence(job, &attempt, &pod_object, clock, events)
-                            .await
-                        {
-                            return Ok(Completion::Discard);
-                        }
-                        consumed = true;
-                        next_gate_poll = Instant::now() + POLL;
-                    } else if !consumed
-                        && status.scheduled
-                        && status.outcome == Outcome::Running
-                        && Instant::now() >= next_gate_poll
-                    {
-                        let gated = self
-                            .scratch_gate(&job.root, &mut attempt, &pod_object, now, Some(job))
-                            .await;
-                        let gated = match gated {
-                            Err(error) if error.is::<scratch::GeometryMismatch>() => {
-                                self.quarantine_native(
-                                    job,
-                                    events,
-                                    DrainCause::with_error("kube_native_scratch_geometry", error),
-                                );
-                                if job.current_lease().is_none() || attempt.release.is_some() {
-                                    return Ok(Completion::Discard);
+                    let (trusted_origins, storage_ca) = config.pod_storage()?;
+                    let input = pod::Payload {
+                        buildinfo: xml.to_vec(),
+                        inputs: resolved.encode_to_vec(),
+                        trusted_origins,
+                        storage_ca,
+                        jobs: grant.jobs,
+                        job_id: job.id,
+                        worker_id: config.worker.id.clone(),
+                        native: pod::NativeInput {
+                            attempt: job.attempt,
+                            grant: grant.encode_to_vec(),
+                            wall_timeout_ms: u64::try_from(build.timeout.as_millis())
+                                .unwrap_or(u64::MAX)
+                                .min(remaining.saturating_mul(1000))
+                                .max(1),
+                            max_log_bytes: build.logsizelimit,
+                            input_bytes: self.cfg.input_bytes(),
+                            output_bytes: self.cfg.output_bytes(),
+                        },
+                    };
+                    let input_object =
+                        if let Some(object) = self.get("configmaps", &current).await? {
+                            object
+                        } else {
+                            let encoded = match input.encode() {
+                                Ok(encoded) => encoded,
+                                Err(_) => {
+                                    return report_note(
+                                        job,
+                                        JobOutcome::Failed,
+                                        "Kubernetes build inputs exceed the ConfigMap limit",
+                                    )
+                                    .await;
                                 }
+                            };
+                            self.companion(
+                                "configmaps",
+                                &current,
+                                job_uid,
+                                "ConfigMap",
+                                "binaryData",
+                                json!({"input.gz": STANDARD.encode(encoded)}),
+                            )
+                            .await?
+                        };
+                    validate_input(&input_object, job_uid, input, progress)?;
+                }
+                let mut projected = None;
+                let mut attempted_final_snapshot = false;
+                loop {
+                    if job.current_lease().is_none() {
+                        return Ok(Completion::Discard);
+                    }
+                    let now = clock();
+                    if now >= progress.deadline {
+                        return report_note(job, JobOutcome::Failed, "Kubernetes build timed out")
+                            .await;
+                    }
+                    let (pod_object, status) =
+                        match self.observe_job(&job.root, &object, PACKAGE_PHASES).await? {
+                            Observation::Missing => {
                                 return report_note(
                                     job,
                                     JobOutcome::Badhost,
-                                    "native Pod scratch geometry verification failed; profile quarantined",
+                                    "Kubernetes Job disappeared",
                                 )
                                 .await;
                             }
-                            result => result,
-                        };
-                        if job.current_lease().is_none() {
-                            return Ok(Completion::Discard);
-                        }
-                        consumed = match gated {
-                            Ok(consumed) => consumed,
-                            Err(error) if attempt.release.is_some() => {
-                                if progress.started {
-                                    self.quarantine_native(
+                            Observation::DeadlineExceeded => {
+                                return report_note(
+                                    job,
+                                    JobOutcome::Failed,
+                                    "Kubernetes build timed out",
+                                )
+                                .await;
+                            }
+                            Observation::WaitingForPod => {
+                                if progress.started || progress.transfer_started {
+                                    return report_note(
                                         job,
-                                        events,
-                                        DrainCause::with_error(
-                                            "kube_native_scratch_release",
-                                            error,
-                                        ),
-                                    );
-                                } else {
-                                    tracing::warn!(job_id = job.id, %error, "native scratch release could not be recovered");
-                                }
-                                return Ok(Completion::Discard);
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        next_gate_poll = Instant::now() + POLL;
-                    }
-                }
-                if status.scheduled && consumed && !progress.started {
-                    progress.started = true;
-                    progress.last_log = now;
-                    progress.save(&job.root)?;
-                    let _ = events.send(Event::Started(job.slot, job.id, job.attempt));
-                }
-                progress.transfer_started |= status.transfer_started;
-                let decision = decide(status.outcome, progress, now);
-                match decision {
-                    Decision::Wait if consumed && status.build_terminated => {
-                        if !std::mem::replace(&mut attempted_final_snapshot, true) {
-                            log.finish(self, pod_name, progress, job).await?;
-                        }
-                    }
-                    Decision::Wait if consumed && progress.started && !attempted_final_snapshot => {
-                        log.follow(self, pod_name, progress, job).await?;
-                    }
-                    Decision::Report(_) | Decision::Manifest | Decision::NodeFailure => {
-                        log.finish(self, pod_name, progress, job).await?;
-                    }
-                    _ => {}
-                }
-                progress.save(&job.root)?;
-                match decision {
-                    Decision::Wait => {
-                        if progress.log_bytes >= build.logsizelimit
-                            || (!attempted_final_snapshot
-                                && progress.started
-                                && now.saturating_sub(progress.last_log)
-                                    >= build.logidlelimit.as_secs().max(1))
-                        {
-                            return report_note(
-                                job,
-                                JobOutcome::Failed,
-                                "Kubernetes build log limit reached",
-                            )
-                            .await;
-                        }
-                    }
-                    Decision::Reject => return Ok(Completion::Unschedulable),
-                    Decision::Discard => return Ok(Completion::Discard),
-                    Decision::Report(outcome) => {
-                        match status.outcome {
-                            Outcome::NativePreflightFailed => {
-                                return report_note(
-                                    job,
-                                    outcome,
-                                    "native Pod sandbox verification failed; profile quarantined",
-                                )
-                                .await;
-                            }
-                            Outcome::Badhost => {
-                                return report_note(
-                                    job,
-                                    outcome,
-                                    "Kubernetes build phase infrastructure failed",
-                                )
-                                .await;
-                            }
-                            Outcome::PhaseFailed => {
-                                return report_note(job, outcome, "Kubernetes build phase failed")
+                                        JobOutcome::Badhost,
+                                        "Kubernetes Pod disappeared",
+                                    )
                                     .await;
+                                }
+                                let waiting_since = *progress.wait_since.get_or_insert(now);
+                                if now.saturating_sub(waiting_since) >= SCHEDULE_SECONDS {
+                                    return report_note(
+                                        job,
+                                        JobOutcome::Badhost,
+                                        "Kubernetes Job did not create a Pod",
+                                    )
+                                    .await;
+                                }
+                                progress.save(&job.root)?;
+                                time::sleep(POLL).await;
+                                continue;
                             }
-                            _ => {}
-                        }
-                        let resource_failure =
-                            matches!(status.outcome, Outcome::OomKilled | Outcome::DiskLimit);
-                        let telemetry = resource_failure.then(|| {
-                            let mut sample = progress.sample().unwrap_or_default();
-                            if status.outcome == Outcome::OomKilled {
-                                sample.oom_kills =
-                                    Some(sample.oom_kills.unwrap_or_default().max(1));
-                            } else {
-                                sample.disk_evictions = Some(1);
-                            }
-                            sample
-                        });
-                        return Ok(Completion::Report(Report {
-                            outcome: outcome.into(),
-                            files: Vec::new(),
-                            telemetry: telemetry.map(Box::new),
-                        }));
+                            Observation::Pod(pod_object, status) => (pod_object, status),
+                        };
+                    let pod_name = name(&pod_object)?;
+                    let PhaseState {
+                        started: transfer_started,
+                        exit_code: transfer_exit,
+                        ..
+                    } = phase_state(&pod_object, PACKAGE_PHASES, TRANSFER);
+                    let fetch = phase_state(&pod_object, PACKAGE_PHASES, FETCH);
+                    // A storage fence also takes precedence over a node failure.
+                    if fetch.exit_code == Some(pod::PHASE_FENCED_EXIT_CODE)
+                        || transfer_exit == Some(pod::PHASE_FENCED_EXIT_CODE)
+                    {
+                        return Ok(Completion::Discard);
                     }
-                    Decision::Manifest => {
-                        if progress.log_bytes >= build.logsizelimit {
-                            return report_note(
-                                job,
-                                JobOutcome::Failed,
-                                "Kubernetes build log limit reached",
-                            )
-                            .await;
-                        }
-                        let result = self.result(pod_name).await?;
-                        let files = checked_manifest(result.outcome, result.files)?;
-                        let telemetry = result.telemetry.or_else(|| progress.sample());
-                        if matches!(
-                            result.outcome,
-                            JobOutcome::Succeeded
-                                | JobOutcome::Genbuildreqs
-                                | JobOutcome::Unchanged
-                        ) {
-                            let resolved = input_manifest(job).await.map_err(|_| {
-                                anyhow::anyhow!("missing trusted Kubernetes build input provenance")
-                            })?;
-                            let ctx = pod::MetadataContext {
-                                hostarch: &config.worker.hostarch,
-                                worker_id: &config.worker.id,
-                                job_id: job.id,
-                                outcome: result.outcome,
-                                started: UNIX_EPOCH + Duration::from_secs(progress.began),
-                                telemetry: telemetry.as_ref(),
-                            };
-                            match fs::remove_dir_all(job.root.join(pod::METADATA_DIR)).await {
-                                Ok(()) => {}
-                                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                                Err(error) => return Err(error.into()),
-                            }
-                            for path in pod::render_metadata(&job.root, &plan, &resolved, ctx)
-                                .await?
-                                .into_values()
-                            {
-                                fs::File::open(path).await?.sync_all().await?;
-                            }
-                        }
-                        // A successful Pod is not authority to publish: its
-                        // transfer log may arrive after scratch was revoked.
-                        // This also verifies a terminal Pod seen after restart.
-                        if !self
-                            .accept_scratch_evidence(job, &attempt, &pod_object, clock, events)
+                    let ticket = job.cap.borrow().clone();
+                    if projected.as_ref().is_none_or(|(previous, enabled)| {
+                        previous != &ticket || *enabled != progress.transfer_started
+                    }) {
+                        match self
+                            .project(job, &current, job_uid, &ticket, progress.transfer_started)
                             .await
                         {
-                            return Ok(Completion::Discard);
+                            Ok(true) => projected = Some((ticket, progress.transfer_started)),
+                            Ok(false) => {}
+                            Err(Failure::Fenced) => return Ok(Completion::Discard),
+                            Err(Failure::Retry) => {}
+                            Err(Failure::Outcome(outcome)) => {
+                                return report_note(
+                                    job,
+                                    outcome,
+                                    "could not project Kubernetes job ticket",
+                                )
+                                .await;
+                            }
                         }
-                        return Ok(Completion::Report(Report {
-                            outcome: result.outcome.into(),
-                            files,
-                            telemetry: telemetry.map(Box::new),
-                        }));
                     }
-                    Decision::NodeFailure => {
-                        return report_note(
+                    if status.scheduled && !progress.started {
+                        progress.started = true;
+                        progress.last_log = now;
+                        progress.save(&job.root)?;
+                        let _ = events.send(Event::Started(job.slot, job.id, job.attempt));
+                    }
+                    progress.transfer_started |= transfer_started;
+                    let build_terminated = progress.transfer_started
+                        || phase_state(&pod_object, PACKAGE_PHASES, BUILD).terminated;
+                    let decision = decide(status.outcome, progress, now);
+                    match decision {
+                        Decision::Wait if build_terminated => {
+                            if !std::mem::replace(&mut attempted_final_snapshot, true) {
+                                log.finish(self, pod_name, progress, job).await?;
+                            }
+                        }
+                        Decision::Wait if progress.started && !attempted_final_snapshot => {
+                            log.follow(self, pod_name, progress, job).await?;
+                        }
+                        Decision::Report(_) | Decision::Manifest | Decision::NodeFailure => {
+                            log.finish(self, pod_name, progress, job).await?;
+                        }
+                        _ => {}
+                    }
+                    progress.save(&job.root)?;
+                    match decision {
+                        Decision::Wait => {
+                            if progress.log_bytes >= build.logsizelimit
+                                || (!attempted_final_snapshot
+                                    && progress.started
+                                    && now.saturating_sub(progress.last_log)
+                                        >= build.logidlelimit.as_secs().max(1))
+                            {
+                                return report_note(
+                                    job,
+                                    JobOutcome::Failed,
+                                    "Kubernetes build log limit reached",
+                                )
+                                .await;
+                            }
+                        }
+                        Decision::Reject => return Ok(Completion::Unschedulable),
+                        Decision::Report(outcome) => {
+                            match status.outcome {
+                                Outcome::Exited {
+                                    phase: BUILD,
+                                    code: pod::NATIVE_ISOLATION_EXIT_CODE,
+                                } => {
+                                    return report_note(
+                                        job,
+                                        outcome,
+                                        "Kubernetes build sandbox verification failed",
+                                    )
+                                    .await;
+                                }
+                                Outcome::Exited { .. }
+                                | Outcome::OomKilled { .. }
+                                | Outcome::Failed
+                                    if outcome == JobOutcome::Badhost =>
+                                {
+                                    return report_note(
+                                        job,
+                                        outcome,
+                                        "Kubernetes build phase infrastructure failed",
+                                    )
+                                    .await;
+                                }
+                                Outcome::Exited { .. } => {
+                                    return report_note(
+                                        job,
+                                        outcome,
+                                        "Kubernetes build phase failed",
+                                    )
+                                    .await;
+                                }
+                                _ => {}
+                            }
+                            let resource_failure = matches!(
+                                status.outcome,
+                                Outcome::OomKilled { phase: BUILD } | Outcome::DiskLimit
+                            );
+                            let telemetry = resource_failure.then(|| {
+                                let mut sample = progress.sample().unwrap_or_default();
+                                if matches!(status.outcome, Outcome::OomKilled { phase: BUILD }) {
+                                    sample.oom_kills =
+                                        Some(sample.oom_kills.unwrap_or_default().max(1));
+                                } else {
+                                    sample.disk_evictions = Some(1);
+                                }
+                                sample
+                            });
+                            return Ok(Completion::Report(Report {
+                                outcome: outcome.into(),
+                                files: Vec::new(),
+                                telemetry: telemetry.map(Box::new),
+                            }));
+                        }
+                        Decision::Manifest => {
+                            if progress.log_bytes >= build.logsizelimit {
+                                return report_note(
+                                    job,
+                                    JobOutcome::Failed,
+                                    "Kubernetes build log limit reached",
+                                )
+                                .await;
+                            }
+                            let result = self.result(pod_name).await?;
+                            let files = checked_manifest(result.outcome, result.files)?;
+                            let telemetry = result.telemetry.or_else(|| progress.sample());
+                            if matches!(
+                                result.outcome,
+                                JobOutcome::Succeeded
+                                    | JobOutcome::Genbuildreqs
+                                    | JobOutcome::Unchanged
+                            ) {
+                                let resolved = input_manifest(job).await.map_err(|_| {
+                                    anyhow::anyhow!(
+                                        "missing trusted Kubernetes build input provenance"
+                                    )
+                                })?;
+                                let ctx = pod::MetadataContext {
+                                    hostarch: &config.worker.hostarch,
+                                    worker_id: &config.worker.id,
+                                    job_id: job.id,
+                                    outcome: result.outcome,
+                                    started: UNIX_EPOCH + Duration::from_secs(progress.began),
+                                    telemetry: telemetry.as_ref(),
+                                };
+                                match fs::remove_dir_all(job.root.join(pod::METADATA_DIR)).await {
+                                    Ok(()) => {}
+                                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                                    Err(error) => return Err(error.into()),
+                                }
+                                for path in pod::render_metadata(&job.root, &plan, &resolved, ctx)
+                                    .await?
+                                    .into_values()
+                                {
+                                    fs::File::open(path).await?.sync_all().await?;
+                                }
+                                // Pod logs are read by name. Confirm the admitted
+                                // Pod UID still owns that name after reading them.
+                                if !matches!(
+                                    self.observe_job(&job.root, &object, PACKAGE_PHASES).await?,
+                                    Observation::Pod(_, state) if state.outcome == Outcome::Succeeded
+                                ) {
+                                    return Ok(Completion::Discard);
+                                }
+                            }
+                            if job.current_lease().is_none() {
+                                return Ok(Completion::Discard);
+                            }
+                            return Ok(Completion::Report(Report {
+                                outcome: result.outcome.into(),
+                                files,
+                                telemetry: telemetry.map(Box::new),
+                            }));
+                        }
+                        Decision::NodeFailure => {
+                            return report_note(
                             job, JobOutcome::Badhost,
-                            "pinned scratch node failed; a dispatcher retry requires a fresh attempt",
+                            "Kubernetes node failed; a dispatcher retry requires a fresh attempt",
                         ).await;
+                        }
                     }
+                    time::sleep(poll_interval).await;
                 }
-                time::sleep(poll_interval).await;
+            };
+            tokio::select! {
+                biased;
+                completion = cancelled(&mut cancel) => Ok(completion),
+                result = monitor => result,
             }
-        }
-    }
-
-    async fn accept_scratch_evidence(
-        &self,
-        job: &Job,
-        attempt: &scratch::Attempt,
-        pod: &Value,
-        clock: &impl Fn() -> u64,
-        events: &mpsc::UnboundedSender<Event>,
-    ) -> bool {
-        let Some(lease) = job.current_lease() else {
-            return false;
-        };
-        let verified = async {
-            let (profile, broker) = self.native();
-            let node = self.native_node(profile).await?;
-            let boot = profile.boot(&node)?;
-            let status = broker.status(attempt.id()?).await?;
-            // Normal teardown preserves released evidence on the platform.
-            // A revoked/missing revision must never be reissued here.
-            ensure!(
-                status.consumed
-                    && status
-                        .verify(profile, attempt, pod, boot, clock())?
-                        .is_none(),
-                "scratch release was not consumed"
-            );
-            Ok::<_, anyhow::Error>(())
-        };
-        match time::timeout_at(lease.deadline, verified).await {
-            Ok(Ok(())) => job.current_lease().is_some(),
-            Ok(Err(error)) => {
-                self.quarantine_native(
-                    job,
-                    events,
-                    DrainCause::with_error("kube_native_scratch_evidence", error),
-                );
-                false
-            }
-            Err(_) => false,
         }
     }
 
@@ -802,7 +687,9 @@ impl Controller {
         let mut body = json!({
             "apiVersion":"v1", "kind":api_kind,
             "metadata":{"name":name, "labels":manifest::labels(&self.cfg),
-                "ownerReferences":[{"apiVersion":"batch/v1","kind":"Job","name":name,"uid":owner}]},
+                "ownerReferences":[{
+                    "apiVersion":"batch/v1","kind":"Job","name":name,"uid":owner,"blockOwnerDeletion":true
+                }]},
             (key): data,
         });
         if kind == "configmaps" {
@@ -961,15 +848,7 @@ async fn report_note(job: &Job, outcome: JobOutcome, note: &str) -> Result<Compl
 
 fn persist_completion(root: &std::path::Path, result: &Completion) -> Result<()> {
     match result {
-        Completion::Report(report) => state::atomic(
-            root,
-            if report.publishable() {
-                NATIVE_RESULT
-            } else {
-                RESULT
-            },
-            &report.encode_to_vec(),
-        ),
+        Completion::Report(report) => state::atomic(root, RESULT, &report.encode_to_vec()),
         Completion::Unschedulable => state::atomic(root, REJECT, b""),
         Completion::Discard => state::atomic(root, DISCARD, b""),
         Completion::Quarantined => state::atomic(root, QUARANTINE, b""),

@@ -65,7 +65,6 @@ case ${1:-} in
 esac
 
 mode=$1
-: "${UBS_QA_SCRATCH_CERTIFIED:?set the explicitly approved native scratch artifact directory}"
 cd -- "$repo"
 mkdir -p -- "$tools" "$report"
 tools=$(realpath -- "$tools")
@@ -89,23 +88,18 @@ else
     work=$(realpath -- "$2")
     [[ -O $work && -d $work/.ubs-pod-worker-vm && -s $work/kubeconfig && -s $work/nodes.env ]] ||
         die 'Kata requires a fresh private workspace provisioned by vm.sh'
-    for output in private raw ca.crt commit mode deploy.env scratch.json; do
+    for output in private raw ca.crt commit mode deploy.env; do
         [[ ! -e $work/$output && ! -L $work/$output ]] || die "Kata workspace already has $output"
     done
 fi
 mkdir -p -- "$work/private"
 forward=
-broker_forward=
 cleanup() {
     local status=$1
     set +e
     if [[ -n $forward ]]; then
         kill "$forward" 2>/dev/null
         wait "$forward" 2>/dev/null
-    fi
-    if [[ -n $broker_forward ]]; then
-        kill "$broker_forward" 2>/dev/null
-        wait "$broker_forward" 2>/dev/null
     fi
     if [[ -s $work/raw/report.json ]]; then
         jq '{steps: [.steps[] | {id,status}]}' "$work/raw/report.json" >"$report/report.json" || status=1
@@ -117,7 +111,7 @@ cleanup() {
     fi
     for name in pod.rpm.build pod.arch.build pod.debian.build pod.alpine.build \
         pod.rpm.install pod.arch.install pod.debian.install pod.alpine.install \
-        pod.oom pod.disk pod.restart pod.cancel pod.isolation; do
+        pod.restart pod.cancel pod.isolation; do
         if [[ -s $work/raw/$name.json ]]; then
             cp -- "$work/raw/$name.json" "$report/" || status=1
         fi
@@ -128,7 +122,7 @@ cleanup() {
             rm -rf -- "$work"
         else
             rm -rf -- "$work/private" "$work/raw"
-            rm -f -- "$work/ca.crt" "$work/commit" "$work/mode" "$work/deploy.env" "$work/scratch.json"
+            rm -f -- "$work/ca.crt" "$work/commit" "$work/mode" "$work/deploy.env"
         fi
     else
         printf 'Could not confirm disposal of the private VM workspace.\n' >&2
@@ -162,14 +156,6 @@ export no_proxy="${no_proxy:+$no_proxy,}.qa-pod-worker.localhost,127.0.0.1"
 kubectl --kubeconfig "$work/kubeconfig" -n kube-system port-forward \
     --address 127.0.0.1 service/rke2-traefik 8443:8443 >"$work/private/port-forward.log" 2>&1 &
 forward=$!
-"${vm[@]}" broker "$work" >"$work/private/broker-forward.log" 2>&1 &
-broker_forward=$!
-for ((attempt = 0; attempt < 20; attempt++)); do
-    if [[ -S $work/.ubs-pod-worker-vm/broker.sock ]]; then break; fi
-    sleep 1
-done
-(( attempt < 20 )) || die 'private scratch broker tunnel did not start'
-
 issuer=${ISSUER_URL%/}
 curl --disable -fsS --max-time 5 --retry 30 --retry-all-errors --retry-max-time 60 \
     --noproxy '*' --cacert "$CA_FILE" "$issuer/.well-known/openid-configuration" |

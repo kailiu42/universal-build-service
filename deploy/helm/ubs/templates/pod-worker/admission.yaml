@@ -1,7 +1,7 @@
 {{- if .Values.podWorker.enabled -}}
 {{- $kube := .Values.podWorker.config.kubernetes -}}
-{{- $native := $kube.native -}}
-{{- $ctx := dict "root" . "component" "podWorker" "diskOverheadMiB" (include "ubs.podWorker.diskOverheadMiB" $kube.disk_overhead) -}}
+{{- $ctx := dict "root" . "component" "podWorker" -}}
+{{- $kata := eq $kube.mode "kata" -}}
 {{- range $kind := list "job" "pod" "input" "ticket" "access" }}
 {{- $job := eq $kind "job" }}
 {{- $access := eq $kind "access" }}
@@ -21,7 +21,7 @@ spec:
       - operations: {{ ternary (list "CONNECT") (list "CREATE" "UPDATE") $access | mustToJson }}
         apiGroups: [{{ ternary "batch" "" $job | quote }}]
         apiVersions: [v1]
-        resources: {{ get (dict "job" (list "jobs") "pod" (list "pods" "pods/ephemeralcontainers" "pods/resize") "input" (list "configmaps") "ticket" (list "secrets") "access" (list "pods/exec" "pods/attach" "pods/portforward")) $kind | mustToJson }}
+        resources: {{ get (dict "job" (list "jobs") "pod" (list "pods" "pods/ephemeralcontainers" "pods/resize") "input" (list "configmaps") "ticket" (list "secrets") "access" (list "pods/exec" "pods/attach" "pods/portforward" "pods/proxy")) $kind | mustToJson }}
         scope: Namespaced
     {{- if eq $kind "input" }}
     # Kubernetes maintains this public ConfigMap in every namespace.
@@ -40,16 +40,21 @@ spec:
       expression: {{ ternary "object.spec.template.metadata" "object.metadata" $job }}
     - name: jobName
       expression: {{ ternary "object.metadata.name" "object.metadata.ownerReferences[0].name" $job }}
-    - name: preflight
-      expression: variables.jobName == 'ubsb-preflight'
-    - name: build
+    - name: jobUID
+      expression: {{ ternary "object.metadata.uid" "object.metadata.ownerReferences[0].uid" $job }}
+    - name: containers
       expression: >-
-        variables.preflight ? variables.pod.containers[0] : variables.pod.initContainers[1]
+        variables.pod.containers + (has(variables.pod.initContainers) ? variables.pod.initContainers : [])
+    - name: references
+      expression: >-
+        has(variables.pod.volumes)
+        ? variables.pod.volumes.filter(v, has(v.configMap) || has(v.secret) || has(v.projected)).map(v, v.name)
+        : []
   {{- end }}
   validations:
     {{- if $access }}
     - expression: "false"
-      message: Interactive access and port forwarding are disabled for UBS build Pods.
+      message: Interactive access, proxying and port forwarding are disabled for UBS build Pods.
     {{- else }}
     {{- if eq $kind "pod" }}
     - expression: >-
@@ -60,7 +65,9 @@ spec:
         size(object.metadata.ownerReferences) == 1 &&
         object.metadata.ownerReferences[0].apiVersion == 'batch/v1' &&
         object.metadata.ownerReferences[0].kind == 'Job' &&
-        object.metadata.ownerReferences[0].controller
+        object.metadata.ownerReferences[0].controller &&
+        object.metadata.name.startsWith(variables.jobName + '-') &&
+        (request.operation != 'UPDATE' || oldObject.metadata.ownerReferences == object.metadata.ownerReferences)
       message: Only Kubernetes Job controller Pods without ephemeral containers or in-place resizing are admitted.
     {{- else }}
     - expression: >-
@@ -68,20 +75,23 @@ spec:
         request.operation != 'CREATE' ||
         {{- end }}
         request.userInfo.username == {{ include "ubs.podWorker.identity" $ctx | mustToJson }}
-      message: Only the UBS build controller may write build inputs or create build Jobs.
+      message: Only the UBS build controller may write build inputs and tickets or create build Jobs.
     - expression: >-
         object.metadata.labels['app.kubernetes.io/name'] == 'ubs-build' &&
         object.metadata.labels['ubs.build/owner'] == {{ $kube.owner | mustToJson }} &&
-        (!has(object.metadata.annotations) || size(object.metadata.annotations) == 0)
-      message: UBS build resources must use the configured owner and no annotations.
+        (!has(object.metadata.annotations) ||
+          {{- if $job }}
+          object.metadata.annotations.all(key, key == 'ubs.build/intent'))
+          {{- else }}
+          size(object.metadata.annotations) == 0)
+          {{- end }}
+      message: UBS build resources must use the configured owner and only approved annotations.
     {{- end }}
     {{- if $job }}
     - expression: >-
         object.spec.parallelism == 1 && object.spec.completions == 1 &&
         object.spec.backoffLimit == 0 && object.spec.podReplacementPolicy == 'Failed' &&
-        object.spec.ttlSecondsAfterFinished == 900 &&
-        object.spec.activeDeadlineSeconds > 0 &&
-        (!variables.preflight || object.spec.activeDeadlineSeconds == 120) &&
+        object.spec.ttlSecondsAfterFinished == 900 && object.spec.activeDeadlineSeconds > 0 &&
         (!has(object.spec.suspend) || !object.spec.suspend) &&
         (!has(object.spec.manualSelector) || !object.spec.manualSelector) &&
         !has(object.spec.managedBy) && !has(object.spec.podFailurePolicy) &&
@@ -94,7 +104,10 @@ spec:
     {{- end }}
     {{- if $workload }}
     - expression: >-
-        (variables.preflight || variables.jobName.matches('^ubsb-[a-f0-9]+-[a-f0-9]+-[0-9]+$')) &&
+        variables.jobName.matches('^ubsb-[a-z0-9]([a-z0-9-]*[a-z0-9])?$') &&
+        variables.jobUID != '' &&
+        variables.meta.labels['batch.kubernetes.io/job-name'] == variables.jobName &&
+        variables.meta.labels['batch.kubernetes.io/controller-uid'] == variables.jobUID &&
         variables.meta.labels['app.kubernetes.io/name'] == 'ubs-build' &&
         variables.meta.labels['ubs.build/owner'] == {{ $kube.owner | mustToJson }} &&
         (!has(variables.meta.annotations) || size(variables.meta.annotations) == 0)
@@ -121,65 +134,42 @@ spec:
         (!has(variables.pod.resourceClaims) || size(variables.pod.resourceClaims) == 0)
       message: Build Pods may not use host namespaces, a service-account token, or cluster resources.
     - expression: >-
-        variables.pod.runtimeClassName == {{ $native.runtime | mustToJson }} &&
-        {{- if eq $native.runtime "ubs-scratch-userns" }}
-        has(variables.pod.hostUsers) && !variables.pod.hostUsers &&
-        {{- else }}
+        {{- if $kata }}
+        variables.pod.runtimeClassName == {{ $kube.runtime_class | mustToJson }} &&
         (!has(variables.pod.hostUsers) || variables.pod.hostUsers) &&
+        {{- else }}
+        !has(variables.pod.runtimeClassName) &&
+        has(variables.pod.hostUsers) && !variables.pod.hostUsers &&
         {{- end }}
         variables.pod.schedulerName == 'default-scheduler' &&
         (!has(variables.pod.priorityClassName) || variables.pod.priorityClassName == '') &&
         (!has(variables.pod.priority) || variables.pod.priority == 0) &&
         (!has(variables.pod.schedulingGates) || size(variables.pod.schedulingGates) == 0) &&
         (!has(variables.pod.topologySpreadConstraints) || size(variables.pod.topologySpreadConstraints) == 0) &&
+        {{- if or $job (not $kata) }}
+        !has(variables.pod.overhead) &&
+        {{- end }}
         {{- if $job }}
         (!has(variables.pod.nodeName) || variables.pod.nodeName == '') &&
-        {{- end }}
-        {{- if $job }}
         (!has(variables.pod.tolerations) || size(variables.pod.tolerations) == 0) &&
-        !has(variables.pod.overhead) &&
         {{- else }}
-        {{- $pool := ternary "kata-v1" "native-v1" (eq $native.runtime "ubs-scratch-kata") }}
-        size(variables.pod.tolerations) in [1, 2, 3] &&
-        variables.pod.tolerations.filter(t, t.key == 'scratch.ubs.build/pool').size() == 1 &&
-        variables.pod.tolerations.filter(t, t.key == 'node.kubernetes.io/not-ready').size() <= 1 &&
-        variables.pod.tolerations.filter(t, t.key == 'node.kubernetes.io/unreachable').size() <= 1 &&
-        variables.pod.tolerations.all(t,
-          t.key == 'scratch.ubs.build/pool' ?
-            t.operator == 'Equal' && t.value == {{ $pool | mustToJson }} &&
-            t.effect == 'NoSchedule' && !has(t.tolerationSeconds) :
-            t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] &&
-            t.operator == 'Exists' && t.effect == 'NoExecute' && (!has(t.value) || t.value == '') &&
-            has(t.tolerationSeconds) && t.tolerationSeconds >= 0 && t.tolerationSeconds <= 300) &&
-        {{- if eq $native.runtime "ubs-scratch-kata" }}
-        size(variables.pod.overhead) == 2 &&
-        quantity(variables.pod.overhead['cpu']).compareTo(quantity('500m')) == 0 &&
-        quantity(variables.pod.overhead['memory']).compareTo(quantity('512Mi')) == 0 &&
-        {{- else }}
-        !has(variables.pod.overhead) &&
-        {{- end }}
-        (!has(variables.pod.nodeName) || variables.pod.nodeName == '' ||
-          variables.pod.nodeName == {{ $native.node_name | mustToJson }}) &&
-        {{- end }}
-        {{- $selectors := deepCopy $kube.node_selector }}
-        {{- if not $job }}
-        {{- $_ := set $selectors "kubernetes.io/os" "linux" }}
-        {{- $_ := set $selectors "scratch.ubs.build.node-restriction.kubernetes.io/pool" (ternary "kata-v1" "native-v1" (eq $native.runtime "ubs-scratch-kata")) }}
-        {{- if eq $native.runtime "ubs-scratch-kata" }}
-        {{- $_ := set $selectors "kubernetes.io/arch" "amd64" }}
+        (request.operation != 'UPDATE' || (!has(variables.pod.tolerations) && !has(oldObject.spec.tolerations)) ||
+          variables.pod.tolerations == oldObject.spec.tolerations) &&
+        {{- if not $kata }}
+        (!has(variables.pod.tolerations) || variables.pod.tolerations.all(t,
+          t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] &&
+          t.operator == 'Exists' && t.effect == 'NoExecute' && (!has(t.value) || t.value == '') &&
+          has(t.tolerationSeconds) && t.tolerationSeconds >= 0 && t.tolerationSeconds <= 300)) &&
         {{- end }}
         {{- end }}
-        size(variables.pod.nodeSelector) == {{ len $selectors }} &&
-        {{- range $key, $value := $selectors }}
+        {{- if or $job (not $kata) }}
+        size(variables.pod.nodeSelector) == {{ len $kube.node_selector }} &&
+        {{- end }}
+        {{- range $key, $value := $kube.node_selector }}
         variables.pod.nodeSelector[{{ $key | mustToJson }}] == {{ $value | mustToJson }} &&
         {{- end }}
-        !has(variables.pod.affinity.podAffinity) && !has(variables.pod.affinity.podAntiAffinity) &&
-        !has(variables.pod.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution) &&
-        [variables.pod.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms].all(terms,
-          size(terms) == 1 && !has(terms[0].matchExpressions) && size(terms[0].matchFields) == 1 &&
-          [terms[0].matchFields[0]].all(f, f.key == 'metadata.name' && f.operator == 'In' &&
-            f.values == [{{ $native.node_name | mustToJson }}]))
-      message: Build Pods must use the configured isolation runtime and dedicated nodes.
+        !has(variables.pod.affinity)
+      message: Build Pods must use the configured isolation mode and dedicated nodes.
     - expression: >-
         variables.pod.dnsPolicy == 'None' &&
         variables.pod.dnsConfig.nameservers == ['127.0.0.1'] &&
@@ -190,63 +180,88 @@ spec:
         variables.pod.hostAliases[0].hostnames == [{{ $kube.storage_hostname | mustToJson }}]
       message: Only the fixed TLS storage alias is available without DNS.
     - expression: >-
-        variables.pod.securityContext.runAsUser == 0 &&
-        variables.pod.securityContext.runAsGroup == 0 &&
-        (!has(variables.pod.securityContext.runAsNonRoot) || !variables.pod.securityContext.runAsNonRoot) &&
         variables.pod.securityContext.seccompProfile.type == 'RuntimeDefault' &&
         (!has(variables.pod.securityContext.appArmorProfile) || variables.pod.securityContext.appArmorProfile.type == 'RuntimeDefault') &&
         !has(variables.pod.securityContext.fsGroup) &&
         !has(variables.pod.securityContext.seLinuxOptions) && !has(variables.pod.securityContext.windowsOptions) &&
         (!has(variables.pod.securityContext.supplementalGroups) || size(variables.pod.securityContext.supplementalGroups) == 0) &&
         (!has(variables.pod.securityContext.sysctls) || size(variables.pod.securityContext.sysctls) == 0)
-      message: Build Pods require a fixed UID and GID, default seccomp and no host group or kernel settings.
+      message: Build Pods require default seccomp and may not set host group or kernel settings.
     - expression: >-
-        size(variables.pod.containers) == 1 &&
-        (variables.preflight
-          ? (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0)
-          : size(variables.pod.initContainers) == 2)
-      message: Only the fixed fetch, build and transfer phases, or the single preflight phase, may run.
+        !has(variables.pod.volumes) || variables.pod.volumes.all(v,
+          (has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
+            has(v.emptyDir.sizeLimit) && quantity(v.emptyDir.sizeLimit).isGreaterThan(quantity('0'))) ||
+          (has(v.configMap) && v.configMap.name == variables.jobName && (!has(v.configMap.optional) || !v.configMap.optional)) ||
+          (has(v.secret) && v.secret.secretName == variables.jobName && (!has(v.secret.optional) || !v.secret.optional)) ||
+          (has(v.projected) && size(v.projected.sources) > 0 && v.projected.sources.all(p,
+            (has(p.configMap) && p.configMap.name == variables.jobName && (!has(p.configMap.optional) || !p.configMap.optional)) ||
+            (has(p.secret) && p.secret.name == variables.jobName && (!has(p.secret.optional) || !p.secret.optional)))))
+      message: Only bounded disk emptyDir and this Job's input and ticket volume sources are allowed.
     - expression: >-
-        {{ include "ubs.podWorker.container" (merge (dict "container" "variables.build" "phase" "build" "build" true) $ctx) | nindent 8 | trim }}
-      message: The build phase must use the pinned executable, capability set, filesystem and resource budget.
-    {{- range $phase, $container := dict "fetch" "variables.pod.initContainers[0]" "transfer" "variables.pod.containers[0]" }}
+        variables.containers.all(c,
+          has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+          (!has(c.securityContext.privileged) || !c.securityContext.privileged) &&
+          c.securityContext.readOnlyRootFilesystem &&
+          !has(c.securityContext.seLinuxOptions) && !has(c.securityContext.windowsOptions) &&
+          (!has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type == 'RuntimeDefault') &&
+          c.securityContext.capabilities.drop == ['ALL'] &&
+          (!has(c.securityContext.capabilities.add) ||
+            c.securityContext.capabilities.add.all(cap, cap in ['SYS_ADMIN', 'SYS_CHROOT', 'CHOWN', 'DAC_OVERRIDE',
+              'FOWNER', 'SETUID', 'SETGID', 'FSETID', 'SETFCAP', 'KILL', 'NET_ADMIN'])) &&
+          {{- if $kata }}
+          (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default') &&
+          (!has(c.securityContext.appArmorProfile) || c.securityContext.appArmorProfile.type == 'RuntimeDefault'))
+          {{- else }}
+          (has(c.securityContext.capabilities.add) && 'SYS_ADMIN' in c.securityContext.capabilities.add
+            ? c.securityContext.procMount == 'Unmasked' &&
+              c.securityContext.appArmorProfile.type == 'Localhost' &&
+              c.securityContext.appArmorProfile.localhostProfile == {{ $kube.apparmor_profile | mustToJson }}
+            : (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default') &&
+              (!has(c.securityContext.appArmorProfile) || c.securityContext.appArmorProfile.type == 'RuntimeDefault')))
+          {{- end }}
+      message: Build containers may use only the configured namespace-local capabilities and isolation settings.
     - expression: >-
-        variables.preflight ||
-        {{ include "ubs.podWorker.container" (merge (dict "container" $container "phase" $phase "build" false) $ctx) | nindent 8 | trim }}
-      message: The {{ $phase }} phase must use the pinned executable and only the same Job's input and tickets.
-    {{- end }}
+        variables.containers.all(c,
+          (!has(c.envFrom) || size(c.envFrom) == 0) &&
+          (!has(c.env) || c.env.all(e, !has(e.valueFrom))) &&
+          (!has(c.ports) || size(c.ports) == 0) &&
+          (!has(c.volumeDevices) || size(c.volumeDevices) == 0) &&
+          !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) &&
+          !has(c.restartPolicy) &&
+          (!has(c.stdin) || !c.stdin) && (!has(c.stdinOnce) || !c.stdinOnce) && (!has(c.tty) || !c.tty) &&
+          (!has(c.volumeMounts) || c.volumeMounts.all(m,
+            !has(m.subPath) && !has(m.subPathExpr) &&
+            (!has(m.mountPropagation) || m.mountPropagation == 'None') &&
+            (!has(m.recursiveReadOnly) || m.recursiveReadOnly == 'Disabled') &&
+            (!(m.name in variables.references) ||
+              (m.readOnly && (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0)))))
+      message: Build containers may not mount credentials indirectly or pass them to capability-bearing containers.
     - expression: >-
-        size(variables.pod.volumes) == (variables.preflight ? 3 : 5) &&
-        {{ include "ubs.podWorker.scratchVolume" (dict "index" 0 "role" "D" "name" "work") | nindent 8 | trim }} &&
-        {{ include "ubs.podWorker.scratchVolume" (dict "index" 1 "role" "I" "name" "input") | nindent 8 | trim }} &&
-        {{ include "ubs.podWorker.scratchVolume" (dict "index" 2 "role" "A" "name" "output") | nindent 8 | trim }} &&
-        (variables.preflight ||
-          ([variables.pod.volumes[3]].all(v,
-            v.name == 'job' && v.configMap.name == variables.jobName && v.configMap.defaultMode == 292 &&
-            (!has(v.configMap.optional) || !v.configMap.optional) && size(v.configMap.items) == 1 &&
-            v.configMap.items[0].key == 'input.gz' && v.configMap.items[0].path == 'input.gz' &&
-            !has(v.configMap.items[0].mode)) &&
-           [variables.pod.volumes[4]].all(v,
-            v.name == 'ticket' && v.secret.secretName == variables.jobName && v.secret.defaultMode == 256 &&
-            (!has(v.secret.optional) || !v.secret.optional) && size(v.secret.items) == 2 &&
-            v.secret.items[0].key == 'token' && v.secret.items[0].path == 'token' && !has(v.secret.items[0].mode) &&
-            v.secret.items[1].key == 'upload' && v.secret.items[1].path == 'upload' && !has(v.secret.items[1].mode))))
-      message: Build Pods use only bounded scratch and the approved inputs and tickets scoped to this Job.
+        variables.containers.all(c,
+          size(c.resources.requests) == 3 && size(c.resources.limits) == 3 &&
+          (!has(c.resources.claims) || size(c.resources.claims) == 0) &&
+          quantity(c.resources.requests['cpu']).isGreaterThan(quantity('0')) &&
+          !quantity(c.resources.requests['cpu']).isGreaterThan(quantity(c.resources.limits['cpu'])) &&
+          quantity(c.resources.requests['memory']).isGreaterThan(quantity('0')) &&
+          quantity(c.resources.requests['memory']).compareTo(quantity(c.resources.limits['memory'])) == 0 &&
+          quantity(c.resources.requests['ephemeral-storage']).isGreaterThan(quantity('0')) &&
+          quantity(c.resources.requests['ephemeral-storage']).compareTo(quantity(c.resources.limits['ephemeral-storage'])) == 0)
+      message: Build containers must request bounded CPU, memory and ephemeral storage without other resources.
     {{- else }}
     - expression: >-
-        object.metadata.name.matches('^ubsb-[a-f0-9]+-[a-f0-9]+-[0-9]+$') &&
+        object.metadata.name.matches('^ubsb-[a-z0-9]([a-z0-9-]*[a-z0-9])?$') &&
         size(object.metadata.ownerReferences) == 1 &&
         object.metadata.ownerReferences[0].apiVersion == 'batch/v1' &&
         object.metadata.ownerReferences[0].kind == 'Job' &&
         object.metadata.ownerReferences[0].name == object.metadata.name &&
+        object.metadata.ownerReferences[0].uid != '' &&
+        (request.operation != 'UPDATE' || oldObject.metadata.ownerReferences == object.metadata.ownerReferences) &&
         {{- if eq $kind "input" }}
-        object.immutable && (!has(object.data) || size(object.data) == 0) &&
-        size(object.binaryData) == 1 && 'input.gz' in object.binaryData
+        object.immutable
         {{- else }}
-        object.type == 'Opaque' && (!has(object.immutable) || !object.immutable) &&
-        size(object.data) == 2 && 'token' in object.data && 'upload' in object.data
+        object.type == 'Opaque'
         {{- end }}
-      message: Inputs and tickets contain only the approved keys and are named for one build Job.
+      message: Build inputs and tickets must belong to one build Job of the same name.
     {{- end }}
     {{- end }}
 ---

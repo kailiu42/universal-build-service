@@ -26,7 +26,6 @@ ubs-buildrecipe.workspace = true
 ubs-kube.workspace = true
 ubs-model.workspace = true
 ubs-proto.workspace = true
-ubs-scratch = { path = "../ubs-scratch" }
 ubs-storage-client = { workspace = true, features = ["layer-tree"] }
 ubs-telemetry.workspace = true
 percent-encoding.workspace = true

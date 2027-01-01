@@ -3,10 +3,9 @@ use std::{collections::BTreeMap, net::IpAddr};
 use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use ubs_scratch::admission::{KATA_RUNTIME, USERNS_RUNTIME};
 
 use super::{NativeKvm, Vm, VmType, optional_section, size_text};
-use crate::kube::{Kubernetes, NativeVolume};
+use crate::kube::Kubernetes;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -59,8 +58,9 @@ pub(crate) struct PodmanSettings {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct KubernetesSettings {
-    mode: KubeMode,
+    /// Omit for user namespaces; set to a Kata RuntimeClass name otherwise.
     #[serde(default, deserialize_with = "optional_section")]
+    #[schemars(with = "String")]
     runtime_class: Option<String>,
     namespace: String,
     owner: String,
@@ -68,7 +68,12 @@ struct KubernetesSettings {
     storage_ip: IpAddr,
     storage_hostname: String,
     node_selector: BTreeMap<String, String>,
-    volume: NativeVolume,
+    #[serde(default = "default_budget", with = "size_text::mib_u64")]
+    #[schemars(schema_with = "size_text::mib_u64_schema")]
+    input_budget: u64,
+    #[serde(default = "default_budget", with = "size_text::mib_u64")]
+    #[schemars(schema_with = "size_text::mib_u64_schema")]
+    output_budget: u64,
     #[serde(
         default = "crate::kube::default_disk_overhead",
         with = "size_text::mib_u64"
@@ -77,11 +82,8 @@ struct KubernetesSettings {
     disk_overhead: u64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum KubeMode {
-    Userns,
-    Kata,
+const fn default_budget() -> u64 {
+    1024
 }
 
 impl Provider {
@@ -106,18 +108,6 @@ impl Provider {
                 settings.userns_size >= 65_536,
                 "provider.podman.userns_size must cover the standard OCI system IDs"
             );
-        }
-        if let Some(settings) = &self.kubernetes {
-            match settings.mode {
-                KubeMode::Userns => ensure!(
-                    settings.runtime_class.is_none(),
-                    "provider.kubernetes.runtime_class is only valid in Kata mode"
-                ),
-                KubeMode::Kata => ensure!(
-                    settings.runtime_class.as_deref() == Some(KATA_RUNTIME),
-                    "Kata mode requires provider.kubernetes.runtime_class: {KATA_RUNTIME}"
-                ),
-            }
         }
         Ok(())
     }
@@ -151,10 +141,6 @@ impl Provider {
 
     pub(super) fn kubernetes(&self, image: String) -> Option<Kubernetes> {
         let settings = self.kubernetes.as_ref()?;
-        let runtime = match settings.mode {
-            KubeMode::Userns => USERNS_RUNTIME,
-            KubeMode::Kata => KATA_RUNTIME,
-        };
         Some(Kubernetes {
             namespace: settings.namespace.clone(),
             owner: settings.owner.clone(),
@@ -163,7 +149,9 @@ impl Provider {
             storage_ip: settings.storage_ip,
             storage_hostname: settings.storage_hostname.clone(),
             node_selector: settings.node_selector.clone(),
-            native: settings.volume.clone().with_runtime(runtime.into()),
+            runtime_class: settings.runtime_class.clone(),
+            input_budget: settings.input_budget,
+            output_budget: settings.output_budget,
             disk_overhead: settings.disk_overhead,
         })
     }

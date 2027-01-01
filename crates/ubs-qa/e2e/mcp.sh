@@ -687,13 +687,14 @@ debian_lane() (
         "${native[@]}" get cm ubs-pod-worker -o json |
             jq -er '[.data[]
                 | select(test("(?m)^  pool: \"?qa-pod-worker\"?$"))
-                | select(test("(?m)^    runtime: \"?ubs-scratch-userns\"?$"))
+                | select(test("(?m)^  kind: \"?kubernetes\"?$"))
+                | select(test("(?m)^    runtime_class:") | not)
                 | capture("(?m)^worker:\\n(?:  [^\\n]*\\n)*?  id: \"?(?<id>[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})\"?$")
                 | .id] | select(length == 1) | .[0]'
     ) || die 'cannot identify a native userns controller in qa-pod-worker'
     export UBS_MCP_NATIVE_WORKER_ID
     jq -n --arg worker "$UBS_MCP_NATIVE_WORKER_ID" \
-        '{worker: $worker, runtime: "ubs-scratch-userns", pool: "qa-pod-worker"}' \
+        '{worker: $worker, mode: "userns", pool: "qa-pod-worker"}' \
         >"$report/native-debian-userns.json" || exit
     "${native[@]}" rollout status deployment/ubs-pod-worker --timeout=120s || exit
     qa e2e prepare-debian-base --cache "$work/cache" || exit
