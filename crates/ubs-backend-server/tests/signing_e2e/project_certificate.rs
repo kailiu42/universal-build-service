@@ -73,12 +73,24 @@ async fn serves_backfilled_certificate_to_the_same_assigned_worker() -> Result<(
         before
     };
 
+    let mut worker_settings = settings();
+    worker_settings.sizing.pools.insert(
+        "fixture".into(),
+        serde_json::from_value(serde_json::json!({
+            "mode": "off",
+            "fixed_package_resources": {
+                "cpu_request_millis": 1000,
+                "cpu_limit_millis": 1000,
+                "memory_bytes": 8_u64 << 30
+            }
+        }))?,
+    );
     let clock = Arc::new(ManualClock::new(OffsetDateTime::now_utc()));
     let dispatcher = Loopback::start(
         gateway(
             db.clone(),
             None,
-            settings(),
+            worker_settings,
             clock.clone(),
             Arc::new(RedisLiveness::new(None)),
             CancellationToken::new(),

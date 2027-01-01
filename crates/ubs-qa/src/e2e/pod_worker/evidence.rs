@@ -396,7 +396,8 @@ mod tests {
         assert!(Limits::from_pod(&pod("7Gi"), BUDGETS).is_ok());
         assert!(Limits::from_pod(&pod("6Gi"), BUDGETS).is_err());
         let mut inconsistent = pod("7Gi");
-        inconsistent["containers"][0]["resources"]["requests"]["ephemeral-storage"] = json!("6Gi");
+        inconsistent["spec"]["containers"][0]["resources"]["requests"]["ephemeral-storage"] =
+            json!("6Gi");
         assert!(Limits::from_pod(&inconsistent, BUDGETS).is_err());
     }
 
