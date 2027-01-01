@@ -1376,7 +1376,7 @@ mod tests {
         for id in [0, -49] {
             reject(E::PlanId, |task| task.plan_id = id);
         }
-        for mode in [YoctoMode::Unspecified as i32, 17] {
+        for mode in [YoctoMode::Unspecified as i32, 2, 17] {
             reject(E::Mode, |task| task.mode = mode);
         }
         reject(E::EmptyUnits, |task| task.units.clear());
@@ -1389,7 +1389,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_executor_identity_and_bitbake_snapshot() {
-        for release in [YoctoRelease::Unspecified as i32, 99] {
+        for release in [YoctoRelease::Unspecified as i32, 1, 99] {
             reject_execution(E::Release, |exec| exec.release = release);
         }
         for image in [

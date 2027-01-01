@@ -376,9 +376,7 @@ pub(crate) const fn encode_release(value: YoctoRelease) -> wire::YoctoRelease {
 fn decode_release(value: i32) -> Result<YoctoRelease, ExecutionWireError> {
     match wire::YoctoRelease::try_from(value) {
         Ok(wire::YoctoRelease::Scarthgap) => Ok(YoctoRelease::Scarthgap),
-        Ok(wire::YoctoRelease::Unspecified) | Err(_) => {
-            Err(ExecutionWireError::InvalidField("yocto.release"))
-        }
+        _ => Err(ExecutionWireError::InvalidField("yocto.release")),
     }
 }
 

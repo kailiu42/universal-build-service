@@ -142,7 +142,7 @@ impl Release {
     fn from_wire(value: i32) -> Option<Self> {
         match YoctoRelease::try_from(value).ok()? {
             YoctoRelease::Scarthgap => Some(Self::Scarthgap),
-            YoctoRelease::Unspecified => None,
+            _ => None,
         }
     }
 
