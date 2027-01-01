@@ -10,17 +10,15 @@ repository.workspace = true
 [dependencies]
 aws-lc-rs.workspace = true
 base64.workspace = true
-bytes.workspace = true
 hex.workspace = true
 moka.workspace = true
-num-bigint-dig.workspace = true
 ubs-config.workspace = true
 ubs-db.workspace = true
 ubs-model.workspace = true
 ubs-storage-client = { workspace = true, features = ["grpc-server", "sign"] }
 pgp.workspace = true
 rcgen.workspace = true
-rsa.workspace = true
+rsa = { workspace = true, features = ["encoding", "getrandom"] }
 sqlx.workspace = true
 thiserror.workspace = true
 time.workspace = true
@@ -35,7 +33,6 @@ zeroize.workspace = true
 ubs-db = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 rand.workspace = true
-rsa = { workspace = true, features = ["encoding"] }
 tempfile.workspace = true
 x509-parser = { workspace = true, features = ["verify"] }
 

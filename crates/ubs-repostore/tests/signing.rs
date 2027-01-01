@@ -890,6 +890,12 @@ async fn permanent_artifact_errors_finish_with_readable_build_diagnostics() -> R
             "truncated RPM metadata",
         ),
         (
+            &[(RPM_NAME, &RPM_1[..rpm::LEAD_SIZE as usize + 16])],
+            false,
+            Fault::None,
+            "RPM header extends outside the file or its tag store",
+        ),
+        (
             &[(RPM_NAME, RPM_1)],
             true,
             Fault::None,

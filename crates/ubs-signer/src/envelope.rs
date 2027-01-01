@@ -5,13 +5,16 @@ use std::mem;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use aws_lc_rs::digest::{self, SHA256};
-use aws_lc_rs::signature::RsaKeyPair;
+use pgp::types::{KeyDetails, PublicParams};
+use rsa::PrivateKey;
+use rsa::pkcs8::DecodePrivateKey as _;
+use rsa::sha2::Sha256;
+use rsa::traits::PublicKeyParts as _;
 use ubs_db::sign::{PublicSigningKey, WrappedSecret};
 use zeroize::Zeroizing;
 
 use crate::backend::{CryptoError, KeyBackend, UnlockedKey};
 use crate::keys::{fingerprint, parse_public_key};
-use crate::rsa_key::RsaSigningKey;
 
 const MAGIC: &[u8; 8] = b"UBSENV01";
 const HEADER_LEN: usize = MAGIC.len() + NONCE_LEN;
@@ -94,8 +97,17 @@ impl EnvelopeBackend {
         if !fingerprint(&cert).eq_ignore_ascii_case(expected_fingerprint) {
             return Err(CryptoError::KeyMismatch);
         }
-        let pair = RsaKeyPair::from_pkcs8(&plaintext).map_err(|_| CryptoError::Envelope)?;
-        Ok(UnlockedKey(RsaSigningKey::bind(pair, cert.primary_key)?))
+        let private = PrivateKey::from_pkcs8_der(&plaintext).map_err(|_| CryptoError::Envelope)?;
+        let PublicParams::RSA(params) = cert.public_params() else {
+            return Err(CryptoError::KeyMismatch);
+        };
+        if private.n() != params.key.n() || private.e() != params.key.e() {
+            return Err(CryptoError::KeyMismatch);
+        }
+        Ok(UnlockedKey {
+            private,
+            fingerprint: cert.fingerprint(),
+        })
     }
 }
 
@@ -132,18 +144,28 @@ impl KeyBackend for EnvelopeBackend {
     }
 
     fn sign_digest(&self, key: &UnlockedKey, digest: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        key.0.sign_sha256(digest)
+        if digest.len() != SHA256.output_len() {
+            return Err(CryptoError::InvalidInput("expected a SHA-256 digest"));
+        }
+        key.private
+            .pkcs1v15_sign_prehash::<Sha256>(digest)
+            .map_err(|_| CryptoError::Crypto)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use aws_lc_rs::aead::{LessSafeKey, UnboundKey};
+    use aws_lc_rs::digest::Digest;
     use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
     use aws_lc_rs::rsa::KeySize;
+    use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+    use pgp::composed::{SignedKeyDetails, SignedPublicKey};
+    use pgp::types::Timestamp;
     use proptest::prelude::*;
 
     use super::*;
+    use crate::keys::rsa_public_packet;
 
     const FINGERPRINT: &str = "ABCDEF012345ABCDEF012345ABCDEF012345ABCD";
     const OTHER_FINGERPRINT: &str = "BBCDEF012345ABCDEF012345ABCDEF012345ABCD";
@@ -168,6 +190,56 @@ mod tests {
             .open_in_place(nonce, aad, &mut sealed)
             .expect("open envelope");
         assert_eq!(opened, input);
+    }
+
+    #[test]
+    fn unlocks_and_signs_with_a_legacy_aws_lc_envelope() {
+        let kek = [42; 32];
+        let backend = EnvelopeBackend::new(&kek).expect("initialize KEK");
+        let pair = RsaKeyPair::generate(KeySize::Rsa2048).expect("generate legacy RSA key");
+        let pkcs8: Pkcs8V1Der<'_> = pair.as_der().expect("encode legacy PKCS#8");
+        let private = PrivateKey::from_pkcs8_der(pkcs8.as_ref()).expect("read legacy key");
+        let public = rsa_public_packet(&private, Timestamp::from_secs(1_700_000_000))
+            .expect("build legacy OpenPGP public packet");
+        let cert = SignedPublicKey::new(
+            public,
+            SignedKeyDetails::new(vec![], vec![], vec![], vec![]),
+            vec![],
+        );
+        let armor = cert
+            .to_armored_string(Default::default())
+            .expect("armor legacy key");
+        let fingerprint = fingerprint(&cert);
+        let aad = Aad::from(format!("{fingerprint}{}", backend.kek_id()));
+        let nonce = [5; NONCE_LEN];
+        let aead =
+            LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &kek).expect("legacy AES-GCM key"));
+        let mut envelope = b"UBSENV01".to_vec();
+        envelope.extend_from_slice(&nonce);
+        let mut ciphertext = pkcs8.as_ref().to_vec();
+        aead.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), aad, &mut ciphertext)
+            .expect("wrap legacy secret");
+        envelope.extend_from_slice(&ciphertext);
+        let secret = WrappedSecret::new(backend.kek_id().to_owned(), envelope);
+
+        let other = EnvelopeBackend::new(&[43; 32]).expect("initialize wrong KEK");
+        assert!(matches!(
+            other.unlock(&fingerprint, &armor, &secret),
+            Err(CryptoError::KekMismatch)
+        ));
+        let key = backend
+            .unlock(&fingerprint, &armor, &secret)
+            .expect("unlock deployed envelope");
+        let digest: Digest = digest::digest(&SHA256, b"legacy signing test");
+        let mut expected = vec![0; pair.public_modulus_len()];
+        pair.sign_digest(&RSA_PKCS1_SHA256, &digest, &mut expected)
+            .expect("sign with legacy backend");
+        assert_eq!(
+            backend
+                .sign_digest(&key, digest.as_ref())
+                .expect("sign existing digest"),
+            expected
+        );
     }
 
     #[test]

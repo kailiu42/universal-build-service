@@ -79,7 +79,7 @@ tests:
       - failedTemplate:
           errorPattern: ServiceAccount allowlists must not overlap
 
-  - it: mounts the KEK only through its restricted Secret file and reviews tokens with a separate credential
+  - it: mounts a read-only KEK file and reviews tokens with a separate credential
     templates: [templates/signer/deployment.yaml, templates/signer/configmap.yaml]
     values: [../ci/signer-values.yaml]
     asserts:
@@ -257,6 +257,9 @@ tests:
           path: spec.template.spec.volumes
           content: {name: signer-kek}
           any: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: signer-kek, mountPath: /etc/ubs/secrets/signer, readOnly: true}
       - notContains:
           path: spec.template.spec.volumes
           content: {name: redis}

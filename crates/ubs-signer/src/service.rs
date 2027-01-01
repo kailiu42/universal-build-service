@@ -288,7 +288,7 @@ impl Signer {
             .run(move |_| {
                 let extended = keys::extend(&key, &public, now, days)?;
                 let pem = project_cert::issue(
-                    key.0.pair(),
+                    &key.private,
                     &public.user_id,
                     now,
                     Some(extended.expires_at),

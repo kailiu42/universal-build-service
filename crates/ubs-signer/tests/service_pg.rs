@@ -1390,10 +1390,6 @@ async fn backfilled_key(db: &Db, before: PublicSigningKey) -> PublicSigningKey {
     after
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "constructs an OpenPGP import fixture"
-)]
 fn import_fixture(user_id: &str, created: u32, rng: &mut StdRng) -> SignedSecretKey {
     SecretKeyParamsBuilder::default()
         .version(KeyVersion::V4)
@@ -1408,10 +1404,6 @@ fn import_fixture(user_id: &str, created: u32, rng: &mut StdRng) -> SignedSecret
         .expect("generate fixture secret")
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "serializes an OpenPGP import fixture"
-)]
 fn write_fixture_armor(path: &Path, fixture: &SignedSecretKey) {
     let armor = Zeroizing::new(
         fixture

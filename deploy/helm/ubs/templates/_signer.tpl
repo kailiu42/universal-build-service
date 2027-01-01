@@ -100,7 +100,7 @@
 - name: signer-kek
   secret:
     secretName: {{ .root.Values.signer.kek.existingSecret | quote }}
-    defaultMode: 256 # 0400; kubelet can add group read for the pod's fsGroup.
+    defaultMode: 256 # 0400 by chart policy; kubelet can add group read for fsGroup.
     items:
       - key: {{ .root.Values.signer.kek.key | quote }}
         path: kek

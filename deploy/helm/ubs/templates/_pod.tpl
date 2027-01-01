@@ -226,7 +226,7 @@ key names without changing the in-container paths or the runtime mappings.
 - name: {{ $type }}
   secret:
     secretName: {{ $ref.name | quote }}
-    defaultMode: 288 # 0440: root and the pod's fsGroup
+    defaultMode: 288 # 0440 by chart policy: root and the pod's fsGroup
     items:
       {{- range $path, $key := $ref.items }}
       - key: {{ $key | quote }}

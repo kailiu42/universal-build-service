@@ -14,8 +14,8 @@ use pgp::packet::{
 };
 use pgp::ser::Serialize as _;
 use pgp::types::{
-    Fingerprint, KeyDetails as _, KeyId, KeyVersion, Mpi, SignedUser, Tag, Timestamp,
-    VerifyingKey as _,
+    Fingerprint, KeyDetails as _, KeyId, KeyVersion, Mpi, SignatureBytes, SignedUser, Tag,
+    Timestamp, VerifyingKey as _,
 };
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
@@ -277,7 +277,8 @@ impl Detached<DigestReady> {
                 digest: digest.to_vec(),
             })
             .await?;
-        let signature = vec![Mpi::from_slice(&raw)].into();
+        // The RPC returns the RSA integer, not an OpenPGP packet.
+        let signature = SignatureBytes::Mpis(vec![Mpi::from_slice(&raw)]);
         key.public
             .verify(SHA256, &digest, &signature)
             .map_err(|_| Status::data_loss("signer returned an invalid signature"))?;

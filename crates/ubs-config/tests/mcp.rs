@@ -437,45 +437,30 @@ fn cursor_keys_reject_inline_values_in_yaml_and_environment() {
 }
 
 #[test]
-fn cursor_key_files_allow_fs_group_but_not_other_users() {
+fn cursor_key_files_accept_readable_modes() {
     let encoded = STANDARD.encode(CURRENT);
-    for mode in [0o400, 0o440] {
+    for mode in [0o400, 0o440, 0o444, 0o644] {
         let file = mount(&encoded, mode);
         let api = load_api(Some(&listener_with_key_file(file.path())), &["ubs-api"])
-            .expect("load a private cursor key file, including a Kubernetes fsGroup mount");
+            .expect("load a readable cursor key file");
         let keys = api
             .mcp
             .and_then(|mcp| mcp.cursor_keys())
             .expect("load cursor keys");
         assert_eq!(keys.issuing(), &CURRENT);
     }
-    for mode in [0o404, 0o444] {
-        let file = mount(&encoded, mode);
-        let error = load_api(Some(&listener_with_key_file(file.path())), &["ubs-api"])
-            .expect_err("reject cursor key accessible to other users");
-        assert_cursor_issue(
-            &error,
-            "secret file must not grant permissions to other users",
-            &[&encoded],
-        );
-    }
 }
 
 #[test]
-fn path_only_cursor_validation_skips_contents_and_permissions_but_checks_paths() {
+fn path_only_cursor_validation_skips_opening_the_key_file_but_checks_paths() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let missing = dir.path().join("missing-cursor-key");
     let malformed = mount("invalid-cursor-key-marker?", 0o400);
-    let publicly_readable = mount(&STANDARD.encode(CURRENT), 0o444);
     for (path, reason) in [
         (missing.as_path(), "secret file not found"),
         (
             malformed.path(),
             "each key must contain exactly 32 bytes encoded as base64",
-        ),
-        (
-            publicly_readable.path(),
-            "secret file must not grant permissions to other users",
         ),
     ] {
         let (_file, mut options) = api_options(
@@ -491,7 +476,7 @@ fn path_only_cursor_validation_skips_contents_and_permissions_but_checks_paths()
             &["missing-cursor-key", "invalid-cursor-key-marker?"],
         );
         options.secret_files = SecretFiles::PathOnly;
-        check(Component::Api, &options).expect("skip cursor contents and permissions");
+        check(Component::Api, &options).expect("skip opening the cursor key file");
     }
     for path in ["", "file\0path"] {
         let (_file, mut options) = api_options(

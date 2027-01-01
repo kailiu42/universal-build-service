@@ -59,9 +59,8 @@ the YAML setting; do not set both.
 The signer's key encryption key (KEK) is file-only: use
 `signer.key_backend.kek_file` in YAML or `UBS__SIGNER__KEY_BACKEND__KEK_FILE`
 to override its path. Direct values are rejected, even in an environment
-override. The file must grant no permissions to other users: `0400` and `0440`
-are accepted, but `0444` is not. `--skip-secret-files` checks the path setting
-without checking file permissions; it still rejects direct values.
+override. The file must be readable by the signer. `--skip-secret-files`
+checks the path setting without opening the file; it still rejects direct values.
 
 ## PostgreSQL
 
@@ -351,10 +350,9 @@ In [signer.yaml](samples/signer.yaml), set `signer.listen` to the RPC bind
 address, `max_concurrency` to at least `1`, and `key_cache_ttl` to `1s` through
 `1h` inclusive. All three are required. The only supported `key_backend.type`
 is `envelope`: set `kek_file` to the path of the mounted key encryption key.
-Do not supply the key itself. Use mode `0400`, or `0440` for a group-readable
-mount such as one using `fsGroup`. The permissions are checked on the target
-file, so projected Secret symlinks work. `--skip-secret-files` skips this
-permission check. Plaintext project private key files are not accepted.
+Do not supply the key itself. Projected Secret symlinks work when the signer
+can read the target regular file. Mount the KEK read-only and only where the
+signer needs it. Plaintext project private key files are not accepted.
 
 `signer.service_auth` is required. Its `audience` defaults to `ubs-signer`.
 The signer rejects `ubs-storage` so tokens intended for storage cannot be
@@ -464,8 +462,8 @@ All size limits are configured as integer byte counts.
 
 Set `mcp.cursor_keys_file` to a mounted file with one to four distinct,
 independently generated 32-byte keys, encoded as standard or URL-safe base64
-with or without padding. Separate the keys with whitespace. Use mode `0400`,
-or `0440` for Kubernetes mounts readable by the pod's `fsGroup`.
+with or without padding. Separate the keys with whitespace and mount the
+file read-only where the API can read it.
 The setting is optional and has no default key. You can override the file
 path with `UBS__MCP__CURSOR_KEYS_FILE`, but cannot supply the keys inline
 in YAML or through the environment. Do not reuse Web UI session or operation
@@ -488,10 +486,10 @@ choose the active key.
 
 Each file must contain one independently generated 32-byte key encoded as
 standard or URL-safe base64, with or without padding. Mount it separately
-with mode `0400` or `0440`; inline values are not accepted. Do not reuse
-keys within the ring, from Web UI sessions, or from the signer. The API
+as a read-only file the API can read; inline values are not accepted. Do not
+reuse keys within the ring, from Web UI sessions, or from the signer. The API
 does not read or fall back to the signer's KEK. `--skip-secret-files` checks
-paths and key IDs but does not verify file permissions or key contents.
+paths and key IDs without opening the files.
 
 To rotate, add the new key under a new ID and restart all API replicas with
 the expanded ring. Then switch `active_kid` and restart them so new writes use

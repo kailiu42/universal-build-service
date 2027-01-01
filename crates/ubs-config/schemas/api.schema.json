@@ -698,7 +698,7 @@
       "type": "object"
     },
     "PrivateFileSecret": {
-      "description": "Sensitive text loaded from a file that grants no permissions to other users.\n\n[`crate::load`] enforces the file requirement and permissions. Debug and\ndisplay representations never reveal the value.",
+      "description": "Sensitive text loaded only from a file.\n\n[`crate::load`] rejects direct values. Debug and display representations\nnever reveal the value.",
       "type": "string"
     },
     "ProbesConfig": {

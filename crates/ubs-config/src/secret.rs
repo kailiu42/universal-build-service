@@ -1,7 +1,6 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rustix::fs::{Mode, OFlags};
@@ -55,10 +54,10 @@ impl<'de> Deserialize<'de> for Secret {
     }
 }
 
-/// Sensitive text loaded from a file that grants no permissions to other users.
+/// Sensitive text loaded only from a file.
 ///
-/// [`crate::load`] enforces the file requirement and permissions. Debug and
-/// display representations never reveal the value.
+/// [`crate::load`] rejects direct values. Debug and display representations
+/// never reveal the value.
 #[derive(JsonSchema)]
 #[schemars(transparent)]
 pub struct PrivateFileSecret(#[schemars(with = "String")] Secret);
@@ -108,19 +107,16 @@ impl<'de, T> Visitor<'de> for SecretVisitor<T> {
     }
 }
 
-pub(crate) fn read_file(
-    path: &str,
-    mode: SecretFiles,
-) -> Result<(String, Option<u32>), &'static str> {
+pub(crate) fn read_file(path: &str, mode: SecretFiles) -> Result<String, &'static str> {
     if path.is_empty() || path.contains('\0') {
         return Err("expected a nonempty secret file path without NUL bytes");
     }
     if mode == SecretFiles::PathOnly {
         // Only the validation entry point can reach this branch; it drops the config.
-        return Ok((String::new(), None));
+        return Ok(String::new());
     }
 
-    // Follow projected-secret symlinks once. A nonblocking open lets us reject
+    // Follow projected-secret symlinks. A nonblocking open lets us reject
     // a FIFO without waiting for a writer.
     let fd = rustix::fs::open(
         Path::new(path),
@@ -129,8 +125,7 @@ pub(crate) fn read_file(
     )
     .map_err(|error| read_error(error.into()))?;
     let mut file = File::from(fd);
-    let metadata = file.metadata().map_err(read_error)?;
-    if !metadata.is_file() {
+    if !file.metadata().map_err(read_error)?.is_file() {
         return Err("secret file is not a regular file");
     }
     let mut value = String::new();
@@ -141,7 +136,7 @@ pub(crate) fn read_file(
     if value.is_empty() {
         return Err("secret file is empty");
     }
-    Ok((value, Some(metadata.mode())))
+    Ok(value)
 }
 
 fn read_error(error: std::io::Error) -> &'static str {

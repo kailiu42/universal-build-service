@@ -344,65 +344,43 @@ fn assert_redacted(error: &ConfigError, markers: &[&str]) {
     }
 }
 
-fn assert_kek_mode_error(error: &ConfigError, path: &Path, contents: &str) {
-    let issue = &error.issues()[0];
-    assert_eq!(issue.path(), KEK_FILE);
-    assert_eq!(
-        issue.reason(),
-        "secret file must not grant permissions to other users"
-    );
-    assert_redacted(error, &[path.to_str().expect("UTF-8 test path"), contents]);
-}
-
 #[test]
-fn signer_kek_accepts_owner_and_group_read_permissions() {
-    let dir = tempdir().expect("temporary secret directory");
-    let path = dir.path().join("signer-kek");
-    fs::write(&path, format!("{KEK_CONTENTS}\n\n")).expect("write test KEK");
-    let opts = options(dir.path(), &signer_yaml(&path), &[]);
-
-    for mode in [0o400, 0o440] {
-        set_mode(&path, mode);
-        let kek = load_kek(&opts);
-        assert_eq!(kek.expose(), format!("{KEK_CONTENTS}\n"), "mode {mode:o}");
-        assert_eq!(format!("{kek}"), "***");
-        assert_eq!(format!("{kek:?}"), "***");
+fn signer_kek_rejects_an_unreadable_file_without_leaking_data() {
+    // Root can read the fixture regardless of permission bits.
+    if rustix::process::geteuid().is_root() {
+        return;
     }
-}
 
-#[test]
-fn signer_kek_rejects_any_other_permission_bit_without_leaking_data() {
     let dir = tempdir().expect("temporary secret directory");
     let path = dir.path().join("sensitive-kek-path-marker");
     fs::write(&path, KEK_CONTENTS).expect("write test KEK");
+    set_mode(&path, 0o000);
     let opts = options(dir.path(), &signer_yaml(&path), &[]);
-
-    for mode in [0o444, 0o404, 0o402, 0o401] {
-        set_mode(&path, mode);
-        let error = load::<SignerConfig>(&opts).expect_err("reject other permissions on a KEK");
-        assert_kek_mode_error(&error, &path, KEK_CONTENTS);
-    }
+    let error = load::<SignerConfig>(&opts).expect_err("KEK cannot be read");
+    assert_eq!(error.issues()[0].path(), KEK_FILE);
+    assert_eq!(error.issues()[0].reason(), "could not read secret file");
+    assert_redacted(&error, &["sensitive-kek-path-marker", KEK_CONTENTS]);
 }
 
 #[test]
-fn signer_kek_checks_the_projected_secret_target() {
+fn signer_kek_loads_readable_projected_secret_targets() {
     let dir = tempdir().expect("temporary projected secret directory");
     let generation = "..2026_12_12_1";
     fs::create_dir(dir.path().join(generation)).expect("create projected secret generation");
     let target = dir.path().join(generation).join("kek");
-    fs::write(&target, KEK_CONTENTS).expect("write projected KEK");
+    fs::write(&target, format!("{KEK_CONTENTS}\n")).expect("write projected KEK");
     symlink(generation, dir.path().join("..data")).expect("link projected data");
     let path = dir.path().join("kek");
     symlink("..data/kek", &path).expect("link projected KEK");
     let opts = options(dir.path(), &signer_yaml(&path), &[]);
 
-    set_mode(&target, 0o400);
-    assert_eq!(load_kek(&opts).expose(), KEK_CONTENTS);
-
-    set_mode(&target, 0o444);
-    let error = load::<SignerConfig>(&opts).expect_err("reject permissive projected KEK target");
-    assert_kek_mode_error(&error, &path, KEK_CONTENTS);
-    assert_redacted(&error, &[target.to_str().expect("UTF-8 test path")]);
+    for mode in [0o400, 0o440, 0o444, 0o644] {
+        set_mode(&target, mode);
+        let kek = load_kek(&opts);
+        assert_eq!(kek.expose(), KEK_CONTENTS, "mode {mode:o}");
+        assert_eq!(format!("{kek}"), "***");
+        assert_eq!(format!("{kek:?}"), "***");
+    }
 }
 
 #[test]
@@ -420,14 +398,14 @@ fn signer_kek_checks_the_effective_file_and_reports_its_source() {
         &[(KEK_FILE_ENV, env_path.to_str().expect("UTF-8 test path"))],
     );
 
-    set_mode(&yaml_path, 0o444);
-    set_mode(&env_path, 0o400);
+    set_mode(&env_path, 0o444);
     assert_eq!(load_kek(&opts).expose(), OVERRIDE_CONTENTS);
 
-    set_mode(&yaml_path, 0o400);
-    set_mode(&env_path, 0o444);
-    let error = load::<SignerConfig>(&opts).expect_err("reject permissive environment override");
-    assert_kek_mode_error(&error, &env_path, OVERRIDE_CONTENTS);
+    fs::remove_file(&env_path).expect("unmount environment-selected KEK");
+    let error = load::<SignerConfig>(&opts).expect_err("missing environment-selected KEK");
+    assert_eq!(error.issues()[0].path(), KEK_FILE);
+    assert_eq!(error.issues()[0].reason(), "secret file not found");
+    assert_redacted(&error, &["env-kek", OVERRIDE_CONTENTS]);
     assert_eq!(
         error.issues()[0].source(),
         &ConfigSource::Env(KEK_FILE_ENV.into())
@@ -461,16 +439,22 @@ fn signer_rejects_direct_kek_in_a_backend_env_mapping() {
 }
 
 #[test]
-fn path_only_check_skips_opening_and_checking_kek_file_permissions() {
+fn path_only_check_does_not_open_the_kek_file() {
     let dir = tempdir().expect("temporary secret directory");
     let path = dir.path().join("signer-kek");
     let mut opts = options(dir.path(), &signer_yaml(&path), &[]);
     opts.secret_files = SecretFiles::PathOnly;
     check(Component::Signer, &opts).expect("path-only check accepts a missing KEK mount");
 
-    fs::write(&path, KEK_CONTENTS).expect("write test KEK");
-    set_mode(&path, 0o444);
-    check(Component::Signer, &opts).expect("path-only check does not check the KEK file mode");
+    fs::write(&path, [0xff]).expect("write invalid KEK text");
+    check(Component::Signer, &opts).expect("path-only check does not read the KEK file");
+    opts.secret_files = SecretFiles::Read;
+    let error = check(Component::Signer, &opts).expect_err("full check reads the KEK file");
+    assert_eq!(error.issues()[0].path(), KEK_FILE);
+    assert_eq!(
+        error.issues()[0].reason(),
+        "secret file must contain UTF-8 text"
+    );
 }
 
 #[cfg(target_os = "linux")]

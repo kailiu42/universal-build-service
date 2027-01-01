@@ -3,7 +3,6 @@
 use std::io::{self, Read, Write};
 
 use pgp::packet::SignatureConfig;
-use pgp::ser::Serialize as _;
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
 
@@ -144,87 +143,18 @@ pub(super) fn write_cleartext(output: &mut impl Write, bytes: &[u8]) -> Result<(
         .map_err(|error| Status::internal(format!("writing OpenPGP cleartext: {error}")))
 }
 
-pub(super) fn finish(mut hasher: Sha256, config: &SignatureConfig) -> Result<Digest, Status> {
-    // The signer protocol prepares only v4 signatures. Hash their six-byte header and
-    // hashed subpackets directly so the payload hasher can be checkpointed for cleartext.
-    let hashed_len = u16::try_from(
-        config
-            .hashed_subpackets()
-            .map(|packet| packet.write_len())
-            .sum::<usize>(),
-    )
-    .map_err(|_| Status::internal("OpenPGP hashed subpackets exceed the v4 limit"))?;
-    let [hi, lo] = hashed_len.to_be_bytes();
-    let version = config.version().into();
-    hasher.update([
-        version,
-        config.typ.into(),
-        config.pub_alg.into(),
-        config.hash_alg.into(),
-        hi,
-        lo,
-    ]);
-    for packet in config.hashed_subpackets() {
-        packet
-            .to_writer(&mut HashWriter(&mut hasher))
-            .map_err(|_| Status::internal("could not hash OpenPGP signature subpacket"))?;
-    }
-    hasher.update([version, 0xff]);
-    hasher.update((6 + u32::from(hashed_len)).to_be_bytes());
-    Ok(hasher.finalize().into())
-}
-
-struct HashWriter<'hasher>(&'hasher mut Sha256);
-
-impl Write for HashWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use pgp::crypto::public_key::PublicKeyAlgorithm;
-    use pgp::packet::{SignatureType, Subpacket, SubpacketData};
-    use pgp::types::{KeyId, Timestamp};
-
-    use super::*;
-    use crate::sign::openpgp::SHA256;
-
-    #[test]
-    fn streamed_digest_matches_legacy_rpgp_metadata_hash() {
-        let mut config =
-            SignatureConfig::v4(SignatureType::Binary, PublicKeyAlgorithm::RSA, SHA256);
-        config.hashed_subpackets = vec![
-            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
-                42,
-            )))
-            .expect("creation subpacket"),
-        ];
-        config.unhashed_subpackets = vec![
-            Subpacket::regular(SubpacketData::IssuerKeyId(KeyId::new(*b"12345678")))
-                .expect("issuer subpacket"),
-        ];
-        let input = b"\0binary \r\ndata";
-        let mut old_hasher = SHA256.new_hasher().expect("create rPGP hasher");
-        old_hasher.update(input);
-        let len = config
-            .hash_signature_data(&mut old_hasher)
-            .expect("rPGP metadata");
-        old_hasher.update(&config.trailer(len).expect("rPGP trailer"));
-        let mut expected = [0; 32];
-        old_hasher
-            .finalize_into_reset(&mut expected)
-            .expect("SHA-256 digest");
-
-        assert_eq!(
-            binary_digest(&config, &mut input.as_slice()).expect("hash stream"),
-            expected
-        );
-    }
+pub(super) fn finish(hasher: Sha256, config: &SignatureConfig) -> Result<Digest, Status> {
+    // Keep a concrete, checkpointable hasher while streaming the input.
+    // Let rPGP append the signature fields and trailer once the input is complete.
+    let mut hasher: Box<dyn sha2::digest::DynDigest + Send> = Box::new(hasher);
+    let trailer = config
+        .hash_signature_data(&mut hasher)
+        .and_then(|len| config.trailer(len))
+        .map_err(|_| Status::internal("could not hash OpenPGP signature metadata"))?;
+    hasher.update(&trailer);
+    let mut digest = [0; 32];
+    hasher
+        .finalize_into_reset(&mut digest)
+        .map_err(|_| Status::internal("invalid OpenPGP digest length"))?;
+    Ok(digest)
 }

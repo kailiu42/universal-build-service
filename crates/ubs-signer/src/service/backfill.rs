@@ -76,7 +76,7 @@ impl Signer {
         self.private_keys
             .run(move |_| {
                 let pem =
-                    project_cert::issue(unlocked.0.pair(), &key.user_id, now, key.expires_at)?;
+                    project_cert::issue(&unlocked.private, &key.user_id, now, key.expires_at)?;
                 Ok((key, pem))
             })
             .await

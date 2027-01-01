@@ -389,6 +389,11 @@ tests:
             mountPath: /var/run/secrets/ubs/signer
             readOnly: true
         template: templates/api/deployment.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: signer-kek}
+        template: templates/api/deployment.yaml
 
   - it: projects a signer token when only an external signer endpoint is set
     set:

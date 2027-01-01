@@ -295,10 +295,6 @@ mod tests {
         config
     }
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "fixed Ed25519 test fixture signs its own public key"
-    )]
     fn signed_key(
         expiration: Option<SubpacketData>,
         revoked: bool,
@@ -380,10 +376,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "encode a private Ed25519 test packet to check rejection"
-    )]
     fn rejects_mixed_and_truncated_packets_and_extra_armor() {
         let (secret, cert) = signed_key(None, false);
         let (_, params) = secret_params();

@@ -29,7 +29,6 @@ use ubs_model::types::{MultibuildName, ProjectName};
 use ubs_model::xml::{self, BuildInfo};
 use ubs_proto::dataplane::validate_result_name;
 use ubs_storage_client::sign::openpgp::{Detached, SigParams, Signed};
-use ubs_storage_client::sign::rpm;
 use ubs_storage_client::sign::{SignClient, proto::SignatureType};
 use ubs_storage_client::v1::CommitFile;
 
@@ -689,15 +688,13 @@ async fn write_signed_rpm(
     mut file: Prepared,
     signed: Detached<Signed>,
 ) -> Result<(VolumePath, ObjectWriter, File), StepError> {
-    let packet = signed.to_binary()?;
-    if signed.fingerprint() != key.fingerprint()
-        || !rpm::verifies(&packet, key.public_key(), signed.created(), file.header())
+    let prefix = file.rpm.signed_prefix(signed.to_binary()?)?;
+    if signed.fingerprint() != key.fingerprint() || !file.rpm.already_signed(key, signed.created())
     {
         return Err(StepError::retry(anyhow::anyhow!(
             "signature does not match the prepared RPM"
         )));
     }
-    let prefix = file.rpm.signed_prefix(packet)?;
     let mut writer = volume.writer().await?;
     writer
         .write_bytes(prefix.into())

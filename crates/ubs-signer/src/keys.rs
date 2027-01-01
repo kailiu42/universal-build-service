@@ -3,16 +3,20 @@
 use std::num::NonZeroU32;
 
 use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+use aws_lc_rs::rsa::KeySize;
 use aws_lc_rs::signature::RsaKeyPair;
 use pgp::composed::{Deserializable, SignedKeyDetails, SignedPublicKey};
 use pgp::crypto::{hash::HashAlgorithm, public_key::PublicKeyAlgorithm};
 use pgp::packet::{
-    KeyFlags, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData, UserId,
+    KeyFlags, PublicKey, SecretKey, Signature, SignatureConfig, SignatureType, Subpacket,
+    SubpacketData, UserId,
 };
 use pgp::types::{
-    ExpirationDuration, KeyDetails, KeyVersion, PacketHeaderVersion, Password, PublicParams, Tag,
-    Timestamp,
+    ExpirationDuration, KeyDetails, KeyVersion, PacketHeaderVersion, Password, PlainSecretParams,
+    PublicParams, RsaPublicParams, SecretParams, Tag, Timestamp,
 };
+use rsa::PrivateKey;
+use rsa::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use rsa::traits::PublicKeyParts;
 use time::{Duration, OffsetDateTime};
 use ubs_db::sign::{NewSigningKey, PublicSigningKey, WrappedSecret};
@@ -20,7 +24,6 @@ use ubs_storage_client::sign::openpgp::{direct_certification, user_certification
 
 use crate::backend::{CryptoError, KeyBackend, UnlockedKey};
 use crate::project_cert;
-use crate::rsa_key::RsaSigningKey;
 
 /// The OBS signing certificate lifetime and default extension interval.
 pub const DEFAULT_EXPIRY_DAYS: u32 = 800;
@@ -60,16 +63,16 @@ impl KeyMaterial {
 
     pub(crate) fn seal(
         backend: &dyn KeyBackend,
-        pair: &RsaKeyPair,
+        private: &PrivateKey,
         cert: &SignedPublicKey,
         user_id: String,
         now: OffsetDateTime,
         expires_at: Option<OffsetDateTime>,
     ) -> Result<Self, CryptoError> {
         let fingerprint = fingerprint(cert);
-        let ssl_certificate = project_cert::issue(pair, &user_id, now, expires_at)?;
-        let pkcs8: Pkcs8V1Der<'_> = pair.as_der().map_err(|_| CryptoError::Crypto)?;
-        let secret = backend.wrap_key(&fingerprint, pkcs8.as_ref())?;
+        let ssl_certificate = project_cert::issue(private, &user_id, now, expires_at)?;
+        let pkcs8 = private.to_pkcs8_der().map_err(|_| CryptoError::Crypto)?;
+        let secret = backend.wrap_key(&fingerprint, pkcs8.as_bytes())?;
         let key_size = i32::try_from(rsa_bits(cert)?).map_err(|_| CryptoError::OpenPgp)?;
         Ok(Self {
             fingerprint,
@@ -137,7 +140,12 @@ pub fn generate(
     }
     let created = timestamp(now)?;
     let (expires_at, expiration) = expiration_from(created, created, days)?;
-    let signer = RsaSigningKey::generate(created)?;
+    // Use the native generator so CreateKey meets its deadline in unoptimized builds.
+    let generated = RsaKeyPair::generate(KeySize::Rsa4096).map_err(|_| CryptoError::Crypto)?;
+    let der: Pkcs8V1Der<'_> = generated.as_der().map_err(|_| CryptoError::Crypto)?;
+    let private = PrivateKey::from_pkcs8_der(der.as_ref()).map_err(|_| CryptoError::Crypto)?;
+    let public = rsa_public_packet(&private, created)?;
+    let signer = certification_key(public, private.clone())?;
     let user =
         UserId::from_str(PacketHeaderVersion::New, user_id).map_err(|_| CryptoError::OpenPgp)?;
 
@@ -157,10 +165,10 @@ pub fn generate(
     ]);
     let sig = certify(config, &signer, &user)?;
     let details = SignedKeyDetails::new(vec![], vec![], vec![user.into_signed(sig)], vec![]);
-    let cert = SignedPublicKey::new(signer.public().clone(), details, vec![]);
+    let cert = SignedPublicKey::new(signer.public_key().clone(), details, vec![]);
     KeyMaterial::seal(
         backend,
-        signer.pair(),
+        &private,
         &cert,
         user_id.to_owned(),
         now,
@@ -189,9 +197,8 @@ fn renew(
     now: OffsetDateTime,
     days: u32,
 ) -> Result<ExtendedKey, CryptoError> {
-    let signer = &key.0;
     let mut cert = parse_public_key(armor_text)?;
-    if cert.fingerprint() != signer.fingerprint()
+    if cert.fingerprint() != key.fingerprint
         || !fingerprint(&cert).eq_ignore_ascii_case(expected_fingerprint)
     {
         return Err(CryptoError::KeyMismatch);
@@ -201,20 +208,21 @@ fn renew(
     }
 
     let now = timestamp(now)?;
-    let (expires_at, expiration) = expiration_from(signer.created_at(), now, days)?;
+    let (expires_at, expiration) = expiration_from(cert.created_at(), now, days)?;
+    let signer = certification_key(cert.primary_key.clone(), key.private.clone())?;
     let mut renewed = false;
     for user in &mut cert.details.users {
         let Some(previous) = user_certification(&cert.primary_key, user) else {
             continue;
         };
         let config = certification_config(
-            signer,
+            &signer,
             SignatureType::CertPositive,
             now,
             expiration,
             Some(previous),
         )?;
-        let sig = certify(config, signer, &user.id)?;
+        let sig = certify(config, &signer, &user.id)?;
         // Keep third-party attestations but replace self-certifications, including when
         // create and extend happen in the same second.
         user.signatures.retain(|previous| {
@@ -233,9 +241,9 @@ fn renew(
     // Some imports also carry a direct-key signature with an independent lifetime.
     if let Some(previous) = direct_certification(&cert) {
         let config =
-            certification_config(signer, SignatureType::Key, now, expiration, Some(previous))?;
+            certification_config(&signer, SignatureType::Key, now, expiration, Some(previous))?;
         let sig = config
-            .sign_key(signer, &Password::empty(), signer.public())
+            .sign_key(&signer, &Password::empty(), signer.public_key())
             .map_err(|_| CryptoError::OpenPgp)?;
         cert.details
             .direct_signatures
@@ -251,6 +259,25 @@ fn renew(
 
 pub(crate) fn fingerprint(key: &impl KeyDetails) -> String {
     hex::encode_upper(key.fingerprint().as_bytes())
+}
+
+pub(crate) fn rsa_public_packet(
+    private: &PrivateKey,
+    created: Timestamp,
+) -> Result<PublicKey, CryptoError> {
+    PublicKey::new(
+        KeyVersion::V4,
+        PublicKeyAlgorithm::RSA,
+        created,
+        None,
+        PublicParams::RSA(RsaPublicParams::from(private.to_public_key())),
+    )
+    .map_err(|_| CryptoError::OpenPgp)
+}
+
+fn certification_key(public: PublicKey, private: PrivateKey) -> Result<SecretKey, CryptoError> {
+    let params = SecretParams::Plain(PlainSecretParams::RSA(private.into()));
+    SecretKey::new(public, params).map_err(|_| CryptoError::OpenPgp)
 }
 
 pub(crate) fn rsa_bits(key: &impl KeyDetails) -> Result<usize, CryptoError> {
@@ -316,7 +343,7 @@ fn subpacket(data: SubpacketData) -> Result<Subpacket, CryptoError> {
 }
 
 fn certification_config(
-    signer: &RsaSigningKey,
+    signer: &SecretKey,
     kind: SignatureType,
     created: Timestamp,
     expiration: ExpirationDuration,
@@ -364,13 +391,13 @@ fn certification_config(
 
 fn certify(
     config: SignatureConfig,
-    signer: &RsaSigningKey,
+    signer: &SecretKey,
     user: &UserId,
 ) -> Result<Signature, CryptoError> {
     config
         .sign_certification(
             signer,
-            signer.public(),
+            signer.public_key(),
             &Password::empty(),
             Tag::UserId,
             user,

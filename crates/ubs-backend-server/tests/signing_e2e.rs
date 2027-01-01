@@ -262,6 +262,11 @@ async fn wrong_kek_keeps_sealed_rpms_unchanged_and_leaves_the_claim_unsettled() 
             bytes.as_slice() == original,
             "{name} was modified despite the wrong KEK"
         );
+        assert_eq!(
+            fixture.download(name).await?.status(),
+            StatusCode::NOT_FOUND,
+            "{name} must not be visible in the repository after signing fails"
+        );
     }
     signer.stop().await?;
     fixture.close().await

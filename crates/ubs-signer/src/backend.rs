@@ -2,12 +2,15 @@
 
 use std::fmt;
 
+use pgp::types::Fingerprint;
+use rsa::PrivateKey;
 use ubs_db::sign::{PublicSigningKey, WrappedSecret};
 
-use crate::rsa_key::RsaSigningKey;
-
 /// A decrypted RSA key suitable for use by the signer.
-pub struct UnlockedKey(pub(crate) RsaSigningKey);
+pub struct UnlockedKey {
+    pub(crate) private: PrivateKey,
+    pub(crate) fingerprint: Fingerprint,
+}
 
 impl fmt::Debug for UnlockedKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
