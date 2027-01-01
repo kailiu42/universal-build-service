@@ -5,6 +5,7 @@
 //! accounting, and lease fencing belong to the caller.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashSet},
     hash::Hash,
 };
@@ -36,7 +37,7 @@ pub enum PackageFormat {
 }
 
 /// An explicit offer feature, independent of administrator policy labels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionFeature {
     /// The restricted two-stage RPM signing workflow.
@@ -52,7 +53,7 @@ pub struct YoctoExecutor {
 }
 
 /// Worker task schema, independent of the planner's JSON schema and session revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
 #[repr(u32)]
 pub enum YoctoTaskSchema {
@@ -124,7 +125,7 @@ impl OfferedWorkload {
 }
 
 /// A declared disk allocation, validated when collected in [`ExecutionCapabilities`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DiskClass {
     /// The entire slot is charged, even if the workload uses less.
@@ -175,13 +176,91 @@ impl DiskClass {
 pub struct ExecutionOffer {
     pub arch: Arch,
     pub workload: OfferedWorkload,
-    /// Digest of the certified workload profile, including probe version.
-    pub profile_digest: Sha256,
     pub features: Vec<ExecutionFeature>,
     pub disk_classes: Vec<DiskClass>,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum WorkloadIdentity<'a> {
+    Package(PackageFormat),
+    Yocto(&'a YoctoExecutor, Cow<'a, [YoctoTaskSchema]>),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct OfferIdentity<'a> {
+    arch: &'a Arch,
+    workload: WorkloadIdentity<'a>,
+    features: Cow<'a, [ExecutionFeature]>,
+    disk_classes: Cow<'a, [DiskClass]>,
+}
+
+fn sorted<T: Copy + Ord>(values: &[T]) -> Cow<'_, [T]> {
+    if values.is_sorted() {
+        Cow::Borrowed(values)
+    } else {
+        let mut ordered = values.to_vec();
+        ordered.sort_unstable();
+        Cow::Owned(ordered)
+    }
+}
+
 impl ExecutionOffer {
+    /// Compare offer identities without regard to the order of features, disk
+    /// classes, or supported Yocto task schemas.
+    #[must_use]
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self == other || self.identity() == other.identity()
+    }
+
+    /// Compare architecture, workload and feature sets, ignoring disk classes.
+    #[must_use]
+    pub fn same_workload_and_features(&self, other: &Self) -> bool {
+        self.arch == other.arch
+            && (self.workload == other.workload
+                || self.workload_identity() == other.workload_identity())
+            && (self.features == other.features
+                || sorted(&self.features) == sorted(&other.features))
+    }
+
+    fn workload_identity(&self) -> WorkloadIdentity<'_> {
+        match &self.workload {
+            OfferedWorkload::Package { format } => WorkloadIdentity::Package(*format),
+            OfferedWorkload::Yocto {
+                executor,
+                task_schemas,
+            } => WorkloadIdentity::Yocto(executor, sorted(task_schemas)),
+        }
+    }
+
+    fn identity(&self) -> OfferIdentity<'_> {
+        OfferIdentity {
+            arch: &self.arch,
+            workload: self.workload_identity(),
+            features: sorted(&self.features),
+            disk_classes: sorted(&self.disk_classes),
+        }
+    }
+
+    /// Check this offer's architecture, workload, and required features.
+    ///
+    /// The caller must check session-wide requirements and find a disk class
+    /// in this same offer that admits the charge.
+    #[must_use]
+    pub fn matches(&self, required: &ExecutionRequirement<'_>) -> bool {
+        &self.arch == required.arch
+            && self.workload.matches(required.workload)
+            && required
+                .required_features
+                .iter()
+                .all(|feature| self.features.contains(feature))
+    }
+
+    /// Check whether one of this offer's disk classes admits the charged bytes.
+    #[must_use]
+    pub fn admits_disk(&self, charged: u64) -> bool {
+        self.disk_classes.iter().any(|class| class.admits(charged))
+    }
+
     /// Validate a stand-alone offer against its declared provider and class.
     ///
     /// # Errors
@@ -232,10 +311,10 @@ impl ExecutionOffer {
     }
 }
 
-/// All offers from one Provider and isolation profile, valid for one session.
+/// All offers from one provider and isolation class, valid for one session.
 ///
-/// The key within a session is `(arch, workload/format, profile_digest)`.
-/// Repeating a key is invalid, even if its features or disk classes differ.
+/// An offer's identity includes its architecture, workload, features and disk
+/// classes. Reordering set members does not make an offer distinct.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "CapabilityDeclaration")]
 pub struct ExecutionCapabilities {
@@ -282,7 +361,7 @@ pub enum InvalidExecutionCapabilities {
     DuplicateBuildArch,
     #[error("offer architecture is outside the worker's build architectures")]
     OfferArch,
-    #[error("duplicate execution offer key")]
+    #[error("duplicate execution offer")]
     DuplicateOffer,
     #[error("duplicate execution feature")]
     DuplicateFeature,
@@ -342,16 +421,16 @@ impl ExecutionCapabilities {
             if !arches.contains(&offer.arch) {
                 return Err(Invalid::OfferArch);
             }
-            let format = offer.workload.format();
-            if !keys.insert((&offer.arch, format, &offer.profile_digest)) {
-                return Err(Invalid::DuplicateOffer);
-            }
             offer.validate_workload(provider)?;
             if offer.features.contains(&ExecutionFeature::PesignFollowup) && host_arch != offer.arch
             {
                 return Err(Invalid::Pesign);
             }
+            if !keys.insert(offer.identity()) {
+                return Err(Invalid::DuplicateOffer);
+            }
         }
+        drop(keys);
         Ok(Self {
             provider,
             execution_class,
@@ -425,7 +504,6 @@ pub enum FrozenWorkload<'a> {
 pub struct ExecutionRequirement<'a> {
     pub arch: &'a Arch,
     pub workload: FrozenWorkload<'a>,
-    pub profile_digest: &'a Sha256,
     pub required_features: &'a [ExecutionFeature],
     /// The grant charge; only its disk class is checked here.
     pub charged: ResourceVector,
@@ -468,16 +546,16 @@ pub enum ExecutionRejection {
 }
 
 impl<'a> ExecutionSession<'a> {
-    /// Borrow an offer that meets every requirement in this session.
+    /// Check session-wide policy and workload requirements before considering offers.
     ///
     /// # Errors
     ///
-    /// Rejects disallowed sessions and jobs without a complete matching offer.
-    /// This neither reserves capacity nor claims a lease.
-    pub fn select(
+    /// Rejects disallowed sessions and KVM Package jobs without native
+    /// architecture support or verified project boot inputs.
+    pub fn check_session(
         &self,
         required: &ExecutionRequirement<'_>,
-    ) -> Result<&'a ExecutionOffer, ExecutionRejection> {
+    ) -> Result<(), ExecutionRejection> {
         use ExecutionRejection as Rejection;
 
         let policy = required.policy;
@@ -512,21 +590,26 @@ impl<'a> ExecutionSession<'a> {
                 return Err(Rejection::ProjectBoot);
             }
         }
+        Ok(())
+    }
+
+    /// Borrow an offer that meets every requirement in this session.
+    ///
+    /// # Errors
+    ///
+    /// Rejects disallowed sessions and jobs without a complete matching offer.
+    /// This neither reserves capacity nor claims a lease.
+    pub fn select(
+        &self,
+        required: &ExecutionRequirement<'_>,
+    ) -> Result<&'a ExecutionOffer, ExecutionRejection> {
+        use ExecutionRejection as Rejection;
+
+        self.check_session(required)?;
         let mut rejection = Rejection::NoMatchingOffer;
-        for offer in &capabilities.offers {
-            if &offer.arch == required.arch
-                && &offer.profile_digest == required.profile_digest
-                && offer.workload.matches(required.workload)
-                && required
-                    .required_features
-                    .iter()
-                    .all(|feature| offer.features.contains(feature))
-            {
-                if offer
-                    .disk_classes
-                    .iter()
-                    .any(|class| class.admits(required.charged.disk_bytes))
-                {
+        for offer in &self.capabilities.offers {
+            if offer.matches(required) {
+                if offer.admits_disk(required.charged.disk_bytes) {
                     return Ok(offer);
                 }
                 rejection = Rejection::DiskClass;

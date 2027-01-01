@@ -7,7 +7,6 @@ pub(crate) mod podman_yocto;
 use std::{collections::BTreeSet, ffi::OsStr, fs::File, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
-use sha2::{Digest, Sha256 as Hasher};
 use ubs_model::{
     types::{
         Arch, ExecutionCapabilities, ExecutionClass, ExecutionFeature, ExecutionOffer,
@@ -17,7 +16,7 @@ use ubs_model::{
 };
 use ubs_proto::worker::v1::YoctoRelease as WireRelease;
 use ubs_proto::{
-    execution::{encode_class, encode_offer, encode_provider, offer_digest},
+    execution::{encode_class, encode_offer, encode_provider},
     worker::v1::Hello,
 };
 
@@ -84,13 +83,7 @@ impl Probed {
                 let settings = config.kubernetes().context("missing Kubernetes provider")?;
                 let controller =
                     kube::Controller::new(settings, config.build.root_dir.clone()).await?;
-                controller.bind_identity(
-                    &config.worker.id,
-                    &config.worker.pool,
-                    config
-                        .package_profile_digest()
-                        .context("missing Package profile")?,
-                )?;
+                controller.bind_identity(&config.worker.id, &config.worker.pool)?;
                 (Some(controller), None)
             }
             VmType::Podman => (None, None),
@@ -159,29 +152,11 @@ impl Probed {
             let disk_class = resources
                 .yocto_disk_class()
                 .context("nominal Yocto disk budget cannot provide an executable disk class")?;
-            let profile = qualified_profile(
-                config,
-                config
-                    .yocto_profile_digest()
-                    .context("missing Yocto profile")?,
-            );
             for (release, digest) in yocto.verified_executors() {
-                let (release, boundary) = match (provider, release) {
-                    (ExecutionProvider::Podman, WireRelease::Kirkstone) => (
-                        YoctoRelease::Kirkstone,
-                        b"podman-yocto-kirkstone".as_slice(),
-                    ),
-                    (ExecutionProvider::Podman, WireRelease::Scarthgap) => (
-                        YoctoRelease::Scarthgap,
-                        b"podman-yocto-scarthgap".as_slice(),
-                    ),
-                    (ExecutionProvider::Kvm, WireRelease::Kirkstone) => {
-                        (YoctoRelease::Kirkstone, b"kvm-yocto-kirkstone".as_slice())
-                    }
-                    (ExecutionProvider::Kvm, WireRelease::Scarthgap) => {
-                        (YoctoRelease::Scarthgap, b"kvm-yocto-scarthgap".as_slice())
-                    }
-                    _ => bail!("unrecognized probed Yocto provider or release"),
+                let release = match release {
+                    WireRelease::Kirkstone => YoctoRelease::Kirkstone,
+                    WireRelease::Scarthgap => YoctoRelease::Scarthgap,
+                    WireRelease::Unspecified => bail!("unrecognized probed Yocto release"),
                 };
                 let manifest_digest =
                     Sha256::try_from(digest.strip_prefix("sha256:").unwrap_or(digest))?;
@@ -189,19 +164,12 @@ impl Probed {
                     release,
                     manifest_digest,
                 };
-                let digest = profile_digest(
-                    profile,
-                    boundary,
-                    executor.manifest_digest.as_str().as_bytes(),
-                    None,
-                )?;
                 offers.push(ExecutionOffer {
                     arch: host.clone(),
                     workload: OfferedWorkload::Yocto {
                         executor,
                         task_schemas: vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
                     },
-                    profile_digest: digest,
                     features: Vec::new(),
                     disk_classes: vec![disk_class],
                 });
@@ -212,41 +180,23 @@ impl Probed {
                 !disk_classes.is_empty(),
                 "nominal Package disk budget cannot provide an executable disk class"
             );
-            let profile = qualified_profile(
-                config,
-                config
-                    .package_profile_digest()
-                    .context("missing Package profile")?,
-            );
-            let boundary = config.kubernetes().map_or(
-                if provider == ExecutionProvider::Podman {
-                    "podman-package-v1"
-                } else {
-                    "kvm"
-                },
-                kube::Kubernetes::probe_identity,
-            );
             let pesign = offers_pesign(config, EMBEDDED_AGENT);
-            for (format, wire_format, key) in [
+            for (format, wire_format) in [
                 (
                     PackageFormat::Rpm,
                     ubs_proto::builder::v1::RecipeFormat::Rpm,
-                    b"rpm".as_slice(),
                 ),
                 (
                     PackageFormat::Deb,
                     ubs_proto::builder::v1::RecipeFormat::Debian,
-                    b"deb",
                 ),
                 (
                     PackageFormat::Arch,
                     ubs_proto::builder::v1::RecipeFormat::Arch,
-                    b"arch",
                 ),
                 (
                     PackageFormat::Apk,
                     ubs_proto::builder::v1::RecipeFormat::Alpine,
-                    b"apk",
                 ),
             ] {
                 if !config.admits_package(format)
@@ -254,18 +204,13 @@ impl Probed {
                         .native_kvm
                         .as_ref()
                         .is_some_and(|p| !p.formats().any(|f| f == wire_format))
+                    || self
+                        .podman
+                        .as_ref()
+                        .is_some_and(|p| !p.offers_package(format))
                 {
                     continue;
                 }
-                let image_id = match &self.podman {
-                    Some(podman) => {
-                        let Some(id) = podman.package_image_id(format) else {
-                            continue;
-                        };
-                        Some(id)
-                    }
-                    None => None,
-                };
                 let features = if format == PackageFormat::Rpm && pesign {
                     vec![ExecutionFeature::PesignFollowup]
                 } else {
@@ -274,7 +219,6 @@ impl Probed {
                 offers.push(ExecutionOffer {
                     arch: host.clone(),
                     workload: OfferedWorkload::Package { format },
-                    profile_digest: profile_digest(profile, boundary.as_bytes(), key, image_id)?,
                     features,
                     disk_classes: disk_classes.clone(),
                 });
@@ -293,8 +237,7 @@ impl Probed {
                 ?provider,
                 execution_class = ?class,
                 arch = %offer.arch.as_str(),
-                profile_digest = %offer.profile_digest.as_str(),
-                offer_digest = %hex::encode(offer_digest(offer)),
+                workload = ?offer.workload,
                 "qualified execution offer"
             );
         }
@@ -302,41 +245,11 @@ impl Probed {
     }
 }
 
-fn qualified_profile(config: &WorkerConfig, profile: [u8; 32]) -> [u8; 32] {
-    let Some(settings) = config.podman() else {
-        return profile;
-    };
-    let mut hash = Hasher::new();
-    hash.update(b"ubs-worker/podman-workspace/v1\0");
-    hash.update(profile);
-    hash.update(settings.userns_size.to_le_bytes());
-    hash.finalize().into()
-}
-
 pub(crate) fn offers_pesign(config: &WorkerConfig, agent: &[u8]) -> bool {
     config.vm_type() == VmType::Kvm
         && config.admits_package(PackageFormat::Rpm)
         && config.package().is_some_and(|pkg| pkg.pesign())
         && !agent.is_empty()
-}
-
-fn profile_digest(
-    profile: [u8; 32],
-    boundary: &[u8],
-    workload: &[u8],
-    package_image_id: Option<&str>,
-) -> Result<Sha256> {
-    let mut hash = Hasher::new();
-    hash.update(b"ubs-worker/provider-probe/v1\0");
-    hash.update(profile);
-    hash.update(boundary);
-    hash.update(b"\0");
-    hash.update(workload);
-    if let Some(id) = package_image_id {
-        hash.update(b"\0");
-        hash.update(id.as_bytes());
-    }
-    Ok(Sha256::try_from(hex::encode(hash.finalize()))?)
 }
 
 async fn reap_local_slots(config: &WorkerConfig, groups: &cgroup::Cgroups) -> Result<()> {
@@ -372,20 +285,4 @@ async fn reap_local_slots(config: &WorkerConfig, groups: &cgroup::Cgroups) -> Re
         executor::clear_root(&root).await?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn package_offer_changes_when_the_same_configured_tag_resolves_to_a_new_image() -> Result<()> {
-        let profile = [1; 32];
-        let digest =
-            |image: &str| profile_digest(profile, b"podman-package-v1", b"rpm", Some(image));
-        let first = format!("sha256:{}", "1".repeat(64));
-        let second = format!("sha256:{}", "2".repeat(64));
-        assert_ne!(digest(&first)?, digest(&second)?);
-        Ok(())
-    }
 }

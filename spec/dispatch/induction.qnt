@@ -132,8 +132,6 @@ module dispatch_induction {
       .with("cancel", cancel).with("sign", sign).with("leaseTicks", ttl)
       .with("resourceRetries", retries)
     val a = M::emptyJob.with("row", r).with("accepted", kind != "receive")
-      .with("bindingReplica", M::BOUNDS.routes.get(w)).with("bindingIncarnation", 1)
-      .with("bindingProfile", "primary")
       .with("messages", if (kind == "receive" or kind == "accepted") deliveries(r) else Set())
       .with("heartbeat", if (redis and kind == "accepted") M::HEARTBEAT_TICKS else 0)
       .with("superseded", cancel == "discard" and kind != "send")

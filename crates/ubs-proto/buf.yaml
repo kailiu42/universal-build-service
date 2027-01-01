@@ -8,3 +8,9 @@ lint:
 breaking:
   use:
     - FILE
+    - FIELD_NO_DELETE_UNLESS_NAME_RESERVED
+    - FIELD_NO_DELETE_UNLESS_NUMBER_RESERVED
+  ignore_only:
+    # Workers and dispatchers roll out together; retain wire tag reservations.
+    FIELD_NO_DELETE:
+      - proto/ubs/worker/v1/session.proto

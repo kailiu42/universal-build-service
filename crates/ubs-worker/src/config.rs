@@ -380,14 +380,6 @@ impl WorkerConfig {
         self.package().is_some_and(|package| package.admits(format))
     }
 
-    pub(crate) fn package_profile_digest(&self) -> Option<[u8; 32]> {
-        self.profiles.package_digest
-    }
-
-    pub(crate) fn yocto_profile_digest(&self) -> Option<[u8; 32]> {
-        self.profiles.yocto_digest
-    }
-
     fn parse(text: &str) -> Result<Self> {
         let options = serde_saphyr::options! {
             strict_booleans: true,
@@ -1453,26 +1445,8 @@ cache: {dir: /var/cache/ubs-worker}
                 .replace(PACKAGE_WORKLOAD, &workload);
             let config = load_test_config(dir.path(), &yaml)?;
             assert!(config.yocto().is_some());
-            assert!(config.yocto_profile_digest().is_some());
-            assert!(config.package_profile_digest().is_none());
+            assert!(config.package().is_none());
             assert!(config.native_kvm().is_none());
-            let reordered = yaml.replace(
-                "workspace_dir: /workspace, cache_dir: /yocto-cache",
-                "disk_reserve: 8192MiB, cache_dir: /yocto-cache, workspace_dir: /workspace",
-            );
-            assert_eq!(
-                config.yocto_profile_digest(),
-                load_test_config(dir.path(), &reordered)?.yocto_profile_digest()
-            );
-            let changed = if provider == KVM_PROVIDER {
-                yaml.replace(&digest, &"b".repeat(64))
-            } else {
-                yaml.replace(podman_image, "image: localhost/ubs-yocto-scarthgap:other")
-            };
-            assert_ne!(
-                config.yocto_profile_digest(),
-                load_test_config(dir.path(), &changed)?.yocto_profile_digest()
-            );
             for invalid in [
                 yaml.replace("/yocto-cache", "/workspace/cache"),
                 yaml.replace("yocto: {", "yocto: {profile: /yocto.yaml, "),
@@ -1511,24 +1485,10 @@ cache: {dir: /var/cache/ubs-worker}
     }
 
     #[test]
-    fn inline_package_settings_supply_stable_lease_identity() -> Result<()> {
+    fn inline_package_settings_control_formats_and_signing() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let yaml = YAML.replace("formats: [rpm]", "formats: [rpm, deb], pesign: true");
         let config = load_test_config(dir.path(), &yaml)?;
-        let digest = config.package_profile_digest().unwrap();
-        let reordered = yaml.replace(
-            "formats: [rpm, deb], pesign: true",
-            "pesign: true, formats: [deb, rpm]",
-        );
-        assert_eq!(
-            load_test_config(dir.path(), &reordered)?.package_profile_digest(),
-            Some(digest)
-        );
-        let changed = yaml.replace("pesign: true", "pesign: false");
-        assert_ne!(
-            load_test_config(dir.path(), &changed)?.package_profile_digest(),
-            Some(digest)
-        );
         assert!(config.package().is_some_and(PackageSettings::pesign));
         assert!(config.admits_package(PackageFormat::Rpm));
         assert!(config.admits_package(PackageFormat::Deb));

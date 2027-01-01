@@ -63,7 +63,7 @@ const PROGRESS_LINE_BYTES: usize = 4096;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 const INPUT_COPY_CHUNK: u64 = 4 * 1024 * 1024;
 
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     /// Dedicated local ext4/xfs directory for disposable KVM workspaces.
@@ -124,9 +124,7 @@ fn cache_object_limit() -> u64 {
     2 * 1024 * 1024 * 1024
 }
 
-#[derive(
-    Clone, Copy, Debug, Deserialize, JsonSchema, Eq, Ord, PartialEq, PartialOrd, Serialize,
-)]
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Release {
     Kirkstone,
@@ -157,7 +155,7 @@ impl Release {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, untagged)]
 enum Image {
     Kvm { manifest: PathBuf, digest: String },

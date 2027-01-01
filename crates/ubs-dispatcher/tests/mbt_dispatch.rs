@@ -71,11 +71,10 @@ fn dispatch_regressions() -> Result<()> {
         ("badhostClearInit", 15),
         ("badhostRestartInit", 12),
         ("badhostLateInit", 7),
-        ("boundResumeInit", 8),
-        ("crossReplicaResumeInit", 6),
-        ("changedProfileResumeInit", 6),
-        ("unknownDigestResumeInit", 6),
-        ("missingDigestResumeInit", 6),
+        ("crossReplicaResumeInit", 8),
+        ("unsuitableOfferResumeInit", 6),
+        ("staleLeaseResumeInit", 9),
+        ("expiredLeaseResumeInit", 8),
     ] {
         replay("dispatch_mbt_regress", init, 1, steps, "0x1".into())?;
     }
@@ -168,11 +167,10 @@ impl Driver for Replay<'_> {
                 | "badhostClearInit"
                 | "badhostRestartInit"
                 | "badhostLateInit"
-                | "boundResumeInit"
                 | "crossReplicaResumeInit"
-                | "changedProfileResumeInit"
-                | "unknownDigestResumeInit"
-                | "missingDigestResumeInit"
+                | "unsuitableOfferResumeInit"
+                | "staleLeaseResumeInit"
+                | "expiredLeaseResumeInit"
         );
         if init {
             self.history.clear();
@@ -351,29 +349,9 @@ struct Commit {
     oom: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Profile {
-    #[default]
-    Primary,
-    Alternate,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum ResumeDigest {
-    Matching,
-    Unknown,
-    Missing,
-}
-
 struct Assignment {
     lease: JobLease,
     capability: String,
-    selection_digest: [u8; 32],
-    route: usize,
-    incarnation: Option<u64>,
-    profile: Profile,
     deadline: u64,
     last_renew_at: i64,
     token: Token,
@@ -386,7 +364,7 @@ struct Worker {
     generation: u64,
     incarnation: u64,
     advertised_incarnation: Option<String>,
-    profile: Profile,
+    rpm: bool,
     session_id: String,
     connection: Option<FakeWorker>,
 }
@@ -504,7 +482,7 @@ impl Trace {
             redis,
         };
         for w in 1..=WORKERS.len() {
-            trace.connect(w, w, None, true, Profile::Primary).await?;
+            trace.connect(w, w, None, true, true).await?;
         }
         Ok(trace)
     }
@@ -557,12 +535,12 @@ impl Trace {
             ImportFail(j: usize) => self.settle(j, Settle::ImportFail).await?,
             WorkerCrash(w: usize) => self.crash(w),
             SessionDrop(w: usize) => { self.workers[w - 1].connection = None; }
-            ReplayConnect(w: usize, d: usize, explicit: bool, profile: Profile) => {
-                self.connect(w, d, None, explicit, profile).await?;
+            ReplayConnect(w: usize, d: usize, explicit: bool, rpm: bool) => {
+                self.connect(w, d, None, explicit, rpm).await?;
             }
-            Reconnect(j: usize) => self.resume(j, ResumeDigest::Matching, false).await?,
-            ReplayRejectResume(j: usize, evidence: ResumeDigest) => {
-                self.resume(j, evidence, true).await?;
+            Reconnect(j: usize) => self.resume(j, None).await?,
+            ReplayRejectResume(j: usize, t: Token) => {
+                self.resume(j, Some(t)).await?;
             }
             ClearBadhost(w: usize) => self.clear_badhost(w).await?,
             ReplayCheckBlocked(w: usize) => self.check_badhost_blocked(w).await?,
@@ -735,7 +713,7 @@ impl Trace {
         route: usize,
         resume: Option<v1::ResumeJob>,
         explicit: bool,
-        profile: Profile,
+        rpm: bool,
     ) -> Result<()> {
         let worker = &mut self.workers[w - 1];
         worker.connection = None;
@@ -750,8 +728,8 @@ impl Trace {
             ExecutionProvider::Kubernetes,
             v1::ExecutionClass::Kata,
         );
-        if profile == Profile::Alternate {
-            hello.offers[0].profile_digest = "b".repeat(64);
+        if !rpm {
+            hello.offers[0].format = v1::PackageFormat::Deb.into();
         }
         hello.capacity = Some(worker_capacity());
         hello.resume.extend(resume);
@@ -769,7 +747,7 @@ impl Trace {
         worker.connection = Some(connection);
         worker.session_id = welcome.session_id;
         worker.advertised_incarnation = advertised_incarnation;
-        worker.profile = profile;
+        worker.rpm = rpm;
         worker.generation += 1;
         worker.route = route;
         Ok(())
@@ -790,19 +768,18 @@ impl Trace {
             lease.job.id == self.id(j)?,
             "worker {w} claimed the wrong job"
         );
+        Selection::from_wire(
+            assign
+                .selection
+                .as_ref()
+                .context("missing rev4 selection")?,
+        )?;
         self.issue(
             j,
             w,
             lease,
             assign.lease_expires_at,
             assign.capability_token,
-            Selection::from_wire(
-                assign
-                    .selection
-                    .as_ref()
-                    .context("missing rev4 selection")?,
-            )?
-            .digest(),
         )?;
         self.queue(j, MessageKind::Assign, String::new())?;
         // M1 initializes the lease's heartbeat on claim. The worker supplies
@@ -810,69 +787,60 @@ impl Trace {
         self.heartbeat(w, Some(lease), HeartbeatStep::Report).await
     }
 
-    async fn resume(&mut self, j: usize, evidence: ResumeDigest, rejected: bool) -> Result<()> {
-        let old = self.assignment(j)?;
-        let w = old.token.worker;
-        let old_lease = old.lease;
-        let selection_digest = old.selection_digest;
+    async fn resume(&mut self, j: usize, rejected_token: Option<Token>) -> Result<()> {
+        let current = self.assignment(j)?;
+        let w = current.token.worker;
+        let previous = if let Some(t) = rejected_token {
+            self.assignments
+                .get(t.lease - 1)
+                .filter(|a| a.token == t && a.lease.job.id == current.lease.job.id)
+                .context("model resumed an unknown assignment")?
+        } else {
+            current
+        };
+        let previous_lease = previous.lease;
         let worker = &self.workers[w - 1];
-        let profile = worker.profile;
-        let explicit = worker.advertised_incarnation.is_some();
-        let bound = matches!(evidence, ResumeDigest::Matching)
-            && worker.route == old.route
-            && old.incarnation == explicit.then_some(worker.incarnation)
-            && explicit;
-        let expected_cancel = if bound {
+        let discard = !worker.rpm || self.jobs[&j].lease_ticks == 0;
+        let expected_cancel = if previous.token == current.token {
             self.locate(j)
                 .await?
                 .cancel_mode
-                .or_else(|| (profile != old.profile).then_some(CancelMode::Discard))
+                .or(discard.then_some(CancelMode::Discard))
         } else {
             Some(CancelMode::Discard)
         };
         ensure!(
-            expected_cancel.is_some() == rejected,
+            expected_cancel.is_some() == rejected_token.is_some(),
             "invalid model resume action"
         );
-        let sent_digest = match evidence {
-            ResumeDigest::Matching => selection_digest.to_vec(),
-            ResumeDigest::Unknown => {
-                let mut digest = selection_digest;
-                digest[0] ^= 1;
-                digest.to_vec()
-            }
-            ResumeDigest::Missing => Vec::new(),
-        };
         self.connect(
             w,
             worker.route,
             Some(v1::ResumeJob {
-                job_id: u64::try_from(old_lease.job.id.get())?,
-                attempt: old_lease.job.attempt.get(),
-                lease_id: old_lease.lease_id.get(),
-                selection_digest: sent_digest,
-                recovery_proof: Vec::new(),
+                job_id: u64::try_from(previous_lease.job.id.get())?,
+                attempt: previous_lease.job.attempt.get(),
+                lease_id: previous_lease.lease_id.get(),
             }),
-            explicit,
-            profile,
+            worker.advertised_incarnation.is_some(),
+            worker.rpm,
         )
         .await?;
         loop {
             match self.recv(w).await? {
                 ToWorker::Drain(_) => {}
-                ToWorker::CancelJob(cancel) if rejected => {
+                ToWorker::CancelJob(cancel) if expected_cancel.is_some() => {
                     ensure!(
-                        matches_cancel(&cancel, old_lease.job, expected_cancel),
+                        matches_cancel(&cancel, previous_lease.job, expected_cancel),
                         "worker {w} received the wrong resume cancellation"
                     );
                     self.job_mut(j).clear_worker();
                     return Ok(());
                 }
-                ToWorker::LeaseRenewed(renewed) if !rejected => {
+                ToWorker::LeaseRenewed(renewed) if expected_cancel.is_none() => {
                     let lease =
                         JobLease::from_wire(renewed.job_id, renewed.attempt, renewed.lease_id)?;
                     ensure!(
-                        lease.job == old_lease.job,
+                        lease.job == previous_lease.job,
                         "handover changed the job or attempt"
                     );
                     return self.issue(
@@ -881,7 +849,6 @@ impl Trace {
                         lease,
                         renewed.lease_expires_at,
                         renewed.capability_token,
-                        selection_digest,
                     );
                 }
                 reply => bail!("worker {w} received an unexpected resume reply: {reply:?}"),
@@ -896,7 +863,6 @@ impl Trace {
         lease: JobLease,
         deadline: u64,
         capability: String,
-        selection_digest: [u8; 32],
     ) -> Result<()> {
         ensure!(
             self.assignments
@@ -914,13 +880,6 @@ impl Trace {
         self.assignments.push(Assignment {
             lease,
             capability,
-            selection_digest,
-            route: worker.route,
-            incarnation: worker
-                .advertised_incarnation
-                .as_ref()
-                .map(|_| worker.incarnation),
-            profile: worker.profile,
             deadline,
             last_renew_at: 0,
             token,

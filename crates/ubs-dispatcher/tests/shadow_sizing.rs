@@ -49,7 +49,6 @@ fn fixed_fields(assignment: AssignJob) -> AssignJob {
         lease_id: 0,
         lease_expires_at: 0,
         capability_token: String::new(),
-        recovery_proof: Vec::new(),
         ..assignment
     }
 }

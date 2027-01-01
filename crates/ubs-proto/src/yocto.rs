@@ -1033,7 +1033,6 @@ mod tests {
                 offer: Some(crate::worker::v1::ExecutionOffer {
                     arch: "x86_64".into(),
                     workload: crate::worker::v1::ExecutionWorkload::Yocto.into(),
-                    profile_digest: "a1".repeat(32),
                     disk_classes: vec![crate::worker::v1::ExecutionDiskClass {
                         fixed_bytes: u64::MAX,
                         dynamic: None,
@@ -1049,7 +1048,6 @@ mod tests {
                 pool: "yocto".into(),
                 ..Default::default()
             }),
-            recovery_proof: Vec::new(),
         };
         let response = SessionResponse {
             message: Some(session_response::Message::AssignJob(assignment)),

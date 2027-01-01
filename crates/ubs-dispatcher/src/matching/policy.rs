@@ -110,7 +110,6 @@ impl PackageRoute {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit(
         &self,
         target: &Arch,
@@ -119,7 +118,6 @@ impl PackageRoute {
         charged: ResourceVector,
         requires_pesign: bool,
         badhost: bool,
-        expected: Option<&Selection>,
     ) -> Result<Selection, RouteError> {
         self.check(
             target,
@@ -128,7 +126,6 @@ impl PackageRoute {
             GrantDisk::Exact(charged),
             requires_pesign,
             badhost,
-            expected,
         )
         .map(|(offer, _)| selection(worker, offer, policy, pesign_features(requires_pesign)))
     }
@@ -147,7 +144,7 @@ impl PackageRoute {
             max: max_disk,
         };
         let (offer, disk_bytes) =
-            self.check(target, policy, worker, disk, requires_pesign, false, None)?;
+            self.check(target, policy, worker, disk, requires_pesign, false)?;
         charged.disk_bytes = disk_bytes;
         Ok(selection(
             worker,
@@ -157,7 +154,6 @@ impl PackageRoute {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check<'a>(
         &self,
         target: &Arch,
@@ -166,7 +162,6 @@ impl PackageRoute {
         disk: GrantDisk,
         requires_pesign: bool,
         badhost: bool,
-        expected: Option<&Selection>,
     ) -> Result<(&'a ExecutionOffer, u64), RouteError> {
         JobLane::Package.admit(target, policy, worker)?;
         let format = self
@@ -181,7 +176,6 @@ impl PackageRoute {
             worker,
             disk,
             badhost,
-            expected,
             features: pesign_features(requires_pesign),
         };
         query.check(FrozenWorkload::Package {
@@ -279,7 +273,6 @@ pub(crate) fn admit_yocto(
     worker: &SessionProfile,
     charged: ResourceVector,
     badhost: bool,
-    expected: Option<&Selection>,
 ) -> Result<Selection, RouteError> {
     let context = task
         .execution
@@ -300,7 +293,6 @@ pub(crate) fn admit_yocto(
         disk: GrantDisk::Exact(charged),
         features: &[],
         badhost,
-        expected,
     };
     query
         .yocto(&executor, schema)
@@ -325,7 +317,6 @@ pub(crate) fn admit_yocto_spec(
         },
         features: &[],
         badhost: false,
-        expected: None,
     };
     let (offer, disk_bytes) = query.yocto_spec(spec)?;
     charged.disk_bytes = disk_bytes;
@@ -353,32 +344,17 @@ enum GrantDisk {
     },
 }
 
-impl GrantDisk {
-    fn charge(self, class: DiskClass) -> Option<ResourceVector> {
-        match self {
-            Self::Exact(charged) => Some(charged),
-            Self::Bounds { min, max } => {
-                let disk_bytes = match class {
-                    DiskClass::Fixed { bytes } if (min..=max).contains(&bytes) => bytes,
-                    DiskClass::Dynamic {
-                        min_bytes,
-                        max_bytes,
-                        step_bytes,
-                    } => {
-                        let steps = min.saturating_sub(min_bytes).div_ceil(step_bytes);
-                        let bytes = min_bytes.checked_add(steps.checked_mul(step_bytes)?)?;
-                        if bytes > max.min(max_bytes) {
-                            return None;
-                        }
-                        bytes
-                    }
-                    _ => return None,
-                };
-                Some(ResourceVector {
-                    disk_bytes,
-                    ..ResourceVector::default()
-                })
-            }
+fn price_disk(class: DiskClass, min: u64, max: u64) -> Option<u64> {
+    match class {
+        DiskClass::Fixed { bytes } => (min..=max).contains(&bytes).then_some(bytes),
+        DiskClass::Dynamic {
+            min_bytes,
+            max_bytes,
+            step_bytes,
+        } => {
+            let steps = min.saturating_sub(min_bytes).div_ceil(step_bytes);
+            let bytes = min_bytes.checked_add(steps.checked_mul(step_bytes)?)?;
+            (bytes <= max.min(max_bytes)).then_some(bytes)
         }
     }
 }
@@ -390,7 +366,6 @@ struct Query<'a, 'requirements> {
     disk: GrantDisk,
     features: &'requirements [ExecutionFeature],
     badhost: bool,
-    expected: Option<&'requirements Selection>,
 }
 
 impl<'a> Query<'a, '_> {
@@ -427,77 +402,53 @@ impl<'a> Query<'a, '_> {
             policy_labels: &worker.capabilities,
             badhost: self.badhost,
         };
-        let mut capacity = false;
+        let required = ExecutionRequirement {
+            arch: self.target,
+            workload,
+            required_features: self.features,
+            charged: match self.disk {
+                GrantDisk::Exact(charged) => charged,
+                GrantDisk::Bounds { .. } => ResourceVector::default(),
+            },
+            authorized_pool: &worker.pool,
+            policy: self.policy,
+        };
+        let route_error = |error| match error {
+            ExecutionRejection::ProjectBoot => RouteError::UnfrozenBootstrap,
+            ExecutionRejection::Badhost => RouteError::Badhost,
+            ExecutionRejection::DiskClass => RouteError::Policy(WaitReason::Capacity),
+            _ => RouteError::Policy(WaitReason::Capabilities),
+        };
+        let GrantDisk::Bounds { min, max } = self.disk else {
+            return session
+                .select(&required)
+                .map(|offer| (offer, required.charged.disk_bytes))
+                .map_err(route_error);
+        };
+        session.check_session(&required).map_err(route_error)?;
+        let mut matched = false;
         let mut best: Option<(&ExecutionOffer, u64)> = None;
-        for offer in worker.execution.offers().iter().filter(|offer| {
-            &offer.arch == self.target
-                && self
-                    .expected
-                    .is_none_or(|expected| expected.offer.profile_digest == offer.profile_digest)
-                && match (&offer.workload, workload) {
-                    (
-                        OfferedWorkload::Package { format },
-                        FrozenWorkload::Package {
-                            format: required, ..
-                        },
-                    ) => *format == required,
-                    (
-                        OfferedWorkload::Yocto {
-                            executor,
-                            task_schemas,
-                        },
-                        FrozenWorkload::Yocto {
-                            executor: required,
-                            task_schema,
-                        },
-                    ) => executor == required && task_schemas.contains(&task_schema),
-                    _ => false,
-                }
-                && self
-                    .features
-                    .iter()
-                    .all(|feature| offer.features.contains(feature))
-        }) {
-            // Probe the same offer's compatible disk classes. For dispatch and
-            // resume the charge is exact; the diagnostic may only know bounds.
-            if let Some(charged) = offer
+        for offer in worker
+            .execution
+            .offers()
+            .iter()
+            .filter(|offer| offer.matches(&required))
+        {
+            matched = true;
+            if let Some(bytes) = offer
                 .disk_classes
                 .iter()
-                .filter_map(|&class| self.disk.charge(class))
-                .min_by_key(|charge| charge.disk_bytes)
+                .filter_map(|&class| price_disk(class, min, max))
+                .min()
+                && best.is_none_or(|(_, charge)| bytes < charge)
             {
-                let required = ExecutionRequirement {
-                    arch: self.target,
-                    workload,
-                    profile_digest: &offer.profile_digest,
-                    required_features: self.features,
-                    charged,
-                    authorized_pool: &worker.pool,
-                    policy: self.policy,
-                };
-                match session.select(&required) {
-                    Ok(selected) => {
-                        if best.is_none_or(|(_, bytes)| charged.disk_bytes < bytes)
-                            && self.expected.is_none_or(|expected| {
-                                selection(worker, selected, self.policy, self.features).digest()
-                                    == expected.digest()
-                            })
-                        {
-                            best = Some((selected, charged.disk_bytes));
-                        }
-                    }
-                    Err(ExecutionRejection::ProjectBoot) => {
-                        return Err(RouteError::UnfrozenBootstrap);
-                    }
-                    Err(ExecutionRejection::Badhost) => return Err(RouteError::Badhost),
-                    Err(ExecutionRejection::DiskClass) => capacity = true,
-                    Err(_) => {}
+                best = Some((offer, bytes));
+                if bytes == min {
+                    break;
                 }
-            } else {
-                capacity = true;
             }
         }
-        best.ok_or(RouteError::Policy(if capacity {
+        best.ok_or(RouteError::Policy(if matched {
             WaitReason::Capacity
         } else {
             WaitReason::Capabilities
@@ -554,7 +505,7 @@ pub(crate) fn wait_reason(
         JobLane::Package.admit(&job.arch, &job.policy, worker)?;
         let disk = diagnostic_disk(g, worker, &job.policy, job.resource_floor, JobLane::Package)?;
         route
-            .check(&job.arch, &job.policy, worker, disk, pesign, false, None)
+            .check(&job.arch, &job.policy, worker, disk, pesign, false)
             .map(|_| ())
     })
 }
@@ -578,7 +529,6 @@ pub(crate) fn yocto_wait_reason(
             disk,
             badhost: false,
             features: &[],
-            expected: None,
         };
         query.yocto_spec(spec)?;
         if job.domain_full {

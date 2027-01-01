@@ -1,8 +1,7 @@
-//! Revision 4 execution declarations and canonical lease selection digests.
+//! Revision 4 execution declarations and lease selections.
 
 use std::fmt;
 
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use ubs_model::types::{
     DiskClass, ExecutionCapabilities, ExecutionClass, ExecutionFeature, ExecutionOffer,
@@ -13,9 +12,6 @@ use ubs_model::yocto::YoctoRelease;
 
 use crate::worker::v1 as wire;
 use crate::{WORKER_PROTOCOL_REVISION, YOCTO_CAPABILITY};
-
-/// Wire length of an opaque Kubernetes Package attempt recovery proof.
-pub const RECOVERY_PROOF_BYTES: usize = 32;
 
 /// Why a revision 4 execution declaration or selection is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -96,48 +92,6 @@ impl Selection {
             pool: self.pool.clone(),
         }
     }
-
-    /// SHA-256 of the canonical selection preimage, independent of protobuf.
-    #[must_use]
-    pub fn digest(&self) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(b"ubs.worker.v1/selection/rev4\0");
-        hash.update((encode_provider(self.provider) as i32).to_be_bytes());
-        hash.update((encode_class(self.execution_class) as i32).to_be_bytes());
-        hash_offer(&mut hash, &self.offer);
-        hash_features(&mut hash, &self.required_features);
-        hash.update((encode_isolation(self.isolation) as i32).to_be_bytes());
-        hash_string(&mut hash, &self.pool);
-        hash.finalize().into()
-    }
-
-    /// Check an optional proof without granting the caller recovery authority.
-    ///
-    /// # Errors
-    ///
-    /// Rejects a nonempty proof of the wrong length or attached to a selection
-    /// other than Kubernetes Package.
-    pub fn validate_recovery_proof(&self, proof: &[u8]) -> Result<(), ExecutionWireError> {
-        if proof.is_empty()
-            || (proof.len() == RECOVERY_PROOF_BYTES
-                && self.provider == ExecutionProvider::Kubernetes
-                && matches!(self.offer.workload, OfferedWorkload::Package { .. }))
-        {
-            return Ok(());
-        }
-        Err(ExecutionWireError::InvalidField("recovery_proof"))
-    }
-}
-
-/// SHA-256 fingerprint of the complete canonical offer for deployment approval.
-///
-/// A fingerprint does not bind the offer to a provider, class, worker or pool.
-#[must_use]
-pub fn offer_digest(offer: &ExecutionOffer) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"ubs.worker.v1/offer/rev4\0");
-    hash_offer(&mut hash, offer);
-    hash.finalize().into()
 }
 
 /// Decode the single provider, isolation class and offers for a revision 4 session.
@@ -262,7 +216,6 @@ pub fn encode_offer(offer: &ExecutionOffer) -> wire::ExecutionOffer {
         arch: offer.arch.as_str().into(),
         workload: workload.into(),
         format: format.into(),
-        profile_digest: offer.profile_digest.as_str().into(),
         features: encode_features(&offer.features),
         disk_classes: offer
             .disk_classes
@@ -333,10 +286,6 @@ fn decode_offer(value: &wire::ExecutionOffer) -> Result<ExecutionOffer, Executio
             .parse()
             .map_err(|_| E::InvalidField("offer.arch"))?,
         workload,
-        profile_digest: value
-            .profile_digest
-            .parse()
-            .map_err(|_| E::InvalidField("profile_digest"))?,
         features: decode_features(&value.features)?,
         disk_classes: value
             .disk_classes
@@ -481,92 +430,5 @@ fn decode_disk(value: &wire::ExecutionDiskClass) -> Result<DiskClass, ExecutionW
         }),
         (bytes, None) if bytes != 0 => Ok(DiskClass::Fixed { bytes }),
         _ => Err(ExecutionWireError::InvalidField("disk_classes")),
-    }
-}
-
-fn hash_offer(hash: &mut Sha256, offer: &ExecutionOffer) {
-    hash_string(hash, offer.arch.as_str());
-    match &offer.workload {
-        OfferedWorkload::Package { format } => {
-            hash.update((wire::ExecutionWorkload::Package as i32).to_be_bytes());
-            hash.update((encode_format(*format) as i32).to_be_bytes());
-        }
-        OfferedWorkload::Yocto {
-            executor,
-            task_schemas,
-        } => {
-            hash.update((wire::ExecutionWorkload::Yocto as i32).to_be_bytes());
-            hash.update((encode_release(executor.release) as i32).to_be_bytes());
-            hash_string(hash, executor.manifest_digest.as_str());
-            hash_set(hash, task_schemas, u32::from, |hash, schema| {
-                hash.update(schema.to_be_bytes());
-            });
-        }
-    }
-    hash_string(hash, offer.profile_digest.as_str());
-    hash_features(hash, &offer.features);
-    hash_set(
-        hash,
-        &offer.disk_classes,
-        disk_key,
-        |hash, (kind, a, b, c)| {
-            hash.update([kind]);
-            hash.update(a.to_be_bytes());
-            if kind == 2 {
-                hash.update(b.to_be_bytes());
-                hash.update(c.to_be_bytes());
-            }
-        },
-    );
-}
-
-const fn disk_key(value: DiskClass) -> (u8, u64, u64, u64) {
-    match value {
-        DiskClass::Fixed { bytes } => (1, bytes, 0, 0),
-        DiskClass::Dynamic {
-            min_bytes,
-            max_bytes,
-            step_bytes,
-        } => (2, min_bytes, max_bytes, step_bytes),
-    }
-}
-
-fn hash_features(hash: &mut Sha256, values: &[ExecutionFeature]) {
-    hash_set(
-        hash,
-        values,
-        |feature| encode_feature(feature) as i32,
-        |hash, feature| {
-            hash.update(feature.to_be_bytes());
-        },
-    );
-}
-
-fn hash_string(hash: &mut Sha256, value: &str) {
-    hash.update((value.len() as u64).to_be_bytes());
-    hash.update(value.as_bytes());
-}
-
-fn hash_set<T: Copy, K: Ord>(
-    hash: &mut Sha256,
-    values: &[T],
-    key: impl Fn(T) -> K,
-    encode: impl Fn(&mut Sha256, K),
-) {
-    match values {
-        [] => hash.update(0u64.to_be_bytes()),
-        [only] => {
-            hash.update(1u64.to_be_bytes());
-            encode(hash, key(*only));
-        }
-        _ => {
-            let mut keys: Vec<_> = values.iter().copied().map(key).collect();
-            keys.sort_unstable();
-            keys.dedup();
-            hash.update((keys.len() as u64).to_be_bytes());
-            for value in keys {
-                encode(hash, value);
-            }
-        }
     }
 }

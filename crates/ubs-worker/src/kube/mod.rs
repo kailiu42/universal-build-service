@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, StatusCode};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::{self, Instant};
 use ubs_kube::{Client, Error};
@@ -36,7 +36,7 @@ const POLL: Duration = Duration::from_secs(1);
 pub(crate) use execution::{Completion, Report};
 pub(crate) use scratch::{CAPABILITY as NATIVE_CAPABILITY, NativePod, NativeVolume};
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Kubernetes {
     pub(crate) namespace: String,
@@ -71,10 +71,6 @@ fn dns_label(value: &str) -> bool {
 }
 
 impl Kubernetes {
-    pub(crate) fn probe_identity(&self) -> &str {
-        &self.native.profile_digest
-    }
-
     pub(crate) fn is_kata(&self) -> bool {
         self.native.runtime == ubs_scratch::admission::KATA_RUNTIME
     }
@@ -221,17 +217,10 @@ impl Controller {
         self.scratch.pressure().await
     }
 
-    /// Refuse to recover existing reservations under a different worker or profile.
-    pub(crate) fn bind_identity(&self, worker: &str, pool: &str, profile: [u8; 32]) -> Result<()> {
+    /// Refuse to recover existing reservations under a different controller environment.
+    pub(crate) fn bind_identity(&self, worker: &str, pool: &str) -> Result<()> {
         const IDENTITY: &str = "controller-identity.json";
-        let expected = serde_json::to_vec(&(
-            worker,
-            pool,
-            self.cfg.namespace.as_str(),
-            self.cfg.owner.as_str(),
-            self.cfg.probe_identity(),
-            hex::encode(profile),
-        ))?;
+        let expected = serde_json::to_vec(&(worker, pool, &self.cfg))?;
         if state::read_optional(&self.root, IDENTITY)?.as_deref() == Some(expected.as_slice()) {
             return Ok(());
         }
@@ -242,7 +231,7 @@ impl Controller {
                     .file_name()
                     .to_str()
                     .is_some_and(|name| name.parse::<u32>().is_ok()),
-                "Kubernetes state belongs to another worker/profile or predates identity binding; reconcile it before startup"
+                "Kubernetes state belongs to a different controller environment; reconcile it before startup"
             );
         }
         state::atomic(&self.root, IDENTITY, &expected)
@@ -441,7 +430,16 @@ impl Controller {
                 );
             }
             ensure!(
-                active.insert(current, attempt).is_none(),
+                active
+                    .insert(
+                        current,
+                        (
+                            attempt,
+                            progress.started || progress.transfer_started,
+                            state::terminal(&entry.path())?,
+                        ),
+                    )
+                    .is_none(),
                 "duplicate durable Kubernetes execution"
             );
             slots.push((index, assign, progress.started));
@@ -458,16 +456,102 @@ impl Controller {
         {
             let name = name(&job)?;
             self.own(&job, name)?;
-            let attempt = active.get(name).and_then(Option::as_ref).context(
-                "owned Job has no durable reservation intent; reconcile on its original node",
-            )?;
+            let (attempt, pod_required, terminal) = active
+                .remove(name)
+                .context("owned Job has no durable assignment; reconcile on its original node")?;
             ensure!(
-                attempt.owns_job(&job)?,
-                "owned Job does not match its scratch reservation"
+                self.matches_workload(name, attempt.as_ref(), pod_required, terminal, Some(&job))
+                    .await?,
+                "owned Job or Pod does not match its recorded identity"
+            );
+        }
+        for (name, (attempt, pod_required, terminal)) in active {
+            ensure!(
+                self.matches_workload(&name, attempt.as_ref(), pod_required, terminal, None)
+                    .await?,
+                "recorded Kubernetes Job is missing"
             );
         }
         slots.sort_unstable_by_key(|(slot, _, _)| *slot);
         Ok(slots)
+    }
+
+    pub(crate) async fn can_resume(
+        &self,
+        slot: u32,
+        job_id: u64,
+        attempt_number: u32,
+        lease_id: u64,
+    ) -> Result<bool> {
+        let root = self.slot_root(slot);
+        let assignment = match state::load_assignment(&root) {
+            Ok(assignment) => assignment,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if (assignment.job_id, assignment.attempt, assignment.lease_id)
+            != (job_id, attempt_number, lease_id)
+        {
+            return Ok(false);
+        }
+        let name = job_name(job_id, attempt_number);
+        let attempt = scratch::Attempt::load(&root)?;
+        if attempt
+            .as_ref()
+            .is_some_and(|attempt| !self.cfg.native.matches(&self.cfg, attempt, &name))
+        {
+            return Ok(false);
+        }
+        let progress = state::Progress::load(&root)?;
+        let terminal = state::terminal(&root)?;
+        let job = self.get("jobs", &name).await?;
+        self.matches_workload(
+            &name,
+            attempt.as_ref(),
+            progress.started || progress.transfer_started,
+            terminal,
+            job.as_ref(),
+        )
+        .await
+    }
+
+    async fn matches_workload(
+        &self,
+        name: &str,
+        attempt: Option<&scratch::Attempt>,
+        pod_required: bool,
+        terminal: bool,
+        job: Option<&Value>,
+    ) -> Result<bool> {
+        let Some(job) = job else {
+            // Retired terminal handles can still have an unreported result.
+            return Ok(terminal
+                || (!pod_required
+                    && attempt.is_none_or(|attempt| {
+                        attempt.job_uid.is_none()
+                            && attempt.pod_uid.is_none()
+                            && attempt.release.is_none()
+                    })));
+        };
+        let Some(attempt) = attempt else {
+            return Ok(false);
+        };
+        let job_uid = uid(job)?;
+        if attempt.job_uid.as_deref() != Some(job_uid) || !attempt.owns_job(job)? {
+            return Ok(false);
+        }
+        match self.pod(name, job_uid).await? {
+            Some(pod) => {
+                Ok(attempt.pod_uid.as_deref() == Some(uid(&pod)?) && attempt.matches_pod(&pod)?)
+            }
+            None => Ok(!pod_required && attempt.pod_uid.is_none() && attempt.release.is_none()),
+        }
     }
 
     fn collection(&self, kind: &str) -> String {
@@ -587,14 +671,23 @@ impl Controller {
                 "invalid scratch slot state"
             );
             let path = entry.path();
-            if let Some(attempt) = scratch::Attempt::load(&path)?
-                && (state::terminal(&path)? || attempt.request.expiry.0 <= state::now())
-            {
-                let assignment = state::load_assignment(&path)?;
-                self.retire_scratch(&path, &job_name(assignment.job_id, assignment.attempt))
-                    .await?;
+            if let Some(attempt) = scratch::Attempt::load(&path)? {
+                let terminal = state::terminal(&path)?;
+                let expired = attempt.request.expiry.0 <= state::now();
+                if terminal || expired {
+                    let assignment = state::load_assignment(&path)?;
+                    if expired && !terminal {
+                        // The broker cannot resume an expired reservation. Record that
+                        // before erasing its Job and Pod identities.
+                        state::atomic(&path, state::DISCARD, b"")?;
+                    }
+                    self.retire_scratch(&path, &job_name(assignment.job_id, assignment.attempt))
+                        .await?;
+                }
             }
-            if path.join(state::QUARANTINE).try_exists()? {
+            if path.join(state::QUARANTINE).try_exists()?
+                || path.join(state::DISCARD).try_exists()?
+            {
                 // Clearing this marker is only safe after the broker has
                 // acknowledged retirement. Never offer the attempt for resume.
                 self.forget(slot)?;

@@ -8,7 +8,6 @@ use ubs_model::yocto::YoctoRelease;
 use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::execution::{
     ExecutionWireError, RESERVED_WORKLOAD_LABELS, Selection, decode_capabilities, encode_offer,
-    offer_digest,
 };
 use ubs_proto::worker::v1 as wire;
 
@@ -21,7 +20,6 @@ fn package() -> Selection {
             workload: OfferedWorkload::Package {
                 format: PackageFormat::Rpm,
             },
-            profile_digest: "ab".repeat(32).parse().expect("profile digest"),
             features: vec![ExecutionFeature::PesignFollowup],
             disk_classes: vec![
                 DiskClass::Dynamic {
@@ -104,6 +102,15 @@ fn capabilities_preserve_full_offers_and_reject_invalid_session_declarations() {
     assert_eq!(
         decode_capabilities(&candidate),
         Err(Capabilities(DuplicateOffer))
+    );
+    let mut different_disk = package().offer;
+    different_disk.disk_classes = vec![DiskClass::Fixed { bytes: 45 }];
+    candidate.offers[1] = encode_offer(&different_disk);
+    assert_eq!(
+        decode_capabilities(&candidate)
+            .expect("distinct offers")
+            .offers(),
+        &[package().offer, different_disk],
     );
     candidate.offers.pop();
     candidate.offers[0].arch = "aarch64".into();
@@ -200,52 +207,12 @@ fn selection_requires_a_valid_workload_and_self_consistent_policy() {
 }
 
 #[test]
-fn canonical_selection_and_offer_digests_bind_fixed_wire_independent_vectors() {
-    // These fingerprints pin the documented canonical preimages, not a prost encoding.
-    let pkg = package();
-    assert_eq!(
-        &pkg.digest(),
-        b"\x05\x1e\x08\x1a\x0b\xc0\xd3\x6e\xd9\x8c\xde\x73\xe8\x4b\x70\xcf\
-          \x0a\xae\x24\x72\x75\xdd\x94\xf7\x7a\x6c\xd2\xc5\x9c\x49\xe9\x54",
-    );
-    assert_eq!(
-        &offer_digest(&pkg.offer),
-        b"\x94\x6b\xae\x55\x70\xa2\x9d\x57\xde\x48\x36\xff\x37\x8b\xf5\x00\
-          \x5d\x5e\xc0\x71\xb1\xd9\x95\xb2\xf6\xfd\xc1\x39\x18\xd2\xd2\x7d",
-    );
-
-    let yocto = yocto();
-    assert_eq!(
-        &yocto.digest(),
-        b"\x0a\x37\x2a\x50\x6b\xab\x6e\x90\xd3\x89\x1b\xcc\x30\x1d\x56\x70\
-          \x54\x0a\xd7\x15\x0d\xae\xdf\xcb\xfa\x29\x77\x65\x81\x6b\x6c\xa6",
-    );
-    assert_eq!(
-        &offer_digest(&yocto.offer),
-        b"\x5e\x7d\x56\xa3\x51\xbc\x0e\x5c\x51\xcb\x46\x32\x80\xd3\x41\x37\
-          \xb3\x9e\xf0\x6f\x0e\x7e\x00\x0d\xd7\xd6\xd8\x93\xe7\x96\x11\x71",
-    );
-
-    let mut reordered = yocto.clone();
-    reordered.offer.disk_classes.reverse();
-    let OfferedWorkload::Yocto { task_schemas, .. } = &mut reordered.offer.workload else {
-        unreachable!("Yocto fixture")
-    };
-    task_schemas.reverse();
-    assert_eq!(reordered.digest(), yocto.digest());
-    if let OfferedWorkload::Yocto { task_schemas, .. } = &mut reordered.offer.workload {
-        task_schemas.push(YoctoTaskSchema::V1);
-    }
-    assert_eq!(reordered.digest(), yocto.digest());
-    assert!(Selection::from_wire(&reordered.to_wire()).is_err());
-
-    let mut changed = pkg.clone();
-    changed.required_features.clear();
-    assert_ne!(changed.digest(), pkg.digest());
-    changed.required_features = pkg.required_features.clone();
-    changed.pool.push('2');
-    assert_ne!(changed.digest(), pkg.digest());
-
-    changed.offer.disk_classes[1] = DiskClass::Fixed { bytes: 31 };
-    assert_ne!(offer_digest(&changed.offer), offer_digest(&pkg.offer));
+fn execution_offer_keeps_surviving_wire_tags_and_ignores_retired_tag_four() {
+    let encoded = b"\x0a\x06x86_64\x10\x01\x18\x01\x2a\x01\x01\
+                    \x32\x08\x12\x06\x08\x0a\x10\x14\x18\x05\x32\x02\x08\x1e";
+    let with_retired_tag = [&encoded[..], &b"\x22\x01x"[..]].concat();
+    let decoded =
+        wire::ExecutionOffer::decode(with_retired_tag.as_slice()).expect("ignore retired tag 4");
+    assert_eq!(decoded, encode_offer(&package().offer));
+    assert_eq!(decoded.encode_to_vec().as_slice(), encoded);
 }

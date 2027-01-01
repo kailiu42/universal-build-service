@@ -37,9 +37,10 @@ use ubs_proto::{
     capability::{CAPABILITY_METADATA_KEY, CapabilityToken},
     worker::v1::{
         BeginUploadRequest, BeginUploadResponse, CancelMode, CommitResultRequest,
-        CommitResultResponse, JobOutcome, ResolveInputsRequest, ResolveInputsResponse,
-        ResourceGrant, ResultFile, SessionRequest, SessionResponse, SourceInput, StreamLogRequest,
-        StreamLogResponse,
+        CommitResultResponse, ExecutionClass, ExecutionDiskClass, ExecutionOffer,
+        ExecutionProvider, ExecutionSelection, ExecutionWorkload, IsolationPolicy, JobOutcome,
+        PackageFormat, ResolveInputsRequest, ResolveInputsResponse, ResourceGrant, ResultFile,
+        SessionRequest, SessionResponse, SourceInput, StreamLogRequest, StreamLogResponse,
         worker_gateway_server::{WorkerGateway, WorkerGatewayServer},
     },
 };
@@ -148,30 +149,53 @@ async fn restart_preserves_matching_reservation_and_refuses_unrecorded_owned_job
     let config = api.config(root.path())?;
     let cfg = config.kubernetes().context("Kubernetes settings")?;
     let initial = api.controller(cfg, root.path()).await?;
-    initial.bind_identity("worker", "pool", [7; 32])?;
+    initial.bind_identity("worker", "pool")?;
     const ORPHAN: &str = "ubsb-29-2-1";
     const FOREIGN: &str = "ubsb-2a-1-0";
-    let mut assignment = assignment();
+    let mut assignment = AssignJob {
+        selection: Some(ExecutionSelection {
+            provider: ExecutionProvider::Kubernetes.into(),
+            execution_class: ExecutionClass::Container.into(),
+            isolation: IsolationPolicy::Any.into(),
+            pool: "pool".into(),
+            offer: Some(ExecutionOffer {
+                arch: "x86_64".into(),
+                workload: ExecutionWorkload::Package.into(),
+                format: PackageFormat::Rpm.into(),
+                disk_classes: vec![ExecutionDiskClass {
+                    fixed_bytes: DISK,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..assignment()
+    };
     initial.initialize(SLOT, &assignment)?;
     let mut progress = state::Progress::default();
     progress.started = true;
     progress.deadline = state::now() + 300;
     progress.save(&initial.slot_root(SLOT))?;
     seed_job(&api, &initial, progress.deadline, true).await?;
+    api.state.lock().expect("fake API state").recovery_pod =
+        Some(("native-pod".into(), format!("{FIRST_JOB}-uid")));
     assignment.lease_id = 11;
     initial.persist_lease(SLOT, assignment.lease_id)?;
     api.put(ORPHAN, "controller", "orphan-uid");
     api.put(FOREIGN, "another-controller", "foreign-uid");
     drop(initial);
 
+    let mut changed = cfg.clone();
+    changed.image = format!("registry.example.invalid/worker@sha256:{}", "2".repeat(64));
+    let different_image = api.controller(&changed, root.path()).await?;
+    assert!(different_image.bind_identity("worker", "pool").is_err());
+    drop(different_image);
+
     let restarted = api.controller(cfg, root.path()).await?;
-    assert!(
-        restarted
-            .bind_identity("different", "pool", [7; 32])
-            .is_err()
-    );
-    assert!(restarted.bind_identity("worker", "pool", [8; 32]).is_err());
-    restarted.bind_identity("worker", "pool", [7; 32])?;
+    assert!(restarted.bind_identity("different", "pool").is_err());
+    assert!(restarted.bind_identity("worker", "different").is_err());
+    restarted.bind_identity("worker", "pool")?;
     assert!(restarted.recover().await.is_err());
     {
         let mut state = api.state.lock().expect("fake API state");
@@ -182,10 +206,67 @@ async fn restart_preserves_matching_reservation_and_refuses_unrecorded_owned_job
             "controller deleted an orphan without reservation evidence"
         );
     }
+    let slot_root = restarted.slot_root(SLOT);
+    let mut attempt =
+        scratch::Attempt::load(&slot_root)?.context("missing persisted scratch attempt")?;
+    let job_uid = attempt.job_uid.take().context("missing recorded Job UID")?;
+    attempt.save(&slot_root)?;
+    assert!(
+        restarted.recover().await.is_err(),
+        "adopted an unrecorded Job"
+    );
+    attempt.job_uid = Some(job_uid.clone());
+    let pod_uid = attempt.pod_uid.take().context("missing recorded Pod UID")?;
+    attempt.save(&slot_root)?;
+    assert!(
+        restarted.recover().await.is_err(),
+        "adopted an unrecorded Pod"
+    );
+    attempt.pod_uid = Some(pod_uid);
+    attempt.save(&slot_root)?;
+
+    {
+        let mut state = api.state.lock().expect("fake API state");
+        state.jobs.get_mut(FIRST_JOB).context("missing live Job")?["metadata"]["uid"] =
+            json!("replacement-job");
+    }
+    assert!(
+        restarted.recover().await.is_err(),
+        "adopted a replacement Job"
+    );
+    {
+        let mut state = api.state.lock().expect("fake API state");
+        state.jobs.get_mut(FIRST_JOB).context("missing live Job")?["metadata"]["uid"] =
+            json!(job_uid);
+        state.recovery_pod = Some(("replacement-pod".into(), job_uid.clone()));
+    }
+    assert!(
+        restarted.recover().await.is_err(),
+        "adopted a replacement Pod"
+    );
+    assert!(
+        !restarted
+            .can_resume(SLOT, JOB_ID, ATTEMPT, assignment.lease_id)
+            .await?,
+        "reconnect accepted a replacement Pod"
+    );
+    api.state.lock().expect("fake API state").recovery_pod =
+        Some(("native-pod".into(), "foreign-job".into()));
+    assert!(
+        restarted.recover().await.is_err(),
+        "adopted a Pod owned by another Job"
+    );
+    api.state.lock().expect("fake API state").recovery_pod = Some(("native-pod".into(), job_uid));
+    assert!(
+        restarted
+            .can_resume(SLOT, JOB_ID, ATTEMPT, assignment.lease_id)
+            .await?
+    );
+    assert!(!restarted.can_resume(SLOT, JOB_ID, ATTEMPT, 10).await?);
     assert_eq!(
         restarted.recover().await?,
         vec![(SLOT, assignment.clone(), true)],
-        "restart did not restore the active slot, lease, and started state"
+        "restart did not restore the active slot, selection, lease, and started state"
     );
 
     let runtime = runtime(config, restarted).await?;
@@ -243,7 +324,6 @@ fn assignment() -> AssignJob {
         job_id: JOB_ID,
         attempt: ATTEMPT,
         lease_id: 10,
-        recovery_proof: vec![7; ubs_proto::execution::RECOVERY_PROOF_BYTES],
         grant: Some(ResourceGrant {
             charged: Some(ResourceVector {
                 cpu_millis: 500,
@@ -279,6 +359,7 @@ async fn seed_job(api: &Api, controller: &Controller, deadline: u64, released: b
         evidence_revision: Id::new_random(),
     };
     attempt.job_uid = Some(release.job_uid.clone());
+    attempt.pod_uid = released.then(|| release.pod_uid.clone());
     attempt.release = released.then(|| release.clone());
     attempt.save(&controller.slot_root(SLOT))?;
     api.state.lock().expect("fake API state").scratch = Some(ScratchState {
@@ -869,6 +950,7 @@ struct Cluster {
     scenario: Option<Scenario>,
     now: u64,
     scratch: Option<ScratchState>,
+    recovery_pod: Option<(String, String)>,
 }
 
 struct ScratchState {
@@ -1446,6 +1528,13 @@ impl Cluster {
             return StatusCode::NOT_FOUND.into_response();
         };
         let uid = &object["metadata"]["uid"];
+        if let Some((pod_uid, job_uid)) = &self.recovery_pod {
+            return Json(json!({"kind": "PodList", "items": [{
+                "metadata": {"name": job, "uid": pod_uid,
+                    "ownerReferences": [{"kind": "Job", "uid": job_uid}]}
+            }]}))
+            .into_response();
+        }
         let Some(scratch) = &mut self.scratch else {
             return StatusCode::BAD_REQUEST.into_response();
         };
@@ -1464,12 +1553,11 @@ impl Cluster {
                 json!({"phase": if scratch.released { "Succeeded" } else { "Pending" }}),
             );
         }
-        let companions_ready = [CONFIGMAPS, SECRETS].into_iter().all(|collection| {
-            self.companions
-                .get(&format!("{collection}/{job}"))
-                .is_some_and(|companion| companion["metadata"]["ownerReferences"][0]["uid"] == *uid)
-        });
-        if !companions_ready {
+        if !self
+            .companions
+            .get(&format!("{CONFIGMAPS}/{job}"))
+            .is_some_and(|companion| companion["metadata"]["ownerReferences"][0]["uid"] == *uid)
+        {
             return StatusCode::BAD_REQUEST.into_response();
         }
         let Some(scenario) = self.scenario else {

@@ -1,9 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{self as timer, Instant};
@@ -12,16 +10,14 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Status, Streaming};
 use ubs_db::build::BuildError;
 use ubs_db::build::jobs::{
-    BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, JobAttempt, JobLease,
-    PgBuildJobs, RetryContext, YoctoAssignmentView, YoctoClaim,
+    BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, DispatchInputs, JobAttempt,
+    JobLease, PgBuildJobs, RetryContext, YoctoAssignmentView, YoctoClaim,
 };
 use ubs_db::build::workers::{PgWorkers, Worker, WorkerRepository, next_component_registration};
-use ubs_db::build::{describe_target, policies, reservations};
+use ubs_db::build::{Target, describe_target, policies, reservations};
 use ubs_db::lease::Claim;
 use ubs_db::wakeup::{Topic, WakeupBus};
-use ubs_model::types::{
-    ExecutionProvider, JobId, OfferedWorkload, ResourceGrant, ResourceVector, SizingMode,
-};
+use ubs_model::types::{ExecutionProvider, JobId, ResourceGrant, ResourceVector, SizingMode};
 use ubs_model::xml::BuildInfo;
 use ubs_proto::execution::Selection;
 use ubs_proto::worker::v1::session_request::Message as Request;
@@ -37,7 +33,7 @@ use uuid::Uuid;
 
 use crate::auth::Identity;
 use crate::dispatch::{Admission, ClaimResult, Offer, Scan, SessionClaims};
-use crate::lease::resume::{Action, Original, Owner};
+use crate::lease::resume::Action;
 use crate::lease::{self, Event, Phase};
 use crate::liveness::{Readiness, record_execution_offers, record_readiness};
 use crate::matching::SessionProfile;
@@ -296,13 +292,6 @@ impl Connection {
         )
         .await?;
 
-        let resume_owner = hello.incarnation.as_ref().map(|incarnation| {
-            Arc::new(Owner {
-                worker_id: profile.worker_id.clone(),
-                subject: self.identity.subject.clone(),
-                incarnation: incarnation.clone(),
-            })
-        });
         let claims = SessionClaims::new(
             gateway,
             profile.clone(),
@@ -321,7 +310,6 @@ impl Connection {
             claims,
             claim_until: self.claim_until,
             auth_until: self.identity.expires_at,
-            resume_owner,
             execution_offers,
             assignments: HashMap::new(),
             credits: 0,
@@ -350,7 +338,6 @@ struct Actor<'session> {
     claims: SessionClaims,
     claim_until: Instant,
     auth_until: OffsetDateTime,
-    resume_owner: Option<Arc<Owner>>,
     execution_offers: Option<Vec<u8>>,
     assignments: HashMap<JobId, Assignment>,
     credits: u32,
@@ -361,6 +348,18 @@ struct Actor<'session> {
     drained: bool,
     registration_checked: OffsetDateTime,
     build_heartbeat: Option<watch::Sender<()>>,
+}
+
+enum ResumeInput<P> {
+    Package(P),
+    Yocto(Target),
+}
+
+struct PreparedPackageResume {
+    route: matching::PackageRoute,
+    buildinfo: BuildInfo,
+    requires_pesign: bool,
+    followup: bool,
 }
 
 struct Assignment {
@@ -583,7 +582,6 @@ impl Actor<'_> {
                 }
                 () = timer::sleep_until(rescan_at.unwrap_or(self.claim_until)), if rescan_at.is_some() => {}
                 _ = registration.tick() => {
-                    self.gateway.0.resume_bindings.expire(self.gateway.0.clock.now());
                     refresh = true;
                 }
                 () = &mut poll, if self.credits > 0 && self.can_claim() => {
@@ -818,22 +816,7 @@ impl Actor<'_> {
                 }
                 Action::Candidate(job) => job,
             };
-            let Some((previous, original)) =
-                lease::from_wire(resume.job_id, resume.attempt, resume.lease_id).and_then(
-                    |previous| {
-                        self.gateway
-                            .0
-                            .resume_bindings
-                            .get(
-                                previous,
-                                self.resume_owner.as_deref()?,
-                                &resume.selection_digest,
-                                &resume.recovery_proof,
-                                self.gateway.0.clock.now(),
-                            )
-                            .map(|original| (previous, original))
-                    },
-                )
+            let Some(previous) = lease::from_wire(resume.job_id, resume.attempt, resume.lease_id)
             else {
                 send_cancel(
                     self.outbox,
@@ -844,27 +827,8 @@ impl Actor<'_> {
                 .await?;
                 continue;
             };
-            let handover = match &original.selection.offer.workload {
-                OfferedWorkload::Package { .. } => self.hand_over(previous, &original).await?,
-                OfferedWorkload::Yocto { .. } => self.hand_over_yocto(previous, &original).await?,
-            };
-            match handover {
+            match self.hand_over(previous).await? {
                 Ok(assignment) => {
-                    if !self.gateway.0.resume_bindings.update(
-                        previous,
-                        assignment.lease,
-                        assignment.deadline,
-                        self.gateway.0.clock.now(),
-                    ) {
-                        send_cancel(
-                            self.outbox,
-                            resume.job_id,
-                            resume.attempt,
-                            CancelMode::Discard,
-                        )
-                        .await?;
-                        continue;
-                    }
                     self.send_renewed(&assignment).await?;
                     self.assignments.insert(previous.job.id, assignment);
                 }
@@ -877,9 +841,8 @@ impl Actor<'_> {
     async fn hand_over(
         &self,
         previous: JobLease,
-        original: &Original,
     ) -> Result<Result<Assignment, CancelMode>, Status> {
-        let mut inputs = {
+        let (input, context) = {
             let mut conn = self
                 .gateway
                 .0
@@ -888,65 +851,64 @@ impl Actor<'_> {
                 .acquire()
                 .await
                 .map_err(unavailable)?;
-            let Some(inputs) = PgBuildJobs
-                .dispatch_inputs(&mut conn, previous.job.id)
+            let Some(context) = PgBuildJobs
+                .retry_context(&mut conn, previous.job)
                 .await
                 .map_err(unavailable)?
-                .filter(|input| {
-                    input.job == previous.job && input.lease_id == Some(previous.lease_id)
-                })
+                .filter(|context| self.matches_grant(context))
             else {
                 return Ok(Err(CancelMode::Discard));
             };
-            if let Some(mode) = PgBuildJobs
-                .locate(&mut conn, previous.job.id)
+            let input = if let Some(inputs) = PgBuildJobs
+                .dispatch_inputs(&mut conn, previous.job.id)
                 .await
                 .map_err(unavailable)?
-                .filter(|location| location.job == previous.job)
-                .and_then(|location| location.cancel_mode)
             {
-                return Ok(Err(mode));
-            }
-            inputs
+                if inputs.job != previous.job || inputs.lease_id != Some(previous.lease_id) {
+                    return Ok(Err(CancelMode::Discard));
+                }
+                if let Some(mode) = PgBuildJobs
+                    .locate(&mut conn, previous.job.id)
+                    .await
+                    .map_err(unavailable)?
+                    .filter(|location| location.job == previous.job)
+                    .and_then(|location| location.cancel_mode)
+                {
+                    return Ok(Err(mode));
+                }
+                ResumeInput::Package(inputs)
+            } else {
+                let Some(job) = PgBuildJobs
+                    .yocto_job(&mut conn, previous.job.id)
+                    .await
+                    .map_err(unavailable)?
+                    .filter(|job| {
+                        job.job == previous.job && job.lease_id == Some(previous.lease_id)
+                    })
+                else {
+                    return Ok(Err(CancelMode::Discard));
+                };
+                if let Some(mode) = job.cancel_mode {
+                    return Ok(Err(mode));
+                }
+                ResumeInput::Yocto(job.target)
+            };
+            (input, context)
         };
-        let project_boot = original.selection.provider == ExecutionProvider::Kvm;
-        // Verify the same pinned inputs while the old lease still owns them.
-        // Storage reads take their own transactions; don't hold a connection here.
-        let prepared = async {
-            let followup = pesign::prepare_offer(
-                self.gateway,
-                &self.profile,
-                &original.selection,
-                previous,
-                &mut inputs.buildinfo,
-            )
-            .await?;
-            if <[u8; 32]>::from(Sha256::digest(inputs.buildinfo.as_bytes()))
-                != original.inputs_digest
-            {
-                return Err(Status::failed_precondition("frozen package inputs changed"));
+        // Storage verification can take its own transactions while the old lease
+        // is still current. Compare the frozen input again under the job lock.
+        let input = match input {
+            ResumeInput::Package(snapshot) => {
+                match self
+                    .prepare_package_resume(previous, &snapshot, &context)
+                    .await
+                {
+                    Ok(package) => ResumeInput::Package((snapshot, package)),
+                    Err(error) if error.code() == Code::Unavailable => return Err(error),
+                    Err(_) => return Ok(Err(CancelMode::Discard)),
+                }
             }
-            let mut info = inputs::parse_job_buildinfo(&inputs.buildinfo)?;
-            let route = matching::PackageRoute::from_info(&info, &inputs.target.arch);
-            inputs::prepare_offer(
-                self.gateway,
-                previous,
-                &mut inputs.buildinfo,
-                &mut info,
-                project_boot,
-            )
-            .await?;
-            Ok::<_, Status>((followup, info, route))
-        }
-        .await;
-        let (followup, buildinfo, route) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) if error.code() == Code::Unavailable => return Err(error),
-            Err(_) => return Ok(Err(CancelMode::Discard)),
-        };
-        let Some(requires_pesign) = pesign::required_for_info(self.gateway, &buildinfo, followup)
-        else {
-            return Ok(Err(CancelMode::Discard));
+            ResumeInput::Yocto(target) => ResumeInput::Yocto(target),
         };
         let mut tx = self
             .gateway
@@ -956,7 +918,11 @@ impl Actor<'_> {
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(unavailable)?;
-        let Some(target) = describe_target(&mut tx, &inputs.target)
+        let frozen_target = match &input {
+            ResumeInput::Package((snapshot, _)) => &snapshot.target,
+            ResumeInput::Yocto(target) => target,
+        };
+        let Some(target) = describe_target(&mut tx, frozen_target)
             .await
             .map_err(unavailable)?
         else {
@@ -968,42 +934,6 @@ impl Actor<'_> {
             Ok(_) => {}
             Err(BuildError::InvalidInput) => return Ok(Err(CancelMode::Discard)),
             Err(error) => return Err(unavailable(error)),
-        }
-        let Some(location) = PgBuildJobs
-            .locate(&mut tx, previous.job.id)
-            .await
-            .map_err(unavailable)?
-            .filter(|location| location.job == previous.job)
-        else {
-            return Ok(Err(CancelMode::Discard));
-        };
-        if let Some(mode) = location.cancel_mode {
-            return Ok(Err(mode));
-        }
-        let Some(phase) = Phase::from_active_state(location.state) else {
-            return Ok(Err(CancelMode::Discard));
-        };
-        let Some(context) = PgBuildJobs
-            .retry_context(&mut tx, previous.job)
-            .await
-            .map_err(unavailable)?
-            .filter(|context| self.matches_original_grant(context, original))
-        else {
-            return Ok(Err(CancelMode::Discard));
-        };
-        if route
-            .admit(
-                &context.arch,
-                &context.policy,
-                &self.profile,
-                original.grant.charged,
-                requires_pesign,
-                context.badhosts.contains(&self.profile.worker_id),
-                Some(&original.selection),
-            )
-            .is_err()
-        {
-            return Ok(Err(CancelMode::Discard));
         }
         let handed = PgBuildJobs
             .hand_over(
@@ -1018,43 +948,39 @@ impl Actor<'_> {
             Err(BuildError::Fenced) => {
                 // A cancellation can race the unlocked reads above. Report it
                 // only if the presented generation still owns this attempt.
-                let current = PgBuildJobs
-                    .dispatch_inputs(&mut tx, previous.job.id)
-                    .await
-                    .map_err(unavailable)?;
-                let mode = if current.is_some_and(|input| {
-                    input.lease_id.is_some_and(|lease_id| {
-                        lease::matches(
-                            JobLease {
-                                job: input.job,
-                                lease_id,
-                            },
-                            previous,
-                        )
-                    })
-                }) {
-                    PgBuildJobs
-                        .locate(&mut tx, previous.job.id)
+                let mode = match &input {
+                    ResumeInput::Package(_) => {
+                        if PgBuildJobs
+                            .dispatch_inputs(&mut tx, previous.job.id)
+                            .await
+                            .map_err(unavailable)?
+                            .is_some_and(|current| {
+                                current.job == previous.job
+                                    && current.lease_id == Some(previous.lease_id)
+                            })
+                        {
+                            PgBuildJobs
+                                .locate(&mut tx, previous.job.id)
+                                .await
+                                .map_err(unavailable)?
+                                .filter(|loc| loc.job == previous.job)
+                                .and_then(|loc| loc.cancel_mode)
+                        } else {
+                            None
+                        }
+                    }
+                    ResumeInput::Yocto(_) => PgBuildJobs
+                        .yocto_job(&mut tx, previous.job.id)
                         .await
                         .map_err(unavailable)?
-                        .filter(|loc| loc.job == previous.job)
-                        .and_then(|loc| loc.cancel_mode)
-                        .unwrap_or(CancelMode::Discard)
-                } else {
-                    CancelMode::Discard
+                        .filter(|job| {
+                            job.job == previous.job && job.lease_id == Some(previous.lease_id)
+                        })
+                        .and_then(|job| job.cancel_mode),
                 };
-                return Ok(Err(mode));
+                return Ok(Err(mode.unwrap_or(CancelMode::Discard)));
             }
             Err(error) => return Err(unavailable(error)),
-        };
-        let Some(grants) = self.grants(
-            handed.lease,
-            handed.lease_expires_at,
-            &buildinfo,
-            &original.selection,
-            followup,
-        ) else {
-            return Ok(Err(CancelMode::Discard));
         };
         match PgWorkers
             .lock_session_generation(&mut tx, &self.profile.worker_id, self.generation, false)
@@ -1064,132 +990,95 @@ impl Actor<'_> {
             Err(BuildError::Fenced) => return Ok(Err(CancelMode::Discard)),
             Err(error) => return Err(unavailable(error)),
         }
-        tx.commit().await.map_err(unavailable)?;
-        Ok(Ok(Assignment {
-            lease: handed.lease,
-            deadline: handed.lease_expires_at,
-            grants,
-            phase,
-            sent_assign: false,
-            cancel: None,
-            last_seen: None,
-            progress: None,
-        }))
-    }
-
-    async fn hand_over_yocto(
-        &self,
-        previous: JobLease,
-        original: &Original,
-    ) -> Result<Result<Assignment, CancelMode>, Status> {
-        let mut tx = self
-            .gateway
-            .0
-            .db
-            .pool()
-            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await
-            .map_err(unavailable)?;
-        let current = |job: &ubs_db::build::jobs::YoctoBuildJob| {
-            job.job == previous.job && job.lease_id == Some(previous.lease_id)
-        };
-        let Some(job) = PgBuildJobs
-            .yocto_job(&mut tx, previous.job.id)
-            .await
-            .map_err(unavailable)?
-            .filter(current)
-        else {
-            return Ok(Err(CancelMode::Discard));
-        };
-        if let Some(mode) = job.cancel_mode {
-            return Ok(Err(mode));
-        }
-        let (Some(phase), Some(execution)) = (
-            Phase::from_active_state(job.state),
-            job.task_spec.execution.as_ref(),
-        ) else {
-            return Ok(Err(CancelMode::Discard));
-        };
-        let Some(target) = describe_target(&mut tx, &job.target)
-            .await
-            .map_err(unavailable)?
-        else {
-            return Ok(Err(CancelMode::Discard));
-        };
-        match policies::read_locked(&mut tx, target.project_id, None).await {
-            Ok(_) => {}
-            Err(BuildError::InvalidInput) => return Ok(Err(CancelMode::Discard)),
-            Err(error) => return Err(unavailable(error)),
-        }
-        let view = match PgBuildJobs.yocto_assignment(&mut tx, previous).await {
-            Ok(Some(view)) => view,
-            Ok(None) | Err(BuildError::InvalidInput) => return Ok(Err(CancelMode::Discard)),
-            Err(error) => return Err(unavailable(error)),
-        };
-        if !yocto_input_paths_fit(&view) || yocto_inputs_digest(&view)? != original.inputs_digest {
-            return Ok(Err(CancelMode::Discard));
-        }
-        let Ok(task) = yocto::assemble(view) else {
-            return Ok(Err(CancelMode::Discard));
-        };
-        let Some(context) = PgBuildJobs
+        let Some(current_context) = PgBuildJobs
             .retry_context(&mut tx, previous.job)
             .await
             .map_err(unavailable)?
-            .filter(|context| self.matches_original_grant(context, original))
+            .filter(|current| current.grant == context.grant && self.matches_grant(current))
         else {
             return Ok(Err(CancelMode::Discard));
         };
-        if matching::admit_yocto(
-            &task,
-            &context.arch,
-            &context.policy,
-            &self.profile,
-            original.grant.charged,
-            context.badhosts.contains(&self.profile.worker_id),
-            Some(&original.selection),
-        )
-        .is_err()
-        {
-            return Ok(Err(CancelMode::Discard));
-        }
-        let handed = match PgBuildJobs
-            .hand_over(
-                &mut tx,
-                previous,
-                self.session_id,
-                self.gateway.0.settings.lease_duration.as_std(),
-            )
-            .await
-        {
-            Ok(handed) => handed,
-            Err(BuildError::Fenced) => {
-                let mode = PgBuildJobs
+        let context = &current_context;
+        let (state, grants, progress) = match input {
+            ResumeInput::Package((snapshot, package)) => {
+                let Some(current) = PgBuildJobs
+                    .dispatch_inputs(&mut tx, previous.job.id)
+                    .await
+                    .map_err(unavailable)?
+                    .filter(|current| {
+                        current.target == snapshot.target
+                            && current.package_name == snapshot.package_name
+                            && current.repo_shard_id == snapshot.repo_shard_id
+                            && current.buildinfo == snapshot.buildinfo
+                    })
+                else {
+                    return Ok(Err(CancelMode::Discard));
+                };
+                let Ok(selection) =
+                    self.resume_package_selection(&package.route, context, package.requires_pesign)
+                else {
+                    return Ok(Err(CancelMode::Discard));
+                };
+                let Some(grants) = self.grants(
+                    handed.lease,
+                    handed.lease_expires_at,
+                    &package.buildinfo,
+                    &selection,
+                    package.followup,
+                ) else {
+                    return Ok(Err(CancelMode::Discard));
+                };
+                (current.state, grants, None)
+            }
+            ResumeInput::Yocto(target) => {
+                let Some(job) = PgBuildJobs
                     .yocto_job(&mut tx, previous.job.id)
                     .await
                     .map_err(unavailable)?
-                    .filter(current)
-                    .and_then(|job| job.cancel_mode)
-                    .unwrap_or(CancelMode::Discard);
-                return Ok(Err(mode));
+                    .filter(|job| job.target == target)
+                else {
+                    return Ok(Err(CancelMode::Discard));
+                };
+                let view = match PgBuildJobs.yocto_assignment(&mut tx, handed.lease).await {
+                    Ok(Some(view)) if yocto_input_paths_fit(&view) => view,
+                    Ok(_) | Err(BuildError::InvalidInput) => return Ok(Err(CancelMode::Discard)),
+                    Err(error) => return Err(unavailable(error)),
+                };
+                let Some(execution) = view.task_spec.execution.as_ref() else {
+                    return Ok(Err(CancelMode::Discard));
+                };
+                let grants = capability::Grants::yocto(
+                    self.gateway,
+                    &self.profile.worker_id,
+                    handed.lease,
+                    handed.lease_expires_at,
+                    execution,
+                )?;
+                let Ok(task) = yocto::assemble(view) else {
+                    return Ok(Err(CancelMode::Discard));
+                };
+                if matching::admit_yocto(
+                    &task,
+                    &context.arch,
+                    &context.policy,
+                    &self.profile,
+                    context.grant.actual.charged,
+                    context.badhosts.contains(&self.profile.worker_id),
+                )
+                .is_err()
+                {
+                    return Ok(Err(CancelMode::Discard));
+                }
+                (
+                    job.state,
+                    grants,
+                    Some(Box::new(YoctoProgress::new(task.units))),
+                )
             }
-            Err(error) => return Err(unavailable(error)),
         };
-        let grants = capability::Grants::yocto(
-            self.gateway,
-            &self.profile.worker_id,
-            handed.lease,
-            handed.lease_expires_at,
-            execution,
-        )?;
-        match PgWorkers
-            .lock_session_generation(&mut tx, &self.profile.worker_id, self.generation, false)
-            .await
-        {
-            Ok(()) => {}
-            Err(BuildError::Fenced) => return Ok(Err(CancelMode::Discard)),
-            Err(error) => return Err(unavailable(error)),
-        }
+        let Some(phase) = Phase::from_active_state(state) else {
+            return Ok(Err(CancelMode::Discard));
+        };
         tx.commit().await.map_err(unavailable)?;
         Ok(Ok(Assignment {
             lease: handed.lease,
@@ -1199,21 +1088,102 @@ impl Actor<'_> {
             sent_assign: false,
             cancel: None,
             last_seen: None,
-            progress: Some(Box::new(YoctoProgress::new(task.units))),
+            progress,
         }))
     }
 
-    fn matches_original_grant(&self, context: &RetryContext, original: &Original) -> bool {
+    async fn prepare_package_resume(
+        &self,
+        previous: JobLease,
+        snapshot: &DispatchInputs,
+        context: &RetryContext,
+    ) -> Result<PreparedPackageResume, Status> {
+        let mut buildinfo = snapshot.buildinfo.clone();
+        let mut info = inputs::parse_job_buildinfo(&buildinfo)?;
+        let route = matching::PackageRoute::from_info(&info, &snapshot.target.arch);
+        let followup = pesign::for_attempt(self.gateway, previous.job)
+            .await?
+            .is_some();
+        let invalid = || Status::failed_precondition("worker cannot resume the frozen package");
+        let requires_pesign =
+            pesign::required_for_info(self.gateway, &info, followup).ok_or_else(invalid)?;
+        let selection = self
+            .resume_package_selection(&route, context, requires_pesign)
+            .map_err(|_| invalid())?;
+        if pesign::prepare_offer(
+            self.gateway,
+            &self.profile,
+            &selection,
+            previous,
+            &mut buildinfo,
+        )
+        .await?
+            != followup
+        {
+            return Err(invalid());
+        }
+        if followup {
+            info = inputs::parse_job_buildinfo(&buildinfo)?;
+        }
+        inputs::prepare_offer(
+            self.gateway,
+            previous,
+            &mut buildinfo,
+            &mut info,
+            selection.provider == ExecutionProvider::Kvm,
+        )
+        .await?;
+        Ok(PreparedPackageResume {
+            route,
+            buildinfo: info,
+            requires_pesign,
+            followup,
+        })
+    }
+
+    fn resume_package_selection(
+        &self,
+        route: &matching::PackageRoute,
+        context: &RetryContext,
+        requires_pesign: bool,
+    ) -> Result<Selection, matching::RouteError> {
+        let grant = context.grant.actual;
+        if !crate::sizing::fixed_package_fits(
+            &self.profile,
+            &context.policy,
+            context.grant.mode,
+            grant.charged,
+        ) || self.profile.fixed_package_resources.is_some_and(|shape| {
+            grant.cpu_limit_millis != shape.cpu_limit_millis
+                || grant.charged.cpu_millis != shape.cpu_request_millis
+                || grant.charged.memory_bytes != shape.memory_bytes
+        }) {
+            return Err(matching::RouteError::Policy(
+                ubs_model::types::WaitReason::Capacity,
+            ));
+        }
+        route.admit(
+            &context.arch,
+            &context.policy,
+            &self.profile,
+            grant.charged,
+            requires_pesign,
+            context.badhosts.contains(&self.profile.worker_id),
+        )
+    }
+
+    fn matches_grant(&self, context: &RetryContext) -> bool {
         let grant = context.grant.actual;
         let policy = &context.policy;
         context.worker_id == self.profile.worker_id
-            && context.grant.execution_class == original.selection.execution_class
-            && context.grant.pool == original.selection.pool
-            && grant == original.grant
+            && context.grant.execution_class == self.profile.execution.execution_class()
+            && context.grant.pool == self.profile.pool
             && self
                 .profile
                 .effective_capacity()
-                .is_none_or(|capacity| lease::fits(grant.charged, capacity))
+                .map_or(context.grant.mode != SizingMode::Enforce, |capacity| {
+                    lease::fits(grant.charged, capacity)
+                })
             && policy.max_jobs.is_none_or(|max| grant.jobs <= max)
             && policy
                 .cap_cpu
@@ -1282,7 +1252,6 @@ impl Actor<'_> {
                 return Ok(());
             }
         };
-        let inputs_digest = Sha256::digest(buildinfo.as_bytes()).into();
         let project_boot = selection.provider == ExecutionProvider::Kvm;
         if let Err(error) =
             inputs::prepare_offer(self.gateway, lease, &mut buildinfo, &mut info, project_boot)
@@ -1298,13 +1267,6 @@ impl Actor<'_> {
             return Ok(());
         };
         let capability_token = grants.issue(self.gateway)?;
-        let (recovery_proof, recovery_proof_digest) =
-            if selection.provider == ExecutionProvider::Kubernetes && self.resume_owner.is_some() {
-                let (proof, digest) = lease::resume::mint_recovery_proof();
-                (proof, Some(digest))
-            } else {
-                (Vec::new(), None)
-            };
         let message = AssignJob {
             job_id: wire_id(lease.job.id),
             attempt: lease.job.attempt.get(),
@@ -1316,7 +1278,6 @@ impl Actor<'_> {
             grant: Some(wire_grant(grant)),
             yocto_task: None,
             selection: Some(selection.to_wire()),
-            recovery_proof,
         };
         self.offer(
             message,
@@ -1331,7 +1292,6 @@ impl Actor<'_> {
                 progress: None,
             },
             admission,
-            self.original(selection, grant, inputs_digest, recovery_proof_digest),
         )
         .await
     }
@@ -1364,7 +1324,6 @@ impl Actor<'_> {
                 return Ok(());
             }
             Ok(Some(view)) => (|| {
-                let inputs_digest = yocto_inputs_digest(&view).ok()?;
                 let execution = view.task_spec.execution.as_ref()?;
                 let grants = capability::Grants::yocto(
                     self.gateway,
@@ -1376,13 +1335,13 @@ impl Actor<'_> {
                 .ok()?;
                 let task = yocto::assemble(view).ok()?;
                 let token = grants.issue(self.gateway).ok()?;
-                Some((task, grants, token, inputs_digest))
+                Some((task, grants, token))
             })(),
             Ok(None) => return Ok(()),
             Err(BuildError::InvalidInput) => None,
             Err(error) => return Err(unavailable(error)),
         };
-        let Some((task, grants, capability_token, inputs_digest)) = prepared else {
+        let Some((task, grants, capability_token)) = prepared else {
             tracing::warn!(job = ?lease.job, "invalid Yocto assignment data");
             self.release(lease, Some(RejectReason::InvalidGrant))
                 .await?;
@@ -1399,7 +1358,6 @@ impl Actor<'_> {
             yocto_task: Some(task),
             buildinfo: Vec::new(),
             selection: Some(selection.to_wire()),
-            recovery_proof: Vec::new(),
         };
         if let Err(error) = check_assign(&message) {
             tracing::warn!(
@@ -1429,27 +1387,8 @@ impl Actor<'_> {
                 progress,
             },
             admission,
-            self.original(selection, grant, inputs_digest, None),
         )
         .await
-    }
-
-    fn original(
-        &self,
-        selection: Selection,
-        grant: ResourceGrant,
-        inputs_digest: [u8; 32],
-        recovery_proof_digest: Option<[u8; 32]>,
-    ) -> Option<Arc<Original>> {
-        let owner = self.resume_owner.as_ref()?;
-        Some(Arc::new(Original {
-            owner: Arc::clone(owner),
-            digest: selection.digest(),
-            selection,
-            grant,
-            inputs_digest,
-            recovery_proof_digest,
-        }))
     }
 
     async fn offer(
@@ -1457,22 +1396,8 @@ impl Actor<'_> {
         message: AssignJob,
         assignment: Assignment,
         admission: Admission,
-        original: Option<Arc<Original>>,
     ) -> Result<(), Status> {
         let lease = assignment.lease;
-        if let Some(original) = original
-            && !self.gateway.0.resume_bindings.remember(
-                lease,
-                assignment.deadline,
-                original,
-                self.gateway.0.clock.now(),
-            )
-        {
-            self.release(lease, None).await?;
-            return Err(Status::resource_exhausted(
-                "worker lease binding unavailable",
-            ));
-        }
         self.assignments.insert(lease.job.id, assignment);
         if let Some(charged) = admission.required() {
             self.free = lease::resource_credit(self.free, charged);
@@ -1571,9 +1496,6 @@ impl Actor<'_> {
         };
         let lease = assignment.lease;
         self.assignments.remove(&id);
-        if message.committed {
-            self.gateway.0.resume_bindings.remove(lease);
-        }
         let released = message.committed || self.release(lease, None).await?;
         self.resolved(id);
         if !released {
@@ -1637,10 +1559,7 @@ impl Actor<'_> {
             .map_err(unavailable)?;
         match PgBuildJobs.release(&mut tx, lease).await {
             Ok(()) => {}
-            Err(BuildError::Fenced) => {
-                self.gateway.0.resume_bindings.remove(lease);
-                return Ok(false);
-            }
+            Err(BuildError::Fenced) => return Ok(false),
             Err(error) => return Err(unavailable(error)),
         }
         let mut released_hold = None;
@@ -1661,7 +1580,6 @@ impl Actor<'_> {
                 .reject(lease.job.id, reason == RejectReason::InsufficientResources);
         }
         tx.commit().await.map_err(unavailable)?;
-        self.gateway.0.resume_bindings.remove(lease);
         if let Some(hold) = released_hold {
             crate::reservations::record(&hold.pool, "released");
         }
@@ -1750,10 +1668,6 @@ impl Actor<'_> {
             Ok(false)
         } else {
             let now = self.gateway.0.clock.now();
-            self.gateway
-                .0
-                .resume_bindings
-                .update(lease, lease, assignment.deadline, now);
             assignment.grants.renew(now, assignment.deadline)?;
             let assignment = &self.assignments[&lease.job.id];
             self.send_renewed(assignment).await?;
@@ -1860,7 +1774,7 @@ fn wire_id(id: JobId) -> u64 {
 
 fn yocto_input_paths_fit(view: &YoctoAssignmentView) -> bool {
     // Each cache path is encoded verbatim; its bytes are a lower bound on
-    // the assignment size. Reject before hashing the resume inputs.
+    // the assignment size.
     view.task_spec
         .inputs
         .iter()
@@ -1868,26 +1782,6 @@ fn yocto_input_paths_fit(view: &YoctoAssignmentView) -> bool {
             remaining.checked_sub(input.path.len())
         })
         .is_some()
-}
-
-fn yocto_inputs_digest(view: &YoctoAssignmentView) -> Result<[u8; 32], Status> {
-    struct DigestWriter<'a>(&'a mut Sha256);
-
-    impl io::Write for DigestWriter<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut digest = Sha256::new();
-    serde_json::to_writer(DigestWriter(&mut digest), &(&view.task_spec, &view.units))
-        .map_err(unavailable)?;
-    Ok(digest.finalize().into())
 }
 
 fn wire_time(time: OffsetDateTime) -> Result<u64, Status> {
