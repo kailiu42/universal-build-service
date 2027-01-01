@@ -5,12 +5,12 @@ mod common;
 use common::{DEADLINE, Fixture, assign, failed_result};
 use tokio::time::timeout;
 use ubs_db::build::telemetry::package_history;
-use ubs_dispatcher::testing::{WORKER_BEARER, hello, rpc_request};
-use ubs_model::types::{BuildOutcome, FailureClass};
+use ubs_dispatcher::testing::{WORKER_BEARER, hello, offer, rpc_request, set_provider};
+use ubs_model::types::{BuildOutcome, DiskClass, ExecutionProvider, FailureClass, PackageFormat};
 use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::worker::v1::{
-    CommitResultRequest, CommitResultStatus, JobFinished, JobOutcome, ResourceTelemetry,
-    ResourceVector, session_request::Message,
+    CommitResultRequest, CommitResultStatus, ExecutionClass, JobFinished, JobOutcome,
+    ResourceTelemetry, ResourceVector, session_request::Message,
 };
 
 const GIB: u64 = 1 << 30;
@@ -104,7 +104,21 @@ async fn successful_peaks_update_the_next_actual_quota_but_failed_peaks_do_not()
 -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let replica = fixture.replica(None).await;
-    let mut worker = replica.worker("peak-samples", 1).await;
+    // A fixed Kubernetes memory shape cannot exercise growth between grants.
+    let mut profile = hello("peak-samples", 1);
+    set_provider(
+        &mut profile,
+        ExecutionProvider::Podman,
+        ExecutionClass::Container,
+    );
+    profile.sandbox = "podman".into();
+    let mut package = offer("x86_64", PackageFormat::Rpm, false);
+    package.disk_classes = vec![
+        DiskClass::Fixed { bytes: 20 * GIB },
+        DiskClass::Fixed { bytes: 24 * GIB },
+    ];
+    profile.offers = vec![ubs_proto::execution::encode_offer(&package)];
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
     let mut client = replica.rpc();
     let quota = |used: ResourceVector| (used.memory_bytes, used.disk_bytes);
     for (outcome, granted, used) in [
