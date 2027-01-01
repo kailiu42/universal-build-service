@@ -95,7 +95,7 @@ pub async fn run(path: &Path) -> Result<()> {
         roots.try_lock()?;
         let plane = config.plane()?;
         let gateway = gateway::Gateway::new(&config).await?;
-        let provider = provider::Probed::open(&config).await?;
+        let provider = provider::Probed::open(&config, &roots).await?;
         let mut resources = resources::Resources::discover(
             &config,
             cache.remaining_growth().await,
