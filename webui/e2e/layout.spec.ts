@@ -429,11 +429,12 @@ for (const visual of visualCases) {
         await expect(full).toBeFocused();
       }
       const tooltip = page.getByRole("tooltip");
+      // The previous tooltip can linger briefly during its exit animation.
+      await expect(tooltip).toHaveText([long]);
       await expect(tooltip).toBeVisible();
-      await expect(tooltip).toHaveText(long);
       if (section === "Favorites") await heading.hover();
       else await page.keyboard.press("Escape");
-      await expect(tooltip).toBeHidden();
+      await expect(tooltip).toHaveCount(0);
     }
     if (
       mobile &&
