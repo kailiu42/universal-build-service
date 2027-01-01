@@ -62,23 +62,25 @@ case ${1:-current} in
     admin-login)
         exec "${env_script[@]}" "$@"
         ;;
-    current|current-wire|current-process) mode=${1:-current} ;;
+    current|current-wire|current-wire-provider|current-process) mode=${1:-current} ;;
     pre-withdrawal|pre-disconnect|pre-exit)
         die 'historical comparisons require the intact launcher in a pinned legacy checkout'
         ;;
-    *) die 'usage: worker-drain.sh [current|current-wire|current-process]' ;;
+    *) die 'usage: worker-drain.sh [current|current-wire|current-wire-provider|current-process]' ;;
 esac
 [[ $# -le 1 ]] || die 'choose one matrix run'
 expect_kvm=0
-case $mode in
-    current|current-process)
-        [[ ${UBS_E2E_KVM_BOOT_RPM:-} == /* && -s $UBS_E2E_KVM_BOOT_RPM &&
-           ${UBS_E2E_KVM_BOOT_SHA256:-} =~ ^[a-f0-9]{64}$ ]] ||
-            die 'native drain builds require UBS_E2E_KVM_BOOT_RPM and UBS_E2E_KVM_BOOT_SHA256'
-        expect_kvm=1
-        ;;
-    current-wire) unset UBS_E2E_KVM_BOOT_RPM UBS_E2E_KVM_BOOT_SHA256 ;;
-esac
+expect_boot=0
+if [[ $mode == current || $mode == current-process ]]; then expect_kvm=1; fi
+if (( expect_kvm )) || [[ $mode == current-wire-provider ||
+    -n ${UBS_E2E_KVM_BOOT_RPM:-} || -n ${UBS_E2E_KVM_BOOT_SHA256:-} ]]; then
+    [[ ${UBS_E2E_KVM_BOOT_RPM:-} == /* && -s $UBS_E2E_KVM_BOOT_RPM &&
+       ${UBS_E2E_KVM_BOOT_SHA256:-} =~ ^[a-f0-9]{64}$ ]] ||
+        die 'KVM provider qualification requires UBS_E2E_KVM_BOOT_RPM and UBS_E2E_KVM_BOOT_SHA256'
+    expect_boot=1
+else
+    unset UBS_E2E_KVM_BOOT_RPM UBS_E2E_KVM_BOOT_SHA256
+fi
 
 cd -- "$repo"
 clean_revision() {
@@ -102,7 +104,7 @@ UBS_E2E_WORK=$(mktemp -d "$work_root/$mode.XXXXXXXX")
 export UBS_DRAIN_HOOK=$here/worker-drain.sh UBS_DRAIN_STATE=$state
 export UBS_DRAIN_API=https://api.$domain:8443 UBS_DRAIN_CA=$state/ca.crt
 export UBS_DRAIN_REPORT=$UBS_E2E_WORK/report
-export UBS_DRAIN_MODE=$mode UBS_DRAIN_TOKEN_TTL=90 UBS_DRAIN_LEASE_SECONDS=60
+export UBS_DRAIN_EXPECT_BOOT=$expect_boot UBS_DRAIN_TOKEN_TTL=90 UBS_DRAIN_LEASE_SECONDS=60
 mkdir -p -- "$UBS_DRAIN_REPORT" "$UBS_E2E_WORK/private"
 printf 'Evidence: %s\n' "$UBS_DRAIN_REPORT"
 
@@ -176,8 +178,24 @@ if (( expect_kvm )); then
         RUST_LOG=info,ubs_worker::session=debug
     route_args+=(--set-string "routing.hosts.worker=drain-closed.$domain")
 fi
+sizing_args=()
+for pool in qa-drain-protocol qa-drain-provider-vm qa-drain-provider-kvm qa-drain-provider-offer; do
+    sizing=dispatcher.config.dispatcher.sizing.pools.$pool
+    sizing_args+=(
+        --set "$sizing.fixed_package_resources.cpu_request_millis=1000"
+        --set "$sizing.fixed_package_resources.cpu_limit_millis=1000"
+        --set "$sizing.fixed_package_resources.memory_bytes=8589934592"
+    )
+    if [[ $pool == qa-drain-provider-* ]]; then
+        sizing_args+=(
+            --set "$sizing.max_jobs=1"
+            --set "$sizing.default_memory_bytes=8589934592"
+            --set "$sizing.default_disk_bytes=21474836480"
+        )
+    fi
+done
 "$kind_script" deploy -f "$control_values/values-storage.yaml" -f "$control_values/values-build.yaml" \
-    -f "$here/values-e2e.yaml" "${route_args[@]}" \
+    -f "$here/values-e2e.yaml" "${route_args[@]}" "${sizing_args[@]}" \
     --set-string global.image.registry= \
     --set-string "migrations.image.tag=$control_tag" --set-string "api.image.tag=$control_tag" \
     --set-string "dispatcher.image.tag=$control_tag" --set-string "scheduler.image.tag=$control_tag" \
@@ -186,9 +204,6 @@ fi
     --set-string "srcstore.shards[0].externalOrigin=https://storage.$domain:8443" \
     --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443" \
     --set dispatcher.replicas=2 \
-    --set dispatcher.config.dispatcher.sizing.pools.qa-drain-protocol.fixed_package_resources.cpu_request_millis=1000 \
-    --set dispatcher.config.dispatcher.sizing.pools.qa-drain-protocol.fixed_package_resources.cpu_limit_millis=1000 \
-    --set dispatcher.config.dispatcher.sizing.pools.qa-drain-protocol.fixed_package_resources.memory_bytes=8589934592 \
     --set-string dispatcher.config.dispatcher.max_connection_age=10m \
     --set-string dispatcher.config.dispatcher.heartbeat_ttl=9s \
     --set-string "dispatcher.config.dispatcher.lease_duration=${UBS_DRAIN_LEASE_SECONDS}s"
@@ -236,8 +251,17 @@ run_cases() {
 
 test_status=0
 case $mode in
-    current-wire) run_cases protocol::; exit ;;
-    # Wire work is routed only to qa-drain-protocol.
+    current-wire|current-wire-provider)
+        if (( expect_boot )); then
+            run_cases protocol::
+        else
+            printf '%s\n' 'KVM provider policy case not run (no pinned kernel-ubs RPM).' |
+                tee -a "$UBS_DRAIN_REPORT/tests.log"
+            run_cases protocol:: --skip protocol::provider::kvm_policy_rejects_podman_normal_pod_and_kata
+        fi
+        exit
+        ;;
+    # Wire work is confined to dedicated pools.
     current) run_cases protocol:: || test_status=$? ;;
 esac
 

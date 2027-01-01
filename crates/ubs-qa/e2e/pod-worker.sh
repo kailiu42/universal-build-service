@@ -107,7 +107,7 @@ cleanup() {
     if [[ -s $work/raw/report.json ]]; then
         jq '{steps: [.steps[] | {id,status}]}' "$work/raw/report.json" >"$report/report.json" || status=1
     fi
-    if [[ $scope == package_compatibility && -d $work/raw ]]; then
+    if [[ ($scope == package_compatibility || $scope == resource_sizing) && -d $work/raw ]]; then
         # The Rust runner puts redacted distro artifacts here; its
         # credential-bearing work tree is the separate sibling private/ directory.
         cp -a -- "$work/raw" "$report/$scenario" || status=1

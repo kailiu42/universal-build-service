@@ -20,16 +20,18 @@ use tonic::{Streaming, transport::Endpoint};
 use uuid::Uuid;
 
 use crate::wire::{
-    AssignJob, BeginUploadRequest, CommitResultRequest, CommitResultStatus, ExecutionClass,
-    ExecutionDiskClass, ExecutionDiskRange, ExecutionOffer, ExecutionProvider, ExecutionWorkload,
-    Hardware, Heartbeat, Hello, IsolationPolicy, JobFinished, JobOutcome, JobStarted, LeaseRenewed,
-    PackageFormat, Ready, ResourceVector, SessionRequest, SessionResponse, SlotState, SlotStatus,
-    session_request::Message as Request, session_response::Message as Reply,
-    worker_gateway_client::WorkerGatewayClient,
+    AssignJob, BeginUploadRequest, CommitResultRequest, CommitResultResponse, CommitResultStatus,
+    ExecutionClass, ExecutionDiskClass, ExecutionDiskRange, ExecutionOffer, ExecutionProvider,
+    ExecutionWorkload, Hardware, Heartbeat, Hello, IsolationPolicy, JobFinished, JobOutcome,
+    JobStarted, LeaseRenewed, PackageFormat, Ready, ResourceVector, SessionRequest,
+    SessionResponse, SlotState, SlotStatus, session_request::Message as Request,
+    session_response::Message as Reply, worker_gateway_client::WorkerGatewayClient,
 };
 
 use super::xml::Api;
 
+#[path = "provider.rs"]
+mod provider;
 #[path = "upload.rs"]
 mod upload;
 
@@ -63,18 +65,53 @@ fn wire_capacity(slots: u32) -> ResourceVector {
 
 fn wire_offer() -> ExecutionOffer {
     let mib = 1024 * 1024;
-    ExecutionOffer {
-        arch: WIRE_ARCH.into(),
-        workload: ExecutionWorkload::Package.into(),
-        format: PackageFormat::Rpm.into(),
-        disk_classes: vec![ExecutionDiskClass {
+    package_offer(
+        WIRE_ARCH,
+        PackageFormat::Rpm,
+        ExecutionDiskClass {
             fixed_bytes: 0,
             dynamic: Some(ExecutionDiskRange {
                 min_bytes: mib,
                 max_bytes: 32 * 1024 * mib,
                 step_bytes: mib,
             }),
-        }],
+        },
+    )
+}
+
+fn package_offer(
+    arch: &str,
+    format: PackageFormat,
+    disk_class: ExecutionDiskClass,
+) -> ExecutionOffer {
+    ExecutionOffer {
+        arch: arch.into(),
+        workload: ExecutionWorkload::Package.into(),
+        format: format.into(),
+        disk_classes: vec![disk_class],
+        ..Default::default()
+    }
+}
+
+fn wire_hello(id: &str) -> Hello {
+    Hello {
+        worker_id: id.into(),
+        pool: WIRE_POOL.into(),
+        hostarch: WIRE_ARCH.into(),
+        buildarch: vec![WIRE_ARCH.into()],
+        hardware: Some(Hardware {
+            processors: 2,
+            jobs: 2,
+            ..Default::default()
+        }),
+        sandbox: "kata".into(),
+        worker_version: "1.0.0".into(),
+        protocol_revision: SESSION_REVISION,
+        slots: 2,
+        capacity: Some(wire_capacity(2)),
+        execution_class: ExecutionClass::Kata.into(),
+        provider: ExecutionProvider::Kubernetes.into(),
+        offers: vec![wire_offer()],
         ..Default::default()
     }
 }
@@ -171,6 +208,16 @@ impl Replica {
             self.pod
         );
         Ok(Held { child, stdin })
+    }
+
+    async fn commit_result(
+        &self,
+        request: tonic::Request<CommitResultRequest>,
+    ) -> Result<std::result::Result<CommitResultResponse, tonic::Status>> {
+        Ok(timeout(RPC, self.gateway.clone().commit_result(request))
+            .await
+            .with_context(|| format!("CommitResult deadline on {}", self.pod))?
+            .map(tonic::Response::into_inner))
     }
 }
 
@@ -270,20 +317,24 @@ impl Worker {
     }
 
     async fn assign(&mut self, id: u64) -> Result<AssignJob> {
+        let job = self.receive_assignment(id).await?;
+        let selection = job.selection.as_ref().context("missing rev4 selection")?;
+        ensure!(
+            selection.provider == i32::from(ExecutionProvider::Kubernetes)
+                && selection.execution_class == i32::from(ExecutionClass::Kata)
+                && selection.isolation == i32::from(IsolationPolicy::Vm)
+                && selection.pool == WIRE_POOL
+                && selection.offer.as_ref() == Some(&wire_offer())
+                && selection.required_features.is_empty(),
+            "assignment did not select the advertised wire offer: {selection:?}"
+        );
+        Ok(job)
+    }
+
+    async fn receive_assignment(&mut self, id: u64) -> Result<AssignJob> {
         match self.reply().await? {
-            Reply::AssignJob(job) if job.job_id == id => {
-                let selection = job.selection.as_ref().context("missing rev4 selection")?;
-                ensure!(
-                    selection.provider == i32::from(ExecutionProvider::Kubernetes)
-                        && selection.execution_class == i32::from(ExecutionClass::Kata)
-                        && selection.isolation == i32::from(IsolationPolicy::Vm)
-                        && selection.pool == WIRE_POOL
-                        && selection.offer.as_ref() == Some(&wire_offer())
-                        && selection.required_features.is_empty(),
-                    "assignment did not select the advertised wire offer: {selection:?}"
-                );
-                Ok(job)
-            }
+            Reply::AssignJob(job) if job.job_id == id => Ok(job),
+            Reply::AssignJob(job) => bail!("{} expected job {id}, got job {}", self.id, job.job_id),
             other => bail!(
                 "{} expected AssignJob for {id}, got {}",
                 self.id,
@@ -297,6 +348,15 @@ impl Worker {
             job_id: job.job_id,
             attempt: job.attempt,
             slot: 0,
+        }))
+    }
+
+    fn report_committed(&self, job: &AssignJob) -> Result<()> {
+        self.send(Request::JobFinished(JobFinished {
+            job_id: job.job_id,
+            attempt: job.attempt,
+            outcome: JobOutcome::Failed.into(),
+            committed: true,
         }))
     }
 
@@ -342,7 +402,7 @@ impl Worker {
         }
     }
 
-    async fn while_not_ready<T>(&mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
+    async fn while_idle<T>(&mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
         let mut heartbeat = tokio::time::interval(self.heartbeat_interval / 2);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         tokio::pin!(work);
@@ -351,9 +411,9 @@ impl Worker {
                 biased;
                 response = self.replies.message() => {
                     let Some(response) = response?.and_then(|frame| frame.message) else {
-                        bail!("{} stream closed before its first Ready", self.id);
+                        bail!("{} worker stream closed during idle observation", self.id);
                     };
-                    bail!("{} got {} before its first Ready", self.id, reply_name(&response));
+                    bail!("{} unexpectedly received {} while idle", self.id, reply_name(&response));
                 }
                 _ = heartbeat.tick() => self.heartbeat(None)?,
                 result = &mut work => return result,
@@ -467,6 +527,14 @@ fn apply_renewal(job: &mut AssignJob, renewed: LeaseRenewed) -> Result<()> {
 struct Hint {
     session: String,
     accepting: bool,
+    free: Option<FreeCapacity>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct FreeCapacity {
+    cpu_millis: u64,
+    memory_bytes: u64,
+    disk_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -501,9 +569,13 @@ impl Intake {
 struct JobRow {
     id: i64,
     attempt: i32,
+    observed_at_us: i64,
     lease_id: Option<i64>,
     lease_deadline_us: Option<i64>,
     committed_lease_id: Option<i64>,
+    committed_at_us: Option<i64>,
+    manifest: Option<serde_json::Value>,
+    srcmd5: String,
     session_id: Option<String>,
     state: String,
     result: Option<String>,
@@ -511,15 +583,7 @@ struct JobRow {
 
 impl JobRow {
     async fn archive(&self, worker: &str, stage: &str) -> Result<()> {
-        let report = PathBuf::from(env::var_os("UBS_DRAIN_REPORT").context("UBS_DRAIN_REPORT")?);
-        let path = report.join(format!("{worker}-{stage}.json"));
-        let evidence = serde_json::json!({
-            "observed_at_us": SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros(),
-            "job": self,
-        });
-        tokio::fs::write(&path, serde_json::to_vec_pretty(&evidence)?)
-            .await
-            .with_context(|| format!("write evidence {}", path.display()))
+        archive(worker, stage, serde_json::json!({"job": self})).await
     }
 
     fn unclaimed(&self) -> Result<()> {
@@ -527,7 +591,9 @@ impl JobRow {
             self.state == "scheduled"
                 && self.attempt == 0
                 && self.lease_id.is_none()
-                && self.session_id.is_none(),
+                && self.session_id.is_none()
+                && self.committed_lease_id.is_none()
+                && self.result.is_none(),
             "fixture already has a persisted claim: {self:?}"
         );
         Ok(())
@@ -562,6 +628,25 @@ impl JobRow {
     }
 }
 
+async fn archive(worker: &str, stage: &str, evidence: impl Serialize) -> Result<()> {
+    #[derive(Serialize)]
+    struct Evidence<T> {
+        observed_at_us: u128,
+        #[serde(flatten)]
+        data: T,
+    }
+
+    let report = PathBuf::from(env::var_os("UBS_DRAIN_REPORT").context("UBS_DRAIN_REPORT")?);
+    let path = report.join(format!("{worker}-{stage}.json"));
+    let evidence = Evidence {
+        observed_at_us: SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros(),
+        data: evidence,
+    };
+    tokio::fs::write(&path, serde_json::to_vec_pretty(&evidence)?)
+        .await
+        .with_context(|| format!("write evidence {}", path.display()))
+}
+
 struct Lab {
     api: Api,
     bearer: String,
@@ -594,28 +679,14 @@ impl Lab {
     }
 
     async fn worker(&self, replica: &Replica, id: &str) -> Result<Worker> {
+        self.worker_with_hello(replica, wire_hello(id)).await
+    }
+
+    async fn worker_with_hello(&self, replica: &Replica, hello: Hello) -> Result<Worker> {
+        let id = hello.worker_id.clone();
         let (send, rx) = mpsc::channel(8);
         send.try_send(SessionRequest {
-            message: Some(Request::Hello(Hello {
-                worker_id: id.into(),
-                pool: WIRE_POOL.into(),
-                hostarch: WIRE_ARCH.into(),
-                buildarch: vec![WIRE_ARCH.into()],
-                hardware: Some(Hardware {
-                    processors: 2,
-                    jobs: 2,
-                    ..Default::default()
-                }),
-                sandbox: "kata".into(),
-                worker_version: "1.0.0".into(),
-                protocol_revision: SESSION_REVISION,
-                slots: 2,
-                capacity: Some(wire_capacity(2)),
-                execution_class: ExecutionClass::Kata.into(),
-                provider: ExecutionProvider::Kubernetes.into(),
-                offers: vec![wire_offer()],
-                ..Default::default()
-            })),
+            message: Some(Request::Hello(hello)),
         })
         .map_err(|_| anyhow::anyhow!("worker Hello enqueue failed"))?;
         let mut replies = timeout(
@@ -639,9 +710,9 @@ impl Lab {
             "wrong fixture revision or heartbeat settings on {}",
             replica.pod
         );
-        let generation = db(&["generation", id]).await?;
+        let generation = db(&["generation", &id]).await?;
         Ok(Worker {
-            id: id.into(),
+            id,
             session: welcome.session_id,
             generation,
             heartbeat_interval: Duration::from_secs(welcome.heartbeat_interval.into()),
@@ -743,7 +814,39 @@ impl Lab {
         .with_context(|| format!("no scheduled row for {project}/{package}"))?
     }
 
-    async fn commit(&self, replica: &Replica, worker: &Worker, job: &AssignJob) -> Result<()> {
+    async fn building(
+        &self,
+        project: &str,
+        package: &str,
+        worker: &Worker,
+        job: &AssignJob,
+    ) -> Result<JobRow> {
+        timeout(RPC, async {
+            loop {
+                let row = self
+                    .row(project, package)
+                    .await?
+                    .context("claimed job disappeared")?;
+                if row.state == "building" {
+                    row.owns(worker, job)?;
+                    return Ok(row);
+                }
+                ensure!(
+                    row.state == "dispatched",
+                    "unexpected state after JobStarted: {row:?}"
+                );
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .with_context(|| format!("{project}/{package} did not start its assigned lease"))?
+    }
+
+    async fn stage_result(
+        &self,
+        replica: &Replica,
+        job: &AssignJob,
+    ) -> Result<CommitResultRequest> {
         // Workers treat the assignment's capability as an opaque credential.
         let cap = job.capability_token.as_str();
         let begin = lease_request(
@@ -762,35 +865,37 @@ impl Lab {
         let staged = timeout(RPC, upload::stage_logfile(&target, cap))
             .await
             .context("stage logfile deadline")??;
-        let request = lease_request(
-            CommitResultRequest {
-                job_id: job.job_id,
-                attempt: job.attempt,
-                lease_id: job.lease_id,
-                outcome: JobOutcome::Failed.into(),
-                files: vec![staged],
-                ..Default::default()
-            },
-            &self.bearer,
-            cap,
-        )?;
-        let response = timeout(RPC, replica.gateway.clone().commit_result(request))
-            .await
-            .context("CommitResult deadline")?
-            .map_err(|status| anyhow::anyhow!("CommitResult failed: {}", status.code()))?
-            .into_inner();
+        Ok(CommitResultRequest {
+            job_id: job.job_id,
+            attempt: job.attempt,
+            lease_id: job.lease_id,
+            outcome: JobOutcome::Failed.into(),
+            files: vec![staged],
+            ..Default::default()
+        })
+    }
+
+    fn result_request(
+        &self,
+        job: &AssignJob,
+        result: CommitResultRequest,
+    ) -> Result<tonic::Request<CommitResultRequest>> {
+        lease_request(result, &self.bearer, &job.capability_token)
+    }
+
+    async fn commit(&self, replica: &Replica, worker: &Worker, job: &AssignJob) -> Result<()> {
+        let result = self.stage_result(replica, job).await?;
+        let response = replica
+            .commit_result(self.result_request(job, result)?)
+            .await?
+            .map_err(|status| anyhow::anyhow!("CommitResult failed: {}", status.code()))?;
         ensure!(
             response.status == i32::from(CommitResultStatus::Accepted),
             "result not accepted for lease {}: status {}",
             job.lease_id,
             response.status
         );
-        worker.send(Request::JobFinished(JobFinished {
-            job_id: job.job_id,
-            attempt: job.attempt,
-            outcome: JobOutcome::Failed.into(),
-            committed: true,
-        }))
+        worker.report_committed(job)
     }
 }
 
@@ -1261,7 +1366,7 @@ async fn generation_case(lab: &Lab, project: &str) -> Result<()> {
 
     let hold_for = new.heartbeat_interval * 3;
     let probe = new
-        .while_not_ready(async {
+        .while_idle(async {
             call(&["lifecycle", "submit", project, GENERATION_PACKAGE, "fast"]).await?;
             let probe = lab.queued(project, GENERATION_PACKAGE).await?;
             probe.archive(&id, "queued-before-ready").await?;
@@ -1300,21 +1405,9 @@ async fn generation_case(lab: &Lab, project: &str) -> Result<()> {
     );
     new.started(&job)?;
     new.ready(0)?;
-    let started = timeout(RPC, async {
-        loop {
-            let row = lab
-                .row(project, GENERATION_PACKAGE)
-                .await?
-                .context("claimed probe disappeared")?;
-            if row.state == "building" {
-                row.owns(&new, &job)?;
-                return Ok::<_, anyhow::Error>(row);
-            }
-            sleep(POLL).await;
-        }
-    })
-    .await
-    .context("new generation did not start the first probe lease")??;
+    let started = lab
+        .building(project, GENERATION_PACKAGE, &new, &job)
+        .await?;
     started.archive(&id, "claimed-after-ready").await?;
     lab.accepting(&new, false, Some(&job)).await?;
     lab.commit(&lab.b, &new, &job).await?;
@@ -1361,4 +1454,261 @@ async fn generation_case(lab: &Lab, project: &str) -> Result<()> {
         "old withdrawal hid the successor's idle capacity: {after:?}"
     );
     Ok(())
+}
+
+const RESULT_PACKAGE: &str = "protocol-result";
+
+async fn staged_attempt(
+    lab: &Lab,
+    project: &str,
+    case: &str,
+) -> Result<(Worker, AssignJob, JobRow, CommitResultRequest)> {
+    call(&["lifecycle", "project-vm", project]).await?;
+    call(&["lifecycle", "submit", project, RESULT_PACKAGE, "fast"]).await?;
+    let queued = lab.queued(project, RESULT_PACKAGE).await?;
+    let mut worker = lab.worker(&lab.a, &worker_id(case)).await?;
+    worker.ready(1)?;
+    let job = worker.assign(queued.id.try_into()?).await?;
+    ensure!(
+        job.attempt == 1 && job.lease_id != 0,
+        "expected first live lease"
+    );
+    worker.started(&job)?;
+    worker.ready(0)?;
+    let row = lab.building(project, RESULT_PACKAGE, &worker, &job).await?;
+    row.archive(&worker.id, "live-before-commit").await?;
+    let result = lab.stage_result(&lab.a, &job).await?;
+    Ok((worker, job, row, result))
+}
+
+fn failed_precondition(
+    response: std::result::Result<CommitResultResponse, tonic::Status>,
+    label: &str,
+) -> Result<()> {
+    match response {
+        Err(status) if status.code() == tonic::Code::FailedPrecondition => Ok(()),
+        Err(status) => bail!(
+            "{label}: expected FAILED_PRECONDITION, got {}",
+            status.code()
+        ),
+        Ok(reply) => bail!(
+            "{label}: expected FAILED_PRECONDITION, got status {}",
+            reply.status
+        ),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable worker-drain kind lab"]
+async fn expired_uncommitted_lease_cannot_submit() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let lab = Lab::open().await?;
+    let project = format!("ubs-e2e:qa-drain-{}", Uuid::new_v4().simple());
+    let result = expired_commit_case(&lab, &project).await;
+    clean_project(&project, result).await
+}
+
+async fn expired_commit_case(lab: &Lab, project: &str) -> Result<()> {
+    let (worker, job, live, result) = staged_attempt(lab, project, "expired-result").await?;
+    let id = worker.id.clone();
+    let deadline = live.lease_deadline_us.context("missing lease deadline")?;
+    ensure!(live.observed_at_us < deadline, "lease was already expired");
+
+    // A lost transport neither renews nor releases a started Package lease.
+    // Wait on the database clock, retaining the original opaque capability and
+    // staged manifest. The RPC is within the capability's retry grace period.
+    drop(worker);
+    let expired = timeout(Duration::from_secs(75), async {
+        loop {
+            let row = lab
+                .row(project, RESULT_PACKAGE)
+                .await?
+                .context("expired job disappeared")?;
+            ensure!(
+                row.id == live.id
+                    && row.attempt == live.attempt
+                    && row.committed_lease_id.is_none()
+                    && row.result.is_none(),
+                "original uncommitted attempt was replaced: {row:?}"
+            );
+            match row.state.as_str() {
+                "building" => ensure!(
+                    row.lease_id == live.lease_id
+                        && row.lease_deadline_us == Some(deadline)
+                        && row.session_id == live.session_id,
+                    "original lease changed without a heartbeat: {row:?}"
+                ),
+                "scheduled" => ensure!(
+                    row.observed_at_us >= deadline
+                        && row.lease_id.is_none()
+                        && row.session_id.is_none(),
+                    "attempt requeued before lease expiry: {row:?}"
+                ),
+                _ => bail!("unexpected state before expired submission: {row:?}"),
+            }
+            if row.observed_at_us >= deadline {
+                return Ok(row);
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .context("original lease did not expire")??;
+    expired.archive(&id, "expired-before-commit").await?;
+
+    failed_precondition(
+        lab.b
+            .commit_result(lab.result_request(&job, result)?)
+            .await?,
+        "uncommitted expired lease",
+    )?;
+    let after = lab
+        .row(project, RESULT_PACKAGE)
+        .await?
+        .context("expired job disappeared")?;
+    ensure!(
+        after.id == live.id
+            && after.attempt == live.attempt
+            && after.committed_lease_id.is_none()
+            && after.committed_at_us.is_none()
+            && after.manifest.is_none()
+            && after.result.is_none()
+            && matches!(after.state.as_str(), "building" | "scheduled"),
+        "expired submission changed the result: {after:?}"
+    );
+    archive(
+        &id,
+        "expired-commit-rejected",
+        serde_json::json!({"project": project, "job": after, "replica": lab.b.pod,
+                           "status": "FAILED_PRECONDITION"}),
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable worker-drain kind lab"]
+async fn concurrent_identical_results_settle_once_and_conflicts_are_fenced() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let lab = Lab::open().await?;
+    let project = format!("ubs-e2e:qa-drain-{}", Uuid::new_v4().simple());
+    let result = concurrent_commit_case(&lab, &project).await;
+    clean_project(&project, result).await
+}
+
+async fn concurrent_commit_case(lab: &Lab, project: &str) -> Result<()> {
+    use CommitResultStatus::{Accepted, AlreadyCommitted};
+
+    let (worker, job, live, result) = staged_attempt(lab, project, "concurrent-result").await?;
+    // Construct both requests from the exact same staged manifest and start
+    // both network RPCs together on distinct connected dispatcher replicas.
+    let a = lab.result_request(&job, result.clone())?;
+    let b = lab.result_request(&job, result.clone())?;
+    let (a, b) = tokio::join!(lab.a.commit_result(a), lab.b.commit_result(b));
+    let status = |reply: std::result::Result<CommitResultResponse, tonic::Status>| {
+        let response =
+            reply.map_err(|status| anyhow::anyhow!("CommitResult failed: {}", status.code()))?;
+        ensure!(
+            response.mismatched.is_empty(),
+            "identical submission had a staging mismatch"
+        );
+        CommitResultStatus::try_from(response.status).context("unknown CommitResult status")
+    };
+    let statuses = (status(a?)?, status(b?)?);
+    ensure!(
+        matches!(
+            statuses,
+            (Accepted, AlreadyCommitted) | (AlreadyCommitted, Accepted)
+        ),
+        "expected one ACCEPTED and one ALREADY_COMMITTED, got {statuses:?}"
+    );
+    worker.report_committed(&job)?;
+
+    let committed = lab
+        .row(project, RESULT_PACKAGE)
+        .await?
+        .context("committed job disappeared")?;
+    committed.settled(&job)?;
+    let committed_at = committed
+        .committed_at_us
+        .context("accepted result has no settlement time")?;
+    let [log] = result.files.as_slice() else {
+        bail!("expected one staged logfile");
+    };
+    let manifest = serde_json::json!([
+        {"name": log.name, "size": log.size, "sha256": log.sha256, "md5": log.md5}
+    ]);
+    ensure!(
+        committed.manifest.as_ref() == Some(&manifest)
+            && committed.lease_id.is_none()
+            && committed.session_id.is_none(),
+        "accepted result did not settle the original staged manifest: {committed:?}"
+    );
+    committed
+        .archive(&worker.id, "concurrent-commit-settled")
+        .await?;
+
+    // Both replacements are valid result shapes but differ in outcome from
+    // the sealed result. They must not be treated as an idempotent retry.
+    let mut conflicting = result;
+    for (replica, outcome) in [
+        (&lab.a, JobOutcome::Succeeded),
+        (&lab.b, JobOutcome::Unchanged),
+    ] {
+        conflicting.outcome = outcome.into();
+        failed_precondition(
+            replica
+                .commit_result(lab.result_request(&job, conflicting.clone())?)
+                .await?,
+            outcome.as_str_name(),
+        )?;
+    }
+
+    type History = (i64, i32, String, Option<String>, String);
+    let history: Vec<History> = timeout(WORKLOAD, async {
+        loop {
+            let history: Vec<History> = db(&["history", project, RESULT_PACKAGE]).await?;
+            if !history.is_empty() {
+                return Ok::<_, anyhow::Error>(history);
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .context("accepted result did not produce a terminal history entry")??;
+    let [(job_id, attempt, code, owner, srcmd5)] = history.as_slice() else {
+        bail!("expected exactly one terminal history entry, got {history:?}");
+    };
+    ensure!(
+        *job_id == live.id
+            && *attempt == live.attempt
+            && code == "failed"
+            && owner.as_deref() == Some(worker.id.as_str())
+            && srcmd5 == &live.srcmd5,
+        "terminal history does not identify the original settled result: {history:?}"
+    );
+    let after = lab
+        .row(project, RESULT_PACKAGE)
+        .await?
+        .context("settled job disappeared")?;
+    after.settled(&job)?;
+    ensure!(
+        after.committed_at_us == Some(committed_at) && after.manifest.as_ref() == Some(&manifest),
+        "a retry rewrote the settlement: {after:?}"
+    );
+    archive(
+        &worker.id,
+        "commit-results",
+        serde_json::json!({
+            "project": project, "job": after, "history": history,
+            "race": [
+                {"replica": lab.a.pod, "status": statuses.0.as_str_name()},
+                {"replica": lab.b.pod, "status": statuses.1.as_str_name()},
+            ],
+            "conflicts": [
+                {"replica": lab.a.pod, "outcome": "succeeded", "status": "FAILED_PRECONDITION"},
+                {"replica": lab.b.pod, "outcome": "unchanged", "status": "FAILED_PRECONDITION"},
+            ],
+        }),
+    )
+    .await
 }

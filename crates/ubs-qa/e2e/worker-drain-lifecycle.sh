@@ -129,9 +129,9 @@ bootstrap() {
             --download-url "https://download.$domain:8443/repositories" \
             --ca "$UBS_DRAIN_CA" --archive "$archive" --project "$base" \
             --admin-token-stdin --poll-ms 1000
-    if [[ $UBS_DRAIN_MODE == current-wire ]]; then
-        # The synthetic Kata participant does not need a project KVM boot
-        # object. Do not declare an unavailable kernel in the wire-only base.
+    if [[ $UBS_DRAIN_EXPECT_BOOT == 0 ]]; then
+        # Without a supplied KVM boot object, keep the wire-only Package jobs
+        # schedulable by not declaring an unavailable kernel.
         login
         sed 's/^VMinstall: kernel-ubs /VMinstall: /' "$fixture_dir/fixtures/base/prjconf" |
             api_curl --fail --request PUT --header 'Content-Type: text/plain' --data-binary @- \
@@ -293,6 +293,11 @@ case ${1:-} in
         [[ $# == 2 ]]
         project "$2"
         [[ $(bash "$UBS_DRAIN_HOOK" db fixture-policy "$2" vm qa-drain-protocol) == '"qa-drain-protocol"' ]]
+        ;;
+    project-provider)
+        [[ $# == 4 && $2 == ubs-e2e:qa-drain-* ]]
+        project "$2"
+        [[ $(bash "$UBS_DRAIN_HOOK" db fixture-policy "$2" "$3" "$4") == "\"$4\"" ]]
         ;;
     submit) [[ $# == 4 ]]; submit "$2" "$3" "$4";;
     delete)

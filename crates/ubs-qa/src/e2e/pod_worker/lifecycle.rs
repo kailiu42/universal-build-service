@@ -389,6 +389,15 @@ pub(super) async fn match_package_attempts(
             matched.insert(build.id.key()),
             "packages share one OBS attempt"
         );
+        if project == "ubs-e2e:debian" {
+            let log = run
+                .get(&format!("{}/_log?nostream=1", workload.package_path()))
+                .await?;
+            fs::write(
+                run.artifacts.join(format!("debian-{package}-build.log")),
+                run.scrub(&log),
+            )?;
+        }
         if matches!(*package, "ubs-e2e-hello" | "ubs-support") {
             let jobs = grant.jobs;
             ensure!(

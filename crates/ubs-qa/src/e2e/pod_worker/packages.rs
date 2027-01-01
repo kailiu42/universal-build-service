@@ -4,9 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use roxmltree::Document;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
+use crate::checksum::lowercase_hex;
 use crate::e2e::Run;
 
 const HELLO_PROJECT: &str = "ubs-e2e:hello";
@@ -46,7 +49,23 @@ pub(in crate::e2e) async fn step(run: &mut Run, id: &str) -> Result<()> {
             submit_rpm(run).await?;
             run.build_wait().await?;
             run.build_log().await?;
-            run.build_binaries().await
+            run.build_binaries().await?;
+            let base = format!("/build/{HELLO_PROJECT}/standard/x86_64/{HELLO_PACKAGE}");
+            for (name, path) in [
+                ("buildinfo.xml", format!("{base}/_buildinfo")),
+                ("build.log", format!("{base}/_log?nostream=1&last=1")),
+                ("binaries.xml", base),
+                (
+                    "result.xml",
+                    format!(
+                        "/build/{HELLO_PROJECT}/_result?repository=standard&arch=x86_64&package={HELLO_PACKAGE}"
+                    ),
+                ),
+            ] {
+                let body = run.get(&path).await?;
+                fs::write(run.artifacts.join(format!("rpm-{name}")), run.scrub(&body))?;
+            }
+            Ok(())
         }
         "pod.rpm.install" => {
             offline_install(
@@ -58,7 +77,11 @@ pub(in crate::e2e) async fn step(run: &mut Run, id: &str) -> Result<()> {
                     ("pubkey.asc", "/trust/project.asc"),
                 ],
             )
-            .await
+            .await?;
+            if capture_publication() {
+                capture_rpm_publication(run).await?;
+            }
+            Ok(())
         }
         "pod.debian.seed" => {
             run.debian_projects().await?;
@@ -76,7 +99,17 @@ pub(in crate::e2e) async fn step(run: &mut Run, id: &str) -> Result<()> {
                 "debian",
                 &[("debian-build-v1/artifacts", "/packages")],
             )
-            .await
+            .await?;
+            if capture_publication() {
+                run.debian_install("v1").await?;
+                for name in ["Packages", "InRelease"] {
+                    fs::copy(
+                        run.private.join("apt/v1").join(name),
+                        run.artifacts.join(format!("debian-publication-{name}")),
+                    )?;
+                }
+            }
+            Ok(())
         }
         "pod.arch.seed" => {
             run.arch_projects().await?;
@@ -117,6 +150,51 @@ pub(in crate::e2e) async fn step(run: &mut Run, id: &str) -> Result<()> {
         }
         _ => bail!("unknown pod-worker package step {id}"),
     }
+}
+
+fn capture_publication() -> bool {
+    matches!(
+        std::env::var("UBS_QA_PROVIDER_PACKAGE_PUBLICATION").as_deref(),
+        Ok("1")
+    )
+}
+
+async fn capture_rpm_publication(run: &mut Run) -> Result<()> {
+    run.publish_wait().await?;
+    let list = fs::read_to_string(run.artifacts.join("rpm-binaries.xml"))?;
+    let doc = Document::parse(&list)?;
+    let name = doc
+        .descendants()
+        .filter(|node| node.has_tag_name("binary"))
+        .filter_map(|node| node.attribute("filename"))
+        .find(|name| name.starts_with("ubs-e2e-hello-2.0-") && name.ends_with(".noarch.rpm"))
+        .context("missing hello RPM in build inventory")?;
+    ensure!(
+        name.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')),
+        "invalid hello RPM name"
+    );
+    let url =
+        super::super::publish::repository_url(&run.get("/configuration").await?, HELLO_PROJECT)?;
+    let published = run
+        .client
+        .get(format!("{url}/noarch/{name}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    ensure!(
+        published.as_ref() == fs::read(run.private.join("hello.rpm"))?.as_slice(),
+        "published hello RPM disagrees with the installed archive"
+    );
+    fs::write(
+        run.artifacts.join("rpm-publication.json"),
+        serde_json::to_vec_pretty(&json!({
+            "name": name, "sha256": lowercase_hex(&Sha256::digest(&published)),
+        }))?,
+    )?;
+    Ok(())
 }
 
 async fn submit_rpm(run: &Run) -> Result<()> {
@@ -177,7 +255,8 @@ async fn offline_install(
     cmd.args([&image, "/bin/sh", "/install.sh", format]);
     run.exec(&mut cmd).await?;
     let mut files = Vec::new();
-    archives(&run.private.join(inputs[0].0), &mut files)?;
+    let source = run.private.join(inputs[0].0);
+    archives(&source, &mut files)?;
     files.sort_unstable();
     ensure!(
         !files.is_empty(),
@@ -196,6 +275,19 @@ async fn offline_install(
             .next()
             .filter(|digest| digest.len() == 64)
             .context("missing installed fixture digest")?;
+        if matches!(format, "rpm" | "debian") {
+            let relative = if source.is_file() {
+                Path::new(file.file_name().context("missing archive filename")?)
+            } else {
+                file.strip_prefix(&source)?
+            };
+            let saved = run
+                .artifacts
+                .join(format!("{format}-archives"))
+                .join(relative);
+            fs::create_dir_all(saved.parent().context("missing archive directory")?)?;
+            fs::copy(&file, saved)?;
+        }
         digests.push(json!({"name": file.file_name(), "sha256": sha256}));
     }
     fs::write(
