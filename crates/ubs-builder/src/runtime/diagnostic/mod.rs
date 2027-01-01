@@ -3,7 +3,8 @@
 //! Read-only Linux package diagnostics. No result authorizes reuse or changes a build outcome.
 //!
 //! Run `ubs-package-diff --left left.json --right right.json` as an unprivileged
-//! user. Each manifest is outside its dedicated artifact directory, whose flat
+//! user with only stdio inherited; the supervisor rejects extra inheritable
+//! descriptors. Each manifest is outside its dedicated artifact directory, whose flat
 //! inventory must match the manifest exactly. Supply the full result on each
 //! side and keep both directories stable while the diagnostic reads them.
 //! For example:
