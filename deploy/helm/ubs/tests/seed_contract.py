@@ -76,6 +76,9 @@ PROJECT_POLICIES = {
     BOOTSTRAP_POLICY: {"isolation_policy": "any", "worker_pool": BOOTSTRAP_POOL},
     LEAP_POLICY: {"isolation_policy": "kvm", "worker_pool": LEAP_POOL},
 }
+POLICY_DEFAULTS = {
+    "capabilities": [], "max_jobs": None, "cap_cpu": None, "cap_memory": None, "cap_disk": None,
+}
 UNKNOWN_POOL = {"code": "invalid_resource_policy", "detail": "Select an existing worker_pool"}
 BOOT_FILES = (f"{BOOT_PACKAGE}.spec", "build-images.sh", "dracut.conf")
 BOOT_RESULT = f"/build/{BOOTSTRAP_NAME}/_result"
@@ -198,6 +201,7 @@ class State:
         self.pool_problem = UNKNOWN_POOL
         self.pool_status = 400
         self.policy_response_overrides = {}
+        self.policy_changes_after_put = {}
         self.conflicting_policy = None
         self.boot_result = ("published", "succeeded")
         self.boot_results = []
@@ -344,7 +348,7 @@ class State:
                 self.project_policies[route] = {"max_jobs": 7}
                 self.policy_etags[route] = '"changed-by-admin"'
             return self.pool_status, json.dumps(self.pool_problem).encode()
-        self.project_policies[route] = submitted
+        self.project_policies[route] = POLICY_DEFAULTS | submitted | self.policy_changes_after_put.get(route, {})
         self.policy_etags[route] = etag.removesuffix('"') + '-changed"'
         self.writes.append((method, route))
         # A successful PUT alone is not evidence of the stored/effective read-back.
@@ -957,7 +961,7 @@ curl() {
         self.assertEqual(self.state.keyinfo_reads, 2)
         self.assertEqual(len(self.probe_objects()), 3)
         self.assertEqual(self.state.project_policies, {
-            route: old_policies[route] | policy for route, policy in PROJECT_POLICIES.items()
+            route: POLICY_DEFAULTS | old_policies[route] | policy for route, policy in PROJECT_POLICIES.items()
         })
         self.assertEqual(self.state.policy_calls, [
             (method, route, etag) for route in PROJECT_POLICIES
@@ -986,6 +990,17 @@ curl() {
         self.assertEqual(self.state.gate_probes, [*POLICIES, BOOT_RESULT, BOOT_BINARIES, BOOT_BUILDINFO])
         self.assertIn("seed: no changes; all seed data already present", output)
 
+    def test_first_policy_write_accepts_serialized_defaults(self):
+        for route in PROJECT_POLICIES:
+            self.state.project_policies[route] = None
+
+        self.seed()
+
+        self.assertEqual(self.state.committed, self.state.expected_sources)
+        self.state.writes.clear()
+        self.seed()
+        self.assertEqual(self.state.writes, [])
+
     def test_missing_pool_and_arguments_fail_without_contacting_staging(self):
         for pool in (None, "", " \t", LEAP_POOL):
             with self.subTest(pool=pool):
@@ -1013,7 +1028,8 @@ curl() {
                     *[("PUT", BOOTSTRAP_POLICY, etag)] * 3,
                     ("GET", BOOTSTRAP_POLICY, self.state.policy_etags[BOOTSTRAP_POLICY]),
                 ])
-                self.assertEqual(self.state.project_policies[BOOTSTRAP_POLICY], PROJECT_POLICIES[BOOTSTRAP_POLICY])
+                self.assertEqual(self.state.project_policies[BOOTSTRAP_POLICY],
+                                 POLICY_DEFAULTS | PROJECT_POLICIES[BOOTSTRAP_POLICY])
                 self.assertEqual(self.state.committed, self.state.expected_sources)
 
     def test_pool_registration_timeout_does_not_relax_policy_or_upload_sources(self):
@@ -1082,6 +1098,18 @@ curl() {
         self.assertEqual([method for method, _, _ in self.state.policy_calls], ["GET", "PUT", "GET"])
         self.assertEqual(self.state.gate_probes, [])
         self.assertEqual(self.state.committed, {})
+
+    def test_project_policy_readback_rejects_non_default_changes(self):
+        for changes in ({"max_jobs": None}, {"max_jobs": 7}, {"cap_cpu": 1000}, {"capabilities": []}):
+            with self.subTest(changes=changes):
+                self.reset_state()
+                self.state.project_policies[BOOTSTRAP_POLICY] = {"max_jobs": 5, "capabilities": ["large"]}
+                self.state.policy_changes_after_put[BOOTSTRAP_POLICY] = changes
+
+                self.seed("stored resource policy changed after PUT")
+
+                self.assertEqual(self.state.policy_calls[-1][:2], ("GET", BOOTSTRAP_POLICY))
+                self.assertEqual(self.state.committed, {})
 
     def test_isolation_must_be_confirmed_for_bootstrap_and_every_leap_package(self):
         bootstrap_policy, *leap_policies = POLICIES
