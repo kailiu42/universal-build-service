@@ -6,11 +6,13 @@ use ed25519_dalek::Signer as _;
 use prost::Message as _;
 
 use super::{
-    AccessDenied, CapabilityKeyring, CapabilitySigner, CapabilityToken, IssueError, KeyError,
-    MalformedCapability, StorageAccess, VerifyError,
+    AccessDenied, CACHE_TICKET_MAX_TTL_SECONDS, CACHE_TICKET_PREFIX, CapabilityKeyring,
+    CapabilitySigner, CapabilityToken, IssueError, KeyError, MalformedCapability, StorageAccess,
+    VerifyError,
 };
 use crate::worker::v1::{
-    BinaryGrant, CacheGrant, CapabilityClaims, LayerGrant, PesignPhase, SourceGrant,
+    BinaryGrant, CacheGrant, CacheTicketClaims, CapabilityClaims, LayerGrant, PesignPhase,
+    SourceGrant,
 };
 
 const KID: &str = "vector";
@@ -87,7 +89,11 @@ fn keyring() -> CapabilityKeyring {
 // Signs wire values directly so malformed claims reach the verifier independently
 // of the issuer's validation.
 fn sign_encoded(signer: &CapabilitySigner, claims: &str) -> String {
-    let signed = format!("ubscap.v1.{}.{claims}", signer.kid);
+    sign_prefixed(signer, "ubscap.v1.", claims)
+}
+
+fn sign_prefixed(signer: &CapabilitySigner, prefix: &str, claims: &str) -> String {
+    let signed = format!("{prefix}{}.{claims}", signer.kid);
     let signature = signer.key.sign(signed.as_bytes());
     format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
 }
@@ -608,4 +614,175 @@ fn debug_and_errors_do_not_disclose_bearer_or_pem() {
     let signer_debug = format!("{signer:?}");
     assert!(!signer_debug.contains(&format!("{SEED:?}")));
     assert!(!signer_debug.contains(&private_pem(&SEED)));
+}
+
+fn cache_ticket_claims() -> CacheTicketClaims {
+    CacheTicketClaims {
+        job_id: 42,
+        attempt: 3,
+        lease_id: 9,
+        issued_at: NOW,
+        not_after: NOW + CACHE_TICKET_MAX_TTL_SECONDS,
+        read_domains: vec![17, 5],
+        write_domain: 17,
+    }
+}
+
+#[test]
+fn cache_ticket_grants_exact_domains_and_keeps_the_bearer_redacted() {
+    let claims = cache_ticket_claims();
+    let ticket = signer().issue_cache_ticket(&claims).expect("issue ticket");
+    let ticket = CapabilityToken::try_from(ticket.into_string()).expect("wrap signed ticket");
+    assert!(ticket.as_str().starts_with("ubscap.cache.v1."));
+
+    let verified = keyring()
+        .verify_cache_ticket(ticket.as_str(), NOW)
+        .expect("verify cache ticket");
+    assert_eq!(verified.lease(), (42, 3, 9));
+    assert_eq!(verified.not_after(), claims.not_after);
+    for (domain, read, write) in [(17, true, true), (5, true, false), (1, false, false)] {
+        assert_eq!(verified.can_read(domain), read, "domain {domain}");
+        assert_eq!(verified.can_write(domain), write, "domain {domain}");
+    }
+
+    let debug = format!("{ticket:?} {verified:?}");
+    let encoded = URL_SAFE_NO_PAD.encode(claims.encode_to_vec());
+    assert!(!debug.contains(ticket.as_str()));
+    assert!(!debug.contains(&encoded));
+    assert!(!debug.contains("read_domains"));
+    assert!(!debug.contains("write_domain"));
+}
+
+#[test]
+fn cache_ticket_and_native_capability_verifiers_reject_each_others_tokens() {
+    let signer = signer();
+    let keys = keyring();
+    let cache = signer
+        .issue_cache_ticket(&cache_ticket_claims())
+        .expect("issue ticket");
+    let mut native_claims = claims();
+    native_claims.caches.push(CacheGrant {
+        domain: 17,
+        read: true,
+        write: true,
+    });
+    let native = signer.issue(&native_claims).expect("issue job capability");
+    assert_eq!(
+        keys.verify(cache.as_str(), NOW).err(),
+        Some(VerifyError::MalformedToken)
+    );
+    assert_eq!(
+        keys.verify_cache_ticket(native.as_str(), NOW).err(),
+        Some(VerifyError::MalformedToken)
+    );
+
+    let cache_relabelled = cache
+        .as_str()
+        .replacen(CACHE_TICKET_PREFIX, "ubscap.v1.", 1);
+    let native_relabelled = native
+        .as_str()
+        .replacen("ubscap.v1.", CACHE_TICKET_PREFIX, 1);
+    assert_eq!(
+        keys.verify(&cache_relabelled, NOW).err(),
+        Some(VerifyError::InvalidSignature)
+    );
+    assert_eq!(
+        keys.verify_cache_ticket(&native_relabelled, NOW).err(),
+        Some(VerifyError::InvalidSignature)
+    );
+}
+
+#[test]
+fn cache_ticket_issuer_and_verifier_enforce_scope_and_lifetime_limits() {
+    let signer = signer();
+    let keys = keyring();
+    let mut boundary = cache_ticket_claims();
+    boundary.read_domains = (1..=16).collect();
+    boundary.write_domain = 16;
+    let ticket = signer
+        .issue_cache_ticket(&boundary)
+        .expect("issue ticket with 16 read domains");
+    let verified = keys
+        .verify_cache_ticket(ticket.as_str(), NOW)
+        .expect("verify ticket with 16 read domains");
+    assert!(verified.can_read(16));
+    assert!(verified.can_write(16));
+
+    for (read_domains, write_domain) in [
+        (vec![], 1),
+        (vec![1, 2, 1], 1),
+        (vec![1, 0], 1),
+        (vec![-1, 1], 1),
+        (vec![0, 1], 0),
+        (vec![1, 2], 3),
+        ((1..=17).collect(), 1),
+    ] {
+        let invalid = CacheTicketClaims {
+            read_domains,
+            write_domain,
+            ..cache_ticket_claims()
+        };
+        assert_invalid_cache_ticket(&signer, &keys, &invalid);
+    }
+    for (job_id, attempt, lease_id, not_after) in [
+        (0, 3, 9, NOW + 1),
+        (42, 0, 9, NOW + 1),
+        (42, 3, 0, NOW + 1),
+        (42, 3, 9, NOW - 1),
+        (42, 3, 9, NOW),
+        (42, 3, 9, NOW + CACHE_TICKET_MAX_TTL_SECONDS + 1),
+    ] {
+        let invalid = CacheTicketClaims {
+            job_id,
+            attempt,
+            lease_id,
+            not_after,
+            ..cache_ticket_claims()
+        };
+        assert_invalid_cache_ticket(&signer, &keys, &invalid);
+    }
+}
+
+fn assert_invalid_cache_ticket(
+    signer: &CapabilitySigner,
+    keys: &CapabilityKeyring,
+    claims: &CacheTicketClaims,
+) {
+    assert_eq!(
+        signer.issue_cache_ticket(claims).err(),
+        Some(IssueError::InvalidClaims),
+        "{claims:?}"
+    );
+    let encoded = URL_SAFE_NO_PAD.encode(claims.encode_to_vec());
+    let ticket = sign_prefixed(signer, CACHE_TICKET_PREFIX, &encoded);
+    assert_eq!(
+        keys.verify_cache_ticket(&ticket, NOW).err(),
+        Some(VerifyError::InvalidClaims),
+        "{claims:?}"
+    );
+}
+
+#[test]
+fn cache_ticket_expires_at_its_signed_expiry_without_grace() {
+    let claims = CacheTicketClaims {
+        issued_at: u64::MAX - 1,
+        not_after: u64::MAX,
+        ..cache_ticket_claims()
+    };
+    let ticket = signer().issue_cache_ticket(&claims).expect("issue ticket");
+    let keys = keyring();
+    assert_eq!(
+        keys.verify_cache_ticket(ticket.as_str(), claims.issued_at - 31)
+            .err(),
+        Some(VerifyError::NotYetValid)
+    );
+    assert!(
+        keys.verify_cache_ticket(ticket.as_str(), claims.not_after - 1)
+            .is_ok()
+    );
+    assert_eq!(
+        keys.verify_cache_ticket(ticket.as_str(), claims.not_after)
+            .err(),
+        Some(VerifyError::Expired)
+    );
 }

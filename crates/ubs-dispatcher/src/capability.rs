@@ -21,10 +21,14 @@ use ubs_model::{
 };
 use ubs_proto::{
     capability::{
-        CAPABILITY_METADATA_KEY, CapabilityKeyring, CapabilitySigner, VerifiedCapability,
+        CACHE_TICKET_MAX_TTL_SECONDS, CAPABILITY_METADATA_KEY, CapabilityKeyring, CapabilitySigner,
+        VerifiedCapability,
     },
     execution::Selection,
-    worker::v1::{BinaryGrant, CapabilityClaims, CommitResultRequest, PesignPhase, SourceGrant},
+    worker::v1::{
+        BinaryGrant, CacheTicketClaims, CapabilityClaims, CommitResultRequest, PesignPhase,
+        SourceGrant,
+    },
     yocto::grant_claims,
 };
 
@@ -105,6 +109,67 @@ pub fn load(config: &DispatcherConfig) -> anyhow::Result<(CapabilitySigner, Capa
 
 // Retain only the grants between renewals, not the potentially multi-MiB XML.
 pub(crate) struct Grants(CapabilityClaims);
+
+/// Relay scope is retained only for Kubernetes Yocto, separately from worker RPC grants.
+pub(crate) struct CacheTicket(CacheTicketClaims);
+
+impl CacheTicket {
+    pub(crate) fn yocto(
+        provider: ExecutionProvider,
+        lease: JobLease,
+        domain_chain: &[i64],
+    ) -> Option<Self> {
+        if provider != ExecutionProvider::Kubernetes {
+            return None;
+        }
+        let write_domain = *domain_chain.first()?;
+        Some(Self(CacheTicketClaims {
+            job_id: u64::try_from(lease.job.id.get()).ok()?,
+            attempt: lease.job.attempt.get(),
+            lease_id: lease.lease_id.get(),
+            issued_at: 0,
+            not_after: 0,
+            read_domains: domain_chain.to_vec(),
+            write_domain,
+        }))
+    }
+
+    pub(crate) fn refresh_due(&self, now: OffsetDateTime, deadline: OffsetDateTime) -> bool {
+        let (Ok(now), Ok(deadline)) = (unix_seconds(now), unix_seconds(deadline)) else {
+            return false;
+        };
+        // Don't send another ticket if its expiry cannot be moved forward.
+        deadline > now
+            && deadline > self.0.not_after
+            && self.0.not_after.saturating_sub(now) <= CACHE_TICKET_MAX_TTL_SECONDS / 2
+    }
+
+    pub(crate) fn issue(
+        ticket: Option<&mut Self>,
+        gateway: &Gateway,
+        deadline: OffsetDateTime,
+    ) -> Result<String, Status> {
+        let Some(Self(claims)) = ticket else {
+            return Ok(String::new());
+        };
+        let issued_at = unix_seconds(gateway.0.clock.now())?;
+        let not_after =
+            unix_seconds(deadline)?.min(issued_at.saturating_add(CACHE_TICKET_MAX_TTL_SECONDS));
+        if not_after <= issued_at {
+            return Err(Status::failed_precondition(
+                "relay cache ticket requires an unexpired lease",
+            ));
+        }
+        claims.issued_at = issued_at;
+        claims.not_after = not_after;
+        gateway
+            .0
+            .signer
+            .issue_cache_ticket(claims)
+            .map(|ticket| ticket.into_string())
+            .map_err(|_| Status::internal("could not issue relay cache ticket"))
+    }
+}
 
 impl Grants {
     pub(crate) fn new(

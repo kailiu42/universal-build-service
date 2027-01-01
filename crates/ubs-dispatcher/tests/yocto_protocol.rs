@@ -39,7 +39,7 @@ use ubs_model::yocto::{
     YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef,
     YoctoPackageKind, YoctoPlanUnit, YoctoRelease, YoctoRole, YoctoSchemaVersion,
 };
-use ubs_proto::capability::{StorageAccess, VerifiedCapability};
+use ubs_proto::capability::{CACHE_TICKET_MAX_TTL_SECONDS, StorageAccess, VerifiedCapability};
 use ubs_proto::execution::encode_offer;
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message as Reply;
@@ -502,6 +502,10 @@ async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Res
     let assignment = assigned(&mut dedicated).await;
     assert_eq!(assignment.job_id, typed.get().cast_unsigned());
     assert!(assignment.grant.is_some());
+    assert!(
+        assignment.cache_ticket.is_empty(),
+        "KVM Yocto has no relay ticket"
+    );
     let lease = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)?;
     let mut conn = fixture.db().pool().acquire().await?;
     let record = PgBuildJobs
@@ -698,11 +702,14 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
         panic!("heartbeat must renew the active Yocto lease");
     };
     assert_eq!(renewed.lease_id, assignment.lease_id);
+    assert_ne!(renewed.cache_ticket, assignment.cache_ticket);
     scoped(
         &fixture,
         &composition,
         &AssignJob {
+            lease_expires_at: renewed.lease_expires_at,
             capability_token: renewed.capability_token,
+            cache_ticket: renewed.cache_ticket,
             ..assignment.clone()
         },
     )?;
@@ -715,7 +722,9 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
     assert_ne!(handed.lease_id, assignment.lease_id);
     let current = AssignJob {
         lease_id: handed.lease_id,
+        lease_expires_at: handed.lease_expires_at,
         capability_token: handed.capability_token,
+        cache_ticket: handed.cache_ticket,
         ..assignment.clone()
     };
     scoped(&fixture, &composition, &current)?;
@@ -788,6 +797,67 @@ fn progress_report(assignment: &AssignJob, sequence: u64) -> JobProgress {
         total: 2,
         ..JobProgress::default()
     }
+}
+
+#[tokio::test]
+async fn long_yocto_lease_refreshes_only_the_relay_ticket() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let composition = Composition::create(&fixture).await?;
+    composition.schedule(&fixture, 1).await?;
+    let mut config = settings();
+    config.lease_duration = serde_json::from_value(json!("30m"))?;
+    config.heartbeat_ttl = serde_json::from_value(json!("12m"))?;
+    let replica = fixture.replica_with(fixture.db().clone(), config).await;
+    let (mut worker, welcome) = replica
+        .connect(WORKER_BEARER, yocto_worker("relay", ExecutionClass::Kata))
+        .await;
+    assert!(u64::from(welcome.heartbeat_interval) <= CACHE_TICKET_MAX_TTL_SECONDS / 3);
+    let assignment = assign(&mut worker).await;
+    started(&worker, &assignment).await?;
+    let (_, keys) = test_keys();
+    let now = fixture.clock.now().unix_timestamp().try_into()?;
+    let first = keys.verify_cache_ticket(&assignment.cache_ticket, now)?;
+    assert_eq!(first.not_after(), now + CACHE_TICKET_MAX_TTL_SECONDS);
+    assert!(first.not_after() < assignment.lease_expires_at);
+
+    fixture
+        .clock
+        .advance(Duration::from_secs(CACHE_TICKET_MAX_TTL_SECONDS / 2));
+    worker.send(heartbeat(&assignment)).await?;
+    let Reply::LeaseRenewed(renewed) = reply(&mut worker).await else {
+        panic!("a live Busy slot must refresh its relay ticket before it expires");
+    };
+    assert_eq!(renewed.lease_expires_at, assignment.lease_expires_at);
+    assert_eq!(renewed.capability_token, assignment.capability_token);
+    let now = fixture.clock.now().unix_timestamp().try_into()?;
+    let refreshed = keys.verify_cache_ticket(&renewed.cache_ticket, now)?;
+    assert_eq!(refreshed.lease(), first.lease());
+    assert_eq!(refreshed.not_after(), now + CACHE_TICKET_MAX_TTL_SECONDS);
+    assert!(refreshed.not_after() < renewed.lease_expires_at);
+    assert!(refreshed.can_write(composition.domain));
+    assert!(refreshed.can_read(composition.ancestor));
+    assert!(!refreshed.can_write(composition.ancestor));
+
+    fixture
+        .clock
+        .advance(Duration::from_secs(CACHE_TICKET_MAX_TTL_SECONDS / 2));
+    fixture
+        .cancel(&assignment, ubs_db::build::jobs::CancelMode::Discard)
+        .await;
+    worker.send(heartbeat(&assignment)).await?;
+    let Reply::CancelJob(cancelled) = reply(&mut worker).await else {
+        panic!("cancellation must take precedence over a due refresh");
+    };
+    assert_eq!(cancelled.mode(), CancelMode::Discard);
+    assert!(
+        timeout(Duration::from_millis(50), worker.recv())
+            .await
+            .is_err()
+    );
+
+    drop((worker, replica));
+    fixture.close().await;
+    Ok(())
 }
 
 async fn read_progress(
@@ -877,10 +947,19 @@ async fn progress_with_a_stalled_redis_does_not_gate_renewal_or_commit() -> anyh
 
 fn scoped(fixture: &Fixture, composition: &Composition, job: &AssignJob) -> anyhow::Result<()> {
     let (_, keys) = test_keys();
-    let cap: VerifiedCapability = keys.verify(
-        &job.capability_token,
-        fixture.clock.now().unix_timestamp().try_into()?,
-    )?;
+    let now = fixture.clock.now().unix_timestamp().try_into()?;
+    let ticket = keys.verify_cache_ticket(&job.cache_ticket, now)?;
+    assert_eq!(ticket.lease(), (job.job_id, job.attempt, job.lease_id));
+    assert!(ticket.not_after() <= job.lease_expires_at);
+    assert!(ticket.not_after() <= now + CACHE_TICKET_MAX_TTL_SECONDS);
+    assert!(ticket.can_read(composition.domain));
+    assert!(ticket.can_read(composition.ancestor));
+    assert!(!ticket.can_read(composition.domain.max(composition.ancestor) + 1));
+    assert!(ticket.can_write(composition.domain));
+    assert!(!ticket.can_write(composition.ancestor));
+    assert!(keys.verify(&job.cache_ticket, now).is_err());
+
+    let cap: VerifiedCapability = keys.verify(&job.capability_token, now)?;
     cap.ensure_lease(job.job_id, job.attempt, job.lease_id)?;
     assert!(!cap.project_boot_capable());
     for access in [

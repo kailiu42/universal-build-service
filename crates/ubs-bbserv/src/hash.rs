@@ -12,6 +12,10 @@ pub(crate) struct Refresh {
 }
 
 impl Refresh {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub(crate) fn is_full(&self) -> bool {
         self.pending.len() >= 128
     }

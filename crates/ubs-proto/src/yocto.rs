@@ -29,7 +29,7 @@ const MAX_DOMAINS: usize = 16;
 const TASK_SCHEMA_V1: u32 = YoctoTaskSchema::V1 as u32;
 const TASK_SCHEMA_V2: u32 = YoctoTaskSchema::V2 as u32;
 
-// Allow for the capability token, job identity, selection, grant, and protobuf framing.
+// Allow for bearer credentials, job identity, selection, grant, and protobuf framing.
 const YOCTO_ASSIGN_RESERVE: usize = 16 * 1024;
 
 /// Maximum estimated protobuf size of a Yocto task before it is queued.
@@ -1016,6 +1016,7 @@ mod tests {
             lease_expires_at: u64::MAX,
             job_name: "x".repeat(MAX_IDENTIFIER_BYTES),
             capability_token: "x".repeat(8 * 1024),
+            cache_ticket: "x".repeat(1024),
             grant: Some(ResourceGrant {
                 charged: Some(ResourceVector {
                     cpu_millis: u64::MAX,

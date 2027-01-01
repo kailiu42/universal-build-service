@@ -23,6 +23,7 @@ use ubs_model::types::{
     ExecutionProvider, JobId, OfferedWorkload, ResourceGrant, ResourceVector, SizingMode,
 };
 use ubs_model::xml::BuildInfo;
+use ubs_proto::capability::CACHE_TICKET_MAX_TTL_SECONDS;
 use ubs_proto::execution::Selection;
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message as Response;
@@ -286,15 +287,23 @@ impl Connection {
                 worker_build::metadata(&hello.worker_version, hello.git_commit, hello.crates),
             )
         });
+        let mut heartbeat_interval = gateway.0.settings.heartbeat_interval().as_secs();
+        if profile.execution.provider() == ExecutionProvider::Kubernetes
+            && profile
+                .execution
+                .offers()
+                .iter()
+                .any(|offer| matches!(offer.workload, OfferedWorkload::Yocto { .. }))
+        {
+            // A Busy slot must report while a cache ticket is still renewable.
+            heartbeat_interval = heartbeat_interval.min(CACHE_TICKET_MAX_TTL_SECONDS / 3);
+        }
         send(
             outbox,
             Response::Welcome(Welcome {
                 session_id: session_id.to_owned(),
                 protocol_revision: WORKER_PROTOCOL_REVISION,
-                heartbeat_interval: u32::try_from(
-                    gateway.0.settings.heartbeat_interval().as_secs(),
-                )
-                .unwrap_or(u32::MAX),
+                heartbeat_interval: u32::try_from(heartbeat_interval).unwrap_or(u32::MAX),
             }),
         )
         .await?;
@@ -370,6 +379,7 @@ struct Assignment {
     lease: JobLease,
     deadline: OffsetDateTime,
     grants: capability::Grants,
+    cache_ticket: Option<capability::CacheTicket>,
     phase: Phase,
     sent_assign: bool,
     cancel: Option<CancelMode>,
@@ -378,6 +388,23 @@ struct Assignment {
 }
 
 impl Assignment {
+    fn renewed(&mut self, gateway: &Gateway) -> Result<LeaseRenewed, Status> {
+        let lease = self.lease;
+        let deadline = self.deadline;
+        Ok(LeaseRenewed {
+            job_id: wire_id(lease.job.id),
+            attempt: lease.job.attempt.get(),
+            lease_id: lease.lease_id.get(),
+            lease_expires_at: wire_time(deadline)?,
+            capability_token: self.grants.issue(gateway)?,
+            cache_ticket: capability::CacheTicket::issue(
+                self.cache_ticket.as_mut(),
+                gateway,
+                deadline,
+            )?,
+        })
+    }
+
     fn request_cancel(&mut self, mode: CancelMode) -> Option<CancelMode> {
         let strongest = self.cancel.map_or(mode, |old| lease::merge(old, mode));
         if self.cancel == Some(strongest) {
@@ -860,7 +887,7 @@ impl Actor<'_> {
                 OfferedWorkload::Yocto { .. } => self.hand_over_yocto(previous, &original).await?,
             };
             match handover {
-                Ok(assignment) => {
+                Ok(mut assignment) => {
                     if !self.gateway.0.resume_bindings.update(
                         previous,
                         assignment.lease,
@@ -876,7 +903,8 @@ impl Actor<'_> {
                         .await?;
                         continue;
                     }
-                    self.send_renewed(&assignment).await?;
+                    let renewed = assignment.renewed(self.gateway)?;
+                    send(self.outbox, Response::LeaseRenewed(renewed)).await?;
                     self.assignments.insert(previous.job.id, assignment);
                 }
                 Err(mode) => send_cancel(self.outbox, resume.job_id, resume.attempt, mode).await?,
@@ -1080,6 +1108,7 @@ impl Actor<'_> {
             lease: handed.lease,
             deadline: handed.lease_expires_at,
             grants,
+            cache_ticket: None,
             phase,
             sent_assign: false,
             cancel: None,
@@ -1193,6 +1222,11 @@ impl Actor<'_> {
             handed.lease_expires_at,
             execution,
         )?;
+        let cache_ticket = capability::CacheTicket::yocto(
+            original.selection.provider,
+            handed.lease,
+            &execution.domain_chain,
+        );
         match PgWorkers
             .lock_session_generation(&mut tx, &self.profile.worker_id, self.generation, false)
             .await
@@ -1206,6 +1240,7 @@ impl Actor<'_> {
             lease: handed.lease,
             deadline: handed.lease_expires_at,
             grants,
+            cache_ticket,
             phase,
             sent_assign: false,
             cancel: None,
@@ -1328,6 +1363,7 @@ impl Actor<'_> {
             yocto_task: None,
             selection: Some(selection.to_wire()),
             recovery_proof,
+            cache_ticket: String::new(),
         };
         self.offer(
             message,
@@ -1335,6 +1371,7 @@ impl Actor<'_> {
                 lease,
                 deadline,
                 grants,
+                cache_ticket: None,
                 phase: Phase::Assigned,
                 sent_assign: true,
                 cancel: None,
@@ -1385,15 +1422,32 @@ impl Actor<'_> {
                     execution,
                 )
                 .ok()?;
+                let mut cache_ticket = capability::CacheTicket::yocto(
+                    selection.provider,
+                    lease,
+                    &execution.domain_chain,
+                );
                 let task = yocto::assemble(view).ok()?;
                 let token = grants.issue(self.gateway).ok()?;
-                Some((task, grants, token, inputs_digest))
+                let relay_token =
+                    capability::CacheTicket::issue(cache_ticket.as_mut(), self.gateway, deadline)
+                        .ok()?;
+                Some((
+                    task,
+                    grants,
+                    token,
+                    inputs_digest,
+                    cache_ticket,
+                    relay_token,
+                ))
             })(),
             Ok(None) => return Ok(()),
             Err(BuildError::InvalidInput) => None,
             Err(error) => return Err(unavailable(error)),
         };
-        let Some((task, grants, capability_token, inputs_digest)) = prepared else {
+        let Some((task, grants, capability_token, inputs_digest, cache_ticket, relay_token)) =
+            prepared
+        else {
             tracing::warn!(job = ?lease.job, "invalid Yocto assignment data");
             self.release(lease, Some(RejectReason::InvalidGrant))
                 .await?;
@@ -1411,6 +1465,7 @@ impl Actor<'_> {
             buildinfo: Vec::new(),
             selection: Some(selection.to_wire()),
             recovery_proof: Vec::new(),
+            cache_ticket: relay_token,
         };
         if let Err(error) = check_assign(&message) {
             tracing::warn!(
@@ -1433,6 +1488,7 @@ impl Actor<'_> {
                 lease,
                 deadline,
                 grants,
+                cache_ticket,
                 phase: Phase::Assigned,
                 sent_assign: true,
                 cancel: None,
@@ -1702,13 +1758,24 @@ impl Actor<'_> {
             let remaining = (assignment.deadline - now).try_into().unwrap_or_default();
             let lease = assignment.lease;
             let duration = self.gateway.0.settings.lease_duration.as_std();
-            let live = if assignment.cancel.is_none() && lease::renew_due(remaining, duration) {
+            let extend_lease = assignment.cancel.is_none() && lease::renew_due(remaining, duration);
+            let live = if extend_lease {
                 self.renew(lease, duration).await?
             } else {
                 self.check_cancel(id).await?
             };
             if live && let Some(assignment) = self.assignments.get_mut(&id) {
                 assignment.last_seen = Some(now.unix_timestamp());
+                // After the current lease/cancellation check, refresh the relay
+                // ticket without mutating the durable lease or its worker grant.
+                if !extend_lease
+                    && assignment.cache_ticket.as_ref().is_some_and(|ticket| {
+                        ticket.refresh_due(self.gateway.0.clock.now(), assignment.deadline)
+                    })
+                {
+                    let renewed = assignment.renewed(self.gateway)?;
+                    send(self.outbox, Response::LeaseRenewed(renewed)).await?;
+                }
             }
         }
         let seen: Vec<_> = self
@@ -1766,27 +1833,10 @@ impl Actor<'_> {
                 .resume_bindings
                 .update(lease, lease, assignment.deadline, now);
             assignment.grants.renew(now, assignment.deadline)?;
-            let assignment = &self.assignments[&lease.job.id];
-            self.send_renewed(assignment).await?;
+            let renewed = assignment.renewed(self.gateway)?;
+            send(self.outbox, Response::LeaseRenewed(renewed)).await?;
             Ok(true)
         }
-    }
-
-    async fn send_renewed(&self, assignment: &Assignment) -> Result<(), Status> {
-        let lease = assignment.lease;
-        let deadline = assignment.deadline;
-        let capability_token = assignment.grants.issue(self.gateway)?;
-        send(
-            self.outbox,
-            Response::LeaseRenewed(LeaseRenewed {
-                job_id: wire_id(lease.job.id),
-                attempt: lease.job.attempt.get(),
-                lease_id: lease.lease_id.get(),
-                lease_expires_at: wire_time(deadline)?,
-                capability_token,
-            }),
-        )
-        .await
     }
 
     async fn notify_cancel(&mut self, job: JobAttempt, cancel: CancelMode) -> Result<(), Status> {

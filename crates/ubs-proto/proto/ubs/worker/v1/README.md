@@ -587,6 +587,27 @@ the capability; do not pass it into the build sandbox.
 
 ### Yocto cachestore
 
+For Kubernetes Yocto assignments, WorkerGateway revision 4 carries a separate
+`cache_ticket` on `AssignJob` and replaces it on `LeaseRenewed`. Give only this
+opaque bearer to the trusted relay, never the job's `capability_token` or
+Worker credentials. The relay uses it directly on the trusted cachestore
+origin; it never connects to the WorkerGateway or worker daemon. The ticket
+uses the signed `ubscap.cache.v1` format and has no Layer, incoming, or job RPC
+authority. Apply a replacement even when the assignment's lease deadline is
+unchanged.
+
+The ticket permits `sstate` reads and BitBake hash equivalence and PR service
+access in its explicit read domains, and writes only in the current domain.
+It does not permit access to download, plan, or attribution objects. It
+expires at the signed deadline (at most five minutes, without expiry grace).
+The cachestore checks the exact current Yocto attempt and lease on each
+object request, again before publishing an upload, and on every command in
+an upgraded BitBake session. Cancellation, lease expiry or replacement, and
+attempt completion invalidate the ticket even before its signed deadline.
+An upgrade stays bound to its initial ticket; use a fresh upgrade with the
+replacement ticket before that deadline. The relay must fail closed if it
+cannot replace or use its ticket.
+
 Configure a separate trusted HTTPS cachestore origin independently of jobs.
 On this origin, `/v1/cache/<domain>/<kind>/<path>` identifies an immutable
 object. `domain` is a positive decimal trust-domain ID and `kind` is
@@ -617,7 +638,8 @@ This internal route is read-only.
 
 BitBake hash equivalence and PR sessions use the same HTTPS origin.
 Send `GET /v1/bbserv/<domain>/<service>` over HTTP/1.1 with the worker
-capability, `Connection: Upgrade` and `Upgrade: ubs-bbserv.v1`. The service
+capability (or the relay cache ticket), `Connection: Upgrade` and
+`Upgrade: ubs-bbserv.v1`. The service
 is `hashequiv` or `prserv`. The capability needs an explicit read grant for
 the requested domain and for each of its ancestors; otherwise the request
 returns `403`. With an explicit write grant for the requested domain the

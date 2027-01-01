@@ -2421,6 +2421,7 @@ workloads:
             lease_id: grant.id,
             lease_expires_at: grant.expires_at,
             capability_token: grant.token,
+            cache_ticket: String::new(),
         }
     }
 

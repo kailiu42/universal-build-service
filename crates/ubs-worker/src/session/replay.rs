@@ -171,6 +171,7 @@ impl Replay {
                         lease_id: 2,
                         lease_expires_at: assignment.lease_expires_at,
                         capability_token: assignment.capability_token,
+                        cache_ticket: String::new(),
                     }),
                 )?;
                 ensure!(

@@ -155,6 +155,7 @@ pub(crate) async fn serve(
                     }
                     Err(error) => return Err(error),
                 };
+                access.authorize(&server.pool, deadline).await?;
                 let (name, args) = match command(&value) {
                     Ok(command) => command,
                     Err(Error::Protocol(message)) => {
@@ -215,6 +216,7 @@ pub(crate) async fn serve(
                 else {
                     break;
                 };
+                access.authorize(&server.pool, deadline).await?;
                 let unihash;
                 let response: &[u8] = match stream_request(mode, line)? {
                     StreamRequest::End => {
@@ -253,7 +255,11 @@ pub(crate) async fn serve(
             timed_query(deadline, refresh.flush(&server.pool, &access)).await?;
         }
     }
-    timed_query(deadline, refresh.flush(&server.pool, &access)).await
+    if !refresh.is_empty() {
+        access.authorize(&server.pool, deadline).await?;
+        timed_query(deadline, refresh.flush(&server.pool, &access)).await?;
+    }
+    Ok(())
 }
 
 async fn timed_query<T>(

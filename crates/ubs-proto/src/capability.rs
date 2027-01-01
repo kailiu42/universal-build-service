@@ -1,4 +1,4 @@
-//! Signing and verification of version-one job capability tokens.
+//! Signing and verification of version-one job capabilities and cache tickets.
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
@@ -11,19 +11,30 @@ use ed25519_dalek::{
 use prost::Message;
 use thiserror::Error;
 
-use crate::worker::v1::{BinaryGrant, CapabilityClaims, PesignPhase, SourceGrant};
+use crate::worker::v1::{
+    BinaryGrant, CacheTicketClaims, CapabilityClaims, PesignPhase, SourceGrant,
+};
 
 /// gRPC metadata key for the capability token, separate from OIDC authentication.
 pub const CAPABILITY_METADATA_KEY: &str = "ubs-capability";
+
+/// Wire prefix for a cache-only bearer ticket.
+pub const CACHE_TICKET_PREFIX: &str = "ubscap.cache.v1.";
+/// Maximum lifetime of a cache ticket in seconds.
+pub const CACHE_TICKET_MAX_TTL_SECONDS: u64 = 300;
 
 const PREFIX: &str = "ubscap.v1.";
 const MAX_TOKEN_BYTES: usize = 8 * 1024;
 const MAX_TTL_SECONDS: u64 = 24 * 60 * 60;
 const MAX_GRANTS: usize = 256;
+const MAX_CACHE_READ_DOMAINS: usize = 16;
 const CLOCK_SKEW_SECONDS: u64 = 30;
 const ENCODED_SIGNATURE_LEN: usize = (Signature::BYTE_SIZE * 8).div_ceil(6);
-// Excludes the key ID and claims; includes both separators after PREFIX.
-const FRAMING_LEN: usize = PREFIX.len() + 2 + ENCODED_SIGNATURE_LEN;
+
+// Excludes the key ID and claims; includes both separators after the prefix.
+const fn framing_len(prefix: &str) -> usize {
+    prefix.len() + 2 + ENCODED_SIGNATURE_LEN
+}
 
 /// An opaque bearer token. Its wire value is deliberately omitted from `Debug`.
 #[derive(Clone, PartialEq, Eq)]
@@ -94,14 +105,14 @@ pub enum KeyError {
     DuplicateKeyId,
 }
 
-/// Why the supplied claims could not be issued as a v1 capability.
+/// Why the supplied claims could not be issued as a capability or cache ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum IssueError {
-    /// The claims violate v1 job, lifetime, or grant constraints.
+    /// The claims violate lease, lifetime, or grant constraints.
     #[error("invalid capability claims")]
     InvalidClaims,
-    /// The resulting wire value would exceed the v1 token size limit.
+    /// The resulting wire value would exceed the token size limit.
     #[error("capability token exceeds the size limit")]
     TokenTooLong,
 }
@@ -144,12 +155,36 @@ impl CapabilitySigner {
         if !valid_claims(claims) {
             return Err(IssueError::InvalidClaims);
         }
+        self.issue_envelope(PREFIX, claims)
+    }
 
-        let overhead = FRAMING_LEN + self.kid.len();
-        let claims_len = encoded_claims_len(claims, self.kid.len())?;
+    /// Issues a cache-only ticket from claims whose timestamps are Unix seconds.
+    ///
+    /// The caller chooses the validity window; this method does not read a clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IssueError`] if the claims violate cache ticket limits or the
+    /// resulting token would be too large.
+    pub fn issue_cache_ticket(
+        &self,
+        claims: &CacheTicketClaims,
+    ) -> Result<CapabilityToken, IssueError> {
+        if !valid_cache_ticket_claims(claims) {
+            return Err(IssueError::InvalidClaims);
+        }
+        self.issue_envelope(CACHE_TICKET_PREFIX, claims)
+    }
 
+    fn issue_envelope(
+        &self,
+        prefix: &str,
+        claims: &impl Message,
+    ) -> Result<CapabilityToken, IssueError> {
+        let overhead = framing_len(prefix) + self.kid.len();
+        let claims_len = envelope_claims_len(claims, overhead)?;
         let mut token = String::with_capacity(overhead + claims_len);
-        token.push_str(PREFIX);
+        token.push_str(prefix);
         token.push_str(&self.kid);
         token.push('.');
         URL_SAFE_NO_PAD.encode_string(claims.encode_to_vec(), &mut token);
@@ -170,10 +205,10 @@ impl fmt::Debug for CapabilitySigner {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum VerifyError {
-    /// The wire value exceeds the v1 token size limit.
+    /// The wire value exceeds the token size limit.
     #[error("capability token exceeds the size limit")]
     TokenTooLong,
-    /// The envelope or its base64url encoding is not valid v1 syntax.
+    /// The envelope or its base64url encoding is not valid for the expected token type.
     #[error("malformed capability token")]
     MalformedToken,
     /// The key ID is not configured in the verifier.
@@ -182,13 +217,13 @@ pub enum VerifyError {
     /// The token did not verify with the named key.
     #[error("invalid capability signature")]
     InvalidSignature,
-    /// The signed payload is not a valid v1 claims message.
+    /// The signed payload is not valid claims for the expected token type.
     #[error("invalid capability claims")]
     InvalidClaims,
     /// The current time precedes the validity window beyond the allowed skew.
     #[error("capability token is not yet valid")]
     NotYetValid,
-    /// The current time exceeds the validity window beyond the allowed skew.
+    /// The validity window has ended, accounting for any allowed expiry skew.
     #[error("capability token has expired")]
     Expired,
 }
@@ -242,12 +277,61 @@ impl CapabilityKeyring {
     /// Returns [`VerifyError`] for an oversized, malformed, unauthenticated,
     /// or out-of-window token, or for invalid signed claims.
     pub fn verify(&self, token: &str, now: u64) -> Result<VerifiedCapability, VerifyError> {
+        // Unknown protobuf fields are ignored. Only add grants to v1; any new
+        // constraint requires a token version that old verifiers will reject.
+        let claims: CapabilityClaims = self.verify_envelope(PREFIX, token)?;
+        if !valid_claims(&claims) {
+            return Err(VerifyError::InvalidClaims);
+        }
+        if claims.issued_at.saturating_sub(now) > CLOCK_SKEW_SECONDS {
+            return Err(VerifyError::NotYetValid);
+        }
+        let capability = VerifiedCapability { claims };
+        if capability.is_expired(now) {
+            return Err(VerifyError::Expired);
+        }
+        Ok(capability)
+    }
+
+    /// Verifies a cache-only ticket for the supplied Unix time in seconds.
+    ///
+    /// The issuer's clock may be up to 30 seconds ahead, but expiry is strict:
+    /// a ticket is invalid at or after its signed expiry. Verification does not
+    /// check live job or lease state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VerifyError`] for an oversized, malformed, unauthenticated,
+    /// or out-of-window ticket, or for invalid signed claims.
+    pub fn verify_cache_ticket(
+        &self,
+        token: &str,
+        now: u64,
+    ) -> Result<VerifiedCacheTicket, VerifyError> {
+        let claims: CacheTicketClaims = self.verify_envelope(CACHE_TICKET_PREFIX, token)?;
+        if !valid_cache_ticket_claims(&claims) {
+            return Err(VerifyError::InvalidClaims);
+        }
+        if claims.issued_at.saturating_sub(now) > CLOCK_SKEW_SECONDS {
+            return Err(VerifyError::NotYetValid);
+        }
+        if now >= claims.not_after {
+            return Err(VerifyError::Expired);
+        }
+        Ok(VerifiedCacheTicket { claims })
+    }
+
+    fn verify_envelope<T: Message + Default>(
+        &self,
+        prefix: &str,
+        token: &str,
+    ) -> Result<T, VerifyError> {
         if token.len() > MAX_TOKEN_BYTES {
             return Err(VerifyError::TokenTooLong);
         }
         let (signed, signature) = token.rsplit_once('.').ok_or(VerifyError::MalformedToken)?;
         let (kid, claims) = signed
-            .strip_prefix(PREFIX)
+            .strip_prefix(prefix)
             .and_then(|body| body.split_once('.'))
             .ok_or(VerifyError::MalformedToken)?;
         if !valid_kid(kid)
@@ -271,27 +355,13 @@ impl CapabilityKeyring {
         let payload = URL_SAFE_NO_PAD
             .decode(claims)
             .map_err(|_| VerifyError::MalformedToken)?;
-        // Unknown protobuf fields are ignored. Only add grants to v1; any new
-        // constraint requires a token version that old verifiers will reject.
-        let claims =
-            CapabilityClaims::decode(payload.as_slice()).map_err(|_| VerifyError::InvalidClaims)?;
-        if !valid_claims(&claims) {
-            return Err(VerifyError::InvalidClaims);
-        }
-        if claims.issued_at.saturating_sub(now) > CLOCK_SKEW_SECONDS {
-            return Err(VerifyError::NotYetValid);
-        }
-        let capability = VerifiedCapability { claims };
-        if capability.is_expired(now) {
-            return Err(VerifyError::Expired);
-        }
-        Ok(capability)
+        T::decode(payload.as_slice()).map_err(|_| VerifyError::InvalidClaims)
     }
 }
 
 fn valid_kid(kid: &str) -> bool {
     !kid.is_empty()
-        && kid.len() < MAX_TOKEN_BYTES - FRAMING_LEN
+        && kid.len() < MAX_TOKEN_BYTES - framing_len(PREFIX)
         && kid
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
@@ -301,8 +371,15 @@ pub(crate) fn encoded_claims_len(
     claims: &CapabilityClaims,
     kid_len: usize,
 ) -> Result<usize, IssueError> {
+    envelope_claims_len(claims, framing_len(PREFIX) + kid_len)
+}
+
+fn envelope_claims_len(claims: &impl Message, overhead: usize) -> Result<usize, IssueError> {
+    let available = MAX_TOKEN_BYTES
+        .checked_sub(overhead)
+        .ok_or(IssueError::TokenTooLong)?;
     base64::encoded_len(claims.encoded_len(), false)
-        .filter(|&len| len <= MAX_TOKEN_BYTES - (FRAMING_LEN + kid_len))
+        .filter(|&len| len <= available)
         .ok_or(IssueError::TokenTooLong)
 }
 
@@ -324,6 +401,65 @@ pub(crate) fn valid_claims(claims: &CapabilityClaims) -> bool {
             .not_after
             .checked_sub(claims.issued_at)
             .is_some_and(|ttl| ttl <= MAX_TTL_SECONDS)
+}
+
+fn valid_cache_ticket_claims(claims: &CacheTicketClaims) -> bool {
+    claims.job_id != 0
+        && claims.attempt != 0
+        && claims.lease_id != 0
+        && claims
+            .not_after
+            .checked_sub(claims.issued_at)
+            .is_some_and(|ttl| (1..=CACHE_TICKET_MAX_TTL_SECONDS).contains(&ttl))
+        && claims.read_domains.len() <= MAX_CACHE_READ_DOMAINS
+        && claims.read_domains.contains(&claims.write_domain)
+        && claims
+            .read_domains
+            .iter()
+            .enumerate()
+            .all(|(idx, domain)| *domain > 0 && !claims.read_domains[..idx].contains(domain))
+}
+
+/// An authenticated cache-only ticket, valid at the time supplied to verification.
+pub struct VerifiedCacheTicket {
+    claims: CacheTicketClaims,
+}
+
+impl VerifiedCacheTicket {
+    /// Returns the signed job, attempt, and lease identifiers.
+    #[must_use]
+    pub fn lease(&self) -> (u64, u32, u64) {
+        (
+            self.claims.job_id,
+            self.claims.attempt,
+            self.claims.lease_id,
+        )
+    }
+
+    /// Exclusive expiry in Unix seconds.
+    #[must_use]
+    pub fn not_after(&self) -> u64 {
+        self.claims.not_after
+    }
+
+    /// Checks for an exact match with a signed read domain.
+    #[must_use]
+    pub fn can_read(&self, domain: i64) -> bool {
+        self.claims.read_domains.contains(&domain)
+    }
+
+    /// Checks for an exact match with the signed write domain.
+    #[must_use]
+    pub fn can_write(&self, domain: i64) -> bool {
+        self.claims.write_domain == domain
+    }
+}
+
+impl fmt::Debug for VerifiedCacheTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedCacheTicket")
+            .finish_non_exhaustive()
+    }
 }
 
 /// A parsed, authenticated capability, valid at the time supplied to verification.

@@ -11,6 +11,7 @@ use crate::yocto::is_context_digest;
 
 impl fmt::Debug for AssignJob {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Omit both bearer credentials and the recovery proof.
         f.debug_struct("AssignJob")
             .field("job_id", &self.job_id)
             .field("attempt", &self.attempt)
@@ -174,6 +175,7 @@ impl fmt::Debug for YoctoBuildArtifact {
 
 impl fmt::Debug for LeaseRenewed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Omit both bearer credentials.
         f.debug_struct("LeaseRenewed")
             .field("job_id", &self.job_id)
             .field("attempt", &self.attempt)

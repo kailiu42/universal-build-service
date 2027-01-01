@@ -11,7 +11,9 @@ use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use ubs_proto::capability::{CapabilityKeyring, VerifiedCapability};
+use ubs_proto::capability::{
+    CACHE_TICKET_PREFIX, CapabilityKeyring, StorageAccess, VerifiedCacheTicket, VerifiedCapability,
+};
 use ubs_proto::dataplane::INVALID_TOKEN_CHALLENGE;
 
 use super::response::ApiError;
@@ -135,15 +137,18 @@ impl CallerAuthenticator {
     }
 
     fn verify_capability(&self, bearer: &str) -> Result<VerifiedCapability, AuthError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| AuthError::Unavailable)?
-            .as_secs();
         self.inner
             .keyring
-            .verify(bearer, now)
+            .verify(bearer, auth_time()?)
             .map_err(|_| AuthError::InvalidToken)
     }
+}
+
+fn auth_time() -> Result<u64, AuthError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| AuthError::Unavailable)
 }
 
 /// Authentication failures safe to return to an HTTP caller.
@@ -396,12 +401,76 @@ where
     }
 }
 
+/// Authenticated caller for cache endpoints only. Relay callers additionally
+/// require a live lease check at the point of use.
+#[derive(Debug)]
+pub enum CacheCaller {
+    /// Trusted host worker.
+    Worker(VerifiedCapability),
+    /// Scoped relay that cannot use worker-only routes.
+    Relay(VerifiedCacheTicket),
+}
+
+impl CacheCaller {
+    /// Signed expiry (Unix seconds).
+    pub fn not_after(&self) -> u64 {
+        match self {
+            Self::Worker(capability) => capability.not_after(),
+            Self::Relay(ticket) => ticket.not_after(),
+        }
+    }
+
+    /// Whether this caller has a read grant in the exact domain.
+    pub fn can_read(&self, domain: i64) -> bool {
+        match self {
+            Self::Worker(capability) => capability
+                .authorize(&StorageAccess::ReadCache { domain })
+                .is_ok(),
+            Self::Relay(ticket) => ticket.can_read(domain),
+        }
+    }
+
+    /// Whether this caller has a write grant in the exact domain.
+    pub fn can_write(&self, domain: i64) -> bool {
+        match self {
+            Self::Worker(capability) => capability
+                .authorize(&StorageAccess::WriteCache { domain })
+                .is_ok(),
+            Self::Relay(ticket) => ticket.can_write(domain),
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for CacheCaller
+where
+    CallerAuthenticator: FromRef<S>,
+{
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, AuthError> {
+        let bearer = bearer(&parts.headers)?;
+        let auth = CallerAuthenticator::from_ref(state);
+        if bearer.starts_with(CACHE_TICKET_PREFIX) {
+            return auth
+                .inner
+                .keyring
+                .verify_cache_ticket(bearer, auth_time()?)
+                .map(Self::Relay)
+                .map_err(|_| AuthError::InvalidToken);
+        }
+        if !bearer.starts_with("ubscap.") {
+            return Err(AuthError::Forbidden);
+        }
+        auth.verify_capability(bearer).map(Self::Worker)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::Request;
     use ubs_proto::capability::CapabilitySigner;
-    use ubs_proto::worker::v1::CapabilityClaims;
+    use ubs_proto::worker::v1::{CacheTicketClaims, CapabilityClaims};
 
     struct NeverReview;
 
@@ -423,7 +492,11 @@ mod tests {
         let auth = CallerAuthenticator::new(keys, NeverReview)
             .with_runner(NeverReview)
             .with_artifact_reader(NeverReview);
-        for token in ["ubscap.v1.invalid", "ubscap.v2.invalid"] {
+        for token in [
+            "ubscap.v1.invalid",
+            "ubscap.v2.invalid",
+            "ubscap.cache.v1.invalid",
+        ] {
             let (mut parts, ()) = Request::builder()
                 .header(AUTHORIZATION, format!("Bearer {token}"))
                 .body(())
@@ -502,7 +575,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn layer_read_verifies_capabilities_without_token_review() {
+    async fn layer_and_incoming_extractors_reject_a_valid_cache_ticket() {
         const KID: &str = "fixture";
         let signer = CapabilitySigner::from_pkcs8_pem(
             KID,
@@ -561,6 +634,40 @@ mod tests {
             LayerReadCaller::from_request_parts(&mut parts, &auth)
                 .await
                 .expect_err("expired worker capability"),
+            AuthError::InvalidToken
+        );
+
+        let ticket = signer
+            .issue_cache_ticket(&CacheTicketClaims {
+                job_id: claims.job_id,
+                attempt: claims.attempt,
+                lease_id: claims.lease_id,
+                issued_at: now,
+                not_after: now + 120,
+                read_domains: vec![8],
+                write_domain: 8,
+            })
+            .expect("valid cache ticket");
+        parts.headers.insert(
+            AUTHORIZATION,
+            HeaderValue::try_from(format!("Bearer {}", ticket.as_str())).expect("bearer header"),
+        );
+        assert!(matches!(
+            CacheCaller::from_request_parts(&mut parts, &auth).await,
+            Ok(CacheCaller::Relay(_))
+        ));
+        // Layer service reads and worker Layer/incoming routes use these
+        // extractors; neither can turn a cache ticket into a worker capability.
+        assert_eq!(
+            LayerReadCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("relay cannot read a frozen Layer"),
+            AuthError::InvalidToken
+        );
+        assert_eq!(
+            WorkerCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("relay cannot write incoming"),
             AuthError::InvalidToken
         );
     }

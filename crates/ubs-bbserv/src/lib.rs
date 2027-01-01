@@ -23,6 +23,7 @@ use serde_json::Value;
 use sqlx::{PgPool, PgTransaction};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Semaphore;
+use ubs_db::build::jobs::{JobLease, PgBuildJobs};
 use ubs_db::yocto::domains::{self, YoctoDomain};
 
 /// The permissions established by the caller for one session.
@@ -50,6 +51,7 @@ pub struct SessionAccess {
     domain_id: i64,
     access: Access,
     scope: Option<SessionScope>,
+    lease: Option<JobLease>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +67,7 @@ impl SessionAccess {
             domain_id,
             access,
             scope: None,
+            lease: None,
         }
     }
 
@@ -83,7 +86,27 @@ impl SessionAccess {
             domain_id: domain,
             access,
             scope: Some(SessionScope { parents, protocol }),
+            lease: None,
         }
+    }
+
+    /// Require the exact live Yocto lease for each request or stream command.
+    #[must_use]
+    pub fn with_yocto_lease(mut self, lease: JobLease) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
+    async fn authorize(&self, pool: &PgPool, timeout: Duration) -> Result<(), Error> {
+        if let Some(lease) = self.lease
+            && !tokio::time::timeout(timeout, PgBuildJobs.yocto_lease_is_live(pool, lease))
+                .await
+                .map_err(|_| Error::Timeout)?
+                .map_err(|error| Error::Storage(Box::new(error)))?
+        {
+            return Err(Error::LeaseRevoked);
+        }
+        Ok(())
     }
 
     const fn can_write(&self) -> bool {
@@ -181,6 +204,8 @@ pub enum Error {
     ConnectionLimit,
     #[error("BitBake session deadline elapsed")]
     Timeout,
+    #[error("BitBake session lease has been revoked")]
+    LeaseRevoked,
     #[error("BitBake message exceeded the configured bounds")]
     MessageLimit,
     #[error("BitBake protocol error: {0}")]

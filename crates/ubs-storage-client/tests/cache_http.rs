@@ -46,8 +46,8 @@ use ubs_storage_client::{
     },
     server::{
         auth::{
-            AuthError, CallerAuthenticator, FetchServiceCaller, PlannerServiceCaller,
-            ServiceCaller, ServiceTokenVerifier, Verification, WorkerCaller,
+            AuthError, CacheCaller, CallerAuthenticator, FetchServiceCaller, PlannerServiceCaller,
+            ServiceCaller, ServiceTokenVerifier, Verification,
         },
         cache::{CacheCreate, authorize_read, read_response},
         response::ApiError,
@@ -102,7 +102,7 @@ impl FromRef<Store> for CallerAuthenticator {
 
 async fn read(
     State(store): State<Store>,
-    caller: WorkerCaller,
+    caller: CacheCaller,
     key: CacheKey,
 ) -> Result<Response, Response> {
     authorize_read(&caller, &key).map_err(IntoResponse::into_response)?;
@@ -193,7 +193,7 @@ fn redirect() -> Response {
 
 async fn worker_create(
     State(store): State<Store>,
-    caller: WorkerCaller,
+    caller: CacheCaller,
     key: CacheKey,
     headers: HeaderMap,
     body: Body,
@@ -214,7 +214,7 @@ async fn fetch_create(
 }
 
 async fn bbserv(
-    caller: WorkerCaller,
+    caller: CacheCaller,
     Path((domain, service)): Path<(i64, String)>,
     request: Request,
 ) -> Result<Response, AuthError> {

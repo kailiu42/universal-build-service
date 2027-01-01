@@ -24,6 +24,20 @@ message CapabilityClaims {
   PesignPhase pesign_phase = 12;
 }
 
+// The signed payload of an ubscap.cache.v1 token. It grants only exact cache
+// domain access, not job reporting, incoming writes, or reads of other storage.
+message CacheTicketClaims {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  uint64 lease_id = 3;
+  // Unix seconds; not_after is exclusive and at most 300 seconds after issued_at.
+  uint64 issued_at = 4;
+  uint64 not_after = 5;
+  // At most 16 distinct positive domain IDs, including write_domain.
+  repeated int64 read_domains = 6;
+  int64 write_domain = 7;
+}
+
 enum PesignPhase {
   PESIGN_PHASE_UNSPECIFIED = 0;
   PESIGN_PHASE_SOURCE = 1;

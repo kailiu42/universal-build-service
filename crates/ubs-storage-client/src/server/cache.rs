@@ -22,10 +22,10 @@ use axum::{
 };
 use futures_util::TryStreamExt as _;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
-use ubs_proto::{capability::StorageAccess, dataplane::REPR_DIGEST};
+use ubs_proto::dataplane::REPR_DIGEST;
 
 use super::{
-    auth::{AuthError, FetchServiceCaller, PlannerServiceCaller, WorkerCaller},
+    auth::{AuthError, CacheCaller, FetchServiceCaller, PlannerServiceCaller},
     response::ApiError,
 };
 use crate::{
@@ -65,18 +65,20 @@ fn invalid_key() -> ApiError {
     )
 }
 
-/// Authorizes a worker read of the exact domain, including download mirror reads.
+/// Authorizes reads of the exact domain. Relay tickets only cover sstate;
+/// download mirror reads require a host worker capability.
 ///
 /// # Errors
 ///
 /// Returns HTTP 403 when the verified capability lacks this explicit read grant.
-pub fn authorize_read(caller: &WorkerCaller, key: &CacheKey) -> Result<(), AuthError> {
+pub fn authorize_read(caller: &CacheCaller, key: &CacheKey) -> Result<(), AuthError> {
+    if matches!(caller, CacheCaller::Relay(_)) && key.class() != CacheClass::Sstate {
+        return Err(AuthError::Forbidden);
+    }
     caller
-        .0
-        .authorize(&StorageAccess::ReadCache {
-            domain: key.domain(),
-        })
-        .map_err(|_| AuthError::Forbidden)
+        .can_read(key.domain())
+        .then_some(())
+        .ok_or(AuthError::Forbidden)
 }
 
 /// Builds a full unencoded cache object response with authoritative metadata.
@@ -106,7 +108,7 @@ pub struct CacheCreate {
 }
 
 impl CacheCreate {
-    /// Authorizes a conditional worker sstate write to the exact domain. All
+    /// Authorizes a conditional sstate write to the exact domain. All
     /// other classes are forbidden even with a valid domain write grant.
     ///
     /// # Errors
@@ -114,19 +116,12 @@ impl CacheCreate {
     /// Rejects forbidden access, invalid headers, a missing precondition or an
     /// object exceeding `max_size` without consuming the body.
     pub fn worker(
-        caller: &WorkerCaller,
+        caller: &CacheCaller,
         key: CacheKey,
         headers: &HeaderMap,
         max_size: u64,
     ) -> Result<Self, ApiError> {
-        if key.class() != CacheClass::Sstate
-            || caller
-                .0
-                .authorize(&StorageAccess::WriteCache {
-                    domain: key.domain(),
-                })
-                .is_err()
-        {
+        if key.class() != CacheClass::Sstate || !caller.can_write(key.domain()) {
             return Err(forbidden());
         }
         Self::parse(key, headers, max_size)

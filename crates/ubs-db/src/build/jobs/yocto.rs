@@ -17,8 +17,8 @@ use ubs_model::types::{JobId, LeaseId, MultibuildName, Sha256};
 use ubs_model::yocto::{YoctoJobMode, YoctoJobSpec};
 
 use super::{
-    BuildError, BuildJobState, CancelMode, CancelOutcome, JobAttempt, PgBuildJobs, SchedulerEpoch,
-    Target, cancel_locked, from_db_attempt, from_db_lease, job_write, notify_job,
+    BuildError, BuildJobState, CancelMode, CancelOutcome, JobAttempt, JobLease, PgBuildJobs,
+    SchedulerEpoch, Target, cancel_locked, from_db_attempt, from_db_lease, job_write, notify_job,
 };
 
 /// Scheduler input for a Yocto job with no source-package owner or buildinfo XML.
@@ -262,6 +262,34 @@ impl PgBuildJobs {
             })
         })
         .transpose()
+    }
+
+    /// Checks the exact Yocto lease against the database clock without loading the job payload.
+    ///
+    /// A cancellation fences new cache operations even while the worker is draining.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lease identifiers are invalid or the database read fails.
+    pub async fn yocto_lease_is_live(
+        &self,
+        pool: &sqlx::PgPool,
+        lease: JobLease,
+    ) -> Result<bool, BuildError> {
+        let (id, attempt, lease_id) = lease.db()?;
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                SELECT 1 FROM build_jobs
+                WHERE id = $1 AND attempt = $2 AND lease_id = $3
+                    AND kind = 'yocto_build' AND state IN ('dispatched', 'building')
+                    AND cancel_mode IS NULL AND lease_expires_at > clock_timestamp()
+            )",
+        )
+        .bind(id)
+        .bind(attempt)
+        .bind(lease_id)
+        .fetch_one(pool)
+        .await?)
     }
 
     /// Discovers up to `limit` committed, finished Yocto jobs for a repository shard.

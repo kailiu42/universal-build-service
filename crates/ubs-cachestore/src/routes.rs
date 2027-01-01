@@ -24,9 +24,11 @@ use tokio::{
 };
 use tokio_util::{io::ReaderStream, sync::CancellationToken, task::TaskTracker};
 use ubs_bbserv::{Access, Protocol, Server, SessionAccess};
-use ubs_db::yocto::domains::{self, YoctoDomain};
+use ubs_db::{
+    build::jobs::{JobLease, PgBuildJobs},
+    yocto::domains::{self, YoctoDomain},
+};
 use ubs_filestore::{ObjectWriter, StoreError};
-use ubs_proto::capability::StorageAccess;
 use ubs_storage_client::{
     cache::{CacheClass, CacheKey},
     routes::{
@@ -35,10 +37,10 @@ use ubs_storage_client::{
     },
     server::{
         auth::{
-            ArtifactReadCaller, AuthError, CallerAuthenticator, FetchServiceCaller,
-            PlannerServiceCaller, WorkerCaller,
+            ArtifactReadCaller, AuthError, CacheCaller, CallerAuthenticator, FetchServiceCaller,
+            PlannerServiceCaller,
         },
-        cache::{CacheCreate, CacheStaging, authorize_read, read_response},
+        cache::{CacheCreate, CacheStaging, VerifiedCacheCreate, authorize_read, read_response},
         response::ApiError,
     },
 };
@@ -139,21 +141,43 @@ pub fn router(
         })
 }
 
-fn lease(caller: &WorkerCaller) -> Result<SystemTime, AuthError> {
+fn expires_at(caller: &CacheCaller) -> Result<SystemTime, AuthError> {
     UNIX_EPOCH
-        .checked_add(Duration::from_secs(caller.0.not_after()))
+        .checked_add(Duration::from_secs(caller.not_after()))
         .ok_or(AuthError::InvalidToken)
+}
+
+async fn authorize_relay(
+    pool: &PgPool,
+    caller: &CacheCaller,
+    expires: SystemTime,
+) -> Result<Option<JobLease>, Response> {
+    let CacheCaller::Relay(ticket) = caller else {
+        return Ok(None);
+    };
+    let (job, attempt, lease) = ticket.lease();
+    let lease = JobLease::from_wire(job, attempt, lease)
+        .map_err(|_| AuthError::InvalidToken.into_response())?;
+    let live = PgBuildJobs
+        .yocto_lease_is_live(pool, lease)
+        .await
+        .map_err(bbserv_unavailable)?;
+    if !live || SystemTime::now() >= expires {
+        return Err(AuthError::InvalidToken.into_response());
+    }
+    Ok(Some(lease))
 }
 
 async fn worker_read(
     State(state): State<CacheState>,
-    caller: WorkerCaller,
+    caller: CacheCaller,
     key: CacheKey,
     method: Method,
 ) -> Result<Response, Response> {
     authorize_read(&caller, &key).map_err(IntoResponse::into_response)?;
-    let lease = lease(&caller).map_err(IntoResponse::into_response)?;
-    read(&state.store, &key, &method, Some(lease))
+    let expires = expires_at(&caller).map_err(IntoResponse::into_response)?;
+    authorize_relay(&state.pool, &caller, expires).await?;
+    read(&state.store, &key, &method, Some(expires))
         .await
         .map_err(IntoResponse::into_response)
 }
@@ -236,17 +260,27 @@ async fn planner_read(
 
 async fn worker_put(
     State(state): State<CacheState>,
-    caller: WorkerCaller,
+    caller: CacheCaller,
     key: CacheKey,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Response> {
-    let lease = lease(&caller).map_err(IntoResponse::into_response)?;
     let create = CacheCreate::worker(&caller, key, &headers, state.max_object_bytes)
         .map_err(IntoResponse::into_response)?;
-    publish(&state.store, create, body, Some(lease))
+    let expires = expires_at(&caller).map_err(IntoResponse::into_response)?;
+    authorize_relay(&state.pool, &caller, expires).await?;
+    let (staging, verified) = stage_upload(&state.store, create, body)
         .await
-        .map_err(IntoResponse::into_response)
+        .map_err(IntoResponse::into_response)?;
+    // Receiving a body may outlive the attempt. Never publish it solely on
+    // the authority of the lease check at the start of the upload.
+    authorize_relay(&state.pool, &caller, expires).await?;
+    state
+        .store
+        .publish(staging, verified.key(), Some(expires))
+        .await
+        .map(IntoResponse::into_response)
+        .map_err(|error| store_error(error).into_response())
 }
 
 async fn fetch_put(
@@ -257,7 +291,7 @@ async fn fetch_put(
     body: Body,
 ) -> Result<Response, ApiError> {
     let create = CacheCreate::download(&caller, key, &headers, state.max_object_bytes)?;
-    publish(&state.store, create, body, None).await
+    publish(&state.store, create, body).await
 }
 
 async fn planner_put(
@@ -268,7 +302,7 @@ async fn planner_put(
     body: Body,
 ) -> Result<Response, ApiError> {
     let create = CacheCreate::planner(&caller, key, &headers, state.max_object_bytes)?;
-    publish(&state.store, create, body, None).await
+    publish(&state.store, create, body).await
 }
 
 struct Staging(ObjectWriter);
@@ -283,15 +317,23 @@ async fn publish(
     store: &CacheStore,
     create: CacheCreate,
     body: Body,
-    lease: Option<SystemTime>,
 ) -> Result<Response, ApiError> {
-    let mut staging = Staging(store.stage().await.map_err(store_error)?);
-    let verified = create.verify_into(body, &mut staging).await?;
+    let (staging, verified) = stage_upload(store, create, body).await?;
     store
-        .publish(staging.0, verified.key(), lease)
+        .publish(staging, verified.key(), None)
         .await
         .map(IntoResponse::into_response)
         .map_err(store_error)
+}
+
+async fn stage_upload(
+    store: &CacheStore,
+    create: CacheCreate,
+    body: Body,
+) -> Result<(ObjectWriter, VerifiedCacheCreate), ApiError> {
+    let mut staging = Staging(store.stage().await.map_err(store_error)?);
+    let verified = create.verify_into(body, &mut staging).await?;
+    Ok((staging.0, verified))
 }
 
 fn store_error(error: StoreError) -> ApiError {
@@ -327,7 +369,7 @@ fn store_error(error: StoreError) -> ApiError {
 async fn bbserv(
     State(state): State<CacheState>,
     shutdown: Option<Extension<CancellationToken>>,
-    caller: WorkerCaller,
+    caller: CacheCaller,
     Path((domain, service)): Path<(String, String)>,
     request: Request<Body>,
 ) -> Result<Response, Response> {
@@ -340,31 +382,22 @@ async fn bbserv(
     if !is_upgrade(&request) {
         return Err(StatusCode::UPGRADE_REQUIRED.into_response());
     }
-    let read_granted = |domain| {
-        caller
-            .0
-            .authorize(&StorageAccess::ReadCache { domain })
-            .is_ok()
-    };
-    if !read_granted(domain) {
+    if !caller.can_read(domain) {
         return Err(AuthError::Forbidden.into_response());
     }
     let permit = session_permit(&state.sessions).ok_or_else(sessions_exhausted)?;
+    let expires = expires_at(&caller).map_err(IntoResponse::into_response)?;
+    let lease = authorize_relay(&state.pool, &caller, expires).await?;
     let parents = cache_ancestors(&state.pool, domain).await?;
-    if !parents.iter().all(|parent| read_granted(parent.id)) {
+    if !parents.iter().all(|parent| caller.can_read(parent.id)) {
         return Err(AuthError::Forbidden.into_response());
     }
-    let expires = lease(&caller).map_err(IntoResponse::into_response)?;
     let remaining = expires
         .duration_since(SystemTime::now())
         .ok()
         .filter(|duration| !duration.is_zero())
         .ok_or_else(|| AuthError::InvalidToken.into_response())?;
-    let access = if caller
-        .0
-        .authorize(&StorageAccess::WriteCache { domain })
-        .is_ok()
-    {
+    let access = if caller.can_write(domain) {
         Access::ReadWrite
     } else {
         Access::ReadOnly
@@ -375,6 +408,11 @@ async fn bbserv(
         parents.into_iter().map(|parent| parent.id).collect(),
         protocol,
     );
+    let session = if let Some(lease) = lease {
+        session.with_yocto_lease(lease)
+    } else {
+        session
+    };
     Ok(serve_upgrade(
         state,
         shutdown,
@@ -527,6 +565,6 @@ async fn until_closed<F: Future>(
 }
 
 fn bbserv_unavailable(error: impl std::fmt::Display) -> Response {
-    tracing::warn!(%error, "could not authorize BitBake session");
+    tracing::warn!(%error, "cache authorization database operation failed");
     AuthError::Unavailable.into_response()
 }

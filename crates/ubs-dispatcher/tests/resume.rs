@@ -79,6 +79,7 @@ async fn kube_proof_recovers_only_the_live_attempt_for_its_owner_and_profile() {
     let original = assign(&mut first).await;
     drop(first);
     assert_eq!(original.recovery_proof.len(), RECOVERY_PROOF_BYTES);
+    assert!(original.cache_ticket.is_empty());
 
     let valid = ResumeJob {
         recovery_proof: original.recovery_proof.clone(),
@@ -136,6 +137,7 @@ async fn kube_proof_recovers_only_the_live_attempt_for_its_owner_and_profile() {
         )
         .await;
     let renewed = expect_handover(&mut second, &valid).await;
+    assert!(renewed.cache_ticket.is_empty());
     drop(second);
     let current = AssignJob {
         lease_id: renewed.lease_id,

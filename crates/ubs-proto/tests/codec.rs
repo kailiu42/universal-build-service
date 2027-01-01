@@ -407,6 +407,7 @@ fn gateway_session_messages_round_trip() {
                 ..Default::default()
             }),
             recovery_proof: Vec::new(),
+            cache_ticket: String::new(),
         }),
         ResponseMessage::LeaseRenewed(LeaseRenewed {
             job_id: JOB_ID,
@@ -414,6 +415,7 @@ fn gateway_session_messages_round_trip() {
             lease_id: LEASE_ID,
             lease_expires_at: EXPIRES_AT + 120,
             capability_token: RENEWAL_BEARER.into(),
+            cache_ticket: "opaque-renewed-cache-ticket".into(),
         }),
         ResponseMessage::CancelJob(CancelJob {
             job_id: JOB_ID,
@@ -454,6 +456,7 @@ fn assign_job_grant_selection_and_proof_preserve_v1_wire_compatibility() {
         yocto_task: None,
         selection: None,
         recovery_proof: Vec::new(),
+        cache_ticket: String::new(),
     };
     assert_eq!(
         AssignJob::decode(&legacy[..]).expect("decode legacy AssignJob"),
@@ -484,6 +487,22 @@ fn assign_job_grant_selection_and_proof_preserve_v1_wire_compatibility() {
         assignment.encode_to_vec(),
         [&legacy[..], &fields[..]].concat()
     );
+}
+
+#[test]
+fn renewal_cache_ticket_is_an_additive_wire_field() {
+    let legacy = b"\x08\x13\x10\x02\x18\x14\x20\x15\x2a\x01t";
+    let mut renewal = LeaseRenewed {
+        job_id: 19,
+        attempt: 2,
+        lease_id: 20,
+        lease_expires_at: 21,
+        capability_token: "t".into(),
+        cache_ticket: String::new(),
+    };
+    assert_eq!(LeaseRenewed::decode(&legacy[..]).unwrap(), renewal);
+    renewal.cache_ticket = "c".into();
+    assert_additive_wire_fields::<_, legacy::LeaseRenewed>(&renewal, legacy, b"\x32\x01c");
 }
 
 #[test]
@@ -611,11 +630,13 @@ fn yocto_task_is_an_additive_assign_job_field() {
         }),
         selection: None,
         recovery_proof: Vec::new(),
+        cache_ticket: "c".into(),
     };
     let fields = [
         &b"\x4a\x61\x08\x01\x10\x18\x18\x01\x22\x01f\x22\x01g\
            \x2a\x08\x0a\x01p\x12\x01g\x18\x17\x32\x49\x08\x07\x10\x03\x1a\x01a\x22\x40"[..],
         SHA256.as_bytes(),
+        b"\x62\x01c",
     ]
     .concat();
     assert_additive_wire_fields::<_, legacy::AssignJob>(&assignment, legacy, &fields);
@@ -1299,11 +1320,13 @@ fn unknown_resource_enums_are_unspecified_to_typed_consumers() {
 
 #[test]
 fn session_debug_does_not_expose_bearer_credentials() {
+    const CACHE_TICKET: &str = "opaque-relay-cache-ticket";
     for (bearer, message) in [
         (
             ASSIGN_BEARER,
             ResponseMessage::AssignJob(AssignJob {
                 capability_token: ASSIGN_BEARER.into(),
+                cache_ticket: CACHE_TICKET.into(),
                 ..Default::default()
             }),
         ),
@@ -1311,6 +1334,7 @@ fn session_debug_does_not_expose_bearer_credentials() {
             RENEWAL_BEARER,
             ResponseMessage::LeaseRenewed(LeaseRenewed {
                 capability_token: RENEWAL_BEARER.into(),
+                cache_ticket: CACHE_TICKET.into(),
                 ..Default::default()
             }),
         ),
@@ -1318,9 +1342,14 @@ fn session_debug_does_not_expose_bearer_credentials() {
         let response = SessionResponse {
             message: Some(message),
         };
+        let debug = format!("{response:?}");
         assert!(
-            !format!("{response:?}").contains(bearer),
-            "session debug output leaked a bearer credential"
+            !debug.contains(bearer),
+            "session Debug leaked a job capability"
+        );
+        assert!(
+            !debug.contains(CACHE_TICKET),
+            "session Debug leaked a cache ticket"
         );
     }
 }
@@ -1580,6 +1609,20 @@ mod legacy {
         #[prost(bytes = "vec", tag = "6")]
         pub(super) buildinfo: Vec<u8>,
         #[prost(string, tag = "7")]
+        capability_token: String,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct LeaseRenewed {
+        #[prost(uint64, tag = "1")]
+        job_id: u64,
+        #[prost(uint32, tag = "2")]
+        attempt: u32,
+        #[prost(uint64, tag = "3")]
+        lease_id: u64,
+        #[prost(uint64, tag = "4")]
+        lease_expires_at: u64,
+        #[prost(string, tag = "5")]
         capability_token: String,
     }
 

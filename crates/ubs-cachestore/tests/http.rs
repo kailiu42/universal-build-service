@@ -38,7 +38,7 @@ use ubs_model::yocto::YoctoPlanOutput;
 use ubs_proto::{
     capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken},
     dataplane::REPR_DIGEST,
-    worker::v1::{CacheGrant, CapabilityClaims},
+    worker::v1::{CacheGrant, CacheTicketClaims, CapabilityClaims},
 };
 use ubs_storage_client::{
     ServiceToken,
@@ -75,7 +75,7 @@ impl ServiceTokenVerifier for Service {
     }
 }
 
-fn token(grants: &[(i64, bool, bool)]) -> CapabilityToken {
+fn signer() -> CapabilitySigner {
     let mut der = [0; 48];
     der[..16].copy_from_slice(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20");
     der[16..]
@@ -87,12 +87,15 @@ fn token(grants: &[(i64, bool, bool)]) -> CapabilityToken {
         "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
         STANDARD.encode(der)
     );
+    CapabilitySigner::from_pkcs8_pem(KEY, &pem).expect("test signer")
+}
+
+fn token(grants: &[(i64, bool, bool)]) -> CapabilityToken {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("wall time")
         .as_secs();
-    CapabilitySigner::from_pkcs8_pem(KEY, &pem)
-        .expect("test signer")
+    signer()
         .issue(&CapabilityClaims {
             job_id: 1,
             attempt: 1,
@@ -1173,6 +1176,251 @@ async fn bbserv_upgrade_checks_ancestry_and_never_writes_outside_session_domain(
         0
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn relay_ticket_is_scoped_to_sstate_and_revoked_with_the_yocto_lease() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut tx = pool.begin().await.expect("setup transaction");
+    let parent = domains::create_domain(&mut tx, "parent", None)
+        .await
+        .expect("parent")
+        .id;
+    let child = domains::create_domain(&mut tx, "child", None)
+        .await
+        .expect("child")
+        .id;
+    let unrelated = domains::create_domain(&mut tx, "unrelated", None)
+        .await
+        .expect("unrelated domain")
+        .id;
+    domains::set_parent(&mut tx, child, Some(parent))
+        .await
+        .expect("lineage");
+    let (repository, shard): (i64, i64) = sqlx::query_as(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'main', 'https://src.example', 'https://src.example'),
+                    ('repo', 'main', 'https://repo.example', 'https://repo.example')
+             RETURNING kind, id
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Composition', src.id, repo.id FROM shards src CROSS JOIN shards repo
+             WHERE src.kind = 'src' AND repo.kind = 'repo' RETURNING id
+         ), repository AS (
+             INSERT INTO repositories (project_id, name)
+             SELECT id, 'standard' FROM project RETURNING id
+         )
+         SELECT repository.id, shards.id FROM repository CROSS JOIN shards WHERE kind = 'repo'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed lease foreign keys");
+    tx.commit().await.expect("commit setup");
+
+    let temp = tempfile::tempdir().expect("volume");
+    let app = app(store(temp.path(), 0).await, pool.clone());
+    let inherited = format!("/v1/cache/{parent}/sstate/inherited");
+    let bytes = b"relay cache entry";
+    let producer = token(&[(parent, true, true)]);
+    assert_eq!(
+        request(
+            &app,
+            Method::PUT,
+            &inherited,
+            producer.as_str(),
+            bytes,
+            bytes
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
+    );
+
+    let (listener, ca) = tls().await;
+    let origin = format!("https://{}", listener.local_addr().expect("address"));
+    let server_app = app.clone();
+    let task = tokio::spawn(async move { axum::serve(listener, server_app).await.expect("serve") });
+    let client = CacheClient::builder(&origin)
+        .expect("client")
+        .ca_pem(ca.as_bytes())
+        .connect_timeout(LIMIT)
+        .read_timeout(LIMIT)
+        .build()
+        .expect("TLS client");
+    let signer = signer();
+
+    for (case, state, revoke) in [
+        (
+            "cancel",
+            "dispatched",
+            "UPDATE build_jobs SET cancel_mode = 'kill', cancel_requested_at = clock_timestamp()
+             WHERE id = $1",
+        ),
+        (
+            "expire",
+            "building",
+            "UPDATE build_jobs SET lease_expires_at = clock_timestamp() - interval '1 second'
+             WHERE id = $1",
+        ),
+        (
+            "rotate",
+            "dispatched",
+            "UPDATE build_jobs SET attempt = attempt + 1, lease_id = nextval('build_job_lease_seq')
+             WHERE id = $1",
+        ),
+    ] {
+        let (job_id, attempt, lease_id): (i64, i32, i64) = sqlx::query_as(
+            "INSERT INTO build_jobs (
+                 repository_id, arch, package_name, repo_shard_id, job_name, srcmd5, versrel,
+                 bcnt, epoch, kind, task_spec, state, attempt, lease_id, lease_expires_at,
+                 worker_id, session_id
+             )
+             VALUES ($1, 'x86_64', $2, $3, $2, '0123456789abcdef0123456789abcdef', '1-1',
+                     1, 1, 'yocto_build', '{}', $4, 1, nextval('build_job_lease_seq'),
+                     clock_timestamp() + interval '5 minutes', 'build-worker', 'test-session')
+             RETURNING id, attempt, lease_id",
+        )
+        .bind(repository)
+        .bind(case)
+        .bind(shard)
+        .bind(state)
+        .fetch_one(pool)
+        .await
+        .expect("seed a live Yocto job lease");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("wall time")
+            .as_secs();
+        let relay = signer
+            .issue_cache_ticket(&CacheTicketClaims {
+                job_id: u64::try_from(job_id).expect("positive job id"),
+                attempt: u32::try_from(attempt).expect("positive attempt"),
+                lease_id: u64::try_from(lease_id).expect("positive lease id"),
+                issued_at: now,
+                not_after: now + 120,
+                read_domains: vec![child, parent],
+                write_domain: child,
+            })
+            .expect("mint the relay's independent cache ticket");
+        let bearer = relay.as_str();
+        assert!(bearer.starts_with("ubscap.cache.v1."));
+        let current = format!("/v1/cache/{child}/sstate/{case}");
+        assert_eq!(
+            request(&app, Method::PUT, &current, bearer, bytes, bytes)
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        for key in [&current, &inherited] {
+            let response = request(&app, Method::GET, key, bearer, b"", b"").await;
+            assert_eq!(response.status(), StatusCode::OK, "{key}");
+            let body = to_bytes(response.into_body(), 1024)
+                .await
+                .expect("read sstate");
+            assert_eq!(body.as_ref(), bytes, "{key}");
+        }
+        let mut denied = vec![(Method::PUT, format!("/v1/cache/{parent}/sstate/new"))];
+        for (domain, class) in [
+            (unrelated, "sstate"),
+            (child, "download"),
+            (child, "plan"),
+            (child, "attribution"),
+        ] {
+            let path = format!("/v1/cache/{domain}/{class}/entry");
+            denied.push((Method::GET, path.clone()));
+            denied.push((Method::PUT, path));
+        }
+        for (method, path) in denied {
+            assert_eq!(
+                request(&app, method.clone(), &path, bearer, bytes, bytes)
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "{method} {path}"
+            );
+        }
+
+        let mut hash = BufReader::new(
+            client
+                .connect_bbserv(child, BbservService::Hashequiv, &relay)
+                .await
+                .expect("upgrade the relay hash session"),
+        );
+        hash.write_all(b"OEHASHEQUIV 1.1\n\n")
+            .await
+            .expect("hash handshake");
+        let report = json!({"report": {
+            "method": "oe.hash", "taskhash": case, "outhash": case, "unihash": "equiv"
+        }});
+        assert_eq!(bbserv_command(&mut hash, report).await["unihash"], "equiv");
+        assert_eq!(
+            bbserv_command(&mut hash, json!({"get-stream": null})).await,
+            "ok"
+        );
+        let lookup = format!("oe.hash {case}\n");
+        hash.write_all(lookup.as_bytes())
+            .await
+            .expect("hash lookup");
+        let mut reply = String::new();
+        timeout(LIMIT, hash.read_line(&mut reply))
+            .await
+            .expect("hash lookup deadline")
+            .expect("hash lookup reply");
+        assert_eq!(reply, "equiv\n");
+
+        let mut pr = begin_pr(
+            client
+                .connect_bbserv(child, BbservService::Prserv, &relay)
+                .await
+                .expect("upgrade the relay PR session"),
+        )
+        .await;
+        assert_eq!(
+            bbserv_command(&mut pr, json!({"is-readonly": {}})).await,
+            json!({"readonly": false})
+        );
+
+        assert_eq!(
+            sqlx::query(revoke)
+                .bind(job_id)
+                .execute(pool)
+                .await
+                .expect("revoke the persisted lease")
+                .rows_affected(),
+            1
+        );
+        let new = format!("/v1/cache/{child}/sstate/{case}-revoked");
+        for (method, path) in [(Method::GET, &current), (Method::PUT, &new)] {
+            assert_eq!(
+                request(&app, method.clone(), path, bearer, bytes, bytes)
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED,
+                "{case}: {method} {path}"
+            );
+        }
+        assert_revoked_bbserv(&mut hash, lookup.as_bytes()).await;
+        assert_revoked_bbserv(&mut pr, b"{\"is-readonly\":{}}\n").await;
+    }
+    task.abort();
+}
+
+async fn assert_revoked_bbserv(
+    io: &mut BufReader<impl AsyncRead + AsyncWrite + Unpin>,
+    command: &[u8],
+) {
+    io.write_all(command)
+        .await
+        .expect("send command after lease revocation");
+    assert_eq!(
+        timeout(LIMIT, io.read_line(&mut String::new()))
+            .await
+            .expect("revocation closes the connection promptly")
+            .expect("read EOF"),
+        0
+    );
 }
 
 #[tokio::test]

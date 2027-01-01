@@ -304,6 +304,8 @@ message AssignJob {
   // Opaque 32-byte proof issued only for recoverable Kubernetes Package
   // attempts. Persist only in the private handle; do not log.
   bytes recovery_proof = 11;
+  // Cache-only relay bearer credential for Kubernetes Yocto. Do not log.
+  string cache_ticket = 12;
 }
 
 message YoctoTask {
@@ -428,6 +430,8 @@ message LeaseRenewed {
   uint64 lease_expires_at = 4;
   // Replaces the previous bearer credential for subsequent operations. Do not log.
   string capability_token = 5;
+  // Replaces the Kubernetes Yocto relay credential. Do not log.
+  string cache_ticket = 6;
 }
 
 message CancelJob {
