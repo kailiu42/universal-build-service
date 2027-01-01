@@ -6,6 +6,7 @@ use std::io::{Read, Seek};
 
 use anyhow::{Context as _, Result, ensure};
 use rpm::{IndexSignatureTag, IndexTag, PackageMetadata};
+use rustix::fs::FileType;
 
 use super::super::ROOT_STAMP;
 
@@ -123,8 +124,9 @@ pub(super) fn verify_hdrmd5(metadata: &PackageMetadata, expected: &[u8]) -> Resu
     Ok(())
 }
 
-pub(super) fn verify_inventory(metadata: &PackageMetadata) -> Result<()> {
-    for (directory, name) in metadata.get_file_paths_split()? {
+pub(super) fn verify_inventory(metadata: &PackageMetadata) -> Result<bool> {
+    let split = metadata.get_file_paths_split()?;
+    for &(directory, name) in &split {
         ensure!(
             directory.starts_with('/')
                 && (!name.contains('/') || (directory == "/" && name == "/")),
@@ -136,19 +138,52 @@ pub(super) fn verify_inventory(metadata: &PackageMetadata) -> Result<()> {
         verify_path_components(directory.split('/').chain([name]))?;
     }
     // RPM also accepts an older representation containing complete paths.
-    if metadata
-        .header
-        .entry_is_present(IndexTag::RPMTAG_OLDFILENAMES)
-    {
-        for name in metadata
-            .header
-            .get_entry_data_as_string_array(IndexTag::RPMTAG_OLDFILENAMES)?
-        {
-            ensure!(name.starts_with('/'), "relative RPM file name");
-            verify_path_components(name.split('/'))?;
-        }
+    let header = &metadata.header;
+    let legacy = if header.entry_is_present(IndexTag::RPMTAG_OLDFILENAMES) {
+        header.get_entry_data_as_string_array(IndexTag::RPMTAG_OLDFILENAMES)?
+    } else {
+        Vec::new()
+    };
+    for name in &legacy {
+        ensure!(name.starts_with('/'), "relative RPM file name");
+        verify_path_components(name.split('/'))?;
     }
-    Ok(())
+
+    let mut candidates = split
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (directory, name))| (directory == "/").then_some((index, name)))
+        .chain(
+            legacy
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, path)| Some((index, path.strip_prefix('/')?))),
+        )
+        .filter(|&(_, name)| matches!(name, "bin" | "sbin" | "lib" | "lib64"))
+        .peekable();
+    // The ordering hint does not require otherwise optional inventory tags.
+    let mode_tag = IndexTag::RPMTAG_FILEMODES;
+    let target_tag = IndexTag::RPMTAG_FILELINKTOS;
+    if candidates.peek().is_none()
+        || !header.entry_is_present(mode_tag)
+        || !header.entry_is_present(target_tag)
+    {
+        return Ok(false);
+    }
+    let modes = header.get_entry_data_as_u16_array(mode_tag)?;
+    let targets = header.get_entry_data_as_string_array(target_tag)?;
+    Ok(candidates.any(|(index, name)| {
+        modes
+            .get(index)
+            .is_some_and(|&mode| FileType::from_raw_mode(mode.into()) == FileType::Symlink)
+            && targets.get(index).is_some_and(|target| {
+                target
+                    .strip_prefix("usr/")
+                    .or_else(|| target.strip_prefix("/usr/"))
+                    .or_else(|| target.strip_prefix("./usr/"))
+                    == Some(name)
+            })
+    }))
 }
 
 fn verify_path_components<'a>(components: impl IntoIterator<Item = &'a str>) -> Result<()> {
@@ -272,4 +307,48 @@ fn word(bytes: &[u8; INDEX_SIZE], offset: usize) -> u32 {
         bytes[offset + 2],
         bytes[offset + 3],
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use rpm::{Header, HeaderEntry, IndexData, IndexTag, Lead, PackageMetadata};
+
+    #[test]
+    fn legacy_usrmerge_link_requires_a_target_and_symlink_mode_at_the_same_index()
+    -> anyhow::Result<()> {
+        let link = 0o120777;
+        let dir = 0o040755;
+        for (modes, targets, provides) in [
+            (Some([link, dir]), Some(["usr/lib64", ""]), true),
+            (Some([link, dir]), Some(["", "usr/lib64"]), false),
+            (Some([dir, link]), Some(["usr/lib64", ""]), false),
+            (Some([dir, link]), Some(["", "usr/lib64"]), false),
+            (None, Some(["usr/lib64", ""]), false),
+            (Some([link, dir]), None, false),
+        ] {
+            let entries = [
+                Some((
+                    IndexTag::RPMTAG_OLDFILENAMES,
+                    IndexData::StringArray(vec!["/lib64".into(), "/other/lib64".into()]),
+                )),
+                modes.map(|modes| (IndexTag::RPMTAG_FILEMODES, IndexData::Int16(modes.to_vec()))),
+                targets.map(|targets| {
+                    (
+                        IndexTag::RPMTAG_FILELINKTOS,
+                        IndexData::StringArray(targets.into_iter().map(str::to_owned).collect()),
+                    )
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|(tag, data)| HeaderEntry::new(tag as u32, data));
+            let metadata = PackageMetadata {
+                lead: Lead::new("legacy"),
+                signature: Header::new_empty(),
+                header: Header::from_entries(entries, IndexTag::RPMTAG_HEADERIMMUTABLE),
+            };
+            assert_eq!(super::verify_inventory(&metadata)?, provides);
+        }
+        Ok(())
+    }
 }

@@ -207,9 +207,16 @@ fn bootstrap(
         bytes: spec.budget().disk_bytes,
         files: 250_000,
     };
-    for &index in &payloads {
-        check_running()?;
-        unpack_bootstrap(&root, &packages[index], &mut archive_limits, control)?;
+    // Lay down usrmerge aliases before any payload can create directories at
+    // those paths. Keep the graph order within each group and for Runscripts.
+    for providers in [true, false] {
+        for &index in &payloads {
+            let package = &packages[index];
+            if package.provides_usrmerge_links == providers {
+                check_running()?;
+                unpack_bootstrap(&root, package, &mut archive_limits, control)?;
+            }
+        }
     }
     check_running()?;
     Ok(BootstrapOrder {
@@ -256,15 +263,19 @@ fn load_dependency(work: &Path, dependency: &v1::Dependency) -> Result<Package> 
         .flags
         .as_ref()
         .is_some_and(|flags| flags.noinstall == Some(true));
-    let (requirements, provides) = if install {
-        header::verify_inventory(&metadata)?;
-        (metadata.get_requires()?, metadata.get_provides()?)
+    let (provides_usrmerge_links, requirements, provides) = if install {
+        (
+            header::verify_inventory(&metadata)?,
+            metadata.get_requires()?,
+            metadata.get_provides()?,
+        )
     } else {
-        (Vec::new(), Vec::new())
+        (false, Vec::new(), Vec::new())
     };
     Ok(Package {
         id: dependency.object_id,
         install,
+        provides_usrmerge_links,
         path,
         requirements,
         provides,
@@ -846,12 +857,16 @@ mod tests {
 
     use anyhow::{Context as _, Result};
     use prost::Message;
-    use rpm::{Header, HeaderEntry, IndexData, IndexTag, Lead, PackageMetadata};
+    use rpm::{
+        BuildConfig, FileOptions, Header, HeaderEntry, IndexData, IndexTag, Lead, PackageBuilder,
+        PackageMetadata,
+    };
+    use sha2::{Digest, Sha256};
     use ubs_proto::builder::{PROTOCOL_MINOR, v1};
     use v1::{FileEntry, FileRole, Manifest};
 
     use super::super::{Context, Credits, Inbox, Outputs, Wire, disk, guest};
-    use super::verify_rpm_artifacts;
+    use super::{CompressionType, WorkerControl, bootstrap, verify_rpm_artifacts};
     use crate::{
         core::{
             tests::{RUN, profile, spec, start},
@@ -1084,6 +1099,97 @@ mod tests {
         fs::write(path, [])?;
         manifest.files[1].size_bytes = 0;
         assert_staged_rpm_error(staging, &manifest, "read staged RPM header");
+        Ok(())
+    }
+
+    fn rpm(name: &str) -> PackageBuilder {
+        let mut builder = PackageBuilder::new(name, "1", "MIT", "noarch", "Bootstrap fixture");
+        builder.using_config(
+            BuildConfig::v4()
+                .source_date(1_700_000_000)
+                .compression(CompressionType::None),
+        );
+        builder
+    }
+
+    #[test]
+    fn bootstrap_extracts_usrmerge_provider_before_consumers_without_reordering_scripts()
+    -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let root = work.path().join("root");
+        let objects = work.path().join("objects");
+        fs::create_dir(&root)?;
+        fs::create_dir(&objects)?;
+        let packages = [
+            (
+                "consumer",
+                rpm("consumer")
+                    .with_file_contents("libfoo", FileOptions::new("/lib64/libfoo.so"))?
+                    .with_file_contents("first", FileOptions::new("/etc/bootstrap-order"))?
+                    .build()?,
+            ),
+            (
+                "second-consumer",
+                rpm("second-consumer")
+                    .with_file_contents("second", FileOptions::new("/etc/bootstrap-order"))?
+                    .build()?,
+            ),
+            (
+                "filesystem",
+                rpm("filesystem")
+                    .with_symlink(FileOptions::symlink("/lib64", "/usr/lib64"))?
+                    .with_dir_entry(FileOptions::dir("/usr/lib64"))?
+                    .build()?,
+            ),
+        ];
+        let mut spec = spec();
+        let inputs = spec.inputs.as_mut().expect("fixture has inputs");
+        let mut dependencies = Vec::new();
+        let mut offset = 1;
+        for (id, (name, package)) in (2..).zip(packages) {
+            let mut bytes = Vec::new();
+            package.write(&mut bytes)?;
+            fs::write(objects.join(format!("{id}.rpm")), &bytes)?;
+            let size = bytes.len() as u64;
+            inputs.objects.push(v1::Blob {
+                id,
+                disk_offset: offset,
+                size_bytes: size,
+                sha256: Sha256::digest(&bytes).to_vec(),
+            });
+            offset += size;
+            dependencies.push(v1::Dependency {
+                object_id: id,
+                nevra: Some(v1::Nevra {
+                    name: name.into(),
+                    ..Default::default()
+                }),
+                flags: Some(v1::DependencyFlags {
+                    preinstall: Some(true),
+                    ..Default::default()
+                }),
+                origin: inputs.source_origin.clone(),
+                ..Default::default()
+            });
+        }
+        inputs.dependencies = Some(v1::DependencyList {
+            entries: dependencies,
+        });
+        let spec = validate(&start(spec.encode_to_vec()), RUN, &profile(), offset)?;
+        let cancellation = Cancellation::default();
+        let order = bootstrap(
+            &spec,
+            &root,
+            work.path(),
+            &WorkerControl::new(&cancellation),
+        )?;
+
+        assert_eq!(fs::read_link(root.join("lib64"))?, Path::new("usr/lib64"));
+        assert_eq!(fs::read(root.join("usr/lib64/libfoo.so"))?, b"libfoo");
+        assert_eq!(fs::read(root.join("etc/bootstrap-order"))?, b"second");
+        assert_eq!(spec.bootstrap().runscripts, [2, 3, 4]);
+        assert_eq!(order.payloads, [0, 1, 2]);
+        assert_eq!(order.transaction, [0, 1, 2]);
         Ok(())
     }
 

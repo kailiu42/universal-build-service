@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -123,12 +123,15 @@ impl CpioMode {
 
     fn file(
         self,
-        parent: &OwnedFd,
+        parent: Option<&OwnedFd>,
         name: &OsStr,
         mode: u32,
         size: u64,
         input: &mut impl Read,
     ) -> io::Result<()> {
+        let Some(parent) = parent else {
+            return copy_member(input, &mut io::sink(), size);
+        };
         if self == Self::ObsPreflight {
             file(parent, name, mode, 0, &mut io::empty(), self.layout())?;
             copy_member(input, &mut io::sink(), size)
@@ -146,7 +149,7 @@ fn extract_cpio_payload(
     mode: CpioMode,
 ) -> io::Result<()> {
     let layout = mode.layout();
-    let mut tree = Tree::new(root, remaining, &[], layout);
+    let mut tree = Tree::new(root, remaining, mount_dirs, layout);
     let mut groups = HashMap::<[u32; 3], CpioGroup>::new();
     let mut wire_size = (mode != CpioMode::Package).then_some(0_u64);
     loop {
@@ -175,60 +178,58 @@ fn extract_cpio_payload(
             return Err(invalid("invalid newc link count"));
         }
         let path = member_path(name)?;
-        let mounted = mount_dirs.iter().any(|mount| path == Path::new(mount));
         if header.mode & 0o170000 == 0o040000 {
             if header.size != 0 || header.checksum.unwrap_or(0) != 0 {
                 return Err(invalid("invalid newc directory body"));
             }
-            if mounted {
-                // The runtime has already verified this mount and owns its metadata.
-                tree.record(&path)?;
-            } else {
-                tree.directory(&path, header.mode)?;
-            }
+            tree.directory(&path, header.mode, true)?;
             continue;
         }
-        if mounted {
+        let (parent, path) = tree.reserve_until_mount(&path)?;
+        if parent.is_none() && mount_dirs.iter().any(|mount| path == Path::new(mount)) {
             return Err(invalid("archive cannot replace a runtime mount"));
         }
-        let (parent, path) = tree.reserve(&path)?;
         let mut data = CpioData {
             input: &mut input,
             checksum: header.checksum.map(|_| 0),
         };
         match header.mode & 0o170000 {
-            0o100000 if header.links == 1 => {
-                mode.file(&parent, leaf(&path)?, header.mode, header.size, &mut data)?;
-            }
             0o100000 => {
-                let group = groups.entry(header.identity).or_insert_with(|| CpioGroup {
-                    mode: header.mode,
-                    links: header.links,
-                    body: None,
-                    empty: Vec::new(),
-                });
-                if group.mode != header.mode
-                    || group.links != header.links
-                    || group.empty.len() + usize::from(group.body.is_some())
-                        >= header.links as usize
-                {
-                    return Err(invalid("inconsistent newc hardlink group"));
-                }
-                if header.size == 0 {
-                    group.empty.push(path);
+                let group = if header.links == 1 {
+                    None
                 } else {
-                    if group.body.is_some() {
-                        return Err(invalid("multiple bodies in newc hardlink group"));
+                    let group = groups.entry(header.identity).or_insert_with(|| CpioGroup {
+                        mode: header.mode,
+                        links: header.links,
+                        members: 0,
+                        has_body: false,
+                        files: parent.is_some().then(CpioLinks::default),
+                    });
+                    group.add(&header, parent.is_none())?;
+                    Some(group)
+                };
+                if header.size != 0 || group.is_none() {
+                    mode.file(
+                        parent.as_ref(),
+                        leaf(&path)?,
+                        header.mode,
+                        header.size,
+                        &mut data,
+                    )?;
+                }
+                if let Some(files) = group.and_then(|group| group.files.as_mut()) {
+                    if header.size == 0 {
+                        files.empty.push(path);
+                    } else {
+                        files.body = Some(path);
                     }
-                    mode.file(&parent, leaf(&path)?, header.mode, header.size, &mut data)?;
-                    group.body = Some(path);
                 }
             }
             0o120000 => {
                 let mut target = [0; MAX_PATH];
                 let size = bounded_size(header.size, MAX_PATH as u64)?;
                 data.read_exact(&mut target[..size])?;
-                symlink(&parent, &path, &target[..size], layout)?;
+                symlink(parent.as_ref(), &path, &target[..size], layout)?;
             }
             _ => return Err(invalid("unsupported newc member type")),
         }
@@ -238,17 +239,20 @@ fn extract_cpio_payload(
         padding(&mut input, header.size, 4)?;
     }
     archive_tail(&mut input, wire_size)?;
-    for mut group in groups.into_values() {
-        let source = if let Some(source) = group.body {
+    for group in groups.into_values() {
+        let Some(mut files) = group.files else {
+            continue;
+        };
+        let source = if let Some(source) = files.body {
             source
-        } else if let Some(source) = group.empty.pop() {
+        } else if let Some(source) = files.empty.pop() {
             let (parent, name) = open_parent(root, &source)?;
             file(&parent, name, group.mode, 0, &mut io::empty(), layout)?;
             source
         } else {
             continue;
         };
-        for destination in group.empty {
+        for destination in files.empty {
             hardlink(root, &source, &destination, layout)?;
         }
     }
@@ -331,7 +335,7 @@ fn extract_tar_payload(
             match kind {
                 EntryType::Directory => {
                     empty_body(size)?;
-                    tree.directory(&path, mode?)?;
+                    tree.directory(&path, mode?, false)?;
                 }
                 EntryType::Regular | EntryType::Continuous => {
                     let (parent, path) = tree.reserve(&path)?;
@@ -344,7 +348,7 @@ fn extract_tar_payload(
                         .ok_or_else(|| invalid("missing tar link target"))?;
                     let (parent, path) = tree.reserve(&path)?;
                     if kind.is_symlink() {
-                        symlink(&parent, &path, target, layout)?;
+                        symlink(Some(&parent), &path, target, layout)?;
                     } else {
                         let target = member_path(target)?;
                         if under_mount(&target, mount_dirs) || (arch && arch_metadata(&target)) {
@@ -929,6 +933,29 @@ impl<R: Read> Read for CpioData<'_, R> {
 struct CpioGroup {
     mode: u32,
     links: u32,
+    members: u32,
+    has_body: bool,
+    files: Option<CpioLinks>,
+}
+
+impl CpioGroup {
+    fn add(&mut self, header: &CpioHeader, skipping: bool) -> io::Result<()> {
+        if self.files.is_none() != skipping {
+            return Err(invalid("newc hardlink group crosses a runtime mount"));
+        }
+        if self.mode != header.mode || self.links != header.links || self.members >= header.links {
+            return Err(invalid("inconsistent newc hardlink group"));
+        }
+        self.members += 1;
+        if header.size != 0 && std::mem::replace(&mut self.has_body, true) {
+            return Err(invalid("multiple bodies in newc hardlink group"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CpioLinks {
     body: Option<PathBuf>,
     empty: Vec<PathBuf>,
 }
@@ -1033,12 +1060,23 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn directory(&mut self, path: &Path, mode: u32) -> io::Result<()> {
+    fn directory(&mut self, path: &Path, mode: u32, preserve_mounts: bool) -> io::Result<()> {
         if path.as_os_str().is_empty() {
             return self.record(path);
         }
-        let (_, canonical) = self.reserve(path)?;
-        let (_, resolved) = self.resolve_dir(&canonical, true, true)?;
+        let (parent, canonical) = self.reserve_until_mount(path)?;
+        let (target, resolved) = match parent {
+            Some(_) => self.resolve_dir_until_mount(&canonical, true, true)?,
+            None => (None, canonical),
+        };
+        if target.is_none() {
+            // The runtime owns the mount and its metadata.
+            return if preserve_mounts {
+                Ok(())
+            } else {
+                Err(mount_alias())
+            };
+        }
         let dir = open(
             self.root,
             root_path(&resolved),
@@ -1060,39 +1098,54 @@ impl<'a> Tree<'a> {
     }
 
     fn reserve(&mut self, path: &Path) -> io::Result<(OwnedFd, PathBuf)> {
-        let (parent, canonical) = self.resolve_parent(path, true)?;
+        let (parent, canonical) = self.reserve_until_mount(path)?;
+        Ok((parent.ok_or_else(mount_alias)?, canonical))
+    }
+
+    fn reserve_until_mount(&mut self, path: &Path) -> io::Result<(Option<OwnedFd>, PathBuf)> {
+        let (parent, canonical) = self.resolve_parent_until_mount(path, true)?;
         self.record(&canonical)?;
         Ok((parent, canonical))
     }
 
     fn resolve_parent(&mut self, path: &Path, create: bool) -> io::Result<(OwnedFd, PathBuf)> {
+        let (parent, canonical) = self.resolve_parent_until_mount(path, create)?;
+        Ok((parent.ok_or_else(mount_alias)?, canonical))
+    }
+
+    fn resolve_parent_until_mount(
+        &mut self,
+        path: &Path,
+        create: bool,
+    ) -> io::Result<(Option<OwnedFd>, PathBuf)> {
         let name = leaf(path)?;
+        if under_mount(path, self.protected) {
+            return Ok((None, path.to_path_buf()));
+        }
         let parent = path
             .parent()
             .ok_or_else(|| invalid("missing archive parent directory"))?;
-        let (fd, mut canonical) = self.resolve_dir(parent, create, false)?;
+        let (fd, mut canonical) = self.resolve_dir_until_mount(parent, create, false)?;
         push_component(&mut canonical, name)?;
-        if under_mount(&canonical, self.protected) {
-            return Err(invalid(
-                "archive cannot access runtime paths through aliases",
-            ));
-        }
-        Ok((fd, canonical))
+        Ok((
+            fd.filter(|_| !under_mount(&canonical, self.protected)),
+            canonical,
+        ))
     }
 
-    fn resolve_dir(
+    // A missing fd denotes a preserved mount. The remaining path components are
+    // checked without opening the mount or resolving any aliases inside it.
+    fn resolve_dir_until_mount(
         &mut self,
         path: &Path,
         create: bool,
         final_member: bool,
-    ) -> io::Result<(OwnedFd, PathBuf)> {
+    ) -> io::Result<(Option<OwnedFd>, PathBuf)> {
         if under_mount(path, self.protected) {
-            return Err(invalid(
-                "archive cannot access runtime paths through aliases",
-            ));
+            return Ok((None, path.to_path_buf()));
         }
         match self.root_dir(path) {
-            Ok(fd) => return Ok((fd, path.to_path_buf())),
+            Ok(fd) => return Ok((Some(fd), path.to_path_buf())),
             Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => {}
             Err(error) => return Err(error.into()),
         }
@@ -1109,7 +1162,7 @@ impl<'a> Tree<'a> {
             } else if let Some(component) = components.next() {
                 Cow::Borrowed(component.as_os_str())
             } else {
-                return Ok((fd, canonical));
+                return Ok((Some(fd), canonical));
             };
             let component = component.as_ref();
             if component == "." {
@@ -1126,9 +1179,21 @@ impl<'a> Tree<'a> {
                 let mount = Path::new(mount);
                 mount.parent() == Some(canonical.as_path()) && mount.file_name() == Some(component)
             }) {
-                return Err(invalid(
-                    "archive cannot access runtime paths through aliases",
-                ));
+                push_component(&mut canonical, component)?;
+                for component in expanded
+                    .iter()
+                    .rev()
+                    .map(OsString::as_os_str)
+                    .chain(components.map(Component::as_os_str))
+                {
+                    if component == ".." {
+                        return Err(mount_alias());
+                    }
+                    if component != "." {
+                        push_component(&mut canonical, component)?;
+                    }
+                }
+                return Ok((None, canonical));
             }
             let next = match open(&fd, component, OFlags::PATH, Mode::empty()) {
                 Err(Errno::NOENT) if create => {
@@ -1228,6 +1293,10 @@ impl<'a> Tree<'a> {
     }
 }
 
+fn mount_alias() -> io::Error {
+    invalid("archive cannot access runtime paths through aliases")
+}
+
 #[derive(Clone, Copy)]
 enum LinkState {
     Pending,
@@ -1320,7 +1389,12 @@ fn symlink_target<'a>(
     Ok((input, depth))
 }
 
-fn symlink(parent: &OwnedFd, path: &Path, target: &[u8], layout: ArchiveLayout) -> io::Result<()> {
+fn symlink(
+    parent: Option<&OwnedFd>,
+    path: &Path,
+    target: &[u8],
+    layout: ArchiveLayout,
+) -> io::Result<()> {
     let (input, depth) = symlink_target(path, target, layout)?;
     let rewritten;
     let target = if input.is_absolute() {
@@ -1340,9 +1414,11 @@ fn symlink(parent: &OwnedFd, path: &Path, target: &[u8], layout: ArchiveLayout) 
     if target.as_os_str().len() > MAX_PATH {
         return Err(invalid("expanded archive symlink target is too long"));
     }
-    let name = leaf(path)?;
-    layout.prepare_leaf(parent, name)?;
-    fs::symlinkat(target, parent, name)?;
+    if let Some(parent) = parent {
+        let name = leaf(path)?;
+        layout.prepare_leaf(parent, name)?;
+        fs::symlinkat(target, parent, name)?;
+    }
     Ok(())
 }
 
@@ -1370,8 +1446,8 @@ fn hardlink(
 mod tests {
     use super::{
         ArchiveLimits, EntryType, Header, MAX_TAIL, extract_arch_tar, extract_cpio,
-        extract_cpio_with_quota, extract_obscpio, extract_tar, extract_tar_with_quota,
-        validate_obscpio,
+        extract_cpio_preserving_mounts, extract_cpio_with_quota, extract_obscpio, extract_tar,
+        extract_tar_preserving_mounts, extract_tar_with_quota, validate_obscpio,
     };
     use std::fs::{self, File};
     use std::io::{self, Read};
@@ -1813,6 +1889,218 @@ mod tests {
                 & 0o7777,
             0o755,
         );
+    }
+
+    #[test]
+    fn cpio_preserves_runtime_mount_subtrees_and_keeps_their_alias() -> io::Result<()> {
+        let (dir, root) = sandbox();
+        fs::create_dir_all(dir.path().join("run/lock"))?;
+        fs::set_permissions(dir.path().join("run"), fs::Permissions::from_mode(0o750))?;
+        fs::set_permissions(
+            dir.path().join("run/lock"),
+            fs::Permissions::from_mode(0o700),
+        )?;
+
+        let mut archive = Vec::new();
+        for (mode, name, body) in [
+            (0o040777, "./run", &b""[..]),
+            (0o040755, "run/setrans", &b""[..]),
+            (0o120777, "var/run", &b"../run"[..]),
+            (0o040777, "var/run/lock", &b""[..]),
+            (0o040755, "var/run/faillock", &b""[..]),
+            (0o040755, "var/run/sepermit", &b""[..]),
+            (0o100644, "var/run/sepermit/state", &b"state"[..]),
+            (0o120777, "run/current", &b"setrans"[..]),
+            (0o040755, "runner", &b""[..]),
+            (0o100644, "runner/tool", &b"payload"[..]),
+        ] {
+            cpio_entry(&mut archive, (1, 1), mode, name, body, true);
+        }
+        cpio_end(&mut archive);
+
+        let mut quota = LIMITS;
+        let mounts = &["run", "run/lock"];
+        extract_cpio_preserving_mounts(archive.as_slice(), &root, &mut quota, mounts)?;
+        assert_eq!(
+            fs::read_link(dir.path().join("var/run"))?,
+            Path::new("../run"),
+        );
+        assert_eq!(fs::read(dir.path().join("runner/tool"))?, b"payload");
+        assert_eq!(fs::read_dir(dir.path().join("run"))?.count(), 1);
+        for (path, expected) in [("run", 0o750), ("run/lock", 0o700)] {
+            assert_eq!(
+                fs::metadata(dir.path().join(path))?.mode() & 0o7777,
+                expected,
+            );
+        }
+        assert_eq!(
+            quota,
+            ArchiveLimits {
+                bytes: LIMITS.bytes - 25,
+                files: LIMITS.files - 11,
+            }
+        );
+
+        for name in ["run/setrans", "var/run/faillock"] {
+            let archive = tar(&[(EntryType::Directory, name, b"")]);
+            assert!(
+                extract_tar_preserving_mounts(archive.as_slice(), &root, &mut quota, mounts)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cpio_rejects_runtime_mount_replacements_and_invalid_skipped_members() -> io::Result<()> {
+        let (dir, root) = sandbox();
+        fs::create_dir_all(dir.path().join("run/lock"))?;
+        fs::create_dir(dir.path().join("var"))?;
+        std::os::unix::fs::symlink("../run", dir.path().join("var/run"))?;
+
+        for (mode, name, body, error) in [
+            (
+                0o100644,
+                "run",
+                &b""[..],
+                "archive cannot replace a runtime mount",
+            ),
+            (
+                0o120777,
+                "var/run/lock",
+                &b"other"[..],
+                "archive cannot replace a runtime mount",
+            ),
+            (
+                0o120777,
+                "var/run/current",
+                &b"../../outside"[..],
+                "unsafe archive symlink target",
+            ),
+            (
+                0o100644,
+                "run/../file",
+                &b""[..],
+                "unsafe archive member path",
+            ),
+            (
+                0o020644,
+                "run/device",
+                &b""[..],
+                "unsupported newc member type",
+            ),
+            (
+                0o040755,
+                "run/dir",
+                &b"body"[..],
+                "invalid newc directory body",
+            ),
+        ] {
+            let mut archive = Vec::new();
+            cpio_entry(&mut archive, (1, 1), mode, name, body, true);
+            cpio_end(&mut archive);
+            let mut quota = LIMITS;
+            assert_eq!(
+                extract_cpio_preserving_mounts(
+                    archive.as_slice(),
+                    &root,
+                    &mut quota,
+                    &["run", "run/lock"],
+                )
+                .expect_err(name)
+                .to_string(),
+                error,
+            );
+        }
+        assert_eq!(fs::read_dir(dir.path().join("run"))?.count(), 1);
+        assert!(dir.path().join("run/lock").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn cpio_checks_skipped_crc_padding_and_quota() -> io::Result<()> {
+        let (dir, root) = sandbox();
+        fs::create_dir(dir.path().join("run"))?;
+        let mut archive = Vec::new();
+        cpio_entry(&mut archive, (1, 1), 0o100644, "run/file", b"abc", true);
+        let body_end = archive.len();
+        cpio_end(&mut archive);
+
+        for (mut quota, error) in [
+            (
+                ArchiveLimits { bytes: 2, files: 1 },
+                "archive expanded byte limit exceeded",
+            ),
+            (
+                ArchiveLimits { bytes: 3, files: 0 },
+                "archive file limit exceeded",
+            ),
+        ] {
+            assert_eq!(
+                extract_cpio_preserving_mounts(archive.as_slice(), &root, &mut quota, &["run"])
+                    .expect_err("charge skipped member")
+                    .to_string(),
+                error,
+            );
+        }
+        let mut quota = LIMITS;
+        assert_eq!(
+            extract_cpio_preserving_mounts(&archive[..body_end - 2], &root, &mut quota, &["run"])
+                .expect_err("read skipped body")
+                .kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+        for (offset, error) in [
+            (body_end - 4, "newc checksum mismatch"),
+            (body_end - 1, "invalid archive padding"),
+        ] {
+            archive[offset] ^= 1;
+            let mut quota = LIMITS;
+            assert_eq!(
+                extract_cpio_preserving_mounts(archive.as_slice(), &root, &mut quota, &["run"])
+                    .expect_err("validate skipped member")
+                    .to_string(),
+                error,
+            );
+            archive[offset] ^= 1;
+        }
+        assert_eq!(fs::read_dir(dir.path().join("run"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cpio_hardlink_groups_cannot_mix_skipped_and_written_members() -> io::Result<()> {
+        for second in ["run/second", "second"] {
+            for first in ["run/first", "first"] {
+                let (dir, root) = sandbox();
+                fs::create_dir(dir.path().join("run"))?;
+                let mut archive = Vec::new();
+                cpio_entry(&mut archive, (1, 2), 0o100644, first, b"", true);
+                cpio_entry(&mut archive, (1, 2), 0o100644, second, b"body", true);
+                cpio_end(&mut archive);
+                let mut quota = LIMITS;
+                let result =
+                    extract_cpio_preserving_mounts(archive.as_slice(), &root, &mut quota, &["run"]);
+                match (first, second) {
+                    ("run/first", "run/second") => result?,
+                    ("first", "second") => {
+                        result?;
+                        assert_eq!(fs::read(dir.path().join(first))?, b"body");
+                        assert_same_inode(dir.path(), first, second);
+                    }
+                    _ => {
+                        assert_eq!(
+                            result.expect_err("reject mixed hardlink group").to_string(),
+                            "newc hardlink group crosses a runtime mount",
+                        );
+                        assert!(!dir.path().join("first").exists());
+                        assert!(!dir.path().join("second").exists());
+                    }
+                }
+                assert_eq!(fs::read_dir(dir.path().join("run"))?.count(), 0);
+            }
+        }
+        Ok(())
     }
 
     #[test]
