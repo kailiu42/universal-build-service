@@ -14,15 +14,18 @@ leap=openSUSE:Leap:16.0
 home=home:admin
 packages=(glibc kernel zlib gawk hello)
 staging_api=http://ubs-api.ubs-staging.svc:8080
+staging_sso=http://keycloak-ubs-staging.ubs-staging.svc:8080
 api=${UBS_SEED_API:-$staging_api}
-issuer=${UBS_SEED_ISSUER:-http://keycloak-ubs-staging.ubs-staging.svc:8080/realms/ubs-staging}
+ui_api=${UBS_SEED_UI_API:-$api}
+issuer=${UBS_SEED_ISSUER:-$staging_sso/realms/ubs-staging}
+bootstrap_pool=${UBS_SEED_BOOTSTRAP_POOL:-}
+leap_pool=staging-primary
 upstream=${UBS_SEED_UPSTREAM:-https://downloadcontentcdn.opensuse.org}
 obs_upstream=${UBS_SEED_OBS_UPSTREAM:-https://api.opensuse.org}
 secret_file=${UBS_SEED_SECRET_FILE:-/etc/ubs-seed-oidc/client-secret}
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 data=${UBS_SEED_DATA_DIR:-$script_dir}
 recipe=${UBS_SEED_RECIPE_DIR:-$script_dir/../../worker/kernel-ubs/rpm}
-policy_wait=${UBS_SEED_POLICY_WAIT_SECONDS:-300}
 publish_wait=${UBS_SEED_PUBLISH_WAIT_SECONDS:-900}
 
 die() {
@@ -36,19 +39,12 @@ changed() {
     ((changes += 1))
 }
 
-case "$#:$*" in
-    '0:') mode=seed ;;
-    '2:--init-pesign --exclusive-write-window') mode=init ;;
-    '2:--supplement-pesign --exclusive-write-window') mode=supplement ;;
-    *) die 'usage: seed.sh OR seed.sh {--init-pesign|--supplement-pesign} --exclusive-write-window' ;;
-esac
+(( $# == 0 )) || die 'usage: seed.sh'
+[[ $bootstrap_pool == *[![:space:]]* && $bootstrap_pool != "$leap_pool" ]] ||
+    die "UBS_SEED_BOOTSTRAP_POOL must name the bootstrap worker pool, not $leap_pool"
 
-api_flags=()
-if [[ $mode != seed ]]; then
-    [[ ${api%/} == "$staging_api" ]] ||
-        die 'pesign key initialization requires the Staging in-cluster API'
-    api_flags=(--noproxy '*')
-fi
+issuer_flags=()
+[[ $issuer != "$staging_sso" && $issuer != "$staging_sso/"* ]] || issuer_flags=(--noproxy '*')
 
 [[ -r $secret_file && -s $secret_file ]] || die 'missing OIDC client secret file'
 work=$(mktemp -d "${TMPDIR:-/tmp}/ubs-seed.XXXXXXXX")
@@ -79,6 +75,7 @@ authenticate() {
     # Bash's printf builtin feeds the secret to curl via stdin, not argv.
     printf '%s' "$secret" | (
         exchange 'OIDC token' "$response" \
+            "${issuer_flags[@]}" \
             --max-time 20 \
             --data 'grant_type=client_credentials&client_id=ubs-staging-seed' \
             --data-urlencode 'client_secret@-' \
@@ -99,13 +96,16 @@ authenticate() {
 }
 
 api_exchange() {
-    local method=$1 path=$2
+    local method=$1 path=$2 origin=$api
+    local -a origin_flags=()
     shift 2
+    [[ $path != /ui-api/v1/* ]] || origin=$ui_api
+    [[ ${origin%/} != "$staging_api" ]] || origin_flags=(--noproxy '*')
     if (( SECONDS >= refresh_at )); then
         authenticate
     fi
-    status=$(curl "${curl_flags[@]}" "${api_flags[@]}" --output "$response" --header "@$authorization" \
-        --request "$method" "$@" "${api%/}$path")
+    status=$(curl "${curl_flags[@]}" "${origin_flags[@]}" --output "$response" --header "@$authorization" \
+        --request "$method" "$@" "${origin%/}$path")
 }
 
 api_request() {
@@ -223,7 +223,7 @@ ensure_leap_pesign_key() {
             *) die "_keyinfo ownership disagrees with the pesign preflight for $leap" ;;
         esac
         # createkey can rotate a key. Recheck the authoritative store after
-        # the API lineage read and issue one POST under the exclusive window.
+        # the API lineage read and issue only one POST.
         read_pesign_report
         [[ $pesign_status == missing-own-key ]] || die "key changed before createkey for $leap"
         if api_exchange POST "$target?cmd=createkey" --max-time 60; then
@@ -477,23 +477,95 @@ seed_package() {
     rm -rf -- "$work/files"
 }
 
-isolation_ready() {
+policy_etag() {
+    awk '
+        /^HTTP\// { count = 0; etag = "" }
+        tolower(substr($0, 1, 5)) == "etag:" {
+            ++count
+            etag = substr($0, 6)
+            sub(/\r$/, "", etag)
+            sub(/^[ \t]*/, "", etag)
+            sub(/[ \t]*$/, "", etag)
+        }
+        END {
+            if (count != 1 || etag !~ /^"[!#-~]*"$/) exit 1
+            print etag
+        }
+    ' "$1"
+}
+
+# jq builds without decimal support round large integer quota values. Mask
+# JSON numbers before parsing and restore their exact tokens only for the PUT.
+# The NUL marker cannot occur in the API's validated policy strings.
+policy_json() {
+    jq -Rser '
+        gsub("(?<quoted>\"(?:[^\"\\\\]|\\\\.)*\")|(?<num>-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)";
+            .quoted // ("\"\\u0000" + .num + "\""))
+        | fromjson
+        | select(has("policy"))
+        | .policy
+        | if . == null then {} else objects end
+        | tojson
+    ' "$response"
+}
+
+ensure_project_policy() {
+    local project=$1 isolation=$2 pool=$3 endpoint=/ui-api/v1/projects/$1/resource-policy
+    local headers=$work/policy.headers body=$work/policy.json
+    local stored desired etag remaining deadline wrote=false
+    api_request GET "$endpoint" --max-time 10 --dump-header "$headers"
+    require_success "GET $endpoint"
+    stored=$(policy_json) || die "$project: invalid stored resource policy"
+    desired=$(jq -ce --arg isolation "$isolation" --arg pool "$pool" \
+        '. + {isolation_policy: $isolation, worker_pool: $pool}' <<< "$stored") ||
+        die "$project: could not prepare resource policy"
+    if [[ $stored != "$desired" ]]; then
+        etag=$(policy_etag "$headers") || die "$project: missing or invalid resource policy ETag"
+        jq -Rre 'gsub("(?<literal>\"(?:[^\"\\\\]|\\\\.)*\")";
+            .literal | fromjson | if startswith("\u0000") then .[1:] else tojson end)' \
+            <<< "$desired" > "$body" || die "$project: could not encode resource policy"
+        deadline=$((SECONDS + 300))
+        while :; do
+            remaining=$((deadline - SECONDS))
+            (( remaining > 0 )) ||
+                die "$project: worker pool $pool did not register after 300s; rerun seed.sh without cleaning the database"
+            api_request PUT "$endpoint" --max-time "$((remaining < 10 ? remaining : 10))" --header "If-Match: $etag" \
+                --header 'Content-Type: application/json' --upload-file "$body"
+            if [[ $status != 400 ]] || ! jq -se 'length == 1 and
+                (.[0] | .code == "invalid_resource_policy" and .detail == "Select an existing worker_pool")' \
+                "$response" >/dev/null 2>&1; then
+                require_success "PUT $endpoint"
+                break
+            fi
+            remaining=$((deadline - SECONDS))
+            # Keep the original If-Match. A concurrent policy edit must fail,
+            # even if the worker pool has now registered.
+            if (( remaining > 0 )); then
+                sleep "$((remaining < 5 ? remaining : 5))"
+            fi
+        done
+        api_request GET "$endpoint" --max-time 10
+        require_success "GET $endpoint"
+        wrote=true
+    fi
+    jq -e --arg isolation "$isolation" --arg pool "$pool" '
+        [.policy, .effective] | all(.isolation_policy == $isolation and .worker_pool == $pool)
+    ' "$response" >/dev/null || die "$project: stored or effective resource policy disagrees with $isolation + $pool"
+    if "$wrote"; then
+        stored=$(policy_json) || die "$project: invalid stored resource policy"
+        jq -e --argjson desired "$desired" '. == $desired' <<< "$stored" >/dev/null ||
+            die "$project: stored resource policy changed after PUT"
+        changed "set resource policy for $project to $isolation + $pool"
+    fi
+}
+
+check_isolation() {
     local expected=$3
     local endpoint=/ubs/v1/projects/$1/packages/$2/build-isolation
     api_request GET "$endpoint" --max-time 10
     require_success "GET $endpoint"
-    if ! jq -e --arg expected "$expected" '.isolation_policy == $expected' "$response" >/dev/null; then
-        waiting="$1/$2 effective isolation is not $expected"
-        return 1
-    fi
-}
-
-policies_ready() {
-    local package
-    isolation_ready "$bootstrap" "$boot_package" any || return 1
-    for package in "${packages[@]}"; do
-        isolation_ready "$leap" "$package" kvm || return 1
-    done
+    jq -e --arg expected "$expected" '.isolation_policy == $expected' "$response" >/dev/null ||
+        die "$1/$2 effective isolation is not $expected"
 }
 
 boot_ready() {
@@ -589,14 +661,6 @@ wait_for() {
     done
 }
 
-if [[ $mode == supplement ]]; then
-    ensure_leap_pesign_key
-    exit 0
-fi
-
-if [[ ! $policy_wait =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( policy_wait > 300 )); then
-    die 'UBS_SEED_POLICY_WAIT_SECONDS must be in 0..300'
-fi
 if [[ ! $publish_wait =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( publish_wait > 900 )); then
     die 'UBS_SEED_PUBLISH_WAIT_SECONDS must be in 0..900'
 fi
@@ -613,17 +677,18 @@ ensure_layer "$leap" "$data/leap.xml" "$data/prjconf" "$bootstrap" "$backports" 
 ensure_project "$home" "$data/home.xml" "$leap"
 seed_binaries "$slfo"
 seed_binaries "$backports"
-if [[ $mode == init ]]; then
-    ensure_leap_pesign_key
-fi
+ensure_leap_pesign_key
 ensure_home_signing_key
 ensure_package "$bootstrap" "$boot_package"
 for package in "${packages[@]}"; do
     ensure_package "$leap" "$package"
 done
-printf 'seed: verify project resource-policy: %s = any + approved container worker pool; %s = kvm + staging-primary (Bearer reads only isolation)\n' \
-    "$bootstrap" "$leap"
-wait_for "$policy_wait" 'resource policy' policies_ready
+ensure_project_policy "$bootstrap" any "$bootstrap_pool"
+ensure_project_policy "$leap" kvm "$leap_pool"
+check_isolation "$bootstrap" "$boot_package" any
+for package in "${packages[@]}"; do
+    check_isolation "$leap" "$package" kvm
+done
 boot_target=/source/$bootstrap/$boot_package
 if ! has_history "$boot_target"; then
     commit_sources "$boot_target" "${boot_sources[@]}"

@@ -75,12 +75,18 @@ sets the images. Only grant `ubs-admins` membership to intended UBS
 administrators. Keep `api.trusted_proxies` unset unless you have verified
 proxy addresses and the policy preventing direct access to the API Service.
 Do not override `database.config.database.*` here.
-Keep pesign disabled on both a fresh installation and a clean reset.
-Enable it separately using the [Staging pesign procedure](#staging-pesign).
+Set the final approved pesign allowlist before launching clean. This
+example enables Leap only, the project whose pesign key the seed
+initializes. Use `pesign.allowedPackages: []` if pesign is intentionally
+disabled. See [Staging pesign](#staging-pesign) for the other approved
+policy and the site prerequisites.
 
 ```yaml
 pesign:
-  allowedPackages: []
+  externalTokenReview: true
+  allowedPackages:
+    - project: "openSUSE:Leap:16.0"
+      package: kernel
 api:
   config:
     oidc:
@@ -552,10 +558,9 @@ Keycloak client state.
 
 For the seed client, finish any active clean Job before rotating and
 coordinate with operators so no one starts a clean Job or targeted seed
-recovery during the rotation. If still running the old seeded nightly,
-suspend and drain it first. Verify the client credentials flow without
-importing examples; do not launch a clean Job to test a rotation. The new
-nightly neither uses the seed Secret nor runs the import.
+recovery during the rotation. Verify the client credentials flow without
+importing examples; do not launch a clean Job to test a rotation. Nightly
+neither uses the seed Secret nor runs the import.
 
 ## 4. Install or reset Staging
 
@@ -635,17 +640,25 @@ Wait for `.github/workflows/images.yml` to publish every image required
 by `deploy/staging/deployer-contract.json` for a `main` commit that
 includes the contract and matching Staging manifests and seed. On an
 existing installation, follow the [one-time bootstrap rollout](#roll-out-the-contract-aware-bootstrap)
-instead of the commands below. Keep the existing `ubs-staging-site`
-ConfigMap or update it through the existing site configuration workflow.
+instead of the commands below. Manage the existing `ubs-staging-site`
+ConfigMap through the site configuration workflow. Preserve both keys:
+`values.yaml` holds the Helm overlay, and `bootstrap-worker-pool` holds
+the approved container pool name, distinct from `staging-primary`.
+Keep credentials out of this ConfigMap.
 
 On first install, create `ubs-staging-site` and install both templates.
 The base nightly manifest sets `spec.suspend: false`; to hold nightly
 until after the initial clean installation, apply a local copy with
-`spec.suspend: true` instead. Keep the clean CronJob suspended.
+`spec.suspend: true` (`deployer-suspended.yaml` below). Keep the clean
+CronJob suspended. Set `UBS_SEED_BOOTSTRAP_POOL` to the approved name from
+[Prepare the Staging build pools](#prepare-the-staging-build-pools)
+before creating the ConfigMap:
 
 ```sh
-kubectl -n ubs-staging create configmap ubs-staging-site --from-file=values.yaml=staging-site.yaml
-kubectl -n ubs-staging apply -f deploy/staging/deployer-cronjob.yaml \
+kubectl -n ubs-staging create configmap ubs-staging-site \
+  --from-file=values.yaml=staging-site.yaml \
+  --from-literal="bootstrap-worker-pool=${UBS_SEED_BOOTSTRAP_POOL:?}"
+kubectl -n ubs-staging apply -f deployer-suspended.yaml \
   -f deploy/staging/clean-deploy-cronjob.yaml
 ```
 
@@ -678,10 +691,11 @@ or site values.
    ```
 
    The clean template mounts the same `ubs-staging-deployer` ConfigMap.
-   For the RPM bootstrap rollout, apply the updated
+   Apply the updated
    `deploy/staging/clean-deploy-cronjob.yaml` too, with its checked-in
-   `spec.suspend: true`, so clean checks the bootstrap files before a
-   wipe. Applying the template does not start a Job. Verify the update:
+   `spec.suspend: true`. Applying the template does not start a Job.
+   Before a future clean Job, ensure `ubs-staging-site` has the approved
+   `bootstrap-worker-pool` key. Verify the update:
 
    ```sh
    kubectl -n ubs-staging diff -f deployer-suspended.yaml
@@ -763,11 +777,15 @@ controller-scheduled Jobs even if the template is accidentally enabled.
 Record the current nightly
 `spec.suspend` value before launching clean, so it can be restored if the
 Job is interrupted. Prepare the
-[two build pools](#prepare-the-staging-build-pools) and have an
-administrator ready to [set the project policies](#route-the-staging-builds)
-when the seed creates the project records. A reset erases those policies.
-With the prerequisites and maintenance approval above, launch it once
-by creating a manual Job:
+[two build pools](#prepare-the-staging-build-pools), set the final approved
+[pesign allowlist](#staging-pesign) in the site overlay, and confirm
+`ubs-staging-site` has `bootstrap-worker-pool` set to the approved
+container pool name. The clean CronJob supplies it to the seed as
+`UBS_SEED_BOOTSTRAP_POOL`. Do not start clean until the desired `main`
+revision with the automatic seed and admin Bearer resource-policy
+support has all required images and will be selected ahead of any
+revision using the old seed. With the prerequisites and maintenance
+approval above, launch it once by creating a manual Job:
 
 ```sh
 kubectl -n ubs-staging create job clean-$(date +%s) --from=cronjob/ubs-staging-clean-deploy
@@ -785,17 +803,18 @@ Staging deployer contract and every image it requires, then checks the
 site values, manifests, required Secrets and seed files. The preflight
 requires `bootstrap.xml`, `bootstrap.prjconf`, and the three local
 recipe sources `kernel-ubs.spec`, `build-images.sh` and
-`dracut.conf` from the selected checkout. It recreates
+`dracut.conf` from the selected checkout. It also validates the chosen
+pesign policy and checks the probe permissions, not the keys in the
+database it is about to replace. The Job then recreates
 PostgreSQL, Valkey and Keycloak, then installs the chart from that commit
-with images pinned by digest and, where required, by tag.
-Helm runs the migration and signer key hooks. The site allowlist must be
-`[]`; clean refuses to wipe a release using an enabled site overlay.
-Only after Helm succeeds does the Job run the bundled seed script from
-the same commit. The normal clean seed does not create a Leap signing
-key. To initialize it before the source imports, use the explicit
-annotation in [Staging pesign](#staging-pesign) **instead of** launching
-the Job above. A seed failure leaves the installed release and any
-partial imports in place;
+with images pinned by digest and, where required, by tag. Helm runs the
+migration and signer key hooks and installs the final allowlist. After
+Helm succeeds, the Job runs the
+bundled seed from the same commit with no arguments. The seed configures
+both project policies and initializes a missing Leap signing key before
+importing Leap sources. Reconnect the approved workers once the new
+services are ready; the seed retries while their pools register. A seed
+failure leaves the installed release and any partial imports in place;
 see [failure and recovery](#failure-and-recovery).
 
 Complete the Keycloak administrator setup in [section 3](#3-manage-keycloak).
@@ -818,7 +837,10 @@ access under the cluster NetworkPolicies.
 time (`Asia/Shanghai`). It upgrades an existing release without wiping
 data or running the seed. Helm can install the chart if the release is
 absent, but nightly does not provision data services or initialize the
-examples. Use the approved clean procedure to bootstrap a fresh instance.
+examples. A first installation validates the configured allowlist without
+checking live project keys; upgrades of an existing release still probe
+the keys and certificates required by any enabled list. Use the approved
+clean procedure to bootstrap a fresh instance.
 Reapplying the base nightly manifest enables the schedule, so do not
 reapply it unchanged while holding a maintenance suspension. Update
 site settings through `ubs-staging-site`. The chart references existing
@@ -860,7 +882,7 @@ SHA to bypass the guard.
 
 Staging accepts exactly three effective `pesign.allowedPackages` policies:
 
-- Disabled: `[]`. This is required on fresh installs and clean resets.
+- Disabled: `[]`. Use this to turn pesign off, including for rollback.
 - Leap only: the single entry `openSUSE:Leap:16.0/kernel`.
 - Leap and Verify: the full seven entries shown below.
 
@@ -871,43 +893,18 @@ Package identities match exactly, including the project and any
 own. Do not configure globs, partial Verify lists, or direct component
 configuration or environment overrides.
 
-1. **Keep the site allowlist empty.** On a new install or reset, provision
-   Staging and use the clean workflow above. If initializing the Leap key
-   as part of that workflow, also establish an **exclusive key-write
-   window** before creating the Job: stop automated and manual project key
-   writers, including operators, API clients and other seed jobs. The
-   deployer lock alone does not exclude key writes. Use the approved
-   clean Job template and assert this window at Job creation time:
+`UBS:Bootstrap/kernel-ubs` does not belong in the allowlist. The seed
+initializes Leap's missing project key, not the Verify project or its
+key. Use Leap only for a clean installation that should sign the seeded
+kernel. The seven-entry policy also authorizes Verify; provision its
+project and key in a separate authorized operation before expecting
+Verify builds to sign. Nightly upgrades require both keys and
+certificates to be ready when the seven-entry policy is configured.
 
-   ```sh
-   kubectl -n ubs-staging create job "clean-$(date +%s)" \
-     --from=cronjob/ubs-staging-clean-deploy --dry-run=client -o json |
-     jq '.metadata.annotations["ubs.io/pesign-init"] = "exclusive-write-window"' |
-     kubectl -n ubs-staging create -f -
-   ```
-
-   The install remains disabled. The annotated clean Job checks existing
-   permissions before wiping and does the target-only initialization
-   after creating the Leap project and before importing its source
-   packages. Do not release the exclusive window until seed exits.
-   The annotation initializes only the Leap key; it does not enable
-   pesign, sign the bootstrap, or remove the bootstrap and pool
-   requirements. `UBS:Bootstrap/kernel-ubs` does not belong in the
-   pesign allowlist.
-   For an existing installation, do not run clean. A separately
-   authorized operator may use the seed-only
-   `bash deploy/staging/seed/seed.sh --supplement-pesign --exclusive-write-window`
-   from an approved in-cluster runner with the protected seed credential,
-   the Staging Kubernetes context, and direct access to the default
-   `http://ubs-api.ubs-staging.svc:8080` endpoint. Do not override the
-   API or send it through a proxy: the write must reach the same Staging
-   instance that the read-only Job checked. This runs the target-only
-   operation without reinstalling UBS or importing packages. Neither
-   seed entry point initializes or modifies a Verify key; Verify key
-   provisioning, if needed, is a separate authorized operation.
-2. **Verify the keys and certificates read-only.** From an approved
-   Staging context, use the updated probe script. Run the first command
-   for Leap-only operation and both commands for Leap and Verify:
+1. **Verify existing keys and certificates read-only.** Before enabling
+   pesign on an existing release or extending its enabled list, use the
+   probe from an approved Staging context. Run the first command for
+   Leap-only operation and both commands for Leap and Verify:
 
    ```sh
    bash deploy/staging/seed/pesign-preflight.sh
@@ -922,12 +919,13 @@ configuration or environment overrides.
    `missing-own-key` means there is no active project-owned key; a
    parent, global or retired key never satisfies the gate. Do not
    create a key just because `_pubkey` is missing or resolves to a
-   parent. Only explicitly authorized initialization under an
-   exclusive key-write window can create a missing project key; leave
-   key history untouched. `missing-certificate` requires the signer's
+   parent. If Leap seed recovery is needed, use the separately authorized
+   [seed-only procedure](#resume-a-partial-seed) rather than rotating the
+   key or wiping Staging. `missing-certificate` requires the signer's
    certificate backfill for the existing key, not rotation. A probe
    error or ambiguous state blocks activation.
-3. **Confirm external prerequisites.** Verify the cluster supplies
+2. **Confirm external prerequisites.** Before activating an enabled
+   allowlist, verify the cluster supplies
    TokenReview to the existing Staging service accounts listed under
    [Cluster prerequisites](#cluster-prerequisites), including
    `ubs-repostore` and `ubs-signer`. Keep `rbac.create: false`.
@@ -945,16 +943,15 @@ configuration or environment overrides.
    KVM Worker advertises the pesign capability from its supported RPM
    execution path. A generic runner or a manually asserted capability
    is not evidence of support.
-4. **Activate through an ordinary release, not clean.** Follow
+3. **Set the final policy before deploying.** Use a `main` revision
+   whose contract approves the desired list and that has the matching
+   probe script and a complete image set. For a policy change on an
+   existing release, first use
    [deployment coordination](#coordinate-deployments) to suspend and
-   drain the deployer. After the one-time bootstrap rollout, do not
-   reapply the nightly manifest to change policies. Use a release
-   candidate from `main` whose contract approves the desired list and
-   that has the matching probe script and a complete image set. Avoid
-   concurrent key rotation during activation. Once the checks pass,
-   update the managed site ConfigMap from
-   `staging-site.yaml` with the full policy (for Leap only, include
-   just the first entry):
+   drain the deployer. Update `values.yaml` in the managed
+   `ubs-staging-site` ConfigMap from `staging-site.yaml`, keeping
+   `bootstrap-worker-pool` unchanged. For Leap only, include just
+   the first entry:
 
    ```yaml
    pesign:
@@ -976,13 +973,18 @@ configuration or environment overrides.
          package: "kernel-source:kernel-rt"
    ```
 
-   Launch the ordinary Job using the on-demand procedure below. It
-   matches the rendered policy to the selected commit's contract, then
-   probes the projects specified there: Leap and, in seven-entry mode,
-   Verify. The probes use the same pinned candidate dispatcher image and
-   rendered configuration. An unapproved policy or any failed or
-   non-ready probe stops the upgrade before Helm changes workloads.
-5. **Confirm the live policy and builds.** Check the dispatcher
+   For a fresh installation or approved reset, launch the single
+   [manual clean Job](#start-and-verify-the-clean-deployment) with that
+   policy. It does not check keys on the database it will recreate.
+   For a policy change on an existing release, run the ordinary
+   on-demand release, not clean.
+   Do not reapply the nightly manifest or rotate keys during activation.
+   The ordinary upgrade checks the rendered policy against the selected
+   contract and probes the required projects using the pinned candidate
+   dispatcher image and rendered configuration. An unapproved policy or
+   any failed or non-ready probe stops the upgrade before Helm changes
+   workloads.
+4. **Confirm the live policy and builds.** Check the dispatcher
    ConfigMap's `ubs.io/pesign-allowed-packages` annotation and the
    dispatcher, repostore and signer configs for the exact chosen list.
    Verify a rebuilt Leap `kernel` publishes the expected PE artifacts
@@ -999,7 +1001,7 @@ configuration or environment overrides.
 
 The read-only probe uses existing namespace permissions to create, get,
 list and watch Jobs, list Pods and read `pods/log`. The standalone probe
-and annotated clean Job also read `deployment/ubs-dispatcher`; the
+and the seed run by clean also read `deployment/ubs-dispatcher`; the
 candidate probe creates a temporary Job-owned ConfigMap. Use
 `pesign-preflight.sh --check-permissions` in the appropriate Staging
 context to check the live probe permissions. Ensure the externally
@@ -1141,8 +1143,9 @@ activity paused while the operator assesses the outage and chooses a
 backup restore or targeted repair. If Helm succeeded and the seed failed,
 **do not rerun the full clean Job**. Preserve the installed release, PVCs
 and partial imports; investigate and use separately authorized, targeted
-seed recovery against that installation, including when the policy or
-publication wait expires. Nightly does not retry the seed.
+[seed recovery](#resume-a-partial-seed) against that installation,
+including when pool registration or publication times out. Nightly does
+not retry the seed.
 
 If Helm reports `pending-*`, keep the schedule suspended. Check active
 Jobs, `helm -n ubs-staging status ubs`, `helm -n ubs-staging history
@@ -1246,7 +1249,7 @@ On a fresh deployment, the seed creates five projects maintained by
 | `SUSE:SLFO:1.2` | None | VM-free SLFO `_config` and pinned SLFO build-root RPMs, including the kernel and early-tool dependencies, but neither boot RPM (`kernel-obs-build` or `kernel-ubs`). Build and publish are disabled; no signing key is seeded. |
 | `openSUSE:Backports:SLE-16.0` | `SUSE:SLFO:1.2/standard` | Upstream `_config` without boot RPM selections and the pinned Backports `hello` binary, an example alongside Leap's `hello` source build. Build and publish are disabled; no signing key is seeded. |
 | `UBS:Bootstrap` | `SUSE:SLFO:1.2/standard` | Builds and publishes `kernel-ubs` from the local recipe in a container, without selecting a boot RPM or a VM in its own build root. |
-| `openSUSE:Leap:16.0` | `UBS:Bootstrap/standard`, then `openSUSE:Backports:SLE-16.0/standard`, then `SUSE:SLFO:1.2/standard` | The adapted `_config` selects `kernel-ubs` from Bootstrap in `VMinstall`. Builds and publishes five source packages: `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and `hello`. Only the explicitly authorized pesign procedure initializes the project signing key. |
+| `openSUSE:Leap:16.0` | `UBS:Bootstrap/standard`, then `openSUSE:Backports:SLE-16.0/standard`, then `SUSE:SLFO:1.2/standard` | The adapted `_config` selects `kernel-ubs` from Bootstrap in `VMinstall`. The seed initializes a missing Leap signing key and submits five source packages for build and publication: `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and `hello`. |
 | `home:admin` | `openSUSE:Leap:16.0/standard` | Its own signing key; empty for personal test packages. |
 
 The seed only fills missing data. It preserves existing metadata, config
@@ -1282,49 +1285,41 @@ audience and `ubs-worker` role in `roles`. The existing
 and hosts share a trust boundary; do not use the API or seed credential.
 Configure each worker with its own stable ID, the approved pool name and
 `x86_64` support. Do not reuse a worker ID bound to another subject.
-Verify that the dispatcher accepts the registrations and that both pools are online
-under their intended names; a browser administrator can check the
-available `worker_pools` in `GET /ui-api/v1/resource-options`. Confirm
-a compatible CPU, memory and disk grant for the container worker. For a
+Confirm a compatible CPU, memory and disk grant for the container worker. For a
 native Kubernetes container pool, first configure its
 [certified pool resource shape](../helm/ubs/docs/k3s-pod-worker.md#route-builds-to-the-pool).
-After a clean Job reinstalls the services, reconnect the approved pools in
-time for seeding; the new database does not contain their old
-registrations.
+After clean reinstalls the services, reconnect both pools and verify
+that the dispatcher accepts the new registrations under their intended
+names; the new database has no old registrations. A browser
+administrator can check the available `worker_pools` with
+`GET /ui-api/v1/resource-options`. The seed retries every five seconds
+for up to 300 seconds per project if its pool has not registered yet.
+Registration does not replace certification or confirm that a worker
+can run the build.
 
-### Route the Staging builds
+### Verify the Staging build routing
 
-The seed creates the bootstrap package and five Leap package records
-without their sources, then logs a request to verify the policies.
-Sign in as a Staging administrator at `https://ubs-stag.jcsmt.com`.
-For each project, use the browser session against the same origin:
+The seed uses its admin OIDC Bearer credential to set both fields
+through `GET` and conditional `PUT` on
+`/ui-api/v1/projects/{project}/resource-policy`, preserving unrelated
+policy fields. No browser edit is needed. The intended policies are:
 
-1. `GET /ui-api/v1/projects/{project}/resource-policy` and keep the
-   response `ETag` and stored `policy`. Obtain the session's `csrf_token`
-   from `GET /ui-api/v1/session`. Do not log cookies or tokens.
-2. `PUT` a JSON replacement of the stored `policy` object at the same
-   project URL with `Content-Type: application/json`, `If-Match` set to
-   the GET `ETag` verbatim and `X-CSRF-Token` set to the session token.
-   If `policy` was `null`, start with `{}`. Do not send the enclosing
-   response or copy `effective` into the stored override. Preserve all
-   other stored fields, including capabilities and resource limits.
-   Set both fields together:
+| Project | `isolation_policy` | `worker_pool` |
+| --- | --- | --- |
+| `UBS:Bootstrap` | `any` | Approved container pool from `UBS_SEED_BOOTSTRAP_POOL` |
+| `openSUSE:Leap:16.0` | `kvm` | `staging-primary` |
 
-   | Project | `isolation_policy` | `worker_pool` |
-   | --- | --- | --- |
-   | `UBS:Bootstrap` | `any` | Approved container pool registered above |
-   | `openSUSE:Leap:16.0` | `kvm` | `staging-primary` |
+The seed verifies both effective project values and the packages'
+effective isolation. A stale `ETag`, mismatched readback or conflicting
+package isolation stops the seed immediately; it retries only the
+missing-pool response, using the original `ETag`. To verify routing
+independently, a Staging browser administrator can read back both fields
+in `effective` from the project endpoint and
+`GET /ui-api/v1/projects/{project}/packages/{package}/resource-policy`
+for `kernel-ubs` and each Leap package. These checks are read-only.
+Do not relax Leap's isolation to fix scheduling.
 
-3. If the `ETag` is stale, GET the latest policy and review it before
-   retrying the replacement. Read back each project and its packages
-   (`/ui-api/v1/projects/{project}/packages/{package}/resource-policy`)
-   to confirm both values in `effective`; resolve any conflicting
-   package override before allowing builds. `any` permits container
-   builds but does **not** choose a pool. Do not relax Leap's isolation
-   to fix scheduling. The seed's read-only bearer query checks effective
-   isolation only: it cannot read or verify `worker_pool`.
-
-After the isolation check, the seed uploads the three local recipe
+After verifying routing, the seed uploads the three local recipe
 sources, not a binary. It waits for a `succeeded` bootstrap build in a
 `published` repository and exactly one nonempty source-built `kernel-ubs`
 RPM for `x86_64`.
@@ -1336,37 +1331,40 @@ a job. It checks selection, not the initrd contents or a VM boot.
 
 ### Resume a partial seed
 
-The seed waits up to 300 seconds for isolation and up to 900 seconds
-for bootstrap publication and the Leap solve. On a seed-only retry,
-use `UBS_SEED_POLICY_WAIT_SECONDS` (`0..300`) and
-`UBS_SEED_PUBLISH_WAIT_SECONDS` (`0..900`) to shorten the waits; `0`
-performs one check. The clean Job has a separate 3600-second deadline
-for the entire operation, including Helm and both waits. A queued or
-long-running build can outlast a seed invocation.
+The seed waits up to 900 seconds for bootstrap publication and the Leap
+solve; set `UBS_SEED_PUBLISH_WAIT_SECONDS` (`0..900`) on a seed-only retry
+to shorten that wait (`0` performs one check). The clean Job has a
+separate 3600-second deadline for the entire operation, including Helm
+and seeding. A queued or long-running build can outlast a seed invocation.
 
-If a wait expires or a build fails, inspect the browser policies,
-worker registration and grants, and bootstrap `_result` and `_log`.
-Correct the cause and let an already queued build finish; do not wipe
-the database. With separate authorization, suspend and drain deployers
-and coordinate with other operators before running a single seed-only
-retry from the installed revision's checkout. Use an approved in-cluster
-runner with direct access to Staging UBS and Keycloak and the protected
-seed credential mounted at `/etc/ubs-seed-oidc/client-secret` (or set
-`UBS_SEED_SECRET_FILE` to its protected file). Run:
+If a wait expires or a build fails, inspect the reported stage, worker
+registration and grants, and bootstrap `_result` and `_log`. Review a
+resource-policy conflict or concurrent update before retrying. Correct
+the cause with separate authorization and let an already queued build
+finish; do not wipe the database. Run a single seed-only retry from the
+installed revision's checkout, not in parallel with a deployment.
+
+Use an approved in-cluster runner with direct access to Staging UBS and
+Keycloak, the protected seed credential mounted at
+`/etc/ubs-seed-oidc/client-secret` (or set `UBS_SEED_SECRET_FILE` to its
+protected file), and the Staging Kubernetes context with
+[probe permissions](#staging-pesign). Set `UBS_SEED_BOOTSTRAP_POOL` to the
+same approved pool name used by clean. The API endpoint and probe must
+reach the same Staging installation. Run:
 
 ```sh
-bash deploy/staging/seed/seed.sh
+UBS_SEED_BOOTSTRAP_POOL="${UBS_SEED_BOOTSTRAP_POOL:?}" \
+  bash deploy/staging/seed/seed.sh
 ```
 
 The recipe default is `../../worker/kernel-ubs/rpm` relative to
 `seed.sh`, independent of `UBS_SEED_DATA_DIR`. For a runner with a
 different layout, set `UBS_SEED_RECIPE_DIR` to the directory holding the
-same three source files from that revision. A complete retry reports
-`seed: no changes; all seed data already present`. Do not run it
-concurrently with another seed, deployment, or unrelated project edit.
-If authorized Leap key initialization did not finish, follow the
-[separate pesign procedure](#staging-pesign); an ordinary retry never
-creates a Leap key.
+same three source files from that revision. The retry fills in missing
+data and preserves partial imports and existing signing keys. If Leap's
+key already exists but lacks a certificate, the seed waits for the signer
+to backfill it rather than rotating the key. A run with nothing left to
+change reports `seed: no changes; all seed data already present`.
 
 ### Refresh the locks
 
@@ -1427,9 +1425,9 @@ its `100m` CPU and `512Mi` memory limits. Imports use the existing
    "$UBSC" --config "$OSCRC" ls home:admin
    ```
 
-   Check `_pubkey` on `home:admin`. If initializing the Leap key was
-   requested, use the [pesign read-only report](#staging-pesign);
-   `_pubkey` alone cannot prove ownership or certificate readiness.
+   Check `_pubkey` on `home:admin`. For Leap, use the
+   [pesign read-only report](#staging-pesign); `_pubkey` alone cannot
+   prove ownership or certificate readiness.
 2. Download the published `kernel-ubs` RPM produced by
    `/build/UBS:Bootstrap/standard/x86_64/kernel-ubs`, not an RPM
    from an upstream base. With `rpm` set to its absolute path, inspect
@@ -1481,8 +1479,8 @@ its `100m` CPU and `512Mi` memory limits. Imports use the existing
 ## Bootstrap Staging with rootless Podman
 
 This optional host-based route seeds an **existing** Staging installation.
-It does not install the control plane, reset Staging, or change the legacy
-Kubernetes procedure. Follow [Rootless Podman RPM worker](../worker/README.md#rootless-podman-rpm-worker)
+It does not install the control plane or reset Staging. Follow
+[Rootless Podman RPM worker](../worker/README.md#rootless-podman-rpm-worker)
 to qualify and configure an independent physical-host pool for
 `UBS:Bootstrap`. Follow [Prepare the Staging build pools](#prepare-the-staging-build-pools)
 for the OIDC and grant checks. Use distinct worker IDs for the Podman
@@ -1507,40 +1505,46 @@ separate from the real KVM kernel boot check below.
 
 ### Seed over HTTPS
 
-Arrange an exclusive seed window with the deployment owner: suspend and
-drain other deployers and seeders, and avoid unrelated project edits. Use
-the installed revision's checkout on an approved runner that can reach
-the public Staging API and issuer and the approved upstream endpoints.
-Use the protected `ubs-staging-seed` credential file, not the Podman or
-KVM worker's credential. Keep TLS verification enabled and shell tracing
-off; run the seed with no mode flags:
+Use the installed revision's checkout with Bearer
+resource-policy support on an approved runner that can reach the public
+Staging XML API, UI API, issuer and approved upstream endpoints. The
+public hosts are split: `UBS_SEED_API` serves XML requests and
+`UBS_SEED_UI_API` serves resource-policy requests. The latter defaults
+to the same origin as `UBS_SEED_API` for in-cluster runs. The runner also
+needs a namespace-scoped Staging kubeconfig with
+[probe permissions](#staging-pesign) for the same installation. Set
+`STAGING_KUBECONFIG` to that file and `UBS_SEED_BOOTSTRAP_POOL` to the
+approved Podman pool name. Use the protected `ubs-staging-seed` client
+credential file, not a worker credential. Keep TLS verification enabled
+and shell tracing off:
 
 ```bash
+set +x
+KUBECONFIG="${STAGING_KUBECONFIG:?}" \
 UBS_SEED_API=https://api.ubs-stag.jcsmt.com \
+UBS_SEED_UI_API=https://ubs-stag.jcsmt.com \
 UBS_SEED_ISSUER=https://sso.ubs-stag.jcsmt.com/realms/ubs-staging \
 UBS_SEED_SECRET_FILE=/etc/ubs-seed-oidc/client-secret \
+UBS_SEED_BOOTSTRAP_POOL="${UBS_SEED_BOOTSTRAP_POOL:?}" \
   bash deploy/staging/seed/seed.sh
 ```
 
 Use the checked-in locks and recipe. See [Resume a partial seed](#resume-a-partial-seed)
-for `UBS_SEED_RECIPE_DIR`, `UBS_SEED_DATA_DIR`, and the policy and
-publication wait settings. A timeout does not undo existing changes;
+for the recipe and data paths and the publication wait setting. A
+timeout does not undo existing changes;
 inspect the named stage, correct the cause, and rerun with the same
 HTTPS settings rather than wiping data.
 
-When the seed creates the empty records, have a browser administrator
-follow [Route the Staging builds](#route-the-staging-builds): set
-`UBS:Bootstrap` to `any` and the approved Podman pool, and keep
-`openSUSE:Leap:16.0` on `kvm` and `staging-primary`. Read back **both**
-effective values for `kernel-obs-build` and for each Leap package.
-The seed's bearer check verifies isolation, not pool selection.
-The seed uploads only `kernel-obs-build.spec`, `build-images.sh` and
+The seed sets and verifies the policies automatically. Independently
+read back both values as described under
+[Verify the Staging build routing](#verify-the-staging-build-routing).
+The seed uploads only `kernel-ubs.spec`, `build-images.sh` and
 `dracut.conf` as bootstrap sources, never a prebuilt boot RPM. Confirm
 the pinned SLFO and Backports inputs match `base.lock`, the bootstrap
 inherits the VM-free SLFO config, and its effective `_buildconfig` and
-`_buildinfo` select the kernel and early tools without `kernel-obs-build`
-or a VM dependency. The nonpersistent Leap solve must select exactly
-one bootstrap `kernel-obs-build` VM-install input.
+`_buildinfo` select the kernel and early tools without a boot RPM or a
+VM dependency. The nonpersistent Leap solve must select exactly one
+bootstrap `kernel-ubs` VM-install input.
 
 ### Verify publication, boot and pin changes
 
@@ -1566,7 +1570,7 @@ one bootstrap `kernel-obs-build` VM-install input.
    Select the exact new `kernel-default` from a reviewed upper repository
    layer in the bootstrap build path. Verify it in bootstrap `_buildinfo`
    and leave the bootstrap dependencies VM-free. Rebuild and publish
-   `kernel-obs-build` with a distinct artifact version, repeating payload
+   `kernel-ubs` with a distinct artifact version, repeating payload
    inspection and recording the new hashes and kernel release. Confirm a
    fresh Leap `hello` solve picks the new pin from `UBS:Bootstrap`, then
    verify a real KVM boot and build as above. Recheck a build still pinned

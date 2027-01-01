@@ -16,9 +16,9 @@ data:
     acquire_deploy_lock
     status=$(release_status)
     deployed=
-    mode=nightly
+    mode=existing
     case "$status" in
-      absent|uninstalled) mode=first-install ;;
+      absent|uninstalled) mode=fresh ;;
       deployed|failed) deployed=$(deployment_floor) ;;
       *) fail "The ubs Helm release is $status; see deploy/staging/README.md for recovery." ;;
     esac
@@ -349,25 +349,17 @@ data:
             and all(.env[]?; .name | startswith("UBS__") | not))
       ' "$chart_json" > /dev/null ||
         fail "Staging pesign service policy and database settings must not be overridden by the environment."
-      if [[ "$policy" != '[]' ]]; then
-        case "$mode" in
-          first-install) fail "First install requires pesign.allowedPackages: []; enable pesign separately after bootstrap." ;;
-          clean|clean-init) fail "Clean deploy requires pesign.allowedPackages: []; enable pesign separately after bootstrap." ;;
-        esac
-      fi
-      [[ "$policy" != '[]' || "$mode" == clean-init ]] || return 0
-      [[ -s "$pesign_preflight" ]] || fail "The selected revision lacks the Staging pesign preflight."
+      [[ "$policy" != '[]' ]] || return 0
       rendered_object Deployment ubs-dispatcher > "$deployment" ||
         fail "The selected Staging release must render Deployment ubs-dispatcher."
       jq -e --arg image "$dispatcher_image" '
         [.spec.template.spec.containers[] | select(.name == "dispatcher") | .image] == [$image]
       ' "$deployment" > /dev/null ||
         fail "The rendered dispatcher image does not match the selected backend digest."
-      if [[ "$mode" == clean-init ]]; then
-        bash "$pesign_preflight" --check-permissions ||
-          fail "Staging pesign preflight permissions are unavailable; refusing to reset Staging."
-        return 0
-      fi
+      # Fresh databases have no project keys yet. Seed verifies the Leap
+      # certificate after installing the release.
+      [[ "$mode" == existing ]] || return 0
+      [[ -s "$pesign_preflight" ]] || fail "The selected revision lacks the Staging pesign preflight."
       projects=$(jq -r '.[]' <<< "$policy")
       while IFS= read -r project; do
         probe_args=("$deployment" "$config")

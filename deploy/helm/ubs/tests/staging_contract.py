@@ -888,6 +888,11 @@ def check_deployer(documents, cronjob_name, component, entrypoint, *, clean):
                 f"{component}: work volume must be disk-backed for the seed RPM archive")
         require(not {"UBS_SEED_DATA_DIR", "UBS_SEED_RECIPE_DIR"} & env.keys(),
                 f"{component}: must use seed data and local RPM recipe from the selected checkout")
+        pool = env.get("UBS_SEED_BOOTSTRAP_POOL", {})
+        source = pool.get("valueFrom", {}).get("configMapKeyRef", {})
+        require("value" not in pool and source.get("name") == "ubs-staging-site" and
+                source.get("key") == "bootstrap-worker-pool" and not source.get("optional", False),
+                f"{component}: must require the explicit Staging site bootstrap worker pool")
 
     seed_path = "/etc/ubs-seed-oidc"
     seed_volumes = [volume for volume in pod.get("volumes", [])

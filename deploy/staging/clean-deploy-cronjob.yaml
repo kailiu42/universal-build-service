@@ -104,16 +104,8 @@ data:
     ' <<< "$clean_job" > /dev/null; then
       fail "Clean deploy requires a manual Job created from cronjob/ubs-staging-clean-deploy."
     fi
-    seed_args=()
-    policy_mode=clean
-    case $(jq -r '.metadata.annotations["ubs.io/pesign-init"] // ""' <<< "$clean_job") in
-      "") ;;
-      exclusive-write-window)
-        seed_args=(--init-pesign --exclusive-write-window)
-        policy_mode=clean-init
-        ;;
-      *) fail "Invalid ubs.io/pesign-init annotation; see deploy/staging/README.md." ;;
-    esac
+    [[ ${UBS_SEED_BOOTSTRAP_POOL:-} == *[![:space:]]* && $UBS_SEED_BOOTSTRAP_POOL != staging-primary ]] ||
+      fail "Configure a distinct bootstrap-worker-pool in ubs-staging-site before resetting Staging."
     acquire_deploy_lock
     nightly_suspend=$(kube get cronjob "$nightly" -o json | jq -er '
       .spec.suspend | if . == null then "false" elif type == "boolean" then tostring
@@ -135,7 +127,7 @@ data:
     done
     for file in "$chart/Chart.yaml" "$chart/values-staging.yaml" \
         "$staging/postgresql.yaml" "$staging/valkey.yaml" "$staging/keycloak.yaml" \
-        "$seed" "$seed_data/base.lock" "$seed_data/sources.lock" \
+        "$seed" "$pesign_preflight" "$seed_data/base.lock" "$seed_data/sources.lock" \
         "$seed_data/slfo.xml" "$seed_data/backports.xml" "$seed_data/bootstrap.xml" \
         "$seed_data/leap.xml" "$seed_data/home.xml" "$seed_data/slfo.prjconf" \
         "$seed_data/backports.prjconf" "$seed_data/bootstrap.prjconf" "$seed_data/prjconf" \
@@ -152,7 +144,9 @@ data:
     if ! reject_protected_resources "$chart_json" || ! reject_protected_resources "$staging_json"; then
       fail "Selected manifests are invalid or would manage a protected Secret or site/proxy ConfigMap."
     fi
-    preflight_pesign "$policy_mode"
+    preflight_pesign fresh
+    bash "$pesign_preflight" --check-permissions ||
+      fail "Staging pesign preflight permissions are unavailable; refusing to reset Staging."
     prepare_mcp_secrets
     check_required_secrets "$chart_json" "$staging_json"
 
@@ -190,7 +184,7 @@ data:
     kube apply -f "$staging/keycloak.yaml"
     kube rollout status deployment/keycloak-ubs-staging --timeout=12m
     install_ubs
-    bash "$seed" "${seed_args[@]}"
+    bash "$seed"
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -243,6 +237,11 @@ spec:
                   value: /home/deployer
                 - name: TMPDIR
                   value: /work
+                - name: UBS_SEED_BOOTSTRAP_POOL
+                  valueFrom:
+                    configMapKeyRef:
+                      name: ubs-staging-site
+                      key: bootstrap-worker-pool
                 - name: DEPLOY_JOB_NAME
                   valueFrom:
                     fieldRef:
