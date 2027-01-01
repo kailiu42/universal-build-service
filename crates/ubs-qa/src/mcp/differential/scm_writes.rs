@@ -5,7 +5,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::{Api, Evidence, PACKAGE, Tools, confirmed, observe_write, same, web_json};
+use super::{Api, Evidence, PACKAGE, Tools, observe_write, same, web_json};
 
 const ADMIN: &str = "ubs_scm_admin_write";
 const SCM: &str = "ubs_scm_write";
@@ -323,7 +323,9 @@ async fn credentials(
         delete,
         async {
             check_credentials(api, fixtures, [(false, false); 2]).await?;
-            confirmed(tools, ADMIN, json!({"action": delete, "name": mcp.name})).await?;
+            tools
+                .call(ADMIN, json!({"action": delete, "name": mcp.name}))
+                .await?;
             let entries = registry(api, CREDENTIALS).await?;
             ensure!(
                 named(&entries, &mcp.name).is_none() && named(&entries, &direct.name).is_some(),

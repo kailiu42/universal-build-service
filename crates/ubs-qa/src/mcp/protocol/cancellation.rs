@@ -36,8 +36,8 @@ pub(super) async fn run(client: &Client, auth: &Authority, report: &Path) -> Res
     let fixture = Fixture(Path::new(&helper));
     let mut phase = report::Phase::new("cancel-stream".to_owned());
     for (path, mode, audience) in [
-        ("/", "rw", Audience::ReadWrite),
-        ("/readonly", "ro", Audience::ReadOnly),
+        ("/", "rw", Audience::Mcp),
+        ("/readonly", "ro", Audience::Mcp),
     ] {
         let result = async {
             let identity = auth.human(Role::Admin, audience).await?;

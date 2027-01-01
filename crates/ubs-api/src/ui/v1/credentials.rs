@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgTransaction};
 use ubs_db::{
     advisory,
-    source::scm::credentials::{
-        CredentialError, GrantTarget, PgScmCredentials, ScmCredential, ScmCredentialSummary,
-    },
+    source::scm::credentials::{CredentialError, GrantTarget, PgScmCredentials, ScmCredential},
 };
 use ubs_model::{
     scm::{CredentialName, CredentialScope},
@@ -135,14 +133,14 @@ async fn delete_credential(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Holds the same per-credential lock for preview, confirmation revalidation, and deletion.
-pub(crate) struct CredentialDeletion<'a> {
+/// Holds the per-credential lock from lookup through deletion.
+struct CredentialDeletion<'a> {
     tx: PgTransaction<'a>,
     name: CredentialName,
 }
 
 impl<'a> CredentialDeletion<'a> {
-    pub(crate) async fn begin(
+    async fn begin(
         state: &'a AppState,
         principal: &Principal,
         name: &str,
@@ -157,16 +155,7 @@ impl<'a> CredentialDeletion<'a> {
         Ok(Self { tx, name })
     }
 
-    pub(crate) async fn preview(&mut self) -> Result<Option<ScmCredentialSummary>, ApiError> {
-        Ok(PgScmCredentials
-            .list(&mut self.tx)
-            .await
-            .map_err(credential_error)?
-            .into_iter()
-            .find(|entry| entry.credential.name == self.name))
-    }
-
-    pub(crate) async fn delete(mut self, id: i64) -> Result<(), ApiError> {
+    async fn delete(mut self, id: i64) -> Result<(), ApiError> {
         if !PgScmCredentials
             .delete_credential(&mut self.tx, id)
             .await

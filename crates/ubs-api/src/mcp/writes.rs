@@ -1,8 +1,6 @@
-mod admin;
 mod archive;
 mod build;
 pub(crate) mod conditional;
-mod handoff;
 mod key;
 mod source;
 mod upload;
@@ -18,20 +16,18 @@ use axum::{
     Json,
     body::{Body, to_bytes},
     extract::Request,
-    http::{HeaderValue, Method, StatusCode, Uri, header},
+    http::{Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter, clock::Clock};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
-use ubs_db::mcp::{self, ConfirmationState, ConsumeOutcome, Sha256Digest};
 use url::form_urlencoded;
 use uuid::Uuid;
 
-use super::{
-    ConditionalWrite, Dispatch, Identity, Mode, StateInner, authenticate, ops, pages, trace_id,
-};
+use super::{ConditionalWrite, Dispatch, Identity, Mode, authenticate, ops, pages, trace_id};
 use crate::{
     app::REQUEST_ID,
     auth::AuthPolicy,
@@ -43,7 +39,6 @@ use crate::{
 const MANIFEST: &str = include_str!("../../../ubs-mcp/contracts/v1/writes.tsv");
 const REQUEST_MAX: usize = 96 * 1024;
 const BODY_MAX: usize = 64 * 1024;
-const CONFIRM_TTL: Duration = Duration::from_secs(300);
 const API_BUDGET: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
@@ -51,20 +46,12 @@ struct Outcome(&'static str);
 
 pub(super) struct Catalog(Vec<WriteOp>);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Gate {
-    None,
-    Confirm,
-    Handoff,
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct WriteOp {
     tool: &'static str,
     action: &'static str,
     kind: &'static str,
     condition: &'static str,
-    gate: Gate,
     body: &'static str,
     target: &'static str,
     query: &'static str,
@@ -78,7 +65,7 @@ impl Catalog {
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
         {
-            let [tool, action, kind, condition, gate, body, target, query] = line
+            let [tool, action, kind, condition, body, target, query] = line
                 .split('\t')
                 .collect::<Vec<_>>()
                 .try_into()
@@ -95,7 +82,8 @@ impl Catalog {
                         condition,
                         "if_match" | "if_match_or_absent" | "base_rev" | "none"
                     )
-                    && matches!(body, "none" | "xml" | "json" | "text"),
+                    && matches!(body, "none" | "xml" | "json" | "text" | "file")
+                    && (kind == "upload") == (body == "file"),
                 "invalid MCP write {tool}/{action}"
             );
             entries.push(WriteOp {
@@ -103,12 +91,6 @@ impl Catalog {
                 action,
                 kind,
                 condition,
-                gate: match gate {
-                    "none" => Gate::None,
-                    "confirm" => Gate::Confirm,
-                    "handoff" => Gate::Handoff,
-                    _ => anyhow::bail!("invalid MCP gate for {tool}/{action}"),
-                },
                 body,
                 target,
                 query,
@@ -157,10 +139,8 @@ pub(super) struct WriteCall<'a> {
     op: &'a WriteOp,
     params: BTreeMap<String, String>,
     if_match: Option<String>,
-    confirmation_id: Option<Uuid>,
-    handoff_id: Option<Uuid>,
     body: Option<String>,
-    upload: Option<Value>,
+    body_base64: Option<Vec<u8>>,
 }
 
 impl<'a> WriteCall<'a> {
@@ -169,23 +149,25 @@ impl<'a> WriteCall<'a> {
             op,
             params: BTreeMap::new(),
             if_match: None,
-            confirmation_id: None,
-            handoff_id: None,
             body: None,
-            upload: None,
+            body_base64: None,
         };
         for (name, value) in args {
             match name.as_str() {
                 "action" if value.as_str() == Some(op.action) => {}
-                "if_match" if op.condition != "none" => call.if_match = Some(string(value, 256)?),
-                "confirmation_id" if op.gate == Gate::Confirm => {
-                    call.confirmation_id = Some(string(value, 36)?.parse().map_err(|_| invalid())?)
+                "if_match" if op.condition != "none" => {
+                    let value = string(value, 256)?;
+                    if !strong_etag(&value) {
+                        return Err(invalid());
+                    }
+                    call.if_match = Some(value);
                 }
-                "handoff_id" if op.gate == Gate::Handoff => {
-                    call.handoff_id = Some(string(value, 36)?.parse().map_err(|_| invalid())?)
+                "body_base64" if op.body == "file" => {
+                    let encoded = string(value, BODY_MAX)?;
+                    call.body_base64 =
+                        Some(BASE64_STANDARD.decode(encoded).map_err(|_| invalid())?);
                 }
                 "body" if op.body != "none" => call.body = Some(string(value, BODY_MAX)?),
-                "upload" if op.kind == "upload" && value.is_object() => call.upload = Some(value),
                 name if op.paths().any(|key| key == name) => {
                     let value = selector(value)?;
                     ops::push_segment(&mut String::new(), name, &value).map_err(|_| invalid())?;
@@ -216,8 +198,11 @@ impl<'a> WriteCall<'a> {
             }
         }
         if op.paths().any(|key| !call.params.contains_key(key))
-            || call.body.is_some() && call.upload.is_some()
-            || op.kind != "upload" && op.body != "none" && call.body.is_none()
+            || match op.body {
+                "none" => false,
+                "file" => call.body.is_some() == call.body_base64.is_some(),
+                _ => call.body.is_none(),
+            }
         {
             return Err(invalid());
         }
@@ -225,6 +210,14 @@ impl<'a> WriteCall<'a> {
             call.condition()?;
         }
         Ok(call)
+    }
+
+    fn take_file(&mut self) -> Result<axum::body::Bytes, ApiError> {
+        self.body_base64
+            .take()
+            .map(axum::body::Bytes::from)
+            .or_else(|| self.body.take().map(axum::body::Bytes::from))
+            .ok_or_else(invalid)
     }
 
     fn param(&self, key: &str) -> Result<&str, ApiError> {
@@ -301,6 +294,13 @@ fn string(value: Value, max: usize) -> Result<String, ApiError> {
     }
 }
 
+fn strong_etag(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+        .is_some_and(|tag| tag.bytes().all(|b| matches!(b, b'!' | b'#'..=b'~')))
+}
+
 fn selector(value: Value) -> Result<String, ApiError> {
     let value = string(value, 4096)?;
     if value.chars().any(char::is_control) {
@@ -328,7 +328,7 @@ pub(super) async fn dispatch(state: &Dispatch, op: WriteOp, request: Request) ->
             return response;
         }
     };
-    let (identity, body) = match admit(&state.auth, request).await {
+    let (identity, body) = match admit(state, request).await {
         Ok(admitted) => admitted,
         Err(error) => {
             let response = write_error(error, trace);
@@ -338,14 +338,22 @@ pub(super) async fn dispatch(state: &Dispatch, op: WriteOp, request: Request) ->
     };
     let subject_id = identity.body.subject_id;
     if op.admin_only() && !identity.body.admin {
-        let response = write_error(
-            ApiError::new(
-                StatusCode::FORBIDDEN,
-                "not_authorized",
-                "Administrator required",
-            ),
-            trace,
-        );
+        let response = super::hidden_tool();
+        record(&response, trace, op, Some(subject_id), started);
+        return response;
+    }
+    let permit = match state.auth.enter(Mode::Rw, subject_id) {
+        Ok(permit) => permit,
+        Err(response) => {
+            record(&response, trace, op, Some(subject_id), started);
+            return response;
+        }
+    };
+    let limits = &state.auth.write_limits;
+    if let Err(wait) = limits.check_key(&subject_id) {
+        let wait = wait.wait_time_from(limits.clock().now());
+        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
+        let response = super::rate_limited(seconds.max(1));
         record(&response, trace, op, Some(subject_id), started);
         return response;
     }
@@ -360,14 +368,25 @@ pub(super) async fn dispatch(state: &Dispatch, op: WriteOp, request: Request) ->
         trace,
         op,
         subject_id,
+        bytes: body.len(),
+        target_digest: None,
         started,
         armed: true,
     };
     let work = tokio::spawn(async move {
+        let _permit = permit;
+        let mut audit = audit;
         let response = Authz::uncached_read(async {
             let result = async {
                 let call = WriteCall::parse(&op, args)?;
-                check_quota(&state.auth, subject_id, &call)?;
+                if tracing::enabled!(tracing::Level::INFO) && op.paths().next().is_some() {
+                    let mut target = Sha256::new();
+                    for key in op.paths() {
+                        target.update(call.param(key)?.as_bytes());
+                        target.update([0]);
+                    }
+                    audit.target_digest = Some(target.finalize().into());
+                }
                 execute(&state, &identity, call, trace).await
             }
             .await;
@@ -413,6 +432,8 @@ struct WriteRecord {
     trace: Uuid,
     op: WriteOp,
     subject_id: i64,
+    bytes: usize,
+    target_digest: Option<[u8; 32]>,
     started: Instant,
     armed: bool,
 }
@@ -420,11 +441,12 @@ struct WriteRecord {
 impl WriteRecord {
     fn finish(mut self, response: &Response) {
         self.armed = false;
-        record(
-            response,
+        record_fields(
+            response.status(),
+            outcome(response),
             self.trace,
             self.op,
-            Some(self.subject_id),
+            Some(&self),
             self.started,
         );
     }
@@ -438,7 +460,7 @@ impl Drop for WriteRecord {
                 "unknown",
                 self.trace,
                 self.op,
-                Some(self.subject_id),
+                Some(self),
                 self.started,
             );
         }
@@ -452,7 +474,16 @@ fn record(
     subject_id: Option<i64>,
     started: Instant,
 ) {
-    let outcome = response.extensions().get::<Outcome>().map_or_else(
+    tracing::info!(
+        trace_id = %trace, mode = "rw", tool = op.tool, action = op.action, subject_id,
+        status = response.status().as_u16(), outcome = outcome(response),
+        authorization = authorization(response.status()),
+        elapsed_ms = started.elapsed().as_millis(), "MCP internal write"
+    );
+}
+
+fn outcome(response: &Response) -> &'static str {
+    response.extensions().get::<Outcome>().map_or_else(
         || {
             if response.status().is_success() {
                 "succeeded"
@@ -461,8 +492,15 @@ fn record(
             }
         },
         |outcome| outcome.0,
-    );
-    record_fields(response.status(), outcome, trace, op, subject_id, started);
+    )
+}
+
+fn authorization(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => "denied",
+        status if status.is_success() => "allowed",
+        _ => "undetermined",
+    }
 }
 
 fn record_fields(
@@ -470,14 +508,22 @@ fn record_fields(
     outcome: &'static str,
     trace: Uuid,
     op: WriteOp,
-    subject_id: Option<i64>,
+    write: Option<&WriteRecord>,
     started: Instant,
 ) {
-    tracing::info!(trace_id = %trace, tool = op.tool, action = op.action, subject_id, status = status.as_u16(), outcome, elapsed_ms = started.elapsed().as_millis(), "MCP internal write");
+    tracing::info!(
+        trace_id = %trace, mode = "rw", tool = op.tool, action = op.action,
+        subject_id = write.map(|write| write.subject_id),
+        bytes = write.map(|write| write.bytes),
+        target_digest = ?write.and_then(|write| write.target_digest),
+        status = status.as_u16(), outcome, authorization = authorization(status),
+        elapsed_ms = started.elapsed().as_millis(),
+        "MCP internal write"
+    );
 }
 
 async fn admit(
-    state: &StateInner,
+    state: &Dispatch,
     request: Request,
 ) -> Result<(Identity, axum::body::Bytes), ApiError> {
     let (parts, body) = request.into_parts();
@@ -505,7 +551,7 @@ async fn admit(
     {
         return Err(invalid());
     }
-    let identity = authenticate(state, Mode::Rw, &parts.headers)
+    let identity = authenticate(state, &parts.headers)
         .await
         .map_err(|status| ApiError::new(status, "not_authorized", "Write authorization failed"))?;
     let body = tokio::time::timeout(Duration::from_secs(2), to_bytes(body, REQUEST_MAX))
@@ -515,36 +561,19 @@ async fn admit(
     Ok((identity, body))
 }
 
-fn check_quota(state: &StateInner, subject: i64, call: &WriteCall<'_>) -> Result<(), ApiError> {
-    let limits = if call.upload.as_ref().is_some_and(|value| {
-        value.as_object().is_some_and(|fields| fields.len() == 4)
-            && value.get("offset").and_then(Value::as_u64).is_some()
-            && ["id", "data", "chunk_sha256"]
-                .iter()
-                .all(|key| value.get(key).and_then(Value::as_str).is_some())
-    }) {
-        &state.chunk_limits
-    } else {
-        &state.write_limits
-    };
-    if let Err(wait) = limits.check_key(&subject) {
-        let wait = wait.wait_time_from(limits.clock().now());
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_requests",
-            "Write quota exceeded",
-        )
-        .header(header::RETRY_AFTER, HeaderValue::from(wait.as_secs() + 1)));
-    }
-    Ok(())
-}
-
 async fn execute(
     state: &Dispatch,
     identity: &Identity,
     call: WriteCall<'_>,
     trace: Uuid,
 ) -> Result<Response, ApiError> {
+    if call.op.tool == "ubs_token_write" && !identity.is_login(Some(call.param("login")?)) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "change_userinfo_no_permission",
+            "Only the token owner can manage this token",
+        ));
+    }
     match (call.op.tool, call.op.action) {
         ("ubs_project_write", "delete_project" | "delete_package" | "delete_empty_project") => {
             archive::execute(state, identity, call, trace).await
@@ -553,19 +582,9 @@ async fn execute(
             build::execute(state, identity, call, trace).await
         }
         ("ubs_key_write", _) => key::execute(state, identity, &call).await,
-        ("ubs_token_write", "create_token" | "trigger") => {
-            handoff::execute(state, identity, &call).await
-        }
-        ("ubs_scm_admin_write", "delete_scm_credential") => {
-            admin::delete_credential(state, identity, &call).await
-        }
-        // A gated action without an explicit adapter cannot use the proxy.
-        (_, _) if call.op.gate != Gate::None => Err(invalid()),
-        (_, _) if call.op.kind == "upload" || call.op.tool == "ubs_artifact_write" => {
-            upload::execute(state, identity, call, trace).await
-        }
+        ("ubs_artifact_write", _) => upload::execute(state, identity, call).await,
         ("ubs_source_write" | "ubs_service_write", _) => {
-            source::execute(state, identity, call, trace).await
+            source::execute(state, identity, call).await
         }
         (_, _) if conditional::handles(call.op.action) => {
             conditional::execute(state, identity, call, trace).await
@@ -646,123 +665,6 @@ async fn proxy(
     }
 }
 
-async fn missing_target(
-    state: &Dispatch,
-    identity: &Identity,
-    call: &WriteCall<'_>,
-    error: ApiError,
-) -> ApiError {
-    let Some(id) = call.confirmation_id else {
-        return error;
-    };
-    if error.status() != StatusCode::NOT_FOUND
-        || !matches!(
-            error.code(),
-            "not_found"
-                | "unknown_project"
-                | "unknown_package"
-                | "unknown_repository"
-                | "unknown_arch"
-        )
-    {
-        return error;
-    }
-
-    let availability = async {
-        let mut conn = state.auth.pool.acquire().await?;
-        mcp::confirmation_state(&mut conn, id, identity.body.subject_id).await
-    }
-    .await;
-    match availability {
-        Ok(ConfirmationState::Available) => ApiError::new(
-            StatusCode::PRECONDITION_FAILED,
-            "confirmation_stale",
-            "A confirmed target is no longer available",
-        ),
-        Ok(ConfirmationState::Expired | ConfirmationState::Used | ConfirmationState::NotFound) => {
-            confirmation_invalid()
-        }
-        Err(error) => ApiError::internal(error),
-    }
-}
-
-fn confirmation_invalid() -> ApiError {
-    ApiError::new(
-        StatusCode::CONFLICT,
-        "confirmation_invalid",
-        "Confirmation is invalid or no longer available",
-    )
-}
-
-async fn confirm(
-    state: &Dispatch,
-    identity: &Identity,
-    call: &WriteCall<'_>,
-    targets: &Value,
-    version: &Value,
-    effect: &'static str,
-    refresh_condition: Option<&str>,
-) -> Result<Option<Response>, ApiError> {
-    let op = call.op;
-    let subject = identity.body.subject_id;
-    let fingerprint = |condition: Option<&str>| {
-        serde_json::to_vec(&(
-            subject,
-            op.tool,
-            op.action,
-            &call.params,
-            condition,
-            &call.body,
-            targets,
-            version,
-            effect,
-        ))
-        .map(|canonical| Sha256Digest(Sha256::digest(canonical).into()))
-        .map_err(ApiError::internal)
-    };
-    let digest = fingerprint(call.if_match.as_deref())?;
-    let mut conn = state
-        .auth
-        .pool
-        .acquire()
-        .await
-        .map_err(ApiError::internal)?;
-    let stale = if let Some(id) = call.confirmation_id {
-        match mcp::consume_confirmation(&mut conn, id, subject, op.tool, op.action, digest)
-            .await
-            .map_err(ApiError::internal)?
-        {
-            ConsumeOutcome::Consumed => return Ok(None),
-            ConsumeOutcome::Mismatch => true,
-            _ => return Err(confirmation_invalid()),
-        }
-    } else {
-        false
-    };
-    let digest = match refresh_condition {
-        Some(tag) if call.if_match.as_deref() != Some(tag) => fingerprint(Some(tag))?,
-        _ => digest,
-    };
-    mcp::purge_expired(&mut conn, 32)
-        .await
-        .map_err(ApiError::internal)?;
-    let expires = time::OffsetDateTime::now_utc() + CONFIRM_TTL;
-    let id = mcp::issue_confirmation(&mut conn, subject, op.tool, op.action, digest, CONFIRM_TTL)
-        .await
-        .map_err(ApiError::internal)?;
-    let expires_at = expires
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(ApiError::internal)?;
-    let mut preview = json!({"outcome":"confirmation_required","confirmation":{"id":id.to_string(),"expires_at":expires_at,"targets":targets,"version":version,"effect":effect}});
-    let status = if stale {
-        preview["code"] = Value::String("confirmation_stale".into());
-        StatusCode::PRECONDITION_FAILED
-    } else {
-        StatusCode::OK
-    };
-    Ok(Some((status, Json(preview)).into_response()))
-}
-
 async fn bounded_response(response: Response, trace: Uuid) -> Response {
     let (parts, body) = response.into_parts();
     if parts.status == StatusCode::NO_CONTENT {
@@ -791,23 +693,48 @@ async fn bounded_response(response: Response, trace: Uuid) -> Response {
         .unwrap_or_default();
     let mut truncated = false;
     let mut data = json!({});
-    if mime.contains("json") {
+    if !parts.status.is_success() {
+        let code = parts
+            .extensions
+            .get::<ErrorCode>()
+            .map(|code| code.0.as_ref())
+            .or_else(|| {
+                parts
+                    .headers
+                    .get(ERROR_CODE)
+                    .and_then(|code| code.to_str().ok())
+            });
+        if let Some(code) = code {
+            data = json!({"code":code});
+        } else if mime.contains("json") {
+            let parsed = to_bytes(body, BODY_MAX)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let code = parsed
+                .as_ref()
+                .and_then(|value| value.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("write_failed");
+            data = json!({"code":code});
+        } else {
+            data = json!({"code":"write_failed"});
+        }
+    } else if mime.contains("json") {
         match to_bytes(body, BODY_MAX)
             .await
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         {
             Some(mut value) => {
-                if parts.status.is_success()
-                    && let Some(object) = value.as_object_mut()
-                {
+                if let Some(object) = value.as_object_mut() {
                     object.remove("content");
                 }
                 data = value;
             }
             None => truncated = true,
         }
-    } else if parts.status.is_success() && mime.contains("xml") {
+    } else if mime.contains("xml") {
         if let Ok(bytes) = to_bytes(body, BODY_MAX).await
             && let Ok(text) = std::str::from_utf8(&bytes)
         {
@@ -818,20 +745,6 @@ async fn bounded_response(response: Response, trace: Uuid) -> Response {
         } else {
             truncated = true;
         }
-    }
-    if !parts.status.is_success() && data.get("code").is_none() {
-        let code = parts
-            .extensions
-            .get::<ErrorCode>()
-            .map(|code| code.0.as_ref())
-            .or_else(|| {
-                parts
-                    .headers
-                    .get(ERROR_CODE)
-                    .and_then(|code| code.to_str().ok())
-            })
-            .unwrap_or("write_failed");
-        data = json!({"code":code});
     }
     let mut result = envelope(parts.status, data, revision, truncated, trace);
     if let Some(value) = parts.headers.get(header::RETRY_AFTER) {
@@ -851,15 +764,21 @@ fn write_error(error: ApiError, trace: Uuid) -> Response {
     let status = error.status();
     let data = json!({"code":error.code()});
     let problem = error.into_problem();
-    let revision = problem
-        .headers()
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok());
+    let validator = problem.headers().get(header::ETAG).or_else(|| {
+        problem
+            .extensions()
+            .get::<CurrentValidator>()
+            .map(|tag| &tag.0)
+    });
+    let revision = validator.and_then(|value| value.to_str().ok());
     let mut response = envelope(status, data, revision, false, trace);
-    for name in [header::RETRY_AFTER, header::ETAG] {
-        if let Some(value) = problem.headers().get(&name) {
-            response.headers_mut().insert(name, value.clone());
-        }
+    if let Some(value) = problem.headers().get(header::RETRY_AFTER) {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, value.clone());
+    }
+    if let Some(value) = validator {
+        response.headers_mut().insert(header::ETAG, value.clone());
     }
     response
 }
@@ -872,17 +791,11 @@ fn envelope(
     trace: Uuid,
 ) -> Response {
     if status == StatusCode::PRECONDITION_FAILED
-        && matches!(
-            data.get("code").and_then(Value::as_str),
-            Some("precondition_failed" | "confirmation_stale")
-        )
         && let Some(revision) = revision
     {
         data["current_revision"] = json!(revision);
     }
     let outcome = match data.get("outcome").and_then(Value::as_str) {
-        Some("confirmation_required") => Some("confirmation_required"),
-        Some("pending_authorization") => Some("pending_authorization"),
         Some("committed") => Some("committed"),
         Some("unknown") => Some("unknown"),
         _ => None,
@@ -950,6 +863,8 @@ mod tests {
             trace,
             op,
             subject_id: 7,
+            bytes: 0,
+            target_digest: None,
             started: Instant::now(),
             armed: true,
         };

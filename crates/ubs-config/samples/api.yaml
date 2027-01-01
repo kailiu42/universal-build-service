@@ -40,8 +40,8 @@ api:
 #   key_file: /run/secrets/ubs/mcp/server.key
 #   # Trust only a CA dedicated to workload client certificates.
 #   client_ca_file: /run/secrets/ubs/mcp/workload-ca.crt
-#   # Use oidc.issuer. Keep both this origin and its /readonly audience out of oidc.audiences.
-#   resource: https://mcp.ubs.example.test:8443
+#   # Use oidc.issuer. Keep the shared MCP resource out of oidc.audiences.
+#   resource: https://api.ubs.example.test/mcp
 # Omit this section to disable project key administration on this replica.
 signer:
   endpoint: http://ubs-signer.ubs.svc:9443/

@@ -1,8 +1,11 @@
-use std::{env, ffi::OsStr, net::SocketAddr, path::PathBuf};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::Parser;
-use url::Url;
+use url::{Host, Url};
 
 /// Configuration for the gateway-facing listener and private API connection.
 #[derive(Parser)]
@@ -16,13 +19,13 @@ pub struct Config {
     #[arg(long, default_value = "0.0.0.0:9464")]
     pub admin_listen: SocketAddr,
 
-    /// Serve only the read-only MCP resource and its OAuth metadata.
+    /// Also serve the standard MCP endpoint (read-only is always available).
     #[arg(long)]
-    pub read_only: bool,
+    pub enable_write: bool,
 
-    /// Gateway's canonical HTTPS origin, with no path.
+    /// External HTTPS OAuth resource identifier, including the optional MCP base path.
     #[arg(long)]
-    pub public_origin: String,
+    pub resource: String,
 
     /// Exact HTTPS OAuth issuer to advertise.
     #[arg(long)]
@@ -45,35 +48,48 @@ pub struct Config {
     pub api_key_file: PathBuf,
 }
 
-impl Config {
-    pub(crate) fn dev_debug() -> Result<bool> {
-        dev_debug(
-            env::var_os("UBS_MCP_DEV_DEBUG").as_deref(),
-            env::var_os("UBS_DEPLOY_ENVIRONMENT").as_deref(),
-        )
+pub(crate) fn resource(input: &str) -> Result<(String, &str)> {
+    let (scheme, rest) = input
+        .split_once("://")
+        .ok_or_else(|| anyhow::anyhow!("invalid HTTPS MCP resource"))?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    // Check raw authority and path before URL normalization.
+    ensure!(
+        scheme.eq_ignore_ascii_case("https")
+            && !authority.is_empty()
+            && !authority.ends_with(':')
+            && authority.chars().all(|ch| {
+                if ch.is_ascii() {
+                    ch.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:[]".contains(ch)
+                } else {
+                    !ch.is_control() && !ch.is_whitespace()
+                }
+            }),
+        "invalid HTTPS MCP resource authority"
+    );
+    let url = https_url(input, "invalid HTTPS MCP resource")?;
+    if let Some(Host::Ipv4(ip)) = url.host() {
+        let host = authority
+            .split_once(':')
+            .map_or(authority, |(host, _)| host);
+        ensure!(
+            host.parse::<Ipv4Addr>().ok() == Some(ip),
+            "invalid HTTPS MCP resource authority"
+        );
     }
-}
-
-fn dev_debug(flag: Option<&OsStr>, environment: Option<&OsStr>) -> Result<bool> {
-    let enabled = match flag {
-        None => false,
-        Some(value) if value == "false" => false,
-        Some(value) if value == "true" => true,
-        Some(_) => anyhow::bail!("UBS_MCP_DEV_DEBUG must be true or false"),
-    };
-    let environment = environment
-        .map(|value| value.to_str().context("invalid UBS_DEPLOY_ENVIRONMENT"))
-        .transpose()?
-        .unwrap_or_default();
+    let path = path.strip_suffix('/').unwrap_or(path);
     ensure!(
-        matches!(environment, "" | "dev" | "test" | "staging" | "production"),
-        "invalid UBS_DEPLOY_ENVIRONMENT"
+        path.is_empty()
+            || path[1..].split('/').all(|segment| {
+                !segment.is_empty()
+                    && !matches!(segment, "." | "..")
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-~".contains(&b))
+            }),
+        "invalid MCP resource path"
     );
-    ensure!(
-        !enabled || matches!(environment, "dev" | "test"),
-        "UBS_MCP_DEV_DEBUG requires UBS_DEPLOY_ENVIRONMENT=dev or test"
-    );
-    Ok(enabled)
+    Ok((url.origin().ascii_serialization(), path))
 }
 
 pub(crate) fn origin(input: &str) -> Result<Url> {
@@ -116,21 +132,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dev_debug_is_opt_in_only_in_dev_or_test() {
-        let config = |flag: Option<&str>, environment: Option<&str>| {
-            dev_debug(flag.map(OsStr::new), environment.map(OsStr::new))
-        };
-        for environment in [None, Some(""), Some("production"), Some("staging")] {
-            assert!(!config(None, environment).expect("disabled by default"));
-            assert!(!config(Some("false"), environment).expect("explicitly disabled"));
-            assert!(config(Some("true"), environment).is_err());
+    fn resource_path_is_canonical_and_not_normalized_by_the_url_parser() {
+        for (suffix, path) in [("", ""), ("/", ""), ("/mcp/v1~/", "/mcp/v1~")] {
+            assert_eq!(
+                resource(&format!("https://example.test{suffix}")).expect("resource"),
+                ("https://example.test".into(), path)
+            );
         }
-        for environment in [Some("dev"), Some("test")] {
-            assert!(config(Some("true"), environment).expect("dev deployment"));
-            for invalid in ["", "TRUE", "1", "true "] {
-                assert!(config(Some(invalid), environment).is_err(), "{invalid:?}");
-            }
+        assert_eq!(
+            resource("HTTPS://Example.TEST:443/mcp/").expect("resource"),
+            ("https://example.test".into(), "/mcp")
+        );
+        for invalid in [
+            "https://127.1/mcp",
+            "https://example.test:/mcp",
+            "https://user@example.test/mcp",
+            "https://example.test/a//b",
+            "https://example.test/a//",
+            "https://example.test/a/../mcp",
+            "https://example.test/./mcp",
+            "https://example.test/%6dcp",
+            "https://example.test/a\\b",
+            "https://example.test/a?x",
+            "https://example.test/a#x",
+        ] {
+            assert!(resource(invalid).is_err(), "{invalid}");
         }
-        assert!(config(None, Some("local")).is_err());
     }
 }

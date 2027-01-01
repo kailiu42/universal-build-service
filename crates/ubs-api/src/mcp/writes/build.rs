@@ -4,10 +4,8 @@ use axum::{
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use ubs_backend::{BackendErrorKind, BuildControlAction, ItemOutcome, PlannedItem, PlannedTarget};
 use uuid::Uuid;
 
@@ -18,7 +16,7 @@ use crate::{
     ui::{RebuildRequest, events, prepare_rebuild},
 };
 
-use super::{BODY_MAX, Dispatch, Identity, WriteCall, confirm, invalid, missing_target, proxy};
+use super::{BODY_MAX, Dispatch, Identity, WriteCall, invalid, proxy};
 
 pub(super) async fn execute(
     state: &Dispatch,
@@ -43,48 +41,24 @@ pub(super) async fn execute(
 
     let project = call.param("project")?.parse().map_err(|_| invalid())?;
     let subject = identity.subject.uncached();
-    let prepared = async {
-        if call.op.action == "rebuild_packages" {
-            let request: RebuildRequest =
-                serde_json::from_str(call.body.as_deref().ok_or_else(invalid)?)
-                    .map_err(|_| invalid())?;
-            let (project_id, query) =
-                prepare_rebuild(&state.app, &subject, project, request).await?;
-            let action = BuildControlAction::Rebuild;
-            let mut preview = ControlPreview::new(project_id);
-            preview.add(commands(&state.app)?, action, &query).await?;
-            Ok((action, preview))
-        } else {
-            let command = command::prepare(&state.app, &subject, project, &uri, uri.query())
-                .await?
-                .ok_or_else(|| crate::source::invalid("sysrq"))?;
-            Ok((command.action(), command.preview(&state.app).await?))
-        }
-    }
-    .await;
-    let (action, preview) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => return Err(missing_target(state, identity, &call, error).await),
+    let (action, plan) = if call.op.action == "rebuild_packages" {
+        let request: RebuildRequest =
+            serde_json::from_str(call.body.as_deref().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+        let (project_id, query) = prepare_rebuild(&state.app, &subject, project, request).await?;
+        let action = BuildControlAction::Rebuild;
+        let mut plan = ControlPreview::new(project_id);
+        plan.add(commands(&state.app)?, action, &query).await?;
+        (action, plan)
+    } else {
+        let command = command::prepare(&state.app, &subject, project, &uri, uri.query())
+            .await?
+            .ok_or_else(|| crate::source::invalid("sysrq"))?;
+        (command.action(), command.preview(&state.app).await?)
     };
 
-    let targets = confirmation_targets(&preview)?;
-    let plan =
-        serde_json::to_vec(&(preview.project_id(), preview.plans())).map_err(ApiError::internal)?;
-    let version = json!(BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(plan)));
-    if let Some(response) = confirm(
-        state,
-        identity,
-        &call,
-        &targets,
-        &version,
-        effect(action),
-        None,
-    )
-    .await?
-    {
-        return Ok(response);
-    }
-    let reports = preview.execute(commands(&state.app)?).await?;
+    let targets = receipt_targets(&plan)?;
+    let reports = plan.execute(commands(&state.app)?).await;
     if !matches!(action, BuildControlAction::Sysrq(_))
         && reports
             .iter()
@@ -116,10 +90,10 @@ pub(super) async fn execute(
         .into_response())
 }
 
-fn confirmation_targets(preview: &ControlPreview) -> Result<Value, ApiError> {
+fn receipt_targets(plan: &ControlPreview) -> Result<Value, ApiError> {
     let mut targets = Vec::new();
     let mut item_count = 0;
-    for target in preview.plans().iter().flat_map(|plan| plan.targets()) {
+    for target in plan.plans().iter().flat_map(|plan| plan.targets()) {
         targets.push(match target {
             PlannedTarget::Build { prpa, items, .. } => {
                 item_count += items.len();
@@ -158,7 +132,7 @@ fn confirmation_targets(preview: &ControlPreview) -> Result<Value, ApiError> {
         });
     }
     // Reserve enough space for the longest item outcomes, target grouping, and envelope.
-    // Reject before issuing a confirmation rather than lose a receipt after the write.
+    // Reject oversized selections before execution so the receipt stays bounded.
     let target_bytes = serde_json::to_vec(&targets)
         .map_err(ApiError::internal)?
         .len();
@@ -170,17 +144,6 @@ fn confirmation_targets(preview: &ControlPreview) -> Result<Value, ApiError> {
         ));
     }
     Ok(Value::Array(targets))
-}
-
-fn effect(action: BuildControlAction) -> &'static str {
-    match action {
-        BuildControlAction::Rebuild => "rebuild",
-        BuildControlAction::Abort => "abort",
-        BuildControlAction::Restart => "restart",
-        BuildControlAction::Wipe => "wipe",
-        BuildControlAction::Sysrq(_) => "send_sysrq",
-        BuildControlAction::Unpublish => "unpublish",
-    }
 }
 
 #[derive(Serialize)]

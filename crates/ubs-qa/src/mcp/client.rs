@@ -79,15 +79,15 @@ pub(super) struct Reply {
 
 impl Client {
     pub(super) fn new(origin: &str, ca: Option<&Path>) -> Result<Self> {
-        let origin = Url::parse(origin).context("invalid MCP origin")?;
+        let origin = Url::parse(origin).context("invalid fixture URL")?;
         ensure!(
             matches!(origin.scheme(), "https" | "http")
                 && origin.username().is_empty()
                 && origin.password().is_none()
-                && origin.path() == "/"
+                && (origin.path() == "/" || !origin.path().ends_with('/'))
                 && origin.query().is_none()
                 && origin.fragment().is_none(),
-            "MCP URL must be a bare HTTP origin"
+            "expected a canonical HTTP fixture URL"
         );
         let transport = Transport::load(&origin, ca)?;
         Ok(Self {
@@ -111,12 +111,29 @@ impl Client {
             path.starts_with('/') && !path.starts_with("//"),
             "expected an absolute path"
         );
-        let url = self.origin.join(path)?;
+        let mut url = self.origin.join(path)?;
+        let resource_path = self.origin.path();
+        if resource_path != "/" {
+            match path {
+                "/" => url.set_path(resource_path),
+                "/readonly" => url.set_path(&format!("{resource_path}/readonly")),
+                _ => {}
+            }
+        }
         ensure!(
             url.origin() == self.origin.origin(),
             "request changed origin"
         );
         Ok(url)
+    }
+
+    pub(super) fn resource(&self) -> &str {
+        self.origin.as_str().trim_end_matches('/')
+    }
+
+    pub(super) fn metadata_url(&self) -> Result<Url> {
+        let suffix = self.origin.path().trim_end_matches('/');
+        self.url(&format!("/.well-known/oauth-protected-resource{suffix}"))
     }
 
     pub(super) async fn rpc(

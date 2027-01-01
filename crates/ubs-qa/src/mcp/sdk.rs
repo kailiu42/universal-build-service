@@ -42,8 +42,8 @@ impl ClientHandler for Handler {
     }
 }
 
-pub(super) async fn run(client: &Client, write_token: &str, read_token: &str) -> Result<()> {
-    for (path, token) in [("/", write_token), ("/readonly", read_token)] {
+pub(super) async fn run(client: &Client, token: &str) -> Result<()> {
+    for path in ["/", "/readonly"] {
         timeout(WAIT, endpoint(client, path, token))
             .await
             .with_context(|| format!("rmcp {path}: interoperability check timed out"))?

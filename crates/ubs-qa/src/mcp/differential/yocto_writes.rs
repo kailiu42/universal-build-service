@@ -146,6 +146,11 @@ async fn domain_revision(tools: &Tools<'_>, name: &str) -> Result<String> {
             bail!("synthetic domain missing from MCP registry");
         };
         args["cursor"] = json!(cursor);
+        args["revision"] = json!(
+            page["revision"]
+                .as_str()
+                .context("missing MCP domain snapshot revision")?
+        );
     }
     bail!("MCP domain registry exceeded comparison page limit")
 }

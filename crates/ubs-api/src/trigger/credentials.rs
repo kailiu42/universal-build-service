@@ -287,7 +287,7 @@ impl Credential {
     }
 }
 
-pub(crate) fn bearer_digest(value: &str) -> Result<TokenDigest, ApiError> {
+fn bearer_digest(value: &str) -> Result<TokenDigest, ApiError> {
     if value.is_empty() {
         return Err(bad_request());
     }

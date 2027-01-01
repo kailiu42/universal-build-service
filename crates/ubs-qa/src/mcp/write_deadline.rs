@@ -77,22 +77,12 @@ async fn observe(report_dir: &Path) -> Result<()> {
     let client = Client::new(&required("UBS_MCP_URL")?, ca.as_deref())?;
     let authority = Authority::from_env()?;
     let api = authority.human(Role::Admin, Audience::Api).await?;
-    let write = authority.human(Role::Admin, Audience::ReadWrite).await?;
-    let readonly = authority.human(Role::Admin, Audience::ReadOnly).await?;
+    let mcp = authority.human(Role::Admin, Audience::Mcp).await?;
     let project = format!("ubs-mcp-deadline-{}", Uuid::new_v4().simple());
     let meta = authority.api_url(&format!("/source/{project}/_meta"))?;
     let delete = authority.api_url(&format!("/source/{project}?force=1"))?;
     let pg = Postgres::primary().await?;
-    let observation = exercise(
-        &client,
-        api.token(),
-        write.token(),
-        readonly.token(),
-        &project,
-        &meta,
-        &pg,
-    )
-    .await;
+    let observation = exercise(&client, api.token(), mcp.token(), &project, &meta, &pg).await;
     let cleanup = cleanup_project(&client, api.token(), &meta, delete, observation.is_ok()).await;
     match (observation, cleanup) {
         (Ok(write), Ok(status)) => report::write(
@@ -113,8 +103,7 @@ async fn observe(report_dir: &Path) -> Result<()> {
 async fn exercise<'a>(
     client: &Client,
     api_token: &str,
-    write_token: &str,
-    readonly_token: &str,
+    mcp_token: &str,
     project: &'a str,
     meta: &Url,
     pg: &Postgres,
@@ -151,7 +140,7 @@ async fn exercise<'a>(
     let revision = client
         .rpc(
             "/readonly",
-            Some(readonly_token),
+            Some(mcp_token),
             "tools/call",
             json!({"name": "ubs_meta_read", "arguments": {
                 "action": "get_project_meta", "project": project,
@@ -180,7 +169,7 @@ async fn exercise<'a>(
     let start = Instant::now();
     let call = client.rpc(
         "/",
-        Some(write_token),
+        Some(mcp_token),
         "tools/call",
         json!({"name": TOOL, "arguments": {
             "action": ACTION, "project": project, "if_match": revision, "body": &replacement,
@@ -335,7 +324,7 @@ fn check_unknown(reply: &Reply, elapsed: Duration) -> Result<Uuid> {
             && result["isError"] == true
             && result["structuredContent"]
                 == json!({
-                    "data": {"code": "timeout", "outcome": "unknown"},
+                    "data": {"code": "timeout", "upstream_status": 504, "outcome": "unknown"},
                     "truncated": false,
                     "trace_id": trace,
                 })
@@ -592,7 +581,7 @@ mod tests {
             body: json!({"jsonrpc": "2.0", "id": 1, "result": {
                 "isError": true,
                 "structuredContent": {
-                    "data": {"code": "timeout", "outcome": "unknown"},
+                    "data": {"code": "timeout", "upstream_status": 504, "outcome": "unknown"},
                     "truncated": false,
                     "trace_id": trace,
                 },
@@ -613,6 +602,7 @@ mod tests {
         reply.body["result"]["structuredContent"]["data"] = json!({"code": "timeout"});
         assert!(check_unknown(&reply, WINDOW).is_err());
         reply.body["result"]["structuredContent"]["data"]["outcome"] = json!("unknown");
+        reply.body["result"]["structuredContent"]["data"]["upstream_status"] = json!(504);
         reply.body["result"]["structuredContent"]["trace_id"] = json!(Uuid::from_u128(2));
         assert!(check_unknown(&reply, WINDOW).is_err());
     }

@@ -9,11 +9,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::super::super::handoff;
 use super::super::{Audience, Client, Role};
-use super::{
-    ARCH, Api, Attempt, PACKAGE, REPO, SPEC, Target, Tools, WRITE, lifecycle, present, until,
-};
+use super::{ARCH, Api, Attempt, PACKAGE, REPO, SPEC, Target, Tools, WRITE, present, until};
 
 const ACTION: &str = "send_sysrq";
 const FIXTURE: &str = "ubs-differential-sysrq";
@@ -173,7 +170,7 @@ async fn exercise(
         "/build/{}?cmd=sendsysrq&repository={REPO}&arch={ARCH}&package={FIXTURE}&sysrq={DIAGNOSTIC}",
         target.project
     );
-    let mut args = json!({
+    let args = json!({
         "action": ACTION,
         "project": target.project,
         "repository": [REPO],
@@ -182,7 +179,7 @@ async fn exercise(
         "sysrq": DIAGNOSTIC,
     });
     let (client, audience) = match control {
-        Control::Mcp(_, client) => (client, Audience::ReadWrite),
+        Control::Mcp(_, client) => (client, Audience::Mcp),
         Control::Public => (&api.client, Audience::Api),
     };
     let bob = api.authority.human(Role::Bob, audience).await?;
@@ -206,18 +203,8 @@ async fn exercise(
         "scope":"build", "project":target.project, "repository":REPO, "arch":ARCH,
         "items":[{"package":FIXTURE, "job_id":attempt.job_id, "attempt":attempt.attempt}],
     }]);
-    let denial_transport_http = match control {
-        Control::Mcp(tools, _) => {
-            let preview = tools.call(WRITE, args.clone()).await?;
-            let confirmation = &preview["structuredContent"]["data"]["confirmation"];
-            ensure!(
-                confirmation["targets"] == expected,
-                "SysRq preview did not select exactly the owned attempt"
-            );
-            args["confirmation_id"] = json!(lifecycle::string(
-                &preview,
-                "/structuredContent/data/confirmation/id"
-            )?);
+    let (denial_transport_http, denial_code) = match control {
+        Control::Mcp(_, _) => {
             let denied = client
                 .rpc(
                     "/",
@@ -226,8 +213,18 @@ async fn exercise(
                     json!({"name":WRITE,"arguments":&args}),
                 )
                 .await?;
-            handoff::rejected(&denied, DENIAL)?;
-            denied.status.as_u16()
+            let result = &denied.body["result"];
+            let data = &result["structuredContent"]["data"];
+            ensure!(
+                denied.status == StatusCode::FORBIDDEN
+                    || (denied.status == StatusCode::OK
+                        && result["isError"] == true
+                        && data["code"] == "forbidden"
+                        && data["upstream_status"] == 403),
+                "expected safe MCP SysRq authorization denial, got HTTP {}",
+                denied.status
+            );
+            (denied.status.as_u16(), "forbidden")
         }
         Control::Public => {
             let denied = client
@@ -257,7 +254,7 @@ async fn exercise(
                 crate::xml::check_error_status(doc.root_element())? == DENIAL,
                 "public SysRq error body has the wrong status code"
             );
-            status
+            (status, DENIAL)
         }
     };
     // Give an erroneous notification a chance to reach the independent observer
@@ -266,7 +263,7 @@ async fn exercise(
     let before = queue_count(attempt).await?;
     ensure!(
         before == 0 && active(api, target).await? == Some(attempt),
-        "SysRq denial or preview was not side-effect free, or the fixture attempt changed"
+        "SysRq denial was not side-effect free, or the fixture attempt changed"
     );
     match control {
         Control::Mcp(tools, _) => {
@@ -276,7 +273,7 @@ async fn exercise(
                 data["outcome"] == "completed"
                     && data["targets"] == expected
                     && data["reports"] == json!([[{"outcome":"accepted"}]]),
-                "confirmed SysRq did not accept exactly the owned attempt"
+                "MCP SysRq did not accept exactly the owned attempt"
             );
         }
         Control::Public => {
@@ -316,7 +313,7 @@ async fn exercise(
         job_id: attempt.job_id,
         attempt: attempt.attempt,
         denial_transport_http,
-        denial_code: DENIAL,
+        denial_code,
         queue_events_before_authorized_request: before,
         queue_events_after_authorized_request: after,
     })

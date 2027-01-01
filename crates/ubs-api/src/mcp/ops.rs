@@ -10,7 +10,7 @@ use url::form_urlencoded;
 
 const MAX_QUERY: usize = 16 * 1024;
 const TRANSFER: &[&str] = &["handle", "offset", "length", "encoding"];
-const PAGE: &[&str] = &["cursor", "page_limit"];
+const PAGE: &[&str] = &["cursor", "page_limit", "revision"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Adapter {
@@ -19,7 +19,6 @@ pub(super) enum Adapter {
     Source(SourceAdapter),
     Backend(BackendAdapter),
     Diagnostic(DiagnosticAdapter),
-    DevDiagnostic,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,12 +123,6 @@ const ADAPTERS: &[(&str, Adapter)] = &[
         "diag_metrics",
         Adapter::Diagnostic(DiagnosticAdapter::Metrics),
     ),
-    ("dev_pods", Adapter::DevDiagnostic),
-    ("dev_events", Adapter::DevDiagnostic),
-    ("dev_container_log", Adapter::DevDiagnostic),
-    ("dev_pg_activity", Adapter::DevDiagnostic),
-    ("dev_pg_locks", Adapter::DevDiagnostic),
-    ("dev_pg_backlog", Adapter::DevDiagnostic),
 ];
 
 pub(super) struct Catalog(Vec<ReadOp>);
@@ -170,8 +163,6 @@ impl Catalog {
                     && match tool {
                         "ubs_diag_read" =>
                             profile == "native" && target.strip_prefix("@diag_") == Some(action),
-                        "ubs_diag_dev_read" =>
-                            profile == "native" && target.strip_prefix("@dev_") == Some(action),
                         _ => profile != "native",
                     }
                     && seen.insert((tool, action)),
@@ -194,8 +185,7 @@ impl Catalog {
                 None
             };
             ensure!(
-                matches!(adapter, Some(Adapter::Diagnostic(_))) == (tool == "ubs_diag_read")
-                    && (adapter == Some(Adapter::DevDiagnostic)) == (tool == "ubs_diag_dev_read"),
+                matches!(adapter, Some(Adapter::Diagnostic(_))) == (tool == "ubs_diag_read"),
                 "invalid diagnostics profile for {tool}/{action}"
             );
             let query: Vec<_> = query.split(',').filter(|key| !key.is_empty()).collect();
@@ -310,15 +300,9 @@ impl ReadOp {
     fn allowed(&self, key: &str) -> bool {
         self.path_params().any(|field| field == key)
             || self.query.iter().any(|field| bare(field) == key)
-            || PAGE.contains(&key)
-                && match self.adapter {
-                    Some(Adapter::DevDiagnostic) => match self.action {
-                        "pods" | "events" => true,
-                        "container_log" => false,
-                        _ => key == "page_limit",
-                    },
-                    _ => self.profile != "download",
-                }
+            || self.profile != "download"
+                && PAGE.contains(&key)
+                && (self.profile != "native" || key != "revision")
             || matches!(self.profile, "download" | "dynamic") && TRANSFER.contains(&key)
     }
 

@@ -9,10 +9,7 @@ use axum::{
 use futures_util::TryStreamExt;
 use serde::Deserialize;
 use ubs_backend::{RepositoryUploadOptions, RepositoryVersion};
-use ubs_db::{
-    build::resolve_target,
-    source::projects::{PgProjects, ProjectError, ProjectRepository},
-};
+use ubs_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use ubs_model::types::{FileName, Prpa};
 
 use super::{BuildFile, FilePath, binaries::with_visible_project};
@@ -121,12 +118,10 @@ impl BuildFile {
     }
 }
 
-/// An authorized direct upload and the current IDs of its owning objects.
+/// A repository file whose write permissions have been checked.
 pub(crate) struct DirectUpload {
     pub(crate) target: Prpa,
     pub(crate) file: FileName,
-    pub(crate) project_id: i64,
-    pub(crate) repository_id: i64,
 }
 
 pub(crate) async fn authorize_direct_upload(
@@ -148,16 +143,9 @@ pub(crate) async fn authorize_direct_upload(
         file.authorize_put(state, subject).await?
     };
     check_target(state, project_id, &file.target).await?;
-    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    let resolved = resolve_target(&mut conn, &file.target)
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(ApiError::missing)?;
     Ok(DirectUpload {
         target: file.target,
         file: file.file,
-        project_id,
-        repository_id: resolved.repository_id,
     })
 }
 

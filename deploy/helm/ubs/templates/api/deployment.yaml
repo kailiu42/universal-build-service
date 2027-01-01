@@ -6,7 +6,6 @@
 {{- $hasBuildinfo := hasKey $config "buildinfo" -}}
 {{- $hasCacheCA := and (include "ubs.api.yoctoEnabled" .) .Values.cachestore.tls.caSecret -}}
 {{- $mcp := .Values.mcp -}}
-{{- $devDebug := and $mcp.enabled $mcp.devDebug.enabled -}}
 {{- $api := .Values.api -}}
 {{- $env := $api.extraEnv -}}
 {{- if .Values.componentStatus.enabled -}}
@@ -72,11 +71,9 @@ spec:
           {{- if $hasBuildinfo }}
           {{- include "ubs.api.buildinfoTokenMount" $context | nindent 12 }}
           {{- end }}
-          {{- if $devDebug }}
-          {{- include "ubs.api.devDebugTokenMount" $context | nindent 12 }}
-          {{- end }}
-          {{- with include "ubs.mcp.env" (merge (dict "extraEnv" $env) $context) | trim }}
-          {{- . | nindent 10 }}
+          {{- with $env }}
+          env:
+            {{- toYaml . | nindent 12 }}
           {{- end }}
           {{- with $api.resources }}
           resources:
@@ -92,9 +89,6 @@ spec:
       {{- end }}
       {{- if $hasBuildinfo }}
       {{- include "ubs.api.buildinfoTokenVolume" $context | nindent 8 }}
-      {{- end }}
-      {{- if $devDebug }}
-      {{- include "ubs.api.devDebugTokenVolume" $context | nindent 8 }}
       {{- end }}
       {{- with $api.nodeSelector }}
       nodeSelector:

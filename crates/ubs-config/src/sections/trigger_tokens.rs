@@ -53,10 +53,6 @@ impl TriggerTokenMaterials {
         self.0.iter().all(Option::is_none)
     }
 
-    pub(crate) fn contains(&self, material: &[u8; KEY_LEN]) -> bool {
-        self.0.iter().flatten().any(|key| key.bytes() == material)
-    }
-
     pub(crate) fn validate_session_key(
         &mut self,
         session_key: &DecodedKey,
@@ -120,7 +116,7 @@ impl TriggerTokensConfig {
                 );
                 continue;
             };
-            if materials.contains(material.bytes()) {
+            if materials.0.iter().flatten().any(|key| key == &material) {
                 issues.add(
                     format!("trigger_tokens.keys[{index}].key_file"),
                     "key material must be unique",

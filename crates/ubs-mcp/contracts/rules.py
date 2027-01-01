@@ -1,34 +1,39 @@
 """Check RFC-0007 v1 rule data, not adapter behavior.
 
-Fixture fields outside the response schemas describe evidence supplied by the API
-or the trusted client (for example issued claims and explicit client approval).
-They are not new request parameters or assertions made by an untrusted caller.
+Fixtures may include API evidence alongside request or response fields (for
+example the current page revision). Evidence is not a caller-supplied argument.
 """
 
 import base64
 import binascii
 import json
+import re
 
 
 SECTIONS = ("api", "openapi", "variants", "mcp_native", "diagnostics")
 LIMITS = {
     "tools_per_page": 12, "page_default": 25, "page_max": 100,
     "text_default_bytes": 16 * 1024, "text_max_bytes": 64 * 1024,
-    "binary_chunk_max_bytes": 48 * 1024,
+    "binary_chunk_max_bytes": 48 * 1024, "write_body_max_bytes": 64 * 1024,
+}
+BOUNDED_FILES = {
+    ("ubs_artifact_write", "repository_put"): "if_match_or_absent",
+    ("ubs_source_write", "put_file"): "base_rev",
+    ("ubs_source_write", "upload_source_blob"): "none",
 }
 PROFILES = {
     "structured": {"structured"},
-    "page": {"structured", "page", "cursor"},
-    "events": {"structured", "page", "cursor", "event"},
+    "page": {"structured", "page"},
+    "events": {"structured", "event"},
     "text": {"structured", "text"},
-    "log": {"structured", "text", "cursor", "event", "download"},
-    "log_events": {"structured", "text", "cursor", "event"},
+    "log": {"structured", "text", "download"},
+    "log_events": {"structured", "log_poll"},
     "download": {"structured", "download"},
     "text_or_download": {"structured", "text", "download"},
-    "page_or_download": {"structured", "page", "cursor", "download"},
-    "upload": {"structured", "upload"},
-    "confirmation": {"confirmation"},
+    "page_or_download": {"structured", "page", "download"},
+    "bounded_file": {"structured", "bounded_file"},
     "discovery": {"tools_list"},
+    "error": {"failure"},
 }
 READ_ONLY = {"page", "events", "text", "log", "log_events", "download",
              "text_or_download", "page_or_download"}
@@ -116,47 +121,32 @@ def tools_list(case, limits):
     names = case["names"]
     require(len(names) <= limits["tools_per_page"], "tools_list.limit")
     require(names == sorted(set(names)), "tools_list.order")
+    position = case.get("cursor", "0")
+    require(re.fullmatch(r"[0-9]+", position) is not None, "tools_list.cursor")
+    if "nextCursor" in case:
+        require(len(names) == limits["tools_per_page"]
+                and case["nextCursor"] == str(int(position) + len(names)),
+                "tools_list.nextCursor")
 
 
 def structured(case, limits):
     require(len(case["summary"].encode("utf-8")) <= limits["text_default_bytes"],
             "structured.summary")
+    content = case["structuredContent"]
+    if "next_cursor" in content:
+        require(re.fullmatch(r"[0-9]+", content["next_cursor"]) is not None,
+                "structured.structuredContent.next_cursor")
 
 
 def page(case, limits):
-    limit = case.get("limit", limits["page_default"])
+    limit = case.get("page_limit", limits["page_default"])
     require(limit <= limits["page_max"], "page.limit")
     require(case["count"] <= limit, "page.count")
-
-
-def same_json(left, right):
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(
-            same_json(value, right[key]) for key, value in left.items()
-        )
-    if isinstance(left, list):
-        return len(left) == len(right) and all(map(same_json, left, right))
-    return left == right
-
-
-def cursor(case, _limits):
-    require(case["issuer"] == "api", "cursor.issuer")
-    require(case["authorized"], "cursor.authorized")
-    issued = case["issued"]
-    require(case["now"] < issued["expires_at"], "cursor.expired")
-    for field in ("subject", "mode", "filters", "snapshot"):
-        require(same_json(case["current"][field], issued["scope"][field]), f"cursor.{field}")
-
-
-def confirmation(case, _limits):
-    require(case["mode"] == "rw", "confirmation.mode")
-    require(case["client_confirmed"], "confirmation.client")
-    approval = case["approval"]
-    require(case["now"] < approval["expires_at"], "confirmation.expired")
-    for field in ("subject", "action", "target", "revision", "arguments_digest"):
-        require(case["current"][field] == approval["scope"][field], f"confirmation.{field}")
+    if "cursor" in case:
+        require(re.fullmatch(r"[0-9]+", case["cursor"]) is not None, "page.cursor")
+        require("revision" in case, "page.revision")
+    if "revision" in case:
+        require(case["revision"] == case.get("current_revision"), "page.snapshot_changed")
 
 
 def text(case, limits):
@@ -182,8 +172,27 @@ def text(case, limits):
 
 
 def event(case, _limits):
-    # Empty incremental pages can continue; only an explicit EOF ends a feed.
-    require(case["eof"] != ("next_cursor" in case), "event.continuation")
+    require(case["changed"] == (case.get("since") != case["etag"]), "event.changed")
+    if "done" in case:
+        require(case["done"] == case["finished"], "event.done")
+
+
+def log_poll(case, limits):
+    require(case["next_offset"] >= case["offset"], "log_poll.next_offset")
+    require(len(case["text"].encode("utf-8")) <= limits["text_max_bytes"], "log_poll.text")
+
+
+def failure(case, _limits):
+    status, code = case["upstream_status"], case["code"]
+    require(400 <= status <= 599, "failure.upstream_status")
+    expected = {
+        400: "invalid_arguments", 401: "invalid_token", 403: "forbidden",
+        404: "not_found", 406: "encoding_required", 409: "snapshot_changed",
+        412: "precondition_failed", 413: "too_large", 416: "range_not_satisfiable",
+        422: "invalid_arguments", 428: "precondition_required", 429: "rate_limited",
+        504: "timeout",
+    }
+    require(code == expected.get(status, "unavailable"), "failure.code")
 
 
 def download(case, limits):
@@ -217,32 +226,39 @@ def download(case, limits):
                 "download.bounded_stream")
 
 
-def upload(case, _limits):
-    require(case["mode"] == "rw", "upload.mode")
-    require(case["authenticated"], "upload.authenticated")
-    session, chunk = case["session"], case["chunk"]
-    require(case["now"] < session["expires_at"], "upload.expired")
-    state = session["scope"]
-    for field in ("upload_id", "subject", "target", "size", "digest"):
-        require(case["current"][field] == state[field], f"upload.{field}")
-    offset = chunk["offset"]
-    end = offset + chunk["size"]
-    next_offset = case["next_offset_before"]
-    require(end <= state["size"] and next_offset <= state["size"], "upload.bounds")
-    if offset < next_offset:
-        require(chunk == case.get("previous_chunk") and end <= next_offset, "upload.retry")
-        next_offset_after = next_offset
+def bounded_file(case, limits):
+    args = case["arguments"]
+    require(("body" in args) != ("body_base64" in args), "bounded_file.body")
+    max_bytes = limits["write_body_max_bytes"]
+    if "body" in args:
+        raw = args["body"].encode("utf-8")
+        require(b"\0" not in raw, "bounded_file.body")
+        require(len(raw) <= max_bytes, "bounded_file.body_bytes")
     else:
-        require(offset == next_offset, "upload.order")
-        next_offset_after = end
-    if case["commit"]:
-        require(next_offset_after == state["size"]
-                and case.get("completed_digest") == state["digest"], "upload.commit")
+        encoded = args["body_base64"]
+        require(len(encoded) <= max_bytes, "bounded_file.body_bytes")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("bounded_file.body_base64") from exc
+        require(base64.b64encode(raw).decode("ascii") == encoded, "bounded_file.body_base64")
+    condition = BOUNDED_FILES.get((case["tool"], args["action"]))
+    require(condition is not None, "bounded_file.action")
+    if_match = args.get("if_match")
+    if condition == "none":
+        require(if_match is None, "bounded_file.if_match")
+        return
+    require(if_match is not None, "bounded_file.precondition_required")
+    require(len(if_match) <= 256 and re.fullmatch(r'"[!#-~]*"', if_match) is not None,
+            "bounded_file.if_match")
+    if condition == "base_rev":
+        require(re.fullmatch(r'"[0-9]+"', if_match) is not None, "bounded_file.if_match")
+    require(if_match == case.get("current_revision", '"0"'), "bounded_file.precondition_failed")
 
 
 CHECKS = {
     check.__name__: check for check in (
-        tools_list, structured, page, cursor, confirmation, text, event, download, upload,
+        tools_list, structured, page, text, event, log_poll, download, bounded_file, failure,
     )
 }
 
@@ -289,24 +305,18 @@ def check_fixtures(rules):
 
 def check_actions(contract, rules):
     active = {}
-    markers = set()
     for section in SECTIONS:
         for row in contract[section].values():
             if "exclusion" in row:
-                require("confirmation" not in row, "excluded operation requires confirmation")
                 continue
             action = (row["tool"], row["action"])
             effect = row["effect"]
             require(active.setdefault(action, effect) == effect, f"{action}: conflicting effects")
-            if "confirmation" in row:
-                require(row["confirmation"] == "target_effect_version",
-                        f"{action}: unknown confirmation marker")
-                markers.add(action)
 
     assignments = {}
     for tool, groups in rules["actions"].items():
         for profile, names in groups.items():
-            require(profile in PROFILES.keys() - {"discovery", "confirmation"} and names,
+            require(profile in PROFILES.keys() - {"discovery", "error"} and names,
                     f"{tool}: invalid action profile {profile}")
             for name in names:
                 action = (tool, name)
@@ -314,25 +324,15 @@ def check_actions(contract, rules):
                 require(action in active, f"{action}: unknown action in result profiles")
                 require(profile not in READ_ONLY or active[action] == "read",
                         f"{action}: read profile on a non-read action")
-                if profile == "upload":
-                    require(active[action] == "write", f"{action}: upload profile requires write")
+                if profile == "bounded_file":
+                    require(active[action] == "write", f"{action}: bounded file profile requires write")
                 assignments[action] = profile
     require(assignments.keys() == active.keys(),
             f"missing result profile for {sorted(active.keys() - assignments.keys())}")
 
-    high_risk = set()
-    for tool, actions in rules["high_risk"].items():
-        for name, profile in actions.items():
-            action = (tool, name)
-            require(profile == "confirmation" and active.get(action) == "write",
-                    f"{action}: high-risk write requires confirmation profile")
-            high_risk.add(action)
-    require(markers == high_risk,
-            "confirmation coverage: high-risk actions and inventory markers must agree")
-    for section in SECTIONS:
-        for route, row in contract[section].items():
-            if "exclusion" not in row and (row["tool"], row["action"]) in high_risk:
-                require("confirmation" in row, f"{route}: missing confirmation marker for alias")
+    require(BOUNDED_FILES.keys() == {action for action, profile in assignments.items()
+                                   if profile == "bounded_file"},
+            "bounded file actions must exactly match the direct file writes")
 
 
 def validate(contract, rules):
@@ -340,7 +340,7 @@ def validate(contract, rules):
             "wrong rule version")
     require(rules["$schema"] == "https://json-schema.org/draft/2020-12/schema",
             "wrong rule schema dialect")
-    require(rules["limits"] == LIMITS, "limits differ from RFC-0007 §4.1")
+    require(rules["limits"] == LIMITS, "limits differ from the MCP v1 contract")
     require(rules["profiles"].keys() == PROFILES.keys(), "missing or unknown profiles")
     for name, references in rules["profiles"].items():
         require(len(references) == len(set(references)) and set(references) == PROFILES[name],

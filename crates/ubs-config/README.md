@@ -458,22 +458,13 @@ All size limits are configured as integer byte counts.
 | `diff_file_max_bytes` | `1048576` (1 MiB) | Maximum file size within a diff archive. |
 | `diff_max_entries` | `16384` | Maximum number of files within a diff archive. |
 
-### MCP cursor keys
+### MCP resource
 
-Set `mcp.cursor_keys_file` to a mounted file with one to four distinct,
-independently generated 32-byte keys, encoded as standard or URL-safe base64
-with or without padding. Separate the keys with whitespace and mount the
-file read-only where the API can read it.
-The setting is optional and has no default key. You can override the file
-path with `UBS__MCP__CURSOR_KEYS_FILE`, but cannot supply the keys inline
-in YAML or through the environment. Do not reuse Web UI session or operation
-token keys.
-
-All API replicas must share the same ring for MCP cursors and download
-handles. The first key issues new cursors and handles; the remaining keys
-only open existing ones. For a rolling rotation, first add the new key after
-the old one on all replicas. Then move the new key to the front and keep the
-old key until every cursor or handle issued with it has expired.
+Set `mcp.resource` to the externally published HTTPS URL, for example
+`https://build.example.org/mcp`. Both MCP routes use this identifier as their
+OIDC audience. Do not add the MCP resource to the public API's
+`oidc.audiences`. `cert_file`, `key_file`, and `client_ca_file` configure
+workload mTLS on the separate API listener.
 
 ### Operation token keys
 

@@ -1,11 +1,9 @@
 # Each row expands to list and about calls on both endpoints. Accepted
-# credentials also exercise current_principal and both diagnostic tools.
+# credentials also exercise current_principal and the diagnostic tool.
 # Values in arrays are [read/write, read-only].
 [credentials]
 anonymous = ["anonymous", "anonymous"]
 api-audience = ["invalid-token", "invalid-token"]
-rw-on-ro = ["skip", "invalid-token"]
-ro-on-rw = ["invalid-token", "skip"]
 id-token = ["invalid-token", "invalid-token"]
 refresh-token = ["invalid-token", "invalid-token"]
 cookie = ["invalid-token", "invalid-token"]
@@ -23,13 +21,6 @@ expiry = true
 
 [phases.readonly]
 endpoints = ["absent", "open"]
-
-[phases.dev-alice]
-endpoints = ["open", "open"]
-
-[phases.dev-admin]
-endpoints = ["open", "open"]
-admin_dev = true
 
 # The both phase uses an isolated private project. The same Alice token and
 # resource cursor are used before and after Admin revokes the maintainer role.

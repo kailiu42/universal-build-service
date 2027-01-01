@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 use super::{
     Api, Evidence, PACKAGE, Representation, SOURCE, Tools, assert_absent, assert_source,
-    canonical_xml, confirmed, create_direct, direct_commit, mcp_revision, observe_write,
-    project_body, remove_project, same, web_json,
+    canonical_xml, create_direct, direct_commit, mcp_revision, observe_write, project_body,
+    remove_project, same, web_json,
 };
 
 const TOOL: &str = "ubs_project_write";
@@ -223,12 +223,12 @@ async fn undelete_twins(
 async fn delete_empty(api: &Api<'_>, tools: &Tools<'_>, [mcp, direct]: [&str; 2]) -> Result<()> {
     let mcp_result = async {
         let revision = mcp_revision(tools, mcp, false, "get_project_meta").await?;
-        confirmed(
-            tools,
-            TOOL,
-            json!({"action": "delete_empty_project", "project": mcp, "if_match": revision}),
-        )
-        .await
+        tools
+            .call(
+                TOOL,
+                json!({"action": "delete_empty_project", "project": mcp, "if_match": revision}),
+            )
+            .await
     }
     .await;
     let direct_result = api

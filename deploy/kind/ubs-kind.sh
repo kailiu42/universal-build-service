@@ -151,12 +151,6 @@ provision_mcp_secrets() {
     k -n ubs create secret generic ubs-api-mcp-listener \
         --from-file="client-ca.crt=$dir/ca.crt" --from-file="tls.crt=$dir/server.crt" \
         --from-file="tls.key=$dir/server.key" --dry-run=client -o yaml | secret_stream
-    if [[ ! -s $state/mcp-cursor.keys ]]; then
-        openssl rand -base64 32 >"$state/mcp-cursor.keys.next"
-        mv "$state/mcp-cursor.keys.next" "$state/mcp-cursor.keys"
-    fi
-    k -n ubs create secret generic ubs-mcp-cursor-keys \
-        --from-file="cursor_keys=$state/mcp-cursor.keys" --dry-run=client -o yaml | secret_stream
     # Both processes load TLS files on startup, not when the volume is updated.
     if [[ $mcp_tls_rotated == true ]]; then
         deployed=$(k -n ubs get deployment "$app_release-mcp" --ignore-not-found -o name) ||
@@ -232,13 +226,11 @@ up() {
         mv "$state/credentials.env.next" "$state/credentials.env"
     fi
     # Add MCP credentials without replacing credentials in an existing cluster.
-    local client_key client_secret
-    for client_key in MCP_CI_SECRET MCP_CI_READONLY_SECRET; do
-        if ! grep -q "^UBS_$client_key=" "$state/credentials.env"; then
-            client_secret=$(openssl rand -hex 32)
-            printf 'UBS_%s=%s\n' "$client_key" "$client_secret" >>"$state/credentials.env"
-        fi
-    done
+    if ! grep -q '^UBS_MCP_CI_SECRET=' "$state/credentials.env"; then
+        local client_secret
+        client_secret=$(openssl rand -hex 32)
+        printf 'UBS_MCP_CI_SECRET=%s\n' "$client_secret" >>"$state/credentials.env"
+    fi
     if [[ ! -s $state/api-session.keys ]]; then
         openssl rand -base64 32 >"$state/api-session.keys.next"
         mv "$state/api-session.keys.next" "$state/api-session.keys"
@@ -438,7 +430,7 @@ timed_stage() {
 quickstart_hosts() {
     local part host
     local -a hosts=() unresolved=()
-    for part in api build id worker storage download mcp; do
+    for part in api build id worker storage download; do
         host=$part.$domain
         hosts+=("$host")
         # An IPv6 loopback answer is harmless, but kind publishes on IPv4 only.
@@ -556,7 +548,7 @@ quickstart() (
     ubsc_config=$(mktemp "$state/ubsc.conf.XXXXXXXX")
     printf '[general]\napiurl=%s\n\n[%s]\ncafile=%s\n' "$api" "$api" "$state/ca.crt" >"$ubsc_config"
     mv -- "$ubsc_config" "$state/ubsc.conf"
-    printf '\nAPI: %s\nWeb UI: https://build.%s:8443/\nMCP: https://mcp.%s:8443/\nDownloads: %s\nCA: %s\nubsc config: %s\n' \
+    printf '\nAPI: %s\nWeb UI: https://build.%s:8443/\nMCP: https://api.%s:8443/mcp\nDownloads: %s\nCA: %s\nubsc config: %s\n' \
         "$api" "$domain" "$domain" "$download_url" "$state/ca.crt" "$state/ubsc.conf"
     printf 'View generated credentials in a private terminal: %q creds\nNext steps: docs/quickstart.md\n' "$0"
 )
@@ -730,7 +722,7 @@ image_smoke() (
 )
 
 usage() {
-    printf 'Usage: %s {up|down [--purge]|status|check|mcp-rollout-check|mcp-ingress-check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build] BOOT_RPM|allow-containers PROJECT...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
+    printf 'Usage: %s {up|down [--purge]|status|check|mcp-rollout-check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build] BOOT_RPM|allow-containers PROJECT...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
 }
 choose_domain
 case ${1:-} in
@@ -744,7 +736,7 @@ case ${1:-} in
         k -n ubs-deps get clusters,pods
         h list -n ubs
         ;;
-    check|mcp-rollout-check|mcp-ingress-check)
+    check|mcp-rollout-check)
         [[ $# == 1 ]] || die "$1 takes no arguments"
         need kubectl helm curl jq openssl
         require_cluster
@@ -754,7 +746,6 @@ case ${1:-} in
         case $1 in
             check) check_environment ;;
             mcp-rollout-check) mcp_rollout_check ;;
-            mcp-ingress-check) need cmp; mcp_ingress_check ;;
         esac
         ;;
     deploy) shift; deploy "$@" ;;
@@ -772,7 +763,7 @@ case ${1:-} in
     creds)
         [[ $# == 1 ]] || die 'creds takes no arguments'
         [[ -s $state/credentials.env ]] || die 'development credentials not found'
-        printf 'Realm users: admin, alice, bob. Confidential clients: ubs-webui, ubs-worker-default, ubs-ci, ubs-mcp-ci, ubs-mcp-ci-readonly.\n'
+        printf 'Realm users: admin, alice, bob. Confidential clients: ubs-webui, ubs-worker-default, ubs-ci, ubs-mcp-ci.\n'
         cat "$state/credentials.env"
         ;;
     -h|--help) usage ;;

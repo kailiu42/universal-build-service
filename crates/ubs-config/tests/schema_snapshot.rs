@@ -48,7 +48,7 @@ fn api_schema_mcp_section_is_optional_but_requires_all_listener_settings() {
         "cert_file": "/tls/server.crt",
         "key_file": "/tls/server.key",
         "client_ca_file": "/tls/workload-ca.crt",
-        "resource": "https://mcp.example.test:8443/",
+        "resource": "https://mcp.example.test:8443/api/mcp/",
     });
     sample["mcp"] = listener.clone();
     assert!(validator.is_valid(&sample));
@@ -77,24 +77,6 @@ fn api_schema_mcp_section_is_optional_but_requires_all_listener_settings() {
         assert!(!validator.is_valid(&sample), "invalid origin {resource}");
     }
     sample["mcp"]["resource"] = listener["resource"].clone();
-    sample["mcp"]["cursor_keys_file"] = json!("/secrets/mcp-cursor-keys");
-    assert!(validator.is_valid(&sample), "cursor key file path");
-    sample["mcp"]["cursor_keys_file"] = json!(["not", "a", "path"]);
-    assert!(
-        !validator.is_valid(&sample),
-        "cursor keys cannot be a sequence"
-    );
-    sample["mcp"]["cursor_keys_file"] = json!(null);
-    assert!(validator.is_valid(&sample), "cursor key file is optional");
-    sample["mcp"]["cursor_keys"] = json!("inline-cursor-key-fixture");
-    assert!(
-        !validator.is_valid(&sample),
-        "inline cursor key is not a setting"
-    );
-    sample["mcp"]
-        .as_object_mut()
-        .expect("listener mapping")
-        .remove("cursor_keys");
     sample["mcp"]["issuer"] = json!("https://other.example.test");
     assert!(!validator.is_valid(&sample), "unknown MCP field");
 }

@@ -450,14 +450,19 @@ def verify_selectors(label, caller, targets, classified, routes, variants):
 
 def verify_classification(row, key, method):
     if "exclusion" in row:
-        if not row["exclusion"] or "tool" in row:
+        if not row["exclusion"] or row.keys() - {"exclusion", "handler", "operation_id"}:
             raise ValueError(f"{key}: invalid exclusion")
         return
+    if row.keys() - {
+        "handler", "operation_id", "tool", "action", "effect", "endpoints",
+        "permission", "availability", "adapter_method", "adapter_kind", "query_keys",
+    }:
+        raise ValueError(f"{key}: unexpected classification fields")
     effect = row["effect"]
     if effect not in ("read", "write", "evaluate"):
         raise ValueError(f"{key}: invalid effect {effect}")
-    if row["audiences"] != (["ro", "rw"] if effect == "read" else ["rw"]):
-        raise ValueError(f"{key}: effect and audiences disagree")
+    if row["endpoints"] != (["ro", "rw"] if effect == "read" else ["rw"]):
+        raise ValueError(f"{key}: effect and endpoints disagree")
     expected_suffix = "_read" if effect == "read" else "_write"
     if effect == "evaluate":
         if row["tool"] != "ubs_build_evaluate" or method != "POST":
@@ -468,13 +473,6 @@ def verify_classification(row, key, method):
         raise ValueError(f"{key}: missing permission or action")
     if row["availability"] not in ("exposed", "adapter_required"):
         raise ValueError(f"{key}: invalid availability")
-    if "secret_delivery" in row and (
-        row["secret_delivery"] != "trusted_client_handoff"
-        or effect != "write"
-        or row["availability"] != "exposed"
-        or "confirmation" in row
-    ):
-        raise ValueError(f"{key}: invalid trusted-client handoff")
     if effect == "read" and method not in ("GET", "HEAD") and row.get("adapter_method") != "GET":
         raise ValueError(f"{key}: a non-GET read requires a pure GET adapter")
 
@@ -498,42 +496,41 @@ def adapter_inventory():
     return result
 
 
-def gated_tool(gate):
+def diagnostic_tool():
     catalog = rust(MCP / "catalog.rs")
-    predicate = re.search(rf"\b{gate}:\s*name\s*==\s*(\w+)\s*,", catalog)
+    predicate = re.search(r"\bActions::Read\(_\)\s*=>\s*\*\*name\s*!=\s*(\w+)\s*\|\|\s*admin\b", catalog)
     if predicate:
-        name = re.search(rf"\bconst\s+{predicate[1]}\s*:\s*&str\s*=\s*({STRING})\s*;", catalog)
-        if name:
-            return json.loads(name[1])
-    raise ValueError(f"MCP catalog: missing name-derived {gate} tool")
+        name = constants(catalog).get(predicate[1])
+        if name is not None:
+            return json.loads(name)
+    raise ValueError("MCP catalog: missing instance-admin diagnostics gate")
 
 
 def verify_dispatch(contract, required_queries=None):
     if required_queries is None:
         _, _, required_queries = openapi_inventory()
-    admin_tool = gated_tool("admin_only")
-    dev_tool = gated_tool("dev_only")
-    if admin_tool == dev_tool:
-        raise ValueError("MCP catalog: dev_only tool must be distinct from the admin_only tool")
+    if contract["resource"] != "{configured_resource}" or contract["endpoints"] != {
+        "ro": "{resource}/readonly", "rw": "{resource}",
+    }:
+        raise ValueError("MCP resource: endpoint routes must use one configured resource")
+    admin_tool = diagnostic_tool()
     exposed = {}
-    writes = {}
+    writes = set()
     diagnostic_queries = {}
-    for section in ("api", "openapi", "mcp_native", "variants", "diagnostics"):
+    for section in rules.SECTIONS:
         for route, entry in contract[section].items():
+            method, path, *_ = route.split()
+            verify_classification(entry, route, method)
+            if ((method == "POST" and (path == "/trigger" or path.startswith("/trigger/")))
+                    or route in {TOKEN_CREATE, f"{TOKEN_CREATE} cmd=create"}):
+                if "exclusion" not in entry:
+                    raise ValueError(f"{route}: operation credentials must stay direct API only")
+            if section == "diagnostics" and path.startswith("/admin/debug/v1/dev/"):
+                raise ValueError(f"{route}: dev diagnostics are not MCP operations")
             admin_only = entry.get("tool") == admin_tool
-            dev_only = entry.get("tool") == dev_tool
-            dev_route = section == "diagnostics" and route.startswith("GET /admin/debug/v1/dev/")
-            # Business tools can mix actions with different permissions. The
-            # diagnostics tools, in contrast, have tool-wide discovery gates.
-            if dev_route or dev_only:
-                permission = "instance_admin_dev_grant_and_source_readiness"
-                if not dev_route or not dev_only or entry.get("permission") != permission:
-                    raise ValueError(f"{route}: dev diagnostics require a dev_only tool and {permission} permission")
-                if entry.get("availability") != "exposed":
-                    raise ValueError(f"{route}: dev diagnostic is not exposed")
-            elif admin_only or (section == "diagnostics" and entry.get("availability") == "exposed"):
+            if admin_only or (section == "diagnostics" and entry.get("availability") == "exposed"):
                 if not admin_only or entry.get("permission") != "instance_admin":
-                    raise ValueError(f"{route}: diagnostics require an admin_only tool and instance_admin permission")
+                    raise ValueError(f"{route}: diagnostics require the admin tool and instance_admin permission")
             if (
                 section != "diagnostics"
                 and entry.get("effect") == "read"
@@ -541,17 +538,10 @@ def verify_dispatch(contract, required_queries=None):
             ):
                 raise ValueError(f"{route}: business read is not exposed")
             if entry.get("availability") == "exposed":
-                if entry["effect"] != "read":
-                    if entry["audiences"] != ["rw"]:
-                        raise ValueError(f"{route}: writes and evaluations must be rw-only")
-                    key = entry["tool"], entry["action"]
-                    handoff = entry.get("secret_delivery") == "trusted_client_handoff"
-                    if writes.setdefault(key, handoff) != handoff:
-                        raise ValueError(f"{route}: inconsistent handoff across operation aliases")
-                    continue
-                if entry["audiences"] != ["ro", "rw"]:
-                    raise ValueError(f"{route}: read manifest cannot include non-read effect")
                 key = entry["tool"], entry["action"]
+                if entry["effect"] != "read":
+                    writes.add(key)
+                    continue
                 exposed.setdefault(key, set()).add(route)
                 if section == "diagnostics":
                     diagnostic_queries[key] = entry["query_keys"]
@@ -569,7 +559,7 @@ def verify_dispatch(contract, required_queries=None):
         normalized = set(fields)
         if len(normalized) != len(fields) or any(
             not re.fullmatch(r"[a-z][a-z0-9_]*", field)
-            or field in {"cmd", "cursor", "page_limit"}
+            or field in {"cmd", "cursor", "page_limit", "revision"}
             for field in fields
         ):
             raise ValueError(f"{key}: ambiguous or invalid read query keys")
@@ -578,8 +568,7 @@ def verify_dispatch(contract, required_queries=None):
         if profile not in profiles or key in published:
             raise ValueError(f"{key}: invalid profile or duplicate action")
         if diagnostic:
-            prefix = "dev" if tool == dev_tool else "diag"
-            if not re.fullmatch(r"[a-z][a-z0-9_]*", action) or target != f"@{prefix}_{action}":
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", action) or target != f"@diag_{action}":
                 raise ValueError(f"{key}: invalid diagnostics adapter")
             if set(query) != set(diagnostic_queries[key]):
                 raise ValueError(f"{key}: query keys do not match the diagnostics contract")
@@ -613,30 +602,25 @@ def verify_dispatch(contract, required_queries=None):
 
 
 def verify_writes(exposed):
-    ruleset = load(HERE / "v1" / "rules.json")
-    high_risk = {
-        (tool, action)
-        for tool, actions in ruleset["high_risk"].items()
-        for action in actions
-    }
     actions = set()
     for line in read(HERE / "v1" / "writes.tsv").splitlines():
         if not line or line.startswith("#"):
             continue
-        tool, action, kind, condition, gate, body, target, queries = line.split("\t")
+        tool, action, kind, condition, body, target, queries = line.split("\t")
         key = tool, action
+        file_condition = rules.BOUNDED_FILES.get(key)
         fields = [field.removesuffix("[]") for field in queries.split(",")] if queries != "-" else []
-        expected_gate = "confirm" if key in high_risk else "handoff" if exposed.get(key) else "none"
         if (key in actions
                 or kind not in {"create", "replace", "delete", "command", "upload", "evaluate"}
                 or condition not in {"if_match", "if_match_or_absent", "base_rev", "none"}
-                or gate != expected_gate
-                or (gate == "handoff" and body != "none")
-                or body not in {"none", "xml", "json", "text"}
+                or body not in {"none", "xml", "json", "text", "file"}
+                or (kind == "upload") != (file_condition is not None)
+                or (body == "file") != (file_condition is not None)
+                or (file_condition is not None and condition != file_condition)
                 or not target.startswith("/") or target.startswith("//")
-                or target.startswith("/ubs/v1/handoffs/")
                 or len(set(fields)) != len(fields)
-                or any(not re.fullmatch(r"[a-z][a-z0-9_]*", field) or field == "cmd"
+                or any(not re.fullmatch(r"[a-z][a-z0-9_]*", field)
+                       or field in {"cmd", "body", "body_base64", "if_match"}
                        for field in fields)):
             raise ValueError(f"{key}: invalid write manifest entry")
         actions.add(key)
@@ -690,9 +674,6 @@ def verify():
                                  row.get("selectors", []), row.get("routes", []), variants)
         if not row.get("routes") and not row.get("exclusion"):
             raise ValueError(f"{source}: requires a route mapping or exclusion")
-    for section in ("api", "openapi", "mcp_native", "variants", "diagnostics"):
-        for key, row in contract[section].items():
-            verify_classification(row, key, key.split()[0])
     if good:
         good = verify_dispatch(contract, required_queries)
     if good:

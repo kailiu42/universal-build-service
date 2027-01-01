@@ -66,19 +66,35 @@ class DispatchGateTests(unittest.TestCase):
                 ):
                     verify.verify_dispatch(self.contract)
 
-    def test_trigger_alias_cannot_drop_trusted_client_handoff(self):
-        del self.contract["api"]["POST /trigger/rebuild"]["secret_delivery"]
-        with self.assertRaisesRegex(ValueError, "inconsistent handoff across operation aliases"):
+    def test_operation_credentials_cannot_become_mcp_writes(self):
+        for section, key in (
+            ("api", verify.TOKEN_CREATE),
+            ("variants", f"{verify.TOKEN_CREATE} cmd=create"),
+            ("api", "POST /trigger/rebuild"),
+        ):
+            with self.subTest(key=key):
+                row = self.contract[section][key]
+                self.contract[section][key] = self.contract["api"]["DELETE /person/{login}/token/{id}"]
+                try:
+                    with self.assertRaisesRegex(ValueError, "operation credentials must stay direct API only"):
+                        verify.verify_dispatch(self.contract)
+                finally:
+                    self.contract[section][key] = row
+
+    def test_write_cannot_be_exposed_on_read_only_endpoint(self):
+        self.contract["variants"]["POST /build/{project} cmd=wipe"]["endpoints"] = ["ro", "rw"]
+        with self.assertRaisesRegex(ValueError, "effect and endpoints disagree"):
             verify.verify_dispatch(self.contract)
 
-    def test_write_manifest_cannot_target_the_public_handoff_endpoint(self):
+    def test_bounded_write_keeps_absence_or_match_precondition(self):
         manifest = self.manifest.with_name("writes.tsv")
         source = verify.read(manifest).replace(
-            "\t/trigger\t", "\t/ubs/v1/handoffs/{id}/credential\t"
+            "\trepository_put\tupload\tif_match_or_absent\tfile\t",
+            "\trepository_put\tupload\tnone\tfile\t",
         )
         original = verify.read
         with (
             patch.object(verify, "read", side_effect=lambda path: source if path == manifest else original(path)),
-            self.assertRaisesRegex(ValueError, "trigger.*invalid write manifest entry"),
+            self.assertRaisesRegex(ValueError, "repository_put.*invalid write manifest entry"),
         ):
             verify.verify_dispatch(self.contract)

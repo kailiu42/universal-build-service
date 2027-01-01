@@ -5,12 +5,12 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
 };
-use base64::prelude::{BASE64_STANDARD, Engine as _};
+use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use futures_util::StreamExt as _;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::pages::{self, Fetch, MAX_PIN, PIN_HEADER, ReadRequest};
+use super::pages::{self, DOWNLOAD_KEYS, Fetch, MAX_PIN, PIN_HEADER, ReadRequest, hash_field};
 
 const MAX_SCAN: u64 = 64 * 1024 * 1024;
 const MAX_BINARY: usize = 48 * 1024;
@@ -20,21 +20,43 @@ const BAD_RANGE: StatusCode = StatusCode::RANGE_NOT_SATISFIABLE;
 const STALE: StatusCode = StatusCode::PRECONDITION_FAILED;
 const BAD_UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
 
-#[derive(Serialize, Deserialize)]
 pub(super) struct Snapshot {
     size: Option<u64>,
     mime: String,
     etag: String,
     range_supported: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pin: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     digest: Option<[u8; 32]>,
 }
 
 impl Snapshot {
     pub(super) fn etag(&self) -> &str {
         &self.etag
+    }
+
+    pub(super) fn id(&self, request: &ReadRequest<'_>) -> String {
+        BASE64_URL_SAFE_NO_PAD.encode(self.version(request))
+    }
+
+    fn version(&self, request: &ReadRequest<'_>) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"ubs/mcp/download/v1\0");
+        hash.update([u8::from(self.digest.is_some())]);
+        for field in [
+            request.tool,
+            request.action,
+            &self.etag,
+            self.pin.as_deref().unwrap_or_default(),
+        ] {
+            hash_field(&mut hash, field);
+        }
+        for (key, value) in request.params {
+            if !DOWNLOAD_KEYS.contains(&key.as_str()) {
+                hash_field(&mut hash, key);
+                hash_field(&mut hash, value);
+            }
+        }
+        hash.finalize().into()
     }
 }
 
@@ -73,6 +95,16 @@ pub(super) fn is_file(response: &Response) -> bool {
 }
 
 pub(super) async fn metadata(response: Response) -> Result<Snapshot, StatusCode> {
+    inspect(response, 0, 0).await.map(|(snapshot, _)| snapshot)
+}
+
+// Without a strong validator we must hash the complete bounded stream. Retain
+// the requested window during that same scan instead of downloading it twice.
+async fn inspect(
+    response: Response,
+    offset: u64,
+    length: usize,
+) -> Result<(Snapshot, Option<Scan>), StatusCode> {
     if response.status() != StatusCode::OK {
         return Err(BAD_UPSTREAM);
     }
@@ -82,7 +114,7 @@ pub(super) async fn metadata(response: Response) -> Result<Snapshot, StatusCode>
     let mut range_supported = headers
         .get(header::ACCEPT_RANGES)
         .is_some_and(|value| value == "bytes");
-    let (etag, digest) = if let Some(etag) = strong_etag(headers) {
+    let (etag, scan) = if let Some(etag) = strong_etag(headers) {
         (etag.to_owned(), None)
     } else {
         // A missing/weak validator cannot pin byte ranges. Hash the entire
@@ -90,23 +122,26 @@ pub(super) async fn metadata(response: Response) -> Result<Snapshot, StatusCode>
         if size.is_some_and(|size| size > MAX_SCAN) {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
-        let scan = scan(body, 0, 0, ScanMode::Digest).await?;
+        let scan = scan(body, offset, length, ScanMode::Digest).await?;
         if size.is_some_and(|size| size != scan.seen) {
             return Err(BAD_UPSTREAM);
         }
         size = Some(scan.seen);
         range_supported = false;
         let digest = scan.digest.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-        (digest_tag(&digest), Some(digest))
+        (digest_tag(&digest), Some(scan))
     };
-    Ok(Snapshot {
-        size,
-        mime: pages::mime(headers).to_owned(),
-        etag,
-        range_supported,
-        pin: pin(headers)?.map(str::to_owned),
-        digest,
-    })
+    Ok((
+        Snapshot {
+            size,
+            mime: pages::mime(headers).to_owned(),
+            etag,
+            range_supported,
+            pin: pin(headers)?.map(str::to_owned),
+            digest: scan.as_ref().and_then(|scan| scan.digest),
+        },
+        scan,
+    ))
 }
 
 fn pin(headers: &HeaderMap) -> Result<Option<&str>, StatusCode> {
@@ -182,16 +217,25 @@ enum ChunkData<'a> {
 
 pub(super) async fn chunk<F>(
     request: &ReadRequest<'_>,
-    snapshot: Snapshot,
-    fetch: impl FnOnce(Fetch) -> F,
+    dynamic: bool,
+    id: &str,
+    fetch: impl Fn(Fetch) -> F,
 ) -> Result<Response, StatusCode>
 where
     F: Future<Output = Result<Response, StatusCode>>,
 {
+    let mut decoded = [0; 33];
+    if id.len() != 43
+        || !matches!(
+            BASE64_URL_SAFE_NO_PAD.decode_slice(id, &mut decoded),
+            Ok(32)
+        )
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let encoding = match request.param("encoding") {
         Some("base64") => Encoding::Base64,
-        None | Some("utf8") if pages::is_text(&snapshot.mime) => Encoding::Text,
-        None | Some("utf8") => return Err(StatusCode::NOT_ACCEPTABLE),
+        None | Some("utf8") => Encoding::Text,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
     let offset = request
@@ -206,77 +250,83 @@ where
         .param("length")
         .map_or(Ok(default), str::parse::<usize>)
         .map_err(|_| BAD_RANGE)?;
-    if length == 0 || length > max || snapshot.size.is_some_and(|size| offset >= size) {
+    if length == 0 || length > max {
         return Err(BAD_RANGE);
     }
-    if !snapshot.range_supported && offset > MAX_SCAN {
-        return Err(BAD_RANGE);
-    }
-    let end = offset.checked_add(length as u64 - 1).ok_or(BAD_RANGE)?;
-    let end = snapshot.size.map_or(end, |size| end.min(size - 1));
-    // This crosses the normal authorization boundary every time. In
-    // particular, the handle does not carry authority to read the object.
-    let range = snapshot
-        .range_supported
-        .then(|| format!("bytes={offset}-{end}"));
-    let response = pages::upstream(
-        fetch(Fetch {
-            range,
-            if_match: snapshot.digest.is_none().then(|| snapshot.etag.clone()),
-            pin: snapshot.pin.clone(),
-        })
-        .await?,
-    )?;
-    let (parts, body) = response.into_parts();
-    let headers = &parts.headers;
-    if pin(headers)? != snapshot.pin.as_deref()
-        || pages::mime(headers) != snapshot.mime
-        || snapshot.digest.is_none() && strong_etag(headers) != Some(snapshot.etag.as_str())
-    {
+    let end = offset.checked_add(length as u64).ok_or(BAD_RANGE)? - 1;
+
+    // Resolve the object afresh through the authorized read. No ID carries
+    // authority, client-supplied metadata, or a replay pin.
+    let response = pages::upstream(fetch(Fetch::default()).await?)?;
+    if dynamic && !is_file(&response) {
         return Err(STALE);
     }
-    let (scan, total) = if snapshot.range_supported {
-        if parts.status != StatusCode::PARTIAL_CONTENT {
-            return Err(STALE);
-        }
-        let (last, total) = validate_range(headers, offset, end, snapshot.size)?;
-        let count = (last - offset + 1) as usize;
-        if size(headers)?.is_some_and(|size| size != count as u64) {
-            return Err(BAD_RANGE);
-        }
-        let scan = scan(body, 0, count, ScanMode::Exact).await?;
-        (scan, total)
+    if matches!(encoding, Encoding::Text) && !pages::is_text(pages::mime(response.headers())) {
+        return Err(StatusCode::NOT_ACCEPTABLE);
+    }
+    let (snapshot, scanned) = inspect(response, offset, length).await?;
+    if decoded[..32] != snapshot.version(request) {
+        return Err(STALE);
+    }
+    if snapshot.size.is_some_and(|size| offset >= size) {
+        return Err(BAD_RANGE);
+    }
+    let end = snapshot.size.map_or(end, |size| end.min(size - 1));
+    if !snapshot.range_supported && end >= MAX_SCAN {
+        return Err(BAD_RANGE);
+    }
+    let (scan, total) = if let Some(scan) = scanned {
+        (scan, snapshot.size)
     } else {
-        if parts.status != StatusCode::OK || headers.contains_key(header::CONTENT_RANGE) {
-            return Err(BAD_RANGE);
-        }
-        let advertised = size(headers)?;
-        if let (Some(before), Some(after)) = (snapshot.size, advertised)
-            && before != after
+        let range = snapshot
+            .range_supported
+            .then(|| format!("bytes={offset}-{end}"));
+        let response = pages::upstream(
+            fetch(Fetch {
+                range,
+                if_match: Some(snapshot.etag.clone()),
+                pin: snapshot.pin.clone(),
+            })
+            .await?,
+        )?;
+        let (parts, body) = response.into_parts();
+        let headers = &parts.headers;
+        if pin(headers)? != snapshot.pin.as_deref()
+            || pages::mime(headers) != snapshot.mime
+            || strong_etag(headers) != Some(snapshot.etag.as_str())
         {
             return Err(STALE);
         }
-        let known = advertised.or(snapshot.size);
-        let count = (end - offset + 1) as usize;
-        let mode = if snapshot.digest.is_some() {
-            ScanMode::Digest
-        } else {
-            ScanMode::Window
-        };
-        let scan = scan(body, offset, count, mode).await.map_err(|status| {
-            if snapshot.digest.is_some() && status == StatusCode::PAYLOAD_TOO_LARGE {
-                STALE
-            } else {
-                status
+        if snapshot.range_supported {
+            if parts.status != StatusCode::PARTIAL_CONTENT {
+                return Err(STALE);
             }
-        })?;
-        if scan.digest != snapshot.digest
-            || known.is_some_and(|size| scan.seen > size || scan.eof && scan.seen != size)
-        {
-            return Err(STALE);
+            let (last, total) = validate_range(headers, offset, end, snapshot.size)?;
+            let count = (last - offset + 1) as usize;
+            if size(headers)?.is_some_and(|size| size != count as u64) {
+                return Err(BAD_RANGE);
+            }
+            let scan = scan(body, 0, count, ScanMode::Exact).await?;
+            (scan, total)
+        } else {
+            if parts.status != StatusCode::OK || headers.contains_key(header::CONTENT_RANGE) {
+                return Err(BAD_RANGE);
+            }
+            let advertised = size(headers)?;
+            if let (Some(before), Some(after)) = (snapshot.size, advertised)
+                && before != after
+            {
+                return Err(STALE);
+            }
+            let known = advertised.or(snapshot.size);
+            let count = (end - offset + 1) as usize;
+            let scan = scan(body, offset, count, ScanMode::Window).await?;
+            if known.is_some_and(|size| scan.seen > size || scan.eof && scan.seen != size) {
+                return Err(STALE);
+            }
+            let total = known.or_else(|| scan.eof.then_some(scan.seen));
+            (scan, total)
         }
-        let total = known.or_else(|| scan.eof.then_some(scan.seen));
-        (scan, total)
     };
     if scan.bytes.is_empty() {
         return Err(BAD_RANGE);
@@ -441,12 +491,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::mcp::pages::{Keys, execute};
+    use crate::mcp::pages::execute;
 
     fn request(params: &BTreeMap<String, String>) -> ReadRequest<'_> {
         ReadRequest {
-            mode: "ro",
-            subject_id: 1,
             tool: "ubs_artifact_read",
             action: "download_binary",
             params,
@@ -484,25 +532,21 @@ mod tests {
         serde_json::from_slice(&body).expect("JSON envelope")
     }
 
-    async fn handle(keys: &Keys, mime: &'static str, size: u64) -> String {
+    fn head(mime: &'static str, size: u64) -> Response {
+        // A strong ETag allows the caller to drop the metadata body unread.
+        let unread = stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<Bytes, std::io::Error>>> {
+                panic!("metadata must not poll a validated download body")
+            },
+        );
+        response(Body::from_stream(unread), mime, "\"a\"", size, None)
+    }
+
+    async fn handle(mime: &'static str, size: u64) -> String {
         let params = BTreeMap::new();
-        let output = execute(request(&params), keys, "download", async |_| {
-            // Issuing a handle with a strong ETag must not consume the body.
-            let unread = stream::poll_fn(
-                |_| -> std::task::Poll<Option<Result<Bytes, std::io::Error>>> {
-                    panic!("metadata must not poll a validated download body")
-                },
-            );
-            Ok(response(
-                Body::from_stream(unread),
-                mime,
-                "\"a\"",
-                size,
-                None,
-            ))
-        })
-        .await
-        .expect("metadata");
+        let output = execute(request(&params), "download", async |_| Ok(head(mime, size)))
+            .await
+            .expect("metadata");
         let json = data(output).await;
         assert_eq!(json["data"]["size"], size);
         assert_eq!(json["data"]["range_supported"], true);
@@ -510,24 +554,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn independently_resolved_ids_match_only_the_same_object_version() {
+        let id = handle("text/plain", 6).await;
+        assert_eq!(handle("text/plain", 6).await, id);
+        for (selection, etag) in [(Some("other-object"), "\"a\""), (None, "\"new\"")] {
+            let mut params = BTreeMap::from([("handle".into(), id.clone())]);
+            if let Some(file) = selection {
+                params.insert("file".into(), file.into());
+            }
+            let read = execute(request(&params), "download", async |fetch: Fetch| {
+                assert!(fetch.if_match.is_none(), "must not read a stale object");
+                Ok(response(Body::empty(), "text/plain", etag, 6, None))
+            })
+            .await;
+            assert_eq!(read.err(), Some(STALE));
+        }
+    }
+
+    #[tokio::test]
     async fn binary_requires_opt_in_and_original_bytes_stay_within_cap() {
-        let keys = Keys::new(&[[1; 32]]).expect("keys");
-        let id = handle(&keys, "application/octet-stream", MAX_BINARY as u64).await;
+        let id = handle("application/octet-stream", MAX_BINARY as u64).await;
         let mut params = BTreeMap::from([("handle".into(), id)]);
-        let missing = execute(request(&params), &keys, "download", async |_| {
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        let missing = execute(request(&params), "download", async |_| {
+            Ok(head("application/octet-stream", MAX_BINARY as u64))
         })
         .await;
         assert_eq!(missing.err(), Some(StatusCode::NOT_ACCEPTABLE));
         params.insert("encoding".into(), "base64".into());
         params.insert("length".into(), (MAX_BINARY + 1).to_string());
-        let oversized = execute(request(&params), &keys, "download", async |_| {
+        let oversized = execute(request(&params), "download", async |_| {
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         })
         .await;
         assert_eq!(oversized.err(), Some(BAD_RANGE));
         params.insert("length".into(), MAX_BINARY.to_string());
-        let chunk = execute(request(&params), &keys, "download", async |fetch: Fetch| {
+        let chunk = execute(request(&params), "download", async |fetch: Fetch| {
+            if fetch.range.is_none() {
+                assert!(fetch.if_match.is_none());
+                return Ok(head("application/octet-stream", MAX_BINARY as u64));
+            }
             assert_eq!(fetch.range.as_deref(), Some("bytes=0-49151"));
             assert_eq!(fetch.if_match.as_deref(), Some("\"a\""));
             assert_eq!(fetch.pin.as_deref(), Some("immutable"));
@@ -557,15 +622,17 @@ mod tests {
 
     #[tokio::test]
     async fn range_mismatch_and_stale_validator_do_not_release_bytes() {
-        let keys = Keys::new(&[[1; 32]]).expect("keys");
-        let id = handle(&keys, "text/plain", 6).await;
+        let id = handle("text/plain", 6).await;
         let params = BTreeMap::from([("handle".into(), id), ("length".into(), "4".into())]);
-        let unauthorized = execute(request(&params), &keys, "download", async |_| {
+        let unauthorized = execute(request(&params), "download", async |_| {
             Err(StatusCode::FORBIDDEN)
         })
         .await;
         assert_eq!(unauthorized.err(), Some(StatusCode::FORBIDDEN));
-        let stale = execute(request(&params), &keys, "download", async |_| {
+        let stale = execute(request(&params), "download", async |fetch: Fetch| {
+            if fetch.range.is_none() {
+                return Ok(head("text/plain", 6));
+            }
             Ok(response(
                 "defg",
                 "text/plain",
@@ -576,7 +643,10 @@ mod tests {
         })
         .await;
         assert_eq!(stale.err(), Some(STALE));
-        let wrong = execute(request(&params), &keys, "download", async |_| {
+        let wrong = execute(request(&params), "download", async |fetch: Fetch| {
+            if fetch.range.is_none() {
+                return Ok(head("text/plain", 6));
+            }
             Ok(response(
                 "defg",
                 "text/plain",
@@ -587,7 +657,10 @@ mod tests {
         })
         .await;
         assert_eq!(wrong.err(), Some(BAD_RANGE));
-        let short = execute(request(&params), &keys, "download", async |_| {
+        let short = execute(request(&params), "download", async |fetch: Fetch| {
+            if fetch.range.is_none() {
+                return Ok(head("text/plain", 6));
+            }
             Ok(response(
                 "de",
                 "text/plain",
@@ -602,10 +675,12 @@ mod tests {
 
     #[tokio::test]
     async fn text_chunks_end_at_utf8_boundaries() {
-        let keys = Keys::new(&[[1; 32]]).expect("keys");
-        let id = handle(&keys, "text/plain", 6).await;
+        let id = handle("text/plain", 6).await;
         let mut params = BTreeMap::from([("handle".into(), id), ("length".into(), "3".into())]);
-        let first = execute(request(&params), &keys, "download", async |_| {
+        let first = execute(request(&params), "download", async |fetch: Fetch| {
+            if fetch.range.is_none() {
+                return Ok(head("text/plain", 6));
+            }
             Ok(response(
                 &b"ab\xe2"[..],
                 "text/plain",
@@ -621,7 +696,10 @@ mod tests {
         assert_eq!(first["data"]["text"], "ab");
         assert_eq!(first["data"]["next_offset"], 2);
         params.insert("offset".into(), "3".into());
-        let invalid = execute(request(&params), &keys, "download", async |_| {
+        let invalid = execute(request(&params), "download", async |fetch: Fetch| {
+            if fetch.range.is_none() {
+                return Ok(head("text/plain", 6));
+            }
             Ok(response(
                 &b"\x98\x80c"[..],
                 "text/plain",
@@ -647,9 +725,8 @@ mod tests {
 
     #[tokio::test]
     async fn non_range_chunk_validates_full_digest_including_bytes_outside_window() {
-        let keys = Keys::new(&[[1; 32]]).expect("keys");
         let mut params = BTreeMap::new();
-        let initial = execute(request(&params), &keys, "download", async |_| {
+        let initial = execute(request(&params), "download", async |_| {
             Ok(streamed([b"skip", b"read", b"tail"]))
         })
         .await
@@ -663,7 +740,7 @@ mod tests {
         );
         params.insert("offset".into(), "4".into());
         params.insert("length".into(), "4".into());
-        let chunk = execute(request(&params), &keys, "download", async |fetch: Fetch| {
+        let chunk = execute(request(&params), "download", async |fetch: Fetch| {
             assert!(fetch.range.is_none());
             assert!(fetch.if_match.is_none());
             Ok(streamed([b"skip", b"read", b"tail"]))
@@ -676,7 +753,7 @@ mod tests {
             initial["data"]["etag"].as_str(),
         );
         assert_eq!(data(chunk).await["data"]["text"], "read");
-        let changed = execute(request(&params), &keys, "download", async |_| {
+        let changed = execute(request(&params), "download", async |_| {
             Ok(streamed([b"skip", b"read", b"fail"]))
         })
         .await;
@@ -685,9 +762,8 @@ mod tests {
 
     #[tokio::test]
     async fn no_range_downloads_bound_offset_even_if_size_is_valid() {
-        let keys = Keys::new(&[[1; 32]]).expect("keys");
         let mut params = BTreeMap::new();
-        let initial = execute(request(&params), &keys, "download", async |_| {
+        let initial = execute(request(&params), "download", async |_| {
             let mut file = response(Body::empty(), "text/plain", "\"a\"", MAX_SCAN + 2, None);
             file.headers_mut().remove(header::ACCEPT_RANGES);
             Ok(file)
@@ -700,8 +776,11 @@ mod tests {
             initial["data"]["id"].as_str().expect("handle").into(),
         );
         params.insert("offset".into(), (MAX_SCAN + 1).to_string());
-        let oversized = execute(request(&params), &keys, "download", async |_| {
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        let oversized = execute(request(&params), "download", async |fetch: Fetch| {
+            assert!(fetch.if_match.is_none());
+            let mut file = head("text/plain", MAX_SCAN + 2);
+            file.headers_mut().remove(header::ACCEPT_RANGES);
+            Ok(file)
         })
         .await;
         assert_eq!(oversized.err(), Some(BAD_RANGE));
@@ -709,9 +788,8 @@ mod tests {
 
     #[tokio::test]
     async fn non_range_with_validator_stops_after_reading_window() {
-        let keys = Keys::new(&[[1; 32]]).expect("keys");
         let mut params = BTreeMap::new();
-        let initial = execute(request(&params), &keys, "download", async |_| {
+        let initial = execute(request(&params), "download", async |_| {
             let mut file = response(Body::empty(), "text/plain", "\"a\"", 17, None);
             file.headers_mut().remove(header::ACCEPT_RANGES);
             Ok(file)
@@ -725,8 +803,13 @@ mod tests {
         );
         params.insert("offset".into(), "4".into());
         params.insert("length".into(), "4".into());
-        let chunk = execute(request(&params), &keys, "download", async |fetch: Fetch| {
+        let chunk = execute(request(&params), "download", async |fetch: Fetch| {
             assert!(fetch.range.is_none());
+            if fetch.if_match.is_none() {
+                let mut file = head("text/plain", 17);
+                file.headers_mut().remove(header::ACCEPT_RANGES);
+                return Ok(file);
+            }
             assert_eq!(fetch.if_match.as_deref(), Some("\"a\""));
             let body = Body::from_stream(stream::iter([
                 Ok(Bytes::from_static(b"skip")),

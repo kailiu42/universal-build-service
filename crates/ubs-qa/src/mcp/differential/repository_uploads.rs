@@ -14,7 +14,7 @@ const WRITE: &str = "ubs_artifact_write";
 const PUT: &str = "repository_put";
 const DELETE: &str = "repository_delete";
 const EMPTY: &str = "\"0\"";
-const CHUNK_MAX: usize = 48 * 1024;
+const MAX_BINARY_BODY: usize = 48 * 1024;
 const LOCK: &str = include_str!("../../../e2e/fixtures/base/rpms.lock");
 
 fn repository(project: &str) -> String {
@@ -84,38 +84,13 @@ fn arguments(action: &str, project: &str, file: &str, version: &str) -> Value {
     })
 }
 
-async fn upload(
-    tools: &Tools<'_>,
-    project: &str,
-    file: &str,
-    rpm: &[u8],
-    digest: &str,
-) -> Result<()> {
+async fn upload(tools: &Tools<'_>, project: &str, file: &str, rpm: &[u8]) -> Result<()> {
+    ensure!(
+        rpm.len() <= MAX_BINARY_BODY,
+        "pinned fixture exceeds the MCP binary write budget"
+    );
     let mut args = arguments(PUT, project, file, EMPTY);
-    args["upload"] = json!({"size": rpm.len(), "sha256": digest});
-    let started = tools.call(WRITE, args.clone()).await?;
-    let stage = &started["structuredContent"]["data"];
-    let id = stage["upload_id"]
-        .as_str()
-        .context("missing upload handle")?;
-    let chunk_max = stage["chunk_max"]
-        .as_u64()
-        .and_then(|size| usize::try_from(size).ok())
-        .filter(|size| (1..=CHUNK_MAX).contains(size))
-        .context("invalid repository upload chunk limit")?;
-    for (index, chunk) in rpm.chunks(chunk_max).enumerate() {
-        let offset = index * chunk_max;
-        args["upload"] = json!({
-            "id": id, "offset": offset, "data": BASE64_STANDARD.encode(chunk),
-            "chunk_sha256": lowercase_hex(&Sha256::digest(chunk)),
-        });
-        let accepted = tools.call(WRITE, args.clone()).await?;
-        ensure!(
-            accepted["structuredContent"]["data"]["received"] == offset + chunk.len(),
-            "MCP did not acknowledge the uploaded RPM chunk"
-        );
-    }
-    args["upload"] = json!({"id": id, "complete": true});
+    args["body_base64"] = json!(BASE64_STANDARD.encode(rpm));
     tools.call(WRITE, args).await?;
     Ok(())
 }
@@ -242,7 +217,7 @@ pub(super) async fn run(
         absent(api, &left, &left_path).await?;
         absent(api, &right, &right_path).await?;
         validator(tools, mcp, EMPTY).await?;
-        upload(tools, mcp, file, &rpm, digest).await?;
+        upload(tools, mcp, file, &rpm).await?;
         direct_write(api, Method::PUT, &right_path, Some(rpm)).await?;
         present(api, &left, &left_path, file, size, digest).await?;
         present(api, &right, &right_path, file, size, digest).await?;

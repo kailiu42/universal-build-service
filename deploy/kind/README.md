@@ -64,7 +64,7 @@ trusting `deploy/kind/.state/ca.crt` in a dedicated development profile.
 With curl, pass its path via `--cacert`; do not disable TLS verification.
 If a host resolver cannot resolve `.localhost` subdomains, run
 `UBS_DEV_DOMAIN=ubs.test deploy/kind/ubs-kind.sh up` for a new environment
-and map `id`, `api`, `build`, `worker`, `storage`, `download`, and `mcp` under
+and map `id`, `api`, `build`, `worker`, `storage`, and `download` under
 `ubs.test` to `127.0.0.1` in the hosts file. The chosen domain is kept in
 the local state; changing it requires `down --purge`.
 
@@ -140,71 +140,36 @@ different domain.
 
 ## Try MCP and rehearse rollback
 
-`quickstart` enables MCP on its own HTTPS host in `both` mode. For a manual
-deployment, build and load the `mcp` image from the same checkout as the API
-image, run `up` (including on an existing cluster), and add
-`-f deploy/kind/values-mcp.yaml --set-string mcp.image.tag=dev-1` to your
-usual `deploy` arguments. The base `values-dev.yaml` leaves MCP disabled.
-The overlay enables the development environment but not deep diagnostics.
+`quickstart` enables MCP in `both` mode on the existing API hostname. For a
+manual deployment, build and load the MCP and API images from the same checkout,
+run `up`, and add `-f deploy/kind/values-mcp.yaml --set-string mcp.image.tag=dev-1`
+to the `deploy` arguments. The base overlay leaves MCP disabled.
 
-For `ubs.localhost`, configure your MCP client to trust `.state/ca.crt`
-and use one of these Streamable HTTP endpoints. If you changed the
-development domain, replace it in both the endpoint and issuer.
+Trust `.state/ca.crt` and use `https://api.ubs.localhost:8443/mcp` or its
+`/readonly` suffix. Both use that same resource audience and discovery at
+`/.well-known/oauth-protected-resource/mcp`. The issuer is
+`https://id.ubs.localhost:8443/realms/ubs`. Sign in to the Web UI first, then
+use OAuth client `ubs-mcp-agent` (Authorization Code, PKCE S256, `scope=openid`,
+callback `http://127.0.0.1:8765/callback`). Machine clients use `ubs-mcp-ci`
+and the `UBS_MCP_CI_SECRET` shown by `creds` in a private terminal. Web UI
+and `ubsc` access tokens cannot be used on either MCP endpoint.
 
-| Mode | Endpoint | Browser OAuth client | Client credentials |
-| --- | --- | --- | --- |
-| Read/write endpoint | `https://mcp.ubs.localhost:8443/` | `ubs-mcp-agent` | `ubs-mcp-ci` |
-| Read-only endpoint | `https://mcp.ubs.localhost:8443/readonly` | `ubs-mcp-agent-readonly` | `ubs-mcp-ci-readonly` |
-
-The issuer is `https://id.ubs.localhost:8443/realms/ubs`. For interactive
-login use Authorization Code with PKCE S256, `scope=openid`, and callback
-`http://127.0.0.1:8765/callback`. Sign in to the Web UI first so that UBS
-knows your user, then sign in as the same user with the MCP client. The
-protected-resource metadata is at `/.well-known/oauth-protected-resource`
-for read/write and `/.well-known/oauth-protected-resource/readonly` for
-read-only. The read/write token audience is the HTTPS origin **without**
-the trailing slash; the read-only audience includes `/readonly`. Do not
-reuse Web UI, `ubsc`, or opposite-endpoint access tokens.
-
-`creds` lists the generated client-credentials secrets as
-`UBS_MCP_CI_SECRET` and `UBS_MCP_CI_READONLY_SECRET`. They let you obtain
-tokens with the corresponding audience; granting the service accounts
-access to UBS resources is separate. To try a tool interactively, call
-`ubs_instance_read` with `{"action":"about"}`.
-
-Only MCP pods can reach the API's private TCP/8443 listener. `up`
-provisions a separate workload CA and server/client certificates under
-`.state/mcp-tls/`; never use the Gateway CA for this connection. It also
-provisions the shared API cursor-key Secret `ubs-mcp-cursor-keys` from
-`.state/mcp-cursor.keys`. All API replicas mount the same key. Keep these
-files private; `down --purge` removes them, but `up`, a Helm upgrade, and
-a Helm rollback preserve the cursor key.
+Call `ubs_instance_read` with `{"action":"about"}` to try a tool. The API's
+private TCP/8443 listener only admits MCP Pods with the workload certificates
+that `up` provisions under `.state/mcp-tls/`. Do not use the Gateway CA for
+this connection.
 
 ```sh
 deploy/kind/ubs-kind.sh check
 deploy/kind/ubs-kind.sh mcp-rollout-check
-deploy/kind/ubs-kind.sh mcp-ingress-check
 ```
 
-When MCP is deployed, `check` verifies discovery, audience isolation,
-authenticated calls across replicas, the private network and mTLS boundary,
-and early SSE delivery through a disposable Gateway route.
-`mcp-rollout-check` starts from `both`, changes to `readonly` (read/write
-paths return 404), disables MCP (all routes and the API listener go away),
-then restores the original Helm revision. It verifies `ubsc` access to
-`/source` and Web UI login at each step, and attempts to restore the
-original revision if interrupted or a check fails. Run it only against a
-development release you can interrupt; do not deploy concurrently.
-
-`mcp-ingress-check` starts from Gateway mode with both endpoints enabled.
-Rerun `up` first on older clusters to configure the Traefik DaemonSet rollout.
-The check temporarily switches Traefik to Ingress-only, provides a temporary
-Keycloak Ingress on the same issuer URL, and checks the four Exact MCP paths
-and edge-generated 404s for unmatched paths. It restores both Helm releases
-even on failure and verifies Gateway access again. Use a disposable cluster:
-traffic is briefly interrupted, and you must not deploy concurrently.
-With both providers enabled, a wildcard Gateway listener can return 421
-for otherwise unmatched Ingress paths ([Traefik #14386](https://github.com/traefik/traefik/issues/14386)).
+`check` verifies shared discovery, acceptance of the same audience, rejection
+of the public API audience, calls across replicas, workload mTLS and early
+SSE delivery. `mcp-rollout-check` withdraws write access, then disables MCP
+and its private listener, and restores the original Helm revision. It checks
+that Web UI login and the existing API still work. Use a development release
+you can interrupt and do not deploy concurrently.
 
 ## Signer access to the Kubernetes API
 

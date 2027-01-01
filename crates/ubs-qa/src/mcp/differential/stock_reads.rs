@@ -30,7 +30,7 @@ fn xml_body(body: &Representation) -> Result<Document<'_>> {
 struct PrincipalEvidence<'a> {
     fixture: &'a str,
     login: &'a str,
-    // The private shell handoff uses text so JSON tools cannot round a bigint.
+    // The private shell fixture uses text so JSON tools cannot round a bigint.
     subject_id: &'a str,
 }
 

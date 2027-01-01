@@ -34,7 +34,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         ..LoadOptions::default()
     })
     .context("load API configuration")?;
-    ubs_api::Api::check_mcp_environment(&config).context("configure MCP environment")?;
     let component_targets = optional_env(COMPONENT_TARGETS)?;
     let diagnostics_metrics_url = optional_env(DIAGNOSTICS_METRICS_URL)?;
     let _logging = ubs_telemetry::init_logging(&LogOptions {

@@ -18,7 +18,7 @@ const FILE: &str = "source.txt";
 const SEED: &str = "Immutable source write baseline\n";
 const EDIT: &str = "Checked source file upload\n";
 const DISCARD: &str = "Unpublished source to discard\n";
-const STAGED: &str = "Publish the staged source\n";
+const UNPUBLISHED: &str = "Publish the OBS upload revision\n";
 const TEXT: &str = "application/octet-stream";
 
 fn source(project: &str, package: &str) -> String {
@@ -196,7 +196,7 @@ struct Twins<'a, 'b> {
 
 impl Twins<'_, '_> {
     fn args(&self, action: &str, base: &str) -> Value {
-        json!({"action": action, "project": self.projects[0], "package": PACKAGE, "if_match": base})
+        json!({"action": action, "project": self.projects[0], "package": PACKAGE, "if_match": format!("\"{base}\"")})
     }
 
     async fn state(&self, rev: &str, contents: Option<&str>) -> Result<()> {
@@ -223,7 +223,7 @@ impl Twins<'_, '_> {
         self.state("2", Some(EDIT)).await
     }
 
-    async fn stage(&self, contents: &str) -> Result<()> {
+    async fn seed_upload_revision(&self, contents: &str) -> Result<()> {
         for path in &self.paths {
             let upload = format!("{path}/{FILE}?rev=upload");
             let receipt =
@@ -260,7 +260,7 @@ impl Twins<'_, '_> {
     }
 
     async fn discard_upload(&self) -> Result<()> {
-        self.stage(DISCARD).await?;
+        self.seed_upload_revision(DISCARD).await?;
         let (reply, direct) = self
             .post("delete_upload_revision", "2", "deleteuploadrev", None)
             .await?;
@@ -285,12 +285,12 @@ impl Twins<'_, '_> {
     }
 
     async fn commit_upload(&self) -> Result<()> {
-        self.stage(STAGED).await?;
+        self.seed_upload_revision(UNPUBLISHED).await?;
         let (reply, direct) = self.post("commit", "2", "commit", None).await?;
         for receipt in [write_xml(&reply)?, &direct] {
-            revision_receipt(receipt, "3", &tree_digest(Some(STAGED)))?;
+            revision_receipt(receipt, "3", &tree_digest(Some(UNPUBLISHED)))?;
         }
-        self.state("3", Some(STAGED)).await?;
+        self.state("3", Some(UNPUBLISHED)).await?;
         for path in &self.paths {
             tree(self.api, path, "2", "2", Some(EDIT)).await?;
         }
@@ -323,7 +323,7 @@ impl Twins<'_, '_> {
                 "unexpected file-list upload requests"
             );
         }
-        self.state("3", Some(STAGED)).await?;
+        self.state("3", Some(UNPUBLISHED)).await?;
         for path in &self.paths {
             let receipt = xml_request(
                 self.api,
@@ -334,7 +334,7 @@ impl Twins<'_, '_> {
             .await?;
             revision_receipt(&receipt, "repository", &tree_digest(None))?;
         }
-        self.state("3", Some(STAGED)).await?;
+        self.state("3", Some(UNPUBLISHED)).await?;
         let (reply, direct) = self
             .post("commit_file_list", "3", "commitfilelist", Some(&manifest))
             .await?;
@@ -343,7 +343,7 @@ impl Twins<'_, '_> {
         }
         self.state("4", Some(contents)).await?;
         for path in &self.paths {
-            tree(self.api, path, "3", "3", Some(STAGED)).await?;
+            tree(self.api, path, "3", "3", Some(UNPUBLISHED)).await?;
         }
         Ok(())
     }

@@ -20,7 +20,7 @@ The chart uses externally managed Gateway listeners; it does not create a Gatewa
 {{- end }}
 {{- if .Values.mcp.enabled }}
 
-MCP public origin: {{ include "ubs.mcp.publicOrigin" . }} ({{ .Values.mcp.endpoints }}).
+MCP OAuth resource: {{ include "ubs.mcp.resource" . }} ({{ .Values.mcp.endpoints }}).
 {{- if eq .Values.routing.mode "none" }}
 No public route was created. Configure any external route with exact MCP
 paths on this dedicated TLS hostname.

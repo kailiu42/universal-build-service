@@ -766,7 +766,7 @@ the Web UI Service; the more specific `/ui-api/` still goes to the API.
 Add other entries to `routing.routes` and enable each owning component to
 render its routes.
 A route's `host` names one of `api`, `build`, `worker`, `storage`, `download`,
-`srcstore`, `repostore`, or `mcp`. Hostnames default to `<host>.<global.domain>` and can be
+`srcstore`, or `repostore`. Hostnames default to `<host>.<global.domain>` and can be
 changed in `routing.hosts`. Under `routing.layout: single`, the `build`
 host uses the API hostname. List the XML API path prefixes explicitly;
 the default `uiApi` route already handles `/ui-api/` separately:
@@ -823,50 +823,34 @@ controller before deploying workers.
 ## MCP
 
 MCP is disabled by default. To enable it, set `api.enabled=true`, configure the
-API's HTTPS OIDC issuer and set `mcp.enabled=true`. Supply a TLS hostname in
-`routing.hosts.mcp` (or use `mcp.<global.domain>`) and set `routing.publicPort`
-when the gateway is not on port 443. Use the resulting HTTPS origin without a
-trailing slash as the read-write token audience, and add `/readonly` for the
-read-only audience. Use separate OIDC clients and issue tokens with exactly
-one of these audiences. Do not add either audience to the public API.
+API's HTTPS OIDC issuer, and set `mcp.enabled=true`. The MCP route uses the
+existing API host by default. Select a different existing HTTP host with
+`routing.routes.mcp.host`; set `routing.publicPort` for non-default HTTPS
+ports. The OAuth resource is that HTTPS origin plus `mcp.path` (default
+`/mcp`; `/` means the bare origin). Configure one access-token audience
+matching this resource for both endpoints. Do not add it to the public API's
+audiences.
 
-Reference three existing Secrets in the release namespace:
+Reference two existing Secrets in the release namespace:
 
 | Value | Default Secret keys | Consumer |
 | --- | --- | --- |
 | `mcp.apiTls.existingSecret` | `ca.crt`, `tls.crt`, `tls.key` | MCP: server trust bundle and workload client certificate/key |
 | `mcp.listenerTls.existingSecret` | `tls.crt`, `tls.key`, `client-ca.crt` | API: server certificate/key and workload-client trust bundle |
-| `mcp.cursorKeys.existingSecret` | `cursor_keys` | API: shared cursor key ring, mounted at `/etc/ubs/secrets/mcp-cursor/keys` |
 
 Use a dedicated mTLS CA, not the public Gateway CA. The server certificate
 must cover `<release>-api-mcp.<namespace>.svc` and have the `serverAuth`
-extended key usage; the workload certificate must have `clientAuth`. The
-cursor key ring is one to four lines, each a base64 encoding of a 32-byte key.
-The first key signs new cursors and handles; retain previous keys for
-verification during rotation. Provision one Secret shared by all API replicas
-through your normal Secret delivery process (for example, a SealedSecret in
-production). The chart does not generate keys. When MCP is enabled, the API
-loads the shared file through `mcp.cursor_keys_file`; disabling MCP removes
-both the setting and the mount.
+extended key usage; the workload certificate must have `clientAuth`.
 
-In `gateway` and `ingress` mode the chart publishes only exact MCP paths on
-the dedicated TLS host. That host cannot overlap any other rendered route,
-including in `single` layout. `routing.mode=none` publishes no route, but
-still uses the same public origin for MCP and the API. If you manage the
-route yourself, use the same exact paths; do not expose a catch-all prefix.
-The internal API mTLS Service on TCP 8443 and the MCP admin listener on TCP
-9464 are never public route backends.
-
-Reserve the MCP hostname on its entry point across **all** routing
-providers, not just the resources rendered by this chart. On Traefik 3.8
-and later, a Gateway listener on the same entry point (including a wildcard
-listener) can take over requests that match no Ingress path and return 421
-instead of 404 ([Traefik #14386](https://github.com/traefik/traefik/issues/14386)).
-Use Ingress-only on that entry point or put the overlapping Gateway listener
-on a separate entry point. Do not add a catch-all route to MCP.
+Gateway and Ingress publish only exact paths on the selected host. For the
+default path, read-only mode publishes `/mcp/readonly` and shared discovery at
+`/.well-known/oauth-protected-resource/mcp`. Set `mcp.endpoints=both` to add
+`/mcp`; API authorization still decides whether a caller may write. In
+`routing.mode=none`, publish these exact paths yourself without rewriting
+requests. Never publish the internal API mTLS listener or the MCP admin port.
 
 Preserve the `Authorization` and MCP headers, and disable caching, retries,
-and SSE buffering on this host. The Gateway request timeout defaults to 60s;
+and SSE buffering on these paths. The Gateway request timeout defaults to 60s;
 keep the edge deadline above the service's 30s maximum request budget. The
 Traefik Ingress preset needs no extra annotations for MCP. For generic
 Ingress, apply the controller's equivalent settings on
@@ -892,35 +876,7 @@ even when `networkPolicy.egress.enabled=false`. Override
 If `networkPolicy.enabled=false`, install equivalent external policies,
 especially the MCP-only allowlist for API port 8443.
 
-For development diagnostics, opt in with `mcp.devDebug.enabled=true`, set
-`global.environment` to `dev` or `test`, and list the dedicated Job namespaces in
-`mcp.devDebug.namespaces`. List eligible OBS logins in `mcp.devDebug.grants`:
-each caller also needs the native Admin role. Set
-`mcp.devDebug.database.username` if the dedicated PostgreSQL role is not named
-`ubs_dev_diagnostics`. Grant that role read access only to the diagnostic
-views, not the application tables, and supply its own password in
-`mcp.devDebug.database.existingSecret` (key `password` by default). Do not
-reuse the main API database role or credentials. After rotating the
-diagnostics password, restart the API Pods so their pools load the new
-password.
-The chart grants the API ServiceAccount read-only access to Pods, Pod logs,
-and Events in those namespaces, not in the release namespace or `kube-system`.
-Diagnostics include only source-service Jobs labeled for this release and,
-when `podWorker.enabled=true`, build Jobs labeled for that worker's owner.
-With `networkPolicy.egress.enabled=true`, add the Kubernetes API endpoint
-and TCP port to `networkPolicy.allow.api.egress`. Use a specific peer such as
-an endpoint `/32` or `/128`, using the address and port your CNI sees after
-Service DNAT if it enforces policy there. Keep the API's existing PostgreSQL
-egress; the diagnostics role uses the same database endpoint. The MCP
-workload does not need Kubernetes API egress, credentials, or RBAC.
-
-Start with `mcp.endpoints=readonly` (the default), which serves `/readonly` and
-`/.well-known/oauth-protected-resource/readonly`. Set `mcp.endpoints=both`
-to add `/` and `/.well-known/oauth-protected-resource`. To withdraw write
-access, upgrade to `readonly`, wait for the rollout and edge reconciliation,
-and confirm both read-write paths return 404 while read-only still works.
-
-For both MCP endpoints, `/` and `/readonly`, an unavailable API endpoint,
+For both MCP endpoints, an unavailable API endpoint,
 connection refusal or timeout, TLS failure, or unavailable required
 authentication dependency returns HTTP 503. If a connected API request is
 not answered within the request budget, it returns HTTP 504.

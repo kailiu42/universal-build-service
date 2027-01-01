@@ -1,5 +1,4 @@
 mod adapters;
-pub(crate) mod dev;
 mod diag;
 mod downloads;
 mod egress;
@@ -10,7 +9,12 @@ mod transport;
 mod writes;
 pub(crate) use writes::conditional;
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::Context;
 use axum::{
@@ -21,18 +25,18 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
+use governor::clock::Clock as _;
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::PgPool;
+use sha2::{Digest as _, Sha256};
 use tower::ServiceExt as _;
 use ubs_config::{components::McpConfig, sections::ApiOidcConfig};
-use ubs_db::auth::users::{OidcIdentity, PgUsers, UserRepository};
-use ubs_oidc::{TokenSource, VerifiedToken, Verifier, VerifierConfig};
+use ubs_oidc::{TokenSource, Verifier, VerifierConfig};
 use uuid::Uuid;
 
 use crate::{
     app::{AppState, REQUEST_ID},
-    auth::{AuthPolicy, Credential, Principal, PrincipalKind},
+    auth::{AuthPolicy, Principal},
     authz::{Authz, Subject},
     middleware::audit::ClientIp,
     routes::instance::about_data,
@@ -58,17 +62,47 @@ pub(crate) struct Mcp {
 
 struct StateInner {
     verifier: Verifier,
-    rw_audience: String,
-    ro_audience: String,
-    client_logins: BTreeMap<String, String>,
-    pool: PgPool,
-    authz: Authz,
+    audience: String,
     catalog: ops::Catalog,
     writes: writes::Catalog,
     write_limits: governor::DefaultKeyedRateLimiter<i64>,
-    chunk_limits: governor::DefaultKeyedRateLimiter<i64>,
-    keys: pages::Keys,
-    dev: Option<dev::DevDiagnostics>,
+    read_limits: governor::DefaultKeyedRateLimiter<(Mode, i64)>,
+    diagnostic_limits: governor::DefaultKeyedRateLimiter<(Mode, i64)>,
+    in_flight: Mutex<HashMap<(Mode, i64), u8>>,
+}
+
+impl StateInner {
+    fn enter(self: &Arc<Self>, mode: Mode, subject: i64) -> Result<SubjectPermit, Response> {
+        let key = (mode, subject);
+        let mut in_flight = self.in_flight.lock().expect("MCP quota lock");
+        let count = in_flight.entry(key).or_default();
+        if *count == 4 {
+            return Err(rate_limited(1));
+        }
+        *count += 1;
+        Ok(SubjectPermit {
+            state: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+struct SubjectPermit {
+    state: Arc<StateInner>,
+    key: (Mode, i64),
+}
+
+impl Drop for SubjectPermit {
+    fn drop(&mut self) {
+        let mut in_flight = self.state.in_flight.lock().expect("MCP quota lock");
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = in_flight.entry(self.key) {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -79,18 +113,11 @@ struct Dispatch {
 }
 
 impl Mcp {
-    pub(crate) fn new(
-        config: &McpConfig,
-        oidc: &ApiOidcConfig,
-        pool: PgPool,
-        authz: Authz,
-        dev: Option<dev::DevDiagnostics>,
-    ) -> anyhow::Result<Self> {
-        let rw_audience = config.rw_audience().to_owned();
-        let ro_audience = config.ro_audience().to_owned();
+    pub(crate) fn new(config: &McpConfig, oidc: &ApiOidcConfig) -> anyhow::Result<Self> {
+        let audience = config.resource().to_owned();
         let verifier = Verifier::new(VerifierConfig {
             issuer: oidc.issuer.clone(),
-            audiences: vec![rw_audience.clone(), ro_audience.clone()],
+            audiences: vec![audience.clone()],
             clock_skew: Duration::ZERO,
             jwks_cache_ttl: oidc.jwks_cache_ttl.as_std(),
             insecure_allow_http_issuer: oidc.insecure_allow_http_issuer,
@@ -98,26 +125,21 @@ impl Mcp {
             introspection: None,
         })
         .context("configure MCP OIDC verifier")?;
-        let keys = config
-            .cursor_keys()
-            .context("MCP requires mcp.cursor_keys_file")?;
         Ok(Self {
             listener: ListenerSettings::from(config),
             state: Arc::new(StateInner {
                 verifier,
-                rw_audience,
-                ro_audience,
-                client_logins: oidc.client_logins.clone(),
-                pool,
-                authz,
+                audience,
                 catalog: ops::Catalog::load()?,
                 writes: writes::Catalog::load()?,
                 write_limits: writes::rate_limits(),
-                chunk_limits: governor::RateLimiter::keyed(governor::Quota::per_minute(
-                    std::num::NonZeroU32::new(60).expect("nonzero quota"),
+                read_limits: governor::RateLimiter::keyed(governor::Quota::per_minute(
+                    NonZeroU32::new(120).expect("nonzero read quota"),
                 )),
-                keys: pages::Keys::new(keys.all()).context("configure MCP read keys")?,
-                dev,
+                diagnostic_limits: governor::RateLimiter::keyed(governor::Quota::per_minute(
+                    NonZeroU32::new(10).expect("nonzero diagnostic quota"),
+                )),
+                in_flight: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -139,10 +161,8 @@ impl Mcp {
 
     pub(crate) fn retain_recent(&self) {
         self.state.write_limits.retain_recent();
-        self.state.chunk_limits.retain_recent();
-        if let Some(dev) = &self.state.dev {
-            dev.retain_recent();
-        }
+        self.state.read_limits.retain_recent();
+        self.state.diagnostic_limits.retain_recent();
     }
 }
 
@@ -150,15 +170,6 @@ impl Mcp {
 enum Mode {
     Rw,
     Ro,
-}
-
-impl Mode {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Rw => "rw",
-            Self::Ro => "ro",
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -172,7 +183,6 @@ enum Read<'a> {
 struct PrincipalBody {
     subject_id: i64,
     admin: bool,
-    dev_allowed: bool,
 }
 
 #[derive(Serialize)]
@@ -188,6 +198,12 @@ struct Identity {
     principal: Principal,
     subject: Subject,
     body: PrincipalBody,
+}
+
+impl Identity {
+    fn is_login(&self, login: Option<&str>) -> bool {
+        matches!(&self.principal, Principal::User { login: own, .. } if login == Some(own.as_str()))
+    }
 }
 
 fn read_route<'a>(catalog: &'a ops::Catalog, path: &str) -> Option<(Mode, Read<'a>)> {
@@ -215,6 +231,24 @@ fn write_route(catalog: &writes::Catalog, path: &str) -> Option<writes::WriteOp>
     catalog.get(tool, action)
 }
 
+fn hidden_tool() -> Response {
+    (StatusCode::FORBIDDEN, [("x-ubs-mcp-tool-hidden", "1")]).into_response()
+}
+
+fn rate_limited(seconds: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [
+            (header::RETRY_AFTER, HeaderValue::from(seconds)),
+            (
+                axum::http::HeaderName::from_static("x-ubs-mcp-rate-limited"),
+                HeaderValue::from_static("1"),
+            ),
+        ],
+    )
+        .into_response()
+}
+
 async fn dispatch(state: Dispatch, request: Request) -> Response {
     let path = request.uri().path();
     if request.method() == Method::POST
@@ -230,43 +264,37 @@ async fn dispatch(state: Dispatch, request: Request) -> Response {
     let Some((mode, operation)) = operation else {
         return crate::ui::no_store(StatusCode::NOT_FOUND.into_response());
     };
-    if matches!(operation, Read::Business(op) if op.adapter == Some(Adapter::DevDiagnostic))
-        && state.auth.dev.is_none()
-    {
-        return crate::ui::no_store(StatusCode::NOT_FOUND.into_response());
-    }
     let start = std::time::Instant::now();
     let (trace_id, result) = match trace_id(request.headers()) {
         Ok(id) => (id.unwrap_or_else(Uuid::new_v4), Ok(request)),
         Err(()) => (Uuid::new_v4(), Err(StatusCode::BAD_REQUEST)),
     };
     let mut subject_id = None;
+    let mut object_digest = None;
     let result = async {
         let request = result?;
-        let diagnostic = matches!(
-            operation,
-            Read::Business(op) if matches!(op.adapter, Some(Adapter::Diagnostic(_) | Adapter::DevDiagnostic))
-        );
-        let diagnostic_uri = diagnostic.then(|| request.uri().clone());
-        let params = match operation {
-            Read::Business(_) if diagnostic => None,
-            Read::Business(op) => Some(op.params(request.uri().query())?),
-            _ if request.uri().query().is_none() => None,
-            _ => return Err(StatusCode::BAD_REQUEST),
-        };
-        let identity = read(&state.auth, mode, request).await?;
+        let (parts, body) = request.into_parts();
+        let identity = read(&state, &parts, body).await?;
         subject_id = Some(identity.body.subject_id);
+        let diagnostic = matches!(operation, Read::Business(op) if matches!(op.adapter, Some(Adapter::Diagnostic(_))));
+        if diagnostic && !identity.body.admin {
+            return Ok(hidden_tool());
+        }
+        let _permit = match state.auth.enter(mode, identity.body.subject_id) {
+            Ok(permit) => permit,
+            Err(response) => return Ok(response),
+        };
+        let quota = if diagnostic { &state.auth.diagnostic_limits } else { &state.auth.read_limits };
+        if let Err(limit) = quota.check_key(&(mode, identity.body.subject_id)) {
+            let seconds = limit.wait_time_from(quota.clock().now());
+            let seconds = seconds.as_secs() + u64::from(seconds.subsec_nanos() != 0);
+            return Ok(rate_limited(seconds.max(1)));
+        }
         if let Read::Business(op) = operation {
-            let params = if let Some(uri) = diagnostic_uri {
-                if !identity.body.admin
-                    || op.adapter == Some(Adapter::DevDiagnostic) && !identity.body.dev_allowed
-                {
-                    return Err(StatusCode::FORBIDDEN);
-                }
-                op.params(uri.query())?
-            } else {
-                params.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?
-            };
+            let params = op.params(parts.uri.query())?;
+            if tracing::enabled!(tracing::Level::INFO) {
+                object_digest = read_object_digest(&params);
+            }
             if let Err(error) = state.app.limits.check(Some(&identity.principal), None) {
                 let response = error.into_response();
                 let mut limited = response.status().into_response();
@@ -278,27 +306,16 @@ async fn dispatch(state: Dispatch, request: Request) -> Response {
                 return Ok(limited);
             }
             let read = pages::ReadRequest {
-                mode: mode.name(),
-                subject_id: identity.body.subject_id,
                 tool: op.tool,
                 action: op.action,
                 params: &params,
                 trace: trace_id,
             };
-            if op.adapter == Some(Adapter::DevDiagnostic) {
-                let dev = state.auth.dev.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-                dev.check_quota(mode, identity.body.subject_id)?;
-                return pages::execute_native(read, &state.auth.keys, |limit, boundary| {
-                    dev.fetch(op.action, &params, limit, boundary)
-                })
-                .await;
-            }
             if let Some(Adapter::Diagnostic(adapter)) = op.adapter {
                 let params = &params;
                 let app = &state.app;
                 return pages::execute_native(
                     read,
-                    &state.auth.keys,
                     |limit, boundary| async move {
                         diag::fetch(
                             app,
@@ -310,15 +327,17 @@ async fn dispatch(state: Dispatch, request: Request) -> Response {
                             &trace_id.to_string(),
                         )
                         .await
-                        .map(Into::into)
                     },
                 )
                 .await;
             }
-            return pages::execute(read, &state.auth.keys, op.profile, |fetch| {
+            return pages::execute(read, op.profile, |fetch| {
                 fetch_business(&state, op, &identity, &params, trace_id, fetch)
             })
             .await;
+        }
+        if parts.uri.query().is_some() {
+            return Err(StatusCode::BAD_REQUEST);
         }
         Ok(match operation {
             Read::Principal => Json(identity.body).into_response(),
@@ -336,26 +355,39 @@ async fn dispatch(state: Dispatch, request: Request) -> Response {
         Read::About => ("ubs_instance_read", "about"),
         Read::Business(op) => (op.tool, op.action),
     };
-    if matches!(operation, Read::Business(op) if op.adapter == Some(Adapter::DevDiagnostic)) {
-        tracing::info!(
-            %trace_id, ?mode, tool, action, subject_id,
-            status = response.status().as_u16(),
-            bytes = response.body().size_hint().exact(),
-            "MCP dev diagnostic read"
-        );
-    } else {
-        tracing::info!(
-            %trace_id, ?mode, tool, action, subject_id,
-            status = response.status().as_u16(),
-            bytes = response.body().size_hint().exact(),
-            elapsed_ms = start.elapsed().as_millis(),
-            "MCP internal read"
-        );
-    }
+    tracing::info!(
+        %trace_id, ?mode, tool, action, subject_id,
+        object = object_digest.as_deref(),
+        status = response.status().as_u16(),
+        bytes = response.body().size_hint().exact(),
+        elapsed_ms = start.elapsed().as_millis(),
+        "MCP internal read"
+    );
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+fn read_object_digest(params: &Params) -> Option<String> {
+    let mut hasher = None;
+    for key in [
+        "project",
+        "package",
+        "repository",
+        "arch",
+        "file",
+        "login",
+        "job_id",
+    ] {
+        if let Some(value) = params.get(key) {
+            let hash = hasher.get_or_insert_with(Sha256::new);
+            hash.update(key);
+            hash.update((value.len() as u64).to_be_bytes());
+            hash.update(value);
+        }
+    }
+    hasher.map(|hash| BASE64_URL_SAFE_NO_PAD.encode(hash.finalize()))
 }
 
 async fn fetch_business(
@@ -366,13 +398,14 @@ async fn fetch_business(
     trace_id: Uuid,
     fetch: pages::Fetch,
 ) -> Result<Response, StatusCode> {
+    if op.tool == "ubs_token_read" && !identity.is_login(params.get("login").map(String::as_str)) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if let Some(adapter) = op.adapter {
         return match adapter {
             Adapter::About => Ok(about()),
             Adapter::CurrentPrincipal => Ok(Json(&identity.body).into_response()),
-            Adapter::Diagnostic(_) | Adapter::DevDiagnostic => {
-                Err(StatusCode::INTERNAL_SERVER_ERROR)
-            }
+            Adapter::Diagnostic(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
             Adapter::Source(adapter) => {
                 source::execute(&state.app, adapter, &identity.subject, params, fetch).await
             }
@@ -428,8 +461,11 @@ fn about() -> Response {
     .into_response()
 }
 
-async fn read(state: &StateInner, mode: Mode, request: Request) -> Result<Identity, StatusCode> {
-    let (parts, body) = request.into_parts();
+async fn read(
+    state: &Dispatch,
+    parts: &axum::http::request::Parts,
+    body: Body,
+) -> Result<Identity, StatusCode> {
     if parts.uri.scheme().is_some()
         || parts.uri.authority().is_some()
         || !valid_headers(&parts.headers)
@@ -440,99 +476,61 @@ async fn read(state: &StateInner, mode: Mode, request: Request) -> Result<Identi
     to_bytes(body, 0)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    authenticate(state, mode, &parts.headers).await
+    authenticate(state, &parts.headers).await
 }
 
-async fn authenticate(
-    state: &StateInner,
-    mode: Mode,
-    headers: &HeaderMap,
-) -> Result<Identity, StatusCode> {
+async fn authenticate(state: &Dispatch, headers: &HeaderMap) -> Result<Identity, StatusCode> {
     let compact = bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let token = state.verifier.verify(compact).await.map_err(|error| {
+    let token = state.auth.verifier.verify(compact).await.map_err(|error| {
         if error.is_unavailable() {
             StatusCode::SERVICE_UNAVAILABLE
         } else {
             StatusCode::UNAUTHORIZED
         }
     })?;
-    let expected = match mode {
-        Mode::Rw => &state.rw_audience,
-        Mode::Ro => &state.ro_audience,
-    };
     if token.source != TokenSource::Jwt
-        || !matches!(token.audiences.as_slice(), [audience] if audience == expected)
+        || !matches!(token.audiences.as_slice(), [audience] if audience == &state.auth.audience)
         || !access_type(compact, &token.claims)
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    state.principal(token).await
+    let mut principal = state
+        .app
+        .bearer
+        .identity
+        .resolve_existing(token)
+        .await
+        .map_err(identity_status)?;
+    let subject = state
+        .app
+        .authz
+        .subject_uncached(&principal)
+        .await
+        .map_err(identity_status)?;
+    let Principal::User {
+        user_id,
+        global_roles,
+        ..
+    } = &mut principal
+    else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    global_roles.extend_from_slice(subject.global_roles());
+    let body = PrincipalBody {
+        subject_id: *user_id,
+        admin: subject.is_admin(),
+    };
+    Ok(Identity {
+        principal,
+        body,
+        subject,
+    })
 }
 
-impl StateInner {
-    async fn principal(&self, token: VerifiedToken) -> Result<Identity, StatusCode> {
-        let user = {
-            let mut conn = self
-                .pool
-                .acquire()
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            PgUsers
-                .get_by_identity(
-                    &mut conn,
-                    OidcIdentity {
-                        issuer: &token.issuer,
-                        subject: &token.subject,
-                    },
-                )
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                .filter(|user| user.suspended_at.is_none())
-                .ok_or(StatusCode::FORBIDDEN)?
-        };
-        let kind = match token
-            .client_id
-            .as_ref()
-            .and_then(|client| self.client_logins.get(client))
-        {
-            Some(login) if login == user.login.as_str() => PrincipalKind::Machine,
-            Some(_) => return Err(StatusCode::FORBIDDEN),
-            None if self
-                .client_logins
-                .values()
-                .any(|login| login == user.login.as_str()) =>
-            {
-                return Err(StatusCode::FORBIDDEN);
-            }
-            None => PrincipalKind::Human,
-        };
-        let mut principal = Principal::User {
-            user_id: user.id,
-            login: user.login,
-            global_roles: Vec::new(),
-            kind,
-            credential: Credential::Bearer(token),
-        };
-        let subject = self
-            .authz
-            .subject_uncached(&principal)
-            .await
-            .map_err(|error| match error.status() {
-                StatusCode::FORBIDDEN => StatusCode::FORBIDDEN,
-                _ => StatusCode::SERVICE_UNAVAILABLE,
-            })?;
-        if let Principal::User { global_roles, .. } = &mut principal {
-            global_roles.extend_from_slice(subject.global_roles());
-        }
-        Ok(Identity {
-            principal,
-            body: PrincipalBody {
-                subject_id: user.id,
-                admin: subject.is_admin(),
-                dev_allowed: self.dev.as_ref().is_some_and(|dev| dev.allows(&subject)),
-            },
-            subject,
-        })
+fn identity_status(error: crate::error::ApiError) -> StatusCode {
+    match error.status() {
+        StatusCode::FORBIDDEN => StatusCode::FORBIDDEN,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 

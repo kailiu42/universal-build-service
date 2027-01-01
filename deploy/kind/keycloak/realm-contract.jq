@@ -10,13 +10,10 @@
 | {"ubs-cli": ["offline_access"]} as $required_optional_scopes
 | {
     "ubs-mcp-agent": "ubs-mcp",
-    "ubs-mcp-agent-readonly": "ubs-mcp-readonly",
-    "ubs-mcp-ci": "ubs-mcp",
-    "ubs-mcp-ci-readonly": "ubs-mcp-readonly"
+    "ubs-mcp-ci": "ubs-mcp"
   } as $mcp_clients
 | {
-    "ubs-mcp-ci": "${UBS_MCP_CI_SECRET}",
-    "ubs-mcp-ci-readonly": "${UBS_MCP_CI_READONLY_SECRET}"
+    "ubs-mcp-ci": "${UBS_MCP_CI_SECRET}"
   } as $mcp_secrets
 | ([$mcp_clients[]] | unique) as $mcp_scopes
 | (["basic", "profile", "email", "offline_access"] + [.clientScopes[]?.name | strings]) as $known_scopes
@@ -25,7 +22,7 @@
 | (.users // []) as $users
 | ($clients[] | select(.clientId == "ubs-webui") | .redirectUris[]
    | capture("^https://build\\.(?<domain>[^/:]+):8443/\\*$").domain) as $domain
-| ("https://mcp." + $domain + ":8443") as $mcp_origin
+| ("https://api." + $domain + ":8443/mcp") as $mcp_origin
 | (.clientScopes // []) as $scopes
 | .attributes.CreateDefaultClientScopes == "true"
   and ((.defaultDefaultClientScopes // []) | index("offline_access") == null)
@@ -46,7 +43,7 @@
           .protocol == "openid-connect"
           and .protocolMapper == "oidc-audience-mapper"
           and .config == {
-            "included.custom.audience": ($mcp_origin + (if $scope == "ubs-mcp" then "" else "/readonly" end)),
+            "included.custom.audience": $mcp_origin,
             "access.token.claim": "true",
             "id.token.claim": "false"
           })))
@@ -90,7 +87,9 @@
     | ($roles | type == "array")
       and (if ($offline_users | index($username) != null)
            then .serviceAccountClientId == null and ($roles | index("offline_access") != null)
-           else ($roles | index("offline_access") == null)
+           else .serviceAccountClientId as $client
+             | any($clients[]; .clientId == $client and .serviceAccountsEnabled == true)
+               and ($roles | index("offline_access") == null)
            end)
   )
   and ([$users[].id]

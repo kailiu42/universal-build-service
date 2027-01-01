@@ -121,6 +121,41 @@ impl Identity {
         })
     }
 
+    /// Resolve an existing binding without creating or synchronizing an account.
+    pub(crate) async fn resolve_existing(
+        &self,
+        token: VerifiedToken,
+    ) -> Result<Principal, ApiError> {
+        let mut conn = self.pool.acquire().await.map_err(ApiError::internal)?;
+        let user = PgUsers
+            .get_by_identity(
+                &mut conn,
+                OidcIdentity {
+                    issuer: &token.issuer,
+                    subject: &token.subject,
+                },
+            )
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or(Denial::InactiveUser)?;
+        require_active(&user).map_err(SyncError::into_api_error)?;
+        let kind = match self.machine_login(&token) {
+            Some(login) if login == user.login.as_str() => PrincipalKind::Machine,
+            Some(_) => return Err(login_conflict()),
+            None => {
+                self.reject_reserved_login(&user.login)?;
+                PrincipalKind::Human
+            }
+        };
+        Ok(Principal::User {
+            user_id: user.id,
+            login: user.login,
+            global_roles: Vec::new(),
+            kind,
+            credential: Credential::Bearer(token),
+        })
+    }
+
     /// Synchronizes a refresh inside the session transaction. Roll back profile and
     /// group changes if the new OAuth identity does not match the existing session.
     /// On match, returns whether authorization facts changed.
@@ -179,11 +214,7 @@ impl Identity {
     }
 
     fn mapping<'a>(&'a self, token: &'a VerifiedToken) -> Result<Mapping<'a>, ApiError> {
-        if let Some(login) = token
-            .client_id
-            .as_ref()
-            .and_then(|id| self.client_logins.get(id))
-        {
+        if let Some(login) = self.machine_login(token) {
             return Ok(Mapping::Machine { login });
         }
 
@@ -332,6 +363,14 @@ impl Identity {
         let global_roles = PgUsers.global_roles(&mut tx, user.id).await?;
         tx.commit().await?;
         Ok((user, global_roles))
+    }
+
+    fn machine_login(&self, token: &VerifiedToken) -> Option<&str> {
+        token
+            .client_id
+            .as_ref()
+            .and_then(|id| self.client_logins.get(id))
+            .map(String::as_str)
     }
 
     fn reject_reserved_login(&self, login: &Login) -> Result<(), ApiError> {

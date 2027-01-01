@@ -679,7 +679,6 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" mcp-single "${mcp_both_values[@]}" --values "$fixtures/mcp-single-values.yaml"
   render_case "$version" "$render_dir" mcp-readonly "${mcp_values[@]}" --values "$fixtures/mcp-readonly-values.yaml"
   render_case "$version" "$render_dir" mcp-none "${mcp_values[@]}" --set routing.mode=none
-  render_case "$version" "$render_dir" mcp-dev-debug "${mcp_values[@]}" --values "$fixtures/mcp-dev-debug-values.yaml"
   render_case "$version" "$render_dir" networkpolicy-off "${gateway_values[@]}" --values "$fixtures/networkpolicy-off-values.yaml"
   render_case "$version" "$render_dir" storage-gateway "${storage_values[@]}" --set publisher.enabled=true
   render_case "$version" "$render_dir" storage-ingress "${storage_values[@]}" \

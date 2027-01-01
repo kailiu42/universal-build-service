@@ -66,23 +66,10 @@ impl ToolResult {
         self.body["result"]["structuredContent"]["upstream_status"].as_u64()
     }
 
-    pub(super) fn admission_retry_after(&self) -> Option<Duration> {
-        (self.status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+    fn admission_retry_after(&self) -> Option<Duration> {
+        (self.status == reqwest::StatusCode::TOO_MANY_REQUESTS && self.body.is_null())
             .then_some(self.retry_after)
             .flatten()
-    }
-
-    fn write_quota_delay(&self) -> Option<Duration> {
-        let result = &self.body["result"];
-        let data = &result["structuredContent"]["data"];
-        // The API write quota runs before any business mutation. The JSON-RPC
-        // write result preserves its error code, not the internal Retry-After.
-        // Twenty operations per minute replenish one slot every three seconds.
-        (self.status == reqwest::StatusCode::OK
-            && result["isError"] == true
-            && data["code"] == "too_many_requests"
-            && data.get("outcome").is_none())
-        .then_some(Duration::from_secs(4))
     }
 
     pub(super) fn into_success(mut self) -> Result<Value> {
@@ -144,12 +131,11 @@ impl<'a> Tools<'a> {
     ) -> Result<super::client::Reply> {
         let mut refreshed = self.refreshed.lock().await;
         if access_near_expiry(refreshed.as_ref().map_or(self.token, Identity::token))? {
-            let audience = if self.path == "/readonly" {
-                Audience::ReadOnly
-            } else {
-                Audience::ReadWrite
-            };
-            *refreshed = Some(Authority::from_env()?.human(Role::Admin, audience).await?);
+            *refreshed = Some(
+                Authority::from_env()?
+                    .human(Role::Admin, Audience::Mcp)
+                    .await?,
+            );
         }
         self.client
             .rpc(
@@ -163,27 +149,13 @@ impl<'a> Tools<'a> {
     }
 
     pub(super) async fn call(&self, tool: &str, arguments: Value) -> Result<Value> {
-        let write = tool.ends_with("_write") || tool == "ubs_build_evaluate";
-        let (mut edge_retried, mut write_retried) = (false, false);
-        let reply = loop {
-            let reply = self.request(tool, &arguments).await?;
-            // Independent rate limiters can reject the same operation in
-            // succession. Honour each rejection at most once, never a
-            // timeout or unknown outcome.
-            let delay = if !edge_retried && let Some(delay) = reply.admission_retry_after() {
-                edge_retried = true;
-                delay
-            } else if write
-                && !write_retried
-                && let Some(delay) = reply.write_quota_delay()
-            {
-                write_retried = true;
-                delay
-            } else {
-                break reply;
-            };
+        let mut reply = self.request(tool, &arguments).await?;
+        // Only HTTP admission rejection is safe to retry. A JSON-RPC quota
+        // error is a tool outcome, not proof that no mutation occurred.
+        if let Some(delay) = reply.admission_retry_after() {
             sleep(delay).await;
-        };
+            reply = self.request(tool, &arguments).await?;
+        }
         reply.into_success().with_context(|| {
             let action = arguments["action"].as_str().unwrap_or_default();
             format!("{tool}.{action}")
@@ -860,31 +832,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_retries_only_the_known_preexecution_quota_error() {
-        let reply = |status, data: Value| ToolResult {
+    fn write_retries_only_admission_rejection_with_retry_after() {
+        use reqwest::StatusCode;
+
+        let delay = Duration::from_secs(3);
+        let reply = |status, retry_after, body| ToolResult {
             status,
-            retry_after: None,
-            body: json!({"result": {"isError": true, "structuredContent": {"data": data}}}),
+            retry_after,
+            body,
             trace: None,
         };
-        use reqwest::StatusCode;
         assert_eq!(
-            reply(StatusCode::OK, json!({"code":"too_many_requests"})).write_quota_delay(),
-            Some(Duration::from_secs(4))
+            reply(StatusCode::TOO_MANY_REQUESTS, Some(delay), Value::Null).admission_retry_after(),
+            Some(delay)
         );
-        for data in [
-            json!({"code":"too_many_requests","outcome":"unknown"}),
-            json!({"code":"outcome_unknown"}),
-            json!({"code":"rate_limited"}),
-        ] {
-            assert_eq!(reply(StatusCode::OK, data).write_quota_delay(), None);
-        }
         assert_eq!(
-            reply(
-                StatusCode::GATEWAY_TIMEOUT,
-                json!({"code":"too_many_requests"})
-            )
-            .write_quota_delay(),
+            reply(StatusCode::TOO_MANY_REQUESTS, None, Value::Null).admission_retry_after(),
+            None
+        );
+        let business_quota = json!({"result": {"isError": true, "structuredContent": {"data":{
+            "code": "rate_limited", "upstream_status": 429, "retry_after_s": 3
+        }}}});
+        assert_eq!(
+            reply(StatusCode::OK, Some(delay), business_quota).admission_retry_after(),
+            None
+        );
+        assert_eq!(
+            reply(StatusCode::GATEWAY_TIMEOUT, Some(delay), Value::Null).admission_retry_after(),
             None
         );
     }

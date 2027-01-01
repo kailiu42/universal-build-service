@@ -106,7 +106,7 @@ routing:
     mcp:
       component: mcp
       kind: http
-      host: mcp
+      host: api
       backend:
         port: 8080
       timeouts:
@@ -203,6 +203,8 @@ api:
 mcp:
   enabled: false
   endpoints: readonly
+  # External resource path, with no trailing slash except for the root path.
+  path: /mcp
   replicas: 2
   image: {}
   resources:
@@ -221,19 +223,6 @@ mcp:
     certKey: tls.crt
     keyKey: tls.key
     clientCaKey: client-ca.crt
-  cursorKeys:
-    # All API replicas must share a key ring. The chart never generates keys.
-    existingSecret: ""
-    key: cursor_keys
-  devDebug:
-    enabled: false
-    namespaces: []
-    # OBS logins that also hold the native Admin role.
-    grants: []
-    database:
-      username: ubs_dev_diagnostics
-      existingSecret: ""
-      passwordKey: password
 webui:
   enabled: false
   replicas: 2

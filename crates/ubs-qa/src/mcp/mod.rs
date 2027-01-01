@@ -3,7 +3,6 @@ mod client;
 mod diag;
 mod differential;
 mod egress;
-mod handoff;
 mod inventory;
 mod lifecycle;
 mod matrix;
@@ -81,7 +80,6 @@ pub(crate) enum ReadStage {
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum NativeStage {
     FaultsBaseline,
-    DevAdmin,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -89,9 +87,9 @@ pub(crate) enum Stage {
     Both,
     Debian,
     Readonly,
-    Dev,
     Faults,
-    Ingress,
+    Routes,
+    RoutesReadonly,
     Disabled,
 }
 
@@ -120,7 +118,7 @@ pub(crate) async fn execute(command: Command, root: &Path, report: &Path) -> Res
             let ca = std::env::var_os("UBS_MCP_CA").map(PathBuf::from);
             let client = Client::new(&required("UBS_MCP_URL")?, ca.as_deref())?;
             let admin = Authority::from_env()?
-                .human(Role::Admin, Audience::ReadWrite)
+                .human(Role::Admin, Audience::Mcp)
                 .await?;
             lifecycle::project_worker(
                 &lifecycle::Tools::new(&client, admin.token(), "/"),
@@ -161,7 +159,7 @@ pub(crate) async fn execute(command: Command, root: &Path, report: &Path) -> Res
             let ca = std::env::var_os("UBS_MCP_CA").map(PathBuf::from);
             let client = Client::new(&required("UBS_MCP_URL")?, ca.as_deref())?;
             let authority = Authority::from_env()?;
-            let admin = authority.human(Role::Admin, Audience::ReadOnly).await?;
+            let admin = authority.human(Role::Admin, Audience::Mcp).await?;
             let about = egress_about(&client, admin.token()).await;
             let comparison = differential::run(
                 &client,
@@ -206,7 +204,6 @@ pub(crate) async fn execute(command: Command, root: &Path, report: &Path) -> Res
             report,
             match phase {
                 NativeStage::FaultsBaseline => "faults-baseline",
-                NativeStage::DevAdmin => "dev-admin",
             },
             &PathBuf::from(required("UBS_MCP_EGRESS_LOG")?),
         ),
@@ -237,15 +234,15 @@ async fn run(stage: Stage, root: &Path, evidence: &Path) -> Result<()> {
                 }
                 Stage::Readonly => {
                     let mut phase = report::Phase::new("readonly".to_owned());
-                    let admin = authority.human(Role::Admin, Audience::ReadOnly).await?;
+                    let admin = authority.human(Role::Admin, Audience::Mcp).await?;
                     let about = egress_about(&client, admin.token()).await;
                     phase.observe(
                         "routes",
-                        protocol::routes(&client, None, Some(admin.token())).await,
+                        protocol::routes(&client, false, Some(admin.token()), None).await,
                     );
                     phase.observe(
                         "catalog",
-                        catalog(&client, root, "/readonly", admin.token(), true, false).await,
+                        catalog(&client, root, "/readonly", admin.token(), true).await,
                     );
                     phase.observe(
                         "permissions",
@@ -268,57 +265,25 @@ async fn run(stage: Stage, root: &Path, evidence: &Path) -> Result<()> {
                     );
                     phase.finish(evidence)
                 }
-                Stage::Dev => {
-                    let grant = required("UBS_MCP_DEV_GRANT")?;
-                    ensure!(
-                        matches!(grant.as_str(), "alice" | "admin"),
-                        "invalid diagnostic grant stage"
-                    );
-                    let name = format!("dev-{grant}");
-                    let mut phase = report::Phase::new(name.clone());
-                    phase.observe(
-                        "permissions",
-                        permissions(&client, &authority, &name, evidence).await,
-                    );
-                    let admin = authority.human(Role::Admin, Audience::ReadOnly).await?;
-                    phase.observe(
-                        "catalog",
-                        catalog(
-                            &client,
-                            root,
-                            "/readonly",
-                            admin.token(),
-                            true,
-                            grant == "admin",
-                        )
-                        .await,
-                    );
-                    if grant == "admin" {
-                        let mut proofs = Vec::new();
-                        phase.observe(
-                            "deep-diagnostics",
-                            diag::dev(&client, admin.token(), &mut proofs).await,
-                        );
-                        phase.observe(
-                            "kubernetes-diagnostics",
-                            async {
-                                let admin =
-                                    authority.human(Role::Admin, Audience::ReadWrite).await?;
-                                diag::dev_kube(&client, admin.token(), &mut proofs).await
-                            }
-                            .await,
-                        );
-                        native::write(evidence, "dev-admin", &proofs)?;
-                    }
-                    phase.finish(evidence)
-                }
-                Stage::Ingress => {
-                    let mut phase = report::Phase::new("ingress".to_owned());
-                    let write = authority.human(Role::Alice, Audience::ReadWrite).await?;
-                    let read = authority.human(Role::Alice, Audience::ReadOnly).await?;
+                Stage::Routes | Stage::RoutesReadonly => {
+                    let write_enabled = matches!(stage, Stage::Routes);
+                    let name = if write_enabled {
+                        "routes"
+                    } else {
+                        "routes-readonly"
+                    };
+                    let mut phase = report::Phase::new(name.to_owned());
+                    let user = authority.human(Role::Admin, Audience::Mcp).await?;
+                    let wrong = authority.human(Role::Admin, Audience::Api).await?;
                     phase.observe(
                         "routes",
-                        protocol::routes(&client, Some(write.token()), Some(read.token())).await,
+                        protocol::routes(
+                            &client,
+                            write_enabled,
+                            Some(user.token()),
+                            Some(wrong.token()),
+                        )
+                        .await,
                     );
                     phase.finish(evidence)
                 }
@@ -326,7 +291,7 @@ async fn run(stage: Stage, root: &Path, evidence: &Path) -> Result<()> {
                     let mut phase = report::Phase::new("disabled".to_owned());
                     phase.observe(
                         "removed-routes",
-                        protocol::routes(&client, None, None).await,
+                        protocol::routes(&client, false, None, None).await,
                     );
                     phase.observe("web-and-api", original_routes(&client, &authority).await);
                     phase.finish(evidence)
@@ -408,9 +373,8 @@ async fn catalog(
     path: &str,
     token: &str,
     read_only: bool,
-    dev: bool,
 ) -> Result<()> {
-    let expected = inventory::expected_actions(root, read_only, true, dev)?;
+    let expected = inventory::expected_actions(root, read_only, true)?;
     let mut seen = BTreeMap::new();
     let mut cursor: Option<String> = None;
     let mut cursors = BTreeSet::new();
@@ -477,71 +441,31 @@ async fn catalog(
 async fn both(client: &Client, auth: &Authority, root: &Path, evidence: &Path) -> Result<()> {
     let project = required("UBS_MCP_PROJECT")?;
     let api = required("UBS_MCP_API_URL")?;
-    let stage = std::env::var("UBS_MCP_BOTH_STAGE").unwrap_or_default();
-    if !stage.is_empty() {
-        let mut phase = report::Phase::new(format!("both-{stage}"));
-        phase.observe(
-            "expiry",
-            expiration(client, auth, &api, &project, &stage).await,
-        );
-        return phase.finish(evidence);
-    }
     let mut phase = report::Phase::new("both".to_owned());
-    let writer = auth.human(Role::Alice, Audience::ReadWrite).await?;
-    let reader = auth.human(Role::Alice, Audience::ReadOnly).await?;
-    let bob = auth.human(Role::Bob, Audience::ReadOnly).await?;
-    let admin = auth.human(Role::Admin, Audience::ReadOnly).await?;
+    let alice = auth.human(Role::Alice, Audience::Mcp).await?;
+    let wrong = auth.human(Role::Alice, Audience::Api).await?;
+    let admin = auth.human(Role::Admin, Audience::Mcp).await?;
     let about = egress_about(client, admin.token()).await;
     phase.observe(
         "protocol",
-        protocol::run(client, writer.token(), reader.token()).await,
+        protocol::run(client, alice.token(), wrong.token()).await,
     );
-    phase.observe(
-        "cross-subject-cursor",
-        protocol::cross_subject(client, reader.token(), bob.token()).await,
-    );
-    phase.observe(
-        "sdk",
-        sdk::run(client, writer.token(), reader.token()).await,
-    );
-
-    let admin_rw = auth.human(Role::Admin, Audience::ReadWrite).await?;
-    let admin_ro = auth.human(Role::Admin, Audience::ReadOnly).await?;
+    phase.observe("sdk", sdk::run(client, alice.token()).await);
     phase.observe(
         "rw-catalog",
-        catalog(client, root, "/", admin_rw.token(), false, false).await,
+        catalog(client, root, "/", admin.token(), false).await,
     );
     phase.observe(
         "ro-catalog",
-        catalog(client, root, "/readonly", admin_ro.token(), true, false).await,
+        catalog(client, root, "/readonly", admin.token(), true).await,
     );
-    let alice_api = auth.human(Role::Alice, Audience::Api).await?;
-    let bob_api = auth.human(Role::Bob, Audience::Api).await?;
-    let admin_api = auth.human(Role::Admin, Audience::Api).await?;
-    phase.observe(
-        "handoff-and-confirmation",
-        handoff::run(
-            client,
-            &api,
-            writer.token(),
-            alice_api.token(),
-            bob_api.token(),
-            admin_rw.token(),
-            &project,
-        )
-        .await,
-    );
+    let (writer, writer_api) = tokio::try_join!(
+        auth.human(Role::Alice, Audience::Mcp),
+        auth.human(Role::Alice, Audience::Api)
+    )?;
     phase.observe(
         "transfers",
-        transfer::run(
-            client,
-            &api,
-            admin_rw.token(),
-            admin_api.token(),
-            bob_api.token(),
-            &project,
-        )
-        .await,
+        transfer::run(client, &api, writer.token(), writer_api.token(), &project).await,
     );
     phase.observe(
         "differential",
@@ -556,10 +480,9 @@ async fn both(client: &Client, auth: &Authority, root: &Path, evidence: &Path) -
         "permissions",
         permissions(client, auth, "both", evidence).await,
     );
-    let admin_ro = auth.human(Role::Admin, Audience::ReadOnly).await?;
     phase.observe(
         "diagnostic-quota",
-        protocol::diagnostic_quota(client, admin_ro.token()).await,
+        protocol::diagnostic_quota(client, admin.token()).await,
     );
     phase.finish(evidence)
 }
@@ -572,7 +495,7 @@ async fn artifact_lifecycle(
     debian: bool,
 ) -> Result<()> {
     let project = required("UBS_MCP_PROJECT")?;
-    let builder = auth.human(Role::Admin, Audience::ReadWrite).await?;
+    let builder = auth.human(Role::Admin, Audience::Mcp).await?;
     let mut artifact_checks = lifecycle::ArtifactChecks {
         authority: auth,
         report: evidence,
@@ -615,50 +538,21 @@ fn private_read(name: &str) -> Result<String> {
     std::fs::read_to_string(private_file(name)?).context("read private phase state")
 }
 
-async fn expiration(
-    client: &Client,
-    auth: &Authority,
-    api: &str,
-    project: &str,
-    stage: &str,
-) -> Result<()> {
-    let token = auth.human(Role::Alice, Audience::ReadWrite).await?;
-    match stage {
-        "prepare" => {
-            let id = handoff::start_expiry(client, token.token()).await?;
-            private_write("handoff-id", &id)?;
-            let id = transfer::start_expiry(client, token.token(), project).await?;
-            private_write("upload-id", &id)
-        }
-        "verify-expiration" => {
-            let api_token = auth.human(Role::Alice, Audience::Api).await?;
-            let id = private_read("handoff-id")?;
-            let handoff =
-                handoff::verify_expiry(client, api, token.token(), api_token.token(), &id).await;
-            let id = private_read("upload-id")?;
-            let transfer = transfer::verify_expiry(client, token.token(), project, &id).await;
-            handoff.and(transfer)
-        }
-        _ => bail!("invalid both substage"),
-    }
-}
-
 async fn faults(client: &Client, evidence: &Path) -> Result<()> {
     let stage = required("UBS_MCP_FAULT")?;
     let mut phase = report::Phase::new(format!("faults-{stage}"));
     match stage.as_str() {
         "api" | "keycloak-warm" | "keycloak-cold" => {
-            let rw = private_read("fault-rw.token")?;
-            let ro = private_read("fault-ro.token")?;
+            let token = private_read("fault-resource.token")?;
+            let wrong = private_read("fault-wrong.token")?;
             let warm = stage == "keycloak-warm";
-            for (path, name, token, other) in [("/", "rw", &rw, &ro), ("/readonly", "ro", &ro, &rw)]
-            {
+            for (path, name) in [("/", "rw"), ("/readonly", "ro")] {
                 let result = async {
                     ensure!(
-                        !auth::access_near_expiry(token)?,
+                        !auth::access_near_expiry(&token)?,
                         "fault fixture token expired or too close to expiry"
                     );
-                    let reply = about(client, path, token).await?;
+                    let reply = about(client, path, &token).await?;
                     let expected = if warm {
                         reqwest::StatusCode::OK
                     } else {
@@ -681,7 +575,7 @@ async fn faults(client: &Client, evidence: &Path) -> Result<()> {
                 phase.observe(name, result);
                 if warm {
                     let result = async {
-                        let reply = about(client, path, other).await?;
+                        let reply = about(client, path, &wrong).await?;
                         ensure!(
                             reply.status == reqwest::StatusCode::UNAUTHORIZED,
                             "wrong audience: expected HTTP 401, got {}",
@@ -697,24 +591,19 @@ async fn faults(client: &Client, evidence: &Path) -> Result<()> {
         "keycloak-prepare" | "keycloak-recovered" => {
             let result = async {
                 let auth = Authority::from_env()?;
-                let rw = auth.human(Role::Admin, Audience::ReadWrite).await?;
-                let ro = auth.human(Role::Admin, Audience::ReadOnly).await?;
-                about(client, "/", rw.token()).await?.data()?;
-                about(client, "/readonly", ro.token()).await?.data()?;
-                private_write("fault-rw.token", rw.token())?;
-                private_write("fault-ro.token", ro.token())
+                let token = auth.human(Role::Admin, Audience::Mcp).await?;
+                let wrong = auth.human(Role::Admin, Audience::Api).await?;
+                about(client, "/", token.token()).await?.data()?;
+                about(client, "/readonly", token.token()).await?.data()?;
+                private_write("fault-resource.token", token.token())?;
+                private_write("fault-wrong.token", wrong.token())
             }
             .await;
             phase.observe("both-endpoints", result);
         }
         "prepare" | "baseline" | "valkey" | "cleanup" => {
             let auth = Authority::from_env()?;
-            let audience = if stage == "baseline" {
-                Audience::ReadOnly
-            } else {
-                Audience::ReadWrite
-            };
-            let token = auth.human(Role::Admin, audience).await?;
+            let token = auth.human(Role::Admin, Audience::Mcp).await?;
             let project = required("UBS_MCP_PROJECT")?;
             let mut proofs = Vec::new();
             phase.observe(

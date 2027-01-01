@@ -22,9 +22,9 @@ normal releases run inside the cluster.
   same-namespace traffic, including seed requests. Its gRPC listener
   supports long-lived HTTP/2 streams to the dispatcher's h2c Service, and
   its storage listeners support long-running GET and 8 MiB PATCH bodies.
-- The same Gateway terminates TLS for `mcp.ubs-stag.jcsmt.com`. Preserve
+- MCP uses the API hostname and its existing Gateway TLS. Preserve
   `Authorization` and MCP headers and keep SSE buffering, retries and caching
-  off on this host. Keep any edge timeout above the MCP service's 30s request
+  off on the MCP paths. Keep any edge timeout above the MCP service's 30s request
   budget; the route sets a 60s request timeout. In the external NetworkPolicies,
   allow Gateway → MCP TCP 8080, MCP → API TCP 8443, and required DNS. Restrict
   API TCP 8443 to MCP Pod traffic even if other same-namespace traffic is
@@ -613,7 +613,7 @@ for secret in ubs-postgresql-admin ubs-database ubs-keycloak-database ubs-redis 
   ubs-valkey-auth ubs-keycloak-admin ubs-keycloak-test-users ubs-oidc \
   ubs-oidc-introspection ubs-api-session ubs-signer-kek \
   ubs-capability-private ubs-capability-public \
-  ubs-api-mcp-listener ubs-mcp-api-client ubs-mcp-cursor-keys; do
+  ubs-api-mcp-listener ubs-mcp-api-client; do
   can_i get "secrets/$secret"
 done
 
@@ -1157,22 +1157,17 @@ cause and advance to a compatible release.
 
 ### Enable and verify MCP
 
-Staging publishes `https://mcp.ubs-stag.jcsmt.com/` and
-`https://mcp.ubs-stag.jcsmt.com/readonly` through the existing wildcard TLS
-Gateway. Both use the `https://sso.ubs-stag.jcsmt.com/realms/ubs-staging`
-issuer. Register the appropriate public client with authorization code,
-PKCE S256, and the exact callback `http://127.0.0.1:8765/callback`:
+Staging enables only `https://api.ubs-stag.jcsmt.com/mcp/readonly`. Its
+shared resource audience is `https://api.ubs-stag.jcsmt.com/mcp`. Discovery
+is at `/.well-known/oauth-protected-resource/mcp` on the same API hostname.
+Use the `ubs-mcp-agent` client with issuer
+`https://sso.ubs-stag.jcsmt.com/realms/ubs-staging`, Authorization Code with
+PKCE S256, and callback `http://127.0.0.1:8765/callback`.
 
-| Endpoint | Client ID | Sole access-token audience |
-| --- | --- | --- |
-| Read/write | `ubs-mcp-agent` | `https://mcp.ubs-stag.jcsmt.com` |
-| Read-only | `ubs-mcp-agent-readonly` | `https://mcp.ubs-stag.jcsmt.com/readonly` |
-
-A new realm imports both clients. For an existing realm, drain deployment
-Jobs and suspend nightly as described in [Coordinate deployments](#coordinate-deployments).
-Apply the updated `deploy/staging/keycloak.yaml` and wait for the running
-Pod's projected realm file to update. Keep the Pod shell open after signing
-in as the existing permanent administrator using the protected `kcadm`
+For an existing realm, drain deployment Jobs and suspend nightly as described
+in [Coordinate deployments](#coordinate-deployments). Apply the updated
+`deploy/staging/keycloak.yaml` and wait for the projected realm file to
+update. Sign in to the Keycloak admin CLI from the Pod using the protected
 configuration from [Manage Keycloak](#3-manage-keycloak). From a trusted
 workstation with `kubectl` and `jq`, run:
 
@@ -1180,37 +1175,34 @@ workstation with `kubectl` and `jq`, run:
 bash deploy/staging/sync-mcp-clients.sh "$pod" "$pod_kcadm_config"
 ```
 
-Here `pod` is the signed-in Keycloak Pod name and `pod_kcadm_config` is
-the absolute path to `$work/kcadm.config` inside that Pod. Exit the shell
-to remove the admin session file. The sync adds missing definitions,
-rejects conflicting definitions, and does not recreate the realm.
+`pod` is the signed-in Keycloak Pod and `pod_kcadm_config` is the path to
+`$work/kcadm.config` in that Pod. Exit the Pod shell to clear the admin
+session. The sync migrates the known prior audience, removes the obsolete
+read-only client and audience scope, and rejects unexpected drift. It does not
+recreate the realm. Clients must sign in again for the new resource.
 
-After checking Gateway and NetworkPolicy prerequisites, apply **both**
-updated Job templates (keep nightly suspended during this rollout). Wait for
-the selected `main` revision's image set, including `ubs-mcp`, then run a
-non-destructive release Job. Run `bash deploy/staging/check-mcp.sh` from a
-workstation that can reach the public ingress. It checks both RFC 9728
-discovery responses and anonymous 401 challenges. Also sign in using each
-client and confirm its token is rejected on the other endpoint, read-only
-rejects writes, and authenticated SSE events arrive incrementally. Check Web
-login, API and CLI access and the existing seed build path. Do not reset an
-existing cluster just to verify MCP.
+Before running the first release Job with migration `20270101041156`, stop
+traffic to the old MCP routes and drain in-flight calls. The migration removes
+temporary MCP state; an unfinished transfer must be restarted. Committed
+sources and operation tokens are unaffected. Do not restore the previous MCP
+binary against the migrated schema; disable MCP if the new deployment needs
+to be withdrawn.
 
-The deployer creates the internal server and client TLS Secrets and the
-shared cursor key ring only if needed, independently of the public TLS
-certificate. Clean deploy and normal releases retain them. If preflight
-stops for a missing half of the TLS pair or corrupt or expired credentials,
-pause deployments. Restore **both** `ubs-api-mcp-listener` and
-`ubs-mcp-api-client` from the same approved backup, or coordinate replacement
-of the pair and restart both API and MCP together. Do not delete just one
-TLS Secret or one key from the cursor ring. Restore
-`ubs-mcp-cursor-keys` from a trusted backup if it is damaged; replacing it
-invalidates outstanding cursors. Never copy Secret contents to logs.
+Apply both updated Job templates with nightly still suspended. After building
+the selected revision's image set, run a non-destructive release Job. From a
+workstation that can reach the API hostname, run
+`bash deploy/staging/check-mcp.sh` to verify discovery, the anonymous
+challenge and the absence of the write endpoint. Verify a read-only tool call
+with a fresh MCP token, that a public API audience is rejected, and that Web,
+API, CLI and seed builds still work.
 
-To withdraw the write endpoint, set `mcp.endpoints: readonly` in the
-site overlay and run a non-destructive release Job. Set `mcp.enabled: false`
-to withdraw both endpoints and the internal listener. Leave the credentials
-in place for subsequent rollouts.
+The deployer creates the two internal workload TLS Secrets when needed.
+Clean deploy and normal releases retain them. If preflight reports a missing
+half of the pair or invalid credentials, pause deployments and restore both
+`ubs-api-mcp-listener` and `ubs-mcp-api-client` from the same approved backup,
+or coordinate replacement and restart both processes. Never copy Secret
+contents to logs. Set `mcp.enabled: false` to withdraw all MCP routes and the
+private listener without changing the credentials.
 
 ### Recover a stale deploy lock
 

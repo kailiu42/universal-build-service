@@ -8,12 +8,8 @@ mod bridge;
 mod build_writes;
 #[path = "mcp/conditional.rs"]
 mod conditional;
-#[path = "mcp/dev_diagnostics.rs"]
-mod dev_diagnostics;
 #[path = "mcp/diagnostics.rs"]
 mod diagnostics;
-#[path = "mcp/handoffs.rs"]
-mod handoffs;
 #[path = "mcp/key_writes.rs"]
 mod key_writes;
 #[path = "mcp/request_events.rs"]
@@ -29,7 +25,6 @@ mod writes;
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{
         Arc,
@@ -83,8 +78,8 @@ use wiremock::{
     matchers::{method, path},
 };
 
-const RW_AUDIENCE: &str = "https://mcp.example.test";
-const RO_AUDIENCE: &str = "https://mcp.example.test/readonly";
+const MCP_AUDIENCE: &str = "https://mcp.example.test/mcp";
+const LEGACY_READONLY_AUDIENCE: &str = "https://mcp.example.test/mcp/readonly";
 const PUBLIC_AUDIENCE: &str = "ubs-api";
 const RW_PRINCIPAL: &str = "/internal/mcp/v1/rw/principal";
 const RO_PRINCIPAL: &str = "/internal/mcp/v1/ro/principal";
@@ -127,16 +122,6 @@ impl Fixture {
         db: TestDb,
         real_source: bool,
         redis: Option<Redis>,
-        configure: impl FnOnce(Api, &TestDb) -> Api,
-    ) -> Self {
-        Self::start_with_config(db, real_source, redis, "", configure).await
-    }
-
-    async fn start_with_config(
-        db: TestDb,
-        real_source: bool,
-        redis: Option<Redis>,
-        mcp_yaml: &str,
         configure: impl FnOnce(Api, &TestDb) -> Api,
     ) -> Self {
         let key = signing_key();
@@ -185,14 +170,9 @@ impl Fixture {
             },
         );
         let api = configure(
-            Api::new(
-                &tls.config(&issuer, mcp_yaml),
-                pool.clone(),
-                redis,
-                sources.clone(),
-            )
-            .expect("assemble API")
-            .with_layers(sources),
+            Api::new(&tls.config(&issuer), pool.clone(), redis, sources.clone())
+                .expect("assemble API")
+                .with_layers(sources),
             &db,
         );
         let listener = api
@@ -242,6 +222,34 @@ impl Fixture {
             .expect("internal MCP response");
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         response
+    }
+
+    async fn replica(&self) -> (String, tokio_util::sync::DropGuard) {
+        let sources = self.store.as_ref().map_or_else(
+            || backend::sources(&self.db),
+            |store| {
+                Arc::new(
+                    BackendSourceService::connect(self.db.db().clone(), store.token_path())
+                        .expect("connect replica to source store"),
+                )
+            },
+        );
+        let replica = Api::new(
+            &self.tls.config(&self.issuer),
+            self.db.db().pool().clone(),
+            None,
+            sources.clone(),
+        )
+        .expect("assemble independent API replica")
+        .with_layers(sources)
+        .bind_mcp_listener()
+        .await
+        .expect("bind replica listener")
+        .expect("configured MCP");
+        let origin = format!("https://{}", replica.local_addr().expect("replica address"));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        tokio::spawn(replica.serve(shutdown.clone()));
+        (origin, shutdown.drop_guard())
     }
 
     async fn set_roles(&self, roles: &[GlobalRole]) {
@@ -335,7 +343,7 @@ impl<'a> McpFiles<'a> {
         Self {
             fixture,
             client: fixture.tls.client(Some(fixture.tls.identity())),
-            token: fixture.token(json!(RO_AUDIENCE)),
+            token: fixture.token(json!(MCP_AUDIENCE)),
         }
     }
 
@@ -456,7 +464,7 @@ async fn source_handle_requires_a_visible_root_and_rejects_a_recreated_package()
         .await;
     assert_eq!(
         files.chunk(&removed, &removed_handle, 0).await.status(),
-        StatusCode::CONFLICT
+        StatusCode::PRECONDITION_FAILED
     );
 }
 
@@ -642,7 +650,7 @@ async fn project_service_handles_distinguish_current_and_historical_definitions(
                 .chunk(&current, &current_handle, offset)
                 .await
                 .status(),
-            StatusCode::CONFLICT,
+            StatusCode::PRECONDITION_FAILED,
             "stale current definition at offset {offset}"
         );
     }
@@ -777,8 +785,9 @@ async fn source_reads_pin_chunks_and_do_not_write_even_when_expanding_a_link() {
     "#).execute(pool).await.expect("install test-only DML guard");
 
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    for (mode, audience) in [("ro", RO_AUDIENCE), ("rw", RW_AUDIENCE)] {
-        let token = fixture.token(json!(audience));
+    let (replica, _shutdown_replica) = fixture.replica().await;
+    for mode in ["ro", "rw"] {
+        let token = fixture.token(json!(MCP_AUDIENCE));
         let route = format!(
             "{}/internal/mcp/v1/{mode}/read/ubs_source_read",
             fixture.url
@@ -890,25 +899,19 @@ async fn source_reads_pin_chunks_and_do_not_write_even_when_expanding_a_link() {
                 StatusCode::RANGE_NOT_SATISFIABLE,
             );
         }
-        let wrong_mode = if mode == "ro" { "rw" } else { "ro" };
-        let wrong_audience = if mode == "ro" {
-            RW_AUDIENCE
-        } else {
-            RO_AUDIENCE
-        };
+        let other_mode = if mode == "ro" { "rw" } else { "ro" };
         let mut other = reqwest::Url::parse(&format!(
-            "{}/internal/mcp/v1/{wrong_mode}/read/ubs_source_read/get_file",
-            fixture.url
+            "{replica}/internal/mcp/v1/{other_mode}/read/ubs_source_read/get_file",
         ))
-        .expect("other audience URL");
+        .expect("other route URL");
         other.query_pairs_mut().extend_pairs(&query);
-        let rejected = client
+        let continued = client
             .get(other)
-            .bearer_auth(fixture.token(json!(wrong_audience)))
+            .bearer_auth(&token)
             .send()
             .await
-            .expect("cross-audience handle rejection");
-        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            .expect("continue a file read on another replica through the other route");
+        assert_eq!(continued.status(), StatusCode::PARTIAL_CONTENT);
     }
 }
 
@@ -958,12 +961,8 @@ impl TlsFiles {
         }
     }
 
-    fn config(&self, issuer: &str, mcp_yaml: &str) -> ApiConfig {
+    fn config(&self, issuer: &str) -> ApiConfig {
         let file = self.dir.path().join("api.yaml");
-        let cursor_keys = self.dir.path().join("cursor.keys");
-        fs::write(&cursor_keys, BASE64_STANDARD.encode([0xC2; 32])).expect("write fake cursor key");
-        fs::set_permissions(&cursor_keys, fs::Permissions::from_mode(0o400))
-            .expect("set cursor key permissions");
         fs::write(
             &file,
             format!(
@@ -987,16 +986,14 @@ oidc:
     admin: [site-admins]
 mcp:
   listen: '127.0.0.1:0'
-  resource: '{RW_AUDIENCE}'
+  resource: '{MCP_AUDIENCE}'
   cert_file: '{}'
   key_file: '{}'
   client_ca_file: '{}'
-  cursor_keys_file: '{}'
-{mcp_yaml}",
+",
                 self.dir.path().join("server.pem").display(),
                 self.dir.path().join("server-key.pem").display(),
                 self.dir.path().join("client-ca.pem").display(),
-                cursor_keys.display(),
             ),
         )
         .expect("write API fixture configuration");
@@ -1133,7 +1130,7 @@ fn sign_with_kid(key: &EcdsaKeyPair, kid: &str, claims: &Value) -> String {
 #[tokio::test]
 async fn listener_requires_workload_mtls_and_exposes_only_exact_reads() {
     let fixture = Fixture::start().await;
-    let token = fixture.token(json!(RO_AUDIENCE));
+    let token = fixture.token(json!(MCP_AUDIENCE));
     let url = format!("{}{RO_PRINCIPAL}", fixture.url);
     for (name, identity) in [
         ("no client certificate", None),
@@ -1160,7 +1157,7 @@ async fn listener_requires_workload_mtls_and_exposes_only_exact_reads() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.json::<Value>().await.expect("principal JSON"),
-        json!({"subject_id": fixture.alice_id, "admin": false, "dev_allowed": false})
+        json!({"subject_id": fixture.alice_id, "admin": false})
     );
     let about = fixture.read(&client, RO_ABOUT, &token).await;
     assert_eq!(about.status(), StatusCode::OK);
@@ -1225,11 +1222,12 @@ async fn listener_requires_workload_mtls_and_exposes_only_exact_reads() {
 }
 
 #[tokio::test]
-async fn business_reads_use_the_same_read_allowlist_on_both_audiences() {
+async fn business_reads_use_the_same_read_allowlist_on_both_routes() {
     let fixture = Fixture::start().await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    for (mode, audience) in [("rw", RW_AUDIENCE), ("ro", RO_AUDIENCE)] {
-        let token = fixture.token(json!(audience));
+    fixture.set_roles(&[GlobalRole::Admin]).await;
+    for mode in ["ro", "rw"] {
+        let token = fixture.token(json!(MCP_AUDIENCE));
         let prefix = format!("/internal/mcp/v1/{mode}/read");
         let about = format!("{prefix}/ubs_instance_read/about");
         let response = fixture.read(&client, &about, &token).await;
@@ -1257,11 +1255,22 @@ async fn business_reads_use_the_same_read_allowlist_on_both_audiences() {
             )
             .await;
         assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        for (login, status) in [
+            ("alice", StatusCode::OK),
+            ("builder", StatusCode::FORBIDDEN),
+        ] {
+            let route = format!("{prefix}/ubs_token_read/list_token?login={login}");
+            assert_eq!(
+                fixture.read(&client, &route, &token).await.status(),
+                status,
+                "{route}"
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn role_principal_reads_match_the_browser_for_both_audiences() {
+async fn role_principal_reads_match_the_browser_for_both_routes() {
     let fixture = Fixture::start_with_source_store(true).await;
     for (path, document) in [
         (
@@ -1318,8 +1327,9 @@ async fn role_principal_reads_match_the_browser_for_both_audiences() {
     };
 
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    for (mode, audience) in [("rw", RW_AUDIENCE), ("ro", RO_AUDIENCE)] {
-        let token = fixture.token(json!(audience));
+    let (replica, _shutdown_replica) = fixture.replica().await;
+    for mode in ["ro", "rw"] {
+        let token = fixture.token(json!(MCP_AUDIENCE));
         for (action, scopes) in [
             (
                 "get_project_role_principals",
@@ -1388,8 +1398,20 @@ async fn role_principal_reads_match_the_browser_for_both_audiences() {
                     assert_eq!(first["data"], json!({"items": [&expected["items"][0]]}));
                     assert_eq!(first["truncated"], true, "{paged}");
                     let cursor = first["next_cursor"].as_str().expect("candidate cursor");
-                    let next = format!("{paged}&cursor={cursor}");
-                    let last = read_role_principal_envelope(&fixture, &client, &next, &token).await;
+                    let mut next = reqwest::Url::parse(&format!("{replica}{paged}"))
+                        .expect("replica page URL");
+                    next.query_pairs_mut().append_pair("cursor", cursor);
+                    if let Some(revision) = first["revision"].as_str() {
+                        next.query_pairs_mut().append_pair("revision", revision);
+                    }
+                    let last = client
+                        .get(next.clone())
+                        .bearer_auth(&token)
+                        .send()
+                        .await
+                        .expect("page from a different API replica");
+                    assert_eq!(last.status(), StatusCode::OK, "{next}");
+                    let last: Value = last.json().await.expect("replica page");
                     assert_eq!(last["data"], json!({"items": [&expected["items"][1]]}));
                     assert_eq!(last["truncated"], false, "{next}");
                     assert!(last.get("next_cursor").is_none(), "{next}");
@@ -1438,10 +1460,9 @@ async fn read_role_principal_envelope(
 async fn signed_access_tokens_are_bound_to_one_resource() {
     let fixture = Fixture::start().await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    for (route, expected, other) in [
-        (RW_PRINCIPAL, RW_AUDIENCE, RO_AUDIENCE),
-        (RO_PRINCIPAL, RO_AUDIENCE, RW_AUDIENCE),
-    ] {
+    for route in [RW_PRINCIPAL, RO_PRINCIPAL] {
+        let expected = MCP_AUDIENCE;
+        let other = LEGACY_READONLY_AUDIENCE;
         assert_eq!(
             fixture
                 .read(&client, route, &fixture.token(json!([expected])))
@@ -1506,14 +1527,9 @@ async fn signed_access_tokens_are_bound_to_one_resource() {
 
     for (audience, status) in [
         (json!(PUBLIC_AUDIENCE), StatusCode::OK),
-        (json!(RO_AUDIENCE), StatusCode::UNAUTHORIZED),
-        (json!(RW_AUDIENCE), StatusCode::UNAUTHORIZED),
+        (json!(MCP_AUDIENCE), StatusCode::UNAUTHORIZED),
         (
-            json!([PUBLIC_AUDIENCE, RO_AUDIENCE]),
-            StatusCode::UNAUTHORIZED,
-        ),
-        (
-            json!([PUBLIC_AUDIENCE, RW_AUDIENCE]),
+            json!([PUBLIC_AUDIENCE, MCP_AUDIENCE]),
             StatusCode::UNAUTHORIZED,
         ),
     ] {
@@ -1537,15 +1553,15 @@ async fn signed_access_tokens_are_bound_to_one_resource() {
 
 #[tokio::test]
 async fn rw_principal_during_jwks_outage() {
-    assert_principal_during_jwks_outage(RW_PRINCIPAL, RW_AUDIENCE, RO_AUDIENCE).await;
+    assert_principal_during_jwks_outage(RW_PRINCIPAL).await;
 }
 
 #[tokio::test]
 async fn ro_principal_during_jwks_outage() {
-    assert_principal_during_jwks_outage(RO_PRINCIPAL, RO_AUDIENCE, RW_AUDIENCE).await;
+    assert_principal_during_jwks_outage(RO_PRINCIPAL).await;
 }
 
-async fn assert_principal_during_jwks_outage(route: &str, audience: &str, other_audience: &str) {
+async fn assert_principal_during_jwks_outage(route: &str) {
     let fixture = Fixture::start().await;
     // Advancing the JWKS cooldown also advances the listener's header timeout.
     let client = fixture
@@ -1554,7 +1570,7 @@ async fn assert_principal_during_jwks_outage(route: &str, audience: &str, other_
         .pool_max_idle_per_host(0)
         .build()
         .expect("build HTTPS fixture client without idle connections");
-    let claims = fixture.claims(json!(audience));
+    let claims = fixture.claims(json!(MCP_AUDIENCE));
     let valid = sign(&fixture.key, &claims);
     let unknown = sign_with_kid(&fixture.key, "unpublished-fixture-key", &claims);
     let status = async |token: &str| fixture.read(&client, route, token).await.status();
@@ -1598,7 +1614,10 @@ async fn assert_principal_during_jwks_outage(route: &str, audience: &str, other_
     expired["exp"] = json!(1);
     for (case, invalid) in [
         ("incorrect signature", sign(&signing_key(), &claims)),
-        ("wrong audience", fixture.token(json!(other_audience))),
+        (
+            "wrong audience",
+            fixture.token(json!(LEGACY_READONLY_AUDIENCE)),
+        ),
         ("expired token", sign(&fixture.key, &expired)),
     ] {
         assert_eq!(status(&invalid).await, StatusCode::UNAUTHORIZED, "{case}");
@@ -1625,7 +1644,7 @@ async fn advance_jwks_backoff() {
 async fn machine_client_mapping_must_match_the_bound_account() {
     let fixture = Fixture::start().await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    let mut claims = fixture.claims(json!(RO_AUDIENCE));
+    let mut claims = fixture.claims(json!(MCP_AUDIENCE));
     claims["azp"] = json!("ubs-builder");
     let response = fixture
         .read(&client, RO_PRINCIPAL, &sign(&fixture.key, &claims))
@@ -1660,11 +1679,10 @@ async fn machine_client_mapping_must_match_the_bound_account() {
 async fn authorization_observes_current_database_state_without_provisioning() {
     let fixture = Fixture::start().await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    let ro = fixture.token(json!(RO_AUDIENCE));
-    let rw = fixture.token(json!(RW_AUDIENCE));
-    let routes = [(RO_PRINCIPAL, ro.as_str()), (RW_PRINCIPAL, rw.as_str())];
+    let token = fixture.token(json!(MCP_AUDIENCE));
+    let routes = [RO_PRINCIPAL, RW_PRINCIPAL];
 
-    let mut unknown = fixture.claims(json!(RO_AUDIENCE));
+    let mut unknown = fixture.claims(json!(MCP_AUDIENCE));
     unknown["sub"] = json!("unmapped-subject");
     unknown["preferred_username"] = json!("unmapped");
     let response = fixture
@@ -1690,8 +1708,8 @@ async fn authorization_observes_current_database_state_without_provisioning() {
 
     for (roles, admin) in [(&[GlobalRole::Admin][..], true), (&[][..], false)] {
         fixture.set_roles(roles).await;
-        for (route, token) in routes {
-            let response = fixture.read(&client, route, token).await;
+        for route in routes {
+            let response = fixture.read(&client, route, &token).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 response.json::<Value>().await.expect("principal JSON")["admin"],
@@ -1700,9 +1718,9 @@ async fn authorization_observes_current_database_state_without_provisioning() {
         }
     }
     fixture.suspend_alice().await;
-    for (route, token) in routes.into_iter().chain([(RO_ABOUT, ro.as_str())]) {
+    for route in routes.into_iter().chain([RO_ABOUT]) {
         assert_eq!(
-            fixture.read(&client, route, token).await.status(),
+            fixture.read(&client, route, &token).await.status(),
             StatusCode::FORBIDDEN,
             "{route}"
         );

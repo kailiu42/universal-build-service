@@ -59,7 +59,7 @@ class SelectorGateTests(unittest.TestCase):
             with self.subTest(field=field):
                 contract = self.load(self.path)
                 contract["diagnostics"][route][field] = value
-                with self.assertRaisesRegex(ValueError, "admin_only tool and instance_admin permission"):
+                with self.assertRaisesRegex(ValueError, "admin tool and instance_admin permission"):
                     verify.verify_dispatch(contract)
 
     def test_diagnostic_filters_match_manifest(self):
@@ -68,18 +68,9 @@ class SelectorGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "query keys do not match the diagnostics contract"):
             verify.verify_dispatch(contract)
 
-    def test_exposed_dev_diagnostic_requires_dev_gate_and_permission(self):
-        route = "GET /admin/debug/v1/dev/pg/activity"
-        for field, value in (
-            ("tool", "ubs_diag_read"),
-            ("permission", "instance_admin"),
-            ("permission", "authenticated_principal"),
-        ):
-            with self.subTest(field=field, value=value):
-                contract = self.load(self.path)
-                contract["diagnostics"][route][field] = value
-                with self.assertRaisesRegex(
-                    ValueError,
-                    "dev_only tool and instance_admin_dev_grant_and_source_readiness permission",
-                ):
-                    verify.verify_dispatch(contract)
+    def test_admin_tool_cannot_expose_development_diagnostics(self):
+        contract = self.load(self.path)
+        diagnostics = contract["diagnostics"]
+        diagnostics["GET /admin/debug/v1/dev/pg/activity"] = diagnostics["GET /admin/debug/v1/daemons"]
+        with self.assertRaisesRegex(ValueError, "dev diagnostics are not MCP operations"):
+            verify.verify_dispatch(contract)

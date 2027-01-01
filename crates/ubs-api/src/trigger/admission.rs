@@ -161,23 +161,6 @@ pub(crate) async fn invoke(
     .map_err(|_| storage(TriggerError::Storage))?
 }
 
-/// Resolve the actual target and check admission policy without recording a token use.
-pub(crate) async fn preview(
-    state: &AppState,
-    token: &TriggerToken,
-    selection: Selection,
-) -> Result<(ProjectName, Option<PackageName>), ApiError> {
-    let selection = select(state, token, selection).await?;
-    let (project, package) = selection.target();
-    let target = (project.clone(), package.cloned());
-    let _metadata = write_lock(state, project).await?;
-    let mut tx = state.pool.begin().await.map_err(database)?;
-    let (project, package, _) = resolve_target(&mut tx, token, &selection).await?;
-    authorize(&mut tx, token, selection, project, package).await?;
-    tx.rollback().await.map_err(database)?;
-    Ok(target)
-}
-
 async fn select(
     state: &AppState,
     token: &TriggerToken,

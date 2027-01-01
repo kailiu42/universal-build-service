@@ -37,7 +37,6 @@ pub(crate) use service_auth::{
     BUILDINFO_AUDIENCE, SIGNER_AUDIENCE, SOURCE_RUNNER_AUDIENCE, STORAGE_AUDIENCE,
     default_cache_ttl, is_service_account, validate_service_accounts, validate_service_auth,
 };
-pub(crate) use trigger_tokens::TriggerTokenMaterials;
 
 fn has_password_parameter(url: &url::Url) -> bool {
     url.query_pairs().any(|(key, _)| {

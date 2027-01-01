@@ -1,5 +1,7 @@
 use axum::{
     Json,
+    body::Body,
+    extract::Request,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -11,7 +13,6 @@ use ubs_model::{
     service::ServiceMark,
     types::{FileName, Md5, PackageName, ProjectName, Rev},
 };
-use uuid::Uuid;
 
 use super::{Dispatch, Identity, WriteCall, conditional::with_tag, invalid};
 use crate::{
@@ -30,8 +31,7 @@ use crate::{
 pub(super) async fn execute(
     state: &Dispatch,
     identity: &Identity,
-    call: WriteCall<'_>,
-    _trace_id: Uuid,
+    mut call: WriteCall<'_>,
 ) -> Result<Response, ApiError> {
     let (project, package) = names(&call)?;
     if matches!(call.op.action, "branch" | "copy") {
@@ -44,10 +44,24 @@ pub(super) async fn execute(
         .authz
         .subject_uncached(&identity.principal)
         .await?;
-    let authorized = authorize(&state.app, &subject, &project, &package).await?;
+    let authorized = if matches!(call.op.action, "put_file" | "upload_source_blob") {
+        files::authorize_source_edit(&state.app, &subject, &project, &package).await?
+    } else {
+        authorize(&state.app, &subject, &project, &package).await?
+    };
     let target = authorized.target();
     scm::ensure_writable_in(&mut metadata, target.project_id, Some(target.id)).await?;
     let result = match call.op.action {
+        "put_file" | "upload_source_blob" => {
+            upload_file(
+                &state.app,
+                &identity.principal,
+                &subject,
+                &authorized,
+                &mut call,
+            )
+            .await
+        }
         "commit_sources" => {
             let base_rev = revision(call.condition()?)?;
             let changes: CommitChanges = json_body(&call)?;
@@ -110,26 +124,50 @@ pub(super) async fn execute(
     result
 }
 
-/// Finish a direct put_file after ingest, while the uploader holds the project metadata lock.
-pub(super) async fn finish_file(
-    state: &Dispatch,
-    identity: &Identity,
-    call: &WriteCall<'_>,
-    md5: &str,
-    _trace_id: Uuid,
+async fn upload_file(
+    state: &AppState,
+    principal: &Principal,
+    subject: &Subject,
+    authorized: &Authorized<ModifyPackage>,
+    call: &mut WriteCall<'_>,
 ) -> Result<Response, ApiError> {
-    let (project, package) = names(call)?;
-    let subject = state
-        .app
-        .authz
-        .subject_uncached(&identity.principal)
-        .await?;
-    let authorized = authorize(&state.app, &subject, &project, &package).await?;
-    let edit = file_edit(call, Some(md5.parse::<Md5>().map_err(ApiError::internal)?))?;
-    let result = commit_checked(&state.app, &identity.principal, &subject, &authorized, edit)
+    let Principal::User { login, .. } = principal else {
+        return Err(ApiError::authentication_required());
+    };
+    let file = files::file_name(call.param("file")?.to_owned())?;
+    files::check_upload_name(&file)?;
+    if file.as_str().starts_with("_service:") {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "file_read_only",
+            "Generated service files are read-only",
+        ));
+    }
+    let base_rev = call.if_match.as_deref().map(revision).transpose()?;
+    if let Some(base_rev) = base_rev {
+        let current = head_revision(state, authorized.target().id).await?;
+        if current.unwrap_or(Rev::new(0)) != base_rev {
+            return stale_response(current);
+        }
+    }
+    let body = Request::new(Body::from(call.take_file()?));
+    let blob =
+        files::store_authorized_blob(state, subject, authorized.target(), &file, login, body)
+            .await?;
+    let Some(base_rev) = base_rev else {
+        return Ok(
+            Json(json!({"md5":blob.md5, "sha256":blob.sha256, "size":blob.size})).into_response(),
+        );
+    };
+    let edit = CheckedEdit::file(
+        base_rev,
+        call.params.remove("comment"),
+        file,
+        Some(blob.md5),
+    );
+    commit_checked(state, principal, subject, authorized, edit)
         .await
-        .and_then(|commit| compact_revision(commit.revision()));
-    revision_response(&state.app, authorized.target().id, result).await
+        .and_then(|commit| compact_revision(commit.revision()))
 }
 
 fn names(call: &WriteCall<'_>) -> Result<(ProjectName, PackageName), ApiError> {
@@ -301,12 +339,14 @@ async fn collaborate(
     }
 }
 
-pub(super) fn revision(value: &str) -> Result<Rev, ApiError> {
+fn revision(value: &str) -> Result<Rev, ApiError> {
     let digits = value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
-        .unwrap_or(value);
-    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        .ok_or_else(invalid)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || digits.len() > 1 && digits.starts_with('0')
+    {
         return Err(invalid());
     }
     digits.parse().map(Rev::new).map_err(|_| invalid())
@@ -378,10 +418,7 @@ mod tests {
             destination_version("\"0\"").unwrap(),
             DestinationVersion::Absent
         ));
-        assert!(matches!(
-            destination_version("0").unwrap(),
-            DestinationVersion::Revision(rev) if rev.get() == 0
-        ));
+        assert!(destination_version("0").is_err());
         assert_eq!(revision("\"0\"").unwrap().get(), 0);
         assert_eq!(revision("\"42\"").unwrap().get(), 42);
         assert!(revision("W/\"42\"").is_err());

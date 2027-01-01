@@ -4,17 +4,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
-use serde_json::{Value, json};
+use serde_json::json;
 use ubs_backend::source::{
     DeleteMode, DeleteOptions, MetaVersion, PackageArchiveCondition, ProjectArchiveCondition,
-    SourceServiceError,
+    SourceErrorKind, SourceServiceError,
 };
 use ubs_model::types::{PackageName, ProjectName};
 use uuid::Uuid;
 
-use super::{
-    Dispatch, Identity, WriteCall, conditional::with_tag, confirm, invalid, missing_target,
-};
+use super::{Dispatch, Identity, WriteCall, conditional::with_tag, invalid};
 use crate::{
     auth::Principal,
     authz::Denial,
@@ -49,88 +47,60 @@ pub(super) async fn execute(
     let renderer = &MetadataRenderer;
     let result = if call.op.action == "delete_package" {
         let package: PackageName = call.param("package")?.parse().map_err(|_| invalid())?;
-        let authorized = match authorize_delete_package(app, &subject, &project, &package).await {
-            Ok(authorized) => authorized,
-            Err(error) => return Err(missing_target(state, identity, &call, error).await),
-        };
+        let authorized = authorize_delete_package(app, &subject, &project, &package).await?;
         let target = authorized.target();
         scm::ensure_writable_in(&mut lock, target.project_id, Some(target.id)).await?;
-        let preview = match app
+        let current = app
             .sources
             .preview_package_archive(&project, &package, renderer)
-            .await
-        {
-            Ok(preview) => preview,
-            Err(error) => return Err(missing_target(state, identity, &call, error.into()).await),
-        };
-        if preview.id != target.id || preview.project_id != target.project_id {
-            return Ok(stale());
+            .await?;
+        if current.id != target.id || current.project_id != target.project_id {
+            return Err(ApiError::missing());
         }
-        let version = json!({"etag":tag(preview.meta), "project_id":preview.project_id, "package_id":preview.id});
-        if let Some(reply) = check_and_confirm(
-            state,
-            identity,
-            &call,
-            &json!([{"project":project,"package":package}]),
-            &version,
-            "Archive the package and detach applicable references",
-        )
-        .await?
-        {
-            return Ok(reply);
+        let etag = tag(current.meta);
+        if call.condition()? != etag {
+            return stale(&etag);
         }
         let condition = PackageArchiveCondition {
-            project_id: preview.project_id,
-            id: preview.id,
-            meta: preview.meta,
+            project_id: current.project_id,
+            id: current.id,
+            meta: current.meta,
         };
-        app.sources
+        let result = app
+            .sources
             .delete_package_if_unchanged(&project, &package, &condition, options, renderer)
-            .await
+            .await;
+        if archive_target_changed(&result) {
+            let current = app
+                .sources
+                .preview_package_archive(&project, &package, renderer)
+                .await?;
+            if current.project_id != condition.project_id || current.id != condition.id {
+                return Err(ApiError::missing());
+            }
+            return stale(&tag(current.meta));
+        }
+        result
     } else {
-        let authorized = match authorize_delete_project(app, &subject, &project).await {
-            Ok(authorized) => authorized,
-            Err(error) => return Err(missing_target(state, identity, &call, error).await),
-        };
-        let preview = match app
+        let authorized = authorize_delete_project(app, &subject, &project).await?;
+        scm::ensure_writable_in(&mut lock, authorized.target().id, None).await?;
+        let current = app
             .sources
             .preview_project_archive(&project, renderer)
-            .await
-        {
-            Ok(preview) => preview,
-            Err(error) => return Err(missing_target(state, identity, &call, error.into()).await),
-        };
-        if preview.id != authorized.target().id {
-            return Ok(stale());
+            .await?;
+        if current.id != authorized.target().id {
+            return Err(ApiError::missing());
         }
-        let empty = call.op.action == "delete_empty_project";
-        if empty && !preview.packages.is_empty() && call.confirmation_id.is_none() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "project_not_empty",
-                "Project has live packages",
-            ));
-        }
-        let version = json!({"etag":tag(preview.meta), "project_id":preview.id, "impact":BASE64_URL_SAFE_NO_PAD.encode(preview.impact.as_bytes())});
-        let targets = json!([{"project":project,"package_count":preview.packages.len()}]);
-        if let Some(reply) = check_and_confirm(
-            state,
-            identity,
-            &call,
-            &targets,
-            &version,
-            "Archive the project and its local packages",
-        )
-        .await?
-        {
-            return Ok(reply);
+        let etag = tag(current.meta);
+        if call.condition()? != etag {
+            return stale(&etag);
         }
         let condition = ProjectArchiveCondition {
-            id: preview.id,
-            meta: preview.meta,
-            impact: preview.impact,
+            id: current.id,
+            meta: current.meta,
+            impact: current.impact,
         };
-        if empty {
+        let result = if call.op.action == "delete_empty_project" {
             app.sources
                 .delete_empty_project_if_unchanged(&project, &condition, renderer)
                 .await
@@ -138,7 +108,20 @@ pub(super) async fn execute(
             app.sources
                 .delete_project_if_unchanged(&project, &condition, options, renderer)
                 .await
+        };
+        if archive_target_changed(&result) {
+            let current = app
+                .sources
+                .preview_project_archive(&project, renderer)
+                .await?;
+            if current.id != condition.id {
+                return Err(ApiError::missing());
+            }
+            if current.meta != condition.meta {
+                return stale(&tag(current.meta));
+            }
         }
+        result
     };
     match result {
         Ok(()) => {
@@ -146,65 +129,30 @@ pub(super) async fn execute(
             lock.commit().await.map_err(ApiError::internal)?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        Err(SourceServiceError { code, .. })
-            if matches!(
-                code.as_str(),
-                "archive_target_changed" | "project_not_empty"
-            ) =>
-        {
-            Ok(stale())
-        }
+        Err(error) if error.kind == SourceErrorKind::Conflict => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            error.code,
+            error.summary,
+        )),
         Err(error) => Err(error.into()),
     }
 }
 
-async fn check_and_confirm(
-    state: &Dispatch,
-    identity: &Identity,
-    call: &WriteCall<'_>,
-    targets: &Value,
-    version: &Value,
-    effect: &'static str,
-) -> Result<Option<Response>, ApiError> {
-    let current = version["etag"].as_str().ok_or_else(invalid)?;
-    // On a confirmation retry the prior tag is part of the digest; a changed
-    // tag must produce a new preview instead of executing against the old one.
-    if call.confirmation_id.is_none() && call.condition()? != current {
-        return with_tag(
-            (
-                StatusCode::PRECONDITION_FAILED,
-                Json(json!({"code":"precondition_failed"})),
-            )
-                .into_response(),
-            current,
-        )
-        .map(Some);
-    }
-    let result = confirm(
-        state,
-        identity,
-        call,
-        targets,
-        version,
-        effect,
-        Some(current),
-    )
-    .await?;
-    match result {
-        Some(reply) if reply.status() == StatusCode::PRECONDITION_FAILED => {
-            with_tag(reply, current).map(Some)
-        }
-        None if call.condition()? != current => with_tag(stale(), current).map(Some),
-        result => Ok(result),
-    }
+fn archive_target_changed(result: &Result<(), SourceServiceError>) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|error| error.code.as_str() == "archive_target_changed")
 }
 
-fn stale() -> Response {
-    (
-        StatusCode::PRECONDITION_FAILED,
-        Json(json!({"code":"confirmation_stale"})),
+fn stale(current: &str) -> Result<Response, ApiError> {
+    with_tag(
+        (
+            StatusCode::PRECONDITION_FAILED,
+            Json(json!({"code":"precondition_failed"})),
+        )
+            .into_response(),
+        current,
     )
-        .into_response()
 }
 
 fn tag(version: MetaVersion) -> String {

@@ -19,7 +19,7 @@ use wiremock::{
     matchers::{body_string_contains, method, path},
 };
 
-use super::{Fixture, RO_AUDIENCE, RW_AUDIENCE};
+use super::{Fixture, MCP_AUDIENCE, PUBLIC_AUDIENCE};
 
 const VERSION: &str = "2026-07-28";
 const TOOL: &str = "ubs_instance_read";
@@ -125,8 +125,9 @@ async fn dual_endpoint_binary() {
         Command::new(binary)
             .arg("--listen")
             .arg(address.to_string())
-            .arg("--public-origin")
-            .arg(RW_AUDIENCE)
+            .arg("--resource")
+            .arg(MCP_AUDIENCE)
+            .arg("--enable-write")
             .arg("--issuer")
             .arg(PUBLIC_ISSUER)
             .arg("--api-origin")
@@ -159,12 +160,12 @@ async fn dual_endpoint_binary() {
         .no_proxy()
         .build()
         .expect("test client");
-    let authority = RW_AUDIENCE
-        .strip_prefix("https://")
-        .expect("fixture HTTPS origin");
-    let rw_token = fixture.token(json!(RW_AUDIENCE));
-    let ro_token = fixture.token(json!(RO_AUDIENCE));
-    for token in [&rw_token, &ro_token] {
+    let url = reqwest::Url::parse(MCP_AUDIENCE).expect("fixture MCP resource");
+    let authority = url.host_str().expect("fixture resource host");
+    let prefix = url.path().trim_end_matches('/');
+    let token = &fixture.token(json!(MCP_AUDIENCE));
+    let wrong_audience = fixture.token(json!(PUBLIC_AUDIENCE));
+    {
         let public = fixture
             .public
             .clone()
@@ -179,25 +180,24 @@ async fn dual_endpoint_binary() {
         assert_eq!(public.status(), StatusCode::UNAUTHORIZED);
     }
 
-    let credentials = [
-        ("/", "", RW_AUDIENCE, &rw_token, &ro_token),
-        ("/readonly", "/readonly", RO_AUDIENCE, &ro_token, &rw_token),
-    ];
-    for (path, metadata_suffix, resource, token, other_token) in credentials {
+    let readonly = format!("{prefix}/readonly");
+    let routes = [(prefix, true), (readonly.as_str(), false)];
+    for (path, rw) in &routes {
+        let rw = *rw;
         let metadata = client
-            .get(format!("http://{address}{METADATA}{metadata_suffix}"))
+            .get(format!("http://{address}{METADATA}{prefix}"))
             .header(header::HOST, authority)
             .send()
             .await
             .expect("discover OAuth resource");
         assert_eq!(metadata.status(), StatusCode::OK);
         let metadata: Value = metadata.json().await.expect("OAuth metadata JSON");
-        assert_eq!(metadata["resource"], resource);
+        assert_eq!(metadata["resource"], MCP_AUDIENCE);
         assert_eq!(metadata["authorization_servers"], json!([PUBLIC_ISSUER]));
         assert_eq!(metadata["bearer_methods_supported"], json!(["header"]));
 
         let target = format!("http://{address}{path}");
-        for invalid in [None, Some(other_token.as_str())] {
+        for invalid in [None, Some(wrong_audience.as_str())] {
             let response = rpc(
                 &client,
                 &target,
@@ -211,7 +211,7 @@ async fn dual_endpoint_binary() {
             let challenge = response.headers()[header::WWW_AUTHENTICATE]
                 .to_str()
                 .expect("Bearer challenge");
-            assert!(challenge.contains(&format!("{RW_AUDIENCE}{METADATA}{metadata_suffix}")));
+            assert!(challenge.contains(&format!("https://{authority}{METADATA}{prefix}")));
         }
 
         let discovered = result(
@@ -242,7 +242,6 @@ async fn dual_endpoint_binary() {
             .await,
         )
         .await;
-        let rw = resource == RW_AUDIENCE;
         let mut tools = Vec::new();
         let mut page = listed;
         for page_number in 1..=4 {
@@ -335,7 +334,7 @@ async fn dual_endpoint_binary() {
                 assert_eq!(output["data"]["revision"], "2.10.50");
             } else {
                 assert_eq!(output["data"]["subject_id"], fixture.alice_id);
-                assert_eq!(output["data"]["dev_allowed"], false);
+                assert_eq!(output["data"]["admin"], false);
             }
         }
 
@@ -418,16 +417,20 @@ async fn dual_endpoint_binary() {
         assert_eq!(unavailable["structuredContent"]["upstream_status"], 503);
 
         fixture.set_roles(&[]).await;
-        assert_eq!(
-            rpc_error(list(json!({"cursor": admin_cursor})).await).await,
-            -32602
+        let after = result(list(json!({"cursor": admin_cursor})).await).await;
+        assert!(
+            after["tools"]
+                .as_array()
+                .expect("remaining tools")
+                .iter()
+                .all(|tool| tool["name"] != DIAGNOSTICS)
         );
         assert_eq!(rpc_error(call("queue").await).await, -32602);
         assert_eq!(rpc_error(configure().await).await, -32602);
     }
 
     fixture.suspend_alice().await;
-    for (path, _, _, token, _) in credentials {
+    for (path, _) in routes {
         let revoked = rpc(
             &client,
             &format!("http://{address}{path}"),
