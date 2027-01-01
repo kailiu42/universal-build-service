@@ -434,6 +434,33 @@ struct OutputReference {
 struct Declaration<'a> {
     references: BTreeMap<&'a str, Reference>,
     source: Option<&'a str>,
+    version: Option<&'a str>,
+}
+
+// Pass only the verified-pair diagnostic's byte evidence, not paths or file
+// opens, to the declaration parser shared with the normal output check.
+pub(crate) fn inspect_declaration<'a>(
+    extension: &str,
+    contents: &'a [u8],
+    mut reference: impl FnMut(&str, u64, [Option<[u8; 32]>; 3]) -> Result<()>,
+) -> Result<(&'a str, &'a str)> {
+    let kind = match extension {
+        "dsc" => DeclarationKind::Dsc,
+        "changes" => DeclarationKind::Changes,
+        "buildinfo" => DeclarationKind::Buildinfo,
+        _ => anyhow::bail!("unknown declaration"),
+    };
+    let parsed = parse_declaration(contents, kind, true)?;
+    for (name, entry) in parsed.references {
+        if matches!(kind, DeclarationKind::Dsc) {
+            ensure!(source_attachment(name), "not a source attachment");
+        }
+        reference(name, entry.size, entry.checksums)?;
+    }
+    Ok((
+        parsed.source.context("missing Source field")?,
+        parsed.version.context("missing Version field")?,
+    ))
 }
 
 fn parse_declaration(
@@ -442,7 +469,7 @@ fn parse_declaration(
     strict: bool,
 ) -> Result<Declaration<'_>> {
     let contents = str::from_utf8(contents).context("declaration is not UTF-8")?;
-    let (fields, source) = checksum_fields(contents, kind, strict)?;
+    let (fields, source, version) = checksum_fields(contents, kind, strict)?;
     let mut references = BTreeMap::new();
     let base_field = kind.base_field();
     for (checksum, field) in Checksum::ALL.into_iter().zip(fields) {
@@ -497,7 +524,11 @@ fn parse_declaration(
             "{field_name} and {base_field} list different artifacts"
         );
     }
-    Ok(Declaration { references, source })
+    Ok(Declaration {
+        references,
+        source,
+        version,
+    })
 }
 
 type ChecksumFields<'a> = [Option<Vec<&'a str>>; 3];
@@ -506,7 +537,7 @@ fn checksum_fields(
     contents: &str,
     kind: DeclarationKind,
     strict: bool,
-) -> Result<(ChecksumFields<'_>, Option<&str>)> {
+) -> Result<(ChecksumFields<'_>, Option<&str>, Option<&str>)> {
     ensure!(
         !contents
             .bytes()
@@ -534,6 +565,7 @@ fn checksum_fields(
     let mut seen = BTreeSet::new();
     let mut current = None;
     let mut source = None;
+    let mut version = None;
     let mut source_field = false;
     let mut ended = false;
     let mut signature_found = false;
@@ -574,6 +606,9 @@ fn checksum_fields(
         if source_field {
             source = Some(value.trim_matches([' ', '\t']));
         }
+        if normalized == "version" {
+            version = Some(value.trim_matches([' ', '\t']));
+        }
         current = Checksum::ALL
             .iter()
             .position(|checksum| normalized == checksum.field(kind));
@@ -603,7 +638,7 @@ fn checksum_fields(
             "empty {field_name} field"
         );
     }
-    Ok((fields, source))
+    Ok((fields, source, version))
 }
 
 fn verify_artifact(

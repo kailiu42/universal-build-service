@@ -51,6 +51,7 @@ mod arch;
 pub mod archive;
 mod buildtime;
 mod debian;
+pub mod diagnostic;
 mod guest;
 mod isolation;
 mod outputs;
