@@ -255,6 +255,9 @@ impl Resources {
     }
 
     pub(crate) fn yocto_disk_class(&self) -> Option<DiskClass> {
+        if self.vm == VmType::Kube {
+            return dynamic_disk_class(MIB, self.kube_workspace_budget(self.certified_disk_budget));
+        }
         if let Some(bytes) = self.podman_slot_disk {
             return Some(DiskClass::Fixed { bytes });
         }

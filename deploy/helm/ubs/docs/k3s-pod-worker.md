@@ -1,10 +1,12 @@
 # Build workers on K3s
 
 `podWorker` is off by default. It runs a UBS controller Deployment and creates
-one ordinary Kubernetes Job per attempt for RPM, Debian, Arch, and Alpine.
-Each build Job uses disk-backed `emptyDir` for work, input and output. No
-Job uses the controller's state claim. Do not enable a pool before independent
-security signoff for the target runtime and cluster.
+one ordinary Kubernetes Job per attempt for either packages (RPM, Debian, Arch,
+and Alpine) or build-only Yocto (Scarthgap). A controller offers one of those
+workloads, not both. Each Job uses private, bounded, disk-backed `emptyDir`
+volumes. No Job uses the controller's state claim, another PVC, a scratch
+claim, or a sidecar. Do not enable a pool before independent security signoff
+for the target runtime and cluster.
 
 ## Prerequisites
 
@@ -76,7 +78,8 @@ Create its credential Secret `build-controller-oidc` in the release namespace wi
 not a key.
 
 Use these values for a worker-only release, replacing the example hostnames,
-IP and digest before installing:
+IP and digest before installing. These values use the default Package
+workload; see [Build-only Yocto](#build-only-yocto) for the Yocto overlay.
 
 ```yaml
 global:
@@ -136,12 +139,13 @@ Install only one Pod worker controller release per build namespace. Use a
 distinct owner (worker ID) across the gateway's pools.
 Keep the owner and its claim unchanged through restarts and upgrades.
 A `ReadWriteOnce` claim holds private controller state and cache, not Job
-volumes. Do not expose its recovery records to build Pods. On restart the
-controller can resume only if its saved Job still matches the configured
+volumes. Do not expose its recovery records to build Pods. After restart, a
+Package attempt can resume only if its saved Job still matches the configured
 environment and the original dispatcher replica still has the live lease
-binding. For recovery across loss of the controller node, use a StorageClass
-that can reattach the volume on another eligible node; K3s `local-path` cannot
-do that.
+binding. The controller cleans up saved Yocto attempts instead of resuming
+them or publishing their results. For recovery across loss of the controller
+node, use a StorageClass that can reattach the volume on another eligible
+node; K3s `local-path` cannot do that.
 All three capacity fields are required. Memory and disk are quoted binary
 size strings and must be exact multiples of MiB. CPU stays an integer in
 millicores. Budget Job storage and runtime overhead for each concurrent
@@ -153,9 +157,9 @@ set `networkPolicy.allow.podWorker.egress` to the DNS, Kubernetes API,
 worker gateway, issuer, and storage endpoints. The separate
 build namespace always has deny-by-default ingress and egress, with the single
 storage IP exception. Interactive Pod access and port forwarding are denied.
-It uses narrowly scoped fail-closed admission because the build phase
-needs explicit namespace-local build capabilities. Do not grant general
-privileged Pods access to this namespace.
+It uses narrowly scoped fail-closed admission and grants namespace-local build
+capabilities only to the Package build phase. Do not grant general privileged
+Pods access to this namespace.
 
 ### Job storage and migration
 
@@ -172,10 +176,10 @@ Remove the old scratch and native profile configuration and
 for `podWorker.config.workloads.package.formats` (RPM, Debian, Arch and Alpine
 by default) using the same digest-pinned image for the controller and all
 Package Job phases. Do not set images per format in Helm values. Pod workers
-do not support Yocto or PESIGN.
+do not support PESIGN.
 
-The dispatcher grants disk for `/work`. The worker adds `input_budget`
-and `output_budget` (each defaults to `1GiB`) for `/input` and `/output`,
+For Package Jobs, the dispatcher grants disk for `/work`. The worker adds
+`input_budget` and `output_budget` (each defaults to `1GiB`) for `/input` and `/output`,
 and `disk_overhead` (defaults to `4GiB`) for writable layers and logs.
 The sum is each build container's ephemeral-storage request and limit;
 the three `emptyDir` volumes have their own size limits. These budgets are
@@ -198,6 +202,101 @@ kubectl label namespace ubs-builds pod-security.kubernetes.io/enforce=privileged
 helm upgrade --install pilot deploy/helm/ubs --namespace ubs \
   --values ./pod-worker-values.yaml --wait --timeout 5m
 ```
+
+### Build-only Yocto
+
+Use a separate release, stable controller ID, and dedicated build namespace
+for Yocto. Start with the controller values above and save this overlay as
+`yocto-workload-values.yaml`. Set `package` to `null` to remove the chart
+default; the resulting `workloads` must have exactly one entry.
+
+```yaml
+podWorker:
+  config:
+    worker:
+      pool: yocto-pilot
+      hostarch: x86_64
+    kubernetes:
+      namespace: ubs-yocto-builds
+      owner: yocto-pilot-controller
+      node_selector:
+        kubernetes.io/arch: amd64
+    workloads:
+      package: null
+      yocto:
+        workspace_dir: /var/lib/ubs-worker/yocto-workspace
+        cache_dir: /var/lib/ubs-worker/yocto-cache
+        trusted_origins: [https://storage-build.example.net]
+        cachestore_url: https://storage-build.example.net
+        executors:
+          scarthgap:
+            image: "registry.example.net/ubs/yocto-executor@sha256:<published-64-digit-digest>"
+```
+
+After preparing the runtime and namespace as described above, install with
+both values files:
+
+```sh
+helm upgrade --install yocto-pilot deploy/helm/ubs --namespace ubs \
+  --values ./pod-worker-values.yaml --values ./yocto-workload-values.yaml \
+  --wait --timeout 5m
+```
+
+Use distinct directories on the controller's state claim. Both the
+`trusted_origins` list and `cachestore_url` must use the configured
+`kubernetes.storage_hostname` over HTTPS on port 443. Use an HTTPS origin,
+not a URL with a base path. Publish the required artifact and cache routes on
+that gateway; don't add another destination to the Job's egress policy. For
+a private CA, configure `global.trustedCA` and set
+`podWorker.config.workloads.yocto.cachestore_ca_file: /etc/ubs/ca/ca.crt`.
+Do not provide source credentials or source network settings to the Pod
+worker.
+
+Publish the [Yocto executor](../../../../images/yocto-executor/README.md) without
+changing the OCI manifest digest. Use that digest in both the chart and the
+[scheduler's pinned Scarthgap configuration](../README.md#configure-yocto-scheduling).
+The chart supplies the
+controller's pinned image as `provider.kubernetes.worker_image` for the
+trusted fetch and transfer phases; only the non-root build phase uses the
+executor image. Kubernetes `fetch` here means staging already prepared
+inputs from UBS storage, not running Yocto's source-fetch preparation step.
+
+| Yocto phase | Writable `emptyDir` mounts | Read-only `emptyDir` mounts | Job input and tickets |
+|---|---|---|---|
+| `fetch` init | `/ubs/{bitbake,layers,downloads,sstate-mirror,work}`, `/output` | — | `/job`, download ticket |
+| `build` init | `/ubs/work`, `/tmp` | `/ubs/{bitbake,layers,downloads,sstate-mirror}` | None |
+| `transfer` | `/output` | `/ubs/work` | `/job`, download and upload tickets |
+
+Size the disk grant for `/ubs/work`, `input_budget` for the staged BitBake,
+layers, downloads, and sstate together, `output_budget` for transfer staging,
+and `disk_overhead` for temporary files, writable layers, and logs. Test with
+representative input and output sizes. Fetch can briefly hold one verified
+snapshot twice while installing it on its read-only build mount. For large
+input budgets, leave room for that copy in the Job's total ephemeral-storage
+request (in addition to temporary files and logs). For both user namespaces and Kata,
+verify that the executor sees `/ubs/work` on a supported filesystem and that
+it can write to its work and temporary volumes as UID/GID 1000.
+
+The build runs a single `bitbake -k` against the prepared inputs and local
+cache mirror, with BitBake network access disabled. Kubernetes NetworkPolicy
+applies to the whole Pod, so the build container shares the storage gateway
+IP exception with fetch and transfer. The build has no ticket, service-account
+token, or cache, gateway, or source credentials. Make sure the gateway does
+not grant anonymous access to protected objects. Do not use this deployment
+for workloads that require the build container to have no network route at
+all.
+
+Keep separately deployed, authorized KVM or Podman workers able to run Yocto
+resolve, plan, and fetch. For each build relying on this controller, those
+preparation offers must be in the same eligible dispatcher pool, meet the
+build's effective isolation policy and other routing requirements, and match
+the architecture, Scarthgap release, and executor digest. Kubernetes workers
+do not advertise preparation support; without an eligible preparation worker,
+the build cannot progress to this pool's Kubernetes execution stage.
+Kata can satisfy VM isolation; user namespaces require policy permitting them.
+Kubernetes Jobs do not provide a hard disk sizing contract. Route Yocto
+workloads requiring hard disk sizing only to native KVM, not to Kata, user
+namespaces, or Podman.
 
 ### Route builds to the pool
 
@@ -263,9 +362,9 @@ If startup or an attempt fails, look at the controller logs and any Job
 scheduling or admission events; do not bypass the admission checks or
 change the isolation mode to get it running.
 
-For a build demonstration, use a test project with a small known-good
-package, select the pilot pool and an isolation policy that permits that
-runtime, and request a rebuild. Roll out the dispatcher that sends
+For a Package controller, use a test project with a small known-good package,
+select the pilot pool and an isolation policy that permits that runtime, and
+request a rebuild. Roll out the dispatcher that sends
 `AssignJob.grant` before using the Kubernetes worker for builds. Verify
 via the UBS CLI (`ubsc results`) and the OBS build log that the build
 completed and the resulting package arrived in repository storage. Watch the
@@ -274,6 +373,25 @@ it should show `fetch` and `build` as init containers and `transfer` as
 the only regular container. Check that successful runs remove their Job
 and companion objects; finished Jobs have a fallback TTL of 15 minutes.
 Do not print ticket data or dump Secret objects as part of validation.
+
+Before opening a Yocto pool, render and check the chart in its intended userns
+or Kata mode. Confirm that the controller, trusted phases, and executor are
+bound to the intended image digests, that the namespace policies are active,
+and that the build phase cannot mount `/job`, `/ticket`, or a PVC or use an
+unapproved image. Helm checks do not prove that the target runtime enforces
+isolation or that the network plugin enforces the storage-only rule.
+
+Run a disposable Scarthgap build through resolve, plan, and fetch on an eligible
+preparation worker and verify that the Kubernetes worker runs only the build.
+Check that there is one Job per attempt, with the documented phase order and
+mount permissions, and that the successful artifacts and per-unit logs are
+visible through UBS. Repeat with a deliberately failing recipe and an
+independent successful target; verify that the per-unit results distinguish
+them rather than reporting every target as failed. Try cancellation and
+eviction and verify that neither publishes a successful result and that the
+Job and its companion objects are removed. Check that a mismatched executor,
+unmet isolation, or absent preparation offer cannot dispatch the wrong work
+to the Kubernetes controller.
 
 See the [per-build Pod acceptance harness](../../../../crates/ubs-qa/e2e/README.md#per-build-pod-acceptance-k3s)
 for a disposable K3s lifecycle run and the Kata validation procedure.

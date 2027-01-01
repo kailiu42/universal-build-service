@@ -33,17 +33,27 @@ use tonic::{
 use ubs_proto::{
     capability::{CAPABILITY_METADATA_KEY, CapabilityToken},
     worker::v1::{
-        BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
-        ExecutionClass, ExecutionDiskClass, ExecutionOffer, ExecutionProvider, ExecutionSelection,
-        ExecutionWorkload, IsolationPolicy, JobOutcome, PackageFormat, ResolveInputsRequest,
-        ResolveInputsResponse, ResourceGrant, ResourceTelemetry, SessionRequest, SessionResponse,
-        StreamLogRequest, StreamLogResponse,
+        BeginUploadRequest, BeginUploadResponse, CancelMode, CommitResultRequest,
+        CommitResultResponse, ExecutionClass, ExecutionDiskClass, ExecutionOffer,
+        ExecutionProvider, ExecutionSelection, ExecutionWorkload, IsolationPolicy, JobOutcome,
+        PackageFormat, ResolveInputsRequest, ResolveInputsResponse, ResourceGrant,
+        ResourceTelemetry, SessionRequest, SessionResponse, StreamLogRequest, StreamLogResponse,
+        YoctoBitbakeSnapshot, YoctoBuildOutput, YoctoExecution, YoctoFailed, YoctoMode,
+        YoctoRelease, YoctoTask, YoctoUnitResult,
         worker_gateway_server::{WorkerGateway, WorkerGatewayServer},
+        yocto_unit_result,
     },
 };
 
 use super::*;
-use crate::{Runtime, cache::BinaryCache, config::WorkerConfig, gateway::Gateway, resources, slot};
+use crate::{
+    Runtime,
+    cache::BinaryCache,
+    config::WorkerConfig,
+    gateway::Gateway,
+    pod::{YoctoManifest, YoctoPayload},
+    resources, slot,
+};
 
 const JOBS: &str = "/apis/batch/v1/namespaces/ubs-builds/jobs";
 const PODS: &str = "/api/v1/namespaces/ubs-builds/pods";
@@ -58,6 +68,10 @@ const SLOT: u32 = 2;
 const IMAGE: &str = concat!(
     "registry.example.invalid/build@sha256:",
     "1111111111111111111111111111111111111111111111111111111111111111"
+);
+const YOCTO_IMAGE: &str = concat!(
+    "registry.example.invalid/yocto@sha256:",
+    "2222222222222222222222222222222222222222222222222222222222222222"
 );
 const BUILDINFO: &[u8] = br#"<buildinfo project="home:test" repository="standard" package="demo">
     <arch>x86_64</arch><file>demo.spec</file><config>Type: spec</config>
@@ -131,6 +145,92 @@ fn phases() -> [Phase<'static>; 2] {
             "volumeMounts": [{"name":"workspace","mountPath":"/work"}]
         }),
     })
+}
+
+#[tokio::test]
+async fn yocto_job_exposes_only_fixed_workload_mounts_to_the_executor() -> Result<()> {
+    let api = Api::start().await?;
+    let cfg = config(None);
+    let root = tempfile::tempdir()?;
+    let controller = api.controller(&cfg, root.path()).await?;
+    let mut spec = generic_job(&[], &[]);
+    let work = 512 * MIB;
+    let scratch = cfg.input_bytes().max(cfg.output_bytes());
+    spec.disk_bytes = work + cfg.disk_overhead_bytes();
+    let job = manifest::yocto_job(&cfg, &spec, YOCTO_IMAGE, work, scratch);
+    controller.validate_job_template(
+        &spec,
+        &job,
+        JobLayout::Yocto {
+            executor: YOCTO_IMAGE,
+        },
+    )?;
+    assert!(
+        controller
+            .validate_job_template(&spec, &job, JobLayout::Uniform)
+            .is_err()
+    );
+    assert!(
+        controller
+            .validate_job_template(&spec, &job, JobLayout::Yocto { executor: IMAGE })
+            .is_err()
+    );
+    let pod = &job["spec"]["template"]["spec"];
+    let mounts = |entries: &Value| -> Value {
+        json!(
+            entries
+                .as_array()
+                .expect("mounts")
+                .iter()
+                .map(|mount| {
+                    assert!(mount.get("subPath").is_none() && mount.get("subPathExpr").is_none());
+                    (
+                        mount["mountPath"].as_str().expect("path"),
+                        mount["readOnly"].as_bool().expect("mode"),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        )
+    };
+    let fetch = &pod["initContainers"][0];
+    let build = &pod["initContainers"][1];
+    let transfer = &pod["containers"][0];
+    assert_eq!(
+        mounts(&fetch["volumeMounts"]),
+        json!({"/ubs/bitbake":false,"/ubs/layers":false,"/ubs/downloads":false,
+            "/ubs/sstate-mirror":false,"/ubs/work":false,"/output":false,"/job":true,"/ticket":true})
+    );
+    assert_eq!(
+        mounts(&build["volumeMounts"]),
+        json!({"/ubs/bitbake":true,"/ubs/layers":true,"/ubs/downloads":true,
+            "/ubs/sstate-mirror":true,"/ubs/work":false,"/tmp":false})
+    );
+    assert_eq!(
+        mounts(&transfer["volumeMounts"]),
+        json!({"/ubs/work":true,"/output":false,"/job":true,"/ticket":true})
+    );
+    assert_eq!(build["securityContext"]["runAsUser"], 1000);
+    assert_eq!(build["securityContext"]["runAsNonRoot"], true);
+    assert_eq!(
+        build["securityContext"]["capabilities"],
+        json!({"drop":["ALL"]})
+    );
+    assert_eq!(pod["automountServiceAccountToken"], false);
+    assert_eq!(pod["securityContext"]["fsGroup"], 1000);
+    assert!(build["args"][0].as_str().is_some_and(|command| {
+        command.ends_with("main.py build </ubs/bitbake/request.json >/ubs/work/ubs-result.json")
+    }));
+    for volume in pod["volumes"].as_array().context("Job volumes")? {
+        assert!(volume.get("hostPath").is_none() && volume.get("persistentVolumeClaim").is_none());
+        if let Some(empty_dir) = volume.get("emptyDir") {
+            let limit: u64 = empty_dir["sizeLimit"]
+                .as_str()
+                .context("finite volume budget")?
+                .parse()?;
+            assert!((1..=spec.disk_bytes).contains(&limit));
+        }
+    }
+    Ok(())
 }
 
 const VOLUMES: &[TemporaryVolume<'_>] = &[TemporaryVolume {
@@ -619,6 +719,222 @@ async fn package_adapter_preserves_build_peaks_and_honors_storage_fences() -> Re
     Ok(())
 }
 
+fn yocto_task() -> YoctoTask {
+    YoctoTask {
+        schema_version: 1,
+        mode: YoctoMode::Batch.into(),
+        plan_id: 7,
+        units: vec!["hello".into()],
+        execution: Some(YoctoExecution {
+            release: YoctoRelease::Scarthgap.into(),
+            executor_image: format!("sha256:{}", "2".repeat(64)),
+            context_digest: "a".repeat(64),
+            bitbake: Some(YoctoBitbakeSnapshot {
+                project: "Tools:BitBake".into(),
+                commit: "b".repeat(40),
+                snapshot_id: 3,
+                storage_url: "https://storage.example.invalid/shards".into(),
+                ..Default::default()
+            }),
+            machine: "qemux86-64".into(),
+            distro: "nodistro".into(),
+            targets: vec!["hello:compile".into()],
+            domain_chain: vec![1],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn yocto_succeeded_pod() -> Value {
+    json!({
+        "phase":"Succeeded",
+        "initContainerStatuses":[terminated("fetch", 0), terminated("build", 0)],
+        "containerStatuses":[terminated("transfer", 0)]
+    })
+}
+
+#[tokio::test]
+async fn yocto_receipt_requires_complete_transfer_and_confirmed_cleanup() -> Result<()> {
+    let output = YoctoBuildOutput {
+        schema_version: 1,
+        units: vec![YoctoUnitResult {
+            unit: "hello".into(),
+            status: Some(yocto_unit_result::Status::Failed(YoctoFailed {
+                details: Some("compile error".into()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let mut frame = Vec::new();
+    YoctoManifest {
+        outcome: JobOutcome::Failed.into(),
+        output: output.clone(),
+        files: Vec::new(),
+    }
+    .write_frame(&mut frame)?;
+    for (status, log, fail_cleanup, cancelled, reason) in [
+        (
+            yocto_succeeded_pod(),
+            frame.clone(),
+            false,
+            false,
+            "reported failed units",
+        ),
+        (
+            yocto_succeeded_pod(),
+            b"truncated receipt\n".to_vec(),
+            false,
+            false,
+            "malformed",
+        ),
+        (
+            yocto_succeeded_pod(),
+            frame.clone(),
+            true,
+            false,
+            "cleanup was not confirmed",
+        ),
+        (
+            json!({"phase":"Failed","reason":"Evicted",
+            "message":"Usage of EmptyDir volume \"work\" exceeds the limit \"1Gi\"."}),
+            Vec::new(),
+            false,
+            false,
+            "evicted",
+        ),
+        (
+            json!({"phase":"Failed","initContainerStatuses":[terminated("fetch", 0),terminated("build", 0)],
+            "containerStatuses":[terminated("transfer", 1)]}),
+            frame.clone(),
+            false,
+            false,
+            "transfer phase failed",
+        ),
+        (
+            json!({"phase":"Failed","initContainerStatuses":[terminated("fetch", 0),terminated("build", 0)],
+            "containerStatuses":[terminated("transfer", crate::pod::YOCTO_MALFORMED_REPORT_EXIT_CODE)]}),
+            frame.clone(),
+            false,
+            false,
+            "rejected a malformed build report",
+        ),
+        (
+            json!({"phase":"Running","initContainerStatuses":[{"name":"fetch","state":{"running":{}}}]}),
+            Vec::new(),
+            false,
+            true,
+            "execution cancelled",
+        ),
+    ] {
+        let api = Api::start().await?;
+        {
+            let mut cluster = api.state();
+            cluster.pod_status = Some(status);
+            cluster.yocto_receipt = Some(log);
+            cluster.fail_delete = fail_cleanup;
+            cluster.yocto_wait_for_upload = reason == "reported failed units";
+        }
+        let root = tempfile::tempdir()?;
+        let config = api.worker_config(root.path())?;
+        let cfg = config.kubernetes().context("Kubernetes settings")?;
+        let controller = api.controller(cfg, root.path()).await?;
+        let task = yocto_task();
+        let assign = AssignJob {
+            yocto_task: Some(task.clone()),
+            ..assignment()
+        };
+        controller.initialize(SLOT, &assign)?;
+        let payload = YoctoPayload {
+            task: task.encode_to_vec(),
+            request: b"{}".to_vec(),
+            trusted_origins: vec!["https://storage.example.invalid".into()],
+            storage_ca: None,
+            cachestore_ca: None,
+            cachestore_url: "https://storage.example.invalid/cache".into(),
+            disk_bytes: 1024 * MIB,
+            log_bytes: MIB,
+            unit_log_bytes: MIB,
+            cache_object_bytes: MIB,
+            input_bytes: cfg.input_bytes(),
+            output_bytes: cfg.output_bytes(),
+            job_id: assign.job_id,
+            attempt: assign.attempt,
+        };
+        let runtime = Arc::new(Runtime {
+            yocto: None,
+            plane: config.plane()?,
+            gateway: Gateway::new(&config).await?,
+            cache: BinaryCache::open(&config.cache).await?,
+            resources: resources::Resources::fixture(ResourceVector::default()),
+            cgroups: None,
+            native_kvm: None,
+            ready: watch::channel(false).0,
+            kube: Some(controller),
+            podman: None,
+            config,
+        });
+        let (job, cancel) = slot::Job::kube_fixture(
+            runtime,
+            SLOT,
+            assign.clone(),
+            CapabilityToken::try_from(CAPABILITY.to_owned())?,
+        );
+        let controller = job.runtime.kube.as_ref().context("controller")?;
+        let (events, mut received) = mpsc::unbounded_channel();
+        let execute = controller.execute_yocto(&job, &payload, YOCTO_IMAGE, &events);
+        let result = timeout(Duration::from_secs(5), async {
+            if cancelled {
+                let stop = async {
+                    if matches!(received.recv().await, Some(slot::Event::Started(..))) {
+                        cancel.send_replace(CancelMode::Discard);
+                    }
+                };
+                tokio::join!(execute, stop).0
+            } else {
+                execute.await
+            }
+        })
+        .await?;
+        if fail_cleanup {
+            assert!(result.is_err());
+            assert!(job.root.join(state::QUARANTINE).exists());
+            assert!(controller.forget(SLOT).is_err());
+            api.state().fail_delete = false;
+        } else {
+            let receipt = result?;
+            if reason == "reported failed units" {
+                let receipt = receipt.context("a valid failed outcome must be publishable")?;
+                assert_eq!(receipt.output, output);
+                assert_eq!(receipt.outcome, i32::from(JobOutcome::Failed));
+                assert!(
+                    controller
+                        .can_resume(SLOT, assign.job_id, assign.attempt, assign.lease_id)
+                        .await?,
+                    "same-incarnation reconnect must allow commit after cleanup"
+                );
+            } else {
+                assert!(receipt.is_none());
+            }
+            api.assert_clean();
+        }
+        assert!(
+            fs::read_to_string(job.root.join(".build.log"))?.contains(reason),
+            "{reason}"
+        );
+        assert!(
+            !job.root.join(state::RESULT).exists(),
+            "Yocto receipts are never persisted"
+        );
+        assert!(controller.recover().await?.is_empty());
+        assert!(!job.root.exists());
+        api.assert_clean();
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Cluster {
     jobs: BTreeMap<String, Value>,
@@ -632,6 +948,9 @@ struct Cluster {
     pod_job_uid: Option<String>,
     pod_patch: Value,
     package: Option<PackageCase>,
+    yocto_receipt: Option<Vec<u8>>,
+    yocto_wait_for_upload: bool,
+    fail_delete: bool,
     polls: usize,
     upload_projected: bool,
     log_requests: Vec<(usize, bool)>,
@@ -1012,6 +1331,9 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
             };
             match method {
                 Method::GET => Json(existing).into_response(),
+                Method::DELETE if cluster.fail_delete => {
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
                 Method::DELETE
                     if body["propagationPolicy"] == "Foreground"
                         && body["preconditions"]["uid"] == existing["metadata"]["uid"] =>
@@ -1081,6 +1403,16 @@ impl Cluster {
                 }),
                 _ => json!({"phase":"Succeeded"}),
             }
+        } else if self.yocto_wait_for_upload
+            && !self.companions.contains_key(&format!("{SECRETS}/{job}"))
+        {
+            json!({"phase":"Running","initContainerStatuses":[{"name":"fetch","state":{"running":{}}}]})
+        } else if self.yocto_wait_for_upload && !self.upload_projected {
+            json!({
+                "phase":"Running",
+                "initContainerStatuses":[terminated("fetch", 0), terminated("build", 0)],
+                "containerStatuses":[{"name":"transfer","state":{"running":{}}}]
+            })
         } else if let Some(status) = &self.pod_status {
             status.clone()
         } else {
@@ -1179,6 +1511,12 @@ impl Cluster {
             }
         }
         match container.as_deref() {
+            Some("build") if self.yocto_receipt.is_some() => LIVE_LOG.into_response(),
+            Some("transfer") if self.yocto_receipt.is_some() => self
+                .yocto_receipt
+                .clone()
+                .unwrap_or_default()
+                .into_response(),
             Some("build") => {
                 self.log_requests.push((self.polls, follow));
                 let mut frames = format!("UBS_WORKER_LOG_V1 0 {}\n", STANDARD.encode(LIVE_LOG));

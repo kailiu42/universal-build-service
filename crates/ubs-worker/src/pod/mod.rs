@@ -4,6 +4,7 @@ mod frames;
 mod native;
 mod payload;
 mod storage;
+mod yocto;
 
 use std::{
     collections::BTreeMap,
@@ -29,11 +30,13 @@ pub(crate) use crate::executor::result_metadata::STAGED_METADATA as METADATA_DIR
 pub use frames::{BuildLog, BuildSample, MAX_FRAME_BYTES, Manifest};
 pub use payload::{NativeInput, Payload};
 pub(crate) use ubs_builder::runtime::POD_ISOLATION_EXIT_CODE as NATIVE_ISOLATION_EXIT_CODE;
+pub use yocto::{MAX_YOCTO_MANIFEST_BYTES, YoctoManifest, YoctoPayload};
 
 // Reserved for the credential-bearing fetch and transfer entry points.
 pub(crate) const PHASE_FAILED_EXIT_CODE: i32 = 71;
 pub(crate) const PHASE_BADHOST_EXIT_CODE: i32 = 72;
 pub(crate) const PHASE_FENCED_EXIT_CODE: i32 = 73;
+pub(crate) const YOCTO_MALFORMED_REPORT_EXIT_CODE: i32 = 74;
 
 /// Container entry point for a single ordered worker phase.
 #[derive(Debug, Clone, Copy, clap::Subcommand)]
@@ -44,6 +47,10 @@ pub enum Phase {
     Build,
     /// Upload the staged result to storage.
     Transfer,
+    /// Verify and stage offline Yocto inputs.
+    YoctoFetch,
+    /// Validate and stage the completed Yocto build results.
+    YoctoTransfer,
 }
 
 /// Runs the requested container phase.
@@ -53,6 +60,8 @@ pub async fn run(phase: Phase) -> Result<()> {
     match phase {
         Phase::Fetch => storage_result("fetch", storage::fetch().await),
         Phase::Transfer => storage_result("transfer", storage::transfer().await),
+        Phase::YoctoFetch => storage_result("yocto-fetch", yocto::fetch().await),
+        Phase::YoctoTransfer => storage_result("yocto-transfer", yocto::transfer().await),
         Phase::Build => {
             if let Err(error) = native::run().await {
                 if error.is::<native::IsolationFailure>() {

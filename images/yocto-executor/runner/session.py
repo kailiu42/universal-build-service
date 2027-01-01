@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 from source_transport import AUTH_DIR, load_grants
 
@@ -52,12 +53,24 @@ def mount_type(path):
     return None
 
 
-def check_workspace(path, *, podman):
+def check_workspace(path, *, podman, kubernetes=False):
     filesystem = mount_type(path)
-    if not filesystem or (not podman and filesystem not in ("ext4", "xfs")) \
+    if not filesystem or (not (podman or kubernetes) and filesystem not in ("ext4", "xfs")) \
             or os.statvfs(path).f_flag & os.ST_RDONLY:
-        kind = "writable" if podman else "writable xfs or ext4"
+        kind = "writable" if podman or kubernetes else "writable xfs or ext4"
         raise RuntimeError(f"mount a private {kind} workspace at /ubs/work")
+    if kubernetes:
+        if filesystem in ("tmpfs", "ramfs"):
+            raise RuntimeError("Kubernetes workspace must be disk-backed")
+        with tempfile.TemporaryFile(dir=path) as probe:
+            attr = "user.ubs-workspace"
+            try:
+                os.setxattr(probe.fileno(), attr, b"yes")
+                supported = os.getxattr(probe.fileno(), attr) == b"yes"
+            except OSError:
+                supported = False
+            if not supported:
+                raise RuntimeError("Kubernetes workspace does not preserve user xattrs")
 
 
 def readonly_mount(path):
@@ -321,7 +334,8 @@ class Session:
     def activate(self):
         if os.geteuid() == 0:
             raise RuntimeError("the runner must not run as root")
-        check_workspace(self.top, podman=os.environ.get("UBS_PODMAN_WORKSPACE") == "1")
+        check_workspace(self.top, podman=os.environ.get("UBS_PODMAN_WORKSPACE") == "1",
+                        kubernetes=os.environ.get("UBS_KUBERNETES_WORKSPACE") == "1")
         if any(os.path.lexists(path) for path in
                (self.tmp, self.dl, self.conf.parent, Path(self.expected["PERSISTENT_DIR"]))):
             raise RuntimeError("BitBake needs a fresh work directory")

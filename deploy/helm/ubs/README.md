@@ -842,10 +842,11 @@ commit results to repostore.
 Use `worker` for native KVM builds (RPM by default). To run both PESIGN
 rounds in an authorized RPM/KVM pool, set `worker.config.workloads.package.pesign: true`;
 this is separate from the control plane's `pesign.allowedPackages`.
-The opt-in `podWorker` component supports RPM, Debian, Arch, and Alpine
-on certified user namespace or Kata nodes. It runs one controller with
-a durable claim and creates one Job per attempt with disk-backed `emptyDir`
-volumes in a dedicated build namespace. See the
+The opt-in `podWorker` component runs a dedicated controller for either
+packages (RPM, Debian, Arch, and Alpine) or build-only Yocto (Scarthgap) on
+certified user namespace or Kata nodes. The controller uses a durable claim
+but creates one ordinary Job per attempt using only temporary, disk-backed
+`emptyDir` volumes for build data in a dedicated build namespace. See the
 [Pod worker guide](docs/k3s-pod-worker.md) for runtime prerequisites,
 explicit resource grants, and verification.
 
@@ -864,10 +865,14 @@ builds between pools. When no suitable worker matches the effective
 policy, the build stays `scheduled` and its `details` explains why.
 
 The dispatcher matches a frozen package format against offers in the
-requested pool. Separate KVM and Pod workers into distinct pools. Group
+requested pool. Use distinct KVM and Pod pools for packages. Group
 repositories by intended pool and set the project or package resource
 policy's `worker_pool` and any required policy labels. Route PESIGN work
-only to its certified native KVM RPM pool.
+only to its certified native KVM RPM pool. For build-only Yocto, the eligible
+pool must also include separately deployed, authorized KVM or Podman
+preparation workers that match the effective isolation policy and exact
+executor digest. Route Yocto hard disk contracts only to KVM. See
+[Build-only Yocto](docs/k3s-pod-worker.md#build-only-yocto).
 
 For Debian, convert legacy standalone `debian.control` recipes to `.dsc`
 with their declared sources. `debbuild` and other legacy recipe engines
@@ -926,7 +931,8 @@ formats as shown below. For native Pod workers, set
 `podWorker.config.kubernetes` to the intended isolation mode and remove the old
 `build.vm_type`. Before upgrading, follow the
 [Pod worker drain and migration requirements](docs/k3s-pod-worker.md#job-storage-and-migration).
-Podman is disabled, and the chart only deploys package workers.
+This migration procedure is for package workers. The chart does not deploy
+standalone Podman workers.
 Use the [binary size settings](#build-capacity-and-cgroup-delegation)
 below to migrate numeric Worker sizes in retained values. Validate the
 rendered worker configuration with the new worker image and the same
@@ -1235,7 +1241,9 @@ telemetry. Do not use an automatic rollback that would mix those versions.
 ### Configure Yocto scheduling
 
 Set the pinned `scarthgap` executor under `scheduler.config.scheduler.yocto`
-when enabling Yocto scheduling. Adjust `download_probe_concurrency` or
+when enabling Yocto scheduling. Match that digest on all eligible preparation
+and build workers, including any [build-only Pod workers](docs/k3s-pod-worker.md#build-only-yocto).
+Adjust `download_probe_concurrency` or
 `fetch_attempts` there if needed. Use `dispatcher.config.dispatcher.yocto.domain_concurrency`
 to adjust the default cap of one concurrently leased job per write
 domain, or set an override under `overrides` for a named domain.

@@ -39,10 +39,10 @@ use super::{
     uid,
 };
 
-const PULL_SECONDS: u64 = 300;
-const SCHEDULE_SECONDS: u64 = 600;
+pub(super) const PULL_SECONDS: u64 = 300;
+pub(super) const SCHEDULE_SECONDS: u64 = 600;
 const LOG_POLL: Duration = Duration::from_millis(250);
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 const INPUTS: &str = "inputs.pb";
 const FETCH: usize = 0;
 const BUILD: usize = 1;
@@ -680,7 +680,7 @@ impl Controller {
         }
     }
 
-    async fn companion(
+    pub(super) async fn companion(
         &self,
         kind: &str,
         name: &str,
@@ -708,7 +708,7 @@ impl Controller {
         Ok(object)
     }
 
-    async fn project(
+    pub(super) async fn project(
         &self,
         job: &Job,
         name: &str,
@@ -716,18 +716,18 @@ impl Controller {
         ticket: &CapabilityToken,
         transfer_started: bool,
     ) -> Result<bool, Failure> {
-        let upload: BeginUploadResponse = job
-            .rpc(
-                |_| {
-                    Ok(BeginUploadRequest {
-                        job_id: job.id,
-                        attempt: job.attempt,
-                    })
-                },
+        let lease = job.current_lease().ok_or(Failure::Fenced)?;
+        let mut cancel = job.cancel.clone();
+        let upload: BeginUploadResponse = tokio::select! {
+            biased;
+            _ = cancelled(&mut cancel) => return Err(Failure::Fenced),
+            _ = time::sleep_until(lease.deadline) => return Err(Failure::Retry),
+            response = job.rpc(
+                |_| Ok(BeginUploadRequest { job_id: job.id, attempt: job.attempt }),
                 |mut client, request| async move { client.begin_upload(request).await },
-            )
-            .await?;
-        if *job.cap.borrow() != *ticket {
+            ) => response?,
+        };
+        if *job.cap.borrow() != *ticket || job.current_lease().is_none() {
             return Ok(false);
         }
         let upload = if transfer_started {

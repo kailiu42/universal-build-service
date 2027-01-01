@@ -25,6 +25,7 @@ use ubs_storage_client::worker::{ConflictKind, DataPlaneError, TrustedOrigins, W
 
 use super::{
     PHASE_BADHOST_EXIT_CODE, PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE,
+    YOCTO_MALFORMED_REPORT_EXIT_CODE,
     frames::{MAX_FRAME_BYTES, Manifest, validate_names},
     local_arch, native, parse_buildinfo,
     payload::{INPUT, OUTPUT, Payload, bounded},
@@ -61,6 +62,10 @@ pub(super) enum PhaseError {
     Inputs(inputs::InputError),
     #[error("staging build artifact: {0}")]
     Upload(DataPlaneError),
+    #[error("attempt was fenced")]
+    Fenced,
+    #[error("missing, unsafe or malformed Yocto build report or artifacts")]
+    MalformedYoctoReport,
 }
 
 impl PhaseError {
@@ -68,7 +73,9 @@ impl PhaseError {
         match self {
             Self::InvalidJob(_) => PHASE_FAILED_EXIT_CODE,
             Self::Infrastructure(_) => PHASE_BADHOST_EXIT_CODE,
-            Self::Inputs(inputs::InputError::Storage(DataPlaneError::Conflict(
+            Self::MalformedYoctoReport => YOCTO_MALFORMED_REPORT_EXIT_CODE,
+            Self::Fenced
+            | Self::Inputs(inputs::InputError::Storage(DataPlaneError::Conflict(
                 ConflictKind::Fenced,
             )))
             | Self::Upload(DataPlaneError::Conflict(ConflictKind::Fenced)) => {
@@ -198,54 +205,16 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
     let mut tickets = Tickets::start(Phase::Transfer)
         .await
         .map_err(|_| PhaseError::Infrastructure("reading projected transfer ticket"))?;
-    if files.is_empty() {
-        drop(tickets.wait_for_upload().await?);
-    }
-    let mut manifest = Vec::with_capacity(files.len());
-    for (name, path) in result.names.iter().zip(files) {
-        let uploaded = loop {
-            let (token, target, expires_at) = {
-                let ticket = tickets.wait_for_upload().await?;
-                let begin = ticket
-                    .upload
-                    .as_ref()
-                    .expect("wait matched a ticket with an upload target");
-                let target = plane
-                    .upload_target(begin)
-                    .map_err(|_| PhaseError::Infrastructure("invalid projected upload target"))?;
-                (ticket.token.clone(), target, begin.expires_at)
-            };
-            match plane.upload_file(&target, name, &tickets.cap, &path).await {
-                Ok(uploaded) => break uploaded,
-                Err(DataPlaneError::Unauthorized) => {
-                    drop(
-                        tickets
-                            .wait(
-                                |next| next.token != token,
-                                "waiting for a renewed transfer ticket",
-                            )
-                            .await?,
-                    );
-                }
-                Err(DataPlaneError::UploadExpired) => {
-                    drop(
-                        tickets
-                            .wait(
-                                |next| {
-                                    next.upload
-                                        .as_ref()
-                                        .is_some_and(|upload| upload.expires_at > expires_at)
-                                },
-                                "waiting for a renewed upload target",
-                            )
-                            .await?,
-                    );
-                }
-                Err(error) => return Err(PhaseError::Upload(error)),
-            }
-        };
-        manifest.push(ResultFile::from(&uploaded));
-    }
+    let manifest = tickets
+        .upload_files(
+            &plane,
+            result
+                .names
+                .iter()
+                .zip(&files)
+                .map(|(name, path)| (name.as_str(), path.as_path())),
+        )
+        .await?;
     Manifest {
         outcome,
         files: manifest,
@@ -255,7 +224,10 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
     .map_err(|_| PhaseError::Infrastructure("emitting transfer manifest"))
 }
 
-fn data_plane(origins: Vec<String>, ca: Option<&str>) -> Result<WorkerDataPlane, PhaseError> {
+pub(super) fn data_plane(
+    origins: Vec<String>,
+    ca: Option<&str>,
+) -> Result<WorkerDataPlane, PhaseError> {
     let mut plane = WorkerDataPlane::builder(
         TrustedOrigins::new(origins)
             .map_err(|_| PhaseError::Infrastructure("invalid configured storage origins"))?,
@@ -402,7 +374,7 @@ impl Handoff {
 }
 
 #[derive(Clone, Copy)]
-enum Phase {
+pub(super) enum Phase {
     Fetch,
     Transfer,
 }
@@ -450,14 +422,14 @@ impl Ticket {
     }
 }
 
-struct Tickets {
-    cap: watch::Receiver<CapabilityToken>,
+pub(super) struct Tickets {
+    pub(super) cap: watch::Receiver<CapabilityToken>,
     snapshot: watch::Receiver<Ticket>,
     watcher: JoinHandle<()>,
 }
 
 impl Tickets {
-    async fn start(phase: Phase) -> Result<Self> {
+    pub(super) async fn start(phase: Phase) -> Result<Self> {
         let first = timeout(ROTATION_TIMEOUT, async {
             loop {
                 match Ticket::read(Path::new(TICKET), phase) {
@@ -519,6 +491,62 @@ impl Tickets {
             "waiting for projected upload target",
         )
         .await
+    }
+
+    pub(super) async fn renew(&mut self, previous: &CapabilityToken) -> Result<(), PhaseError> {
+        drop(
+            self.wait(
+                |ticket| &ticket.token != previous,
+                "waiting for a renewed job ticket",
+            )
+            .await?,
+        );
+        Ok(())
+    }
+
+    pub(super) async fn upload_files<'a>(
+        &mut self,
+        plane: &WorkerDataPlane,
+        files: impl ExactSizeIterator<Item = (&'a str, &'a Path)>,
+    ) -> Result<Vec<ResultFile>, PhaseError> {
+        if files.len() == 0 {
+            drop(self.wait_for_upload().await?);
+        }
+        let mut manifest = Vec::with_capacity(files.len());
+        for (name, path) in files {
+            let uploaded = loop {
+                let (token, target, expires_at) = {
+                    let ticket = self.wait_for_upload().await?;
+                    let begin = ticket.upload.as_ref().ok_or(PhaseError::Infrastructure(
+                        "missing projected upload target",
+                    ))?;
+                    let target = plane.upload_target(begin).map_err(|_| {
+                        PhaseError::Infrastructure("invalid projected upload target")
+                    })?;
+                    (ticket.token.clone(), target, begin.expires_at)
+                };
+                match plane.upload_file(&target, name, &self.cap, path).await {
+                    Ok(uploaded) => break uploaded,
+                    Err(DataPlaneError::Unauthorized) => self.renew(&token).await?,
+                    Err(DataPlaneError::UploadExpired) => {
+                        drop(
+                            self.wait(
+                                |next| {
+                                    next.upload
+                                        .as_ref()
+                                        .is_some_and(|upload| upload.expires_at > expires_at)
+                                },
+                                "waiting for a renewed upload target",
+                            )
+                            .await?,
+                        );
+                    }
+                    Err(error) => return Err(PhaseError::Upload(error)),
+                }
+            };
+            manifest.push(ResultFile::from(&uploaded));
+        }
+        Ok(manifest)
     }
 }
 

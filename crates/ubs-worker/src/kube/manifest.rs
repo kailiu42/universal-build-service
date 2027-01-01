@@ -174,7 +174,6 @@ pub(super) fn validate_pod_mode(cfg: &Kubernetes, pod: &Value) -> Result<()> {
 
 /// Package-specific commands, projections and mount visibility.
 pub(super) fn package_job(cfg: &Kubernetes, spec: &JobSpec<'_>, work_bytes: u64) -> Value {
-    let mount = |name: &str, path: &str, read_only: bool| json!({"name": name, "mountPath": path, "readOnly": read_only});
     let storage_mounts = |data, ticket| {
         vec![
             data,
@@ -251,20 +250,141 @@ pub(super) fn package_job(cfg: &Kubernetes, spec: &JobSpec<'_>, work_bytes: u64)
             size_limit_bytes: cfg.output_bytes(),
         },
     ];
+    with_companions(
+        spec.name,
+        job(
+            cfg,
+            &JobSpec {
+                phases: &phases,
+                temporary_volumes: &temporary_volumes,
+                ..*spec
+            },
+        ),
+    )
+}
+
+const YOCTO_INPUTS: [(&str, &str); 4] = [
+    ("bitbake", "/ubs/bitbake"),
+    ("layers", "/ubs/layers"),
+    ("downloads", "/ubs/downloads"),
+    ("sstate-mirror", "/ubs/sstate-mirror"),
+];
+
+pub(super) fn yocto_job(
+    cfg: &Kubernetes,
+    spec: &JobSpec<'_>,
+    executor: &str,
+    work_bytes: u64,
+    scratch_bytes: u64,
+) -> Value {
+    let inputs = |read_only| {
+        YOCTO_INPUTS
+            .into_iter()
+            .map(|(name, path)| mount(name, path, read_only))
+            .collect::<Vec<_>>()
+    };
+    let security = |user| {
+        let mut context = json!({
+            "runAsUser": user,
+            "runAsGroup": user,
+            "privileged": false,
+            "allowPrivilegeEscalation": false,
+            "readOnlyRootFilesystem": true,
+            "capabilities": {"drop": ["ALL"]},
+        });
+        if user != 0 {
+            context["runAsNonRoot"] = json!(true);
+        }
+        context
+    };
+    let trusted = |name, mode, ticket, mut mounts: Vec<Value>| {
+        mounts.extend([
+            mount("output", "/output", false),
+            mount("job", "/job", true),
+            mount(ticket, "/ticket", true),
+        ]);
+        Phase {
+            name,
+            args: json!({
+                "command": ["/usr/local/bin/ubs-worker"],
+                "args": ["pod", mode],
+                "workingDir": "/",
+                "volumeMounts": mounts,
+                "securityContext": security(0),
+            }),
+        }
+    };
+    let mut fetch_mounts = inputs(false);
+    fetch_mounts.push(mount("work", "/ubs/work", false));
+    let mut build_mounts = inputs(true);
+    build_mounts.extend([
+        mount("work", "/ubs/work", false),
+        mount("tmp", "/tmp", false),
+    ]);
+    let phases = [
+        trusted("fetch", "yocto-fetch", "fetch-ticket", fetch_mounts),
+        Phase {
+            name: "build",
+            args: json!({
+                "command": ["/bin/sh", "-c"],
+                "args": ["umask 022; exec /usr/bin/python3 /opt/ubs/runner/main.py build </ubs/bitbake/request.json >/ubs/work/ubs-result.json"],
+                "workingDir": "/ubs/work",
+                "volumeMounts": build_mounts,
+                "securityContext": security(1000),
+                "env": [
+                    {"name": "HOME", "value": "/ubs/work"},
+                    {"name": "UBS_KUBERNETES_WORKSPACE", "value": "1"},
+                ],
+            }),
+        },
+        trusted(
+            "transfer",
+            "yocto-transfer",
+            "transfer-ticket",
+            vec![mount("work", "/ubs/work", true)],
+        ),
+    ];
+    let temporary_volumes = [
+        ("bitbake", cfg.input_bytes()),
+        ("layers", cfg.input_bytes()),
+        ("downloads", cfg.input_bytes()),
+        ("sstate-mirror", cfg.input_bytes()),
+        ("work", work_bytes),
+        ("output", scratch_bytes),
+        ("tmp", cfg.disk_overhead.min(64) * crate::resources::MIB),
+    ]
+    .map(|(name, size_limit_bytes)| TemporaryVolume {
+        name,
+        size_limit_bytes,
+    });
+    let mut rendered = with_companions(
+        spec.name,
+        job(
+            cfg,
+            &JobSpec {
+                phases: &phases,
+                temporary_volumes: &temporary_volumes,
+                ..*spec
+            },
+        ),
+    );
+    let pod = &mut rendered["spec"]["template"]["spec"];
+    pod["initContainers"][1]["image"] = json!(executor);
+    pod["securityContext"]["fsGroup"] = json!(1000);
+    rendered
+}
+
+fn mount(name: &str, path: &str, read_only: bool) -> Value {
+    json!({"name": name, "mountPath": path, "readOnly": read_only})
+}
+
+fn with_companions(job_name: &str, mut manifest: Value) -> Value {
     let ticket = |name, items| {
         json!({
             "name": name,
-            "secret": {"secretName": spec.name, "defaultMode": 0o400, "items": items},
+            "secret": {"secretName": job_name, "defaultMode": 0o400, "items": items},
         })
     };
-    let mut manifest = job(
-        cfg,
-        &JobSpec {
-            phases: &phases,
-            temporary_volumes: &temporary_volumes,
-            ..*spec
-        },
-    );
     let Some(volumes) = manifest["spec"]["template"]["spec"]["volumes"].as_array_mut() else {
         unreachable!("Job manifest always contains a volume array");
     };
@@ -272,7 +392,7 @@ pub(super) fn package_job(cfg: &Kubernetes, spec: &JobSpec<'_>, work_bytes: u64)
         json!({
             "name": "job",
             "configMap": {
-                "name": spec.name,
+                "name": job_name,
                 "defaultMode": 0o444,
                 "items": [{"key": "input.gz", "path": "input.gz"}],
             },

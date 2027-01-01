@@ -332,6 +332,12 @@ impl Job {
         }) {
             return Disposition::InvalidGrant;
         }
+        if let Some(controller) = &self.runtime.kube {
+            let crate::yocto::Workload::Build(task) = task else {
+                return Disposition::InvalidGrant;
+            };
+            return self.run_yocto_pod(controller, task, &stop, &events).await;
+        }
         if let Err(error) = self.initialize().await {
             self.drain_host(&events, DrainCause::with_error("job_directory", error));
             return Disposition::Quarantined;
@@ -383,6 +389,92 @@ impl Job {
         } else {
             Disposition::Quarantined
         }
+    }
+
+    async fn run_yocto_pod(
+        &self,
+        controller: &kube::Controller,
+        task: &ubs_proto::worker::v1::YoctoTask,
+        stop: &watch::Sender<CancelMode>,
+        events: &mpsc::UnboundedSender<super::Event>,
+    ) -> Disposition {
+        use prost::Message as _;
+        use ubs_proto::worker::v1::YoctoBuildOutput;
+
+        let mut cancel = self.cancel.clone();
+        let active = tokio::select! {
+            result = async { cancel.wait_for(|mode| *mode == CancelMode::Discard).await.map(drop) } => result.is_ok(),
+            result = self.connected() => result.is_ok(),
+        };
+        if !active {
+            return std::future::pending().await;
+        }
+        let Some(image) = self
+            .runtime
+            .yocto
+            .as_ref()
+            .and_then(|host| host.kubernetes_image(task))
+        else {
+            return Disposition::InvalidGrant;
+        };
+        let payload = match self
+            .runtime
+            .config
+            .yocto()
+            .context("missing Kubernetes Yocto settings")
+            .and_then(|settings| settings.pod_payload(self, task))
+        {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::warn!(job_id = self.id, %error, "cannot construct Kubernetes Yocto input");
+                return Disposition::InvalidGrant;
+            }
+        };
+        let (done, finished) = watch::channel(false);
+        let follow = logs::stream(self, finished, stop);
+        let run = controller.execute_yocto(self, &payload, image, events);
+        tokio::pin!(follow, run);
+        let report = tokio::select! {
+            result = &mut run => {
+                done.send_replace(true);
+                if matches!(&result, Ok(Some(_))) {
+                    let _ = timeout(Duration::from_secs(3), follow).await;
+                }
+                result
+            }
+            () = &mut follow => run.await,
+        };
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                self.drain_host(events, DrainCause::with_error("kube_cleanup", error));
+                return Disposition::Quarantined;
+            }
+        };
+        let (outcome, output, staged) = if let Some(report) = report {
+            let Ok(outcome @ (JobOutcome::Succeeded | JobOutcome::Failed)) =
+                JobOutcome::try_from(report.outcome)
+            else {
+                return Disposition::not_committed(JobOutcome::Failed, "invalid_yocto_outcome");
+            };
+            let Ok(output) = YoctoBuildOutput::decode(report.output.as_slice()) else {
+                return Disposition::not_committed(JobOutcome::Failed, "invalid_yocto_receipt");
+            };
+            (outcome, Some(output), report.files)
+        } else {
+            (JobOutcome::Failed, None, Vec::new())
+        };
+        self.publish(
+            ResultKind::Yocto {
+                outcome,
+                output: output.as_ref(),
+            },
+            &BTreeMap::new(),
+            &staged,
+            None,
+            events,
+        )
+        .await
     }
 
     async fn clear_job(&self, events: &mpsc::UnboundedSender<super::Event>) -> bool {

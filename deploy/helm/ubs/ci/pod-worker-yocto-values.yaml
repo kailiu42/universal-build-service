@@ -1,0 +1,21 @@
+# Overlay on pod-worker-values.yaml for a separate build-only Yocto pool.
+podWorker:
+  config:
+    worker:
+      pool: ci-pod-yocto
+      hostarch: x86_64
+    workloads:
+      package: null
+      yocto:
+        workspace_dir: /var/lib/ubs-worker/yocto-work
+        cache_dir: /var/lib/ubs-worker/yocto-cache
+        trusted_origins: [https://storage-build.example.test]
+        cachestore_url: https://storage-build.example.test:443/
+        executors:
+          scarthgap:
+            image: registry.example.test/ubs/yocto-executor@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+    kubernetes:
+      namespace: ci-yocto-builds
+      owner: ci-pod-yocto
+      node_selector:
+        kubernetes.io/arch: amd64

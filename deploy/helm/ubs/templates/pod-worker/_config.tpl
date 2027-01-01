@@ -54,12 +54,35 @@
 {{- $_ := unset $kube "mode" -}}
 {{- $_ := unset $config "kubernetes" -}}
 {{- $_ := set $config "provider" (dict "kind" "kubernetes" "kubernetes" $kube) -}}
-{{- $packageImages := dict -}}
 {{- $image := include "ubs.image" . -}}
-{{- range $config.workloads.package.formats -}}
-  {{- $_ := set $packageImages . $image -}}
+{{- if hasKey $config.workloads "yocto" -}}
+  {{- $yocto := $config.workloads.yocto -}}
+  {{- if ne (get $kube.node_selector "kubernetes.io/arch") "amd64" -}}
+    {{- fail "podWorker Yocto requires the kubernetes.io/arch=amd64 node selector" -}}
+  {{- end -}}
+  {{- $origin := printf "https://%s" $kube.storage_hostname -}}
+  {{- $allowedOrigins := list $origin (printf "%s/" $origin) (printf "%s:443" $origin) (printf "%s:443/" $origin) -}}
+  {{- range $endpoint := append $yocto.trusted_origins $yocto.cachestore_url -}}
+    {{- if not (has $endpoint $allowedOrigins) -}}
+      {{- fail "podWorker Yocto trusted_origins and cachestore_url must use only https://<kubernetes.storage_hostname> on port 443" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if and $yocto.cachestore_ca_file (not .root.Values.global.trustedCA) -}}
+    {{- fail "podWorker Yocto cachestore_ca_file requires global.trustedCA" -}}
+  {{- end -}}
+  {{- $workspace := printf "%s/" $yocto.workspace_dir -}}
+  {{- $cache := printf "%s/" $yocto.cache_dir -}}
+  {{- if or (hasPrefix $workspace $cache) (hasPrefix $cache $workspace) -}}
+    {{- fail "podWorker Yocto workspace_dir and cache_dir must be disjoint" -}}
+  {{- end -}}
+  {{- $_ := set $kube "worker_image" $image -}}
+{{- else -}}
+  {{- $packageImages := dict -}}
+  {{- range $config.workloads.package.formats -}}
+    {{- $_ := set $packageImages . $image -}}
+  {{- end -}}
+  {{- $_ := set $config.workloads.package "images" $packageImages -}}
 {{- end -}}
-{{- $_ := set $config.workloads.package "images" $packageImages -}}
 {{- $mounts := dict
     "worker" (dict "id" $kube.owner)
     "oidc" (dict "client_secret_file" "/etc/ubs/secrets/oidc/client-secret")
