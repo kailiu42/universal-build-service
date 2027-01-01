@@ -69,9 +69,9 @@ containerd, its OCI runtime, or the kernel.
 
 Build and push the [pod-worker image](../../../container/README.md); use
 the registry's digest for the published image or multi-platform index.
-Set up the [worker gateway](../README.md#worker-gateway) and a dedicated
-OIDC client with the worker audience and role. Create its credential
-Secret `build-controller-oidc` in the release namespace with the
+Set up the [worker gateway](../README.md#worker-gateway) and use an OIDC
+client with the worker audience and role, separate from API credentials.
+Create its credential Secret `build-controller-oidc` in the release namespace with the
 `client-secret` key. A private CA can be configured with
 `global.trustedCA`; it must be a ConfigMap with a public `ca.crt` bundle,
 not a key.
@@ -107,7 +107,7 @@ podWorker:
       url: https://worker.example.net
     oidc:
       issuer: https://id.example.net/realms/ubs
-      client_id: ubs-worker-k3s-pilot
+      client_id: ubs-worker
     storage:
       trusted_origins: [https://storage-build.example.net]
     capacity:
@@ -132,7 +132,7 @@ runtime; the certified native profile selects it. Match the namespace,
 selector and image digest to one controller; `owner` is its stable worker ID. Set
 `podWorker.nodeSelector` to your trusted services node pool separately.
 Install only one Pod worker controller release for the cluster's scratch
-namespace. Do not share the owner or OIDC client with another controller.
+namespace. Use a distinct owner (worker ID) across the gateway's pools.
 Keep the owner and its claim unchanged through restarts and upgrades.
 A `ReadWriteOnce` claim holds private controller state and cache, not Job
 volumes. Do not expose its recovery records to build Pods. On restart the
@@ -232,12 +232,36 @@ helm upgrade --install pilot deploy/helm/ubs --namespace ubs \
 
 ### Route builds to the pool
 
-Enroll the worker's verified offer in the revision-4 dispatcher using the
-[cutover procedure](../README.md#cut-over-workergateway-to-revision-4). Pod workers
-require an explicit `AssignJob.grant` that matches the certified CPU,
-memory, and disk geometry. Configure sizing and verify the grants for
-the intended projects before directing builds to the pool. An absent or
-uncertified grant is not a request for static defaults.
+Use the revision-4 dispatcher and follow the
+[cutover procedure](../README.md#cut-over-workergateway-to-revision-4)
+if replacing older workers. Native Kubernetes Package workers require an
+explicit `AssignJob.grant` compatible with certified CPU, memory and disk
+geometry. For each native Package pool, set
+`dispatcher.sizing.pools.<pool>.fixed_package_resources` in standalone
+configuration, or use the following on the **dispatcher** Helm release:
+
+```yaml
+dispatcher:
+  config:
+    dispatcher:
+      sizing:
+        pools:
+          k3s-pilot:
+            fixed_package_resources:
+              cpu_request_millis: 1000
+              cpu_limit_millis: 2000
+              memory_bytes: 1073741824
+```
+
+Replace the example numbers with the exact values from
+`podWorker.config.kubernetes.native`, preserving a distinct CPU request
+and limit where certified. Do not derive them from `capacity` or `jobs`.
+Keep workers with different certified CPU or memory shapes in separate
+pools. Configure the shape even in sizing mode `off`; verify the complete
+grant, including disk, before directing builds to the pool. Do not treat
+an absent or incompatible grant as permission to use static defaults.
+Drain the pool before changing its certified resource shape and update
+both releases to match the recertified profile before reopening it.
 
 Group repositories by intended pool and set `worker_pool` and any
 required policy labels on their project or package policies. The dispatcher

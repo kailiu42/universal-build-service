@@ -944,8 +944,14 @@ the shared PostgreSQL and Valkey connections and run migrations before
 starting the dispatcher. Set `dispatcher.config.oidc.issuer` to the provider
 URL; use `global.trustedCA` for a private issuer CA. The worker token must
 carry the `ubs-dispatcher` audience and the `ubs-worker` role in `roles`
-unless you override those settings. Give each worker pool its own OIDC client:
-workers sharing an OIDC subject can claim each other's worker IDs.
+unless you override those settings. Use worker client credentials separate
+from the API's credentials. Give each worker a distinct, stable ID across
+all pools at this gateway. Workers may share a worker client within a
+trust boundary, but workers sharing an OIDC subject can claim each other's
+IDs. Use separate worker clients where independent identity or credential
+revocation is needed, not to authorize pools. Pool names and worker
+declarations are for scheduling, not authentication; provision worker
+credentials only to trusted operators and hosts.
 
 ```yaml
 dispatcher:
@@ -1014,7 +1020,8 @@ allows privileged Pods. Use a dedicated, labelled build node pool, preferably
 tainted away from other workloads. The chart will not render the DaemonSet
 without `worker.enabled: true`, `worker.privileged: true` and a nonempty
 `worker.nodeSelector`. Install only one worker DaemonSet per pool: the
-worker ID is the node name, not the ephemeral Pod name.
+worker ID is the node name, not the ephemeral Pod name. Keep the node
+selections disjoint across worker DaemonSets using the same gateway.
 
 Projects default to VM isolation (`vm`), which permits native KVM and
 certified Kata, not user namespaces. An explicit `kvm` policy permits
@@ -1023,7 +1030,7 @@ builds between pools. When no suitable worker matches the effective
 policy, the build stays `scheduled` and its `details` explains why.
 
 The dispatcher matches a frozen package format against offers in the
-authorized pool. Separate KVM and Pod workers into distinct pools. Group
+requested pool. Separate KVM and Pod workers into distinct pools. Group
 repositories by intended pool and set the project or package resource
 policy's `worker_pool` and any required policy labels. Route PESIGN work
 only to its certified native KVM RPM pool.
@@ -1034,8 +1041,9 @@ are not supported; no worker falls back to obs-build for them.
 
 ### Cut over WorkerGateway to revision 4
 
-Do not mix revisions. Back up the deployed images, dispatcher and worker
-configuration, and project and package resource policies. Stop new dispatch
+Do not mix revisions. Back up the deployed images, chart and release values,
+dispatcher and worker configuration, and project and package resource
+policies. Stop new dispatch
 using the existing drain procedure while old workers can still finish;
 verify that no running leases or saved Worker recovery handles remain.
 Do not treat a disconnected worker as drained.
@@ -1043,9 +1051,10 @@ Do not treat a disconnected worker as drained.
 Inventory policies that require `native-kvm-{rpm,deb,arch,apk}-v1`,
 `native-rpm`, `yocto` or `pesign-followup-v1`. Replace each with an equivalent
 constraint before cutover, or abort. A dedicated pool can replace a label only
-if its certified offers and future enrollment rules enforce the same
-restriction. For native KVM, also preserve `kvm` isolation and frozen project
-boot input. For Yocto, preserve its dedicated pool and executor; for PESIGN,
+if you can keep that pool limited to the same certified capabilities as workers
+are added or changed. A pool name is not an authorization boundary. For native
+KVM, also preserve `kvm` isolation and frozen project boot input.
+For Yocto, preserve its dedicated pool and executor; for PESIGN,
 preserve the package allowlist and restrict both rounds to certified native
 KVM RPM. Keep custom labels, pool restrictions and resource limits. Do not
 simply remove a label or weaken `isolation_policy`. The dispatcher refuses to
@@ -1053,50 +1062,25 @@ start while a live policy still references a retired routing label.
 
 Stage the new worker binaries and configuration on the intended hosts. Run
 qualification there and independently verify each offer against the deployment's
-approved profile. The revision-4 worker logs the canonical `offer_digest` for
-each qualified offer before registration. A logged digest is not proof of
-isolation: approve only profiles with the required evidence. Enroll each
-stable worker ID (`worker.id`, or the node name for the KVM DaemonSet) with its
-exact OIDC `sub`, authorized pool, class, native architecture and certified
-offer fingerprints. Put the same enrollment map on all dispatcher replicas.
+approved profile. Registration is not proof of isolation. Before opening a
+pool, review certification evidence and verify each worker's advertised
+pool, provider, execution class, architecture, formats and policy labels.
+Requalify host or profile changes before returning a worker to service.
 
-```yaml
-dispatcher:
-  config:
-    dispatcher:
-      workers:
-        build-node-01:
-          subject: "<OIDC sub for this worker>"
-          pool: build-kvm
-          provider: kvm
-          execution_class: kvm
-          host_arch: x86_64
-          offer_digests: ["<64 lowercase hex digits from the approved offer>"]
-          policy_labels: []
-```
-
-For a standalone dispatcher, the map is `dispatcher.workers`. Do not put
-access tokens or client credentials in it. An empty map denies all registration.
-Offer fingerprints bind the full declaration, including disk classes; qualify
-and review host or profile changes before enrolling the new fingerprint.
-For KVM, `capacity.disk` pins the certified disk budget. If omitted, the
-nominal build filesystem size supplies the ceiling, so a resize can change
-the fingerprint. Free-space changes alter live capacity, not enrollment.
-For a native Kubernetes Package worker, also set `fixed_package_resources`
-on the worker's enrollment. Copy `cpu_request_millis`, `cpu_limit_millis` and
-`memory_bytes` from the certified scratch profile, including when the CPU
-request and limit differ. Do not derive them from the pool's capacity or `jobs`.
-Review the shape and the offer fingerprints together when recertifying the
-profile.
+Use distinct stable worker IDs and worker-role OIDC tokens, retaining the
+existing subject for an already bound ID. For native Kubernetes Package
+pools, configure the [certified pool resource shape](docs/k3s-pod-worker.md#route-builds-to-the-pool)
+identically on all dispatcher replicas.
 
 Switch dispatcher and workers with their new configuration as a set, while
 dispatch is stopped. Open one certified pool at a time. Confirm uniform
 revision 4, pool/isolation, and successful assignment before expanding.
-Check that a mismatched pool or offer leaves the job `scheduled`. For rollback,
-stop new dispatch, drain or fence outstanding attempts and retire saved
-recovery handles, then restore the old binaries, dispatcher/worker configuration
-and resource policies together. Leave combinations unavailable on the old
-release disabled.
+Check that API credentials without the worker role cannot register and that
+a mismatched pool, isolation class or offer leaves the job `scheduled`.
+For rollback, stop new dispatch, drain or fence outstanding attempts and
+retire saved recovery handles. Then restore the old chart, binaries,
+dispatcher/worker configuration and resource policies together. Leave
+combinations unavailable on the old release disabled.
 
 #### Migrate package worker configuration
 
@@ -1146,7 +1130,7 @@ worker:
       url: https://worker.example.net
     oidc:
       issuer: https://id.example.net/realms/ubs
-      client_id: ubs-worker-default
+      client_id: ubs-worker
     storage:
       trusted_origins: [https://storage.example.net]
     provider:
@@ -1446,6 +1430,10 @@ Enable memory, then disk, then `jobs` (`-j`) as separate rollout steps.
 Unlisted pools remain `off`; an empty `enforce` list acts as `shadow`.
 Switch a pool to `shadow` to stop applying quotas to new assignments.
 Builds already running retain their assigned quota.
+For native Kubernetes Package pools, set the
+[certified `fixed_package_resources`](docs/k3s-pod-worker.md#route-builds-to-the-pool)
+regardless of sizing mode. It fixes the CPU request, CPU limit and memory
+for the certified build Pod; it is not a pool or worker capacity budget.
 
 In `enforce`, workers with known capacity can pack multiple builds
 without exceeding their available CPU, memory, or disk. Pricing uses

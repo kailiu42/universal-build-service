@@ -112,7 +112,7 @@ or commit rendered Secret manifests.
 | `ubs-keycloak-test-users` | `admin-password`, `alice-password` | Operator-supplied passwords for the `ubs-staging` realm users |
 | `ubs-oidc` | `client-secret` | Shared by Keycloak and UBS for `ubs-staging-webui` |
 | `ubs-oidc-introspection` | `client-secret` | Shared by Keycloak and UBS for `ubs-staging-introspection` |
-| `ubs-staging-worker-oidc` | `client-secret` | Shared by Keycloak and the external `ubs-worker-staging-primary` instance |
+| `ubs-staging-worker-oidc` | `client-secret` | Shared by Keycloak and trusted Staging workers using `ubs-worker-staging-primary`; not for API use |
 | `ubs-staging-seed-oidc` | `client-secret` | Shared by Keycloak and the clean Job's `ubs-staging-seed` client |
 | `ubs-api-session` | `keys` | Base64 of 32 random bytes per line, newest key first |
 | `ubs-signer-kek` | `kek` | Base64 of 32 random bytes; back it up with the database |
@@ -1276,19 +1276,19 @@ runtime certification, resource grants and registration, and the
 and chart do not provision a new worker pool or credential for the
 bootstrap project.
 
-Provision a dedicated Staging OIDC service-account client for the
-container pool. Authorize it with the `ubs-dispatcher` audience and
-`ubs-worker` role in `roles`, give its secret only to that pool, and
-register the worker with its own stable ID, the approved pool name and
-`x86_64` support. Do not reuse the `ubs-worker-staging-primary`
-credential or a worker ID bound to another subject. Verify that the
-dispatcher has a matching [revision-4 enrollment](../helm/ubs/README.md#cut-over-workergateway-to-revision-4)
-for each worker and certified offer in the deployment's Helm override.
+Use a Staging OIDC service-account client with the `ubs-dispatcher`
+audience and `ubs-worker` role in `roles`. The existing
+`ubs-worker-staging-primary` client can serve both pools if their operators
+and hosts share a trust boundary; do not use the API or seed credential.
+Configure each worker with its own stable ID, the approved pool name and
+`x86_64` support. Do not reuse a worker ID bound to another subject.
 Verify that the dispatcher accepts the registrations and that both pools are online
 under their intended names; a browser administrator can check the
 available `worker_pools` in `GET /ui-api/v1/resource-options`. Confirm
-a compatible CPU, memory and disk grant for the container worker. After
-a clean Job reinstalls the services, reconnect the approved pools in
+a compatible CPU, memory and disk grant for the container worker. For a
+native Kubernetes container pool, first configure its
+[certified pool resource shape](../helm/ubs/docs/k3s-pod-worker.md#route-builds-to-the-pool).
+After a clean Job reinstalls the services, reconnect the approved pools in
 time for seeding; the new database does not contain their old
 registrations.
 
@@ -1483,17 +1483,17 @@ its `100m` CPU and `512Mi` memory limits. Imports use the existing
 This optional host-based route seeds an **existing** Staging installation.
 It does not install the control plane, reset Staging, or change the legacy
 Kubernetes procedure. Follow [Rootless Podman RPM worker](../worker/README.md#rootless-podman-rpm-worker)
-to qualify and enroll an independent physical-host pool for
+to qualify and configure an independent physical-host pool for
 `UBS:Bootstrap`. Follow [Prepare the Staging build pools](#prepare-the-staging-build-pools)
-for the OIDC authorization and grant checks. Use a different OIDC client,
-worker ID and enrollment for the native KVM pool `staging-primary`.
+for the OIDC and grant checks. Use distinct worker IDs for the Podman
+worker and the native KVM worker in `staging-primary`.
 Record the current routing, configs, and known-good boot inputs before
 changing anything. If host or offer qualification fails, stop here.
 
 For an existing Podman instance, follow the
 [worker upgrade procedure](../worker/README.md#upgrade-an-existing-podman-worker):
-drain and unregister the old instance before qualifying and enrolling
-the new offer fingerprint. Confirm the slot's `Fixed` disk class matches
+drain and unregister the old instance before qualifying the replacement.
+Confirm the slot's `Fixed` disk class matches
 the certified budget divided by slots (rounded down), and record the
 space and inode watermark results for the host filesystem. These
 watermarks pause admission; they do not limit an individual build's writes.
@@ -1551,9 +1551,10 @@ one bootstrap `kernel-obs-build` VM-install input.
    baseline as a known-good rollback point after it passes a real boot.
 2. On the same qualified physical host, switch to the separate
    [native KVM instance](#connect-an-external-worker) after draining the
-   Podman worker if reusing host resources. Use the separately enrolled
-   `staging-primary` client, secret, config, state and cache. Do not
-   change the Leap policy or use a host kernel to bypass project boot.
+   Podman worker if reusing host resources. Use the KVM worker's distinct
+   ID, configuration, state and cache, and its configured worker-role
+   credential. Do not change the Leap policy or use a host kernel to bypass
+   project boot.
    Verify an actual Leap `hello` build: match its frozen VM-install
    input and the worker's `selected native KVM boot inputs` event to the
    three recorded hashes, and require successful KVM launch, the guest
@@ -1585,9 +1586,10 @@ one bootstrap `kernel-obs-build` VM-install input.
 Follow the [Worker systemd guide](../worker/README.md) to configure
 `ubs-worker@staging` for `https://grpc.ubs-stag.jcsmt.com:443` and the
 Staging issuer above. Install the `ubs-staging-worker-oidc` credential
-as its protected secret file. Create a separate service account client
-with the same audience and role for each additional pool; do not share a
-client with production. Confirm that each instance drains independently
+as its protected secret file. Additional pools can use the same Staging
+worker client within the same trust boundary, but must use distinct
+worker IDs. Do not share the client with production or the API.
+Confirm that each instance drains independently
 and that an RPM build publishes downloadable artifacts. Provide compatible
 `kernel-ubs` and early boot tools through each build project's frozen
 `VMinstall` inputs; the worker does not use boot files from the host.

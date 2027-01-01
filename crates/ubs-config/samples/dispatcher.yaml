@@ -23,7 +23,6 @@ dispatcher:
   max_connection_age: "45m"
   heartbeat_ttl: "45s" # Workers send a heartbeat every third of this duration.
   lease_duration: "300s"
-  workers: {} # Deny registration until certified identities and offers are enrolled.
   sizing:
     telemetry_retention_days: 90
     params: {} # Sizing parameters are not used until dispatcher sizing is integrated.
@@ -31,6 +30,11 @@ dispatcher:
       example-pool:
         mode: off # Use shadow to record recommendations without applying them.
         # To apply only memory recommendations, set mode: enforce and enforce: [memory].
+        # For native Kubernetes Package Pods, copy the exact values from the pool's scratch profile:
+        # fixed_package_resources:
+        #   cpu_request_millis: 500
+        #   cpu_limit_millis: 1000
+        #   memory_bytes: 8589934592
   capability:
     signing_kid: dispatcher-2026-12
     signing_key_file: /run/secrets/ubs/capability/signing-key.pem

@@ -173,9 +173,17 @@ fn dispatcher_schema_checks_sizing_settings() {
     assert!(validator.is_valid(&sample));
     sample["dispatcher"]["sizing"] = json!({
         "params": {"Nested": [1.5, "7", false, null, {"extra": true}]},
-        "pools": {"canary": {"mode": "enforce", "enforce": ["memory", "disk", "jobs"]}},
+        "pools": {
+            "canary": {"mode": "enforce", "enforce": ["memory", "disk", "jobs"]},
+            "native": {"mode": "off", "fixed_package_resources": {
+                "cpu_request_millis": 500, "cpu_limit_millis": 1000, "memory_bytes": 8589934592_u64
+            }},
+        },
     });
     assert!(validator.is_valid(&sample));
+    sample["dispatcher"]["sizing"]["pools"]["native"]["fixed_package_resources"]["memory_bytes"] =
+        json!(0);
+    assert!(!validator.is_valid(&sample));
     for invalid in [
         json!({"telemetry_retention_days": 0}),
         json!({"telemetry_retention_days": 2147483648_u64}),

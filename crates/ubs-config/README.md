@@ -169,25 +169,6 @@ and its `UBS__DISPATCHER__SECURE_SANDBOXES` environment override. Remove
 both before upgrading. Use project or package `isolation_policy` to set
 worker isolation requirements.
 
-`dispatcher.workers` is the revision-4 enrollment map, keyed by the exact
-worker ID. An omitted or empty map admits no workers. Each entry binds the
-configured OIDC issuer's exact `subject` to a `pool`, `provider`,
-`execution_class`, `host_arch`, fully certified `offer_digests`, and any
-approved `policy_labels`. A Worker role by itself does not authorize an offer.
-See the [cutover procedure](../../deploy/helm/ubs/README.md#cut-over-workergateway-to-revision-4)
-before deploying either side.
-
-For each certified native Kubernetes Package worker (user namespaces or Kata),
-set `fixed_package_resources` in that worker's enrollment. Copy
-`cpu_request_millis`, `cpu_limit_millis`, and `memory_bytes` exactly from the
-trusted scratch profile used for certification. The three values must be positive
-and the request cannot exceed the limit. Do not set this entry for other
-providers. It is not a sizing override: the exact shape applies in all sizing
-modes, and a job whose policy or resource needs cannot accept that shape waits.
-Disk remains bounded by the certified offer's disk classes; the `-j` budget
-remains subject to job and policy limits. Keep the enrollment consistent across
-dispatcher replicas.
-
 `dispatcher.sizing.telemetry_retention_days` defaults to `90` and must be a
 positive integer no larger than `2147483647`.
 `dispatcher.sizing.params` is a mapping that defaults to `{}`. The config
@@ -204,6 +185,17 @@ and telemetry can still be collected. In `shadow`, recommendations are
 recorded without applying them. In `enforce`, only dimensions listed in
 `enforce` are applied; the list defaults to empty. The supported dimensions
 are `memory`, `disk`, and `jobs` (`-j`), and each may appear at most once.
+
+For native Kubernetes Package Pods (user namespaces or Kata), set
+`dispatcher.sizing.pools.<pool>.fixed_package_resources` to the exact
+`cpu_request_millis`, `cpu_limit_millis`, and `memory_bytes` from that pool's
+scratch profile. All three values must be positive. The CPU request cannot
+exceed the limit, which must be at most `18446744073709551` millicores.
+Memory must fit in a signed 64-bit integer. The exact shape applies in all
+sizing modes; a job whose policy or resource needs cannot accept it waits.
+Disk remains bounded by the offer's disk classes, and the `-j` budget
+remains subject to job and policy limits. Keep the shape consistent across
+dispatcher replicas.
 
 `dispatcher.tls` is optional. To terminate TLS at the dispatcher, set both
 `cert_file` and `key_file`. Set `client_ca_file` to require worker client

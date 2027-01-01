@@ -200,14 +200,11 @@ impl Connection {
             )
             .await;
         }
-        let mut profile = matching::session_profile(&hello)
+        let gateway = &self.gateway;
+        let profile = matching::session_profile(&hello, &gateway.0.settings.sizing)
             .ok_or_else(|| Status::invalid_argument("invalid worker Hello"))?;
         let resumes = lease::resume::select(hello.resume, profile.slots)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        let gateway = &self.gateway;
-        crate::authorization::authorize(gateway, &self.identity.subject, &profile)?;
-        profile.fixed_package_resources =
-            crate::authorization::fixed_package_resources(gateway, &profile.worker_id);
         let profile = Arc::new(profile);
         let execution_offers = gateway
             .0
@@ -335,7 +332,7 @@ impl Connection {
             registration_checked: gateway.0.clock.now(),
             build_heartbeat,
         };
-        actor.resume(resumes, &self.identity.subject).await?;
+        actor.resume(resumes).await?;
         actor.availability(worker).await?;
         actor
             .run(self.stream, hints, self.session.as_bytes()[1])
@@ -812,15 +809,7 @@ impl Actor<'_> {
         Ok(())
     }
 
-    async fn resume(
-        &mut self,
-        resumes: impl ExactSizeIterator<Item = Action>,
-        subject: &str,
-    ) -> Result<(), Status> {
-        if resumes.len() == 0 {
-            return Ok(());
-        }
-        crate::authorization::authorize(self.gateway, subject, &self.profile)?;
+    async fn resume(&mut self, resumes: impl Iterator<Item = Action>) -> Result<(), Status> {
         for action in resumes {
             let resume = match action {
                 Action::Discard(job) => {

@@ -11,8 +11,10 @@ remains a separate route.
 [Yocto workers](#yocto-workers-kvm-or-rootless-podman) use a dedicated pool
 and cannot serve package builds.
 
-Provide a WorkerGateway URL, an OIDC client authorized for workers and
-the HTTPS origins serving source inputs, binary inputs and result uploads.
+Provide a WorkerGateway URL, an OIDC client with the worker audience and
+role, a distinct stable worker ID, and the HTTPS origins serving source
+inputs, binary inputs and result uploads. Keep worker credentials separate
+from API credentials.
 For this deployment the worker only connects outbound on TCP 443 (plus
 DNS); it does not accept inbound build traffic. A Gateway or Ingress
 fronting storage must support **8 MiB PATCH request bodies** and
@@ -142,17 +144,17 @@ Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
   profile and read-only input mounts. Do not expose writable shared
   caches, service credentials, or the Podman runtime/socket to builds.
 
-### Configure and enroll
+### Configure and qualify the worker
 
 Use the [Podman worker example](worker-podman.example.yaml) and
 [RPM profile](package-podman.example.yaml). Install the profile and
 configuration under `/etc/ubs`, administrator-owned and not writable by
 the worker. The profile uses `rpm.image` with an approved digest reference
 and no `boot` entry. Leave `rpm.podman_certified: false` until the exact
-image and host profile have positive certification evidence. The
-profile flag does not replace enrollment of the certified offer digest.
+image and host profile have positive certification evidence; setting
+the flag is not a substitute for qualification.
 Replace the example image, endpoints, worker ID and pool with approved
-values. Install a separate OIDC client credential
+values. Install a worker-role OIDC client credential
 readable only by the service account, and allow only the actual HTTPS
 storage origins. Do not put credentials in the configuration or shell
 environment.
@@ -168,18 +170,16 @@ Install [`ubs-worker-podman@.service`](ubs-worker-podman@.service) and use
 starting the daemon. Configuration validation is not host qualification.
 Start the instance for qualification before routing builds. A failed
 `--userns=auto` allocation or any other failed host or image check means
-**keep the pool out of service**.
-Do not enroll it, change the isolation policy, or fall back to another
-runtime to make it pass.
+**keep the pool out of service**. Do not change the isolation policy or
+fall back to another runtime to make it pass.
 
 Have the platform administrator follow
-[revision-4 enrollment](../helm/ubs/README.md#cut-over-workergateway-to-revision-4).
-Authorize only the exact OIDC subject, worker ID, pool, `provider: podman`,
-`execution_class: container`, `host_arch: x86_64` and positively certified
-offer fingerprints. A digest in the log alone is not a certification.
-Confirm a matching resource grant, accepted registration and a live
-session (`/readyz`); requalify changes to the host, image, or offer before
-enrolling them. Use a distinct approved pool. Set `isolation_policy` to
+the [revision-4 cutover procedure](../helm/ubs/README.md#cut-over-workergateway-to-revision-4)
+when replacing older workers. Verify that the worker advertises the
+intended distinct pool and `x86_64` Podman container offers, and confirm
+a matching resource grant, accepted registration and a live session
+(`/readyz`). Requalify changes to the host, image, or offer before
+returning the worker to service. Set `isolation_policy` to
 `any` **and** set `worker_pool` to that pool only for the intended
 bootstrap projects or packages. Check the effective package policy
 before submitting work.
@@ -195,7 +195,7 @@ The worker advertises a single `Fixed` disk class of
 worker infers it from nominal build filesystem capacity, leaving
 headroom for the high watermark and accounting for the Yocto disk
 reserve on Yocto workers. A filesystem resize or change to the high
-watermark can change the inferred offer fingerprint; fluctuating free
+watermark can change the advertised disk class; fluctuating free
 space affects live capacity, not the certified disk class.
 
 The worker monitors its build filesystem. It pauses new builds when
@@ -216,9 +216,8 @@ filesystem, including image storage or caches on the same filesystem.
 ### Upgrade an existing Podman worker
 
 Stop new dispatch, drain or fence outstanding attempts, stop the old
-unit and confirm the old worker is unregistered. Remove its old offer
-fingerprints from enrollment. Rebuild and publish the Package or Yocto
-executor images from the upgraded release, preload them in the service
+unit and confirm the old worker is unregistered. Rebuild and publish the
+Package or Yocto executor images from the upgraded release, preload them in the service
 account's rootless store, and update the profile to pin their exact
 digests. Do not run an upgraded worker with old executor images.
 
@@ -226,9 +225,7 @@ Replace the binary and unit, remove every old `provider.podman` key
 except `userns_size`, and remove the old privileged unit hooks
 (including any local drop-ins). Use a clean `build.root_dir` workspace.
 Reload systemd and validate the updated YAML before starting
-qualification. The image or disk class change can change the offer
-fingerprint; do not assume existing enrollment still matches. Requalify
-the images, host and offers, enroll the new fingerprints, and verify
+qualification. Requalify the images, host and offers, and verify
 registration and `/readyz` before resuming dispatch.
 
 ### Qualify additional package formats
@@ -245,7 +242,7 @@ Package profile only for the formats this pool is intended to serve:
 | `apk` | `APKBUILD` | `apk` in a clean Alpine root |
 
 Use frozen dependencies and verify real offline builds and installs in
-disposable roots. Record the runner, image and offer digests, package
+disposable roots. Record the runner, image digest, offered formats, package
 metadata, file ownership, xattrs and Arch file capabilities. On a
 disposable build filesystem, drive space usage, then inode usage where
 supported, to the high watermark while another build runs. Confirm that
@@ -258,7 +255,8 @@ publishing, and that its slot can be reused. Keep formats without
 matching evidence disabled, even if another format qualifies.
 
 To retire the pool, stop new dispatch to it, drain or fence outstanding
-attempts, and remove its enrollment before reassigning the host. Restore
+attempts, then stop the worker and remove its credentials from the host
+before reassigning it. Restore
 only previously approved routing and keep jobs scheduled if no certified
 worker fits their policy.
 
@@ -338,8 +336,8 @@ the disposable ext4 job disk and staging on the host. Guests have no NIC.
 
 Requalify existing Podman Yocto pools before reopening them. Use the
 [same profile E host qualification](#qualify-the-host) and
-[systemd unit](#configure-and-enroll) as the RPM pool, but a different
-service account, worker ID, OIDC client, pool and `build.root_dir`. Set
+[systemd unit](#configure-and-qualify-the-worker) as the RPM pool, but a
+different local service account, worker ID, pool and `build.root_dir`. Set
 `provider.kind: podman` and set `provider.podman.userns_size` for this
 worker. Follow the [upgrade procedure](#upgrade-an-existing-podman-worker)
 and [disk budget guidance](#disk-budget-and-pressure).
@@ -366,7 +364,7 @@ executors:
 Replace the placeholders, preload the exact image in the service
 account's rootless store, and verify the release and manifest digest.
 Leave `podman_certified` false for any release without positive evidence
-for its executor and profile. Enroll only the offers that pass live
+for its executor and profile. Enable only workloads that pass live
 qualification and independent review. Confirm a matching grant and
 successful Yocto build on this separate pool before returning it to
 service. Route only jobs whose approved policy explicitly permits
@@ -602,7 +600,7 @@ and compares the source and exempt RPMs byte for byte.
 
 ## Upgrade package workers
 
-Follow the [revision-4 cutover and enrollment procedure](../helm/ubs/README.md#cut-over-workergateway-to-revision-4).
+Follow the [revision-4 cutover procedure](../helm/ubs/README.md#cut-over-workergateway-to-revision-4).
 Drain the old workers before replacing their binaries. Remove `build.vm_type`.
 For KVM, move `build.vm` to `provider.kvm.vm` and native KVM budget settings
 to `provider.kvm.budget`. Move the low/high disk watermarks to `provider`.
@@ -639,10 +637,9 @@ before per-build overhead; if omitted, qualification uses the nominal size
 of the build filesystem (the workspace filesystem for Yocto, less its
 configured `disk_reserve`). An explicit KVM disk budget must fit that
 nominal size. Free space after reserves can lower the worker's live
-admission budget even with `capacity.disk` set; it does not change the
-offer fingerprint. If filesystem size reporting can vary, set
-`capacity.disk` to pin the ceiling. Changing the certified ceiling can
-require new offer fingerprints in dispatcher enrollment.
+admission budget even with `capacity.disk` set. If filesystem size
+reporting can vary, set `capacity.disk` to pin the ceiling. Requalify a
+changed ceiling before returning the worker to service.
 
 `worker.slots` remains the maximum number of concurrent builds, but builds
 with a resource grant must also fit the remaining budget. When sizing a
@@ -724,8 +721,8 @@ sudo install -o root -g root -m 0600 /secure/path/client-secret \
 sudoedit /etc/ubs/worker.yaml
 ```
 
-Set a unique `worker.id` for each worker and select the `worker.pool` registered
-with the gateway. Keep secrets in separate files, never inline or in
+Set a unique `worker.id` for each worker and set `worker.pool` to the
+pool intended for its builds. Keep secrets in separate files, never inline or in
 environment variables. If a TLS endpoint uses a private CA, set its
 `ca_file`. For client TLS, set the gateway's `cert_file` and `key_file` and/or
 the storage `client_identity_file` (certificate chain and private key in one
@@ -755,8 +752,9 @@ worker version; the old version exits after draining.
 Use `ubs-worker@.service` when running workers for different pools on the
 same host. The instance name selects `/etc/ubs/worker-<instance>.yaml`;
 each unit validates and runs that file. Give each instance a distinct
-`worker.id`, a pool configured at the gateway, and an OIDC client authorized
-for that pool. Do not set a shared `UBS_WORKER_ID` override.
+`worker.id`, its intended pool name, and the worker-role credential for
+its environment. Do not share credentials across Staging and production
+or set a shared `UBS_WORKER_ID` override.
 
 The examples run the `staging` and `prod` KVM instances side by side.
 Replace the example IDs and pools with the provisioned values. The

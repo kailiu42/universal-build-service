@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     net::SocketAddr,
     num::NonZeroU32,
     path::PathBuf,
@@ -9,7 +9,7 @@ use std::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
-use ubs_model::types::{Arch, ExecutionClass, ExecutionProvider, Sha256, SizingMode};
+use ubs_model::types::SizingMode;
 
 use super::PesignPolicy;
 use crate::{
@@ -79,10 +79,6 @@ pub struct DispatcherSettings {
     /// Concurrent Yocto jobs per trust domain.
     #[serde(default)]
     pub yocto: DispatcherYoctoConfig,
-    /// Deployment-authorized worker identities keyed by exact worker ID.
-    /// With an empty map, no worker can register.
-    #[serde(default)]
-    pub workers: BTreeMap<String, WorkerAuthorization>,
     /// Signing and verification keys for worker capability tokens.
     pub capability: CapabilityIssuerConfig,
     /// TLS settings for the worker listener, if it terminates TLS.
@@ -92,81 +88,8 @@ pub struct DispatcherSettings {
     pub pesign: PesignPolicy,
 }
 
-/// Deployment ceiling for one WorkerGateway identity.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct WorkerAuthorization {
-    /// Exact OIDC subject from the dispatcher's configured issuer.
-    #[schemars(length(min = 1))]
-    pub subject: String,
-    /// Only this worker pool may be advertised.
-    #[schemars(length(min = 1))]
-    pub pool: String,
-    /// A worker identity serves exactly one Provider.
-    #[schemars(with = "String", extend("enum" = ["kvm", "podman", "kubernetes"]))]
-    pub provider: ExecutionProvider,
-    /// The class certified for that Provider and deployment.
-    #[schemars(with = "String", extend("enum" = ["kvm", "container", "kata"]))]
-    pub execution_class: ExecutionClass,
-    /// Native architecture bound to this identity.
-    #[schemars(with = "String")]
-    pub host_arch: Arch,
-    /// SHA-256 fingerprints of the full offers approved for this deployment.
-    #[schemars(with = "BTreeSet<String>", length(min = 1))]
-    pub offer_digests: BTreeSet<Sha256>,
-    /// CPU and memory from the certified scratch profile for native Kubernetes Package Pods.
-    pub fixed_package_resources: Option<FixedPackageResources>,
-    /// Policy labels the worker is authorized to advertise.
-    #[serde(default)]
-    pub policy_labels: BTreeSet<String>,
-}
-
-impl WorkerAuthorization {
-    fn validate(&self, path: &str, issues: &mut ValidationIssues) {
-        if self.subject.trim().is_empty() || self.pool.trim().is_empty() {
-            issues.add(path, "subject and pool must be nonempty");
-        }
-        if self.offer_digests.is_empty() {
-            issues.add(
-                format!("{path}.offer_digests"),
-                "approve at least one offer",
-            );
-        }
-        if let Some(shape) = self.fixed_package_resources {
-            let path = format!("{path}.fixed_package_resources");
-            if self.provider != ExecutionProvider::Kubernetes
-                || !matches!(
-                    self.execution_class,
-                    ExecutionClass::Container | ExecutionClass::Kata
-                )
-            {
-                issues.add(
-                    &path,
-                    "requires Kubernetes with the container or kata execution class",
-                );
-            }
-            if shape.cpu_request_millis == 0
-                || shape.cpu_request_millis > shape.cpu_limit_millis
-                || shape.cpu_limit_millis > u64::MAX / 1000
-            {
-                issues.add(
-                    &path,
-                    "CPU must satisfy 0 < cpu_request_millis <= cpu_limit_millis <= 18446744073709551",
-                );
-            }
-            if !(1..=i64::MAX as u64).contains(&shape.memory_bytes) {
-                issues.add(
-                    format!("{path}.memory_bytes"),
-                    "must be positive and fit in a signed 64-bit integer",
-                );
-            }
-        }
-    }
-}
-
 /// Exact CPU request, CPU limit, and memory limit from a native Package scratch profile.
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct FixedPackageResources {
@@ -179,6 +102,26 @@ pub struct FixedPackageResources {
     /// Memory charge and limit in bytes.
     #[schemars(extend("minimum" = 1, "maximum" = i64::MAX))]
     pub memory_bytes: u64,
+}
+
+impl FixedPackageResources {
+    fn validate_for_pool(self, pool: &str, issues: &mut ValidationIssues) {
+        if self.cpu_request_millis == 0
+            || self.cpu_request_millis > self.cpu_limit_millis
+            || self.cpu_limit_millis > u64::MAX / 1000
+        {
+            issues.add(
+                format!("dispatcher.sizing.pools.{pool}.fixed_package_resources"),
+                "CPU must satisfy 0 < cpu_request_millis <= cpu_limit_millis <= 18446744073709551",
+            );
+        }
+        if !(1..=i64::MAX as u64).contains(&self.memory_bytes) {
+            issues.add(
+                format!("dispatcher.sizing.pools.{pool}.fixed_package_resources.memory_bytes"),
+                "must be positive and fit in a signed 64-bit integer",
+            );
+        }
+    }
 }
 
 /// Dispatcher limits for the dedicated Yocto lane.
@@ -237,9 +180,6 @@ impl Validate for DispatcherSettings {
         }
         self.capability.validate("dispatcher.capability", issues);
         self.sizing.validate(issues);
-        for (id, authorization) in &self.workers {
-            authorization.validate(&format!("dispatcher.workers.{id}"), issues);
-        }
         if let Some(tls) = &self.tls {
             tls.validate(issues);
         }
@@ -301,6 +241,9 @@ impl Validate for SizingSettings {
                     );
                 }
             }
+            if let Some(shape) = config.fixed_package_resources {
+                shape.validate_for_pool(pool, issues);
+            }
         }
     }
 }
@@ -319,6 +262,9 @@ pub struct PoolSizingConfig {
     #[serde(default)]
     #[schemars(extend("uniqueItems" = true))]
     pub enforce: Vec<SizingDimension>,
+    /// CPU and memory from the pool's scratch profile for native Kubernetes Package Pods.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_package_resources: Option<FixedPackageResources>,
 }
 
 /// A grant dimension that can be rolled out independently.

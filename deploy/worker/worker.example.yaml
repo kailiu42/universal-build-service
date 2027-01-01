@@ -20,6 +20,7 @@ gateway:
 
 oidc:
   issuer: https://id.example.net/realms/ubs
+  # Use a worker-role client, separate from API credentials.
   client_id: ubs-worker-default
   client_secret_file: /etc/ubs/secrets/oidc/client-secret
   # ca_file: /etc/ubs/ca/ca.crt

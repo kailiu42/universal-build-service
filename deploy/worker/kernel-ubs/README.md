@@ -18,8 +18,9 @@ or put the UBS agent into the initrd.
    Leap/SLFO consumer configuration unmodified as this base.
 2. Set the project's `worker_pool` to an approved independent container
    pool and its isolation policy to `any`. `any` does not pick a pool or
-   authorize a worker. The pool needs its own authorized OIDC client and a
-   registered compatible worker. Do this only for the bootstrap project,
+   authorize a worker. The pool needs a certified compatible worker
+   registered under a distinct ID using worker-role OIDC credentials.
+   Do this only for the bootstrap project,
    not for consumers. Save the format's `bootstrap.prjconf`
    as `_config` (merge it with the distribution configuration if needed).
    Inspect `osc buildconfig PROJECT bootstrap` before triggering builds: the

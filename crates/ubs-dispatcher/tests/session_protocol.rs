@@ -6,12 +6,10 @@ use common::{DEADLINE, Fixture, assign, assigned, heartbeat, reply};
 use tokio::time::timeout;
 use ubs_db::build::jobs::BuildJobState;
 use ubs_db::testing::expire_build_job_lease;
-use ubs_dispatcher::testing::{
-    FakeWorker, OTHER_WORKER_BEARER, WORKER_BEARER, hello, lane_hooks, offer, settings,
-};
+use ubs_dispatcher::testing::{FakeWorker, OTHER_WORKER_BEARER, WORKER_BEARER, hello, lane_hooks};
 use ubs_model::types::{ExecutionClass, ExecutionProvider, OfferedWorkload, PackageFormat};
 use ubs_proto::WORKER_PROTOCOL_REVISION;
-use ubs_proto::execution::{Selection, offer_digest};
+use ubs_proto::execution::Selection;
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message as Reply;
 use ubs_proto::worker::v1::{
@@ -88,44 +86,28 @@ async fn incompatible_revisions_are_rejected_before_welcome() {
 }
 
 #[tokio::test]
-async fn a_worker_role_cannot_claim_an_unenrolled_identity_or_pool() -> anyhow::Result<()> {
+async fn a_shared_worker_credential_can_register_distinct_ids_and_pools() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
-    let enrolled = hello("enrolled", 1);
-    let mut settings = settings();
-    settings.workers.insert(
-        enrolled.worker_id.clone(),
-        serde_json::from_value(serde_json::json!({
-            "subject": "fixture-primary-pool",
-            "pool": enrolled.pool,
-            "provider": "kubernetes",
-            "execution_class": "container",
-            "host_arch": "x86_64",
-            "offer_digests": [hex::encode(offer_digest(&offer("x86_64", PackageFormat::Rpm, false)))],
-        }))?,
+    let replica = fixture.replica(None).await;
+    let first = hello("first-worker", 1);
+    let mut second = hello("second-worker", 1);
+    second.pool = "another-pool".into();
+    let ((first_session, first_welcome), (second_session, second_welcome)) = tokio::join!(
+        replica.connect(WORKER_BEARER, first.clone()),
+        replica.connect(WORKER_BEARER, second),
     );
-    let replica = fixture.replica_with(fixture.db().clone(), settings).await;
-    for (bearer, rejected) in [
-        (OTHER_WORKER_BEARER, enrolled.clone()),
-        (WORKER_BEARER, hello("not-enrolled", 1)),
-        (WORKER_BEARER, {
-            let mut wrong_pool = enrolled.clone();
-            wrong_pool.pool = "other".into();
-            wrong_pool
-        }),
-    ] {
-        let result = timeout(DEADLINE, async {
-            let mut worker = FakeWorker::connect(&mut replica.rpc(), bearer, rejected).await?;
-            worker.recv().await
-        })
-        .await?
-        .expect_err("unauthorized registration must not receive Welcome");
-        assert_eq!(result.code(), tonic::Code::PermissionDenied);
-    }
-    let id = fixture.enqueue("enrolled-only").await;
-    let (mut worker, _) = replica.connect(WORKER_BEARER, enrolled).await;
-    assert_eq!(assign(&mut worker).await.job_id, u64::try_from(id.get())?);
+    assert_ne!(first_welcome.session_id, second_welcome.session_id);
 
-    drop((worker, replica));
+    let result = timeout(DEADLINE, async {
+        let mut worker =
+            FakeWorker::connect(&mut replica.rpc(), OTHER_WORKER_BEARER, first).await?;
+        worker.recv().await
+    })
+    .await?
+    .expect_err("another subject cannot reuse a registered worker ID");
+    assert_eq!(result.code(), tonic::Code::PermissionDenied);
+
+    drop((first_session, second_session, replica));
     fixture.close().await;
     Ok(())
 }

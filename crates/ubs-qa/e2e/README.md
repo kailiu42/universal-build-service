@@ -274,14 +274,12 @@ it through `VMinstall` so the scheduler can freeze the boot input. A reused
 `UBS_DRAIN_BASE_ARCHIVE` must include the same pinned RPM for these modes.
 `current-wire` needs neither KVM devices nor a boot RPM.
 
-The run enrolls each wire fixture ID with its exact disposable Keycloak
-subject, pool and revision 4 offer fingerprint. The independent client uses
-a synthetic Kubernetes/Kata RPM offer scoped to `qa-drain-protocol`; it
-does not run recipes. The real worker qualifies its KVM offer before the
-gateway is deployed, and the launcher enrolls its measured fingerprint for
+The independent client uses a synthetic Kubernetes/Kata RPM offer in
+`qa-drain-protocol`; it does not run recipes. The real KVM worker runs in
 the separate `qa-drain-build` pool. Its gateway hostname stays unrouted
-until the wire probes and their cleanup finish. The report contains the
-measured offer but not the enrollment subjects or token material.
+until the wire probes and their cleanup finish. Worker sessions use tokens
+from the disposable Keycloak realm, separate from the API login used to
+set up fixtures and read build status.
 
 The default live run drives the two dispatcher replicas with the independent
 wire client **before** the native KVM worker can register. The wire cases can control
