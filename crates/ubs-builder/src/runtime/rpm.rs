@@ -426,6 +426,7 @@ fn changelog(context: &mut Context<'_>, recipe: &str) -> Result<Option<Vec<u8>>>
             .sources()
             .iter()
             .any(|source| source.name.ends_with(".changes"))
+        || !present(context.root, "usr/lib/build/changelog2spec")?
     {
         return Ok(None);
     }
@@ -833,7 +834,103 @@ fn output_name_matches(meta: &rpm::PackageMetadata, filename: &str) -> Result<bo
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{
+        collections::BTreeSet,
+        fs, io,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    use anyhow::Context as _;
+    use prost::Message;
+    use ubs_proto::builder::{PROTOCOL_MINOR, v1};
+
+    use super::super::{Context, Credits, Inbox, Outputs, Wire, disk, guest};
+    use crate::{
+        core::{
+            tests::{RUN, profile, spec, start},
+            validate,
+        },
+        driver::Cancellation,
+    };
+
+    #[test]
+    fn changelog_skips_missing_guest_converter() -> anyhow::Result<()> {
+        let mut spec = spec();
+        spec.options.as_mut().context("missing options")?.changelog = Some(true);
+        let inputs = spec.inputs.as_mut().context("missing inputs")?;
+        let mut changes = inputs.objects[0].clone();
+        changes.id = 2;
+        changes.disk_offset = 1;
+        inputs.objects.push(changes);
+        inputs
+            .sources
+            .as_mut()
+            .context("missing sources")?
+            .entries
+            .push(v1::Source {
+                object_id: 2,
+                name: "demo.changes".into(),
+                ..Default::default()
+            });
+        let spec = validate(&start(spec.encode_to_vec()), RUN, &profile(), 2)?;
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("usr/lib/build"))?;
+        let mut control = io::sink();
+        let mut wire = Wire {
+            outputs: Outputs {
+                control: &mut control,
+                data: None,
+                control_seq: 0,
+            },
+            run_id: RUN,
+            minor: PROTOCOL_MINOR,
+            scratch: Vec::new(),
+            data_scratch: Vec::new(),
+            sequences: [0; 3],
+            digest: [0; 32],
+        };
+        let cancellation = Cancellation::default();
+        // Fail before spawning a process if changelog tries to run the converter.
+        cancellation.stop(v1::StopReason::Canceled);
+        let now = Instant::now();
+        let mut context = Context {
+            spec: &spec,
+            root: root.path(),
+            cgroup: None,
+            procfs: "/proc",
+            launcher: guest::ToolLauncher::Direct,
+            work: root.path(),
+            objects: &tempfile::tempfile()?,
+            report: v1::BuildReport::default(),
+            wire: &mut wire,
+            cancellation: &cancellation,
+            credits: &Credits {
+                log_end: Default::default(),
+                files: Mutex::default(),
+                verified: Default::default(),
+                inbox: Mutex::new(Inbox::Open(0)),
+                log_limit: 0,
+                file_limit: 0,
+                byte_limit: 0,
+            },
+            started: now,
+            deadline: now + Duration::from_secs(1),
+            idle: Duration::from_secs(1),
+            log_limit: 0,
+            log_offset: 0,
+            data_failed: false,
+            current: None,
+            peak_disk: disk::DiskPeak::new(disk::DiskSource::SharedFilesystem),
+            last_heartbeat: now,
+            heartbeat_interval: Duration::from_secs(1),
+        };
+        assert_eq!(
+            super::changelog(&mut context, "/ubs-build/SOURCES/demo.spec")?,
+            None
+        );
+        Ok(())
+    }
 
     #[test]
     fn unmet_report_preserves_native_expressions_and_excludes_satisfied_requirements()
