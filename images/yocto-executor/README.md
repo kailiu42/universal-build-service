@@ -1,6 +1,6 @@
 # Yocto executor image and runner
 
-The kirkstone and scarthgap executors each contain a pinned oe-core tree.
+The Scarthgap executor contains a pinned oe-core tree.
 `build.sh` exports the matching reference BitBake snapshot separately. Use
 the OCI manifest digest from `build.sh`'s output for a container
 execution, or the kernel, initramfs and read-only rootfs from the same manifest
@@ -15,7 +15,7 @@ object on stdin. The image determines the release; a request cannot change it.
 ```json
 {
   "schema_version": 1,
-  "bitbake_commit": "a9f09b9e2f187f07a6f6dfd1caa3fd2f3d564a8a",
+  "bitbake_commit": "6b443060ee96a62efb94723c97f22b51c9b20507",
   "core_project": "Yocto:oe-core",
   "machine": "qemux86-64",
   "distro": "nodistro",
@@ -54,6 +54,9 @@ inputs on the host as well as in the guest. Guest init reads `request.json`
 from the job disk. The guest streams the runner's report, logs, cache files
 and artifacts to the worker over vsock; the worker never mounts the job disk
 after launch. The serial console is for diagnostics, not settlement.
+For preparation modes, select `ubs.mode=resolve|plan|fetch` and omit
+`ubs.progress`; `ubs.output` remains required. The guest has no external
+connectivity; only use it for source stages whose inputs are locally available.
 
 - `resolve` produces a map of BitBake `PN` to resolved commit; pass the map as
   `revisions` when planning and executing. The runner validates the effective
@@ -70,6 +73,9 @@ after launch. The serial console is for diagnostics, not settlement.
   later packaging or SPDX tasks depend on each other, the plan retains the
   declared build-provider prerequisites inside the loop and all edges outside
   it. BitBake still uses the complete task graph for signatures and execution.
+  Each unit's `sstate` maps setscene task names to the native archive `path`
+  and the `method`, `taskhash`, and `unihash` used to locate it. `pr_series`
+  lists the `version` and `pkgarch` keys needed by its packaging task.
 - `fetch` accepts `downloads`, a map from BitBake `PN` to the requested
   `downloads` records from the plan. An empty-string key selects the global
   uninative archive. Its v1 report contains `downloads` (each with `filename`,
@@ -89,8 +95,8 @@ after launch. The serial console is for diagnostics, not settlement.
   disabled, a stale shallow archive does not block a validated full archive.
   The offline build stages the full clone in its private workspace without
   modifying the shared mirror or disabling shallow reads for other sources.
-- `build` builds the passed targets together, keeping independent targets
-  running if one fails. Optional `units` restricts which UBS units the job
+- `build` passes the configured targets to one `bitbake -k`, keeping
+  independent targets running if one fails. Optional `units` restricts which UBS units the job
   may report. Artifact paths are relative to `/ubs/work/artifacts`.
   Build request schema v2 requires a nonempty, sorted, duplicate-free
   `check_disabled_units` list of exact UBS unit names, including any variant
@@ -130,44 +136,38 @@ after launch. The serial console is for diagnostics, not settlement.
 
 Exit zero means a complete report is available, not that every recipe or
 build unit succeeded. All four modes emit a single v1 JSON report on stdout; diagnostic
-output uses stderr. If `/ubs/out` is mounted as a directory, `plan` also writes
-`/ubs/out/targets.json` as `{"schema_version":1,"targets":{"virtual/kernel":"linux-yocto"}}`.
+output uses stderr. `plan` also writes
+`/ubs/work/targets.json` as `{"schema_version":1,"targets":{"virtual/kernel":"linux-yocto"}}`.
 It maps resolved configured targets to report units using BitBake's native
-provider selection; skipped or aggregate targets are not included. The stdout
-report is unchanged, and jobs without `/ubs/out` do not write the sidecar file.
+provider selection; skipped or aggregate targets are not included.
 Do not trust the runner, a recipe, or a produced path when
 importing reports or uploading files. Scope cache and source permissions outside
 the sandbox, and never expose host-service sockets or credentials to the job.
 
 ## Isolation and caches
 
-`plan` and `build` must run without external routes and must not receive an
-egress proxy. `resolve` and `fetch` require `proxy`, a job-specific HTTP(S) proxy
-URL without credentials. If `proxy_ca` is true, mount `/ubs/proxy/ca.pem`
-read-only with the task CA. The runner adds it to the image's system roots so
-intercepted and opaque TLS connections can both be verified. The proxy and
-network boundary enforce the source allowlist; a BitBake configuration
-variable is not a network boundary.
-
-For planner deployments, run `resolve` and `fetch` with the trusted loopback
-CONNECT sidecar and allow only the configured egress proxy endpoint from the
-Pod. Keep the session token in the sidecar; the executor receives only the
-credential-free loopback URL and, for intercepted HTTPS, the session CA.
+`plan` and `build` must run without external routes. `resolve` and `fetch`
+use native BitBake transports with the image's standard trust roots;
+the executor does not accept a proxy URL or CA. The caller must enforce
+the network boundary; a BitBake configuration variable is not one.
 Fetch uses strict checksums and generates Git mirror tarballs. In both networked
 modes, a native BitBake `PREMIRRORS` rule first tries HTTP archive sources on
 the same host over HTTPS. If an origin does not support HTTPS, configure a
 working HTTPS `PREMIRRORS` entry in the composition's `_yocto` `local_conf`
-and ask the administrator to ensure the necessary origins are allowlisted.
-The exit proxy does not relay plain HTTP, and the controller checks attempted
-origins against the proxy's session observations before importing downloads.
+and ensure the caller allows the relevant source origins.
 
-`cache` optionally specifies `sstate`, `hashserv` or `prserv`. Each entry is
-either `{"unix":"example.sock"}` (beneath `/ubs/sockets`) or
-`{"vsock":1234}` (port on host CID 2). The runner listens only on loopback.
-`sstate` speaks HTTP with mirror paths relative to the configured endpoint;
-hashserv and PR service use the regular BitBake protocols. The caller must
-provide a read-only planning endpoint and enforce trust-domain ACLs. Without
-`hashserv`, BitBake starts a private job-local server.
+Stage available native sstate files under the read-only `/ubs/sstate-mirror`.
+The runner reads this mirror with `file://`; new archives are written only to
+`/ubs/work/sstate-cache`. No cache service is exposed to the job. Native
+hash equivalence and PR services use job-private state and have no upstream.
+Optional `/ubs/work/cache-seed.json` contains `schema_version: 1` and a
+`hashes` array of `{method,taskhash,unihash,outhash?}`. For a feed build it
+also has a `pr` array of `{version,pkgarch,current}`; `current` is a
+`{checksum,value}` revision or `null` for a staged, absent series. A build
+with a complete report writes `cache-delta.json` containing ordered `hashes`
+(`kind` is `equivalence` or `output`) and `pr` observations
+(`version`, `pkgarch`, `expected` and `append`). A reused revision has
+`append: null`. Hash-only builds return no PR observations.
 
 Enable `cache.parse: true` only for serialized plans within a single trust
 domain and mount the domain's writable parse cache at `/ubs/parse-cache`.

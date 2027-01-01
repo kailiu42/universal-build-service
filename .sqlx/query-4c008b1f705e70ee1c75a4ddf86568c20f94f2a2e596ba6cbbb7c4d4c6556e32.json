@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT domain_id AS \"domain_id!\", blob_sha256 AS \"blob_sha256!\"\nFROM (\n    SELECT y.domain_id, p.blob_sha256\n    FROM yocto_plans p\n    JOIN repositories r ON r.id = p.repository_id\n    JOIN yocto_projects y ON y.project_id = r.project_id\n    WHERE y.domain_id = ANY($1::bigint[]) AND p.blob_sha256 IS NOT NULL\n    UNION\n    SELECT d.id, q.baseline_blob_sha256\n    FROM yocto_preparations q\n    JOIN build_jobs j ON j.id = q.job_id\n    JOIN yocto_contexts c ON c.id = q.baseline_context_id\n    JOIN unnest($1::bigint[]) d(id) ON c.inputs -> 'domain_id' = to_jsonb(d.id)\n    WHERE q.baseline_blob_sha256 IS NOT NULL AND q.state IS NULL\n      AND j.state IN ('scheduled', 'dispatched', 'building')\n) retained\nWHERE $2::bigint IS NULL OR (domain_id, blob_sha256) > ($2, $3::text)\nORDER BY 1, 2\nLIMIT $4\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "domain_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "blob_sha256!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "4c008b1f705e70ee1c75a4ddf86568c20f94f2a2e596ba6cbbb7c4d4c6556e32"
+}

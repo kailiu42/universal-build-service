@@ -30,6 +30,7 @@ RUN --mount=type=secret,id=bootstrap-ca \
     locale-gen en_US.UTF-8; \
     printf 'MODULES=list\n' >/etc/initramfs-tools/conf.d/ubs; \
     printf 'virtio_pci\nvirtio_blk\next4\n' >/etc/initramfs-tools/modules; \
+    modprobe --set-version "$KERNEL_ABI" --show-depends virtio_net >/dev/null; \
     update-initramfs -u -k "$KERNEL_ABI"; \
     rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/99-bootstrap-ca /tmp/ubs-bootstrap-ca.pem
 
@@ -70,13 +71,16 @@ COPY --from=upstream /opt/ubs/oe-core/ /opt/ubs/oe-core/
 COPY runner/ /opt/ubs/runner/
 COPY guest/init /opt/ubs/guest/init
 COPY guest/send-output.py /opt/ubs/guest/send-output.py
+# Buildah mounts its own resolver during RUN; install the guest's mountpoint
+# as an image layer rather than modifying the temporary build resolver.
+COPY guest/resolv.conf /etc/resolv.conf
 RUN set -eu; \
     test -f /opt/ubs/runner/main.py; \
     chmod 0755 /opt/ubs/guest/init; \
     groupadd --gid 1000 ubs; \
     useradd --uid 1000 --gid 1000 --home-dir /ubs/work --no-create-home ubs; \
-    mkdir -p /ubs/layers /ubs/downloads /ubs/artifacts /ubs/previous \
-        /ubs/parse-cache /ubs/proxy /ubs/sockets /ubs/work /ubs/bitbake; \
+    mkdir -p /ubs/layers /ubs/downloads /ubs/previous /ubs/sstate-mirror /ubs/source-auth \
+        /ubs/parse-cache /ubs/sockets /ubs/work /ubs/bitbake; \
     chown 1000:1000 /ubs/work; \
     printf '%s\n' "$RELEASE" >/opt/ubs/release
 

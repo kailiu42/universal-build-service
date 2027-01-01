@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use sqlx::{Acquire, PgTransaction};
 use ubs_model::{egress::EgressOrigin, types::Sha256, yocto::LayerPath};
 
-use super::tasks::{self, Completion, TaskError, TaskKind, TaskLease};
+use super::tasks::{self, Completion, TaskError, TaskKind};
+use crate::build::{Target, jobs::JobLease};
 
 /// Maximum number of per-recipe failures recorded for one fetch.
 pub const MAX_FETCH_FAILURES: usize = 4096;
@@ -47,6 +48,24 @@ pub enum DownloadError {
     Database(#[from] sqlx::Error),
 }
 
+pub(super) async fn lock_domain(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+) -> Result<Option<i64>, sqlx::Error> {
+    // Metadata writers lock project rows before cascading to the job. Hold
+    // both domain authority rows before taking the target and job locks.
+    sqlx::query_scalar(
+        "SELECT y.domain_id FROM repositories r
+         JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
+         JOIN yocto_projects y ON y.project_id = p.id
+         WHERE r.id = $1 AND y.role = 'composition' AND y.domain_id IS NOT NULL
+         FOR SHARE OF p, y",
+    )
+    .bind(target.repository_id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 /// Atomically records the download audit and completes a live fetch.
 ///
 /// `authorized_domain` must be the domain granted by the supervisor at launch,
@@ -66,7 +85,7 @@ pub enum DownloadError {
 /// many failures, empty recipe names, overlong fields, or NUL in either field.
 pub async fn complete_fetch(
     tx: &mut PgTransaction<'_>,
-    lease: TaskLease,
+    lease: JobLease,
     authorized_domain: i64,
     downloads: &[VerifiedDownload<'_>],
     failures: &BTreeMap<String, String>,
@@ -84,22 +103,39 @@ pub async fn complete_fetch(
     }
 
     let mut savepoint = tx.begin().await?;
-    let task = tasks::lock_lease(&mut savepoint, lease).await?;
+    let task = tasks::read_preparation(&mut savepoint, None, lease, true)
+        .await?
+        .ok_or(TaskError::LeaseLost)?;
     if task.kind != TaskKind::Fetch {
+        return Err(TaskError::InvalidKind.into());
+    }
+    if task.write_domain != Some(authorized_domain) {
         return Err(DownloadError::Scope);
     }
-    let domain = sqlx::query_scalar::<_, i64>(
-        "SELECT y.domain_id FROM repositories r
-         JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
-         JOIN yocto_projects y ON y.project_id = p.id
-         WHERE r.id = $1 AND y.role = 'composition' AND y.domain_id IS NOT NULL
-         FOR SHARE OF p, y",
-    )
-    .bind(task.target.repository_id)
-    .fetch_optional(&mut *savepoint)
-    .await?;
-    if domain != Some(authorized_domain) {
-        return Err(DownloadError::Scope);
+    let domain = lock_domain(&mut savepoint, &task.target).await?;
+    super::plans::lock_target(&mut savepoint, &task.target).await?;
+    let locked = tasks::lock_for_target(&mut savepoint, &task.target, lease).await?;
+    if !locked.replay {
+        locked.require_live(false)?;
+        if domain != Some(authorized_domain) {
+            return Err(DownloadError::Scope);
+        }
+        let current: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+                 SELECT 1 FROM yocto_planning_cursors c
+                 WHERE c.repository_id = $1 AND c.arch = $2
+                   AND (c.effective_round IS DISTINCT FROM c.input_round
+                        OR c.effective_context_id IS DISTINCT FROM $3)
+             )",
+        )
+        .bind(task.target.repository_id)
+        .bind(task.target.arch.as_str())
+        .bind(task.context_id)
+        .fetch_one(&mut *savepoint)
+        .await?;
+        if !current {
+            return Err(DownloadError::Scope);
+        }
     }
 
     let filenames: Vec<_> = downloads
@@ -114,14 +150,26 @@ pub async fn complete_fetch(
         .map(|item| i32::from(item.origin.port()))
         .collect();
     let flags: Vec<_> = downloads.iter().map(|item| item.private).collect();
-    sqlx::query(
-        "INSERT INTO yocto_downloads
-             (task_id, domain_id, filename, sha256, size, source_host, source_port, private)
-         SELECT $1, $2, d.* FROM unnest(
-             $3::text[], $4::text[], $5::bigint[], $6::text[], $7::integer[], $8::boolean[]
-         ) AS d",
+    let matches = sqlx::query_scalar::<_, bool>(
+        "WITH expected AS (
+             SELECT $2::bigint AS domain_id, d.* FROM unnest(
+                 $3::text[], $4::text[], $5::bigint[], $6::text[], $7::integer[], $8::boolean[]
+             ) AS d
+         ), actual AS (
+             SELECT domain_id, filename, sha256, size, source_host, source_port, private
+             FROM yocto_downloads WHERE task_id = $1 AND $9
+         ), inserted AS (
+             INSERT INTO yocto_downloads
+                 (task_id, domain_id, filename, sha256, size, source_host, source_port, private)
+             SELECT $1, expected.* FROM expected WHERE NOT $9
+         )
+         SELECT CASE WHEN $9 THEN NOT EXISTS (
+             (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+             UNION ALL
+             (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+         ) ELSE true END",
     )
-    .bind(lease.task_id)
+    .bind(task.id)
     .bind(authorized_domain)
     .bind(filenames)
     .bind(hashes)
@@ -129,14 +177,18 @@ pub async fn complete_fetch(
     .bind(hosts)
     .bind(ports)
     .bind(flags)
-    .execute(&mut *savepoint)
+    .bind(locked.replay)
+    .fetch_one(&mut *savepoint)
     .await?;
+    if !matches {
+        return Err(TaskError::Conflict.into());
+    }
     let output = if failures.is_empty() {
         serde_json::json!({ "downloads": downloads.len() })
     } else {
         serde_json::json!({ "downloads": downloads.len(), "failures": failures })
     };
-    tasks::complete(&mut savepoint, lease, Completion::Succeeded(&output)).await?;
+    tasks::complete_locked(&mut savepoint, &locked, Completion::Succeeded(&output)).await?;
     savepoint.commit().await?;
     Ok(())
 }

@@ -3,6 +3,8 @@
 use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use ubs_model::{types::FileName, xml::BuildInfo, yocto::YoctoJobSpec};
 
+use super::yocto::{YoctoDispatchKind, YoctoDispatchSpec, YoctoPrepareSpec};
+
 pub(super) fn package_snapshot(
     buildinfo: Option<&str>,
     recipe_type: Option<&str>,
@@ -45,11 +47,30 @@ fn native_recipe_format(info: &BuildInfo) -> Option<RepositoryFormat> {
 }
 
 /// Returns the valid execution snapshot and its fixed write domain.
-pub(super) fn yocto_snapshot(task_spec: Option<&str>) -> Option<(YoctoJobSpec, i64)> {
-    let spec = serde_json::from_str::<YoctoJobSpec>(task_spec?).ok()?;
-    spec.validate().ok()?;
-    let domain = *spec.execution.as_ref()?.domain_chain.first()?;
-    Some((spec, domain))
+pub(super) fn yocto_snapshot(
+    kind: YoctoDispatchKind,
+    task_spec: Option<&str>,
+) -> Option<(YoctoDispatchSpec, i64)> {
+    let task_spec = task_spec?;
+    match kind {
+        YoctoDispatchKind::Build => {
+            let spec = serde_json::from_str::<Box<YoctoJobSpec>>(task_spec).ok()?;
+            spec.validate().ok()?;
+            let domain = *spec.execution.as_ref()?.domain_chain.first()?;
+            Some((YoctoDispatchSpec::Build(spec), domain))
+        }
+        YoctoDispatchKind::Prepare => {
+            let spec = serde_json::from_str::<YoctoPrepareSpec>(task_spec).ok()?;
+            let digest = spec.executor_image.strip_prefix("sha256:")?;
+            let domain = spec.domain_id;
+            (domain > 0
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then_some((YoctoDispatchSpec::Prepare(spec), domain))
+        }
+    }
 }
 
 #[cfg(test)]

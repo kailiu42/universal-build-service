@@ -4,9 +4,11 @@ pub(crate) mod kvm;
 pub(crate) mod podman;
 pub(crate) mod podman_yocto;
 
-use std::{collections::BTreeSet, ffi::OsStr, fs::File, sync::Arc};
+use std::{collections::BTreeSet, ffi::OsStr, fs::File, net::Ipv4Addr, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use ubs_model::{
     types::{
         Arch, ExecutionCapabilities, ExecutionClass, ExecutionFeature, ExecutionOffer,
@@ -18,6 +20,7 @@ use ubs_proto::worker::v1::YoctoRelease as WireRelease;
 use ubs_proto::{
     execution::{encode_class, encode_offer, encode_provider},
     worker::v1::Hello,
+    yocto::PREPARE_SCHEMA_V1,
 };
 
 use crate::{
@@ -41,6 +44,124 @@ pub(crate) enum PackageProvider<'a> {
     Kvm,
     Kubernetes(&'a kube::Controller),
     Podman(&'a podman::Podman),
+}
+
+/// A deployment-owned attachment. Its configuration is not an egress ACL.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SourceNetwork {
+    Kvm {
+        tap: String,
+        address: Ipv4Addr,
+        prefix: u8,
+        gateway: Ipv4Addr,
+        dns: Ipv4Addr,
+    },
+    Podman {
+        network: String,
+        dns: Ipv4Addr,
+    },
+}
+
+impl SourceNetwork {
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self {
+            Self::Kvm {
+                tap,
+                address,
+                prefix,
+                gateway,
+                dns,
+            } => {
+                ensure!(
+                    network_name(tap, 15) && tap != "lo",
+                    "invalid source TAP name"
+                );
+                ensure!(
+                    (1..=30).contains(prefix)
+                        && [address, gateway, dns].into_iter().all(|ip| unicast(*ip)),
+                    "source TAP requires a usable IPv4 address, gateway and DNS server"
+                );
+                let host = u32::MAX >> *prefix;
+                let address = u32::from(*address);
+                let gateway = u32::from(*gateway);
+                ensure!(
+                    address != gateway
+                        && address & !host == gateway & !host
+                        && ![0, host].contains(&(address & host))
+                        && ![0, host].contains(&(gateway & host)),
+                    "source TAP gateway must be a different host on the configured subnet"
+                );
+            }
+            Self::Podman { network, dns } => {
+                ensure!(
+                    network_name(network, 128)
+                        && !matches!(
+                            network.as_str(),
+                            "bridge"
+                                | "default"
+                                | "host"
+                                | "none"
+                                | "pasta"
+                                | "podman"
+                                | "private"
+                                | "slirp4netns"
+                        ),
+                    "source network must name a non-default Podman network"
+                );
+                ensure!(
+                    unicast(*dns),
+                    "source network requires an explicit IPv4 DNS server"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_for(&self, provider: ExecutionProvider) -> Result<()> {
+        ensure!(
+            matches!(
+                (provider, self),
+                (ExecutionProvider::Kvm, Self::Kvm { .. })
+                    | (ExecutionProvider::Podman, Self::Podman { .. })
+            ),
+            "Yocto source network does not match the worker provider"
+        );
+        self.validate()
+    }
+}
+
+fn network_name(name: &str, max: usize) -> bool {
+    name.len() <= max
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+fn unicast(ip: Ipv4Addr) -> bool {
+    let first = ip.octets()[0];
+    first > 0 && first < 224 && !ip.is_loopback() && !ip.is_link_local()
+}
+
+fn stage_network(
+    stage: kvm::Stage,
+    network: Option<&SourceNetwork>,
+) -> Result<Option<&SourceNetwork>> {
+    ensure!(
+        stage.needs_source_network() == network.is_some(),
+        "Yocto {} stage {} a source network",
+        stage.name(),
+        if stage.needs_source_network() {
+            "requires"
+        } else {
+            "cannot use"
+        },
+    );
+    Ok(network)
 }
 
 impl Runtime {
@@ -153,7 +274,6 @@ impl Probed {
                 .context("nominal Yocto disk budget cannot provide an executable disk class")?;
             for (release, digest) in yocto.verified_executors() {
                 let release = match release {
-                    WireRelease::Kirkstone => YoctoRelease::Kirkstone,
                     WireRelease::Scarthgap => YoctoRelease::Scarthgap,
                     WireRelease::Unspecified => bail!("unrecognized probed Yocto release"),
                 };
@@ -168,6 +288,11 @@ impl Probed {
                     workload: OfferedWorkload::Yocto {
                         executor,
                         task_schemas: vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
+                        prepare_schemas: if yocto.supports_preparation() {
+                            vec![PREPARE_SCHEMA_V1]
+                        } else {
+                            Vec::new()
+                        },
                     },
                     features: Vec::new(),
                     disk_classes: vec![disk_class],
@@ -284,4 +409,65 @@ async fn reap_local_slots(config: &WorkerConfig, groups: &cgroup::Cgroups) -> Re
         executor::clear_root(&root).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_source_stages_accept_an_attachment() -> Result<()> {
+        let network = SourceNetwork::Podman {
+            network: "source-1-0".into(),
+            dns: "192.0.2.53".parse()?,
+        };
+        for stage in [kvm::Stage::Resolve, kvm::Stage::Fetch] {
+            assert!(stage_network(stage, None).is_err());
+            assert!(stage_network(stage, Some(&network))?.is_some());
+        }
+        for stage in [kvm::Stage::Plan, kvm::Stage::Build] {
+            assert!(stage_network(stage, Some(&network)).is_err());
+            assert!(stage_network(stage, None)?.is_none());
+        }
+        assert!(network.validate_for(ExecutionProvider::Kvm).is_err());
+        network.validate_for(ExecutionProvider::Podman)?;
+        Ok(())
+    }
+
+    #[test]
+    fn source_network_rejects_namespace_modes_and_impossible_guest_routes() -> Result<()> {
+        let dns = "192.0.2.53".parse()?;
+        for network in [
+            "host",
+            "podman",
+            "none",
+            "pasta",
+            "other:ip=1",
+            "other,bridge",
+        ] {
+            let source = SourceNetwork::Podman {
+                network: network.into(),
+                dns,
+            };
+            assert!(source.validate().is_err(), "{network}");
+        }
+        let address = "192.0.2.2".parse()?;
+        for (gateway, prefix) in [
+            ("192.0.2.2", 24),
+            ("192.0.2.255", 24),
+            ("192.0.2.0", 24),
+            ("198.51.100.1", 24),
+            ("192.0.2.1", 32),
+        ] {
+            let network = SourceNetwork::Kvm {
+                tap: "source-1-0".into(),
+                address,
+                prefix,
+                gateway: gateway.parse()?,
+                dns,
+            };
+            assert!(network.validate().is_err(), "{gateway}/{prefix}");
+        }
+        Ok(())
+    }
 }

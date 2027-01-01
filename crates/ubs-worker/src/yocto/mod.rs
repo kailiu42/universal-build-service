@@ -1,8 +1,7 @@
 //! Yocto job preparation and publication inputs, independent of obs-build.
 
 mod cache;
-#[cfg(test)]
-mod real_tests;
+mod prepare;
 mod results;
 pub(crate) mod workspace;
 
@@ -24,13 +23,14 @@ use tokio::{
     net::UnixListener,
     time::{self, Instant, MissedTickBehavior},
 };
-use ubs_model::types::{MultibuildName, ProjectName};
+use ubs_model::types::{ExecutionProvider, MultibuildName, ProjectName};
 use ubs_proto::{
     worker::v1::{
         AssignJob, CancelMode, JobOutcome, RejectReason, ResourceTelemetry, YoctoBuildOutput,
-        YoctoExecution, YoctoRelease, YoctoTask,
+        YoctoExecution, YoctoLayerSnapshot, YoctoPrepareStage, YoctoPrepareTask, YoctoRelease,
+        YoctoTask,
     },
-    yocto::validate_task_payload,
+    yocto::{validate_prepare, validate_task_payload},
 };
 use ubs_storage_client::{
     layer_tree::{LayerCache, LayerCacheError, LayerTree},
@@ -47,7 +47,8 @@ use crate::{
     config::WorkerConfig,
     executor::{self, VmType},
     provider::{
-        kvm::{Budget, Channels, Kvm, Mount, Run, RunResult, UnreapedProcess},
+        SourceNetwork,
+        kvm::{Budget, Channels, Kvm, Mount, Run, RunResult, Stage, UnreapedProcess},
         podman::Podman,
         podman_yocto::{self, PodmanYocto},
     },
@@ -82,6 +83,12 @@ pub(crate) struct Settings {
     cachestore_url: String,
     cachestore_ca_file: Option<PathBuf>,
     executors: BTreeMap<Release, Image>,
+    /// Deployment-owned source networks, keyed by write domain and worker slot.
+    #[serde(default)]
+    source_networks: BTreeMap<i64, BTreeMap<u32, SourceNetwork>>,
+    /// Optional administrator-provisioned credential manifests by write domain.
+    #[serde(default)]
+    source_credentials: BTreeMap<i64, PathBuf>,
     /// Minimum free workspace disk space, from 1 byte to `u64::MAX` bytes.
     #[serde(default = "disk_reserve", with = "crate::config::size_text::bytes_u64")]
     #[schemars(schema_with = "crate::config::size_text::bytes_u64_schema")]
@@ -90,8 +97,6 @@ pub(crate) struct Settings {
     min_free_inodes: u64,
     #[serde(default = "cache_age")]
     cache_retention_seconds: u64,
-    #[serde(default = "writeback_interval")]
-    writeback_seconds: u64,
     #[serde(default = "unit_log_limit")]
     unit_log_bytes: u64,
     #[serde(default = "cache_object_limit")]
@@ -114,9 +119,6 @@ fn cache_age() -> u64 {
 fn cache_max() -> u64 {
     32 * 1024 * 1024 * 1024
 }
-fn writeback_interval() -> u64 {
-    30
-}
 fn unit_log_limit() -> u64 {
     1024 * 1024
 }
@@ -127,21 +129,18 @@ fn cache_object_limit() -> u64 {
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Release {
-    Kirkstone,
     Scarthgap,
 }
 
 impl Release {
     fn name(self) -> &'static str {
         match self {
-            Self::Kirkstone => "kirkstone",
             Self::Scarthgap => "scarthgap",
         }
     }
 
     fn from_wire(value: i32) -> Option<Self> {
         match YoctoRelease::try_from(value).ok()? {
-            YoctoRelease::Kirkstone => Some(Self::Kirkstone),
             YoctoRelease::Scarthgap => Some(Self::Scarthgap),
             YoctoRelease::Unspecified => None,
         }
@@ -149,7 +148,6 @@ impl Release {
 
     fn wire(self) -> YoctoRelease {
         match self {
-            Self::Kirkstone => YoctoRelease::Kirkstone,
             Self::Scarthgap => YoctoRelease::Scarthgap,
         }
     }
@@ -213,11 +211,43 @@ impl Settings {
             ),
             VmType::Kube => anyhow::bail!("Kubernetes is not a Yocto executor backend"),
         }
+        let mut taps = HashSet::new();
+        let mut podman_domains = BTreeMap::new();
+        ensure!(
+            self.source_credentials.iter().all(|(domain, path)| {
+                self.source_networks.contains_key(domain) && path.is_absolute()
+            }),
+            "Yocto source credentials require a configured write domain and absolute file"
+        );
+        for (&domain, slots) in &self.source_networks {
+            ensure!(
+                domain > 0 && !slots.is_empty(),
+                "invalid Yocto source-network domain"
+            );
+            for network in slots.values() {
+                let provider = match vm {
+                    VmType::Kvm => ExecutionProvider::Kvm,
+                    VmType::Podman => ExecutionProvider::Podman,
+                    VmType::Kube => ExecutionProvider::Kubernetes,
+                };
+                network.validate_for(provider)?;
+                match network {
+                    SourceNetwork::Kvm { tap, .. } => {
+                        ensure!(taps.insert(tap), "Yocto source TAP must be exclusive");
+                    }
+                    SourceNetwork::Podman { network, .. } => {
+                        ensure!(
+                            *podman_domains.entry(network).or_insert(domain) == domain,
+                            "Yocto source network cannot be reused across domains"
+                        );
+                    }
+                }
+            }
+        }
         ensure!(
             self.min_free_inodes > 0
                 && self.cache_retention_seconds > 0
                 && self.cache_max_bytes > 0
-                && (1..=86_400).contains(&self.writeback_seconds)
                 && self.unit_log_bytes > 0
                 && self.cache_object_bytes > 0,
             "invalid Yocto workspace or cache limits"
@@ -280,6 +310,7 @@ pub(crate) struct Host {
     disk_reserve_bytes: u64,
     min_free_inodes: u64,
     podman_build_root: Option<PathBuf>,
+    supports_preparation: bool,
     _workspace_lock: File,
     _cache_lock: File,
     _gc: tokio_util::task::AbortOnDropHandle<()>,
@@ -416,6 +447,7 @@ impl Host {
             disk_reserve_bytes: settings.disk_reserve,
             min_free_inodes: settings.min_free_inodes,
             podman_build_root,
+            supports_preparation: !settings.source_networks.is_empty(),
             _workspace_lock: workspace_lock,
             _cache_lock: cache_lock,
             _gc: tokio_util::task::AbortOnDropHandle::new(gc),
@@ -463,11 +495,15 @@ impl Host {
         charged_disk: u64,
     ) -> Result<(), RejectReason> {
         let invalid = RejectReason::InvalidGrant;
-        let task = assignment.yocto_task.as_ref().ok_or(invalid)?;
+        let task = match (&assignment.yocto_task, &assignment.yocto_prepare) {
+            (Some(build), None) => Workload::Build(build),
+            (None, Some(prepare)) => Workload::Prepare(prepare),
+            _ => return Err(invalid),
+        };
         if !assignment.buildinfo.is_empty() {
             return Err(invalid);
         }
-        let execution = task.execution.as_ref().ok_or(invalid)?;
+        let execution = task.context().ok_or(invalid)?;
         let grant = assignment.grant.as_ref().ok_or(invalid)?;
         match self.executor(execution).ok_or(invalid)? {
             Backend::Kvm(_) => {
@@ -488,6 +524,28 @@ impl Host {
     pub(crate) fn validate(&self, task: &YoctoTask) -> Result<()> {
         let context = validate_context(task, &self.trust)?;
         ensure!(self.executor(context).is_some(), "missing Yocto executor");
+        Ok(())
+    }
+
+    pub(crate) fn supports_preparation(&self) -> bool {
+        self.supports_preparation
+    }
+
+    pub(crate) fn validate_preparation(&self, task: &YoctoPrepareTask) -> Result<()> {
+        validate_prepare(task)?;
+        let execution = task.execution.as_ref().context("missing Yocto execution")?;
+        let bitbake = execution
+            .bitbake
+            .as_ref()
+            .context("missing BitBake snapshot")?;
+        trusted_url(&bitbake.storage_url, &self.trust)?;
+        for layer in &task.layers {
+            trusted_url(&layer.storage_url, &self.trust)?;
+        }
+        ensure!(
+            self.supports_preparation && self.executor(execution).is_some(),
+            "unqualified Yocto preparation executor"
+        );
         Ok(())
     }
 
@@ -626,11 +684,11 @@ struct Request<'a> {
     local_conf: &'a str,
     revisions: &'a BTreeMap<String, String>,
     layers: Vec<Layer<'a>>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
     units: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     check_disabled_units: &'a [String],
     jobs: u32,
-    cache: RelayConfig,
 }
 
 #[derive(Serialize)]
@@ -641,62 +699,59 @@ struct Layer<'a> {
     commit: &'a str,
 }
 
-#[derive(Serialize)]
-struct RelayConfig {
-    sstate: Endpoint,
-    hashserv: Endpoint,
-    prserv: Endpoint,
+#[derive(Clone, Copy)]
+pub(crate) enum Workload<'a> {
+    Build(&'a YoctoTask),
+    Prepare(&'a YoctoPrepareTask),
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Endpoint {
-    Vsock(u32),
-    Unix(&'static str),
-}
+impl<'a> Workload<'a> {
+    fn context(self) -> Option<&'a YoctoExecution> {
+        match self {
+            Self::Build(task) => task.execution.as_ref(),
+            Self::Prepare(task) => task.execution.as_ref(),
+        }
+    }
 
-impl RelayConfig {
-    fn unix() -> Self {
-        let [sstate, hashserv, prserv] = cache::SOCKET_NAMES.map(Endpoint::Unix);
-        Self {
-            sstate,
-            hashserv,
-            prserv,
+    fn layers(self) -> &'a [YoctoLayerSnapshot] {
+        match self {
+            Self::Build(task) => &task.layers,
+            Self::Prepare(task) => &task.layers,
+        }
+    }
+
+    fn units(self) -> &'a [String] {
+        match self {
+            Self::Build(task) => &task.units,
+            Self::Prepare(_) => &[],
+        }
+    }
+
+    fn stage(self) -> Result<Stage> {
+        match self {
+            Self::Build(_) => Ok(Stage::Build),
+            Self::Prepare(task) => match YoctoPrepareStage::try_from(task.stage)? {
+                YoctoPrepareStage::Resolve => Ok(Stage::Resolve),
+                YoctoPrepareStage::Plan => Ok(Stage::Plan),
+                YoctoPrepareStage::Fetch => Ok(Stage::Fetch),
+                YoctoPrepareStage::Unspecified => anyhow::bail!("missing Yocto prepare stage"),
+            },
         }
     }
 }
 
-fn request(
-    task: &YoctoTask,
-    context: &YoctoExecution,
-    jobs: u32,
-    [sstate, hashserv, prserv]: [u32; 3],
-) -> Result<Vec<u8>> {
-    encode_request(
-        task,
-        context,
-        jobs,
-        RelayConfig {
-            sstate: Endpoint::Vsock(sstate),
-            hashserv: Endpoint::Vsock(hashserv),
-            prserv: Endpoint::Vsock(prserv),
-        },
-    )
-}
-
-fn encode_request(
-    task: &YoctoTask,
-    context: &YoctoExecution,
-    jobs: u32,
-    cache: RelayConfig,
-) -> Result<Vec<u8>> {
+fn request<'a>(task: Workload<'a>, context: &'a YoctoExecution, jobs: u32) -> Result<Request<'a>> {
     let bitbake = context
         .bitbake
         .as_ref()
         .context("missing BitBake snapshot")?;
     tracing::debug!(jobs, "applying granted Yocto parallelism");
-    Ok(serde_json::to_vec(&Request {
-        schema_version: task.schema_version,
+    let (schema_version, check_disabled_units) = match task {
+        Workload::Build(task) => (task.schema_version, task.check_disabled_units.as_slice()),
+        Workload::Prepare(task) => (task.schema_version, &[][..]),
+    };
+    Ok(Request {
+        schema_version,
         bitbake_commit: &bitbake.commit,
         core_project: context.core_project.as_deref(),
         machine: &context.machine,
@@ -705,7 +760,7 @@ fn encode_request(
         local_conf: &context.local_conf,
         revisions: &context.revisions,
         layers: task
-            .layers
+            .layers()
             .iter()
             .map(|layer| Layer {
                 project: &layer.project,
@@ -718,11 +773,19 @@ fn encode_request(
                 commit: &layer.commit,
             })
             .collect(),
-        units: &task.units,
-        check_disabled_units: &task.check_disabled_units,
+        units: task.units(),
+        check_disabled_units,
         jobs,
-        cache,
-    })?)
+    })
+}
+
+#[cfg(test)]
+fn encode_request(task: &YoctoTask, context: &YoctoExecution, jobs: u32) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&request(
+        Workload::Build(task),
+        context,
+        jobs,
+    )?)?)
 }
 
 pub(crate) struct Completion {
@@ -776,7 +839,11 @@ fn backend_completion(finish: &mut RunResult, cleanup: Result<()>) -> Completion
     }
 }
 
-pub(crate) async fn execute(job: &Job, task: &YoctoTask, progress: Option<Progress>) -> Completion {
+pub(crate) async fn execute(
+    job: &Job,
+    task: Workload<'_>,
+    progress: Option<Progress>,
+) -> Completion {
     match execute_job(job, task, progress).await {
         Ok(result) => result,
         Err(failure) => {
@@ -818,7 +885,7 @@ impl From<&'static str> for ExecuteFailure {
 
 async fn execute_job(
     job: &Job,
-    task: &YoctoTask,
+    task: Workload<'_>,
     progress: Option<Progress>,
 ) -> Result<Completion, ExecuteFailure> {
     let runtime = &job.runtime;
@@ -828,11 +895,67 @@ async fn execute_job(
         .ok_or("missing Yocto host configuration")?;
     let config = &runtime.config;
     let settings = config.yocto().ok_or("missing Yocto settings")?;
-    let context = task.execution.as_ref().ok_or("missing Yocto execution")?;
+    let context = task.context().ok_or("missing Yocto execution")?;
+    let stage = task
+        .stage()
+        .map_err(|error| ExecuteFailure::with_error("yocto_setup", "invalid Yocto stage", error))?;
+    let network = match source_network(stage, context, job.slot, &settings.source_networks) {
+        Ok(network) => network,
+        Err(_) => {
+            let _ = executor::note(
+                &job.root,
+                "Yocto source network unavailable for this domain and slot",
+            )
+            .await;
+            return Ok(Completion::failure(JobOutcome::Failed));
+        }
+    };
+    let source_credentials = network.and_then(|_| {
+        context
+            .domain_chain
+            .first()
+            .and_then(|domain| settings.source_credentials.get(domain))
+            .map(PathBuf::as_path)
+    });
     let backend = host.executor(context).ok_or("missing Yocto executor")?;
+    if let Some(network) = network {
+        let checked = match backend {
+            Backend::Kvm(backend) => backend.check_source_network(network),
+            Backend::Podman(_) => {
+                let podman = runtime
+                    .podman
+                    .as_ref()
+                    .ok_or("missing Podman runtime")?
+                    .clone();
+                let network = network.clone();
+                tokio::task::spawn_blocking(move || podman.check_source_network(&network))
+                    .await
+                    .map_err(|error| {
+                        ExecuteFailure::with_error(
+                            "yocto_setup",
+                            "could not validate Yocto source network",
+                            error,
+                        )
+                    })?
+            }
+        };
+        if checked.is_err() {
+            let _ = executor::note(&job.root, "Yocto source network is not usable").await;
+            return Ok(Completion::failure(JobOutcome::Failed));
+        }
+    }
     let backend = match backend {
         Backend::Podman(backend) => {
-            return execute_podman(host, settings, backend, job, task, context, progress).await;
+            return execute_podman(
+                host,
+                backend,
+                job,
+                task,
+                network,
+                source_credentials,
+                progress,
+            )
+            .await;
         }
         Backend::Kvm(backend) => backend,
     };
@@ -859,7 +982,7 @@ async fn execute_job(
             }
             result = Prepared::new(host, job, task, context, &directory, &work, charged.disk_bytes) => result,
         };
-        let prepared = match prepared {
+        let mut prepared = match prepared {
             Ok(prepared) => prepared,
             Err(failure) => {
                 let (completion, reason) = failure.settlement();
@@ -867,19 +990,21 @@ async fn execute_job(
                 return Ok(completion);
             }
         };
+        if let Some(source) = source_credentials {
+            let auth = directory.join("source-auth");
+            if let Err(error) = prepare::credentials(source, &auth) {
+                tracing::debug!(%error, "could not prepare Yocto source credentials");
+                let _ = executor::note(&job.root, "Yocto source credentials unavailable").await;
+                return Ok(Completion::failure(JobOutcome::Failed));
+            }
+            prepared.mounts.push(Mount {
+                source: auth,
+                destination: "/ubs/source-auth".into(),
+                readonly: true,
+            });
+        }
         let sockets = directory.join("sockets");
         let spool = directory.join("spool");
-        let relays = cache::relays(
-            host.cache.clone(),
-            job.cap.clone(),
-            task,
-            &sockets,
-            &spool,
-            settings.cache_object_bytes.min(charged.disk_bytes),
-        )
-        .map_err(|error| {
-            ExecuteFailure::with_error("yocto_setup", "could not open Yocto cache relays", error)
-        })?;
         let progress = progress.and_then(|progress| match cache::bind(&sockets, "progress") {
             Ok(listener) => Some((listener, progress)),
             Err(error) => {
@@ -889,17 +1014,25 @@ async fn execute_job(
         });
         let progress = async {
             if let Some((listener, progress)) = progress {
-                report_progress(listener, &task.units, progress).await;
+                report_progress(listener, task.units(), progress).await;
             }
             std::future::pending::<()>().await;
         };
         let channels = Channels::bind().map_err(|error| {
             ExecuteFailure::with_error("yocto_setup", "could not open Yocto guest channels", error)
         })?;
-        let request = request(task, context, grant.jobs, channels.cache_ports())
+        let previous = directory.join("previous");
+        let request = prepare::encode(host, job, task, context, grant.jobs, prepare::InputSpace {
+            work: &work, previous: &previous, mirror: &directory.join("sstate-mirror"),
+            available: charged.disk_bytes.saturating_sub(workspace::usage(&directory)
+              .map_err(|error| ExecuteFailure::with_error("yocto_workspace", "could not measure Yocto inputs", error))?),
+        }).await
             .map_err(|error| {
                 ExecuteFailure::with_error("yocto_setup", "could not encode Yocto request", error)
             })?;
+        if previous.is_dir() {
+            prepared.mounts.push(Mount { source: previous, destination: "/ubs/previous".into(), readonly: true });
+        }
         let memory_limit = charged.memory_bytes
             .checked_add(KVM_MEMORY_OVERHEAD)
             .ok_or("Yocto memory grant exceeds accounting")?;
@@ -917,6 +1050,8 @@ async fn execute_job(
             )),
         };
         let run = backend.run(Run {
+            stage,
+            network,
             root: &job.root,
             workspace: &directory,
             mounts: &prepared.mounts,
@@ -930,24 +1065,12 @@ async fn execute_job(
             log_limit: config.build.logsizelimit,
         }, &channels, job.cancel.clone());
         tokio::pin!(run);
-        let mut sent = HashSet::new();
-        let interval = Duration::from_secs(settings.writeback_seconds);
-        let writes = async {
-            let mut ticks = time::interval_at(Instant::now() + interval, interval);
-            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                ticks.tick().await;
-                writeback(host, job, task, &work, &spool, &mut sent, settings.cache_object_bytes).await;
-            }
-        };
         let finished = tokio::select! {
             biased;
             result = &mut run => result,
             () = progress => unreachable!("progress relay stays idle when unavailable"),
-            () = writes => unreachable!("writeback loop does not terminate"),
         };
         let cleanup = group.cleanup(config.build.kill_grace).await;
-        drop(relays);
         if cleanup.is_err() {
             let _ = executor::note(&job.root, "Yocto cgroup cleanup failed; draining").await;
         }
@@ -975,17 +1098,17 @@ async fn execute_job(
         if completion.drain.is_some() || finish.cancelled {
             return Ok(completion);
         }
-        let mut cancelled = job.cancel.clone();
-        tokio::select! {
-            biased;
-            _ = cancelled.wait_for(|mode| *mode != CancelMode::Unspecified) => {}
-            _ = time::timeout(interval, writeback(host, job, task, &work, &spool, &mut sent, settings.cache_object_bytes)) => {}
-        }
+        let Workload::Build(task) = task else {
+            return Ok(prepare::collect(job, stage, &work, finish.stdout, completion, charged.disk_bytes).await);
+        };
         if !finish.stdout.is_empty() {
             match results::collect(task, &work, &job.root, &finish.stdout, settings.unit_log_bytes,
                 config.build.logsizelimit, charged.disk_bytes).await
             {
                 Ok(report) => {
+                    if !finish_cache(host, job, task, &work, &spool, settings.cache_object_bytes).await {
+                        return Ok(Completion::failure(JobOutcome::Failed));
+                    }
                     completion.outcome = report.outcome;
                     completion.files = report.files;
                     completion.output = Some(report.output);
@@ -1020,17 +1143,40 @@ async fn execute_job(
     result
 }
 
+fn source_network<'a>(
+    stage: Stage,
+    context: &YoctoExecution,
+    slot: u32,
+    networks: &'a BTreeMap<i64, BTreeMap<u32, SourceNetwork>>,
+) -> Result<Option<&'a SourceNetwork>> {
+    if !stage.needs_source_network() {
+        return Ok(None);
+    }
+    let network = context
+        .domain_chain
+        .first()
+        .and_then(|domain| networks.get(domain))
+        .and_then(|slots| slots.get(&slot))
+        .context("source network unavailable");
+    network.map(Some)
+}
+
 async fn execute_podman(
     host: &Host,
-    settings: &Settings,
     backend: &PodmanYocto,
     job: &Job,
-    task: &YoctoTask,
-    context: &YoctoExecution,
+    task: Workload<'_>,
+    network: Option<&SourceNetwork>,
+    source_credentials: Option<&Path>,
     progress: Option<Progress>,
 ) -> Result<Completion, ExecuteFailure> {
     let runtime = &job.runtime;
     let config = &runtime.config;
+    let settings = config.yocto().ok_or("missing Yocto settings")?;
+    let context = task.context().ok_or("missing Yocto execution")?;
+    let stage = task
+        .stage()
+        .map_err(|error| ExecuteFailure::with_error("yocto_setup", "invalid Yocto stage", error))?;
     let podman = runtime.podman.as_ref().ok_or("missing Podman runtime")?;
     let expected_disk = runtime
         .resources
@@ -1055,6 +1201,13 @@ async fn execute_podman(
     };
     let slot = podman.slot_root(job.slot).map_err(workspace_error)?;
     let paths = podman_yocto::Paths::create(slot).map_err(workspace_error)?;
+    if let Some(source) = source_credentials
+        && let Err(error) = prepare::credentials(source, &paths.source_auth)
+    {
+        tracing::debug!(%error, "could not prepare Yocto source credentials");
+        let _ = executor::note(&job.root, "Yocto source credentials unavailable").await;
+        return Ok(Completion::failure(JobOutcome::Failed));
+    }
     // Leave headroom for publication even when staging needs its full limit.
     let available = budget
         .disk_bytes
@@ -1074,23 +1227,16 @@ async fn execute_podman(
     if podman_yocto::cancellation(&job.cancel).is_some() {
         return Ok(Completion::failure(JobOutcome::Failed));
     }
-    let limits = PodmanDiskLimits::new(
-        available - staged_bytes,
-        settings.cache_object_bytes,
-        config.build.logsizelimit,
-    );
-    let mut relays = cache::relays(
-        host.cache.clone(),
-        job.cap.clone(),
-        task,
-        &paths.sockets,
-        &paths.spool,
-        limits.object_bytes,
-    )
-    .map_err(|error| {
-        ExecuteFailure::with_error("yocto_setup", "could not open Yocto cache relays", error)
-    })?;
-    relays.remove_paths_with_slot();
+    let measure_inputs = || {
+        workspace::usage(slot).map_err(|error| {
+            ExecuteFailure::with_error(
+                "yocto_workspace",
+                "could not measure Podman Yocto inputs",
+                error,
+            )
+        })
+    };
+    let input_bytes = staged_bytes.max(measure_inputs()?);
     let progress = progress.and_then(|progress| {
         match cache::bind(&paths.sockets, "progress").and_then(|listener| {
             fs::set_permissions(
@@ -1108,18 +1254,37 @@ async fn execute_podman(
     });
     let progress = async {
         if let Some((listener, progress)) = progress {
-            report_progress(listener, &task.units, progress).await;
+            report_progress(listener, task.units(), progress).await;
         }
         std::future::pending::<()>().await;
     };
-    let request =
-        encode_request(task, context, budget.jobs, RelayConfig::unix()).map_err(|error| {
-            ExecuteFailure::with_error("yocto_setup", "could not encode Yocto request", error)
-        })?;
-    let interval = Duration::from_secs(settings.writeback_seconds);
-    let mut sent = HashSet::new();
+    let request = prepare::encode(
+        host,
+        job,
+        task,
+        context,
+        budget.jobs,
+        prepare::InputSpace {
+            work: &paths.work,
+            previous: &paths.previous,
+            mirror: &paths.sstate_mirror,
+            available: (available / 2).saturating_sub(input_bytes),
+        },
+    )
+    .await
+    .map_err(|error| {
+        ExecuteFailure::with_error("yocto_setup", "could not encode Yocto request", error)
+    })?;
+    let input_bytes = input_bytes.max(measure_inputs()?);
+    let limits = PodmanDiskLimits::new(
+        available.saturating_sub(input_bytes),
+        settings.cache_object_bytes,
+        config.build.logsizelimit,
+    );
     let finish = {
         let run = backend.run(podman_yocto::Run {
+            stage,
+            network,
             podman: podman.clone(),
             slot: job.slot,
             root: &job.root,
@@ -1136,35 +1301,13 @@ async fn execute_podman(
                 inodes: settings.min_free_inodes,
             },
         });
-        // During the build the scanner can read finalized, ordinary-mode
-        // sstate files through the private slot. Unreadable entries are
-        // skipped and can be retried once the stopped workspace is restored.
-        let writes = async {
-            let mut ticks = time::interval_at(Instant::now() + interval, interval);
-            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                ticks.tick().await;
-                writeback(
-                    host,
-                    job,
-                    task,
-                    &paths.work,
-                    &paths.spool,
-                    &mut sent,
-                    limits.object_bytes,
-                )
-                .await;
-            }
-        };
-        tokio::pin!(run, progress, writes);
+        tokio::pin!(run, progress);
         tokio::select! {
             biased;
             result = &mut run => result,
             () = &mut progress => unreachable!("progress relay stays idle when unavailable"),
-            () = &mut writes => unreachable!("writeback loop does not terminate"),
         }
     };
-    drop(relays);
     let mut finish = match finish {
         Ok(finish) => finish,
         Err(error) if error.is::<ubs_builder::driver::ReapError>() => {
@@ -1190,18 +1333,17 @@ async fn execute_podman(
     if completion.drain.is_some() || finish.cancelled {
         return Ok(completion);
     }
-    let mut stop = job.cancel.clone();
-    tokio::select! {
-        biased;
-        _ = podman_yocto::cancelled(&mut stop) => {
-            completion.outcome = JobOutcome::Failed;
-            return Ok(completion);
-        }
-        _ = time::timeout(
-            interval,
-            writeback(host, job, task, &paths.work, &paths.spool, &mut sent, limits.object_bytes),
-        ) => {}
-    }
+    let Workload::Build(task) = task else {
+        return Ok(prepare::collect(
+            job,
+            stage,
+            &paths.work,
+            finish.stdout,
+            completion,
+            limits.artifact_bytes,
+        )
+        .await);
+    };
     if !finish.stdout.is_empty() {
         let report = results::collect(
             task,
@@ -1219,6 +1361,10 @@ async fn execute_podman(
         }
         match report {
             Ok(report) => {
+                let spool = paths.sstate_mirror.with_file_name("cache-upload");
+                if !finish_cache(host, job, task, &paths.work, &spool, limits.object_bytes).await {
+                    return Ok(Completion::failure(JobOutcome::Failed));
+                }
                 completion.outcome = report.outcome;
                 completion.files = report.files;
                 completion.output = Some(report.output);
@@ -1256,11 +1402,8 @@ struct PodmanDiskLimits {
 
 impl PodmanDiskLimits {
     fn new(remaining: u64, max_object: u64, max_log: u64) -> Self {
-        // Every active sstate request can hold one spool file. Writeback also
-        // holds one, and cancelled relay tasks may still be dropping theirs.
-        let spools = cache::SSTATE_CONNECTIONS as u64 + 1;
-        let object_bytes = max_object.min(remaining / 2 / spools);
-        let result_bytes = remaining - spools * object_bytes;
+        let object_bytes = max_object.min(remaining / 2);
+        let result_bytes = remaining - object_bytes;
         let log_bytes = max_log.min(result_bytes);
         Self {
             object_bytes,
@@ -1273,7 +1416,7 @@ impl PodmanDiskLimits {
 async fn prepare_podman(
     host: &Host,
     job: &Job,
-    task: &YoctoTask,
+    task: Workload<'_>,
     context: &YoctoExecution,
     paths: &podman_yocto::Paths,
     input_bytes: u64,
@@ -1296,8 +1439,8 @@ async fn prepare_podman(
                 &job.cap,
             )
             .await?;
-        let mut trees = Vec::with_capacity(task.layers.len());
-        for layer in &task.layers {
+        let mut trees = Vec::with_capacity(task.layers().len());
+        for layer in task.layers() {
             trees.push(
                 host.tree(
                     &layer.storage_url,
@@ -1308,16 +1451,18 @@ async fn prepare_podman(
                 .await?,
             );
         }
-        cache::downloads(
-            &host.cache,
-            &job.cap,
-            task,
-            &host.cache_dir,
-            mirror.path(),
-            remaining,
-        )
-        .await
-        .map_err(PreparationFailure::download)?;
+        if let Workload::Build(task) = task {
+            cache::downloads(
+                &host.cache,
+                &job.cap,
+                task,
+                &host.cache_dir,
+                mirror.path(),
+                remaining,
+            )
+            .await
+            .map_err(PreparationFailure::download)?;
+        }
         Ok::<_, PreparationFailure>((tree, trees))
     };
     let (bitbake, trees) = tokio::select! {
@@ -1326,7 +1471,7 @@ async fn prepare_podman(
         result = fetched => result?,
     };
     let layers = task
-        .layers
+        .layers()
         .iter()
         .map(|layer| layer.mount.clone())
         .collect::<Vec<_>>();
@@ -1335,9 +1480,15 @@ async fn prepare_podman(
         .iter()
         .map(|name| paths.layer(name))
         .collect::<Vec<_>>();
+    let bitbake_subdir = bitbake_subdir(context)?;
     let remaining = tokio::task::spawn_blocking(move || {
         copy_input(mirror.path(), &paths.downloads, &mut remaining, &stop)?;
-        copy_input(bitbake.path(), &paths.bitbake_source, &mut remaining, &stop)?;
+        copy_input(
+            &snapshot_root(bitbake.path(), &bitbake_subdir)?,
+            &paths.bitbake_source,
+            &mut remaining,
+            &stop,
+        )?;
         for (tree, destination) in trees.iter().zip(destinations) {
             fs::DirBuilder::new().mode(0o700).create(&destination)?;
             copy_input(tree.path(), &destination, &mut remaining, &stop)?;
@@ -1346,6 +1497,21 @@ async fn prepare_podman(
     })
     .await
     .map_err(|error| PreparationFailure::Host(error.into()))??;
+    let cached = if let Workload::Build(task) = task {
+        cache::stage::prepare(
+            &host.cache,
+            &job.cap,
+            task,
+            &paths.work,
+            &paths.sstate_mirror,
+            remaining,
+        )
+        .await
+        .map_err(PreparationFailure::download)?
+    } else {
+        0
+    };
+    let remaining = remaining - cached;
     Ok((layers, input_bytes - remaining))
 }
 
@@ -1480,6 +1646,7 @@ async fn prepare_workspace(
         &bitbake,
         &directory.join("sockets"),
         &directory.join("spool"),
+        &directory.join("sstate-mirror"),
         &bitbake.join("source"),
     ] {
         tokio::fs::create_dir(path)
@@ -1495,13 +1662,14 @@ impl Prepared {
     async fn new(
         host: &Host,
         job: &Job,
-        task: &YoctoTask,
+        task: Workload<'_>,
         context: &YoctoExecution,
         directory: &Path,
         work: &Path,
         disk_limit: u64,
     ) -> Result<Self, PreparationFailure> {
         let mirror = directory.join("downloads");
+        let sstate_mirror = directory.join("sstate-mirror");
         let bitbake = directory.join("bitbake");
         let bb = context.bitbake.as_ref().ok_or(PreparationFailure::Input)?;
         prepare_workspace(directory, work, &bb.commit).await?;
@@ -1515,19 +1683,24 @@ impl Prepared {
                 readonly: true,
             },
             Mount {
+                source: sstate_mirror.clone(),
+                destination: "/ubs/sstate-mirror".into(),
+                readonly: true,
+            },
+            Mount {
                 source: bitbake,
                 destination: "/ubs/bitbake".into(),
                 readonly: true,
             },
             Mount {
-                source: bb_tree.path().to_owned(),
+                source: snapshot_root(bb_tree.path(), &bb.subdir)?,
                 destination: "/ubs/bitbake/source".into(),
                 readonly: true,
             },
         ];
-        let mut trees = Vec::with_capacity(task.layers.len() + 1);
+        let mut trees = Vec::with_capacity(task.layers().len() + 1);
         trees.push(bb_tree);
-        for layer in &task.layers {
+        for layer in task.layers() {
             let tree = host
                 .tree(
                     &layer.storage_url,
@@ -1543,16 +1716,23 @@ impl Prepared {
             });
             trees.push(tree);
         }
-        cache::downloads(
-            &host.cache,
-            &job.cap,
-            task,
-            &host.cache_dir,
-            &mirror,
-            disk_limit,
-        )
-        .await
-        .map_err(PreparationFailure::download)?;
+        if let Workload::Build(task) = task {
+            cache::downloads(
+                &host.cache,
+                &job.cap,
+                task,
+                &host.cache_dir,
+                &mirror,
+                disk_limit,
+            )
+            .await
+            .map_err(PreparationFailure::download)?;
+            let used = workspace::usage(directory).map_err(PreparationFailure::Host)?;
+            let remaining = disk_limit.saturating_sub(used);
+            cache::stage::prepare(&host.cache, &job.cap, task, work, &sstate_mirror, remaining)
+                .await
+                .map_err(PreparationFailure::download)?;
+        }
         Ok(Self {
             mounts,
             _trees: trees,
@@ -1560,21 +1740,52 @@ impl Prepared {
     }
 }
 
-async fn writeback(
+fn bitbake_subdir(context: &YoctoExecution) -> Result<String, PreparationFailure> {
+    Ok(context
+        .bitbake
+        .as_ref()
+        .ok_or(PreparationFailure::Input)?
+        .subdir
+        .clone())
+}
+
+fn snapshot_root(root: &Path, subdir: &str) -> Result<PathBuf, PreparationFailure> {
+    let path = if subdir == "." {
+        root.to_path_buf()
+    } else {
+        root.join(subdir)
+    };
+    let real = path.canonicalize().map_err(|_| PreparationFailure::Input)?;
+    if real != path || !real.is_dir() {
+        return Err(PreparationFailure::Input);
+    }
+    Ok(real)
+}
+
+async fn finish_cache(
     host: &Host,
     job: &Job,
     task: &YoctoTask,
     work: &Path,
     spool: &Path,
-    sent: &mut HashSet<String>,
     max_bytes: u64,
-) {
-    if cache::writeback(&host.cache, &job.cap, task, work, spool, sent, max_bytes)
-        .await
-        .is_err()
-    {
-        metrics::counter!("ubs_worker_yocto_sstate_writeback_errors_total").increment(1);
+) -> bool {
+    let mut cancelled = job.cancel.clone();
+    let finish = async {
+        cache::writeback(&host.cache, &job.cap, task, work, spool, max_bytes).await?;
+        cache::stage::commit(&host.cache, &job.cap, task, work).await
+    };
+    let succeeded = tokio::select! {
+        biased;
+        _ = cancelled.wait_for(|mode| *mode != CancelMode::Unspecified) => false,
+        result = time::timeout(job.runtime.config.build.timeout, finish) => {
+            result.is_ok_and(|result| result.is_ok())
+        }
+    };
+    if !succeeded {
+        let _ = executor::note(&job.root, "Yocto cache writeback did not complete").await;
     }
+    succeeded
 }
 
 #[derive(Deserialize)]
@@ -1844,21 +2055,41 @@ mod tests {
     }
 
     #[test]
-    fn podman_uses_the_runner_unix_protocol_without_egress_config() -> Result<()> {
+    fn build_request_does_not_expose_control_plane_endpoints() -> Result<()> {
         let task = task();
         let context = task.execution.as_ref().context("missing test execution")?;
-        let payload = encode_request(&task, context, 2, RelayConfig::unix())?;
+        let payload = encode_request(&task, context, 2)?;
         let payload: serde_json::Value = serde_json::from_slice(&payload)?;
-        assert_eq!(
-            payload["cache"],
-            serde_json::json!({
-                "sstate": { "unix": "sstate.sock" },
-                "hashserv": { "unix": "hashserv.sock" },
-                "prserv": { "unix": "prserv.sock" }
-            })
-        );
+        assert!(payload.get("cache").is_none());
         assert!(payload.get("proxy").is_none() && payload.get("proxy_ca").is_none());
         assert!(payload["layers"][0].get("storage_url").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn network_is_only_selected_for_the_write_domain_and_online_stages() -> Result<()> {
+        let task = task();
+        let context = task.execution.as_ref().context("missing test execution")?;
+        let networks = BTreeMap::from([(
+            2,
+            BTreeMap::from([(
+                0,
+                SourceNetwork::Podman {
+                    network: "yocto-domain-2".into(),
+                    dns: "192.0.2.53".parse()?,
+                },
+            )]),
+        )]);
+        for stage in [Stage::Resolve, Stage::Fetch] {
+            assert!(source_network(stage, context, 0, &networks)?.is_some());
+            assert!(source_network(stage, context, 1, &networks).is_err());
+            let mut unrelated = context.clone();
+            unrelated.domain_chain.insert(0, 3);
+            assert!(source_network(stage, &unrelated, 0, &networks).is_err());
+        }
+        for stage in [Stage::Plan, Stage::Build] {
+            assert!(source_network(stage, context, 0, &networks)?.is_none());
+        }
         Ok(())
     }
 
@@ -1905,20 +2136,6 @@ mod tests {
             io::ErrorKind::NotFound
         );
         Ok(())
-    }
-
-    #[test]
-    fn podman_disk_limits_cover_concurrent_spools_and_publication() {
-        let spools = cache::SSTATE_CONNECTIONS as u64 + 1;
-        let remaining = spools * 200 + 1;
-        let limits = PodmanDiskLimits::new(remaining, u64::MAX, 50);
-        assert_eq!(limits.object_bytes, 100);
-        assert_eq!(limits.log_bytes, 50);
-        assert_eq!(limits.artifact_bytes, remaining - spools * 100 - 50);
-
-        let limits = PodmanDiskLimits::new(remaining, 1, 50);
-        assert_eq!(limits.object_bytes, 1);
-        assert_eq!(limits.artifact_bytes, remaining - spools - 50);
     }
 
     #[tokio::test]
@@ -1980,6 +2197,7 @@ mod tests {
                     commit: "2".repeat(40),
                     snapshot_id: 3,
                     storage_url: "https://tools.example/shard-2".into(),
+                    subdir: String::new(),
                 }),
                 machine: "qemux86-64".into(),
                 distro: "nodistro".into(),
@@ -2017,6 +2235,7 @@ mod tests {
             disk_reserve_bytes: disk_reserve(),
             min_free_inodes: free_inodes(),
             podman_build_root: None,
+            supports_preparation: false,
             _workspace_lock: workspace_lock,
             _cache_lock: cache_lock,
             _gc: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
@@ -2031,7 +2250,7 @@ mod tests {
         origins.insert(Url::parse("https://layers.example")?.origin());
         let execution = validate_context(&task, &origins)?;
         let json: serde_json::Value =
-            serde_json::from_slice(&request(&task, execution, 5, [4321, 4322, 4323])?)?;
+            serde_json::from_slice(&encode_request(&task, execution, 5)?)?;
         assert_eq!(
             json,
             serde_json::json!({
@@ -2044,11 +2263,7 @@ mod tests {
                 "revisions": {},
                 "layers": [{"project":"Test:Layer", "commit":"1".repeat(40), "mount":"test", "subdir":"."}],
                 "units": ["hello"],
-                "jobs": 5,
-                "cache": {
-                    "sstate": {"vsock":4321}, "hashserv": {"vsock":4322},
-                    "prserv": {"vsock":4323}
-                }
+                "jobs": 5
             })
         );
         task.layers[0].storage_url = "https://layers.example:444/shard-1".into();
@@ -2065,14 +2280,13 @@ mod tests {
             Url::parse("https://tools.example")?.origin(),
             Url::parse("https://layers.example")?.origin(),
         ]);
-        let ports = [4321, 4322, 4323];
         let v1 = validate_context(&task, &origins)?;
         let mut expected: serde_json::Value =
-            serde_json::from_slice(&request(&task, v1, 3, ports)?)?;
+            serde_json::from_slice(&encode_request(&task, v1, 3)?)?;
         task.schema_version = 2;
         task.check_disabled_units = vec!["hello".into(), "lib:native".into()];
         let v2 = validate_context(&task, &origins)?;
-        let actual: serde_json::Value = serde_json::from_slice(&request(&task, v2, 3, ports)?)?;
+        let actual: serde_json::Value = serde_json::from_slice(&encode_request(&task, v2, 3)?)?;
         expected["schema_version"] = 2.into();
         expected["check_disabled_units"] = serde_json::json!(["hello", "lib:native"]);
         assert_eq!(actual, expected);
@@ -2107,7 +2321,7 @@ mod tests {
             .execution
             .as_mut()
             .context("missing test execution")?
-            .release = YoctoRelease::Kirkstone.into();
+            .release = YoctoRelease::Unspecified.into();
         assert!(host.validate(&wrong_release).is_err());
 
         let bitbake = task
@@ -2117,21 +2331,6 @@ mod tests {
             .context("missing test BitBake")?;
         bitbake.storage_url = "https://untrusted.example/shard-2".into();
         assert!(host.validate(&task).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn kvm_request_exposes_only_attempt_ports_for_cache_services() -> Result<()> {
-        let task = task();
-        let execution = task.execution.as_ref().context("missing test execution")?;
-        let request: serde_json::Value =
-            serde_json::from_slice(&request(&task, execution, 3, [4321, 4322, 4323])?)?;
-        assert_eq!(
-            request["cache"],
-            serde_json::json!({
-                "sstate": {"vsock": 4321}, "hashserv": {"vsock": 4322}, "prserv": {"vsock": 4323}
-            })
-        );
         Ok(())
     }
 }

@@ -23,7 +23,6 @@ ubs-qa = { path = "crates/ubs-qa" }
 ubs-config = { path = "crates/ubs-config" }
 ubs-db = { path = "crates/ubs-db" }
 ubs-dispatcher = { path = "crates/ubs-dispatcher" }
-ubs-egress = { path = "crates/ubs-egress" }
 ubs-filestore = { path = "crates/ubs-filestore" }
 ubs-guest-agent = { path = "crates/ubs-guest-agent" }
 ubs-kube = { path = "crates/ubs-kube" }
@@ -32,7 +31,6 @@ ubs-model = { path = "crates/ubs-model" }
 ubs-oidc = { path = "crates/ubs-oidc" }
 ubs-cli = { path = "crates/ubs-cli" }
 ubs-cli-core = { path = "crates/ubs-cli-core" }
-ubs-planner = { path = "crates/ubs-planner" }
 ubs-proto = { path = "crates/ubs-proto" }
 ubs-publisher = { path = "crates/ubs-publisher" }
 ubs-repostore = { path = "crates/ubs-repostore" }

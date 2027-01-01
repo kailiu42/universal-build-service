@@ -90,6 +90,9 @@ pub enum OfferedWorkload {
     Yocto {
         executor: YoctoExecutor,
         task_schemas: Vec<YoctoTaskSchema>,
+        /// Supported preparation report schemas, independent of build task schemas.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prepare_schemas: Vec<u32>,
     },
 }
 
@@ -113,12 +116,24 @@ impl OfferedWorkload {
                 Self::Yocto {
                     executor,
                     task_schemas,
+                    ..
                 },
                 FrozenWorkload::Yocto {
                     executor: required,
                     task_schema,
                 },
             ) => executor == required && task_schemas.contains(&task_schema),
+            (
+                Self::Yocto {
+                    executor,
+                    prepare_schemas,
+                    ..
+                },
+                FrozenWorkload::YoctoPrepare {
+                    executor: required,
+                    schema_version,
+                },
+            ) => executor == required && prepare_schemas.contains(&schema_version),
             _ => false,
         }
     }
@@ -183,7 +198,11 @@ pub struct ExecutionOffer {
 #[derive(PartialEq, Eq, Hash)]
 enum WorkloadIdentity<'a> {
     Package(PackageFormat),
-    Yocto(&'a YoctoExecutor, Cow<'a, [YoctoTaskSchema]>),
+    Yocto(
+        &'a YoctoExecutor,
+        Cow<'a, [YoctoTaskSchema]>,
+        Cow<'a, [u32]>,
+    ),
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -228,7 +247,8 @@ impl ExecutionOffer {
             OfferedWorkload::Yocto {
                 executor,
                 task_schemas,
-            } => WorkloadIdentity::Yocto(executor, sorted(task_schemas)),
+                prepare_schemas,
+            } => WorkloadIdentity::Yocto(executor, sorted(task_schemas), sorted(prepare_schemas)),
         }
     }
 
@@ -293,10 +313,18 @@ impl ExecutionOffer {
         {
             return Err(Invalid::Pesign);
         }
-        if let OfferedWorkload::Yocto { task_schemas, .. } = &self.workload
-            && (task_schemas.is_empty() || has_duplicates(task_schemas))
+        if let OfferedWorkload::Yocto {
+            task_schemas,
+            prepare_schemas,
+            ..
+        } = &self.workload
         {
-            return Err(Invalid::TaskSchemas);
+            if task_schemas.is_empty() || has_duplicates(task_schemas) {
+                return Err(Invalid::TaskSchemas);
+            }
+            if !matches!(prepare_schemas.as_slice(), [] | [1]) {
+                return Err(Invalid::PrepareSchemas);
+            }
         }
         if self.disk_classes.is_empty()
             || !self
@@ -369,6 +397,8 @@ pub enum InvalidExecutionCapabilities {
     Pesign,
     #[error("Yocto offers need nonempty, unique task schemas")]
     TaskSchemas,
+    #[error("Yocto preparation schemas must be empty or contain only version 1")]
+    PrepareSchemas,
     #[error("execution offer needs nonempty, unique disk classes valid for its provider")]
     DiskClasses,
 }
@@ -496,6 +526,10 @@ pub enum FrozenWorkload<'a> {
     Yocto {
         executor: &'a YoctoExecutor,
         task_schema: YoctoTaskSchema,
+    },
+    YoctoPrepare {
+        executor: &'a YoctoExecutor,
+        schema_version: u32,
     },
 }
 

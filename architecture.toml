@@ -125,6 +125,7 @@ allowed-dependencies = [
     "ubs-proto",
     "ubs-sizing",
     "ubs-storage-client",
+    "ubs-yocto",
 ]
 
 [crates.ubs-sizing]
@@ -197,17 +198,9 @@ domain = "ubs-worker"
 allowed-dependencies = ["ubs-builder", "ubs-proto"]
 allowed-closure = ["ubs-builder", "ubs-model", "ubs-proto"]
 
-[crates.ubs-egress]
-domain = "ubs-worker"
-allowed-dependencies = []
-
 [crates.ubs-kube]
 domain = "ubs-worker"
 allowed-dependencies = []
-
-[crates.ubs-planner]
-domain = "ubs-worker"
-allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-kube", "ubs-storage-client", "ubs-telemetry", "ubs-yocto"]
 
 [crates.ubs-service-runner]
 domain = "ubs-worker"
@@ -215,7 +208,6 @@ allowed-dependencies = [
     "ubs-model",
     "ubs-config",
     "ubs-db",
-    "ubs-egress",
     "ubs-kube",
     "ubs-telemetry",
     "ubs-storage-client",

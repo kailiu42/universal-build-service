@@ -8,6 +8,7 @@ mod controller;
 mod job;
 mod layer_sync;
 mod outputs;
+mod proxy;
 mod proxy_control;
 mod scmsync;
 mod storage;
@@ -34,7 +35,6 @@ use ubs_db::{
     pool::{Db, DbOptions},
     redis::{DaemonHeartbeat, DaemonKind, DaemonState, Redis, RedisConnection, RedisOptions},
 };
-use ubs_egress::{Proxy, Sessions};
 use ubs_storage_client::ServiceToken;
 use ubs_telemetry::{
     ComponentStatus, Health, LogFormat, LogOptions, MetricsHandle, bind_status_listener,
@@ -46,6 +46,7 @@ use crate::{
     controller::Controller,
     job::KubeConfig,
     layer_sync::{LayerConfig, LayerSync},
+    proxy::{Proxy, Sessions},
     storage::Storage,
     transfer::Transfers,
 };
@@ -500,6 +501,12 @@ async fn shutdown_signal() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/layer_sync.rs"]
+mod layer_sync_tests;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use crate::layer_sync::wire as layer_sync_wire;
 
 #[cfg(test)]
 mod tests {

@@ -549,10 +549,10 @@ fn compress_plan(doc: &Value) -> Vec<u8> {
 async fn record_plan(pool: &PgPool, repository: i64, generation: i64, digest: &str) -> i64 {
     sqlx::query_scalar(
         "WITH task AS (
-             INSERT INTO yocto_tasks (
-                 kind, context_id, repository_id, arch, state, max_attempts, attempt, generation, settled_at
+             INSERT INTO yocto_preparations (
+                 kind, context_id, repository_id, arch, state, attempt, generation, settled_at
              )
-             SELECT 'plan', id, repository_id, arch, 'succeeded', 1, 1, $2, 0
+             SELECT 'plan', id, repository_id, arch, 'succeeded', 1, $2, 0
              FROM yocto_contexts WHERE repository_id = $1
              RETURNING id, context_id, repository_id, arch, generation, settled_at
          )
@@ -575,7 +575,7 @@ async fn recorded_build_state(pool: &PgPool) -> Value {
         "SELECT jsonb_build_object(
              'results', (SELECT jsonb_agg(to_jsonb(r)) FROM yocto_unit_results r),
              'plans', (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM yocto_plans p),
-             'tasks', (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM yocto_tasks t),
+             'tasks', (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM yocto_preparations t),
              'pr', (SELECT jsonb_agg(to_jsonb(p)) FROM yocto_pr_values p)
          )",
     )

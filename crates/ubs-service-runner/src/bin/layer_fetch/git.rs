@@ -90,6 +90,7 @@ impl Git {
                 .origin_ca
                 .as_ref()
                 .is_some_and(|ca| ca.trim().is_empty())
+            || repository.as_str().contains(['"', '\\'])
         {
             return Err(FetchFailure::FetchRejected);
         }
@@ -100,28 +101,38 @@ impl Git {
             .set_password(Some(&request.session_token))
             .map_err(|()| FetchFailure::FetchRejected)?;
 
-        Self::with_config(directory, repository, request.rewritten_ssh, |config| {
-            // Work paths are local, but quote them so the Git config grammar can't
-            // interpret a directory name as another directive.
-            writeln!(config, "[http]")?;
-            let proxy_ca = directory.join("proxy.pem");
-            std::fs::write(&proxy_ca, &request.proxy_ca)?;
-            let origin_ca = if let Some(pem) = &request.origin_ca {
-                let path = directory.join("origin.pem");
-                std::fs::write(&path, pem)?;
-                // CURLOPT_CAINFO and CURLOPT_CAPATH are additive. Do not leave
-                // libcurl's compiled-in public CA directory active for a private origin.
-                let empty_ca_directory = directory.join("empty-ca");
-                std::fs::create_dir(&empty_ca_directory)?;
-                write_config(config, "sslCAPath", &empty_ca_directory.to_string_lossy())?;
-                path
-            } else {
-                PathBuf::from(PUBLIC_CA)
-            };
-            write_config(config, "proxy", proxy.as_str())?;
-            write_config(config, "proxySSLCAInfo", &proxy_ca.to_string_lossy())?;
-            write_config(config, "sslCAInfo", &origin_ca.to_string_lossy())
-        })
+        Self::with_config(
+            directory,
+            repository.clone(),
+            request.rewritten_ssh,
+            |config| {
+                // Work paths are local, but quote them so the Git config grammar can't
+                // interpret a directory name as another directive.
+                writeln!(config, "[http]")?;
+                let proxy_ca = directory.join("proxy.pem");
+                std::fs::write(&proxy_ca, &request.proxy_ca)?;
+                let origin_ca = if let Some(pem) = &request.origin_ca {
+                    let path = directory.join("origin.pem");
+                    std::fs::write(&path, pem)?;
+                    // CURLOPT_CAINFO and CURLOPT_CAPATH are additive. Do not leave
+                    // libcurl's compiled-in public CA directory active for a private origin.
+                    let empty_ca_directory = directory.join("empty-ca");
+                    std::fs::create_dir(&empty_ca_directory)?;
+                    write_config(config, "sslCAPath", &empty_ca_directory.to_string_lossy())?;
+                    path
+                } else {
+                    PathBuf::from(PUBLIC_CA)
+                };
+                write_config(config, "proxy", proxy.as_str())?;
+                write_config(config, "proxySSLCAInfo", &proxy_ca.to_string_lossy())?;
+                write_config(config, "sslCAInfo", &origin_ca.to_string_lossy())?;
+                if let Some(header) = &request.authorization {
+                    writeln!(config, "[http \"{repository}\"]")?;
+                    write_config(config, "extraHeader", &format!("Authorization: {header}"))?;
+                }
+                Ok(())
+            },
+        )
     }
 
     pub(crate) fn with_config(

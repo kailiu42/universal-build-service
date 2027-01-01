@@ -2,9 +2,26 @@
 """Source regressions using the release's real offline BitBake."""
 
 import hashlib
+import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
+
+from https_fixture import BODY, PORT, TOKEN, create_certificate
+
+
+SOURCE_RECIPE = (
+    'LICENSE = "CLOSED"\nINHIBIT_DEFAULT_DEPS = "1"\n'
+    # Keep the stock fetch and unpack while excluding unrelated build/package
+    # task dependencies from these source-only fixtures.
+    'python () {\n'
+    '    for task in tuple(d.getVar("__BBTASKS", False) or []):\n'
+    '        if task not in ("do_fetch", "do_unpack"):\n'
+    '            bb.build.deltask(task, d)\n'
+    '}\n'
+)
+SOURCE_CONF = 'BBMASK += "/opt/ubs/oe-core/meta/recipes-"\n'
 
 
 def source_contract(contract, stock):
@@ -27,24 +44,14 @@ def source_contract(contract, stock):
     recipes = layer / "recipes-test/leaf"
     pn = "ubs-refresh"
     target = [f"{pn}:fetch"]
-    common = (
-        'LICENSE = "CLOSED"\nINHIBIT_DEFAULT_DEPS = "1"\n'
-        # Keep the stock fetch and unpack while excluding unrelated build/package
-        # task dependencies from this source-only fixture.
-        'python () {\n'
-        '    for task in tuple(d.getVar("__BBTASKS", False) or []):\n'
-        '        if task not in ("do_fetch", "do_unpack"):\n'
-        '            bb.build.deltask(task, d)\n'
-        '}\n'
-    )
+    common = SOURCE_RECIPE
     uri = "git:///ubs/layers/test/source;protocol=file;branch=main"
     (recipes / f"{pn}.bb").write_text(common + f'SRC_URI = "{uri}"\nSRCREV = "{old}"\n')
-    proxy = "http://127.0.0.1:9"
 
     def invoke(name, mode="plan", *, conf="", targets=target, **kwargs):
         return contract.invoke(
             name, layer, mode, targets=targets,
-            local_conf='BBMASK += "/opt/ubs/oe-core/meta/recipes-"\n' + conf, **kwargs,
+            local_conf=SOURCE_CONF + conf, **kwargs,
         )
 
     def plan_downloads(name, **kwargs):
@@ -73,7 +80,7 @@ def source_contract(contract, stock):
     old_shallow_name = old_shallow["filename"]
     assert old_shallow_name.startswith("gitshallow_"), old_shallow
     assert "revisions" not in old_shallow, old_shallow
-    invoke("source-old-shallow-fetch", "fetch", conf=generate_shallow, proxy=proxy,
+    invoke("source-old-shallow-fetch", "fetch", conf=generate_shallow,
            downloads={pn: [old_shallow]})
     mirror = contract.scratch / "source-mirror"
     shutil.copytree(contract.mirror, mirror, copy_function=os.link)
@@ -86,7 +93,7 @@ def source_contract(contract, stock):
     assert filename.startswith("git2_"), required
     assert required["revisions"] == [{"revision": old, "branch": "main"}], required
     selection = {pn: [required]}
-    fetched, log = invoke("source-old-fetch", "fetch", proxy=proxy, downloads=selection)
+    fetched, log = invoke("source-old-fetch", "fetch", downloads=selection)
     assert not fetched["failures"], (fetched, log)
     [original] = fetched["downloads"]
     assert original["filename"] == filename, fetched
@@ -107,7 +114,7 @@ def source_contract(contract, stock):
     stale_digest = hashlib.sha256(stale_shallow.read_bytes()).hexdigest()
     refreshed = {**required, "revisions": [{"revision": new, "branch": "main"}]}
     assert plan_downloads("source-new-plan", conf=consume_shallow, **pinned) == [refreshed]
-    fetched, _ = invoke("source-refetch", "fetch", conf=consume_shallow, proxy=proxy,
+    fetched, _ = invoke("source-refetch", "fetch", conf=consume_shallow,
                         downloads={pn: [refreshed]}, **pinned)
     [replacement] = fetched["downloads"]
     assert replacement["filename"] == filename and replacement["sha256"] != before, fetched
@@ -129,17 +136,17 @@ def source_contract(contract, stock):
     fixed = recipes / "ubs-mixed_2.0.bb"
     dynamic.write_text(common + f'SRC_URI = "{uri}"\nSRCREV = "${{AUTOREV}}"\n')
     fixed.write_text(common + f'SRC_URI = "{uri}"\nSRCREV = "{old}"\n')
-    invoke("source-conflicting-versions", "resolve", proxy=proxy,
+    invoke("source-conflicting-versions", "resolve",
            error=r"ubs-mixed: .*changes the fixed revision")
     fixed.write_text(common + f'SRC_URI = "{uri};name=fixed"\nSRCREV_fixed = "{old}"\n')
     two_sources = (common + f'SRC_URI = "{uri} {uri};name=aux"\n'
                    'SRCREV = "${AUTOREV}"\nSRCREV_FORMAT = "default_aux"\n')
     dynamic.write_text(two_sources +
                        f'SRCREV_aux = "${{@d.getVar(\'SRCREV:pn-ubs-mixed\') or {old!r}}}"\n')
-    invoke("source-conflicting-scm", "resolve", proxy=proxy,
+    invoke("source-conflicting-scm", "resolve",
            error=r"ubs-mixed: .*changes the fixed revision selected by SRCREV_aux")
     dynamic.write_text(two_sources + f'SRCREV_aux = "{old}"\n')
-    resolved, _ = invoke("source-compatible-versions", "resolve", proxy=proxy)
+    resolved, _ = invoke("source-compatible-versions", "resolve")
     assert resolved["revisions"] == {"ubs-mixed": new}, resolved
     dynamic.unlink()
     fixed.unlink()
@@ -158,7 +165,7 @@ def source_contract(contract, stock):
     [other] = selection[sibling_pn]
     assert other["filename"] == filename, selection
     assert other["revisions"] == [{"revision": new, "branch": "other"}], selection
-    fetched, log = invoke("source-union-fetch", "fetch", targets=union_targets, proxy=proxy,
+    fetched, log = invoke("source-union-fetch", "fetch", targets=union_targets,
                           downloads=selection)
     assert not fetched["failures"], (fetched, log)
     [union] = fetched["downloads"]
@@ -169,41 +176,79 @@ def source_contract(contract, stock):
                     union_mirror / filename)
     plan, _ = invoke("source-union-hit", targets=union_targets, mirror=union_mirror)
     assert all(not unit.get("downloads") for unit in plan["units"]), plan
+    authenticated_archive_contract(contract, layer, mirror=mirror)
 
-    # Exercise BitBake's native PREMIRRORS rule without an external network.
-    # The FETCHCMD transport fixture only serves the exact HTTPS path.
-    wget = layer / "fetch-fixture.sh"
-    wget.write_text(
-        'out=""\n'
-        'url=""\n'
-        'while [ "$#" -gt 0 ]; do\n'
-        '    case "$1" in\n'
-        '        -O) shift; out="$1" ;;\n'
-        '        http://*|https://*) url="$1" ;;\n'
-        '    esac\n'
-        '    shift\n'
-        'done\n'
-        '[ "$url" = "https://source.invalid/releases/fixture.tar.gz" ] || exit 1\n'
-        'printf "fixture" > "$out"\n'
-    )
-    checksums = hashlib.sha256(b"fixture").hexdigest()
+
+def authenticated_archive_contract(contract, layer, mirror=None):
+    if mirror is None:
+        mirror = contract.scratch / "archive-mirror"
+        shutil.copytree(contract.mirror, mirror, copy_function=os.link)
+    recipes = layer / "recipes-test/leaf"
+
+    def invoke(name, mode="plan", *, conf="", **kwargs):
+        return contract.invoke(name, layer, mode, local_conf=SOURCE_CONF + conf, **kwargs)
+
+    # Real pinned BitBake rewrites the HTTP origin before invoking the managed
+    # HTTPS command. The origin returns 401 unless it receives the grant.
+    cert = contract.scratch / "source-tls"
+    grants = contract.scratch / "source-auth"
+    cert.mkdir()
+    grants.mkdir(mode=0o700)
+    create_certificate(cert)
+    [loader] = mirror.glob("uninative/*/*.tar.xz")
+    (cert / "loader").mkdir()
+    os.link(loader, cert / "loader" / loader.name)
+    loader.unlink()
+    shutil.copyfile(Path(__file__).with_name("https_fixture.py"), layer / "https_fixture.py")
+    (grants / "grants.json").write_text(json.dumps([{
+        "host": "127.0.0.1", "port": PORT, "path_prefix": "/releases", "authorization": TOKEN,
+    }]), encoding="utf-8")
+    checksums = hashlib.sha256(BODY).hexdigest()
     urls = {"ubs-a-unavailable": "missing.tar.gz", "ubs-z-archive": "fixture.tar.gz"}
     for recipe, filename in urls.items():
         (recipes / f"{recipe}.bb").write_text(
-            common + f'SRC_URI = "http://source.invalid/releases/{filename}"\n'
+            SOURCE_RECIPE + f'SRC_URI = "http://127.0.0.1:{PORT}/releases/{filename}"\n'
             f'SRC_URI[sha256sum] = "{checksums}"\n'
         )
     targets = [f"{recipe}:fetch" for recipe in urls]
-    plan, _ = invoke("archive-plan", targets=targets)
-    selection = {unit["pn"]: unit["downloads"] for unit in plan["units"] if unit["pn"] in urls}
     stale_archive = mirror / urls["ubs-z-archive"]
     stale_archive.write_bytes(b"wrong inherited bytes")
+    plan, _ = invoke("archive-plan", targets=targets, mirror=mirror)
+    selection = {}
+    for unit in plan["units"]:
+        if unit["pn"] not in urls:
+            continue
+        for entry in unit["downloads"]:
+            if entry["filename"].startswith("uninative/"):
+                assert selection.setdefault("", [entry]) == [entry]
+            else:
+                selection.setdefault(unit["pn"], []).append(entry)
+    [uninative] = selection[""]
     fetched, log = invoke(
-        "archive-fetch", "fetch", targets=targets, proxy=proxy, downloads=selection,
-        mirror=mirror,
-        conf='FETCHCMD_wget = "/bin/sh /ubs/layers/test/fetch-fixture.sh"\nMIRRORS = ""\n',
+        "archive-fetch", "fetch", targets=targets, downloads=selection,
+        mirror=mirror, https_fixture=(cert, grants),
+        conf=(
+            'MIRRORS = ""\n'
+            'PREMIRRORS:prepend = "https://downloads.yoctoproject.org/releases/uninative/.* '
+            f'https://127.0.0.1:{PORT}/releases/ "\n'
+        ),
     )
     assert set(fetched["failures"]) == {"ubs-a-unavailable"}, (fetched, log)
-    [archive] = fetched["downloads"]
-    assert archive == {**selection["ubs-z-archive"][0], "size": len(b"fixture")}, (fetched, log)
+    by_name = {entry["filename"]: entry for entry in fetched["downloads"]}
+    assert len(by_name) == 2, (fetched, log)
+    archive = by_name[urls["ubs-z-archive"]]
+    assert archive == {**selection["ubs-z-archive"][0], "size": len(BODY)}, (fetched, log)
+    assert by_name[uninative["filename"]] == {
+        **uninative, "size": (cert / "loader" / loader.name).stat().st_size,
+    }, (fetched, log)
     assert stale_archive.read_bytes() == b"wrong inherited bytes"
+    assert TOKEN.partition(" ")[2] not in log and TOKEN.partition(" ")[2] not in str(fetched)
+
+    secret = "userinfo-must-not-be-logged"
+    malformed = recipes / "ubs-userinfo.bb"
+    malformed.write_text(
+        SOURCE_RECIPE + f'SRC_URI:task-fetch = "https://user:{secret}@example.invalid/releases/a"\n',
+    )
+    _, log = invoke("source-rejects-userinfo", "resolve", targets=["ubs-userinfo:fetch"],
+                    error="SRC_URI must not embed URL credentials")
+    assert secret not in log

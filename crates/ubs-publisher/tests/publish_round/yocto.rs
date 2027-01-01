@@ -127,7 +127,7 @@ fn assert_pins(c: &Composition, pins: &[(i64, String)], plans: &[i64]) -> Result
 #[tokio::test]
 async fn publishes_only_configured_images_and_sdks_with_signed_checksums() -> Result<()> {
     let c = Composition::start(
-        "kirkstone",
+        "scarthgap",
         &[
             (IMAGE, IMAGE),
             (SDK_TARGET, SDK),
@@ -203,7 +203,7 @@ async fn publishes_only_configured_images_and_sdks_with_signed_checksums() -> Re
     let m = manifest(&tree)?;
     assert_eq!(m["schema"], "ubs.yocto.build-manifest/1");
     assert_eq!(m["context"]["digest"], plan.context);
-    assert_eq!(m["context"]["release"], "kirkstone");
+    assert_eq!(m["context"]["release"], "scarthgap");
     assert_eq!(m["context"]["machine"], "qemux86-64");
     assert_eq!(m["context"]["distro"], "poky");
     assert_eq!(m["context"]["bitbake"]["project"], "BitBake");
@@ -393,7 +393,7 @@ async fn failed_provider_change_preserves_then_withdraws_the_served_provider() -
     const OLD: &str = "linux-yocto";
     const NEW: &str = "linux-acme";
     const KERNEL: &str = "images/qemux86-64/bzImage";
-    let c = Composition::start("kirkstone", &[(TARGET, OLD)]).await?;
+    let c = Composition::start("scarthgap", &[(TARGET, OLD)]).await?;
     let f = &c.fixture;
     let first = c
         .install(
@@ -460,7 +460,7 @@ async fn stale_and_fresh_targets_can_share_a_provider_without_mixing_attempts() 
     const OLD: &str = "linux-yocto";
     const NEW: &str = "linux-acme";
     const KERNEL: &str = "images/qemux86-64/bzImage";
-    let c = Composition::start("kirkstone", &[(ALIAS, OLD), (OLD, OLD)]).await?;
+    let c = Composition::start("scarthgap", &[(ALIAS, OLD), (OLD, OLD)]).await?;
     let f = &c.fixture;
     let old_files = [Artifact::bytes(KERNEL, b"old kernel")];
     let first = c
@@ -552,7 +552,7 @@ async fn stale_and_fresh_targets_can_share_a_provider_without_mixing_attempts() 
 
 #[tokio::test]
 async fn mixed_attempt_digest_cannot_switch_and_the_same_demand_can_retry() -> Result<()> {
-    let c = Composition::start("kirkstone", &[(IMAGE, IMAGE)]).await?;
+    let c = Composition::start("scarthgap", &[(IMAGE, IMAGE)]).await?;
     let f = &c.fixture;
     let a = install_image(&c, 1, b"old image").await?;
     f.publisher.publish(f.id, None).await?;
@@ -624,7 +624,7 @@ async fn seal_pending(f: &Fixture) -> Result<(i64, testing::Snapshot<testing::Se
 
 #[tokio::test]
 async fn recover_retries_a_sealed_orphan_and_flips_a_committed_yocto_snapshot() -> Result<()> {
-    let c = Composition::start("kirkstone", &[(IMAGE, IMAGE)]).await?;
+    let c = Composition::start("scarthgap", &[(IMAGE, IMAGE)]).await?;
     let f = &c.fixture;
     let a = install_image(&c, 1, b"old image").await?;
     f.publisher.publish(f.id, None).await?;
@@ -693,8 +693,57 @@ async fn recover_retries_a_sealed_orphan_and_flips_a_committed_yocto_snapshot() 
 }
 
 #[tokio::test]
+async fn publishes_the_confirmed_attempt_without_replacing_the_dispatched_plan() -> Result<()> {
+    let c = Composition::start("scarthgap", &[(IMAGE, IMAGE)]).await?;
+    let f = &c.fixture;
+    let plan = install_image(&c, 1, b"reviewed image").await?;
+    let pool = f.db().pool();
+    let mut tx = pool.begin().await?;
+    let original = "a".repeat(64);
+    sqlx::query(
+        "WITH graph AS (UPDATE yocto_plan_units SET signature = $2 WHERE plan_id = $1),
+              history AS (UPDATE yocto_unit_history SET expected_signature = $2 WHERE plan_id = $1)
+         UPDATE yocto_unit_results SET expected_signature = $2 WHERE plan_id = $1",
+    )
+    .bind(plan)
+    .bind(original)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE yocto_targets SET settle_seq = settle_seq + 1 WHERE repository_id = $1 AND arch = $2",
+    )
+    .bind(f.id)
+    .bind(X86)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE yocto_plans SET review_required = true WHERE id = $1")
+        .bind(plan)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert!(
+        testing::begin(&f.publisher, f.id, None).await?.is_none(),
+        "do not publish while the original plan is awaiting review"
+    );
+
+    sqlx::query("UPDATE yocto_plans SET review_required = false WHERE id = $1")
+        .bind(plan)
+        .execute(pool)
+        .await?;
+    f.publisher.publish(f.id, None).await?;
+    let tree = arch_tree(&f.current()?);
+    assert_eq!(
+        fs::read(tree.join(IMAGE).join(IMAGE_PATH))?,
+        b"reviewed image"
+    );
+    assert_eq!(f.status().await?.inputs[&f.target(X86)?.arch], 1);
+    c.fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn demand_and_ack_use_plan_generation_even_without_binary_generation() -> Result<()> {
-    let c = Composition::start("kirkstone", &[(IMAGE, IMAGE)]).await?;
+    let c = Composition::start("scarthgap", &[(IMAGE, IMAGE)]).await?;
     let f = &c.fixture;
     install_image(&c, 5, b"image").await?;
     f.publisher.publish(f.id, None).await?;
@@ -735,7 +784,7 @@ async fn demand_and_ack_use_plan_generation_even_without_binary_generation() -> 
 #[ignore = "hashes a >4 GiB sparse artifact; run explicitly on a sparse-file capable volume"]
 async fn streams_and_hard_links_a_yocto_artifact_larger_than_u32() -> Result<()> {
     const SIZE: u64 = 4 * 1024 * 1024 * 1024 + 17;
-    let c = Composition::start("kirkstone", &[(IMAGE, IMAGE)]).await?;
+    let c = Composition::start("scarthgap", &[(IMAGE, IMAGE)]).await?;
     let f = &c.fixture;
     c.install(
         1,

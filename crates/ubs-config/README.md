@@ -320,22 +320,12 @@ identity inside a YAML flow array:
 export UBS__STORAGE__SERVICE_AUTH__ALLOWED_SERVICE_ACCOUNTS='["system:serviceaccount:ubs:ubs-api", "system:serviceaccount:ubs:ubs-publisher"]'
 ```
 
-On srcstore, `storage.planner_auth` is optional and grants the listed planner
-identities read access to source layers only. Set an explicit planner token
-`audience` (for example, `ubs.planner.service.v1`); it must differ from
-`ubs-storage`, `storage.service_auth.audience`, and the source runner audience
-`ubs.source.service.v1`. Do not list planner identities in
-`storage.service_auth.allowed_service_accounts`. The planner verifier uses the
-same TokenReview and cache settings and defaults as `storage.service_auth`.
-Omit this section to disable planner access. Repostore does not support it.
-
 On cachestore, `storage.artifact_read_auth` optionally grants the listed
 identities GET and HEAD access to installed Yocto plan and attribution
 artifacts only. List the API service account here, not in `storage.service_auth`.
 The audience may match `storage.service_auth.audience` (the default audience
-is `ubs-storage`), but must differ from the fetch and planner audiences.
-The allowlist must not overlap with `storage.service_auth`, `storage.fetch_auth`,
-or `storage.planner_auth`. TokenReview and cache settings have the same defaults
+is `ubs-storage`), but must differ from the fetch audience.
+The allowlist must not overlap with `storage.service_auth` or `storage.fetch_auth`. TokenReview and cache settings have the same defaults
 as `storage.service_auth`.
 
 ## Signer
@@ -524,31 +514,13 @@ defaults; the ranges are inclusive.
 
 `max_lifetime` must be at least `idle_timeout`.
 
-## Yocto batch limits
+## Yocto scheduling
 
-When `scheduler.yocto` is configured, `max_batch_rounds` (default `3`)
-limits automatic batch waves for an unchanged context. `download_probe_concurrency`
-(default `16`) limits concurrent download lookups per target check. `fetch_attempts`
-(default `3`) limits lease attempts for a plan's single Fetch task.
-
-Precise scheduling is opt-in per repository through
-`scheduler.yocto.precise_overrides`, keyed by exact `project/repository`.
-Each entry is an object: `max_roots` defaults to `8`, `max_remaining` defaults
-to that entry's `max_roots`, and `max_waves` defaults to `3`. Both thresholds
-may be zero. Omit a repository to disable precise scheduling for it, or set
-its `max_waves` to `0`. Explicit rebuilds use the complete configured target
-list so all tasks contributing to the requested unit are rebuilt.
-
-```yaml
-scheduler:
-  yocto:
-    precise_overrides:
-      My:Project/standard: {}
-      My:Project/custom:
-        max_roots: 4
-        max_remaining: 6
-        max_waves: 2
-```
+When `scheduler.yocto` is configured, provide the pinned executor image and
+matching OE-Core snapshot under `scarthgap`. Scarthgap is the only supported
+release. `download_probe_concurrency` (default `16`) limits concurrent
+download lookups per target check. `fetch_attempts` (default `3`) limits
+lease attempts for download preparation.
 
 `dispatcher.yocto.domain_concurrency.default` limits concurrently leased Yocto
 jobs to `1` per write domain by default. Set positive overrides in

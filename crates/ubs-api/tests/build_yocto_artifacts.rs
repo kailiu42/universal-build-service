@@ -27,8 +27,7 @@ use ubs_db::{
     yocto::{
         domains, layers,
         plans::{self, PlanIndex},
-        projects,
-        tasks::{self, Completion, TaskKind},
+        projects, tasks,
     },
 };
 use ubs_model::{
@@ -239,7 +238,7 @@ async fn replan(api: &SourceApi, target: &Target, sources: &Value) -> i64 {
         })
         .collect();
     let inputs = json!({
-        "schema_version": 1, "domain_id": domain_id, "release": "kirkstone",
+        "schema_version": 1, "domain_id": domain_id, "release": "scarthgap",
         "executor_image": format!("sha256:{}", digest()),
         "bitbake": pinned(&sources["bitbake"]), "core_project": "Core",
         "core_snapshot": pinned(&sources["core"]),
@@ -265,23 +264,7 @@ async fn replan(api: &SourceApi, target: &Target, sources: &Value) -> i64 {
     .await
     .expect("start planner")
     .expect("plan generation");
-    let lease = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(60))
-        .await
-        .expect("claim plan task")
-        .pop()
-        .expect("planner job")
-        .lease;
     let blob = digest();
-    tasks::complete(
-        &mut tx,
-        lease,
-        Completion::Planned {
-            blob_sha256: &blob,
-            stats: &json!({}),
-        },
-    )
-    .await
-    .expect("complete plan");
     let units = ["empty", "image", "image:qemux86"].map(|unit| YoctoPlanUnit {
         unit: unit.parse().expect("fixture unit"),
         pn: unit.split(':').next().expect("recipe name").into(),
@@ -292,19 +275,22 @@ async fn replan(api: &SourceApi, target: &Target, sources: &Value) -> i64 {
         signature: digest(),
         dependencies: Vec::new(),
         missing_sstate: Vec::new(),
+        sstate: Default::default(),
+        pr_series: Vec::new(),
         downloads: Vec::new(),
         skip_reason: None,
         reason: None,
     });
-    let plan = plans::ingest(
+    let plan = support::complete_yocto_plan(
         &mut tx,
         &epoch,
         target,
         task,
-        Some(PlanIndex {
+        PlanIndex {
             blob_sha256: &blob,
             units: &units,
-        }),
+        },
+        &json!({}),
     )
     .await
     .expect("install plan");

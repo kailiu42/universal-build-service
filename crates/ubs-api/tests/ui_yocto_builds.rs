@@ -28,21 +28,23 @@ use ubs_db::{
         domains,
         plans::{self, PlanIndex},
         projects,
-        results::{self, YoctoWaveJob},
-        tasks::{self, Completion, TaskKind},
+        results::{self, YoctoAppliedUnit, YoctoImportStart, YoctoResultState, YoctoWaveJob},
+        tasks,
     },
 };
 use ubs_model::{
     types::{BuildOutcome, JobId},
     yocto::{
-        YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoPackageKind, YoctoPlanUnit,
-        YoctoSchemaVersion, YoctoUnitResult, YoctoUnitStatus,
+        YoctoBuildOutput, YoctoExecution, YoctoJobMode, YoctoJobSpec, YoctoPackageKind,
+        YoctoPlanUnit, YoctoSchemaVersion, YoctoUnitResult, YoctoUnitStatus,
     },
 };
 use ui_builds::Events;
 
 const BUILD: &str = "/ui-api/v1/projects/Assembly/yocto/builds/standard/x86_64";
 const EVENTS: &str = "/ui-api/v1/projects/Assembly/yocto/builds/standard/x86_64/events";
+const DELIVERY_BUILD: &str = "/ui-api/v1/projects/Delivery/yocto/builds/standard/x86_64";
+const DELIVERY_EVENTS: &str = "/ui-api/v1/projects/Delivery/yocto/builds/standard/x86_64/events";
 const RECIPE: &str = "linux:native";
 const OTHER: &str = "image";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -69,32 +71,13 @@ async fn role(api: &SourceApi, name: &str, role: &str) {
     .assert_ok();
 }
 
-async fn seed(api: &SourceApi) -> Result<(Target, i64, i64)> {
+async fn seed_inputs(api: &SourceApi) -> Result<Value> {
     for (project, kind) in [("Tool", "bitbake"), ("Base", "layer")] {
         meta(api, project, "").await;
         role(api, project, kind).await;
     }
-    meta(
-        api,
-        "Assembly",
-        r#"<repository name="standard"><arch>x86_64</arch></repository>"#,
-    )
-    .await;
-    role(api, "Assembly", "composition").await;
     let mut tx = api.db().pool().begin().await?;
-    let (project, repository_id) = sqlx::query_as(
-        "SELECT p.id, r.id FROM projects p JOIN repositories r ON r.project_id = p.id
-         WHERE p.name = 'Assembly' AND r.name = 'standard'",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    let arch = "x86_64".parse()?;
-    let target = Target {
-        repository_id,
-        arch,
-    };
     let domain = domains::create_domain(&mut tx, "progress-fixture", None).await?;
-    projects::set_domain(&mut tx, project, Some(domain.id)).await?;
     let mut context_source = Vec::new();
     for name in ["Tool", "Base"] {
         let snapshot: i64 = sqlx::query_scalar(
@@ -107,10 +90,18 @@ async fn seed(api: &SourceApi) -> Result<(Target, i64, i64)> {
         .await?;
         context_source.push(json!({"project": name, "snapshot_id": snapshot, "commit": COMMIT}));
     }
-    let inputs = json!({
+    sqlx::query(
+        "INSERT INTO leader_epochs (name, epoch, holder, acquired_at)
+         VALUES ($1, 1, 'progress-test', clock_timestamp())",
+    )
+    .bind(SchedulerEpoch::election_name(&"x86_64".parse()?))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(json!({
         "schema_version": 1,
         "domain_id": domain.id,
-        "release": "kirkstone",
+        "release": "scarthgap",
         "executor_image": format!("sha256:{}", "a".repeat(64)),
         "bitbake": &context_source[0],
         "core_project": "Base",
@@ -118,61 +109,79 @@ async fn seed(api: &SourceApi) -> Result<(Target, i64, i64)> {
         "layers": [],
         "machine": "qemux86",
         "distro": "poky",
-        "targets": ["image"],
         "config_rev": 1,
         "local_conf": "",
         "revisions": {}
-    });
-    let context = tasks::store_context(&mut tx, &target, &"b".repeat(64).parse()?, &inputs).await?;
-    sqlx::query(
-        "INSERT INTO leader_epochs (name, epoch, holder, acquired_at)
-         VALUES ($1, 1, 'progress-test', clock_timestamp())",
-    )
-    .bind(SchedulerEpoch::election_name(&target.arch))
-    .execute(&mut *tx)
-    .await?;
-    let plan = install(&mut tx, &target, context).await?;
-    tx.commit().await?;
-    Ok((target, plan, context))
+    }))
 }
 
-async fn install(tx: &mut PgTransaction<'_>, target: &Target, context: i64) -> Result<i64> {
+async fn seed_target(
+    api: &SourceApi,
+    project: &str,
+    mut inputs: Value,
+    unit: &YoctoPlanUnit,
+    bitbake_target: &str,
+) -> Result<(Target, i64, i64, YoctoExecution)> {
+    meta(
+        api,
+        project,
+        r#"<repository name="standard"><arch>x86_64</arch></repository>"#,
+    )
+    .await;
+    role(api, project, "composition").await;
+    let mut tx = api.db().pool().begin().await?;
+    let (project_id, repository_id) = sqlx::query_as(
+        "SELECT p.id, r.id FROM projects p JOIN repositories r ON r.project_id = p.id
+         WHERE p.name = $1 AND r.name = 'standard'",
+    )
+    .bind(project)
+    .fetch_one(&mut *tx)
+    .await?;
+    let target = Target {
+        repository_id,
+        arch: "x86_64".parse()?,
+    };
+    let domain = inputs["domain_id"].as_i64().context("fixture domain")?;
+    projects::set_domain(&mut tx, project_id, Some(domain)).await?;
+    inputs["targets"] = json!([bitbake_target]);
+    let mut execution = yocto_execution();
+    execution.context_digest = "b".repeat(64).parse()?;
+    execution.bitbake = serde_json::from_value(inputs["bitbake"].clone())?;
+    execution.core_project = Some("Base".parse()?);
+    execution.machine = "qemux86".into();
+    execution.targets = vec![bitbake_target.into()];
+    execution.domain_chain = vec![domain];
+    let context =
+        tasks::store_context(&mut tx, &target, &execution.context_digest, &inputs).await?;
+    let plan = install(&mut tx, &target, context, unit).await?;
+    tx.commit().await?;
+    Ok((target, plan, context, execution))
+}
+
+async fn install(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    context: i64,
+    unit: &YoctoPlanUnit,
+) -> Result<i64> {
     let generation = plans::request(tx, target).await?;
     let epoch = epoch(target);
     let task = plans::start_plan(tx, &epoch, target, generation, context, NonZeroU16::MIN)
         .await?
         .context("start requested plan")?;
-    let lease = tasks::claim(tx, TaskKind::Plan, 1, Duration::from_secs(60))
-        .await?
-        .pop()
-        .context("claim plan")?
-        .lease;
     let artifact = "c".repeat(64).parse()?;
-    tasks::complete(
-        tx,
-        lease,
-        Completion::Planned {
-            blob_sha256: &artifact,
-            stats: &json!({}),
-        },
-    )
-    .await?;
-    let units = [
-        plan_unit(RECIPE, "linux", "recipes/linux.bb")?,
-        plan_unit(OTHER, "image", "recipes/image.bb")?,
-    ];
-    let plan = plans::ingest(
+    support::complete_yocto_plan(
         tx,
         &epoch,
         target,
         task,
-        Some(PlanIndex {
+        PlanIndex {
             blob_sha256: &artifact,
-            units: &units,
-        }),
+            units: std::slice::from_ref(unit),
+        },
+        &json!({}),
     )
-    .await?;
-    Ok(plan)
+    .await
 }
 
 fn plan_unit(name: &str, pn: &str, path: &str) -> Result<YoctoPlanUnit> {
@@ -186,6 +195,8 @@ fn plan_unit(name: &str, pn: &str, path: &str) -> Result<YoctoPlanUnit> {
         signature: "e".repeat(64).parse()?,
         dependencies: Vec::new(),
         missing_sstate: Vec::new(),
+        sstate: Default::default(),
+        pr_series: Vec::new(),
         downloads: Vec::new(),
         skip_reason: None,
         reason: None,
@@ -199,52 +210,38 @@ fn epoch(target: &Target) -> SchedulerEpoch {
     }
 }
 
-async fn enqueue(pool: &PgPool, target: &Target, plan_id: i64) -> Result<Vec<JobId>> {
-    let mut execution = yocto_execution();
-    execution.context_digest = "b".repeat(64).parse()?;
-    execution.targets = vec!["linux-native".into()];
+async fn enqueue(
+    pool: &PgPool,
+    target: &Target,
+    plan_id: i64,
+    unit: &YoctoPlanUnit,
+    execution: YoctoExecution,
+) -> Result<JobId> {
     let spec = YoctoJobSpec {
         version: YoctoSchemaVersion::V1,
         plan_id,
-        mode: YoctoJobMode::Precise,
+        mode: YoctoJobMode::Batch,
         mode_reason: None,
-        execution: Some(execution.clone()),
+        execution: Some(execution),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
         check_disabled_units: Vec::new(),
     };
-    execution.targets = vec!["image".into()];
-    let image_spec = YoctoJobSpec {
-        execution: Some(execution),
-        ..spec.clone()
-    };
     let mut tx = pool.begin().await?;
-    let jobs = results::enqueue_precise_wave(
+    let jobs = results::enqueue_wave(
         &mut tx,
         &epoch(target),
         target,
-        &[
-            (
-                YoctoWaveJob {
-                    job_name: "progress-linux",
-                    units: &[RECIPE.parse()?],
-                    dispatch_score: 0.0,
-                },
-                &spec,
-            ),
-            (
-                YoctoWaveJob {
-                    job_name: "progress-image",
-                    units: &[OTHER.parse()?],
-                    dispatch_score: 0.0,
-                },
-                &image_spec,
-            ),
-        ],
+        &spec,
+        &[YoctoWaveJob {
+            job_name: "progress",
+            units: std::slice::from_ref(&unit.unit),
+            dispatch_score: 0.0,
+        }],
     )
     .await?;
     tx.commit().await?;
-    Ok(jobs)
+    Ok(jobs[0])
 }
 
 async fn dispatch(pool: &PgPool, job: JobId) -> Result<JobLease> {
@@ -305,8 +302,8 @@ fn get(path: &str, cookie: &str) -> Request<Body> {
         .expect("GET request")
 }
 
-async fn snapshot(api: &SourceApi, cookie: &str) -> Result<Value> {
-    let response = api.send(get(BUILD, cookie)).await;
+async fn snapshot(api: &SourceApi, path: &str, cookie: &str) -> Result<Value> {
+    let response = api.send(get(path, cookie)).await;
     response.assert_status(StatusCode::OK);
     assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
     Ok(serde_json::from_slice(&response.body)?)
@@ -334,31 +331,51 @@ async fn progress_is_lossy_and_fenced_by_the_current_pg_attempt() -> Result<()> 
     })
     .await;
     let cookie = api.session(BOB).await;
-    let (target, plan, context) = seed(&api).await?;
+    let inputs = seed_inputs(&api).await?;
+    let recipe = plan_unit(RECIPE, "linux", "recipes/linux.bb")?;
+    let image_unit = plan_unit(OTHER, "image", "recipes/image.bb")?;
+    let (target, plan, context, execution) =
+        seed_target(&api, "Assembly", inputs.clone(), &recipe, "linux-native").await?;
+    let (delivery, delivery_plan, _, delivery_execution) =
+        seed_target(&api, "Delivery", inputs, &image_unit, "image").await?;
     let pool = api.db().pool();
-    let idle = snapshot(&api, &cookie).await?;
+    let idle = snapshot(&api, BUILD, &cookie).await?;
     assert_eq!(
         idle,
         json!({
             "plan_id": plan, "generation": 1, "dispatched": false, "jobs": [], "cache": null
         })
     );
-    let jobs = enqueue(pool, &target, plan).await?;
-    let linux = dispatch(pool, jobs[0]).await?;
-    let image = dispatch(pool, jobs[1]).await?;
-    let cold = snapshot(&api, &cookie).await?;
+    let job = enqueue(pool, &target, plan, &recipe, execution).await?;
+    let delivery_job = enqueue(
+        pool,
+        &delivery,
+        delivery_plan,
+        &image_unit,
+        delivery_execution,
+    )
+    .await?;
+    let linux = dispatch(pool, job).await?;
+    let image = dispatch(pool, delivery_job).await?;
+    let cold = snapshot(&api, BUILD, &cookie).await?;
     assert_eq!(cold["jobs"][0]["state"], "dispatched");
     assert!(cold["jobs"][0]["progress"].is_null());
     assert!(cold["cache"].is_null());
+    api.send(get(&format!("{BUILD}?plan={delivery_plan}"), &cookie))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
 
     // An exact lease alone does not authorize a different unit. Zero
     // denominators are not reported as 0% cache effectiveness.
     put(redis, linux, RECIPE, 1, 0, 0).await?;
     put(redis, image, RECIPE, 1, 4, 4).await?;
-    let zero = snapshot(&api, &cookie).await?;
+    let zero = snapshot(&api, BUILD, &cookie).await?;
     assert_eq!(zero["jobs"][0]["progress"]["unit"], RECIPE);
-    assert!(zero["jobs"][1]["progress"].is_null());
     assert!(zero["cache"].is_null());
+    let wrong_unit = snapshot(&api, DELIVERY_BUILD, &cookie).await?;
+    assert_eq!(wrong_unit["jobs"][0]["job_id"], delivery_job.get());
+    assert!(wrong_unit["jobs"][0]["progress"].is_null());
+    assert!(wrong_unit["cache"].is_null());
 
     put(redis, linux, RECIPE, 5, 1, 2).await?;
     put(redis, image, OTHER, 2, 1, 8).await?;
@@ -366,26 +383,33 @@ async fn progress_is_lossy_and_fenced_by_the_current_pg_attempt() -> Result<()> 
     let warm = event(&mut feed).await;
     assert_eq!(
         warm["cache"],
-        json!({"hits": 2, "queries": 10, "ratio": 0.2})
+        json!({"hits": 1, "queries": 2, "ratio": 0.5})
     );
     assert_eq!(
-        warm["jobs"][0],
-        json!({
-            "job_id": jobs[0].get(), "attempt": 1, "state": "dispatched", "cancel_requested": false,
+        warm["jobs"],
+        json!([{
+            "job_id": job.get(), "attempt": 1, "state": "dispatched", "cancel_requested": false,
             "progress": {"unit": RECIPE, "sequence": 5, "completed": 5, "total": 100}
-        })
+        }])
+    );
+    let mut delivery_feed = Events::new(api.send_raw(get(DELIVERY_EVENTS, &cookie)).await);
+    let delivery_warm = event(&mut delivery_feed).await;
+    assert_eq!(delivery_warm["plan_id"], delivery_plan);
+    assert_eq!(delivery_warm["jobs"][0]["progress"]["unit"], OTHER);
+    assert_eq!(
+        delivery_warm["cache"],
+        json!({"hits": 1, "queries": 8, "ratio": 0.125})
     );
 
-    // The newer update in the other job forces a frame without needing a
-    // timing assertion about the absence of an out-of-order frame.
+    // An unowned unit hides progress without updating the stream's last
+    // accepted sequence. The next out-of-order sample must restore that
+    // accepted sample, not its older counters.
+    put(redis, linux, OTHER, 6, 2, 2).await?;
+    let rejected = event(&mut feed).await;
+    assert!(rejected["jobs"][0]["progress"].is_null());
+    assert!(rejected["cache"].is_null());
     put(redis, linux, RECIPE, 4, 2, 2).await?;
-    put(redis, image, OTHER, 3, 2, 8).await?;
-    let ordered = event(&mut feed).await;
-    assert_eq!(ordered["jobs"][0]["progress"]["sequence"], 5);
-    assert_eq!(
-        ordered["cache"],
-        json!({"hits": 3, "queries": 10, "ratio": 0.3})
-    );
+    assert_eq!(event(&mut feed).await, warm);
     drop(feed);
 
     put(redis, linux, RECIPE, 6, 2, 2).await?;
@@ -398,17 +422,16 @@ async fn progress_is_lossy_and_fenced_by_the_current_pg_attempt() -> Result<()> 
         "UPDATE build_jobs SET state = 'scheduled', lease_id = NULL, session_id = NULL,
              lease_expires_at = NULL, worker_id = NULL, host_arch = NULL WHERE id = $1",
     )
-    .bind(jobs[0].get())
+    .bind(job.get())
     .execute(pool)
     .await?;
-    let retry = dispatch(pool, jobs[0]).await?;
+    let retry = dispatch(pool, job).await?;
     let retried = event(&mut feed).await;
+    assert_eq!(retried["jobs"][0]["job_id"], job.get());
     assert_eq!(retried["jobs"][0]["attempt"], 2);
+    assert_eq!(retried["jobs"][0]["state"], "dispatched");
     assert!(retried["jobs"][0]["progress"].is_null());
-    assert_eq!(
-        retried["cache"],
-        json!({"hits": 2, "queries": 8, "ratio": 0.25})
-    );
+    assert!(retried["cache"].is_null());
     put(redis, retry, RECIPE, 1, 0, 1).await?;
     assert_eq!(event(&mut feed).await["jobs"][0]["progress"]["sequence"], 1);
 
@@ -416,28 +439,30 @@ async fn progress_is_lossy_and_fenced_by_the_current_pg_attempt() -> Result<()> 
         "UPDATE build_jobs SET cancel_mode = 'kill', cancel_requested_at = clock_timestamp()
          WHERE id = $1",
     )
-    .bind(jobs[1].get())
+    .bind(delivery_job.get())
     .execute(pool)
     .await?;
-    let cancelling = event(&mut feed).await;
-    assert_eq!(cancelling["jobs"][1]["cancel_requested"], true);
-    assert!(cancelling["jobs"][1]["progress"].is_null());
+    let cancelling = event(&mut delivery_feed).await;
+    assert_eq!(cancelling["jobs"][0]["cancel_requested"], true);
+    assert!(cancelling["jobs"][0]["progress"].is_null());
+    assert!(cancelling["cache"].is_null());
     assert_eq!(
-        cancelling["cache"],
+        snapshot(&api, BUILD, &cookie).await?["cache"],
         json!({"hits": 0, "queries": 1, "ratio": 0.0})
     );
+    drop(delivery_feed);
 
     let mut tx = pool.begin().await?;
     let shard = sqlx::query_scalar("SELECT repo_shard_id FROM build_jobs WHERE id = $1")
-        .bind(jobs[0].get())
+        .bind(job.get())
         .fetch_one(&mut *tx)
         .await?;
     let report = YoctoBuildOutput {
         schema_version: YoctoSchemaVersion::V1,
         units: vec![YoctoUnitResult {
-            unit: RECIPE.parse()?,
+            unit: recipe.unit.clone(),
             status: YoctoUnitStatus::Succeeded {
-                actual_signature: "e".repeat(64).parse()?,
+                actual_signature: recipe.signature.clone(),
             },
         }],
         artifacts: Vec::new(),
@@ -456,22 +481,33 @@ async fn progress_is_lossy_and_fenced_by_the_current_pg_attempt() -> Result<()> 
             },
         )
         .await?;
-    sqlx::query("UPDATE build_jobs SET state = 'done' WHERE id = $1")
-        .bind(jobs[0].get())
-        .execute(&mut *tx)
+    tx.commit().await?;
+    let mut tx = pool.begin().await?;
+    let YoctoImportStart::Pending(import) =
+        results::begin_import(&mut tx, shard, &target, retry.job, retry.lease_id, &report).await?
+    else {
+        anyhow::bail!("expected pending import of the retried batch");
+    };
+    import
+        .apply(
+            &[YoctoAppliedUnit {
+                unit: recipe.unit.clone(),
+                state: YoctoResultState::Succeeded,
+                actual_signature: Some(recipe.signature.clone()),
+                details: None,
+            }],
+            &[],
+        )
         .await?;
     tx.commit().await?;
     let finished = event(&mut feed).await;
+    assert_eq!(finished["jobs"][0]["attempt"], 2);
     assert_eq!(finished["jobs"][0]["state"], "done");
     assert!(finished["jobs"][0]["progress"].is_null());
-    assert!(finished["jobs"][1]["progress"].is_null());
-    assert!(
-        finished["cache"].is_null(),
-        "Redis still holds both discarded samples"
-    );
+    assert!(finished["cache"].is_null(), "Redis still holds the sample");
 
     let mut tx = pool.begin().await?;
-    let next_plan = install(&mut tx, &target, context).await?;
+    let next_plan = install(&mut tx, &target, context, &recipe).await?;
     tx.commit().await?;
     let switched = event(&mut feed).await;
     assert_eq!(switched["plan_id"], next_plan);
@@ -497,9 +533,12 @@ async fn an_idle_stream_closes_when_its_frozen_source_becomes_protected() -> Res
     })
     .await;
     let cookie = api.session(BOB).await;
-    let (target, plan, _) = seed(&api).await?;
-    let jobs = enqueue(api.db().pool(), &target, plan).await?;
-    dispatch(api.db().pool(), jobs[0]).await?;
+    let inputs = seed_inputs(&api).await?;
+    let recipe = plan_unit(RECIPE, "linux", "recipes/linux.bb")?;
+    let (target, plan, _, execution) =
+        seed_target(&api, "Assembly", inputs, &recipe, "linux-native").await?;
+    let job = enqueue(api.db().pool(), &target, plan, &recipe, execution).await?;
+    dispatch(api.db().pool(), job).await?;
     let mut feed = Events::new(api.send_raw(get(EVENTS, &cookie)).await);
     let no_cache = event(&mut feed).await;
     assert_eq!(no_cache["plan_id"], plan);

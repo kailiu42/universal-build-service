@@ -34,7 +34,7 @@ evidence bytes. Install the host package readers listed below.
 | `set-local-api` | `available` | Disconnect/reconnect the checkout's endpoint without deleting its metadata or packages. Local process tracking and capture must still be available. |
 | `prepare-buildspec` | `source`, `id` (ordinary enabled-pass) | Return `seed`, the raw input directory for the separate [configured Debian trial](debian-configured.md). |
 | `stage-yocto` | `layer`, `fragment` (basename under `conf/`) | Publish the layer, activate its scenario config; do not enable native `[noexec]` controls. |
-| `fresh-yocto-workspace` | `runtime` (`worker` or `native`), `layer`, `fragment`, `baseline` | Return a workspace handle (JSON object) selecting an empty private execution workspace/TMPDIR and a separate cache namespace. Establish any requested scheduler baseline first; it is not the measured attempt. |
+| `fresh-yocto-workspace` | `runtime` (`worker` or `native`), `layer`, `fragment` | Return a workspace handle (JSON object) selecting an empty private execution workspace/TMPDIR and a separate cache namespace. |
 | `clear-sstate` | `workspace` | Clear both local and reachable mirror execution sstate for this workspace. |
 | `restore-sstate-seed` | `workspace`, `runtime`, `layer`, `fragment`, `scenario`, `config` (native postread file path or `null`) | Populate the trial's cache namespace with real compatible sstate archives from a known-good seed. Do not restore a TMPDIR. Keep worker/native, failed QA, forced and successful trial caches separate. |
 | `prepare-bitbake` | `id`, `workspace` | Return `bitbake` (pinned executable), `cwd` and optional `env` for the native run. Load the layer and workspace/cache settings; the driver checks `--version` against the worker and supplies the scenario postread file and target. |
@@ -191,32 +191,31 @@ against the same target and settings without intervening policy writes.
 
 ## Yocto
 
-Install the supplied layer (`recipes/yocto`) in each real Kirkstone/BitBake
-2.0 and Scarthgap/BitBake 2.8 environment. Use the provided config fragments
+Install the supplied layer (`recipes/yocto`) in a real Scarthgap/BitBake 2.8
+environment. Use the provided config fragments
 without changing the recipe graph; the unchanged physical layer and scenario
 config are part of the captured source snapshot even for a conflict target.
-Use precise and batch scheduler modes on each in-use architecture/backend.
-Establish any prerequisite scheduler baseline before clearing the **execution**
-cache for a cold precise run. For warm trials seed real BitBake sstate into
+Use each in-use architecture/backend and clear the execution cache for cold
+runs. For warm trials seed real BitBake sstate into
 the lab cache, start with an empty private workspace/TMPDIR, and preserve the
 actual cache key/response and runqueue setscene completion. Real cache reuse
 must not make it look as if a task was skipped by policy.
 
-`evidence.json` keys are `cell`, `bitbake_version` (actual `2.0[.N]` or
-`2.8[.N]`), `attempts`, and `toggle`. Each Yocto observation contains:
+`evidence.json` keys are `cell`, `bitbake_version` (actual `2.8[.N]`),
+`attempts`, and `toggle`. Each Yocto observation contains:
 
 * `attempt`, as above; include the actual `qa-base.inc`, applicable case
   configuration fragment and the layer's `run-ptest` in `inputs`.
 * `frozen`, a descriptor for JSON with `mode`, actual dispatched `targets`
   and `units`, and stored `check_disabled_units` and `ignore_sstate` arrays
   (empty arrays may be omitted). Take these from the correlated stored job
-  and assignment, not current policy. For precise mode the closure root is
-  the only reported unit; capture dependency-only results from the runner.
+  and assignment, not current policy. Capture the full configured target
+  closure, including dependencies.
 * `receipt`, a descriptor for the unchanged runner report JSON (`schema_version`,
   `units`, `artifacts`). Preserve actual unit signatures from the runner.
   Stage real bytes for every receipt artifact, by its basename in the
-  attempt directory; basenames must be unique. For root-only reporting also
-  copy the emitted A `-ptest` package from the same private work directory.
+  attempt directory; basenames must be unique. Include the emitted A `-ptest`
+  package from the same private work directory.
   Use `null` for a conflict that fails before the runner can emit a receipt.
 * `queue`, a descriptor for normalized cooker and cache observations
   `{"id":<attempt ID>,"tasks":[...],"cache":[...]}`. Use `null` for a conflict

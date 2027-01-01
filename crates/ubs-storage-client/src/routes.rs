@@ -17,22 +17,14 @@ use crate::v1::{BuildMetaKind, CpioQuery, LogSelect, RepositoryUploadOptions, Yo
 pub const SHARD_PATH: &str = "/v1/shard";
 /// Worker access to an immutable cache object.
 pub const CACHE_OBJECT_PATH: &str = "/v1/cache/{domain}/{class}/{*path}";
+/// Structured, lease-fenced cache lookups by the trusted worker.
+pub const CACHE_QUERY_PATH: &str = "/v1/cache-query/{domain}";
+/// Atomic submission of the job-local cache delta by the trusted worker.
+pub const CACHE_COMMIT_PATH: &str = "/v1/cache-commit/{domain}";
 /// Trusted fetch service ingestion, the only download mirror write route.
 pub const CACHE_FETCH_PATH: &str = "/v1/cache-fetch/{domain}/{class}/{*path}";
-/// Service-only reads of immutable plans and attribution.
+/// Service-only access to immutable plans and attribution.
 pub const CACHE_INTERNAL_PATH: &str = "/v1/cache-internal/{domain}/{class}/{*path}";
-/// Planner writes of plan artifacts, `GET`/`HEAD` for inherited sstate, and `HEAD` only for downloads.
-pub const CACHE_PLAN_PATH: &str = "/v1/cache-plan/{domain}/{class}/{*path}";
-/// Worker access to BitBake hash equivalence and PR services.
-pub const BBSERV_PATH: &str = "/v1/bbserv/{domain}/{service}";
-/// Planner read-only access to BitBake hash equivalence.
-pub const PLANNER_BBSERV_PATH: &str = "/v1/planner-bbserv/{domain}/hashequiv";
-/// Planner read-only access to BitBake package revisions.
-pub const PLANNER_PRSERV_PATH: &str = "/v1/planner-bbserv/{domain}/prserv";
-/// Absolute upstream session deadline, in Unix milliseconds, supplied by the planner.
-pub const BBSERV_DEADLINE: &str = "ubs-bbserv-deadline";
-/// HTTP/1.1 Upgrade protocol for a BitBake service session.
-pub const BBSERV_UPGRADE: &str = "ubs-bbserv.v1";
 /// Service-side source blob upload.
 pub const SOURCE_PUT_PATH: &str = "/v1/src/{project}/{package}/{name}";
 /// Service-side source blob download or metadata lookup.

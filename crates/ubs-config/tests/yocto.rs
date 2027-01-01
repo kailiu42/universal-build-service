@@ -17,7 +17,6 @@ fn scheduler() -> Value {
 fn yocto() -> Value {
     json!({
         "endpoint": "https://cache.example.test/",
-        "kirkstone": executor('a', 1, "OE:Kirkstone"),
         "scarthgap": executor('b', 2, "OE:Scarthgap"),
         "autorev_overrides": {"My:Project/frozen": 0, "My:Project/fast": 30}
     })
@@ -54,45 +53,30 @@ fn yocto_is_opt_in_and_accepts_a_zero_repository_interval() {
         .yocto
         .expect("Yocto configured");
     assert_eq!(settings.autorev_interval_secs, 900);
-    assert!(settings.precise_overrides.is_empty());
     let frozen: Prp = "My:Project/frozen".parse().unwrap();
     let fast: Prp = "My:Project/fast".parse().unwrap();
     assert_eq!(settings.autorev_overrides[&frozen], 0);
     assert_eq!(settings.autorev_overrides[&fast], 30);
-    assert_eq!(settings.kirkstone.digest.as_str(), "a".repeat(64));
+    assert_eq!(settings.scarthgap.digest.as_str(), "b".repeat(64));
     assert_eq!(settings.scarthgap.core_snapshot_id, 2);
 }
 
 #[test]
-fn precise_overrides_are_opt_in_and_support_defaults_and_zero_limits() {
+fn scheduler_rejects_removed_yocto_configuration() {
+    let validator =
+        jsonschema::validator_for(&schema(Component::Scheduler)).expect("compile scheduler schema");
     let mut config = scheduler();
-    let mut settings = yocto();
-    settings["precise_overrides"] = json!({
-        "My:Project/default": {},
-        "My:Project/custom": {"max_roots": 4, "max_remaining": 6, "max_waves": 2},
-        "My:Project/zero": {"max_roots": 0, "max_remaining": 0, "max_waves": 0}
-    });
-    config["scheduler"]["yocto"] = settings;
-    let settings = load_config(&config).unwrap().scheduler.yocto.unwrap();
-    let default: Prp = "My:Project/default".parse().unwrap();
-    let custom: Prp = "My:Project/custom".parse().unwrap();
-    let zero: Prp = "My:Project/zero".parse().unwrap();
-    assert_eq!(settings.precise_overrides[&default].max_roots, 8);
-    assert_eq!(settings.precise_overrides[&default].max_remaining, None);
-    assert_eq!(settings.precise_overrides[&default].max_waves, 3);
-    assert_eq!(settings.precise_overrides[&custom].max_roots, 4);
-    assert_eq!(settings.precise_overrides[&custom].max_remaining, Some(6));
-    assert_eq!(settings.precise_overrides[&custom].max_waves, 2);
-    assert_eq!(settings.precise_overrides[&zero].max_roots, 0);
-    assert_eq!(settings.precise_overrides[&zero].max_remaining, Some(0));
-    assert_eq!(settings.precise_overrides[&zero].max_waves, 0);
-    let omitted: Prp = "My:Project/omitted".parse().unwrap();
-    assert!(!settings.precise_overrides.contains_key(&omitted));
-    assert!(
-        jsonschema::validator_for(&schema(Component::Scheduler))
-            .unwrap()
-            .is_valid(&config)
-    );
+    for (field, value) in [
+        ("kirkstone", executor('a', 1, "OE:Kirkstone")),
+        ("precise_overrides", json!({})),
+        ("max_batch_rounds", json!(3)),
+    ] {
+        let mut settings = yocto();
+        settings[field] = value;
+        config["scheduler"]["yocto"] = settings;
+        assert!(!validator.is_valid(&config), "schema accepted {field}");
+        assert!(load_config(&config).is_err(), "loader accepted {field}");
+    }
 }
 
 #[test]
@@ -110,19 +94,10 @@ fn yocto_rejects_untrusted_origins_and_bad_executor_or_repository_pins() {
         ),
         ("/token_file", json!("relative-token")),
         ("/ca_file", json!("relative-ca")),
-        ("/kirkstone/digest", json!("a".repeat(64))),
+        ("/scarthgap/digest", json!("a".repeat(64))),
         ("/scarthgap/core_commit", json!("main")),
         ("/scarthgap/core_snapshot_id", json!(0)),
         ("/autorev_overrides", json!({"missing-repository": 0})),
-        ("/precise_overrides", json!({"missing-repository": {}})),
-        (
-            "/precise_overrides",
-            json!({"My:Project/repo": {"max_waves": -1}}),
-        ),
-        (
-            "/precise_overrides",
-            json!({"My:Project/repo": {"enabled": false}}),
-        ),
     ] {
         let mut settings = yocto();
         if let Some(field) = settings.pointer_mut(pointer) {
@@ -136,21 +111,24 @@ fn yocto_rejects_untrusted_origins_and_bad_executor_or_repository_pins() {
 }
 
 #[test]
-fn scheduler_schema_requires_both_complete_executor_profiles() {
+fn scheduler_schema_requires_a_complete_scarthgap_executor() {
     let validator =
         jsonschema::validator_for(&schema(Component::Scheduler)).expect("compile scheduler schema");
     let mut config = scheduler();
     assert!(validator.is_valid(&config));
     config["scheduler"]["yocto"] = yocto();
     assert!(validator.is_valid(&config));
-    for release in ["kirkstone", "scarthgap"] {
-        for field in ["digest", "core_project", "core_snapshot_id", "core_commit"] {
-            config["scheduler"]["yocto"][release]
-                .as_object_mut()
-                .expect("executor profile")
-                .remove(field);
-            assert!(!validator.is_valid(&config), "missing {release}.{field}");
-            config["scheduler"]["yocto"] = yocto();
-        }
+    for field in ["digest", "core_project", "core_snapshot_id", "core_commit"] {
+        config["scheduler"]["yocto"]["scarthgap"]
+            .as_object_mut()
+            .expect("executor profile")
+            .remove(field);
+        assert!(!validator.is_valid(&config), "missing scarthgap.{field}");
+        config["scheduler"]["yocto"] = yocto();
     }
+    config["scheduler"]["yocto"]
+        .as_object_mut()
+        .expect("Yocto settings")
+        .remove("scarthgap");
+    assert!(!validator.is_valid(&config), "missing scarthgap");
 }

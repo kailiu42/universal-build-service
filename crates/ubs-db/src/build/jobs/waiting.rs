@@ -62,12 +62,13 @@ pub(super) struct WaitingRow {
 
 pub(super) async fn waiting_rows(
     tx: &mut PgTransaction<'_>,
-    kind: &str,
+    kinds: &[&str],
     after: Option<JobId>,
     limit: u32,
 ) -> Result<Vec<WaitingRow>, BuildError> {
     Ok(sqlx::query_as::<_, WaitingRow>(
         "SELECT j.id, j.attempt, j.arch, j.repository_id, j.package_name, j.versrel, j.buildinfo,
+                j.kind = 'yocto_prepare' AS prepare,
                 j.recipe_type, j.recipe_max_jobs, j.dispatch_score, j.ready_at, j.resource_retries,
                 j.resource_floor, j.task_spec::text AS task_spec,
                 EXISTS (SELECT FROM build_followups f WHERE f.job_id = j.id) AS pesign_followup,
@@ -75,11 +76,11 @@ pub(super) async fn waiting_rows(
                      THEN active_badhost_generations(j.badhosts, j.badhost_generations) END
                     AS active_badhosts
          FROM build_jobs j
-         WHERE j.id > $1 AND j.kind = $2 AND j.state = 'scheduled' AND j.attempt < j.max_attempts
+         WHERE j.id > $1 AND j.kind = ANY($2) AND j.state = 'scheduled' AND j.attempt < j.max_attempts
          ORDER BY j.id LIMIT $3",
     )
     .bind(after.map_or(0, JobId::get))
-    .bind(kind)
+    .bind(kinds)
     .bind(i64::from(limit))
     .fetch_all(&mut **tx)
     .await?)
@@ -93,7 +94,7 @@ async fn refresh_in_tx(
     mut classify: impl FnMut(&WaitingJob) -> Option<WaitDiagnostic> + Send,
 ) -> Result<Option<JobId>, BuildError> {
     fence.fence(tx).await?;
-    let rows = waiting_rows(tx, "package", after, limit).await?;
+    let rows = waiting_rows(tx, &["package"], after, limit).await?;
     let Some(last) = rows.last() else {
         return Ok(None);
     };

@@ -14,6 +14,8 @@ import tarfile
 import tempfile
 from urllib.parse import urlsplit, urlunsplit
 
+from source_transport import reject_url_credentials
+
 
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -89,7 +91,7 @@ def _source_urls(d):
 
 
 def _selector(d, pn, name):
-    # Use the same candidate order as both releases' srcrev_internal_helper.
+    # Use the same candidate order as BitBake's srcrev_internal_helper.
     named = (f"SRCREV_{name}:pn-{pn}", f"SRCREV_{name}") if name else ()
     for var in (*named, f"SRCREV:pn-{pn}", "SRCREV"):
         rev = d.getVar(var)
@@ -98,12 +100,11 @@ def _selector(d, pn, name):
     return "SRCREV", None
 
 
-def _revision_inputs(d, pn, url, selectors, *, check_credentials=True):
+def _revision_inputs(d, pn, url, selectors):
     from bb.fetch2 import decodeurl
 
-    _, _, _, user, password, params = decodeurl(url)
-    if check_credentials and (user or password or params.get("user") or params.get("pswd")):
-        raise ValueError(f"{pn}: SRC_URI credentials must be supplied by the proxy")
+    reject_url_credentials(url, "SRC_URI")
+    _, _, _, _, _, params = decodeurl(url)
     inputs = {}
     for name in params.get("name", "default").split(","):
         if name not in selectors:
@@ -162,7 +163,7 @@ def _mark_autorev(d, markers):
     for scope in (d, _fetch_scope(d)):
         selectors = {}
         for url in _source_urls(scope):
-            inputs = _revision_inputs(scope, pn, url, selectors, check_credentials=False)
+            inputs = _revision_inputs(scope, pn, url, selectors)
             if any(rev == "AUTOINC" for _, rev in inputs.values()):
                 with open(markers, "a", encoding="utf-8") as stream:
                     stream.write(json.dumps(pn) + "\n")
@@ -205,13 +206,11 @@ def resolve(s):
                 ),
                 encoding="utf-8",
             )
-            # Kirkstone needs the recipe collections populated and only
-            # handles virtual filenames through its standard datastore.
             with s.tinfoil(extra_conf=(pins,)) as pinned:
                 for pn, filename, scopes in affected:
                     d = pinned.parse_recipe_file(filename)
                     for scope, original in zip((d.createCopy(), _fetch_scope(d)), scopes):
-                        _check_pin(s, scope, pn, original, revisions[pn])
+                        _check_pin(scope, pn, original, revisions[pn])
     return {"schema_version": 1, "revisions": revisions}
 
 
@@ -225,7 +224,7 @@ def _resolve_candidates(s, t, candidates):
         for filename in sorted(recipes.get(pn, ())):
             d = t.parse_recipe_file(filename)
             s.validate(d, recipe=True)
-            scopes = [_recipe_revisions(s, scope, pn) for scope in (d.createCopy(), _fetch_scope(d))]
+            scopes = [_recipe_revisions(scope, pn) for scope in (d.createCopy(), _fetch_scope(d))]
             for sources in scopes:
                 for var, selector, commit in sources.values():
                     if selector != "AUTOINC":
@@ -240,11 +239,11 @@ def _resolve_candidates(s, t, candidates):
     return revisions, affected
 
 
-def _recipe_revisions(s, d, pn):
+def _recipe_revisions(d, pn):
     from bb.fetch2 import BBFetchException
 
     # Git requires this context marker for symbolic refs even when PV has no SRCPV.
-    d.setVar("__BBSEENSRCREV" if s.release == "kirkstone" else "__BBSRCREV_SEEN", "1")
+    d.setVar("__BBSRCREV_SEEN", "1")
     revisions, selectors = {}, {}
     for url in _source_urls(d):
         inputs = _revision_inputs(d, pn, url, selectors)
@@ -259,11 +258,11 @@ def _recipe_revisions(s, d, pn):
     return revisions
 
 
-def _check_pin(s, d, pn, original, commit):
+def _check_pin(d, pn, original, commit):
     pin = f"SRCREV:pn-{pn}"
     if d.getVar(pin) != commit:
         raise ValueError(f"{pn}: recipe overrides {pin}; AUTOREV cannot be frozen")
-    pinned = _recipe_revisions(s, d, pn)
+    pinned = _recipe_revisions(d, pn)
     if pinned.keys() != original.keys():
         raise ValueError(f"{pn}: {pin} changes the effective SCM source URIs")
     for source, (var, selector, revision) in original.items():
@@ -399,20 +398,25 @@ def _mirror_has_download(s, filename, archives):
     return _file(s.mirror, filename)
 
 
-def _fetch_mirror_has_download(s, filename, requirement, archives):
-    # The controller can request a replacement for a corrupt inherited file.
-    # A known SHA256 must match before an existing mirror file satisfies it.
+def _mirror_matches(s, filename, requirement, archives, checksums=None):
+    # A cache filename alone is not evidence for a configured checksum.
     if sha256 := requirement.get("sha256"):
-        actual = _file(s.mirror, filename, digest=True)
-        return actual is not None and actual[0] == sha256
+        if checksums is not None and filename in checksums:
+            actual = checksums[filename]
+        else:
+            entry = _file(s.mirror, filename, digest=True)
+            actual = entry[0] if entry else None
+            if checksums is not None:
+                checksums[filename] = actual
+        return actual == sha256
     return _mirror_has_download(s, filename, archives)
 
 
-def download_requirements(s, descriptors):
+def download_requirements(s, descriptors, checksums=None):
     """Describe downloads missing from the immutable mirror, in filename order."""
     return [
         requirement for name, (_, requirement, archives) in sorted(descriptors.items())
-        if not _mirror_has_download(s, name, archives)
+        if not _mirror_matches(s, name, requirement, archives, checksums)
     ]
 
 
@@ -445,7 +449,7 @@ def _uninative(s, d):
 
 def uninative_requirement(s, d):
     expected = _uninative(s, d)
-    if expected and not _file(s.mirror, expected["filename"]):
+    if expected and not _mirror_matches(s, expected["filename"], expected, ()):
         return expected
     return None
 
@@ -508,14 +512,12 @@ def _fetch_uninative(s, d, expected):
     target.parent.mkdir(parents=True, exist_ok=True)
     local = d.createCopy()
     local.setVar("DL_DIR", str(target.parent))
-    local.setVar("PREMIRRORS", "")
-    local.setVar("MIRRORS", "")
     url = f'{expected["source_uri"]};sha256sum={expected["sha256"]}'
     cwd = Path.cwd()
     try:
         Fetch([url], local, cache=False).download()
-    except BBFetchException as exc:
-        raise ValueError(f"uninative fetch failed: {exc}") from None
+    except BBFetchException:
+        raise ValueError("uninative fetch failed; see BitBake log") from None
     finally:
         os.chdir(cwd)
 
@@ -529,7 +531,9 @@ def _temporary_class(root, name, body, conf):
     return config
 
 
-def _fetch_recipe(s, recipe, urls, skip_premirrors, config_dir):
+def _fetch_recipe(s, recipe, urls, skip_inherited, config_dir):
+    from session import FETCHCMD_GIT, FETCHCMD_WGET
+
     selection = config_dir / "selected.json"
     selection.write_text(json.dumps(sorted(urls)), encoding="utf-8")
     config = _temporary_class(
@@ -548,17 +552,20 @@ def _fetch_recipe(s, recipe, urls, skip_premirrors, config_dir):
         '        bb.fatal("Selected sources are not the effective do_fetch SRC_URI entries")\n'
         f'    if d.getVar("DL_DIR") != {str(s.dl)!r}:\n'
         '        bb.fatal("Effective do_fetch DL_DIR overrides the runner directory")\n'
-        '    for name in ("BB_STRICT_CHECKSUM", "BB_GENERATE_MIRROR_TARBALLS"):\n'
+        '    for name in ("BB_STRICT_CHECKSUM", "BB_GENERATE_MIRROR_TARBALLS", "BB_CHECK_SSL_CERTS"):\n'
         '        if d.getVar(name) != "1":\n'
         '            bb.fatal("Effective do_fetch must set %s = 1" % name)\n'
+        f'    if d.getVar("FETCHCMD_wget") != {FETCHCMD_WGET!r}:\n'
+        '        bb.fatal("Effective do_fetch overrides FETCHCMD_wget")\n'
+        f'    if d.getVar("FETCHCMD_git") != {FETCHCMD_GIT!r}:\n'
+        '        bb.fatal("Effective do_fetch overrides FETCHCMD_git")\n'
         # Do not let a stale inherited archive override the selected revision.
-        f'    skipped = {sorted(skip_premirrors)!r}\n'
-        '    if skipped:\n'
+        f'    if {skip_inherited!r}:\n'
         '        mirror = d.getVar("SOURCE_MIRROR_URL")\n'
         '        for name in ("PREMIRRORS", "MIRRORS"):\n'
         '            rules = bb.fetch2.mirror_from_string(d.getVar(name))\n'
         '            d.setVar(name, "\\n".join(" ".join(rule) for rule in rules\n'
-        '                      if rule[1] != mirror or rule[0].split("://", 1)[0] not in skipped))\n'
+        '                      if rule[1] != mirror))\n'
         '    d.setVar("SRC_URI", " ".join(url for url in urls if url in selected))\n'
         '}\n',
         'INHERIT:remove = "uninative"\n',
@@ -621,15 +628,26 @@ def _fetch_selection(s, t, pn, requirements):
 def _shared_download(filename, candidates):
     _, requirement, _ = next(iter(candidates.values()))
     versioned = bool(requirement.get("revisions"))
-    origin = requirement["source_uri"].split(";", 1)[0] if versioned else requirement["source_uri"]
+
+    def origin(record):
+        source = record["source_uri"]
+        if not versioned:
+            return source
+        base, *parameters = source.split(";")
+        # Branch and revision selectors can legitimately differ, but the Git
+        # transport affects what origin is contacted for this shared filename.
+        if base.startswith("git://"):
+            protocol = next((p[9:] for p in reversed(parameters) if p.startswith("protocol=")),
+                            "git")
+            return base, protocol
+        return base
+
+    expected_origin = origin(requirement)
     revisions = {}
     worktree = None
     native_constraints = None
     for _, record, archives in candidates.values():
-        source = record["source_uri"]
-        if versioned:
-            source = source.split(";", 1)[0]
-        if (source != origin or bool(record.get("revisions")) != versioned
+        if (origin(record) != expected_origin or bool(record.get("revisions")) != versioned
                 or record.get("sha256") != requirement.get("sha256")):
             raise ValueError(f"conflicting requests for {filename}")
         if archives:
@@ -652,27 +670,22 @@ def _shared_download(filename, candidates):
 
 def _fetch_pending(s, matched, shared, completed):
     pending = {}
-    skip_premirrors = set()
+    skip_inherited = False
     for filename, candidate in matched.items():
         if filename not in shared or filename in completed:
             continue
         url, requirement, archives = candidate
-        if requirement.get("revisions"):
-            pending[filename] = candidate
-            # A requested versioned object needs output bytes, not just a
-            # native filename hit. A validated inherited full Git archive
-            # has already been staged; do not let other inherited archives
-            # short-circuit the native fetch.
-            if _file(s.mirror, filename) or any(
-                _file(s.mirror, item[0]) for item in archives if item[0] != filename
-            ):
-                skip_premirrors.add(url.split(":", 1)[0])
+        if not requirement.get("revisions") and _mirror_matches(s, filename, requirement, archives):
             continue
-        if not _fetch_mirror_has_download(s, filename, requirement, archives):
-            pending[filename] = candidate
-            if len(archives) > 1 and _file(s.mirror, archives[0][0]):
-                skip_premirrors.add("git")
-    return pending, skip_premirrors
+        pending[filename] = candidate
+        # Every pending source is either missing, invalid, or versioned but
+        # unverifiable in the inherited mirror. Do not let stock own-mirrors
+        # rules (e.g. https?://) short-circuit native fetch for stale files.
+        if url and not skip_inherited:
+            skip_inherited = _file(s.mirror, filename) or any(
+                _file(s.mirror, archive[0]) for archive in archives if archive[0] != filename
+            )
+    return pending, skip_inherited
 
 
 def fetch(s):
@@ -680,12 +693,15 @@ def fetch(s):
     from bb.fetch2 import BBFetchException
     from bb.providers import NoProvider
     from bb.tinfoil import TinfoilCommandFailed
+    from session import TOKEN
 
     selection = s.request.get("downloads")
     if not isinstance(selection, dict):
         raise ValueError("fetch requires a downloads object grouped by PN")
     if any(not isinstance(requirements, list) for requirements in selection.values()):
         raise ValueError("downloads for each PN must be an array")
+    if any(pn and (len(pn) > 255 or not TOKEN.fullmatch(pn)) for pn in selection):
+        raise ValueError("invalid recipe PN in fetch selection")
     owners, selected, recipes, failures = {}, {}, {}, {}
     for pn, requirements in selection.items():
         for requirement in requirements:
@@ -723,10 +739,10 @@ def fetch(s):
 
         for pn, (recipe, matched) in recipes.items():
             try:
-                pending, skip_premirrors = _fetch_pending(s, matched, shared, completed)
+                pending, skip_inherited = _fetch_pending(s, matched, shared, completed)
                 if pending:
                     if pn:
-                        jobs[pn] = recipe, pending, skip_premirrors
+                        jobs[pn] = recipe, pending, skip_inherited
                     else:
                         [(_, requirement, _)] = pending.values()
                         _fetch_uninative(s, t.config_data, requirement)
@@ -736,13 +752,20 @@ def fetch(s):
 
     if jobs:
         with tempfile.TemporaryDirectory(dir=s.top) as config_dir:
-            for pn, (recipe, pending, skip_premirrors) in jobs.items():
+            for pn, (recipe, pending, skip_inherited) in jobs.items():
                 try:
                     _fetch_recipe(s, recipe, {url for url, _, _ in pending.values()},
-                                  skip_premirrors, Path(config_dir))
+                                  skip_inherited, Path(config_dir))
                     completed.update(pending)
                 except (ValueError, OSError) as exc:
                     failures.setdefault(pn, str(exc))
+                    # An earlier source in a failed do_fetch may already be
+                    # complete. Recover only files we can independently verify.
+                    completed.update(
+                        filename for filename, (_, requirement, archives) in pending.items()
+                        if (requirement.get("sha256") or archives)
+                        and os.path.lexists(s.dl / filename)
+                    )
 
     # Later fetches can change shared DL_DIR files. Validate the final archive
     # against every matched PN, including those whose fetch did not complete.

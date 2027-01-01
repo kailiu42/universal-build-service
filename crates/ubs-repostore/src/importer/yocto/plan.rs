@@ -31,8 +31,17 @@ pub(super) async fn load(
     domain: i64,
     plan: &YoctoImportPlan,
 ) -> Result<PlanGraph, PlanError> {
-    let cache = state.plan_cache.as_ref().ok_or(PlanError::Unavailable)?;
     let digest = plan.blob_sha256.as_ref().ok_or(PlanError::Missing)?;
+    load_digest(state, domain, plan.id, digest).await
+}
+
+pub(crate) async fn load_digest(
+    state: &RepostoreState,
+    domain: i64,
+    plan_id: i64,
+    digest: &ubs_model::types::Sha256,
+) -> Result<PlanGraph, PlanError> {
+    let cache = state.plan_cache.as_ref().ok_or(PlanError::Unavailable)?;
     let key = CacheKey::new(domain, CacheClass::Plan, &format!("{digest}.json.zst"))
         .map_err(|_| PlanError::Missing)?;
     let limits = PlanLimits::default();
@@ -47,7 +56,7 @@ pub(super) async fn load(
             &mut compressed,
         )
         .await
-        .map_err(|error| cache_error(error, plan.id))?;
+        .map_err(|error| cache_error(error, plan_id))?;
     decoded(tokio::task::spawn_blocking(move || decode_graph(&compressed, &limits)).await)
 }
 

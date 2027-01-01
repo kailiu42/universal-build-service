@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: &image-targets [admin, backend, publisher, api, mcp, webui, service-runner, source-services, planner]
+        target: &image-targets [admin, backend, publisher, api, mcp, webui, service-runner, source-services]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -248,7 +248,7 @@ jobs:
       - name: Validate indexes and publish tags
         shell: bash
         run: |
-          targets=(admin backend publisher api mcp webui service-runner source-services planner)
+          targets=(admin backend publisher api mcp webui service-runner source-services)
           declare -A descriptions=(
             [admin]='UBS administration and database migrations'
             [backend]='UBS backend server'
@@ -258,7 +258,6 @@ jobs:
             [webui]='UBS Web UI'
             [service-runner]='UBS source service controller'
             [source-services]='Upstream OBS source services for isolated Jobs'
-            [planner]='UBS Yocto planner controller'
           )
           declare -A platforms validated existing
           while read -r target digest; do
@@ -334,7 +333,6 @@ jobs:
                 mcp) flag="--set-string mcp.image.digest=$digest" ;;
                 webui) flag="--set-string webui.image.digest=$digest" ;;
                 service-runner) flag="--set-string serviceRunner.image.digest=$digest" ;;
-                planner) flag="--set-string planner.image.digest=$digest" ;;
                 source-services)
                   pinned="ghcr.io/$NAMESPACE/ubs-source-services@$digest"
                   flag="--set-string serviceRunner.sandbox.offlineImage=$pinned --set-string serviceRunner.sandbox.downloadImage=$pinned"

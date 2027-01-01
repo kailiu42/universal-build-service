@@ -1,7 +1,6 @@
 //! Authenticated control listener for short-lived sandbox egress sessions.
 
 use std::{
-    collections::HashSet,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -21,22 +20,18 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use ubs_egress::{
-    BridgeSessionSpec, InterceptRule, ObservedOrigin, PrivateOrigin, SessionSpec, Sessions,
-};
 use ubs_model::scm::{CredentialName, CredentialScope, ScmUrl};
 use url::Url;
 
-use crate::transfer::Https;
+use crate::{
+    proxy::{PrivateOrigin, SessionSpec, Sessions},
+    transfer::Https,
+};
 
 const CREDENTIAL_ROOT: &str = "/var/run/ubs/proxy-credentials";
 const MAX_CONTROL_BODY: usize = 128 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_LIFETIME: Duration = Duration::from_secs(330);
-
-const fn default_max_fetch_lifetime_secs() -> u64 {
-    7200
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,8 +40,6 @@ pub(crate) struct ControlConfig {
     token: PathBuf,
     credentials: Vec<CredentialConfig>,
     private_origins: Vec<PrivateOrigin>,
-    #[serde(default = "default_max_fetch_lifetime_secs")]
-    max_fetch_lifetime_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -62,7 +55,6 @@ struct Control {
     credentials: Vec<(CredentialName, CredentialScope)>,
     private_origins: Vec<PrivateOrigin>,
     sessions: Sessions,
-    max_fetch_lifetime_secs: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -74,25 +66,13 @@ pub(crate) struct SessionRequest<'a> {
     pub(crate) asset_origins: Option<Vec<Url>>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FetchSessionRequest {
-    tunnels: Vec<Url>,
-    credentials: Vec<CredentialConfig>,
-    lifetime_secs: u64,
-}
-
-#[derive(Serialize)]
-struct Observations {
-    origins: Vec<ObservedOrigin>,
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Grant {
     pub(crate) id: String,
     pub(crate) token: String,
     pub(crate) origin_ca: Option<String>,
+    pub(crate) authorization: Option<String>,
 }
 
 pub(crate) async fn bind(
@@ -101,10 +81,6 @@ pub(crate) async fn bind(
     acceptor: TlsAcceptor,
 ) -> Result<(Https, Router)> {
     control_token(&config.token).await?;
-    ensure!(
-        config.max_fetch_lifetime_secs > 0,
-        "maximum proxy fetch session lifetime must be positive"
-    );
     let mut credentials = Vec::with_capacity(config.credentials.len());
     for credential in config.credentials {
         ensure!(origin(&credential.origin), "invalid Git credential origin");
@@ -122,11 +98,9 @@ pub(crate) async fn bind(
         credentials,
         private_origins: config.private_origins,
         sessions,
-        max_fetch_lifetime_secs: config.max_fetch_lifetime_secs,
     });
     let router = Router::new()
         .route("/v1/sessions", post(create))
-        .route("/v1/fetch-sessions", post(create_fetch))
         .route("/v1/sessions/{id}", delete(revoke))
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY))
         .with_state(state);
@@ -169,60 +143,36 @@ async fn create(
             Some(credential_header(&name).await?)
         }
     };
-    let session = if let Some(asset_origins) = request.asset_origins {
-        if !asset_origins.iter().all(origin) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let private_origins = state
-            .private_origins
-            .iter()
-            .filter(|private| {
-                let candidate = authority(&private.origin);
-                candidate == authority(&target)
-                    || asset_origins
-                        .iter()
-                        .any(|asset| authority(asset) == candidate)
-            })
-            .cloned()
-            .collect();
-        state.sessions.create_bridge(BridgeSessionSpec {
-            repository: transport,
-            authorization,
-            lfs: repository.lfs_enabled(),
-            asset_origins,
+    let mut tunnels = request.asset_origins.unwrap_or_default();
+    if !tunnels.iter().all(origin) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    tunnels.push(target);
+    let private_origins = state
+        .private_origins
+        .iter()
+        .filter(|private| {
+            tunnels
+                .iter()
+                .any(|url| authority(url) == authority(&private.origin))
+        })
+        .cloned()
+        .collect();
+    let session = state
+        .sessions
+        .create(SessionSpec {
+            tunnels,
             private_origins,
             lifetime: SESSION_LIFETIME,
         })
-    } else {
-        let (tunnels, intercepts) = if let Some(authorization) = authorization {
-            (
-                Vec::new(),
-                vec![InterceptRule {
-                    origin: target,
-                    path_prefix: transport.path().trim_end_matches('/').to_owned(),
-                    authorization,
-                }],
-            )
-        } else {
-            (vec![target], Vec::new())
-        };
-        state.sessions.create(SessionSpec {
-            tunnels,
-            intercepts,
-            private_origins: private.cloned().into_iter().collect(),
-            lifetime: SESSION_LIFETIME,
-        })
-    }
-    .map_err(|_| StatusCode::FORBIDDEN)?;
-    let origin_ca = session
-        .ca_pem
-        .or_else(|| private.map(|private| private.ca_bundle.clone()));
+        .map_err(|_| StatusCode::FORBIDDEN)?;
     Ok((
         StatusCode::CREATED,
         Json(Grant {
             id: session.id,
             token: session.token,
-            origin_ca,
+            origin_ca: private.map(|private| private.ca_bundle.clone()),
+            authorization,
         }),
     ))
 }
@@ -231,119 +181,10 @@ async fn revoke(
     State(state): State<Arc<Control>>,
     headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
-) -> Result<Json<Observations>, StatusCode> {
+) -> Result<StatusCode, StatusCode> {
     authorize(&state.token, &headers).await?;
-    Ok(Json(Observations {
-        origins: state.sessions.revoke(&id),
-    }))
-}
-
-async fn create_fetch(
-    State(state): State<Arc<Control>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<Grant>), StatusCode> {
-    authorize(&state.token, &headers).await?;
-    let request: FetchSessionRequest =
-        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !(1..=state.max_fetch_lifetime_secs).contains(&request.lifetime_secs)
-        || !request.tunnels.iter().all(origin)
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let mut names = HashSet::with_capacity(request.credentials.len());
-    let mut intercepts = Vec::with_capacity(request.credentials.len());
-    for selection in &request.credentials {
-        if !names.insert(&selection.name) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let (_, configured) = state
-            .credentials
-            .iter()
-            .find(|(name, _)| *name == selection.name)
-            .ok_or(StatusCode::FORBIDDEN)?;
-        let path_prefix = fetch_prefix(configured, selection).ok_or(StatusCode::FORBIDDEN)?;
-        intercepts.push(InterceptRule {
-            origin: selection.origin.clone(),
-            path_prefix,
-            authorization: credential_header(&selection.name).await?,
-        });
-    }
-    // A domain without a grant cannot use an opaque tunnel to bypass the
-    // request policy on an origin where the proxy manages credentials. Also
-    // intercept configured internal origins so their private roots stay in
-    // the proxy; clients need only the session's origin CA.
-    let (anonymous_intercepts, tunnels): (Vec<_>, Vec<_>) =
-        request.tunnels.into_iter().partition(|url| {
-            let target = authority(url);
-            state
-                .credentials
-                .iter()
-                .any(|(_, scope)| target == Some((scope.host(), scope.port())))
-                || state
-                    .private_origins
-                    .iter()
-                    .any(|entry| target == authority(&entry.origin))
-        });
-    let private_origins = state
-        .private_origins
-        .iter()
-        .filter(|private| {
-            let target = authority(&private.origin);
-            tunnels
-                .iter()
-                .chain(&anonymous_intercepts)
-                .chain(intercepts.iter().map(|rule| &rule.origin))
-                .any(|url| authority(url) == target)
-        })
-        .cloned()
-        .collect();
-    let session = state
-        .sessions
-        .create_fetch(
-            SessionSpec {
-                tunnels,
-                intercepts,
-                private_origins,
-                lifetime: Duration::from_secs(request.lifetime_secs),
-            },
-            anonymous_intercepts,
-        )
-        .map_err(|_| StatusCode::FORBIDDEN)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(Grant {
-            id: session.id,
-            token: session.token,
-            origin_ca: session.ca_pem,
-        }),
-    ))
-}
-
-fn fetch_prefix(configured: &CredentialScope, selection: &CredentialConfig) -> Option<String> {
-    if !origin(&selection.origin)
-        || authority(&selection.origin) != Some((configured.host(), configured.port()))
-    {
-        return None;
-    }
-    let authorized =
-        CredentialScope::new(configured.host(), configured.port(), &selection.path_prefix).ok()?;
-    let configured = configured.path_prefix();
-    let authorized = authorized.path_prefix();
-    let within = |path: &str, prefix: &str| {
-        prefix == "/"
-            || path == prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
-    };
-    if within(authorized, configured) {
-        Some(authorized.to_owned())
-    } else if within(configured, authorized) {
-        Some(configured.to_owned())
-    } else {
-        None
-    }
+    state.sessions.revoke(&id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn authorize(path: &Path, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -493,30 +334,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn fetch_credentials_use_the_intersection_of_proxy_and_domain_scopes() {
-        let configured = CredentialScope::new("git.example.test", 443, "/team/private").unwrap();
-        for (origin, path_prefix, expected) in [
-            ("https://git.example.test", "/", Some("/team/private")),
-            (
-                "https://git.example.test",
-                "/team/private/repo.git/",
-                Some("/team/private/repo.git"),
-            ),
-            ("https://git.example.test", "/team/private-other", None),
-            ("https://git.example.test", "/team/private/%2Fother", None),
-            ("https://git.example.test:8443", "/team/private", None),
-            ("https://other.example.test", "/team/private", None),
-        ] {
-            let selection = CredentialConfig {
-                name: "fixture".parse().unwrap(),
-                origin: Url::parse(origin).unwrap(),
-                path_prefix: path_prefix.into(),
-            };
-            assert_eq!(fetch_prefix(&configured, &selection).as_deref(), expected);
-        }
-    }
-
     #[tokio::test]
     async fn control_requires_the_projected_token_and_separate_origin_permission() {
         let dir = tempfile::tempdir().expect("control fixture");
@@ -548,7 +365,6 @@ mod tests {
                     path_prefix: "/team".into(),
                 }],
                 private_origins: Vec::new(),
-                max_fetch_lifetime_secs: 45,
             },
             Sessions::default(),
             crate::tls::acceptor(&cert_path, &key_path).expect("control TLS"),
@@ -608,8 +424,8 @@ mod tests {
             .ok()
             .expect("public bridge session");
         assert!(
-            grant.origin_ca.is_some(),
-            "even anonymous bridge fetches must go through the read-only interceptor"
+            grant.origin_ca.is_none() && grant.authorization.is_none(),
+            "public bridge sessions must not replace upstream trust or credentials"
         );
         authorized.revoke(&grant).await;
 
@@ -621,66 +437,6 @@ mod tests {
             Err(ControlError::Denied)
         ));
 
-        let fetch_url = authorized.url.join("/v1/fetch-sessions").unwrap();
-        let token = control_token(&authorized.token).await.unwrap();
-        let mut fetch_request = serde_json::json!({
-            "tunnels": ["https://downloads.example.test", "https://private.example.test"],
-            "credentials": [],
-            "lifetime_secs": 46
-        });
-        let post = || authorized.http.post(fetch_url.clone()).bearer_auth(&token);
-        let response = post().json(&fetch_request).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        fetch_request["lifetime_secs"] = 45.into();
-        assert_eq!(
-            incorrect
-                .http
-                .post(fetch_url.clone())
-                .bearer_auth(control_token(&incorrect.token).await.unwrap())
-                .json(&fetch_request)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::FORBIDDEN
-        );
-        fetch_request["credentials"] = serde_json::json!([{
-            "name": "unconfigured",
-            "origin": "https://private.example.test",
-            "path_prefix": "/team"
-        }]);
-        let response = post().json(&fetch_request).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        fetch_request["credentials"] = serde_json::json!([]);
-        let response = post().json(&fetch_request).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let grant: Grant = response.json().await.unwrap();
-        assert!(
-            grant.origin_ca.is_some(),
-            "a credential-configured origin cannot be reached with an opaque tunnel"
-        );
-        let mut revoke_url = authorized.url.clone();
-        revoke_url.path_segments_mut().unwrap().push(&grant.id);
-        let response = authorized
-            .http
-            .delete(revoke_url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.json::<serde_json::Value>().await.unwrap(),
-            serde_json::json!({"origins": []})
-        );
-        // A context that does not need network can still use resolve when
-        // no origins or credentials have been authorized for the session.
-        fetch_request["tunnels"] = serde_json::json!([]);
-        let response = post().json(&fetch_request).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let grant: Grant = response.json().await.unwrap();
-        assert!(grant.origin_ca.is_none());
-        authorized.revoke(&grant).await;
         task.abort();
     }
 }

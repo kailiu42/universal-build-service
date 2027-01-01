@@ -26,27 +26,12 @@ class TargetMappingTests(unittest.TestCase):
         report = {"schema_version": 1, "units": [{"unit": "linux-custom"}], "skipped_targets": {}}
         with TemporaryDirectory() as temp:
             output = Path(temp)
-            with (
-                patch.object(plan, "OUTPUT", output),
-                patch.object(plan, "snapshot", return_value=(report, {"targets": mappings})),
-            ):
-                self.assertEqual(plan.run(None), report)
+            with patch.object(plan, "snapshot", return_value=(report, {"targets": mappings})):
+                self.assertEqual(plan.run(SimpleNamespace(top=output)), report)
             self.assertEqual(
                 json.loads((output / "targets.json").read_text(encoding="utf-8")),
                 {"schema_version": 1, "targets": {"virtual/kernel": "linux-custom"}},
             )
-
-    def test_absent_output_directory_does_not_change_the_report(self):
-        report = {"schema_version": 1, "units": [], "skipped_targets": {}}
-        with TemporaryDirectory() as temp:
-            output = Path(temp) / "absent"
-            with (
-                patch.object(plan, "OUTPUT", output),
-                patch.object(plan, "snapshot", return_value=(report, {"targets": {}})),
-            ):
-                self.assertEqual(plan.run(None), report)
-            self.assertFalse(output.exists())
-
 
 class UnitDependencyTests(unittest.TestCase):
     def setUp(self):

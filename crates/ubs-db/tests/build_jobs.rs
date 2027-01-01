@@ -93,7 +93,6 @@ async fn yocto_jobs_are_typed_and_isolated_from_package_dispatch_and_import() {
     .expect("configure Yocto target architecture");
     let new_job = NewYoctoBuildJob {
         target: &fixture.target,
-        slot: 0,
         job_name: "batch",
         plan_digest: &plan_digest,
         task_spec: &spec,
@@ -110,6 +109,23 @@ async fn yocto_jobs_are_typed_and_isolated_from_package_dispatch_and_import() {
                     task_spec: &legacy,
                     ..new_job
                 }
+            )
+            .await,
+        Err(BuildError::InvalidInput)
+    ));
+    let retired = YoctoJobSpec {
+        mode: YoctoJobMode::Precise,
+        ..spec.clone()
+    };
+    assert!(matches!(
+        PgBuildJobs
+            .create_yocto(
+                &mut tx,
+                &fixture.epoch,
+                NewYoctoBuildJob {
+                    task_spec: &retired,
+                    ..new_job
+                },
             )
             .await,
         Err(BuildError::InvalidInput)

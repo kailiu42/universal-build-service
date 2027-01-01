@@ -328,7 +328,8 @@ and memory budget; when the dispatcher omits a grant, each slot uses its
 share of that budget.
 KVM uses the grant for vCPUs, CPU quota, guest RAM, and disk. It reserves
 additional host memory for QEMU and virtiofsd; the disk grant covers both
-the disposable ext4 job disk and staging on the host. Guests have no NIC.
+the disposable ext4 job disk and staging on the host. Planning and building
+guests have no NIC.
 
 ### Rootless Podman Yocto workers
 
@@ -363,6 +364,45 @@ successful Yocto build on this separate pool before returning it to
 service. Route only jobs whose approved policy explicitly permits
 `any` isolation and selects this pool. If qualification fails, keep the
 pool closed; do not weaken a policy or reuse the RPM pool.
+
+### Restricted source networks
+
+Configure `workloads.yocto.source_networks` by write-domain ID and zero-based
+worker slot. Only `resolve` and `fetch` use these attachments. Planning
+(including signature review), building, and all Package work remain offline.
+An online stage cannot start if its exact domain and slot have no usable
+attachment; it never falls back to the host or default network.
+
+For KVM, provision a TAP dedicated to the configured slot and domain. Give the
+worker account access to that TAP, and install a Scarthgap guest bundle that
+supports static source networking. Example entry:
+
+```yaml
+source_networks:
+  12:
+    0:
+      provider: kvm
+      tap: ubs-y12-s0
+      address: 192.0.2.10
+      prefix: 24
+      gateway: 192.0.2.1
+      dns: 192.0.2.53
+```
+
+For rootless Podman, create the restricted named network under the worker
+account. The entry uses `provider: podman`, `network`, and `dns`. A network name
+is not an access policy. Enforce a default-deny policy outside the executor:
+allow only authorized HTTPS source endpoints and controlled DNS, and deny the
+host, other jobs, metadata, storage, and control plane. Use a dedicated HTTPS
+mirror if a shared upstream IP cannot be isolated. `trusted_origins` applies
+to the worker's storage client; it is not a recipe egress allowlist.
+
+Optional `workloads.yocto.source_credentials` maps a write-domain ID to an
+absolute, private source-credential manifest on the worker. The file is a
+JSON array of `host`, `port`, `path_prefix`, and `authorization` grants.
+Restrict it to mode `0600` and the worker account; provision and rotate it
+outside the repository. Only the matching `resolve` or `fetch` attempt is
+given a read-only copy. Keep source secrets out of recipe URLs and logs.
 
 ## Native package KVM worker
 

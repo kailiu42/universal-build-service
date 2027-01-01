@@ -59,35 +59,6 @@ fn requires_a_fetch_only_audience_and_identity() {
 }
 
 #[test]
-fn planner_credentials_use_a_separate_audience_and_bounded_sessions() {
-    let enabled = load_sample(|config| {
-        config["storage"]["planner_auth"] = json!({
-            "audience": "ubs.planner.service.v1",
-            "allowed_service_accounts": config["storage"]["service_auth"]["allowed_service_accounts"],
-        });
-        config["storage"]["planner_bbserv_max_session"] = json!("15m");
-    })
-    .expect("planner with a separate reader credential");
-    assert_eq!(
-        enabled
-            .storage
-            .planner_bbserv_max_session
-            .map(|d| d.as_std()),
-        Some(Duration::from_secs(900))
-    );
-
-    let error = load_sample(|config| {
-        config["storage"]["planner_auth"] = config["storage"]["fetch_auth"].clone();
-        config["storage"]["planner_bbserv_max_session"] = json!("0s");
-    })
-    .expect_err("a fetch credential and zero session lifetime are invalid");
-    let paths: Vec<_> = error.issues().iter().map(|issue| issue.path()).collect();
-    assert!(paths.contains(&"storage.planner_auth.audience"));
-    assert!(paths.contains(&"storage.planner_auth.allowed_service_accounts"));
-    assert!(paths.contains(&"storage.planner_bbserv_max_session"));
-}
-
-#[test]
 fn artifact_reader_is_optional_and_can_use_the_shared_service_audience() {
     let configured = load_sample(|_| {}).expect("load sample with an artifact reader");
     let reader = configured
@@ -108,13 +79,9 @@ fn artifact_reader_is_optional_and_can_use_the_shared_service_audience() {
 
 #[test]
 fn artifact_reader_accounts_must_not_have_other_cache_privileges() {
-    for role in ["service_auth", "fetch_auth", "planner_auth"] {
+    for role in ["service_auth", "fetch_auth"] {
         let error = load_sample(|config| {
             let storage = &mut config["storage"];
-            storage["planner_auth"] = json!({
-                "audience": "ubs.planner.service.v1",
-                "allowed_service_accounts": ["system:serviceaccount:ubs:ubs-planner"],
-            });
             storage["artifact_read_auth"]["allowed_service_accounts"] =
                 storage[role]["allowed_service_accounts"].clone();
         })
@@ -128,22 +95,16 @@ fn artifact_reader_accounts_must_not_have_other_cache_privileges() {
 }
 
 #[test]
-fn artifact_reader_audience_must_differ_from_fetch_and_planner() {
-    for audience in ["ubs-cache-fetch", "ubs.planner.service.v1"] {
-        let error = load_sample(|config| {
-            let storage = &mut config["storage"];
-            storage["planner_auth"] = json!({
-                "audience": "ubs.planner.service.v1",
-                "allowed_service_accounts": ["system:serviceaccount:ubs:ubs-planner"],
-            });
-            storage["artifact_read_auth"]["audience"] = json!(audience);
-        })
-        .expect_err("artifact reader audience cannot match fetch or planner");
-        assert_eq!(
-            error.issues()[0].path(),
-            "storage.artifact_read_auth.audience"
-        );
-    }
+fn artifact_reader_audience_must_differ_from_fetch() {
+    let error = load_sample(|config| {
+        config["storage"]["artifact_read_auth"]["audience"] =
+            config["storage"]["fetch_auth"]["audience"].clone();
+    })
+    .expect_err("artifact reader audience cannot match fetch");
+    assert_eq!(
+        error.issues()[0].path(),
+        "storage.artifact_read_auth.audience"
+    );
 }
 
 #[test]

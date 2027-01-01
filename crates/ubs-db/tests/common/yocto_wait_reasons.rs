@@ -1,7 +1,7 @@
 use std::sync::mpsc;
 
 use tokio::sync::oneshot;
-use ubs_db::build::jobs::MatchCursor;
+use ubs_db::build::jobs::{MatchCursor, YoctoDispatchKind, YoctoDispatchSpec};
 use ubs_db::build::scheduling::WaitDiagnostic;
 use ubs_db::build::{BuildError, ReaperEpoch};
 use ubs_db::dispatch::DispatchQueue;
@@ -199,20 +199,21 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
         .queue
         .refresh_yocto_wait_reasons(&fence, None, 3, &caps(), |job| {
             seen.push(job.candidate.id);
-            assert_eq!(job.candidate.repository_id, f.repository);
+            assert_eq!(job.kind, YoctoDispatchKind::Build);
             assert!(!job.domain_full);
             if job.candidate.id == legacy {
                 assert_eq!(job.arch.as_str(), OTHER_ARCH);
-                assert!(!job.task_spec.is_some());
+                assert!(job.task_spec.is_none());
                 assert!(job.domain.is_none());
                 Some(WaitReason::NoWorker.into())
             } else if job.candidate.id == invalid_domain {
-                assert!(!job.task_spec.is_some());
+                assert!(job.task_spec.is_none());
                 assert!(job.domain.is_none());
                 Some(WaitReason::Isolation.into())
             } else {
                 assert_eq!(job.candidate.id, first);
-                assert!(job.task_spec.is_some());
+                assert_eq!(job.candidate.repository_id, f.repository);
+                assert!(matches!(&job.task_spec, Some(YoctoDispatchSpec::Build(_))));
                 Some(WaitReason::Capacity.into())
             }
         })

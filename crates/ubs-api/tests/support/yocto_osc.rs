@@ -1,7 +1,7 @@
 //! Seeds adopted Yocto results and shard responses for the real API router,
 //! without running the import worker.
 
-use std::{io::Write as _, num::NonZeroU16, sync::Arc, time::Duration};
+use std::{io::Write as _, num::NonZeroU16, sync::Arc};
 
 use anyhow::{Context, Result};
 use axum::http::Method;
@@ -20,8 +20,7 @@ use ubs_db::{
     yocto::{
         domains,
         plans::{self, PlanIndex},
-        projects,
-        tasks::{self, Completion, TaskKind},
+        projects, tasks,
     },
 };
 use ubs_model::{
@@ -148,7 +147,7 @@ async fn seed(api: &SourceApi, artifact_digest: &str) -> Result<Target> {
         })
     };
     let inputs = json!({
-        "schema_version": 1, "domain_id": domain.id, "release": "kirkstone",
+        "schema_version": 1, "domain_id": domain.id, "release": "scarthgap",
         "executor_image": format!("sha256:{digest}"),
         "bitbake": context_source(&tool), "core_project": "OscCore", "core_snapshot": context_source(&core),
         "layers": [], "machine": "qemux86", "distro": "poky", "targets": ["image"],
@@ -166,20 +165,6 @@ async fn seed(api: &SourceApi, artifact_digest: &str) -> Result<Target> {
     )
     .await?
     .context("start requested plan")?;
-    let lease = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(60))
-        .await?
-        .pop()
-        .context("claim planner task")?
-        .lease;
-    tasks::complete(
-        &mut tx,
-        lease,
-        Completion::Planned {
-            blob_sha256: &digest,
-            stats: &json!({}),
-        },
-    )
-    .await?;
     let units = ["image", UNIT]
         .into_iter()
         .map(|name| {
@@ -193,21 +178,24 @@ async fn seed(api: &SourceApi, artifact_digest: &str) -> Result<Target> {
                 signature: digest.clone(),
                 dependencies: vec![],
                 missing_sstate: vec![],
+                sstate: Default::default(),
+                pr_series: vec![],
                 downloads: vec![],
                 skip_reason: None,
                 reason: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let plan = plans::ingest(
+    let plan = crate::source::complete_yocto_plan(
         &mut tx,
         &epoch,
         &target,
         task,
-        Some(PlanIndex {
+        PlanIndex {
             blob_sha256: &digest,
             units: &units,
-        }),
+        },
+        &json!({}),
     )
     .await?;
     let packstatus = PackStatusSnapshot {

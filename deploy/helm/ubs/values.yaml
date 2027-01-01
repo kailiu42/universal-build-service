@@ -247,6 +247,8 @@ repostore:
     # The dispatcher ServiceAccount from this release is included when enabled.
     allowedServiceAccounts: []
   capabilityKeys: []
+  # Optional existing Secret with the dedicated cache fetch credential in token.
+  fetchTokenSecret: ""
 cachestore:
   enabled: false
   shard: main
@@ -443,41 +445,6 @@ podWorker:
       input_budget: "1GiB"
       output_budget: "1GiB"
       disk_overhead: "4GiB"
-planner:
-  enabled: false
-  image: {}
-  resources: {}
-  namespace: ""
-  runtimeClassName: ""
-  runtimeHandler: kata
-  pidLimit: 128
-  executors: []
-  cpu: 16
-  memory: 16Gi
-  slots: 1
-  deadlineSeconds: 1800
-  diffFileBytes: 1048576
-  diffTotalBytes: 67108864
-  workStorageClass: ""
-  workStorageSize: 64Gi
-  domainStorageClass: ""
-  domainStorageSize: 128Gi
-  transfer:
-    clusterIP: ""
-    tlsSecret: ""
-    caBundle: ""
-  # Reuse serviceRunner's layer-sync proxy and its public TLS trust bundle.
-  # With egress disabled, the planner continues to run offline plan tasks only.
-  egress:
-    enabled: false
-    lifetimeSeconds: 7200
-  fetch:
-    workStorageSize: 200Gi
-    fileLimit: 17179869184 # 16 GiB per file
-    totalLimit: 214748364800 # 200 GiB per task
-  # Controller only, when the release's egress isolation is enabled. Add
-  # rules for the Kubernetes API, database and DNS. Storage rules are built in.
-  controllerEgress: []
 serviceRunner:
   enabled: false
   # Digest-pinned ubs-service-runner image; also used for Job transfers.

@@ -294,9 +294,7 @@ data:
             # Helm errors may contain site values. Log only fixed diagnoses.
             local message="Could not render the selected Helm chart and site values (Helm exit ${statuses[0]})"
             if grep -Fq "Error: values don't meet the specifications of the schema" "$helm_error"; then
-              if grep -Fxq -- "- at '/planner/image': 'not' failed" "$helm_error"; then
-                fail "$message: /planner/image: 'not' failed (tag is forbidden)."
-              fi
+
               fail "$message: Helm values schema validation failed."
             fi
             if grep -Eq '^Error: (execution error at |template: )' "$helm_error"; then

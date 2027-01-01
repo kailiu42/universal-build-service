@@ -352,7 +352,7 @@ async fn yocto_ipk_feed_is_signed_atomic_and_monotonic() -> Result<()> {
 #[tokio::test]
 async fn yocto_feed_cannot_switch_or_carry_after_source_grant_is_revoked() -> Result<()> {
     let c = Composition::start_with_feed(
-        "kirkstone",
+        "scarthgap",
         &[(IMAGE, IMAGE)],
         Some(YoctoFeed {
             enabled: true,
@@ -412,7 +412,7 @@ async fn revoke_layer(f: &Fixture) -> Result<()> {
 #[tokio::test]
 async fn yocto_withdraws_the_served_feed_on_revocation_without_a_new_plan() -> Result<()> {
     let c = Composition::start_with_feed(
-        "kirkstone",
+        "scarthgap",
         &[(IMAGE, IMAGE)],
         Some(YoctoFeed {
             enabled: true,
@@ -623,7 +623,7 @@ async fn yocto_ipk_feed_flattens_hierarchical_deploy_paths() -> Result<()> {
 #[tokio::test]
 async fn yocto_ipk_feed_keeps_previous_snapshot_when_deploy_paths_collide() -> Result<()> {
     let c = Composition::start_with_feed(
-        "kirkstone",
+        "scarthgap",
         &[(IMAGE, IMAGE)],
         Some(YoctoFeed {
             enabled: true,

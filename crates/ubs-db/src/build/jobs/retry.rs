@@ -8,6 +8,19 @@ use super::{BuildError, JobAttempt, PgBuildJobs, policies};
 
 const MAX_RESOURCE_RETRIES: u8 = 3;
 
+#[derive(sqlx::FromRow)]
+struct RetryRow {
+    repository_id: i64,
+    arch: String,
+    kind: String,
+    package_name: String,
+    max_attempts: i32,
+    worker_id: String,
+    resource_grant: Json<GrantRecord>,
+    resource_retries: i32,
+    badhosts: Vec<String>,
+}
+
 /// Current attempt and policy inputs for deciding whether a failed build can retry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -43,22 +56,22 @@ impl PgBuildJobs {
         job: JobAttempt,
     ) -> Result<Option<RetryContext>, BuildError> {
         let (id, attempt) = job.db()?;
-        let row = sqlx::query!(
-            r#"SELECT repository_id, arch, kind, package_name, max_attempts, worker_id AS "worker_id!",
-                      resource_grant AS "grant!: Json<GrantRecord>", resource_retries,
+        let row = sqlx::query_as::<_, RetryRow>(
+            "SELECT repository_id, arch, kind, package_name, max_attempts, worker_id,
+                      resource_grant, resource_retries,
                       ARRAY(
                           SELECT excluded.worker_id FROM jsonb_object_keys(badhosts) AS excluded(worker_id)
                           LEFT JOIN workers w ON w.worker_id = excluded.worker_id
                           WHERE badhost_deadline(badhosts, badhost_generations, excluded.worker_id,
                               coalesce(w.badhost_generation, 0)) > statement_timestamp()
-                      ) AS "badhosts!"
+                      ) AS badhosts
                FROM build_jobs
-               WHERE id = $1 AND attempt = $2 AND kind IN ('package', 'yocto_build')
+               WHERE id = $1 AND attempt = $2 AND kind IN ('package', 'yocto_build', 'yocto_prepare')
                    AND state IN ('dispatched', 'building')
-                   AND resource_grant -> 'attempt' = to_jsonb(attempt)"#,
-            id,
-            attempt,
+                   AND resource_grant -> 'attempt' = to_jsonb(attempt)",
         )
+        .bind(id)
+        .bind(attempt)
         .fetch_optional(&mut *conn)
         .await?;
         let Some(row) = row else {
@@ -76,7 +89,7 @@ impl PgBuildJobs {
         .await?;
         let policy = policy.pop().ok_or(BuildError::InvalidInput)?;
         Ok(Some(RetryContext {
-            grant: row.grant.0,
+            grant: row.resource_grant.0,
             state: RetryState {
                 resource_retries: u8::try_from(row.resource_retries)
                     .map_err(|_| BuildError::InvalidInput)?,

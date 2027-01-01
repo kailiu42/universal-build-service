@@ -6,11 +6,10 @@ import importlib
 import os
 from pathlib import Path
 import re
-import shutil
-import signal
 import subprocess
 import sys
-from urllib.parse import urlsplit
+
+from source_transport import AUTH_DIR, load_grants
 
 
 OBS = Path("/ubs")
@@ -19,11 +18,11 @@ TOKEN = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9_.+-]*")
 PROJECT = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9_.+:-]*")
 TARGET = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9_./+:-]*")
 COMMIT = re.compile(r"[0-9a-f]{40}")
-RELEASES = {"kirkstone": ("2", "0"), "scarthgap": ("2", "8")}
-PORTS = {"sstate": 18080, "hashserv": 18686, "prserv": 18585}
 ASSIGNMENT = re.compile(r"^\s*([\w:+.${}-]+)(?:\[[^]]+\])?\s*(?:[:+?.]?=|=\+|=\.)", re.M)
-PROXY_CA = OBS / "proxy/ca.pem"
-SYSTEM_CA = Path("/etc/ssl/certs/ca-certificates.crt")
+SSTATE_MIRROR = OBS / "sstate-mirror"
+ONLINE_MODES = ("resolve", "fetch")
+FETCHCMD_WGET = "/usr/bin/python3 -I " + str(TOOL / "runner/source_transport.py")
+FETCHCMD_GIT = FETCHCMD_WGET + " --git"
 
 
 def token(value, pattern, label):
@@ -44,54 +43,6 @@ def layer_subdir(value):
     return value
 
 
-def relay_address(name, endpoint):
-    if not isinstance(endpoint, dict):
-        raise ValueError(f"invalid {name} relay")
-    if set(endpoint) == {"unix"}:
-        filename = token(endpoint["unix"], TOKEN, "cache socket filename")
-        return f"UNIX-CONNECT:{OBS / 'sockets' / filename}"
-    if set(endpoint) == {"vsock"}:
-        port = endpoint["vsock"]
-        if type(port) is int and 1 <= port < 2**32:
-            return f"VSOCK-CONNECT:2:{port}"
-    raise ValueError(f"invalid {name} relay")
-
-
-def proxy_settings(request, mode):
-    proxy = request.get("proxy")
-    use_ca = request.get("proxy_ca", False)
-    if type(use_ca) is not bool:
-        raise ValueError("proxy_ca must be a boolean")
-    if mode in ("build", "plan"):
-        if proxy is not None or use_ca:
-            raise ValueError(f"{mode} must not receive an egress proxy")
-        return {}
-    if not isinstance(proxy, str) or any(c.isspace() for c in proxy):
-        raise ValueError(f"{mode} requires an egress proxy")
-    parsed = urlsplit(proxy)
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname
-            or not parsed.port or parsed.username is not None or parsed.password is not None
-            or parsed.path not in ("", "/") or "?" in proxy or "#" in proxy):
-        raise ValueError("invalid egress proxy URL")
-    env = {f"{scheme}_proxy": proxy for scheme in ("http", "https")}
-    env.update({name.upper(): value for name, value in env.items()})
-    env.update({"no_proxy": "127.0.0.1,localhost", "NO_PROXY": "127.0.0.1,localhost"})
-    if use_ca and not PROXY_CA.is_file():
-        raise ValueError("proxy CA is missing")
-    return env
-
-
-def _proxy_ca_bundle(home):
-    # Some origins are opaque TLS tunnels and still need public trust roots.
-    bundle = home / "ca-bundle.pem"
-    with bundle.open("wb") as combined:
-        for cert in (SYSTEM_CA, PROXY_CA):
-            with cert.open("rb") as stream:
-                shutil.copyfileobj(stream, combined)
-            combined.write(b"\n")
-    return bundle
-
-
 def mount_type(path):
     with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
         for entry in mounts:
@@ -109,8 +60,24 @@ def check_workspace(path, *, podman):
         raise RuntimeError(f"mount a private {kind} workspace at /ubs/work")
 
 
+def readonly_mount(path):
+    return bool(mount_type(path) and os.statvfs(path).f_flag & os.ST_RDONLY)
+
+
+def check_source_auth(mode):
+    mounted = mount_type(AUTH_DIR)
+    if not mounted and not os.path.lexists(AUTH_DIR / "grants.json"):
+        return
+    if mode not in ONLINE_MODES:
+        raise RuntimeError("source grants are only allowed in resolve and fetch")
+    if (not mounted or AUTH_DIR.resolve() != AUTH_DIR
+            or not os.statvfs(AUTH_DIR).f_flag & os.ST_RDONLY):
+        raise RuntimeError("mount source grants read-only at /ubs/source-auth")
+    load_grants(AUTH_DIR)
+
+
 def bitbake_source(snapshot, commit):
-    if not mount_type(snapshot) or not os.statvfs(snapshot).f_flag & os.ST_RDONLY:
+    if not readonly_mount(snapshot):
         raise ValueError("mount the selected BitBake snapshot read-only at /ubs/bitbake")
     marker = snapshot / "commit"
     if marker.is_symlink() or not marker.is_file():
@@ -149,6 +116,8 @@ def validate_datastore(data, expected, top, revisions, *, recipe=False):
         raise ValueError("UBS-managed INHERIT classes removed")
     if recipe:
         pn = data.getVar("PN")
+        if data.getVar(f"PRSERV_HOST_{pn}") is not None:
+            raise ValueError("UBS-managed per-recipe PR server overridden")
         revision = revisions.get(pn)
         if revision is not None and data.getVar("SRCREV") != revision:
             raise ValueError(f"UBS-managed variable overridden: SRCREV:pn-{pn}")
@@ -156,16 +125,15 @@ def validate_datastore(data, expected, top, revisions, *, recipe=False):
 
 class Session:
     def __init__(self, release, mode, request):
-        self.release = token(release, TOKEN, "release")
-        if self.release not in RELEASES:
-            raise ValueError(f"unsupported release: {self.release}")
+        if release != "scarthgap":
+            raise ValueError(f"unsupported release: {release}")
         if not isinstance(request, dict) or type(request.get("schema_version")) is not int:
             raise ValueError("expected numeric schema_version")
         version = request["schema_version"]
         if version != 1 and not (version == 2 and mode == "build"):
             raise ValueError("unsupported request schema_version")
         allowed = {"schema_version", "core_project", "targets", "layers", "machine", "distro",
-                   "local_conf", "jobs", "cache", "revisions", "proxy", "proxy_ca", "bitbake_commit"}
+                   "local_conf", "jobs", "cache", "revisions", "bitbake_commit"}
         allowed.update({"plan": {"previous"}, "build": {"units"}, "fetch": {"downloads"}}
                        .get(mode, ()))
         self.check_disabled_units = ()
@@ -201,13 +169,11 @@ class Session:
         for pn, revision in revisions.items():
             token(pn, TOKEN, "BitBake PN")
             token(revision, COMMIT, "fixed revision")
-        self.proxy = proxy_settings(request, mode)
         cache = request.get("cache", {})
-        if not isinstance(cache, dict) or cache.keys() - (PORTS.keys() | {"parse"}):
+        if not isinstance(cache, dict) or cache.keys() - {"parse"}:
             raise ValueError("invalid cache configuration")
         if type(cache.get("parse", False)) is not bool or (cache.get("parse") and mode != "plan"):
             raise ValueError("parse cache is writable only in plan mode")
-        self.relays = {name: relay_address(name, cache[name]) for name in PORTS if name in cache}
         self.expected = self._managed(cache)
         user_conf = request.get("local_conf", "")
         if not isinstance(user_conf, str) or len(user_conf.encode()) > 65536:
@@ -216,7 +182,8 @@ class Session:
                                          "BB_HASHSERVE_USERNAME", "BBFILE_COLLECTIONS"}
         for match in ASSIGNMENT.finditer(user_conf):
             variable = match[1].split(":", 1)[0]
-            if variable in protected or variable == "SRCREV" and match[1].startswith("SRCREV:pn-"):
+            if (variable in protected or variable.startswith("PRSERV_HOST_")
+                    or variable == "SRCREV" and match[1].startswith("SRCREV:pn-")):
                 raise ValueError(f"local_conf assigns UBS-managed variable {match[1]}")
         self.user_conf = user_conf
 
@@ -254,11 +221,9 @@ class Session:
         jobs = self.request.get("jobs", 1)
         if type(jobs) is not int or jobs < 1:
             raise ValueError("jobs must be a positive integer")
-        def endpoint(name, default):
-            return f"127.0.0.1:{PORTS[name]}" if name in self.relays else default
         parse_cache = (OBS / "parse-cache" / self.bitbake_commit
                        if cache.get("parse") else self.top / "parse-cache")
-        return {
+        managed = {
             "BBLAYERS": " ".join(str(path) for _, _, path in self.layers),
             "MACHINE": token(self.request.get("machine"), TOKEN, "MACHINE"),
             "DISTRO": token(self.request.get("distro", "nodistro"), TOKEN, "DISTRO"),
@@ -268,26 +233,28 @@ class Session:
             "PERSISTENT_DIR": str(self.top / "cache"),
             "DL_DIR": str(self.dl),
             "SSTATE_DIR": str(self.top / "sstate-cache"),
-            "SSTATE_MIRRORS": ("file://.* http://" + endpoint("sstate", "") + "/PATH;downloadfilename=PATH")
-                             if "sstate" in self.relays else "",
-            # BB fetcher ordinarily also blocks the local HTTP cache in offline builds.
-            "SSTATE_MIRROR_ALLOW_NETWORK": "1" if "sstate" in self.relays else "0",
+            "SSTATE_MIRRORS": (f"file://.* file://{SSTATE_MIRROR}/PATH;downloadfilename=PATH"
+                              if self.mode in ("plan", "build") else ""),
+            "SSTATE_MIRROR_ALLOW_NETWORK": "0",
             "BB_NO_NETWORK": "1" if self.mode in ("plan", "build") else "0",
-            # A proxy can grant the selected source without granting Yocto's
-            # unrelated public connectivity probe.
+            "BB_CHECK_SSL_CERTS": "1",
             "CONNECTIVITY_CHECK_URIS": "",
             "BB_STRICT_CHECKSUM": "1",
             "BB_GENERATE_MIRROR_TARBALLS": "1",
             "BB_DANGLINGAPPENDS_WARNONLY": "0",
             "BB_SIGNATURE_HANDLER": "OEEquivHash",
-            "BB_HASHSERVE": endpoint("hashserv", "auto"),
-            "PRSERV_HOST": endpoint("prserv", ""),
+            "BB_HASHSERVE": "auto",
+            "PRSERV_HOST": "localhost:0" if self.mode in ("plan", "build") else "",
+            "PRSERV_LOCKDOWN": "",
             "SOURCE_MIRROR_URL": f"file://{self.mirror}",
             "UNINATIVE_URL": "https://downloads.yoctoproject.org/releases/uninative/${UNINATIVE_VERSION}/",
             "BB_NUMBER_THREADS": str(min(jobs, 32)),
             "BB_NUMBER_PARSE_THREADS": str(min(jobs, 32)),
             "PARALLEL_MAKE": f"-j {min(jobs, 16)}",
         }
+        if self.mode in ONLINE_MODES:
+            managed.update(FETCHCMD_wget=FETCHCMD_WGET, FETCHCMD_git=FETCHCMD_GIT)
+        return managed
 
     def write_configuration(self):
         # `local.conf` must establish MACHINE/DISTRO before their includes in
@@ -304,18 +271,46 @@ class Session:
             self.user_conf + "\n" + "".join(f'{key} = "{self.expected[key]}"\n' for key in early),
             encoding="utf-8",
         )
+        classes = confdir / "classes"
+        classes.mkdir()
+        (classes / "ubs-source-urls.bbclass").write_text(
+            'addhandler ubs_validate_source_urls\n'
+            'ubs_validate_source_urls[eventmask] = "bb.event.ConfigParsed '
+            'bb.event.RecipePostKeyExpansion bb.event.RecipeParsed bb.build.TaskStarted"\n'
+            'python ubs_validate_source_urls() {\n'
+            '    import sys\n'
+            '    if isinstance(e, bb.build.TaskStarted) and e.taskname != "do_fetch":\n'
+            '        return\n'
+            f'    runner = {str(Path(__file__).resolve().parent)!r}\n'
+            '    if runner not in sys.path:\n'
+            '        sys.path.insert(0, runner)\n'
+            '    from source_transport import TransportError, validate_metadata_urls\n'
+            '    try:\n'
+            '        validate_metadata_urls(d)\n'
+            '        if isinstance(e, (bb.event.RecipePostKeyExpansion, bb.event.RecipeParsed)):\n'
+            '            local = d.createCopy()\n'
+            '            local.setVar("OVERRIDES", "task-fetch:" + d.getVar("OVERRIDES", False))\n'
+            '            validate_metadata_urls(local)\n'
+            '    except TransportError as error:\n'
+            '        bb.fatal(str(error))\n'
+            '}\n',
+            encoding="utf-8",
+        )
         managed = ['require conf/distro/include/yocto-uninative.inc',
-                   'INHERIT += "own-mirrors uninative create-spdx"']
-        if self.mode in ("resolve", "fetch"):
+                   f'BBPATH:prepend = "{confdir}:"',
+                   'INHERIT += "own-mirrors uninative create-spdx ubs-source-urls"']
+        if self.mode in ONLINE_MODES:
             managed += ['PREMIRRORS:prepend = "http://.*/.* https://HOST/PATH "']
         managed += [f'{k} = "{v}"' for k, v in self.expected.items()]
         managed += ['BB_HASHSERVE_UPSTREAM = ""', 'BB_HASHSERVE_USERNAME = ""',
                     'BB_HASHSERVE_PASSWORD = ""']
+        if self.mode in ("plan", "build"):
+            # The sandbox has no external routes. Allow packagedata to reach
+            # the private PR server without making the endpoint part of signatures.
+            managed += ['do_packagedata[network] = "1"',
+                        'PRSERV_HOST[vardepvalue] = "localhost:0"']
         managed += [f'SRCREV:pn-{pn} = "{rev}"'
                     for pn, rev in sorted(self.request.get("revisions", {}).items())]
-        if self.release == "kirkstone":
-            managed += [f'{task}[vardepsexclude] += "BB_NUMBER_THREADS"'
-                        for task in ("do_create_spdx", "combine_spdx")]
         self.conf.write_text("\n".join(managed) + "\n", encoding="utf-8")
 
     def validate(self, data, recipe=False):
@@ -327,10 +322,14 @@ class Session:
         if os.geteuid() == 0:
             raise RuntimeError("the runner must not run as root")
         check_workspace(self.top, podman=os.environ.get("UBS_PODMAN_WORKSPACE") == "1")
-        if any(os.path.lexists(path) for path in (self.tmp, self.dl, self.conf.parent)):
+        if any(os.path.lexists(path) for path in
+               (self.tmp, self.dl, self.conf.parent, Path(self.expected["PERSISTENT_DIR"]))):
             raise RuntimeError("BitBake needs a fresh work directory")
-        if not self.mirror.is_dir():
-            raise RuntimeError("download mirror must be mounted")
+        if not readonly_mount(self.mirror):
+            raise RuntimeError("mount the download mirror read-only at /ubs/downloads")
+        check_source_auth(self.mode)
+        if mount_type(SSTATE_MIRROR) and not os.statvfs(SSTATE_MIRROR).f_flag & os.ST_RDONLY:
+            raise RuntimeError("sstate mirror must be mounted read-only")
         source = bitbake_source(OBS / "bitbake", self.bitbake_commit)
         self.bindir = source / "bin"
         if self.request.get("cache", {}).get("parse") and not (OBS / "parse-cache").is_dir():
@@ -338,53 +337,33 @@ class Session:
         home = self.top / "home"
         home.mkdir(exist_ok=True)
         self.dl.mkdir()
-        self.write_configuration()
         env = {"PATH": f"{self.bindir}:{TOOL / 'oe-core/scripts'}:/usr/bin:/bin",
                "HOME": str(home), "USER": "ubs", "LOGNAME": "ubs",
                "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "TZ": "UTC",
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}
-        fetch_env = dict(self.proxy)
-        if self.proxy:
-            # Rewrite Git's direct network transports before it selects the
-            # helper. `file` is still needed for local clones and mirror tarballs.
-            gitconfig = ('[url "https://"]\n'
-                         '\tinsteadOf = git://\n\tinsteadOf = ssh://git@\n'
-                         '\tinsteadOf = http://\n'
-                         '[protocol]\n\tallow = never\n'
-                         '[protocol "https"]\n\tallow = always\n'
-                         '[protocol "file"]\n\tallow = always\n')
-            if self.request.get("proxy_ca"):
-                bundle = _proxy_ca_bundle(home)
-                (home / ".wgetrc").write_text(f"ca_certificate = {bundle}\n", encoding="utf-8")
-                gitconfig += f"[http]\n\tsslCAInfo = {bundle}\n\tproxySSLCAInfo = {bundle}\n"
-                fetch_env.update({name: str(bundle) for name in
-                                  ("SSL_CERT_FILE", "GIT_SSL_CAINFO", "CURL_CA_BUNDLE")})
-            (home / ".gitconfig").write_text(gitconfig, encoding="utf-8")
-        env.update(fetch_env)
-        env["BB_ENV_PASSTHROUGH_ADDITIONS"] = " ".join(fetch_env)
         os.environ.clear()
         os.environ.update(env)
         os.chdir(self.top)
         sys.path.insert(0, str(source / "lib"))
         from bb import __version__
 
-        if tuple(__version__.split(".")[:2]) != RELEASES[self.release]:
-            raise ValueError(f"BitBake snapshot is not compatible with {self.release}")
-        self.adapter = importlib.import_module(f"adapters.{self.release}")
-        with contextlib.ExitStack() as cleanup:
-            relays = {}
-            for name, target in self.relays.items():
-                relay = subprocess.Popen(
-                    ["socat", f"TCP4-LISTEN:{PORTS[name]},bind=127.0.0.1,reuseaddr,fork", target],
-                    stdin=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                cleanup.callback(stop_relay, relay)
-                relays[name] = relay
+        if tuple(__version__.split(".")[:2]) != ("2", "8"):
+            raise ValueError("BitBake snapshot is not compatible with scarthgap")
+        self.adapter = importlib.import_module("adapters.scarthgap")
+        if self.mode not in ("plan", "build"):
+            self.write_configuration()
             yield self
-            for name, relay in relays.items():
-                if relay.poll() is not None:
-                    raise RuntimeError(f"{name} relay stopped during the job")
+            return
+
+        from job_cache import JobCache
+
+        cache = JobCache(self.top, Path(self.expected["PERSISTENT_DIR"]), self.mode)
+        with cache.activate() as pr_host:
+            self.expected["PRSERV_HOST"] = pr_host
+            self.write_configuration()
+            yield self
+        if self.mode == "build":
+            cache.write_delta()
 
     @contextlib.contextmanager
     def tinfoil(self, config_only=False, *, extra_conf=()):
@@ -408,14 +387,3 @@ class Session:
                 sys.stderr.buffer.write(line)
                 on_output(line)
             return subprocess.CompletedProcess(command, process.wait())
-
-
-def stop_relay(process):
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
-    try:
-        process.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        process.wait()

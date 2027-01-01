@@ -65,7 +65,7 @@ def _capture_runqueue(receipt, assigned, disabled):
     _runqueue_receipt = receipt
 
 
-def _record_licenses(event, d, release, root):
+def _record_licenses(event, d, root):
     """Run in the task process with the expanded IMAGE_NAME and task overrides."""
     from bb.data import inherits_class
 
@@ -73,9 +73,7 @@ def _record_licenses(event, d, release, root):
     if task not in _LICENSE_TASKS or not inherits_class("license_image", d):
         return
     if task == "do_rootfs":
-        command = ("ROOTFS_POSTUNINSTALL_COMMAND" if release == "scarthgap"
-                   else "ROOTFS_POSTPROCESS_COMMAND")
-        funcs = set((d.getVar(command) or "").replace(";", " ").split())
+        funcs = set((d.getVar("ROOTFS_POSTUNINSTALL_COMMAND") or "").replace(";", " ").split())
         names = []
         if "write_package_manifest" in funcs:
             names.append("package.manifest")
@@ -85,10 +83,7 @@ def _record_licenses(event, d, release, root):
         names = ["image_license.manifest"]
     if not names:
         return
-    base = Path(d.getVar("LICENSE_DIRECTORY"))
-    if release == "scarthgap":
-        base /= d.getVar("SSTATE_PKGARCH")
-    path = base / d.getVar("IMAGE_NAME")
+    path = Path(d.getVar("LICENSE_DIRECTORY")) / d.getVar("SSTATE_PKGARCH") / d.getVar("IMAGE_NAME")
     # The worker passes the runqueue recipe filename, including variant and MC.
     tid = f"{event._fn}:{task}"
     receipt = root / hashlib.sha256(tid.encode()).hexdigest()
@@ -121,7 +116,7 @@ def _instrument(s, root, queue, assigned):
         '    from pathlib import Path\n'
         f'    sys.path.insert(0, {runner!r})\n'
         '    from build import _record_licenses\n'
-        f'    _record_licenses(e, d, {s.release!r}, Path({str(licenses)!r}))\n'
+        f'    _record_licenses(e, d, Path({str(licenses)!r}))\n'
         '}\n'
         'python ubs_full_git_mirrors() {\n'
         '    if e.taskname != "do_fetch":\n'

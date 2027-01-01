@@ -21,7 +21,7 @@ use ubs_db::build::scheduling::{SchedulingTarget, TargetJob, list_target_jobs};
 use ubs_db::build::{BuildError, SchedulerEpoch, lock_repository_writer};
 use ubs_db::pool::Db;
 use ubs_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
-use ubs_db::yocto::tasks::parse_planner_hint;
+use ubs_db::yocto::tasks::parse_scheduler_hint;
 use ubs_model::types::{Arch, PackageCode};
 use ubs_model::yocto::YoctoRole;
 use ubs_storage_client::StorageClient;
@@ -508,7 +508,7 @@ fn is_composition(state: &ArchState, id: i64) -> bool {
 }
 
 fn wake_yocto_hint(state: &ArchState, queue: &mut Lookat, arch: &Arch, hint: &str) -> bool {
-    if let Some((hint_arch, id)) = parse_planner_hint(hint)
+    if let Some((hint_arch, id)) = parse_scheduler_hint(hint)
         && hint_arch == arch.as_str()
         && state.targets.contains_key(&id)
     {

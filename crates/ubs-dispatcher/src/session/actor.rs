@@ -11,12 +11,16 @@ use tonic::{Code, Status, Streaming};
 use ubs_db::build::BuildError;
 use ubs_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, DispatchInputs, JobAttempt,
-    JobLease, PgBuildJobs, RetryContext, YoctoAssignmentView, YoctoClaim,
+    JobLease, PgBuildJobs, RetryContext, YoctoAssignmentView, YoctoClaim, YoctoDispatchKind,
 };
 use ubs_db::build::workers::{PgWorkers, Worker, WorkerRepository, next_component_registration};
 use ubs_db::build::{Target, describe_target, policies};
 use ubs_db::lease::Claim;
 use ubs_db::wakeup::{Topic, WakeupBus};
+use ubs_db::yocto::{
+    domains::DomainError,
+    tasks::{self, TaskError},
+};
 use ubs_model::types::{ExecutionProvider, JobId, ResourceGrant, ResourceVector};
 use ubs_model::xml::BuildInfo;
 use ubs_proto::execution::Selection;
@@ -355,6 +359,7 @@ struct Actor<'session> {
 enum ResumeInput<P> {
     Package(P),
     Yocto(Target),
+    Prepare(Target),
 }
 
 struct PreparedPackageResume {
@@ -371,7 +376,13 @@ struct Assignment {
     phase: Phase,
     cancel: Option<CancelMode>,
     last_seen: Option<i64>,
-    progress: Option<Box<YoctoProgress>>,
+    kind: AssignmentKind,
+}
+
+enum AssignmentKind {
+    Package,
+    Yocto(Box<YoctoProgress>),
+    Prepare,
 }
 
 impl Assignment {
@@ -381,7 +392,7 @@ impl Assignment {
             return None;
         }
         self.cancel = Some(strongest);
-        if let Some(progress) = &mut self.progress {
+        if let AssignmentKind::Yocto(progress) = &mut self.kind {
             progress.publication = None;
         }
         Some(strongest)
@@ -870,6 +881,17 @@ impl Actor<'_> {
                     return Ok(Err(mode));
                 }
                 ResumeInput::Package(inputs)
+            } else if let Some(route) = tasks::locate_preparation(&mut conn, previous)
+                .await
+                .map_err(unavailable)?
+            {
+                if route.committed || Phase::from_active_state(route.state).is_none() {
+                    return Ok(Err(CancelMode::Discard));
+                }
+                if let Some(mode) = route.cancel_mode {
+                    return Ok(Err(mode));
+                }
+                ResumeInput::Prepare(route.task.target)
             } else {
                 let Some(job) = PgBuildJobs
                     .yocto_job(&mut conn, previous.job.id)
@@ -902,6 +924,7 @@ impl Actor<'_> {
                 }
             }
             ResumeInput::Yocto(target) => ResumeInput::Yocto(target),
+            ResumeInput::Prepare(target) => ResumeInput::Prepare(target),
         };
         let mut tx = self
             .gateway
@@ -913,7 +936,7 @@ impl Actor<'_> {
             .map_err(unavailable)?;
         let frozen_target = match &input {
             ResumeInput::Package((snapshot, _)) => &snapshot.target,
-            ResumeInput::Yocto(target) => target,
+            ResumeInput::Yocto(target) | ResumeInput::Prepare(target) => target,
         };
         let Some(target) = describe_target(&mut tx, frozen_target)
             .await
@@ -970,6 +993,11 @@ impl Actor<'_> {
                             job.job == previous.job && job.lease_id == Some(previous.lease_id)
                         })
                         .and_then(|job| job.cancel_mode),
+                    ResumeInput::Prepare(_) => tasks::locate_preparation(&mut tx, previous)
+                        .await
+                        .map_err(unavailable)?
+                        .filter(|route| !route.committed)
+                        .and_then(|route| route.cancel_mode),
                 };
                 return Ok(Err(mode.unwrap_or(CancelMode::Discard)));
             }
@@ -992,7 +1020,7 @@ impl Actor<'_> {
             return Ok(Err(CancelMode::Discard));
         };
         let context = &current_context;
-        let (state, grants, progress) = match input {
+        let (state, grants, kind) = match input {
             ResumeInput::Package((snapshot, package)) => {
                 let Some(current) = PgBuildJobs
                     .dispatch_inputs(&mut tx, previous.job.id)
@@ -1021,7 +1049,7 @@ impl Actor<'_> {
                 ) else {
                     return Ok(Err(CancelMode::Discard));
                 };
-                (current.state, grants, None)
+                (current.state, grants, AssignmentKind::Package)
             }
             ResumeInput::Yocto(target) => {
                 let Some(job) = PgBuildJobs
@@ -1065,8 +1093,47 @@ impl Actor<'_> {
                 (
                     job.state,
                     grants,
-                    Some(Box::new(YoctoProgress::new(task.units))),
+                    AssignmentKind::Yocto(Box::new(YoctoProgress::new(task.units))),
                 )
+            }
+            ResumeInput::Prepare(target) => {
+                let Some(route) = tasks::locate_preparation(&mut tx, handed.lease)
+                    .await
+                    .map_err(unavailable)?
+                    .filter(|route| !route.committed && route.task.target == target)
+                else {
+                    return Ok(Err(CancelMode::Discard));
+                };
+                if let Some(mode) = route.cancel_mode {
+                    return Ok(Err(mode));
+                }
+                // Resolve the pinned preparation inputs for the exact new
+                // generation while the handover still holds the job lock.
+                let (_, execution) = match yocto::preparation(&mut tx, handed.lease).await {
+                    Ok(Some(prepared)) => prepared,
+                    Err(error) if preparation_db_error(&error) => return Err(unavailable(error)),
+                    _ => return Ok(Err(CancelMode::Discard)),
+                };
+                if matching::admit_preparation(
+                    &execution,
+                    &context.arch,
+                    &context.policy,
+                    &self.profile,
+                    context.grant.actual.charged,
+                    context.badhosts.contains(&self.profile.worker_id),
+                )
+                .is_err()
+                {
+                    return Ok(Err(CancelMode::Discard));
+                }
+                let grants = capability::Grants::yocto(
+                    self.gateway,
+                    &self.profile.worker_id,
+                    handed.lease,
+                    handed.lease_expires_at,
+                    &execution,
+                )?;
+                (route.state, grants, AssignmentKind::Prepare)
             }
         };
         let Some(phase) = Phase::from_active_state(state) else {
@@ -1080,7 +1147,7 @@ impl Actor<'_> {
             phase,
             cancel: None,
             last_seen: None,
-            progress,
+            kind,
         }))
     }
 
@@ -1256,6 +1323,7 @@ impl Actor<'_> {
             capability_token,
             grant: Some(wire_grant(grant)),
             yocto_task: None,
+            yocto_prepare: None,
             selection: Some(selection.to_wire()),
         };
         self.offer(
@@ -1267,7 +1335,7 @@ impl Actor<'_> {
                 phase: Phase::Assigned,
                 cancel: None,
                 last_seen: None,
-                progress: None,
+                kind: AssignmentKind::Package,
             },
             grant.charged,
         )
@@ -1280,6 +1348,9 @@ impl Actor<'_> {
         selection: Selection,
         grant: ResourceGrant,
     ) -> Result<(), Status> {
+        if claim.item.kind == YoctoDispatchKind::Prepare {
+            return self.assign_preparation(claim, selection, grant).await;
+        }
         let lease = claim.item.lease;
         let deadline = claim.lease_expires_at;
         let view = {
@@ -1324,6 +1395,7 @@ impl Actor<'_> {
                 .await?;
             return Ok(());
         };
+        let progress = Box::new(YoctoProgress::new(task.units.iter().cloned()));
         let message = AssignJob {
             job_id: wire_id(lease.job.id),
             attempt: lease.job.attempt.get(),
@@ -1333,6 +1405,7 @@ impl Actor<'_> {
             capability_token,
             grant: Some(wire_grant(grant)),
             yocto_task: Some(task),
+            yocto_prepare: None,
             buildinfo: Vec::new(),
             selection: Some(selection.to_wire()),
         };
@@ -1347,10 +1420,6 @@ impl Actor<'_> {
                 .await?;
             return Ok(());
         }
-        let progress = message
-            .yocto_task
-            .as_ref()
-            .map(|task| Box::new(YoctoProgress::new(task.units.iter().cloned())));
         self.offer(
             message,
             Assignment {
@@ -1360,7 +1429,86 @@ impl Actor<'_> {
                 phase: Phase::Assigned,
                 cancel: None,
                 last_seen: None,
-                progress,
+                kind: AssignmentKind::Yocto(progress),
+            },
+            grant.charged,
+        )
+        .await
+    }
+
+    async fn assign_preparation(
+        &mut self,
+        claim: Claim<YoctoClaim>,
+        selection: Selection,
+        grant: ResourceGrant,
+    ) -> Result<(), Status> {
+        let lease = claim.item.lease;
+        let deadline = claim.lease_expires_at;
+        let prepared = {
+            let mut conn = self
+                .gateway
+                .0
+                .db
+                .pool()
+                .acquire()
+                .await
+                .map_err(unavailable)?;
+            yocto::preparation(&mut conn, lease).await
+        };
+        let (task, execution) = match prepared {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                self.release(lease, None).await?;
+                return Ok(());
+            }
+            Err(error) if preparation_db_error(&error) => return Err(unavailable(error)),
+            Err(error) => {
+                tracing::warn!(job = ?lease.job, %error, "invalid Yocto preparation assignment");
+                self.release(lease, Some(RejectReason::InvalidGrant))
+                    .await?;
+                return Ok(());
+            }
+        };
+        let grants = capability::Grants::yocto(
+            self.gateway,
+            &self.profile.worker_id,
+            lease,
+            deadline,
+            &execution,
+        )?;
+        let message = AssignJob {
+            job_id: wire_id(lease.job.id),
+            attempt: lease.job.attempt.get(),
+            lease_id: lease.lease_id.get(),
+            lease_expires_at: wire_time(deadline)?,
+            job_name: claim.item.job_name,
+            capability_token: grants.issue(self.gateway)?,
+            grant: Some(wire_grant(grant)),
+            yocto_prepare: Some(task),
+            selection: Some(selection.to_wire()),
+            ..AssignJob::default()
+        };
+        if let Err(error) = check_assign(&message) {
+            tracing::warn!(
+                job = ?lease.job,
+                encoded = error.encoded,
+                limit = error.limit,
+                "oversized Yocto preparation assignment"
+            );
+            self.release(lease, Some(RejectReason::InvalidGrant))
+                .await?;
+            return Ok(());
+        }
+        self.offer(
+            message,
+            Assignment {
+                lease,
+                deadline,
+                grants,
+                phase: Phase::Assigned,
+                cancel: None,
+                last_seen: None,
+                kind: AssignmentKind::Prepare,
             },
             grant.charged,
         )
@@ -1400,7 +1548,7 @@ impl Actor<'_> {
         // Only the separate publisher touches Redis. Progress never changes
         // lease deadlines, heartbeat freshness, the database or the outbox.
         let now = self.gateway.0.clock.now();
-        if let Some(progress) = &mut assignment.progress
+        if let AssignmentKind::Yocto(progress) = &mut assignment.kind
             && assignment.phase == Phase::Running
             && assignment.cancel.is_none()
             && now < assignment.deadline
@@ -1686,20 +1834,27 @@ impl Actor<'_> {
             .acquire()
             .await
             .map_err(BuildError::from)?;
-        let location = if assignment.progress.is_some() {
-            PgBuildJobs
+        let location = match &assignment.kind {
+            AssignmentKind::Prepare => tasks::locate_preparation(&mut conn, assignment.lease)
+                .await
+                .map_err(|error| match error {
+                    TaskError::Database(error) => MaintenanceError::from(BuildError::from(error)),
+                    error => MaintenanceError::from(unavailable(error)),
+                })?
+                .filter(|route| !route.committed)
+                .map(|route| (route.state, route.cancel_mode)),
+            AssignmentKind::Yocto(_) => PgBuildJobs
                 .yocto_job(&mut conn, id)
                 .await?
                 .filter(|location| {
                     location.job == job && location.lease_id == Some(assignment.lease.lease_id)
                 })
-                .map(|location| (location.state, location.cancel_mode))
-        } else {
-            PgBuildJobs
+                .map(|location| (location.state, location.cancel_mode)),
+            AssignmentKind::Package => PgBuildJobs
                 .locate(&mut conn, id)
                 .await?
                 .filter(|location| location.job == job)
-                .map(|location| (location.state, location.cancel_mode))
+                .map(|location| (location.state, location.cancel_mode)),
         };
         drop(conn);
         self.claims.db_succeeded();
@@ -1713,6 +1868,11 @@ impl Actor<'_> {
         Ok(assignment.cancel.is_none()
             && matches!(state, BuildJobState::Dispatched | BuildJobState::Building))
     }
+}
+
+fn preparation_db_error(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(TaskError::Database(_)))
+        || matches!(error.downcast_ref(), Some(DomainError::Database(_)))
 }
 
 fn available_credit(slots: u32, active: usize, reported: u32) -> u32 {

@@ -14,7 +14,7 @@ const CONFIG: &str = "/ui-api/v1/projects/Compose/yocto/config";
 const REVISIONS: &str = "/ui-api/v1/projects/Compose/yocto/config/revisions";
 const YAML: &str = "\
 version: 1
-release: kirkstone
+release: scarthgap
 bitbake: { project: Tool }
 distro: poky
 repositories: { standard: { machine: qemux86 } }

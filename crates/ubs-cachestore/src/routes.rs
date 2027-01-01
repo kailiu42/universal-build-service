@@ -1,100 +1,42 @@
-use std::{
-    future::Future,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
-    Extension, Router,
+    Router,
     body::{Body, Bytes},
-    extract::{FromRef, Path, State},
-    http::{
-        HeaderMap, HeaderValue, Method, Request, StatusCode, Version,
-        header::{CONNECTION, RETRY_AFTER, UPGRADE},
-    },
+    extract::{DefaultBodyLimit, FromRef, State},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{get, post, put},
 };
-use hyper_util::rt::TokioIo;
 use sqlx::PgPool;
-use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::{Instant, timeout, timeout_at},
-};
-use tokio_util::{io::ReaderStream, sync::CancellationToken, task::TaskTracker};
-use ubs_bbserv::{Access, Protocol, Server, SessionAccess};
-use ubs_db::yocto::domains::{self, YoctoDomain};
+use tokio::io::AsyncReadExt as _;
+use tokio_util::io::ReaderStream;
+use ubs_db::yocto::cache_commit::{self, CacheCommitError, CachePublishStage};
 use ubs_filestore::{ObjectWriter, StoreError};
-use ubs_proto::capability::StorageAccess;
 use ubs_storage_client::{
     cache::{CacheClass, CacheKey},
     routes::{
-        BBSERV_DEADLINE, BBSERV_PATH, BBSERV_UPGRADE, CACHE_FETCH_PATH, CACHE_INTERNAL_PATH,
-        CACHE_OBJECT_PATH, CACHE_PLAN_PATH, PLANNER_BBSERV_PATH, PLANNER_PRSERV_PATH,
+        CACHE_COMMIT_PATH, CACHE_FETCH_PATH, CACHE_INTERNAL_PATH, CACHE_OBJECT_PATH,
+        CACHE_QUERY_PATH,
     },
     server::{
         auth::{
-            ArtifactReadCaller, AuthError, CallerAuthenticator, FetchServiceCaller,
-            PlannerServiceCaller, WorkerCaller,
+            ArtifactReadCaller, AuthError, CallerAuthenticator, FetchServiceCaller, ServiceCaller,
+            WorkerCaller,
         },
         cache::{CacheCreate, CacheStaging, authorize_read, read_response},
         response::ApiError,
     },
 };
 
-use crate::{CacheObject, CacheStore};
-
-/// Default maximum lifetime of a planner hash-equivalence session.
-const DEFAULT_PLANNER_BBSERV_MAX_SESSION: Duration = Duration::from_secs(3600);
-
-/// Shared admission limit and task tracker for both BitBake services.
-#[derive(Clone, Debug)]
-pub struct BbservSessions {
-    permits: Arc<Semaphore>,
-    tasks: TaskTracker,
-    planner_max_session: Duration,
-}
-
-impl BbservSessions {
-    /// Limits concurrent BitBake upgrade requests and their resulting sessions.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `limit` exceeds [`Semaphore::MAX_PERMITS`].
-    #[must_use]
-    pub fn new(limit: usize) -> Self {
-        Self {
-            permits: Arc::new(Semaphore::new(limit)),
-            tasks: TaskTracker::new(),
-            planner_max_session: DEFAULT_PLANNER_BBSERV_MAX_SESSION,
-        }
-    }
-
-    /// Bounds the lifetime of planner upgrades without changing worker lease handling.
-    #[must_use]
-    pub fn with_planner_max_session(mut self, max_session: Duration) -> Self {
-        self.planner_max_session = max_session;
-        self
-    }
-
-    /// Waits for all tracked sessions to finish after the listener stops dispatching requests.
-    ///
-    /// This does not cancel sessions; cancel the service shutdown token to close them early.
-    pub async fn drain(&self) {
-        self.tasks.close();
-        self.tasks.wait().await;
-    }
-}
+use crate::{CacheObject, CacheStore, staged};
 
 #[derive(Clone)]
-struct CacheState {
+pub(super) struct CacheState {
     store: CacheStore,
-    pool: PgPool,
+    pub(super) pool: PgPool,
     auth: CallerAuthenticator,
     max_object_bytes: u64,
-    bbserv: Arc<Server>,
-    sessions: BbservSessions,
 }
 
 impl FromRef<CacheState> for CallerAuthenticator {
@@ -103,43 +45,34 @@ impl FromRef<CacheState> for CallerAuthenticator {
     }
 }
 
-/// Mounts cache object routes and both BitBake protocols on the same listener.
+/// Mounts immutable object routes and structured, lease-fenced cache operations.
 pub fn router(
     store: CacheStore,
     pool: PgPool,
     auth: CallerAuthenticator,
     max_object_bytes: u64,
-    sessions: BbservSessions,
 ) -> Router {
     Router::new()
         .route(CACHE_OBJECT_PATH, get(worker_read).put(worker_put))
         .route(CACHE_FETCH_PATH, put(fetch_put))
-        .route(CACHE_INTERNAL_PATH, get(internal_read).head(internal_head))
-        .route(CACHE_PLAN_PATH, get(planner_read).put(planner_put))
-        .route(BBSERV_PATH, get(bbserv))
         .route(
-            PLANNER_BBSERV_PATH,
-            get(|state, shutdown, caller, path, request| {
-                planner_bbserv(state, shutdown, caller, path, request, Protocol::Hash)
-            }),
+            CACHE_INTERNAL_PATH,
+            get(internal_read).head(internal_head).put(internal_put),
         )
+        .route(CACHE_QUERY_PATH, post(staged::query))
         .route(
-            PLANNER_PRSERV_PATH,
-            get(|state, shutdown, caller, path, request| {
-                planner_bbserv(state, shutdown, caller, path, request, Protocol::Pr)
-            }),
+            CACHE_COMMIT_PATH,
+            post(staged::commit).layer(DefaultBodyLimit::max(staged::MAX_DELTA_BYTES)),
         )
         .with_state(CacheState {
             store,
-            bbserv: Arc::new(Server::new(pool.clone(), Default::default())),
             pool,
             auth,
             max_object_bytes,
-            sessions,
         })
 }
 
-fn lease(caller: &WorkerCaller) -> Result<SystemTime, AuthError> {
+fn expiry(caller: &WorkerCaller) -> Result<SystemTime, AuthError> {
     UNIX_EPOCH
         .checked_add(Duration::from_secs(caller.0.not_after()))
         .ok_or(AuthError::InvalidToken)
@@ -152,7 +85,13 @@ async fn worker_read(
     method: Method,
 ) -> Result<Response, Response> {
     authorize_read(&caller, &key).map_err(IntoResponse::into_response)?;
-    let lease = lease(&caller).map_err(IntoResponse::into_response)?;
+    match key.class() {
+        CacheClass::Plan | CacheClass::Attribution => {
+            staged::authorize_artifact_read(&state.pool, &caller, &key).await?;
+        }
+        CacheClass::Download | CacheClass::Sstate => {}
+    }
+    let lease = expiry(&caller).map_err(IntoResponse::into_response)?;
     read(&state.store, &key, &method, Some(lease))
         .await
         .map_err(IntoResponse::into_response)
@@ -208,32 +147,6 @@ fn object_response(object: CacheObject, method: &Method) -> Response {
     read_response(&object.metadata, body)
 }
 
-/// Looks up inherited sstate or download metadata without refreshing a lease.
-async fn planner_read(
-    State(state): State<CacheState>,
-    _: PlannerServiceCaller,
-    key: CacheKey,
-    method: Method,
-) -> Result<Response, Response> {
-    if !matches!(
-        (key.class(), &method),
-        (CacheClass::Sstate, &Method::GET | &Method::HEAD) | (CacheClass::Download, &Method::HEAD)
-    ) {
-        return Err(AuthError::Forbidden.into_response());
-    }
-    let parents = cache_ancestors(&state.pool, key.domain()).await?;
-    for domain in std::iter::once(key.domain()).chain(parents.into_iter().map(|parent| parent.id)) {
-        let candidate = CacheKey::new(domain, key.class(), key.path().as_str())
-            .map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
-        match state.store.get(&candidate, None).await {
-            Ok(object) => return Ok(object_response(object, &method)),
-            Err(StoreError::NotFound) => {}
-            Err(error) => return Err(store_error(error).into_response()),
-        }
-    }
-    Err(store_error(StoreError::NotFound).into_response())
-}
-
 async fn worker_put(
     State(state): State<CacheState>,
     caller: WorkerCaller,
@@ -241,12 +154,9 @@ async fn worker_put(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Response> {
-    let lease = lease(&caller).map_err(IntoResponse::into_response)?;
     let create = CacheCreate::worker(&caller, key, &headers, state.max_object_bytes)
         .map_err(IntoResponse::into_response)?;
-    publish(&state.store, create, body, Some(lease))
-        .await
-        .map_err(IntoResponse::into_response)
+    publish(state, &caller, CachePublishStage::Build, create, body).await
 }
 
 async fn fetch_put(
@@ -255,20 +165,30 @@ async fn fetch_put(
     key: CacheKey,
     headers: HeaderMap,
     body: Body,
-) -> Result<Response, ApiError> {
-    let create = CacheCreate::download(&caller, key, &headers, state.max_object_bytes)?;
-    publish(&state.store, create, body, None).await
+) -> Result<Response, Response> {
+    let create = CacheCreate::download(&caller, key, &headers, state.max_object_bytes)
+        .map_err(IntoResponse::into_response)?;
+    let caller = state
+        .auth
+        .cache_publish_caller(&headers)
+        .map_err(IntoResponse::into_response)?;
+    publish(state, &caller, CachePublishStage::Fetch, create, body).await
 }
 
-async fn planner_put(
+async fn internal_put(
     State(state): State<CacheState>,
-    caller: PlannerServiceCaller,
+    caller: ServiceCaller,
     key: CacheKey,
     headers: HeaderMap,
     body: Body,
-) -> Result<Response, ApiError> {
-    let create = CacheCreate::planner(&caller, key, &headers, state.max_object_bytes)?;
-    publish(&state.store, create, body, None).await
+) -> Result<Response, Response> {
+    let create = CacheCreate::artifact(&caller, key, &headers, state.max_object_bytes)
+        .map_err(IntoResponse::into_response)?;
+    let caller = state
+        .auth
+        .cache_publish_caller(&headers)
+        .map_err(IntoResponse::into_response)?;
+    publish(state, &caller, CachePublishStage::Plan, create, body).await
 }
 
 struct Staging(ObjectWriter);
@@ -280,18 +200,75 @@ impl CacheStaging for Staging {
 }
 
 async fn publish(
-    store: &CacheStore,
+    state: CacheState,
+    caller: &WorkerCaller,
+    phase: CachePublishStage,
     create: CacheCreate,
     body: Body,
-    lease: Option<SystemTime>,
-) -> Result<Response, ApiError> {
-    let mut staging = Staging(store.stage().await.map_err(store_error)?);
-    let verified = create.verify_into(body, &mut staging).await?;
+) -> Result<Response, Response> {
+    let CacheState { store, pool, .. } = state;
+    let domain = create.key().domain();
+    let lease = staged::authorize(caller, domain, true)?;
+    let expires = expiry(caller).map_err(IntoResponse::into_response)?;
+    let mut staging = Staging(
+        store
+            .stage()
+            .await
+            .map_err(|error| store_error(error).into_response())?,
+    );
+    let verified = create
+        .verify_into(body, &mut staging)
+        .await
+        .map_err(IntoResponse::into_response)?;
     store
-        .publish(staging.0, verified.key(), lease)
+        .publish_with(staging.0, verified.into_key(), Some(expires), async move {
+            if SystemTime::now() >= expires {
+                return Err(PublishError::Expired);
+            }
+            let mut tx = pool
+                .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")
+                .await?;
+            let lease_deadline: SystemTime =
+                cache_commit::authorize_cache_publish(&mut tx, lease, domain, phase)
+                    .await?
+                    .into();
+            Ok(move || {
+                let now = SystemTime::now();
+                if now >= expires {
+                    return Err(PublishError::Expired);
+                }
+                if now >= lease_deadline {
+                    return Err(CacheCommitError::Fenced.into());
+                }
+                Ok(tx)
+            })
+        })
         .await
         .map(IntoResponse::into_response)
-        .map_err(store_error)
+        .map_err(IntoResponse::into_response)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum PublishError {
+    #[error(transparent)]
+    Storage(#[from] StoreError),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Fence(#[from] CacheCommitError),
+    #[error("job capability expired while staging the cache object")]
+    Expired,
+}
+
+impl IntoResponse for PublishError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Storage(error) => store_error(error).into_response(),
+            Self::Database(error) => staged::unavailable(error),
+            Self::Fence(error) => staged::commit_error(error),
+            Self::Expired => AuthError::InvalidToken.into_response(),
+        }
+    }
 }
 
 fn store_error(error: StoreError) -> ApiError {
@@ -322,211 +299,4 @@ fn store_error(error: StoreError) -> ApiError {
         }
     };
     ApiError::new(status, code, message)
-}
-
-async fn bbserv(
-    State(state): State<CacheState>,
-    shutdown: Option<Extension<CancellationToken>>,
-    caller: WorkerCaller,
-    Path((domain, service)): Path<(String, String)>,
-    request: Request<Body>,
-) -> Result<Response, Response> {
-    let domain = parse_domain(&domain).ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
-    let protocol = match service.as_str() {
-        "hashequiv" => Protocol::Hash,
-        "prserv" => Protocol::Pr,
-        _ => return Err(StatusCode::NOT_FOUND.into_response()),
-    };
-    if !is_upgrade(&request) {
-        return Err(StatusCode::UPGRADE_REQUIRED.into_response());
-    }
-    let read_granted = |domain| {
-        caller
-            .0
-            .authorize(&StorageAccess::ReadCache { domain })
-            .is_ok()
-    };
-    if !read_granted(domain) {
-        return Err(AuthError::Forbidden.into_response());
-    }
-    let permit = session_permit(&state.sessions).ok_or_else(sessions_exhausted)?;
-    let parents = cache_ancestors(&state.pool, domain).await?;
-    if !parents.iter().all(|parent| read_granted(parent.id)) {
-        return Err(AuthError::Forbidden.into_response());
-    }
-    let expires = lease(&caller).map_err(IntoResponse::into_response)?;
-    let remaining = expires
-        .duration_since(SystemTime::now())
-        .ok()
-        .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| AuthError::InvalidToken.into_response())?;
-    let access = if caller
-        .0
-        .authorize(&StorageAccess::WriteCache { domain })
-        .is_ok()
-    {
-        Access::ReadWrite
-    } else {
-        Access::ReadOnly
-    };
-    let session = SessionAccess::restricted(
-        domain,
-        access,
-        parents.into_iter().map(|parent| parent.id).collect(),
-        protocol,
-    );
-    Ok(serve_upgrade(
-        state,
-        shutdown,
-        request,
-        permit,
-        Instant::now() + remaining,
-        domain,
-        session,
-    ))
-}
-
-async fn planner_bbserv(
-    State(state): State<CacheState>,
-    shutdown: Option<Extension<CancellationToken>>,
-    _: PlannerServiceCaller,
-    Path(domain): Path<String>,
-    request: Request<Body>,
-    protocol: Protocol,
-) -> Result<Response, Response> {
-    let domain = parse_domain(&domain).ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
-    if !is_upgrade(&request) {
-        return Err(StatusCode::UPGRADE_REQUIRED.into_response());
-    }
-    let headers = request.headers().get_all(BBSERV_DEADLINE);
-    let mut deadlines = headers.iter();
-    let end = deadlines
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|value| value.parse().ok())
-        .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
-        .filter(|_| deadlines.next().is_none())
-        .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
-    let remaining = end
-        .duration_since(SystemTime::now())
-        .unwrap_or_default()
-        .min(state.sessions.planner_max_session);
-    let deadline = Instant::now()
-        .checked_add(remaining)
-        .filter(|_| !remaining.is_zero())
-        .ok_or_else(|| StatusCode::REQUEST_TIMEOUT.into_response())?;
-    let permit = session_permit(&state.sessions).ok_or_else(sessions_exhausted)?;
-    let parents = timeout_at(deadline, cache_ancestors(&state.pool, domain))
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT.into_response())??;
-    let session = SessionAccess::restricted(
-        domain,
-        Access::ReadOnly,
-        parents.into_iter().map(|parent| parent.id).collect(),
-        protocol,
-    );
-    Ok(serve_upgrade(
-        state, shutdown, request, permit, deadline, domain, session,
-    ))
-}
-
-fn parse_domain(domain: &str) -> Option<i64> {
-    domain
-        .parse::<i64>()
-        .ok()
-        .filter(|id| *id > 0 && domain == id.to_string())
-}
-
-fn is_upgrade(request: &Request<Body>) -> bool {
-    let upgrades = request.headers().get_all(UPGRADE);
-    let mut upgrades = upgrades.iter();
-    request.method() == Method::GET
-        && request.version() == Version::HTTP_11
-        && upgrades.next() == Some(&HeaderValue::from_static(BBSERV_UPGRADE))
-        && upgrades.next().is_none()
-        && request
-            .headers()
-            .get_all(CONNECTION)
-            .iter()
-            .filter_map(|header| header.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .any(|value| value.trim().eq_ignore_ascii_case("upgrade"))
-}
-
-fn session_permit(sessions: &BbservSessions) -> Option<OwnedSemaphorePermit> {
-    Arc::clone(&sessions.permits).try_acquire_owned().ok()
-}
-
-fn sessions_exhausted() -> Response {
-    (
-        [(RETRY_AFTER, "1")],
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "bbserv_sessions_exhausted",
-            "BitBake session limit reached",
-        ),
-    )
-        .into_response()
-}
-
-async fn cache_ancestors(pool: &PgPool, domain: i64) -> Result<Vec<YoctoDomain>, Response> {
-    let mut conn = pool.acquire().await.map_err(bbserv_unavailable)?;
-    domains::ancestors(&mut conn, domain)
-        .await
-        .map_err(|error| match error {
-            domains::DomainError::NotFound => AuthError::Forbidden.into_response(),
-            _ => bbserv_unavailable(error),
-        })
-}
-
-fn serve_upgrade(
-    state: CacheState,
-    shutdown: Option<Extension<CancellationToken>>,
-    mut request: Request<Body>,
-    permit: OwnedSemaphorePermit,
-    deadline: Instant,
-    domain: i64,
-    session: SessionAccess,
-) -> Response {
-    let upgrade = hyper::upgrade::on(&mut request);
-    state.sessions.tasks.spawn(async move {
-        let _permit = permit;
-        let shutdown = shutdown.as_ref().map(|Extension(token)| token);
-        match until_closed(deadline, shutdown, upgrade).await {
-            Some(Ok(io)) => {
-                let mut io = TokioIo::new(io);
-                let serve = state.bbserv.serve(&mut io, session);
-                if let Some(Err(error)) = until_closed(deadline, shutdown, serve).await {
-                    tracing::debug!(domain, %error, "BitBake session closed");
-                }
-                // Send TLS close_notify even when a lease expires or the role stops.
-                let _ = timeout(Duration::from_secs(1), io.shutdown()).await;
-            }
-            Some(Err(error)) => tracing::debug!(domain, %error, "BitBake upgrade failed"),
-            None => {}
-        }
-    });
-    (
-        StatusCode::SWITCHING_PROTOCOLS,
-        [(CONNECTION, "upgrade"), (UPGRADE, BBSERV_UPGRADE)],
-    )
-        .into_response()
-}
-
-async fn until_closed<F: Future>(
-    deadline: Instant,
-    shutdown: Option<&CancellationToken>,
-    operation: F,
-) -> Option<F::Output> {
-    let operation = timeout_at(deadline, operation);
-    match shutdown {
-        Some(token) => token.run_until_cancelled(operation).await?.ok(),
-        None => operation.await.ok(),
-    }
-}
-
-fn bbserv_unavailable(error: impl std::fmt::Display) -> Response {
-    tracing::warn!(%error, "could not authorize BitBake session");
-    AuthError::Unavailable.into_response()
 }

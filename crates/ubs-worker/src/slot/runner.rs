@@ -16,7 +16,7 @@ use ubs_model::xml::{self, BuildInfo};
 use ubs_proto::builder::v1::{BuildLane, ServerIdentity};
 use ubs_proto::worker::v1::{
     CancelMode, JobFinished, JobOutcome, ProjectCertificateGetRequest, ProjectPublicKeyGetRequest,
-    ResolveInputsRequest, ResourceTelemetry, ResultFile, YoctoTask,
+    ResolveInputsRequest, ResourceTelemetry, ResultFile,
 };
 
 use super::{
@@ -321,17 +321,15 @@ impl Job {
 
     pub(super) async fn run_yocto(
         &self,
-        task: &YoctoTask,
+        task: crate::yocto::Workload<'_>,
         stop: watch::Sender<CancelMode>,
         events: mpsc::UnboundedSender<super::Event>,
         progress: Option<Progress>,
     ) -> Disposition {
-        if !self
-            .runtime
-            .yocto
-            .as_ref()
-            .is_some_and(|host| host.validate(task).is_ok())
-        {
+        if !self.runtime.yocto.as_ref().is_some_and(|host| match task {
+            crate::yocto::Workload::Build(task) => host.validate(task).is_ok(),
+            crate::yocto::Workload::Prepare(task) => host.validate_preparation(task).is_ok(),
+        }) {
             return Disposition::InvalidGrant;
         }
         if let Err(error) = self.initialize().await {
@@ -367,9 +365,12 @@ impl Job {
         }
         let report = self
             .publish(
-                ResultKind::Yocto {
-                    outcome,
-                    output: output.as_ref(),
+                match task {
+                    crate::yocto::Workload::Build(_) => ResultKind::Yocto {
+                        outcome,
+                        output: output.as_ref(),
+                    },
+                    crate::yocto::Workload::Prepare(_) => ResultKind::YoctoPrepare(outcome),
                 },
                 &files,
                 &[],

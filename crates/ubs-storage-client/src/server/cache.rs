@@ -1,11 +1,12 @@
 //! Cachestore route semantics without persistence.
 //!
-//! Mount worker `GET` and `PUT` at [`crate::routes::CACHE_OBJECT_PATH`]. Mount planner
-//! plan artifact writes, inherited sstate `GET`/`HEAD`, and download `HEAD` only at
-//! [`crate::routes::CACHE_PLAN_PATH`]. Only the fetch service may write downloads,
+//! Mount worker `GET` and `PUT` at [`crate::routes::CACHE_OBJECT_PATH`]. Mount
+//! internal artifact reads and writes at [`crate::routes::CACHE_INTERNAL_PATH`].
+//! Only the fetch service may write downloads,
 //! using `PUT` at [`crate::routes::CACHE_FETCH_PATH`]. Authenticate using the
-//! corresponding caller extractor. Verify a create into private staging,
-//! then publish with one atomic insert-if-absent operation; never implement
+//! corresponding caller extractor and require a signed job capability for
+//! trusted service writes. Verify a create into private staging, then authorize
+//! the live job lease and publish with one atomic insert-if-absent operation; never implement
 //! the precondition using a separate existence check followed by an overwrite.
 
 use std::future::Future;
@@ -25,7 +26,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use ubs_proto::{capability::StorageAccess, dataplane::REPR_DIGEST};
 
 use super::{
-    auth::{AuthError, FetchServiceCaller, PlannerServiceCaller, WorkerCaller},
+    auth::{AuthError, FetchServiceCaller, ServiceCaller, WorkerCaller},
     response::ApiError,
 };
 use crate::{
@@ -106,6 +107,12 @@ pub struct CacheCreate {
 }
 
 impl CacheCreate {
+    /// Returns the authorized request's destination key before body verification.
+    #[must_use]
+    pub const fn key(&self) -> &CacheKey {
+        &self.key
+    }
+
     /// Authorizes a conditional worker sstate write to the exact domain. All
     /// other classes are forbidden even with a valid domain write grant.
     ///
@@ -132,14 +139,14 @@ impl CacheCreate {
         Self::parse(key, headers, max_size)
     }
 
-    /// Authorizes a conditional plan or attribution write by the dedicated planner.
+    /// Authorizes a conditional plan or attribution write by an internal service.
     ///
     /// # Errors
     ///
     /// Rejects other classes, an invalid precondition or metadata, and a plan key
     /// that does not name the body digest. The body itself must still be verified.
-    pub fn planner(
-        _caller: &PlannerServiceCaller,
+    pub fn artifact(
+        _caller: &ServiceCaller,
         key: CacheKey,
         headers: &HeaderMap,
         max_size: u64,
@@ -301,6 +308,12 @@ impl VerifiedCacheCreate {
     #[must_use]
     pub const fn key(&self) -> &CacheKey {
         &self.key
+    }
+
+    /// Takes the destination key for the owned publication task.
+    #[must_use]
+    pub fn into_key(self) -> CacheKey {
+        self.key
     }
 
     /// The verified metadata to store alongside the immutable object.

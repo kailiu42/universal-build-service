@@ -19,7 +19,7 @@ use ubs_db::{
 };
 use ubs_model::{
     scm::CommitSha,
-    yocto::{YoctoConfig, YoctoFeed, YoctoFeedFormat, YoctoRelease, YoctoRole, YoctoSchemaVersion},
+    yocto::{YoctoConfig, YoctoFeed, YoctoFeedFormat, YoctoRole, YoctoSchemaVersion},
 };
 use ubs_yocto::context::{BitbakeInput, ContextInputs, LayerInput, layer_mount};
 
@@ -48,10 +48,7 @@ pub(super) async fn load(
     }
 
     let ancestors = domains::ancestors(conn, domain_id).await?;
-    let image = match config.release {
-        YoctoRelease::Kirkstone => &images.kirkstone,
-        YoctoRelease::Scarthgap => &images.scarthgap,
-    };
+    let image = &images.scarthgap;
     let Some(core_project) = PgProjects.get_by_name(conn, &image.core_project).await? else {
         return Ok(Err("executor's bundled oe-core project is unavailable"));
     };

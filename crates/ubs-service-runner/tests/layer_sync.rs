@@ -9,11 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use layer_fetch::wire::{FetchFailure, FetchLimits, FetchRequest, FetchResult};
-use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use ubs_egress::testing::allows_path;
-use ubs_model::scm::{CommitSha, CredentialScope, ScmUrl};
+use ubs_model::scm::CommitSha;
 use ubs_storage_client::v1::layers::{
     LAYER_MANIFEST_VERSION, LayerEntry, LayerEntryKind, LayerManifest,
 };
@@ -62,7 +60,7 @@ async fn public_tunnel_preserves_snapshot_and_reports_unchanged() {
 }
 
 #[tokio::test]
-async fn private_https_reads_pinned_commit_but_denies_push_other_repo_and_redirect() {
+async fn private_https_reads_pinned_commit_without_granting_other_repo_or_redirect() {
     let repo = Repository::new("sha256");
     let https = GitHttps::start(repo.root.path(), Route::Authenticated).await;
 
@@ -79,23 +77,6 @@ async fn private_https_reads_pinned_commit_but_denies_push_other_repo_and_redire
         "the private origin should receive only the configured origin credential: {requests:?}"
     );
 
-    let push = https
-        .push(&repo.source, REPO, "HEAD:refs/heads/fixture-pushed")
-        .await;
-    let logs = [&push.stdout[..], &push.stderr[..]];
-    assert_no_upstream_secret(logs);
-    assert!(!push.status.success(), "private Git push must be denied");
-    assert!(
-        String::from_utf8_lossy(&push.stderr).contains("403"),
-        "push must be denied by the proxy's HTTP policy: {}",
-        String::from_utf8_lossy(&push.stderr)
-    );
-    assert_eq!(
-        https.requests().len(),
-        requests.len(),
-        "push must not reach the HTTPS origin"
-    );
-
     let other = fetch(&https, OTHER_REPO, None, None).await;
     assert_eq!(
         other.result(),
@@ -104,9 +85,11 @@ async fn private_https_reads_pinned_commit_but_denies_push_other_repo_and_redire
     other.assert_result_only();
     assert_eq!(
         https.requests().len(),
-        requests.len(),
-        "the other repository must not be contacted"
+        requests.len() + 1,
+        "the other repository must receive no credential"
     );
+
+    assert!(!https.requests().last().unwrap().has_auth);
 
     let redirect = fetch(&https, REDIRECT_REPO, None, None).await;
     assert_eq!(
@@ -115,7 +98,7 @@ async fn private_https_reads_pinned_commit_but_denies_push_other_repo_and_redire
     );
     redirect.assert_result_only();
     let after_redirect = https.requests();
-    let [request] = &after_redirect[requests.len()..] else {
+    let [request] = &after_redirect[requests.len() + 1..] else {
         panic!("expected exactly one request to the redirecting repository: {after_redirect:?}");
     };
     assert!(request.advertises(REDIRECT_REPO));
@@ -203,8 +186,6 @@ impl Repository {
                     .args(["clone", "--bare", "--no-local", "--", "."])
                     .arg(&bare),
             );
-            // A push would be supported by the upstream repository if the proxy allowed it.
-            git_ok(git(&bare).args(["config", "http.receivepack", "true"]));
         }
 
         Self {
@@ -326,6 +307,7 @@ async fn fetch(
         proxy_ca: https.proxy_ca().to_owned(),
         session_token: https.session_token().to_owned(),
         origin_ca: Some(https.client_origin_ca().to_owned()),
+        authorization: https.authorization(repository),
         rewritten_ssh: false,
     };
     fs::write(
@@ -339,7 +321,12 @@ async fn fetch(
     let exe = std::env::current_exe().expect("resolve fixture test executable");
     let mut command = bounded_command(exe);
     command
-        .args(["--exact", "fetcher_child", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            "layer_sync_tests::fetcher_child",
+            "--ignored",
+            "--nocapture",
+        ])
         .env(CHILD_DIR, root.path());
     let output = run_client(command).await;
     assert_no_upstream_secret([output.stdout.as_slice(), output.stderr.as_slice()]);
@@ -349,7 +336,6 @@ async fn fetch(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_no_secret_in_tree(&root.path().join("input"), &[UPSTREAM_SECRET]);
     for name in ["output", "work"] {
         assert_no_secret_in_tree(
             &root.path().join(name),
@@ -416,50 +402,5 @@ fn assert_no_secret_in_tree(path: &Path, secrets: &[&str]) {
             let content = fs::read(entry.path()).expect("read fetcher artifact");
             assert_no_secrets(&content, secrets);
         }
-    }
-}
-
-proptest! {
-    #[test]
-    fn credential_scope_and_proxy_agree_on_path_boundaries(
-        team in "[a-z][a-z0-9_.-]{0,12}",
-        repo in "[a-z][a-z0-9_.-]{0,12}",
-        prefix_slash in any::<bool>(),
-    ) {
-        let base = format!("/{team}/{repo}.git");
-        let prefix = if prefix_slash { format!("{base}/") } else { base.clone() };
-        let scope = CredentialScope::new("git.example.test", 443, &prefix).expect("valid scope");
-        let encoded_team = format!("%{:02X}{}", team.as_bytes()[0], &team[1..]);
-        for (path, expected) in [
-            (base.clone(), true),
-            (format!("{base}/"), true),
-            (format!("{base}/info/refs"), true),
-            (format!("/{encoded_team}/{repo}.git/git-upload-pack"), true),
-            ("/".to_owned(), false),
-            (format!("/{team}"), false),
-            (format!("{base}-other/info/refs"), false),
-            (format!("{base}//info/refs"), false),
-            (format!("{base}/../{repo}.git"), false),
-            (format!("{base}/%2e/info/refs"), false),
-            (format!("{base}%2finfo/refs"), false),
-            (format!("{base}/%5Cinfo"), false),
-            (format!("{base}/%252finfo"), false),
-            (format!("{base}/%ZZ"), false),
-            (format!("{base}/%00"), false),
-            (format!("{base}/space%20here"), false),
-        ] {
-            let model = ScmUrl::parse(&format!("https://git.example.test{path}"))
-                .is_ok_and(|url| scope.allows(&url));
-            let proxy = allows_path(&prefix, &path);
-            prop_assert_eq!(model, expected, "model prefix {:?}, path {:?}", prefix, path);
-            prop_assert_eq!(proxy, model, "proxy prefix {:?}, path {:?}", prefix, path);
-        }
-        // The proxy deliberately rejects every encoded dot, including one
-        // within a segment that the model can still match safely.
-        let encoded_dot = format!("/{team}/{repo}%2egit/info/refs");
-        let url = ScmUrl::parse(&format!("https://git.example.test{encoded_dot}"))
-            .expect("valid SCM URL");
-        prop_assert!(scope.allows(&url), "model path {:?}", encoded_dot);
-        prop_assert!(!allows_path(&prefix, &encoded_dot), "proxy path {:?}", encoded_dot);
     }
 }

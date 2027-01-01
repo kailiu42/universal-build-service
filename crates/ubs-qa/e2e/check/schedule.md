@@ -134,7 +134,7 @@ project, repository, package, `dependency_project`, and `consumer_layer`
 (null for ordinary builds). Only one fixture repository ID is used per cell.
 Yocto freezes policy for the exact execution closure, not just report roots;
 use a fixture with the logical package and a dependency in the selected
-closure, exercising the site's precise/batch and cache configuration. Keep
+closure, exercising the site's cache configuration. Keep
 other policy scopes neutral when toggling one scope. For a before/after pair in
 which raw DB rows are compared, avoid concurrent traffic or retention jobs.
 
@@ -182,7 +182,7 @@ alone as a substitute for scheduler/dispatcher completion.
    final restored computed key. Wake without forcing a rebuild. For Yocto,
    observe matching desired context/retained plan and completion of real
    target dispatch/reconciliation using that same installed plan; for an
-   existing in-flight wave capture completion of the appropriate busy
+   existing in-flight build capture completion of the appropriate busy
    reconciliation path rather than waiting for that held job to finish. A new
    request for a generation or an actual plan replacement invalidates the
    zero-rebuild comparison. If probes cannot certify both paths, the matrix

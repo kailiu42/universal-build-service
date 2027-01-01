@@ -14,16 +14,18 @@ SELECT t.requested_generation, t.settle_seq, t.current_plan_id,
        CASE WHEN $3 AND p.id IS NOT NULL THEN
            jsonb_build_object('id', p.id, 'task_id', p.task_id, 'generation', p.generation,
                               'settled_at', p.settled_at, 'context_digest', installed.digest,
-                              'blob_sha256', p.blob_sha256, 'failure', p.failure)
+                              'blob_sha256', p.blob_sha256, 'failure', p.failure,
+                              'dispatched', p.dispatched, 'review_only', p.review_only,
+                              'review_required', p.review_required)
        END AS current_plan,
        CASE WHEN ready.id IS NOT NULL THEN
            jsonb_build_object('task_id', ready.id, 'attempt', ready.attempt, 'state', ready.state,
                               'generation', ready.generation, 'settled_at', ready.settled_at,
                               'context_id', rc.id, 'digest', rc.digest, 'inputs', rc.inputs,
-                              'output', ready.output)
+                              'output', ready.output, 'review_only', ready.review_only)
        END AS ready_plan,
-       recent.id AS latest_plan_task_id,
-       COALESCE(recent.state IN ('pending', 'running'), false) AS plan_active,
+       latest.id AS latest_plan_task_id,
+       COALESCE(latest.state IN ('pending', 'running'), false) AS plan_active,
        active.id AS active_resolve_id,
        CASE WHEN $3 AND active.id IS NOT NULL THEN
            jsonb_build_object('task_id', active.id, 'attempt', active.attempt, 'state', active.state,
@@ -33,6 +35,7 @@ SELECT t.requested_generation, t.settle_seq, t.current_plan_id,
            jsonb_build_object('task_id', completed.id, 'attempt', completed.attempt,
                               'state', completed.state, 'context_id', cc.id, 'digest', cc.digest,
                               'inputs', cc.inputs, 'output', completed.output,
+                              'generation', completed.generation, 'settled_at', completed.settled_at,
                               'completed_unix_seconds', floor(extract(epoch FROM completed.updated_at))::bigint)
        END AS completed_resolve
 FROM yocto_targets t
@@ -41,33 +44,60 @@ LEFT JOIN yocto_contexts desired ON desired.id = c.desired_context_id
 LEFT JOIN yocto_plans p ON p.id = t.current_plan_id
 LEFT JOIN yocto_contexts installed ON installed.id = p.context_id
 LEFT JOIN LATERAL (
-    SELECT q.id, q.context_id, q.generation, q.settled_at, q.state FROM yocto_tasks q
+    SELECT q.id, q.state, q.context_id, q.generation, q.settled_at, q.review_only
+    FROM yocto_preparation_state q
     WHERE q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'plan'
+      AND (NOT q.review_only OR (p.review_required AND p.generation = t.requested_generation
+           AND q.generation = p.generation AND q.context_id = p.context_id
+           AND q.settled_at = t.settle_seq))
     ORDER BY q.id DESC LIMIT 1
+) latest ON true
+LEFT JOIN LATERAL (
+    SELECT latest.context_id, latest.generation, latest.settled_at WHERE NOT latest.review_only
+    UNION ALL
+    (SELECT q.context_id, q.generation, q.settled_at FROM yocto_preparation_state q
+     WHERE latest.review_only AND q.repository_id = t.repository_id AND q.arch = t.arch
+       AND q.kind = 'plan' AND NOT q.review_only
+     ORDER BY q.id DESC LIMIT 1)
 ) recent ON true
 LEFT JOIN yocto_contexts effective ON effective.id = COALESCE(c.effective_context_id, recent.context_id)
 LEFT JOIN LATERAL (
-    SELECT q.id, q.context_id, q.generation, q.settled_at, q.attempt, q.state, q.output
-    FROM yocto_tasks q
-    WHERE $3 AND q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'plan'
-      AND q.state IN ('succeeded', 'failed') AND q.generation > COALESCE(p.generation, 0)
-    ORDER BY q.generation DESC LIMIT 1
+    (SELECT q.id, q.context_id, q.generation, q.settled_at, q.attempt, q.state, q.output, q.review_only
+     FROM yocto_preparations q
+     WHERE $3 AND q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'plan'
+       AND q.state IN ('succeeded', 'failed') AND q.generation > COALESCE(p.generation, 0)
+       AND q.generation = t.requested_generation AND q.settled_at = t.settle_seq
+       AND NOT q.review_only
+       AND (c.repository_id IS NULL OR (c.effective_context_id = q.context_id
+            AND c.effective_round = c.input_round AND c.effective_generation = q.generation))
+     ORDER BY q.generation DESC LIMIT 1)
+    UNION ALL
+    (SELECT q.id, q.context_id, q.generation, q.settled_at, q.attempt, q.state, q.output, q.review_only
+     FROM yocto_preparations q
+     WHERE $3 AND p.review_required AND p.generation = t.requested_generation
+       AND q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'plan'
+       AND q.state IN ('succeeded', 'failed') AND q.generation = p.generation
+       AND q.settled_at = t.settle_seq AND q.context_id = p.context_id AND q.review_only
+       AND (c.repository_id IS NULL OR (c.effective_context_id = q.context_id
+            AND c.effective_round = c.input_round AND c.effective_generation = q.generation))
+     ORDER BY q.id DESC LIMIT 1)
+    ORDER BY review_only LIMIT 1
 ) ready ON true
 LEFT JOIN yocto_contexts rc ON rc.id = ready.context_id
 LEFT JOIN LATERAL (
-    SELECT q.id, q.context_id, q.attempt, q.state FROM yocto_tasks q
+    SELECT q.id, q.context_id, q.attempt, q.state FROM yocto_preparation_state q
     WHERE q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'resolve'
       AND q.state IN ('pending', 'running')
     ORDER BY q.id DESC LIMIT 1
 ) active ON true
 LEFT JOIN yocto_contexts ac ON $3 AND ac.id = active.context_id
-LEFT JOIN yocto_tasks completed ON completed.id = CASE WHEN $3 THEN COALESCE((
-    SELECT q.id FROM yocto_tasks q
+LEFT JOIN yocto_preparation_state completed ON completed.id = CASE WHEN $3 THEN COALESCE((
+    SELECT q.id FROM yocto_preparation_state q
     WHERE q.id = c.resolve_task_id AND NOT c.resolve_consumed
       AND q.state IN ('succeeded', 'failed', 'cancelled')
 ), (
     SELECT q.id
-    FROM yocto_tasks q
+    FROM yocto_preparation_state q
     WHERE q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'resolve'
       AND q.state IN ('succeeded', 'failed', 'cancelled')
     ORDER BY q.id DESC LIMIT 1

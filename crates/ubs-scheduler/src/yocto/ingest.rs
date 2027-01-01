@@ -68,7 +68,7 @@ pub(super) async fn prepare(
             context_id: receipt.input.context_id,
             digest,
             input: &input,
-            pending: Some((snapshot.current_plan.as_ref(), receipt.generation)),
+            pending: Some((snapshot.current_plan.as_ref(), receipt)),
         },
     )
     .await
@@ -106,7 +106,7 @@ struct Artifact<'a> {
     context_id: i64,
     digest: &'a Sha256,
     input: &'a ContextInputs,
-    pending: Option<(Option<&'a InstalledPlan>, i64)>,
+    pending: Option<(Option<&'a InstalledPlan>, &'a CompletedPlan)>,
 }
 
 async fn load(
@@ -208,8 +208,15 @@ async fn bindings(
     let Some(previous_id) = previous.as_i64() else {
         return Ok(Err(INVALID_RECEIPT));
     };
-    if artifact.pending.is_some_and(|(installed, generation)| {
-        installed.is_none_or(|plan| plan.blob_sha256.is_none() || plan.generation >= generation)
+    if artifact.pending.is_some_and(|(installed, receipt)| {
+        installed.is_none_or(|plan| {
+            plan.blob_sha256.is_none()
+                || if receipt.review_only {
+                    plan.generation != receipt.generation
+                } else {
+                    plan.generation >= receipt.generation
+                }
+        })
     }) {
         return Ok(Err(INVALID_RECEIPT));
     }

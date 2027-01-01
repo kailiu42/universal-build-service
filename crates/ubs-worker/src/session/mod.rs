@@ -32,7 +32,7 @@ use ubs_model::{
 use ubs_proto::worker::v1::{
     AssignJob, CancelJob, CancelMode, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress,
     JobStarted, LeaseRenewed, Ready, RejectJob, RejectReason, ResourceGrant, ResourceVector,
-    ResumeJob, SessionRequest, SessionResponse, SlotState, SlotStatus, Welcome,
+    ResumeJob, SessionRequest, SessionResponse, SlotState, SlotStatus, Welcome, YoctoPrepareTask,
     YoctoRelease as WireYoctoRelease, YoctoTask,
 };
 use ubs_proto::worker::v1::{
@@ -201,6 +201,11 @@ impl SessionSink<'_> {
 
     fn validates_yocto(self, task: &YoctoTask) -> bool {
         self.yocto.is_some_and(|host| host.validate(task).is_ok())
+    }
+
+    fn validates_preparation(self, task: &YoctoPrepareTask) -> bool {
+        self.yocto
+            .is_some_and(|host| host.validate_preparation(task).is_ok())
     }
 }
 
@@ -1049,6 +1054,7 @@ impl Slots {
             disabled_checks,
             package_input: Some(Sha256::digest(&assign.buildinfo).into()),
             yocto_task: None,
+            yocto_prepare: None,
             yocto_sequence: None,
             start,
             work: Work::Reserved,
@@ -1120,7 +1126,7 @@ impl Slots {
         let (selection, info) = match parse_selection(&assign).and_then(|selection| {
             let info = match assignment_payload(&assign)? {
                 AssignmentPayload::Package(xml) => Some(crate::pod::parse_buildinfo(xml)?),
-                AssignmentPayload::Yocto(_) => None,
+                AssignmentPayload::Yocto(_) | AssignmentPayload::YoctoPrepare(_) => None,
             };
             Ok((selection, info))
         }) {
@@ -1141,6 +1147,16 @@ impl Slots {
                 && (!slot.session_compatible(sink)
                     || (id.lease_id >= slot.generation
                         && slot.yocto_task.as_deref().is_some_and(|old| old != task)))
+            {
+                slot.reject();
+            }
+            return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
+        }
+        if let Some(task) = &assign.yocto_prepare
+            && !sink.validates_preparation(task)
+        {
+            if let Some((_, slot)) = self.find(id.job_id, id.attempt)
+                && id.lease_id >= slot.generation
             {
                 slot.reject();
             }
@@ -1176,7 +1192,9 @@ impl Slots {
                 if slot.package_input != package_input && slot.yocto_task.is_none() {
                     return self.reject(sink, resources, mode, id, RejectReason::InvalidGrant);
                 }
-                if slot.yocto_task.as_deref() != assign.yocto_task.as_ref() {
+                if slot.yocto_task.as_deref() != assign.yocto_task.as_ref()
+                    || slot.yocto_prepare.as_deref() != assign.yocto_prepare.as_ref()
+                {
                     if id.lease_id >= slot.generation {
                         slot.reject();
                     }
@@ -1304,10 +1322,13 @@ impl Slots {
             Start::Pending
         };
         let yocto_task = assign.yocto_task.take().map(Arc::new);
+        let yocto_prepare = assign.yocto_prepare.take().map(Arc::new);
+        let yocto_sequence = yocto_task.as_ref().map(|_| 0);
         let launch = slot::Launch {
             deadline: expiry.deadline,
             pesign_admitted: pesign_admitted(&selection),
             yocto: yocto_task.as_ref().map(Arc::clone),
+            yocto_prepare: yocto_prepare.as_ref().map(Arc::clone),
         };
         self.entries[index] = Some(Assignment {
             job_id: id.job_id,
@@ -1320,7 +1341,8 @@ impl Slots {
             disabled_checks,
             package_input,
             yocto_task,
-            yocto_sequence: yocto.then_some(0),
+            yocto_prepare,
+            yocto_sequence,
             start,
             work: Work::Reserved,
         });
@@ -1817,8 +1839,12 @@ fn validate_selection(
         "selection does not match the local provider, pool, isolation or qualified offer",
     );
     let executor;
-    let (execution, arch, workload) = match (info, assign.yocto_task.as_ref()) {
-        (Some(info), None) => {
+    let (execution, arch, workload) = match (
+        info,
+        assign.yocto_task.as_ref(),
+        assign.yocto_prepare.as_ref(),
+    ) {
+        (Some(info), None, None) => {
             let execution = match selection.provider {
                 ExecutionProvider::Kvm => Execution::NativeKvm,
                 ExecutionProvider::Kubernetes => Execution::NativePod,
@@ -1835,7 +1861,7 @@ fn validate_selection(
                 },
             )
         }
-        (None, Some(task)) => {
+        (None, _, _) => {
             ensure!(
                 matches!(
                     selection.provider,
@@ -1843,12 +1869,13 @@ fn validate_selection(
                 ),
                 "unqualified Yocto provider"
             );
-            let context = task
-                .execution
-                .as_ref()
-                .context("missing Yocto execution context")?;
+            let context = match (&assign.yocto_task, &assign.yocto_prepare) {
+                (Some(task), None) => task.execution.as_ref(),
+                (None, Some(task)) => task.execution.as_ref(),
+                _ => bail!("invalid Yocto assignment payload"),
+            }
+            .context("missing Yocto execution context")?;
             let release = match WireYoctoRelease::try_from(context.release)? {
-                WireYoctoRelease::Kirkstone => YoctoRelease::Kirkstone,
                 WireYoctoRelease::Scarthgap => YoctoRelease::Scarthgap,
                 WireYoctoRelease::Unspecified => bail!("missing Yocto executor release"),
             };
@@ -1863,10 +1890,21 @@ fn validate_selection(
             (
                 Execution::Yocto,
                 &selection.offer.arch,
-                FrozenWorkload::Yocto {
-                    executor: &executor,
-                    task_schema: YoctoTaskSchema::try_from(task.schema_version)
-                        .map_err(anyhow::Error::msg)?,
+                if let Some(task) = &assign.yocto_task {
+                    FrozenWorkload::Yocto {
+                        executor: &executor,
+                        task_schema: YoctoTaskSchema::try_from(task.schema_version)
+                            .map_err(anyhow::Error::msg)?,
+                    }
+                } else {
+                    FrozenWorkload::YoctoPrepare {
+                        executor: &executor,
+                        schema_version: assign
+                            .yocto_prepare
+                            .as_ref()
+                            .context("missing Yocto preparation")?
+                            .schema_version,
+                    }
                 },
             )
         }
@@ -1963,6 +2001,7 @@ struct Assignment {
     disabled_checks: bool,
     package_input: Option<[u8; 32]>,
     yocto_task: Option<Arc<YoctoTask>>,
+    yocto_prepare: Option<Arc<YoctoPrepareTask>>,
     yocto_sequence: Option<u64>,
     start: Start,
     work: Work,
@@ -2042,6 +2081,10 @@ impl Assignment {
                 .yocto_task
                 .as_ref()
                 .is_none_or(|task| sink.validates_yocto(task))
+            && self
+                .yocto_prepare
+                .as_ref()
+                .is_none_or(|task| sink.validates_preparation(task))
     }
 
     fn deadline(&self, resume_deadline: Option<Instant>) -> Option<Instant> {
@@ -2184,6 +2227,7 @@ mod tests {
             disabled_checks: false,
             package_input: Some(Sha256::digest(buildinfo("sample.spec", "Type: spec")).into()),
             yocto_task: None,
+            yocto_prepare: None,
             yocto_sequence: None,
             start: Start::Reported,
             work: Work::Running(slot::Handle {
@@ -2353,6 +2397,7 @@ workloads:
                 manifest_digest: "a".repeat(64).try_into().expect("fixture SHA-256"),
             },
             task_schemas: vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
+            prepare_schemas: Vec::new(),
         };
         selection
     }

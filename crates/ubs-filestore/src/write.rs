@@ -1,6 +1,7 @@
 use std::{
     fmt,
     fs::{File, FileTimes},
+    future::{Future, ready},
     io::Write,
     os::fd::OwnedFd,
     os::unix::fs::MetadataExt,
@@ -114,9 +115,44 @@ impl Volume {
         lease: Option<SystemTime>,
         keep_existing: impl FnOnce(LockedObject<'_>) -> Result<bool, StoreError> + Send + 'static,
     ) -> Result<NewObject, StoreError> {
+        self.commit_guarded_new_with_trailer(
+            writer,
+            path,
+            trailer,
+            lease,
+            ready(Ok(|| Ok(()))),
+            keep_existing,
+        )
+        .await
+    }
+
+    /// Like [`Self::commit_new_with_trailer`], with an authorization fence.
+    ///
+    /// After syncing the staging file and acquiring the destination lock, await
+    /// `authorize`. The resulting callback runs on the blocking pool immediately
+    /// before publication. Its returned guard is held through the link and sync,
+    /// even if the awaiting task is cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Does not publish if authorization or its final check fails. Otherwise,
+    /// returns the same errors as [`Self::commit_new_with_trailer`].
+    pub async fn commit_guarded_new_with_trailer<E, F, G>(
+        &self,
+        writer: ObjectWriter,
+        path: &VolumePath,
+        trailer: Vec<u8>,
+        lease: Option<SystemTime>,
+        authorize: impl Future<Output = Result<F, E>>,
+        keep_existing: impl FnOnce(LockedObject<'_>) -> Result<bool, StoreError> + Send + 'static,
+    ) -> Result<NewObject, E>
+    where
+        E: From<StoreError> + Send + 'static,
+        F: FnOnce() -> Result<G, E> + Send + 'static,
+    {
         let mut staged = writer.staged.ok_or(StoreError::IncompleteWrite)?;
         if !Arc::ptr_eq(&self.0, &staged.entry.volume.0) {
-            return Err(StoreError::CrossDevice);
+            return Err(StoreError::CrossDevice.into());
         }
         let length = trailer.len() as u64;
         writer
@@ -140,11 +176,14 @@ impl Volume {
         })
         .await?;
         let locks = self.lock_path(path).await;
+        let guard = authorize.await?;
         let path = path.clone();
-        blocking(move || {
+        // The blocking worker owns the authorization, not the awaiting task.
+        tokio::task::spawn_blocking(move || {
             let _locks = locks;
             let volume = &staged.entry.volume;
             let parent = volume.ensure_parent(&path)?;
+            let _guard = guard()?;
             let name = path.split_parent().1;
             let link = || {
                 fs::linkat(
@@ -163,16 +202,17 @@ impl Volume {
                     if keep_existing(LockedObject::new(&existing))? {
                         return Ok(NewObject::Present);
                     }
-                    fs::unlinkat(&parent, name, AtFlags::empty())?;
-                    link()?;
+                    fs::unlinkat(&parent, name, AtFlags::empty()).map_err(StoreError::from)?;
+                    link().map_err(StoreError::from)?;
                     NewObject::ReplacedInvalid
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(StoreError::from(error).into()),
             };
-            fs::fsync(parent)?;
+            fs::fsync(parent).map_err(StoreError::from)?;
             Ok(outcome)
         })
         .await
+        .map_err(StoreError::from)?
     }
 
     /// Renews the GC grace period of a regular object without changing its mtime or syncing it.

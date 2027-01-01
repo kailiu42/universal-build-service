@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 use tonic::Code;
-use ubs_db::build::jobs::{BuildJobState, JobLease, NewYoctoBuildJob, PgBuildJobs, YoctoBuildJob};
+use ubs_db::build::jobs::{BuildJobState, JobLease, PgBuildJobs, YoctoBuildJob};
 use ubs_db::build::{Target, policies, resolve_target};
 use ubs_db::redis::{Redis, RedisOptions};
 use ubs_db::source::meta::{ProjectMetaChildren, RepositorySpec};
@@ -21,9 +21,9 @@ use ubs_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
 use ubs_db::testing::TestRedis;
-use ubs_db::yocto::plans::{self, PlanIndex};
+use ubs_db::yocto::plans::{self, PlanCompletion, PlanIndex};
 use ubs_db::yocto::results::{YoctoWaveJob, enqueue_wave};
-use ubs_db::yocto::tasks::{self, Completion, TaskKind};
+use ubs_db::yocto::tasks::{self, TaskKind};
 use ubs_db::yocto::{domains, projects};
 use ubs_dispatcher::Clock;
 use ubs_dispatcher::capability::test_keys;
@@ -31,8 +31,8 @@ use ubs_dispatcher::testing::{
     FakeWorker, WORKER_BEARER, hello, lane_hooks, offer, rpc_request, set_provider, settings,
 };
 use ubs_model::types::{
-    ExecutionProvider, IsolationPolicy, JobId, OfferedWorkload, PackageFormat, Prpa, RepoName,
-    ResourcePolicy, YoctoExecutor, YoctoTaskSchema,
+    ExecutionProvider, IsolationPolicy, JobId, OfferedWorkload, PackageFormat, ProjectName, Prpa,
+    RepoName, ResourcePolicy, YoctoExecutor, YoctoTaskSchema,
 };
 use ubs_model::yocto::{
     YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef,
@@ -45,9 +45,9 @@ use ubs_proto::worker::v1::session_response::Message as Reply;
 use ubs_proto::worker::v1::{
     AssignJob, BeginUploadRequest, CancelMode, CommitResultRequest, CommitResultStatus,
     ExecutionClass, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress, JobStarted, Ready,
-    ResourceTelemetry, ResourceVector, YoctoBuildOutput,
+    ResourceTelemetry, ResourceVector, YoctoBuildOutput, YoctoPrepareStage,
 };
-use ubs_proto::yocto::validate_task_payload;
+use ubs_proto::yocto::{PREPARE_SCHEMA_V1, validate_prepare, validate_task_payload};
 use ubs_proto::{MAX_MESSAGE_BYTES, WORKER_PROTOCOL_REVISION};
 
 const FREE: ResourceVector = ResourceVector {
@@ -59,7 +59,7 @@ const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 struct Composition {
-    target: Target,
+    targets: Vec<Target>,
     domain: i64,
     ancestor: i64,
     project: i64,
@@ -67,6 +67,14 @@ struct Composition {
 
 impl Composition {
     async fn create(fixture: &Fixture) -> anyhow::Result<Self> {
+        Self::create_with_repositories(fixture, &["standard"]).await
+    }
+
+    async fn create_pair(fixture: &Fixture) -> anyhow::Result<Self> {
+        Self::create_with_repositories(fixture, &["standard", "extra"]).await
+    }
+
+    async fn create_with_repositories(fixture: &Fixture, names: &[&str]) -> anyhow::Result<Self> {
         let mut tx = fixture.db().pool().begin().await?;
         let name = "Yocto:Composition".parse()?;
         let project = PgProjects.create(&mut tx, &name).await?;
@@ -84,7 +92,10 @@ impl Composition {
             )
             .await?;
         PgProjects.create(&mut tx, &"ubs:layer".parse()?).await?;
-        let repo: RepoName = "standard".parse()?;
+        let repos = names
+            .iter()
+            .map(|name| name.parse::<RepoName>())
+            .collect::<Result<Vec<_>, _>>()?;
         let arch = fixture.jobs.epoch.arch.clone();
         PgProjects
             .replace_meta(
@@ -92,14 +103,17 @@ impl Composition {
                 project.id,
                 &ProjectMetaSpec {
                     children: ProjectMetaChildren {
-                        repositories: vec![RepositorySpec {
-                            name: repo.clone(),
-                            rebuild: None,
-                            block: None,
-                            linked_build: None,
-                            paths: Vec::new(),
-                            architectures: vec![arch.clone()],
-                        }],
+                        repositories: repos
+                            .iter()
+                            .map(|repo| RepositorySpec {
+                                name: repo.clone(),
+                                rebuild: None,
+                                block: None,
+                                linked_build: None,
+                                paths: Vec::new(),
+                                architectures: vec![arch.clone()],
+                            })
+                            .collect(),
                         ..ProjectMetaChildren::default()
                     },
                     ..ProjectMetaSpec::default()
@@ -115,12 +129,16 @@ impl Composition {
             .id;
         domains::set_parent(&mut tx, domain, Some(ancestor)).await?;
         projects::set_domain(&mut tx, project.id, Some(domain)).await?;
-        let target = resolve_target(&mut tx, &Prpa::new(name, repo, arch))
-            .await?
-            .expect("fixture composition target");
+        let mut targets = Vec::with_capacity(repos.len());
+        for repo in repos {
+            let target = resolve_target(&mut tx, &Prpa::new(name.clone(), repo, arch.clone()))
+                .await?
+                .expect("fixture composition target");
+            targets.push(target);
+        }
         tx.commit().await?;
         Ok(Self {
-            target,
+            targets,
             domain,
             ancestor,
             project: project.id,
@@ -150,72 +168,94 @@ impl Composition {
         Ok(())
     }
 
-    async fn schedule(&self, fixture: &Fixture, count: usize) -> anyhow::Result<Vec<JobId>> {
-        self.schedule_with(fixture, count, |_| false, |_| {}).await
+    async fn schedule(&self, fixture: &Fixture) -> anyhow::Result<Vec<JobId>> {
+        self.schedule_with(fixture, |_| false, |_| {}).await
     }
 
     async fn schedule_with(
         &self,
         fixture: &Fixture,
-        count: usize,
         disable_checks: impl Fn(usize) -> bool,
-        edit: impl FnOnce(&mut YoctoExecution),
+        edit: impl Fn(&mut YoctoExecution),
     ) -> anyhow::Result<Vec<JobId>> {
+        // Only batch jobs are assignable. Each target has one batch slot;
+        // separate repositories keep the jobs in the same write domain.
+        let mut jobs = Vec::with_capacity(self.targets.len());
+        for (index, target) in self.targets.iter().enumerate() {
+            jobs.push(
+                self.schedule_batch(fixture, target, index, disable_checks(index), &edit)
+                    .await?,
+            );
+        }
+        Ok(jobs)
+    }
+
+    async fn schedule_batch(
+        &self,
+        fixture: &Fixture,
+        target: &Target,
+        index: usize,
+        disable_checks: bool,
+        edit: impl FnOnce(&mut YoctoExecution),
+    ) -> anyhow::Result<JobId> {
         let mut tx = fixture.db().pool().begin().await?;
         let digest = A.parse()?;
         let arch_epoch = &fixture.jobs.epoch;
-        let generation = plans::request(&mut tx, &self.target).await?;
-        let context = tasks::store_context(&mut tx, &self.target, &digest, &json!({})).await?;
+        let generation = plans::request(&mut tx, target).await?;
+        let context = tasks::store_context(&mut tx, target, &digest, &json!({})).await?;
         let task_id = plans::start_plan(
             &mut tx,
             arch_epoch,
-            &self.target,
+            target,
             generation,
             context,
             NonZeroU16::MIN,
         )
         .await?
         .expect("schedule fixture plan");
-        let claims = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(60)).await?;
-        let [claim] = claims.as_slice() else {
-            anyhow::bail!("expected one fixture plan task")
-        };
-        tasks::complete(
-            &mut tx,
-            claim.lease,
-            Completion::Planned {
-                blob_sha256: &digest,
-                stats: &json!({}),
-            },
+        // These build fixtures seed an installed plan independently of worker matching.
+        let (job, attempt, lease): (i64, i32, i64) = sqlx::query_as(
+            "UPDATE build_jobs j SET state = 'dispatched', attempt = j.attempt + 1,
+                    lease_id = nextval('build_job_lease_seq'),
+                    worker_id = 'prepare-fixture', session_id = 'prepare-fixture',
+                    dispatched_at = clock_timestamp(),
+                    lease_expires_at = clock_timestamp() + interval '1 minute'
+             FROM yocto_preparations p
+             WHERE p.id = $1 AND p.job_id = j.id AND j.state = 'scheduled'
+             RETURNING j.id, j.attempt, j.lease_id",
         )
+        .bind(task_id)
+        .fetch_one(&mut *tx)
         .await?;
-        let units = (0..count)
-            .map(|index| {
-                Ok(YoctoPlanUnit {
-                    unit: format!("recipe:slot-{index}").try_into()?,
-                    pn: format!("recipe-{index}"),
-                    kind: YoctoPackageKind::Recipe,
-                    layer: "ubs:layer".parse()?,
-                    recipe_path: "recipes/recipe.bb".parse()?,
-                    appends: Vec::new(),
-                    signature: digest.clone(),
-                    dependencies: Vec::new(),
-                    missing_sstate: Vec::new(),
-                    downloads: Vec::new(),
-                    skip_reason: None,
-                    reason: None,
-                })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let plan_id = plans::ingest(
+        let lease = JobLease::from_wire(job.try_into()?, attempt.try_into()?, lease.try_into()?)?;
+        let unit = YoctoPlanUnit {
+            unit: format!("recipe:slot-{index}").try_into()?,
+            pn: format!("recipe-{index}"),
+            kind: YoctoPackageKind::Recipe,
+            layer: "ubs:layer".parse()?,
+            recipe_path: "recipes/recipe.bb".parse()?,
+            appends: Vec::new(),
+            signature: digest.clone(),
+            dependencies: Vec::new(),
+            missing_sstate: Vec::new(),
+            sstate: Default::default(),
+            pr_series: Vec::new(),
+            downloads: Vec::new(),
+            skip_reason: None,
+            reason: None,
+        };
+        let plan_id = plans::complete_and_ingest(
             &mut tx,
             arch_epoch,
-            &self.target,
-            task_id,
-            Some(PlanIndex {
-                blob_sha256: &digest,
-                units: &units,
-            }),
+            target,
+            lease,
+            PlanCompletion::Planned {
+                index: PlanIndex {
+                    blob_sha256: &digest,
+                    units: std::slice::from_ref(&unit),
+                },
+                stats: &json!({}),
+            },
         )
         .await?;
         let mut execution = ubs_db::testing::yocto_execution();
@@ -232,14 +272,10 @@ impl Composition {
             .revisions
             .insert("recipe-0".into(), execution.bitbake.commit.clone());
         edit(&mut execution);
-        let mut spec = YoctoJobSpec {
+        let spec = YoctoJobSpec {
             version: YoctoSchemaVersion::V1,
             plan_id,
-            mode: if count == 1 {
-                YoctoJobMode::Batch
-            } else {
-                YoctoJobMode::Precise
-            },
+            mode: YoctoJobMode::Batch,
             mode_reason: None,
             execution: Some(execution),
             inputs: vec![YoctoInputRef {
@@ -249,72 +285,30 @@ impl Composition {
                 sha256: B.parse()?,
             }],
             ignore_sstate: vec!["recipe-0".into()],
-            check_disabled_units: Vec::new(),
+            check_disabled_units: if disable_checks {
+                vec![unit.unit.clone()]
+            } else {
+                Vec::new()
+            },
         };
-        let set_check_policy = |spec: &mut YoctoJobSpec, index| {
-            spec.check_disabled_units.clear();
-            if disable_checks(index) {
-                spec.check_disabled_units.push(units[index].unit.clone());
-            }
-        };
-        let jobs = if let [unit] = units.as_slice() {
-            set_check_policy(&mut spec, 0);
-            enqueue_wave(
-                &mut tx,
-                arch_epoch,
-                &self.target,
-                &spec,
-                &[YoctoWaveJob {
-                    job_name: unit.unit.as_str(),
-                    units: std::slice::from_ref(&unit.unit),
-                    dispatch_score: 100.0,
-                }],
-            )
-            .await?
-        } else {
-            // These protocol tests need claimable slots, not scheduler wave bookkeeping.
-            let mut jobs = Vec::with_capacity(units.len());
-            for (index, unit) in units.iter().enumerate() {
-                let name = unit.unit.as_str();
-                set_check_policy(&mut spec, index);
-                let id = PgBuildJobs
-                    .create_yocto(
-                        &mut tx,
-                        arch_epoch,
-                        NewYoctoBuildJob {
-                            target: &self.target,
-                            slot: u32::try_from(index + 1)?,
-                            job_name: name,
-                            plan_digest: &digest,
-                            task_spec: &spec,
-                            dispatch_score: if spec.check_disabled_units.is_empty() {
-                                100.0
-                            } else {
-                                200.0
-                            },
-                        },
-                    )
-                    .await?;
-                let inserted = sqlx::query(
-                    "INSERT INTO yocto_job_units (job_id, plan_id, unit, expected_signature)
-                     SELECT $1, plan_id, unit, signature FROM yocto_plan_units
-                     WHERE plan_id = $2 AND unit = $3",
-                )
-                .bind(id.get())
-                .bind(plan_id)
-                .bind(name)
-                .execute(&mut *tx)
-                .await?;
-                anyhow::ensure!(
-                    inserted.rows_affected() == 1,
-                    "expected one plan member for {name}"
-                );
-                jobs.push(id);
-            }
-            jobs
-        };
+        let jobs = enqueue_wave(
+            &mut tx,
+            arch_epoch,
+            target,
+            &spec,
+            &[YoctoWaveJob {
+                job_name: unit.unit.as_str(),
+                units: std::slice::from_ref(&unit.unit),
+                dispatch_score: if disable_checks && self.targets.len() > 1 {
+                    200.0
+                } else {
+                    100.0
+                },
+            }],
+        )
+        .await?;
         tx.commit().await?;
-        Ok(jobs)
+        Ok(jobs[0])
     }
 }
 
@@ -345,6 +339,7 @@ fn yocto_offer(
             manifest_digest: digest.parse().expect("fixture executor digest"),
         },
         task_schemas,
+        prepare_schemas: Vec::new(),
     };
     encode_offer(&offer)
 }
@@ -387,6 +382,171 @@ async fn scan(replica: &Replica, worker: &FakeWorker) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn preparation_resumes_across_replicas_and_fences_the_previous_lease() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let composition = Composition::create(&fixture).await?;
+    let execution = ubs_db::testing::yocto_execution();
+    let mut tx = fixture.db().pool().begin().await?;
+    let context = tasks::store_context(
+        &mut tx,
+        &composition.targets[0],
+        &A.parse()?,
+        &json!({
+            "schema_version": YoctoSchemaVersion::V1,
+            "domain_id": composition.domain,
+            "release": execution.release,
+            "executor_image": execution.executor_image,
+            "bitbake": execution.bitbake,
+            "core_project": null,
+            "core_snapshot": execution.bitbake,
+            "layers": [],
+            "machine": execution.machine,
+            "distro": execution.distro,
+            "local_conf": execution.local_conf,
+            "targets": execution.targets,
+            "revisions": execution.revisions,
+            "config_rev": 1,
+        }),
+    )
+    .await?;
+    let preparation = tasks::enqueue(&mut tx, TaskKind::Resolve, context, NonZeroU16::MIN).await?;
+    tx.commit().await?;
+
+    let replica = fixture.replica(None).await;
+    let mut profile = yocto_worker("prepare", ExecutionClass::Kata);
+    profile.offers[0]
+        .yocto
+        .as_mut()
+        .expect("Yocto preparation offer")
+        .prepare_schemas = vec![PREPARE_SCHEMA_V1];
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
+    ready(&worker).await?;
+    let assignment = assigned(&mut worker).await;
+    let task = assignment
+        .yocto_prepare
+        .as_ref()
+        .expect("preparation assignment");
+    validate_prepare(task)?;
+    assert_eq!(task.stage(), YoctoPrepareStage::Resolve);
+    assert_eq!(task.context_id, context);
+    assert!(assignment.yocto_task.is_none() && assignment.buildinfo.is_empty());
+
+    let begin = |job: &AssignJob| {
+        rpc_request(
+            BeginUploadRequest {
+                job_id: job.job_id,
+                attempt: job.attempt,
+            },
+            WORKER_BEARER,
+            Some(&job.capability_token),
+        )
+    };
+    let url = replica
+        .rpc()
+        .begin_upload(begin(&assignment)?)
+        .await?
+        .into_inner()
+        .upload_url;
+    started(&worker, &assignment).await?;
+    fixture.advance_to_renewal(&assignment);
+    worker.send(heartbeat(&assignment)).await?;
+    let Reply::LeaseRenewed(_) = reply(&mut worker).await else {
+        panic!("preparation must renew after starting");
+    };
+    drop((worker, replica));
+
+    let replica = fixture.replica(None).await;
+    profile.resume = vec![resume(&assignment)];
+    let mut build_only = profile.clone();
+    build_only.offers = vec![yocto_offer(
+        A,
+        vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
+    )];
+    let (mut unsupported, _) = replica.connect(WORKER_BEARER, build_only).await;
+    let Reply::CancelJob(cancelled) = reply(&mut unsupported).await else {
+        panic!("build-only worker must not resume preparation");
+    };
+    assert_eq!(cancelled.job_id, assignment.job_id);
+    assert_eq!(cancelled.mode(), CancelMode::Discard);
+    drop(unsupported);
+
+    let (mut resumed, _) = replica.connect(WORKER_BEARER, profile).await;
+    let Reply::LeaseRenewed(renewed) = reply(&mut resumed).await else {
+        panic!("active preparation must resume");
+    };
+    assert!(renewed.lease_id > assignment.lease_id);
+    assert_ne!(renewed.capability_token, assignment.capability_token);
+    let current = AssignJob {
+        lease_id: renewed.lease_id,
+        lease_expires_at: renewed.lease_expires_at,
+        capability_token: renewed.capability_token,
+        ..assignment.clone()
+    };
+    let lease = JobLease::from_wire(current.job_id, current.attempt, current.lease_id)?;
+    let mut conn = fixture.db().pool().acquire().await?;
+    let route = tasks::locate_preparation(&mut conn, lease)
+        .await?
+        .expect("current preparation");
+    assert_eq!(route.task.id, preparation);
+    assert_eq!(route.state, BuildJobState::Building);
+    drop(conn);
+    assert_eq!(
+        replica
+            .rpc()
+            .begin_upload(begin(&assignment)?)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        replica
+            .rpc()
+            .begin_upload(begin(&current)?)
+            .await?
+            .into_inner()
+            .upload_url,
+        url
+    );
+    assert_eq!(
+        submit(&replica, &assignment, failed_result(&current))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+
+    fixture
+        .cancel(&current, ubs_db::build::jobs::CancelMode::Discard)
+        .await;
+    let Reply::CancelJob(cancelled) = reply(&mut resumed).await else {
+        panic!("resumed preparation must receive cancellation");
+    };
+    assert_eq!(cancelled.mode(), CancelMode::Discard);
+    assert_eq!(cancelled.job_id, current.job_id);
+    assert_eq!(
+        replica
+            .rpc()
+            .begin_upload(begin(&current)?)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        submit(&replica, &current, failed_result(&current))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    drop(resumed);
+    drop(replica);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
@@ -400,7 +560,7 @@ async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Res
             },
         )
         .await?;
-    let typed = composition.schedule(&fixture, 1).await?[0];
+    let typed = composition.schedule(&fixture).await?[0];
     let package = fixture.enqueue("ordinary").await;
     let replica = fixture.replica(None).await;
     for (case, mut profile) in [
@@ -525,8 +685,19 @@ async fn package_and_yocto_offers_share_the_same_slot_credit() -> anyhow::Result
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
     let package = fixture.enqueue("shared-credit-rpm").await;
-    let typed = composition.schedule(&fixture, 1).await?[0];
-    let replica = fixture.replica(None).await;
+    let typed = composition.schedule(&fixture).await?[0];
+    let mut config = settings();
+    config.sizing.pools.insert(
+        "fixture".into(),
+        serde_json::from_value(json!({
+            "fixed_package_resources": {
+                "cpu_request_millis": 1000,
+                "cpu_limit_millis": 1000,
+                "memory_bytes": FREE.memory_bytes,
+            },
+        }))?,
+    );
+    let replica = fixture.replica_with(fixture.db().clone(), config).await;
     let mut profile = yocto_worker("mixed-workload", ExecutionClass::Kata);
     profile
         .offers
@@ -576,6 +747,10 @@ async fn package_and_yocto_offers_share_the_same_slot_credit() -> anyhow::Result
     assert_eq!(second.job_id, other_id.get().cast_unsigned());
     assert_eq!(second.attempt, 1);
     assert_ne!(second.yocto_task.is_some(), is_yocto);
+    let package_assignment = if is_yocto { &second } else { &first };
+    let grant = package_assignment.grant.as_ref().unwrap();
+    assert_eq!(grant.cpu_limit_millis, 1000);
+    assert_eq!(grant.charged.unwrap().memory_bytes, FREE.memory_bytes);
     drop((worker, replica));
     fixture.close().await;
     Ok(())
@@ -588,7 +763,7 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
     let redis = TestRedis::start().await;
     let cache = redis.redis();
     let composition = Composition::create(&fixture).await?;
-    let typed = composition.schedule(&fixture, 1).await?[0];
+    let typed = composition.schedule(&fixture).await?[0];
     let replica = fixture.replica(Some(cache.clone())).await;
     let mut profile = yocto_worker("dedicated", ExecutionClass::Kata);
     let (mut worker, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
@@ -815,7 +990,7 @@ async fn progress_with_a_stalled_redis_does_not_gate_renewal_or_commit() -> anyh
     )?;
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
-    composition.schedule(&fixture, 1).await?;
+    composition.schedule(&fixture).await?;
     let replica = fixture.replica(Some(redis)).await;
     let (mut worker, _) = replica
         .connect(
@@ -916,9 +1091,9 @@ fn scoped(fixture: &Fixture, composition: &Composition, job: &AssignJob) -> anyh
 #[tokio::test]
 async fn baseline_yocto_worker_gets_the_frozen_check_policy_offer() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
-    let composition = Composition::create(&fixture).await?;
+    let composition = Composition::create_pair(&fixture).await?;
     let jobs = composition
-        .schedule_with(&fixture, 2, |index| index == 0, |_| {})
+        .schedule_with(&fixture, |index| index == 0, |_| {})
         .await?;
     let (disabled, enabled) = (jobs[0], jobs[1]);
     let mut settings = settings();
@@ -954,7 +1129,7 @@ async fn another_replica_resumes_v2_only_with_a_compatible_yocto_offer() -> anyh
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
     let job = composition
-        .schedule_with(&fixture, 1, |_| true, |_| {})
+        .schedule_with(&fixture, |_| true, |_| {})
         .await?[0];
     let replica = fixture.replica(None).await;
     let mut baseline = yocto_worker("dedicated", ExecutionClass::Kvm);
@@ -1036,14 +1211,13 @@ async fn another_replica_resumes_v2_only_with_a_compatible_yocto_offer() -> anyh
 async fn missing_source_route_releases_the_lease_without_offering_the_job() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
-    let missing = "ubs:missing-source".parse()?;
+    let missing: ProjectName = "ubs:missing-source".parse()?;
     let id = composition
         .schedule_with(
             &fixture,
-            1,
             |_| false,
             |execution| {
-                execution.bitbake.project = missing;
+                execution.bitbake.project = missing.clone();
             },
         )
         .await?[0];
@@ -1085,8 +1259,8 @@ async fn missing_source_route_releases_the_lease_without_offering_the_job() -> a
 #[tokio::test]
 async fn oversized_assignment_releases_the_lease_without_offering_the_job() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
-    let composition = Composition::create(&fixture).await?;
-    let jobs = composition.schedule(&fixture, 2).await?;
+    let composition = Composition::create_pair(&fixture).await?;
+    let jobs = composition.schedule(&fixture).await?;
     let (oversized, valid) = (jobs[0], jobs[1]);
 
     // Simulate a job persisted without the scheduler's wire-size check. The
@@ -1162,9 +1336,9 @@ async fn domain_cap_applies_across_replicas_and_accepts_a_named_override() -> an
     let fixture = Fixture::start().await;
     let redis = TestRedis::start().await;
     let redis_client = redis.redis();
-    let composition = Composition::create(&fixture).await?;
+    let composition = Composition::create_pair(&fixture).await?;
     let jobs = composition
-        .schedule_with(&fixture, 2, |_| true, |_| {})
+        .schedule_with(&fixture, |_| true, |_| {})
         .await?;
     let a = fixture.replica(Some(redis_client.clone())).await;
     let b = fixture.replica(Some(redis_client.clone())).await;
@@ -1275,7 +1449,7 @@ async fn badhost_requeues_without_output_and_excludes_the_reporting_worker() -> 
     let cache = redis.redis();
     let composition = Composition::create(&fixture).await?;
     let id = composition
-        .schedule_with(&fixture, 1, |_| true, |_| {})
+        .schedule_with(&fixture, |_| true, |_| {})
         .await?[0];
     let replica = fixture.replica(Some(cache.clone())).await;
     let (mut worker, _) = replica
@@ -1389,7 +1563,7 @@ async fn yocto_retries_only_the_oom_failure() -> anyhow::Result<()> {
             },
         )
         .await?;
-    let id = composition.schedule(&fixture, 1).await?[0];
+    let id = composition.schedule(&fixture).await?[0];
     let replica = fixture.replica(None).await;
     let profile = yocto_worker("oom-then-disk-eviction", ExecutionClass::Container);
     let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;

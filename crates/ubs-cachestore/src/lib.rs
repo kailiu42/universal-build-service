@@ -1,13 +1,14 @@
 //! Domain: `ubs-backend-core`.
 //!
-//! Immutable Yocto cache objects and the HTTP entry points for BitBake services.
+//! Immutable Yocto cache objects and lease-fenced cache state.
 
 mod footer;
 pub mod gc;
 mod routes;
+mod staged;
 mod store;
 
-pub use routes::{BbservSessions, router};
+pub use routes::router;
 pub use store::{CacheCandidate, CacheObject, CacheStore, CacheUsage};
 
 /// Exercises the production parser on arbitrary on-disk footer bytes.

@@ -87,8 +87,7 @@ editable.
 
 Composition Projects have a **Yocto Config** tab next to **Project Config**.
 Edit `_yocto` there, or browse its history to open a read-only revision.
-The editor and overview warn that the Yocto Project no longer maintains
-kirkstone.
+New configurations must use the `scarthgap` release.
 
 Open **Yocto Builds** from a composition project's **Overview** and choose
 a repository and architecture. The target shows the installed plan, ordered

@@ -4,7 +4,7 @@ use thiserror::Error;
 use ubs_model::xml::{self, BuildInfo};
 
 use crate::execution::{self, AssignmentPayload as Payload};
-use crate::worker::v1::{AssignJob, YoctoTask};
+use crate::worker::v1::{AssignJob, YoctoPrepareTask, YoctoTask};
 
 /// Check-policy input read from the single payload of an assignment.
 #[derive(Debug, PartialEq)]
@@ -16,6 +16,8 @@ pub enum AssignmentPayload<'a> {
     },
     /// Typed Yocto payload, not yet validated for execution.
     Yocto(&'a YoctoTask),
+    /// A preparation has no recipe check policy.
+    YoctoPrepare(&'a YoctoPrepareTask),
 }
 
 /// An assignment lacks a valid policy payload. No raw payload is retained.
@@ -48,6 +50,7 @@ pub fn assignment_payload(
 
     match execution::assignment_payload(assignment)? {
         Payload::Yocto(task) => Ok(AssignmentPayload::Yocto(task)),
+        Payload::YoctoPrepare(task) => Ok(AssignmentPayload::YoctoPrepare(task)),
         Payload::Package(buildinfo) => {
             let xml = str::from_utf8(buildinfo).map_err(|_| E::InvalidBuildInfo)?;
             let info: BuildInfo = xml::from_str(xml).map_err(|_| E::InvalidBuildInfo)?;

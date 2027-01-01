@@ -15,7 +15,7 @@ use ubs_db::advisory;
 use ubs_db::build::jobs::{
     BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, CancelOutcome, JobAttempt,
     MatchCursor, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, YoctoClaim, YoctoCommit,
-    YoctoDomainCaps, kill_building_job, yocto_control_jobs,
+    YoctoDispatchKind, YoctoDispatchSpec, YoctoDomainCaps, kill_building_job, yocto_control_jobs,
 };
 use ubs_db::build::workers::PgWorkers;
 use ubs_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
@@ -23,7 +23,7 @@ use ubs_db::dispatch::DispatchQueue;
 use ubs_db::leader::{LeaderElector, Leadership};
 use ubs_db::lease::Claim;
 use ubs_db::testing::{TestDb, expire_build_job_lease, yocto_execution};
-use ubs_db::yocto::results::{YoctoWaveJob, enqueue_precise_wave};
+use ubs_db::yocto::results::{YoctoWaveJob, enqueue_wave};
 use ubs_model::types::{
     Attempt, BuildOutcome, ExecutionClass, GrantRecord, IsolationPolicy, JobId, MultibuildName,
     ProjectName, ResourceGrant, ResourceVector,
@@ -159,9 +159,9 @@ async fn queues_resume_and_retry_use_the_correct_kind_and_scope() {
     sqlx::query(
         "INSERT INTO package_resource_profiles
              (repository_id, arch, package_name, kind, memory_peak)
-         VALUES ($1, 'x86_64', '_yocto_build:1', 'yocto_build', 2),
-                ($1, 'aarch64', '_yocto_build:2', 'yocto_build', 3),
-                ($1, 'x86_64', '_yocto_build:2', 'package', 4)",
+         VALUES ($1, 'x86_64', '_yocto_build:0', 'yocto_build', 2),
+                ($1, 'aarch64', '_yocto_build:0', 'yocto_build', 3),
+                ($1, 'x86_64', '_yocto_build:0', 'package', 4)",
     )
     .bind(f.repository)
     .execute(f.pool())
@@ -172,7 +172,7 @@ async fn queues_resume_and_retry_use_the_correct_kind_and_scope() {
     let package_claim = claimed.pop().unwrap();
     assert_eq!(package_claim.item.lease.job.id, package);
     assert_eq!(package_claim.item.buildinfo, "<buildinfo/>");
-    let lease = f
+    let claim = f
         .queue
         .claim_yocto_priced(
             &selector,
@@ -183,7 +183,8 @@ async fn queues_resume_and_retry_use_the_correct_kind_and_scope() {
             |page| {
                 let first = &page[0];
                 assert_eq!(first.candidate.id, yocto);
-                assert_eq!(first.candidate.package_name, "_yocto_build:1");
+                assert!(matches!(&first.task_spec, YoctoDispatchSpec::Build(_)));
+                assert_eq!(first.candidate.package_name, "_yocto_build:0");
                 assert_eq!(first.candidate.profile.unwrap().memory_peak, Some(2));
                 let sibling = &page[1].candidate;
                 assert_eq!(sibling.id, other);
@@ -201,8 +202,9 @@ async fn queues_resume_and_retry_use_the_correct_kind_and_scope() {
         .await
         .unwrap()
         .unwrap()
-        .item
-        .lease;
+        .item;
+    assert_eq!(claim.kind, YoctoDispatchKind::Build);
+    let lease = claim.lease;
     let mut conn = f.pool().acquire().await.unwrap();
     assert_eq!(
         PgBuildJobs
@@ -308,7 +310,7 @@ async fn racing_claims_recheck_the_frozen_domain_limit_and_retry_the_page() {
 }
 
 #[tokio::test]
-async fn precise_wave_preserves_each_jobs_frozen_payload_through_claim() {
+async fn batch_wave_preserves_its_frozen_payload_and_members_through_claim() {
     let f = Fixture::new().await;
     let target = f.target(ARCH);
     let epoch = f.epoch(ARCH);
@@ -327,11 +329,14 @@ async fn precise_wave_preserves_each_jobs_frozen_payload_through_claim() {
     let mut execution = yocto_execution();
     execution.context_digest = context.parse().unwrap();
     execution.domain_chain = vec![f.fallback];
-    execution.targets = vec!["recipe-variant:do_populate_sysroot".into()];
-    let first = YoctoJobSpec {
+    execution.targets = vec![
+        "recipe-variant:do_populate_sysroot".into(),
+        "other:do_package".into(),
+    ];
+    let spec = YoctoJobSpec {
         version: YoctoSchemaVersion::V1,
         plan_id,
-        mode: YoctoJobMode::Precise,
+        mode: YoctoJobMode::Batch,
         mode_reason: None,
         execution: Some(execution),
         inputs: vec![YoctoInputRef {
@@ -343,63 +348,33 @@ async fn precise_wave_preserves_each_jobs_frozen_payload_through_claim() {
         ignore_sstate: vec!["recipe-variant".into()],
         check_disabled_units: vec![],
     };
-    let mut second = first.clone();
-    second.execution.as_mut().unwrap().targets = vec!["other:do_package".into()];
-    second.inputs[0].path = "cd/other-sstate-object".into();
-    second.ignore_sstate = vec!["other".into()];
-    let specs = [first, second];
-    let units: [MultibuildName; 2] = ["recipe:variant", "other"].map(|name| name.parse().unwrap());
-    let wave: [_; 2] = std::array::from_fn(|index| {
-        (
-            YoctoWaveJob {
-                job_name: ["first", "second"][index],
-                units: std::slice::from_ref(&units[index]),
-                dispatch_score: 0.0,
-            },
-            &specs[index],
-        )
-    });
-    let ids = enqueue_precise_wave(&mut tx, &epoch, &target, &wave)
+    let units: [MultibuildName; 2] = ["other", "recipe:variant"].map(|name| name.parse().unwrap());
+    let wave = [YoctoWaveJob {
+        job_name: "batch",
+        units: &units,
+        dispatch_score: 0.0,
+    }];
+    let ids = enqueue_wave(&mut tx, &epoch, &target, &spec, &wave)
         .await
         .unwrap();
     tx.commit().await.unwrap();
 
-    assert_eq!(ids.len(), 2);
+    let [id] = ids[..] else {
+        panic!("expected a single batch");
+    };
+    let claim = f.first_claim(ARCH).await.unwrap();
+    assert_eq!(claim.item.lease.job.id, id);
     let mut conn = f.pool().acquire().await.unwrap();
-    for ((id, spec), unit) in ids.into_iter().zip(specs).zip(units) {
-        let saved: Json<YoctoJobSpec> =
-            sqlx::query_scalar("SELECT task_spec FROM build_jobs WHERE id = $1")
-                .bind(id.get())
-                .fetch_one(&mut *conn)
-                .await
-                .unwrap();
-        assert_eq!(saved.0, spec);
-        let claim = f
-            .queue
-            .claim_yocto_priced(
-                &selector(ARCH),
-                LEASE,
-                WORKER,
-                &mut MatchCursor::default(),
-                &caps(),
-                |page| {
-                    page.iter()
-                        .find(|entry| entry.candidate.id == id)
-                        .map(|_| (id, grant()))
-                },
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.item.lease.job.id, id);
-        let assignment = PgBuildJobs
-            .yocto_assignment(&mut conn, claim.item.lease)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(assignment.task_spec, spec);
-        assert_eq!(assignment.units, [(unit, "fixture-recipe".to_owned())]);
-    }
+    let assignment = PgBuildJobs
+        .yocto_assignment(&mut conn, claim.item.lease)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(assignment.task_spec, spec);
+    assert_eq!(
+        assignment.units,
+        units.map(|unit| (unit, "fixture-recipe".to_owned()))
+    );
     drop(conn);
     f.db.close().await;
 }
@@ -415,8 +390,8 @@ async fn valid_snapshots_preserve_legacy_empty_and_disabled_check_payloads_on_re
         (f.fallback, Some(json!(["alpha:variant", "beta"]))),
     ];
 
-    for (slot, (domain, units)) in (1..).zip(cases) {
-        let id = f.schedule(ARCH, slot, domain, 0, 0.0).await;
+    for (target_index, (domain, units)) in (1..).zip(cases) {
+        let id = f.schedule(ARCH, target_index, domain, 0, 0.0).await;
         f.set_task_field(id, &["check_disabled_units"], units).await;
         let frozen: Json<Value> =
             sqlx::query_scalar("SELECT task_spec FROM build_jobs WHERE id = $1")
@@ -497,8 +472,8 @@ async fn invalid_snapshots_and_removed_domains_are_diagnosable_but_never_priced(
         (&["version"], Some(json!(2))),
     ];
     let mut expected = Vec::new();
-    for (slot, (path, value)) in (1..).zip(malformed) {
-        let id = f.schedule(ARCH, slot, f.primary, 0, 10.0).await;
+    for (target_index, (path, value)) in (1..).zip(malformed) {
+        let id = f.schedule(ARCH, target_index, f.primary, 0, 10.0).await;
         f.set_task_field(id, path, value).await;
         expected.push((id, false));
     }
@@ -603,10 +578,9 @@ async fn rejected_high_score_yocto_rows_do_not_charge_or_block_later_pages() {
 #[tokio::test]
 async fn assignment_checks_routes_membership_and_the_exact_live_lease() {
     let f = Fixture::new().await;
-    let first = f.schedule(ARCH, 1, f.primary, 0, -1.0).await;
     let units = ["recipe:variant"];
     let plan = f.plan(&units).await;
-    let id = f.schedule(ARCH, 2, f.primary, plan, 0.0).await;
+    let id = f.schedule(ARCH, 1, f.primary, plan, 0.0).await;
     f.pin_units(id, plan, &units).await;
 
     let target = f.target(ARCH);
@@ -615,15 +589,15 @@ async fn assignment_checks_routes_membership_and_the_exact_live_lease() {
     let rows = yocto_control_jobs(&mut conn, &target, Some(&name), 1)
         .await
         .unwrap();
-    assert_eq!(
-        rows[0].job.id, id,
-        "filter by unit before applying the limit"
+    assert_eq!(rows[0].job.id, id);
+    assert_eq!(rows[0].package_name, "_yocto_build:0");
+    let wrong_unit = "other".parse().unwrap();
+    assert!(
+        yocto_control_jobs(&mut conn, &target, Some(&wrong_unit), 1)
+            .await
+            .unwrap()
+            .is_empty()
     );
-    assert_eq!(rows[0].package_name, "_yocto_build:2");
-    let unfiltered = yocto_control_jobs(&mut conn, &target, None, 1)
-        .await
-        .unwrap();
-    assert_eq!(unfiltered[0].job.id, first);
     let preflight = PgBuildJobs
         .yocto_assignment_preflight(&mut conn, rows[0].job)
         .await
@@ -1016,7 +990,14 @@ impl Fixture {
         }
     }
 
-    async fn schedule(&self, arch: &str, slot: u32, domain: i64, plan: i64, score: f64) -> JobId {
+    async fn schedule(
+        &self,
+        arch: &str,
+        target_index: u32,
+        domain: i64,
+        plan: i64,
+        score: f64,
+    ) -> JobId {
         let mut execution = yocto_execution();
         execution.domain_chain = vec![domain];
         execution.layers = vec![YoctoLayerRef {
@@ -1029,11 +1010,7 @@ impl Fixture {
         let spec = YoctoJobSpec {
             version: YoctoSchemaVersion::V1,
             plan_id: plan.max(1),
-            mode: if slot == 0 {
-                YoctoJobMode::Batch
-            } else {
-                YoctoJobMode::Precise
-            },
+            mode: YoctoJobMode::Batch,
             mode_reason: None,
             execution: Some(execution),
             inputs: vec![],
@@ -1041,13 +1018,30 @@ impl Fixture {
             check_disabled_units: vec![],
         };
         let mut tx = self.pool().begin().await.expect("begin Yocto job creation");
+        let mut target = self.target(arch);
+        // Queue tests may need several batches in one architecture and domain.
+        // Each additional batch belongs to a separate repository target.
+        if target_index > 1 {
+            target.repository_id = sqlx::query_scalar(
+                "WITH repo AS (
+                     INSERT INTO repositories (project_id, name) VALUES ($1, $2) RETURNING id
+                 )
+                 INSERT INTO repository_architectures (repository_id, arch, position)
+                 SELECT id, $3, 0 FROM repo RETURNING repository_id",
+            )
+            .bind(self.project)
+            .bind(format!("queue-{arch}-{target_index}"))
+            .bind(arch)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("create an additional queue target");
+        }
         let id = PgBuildJobs
             .create_yocto(
                 &mut tx,
                 &self.epoch(arch),
                 NewYoctoBuildJob {
-                    target: &self.target(arch),
-                    slot,
+                    target: &target,
                     job_name: "yocto-build",
                     plan_digest: &DIGEST.parse().expect("valid fixture plan digest"),
                     task_spec: &spec,
@@ -1097,9 +1091,9 @@ impl Fixture {
                  INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
                  VALUES ($1, $2, $3, '{}') RETURNING id
              ), task AS (
-                 INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
-                                          max_attempts, attempt, generation, settled_at, output)
-                 SELECT 'plan', id, $1, $2, 'succeeded', 2, 1, 1, 0, '{}' FROM context
+                 INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, state,
+                                                 attempt, generation, settled_at, output)
+                 SELECT 'plan', id, $1, $2, 'succeeded', 1, 1, 0, '{}' FROM context
                  RETURNING id, context_id
              ), plan AS (
                  INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
