@@ -207,8 +207,10 @@ helm upgrade --install pilot deploy/helm/ubs --namespace ubs \
 
 Use a separate release, stable controller ID, and dedicated build namespace
 for Yocto. Start with the controller values above and save this overlay as
-`yocto-workload-values.yaml`. Set `package` to `null` to remove the chart
-default; the resulting `workloads` must have exactly one entry.
+`yocto-workload-values.yaml`. Omitting `workloads` selects the default Package
+pool. If you set `workloads`, exactly one of `package` and `yocto` must be
+non-null. If another values file sets `package`, use `package: null` in the
+Yocto overlay to clear it.
 
 ```yaml
 podWorker:
@@ -222,7 +224,6 @@ podWorker:
       node_selector:
         kubernetes.io/arch: amd64
     workloads:
-      package: null
       yocto:
         workspace_dir: /var/lib/ubs-worker/yocto-workspace
         cache_dir: /var/lib/ubs-worker/yocto-cache

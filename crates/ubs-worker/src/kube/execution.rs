@@ -716,18 +716,36 @@ impl Controller {
         ticket: &CapabilityToken,
         transfer_started: bool,
     ) -> Result<bool, Failure> {
+        let upload = Self::authorize_projection(job).await?;
+        self.write_projection(job, name, owner, ticket, upload, transfer_started)
+            .await
+    }
+
+    pub(super) async fn authorize_projection(job: &Job) -> Result<BeginUploadResponse, Failure> {
         let lease = job.current_lease().ok_or(Failure::Fenced)?;
         let mut cancel = job.cancel.clone();
-        let upload: BeginUploadResponse = tokio::select! {
+        tokio::select! {
             biased;
-            _ = cancelled(&mut cancel) => return Err(Failure::Fenced),
-            _ = time::sleep_until(lease.deadline) => return Err(Failure::Retry),
+            _ = cancelled(&mut cancel) => Err(Failure::Fenced),
+            _ = time::sleep_until(lease.deadline) => Err(Failure::Retry),
             response = job.rpc(
                 |_| Ok(BeginUploadRequest { job_id: job.id, attempt: job.attempt }),
                 |mut client, request| async move { client.begin_upload(request).await },
-            ) => response?,
-        };
-        if *job.cap.borrow() != *ticket || job.current_lease().is_none() {
+            ) => response,
+        }
+    }
+
+    pub(super) async fn write_projection(
+        &self,
+        job: &Job,
+        name: &str,
+        owner: &str,
+        ticket: &CapabilityToken,
+        upload: BeginUploadResponse,
+        transfer_started: bool,
+    ) -> Result<bool, Failure> {
+        let connection = job.current_lease().ok_or(Failure::Retry)?;
+        if *job.cap.borrow() != *ticket {
             return Ok(false);
         }
         let upload = if transfer_started {
@@ -739,7 +757,11 @@ impl Controller {
             "token": STANDARD.encode(ticket.as_str()),
             "upload": upload,
         });
-        match self.get("secrets", name).await {
+        let existing = self.get("secrets", name).await;
+        if job.current_lease() != Some(connection) || *job.cap.borrow() != *ticket {
+            return Ok(false);
+        }
+        match existing {
             Ok(Some(secret)) if has_owner(&secret, owner) => {
                 let patch = json!({"metadata":{"resourceVersion":secret["metadata"]["resourceVersion"]},"data":data});
                 self.client

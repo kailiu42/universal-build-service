@@ -437,32 +437,35 @@ impl Job {
         let report = tokio::select! {
             result = &mut run => {
                 done.send_replace(true);
-                if matches!(&result, Ok(Some(_))) {
+                if matches!(&result, kube::YoctoCompletion::Report { .. }) {
                     let _ = timeout(Duration::from_secs(3), follow).await;
                 }
                 result
             }
             () = &mut follow => run.await,
         };
-        let report = match report {
-            Ok(report) => report,
-            Err(error) => {
+        let (outcome, receipt, telemetry) = match report {
+            kube::YoctoCompletion::Unschedulable => return Disposition::Unschedulable,
+            kube::YoctoCompletion::Discard => {
+                return Disposition::not_committed(JobOutcome::Failed, "discard");
+            }
+            kube::YoctoCompletion::Quarantined(error) => {
                 self.drain_host(events, DrainCause::with_error("kube_cleanup", error));
                 return Disposition::Quarantined;
             }
+            kube::YoctoCompletion::Report {
+                outcome,
+                receipt,
+                telemetry,
+            } => (outcome, receipt, telemetry),
         };
-        let (outcome, output, staged) = if let Some(report) = report {
-            let Ok(outcome @ (JobOutcome::Succeeded | JobOutcome::Failed)) =
-                JobOutcome::try_from(report.outcome)
-            else {
-                return Disposition::not_committed(JobOutcome::Failed, "invalid_yocto_outcome");
-            };
+        let (output, staged) = if let Some(report) = receipt {
             let Ok(output) = YoctoBuildOutput::decode(report.output.as_slice()) else {
                 return Disposition::not_committed(JobOutcome::Failed, "invalid_yocto_receipt");
             };
-            (outcome, Some(output), report.files)
+            (Some(output), report.files)
         } else {
-            (JobOutcome::Failed, None, Vec::new())
+            (None, Vec::new())
         };
         self.publish(
             ResultKind::Yocto {
@@ -471,7 +474,7 @@ impl Job {
             },
             &BTreeMap::new(),
             &staged,
-            None,
+            telemetry.as_deref(),
             events,
         )
         .await
@@ -1038,7 +1041,7 @@ impl Job {
                 Effect::Stage(_) => tokio::select! {
                     biased;
                     _ = cancel.changed() => continue,
-                    result = upload::stage(self, kind, files) => result.map(|files| {
+                    result = upload::stage(self, kind, files, staged) => result.map(|files| {
                         manifest = files;
                         if kind.includes_outputs() {
                             manifest.extend_from_slice(staged);

@@ -2,7 +2,7 @@
 {{- $kube := .Values.podWorker.config.kubernetes -}}
 {{- $ctx := dict "root" . "component" "podWorker" -}}
 {{- $kata := eq $kube.mode "kata" -}}
-{{- $yocto := .Values.podWorker.config.workloads.yocto -}}
+{{- $yocto := (.Values.podWorker.config.workloads | default dict).yocto -}}
 {{- range $kind := list "job" "pod" "input" "ticket" "access" }}
 {{- $job := eq $kind "job" }}
 {{- $access := eq $kind "access" }}

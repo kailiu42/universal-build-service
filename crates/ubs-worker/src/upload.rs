@@ -174,21 +174,33 @@ pub(crate) async fn stage(
     job: &Job,
     kind: ResultKind<'_>,
     files: &BTreeMap<String, PathBuf>,
+    staged: &[ResultFile],
 ) -> Result<Vec<ResultFile>, Problem> {
+    let includes_outputs = kind.includes_outputs();
+    // A collected Yocto logfile and its index must be published together.
+    let staged_diagnostics = kind.yocto_output().is_some()
+        && staged.iter().any(|file| file.name == "logfile")
+        && staged.iter().any(|file| file.name == "meta");
+    let mut manifest = Vec::new();
+    if staged_diagnostics && files.is_empty() {
+        return Ok(manifest);
+    }
     let mut target = begin(job).await?;
-    let log = job.root.join(".build.log");
-    let mut manifest = vec![file(job, &mut target, "logfile", &log).await?];
-    if kind.outcome() != JobOutcome::Badhost {
-        let meta = job.root.join(".build.meta");
-        let missing = kind.optional_meta()
-            && tokio::fs::symlink_metadata(&meta)
-                .await
-                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-        if !missing {
-            manifest.push(file(job, &mut target, "meta", &meta).await?);
+    if !staged_diagnostics {
+        let log = job.root.join(".build.log");
+        manifest.push(file(job, &mut target, "logfile", &log).await?);
+        if kind.outcome() != JobOutcome::Badhost {
+            let meta = job.root.join(".build.meta");
+            let missing = kind.optional_meta()
+                && tokio::fs::symlink_metadata(&meta)
+                    .await
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+            if !missing {
+                manifest.push(file(job, &mut target, "meta", &meta).await?);
+            }
         }
     }
-    if kind.includes_outputs() {
+    if includes_outputs {
         for (name, path) in files {
             manifest.push(file(job, &mut target, name, path).await?);
         }

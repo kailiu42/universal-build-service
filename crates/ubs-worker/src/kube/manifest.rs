@@ -351,7 +351,7 @@ pub(super) fn yocto_job(
         ("sstate-mirror", cfg.input_bytes()),
         ("work", work_bytes),
         ("output", scratch_bytes),
-        ("tmp", cfg.disk_overhead.min(64) * crate::resources::MIB),
+        ("tmp", cfg.disk_overhead * crate::resources::MIB),
     ]
     .map(|(name, size_limit_bytes)| TemporaryVolume {
         name,

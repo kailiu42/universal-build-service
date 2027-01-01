@@ -238,9 +238,15 @@ expect_schema_error_args /podWorker/config/provider --set podWorker.config.provi
 expect_schema_error_args /podWorker "${pod_worker_values[@]}" \
   --set-string podWorker.scratch.existingSecret=obsolete
 expect_schema_error_args /podWorker/config/workloads "${pod_worker_values[@]}" \
+  --set-json 'podWorker.config.workloads={}'
+expect_schema_error_args /podWorker/config/workloads "${pod_worker_values[@]}" \
   --set podWorker.config.workloads.package=null
+expect_schema_error_args /podWorker/config/workloads "${pod_worker_values[@]}" \
+  --set podWorker.config.workloads.package=null,podWorker.config.workloads.yocto=null
 expect_schema_error_args /podWorker/config/workloads "${pod_worker_yocto_values[@]}" \
   --set-json 'podWorker.config.workloads.package={"formats":["rpm"]}'
+expect_schema_error_args /podWorker/config/workloads/yocto "${pod_worker_values[@]}" \
+  --set-json 'podWorker.config.workloads={"package":{},"yocto":false}'
 expect_schema_error_args /podWorker/config/workloads/yocto "${pod_worker_yocto_values[@]}" \
   --set-string podWorker.config.workloads.yocto.source_credentials.1=/etc/yocto/credentials.json
 expect_schema_error_args /podWorker/config/workloads/yocto "${pod_worker_yocto_values[@]}" \

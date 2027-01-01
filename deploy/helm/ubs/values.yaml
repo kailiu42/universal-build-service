@@ -424,11 +424,8 @@ podWorker:
       client_id: ubs-worker-default
     storage:
       trusted_origins: []
-    workloads:
-      # For a Yocto build-only pool, set package: null and supply yocto instead.
-      package:
-        # The chart supplies the same digest-pinned Pod worker image for each format.
-        formats: [rpm, deb, arch, apk]
+    # Omit workloads for the default Package pool (rpm, deb, arch, apk).
+    # If set, workloads must contain exactly one non-null entry: package or yocto.
     # All three dimensions are required when enabled: CPU in millicores and
     # memory and disk as binary size strings aligned to MiB. Include Job
     # emptyDir volumes and writable-layer allowance in disk.

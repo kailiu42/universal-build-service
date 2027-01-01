@@ -55,8 +55,9 @@
 {{- $_ := unset $config "kubernetes" -}}
 {{- $_ := set $config "provider" (dict "kind" "kubernetes" "kubernetes" $kube) -}}
 {{- $image := include "ubs.image" . -}}
-{{- if hasKey $config.workloads "yocto" -}}
-  {{- $yocto := $config.workloads.yocto -}}
+{{- $workloads := $config.workloads | default dict -}}
+{{- $yocto := $workloads.yocto -}}
+{{- if $yocto -}}
   {{- if ne (get $kube.node_selector "kubernetes.io/arch") "amd64" -}}
     {{- fail "podWorker Yocto requires the kubernetes.io/arch=amd64 node selector" -}}
   {{- end -}}
@@ -76,12 +77,17 @@
     {{- fail "podWorker Yocto workspace_dir and cache_dir must be disjoint" -}}
   {{- end -}}
   {{- $_ := set $kube "worker_image" $image -}}
+  {{- $_ := set $config "workloads" (dict "yocto" $yocto) -}}
 {{- else -}}
+  {{- $package := $workloads.package | default dict -}}
+  {{- $formats := $package.formats | default (list "rpm" "deb" "arch" "apk") -}}
   {{- $packageImages := dict -}}
-  {{- range $config.workloads.package.formats -}}
+  {{- range $formats -}}
     {{- $_ := set $packageImages . $image -}}
   {{- end -}}
-  {{- $_ := set $config.workloads.package "images" $packageImages -}}
+  {{- $_ := set $package "formats" $formats -}}
+  {{- $_ := set $package "images" $packageImages -}}
+  {{- $_ := set $config "workloads" (dict "package" $package) -}}
 {{- end -}}
 {{- $mounts := dict
     "worker" (dict "id" $kube.owner)
