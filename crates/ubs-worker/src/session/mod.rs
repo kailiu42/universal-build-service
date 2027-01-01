@@ -2558,20 +2558,61 @@ workloads:
     }
 
     #[test]
-    fn native_kvm_and_pod_preflight_admit_all_four_package_formats() -> Result<()> {
+    fn preflight_uses_recipe_format_independent_of_publisher_repotype() -> Result<()> {
         let kvm = config_fixture(VmType::Kvm);
         let pod = config_fixture(VmType::Kube);
-        for (recipe, config) in [
-            ("sample.spec", "Type: spec"),
-            ("sample.dsc", "Type: deb"),
-            ("PKGBUILD", "Type: arch"),
-            ("APKBUILD", "Type: apk\nBinarytype: apk\nRepotype: apk"),
+        let podman = config_fixture(VmType::Podman);
+        for (recipe, config, format) in [
+            (
+                "sample.spec",
+                "Type: spec\nRepotype: debian",
+                PackageFormat::Rpm,
+            ),
+            (
+                "sample.dsc",
+                "Type: deb\nRepotype: rpm-md",
+                PackageFormat::Deb,
+            ),
+            ("PKGBUILD", "Type: arch\nRepotype: apk", PackageFormat::Arch),
+            (
+                "APKBUILD",
+                "Type: apk\nBinarytype: apk\nRepotype: apk deb",
+                PackageFormat::Apk,
+            ),
         ] {
             let info = crate::pod::parse_buildinfo(&buildinfo(recipe, config))?;
-            preflight(&kvm, &info, Execution::NativeKvm, false)
-                .with_context(|| format!("native x86_64 KVM rejected {recipe}"))?;
-            preflight(&pod, &info, Execution::NativePod, false)
-                .with_context(|| format!("native Pod rejected {recipe}"))?;
+            for (worker, execution) in [
+                (&kvm, Execution::NativeKvm),
+                (&pod, Execution::NativePod),
+                (&podman, Execution::RootlessPodman),
+            ] {
+                if execution == Execution::RootlessPodman && format != PackageFormat::Rpm {
+                    // The Podman fixture only has an RPM tooling image.
+                    continue;
+                }
+                let (actual, _) = preflight(worker, &info, execution, false)
+                    .with_context(|| format!("{execution:?} rejected {recipe}"))?;
+                assert_eq!(actual, format, "{recipe} via {execution:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_accepts_module_expansion_metadata() -> Result<()> {
+        let mut info = crate::pod::parse_buildinfo(&buildinfo(
+            "sample.spec",
+            "Type: spec\nExpandFlags: module:example:1",
+        ))?;
+        info.modules.push("example:1".into());
+        for (vm, execution, project_boot) in [
+            (VmType::Kvm, Execution::NativeKvm, true),
+            (VmType::Podman, Execution::RootlessPodman, false),
+        ] {
+            assert_eq!(
+                preflight(&config_fixture(vm), &info, execution, false)?,
+                (PackageFormat::Rpm, project_boot),
+            );
         }
         Ok(())
     }

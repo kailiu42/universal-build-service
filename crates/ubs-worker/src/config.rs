@@ -101,7 +101,7 @@ pub(crate) struct Gateway {
     pub(crate) url: String,
     pub(crate) ca_file: Option<PathBuf>,
     pub(crate) cert_file: Option<PathBuf>,
-    /// mTLS private key; must have mode 0600.
+    /// mTLS private key; must not grant group or other permissions.
     pub(crate) key_file: Option<PathBuf>,
     #[serde(default = "seconds::<30>", with = "duration_text")]
     #[schemars(with = "String")]
@@ -116,7 +116,7 @@ pub(crate) struct Oidc {
     pub(crate) client_id: String,
     #[serde(default = "openid")]
     pub(crate) scope: String,
-    /// Client credentials secret; must have mode 0600.
+    /// Client credentials secret; must not grant group or other permissions.
     pub(crate) client_secret_file: PathBuf,
     pub(crate) ca_file: Option<PathBuf>,
 }
@@ -128,7 +128,7 @@ struct Storage {
     #[schemars(length(min = 1))]
     trusted_origins: Vec<String>,
     ca_file: Option<PathBuf>,
-    /// Combined mTLS certificate and private key PEM; must have mode 0600.
+    /// Combined mTLS certificate and private key PEM; must not grant group or other permissions.
     client_identity_file: Option<PathBuf>,
     #[serde(default)]
     retry: Retry,
@@ -787,8 +787,8 @@ fn regular_file(field: &str, path: &Path) -> Result<Metadata> {
 pub(crate) fn check_private_file(metadata: &Metadata) -> Result<()> {
     ensure!(metadata.is_file(), "credential file must be a regular file");
     ensure!(
-        metadata.permissions().mode() & 0o7777 == 0o600,
-        "credential file must have mode 0600"
+        metadata.permissions().mode() & 0o077 == 0,
+        "credential file must not grant group or other permissions"
     );
     Ok(())
 }
@@ -1783,14 +1783,24 @@ cache: {dir: /var/cache/ubs-worker}
         let mut config = WorkerConfig::parse(YAML)?;
         let secret = dir.path().join("secret");
         fs::write(&secret, b"test-secret")?;
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o640))?;
         config.oidc.client_secret_file = secret.clone();
         config.build.root_dir = dir.path().join("roots");
         config.cache.dir = dir.path().join("cache");
-        assert!(format!("{:#}", config.validate().unwrap_err()).contains("mode 0600"));
 
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
-        config.validate()?;
+        for mode in [0o640, 0o620, 0o610, 0o604, 0o602, 0o601] {
+            fs::set_permissions(&secret, fs::Permissions::from_mode(mode))?;
+            let error = config.validate().unwrap_err();
+            assert!(
+                format!("{error:#}").contains("must not grant group or other permissions"),
+                "unexpected error for mode {mode:04o}: {error:#}"
+            );
+        }
+        for mode in [0o400, 0o600] {
+            fs::set_permissions(&secret, fs::Permissions::from_mode(mode))?;
+            config
+                .validate()
+                .with_context(|| format!("rejected mode {mode:04o}"))?;
+        }
         config.plane()?;
 
         fs::create_dir(&config.build.root_dir)?;

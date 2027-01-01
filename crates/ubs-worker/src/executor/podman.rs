@@ -19,8 +19,7 @@ use ubs_builder::{
     driver::{Cancellation, ReapError, RunRequest, RunResult},
     runtime::verify_artifacts,
 };
-use ubs_buildrecipe::prjconf::{self, RepositoryFormat};
-use ubs_model::{types::PackageFormat, xml::BuildInfo};
+use ubs_model::xml::BuildInfo;
 use ubs_proto::{
     builder::v1::{
         self as wire, IsolationClass, Outcome, Phase, ServerIdentity, StopReason, envelope::Body,
@@ -66,25 +65,6 @@ pub(super) fn validate<'a>(
     let arch = &config.worker.hostarch;
     let plan = args::validate_pod_for_arch(arch, info)?;
     let format = plan.package_format();
-    let expected = match format {
-        PackageFormat::Rpm => RepositoryFormat::Rpm,
-        PackageFormat::Deb => RepositoryFormat::Debian,
-        PackageFormat::Arch => RepositoryFormat::Arch,
-        PackageFormat::Apk => RepositoryFormat::Apk,
-    };
-    let repository = if plan.config.recipe_type == "deb" {
-        prjconf::effective_format(&prjconf::read_ubs_config(
-            arch.as_bytes(),
-            info.config.as_deref().unwrap_or_default().as_bytes(),
-        ))
-    } else {
-        prjconf::effective_format(&plan.config)
-    }
-    .map_err(anyhow::Error::msg)?;
-    ensure!(
-        repository == expected,
-        "project repository format conflicts with rootless Podman recipe"
-    );
     ensure!(
         config.admits_package(format) && config.podman_package_image(format).is_some(),
         "recipe format has no admitted rootless Podman tooling image"

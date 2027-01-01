@@ -72,26 +72,6 @@ pub(crate) fn validate(plan: &BuildPlan<'_>, arch: &str, project_boot: bool) -> 
         "cross builds are not supported"
     );
     ensure!(
-        info.modules.is_empty()
-            && info.modularity_package.is_none()
-            && info.modularity_srcmd5.is_none()
-            && info.modularity_macros.is_none()
-            && info.modularity_label.is_none()
-            && info.modularity_platform.is_none()
-            && info.modularity_meta.is_none()
-            && info.modularity_yaml.is_none(),
-        "modularity is not supported"
-    );
-    ensure!(
-        info.slsaprovenance != Some(true),
-        "slsaprovenance is not supported"
-    );
-    ensure!(info.obsgendiff.is_none(), "obsgendiff is not supported");
-    ensure!(
-        info.preinstallimage.is_none(),
-        "preinstallimage is not supported"
-    );
-    ensure!(
         info.image_types.is_empty()
             && info.container_paths.is_empty()
             && info.containerannotation.is_none(),
@@ -182,9 +162,15 @@ fn native_format(plan: &BuildPlan<'_>, arch: &str) -> Result<v1::RecipeFormat> {
             effective_engine(plan.dependencies, &plan.config),
             None | Some(b"build")
         ) && (format != v1::RecipeFormat::Arch
-            || plan.config.buildengine.as_deref().is_none_or(|name| {
-                matches!(name.as_slice(), b"" | b"0" | b"UNDEFINED" | b"build")
-            })),
+            || [
+                plan.config.buildengine.as_ref().map(|name| name.as_slice()),
+                plan.config
+                    .buildflag(b"buildengine.arch")
+                    .map(|flag| flag.as_bytes()),
+            ]
+            .into_iter()
+            .flatten()
+            .all(|name| matches!(name, b"" | b"0" | b"UNDEFINED" | b"build"))),
         "unsupported native build engine; use the default build engine"
     );
     Ok(format)
@@ -642,25 +628,6 @@ fn options(
 ) -> Result<v1::BuildOptions> {
     // The dispatcher already resolved scheduler policy into buildinfo.
     let active = |name| config.buildflag(name).filter(|flag| flag.is_truthy());
-    ensure!(
-        info.ccache
-            .as_deref()
-            .is_none_or(|value| matches!(value, "" | "0"))
-            && info.nodbgpkgs != Some(true)
-            && info.nosrcpkgs != Some(true)
-            && info.preinstall_dependencies.is_empty()
-            && !info
-                .build_dependencies
-                .iter()
-                .any(|dep| dep.annotation.is_some())
-            && config.target.is_none()
-            && config.hostarch.is_none()
-            && config
-                .singleexport
-                .as_ref()
-                .is_none_or(|value| value.is_empty()),
-        "unsupported native build options"
-    );
     let max_jobs = active(b"maxjobs")
         .map(|flag| {
             std::str::from_utf8(flag.as_bytes())?
@@ -668,55 +635,34 @@ fn options(
                 .context("invalid native maxjobs")
         })
         .transpose()?;
-    let macros = macros(config, arch)?;
-    if format != v1::RecipeFormat::Rpm {
-        ensure!(
-            macros.is_empty()
-                && info.debuginfo != Some(true)
-                && active(b"setvcs").is_none()
-                && config.release_templates.is_none()
-                && config.releaseprg.is_none()
-                && config.releasesuffix.is_none()
-                && (format != v1::RecipeFormat::Arch
-                    || config.buildflag(b"buildengine.arch").is_none_or(|flag| {
-                        matches!(flag.as_bytes(), b"" | b"0" | b"UNDEFINED" | b"build")
-                    })),
-            "unsupported native non-RPM build options or engine; use the default build engine"
-        );
-        return Ok(v1::BuildOptions {
-            release: info.release.clone(),
-            buildtime: info.buildtime.filter(|&time| time != 0),
-            reason: info.reason.clone(),
-            tools: max_jobs.map(|max_jobs| v1::BuildToolConfig {
-                max_jobs: Some(max_jobs),
-                debian: None,
-            }),
-            ..Default::default()
-        });
-    }
-    Ok(v1::BuildOptions {
+    let mut options = v1::BuildOptions {
         release: info.release.clone(),
         buildtime: info.buildtime.filter(|&time| time != 0),
-        disturl: info
-            .disturl
-            .as_ref()
-            .filter(|value| !value.is_empty() && active(b"nodisturl").is_none())
-            .cloned(),
-        vcs: info
-            .vcs
-            .as_ref()
-            .filter(|value| !value.is_empty() && active(b"setvcs").is_some())
-            .cloned(),
         reason: info.reason.clone(),
-        macros,
-        debug: info.debuginfo,
-        changelog: Some(true),
-        baselibs: Some(true),
         tools: max_jobs.map(|max_jobs| v1::BuildToolConfig {
             max_jobs: Some(max_jobs),
             debian: None,
         }),
-    })
+        ..Default::default()
+    };
+    if format != v1::RecipeFormat::Rpm {
+        return Ok(options);
+    }
+    options.disturl = info
+        .disturl
+        .as_ref()
+        .filter(|value| !value.is_empty() && active(b"nodisturl").is_none())
+        .cloned();
+    options.vcs = info
+        .vcs
+        .as_ref()
+        .filter(|value| !value.is_empty() && active(b"setvcs").is_some())
+        .cloned();
+    options.macros = macros(config, arch)?;
+    options.debug = info.debuginfo;
+    options.changelog = Some(true);
+    options.baselibs = Some(true);
+    Ok(options)
 }
 
 fn macros(config: &BuildConfig, arch: &str) -> Result<Vec<v1::MacroDefinition>> {
@@ -743,62 +689,54 @@ fn macros(config: &BuildConfig, arch: &str) -> Result<Vec<v1::MacroDefinition>> 
     for line in &config.macros[*DEFAULT_COUNT..] {
         let line = std::str::from_utf8(line.as_slice())?;
         let line = line.strip_suffix('\n').unwrap_or(line);
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+        let Some(definition) = line.strip_prefix("%define ").map(str::trim_start) else {
             continue;
-        }
-        let (name, value) = line
-            .strip_prefix("%define ")
-            .and_then(|definition| definition.trim_start().split_once(char::is_whitespace))
-            .context("unsupported native RPM project macro directive")?;
-        let parameters = name.split_once('(').filter(|(_, args)| {
-            args.strip_suffix(')')
-                .is_some_and(|args| !args.contains(')'))
-        });
-        let name = parameters.map_or(name, |(name, _)| name);
-        check_macro_name(name)?;
-        // The parser has already joined continuations into a single definition.
-        // The builder accepts only ordinary macro names and single-line values.
-        if parameters.is_some() || line.contains('\n') {
-            ensure!(
-                !line.contains(['\r', '\0']),
-                "unsupported native RPM project macro value"
-            );
+        };
+        ensure!(
+            !definition.contains('\0'),
+            "unsupported native RPM project macro value"
+        );
+        let end = definition
+            .find(char::is_whitespace)
+            .unwrap_or(definition.len());
+        let (name, value) = definition.split_at(end);
+        // The parser wraps raw '%' lines in "%define ". Directives and
+        // parameterized definitions aren't simple builder macros.
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || matches!(name, "define" | "global" | "undefine" | "dnl")
+            || builder_owned_macro(name)
+        {
             continue;
         }
         record_macro(
             &mut definitions,
             &mut by_name,
             name,
-            Cow::Borrowed(value.trim_start()),
+            Cow::Borrowed(value.trim_start_matches([' ', '\t'])),
         )?;
     }
     Ok(definitions)
 }
 
-fn check_macro_name(name: &str) -> Result<()> {
-    ensure!(
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            && !matches!(
-                name,
-                "_target_cpu"
-                    | "_target_os"
-                    | "_topdir"
-                    | "_sourcedir"
-                    | "_rpmdir"
-                    | "_srcrpmdir"
-                    | "_disable_source_fetch"
-                    | "_srcdefattr"
-                    | "_smp_build_ncpus"
-                    | "jobs"
-                    | "_smp_mflags"
-                    | "disturl"
-            ),
-        "unsupported native RPM project macro name: {name}"
-    );
-    Ok(())
+fn builder_owned_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "_target_cpu"
+            | "_target_os"
+            | "_topdir"
+            | "_sourcedir"
+            | "_rpmdir"
+            | "_srcrpmdir"
+            | "_disable_source_fetch"
+            | "_srcdefattr"
+            | "_smp_build_ncpus"
+            | "jobs"
+            | "_smp_mflags"
+            | "disturl"
+    )
 }
 
 fn record_macro<'a>(
@@ -808,9 +746,18 @@ fn record_macro<'a>(
     value: Cow<'_, str>,
 ) -> Result<()> {
     ensure!(
-        !value.is_empty() && !value.contains(['\n', '\r', '\0']),
+        !value.contains('\0'),
         "unsupported native RPM project macro value"
     );
+    // The builder passes this value straight to rpmbuild --define. RPM
+    // requires a body and stops at the first unescaped newline.
+    let value = if value.trim().is_empty() {
+        Cow::Borrowed("%{nil}")
+    } else if value.contains('\n') {
+        Cow::Owned(value.replace('\n', "\\\n"))
+    } else {
+        value
+    };
     if let Some(&index) = by_name.get(name) {
         match value {
             Cow::Borrowed(value) => value.clone_into(&mut definitions[index].value),
@@ -968,7 +915,6 @@ impl<'a> ObjectDisk<'a> {
         let mut features = RecipeFeatures::default();
         while recipe.read_until(b'\n', &mut line)? != 0 {
             check_cancellation(self.cancellation)?;
-            std::str::from_utf8(&line).context("native recipe is not UTF-8")?;
             features.inspect_line(&line)?;
             ensure!(
                 !features.needs_binaries,
