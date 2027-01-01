@@ -17,7 +17,7 @@ use ubs_db::build::jobs::{
     JobAttempt, JobLease, PgBuildJobQueue, PgBuildJobs,
 };
 use ubs_db::build::workers::{PgWorkers, WorkerAvailability, WorkerRepository};
-use ubs_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, sizing_pools, telemetry};
+use ubs_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, telemetry};
 use ubs_db::dispatch::DispatchQueue;
 use ubs_db::leader::{LeaderElector, Leadership};
 use ubs_db::lease::Claim;
@@ -429,29 +429,16 @@ impl Trace {
         });
         let fixture = JobFixture::seed(pg.db()).await?;
         let leader = elect(&pg, ReaperEpoch::ELECTION_NAME).await?;
-        // Test gateways do not run background maintenance. Seed the enforced
-        // interval before either replica loads the durable pool state.
-        let mut tx = pg.db().pool().begin().await?;
-        let fence = ReaperEpoch {
-            epoch: leader.epoch(),
-        };
-        sizing_pools::reconcile(&mut tx, &fence, &[POOL.to_owned()]).await?;
-        tx.commit().await?;
         let replica = async || {
             let mut settings = testing::settings();
+            let pool = settings
+                .sizing
+                .pools
+                .remove("fixture")
+                .context("fixture pool")?;
+            settings.sizing.pools.insert(POOL.into(), pool);
             settings.lease_duration = serde_json::from_str("\"30m\"")?;
             settings.heartbeat_ttl = serde_json::from_str("\"4s\"")?;
-            settings.sizing.pools.insert(
-                POOL.into(),
-                serde_json::from_value(serde_json::json!({
-                    "mode": "enforce",
-                    "enforce": ["memory"],
-                }))?,
-            );
-            settings
-                .sizing
-                .params
-                .insert("retry_limit".into(), 3.into());
             let gateway = testing::gateway(
                 pg.db().clone(),
                 Some(redis.redis().clone()),

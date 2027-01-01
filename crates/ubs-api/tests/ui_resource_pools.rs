@@ -1,4 +1,4 @@
-//! Browser contracts for live pool capacity and resource-sizing statistics.
+//! Browser contracts for live pool capacity and in-flight charges.
 
 #[path = "support/source.rs"]
 pub mod support;
@@ -14,19 +14,16 @@ use axum::{
 use serde_json::{Value, json};
 use sqlx::types::Json;
 use support::{ADMIN, BOB, SourceApi, TestResponse};
-use time::OffsetDateTime;
 use ubs_db::build::workers::WorkerHardware;
 use ubs_model::{
-    types::{ExecutionClass, GrantRecord, ResourceGrant, ResourceVector, SizingMode},
+    types::{ExecutionClass, GrantRecord, ResourceGrant, ResourceVector},
     xml::{self, WorkerStatus},
 };
 use workers::Workers;
 
 const POOLS: &str = "/ui-api/v1/resource-pools";
-const STATISTICS: &str = "/ui-api/v1/resource-statistics";
 const PROJECT: &str = "Private:PoolProject";
 const PACKAGE: &str = "private-pool-package";
-const DAY: i64 = 86_400;
 const GIB: u64 = 1 << 30;
 
 async fn get(api: &SourceApi, path: &str, cookie: Option<&str>) -> TestResponse {
@@ -65,7 +62,7 @@ fn assert_private(response: &Value) {
 }
 
 #[tokio::test]
-async fn both_endpoints_require_an_admin_session_before_validating_input() {
+async fn live_pool_capacity_requires_an_admin_session() {
     let api = SourceApi::configured(None, |api, _| {
         api.with_workers(Arc::new(Workers(
             xml::from_str("<workerstatus/>").expect("empty worker snapshot"),
@@ -75,27 +72,11 @@ async fn both_endpoints_require_an_admin_session_before_validating_input() {
     let admin = api.session(ADMIN).await;
     let bob = api.session(BOB).await;
 
-    for path in [POOLS, STATISTICS] {
-        problem(&get(&api, path, None).await, StatusCode::UNAUTHORIZED);
-        problem(&get(&api, path, Some(&bob)).await, StatusCode::FORBIDDEN);
-        get(&api, path, Some(&admin))
-            .await
-            .assert_status(StatusCode::OK);
-    }
-
-    for days in ["0", "31", "not-a-number"] {
-        let path = format!("{STATISTICS}?days={days}");
-        problem(&get(&api, &path, None).await, StatusCode::UNAUTHORIZED);
-        problem(&get(&api, &path, Some(&bob)).await, StatusCode::FORBIDDEN);
-        problem(
-            &get(&api, &path, Some(&admin)).await,
-            StatusCode::BAD_REQUEST,
-        );
-    }
-    for days in [1, 30] {
-        let response = get_json(&api, &format!("{STATISTICS}?days={days}"), &admin).await;
-        assert_window(&response, days);
-    }
+    problem(&get(&api, POOLS, None).await, StatusCode::UNAUTHORIZED);
+    problem(&get(&api, POOLS, Some(&bob)).await, StatusCode::FORBIDDEN);
+    get(&api, POOLS, Some(&admin))
+        .await
+        .assert_status(StatusCode::OK);
     api.close().await;
 }
 
@@ -148,7 +129,6 @@ fn assigned_grant(cpu_millis: u64, memory_bytes: u64, disk_bytes: u64) -> GrantR
         attempt: 1,
         // Capacity uses current registration rather than the pool at dispatch.
         pool: "pool-at-dispatch".into(),
-        mode: SizingMode::Shadow,
         actual: ResourceGrant {
             charged: ResourceVector {
                 cpu_millis,
@@ -158,8 +138,6 @@ fn assigned_grant(cpu_millis: u64, memory_bytes: u64, disk_bytes: u64) -> GrantR
             jobs: 1,
             cpu_limit_millis: cpu_millis,
         },
-        shadow: None,
-        decision: None,
         recipe_type: "spec".into(),
         execution_class: ExecutionClass::Kvm,
     }
@@ -327,160 +305,13 @@ async fn live_capacity_and_charges_keep_offline_work_and_unknown_values_separate
     api.close().await;
 }
 
-async fn seed_statistics(api: &SourceApi, repository: i64, latest: OffsetDateTime) {
-    sqlx::query(
-        "WITH samples(id, seconds_before_latest, pool, mode, attempt, outcome, failure, peak) AS (
-             VALUES (1, 777600, 'observed', 'shadow',  1, 'succeeded', NULL,            64),
-                    (2,  86400, 'observed', 'shadow',  1, 'succeeded', NULL,          NULL),
-                    (3,      0, 'observed', 'shadow',  1, 'succeeded', NULL,           256),
-                    (4,    400, 'observed', 'enforce', 1, 'failed',    'memory_strong', 512),
-                    (5,    300, 'observed', 'enforce', 1, 'failed',    'memory_weak', NULL),
-                    (6,    200, 'observed', 'enforce', 1, 'failed',    'memory_weak',   128),
-                    (7,    100, 'observed', 'enforce', 1, 'succeeded', NULL,           128),
-                    (8,     50, 'retry',    'off',     2, 'failed',    'memory_strong', 512)
-         )
-         INSERT INTO build_resource_telemetry (
-             finished_at, job_id, attempt, repository_id, arch, package_name, srcmd5,
-             versrel, worker_id, worker_pool, sizing_mode, outcome, failure_class,
-             working_set_peak, resource_grant, shadow_grant
-         )
-         SELECT $1::timestamptz - seconds_before_latest * interval '1 second', id, attempt,
-                $2, 'x86_64', $3, '0123456789abcdef0123456789abcdef', '1-1',
-                'private-worker-history', pool, mode, outcome, failure, peak,
-                $4::jsonb, CASE WHEN mode = 'shadow' THEN $5::jsonb END
-         FROM samples",
-    )
-    .bind(latest)
-    .bind(repository)
-    .bind(PACKAGE)
-    .bind(Json(assigned_grant(1_000, 256, 0).actual))
-    .bind(Json(assigned_grant(500, 128, 10).actual))
-    .execute(api.db().pool())
-    .await
-    .expect("store timestamped telemetry with mixed evidence and sizing modes");
-}
-
-fn assert_window(response: &Value, days: i64) {
-    let start = response["window"]["start"]
-        .as_i64()
-        .expect("window start in Unix seconds");
-    let end = response["window"]["end"]
-        .as_i64()
-        .expect("window end in Unix seconds");
-    assert_eq!(end - start, days * DAY);
-}
-
-fn mode<'a>(pool: &'a Value, name: &str) -> &'a Value {
-    pool["modes"]
-        .as_array()
-        .expect("modes array")
-        .iter()
-        .find(|mode| mode["mode"] == name)
-        .unwrap_or_else(|| panic!("missing {name} mode in {pool}"))
-}
-
 #[tokio::test]
-async fn statistics_report_thresholds_and_group_observed_attempts_by_pool_and_mode() {
-    // Statistics do not need the live worker status service.
+async fn live_capacity_requires_worker_status() {
     let api = SourceApi::start().await;
     let admin = api.session(ADMIN).await;
     problem(
         &get(&api, POOLS, Some(&admin)).await,
         StatusCode::SERVICE_UNAVAILABLE,
     );
-    let empty = get_json(&api, STATISTICS, &admin).await;
-    assert_eq!(empty["pools"], json!([]));
-    assert_eq!(
-        empty["thresholds"],
-        json!({
-            "min_samples": 500,
-            "min_span_seconds": 604_800,
-            "min_memory_coverage": 0.99,
-            "max_memory_ratio_median": 1.6,
-            "min_replay_makespan_reduction": 0.15,
-            "max_first_attempt_oom_rate": 0.01,
-            "rollback_first_attempt_oom_rate": 0.03
-        })
-    );
-
-    let repository = seed_target(&api).await;
-    // Keep samples well away from the window edges; the oldest is ten days old.
-    let latest = OffsetDateTime::now_utc().unix_timestamp() - DAY;
-    seed_statistics(
-        &api,
-        repository,
-        OffsetDateTime::from_unix_timestamp(latest).expect("fixture finish time"),
-    )
-    .await;
-
-    let response = get_json(&api, STATISTICS, &admin).await;
-    assert_window(&response, 14);
-    let pools = response["pools"].as_array().expect("pools array");
-    assert_eq!(pools.len(), 2);
-    let pool = pools
-        .iter()
-        .find(|pool| pool["pool"] == "observed")
-        .expect("observed pool");
-    assert_eq!(pool["latest_observed_mode"], "shadow");
-    assert_eq!(pool["modes"].as_array().expect("modes array").len(), 2);
-    assert_eq!(
-        mode(pool, "shadow"),
-        &json!({
-            "mode": "shadow", "samples": 3,
-            "first_finished_at": latest - 9 * DAY, "last_finished_at": latest,
-            "span_seconds": 9 * DAY,
-            "memory_coverage": {"covered": 1, "known": 2, "rate": 0.5},
-            "memory_ratio_median": 1.25,
-            "first_attempts": {"total": 3, "oom_strong": 0, "oom_weak": 0, "oom_rate": 0.0},
-            "shadow": {
-                "samples": 3,
-                "recommended": charge(1_500, 384, 30), "actual": charge(3_000, 768, 0),
-                "ratio": {"cpu": 0.5, "memory": 0.5, "disk": null}
-            },
-            "replay_makespan_reduction": null
-        })
-    );
-    assert_eq!(
-        mode(pool, "enforce"),
-        &json!({
-            "mode": "enforce", "samples": 4,
-            "first_finished_at": latest - 400, "last_finished_at": latest - 100,
-            "span_seconds": 300,
-            "memory_coverage": {"covered": 1, "known": 2, "rate": 0.5},
-            "memory_ratio_median": 1.25,
-            "first_attempts": {"total": 4, "oom_strong": 1, "oom_weak": 2, "oom_rate": 0.75},
-            "shadow": null, "replay_makespan_reduction": null
-        })
-    );
-    let retry = pools
-        .iter()
-        .find(|pool| pool["pool"] == "retry")
-        .expect("retry-only pool");
-    assert_eq!(
-        retry,
-        &json!({
-            "pool": "retry", "latest_observed_mode": "off",
-            "modes": [{
-                "mode": "off", "samples": 1,
-                "first_finished_at": latest - 50, "last_finished_at": latest - 50,
-                "span_seconds": 0, "memory_coverage": null, "memory_ratio_median": null,
-                "first_attempts": null, "shadow": null, "replay_makespan_reduction": null
-            }]
-        })
-    );
-    assert_private(&response);
-
-    let shorter = get_json(&api, &format!("{STATISTICS}?days=7"), &admin).await;
-    assert_window(&shorter, 7);
-    let pool = shorter["pools"]
-        .as_array()
-        .expect("pools array")
-        .iter()
-        .find(|pool| pool["pool"] == "observed")
-        .expect("observed pool in shortened window");
-    let shadow = mode(pool, "shadow");
-    assert_eq!(shadow["samples"], 2);
-    assert_eq!(shadow["first_finished_at"], latest - DAY);
-    assert_eq!(shadow["span_seconds"], DAY);
     api.close().await;
 }

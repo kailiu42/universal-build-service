@@ -2,14 +2,14 @@
 
 use metrics::SharedString;
 use ubs_model::types::{
-    Arch, GrantRecord, ResourceTelemetry, TelemetryLogFeatures, TelemetryMetadata,
+    Arch, BuildOutcome, FailureClass, GrantRecord, ResourceTelemetry, TelemetryMetadata,
 };
-use ubs_proto::worker::v1::{LogSignal, ResourceTelemetry as WorkerTelemetry};
+use ubs_proto::worker::v1::ResourceTelemetry as WorkerTelemetry;
 
 const MAX_STAGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub(crate) const MAX_BYTES: u64 = 1 << 50;
 
-pub(crate) fn cleanse(raw: WorkerTelemetry) -> ResourceTelemetry {
+pub(crate) fn cleanse(raw: WorkerTelemetry, outcome: &BuildOutcome) -> ResourceTelemetry {
     let duration = |value: Option<u64>| value.filter(|&value| value <= MAX_STAGE_MS);
     let bytes = |value: Option<u64>| value.filter(|&value| value <= MAX_BYTES);
     let pressure = |value: Option<u64>| value.filter(|&value| value <= MAX_STAGE_MS * 1000);
@@ -21,10 +21,18 @@ pub(crate) fn cleanse(raw: WorkerTelemetry) -> ResourceTelemetry {
         cpu_psi_some_us: pressure(raw.cpu_pressure_us),
         memory_psi_some_us: pressure(raw.memory_pressure_us),
         io_psi_some_us: pressure(raw.io_pressure_us),
-        log_features: log_features(&raw.log_signals),
         ..TelemetryMetadata::default()
     };
-    let mut sample = ResourceTelemetry {
+    let failure_class = (*outcome == BuildOutcome::Failed).then(|| {
+        if raw.oom_kills.is_some_and(|count| count > 0) {
+            FailureClass::MemoryStrong
+        } else if raw.disk_evictions.is_some_and(|count| count > 0) {
+            FailureClass::DiskStrong
+        } else {
+            FailureClass::Other
+        }
+    });
+    ResourceTelemetry {
         main_wall_ms: duration(raw.main_wall_ms),
         main_cpu_ms: duration(raw.main_cpu_ms),
         setup_ms: duration(raw.setup_wall_ms),
@@ -34,32 +42,9 @@ pub(crate) fn cleanse(raw: WorkerTelemetry) -> ResourceTelemetry {
         disk_peak: bytes(raw.disk_peak_bytes),
         oom_kills: raw.oom_kills.map(u64::from),
         metadata: (metadata != TelemetryMetadata::default()).then_some(metadata),
-        evidence: (!raw.evidence.is_empty()).then_some(raw.evidence),
+        failure_class,
         ..ResourceTelemetry::default()
-    };
-    sample.normalize();
-    sample.evidence = sample.evidence.filter(|text| !text.is_empty());
-    sample
-}
-
-fn log_features(signals: &[i32]) -> Option<TelemetryLogFeatures> {
-    let (mut kernel_oom, mut enospc, mut suspected_race) = (false, false, false);
-    for &signal in signals {
-        match LogSignal::try_from(signal) {
-            Ok(LogSignal::KernelOom) => kernel_oom = true,
-            Ok(LogSignal::NoSpace) => enospc = true,
-            Ok(LogSignal::ParallelRace) => suspected_race = true,
-            _ => continue,
-        }
-        if kernel_oom && enospc && suspected_race {
-            break;
-        }
     }
-    (kernel_oom || enospc || suspected_race).then_some(TelemetryLogFeatures {
-        kernel_oom: Some(kernel_oom),
-        enospc: Some(enospc),
-        suspected_race: Some(suspected_race),
-    })
 }
 
 pub(crate) fn record_accepted(arch: &Arch, grant: GrantRecord, sample: Option<&ResourceTelemetry>) {
@@ -67,7 +52,6 @@ pub(crate) fn record_accepted(arch: &Arch, grant: GrantRecord, sample: Option<&R
         ("pool", SharedString::from(grant.pool)),
         ("arch", SharedString::from(arch.as_str().to_owned())),
         ("recipe_type", SharedString::from(grant.recipe_type)),
-        ("mode", SharedString::from(grant.mode.as_str())),
     ];
     metrics::histogram!("ubs_dispatcher_build_parallelism_jobs", &labels)
         .record(f64::from(grant.actual.jobs));
@@ -85,35 +69,6 @@ pub(crate) fn record_accepted(arch: &Arch, grant: GrantRecord, sample: Option<&R
     {
         metrics::histogram!("ubs_dispatcher_disk_grant_to_usage_ratio", &labels)
             .record(grant.actual.charged.disk_bytes as f64 / usage);
-    }
-    let Some(decision) = grant.decision else {
-        return;
-    };
-    let prediction = &decision.inputs["prediction"];
-    // A shadow quote need not describe the executor's actual parallelism.
-    if prediction["jobs"].as_u64() != Some(u64::from(grant.actual.jobs)) {
-        return;
-    }
-    if let (Some(predicted), Some(actual)) = (
-        prediction["memory_bytes"]
-            .as_f64()
-            .filter(|&value| value > 0.0),
-        positive(sample.working_set_peak),
-    ) {
-        metrics::histogram!("ubs_dispatcher_memory_prediction_relative_error", &labels)
-            .record((predicted - actual).abs() / actual);
-    }
-    if let (Some(predicted), Some(setup), Some(main), Some(post)) = (
-        prediction["duration_ms"]
-            .as_f64()
-            .filter(|&value| value > 0.0),
-        sample.setup_ms,
-        sample.main_wall_ms,
-        sample.post_ms,
-    ) && let Some(actual) = positive(Some(setup + main + post))
-    {
-        metrics::histogram!("ubs_dispatcher_duration_prediction_relative_error", &labels)
-            .record((predicted - actual).abs() / actual);
     }
 }
 

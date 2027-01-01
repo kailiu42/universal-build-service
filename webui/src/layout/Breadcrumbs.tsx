@@ -18,7 +18,7 @@ const sections: Record<string, string> = {
   "/api-docs": "API Documentation",
   "/admin/configuration": "Site Configuration",
   "/admin/workers": "Worker Monitor",
-  "/admin/resources": "Resource Sizing",
+  "/admin/resources": "Worker Pools",
   "/admin/sources": "Source Access",
   "/project/key/$project": "Signing Key",
   "/project/resources/$project": "Resource Policy",

@@ -7,15 +7,14 @@ use std::time::Duration;
 use common::{
     DEADLINE, Fixture, Replica, assign, assigned, failed_result, heartbeat, reply, resume,
 };
-use serde_json::json;
 use tokio::time::{sleep, timeout};
 use tonic::{Code, Status};
 use ubs_db::build::jobs::{BuildJobRepository, BuildJobState, CancelMode, JobLease, PgBuildJobs};
-use ubs_db::build::{profiles, scheduling::list_target_jobs, sizing_pools, telemetry};
+use ubs_db::build::{scheduling::list_target_jobs, telemetry};
 use ubs_db::testing::{TestRedis, expire_build_job_badhost};
 use ubs_dispatcher::liveness::{Heartbeat, Liveness, RedisLiveness};
 use ubs_dispatcher::testing::{
-    FakeWorker, WORKER_BEARER, hello, lane_hooks, offer, rpc_request, set_provider, settings,
+    FakeWorker, WORKER_BEARER, free_resources, hello, lane_hooks, offer, rpc_request, set_provider,
 };
 use ubs_model::types::{
     BuildOutcome, ExecutionProvider, FailureClass, IsolationPolicy, JobId, PackageFormat,
@@ -26,8 +25,8 @@ use ubs_proto::worker::v1::session_request::Message;
 use ubs_proto::worker::v1::session_response;
 use ubs_proto::worker::v1::{
     AssignJob, BootFailure, CancelMode as WireCancelMode, CommitResultRequest, CommitResultStatus,
-    ExecutionClass, Hello, JobFinished, JobOutcome, LogSignal, Ready, ResourceTelemetry,
-    ResourceVector, ResultFile,
+    ExecutionClass, Hello, JobFinished, JobOutcome, Ready, ResourceTelemetry, ResourceVector,
+    ResultFile,
 };
 use ubs_storage_client::v1::MAX_RESULT_FILES;
 
@@ -115,7 +114,7 @@ async fn deb_without_bootstrap_pin_is_not_offered_to_native_kvm() -> anyhow::Res
     worker
         .send(Message::Ready(Ready {
             free_slots: 1,
-            free: None,
+            free: Some(CAPACITY),
         }))
         .await?;
     timeout(DEADLINE, hooks.wait_for_batches(batches + 1)).await?;
@@ -368,7 +367,7 @@ async fn project_boot_settles_before_build_start_without_telemetry() -> anyhow::
     let (_, batches) = hooks.batch_counts();
     kata.send(Message::Ready(Ready {
         free_slots: 1,
-        free: None,
+        free: Some(free_resources(1)),
     }))
     .await?;
     timeout(DEADLINE, hooks.wait_for_batches(batches + 1)).await?;
@@ -440,50 +439,37 @@ async fn finished(worker: &FakeWorker, job: &AssignJob) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn enforced_project_boot_ignores_oom_and_replays_across_replicas() -> anyhow::Result<()> {
+async fn project_boot_ignores_oom_and_replays_across_replicas() -> anyhow::Result<()> {
     const BOOT: &str = "boot-oom";
     const RECIPE: &str = "recipe-oom";
-    const WORKER: &str = "enforced-kvm";
+    const WORKER: &str = "boot-kvm";
     let fixture = Fixture::start().await;
-    let (leader, epoch) = fixture.elect_reaper("enforce").await;
-    let mut tx = fixture.db().pool().begin().await?;
-    sizing_pools::reconcile(&mut tx, &epoch, &["fixture".into()]).await?;
-    tx.commit().await?;
-    let config = || {
-        let mut config = settings();
-        config.sizing.pools.insert(
-            "fixture".into(),
-            serde_json::from_value(json!({"mode": "enforce", "enforce": ["memory"]}))
-                .expect("valid enforce configuration"),
-        );
-        config
-    };
     let redis = TestRedis::start().await;
-    let first = fixture
-        .start_replica(fixture.db().clone(), config(), Some(redis.redis().clone()))
-        .await;
-    let second = fixture
-        .start_replica(fixture.db().clone(), config(), Some(redis.redis().clone()))
-        .await;
+    let first = fixture.replica(Some(redis.redis().clone())).await;
+    let second = fixture.replica(Some(redis.redis().clone())).await;
     let live = RedisLiveness::new(Some(redis.redis().clone()));
     let (mut worker, _) = first.connect(WORKER_BEARER, kvm(WORKER)).await;
 
     let id = enqueue_boot(&fixture, BOOT).await?;
     let boot = ready(&mut worker).await?;
     assert_eq!(boot.job_id, id.get().cast_unsigned());
-    assert!(
-        boot.grant.is_some(),
-        "the failed attempt must have an enforced grant"
-    );
+    let memory = |job: &AssignJob| {
+        job.grant
+            .as_ref()
+            .unwrap()
+            .charged
+            .as_ref()
+            .unwrap()
+            .memory_bytes
+    };
+    assert_eq!(memory(&boot), 8 * GIB);
     record_heartbeat(&live, WORKER, &worker, &boot).await?;
     let oom = ResourceTelemetry {
         oom_kills: Some(1),
-        // KVM attribution treats guest log evidence as weak, not the host counter.
-        log_signals: vec![LogSignal::KernelOom.into()],
         ..ResourceTelemetry::default()
     };
     let request = CommitResultRequest {
-        telemetry: Some(oom.clone()),
+        telemetry: Some(oom),
         ..boot_request(&boot, BootFailure::Session)
     };
     let (a, b) = tokio::join!(
@@ -528,23 +514,7 @@ async fn enforced_project_boot_ignores_oom_and_replays_across_replicas() -> anyh
             .is_empty()
     );
     drop(conn);
-    let mut tx = fixture.db().pool().begin().await?;
-    assert_eq!(
-        profiles::fold_pending(&mut tx, &epoch, 16, ubs_sizing::fit).await?,
-        0
-    );
-    tx.commit().await?;
-    let mut conn = fixture.db().pool().acquire().await?;
-    let keys = [(target.repository_id, &boot_name)];
-    assert!(matches!(
-        profiles::load_batch(&mut conn, &target.arch, &keys)
-            .await?
-            .as_slice(),
-        [None]
-    ));
-    drop(conn);
-
-    // The same KVM session reporting the same evidence without BootFailure
+    // The same KVM session reporting a guest OOM without BootFailure
     // must still produce a normal resource retry and a training row.
     finished(&worker, &boot).await?;
     let id = enqueue_boot(&fixture, RECIPE).await?;
@@ -565,6 +535,7 @@ async fn enforced_project_boot_ignores_oom_and_replays_across_replicas() -> anyh
     let retry = ready(&mut worker).await?;
     assert_eq!(retry.job_id, recipe.job_id);
     assert_eq!(retry.attempt, recipe.attempt + 1);
+    assert_eq!(memory(&retry), memory(&recipe) * 2);
     let retry_lease = JobLease::from_wire(retry.job_id, retry.attempt, retry.lease_id)?;
     let mut conn = fixture.db().pool().acquire().await?;
     let context = PgBuildJobs
@@ -578,10 +549,10 @@ async fn enforced_project_boot_ignores_oom_and_replays_across_replicas() -> anyh
     };
     assert_eq!(
         row.observations.failure_class,
-        Some(FailureClass::MemoryWeak)
+        Some(FailureClass::MemoryStrong)
     );
 
-    drop((conn, leader, worker, first, second));
+    drop((conn, worker, first, second));
     redis.close().await;
     fixture.close().await;
     Ok(())

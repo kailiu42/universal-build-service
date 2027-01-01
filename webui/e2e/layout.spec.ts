@@ -559,7 +559,7 @@ for (const theme of ["light", "dark"] as const) {
         [
           "Site Configuration",
           "Worker Monitor",
-          "Resource Sizing",
+          "Worker Pools",
           "Source Access",
         ],
         "Worker Monitor",

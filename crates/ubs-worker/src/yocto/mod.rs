@@ -694,6 +694,7 @@ fn encode_request(
         .bitbake
         .as_ref()
         .context("missing BitBake snapshot")?;
+    tracing::debug!(jobs, "applying granted Yocto parallelism");
     Ok(serde_json::to_vec(&Request {
         schema_version: task.schema_version,
         bitbake_commit: &bitbake.commit,
@@ -756,9 +757,6 @@ impl Completion {
 
     fn podman_disk_exhausted(mut self, error: anyhow::Error) -> Self {
         self.outcome = JobOutcome::Badhost;
-        self.telemetry
-            .get_or_insert_with(ResourceTelemetry::default)
-            .disk_evictions = Some(1);
         self.drain = Some(DrainCause::with_error("yocto_host_reserve", error));
         self
     }
@@ -842,14 +840,7 @@ async fn execute_job(
         message: "missing Yocto cgroup delegation",
         cause: DrainCause::new("cgroup_setup"),
     })?;
-    let fallback;
-    let grant = match &job.grant {
-        Some(grant) => grant,
-        None => {
-            fallback = runtime.resources.yocto_grant(config);
-            &fallback
-        }
-    };
+    let grant = job.grant.as_ref().ok_or("missing Yocto resource grant")?;
     let charged = grant
         .charged
         .as_ref()

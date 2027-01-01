@@ -257,7 +257,7 @@ impl Writer<'_> {
             meta: &meta.text,
             meta_md5: &meta.md5,
             sign: self.sign,
-            dispatch_score: dispatch_score(0, 0, reason == "source change", 0, 0),
+            dispatch_score: dispatch_score(0, 0, reason == "source change", 0),
         };
         if let Some(bounded) = bounded {
             let result = ledger::dispatch(

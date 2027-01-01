@@ -6,7 +6,6 @@ use tokio::time::timeout;
 
 use super::{
     Run, Scenario, alpine, arch, debian, p2_source, pending::Pending, pod_worker, report::Report,
-    sizing,
 };
 
 // Only block consumers of a failed check. In particular, missing build APIs
@@ -37,13 +36,6 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
 
 fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
     match id {
-        "sizing.race" | "sizing.shadow" => {
-            build_timeout.saturating_mul(3) + Duration::from_secs(180)
-        }
-        "sizing.b12" => build_timeout.saturating_mul(5) + Duration::from_secs(120),
-        "sizing.oom" | "sizing.disk" | "sizing.protocol" => {
-            build_timeout.saturating_mul(4) + Duration::from_secs(120)
-        }
         // Let the inner deadline report the last package status first.
         "build.wait" => build_timeout.saturating_add(Duration::from_secs(60)),
         "pod.arch.seed" => Duration::from_secs(7200),
@@ -85,12 +77,7 @@ impl Run {
             Scenario::Arch => arch::STEPS,
             Scenario::Debian => debian::STEPS,
             Scenario::Alpine => alpine::STEPS,
-            Scenario::Sizing
-                if std::env::var("UBS_E2E_PROTOCOL_MODE").as_deref() == Ok("old-dispatcher") =>
-            {
-                sizing::LEGACY_STEPS
-            }
-            Scenario::Sizing => sizing::STEPS,
+            Scenario::Sizing => pod_worker::SIZING_STEPS,
             Scenario::P2Source => p2_source::STEPS,
             Scenario::P2Search => p2_source::SEARCH_STEPS,
             Scenario::PodWorker | Scenario::PodWorkerLifecycle | Scenario::PodWorkerVm => {
@@ -134,12 +121,12 @@ impl Run {
                     self.diagnose(alpine::PROJECT, &["ubs-lib", "ubs-app"])
                         .await?
                 }
-                Scenario::P2Source
+                Scenario::Sizing
+                | Scenario::P2Source
                 | Scenario::P2Search
                 | Scenario::PodWorker
                 | Scenario::PodWorkerLifecycle
                 | Scenario::PodWorkerVm => {}
-                Scenario::Sizing => self.diagnose(sizing::PROJECT, sizing::PACKAGES).await?,
             }
             return Ok(ExitCode::FAILURE);
         }
@@ -228,7 +215,6 @@ impl Run {
             }
             "base.upload" => self.base_upload().await,
             "base.ready" => self.base_ready().await,
-            id if id.starts_with("sizing.") => sizing::step(self, id).await,
             id if id.starts_with("pod.") => pod_worker::step(self, id).await,
             "hello.project" => {
                 self.login_admin().await?;

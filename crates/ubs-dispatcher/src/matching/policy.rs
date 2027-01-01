@@ -2,14 +2,14 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use ubs_db::build::{
-    jobs::{WaitingJob, WaitingYoctoJob},
+    jobs::{PricedCandidate, WaitingJob, WaitingYoctoJob},
     scheduling::WaitDiagnostic,
 };
 use ubs_model::{
     types::{
         Arch, DiskClass, EffectivePolicy, ExecutionFeature, ExecutionOffer, ExecutionRejection,
-        ExecutionRequirement, ExecutionSession, FrozenWorkload, OfferedWorkload, PackageFormat,
-        ResourceVector, SizingMode, WaitReason, YoctoExecutor, YoctoTaskSchema,
+        ExecutionRequirement, ExecutionSession, FrozenWorkload, GrantRecord, OfferedWorkload,
+        PackageFormat, ResourceVector, WaitReason, YoctoExecutor, YoctoTaskSchema,
     },
     xml::BuildInfo,
     yocto::{YoctoJobSpec, YoctoRelease},
@@ -20,43 +20,7 @@ use ubs_proto::{
 };
 
 use super::SessionProfile;
-use crate::{Gateway, capability, inputs, lease, pesign};
-
-const PACKAGE_FORMATS: [RepositoryFormat; 4] = [
-    RepositoryFormat::Rpm,
-    RepositoryFormat::Debian,
-    RepositoryFormat::Arch,
-    RepositoryFormat::Apk,
-];
-
-fn package_format(format: RepositoryFormat) -> PackageFormat {
-    match format {
-        RepositoryFormat::Rpm => PackageFormat::Rpm,
-        RepositoryFormat::Debian => PackageFormat::Deb,
-        RepositoryFormat::Arch => PackageFormat::Arch,
-        RepositoryFormat::Apk => PackageFormat::Apk,
-    }
-}
-
-/// The pricing hint can rule out a known mismatch, but is not a dispatch authorization.
-pub(crate) fn supports_package_candidate(
-    recipe: Option<&str>,
-    target: &Arch,
-    worker: &SessionProfile,
-) -> bool {
-    let format = recipe.and_then(|name| {
-        PACKAGE_FORMATS
-            .iter()
-            .copied()
-            .find(|format| format.recipe() == name)
-            .map(package_format)
-    });
-    worker.execution.offers().iter().any(|offer| {
-        &offer.arch == target
-            && matches!(offer.workload, OfferedWorkload::Package { format: offered }
-                if recipe.is_none() || format == Some(offered))
-    })
-}
+use crate::{Gateway, capability, inputs, pesign};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RouteError {
@@ -119,6 +83,7 @@ impl PackageRoute {
         requires_pesign: bool,
         badhost: bool,
     ) -> Result<Selection, RouteError> {
+        JobLane::Package.admit(target, policy, worker)?;
         self.check(
             target,
             policy,
@@ -130,30 +95,6 @@ impl PackageRoute {
         .map(|(offer, _)| selection(worker, offer, policy, pesign_features(requires_pesign)))
     }
 
-    pub(crate) fn admit_priced(
-        &self,
-        target: &Arch,
-        policy: &EffectivePolicy,
-        worker: &SessionProfile,
-        charged: &mut ResourceVector,
-        max_disk: u64,
-        requires_pesign: bool,
-    ) -> Result<Selection, RouteError> {
-        let disk = GrantDisk::Bounds {
-            min: charged.disk_bytes,
-            max: max_disk,
-        };
-        let (offer, disk_bytes) =
-            self.check(target, policy, worker, disk, requires_pesign, false)?;
-        charged.disk_bytes = disk_bytes;
-        Ok(selection(
-            worker,
-            offer,
-            policy,
-            pesign_features(requires_pesign),
-        ))
-    }
-
     fn check<'a>(
         &self,
         target: &Arch,
@@ -163,7 +104,6 @@ impl PackageRoute {
         requires_pesign: bool,
         badhost: bool,
     ) -> Result<(&'a ExecutionOffer, u64), RouteError> {
-        JobLane::Package.admit(target, policy, worker)?;
         let format = self
             .format
             .ok_or(RouteError::Policy(WaitReason::Capabilities))?;
@@ -246,26 +186,6 @@ impl JobLane {
     }
 }
 
-/// Cheap rejection filter for maintenance; never authorizes a lease.
-pub(crate) fn registered_policy_prefilter(
-    policy: &EffectivePolicy,
-    worker: &ubs_db::build::workers::WorkerHello,
-) -> bool {
-    worker.protocol_revision == ubs_proto::WORKER_PROTOCOL_REVISION
-        && worker
-            .execution_class
-            .is_some_and(|class| policy.isolation_policy.admits(class))
-        && policy
-            .worker_pool
-            .as_ref()
-            .is_none_or(|pool| pool == &worker.pool)
-        && !policy
-            .capabilities
-            .iter()
-            .any(|label| is_reserved_workload_label(label))
-        && policy.capabilities.is_subset(&worker.capabilities)
-}
-
 pub(crate) fn admit_yocto(
     task: &YoctoTask,
     target: &Arch,
@@ -274,6 +194,7 @@ pub(crate) fn admit_yocto(
     charged: ResourceVector,
     badhost: bool,
 ) -> Result<Selection, RouteError> {
+    JobLane::Yocto.admit(target, policy, worker)?;
     let context = task
         .execution
         .as_ref()
@@ -297,30 +218,6 @@ pub(crate) fn admit_yocto(
     query
         .yocto(&executor, schema)
         .map(|(offer, _)| selection(worker, offer, policy, &[]))
-}
-
-pub(crate) fn admit_yocto_spec(
-    spec: &YoctoJobSpec,
-    target: &Arch,
-    policy: &EffectivePolicy,
-    worker: &SessionProfile,
-    charged: &mut ResourceVector,
-    max_disk: u64,
-) -> Result<Selection, RouteError> {
-    let query = Query {
-        target,
-        policy,
-        worker,
-        disk: GrantDisk::Bounds {
-            min: charged.disk_bytes,
-            max: max_disk,
-        },
-        features: &[],
-        badhost: false,
-    };
-    let (offer, disk_bytes) = query.yocto_spec(spec)?;
-    charged.disk_bytes = disk_bytes;
-    Ok(selection(worker, offer, policy, &[]))
 }
 
 fn executor(release: YoctoRelease, image: &str) -> Result<YoctoExecutor, RouteError> {
@@ -387,7 +284,6 @@ impl<'a> Query<'a, '_> {
         executor: &YoctoExecutor,
         task_schema: YoctoTaskSchema,
     ) -> Result<(&'a ExecutionOffer, u64), RouteError> {
-        JobLane::Yocto.admit(self.target, self.policy, self.worker)?;
         self.check(FrozenWorkload::Yocto {
             executor,
             task_schema,
@@ -472,47 +368,127 @@ fn selection(
     }
 }
 
-/// Clips retry floors only to policy ceilings, never to the capacity of a worker.
-pub(crate) fn retry_floor(policy: &EffectivePolicy, floor: ResourceVector) -> ResourceVector {
-    ResourceVector {
-        cpu_millis: floor.cpu_millis.min(policy.cap_cpu.unwrap_or(u64::MAX)),
-        memory_bytes: floor
-            .memory_bytes
-            .min(policy.cap_memory.unwrap_or(u64::MAX)),
-        disk_bytes: floor.disk_bytes.min(policy.cap_disk.unwrap_or(u64::MAX)),
-    }
+pub(crate) fn quote_package(
+    g: &Gateway,
+    candidate: &PricedCandidate,
+    target: &Arch,
+    worker: &SessionProfile,
+    free: ResourceVector,
+) -> Result<(GrantRecord, Selection), RouteError> {
+    let (grant, offer, features) = price_package(g, candidate, target, worker, free)?;
+    Ok((grant, selection(worker, offer, &candidate.policy, features)))
 }
 
-pub(crate) fn has_retry_capacity(worker: &SessionProfile, floor: ResourceVector) -> bool {
-    worker
-        .effective_capacity()
-        .is_some_and(|capacity| lease::fits(floor, capacity))
+fn price_package<'a>(
+    g: &Gateway,
+    candidate: &PricedCandidate,
+    target: &Arch,
+    worker: &'a SessionProfile,
+    free: ResourceVector,
+) -> Result<(GrantRecord, &'a ExecutionOffer, &'static [ExecutionFeature]), RouteError> {
+    JobLane::Package.admit(target, &candidate.policy, worker)?;
+    let info = candidate
+        .buildinfo
+        .as_ref()
+        .ok_or(RouteError::UnfrozenBootstrap)?;
+    let requires_pesign = pesign::required_for_info(g, info, candidate.pesign_followup)
+        .ok_or(RouteError::Policy(WaitReason::Capabilities))?;
+    let route = PackageRoute::from_info(info, target);
+    let (grant, offer) = fund(g, candidate, worker, free, |disk| {
+        route.check(
+            target,
+            &candidate.policy,
+            worker,
+            disk,
+            requires_pesign,
+            false,
+        )
+    })?;
+    Ok((grant, offer, pesign_features(requires_pesign)))
+}
+
+pub(crate) fn quote_yocto(
+    g: &Gateway,
+    candidate: &PricedCandidate<String>,
+    spec: &YoctoJobSpec,
+    target: &Arch,
+    worker: &SessionProfile,
+    free: ResourceVector,
+) -> Result<(GrantRecord, Selection), RouteError> {
+    let (grant, offer) = price_yocto(g, candidate, spec, target, worker, free)?;
+    Ok((grant, selection(worker, offer, &candidate.policy, &[])))
+}
+
+fn price_yocto<'a>(
+    g: &Gateway,
+    candidate: &PricedCandidate<String>,
+    spec: &YoctoJobSpec,
+    target: &Arch,
+    worker: &'a SessionProfile,
+    free: ResourceVector,
+) -> Result<(GrantRecord, &'a ExecutionOffer), RouteError> {
+    JobLane::Yocto.admit(target, &candidate.policy, worker)?;
+    fund(g, candidate, worker, free, |disk| {
+        let query = Query {
+            target,
+            policy: &candidate.policy,
+            worker,
+            disk,
+            badhost: false,
+            features: &[],
+        };
+        query.yocto_spec(spec)
+    })
+}
+
+fn fund<'a, P>(
+    g: &Gateway,
+    candidate: &PricedCandidate<P>,
+    worker: &'a SessionProfile,
+    free: ResourceVector,
+    route: impl FnOnce(GrantDisk) -> Result<(&'a ExecutionOffer, u64), RouteError>,
+) -> Result<(GrantRecord, &'a ExecutionOffer), RouteError> {
+    let max_disk = g.0.sizing.max_disk(worker, &candidate.policy);
+    let grant = g.0.sizing.quote(candidate, worker, free);
+    let disk = match &grant {
+        Some(grant) => GrantDisk::Bounds {
+            min: grant.actual.charged.disk_bytes,
+            max: max_disk.min(free.disk_bytes),
+        },
+        // Preserve exact input and offer diagnostics even on a worker whose
+        // current credit cannot fund this workload.
+        None => GrantDisk::Bounds {
+            min: 0,
+            max: max_disk,
+        },
+    };
+    let (offer, disk_bytes) = route(disk)?;
+    let mut grant = grant.ok_or(RouteError::Policy(WaitReason::Capacity))?;
+    grant.actual.charged.disk_bytes = disk_bytes;
+    Ok((grant, offer))
+}
+
+pub(crate) struct WorkerSnapshot {
+    pub(crate) profile: Arc<SessionProfile>,
+    pub(crate) free: ResourceVector,
 }
 
 pub(crate) fn wait_reason(
     job: &WaitingJob,
-    workers: &[Arc<SessionProfile>],
+    workers: &[WorkerSnapshot],
     g: &Gateway,
 ) -> Option<WaitDiagnostic> {
-    let Some(info) = &job.buildinfo else {
+    if job.candidate.buildinfo.is_none() {
         return Some(WaitDiagnostic::UnfrozenInputs);
-    };
-    let route = PackageRoute::from_info(info, &job.arch);
-    let Some(pesign) = pesign::required_for_info(g, info, job.pesign_followup) else {
-        return Some(WaitReason::Capabilities.into());
-    };
+    }
     classify_wait(&job.arch, &job.active_badhosts, workers, |worker| {
-        JobLane::Package.admit(&job.arch, &job.policy, worker)?;
-        let disk = diagnostic_disk(g, worker, &job.policy, job.resource_floor, JobLane::Package)?;
-        route
-            .check(&job.arch, &job.policy, worker, disk, pesign, false)
-            .map(|_| ())
+        price_package(g, &job.candidate, &job.arch, &worker.profile, worker.free).map(|_| ())
     })
 }
 
 pub(crate) fn yocto_wait_reason(
     job: &WaitingYoctoJob,
-    workers: &[Arc<SessionProfile>],
+    workers: &[WorkerSnapshot],
     g: &Gateway,
 ) -> Option<WaitDiagnostic> {
     let Some(spec) = &job.task_spec else {
@@ -520,17 +496,14 @@ pub(crate) fn yocto_wait_reason(
     };
     job.domain.as_ref()?;
     classify_wait(&job.arch, &job.active_badhosts, workers, |worker| {
-        JobLane::Yocto.admit(&job.arch, &job.policy, worker)?;
-        let disk = diagnostic_disk(g, worker, &job.policy, job.resource_floor, JobLane::Yocto)?;
-        let query = Query {
-            target: &job.arch,
-            policy: &job.policy,
-            worker,
-            disk,
-            badhost: false,
-            features: &[],
-        };
-        query.yocto_spec(spec)?;
+        price_yocto(
+            g,
+            &job.candidate,
+            spec,
+            &job.arch,
+            &worker.profile,
+            worker.free,
+        )?;
         if job.domain_full {
             return Err(RouteError::Policy(WaitReason::Capacity));
         }
@@ -538,59 +511,23 @@ pub(crate) fn yocto_wait_reason(
     })
 }
 
-fn diagnostic_disk(
-    g: &Gateway,
-    worker: &SessionProfile,
-    policy: &EffectivePolicy,
-    floor: Option<ResourceVector>,
-    lane: JobLane,
-) -> Result<GrantDisk, RouteError> {
-    let floor = retry_floor(policy, floor.unwrap_or_default());
-    let mode = g.0.sizing.mode(&g.0.settings.sizing, &worker.pool);
-    if mode == SizingMode::Enforce {
-        if lane == JobLane::Package
-            && !crate::sizing::fixed_package_fits(worker, policy, mode, floor)
-        {
-            return Err(RouteError::Policy(WaitReason::Capacity));
-        }
-        let capacity = worker
-            .effective_capacity()
-            .filter(|&capacity| lease::fits(floor, capacity))
-            .ok_or(RouteError::Policy(WaitReason::Capacity))?;
-        Ok(GrantDisk::Bounds {
-            min: floor.disk_bytes,
-            max: policy.cap_disk.unwrap_or(u64::MAX).min(capacity.disk_bytes),
-        })
-    } else {
-        let charged =
-            g.0.sizing
-                .static_charge(worker, policy, lane == JobLane::Package, floor)
-                .filter(|&charge| lease::fits(floor, charge))
-                .ok_or(RouteError::Policy(WaitReason::Capacity))?;
-        Ok(GrantDisk::Bounds {
-            min: charged.disk_bytes,
-            max: g.0.sizing.max_disk(worker, policy, SizingMode::Off),
-        })
-    }
-}
-
 pub(super) fn classify_wait(
     target: &Arch,
     active_badhosts: &BTreeMap<String, i64>,
-    workers: &[Arc<SessionProfile>],
-    admits: impl Fn(&SessionProfile) -> Result<(), RouteError>,
+    workers: &[WorkerSnapshot],
+    admits: impl Fn(&WorkerSnapshot) -> Result<(), RouteError>,
 ) -> Option<WaitDiagnostic> {
     let mut reason = None;
     let mut unfrozen = false;
     let mut excluded = BTreeMap::new();
     for worker in workers
         .iter()
-        .filter(|worker| worker.build_arches.contains(target))
+        .filter(|worker| worker.profile.build_arches.contains(target))
     {
         match admits(worker) {
             Ok(()) => {
-                let generation = active_badhosts.get(&worker.worker_id)?;
-                excluded.insert(worker.worker_id.clone(), *generation);
+                let generation = active_badhosts.get(&worker.profile.worker_id)?;
+                excluded.insert(worker.profile.worker_id.clone(), *generation);
             }
             Err(error) => {
                 unfrozen |= error == RouteError::UnfrozenBootstrap;

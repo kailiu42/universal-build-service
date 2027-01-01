@@ -94,8 +94,6 @@ export const keys = {
   resourceOptions: (login: string | null) =>
     ["resourceOptions", login] as const,
   resourcePools: (login: string) => ["resourcePools", login] as const,
-  resourceStatistics: (login: string, days: number) =>
-    ["resourceStatistics", login, days] as const,
   results: (project: string) => ["project", project, "results"] as const,
   history: (
     project: string,

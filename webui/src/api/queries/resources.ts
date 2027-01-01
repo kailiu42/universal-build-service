@@ -195,16 +195,3 @@ export function resourcePoolsOptions(login: string) {
   });
 }
 
-export function resourceStatisticsOptions(login: string, days: number) {
-  return queryOptions({
-    ...snapshotOptions,
-    queryKey: keys.resourceStatistics(login, days),
-    queryFn: ({ signal }) =>
-      readAdminSnapshot(
-        api.GET("/ui-api/v1/resource-statistics", {
-          params: { query: { days } },
-          signal,
-        }),
-      ),
-  });
-}

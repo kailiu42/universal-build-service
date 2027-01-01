@@ -613,7 +613,7 @@ fn paged_collection(action: &str) -> Option<&'static str> {
         "get_layer_tree" => "entries",
         "get_layer_diff" => "changes",
         "get_components" => "components",
-        "get_resource_pools" | "get_resource_statistics" => "pools",
+        "get_resource_pools" => "pools",
         _ => return None,
     })
 }

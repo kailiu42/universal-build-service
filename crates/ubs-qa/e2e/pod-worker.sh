@@ -34,7 +34,7 @@ login_fixture() (
 
 scenario=pod-worker
 scope=with_isolation_review
-usage='usage: pod-worker.sh userns [--lifecycle-only | --scenario arch|debian|alpine] | kata PRIVATE_VM_WORK [--scenario arch|debian|alpine]'
+usage='usage: pod-worker.sh userns [--lifecycle-only | --scenario arch|debian|alpine|sizing] | kata PRIVATE_VM_WORK [--scenario arch|debian|alpine]'
 case ${1:-} in
     admin-login|writer-login|reader-login)
         [[ $# == 3 ]] || die 'internal fixture login arguments'
@@ -45,6 +45,9 @@ case ${1:-} in
         if [[ $# == 2 && $2 == --lifecycle-only ]]; then
             scenario=pod-worker-lifecycle
             scope=lifecycle_only
+        elif [[ $# == 3 && $2 == --scenario && $3 == sizing ]]; then
+            scenario=sizing
+            scope=resource_sizing
         elif [[ $# == 3 && $2 == --scenario && ($3 == arch || $3 == debian || $3 == alpine) ]]; then
             scenario=$3
             scope=package_compatibility
@@ -111,9 +114,12 @@ cleanup() {
     fi
     for name in pod.rpm.build pod.arch.build pod.debian.build pod.alpine.build \
         pod.rpm.install pod.arch.install pod.debian.install pod.alpine.install \
-        pod.restart pod.cancel pod.isolation; do
+        pod.restart pod.cancel pod.isolation pod.oom pod.disk; do
         if [[ -s $work/raw/$name.json ]]; then
             cp -- "$work/raw/$name.json" "$report/" || status=1
+        fi
+        if [[ -s $work/raw/$name.parallelism.txt ]]; then
+            cp -- "$work/raw/$name.parallelism.txt" "$report/" || status=1
         fi
     done
     if "${vm[@]}" down "$work"; then
@@ -143,7 +149,9 @@ cp -- "$work/commit" "$report/commit.txt"
 printf '%s\n' "$mode" >"$work/mode"
 [[ -x $tools/bin/kubectl && -x $tools/bin/helm ]] || bash "$here/env.sh" tools
 cargo build --locked -p ubs-qa -p ubs-cli
-cargo build --locked -p ubs-solv --example arch-solv
+if [[ $scenario != sizing ]]; then
+    cargo build --locked -p ubs-solv --example arch-solv
+fi
 if [[ $mode == userns ]]; then
     "${vm[@]}" up "$work" userns
 fi

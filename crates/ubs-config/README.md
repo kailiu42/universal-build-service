@@ -170,20 +170,11 @@ worker isolation requirements.
 
 `dispatcher.sizing.telemetry_retention_days` defaults to `90` and must be a
 positive integer no larger than `2147483647`.
-`dispatcher.sizing.params` is a mapping that defaults to `{}`. The config
-loader accepts the mapping as-is; the later dispatcher sizing integration
-will decode and validate individual parameters. Until then, these parameters
-do not affect dispatch. Upgrade the dispatcher binary before adding `params`:
-older versions reject this unknown field. To override it, set
-`UBS__DISPATCHER__SIZING__PARAMS` to a YAML flow mapping. This replaces the
-entire YAML mapping instead of merging it; use `'{}'` to clear it.
-
-`dispatcher.sizing.pools` maps exact worker pool names to their rollout
-settings; an unlisted pool uses `off`. In `off`, workers use static grants
-and telemetry can still be collected. In `shadow`, recommendations are
-recorded without applying them. In `enforce`, only dimensions listed in
-`enforce` are applied; the list defaults to empty. The supported dimensions
-are `memory`, `disk`, and `jobs` (`-j`), and each may appear at most once.
+`dispatcher.sizing.pools` maps exact worker pool names to sizing defaults.
+The defaults for unlisted pools and omitted fields are `default_memory_bytes`
+(8 GiB), `default_disk_bytes` (20 GiB), and `max_jobs` (4). All three must
+be positive integers. A measured peak replaces the default for that resource.
+Jobs wait when the measured requirement or retry floor does not fit.
 
 For Kubernetes Package Jobs (user namespaces or Kata), set
 `dispatcher.sizing.pools.<pool>.fixed_package_resources` to the chosen
@@ -191,11 +182,13 @@ For Kubernetes Package Jobs (user namespaces or Kata), set
 A pool without this shape can register but cannot receive Package Jobs.
 All three values must be positive. The CPU request cannot
 exceed the limit, which must be at most `18446744073709551` millicores.
-Memory must fit in a signed 64-bit integer. The exact shape applies in all
-sizing modes; a job whose policy or resource needs cannot accept it waits.
-The disk class describes the workspace budget, not a hard filesystem
-quota. The `-j` budget remains subject to job and policy limits. Keep the
-shape consistent across dispatcher replicas.
+Memory must fit in a signed 64-bit integer. A job whose policy or resource
+needs cannot accept the exact shape waits. The CPU request and memory
+are charged to the pool, and the grant sets the Job's CPU request, CPU
+limit, and memory request and limit. The offer's disk class describes
+the workspace budget, not a hard filesystem quota. The `-j` budget
+remains subject to job and policy limits. Keep the shape consistent
+across dispatcher replicas.
 
 `dispatcher.tls` is optional. To terminate TLS at the dispatcher, set both
 `cert_file` and `key_file`. Set `client_ca_file` to require worker client

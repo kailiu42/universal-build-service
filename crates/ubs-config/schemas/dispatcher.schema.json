@@ -238,11 +238,10 @@
         "sizing": {
           "$ref": "#/$defs/SizingSettings",
           "default": {
-            "params": {},
             "pools": {},
             "telemetry_retention_days": 90
           },
-          "description": "Rollout, parameters, and telemetry retention settings for resource sizing."
+          "description": "Pool defaults and telemetry retention for resource sizing."
         },
         "tls": {
           "anyOf": [
@@ -459,16 +458,21 @@
     },
     "PoolSizingConfig": {
       "additionalProperties": false,
-      "description": "Resource sizing rollout for one worker pool.",
+      "description": "Resource sizing defaults for one worker pool.",
       "properties": {
-        "enforce": {
-          "default": [],
-          "description": "Dimensions to apply when the pool is in enforce mode.",
-          "items": {
-            "$ref": "#/$defs/SizingDimension"
-          },
-          "type": "array",
-          "uniqueItems": true
+        "default_disk_bytes": {
+          "default": 21474836480,
+          "description": "Disk allocation in bytes when no measured peak is known.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "default_memory_bytes": {
+          "default": 8589934592,
+          "description": "Memory allocation in bytes when no measured peak is known.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
         },
         "fixed_package_resources": {
           "anyOf": [
@@ -481,19 +485,14 @@
           ],
           "description": "CPU and memory for Package Jobs in the Kubernetes pool."
         },
-        "mode": {
-          "description": "Whether sizing is off, recorded in shadow, or enforced.",
-          "enum": [
-            "off",
-            "shadow",
-            "enforce"
-          ],
-          "type": "string"
+        "max_jobs": {
+          "default": 4,
+          "description": "Maximum build parallelism (`-j`).",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
         }
       },
-      "required": [
-        "mode"
-      ],
       "type": "object"
     },
     "ProbesConfig": {
@@ -552,42 +551,16 @@
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
     },
-    "SizingDimension": {
-      "description": "A grant dimension that can be rolled out independently.",
-      "oneOf": [
-        {
-          "const": "memory",
-          "description": "Memory budget.",
-          "type": "string"
-        },
-        {
-          "const": "disk",
-          "description": "Disk budget.",
-          "type": "string"
-        },
-        {
-          "const": "jobs",
-          "description": "Build parallelism (`-j`).",
-          "type": "string"
-        }
-      ]
-    },
     "SizingSettings": {
       "additionalProperties": false,
       "description": "Resource sizing configuration shared by all worker pools.",
       "properties": {
-        "params": {
-          "additionalProperties": true,
-          "default": {},
-          "description": "Raw sizing parameters passed through for dispatcher validation.",
-          "type": "object"
-        },
         "pools": {
           "additionalProperties": {
             "$ref": "#/$defs/PoolSizingConfig"
           },
           "default": {},
-          "description": "Per-pool rollout settings. Unlisted pools remain off.",
+          "description": "Overrides by exact worker pool name; unlisted pools use the defaults.",
           "type": "object"
         },
         "telemetry_retention_days": {

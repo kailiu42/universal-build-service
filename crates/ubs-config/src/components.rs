@@ -18,8 +18,7 @@ pub use api::{
 pub use cachestore::{CacheGcConfig, CacheStorageConfig, CachestoreConfig, CachestoreTlsConfig};
 pub use dispatcher::{
     DispatcherConfig, DispatcherSettings, DispatcherTlsConfig, DispatcherYoctoConfig,
-    FixedPackageResources, PoolSizingConfig, SizingDimension, SizingSettings,
-    YoctoDomainConcurrency,
+    FixedPackageResources, PoolSizingConfig, SizingSettings, YoctoDomainConcurrency,
 };
 pub use pesign::PesignPolicy;
 pub use publisher::{PublisherConfig, PublisherSettings};

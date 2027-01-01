@@ -369,7 +369,6 @@ async fn copy_log(
 
 fn finish(end: End, started: Instant) -> RunResult {
     let cancelled = matches!(end, End::Cancelled(_));
-    let disk_evictions = matches!(end, End::HostReserve).then_some(1);
     let (outcome, stdout, drain) = match end {
         End::Exited(status, Some(stdout)) => {
             let outcome = if status.success() {
@@ -401,7 +400,6 @@ fn finish(end: End, started: Instant) -> RunResult {
         outcome,
         telemetry: ResourceTelemetry {
             main_wall_ms: u64::try_from(started.elapsed().as_millis()).ok(),
-            disk_evictions,
             ..Default::default()
         },
         cancelled,

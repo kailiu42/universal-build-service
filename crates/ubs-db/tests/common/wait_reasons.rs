@@ -85,12 +85,18 @@ async fn wait_reason_pages_skip_locked_rows_and_do_not_rewrite_unchanged_rows() 
     let cursor = timeout(
         DEADLINE,
         fixture.queue.refresh_wait_reasons(&fence, None, 3, |job| {
-            seen.push(job.id);
+            seen.push(job.candidate.id);
             assert_eq!(job.arch, fixture.target.arch);
-            assert_eq!(job.repository_id, fixture.target.repository_id);
-            assert_eq!(job.policy.worker_pool.as_deref(), Some("preferred"));
-            assert!(job.snapshot_valid, "invalid snapshot for {job:?}");
-            if job.id == same {
+            assert_eq!(job.candidate.repository_id, fixture.target.repository_id);
+            assert_eq!(
+                job.candidate.policy.worker_pool.as_deref(),
+                Some("preferred")
+            );
+            assert!(
+                job.candidate.buildinfo.is_some(),
+                "invalid snapshot for {job:?}"
+            );
+            if job.candidate.id == same {
                 Some(WaitReason::Isolation.into())
             } else {
                 Some(WaitReason::WorkerPool.into())
@@ -118,14 +124,20 @@ async fn wait_reason_pages_skip_locked_rows_and_do_not_rewrite_unchanged_rows() 
     let next = fixture
         .queue
         .refresh_wait_reasons(&fence, cursor, 3, |job| {
-            seen.push(job.id);
-            match job.package_name.as_str() {
+            seen.push(job.candidate.id);
+            match job.candidate.package_name.as_str() {
                 "clear" => {
-                    assert!(!job.snapshot_valid, "the check value is not 0 or 1");
+                    assert!(
+                        !job.candidate.buildinfo.is_some(),
+                        "the check value is not 0 or 1"
+                    );
                     None
                 }
                 "later" => {
-                    assert!(job.snapshot_valid, "the legacy snapshot omits check");
+                    assert!(
+                        job.candidate.buildinfo.is_some(),
+                        "the legacy snapshot omits check"
+                    );
                     Some(WaitReason::Capabilities.into())
                 }
                 package => panic!("unexpected package in second page: {package}"),
@@ -178,7 +190,7 @@ async fn wait_reason_refresh_cannot_stamp_a_job_claimed_during_classification() 
     fixture
         .queue
         .refresh_wait_reasons(&fence, None, 2, move |job| {
-            assert_eq!(job.id, id);
+            assert_eq!(job.candidate.id, id);
             classifying
                 .take()
                 .expect("classify the job once")

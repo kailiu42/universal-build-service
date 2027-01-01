@@ -634,10 +634,12 @@ KVM worker for full concurrency, add `provider.kvm.vm.overhead` (default 512 MiB
 to each guest's memory. Native KVM charges `provider.kvm.budget.guest_reserved`
 separately from QEMU overhead, and reserves additional memory
 for preparing the project kernel and initrd.
-For static builds, use `provider.kvm.vm.memory` and `provider.kvm.vm.disk` as the
-guest sizes. If the configured static builds cannot all fit, the worker
-warns at startup. Even when sizing is off, the dispatcher sends an explicit
-grant. Set `worker.capabilities` to the administrator-approved policy labels.
+`provider.kvm.vm.memory` and `provider.kvm.vm.disk` specify the worker's
+configured guest sizes. If they do not all fit, the worker warns at
+startup. The dispatcher sends an explicit grant; configure the pool's
+[cold-start defaults](../helm/ubs/README.md#configure-build-sizing) to fit
+the worker's advertised capacity. Set `worker.capabilities` to the
+administrator-approved policy labels.
 
 Install the systemd unit with `Delegate=yes`, run `systemctl daemon-reload`,
 and validate the configuration before restarting the drained worker.

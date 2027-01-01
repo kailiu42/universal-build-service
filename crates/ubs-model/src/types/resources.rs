@@ -1,11 +1,9 @@
 //! Resource accounting, isolation policy, and telemetry shared by build services.
 
-use std::{collections::BTreeSet, fmt, num::NonZeroU32, str::FromStr};
+use std::{collections::BTreeSet, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
-use super::enums::BuildOutcome;
 
 /// Resources accounted against a worker's capacity.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -180,20 +178,14 @@ impl FromStr for IsolationPolicy {
     }
 }
 
-/// Resource failure classification, including evidence strength.
+/// Failure classification from runtime observations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureClass {
     /// Memory exhaustion confirmed by trusted evidence.
     MemoryStrong,
-    /// Suspected memory exhaustion based on log evidence.
-    MemoryWeak,
-    /// Disk exhaustion corroborated by trusted usage or eviction evidence.
+    /// Disk exhaustion reported by the runtime.
     DiskStrong,
-    /// Suspected disk exhaustion based on log evidence.
-    DiskWeak,
-    /// A failure suspected to depend on build parallelism.
-    SuspectedRace,
     /// No resource failure inferred.
     Other,
 }
@@ -204,10 +196,7 @@ impl FailureClass {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MemoryStrong => "memory_strong",
-            Self::MemoryWeak => "memory_weak",
             Self::DiskStrong => "disk_strong",
-            Self::DiskWeak => "disk_weak",
-            Self::SuspectedRace => "suspected_race",
             Self::Other => "other",
         }
     }
@@ -224,10 +213,7 @@ impl FromStr for FailureClass {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "memory_strong" => Ok(Self::MemoryStrong),
-            "memory_weak" => Ok(Self::MemoryWeak),
             "disk_strong" => Ok(Self::DiskStrong),
-            "disk_weak" => Ok(Self::DiskWeak),
-            "suspected_race" => Ok(Self::SuspectedRace),
             "other" => Ok(Self::Other),
             _ => Err(InvalidFailureClass),
         }
@@ -237,12 +223,8 @@ impl FromStr for FailureClass {
 /// Retry budget consumed across attempts of the same job.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RetryState {
-    /// Resource retries already taken, excluding a race retry.
+    /// Resource retries already taken.
     pub resource_retries: u8,
-    /// Whether weak evidence has already triggered a resource retry.
-    pub weak_used: bool,
-    /// Whether a suspected race has already triggered a retry.
-    pub race_used: bool,
 }
 
 /// The decision made after a failed build attempt.
@@ -258,8 +240,6 @@ pub enum FailureResolution {
         state: RetryState,
         /// Minimum resources for the next attempt.
         floor: ResourceVector,
-        /// Maximum build parallelism for the next attempt.
-        jobs_cap: NonZeroU32,
         /// Reader-safe explanation for retrying.
         reason: String,
     },
@@ -285,33 +265,8 @@ impl FailureResolution {
     }
 }
 
-/// Per-pool adaptive sizing rollout mode.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SizingMode {
-    /// Collect telemetry without pricing.
-    #[default]
-    Off,
-    /// Price and record recommendations without changing the grant.
-    Shadow,
-    /// Apply recommendations for enabled dimensions.
-    Enforce,
-}
-
-impl SizingMode {
-    /// Returns the exact spelling used on the wire.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Shadow => "shadow",
-            Self::Enforce => "enforce",
-        }
-    }
-}
-
 /// Untrusted observations for a completed attempt. An absent metric means unknown.
-#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceTelemetry {
     /// Main build wall-clock time in milliseconds.
     pub main_wall_ms: Option<u64>,
@@ -333,40 +288,13 @@ pub struct ResourceTelemetry {
     pub metadata: Option<TelemetryMetadata>,
     /// Reported failure classification, not an authorization input.
     pub failure_class: Option<FailureClass>,
-    /// Collection quality, when known.
-    pub quality: Option<i16>,
     /// Recipe format, including for attempts without a grant record.
     pub recipe_type: Option<String>,
     /// Execution technology, including for attempts without a grant record.
     pub execution_class: Option<ExecutionClass>,
-    /// Supporting evidence. Normalize before storage and never log verbatim.
-    pub evidence: Option<String>,
-}
-
-impl fmt::Debug for ResourceTelemetry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ResourceTelemetry")
-            .field("main_wall_ms", &self.main_wall_ms)
-            .field("main_cpu_ms", &self.main_cpu_ms)
-            .field("setup_ms", &self.setup_ms)
-            .field("post_ms", &self.post_ms)
-            .field("working_set_peak", &self.working_set_peak)
-            .field("memory_peak", &self.memory_peak)
-            .field("disk_peak", &self.disk_peak)
-            .field("oom_kills", &self.oom_kills)
-            .field("metadata", &self.metadata)
-            .field("failure_class", &self.failure_class)
-            .field("quality", &self.quality)
-            .field("execution_class", &self.execution_class)
-            .field("has_evidence", &self.evidence.is_some())
-            .finish_non_exhaustive()
-    }
 }
 
 impl ResourceTelemetry {
-    /// Upper bound on evidence in bytes, after NUL removal.
-    pub const MAX_EVIDENCE_BYTES: usize = 4096;
-
     /// Upper bound on an executor-supplied recipe format name in bytes.
     pub const MAX_RECIPE_TYPE_BYTES: usize = 64;
 
@@ -394,9 +322,6 @@ impl ResourceTelemetry {
                 &mut metadata.io_psi_some_us,
                 &mut metadata.io_psi_full_us,
             ]);
-        }
-        if let Some(evidence) = &mut self.evidence {
-            normalize_text(evidence, Self::MAX_EVIDENCE_BYTES);
         }
         if let Some(recipe_type) = &mut self.recipe_type {
             normalize_text(recipe_type, Self::MAX_RECIPE_TYPE_BYTES);
@@ -440,92 +365,15 @@ pub struct TelemetryMetadata {
     pub io_psi_some_us: Option<u64>,
     /// I/O full-stall pressure during the attempt, in microseconds.
     pub io_psi_full_us: Option<u64>,
-    /// Signals observed in logs, not independently trusted proof of failure.
-    pub log_features: Option<TelemetryLogFeatures>,
 }
 
-/// Structured indicators inferred from build logs.
+/// Independent high-water marks from successful attempts at a package target.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TelemetryLogFeatures {
-    /// Whether logs contained kernel OOM text.
-    pub kernel_oom: Option<bool>,
-    /// Whether logs contained a disk-full signature.
-    pub enospc: Option<bool>,
-    /// Whether logs contained a suspected parallelism-related failure signature.
-    pub suspected_race: Option<bool>,
-}
-
-/// A compact completed-attempt sample retained so a package profile can be rebuilt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfileSample {
-    /// Build job whose attempt was observed.
-    pub job_id: i64,
-    /// Attempt within the build job.
-    pub attempt: i32,
-    /// Recipe format.
-    pub recipe_type: String,
-    /// Isolation technology used for the build.
-    pub execution_class: ExecutionClass,
-    /// Package version and release, when known.
-    pub versrel: Option<String>,
-    /// Final outcome of this attempt.
-    pub outcome: BuildOutcome,
-    /// Resource failure classification, when available.
-    pub failure_class: Option<FailureClass>,
-    /// Actual grant, if recorded. A static attempt may not have one.
-    pub grant: Option<ResourceGrant>,
-    /// Main build wall-clock time in milliseconds.
-    pub main_wall_ms: Option<u64>,
-    /// CPU time used by the main build in milliseconds.
-    pub main_cpu_ms: Option<u64>,
-    /// Setup time in milliseconds.
-    pub setup_ms: Option<u64>,
-    /// Post-build time in milliseconds.
-    pub post_ms: Option<u64>,
-    /// Peak sampled unreclaimable working set in bytes.
-    pub working_set_peak: Option<u64>,
-    /// Peak total memory in bytes, including reclaimable cache.
-    pub memory_peak: Option<u64>,
-    /// Peak disk use in bytes.
-    pub disk_peak: Option<u64>,
-    /// Number of OOM kills observed during the attempt.
-    pub oom_kills: Option<u64>,
-    /// Collection quality, when known.
-    pub quality: Option<i16>,
-}
-
-/// Learned sizing parameters and the recent samples from which they were derived.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceProfile {
-    /// Version of the fitting algorithm.
-    pub model_version: i32,
-    /// Recent attempt samples in profile order.
-    pub samples: Vec<ProfileSample>,
-    /// Estimated serial duration in milliseconds.
-    pub serial_ms: Option<f64>,
-    /// Estimated parallel work in core-milliseconds.
-    pub parallel_ms: Option<f64>,
-    /// Estimated job-independent memory cost in bytes.
-    pub mem_base: Option<f64>,
-    /// Estimated extra memory per build job in bytes.
-    pub mem_per_job: Option<f64>,
-    /// Estimated disk requirement in bytes.
-    pub disk_bound: Option<f64>,
-    /// Memory lower bound learned from failures, in bytes.
-    pub mem_floor: Option<u64>,
-    /// Parallelism ceiling learned from race-related failures.
-    pub race_cap: Option<u32>,
-    /// Confidence in the estimate, when available.
-    pub confidence: Option<f64>,
-}
-
-/// Explanation of a sizing recommendation retained with the grant.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SizingDecision {
-    /// Snapshot of the inputs used to make the recommendation.
-    pub inputs: serde_json::Value,
-    /// Human-readable sizing reasons and binding constraints.
-    pub reasons: Vec<String>,
+    /// Observed peak memory in bytes, if measured.
+    pub memory_peak: Option<u64>,
+    /// Observed peak disk use in bytes, if measured.
+    pub disk_peak: Option<u64>,
 }
 
 /// Attempt-scoped grant used for resume, history, and telemetry.
@@ -533,16 +381,10 @@ pub struct SizingDecision {
 pub struct GrantRecord {
     /// Attempt to which this record applies.
     pub attempt: i32,
-    /// Worker pool used to select the rollout mode at assignment time.
+    /// Worker pool at assignment time.
     pub pool: String,
-    /// Pool rollout mode at assignment time.
-    pub mode: SizingMode,
     /// Grant actually assigned to the executor.
     pub actual: ResourceGrant,
-    /// Recommendation calculated but not applied as the actual grant.
-    pub shadow: Option<ResourceGrant>,
-    /// Explanation of the recommendation, when available.
-    pub decision: Option<SizingDecision>,
     /// Recipe format.
     pub recipe_type: String,
     /// Isolation technology used for the attempt.
@@ -646,26 +488,23 @@ mod tests {
     }
 
     #[test]
-    fn failure_resolution_normalizes_reasons_and_requires_nonzero_jobs_cap() {
+    fn failure_resolution_normalizes_reasons_at_utf8_boundaries() {
         let reason = format!("\0{}é", "a".repeat(255));
         let mut retry = FailureResolution::Retry {
             state: RetryState::default(),
             floor: ResourceVector::default(),
-            jobs_cap: NonZeroU32::MIN,
             reason: reason.clone(),
         };
         let mut stop = FailureResolution::Stop { reason };
         retry.normalize();
         stop.normalize();
-        let mut retry = serde_json::to_value(retry).unwrap();
+        let retry = serde_json::to_value(retry).unwrap();
         assert_eq!(retry["action"], "retry");
         assert_eq!(retry["reason"], "a".repeat(255));
         assert_eq!(
             serde_json::to_value(stop).unwrap(),
             serde_json::json!({"action": "stop", "reason": "a".repeat(255)})
         );
-        retry["jobs_cap"] = 0.into();
-        assert!(serde_json::from_value::<FailureResolution>(retry).is_err());
     }
 
     #[test]
@@ -779,20 +618,15 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_bounds_text_at_utf8_boundaries_and_keeps_evidence_out_of_debug() {
-        let prefix = "a".repeat(ResourceTelemetry::MAX_EVIDENCE_BYTES - 1);
+    fn telemetry_bounds_format_name_at_utf8_boundaries() {
         let mut telemetry = ResourceTelemetry {
-            evidence: Some(format!("\0{prefix}é")),
             recipe_type: Some(format!("rp\0m{}", "é".repeat(40))),
             ..ResourceTelemetry::default()
         };
-        assert!(!format!("{telemetry:?}").contains(&prefix));
         telemetry.normalize();
-        assert_eq!(telemetry.evidence.as_deref(), Some(prefix.as_str()));
         assert_eq!(
             telemetry.recipe_type.as_deref(),
             Some(format!("rpm{}", "é".repeat(30)).as_str())
         );
-        assert!(!format!("{telemetry:#?}").contains(&prefix));
     }
 }

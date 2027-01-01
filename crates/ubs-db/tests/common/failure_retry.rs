@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::num::NonZeroU32;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -7,8 +6,8 @@ use sqlx::postgres::PgTransaction;
 use sqlx::types::Json;
 use tokio::time::{sleep, timeout};
 use ubs_db::build::jobs::{
-    BuildJobRepository, CancelMode, CancelOutcome, CommitStatus, JobLease, MatchCursor,
-    PgBuildJobs, ResultFile,
+    BuildJobRepository, BuildJobState, CancelMode, CancelOutcome, CommitStatus, JobLease,
+    MatchCursor, PgBuildJobs, ResultFile,
 };
 use ubs_db::build::{BuildError, telemetry};
 use ubs_db::dispatch::DispatchQueue;
@@ -16,7 +15,7 @@ use ubs_db::testing::expire_build_job_lease;
 use ubs_db::wakeup::{PgWakeupBus, Topic, WakeupBus};
 use ubs_model::types::{
     BuildOutcome, ExecutionClass, FailureResolution, GrantRecord, JobId, ResourceGrant,
-    ResourceTelemetry, ResourceVector, RetryState, SizingDecision, SizingMode, WaitReason,
+    ResourceTelemetry, ResourceVector, RetryState, WaitReason,
 };
 
 use super::{DEADLINE, Fixture, LEASE, backend_pid, expect_hint, file, selector};
@@ -32,15 +31,13 @@ const FLOOR: ResourceVector = ResourceVector {
 };
 const RESOURCE_RETRY: RetryState = RetryState {
     resource_retries: 1,
-    weak_used: true,
-    race_used: false,
 };
 
 fn retry(state: RetryState, reason: &str) -> FailureResolution {
     FailureResolution::Retry {
         state,
         floor: FLOOR,
-        jobs_cap: NonZeroU32::new(3).expect("valid jobs cap"),
+
         reason: reason.into(),
     }
 }
@@ -53,17 +50,13 @@ fn grant() -> GrantRecord {
     GrantRecord {
         attempt: -1,
         pool: "sizing".into(),
-        mode: SizingMode::Enforce,
+
         actual: ResourceGrant {
             charged: GRANT,
             jobs: 4,
             cpu_limit_millis: 5_000,
         },
-        shadow: None,
-        decision: Some(SizingDecision {
-            reasons: vec!["initial size".into()],
-            ..SizingDecision::default()
-        }),
+
         recipe_type: "spec".into(),
         execution_class: ExecutionClass::Kvm,
     }
@@ -174,7 +167,7 @@ async fn retry_after_budgeted_failures_reclaims_on_the_same_worker_and_fences_th
         .await,
         Err(BuildError::Conflict),
     ));
-    assert_scheduled(&fixture, first, 1, true, false, 3).await;
+    assert_scheduled(&fixture, first, 1).await;
 
     let package = "resource-retry".parse().expect("valid package name");
     let mut conn = pool.acquire().await.expect("connect for telemetry history");
@@ -189,12 +182,8 @@ async fn retry_after_budgeted_failures_reclaims_on_the_same_worker_and_fences_th
     assert_eq!(observed.grant, Some(grant().actual));
     assert_eq!(observed.observations.oom_kills, Some(1));
     assert_eq!(
-        observed
-            .decision
-            .as_ref()
-            .expect("retry sizing decision")
-            .reasons,
-        ["initial size", "increase memory"],
+        observed.resolution_reason.as_deref(),
+        Some("increase memory")
     );
     drop(conn);
 
@@ -213,7 +202,6 @@ async fn retry_after_budgeted_failures_reclaims_on_the_same_worker_and_fences_th
                 assert_eq!(candidate.id, id);
                 assert_eq!(candidate.resource_retries, 1);
                 assert_eq!(candidate.resource_floor, Some(FLOOR));
-                assert_eq!(candidate.retry_jobs_cap, Some(3));
                 let mut adjusted = grant();
                 adjusted.actual.charged = FLOOR;
                 adjusted.actual.jobs = 3;
@@ -228,6 +216,19 @@ async fn retry_after_budgeted_failures_reclaims_on_the_same_worker_and_fences_th
     assert_eq!(second.job.id, id);
     assert_eq!(second.job.attempt.get(), first.job.attempt.get() + 1);
     assert_ne!(second.lease_id, first.lease_id);
+    let mut conn = pool.acquire().await.unwrap();
+    let status = PgBuildJobs
+        .package_dispatch_status(&mut conn, &fixture.target, &package)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (status.job, status.state),
+        (second.job, BuildJobState::Dispatched)
+    );
+    assert_eq!(status.worker_id.as_deref(), Some("worker"));
+    assert_eq!((status.wait_reason, status.resource_retries), (None, 1));
+    drop(conn);
     assert!(matches!(
         commit(
             &fixture,
@@ -246,44 +247,24 @@ async fn retry_after_budgeted_failures_reclaims_on_the_same_worker_and_fences_th
             second,
             &BuildOutcome::Failed,
             &manifest,
-            Some(ResourceTelemetry::default()),
-            Some(FailureResolution::Retry {
-                state: RetryState {
-                    resource_retries: 1,
-                    weak_used: true,
-                    race_used: true,
-                },
-                floor: FLOOR,
-                jobs_cap: NonZeroU32::new(1).expect("valid jobs cap"),
-                reason: "retry with one job".into(),
-            }),
+            None,
+            Some(resource_retry("duplicate budget"))
         )
         .await
-        .expect("requeue a suspected race without consuming another resource retry"),
-        CommitStatus::Requeued,
+        .unwrap(),
+        CommitStatus::Accepted,
     );
-    expect_hint(&mut dispatch, "job:x86_64").await;
-    assert_scheduled(&fixture, second, 1, true, true, 1).await;
+    assert_eq!(fixture.state(id).await, "finished");
     assert_eq!(
-        observed_decision(&fixture, "resource-retry")
-            .await
-            .expect("race sizing decision")
-            .reasons,
-        ["initial size", "retry with one job"],
+        observed_reason(&fixture, "resource-retry").await.as_deref(),
+        Some("Resource retry budget no longer available")
     );
     drop(dispatch);
     drop(bus);
     fixture.close().await;
 }
 
-async fn assert_scheduled(
-    fixture: &Fixture,
-    lease: JobLease,
-    retries: i32,
-    weak: bool,
-    race: bool,
-    cap: i32,
-) {
+async fn assert_scheduled(fixture: &Fixture, lease: JobLease, retries: i32) {
     let saved = sqlx::query_as::<_, (String, i32, bool, i64, Value)>(
         "SELECT state, attempt,
                 result IS NULL AND lease_id IS NULL AND session_id IS NULL
@@ -307,15 +288,15 @@ async fn assert_scheduled(
         lease.lease_id.get()
     );
     assert_eq!(saved.4, json!({"previous-worker": "9999-01-01T00:00:00Z"}));
-    let budget = sqlx::query_as::<_, (i32, bool, bool, Json<ResourceVector>, i32)>(
-        "SELECT resource_retries, weak_retry_used, race_retry_used, resource_floor, retry_jobs_cap
+    let budget = sqlx::query_as::<_, (i32, Json<ResourceVector>)>(
+        "SELECT resource_retries, resource_floor
          FROM build_jobs WHERE id = $1",
     )
     .bind(lease.job.id.get())
     .fetch_one(fixture.test.db().pool())
     .await
     .expect("read persisted retry budget and new bounds");
-    assert_eq!(budget, (retries, weak, race, Json(FLOOR), cap));
+    assert_eq!(budget, (retries, Json(FLOOR)));
 }
 
 async fn assert_waiter(fixture: &Fixture, id: JobId) {
@@ -324,26 +305,37 @@ async fn assert_waiter(fixture: &Fixture, id: JobId) {
     fixture
         .queue
         .refresh_wait_reasons(&epoch, None, 2, |job| {
-            assert_eq!(job.id, id);
-            assert_eq!(job.resource_floor, Some(FLOOR));
-            assert_eq!(job.retry_jobs_cap, Some(3));
+            assert_eq!(job.candidate.id, id);
+            assert_eq!(job.candidate.resource_floor, Some(FLOOR));
             classified = true;
             Some(WaitReason::NoWorker.into())
         })
         .await
         .expect("classify the retried job using its revised bounds");
     assert!(classified);
-    let reason: Option<String> =
-        sqlx::query_scalar("SELECT wait_reason FROM build_jobs WHERE id = $1")
-            .bind(id.get())
-            .fetch_one(fixture.test.db().pool())
-            .await
-            .expect("read stored classification");
-    assert_eq!(reason.as_deref(), Some("no_worker"));
+    let mut conn = fixture
+        .test
+        .db()
+        .pool()
+        .acquire()
+        .await
+        .expect("database connection");
+    let package = "resource-retry".parse().expect("test package name");
+    let status = PgBuildJobs
+        .package_dispatch_status(&mut conn, &fixture.target, &package)
+        .await
+        .expect("read dispatch status")
+        .expect("retried job is scheduled");
+    assert_eq!(
+        (status.job.id, status.state),
+        (id, BuildJobState::Scheduled)
+    );
+    assert_eq!(status.wait_reason, Some(WaitReason::NoWorker));
+    assert_eq!((status.worker_id, status.resource_retries), (None, 1));
     drop(leader);
 }
 
-async fn observed_decision(fixture: &Fixture, package: &str) -> Option<SizingDecision> {
+async fn observed_reason(fixture: &Fixture, package: &str) -> Option<String> {
     let package = package.parse().expect("valid package");
     let mut conn = fixture.test.db().pool().acquire().await.expect("connect");
     telemetry::package_history(&mut conn, &fixture.target, &package, 1)
@@ -351,7 +343,7 @@ async fn observed_decision(fixture: &Fixture, package: &str) -> Option<SizingDec
         .expect("read observation")
         .pop()
         .expect("one accepted submission archived")
-        .decision
+        .resolution_reason
 }
 
 #[tokio::test]
@@ -359,19 +351,18 @@ async fn refused_retry_keeps_the_original_result_budget_and_explanation() {
     let fixture = Fixture::start().await;
     let skipped = RetryState {
         resource_retries: 2,
-        ..RESOURCE_RETRY
     };
     let exhausted = RetryState {
         resource_retries: 3,
-        ..RESOURCE_RETRY
     };
-    for (name, current, next, max_attempts, outcome) in [
+    for (name, current, next, max_attempts, outcome, reason) in [
         (
             "last-attempt",
             RetryState::default(),
             RESOURCE_RETRY,
             1,
             BuildOutcome::Failed,
+            Some("Total attempt limit reached"),
         ),
         (
             "counter-skip",
@@ -379,6 +370,7 @@ async fn refused_retry_keeps_the_original_result_budget_and_explanation() {
             skipped,
             5,
             BuildOutcome::Failed,
+            Some("Resource retry budget no longer available"),
         ),
         (
             "unchanged-budget",
@@ -386,26 +378,17 @@ async fn refused_retry_keeps_the_original_result_budget_and_explanation() {
             RESOURCE_RETRY,
             5,
             BuildOutcome::Failed,
-        ),
-        (
-            "reset-weak",
-            RESOURCE_RETRY,
-            RetryState {
-                weak_used: false,
-                ..skipped
-            },
-            5,
-            BuildOutcome::Failed,
+            Some("Resource retry budget no longer available"),
         ),
         (
             "fourth-retry",
             exhausted,
             RetryState {
                 resource_retries: 4,
-                ..exhausted
             },
             5,
             BuildOutcome::Failed,
+            Some("Resource retry budget no longer available"),
         ),
         (
             "successful-build",
@@ -413,21 +396,17 @@ async fn refused_retry_keeps_the_original_result_budget_and_explanation() {
             RESOURCE_RETRY,
             5,
             BuildOutcome::Succeeded,
+            None,
         ),
     ] {
         let id = fixture.schedule(name, false).await;
-        sqlx::query(
-            "UPDATE build_jobs SET max_attempts = $2, resource_retries = $3,
-                 weak_retry_used = $4, race_retry_used = $5 WHERE id = $1",
-        )
-        .bind(id.get())
-        .bind(max_attempts)
-        .bind(i32::from(current.resource_retries))
-        .bind(current.weak_used)
-        .bind(current.race_used)
-        .execute(fixture.test.db().pool())
-        .await
-        .expect("seed the current retry allowance");
+        sqlx::query("UPDATE build_jobs SET max_attempts = $2, resource_retries = $3 WHERE id = $1")
+            .bind(id.get())
+            .bind(max_attempts)
+            .bind(i32::from(current.resource_retries))
+            .execute(fixture.test.db().pool())
+            .await
+            .expect("seed the current retry allowance");
         let lease = claim_priced(&fixture, id).await;
         assert_eq!(
             commit(
@@ -443,9 +422,8 @@ async fn refused_retry_keeps_the_original_result_budget_and_explanation() {
             CommitStatus::Accepted,
             "{name}",
         );
-        let saved = sqlx::query_as::<_, (String, String, i32, bool, bool, bool)>(
-            "SELECT state, result, resource_retries, weak_retry_used, race_retry_used,
-                    resource_floor IS NULL AND retry_jobs_cap IS NULL
+        let saved = sqlx::query_as::<_, (String, String, i32, bool)>(
+            "SELECT state, result, resource_retries, resource_floor IS NULL
              FROM build_jobs WHERE id = $1",
         )
         .bind(id.get())
@@ -458,15 +436,13 @@ async fn refused_retry_keeps_the_original_result_budget_and_explanation() {
                 "finished".into(),
                 outcome.as_str().into(),
                 i32::from(current.resource_retries),
-                current.weak_used,
-                current.race_used,
                 true,
             ),
             "{name}",
         );
         assert_eq!(
-            observed_decision(&fixture, name).await,
-            grant().decision,
+            observed_reason(&fixture, name).await.as_deref(),
+            reason,
             "{name}"
         );
     }
@@ -474,7 +450,7 @@ async fn refused_retry_keeps_the_original_result_budget_and_explanation() {
 }
 
 #[tokio::test]
-async fn stop_explanations_create_or_extend_sizing_decisions_and_are_utf8_bounded() {
+async fn stop_explanations_are_utf8_bounded() {
     let fixture = Fixture::start().await;
     let id = fixture.schedule("unpriced-stop", false).await;
     let lease = fixture.claim_one().await.item.lease;
@@ -494,11 +470,8 @@ async fn stop_explanations_create_or_extend_sizing_decisions_and_are_utf8_bounde
     );
     assert_eq!(fixture.state(id).await, "finished");
     assert_eq!(
-        observed_decision(&fixture, "unpriced-stop").await,
-        Some(SizingDecision {
-            reasons: vec!["雪".repeat(FailureResolution::MAX_REASON_BYTES / 3)],
-            ..SizingDecision::default()
-        }),
+        observed_reason(&fixture, "unpriced-stop").await,
+        Some("雪".repeat(FailureResolution::MAX_REASON_BYTES / 3)),
     );
 
     for (name, resolution, expected) in [
@@ -507,15 +480,15 @@ async fn stop_explanations_create_or_extend_sizing_decisions_and_are_utf8_bounde
             Some(FailureResolution::Stop {
                 reason: "at the ceiling".into(),
             }),
-            vec!["initial size", "at the ceiling"],
+            Some("at the ceiling"),
         ),
-        ("no-resolution", None, vec!["initial size"]),
+        ("no-resolution", None, None),
         (
             "empty-resolution",
             Some(FailureResolution::Stop {
                 reason: "\0".into(),
             }),
-            vec!["initial size"],
+            None,
         ),
     ] {
         let id = fixture.schedule(name, false).await;
@@ -534,14 +507,67 @@ async fn stop_explanations_create_or_extend_sizing_decisions_and_are_utf8_bounde
             CommitStatus::Accepted,
         );
         assert_eq!(
-            observed_decision(&fixture, name)
-                .await
-                .expect("dispatch decision")
-                .reasons,
+            observed_reason(&fixture, name).await.as_deref(),
             expected,
             "{name}",
         );
     }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn tightened_memory_policy_stops_an_already_computed_retry() {
+    let fixture = Fixture::start().await;
+    let id = fixture.schedule("policy-tightened", false).await;
+    let lease = claim_priced(&fixture, id).await;
+    let pool = fixture.test.db().pool();
+    let mut conn = pool.acquire().await.unwrap();
+    let context = PgBuildJobs
+        .retry_context(&mut conn, lease.job)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(context.policy.cap_memory, None);
+    drop(conn);
+    let resolution = resource_retry("increase memory");
+    sqlx::query(
+        "WITH editor AS (INSERT INTO users (login) VALUES ('editor') RETURNING id)
+         INSERT INTO resource_policies (project_id, cap_memory, updated_by)
+         SELECT r.project_id, $2, editor.id
+         FROM repositories r CROSS JOIN editor WHERE r.id = $1",
+    )
+    .bind(fixture.target.repository_id)
+    .bind(i64::try_from(GRANT.memory_bytes).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        commit(
+            &fixture,
+            lease,
+            &BuildOutcome::Failed,
+            &[],
+            None,
+            Some(resolution)
+        )
+        .await
+        .unwrap(),
+        CommitStatus::Accepted,
+    );
+    let saved: (String, i32, Option<Json<ResourceVector>>) = sqlx::query_as(
+        "SELECT state, resource_retries, resource_floor FROM build_jobs WHERE id = $1",
+    )
+    .bind(id.get())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, ("finished".into(), 0, None));
+    assert_eq!(
+        observed_reason(&fixture, "policy-tightened")
+            .await
+            .as_deref(),
+        Some("Memory retry would exceed the policy limit")
+    );
     fixture.close().await;
 }
 
@@ -627,10 +653,7 @@ async fn badhost_keeps_its_existing_penalty_path_even_with_a_retry_resolution() 
         CommitStatus::Accepted,
     );
     assert_eq!(fixture.state(id).await, "scheduled");
-    assert_eq!(
-        observed_decision(&fixture, "bad-host").await,
-        grant().decision
-    );
+    assert_eq!(observed_reason(&fixture, "bad-host").await, None);
     let pool = fixture.test.db().pool();
     let penalized: bool = sqlx::query_scalar(
         "SELECT (badhosts ->> 'worker')::timestamptz > clock_timestamp()
@@ -708,10 +731,7 @@ async fn kill_holding_the_row_lock_wins_over_failure_retry() {
     .await
     .expect("read final result after kill");
     assert_eq!(saved, ("finished".into(), "failed".into(), 0));
-    assert_eq!(
-        observed_decision(&fixture, "kill-first").await,
-        grant().decision
-    );
+    assert_eq!(observed_reason(&fixture, "kill-first").await, None);
     fixture.close().await;
 }
 
@@ -847,7 +867,7 @@ async fn retry_context_requires_a_current_active_priced_attempt_and_ignores_expi
              ),
              badhost_generations = '{\"current-generation\":2,\"stale-generation\":1}',
              resource_grant = jsonb_set(resource_grant, '{attempt}', to_jsonb(attempt - 1)),
-             max_attempts = 4, resource_retries = 1, weak_retry_used = true
+             max_attempts = 4, resource_retries = 1
          WHERE id = $1",
     )
     .bind(id.get())
@@ -916,7 +936,6 @@ async fn retry_context_requires_a_current_active_priced_attempt_and_ignores_expi
             Some(retry(
                 RetryState {
                     resource_retries: 2,
-                    ..RESOURCE_RETRY
                 },
                 "retry without observations",
             )),

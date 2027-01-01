@@ -14,6 +14,7 @@ build-indep:
 binary: binary-arch binary-indep
 binary-arch:
 binary-indep:
+	@echo "ubs-qa sizing debian: $(filter parallel=%,$(DEB_BUILD_OPTIONS))"
 	install -Dm644 message.txt $(stage)/usr/share/ubs-support/message.txt
 	mkdir -p $(stage)/DEBIAN
 	dpkg-gencontrol -P$(stage)

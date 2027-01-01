@@ -198,7 +198,8 @@ message ResourceTelemetry {
   // Includes page cache; informational only.
   optional uint64 memory_peak_bytes = 8;
   optional uint64 disk_peak_bytes = 9;
-  // Counts observed outside the build by the executor.
+  // OOM kills observed for the build workload; excludes the VM host and
+  // separate input-fetch and result-upload containers.
   optional uint32 oom_kills = 10;
   // Evictions due to ephemeral storage limits, observed by the executor.
   optional uint32 disk_evictions = 11;
@@ -208,17 +209,8 @@ message ResourceTelemetry {
   optional uint64 io_pressure_us = 14;
   optional uint32 sample_interval_ms = 15;
   optional uint32 sample_count = 16;
-  // Weak evidence: build output can spoof these signals.
-  repeated LogSignal log_signals = 17;
-  // At most 4 KiB of UTF-8 with no NUL bytes. Never log the raw text.
-  string evidence = 18;
-}
-
-enum LogSignal {
-  LOG_SIGNAL_UNSPECIFIED = 0;
-  LOG_SIGNAL_KERNEL_OOM = 1;
-  LOG_SIGNAL_NO_SPACE = 2;
-  LOG_SIGNAL_PARALLEL_RACE = 3;
+  reserved 17, 18;
+  reserved "log_signals", "evidence";
 }
 
 message ResultFile {

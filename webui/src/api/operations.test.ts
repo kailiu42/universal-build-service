@@ -52,7 +52,6 @@ it.each([
   ["putPackageResourcePolicy", `${pkg}/resource-policy`, "put"],
   ["getResourceOptions", "/ui-api/v1/resource-options", "get"],
   ["getResourcePools", "/ui-api/v1/resource-pools", "get"],
-  ["getResourceStatistics", "/ui-api/v1/resource-statistics", "get"],
   ["getProjectMeta", `${project}/meta`, "get"],
   ["putProjectMeta", `${project}/meta`, "put"],
   ["getProjectSccPolicy", `${project}/scc-policy`, "get"],

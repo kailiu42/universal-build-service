@@ -23,24 +23,36 @@ use ubs_db::testing::TestRedis;
 use ubs_dispatcher::Clock;
 use ubs_dispatcher::liveness::{Heartbeat as LivenessHeartbeat, Liveness};
 use ubs_dispatcher::testing::{
-    FakeWorker, FaultLiveness, LaneHold, Loopback, WORKER_BEARER, gateway, hello, lane_hooks,
-    rpc_request, settings,
+    FakeWorker, FaultLiveness, LaneHold, Loopback, WORKER_BEARER, free_resources, gateway, hello,
+    lane_hooks, rpc_request, settings,
 };
 use ubs_model::types::JobId;
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message as Reply;
 use ubs_proto::worker::v1::{
-    AssignJob, CommitResultRequest, CommitResultStatus, Heartbeat, JobFinished, JobOutcome, Ready,
+    AssignJob, CommitResultRequest, CommitResultStatus, Heartbeat, JobFinished, JobOutcome,
+    JobStarted, Ready,
 };
 
 async fn ready(worker: &FakeWorker, free_slots: u32) {
     worker
         .send(Request::Ready(Ready {
             free_slots,
-            free: None,
+            free: Some(free_resources(free_slots)),
         }))
         .await
         .expect("send worker credit");
+}
+
+async fn acknowledge(worker: &FakeWorker, assignment: &AssignJob) {
+    worker
+        .send(Request::JobStarted(JobStarted {
+            job_id: assignment.job_id,
+            attempt: assignment.attempt,
+            slot: 0,
+        }))
+        .await
+        .expect("acknowledge the first grant");
 }
 
 async fn entered(gate: &mut LaneHold) {
@@ -264,11 +276,12 @@ async fn queued_claim_is_withdrawn_by_ready_zero() {
     assert!(matches!(reply(&mut worker).await, Reply::Welcome(_)));
     fixture.enqueue("already-assigned").await;
     let already_assigned = assign(&mut worker).await;
+    acknowledge(&worker, &already_assigned).await;
 
     let id = fixture.enqueue("queued").await;
     let hooks = lane_hooks(&gateway);
     let mut gate = hooks.hold_next_batch();
-    ready(&worker, 2).await;
+    ready(&worker, 1).await;
     entered(&mut gate).await;
     worker
         .send(heartbeat(&already_assigned))
@@ -285,7 +298,7 @@ async fn queued_claim_is_withdrawn_by_ready_zero() {
     assert_eq!(hooks.scan_counts(), scans);
     assert_unclaimed(&fixture, id).await;
 
-    ready(&worker, 2).await;
+    ready(&worker, 1).await;
     let assignment = assigned(&mut worker).await;
     assert_eq!(assignment.job_id, id.get().cast_unsigned());
     assert_eq!(assignment.attempt, 1);
@@ -300,17 +313,17 @@ async fn queued_claim_is_withdrawn_by_ready_zero() {
 }
 
 #[tokio::test]
-async fn committed_claim_survives_pause() {
+async fn committed_claim_is_released_when_ready_withdraws_its_capacity() {
     let fixture = Fixture::start().await;
     let replica = fixture.replica(None).await;
     let mut worker = replica.worker("paused", 2).await;
     fixture.enqueue("already-assigned").await;
     let already_assigned = assign(&mut worker).await;
+    acknowledge(&worker, &already_assigned).await;
 
     let id = fixture.enqueue("about-to-be-paused").await;
     let mut gate = lane_hooks(&replica.gateway).hold_next_claim();
-    // Report both slots free; the earlier pending assignment reserves one credit.
-    ready(&worker, 2).await;
+    ready(&worker, 1).await;
     entered(&mut gate).await;
     let committed = dispatch_inputs(&fixture, id).await;
     assert_eq!(committed.state, BuildJobState::Dispatched);
@@ -318,10 +331,18 @@ async fn committed_claim_survives_pause() {
 
     pause_and_renew(&fixture, &mut worker, &already_assigned).await;
     gate.release();
+    timeout(DEADLINE, async {
+        while dispatch_inputs(&fixture, id).await.state != BuildJobState::Scheduled {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("claim with withdrawn credit is requeued");
+    ready(&worker, 1).await;
     let assignment = assigned(&mut worker).await;
     assert_eq!(assignment.job_id, id.get().cast_unsigned());
-    assert_eq!(assignment.attempt, 1);
-    assert_eq!(assignment.lease_id, lease.get());
+    assert_eq!(assignment.attempt, 2);
+    assert_ne!(assignment.lease_id, lease.get());
 
     drop((worker, replica));
     fixture.close().await;
@@ -345,10 +366,9 @@ async fn committed_claim_at_cutoff_is_assigned_and_resumable() {
     entered(&mut gate).await;
     let generation = registration_generation(cache, WORKER).await;
     let key = format!("{WORKER}:{generation}");
-    assert_eq!(
-        availability_hint(cache, &key).await,
-        json!({"session": welcome.session_id, "accepting": true})
-    );
+    let available = availability_hint(cache, &key).await;
+    assert_eq!(available["session"], welcome.session_id);
+    assert_eq!(available["accepting"], true);
     let committed = dispatch_inputs(&fixture, id).await;
     let lease = committed.lease_id.expect("claim committed before cutoff");
     timeout(DEADLINE, async {
@@ -424,10 +444,9 @@ async fn queued_claim_is_withdrawn_by_drain() {
     let generation = registration_generation(cache, WORKER).await;
     let key = format!("{WORKER}:{generation}");
     let withdrawn = json!({"session": welcome.session_id, "accepting": false});
-    assert_eq!(
-        availability_hint(cache, &key).await,
-        json!({"session": welcome.session_id, "accepting": true})
-    );
+    let available = availability_hint(cache, &key).await;
+    assert_eq!(available["session"], welcome.session_id);
+    assert_eq!(available["accepting"], true);
     drain_worker(&fixture, &mut worker).await;
     assert_eq!(availability_hint(cache, &key).await, withdrawn);
     gate.release();

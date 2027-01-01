@@ -1,4 +1,4 @@
-//! Package build grants, observations, and learned resource profiles.
+//! Package build grants, observations, and resource high-water marks.
 
 use axum::{
     Extension, Json,
@@ -6,17 +6,19 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sqlx::PgConnection;
-use ubs_db::build::{
-    Target, describe_target,
-    jobs::{BuildJobRepository, JobAttempt, PgBuildJobs},
-    profiles, resolve_target,
-    telemetry::{self, TelemetryRow},
+use ubs_db::{
+    build::{
+        Target, describe_target,
+        jobs::{BuildJobState, JobAttempt, PgBuildJobs},
+        profiles, resolve_target,
+        telemetry::{self, TelemetryRow},
+    },
+    transitions::StateMachine,
 };
 use ubs_model::types::{
-    Arch, BuildOutcome, FailureClass, GrantRecord, MultibuildName, ProjectName, Prpa, RepoName,
-    ResourceGrant, ResourceProfile, ResourceTelemetry, ResourceVector, SizingDecision,
+    Arch, BuildOutcome, FailureClass, MultibuildName, ProjectName, Prpa, RepoName, ResourceGrant,
+    ResourceProfile, ResourceTelemetry, ResourceVector, WaitReason,
 };
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -24,7 +26,6 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     app::AppState,
     auth::Principal,
-    authz::Denial,
     build::access,
     error::ApiError,
     source::invalid,
@@ -68,48 +69,31 @@ struct ResourceQuery {
 struct BuildResources {
     #[schema(required)]
     profile: Option<ProfileSummary>,
-    /// Currently dispatched or building attempt, if any.
+    /// Current scheduled or in-flight build, if any.
     #[schema(required)]
     current: Option<CurrentAttempt>,
+    /// Resource retries consumed by the current or latest job, if retained.
+    #[schema(required)]
+    resource_retries: Option<u32>,
     /// Completed attempts with retained telemetry, newest first.
     builds: Vec<CompletedAttempt>,
 }
 
 #[derive(Serialize, ToSchema)]
 struct ProfileSummary {
-    model_version: i32,
-    sample_count: usize,
+    /// Recorded memory high-water mark in bytes.
     #[schema(required)]
-    serial_ms: Option<f64>,
+    memory_peak: Option<u64>,
+    /// Recorded disk high-water mark in bytes.
     #[schema(required)]
-    parallel_ms: Option<f64>,
-    #[schema(required)]
-    mem_base: Option<f64>,
-    #[schema(required)]
-    mem_per_job: Option<f64>,
-    #[schema(required)]
-    disk_bound: Option<f64>,
-    #[schema(required)]
-    mem_floor: Option<u64>,
-    #[schema(required)]
-    race_cap: Option<u32>,
-    #[schema(required)]
-    confidence: Option<f64>,
+    disk_peak: Option<u64>,
 }
 
 impl From<ResourceProfile> for ProfileSummary {
     fn from(profile: ResourceProfile) -> Self {
         Self {
-            model_version: profile.model_version,
-            sample_count: profile.samples.len(),
-            serial_ms: profile.serial_ms,
-            parallel_ms: profile.parallel_ms,
-            mem_base: profile.mem_base,
-            mem_per_job: profile.mem_per_job,
-            disk_bound: profile.disk_bound,
-            mem_floor: profile.mem_floor,
-            race_cap: profile.race_cap,
-            confidence: profile.confidence,
+            memory_peak: profile.memory_peak,
+            disk_peak: profile.disk_peak,
         }
     }
 }
@@ -158,14 +142,6 @@ struct AttemptResources {
     worker_id: Option<Option<String>>,
     #[schema(required)]
     grant: Option<Grant>,
-    #[schema(required)]
-    shadow_grant: Option<Grant>,
-    /// Public explanations from the dispatcher, without cross-tenant identifiers.
-    #[schema(required)]
-    reasons: Option<Vec<String>>,
-    /// Dispatcher input snapshot; omitted for non-administrators.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    inputs: Option<Value>,
 }
 
 impl AttemptResources {
@@ -173,22 +149,11 @@ impl AttemptResources {
         job: JobAttempt,
         worker_id: Option<Option<String>>,
         grant: Option<ResourceGrant>,
-        shadow_grant: Option<ResourceGrant>,
-        decision: Option<SizingDecision>,
     ) -> Self {
-        let (reasons, inputs) = match decision {
-            // RFC 0004 §8 requires the trusted sizing writer to emit only public
-            // reason text. Its unrestricted input snapshot is never part of that text.
-            Some(decision) => (Some(decision.reasons), decision.inputs),
-            None => (None, Value::Null),
-        };
         Self {
             job_id: job.id.get(),
             attempt: job.attempt.get(),
             grant: grant.map(Grant::from),
-            shadow_grant: shadow_grant.map(Grant::from),
-            reasons,
-            inputs: worker_id.is_some().then_some(inputs),
             worker_id,
         }
     }
@@ -198,6 +163,10 @@ impl AttemptResources {
 struct CurrentAttempt {
     #[serde(flatten)]
     resources: AttemptResources,
+    state: &'static str,
+    /// Latest matching rejection if the job is scheduled and has been classified.
+    #[schema(required, value_type = Option<String>)]
+    wait_reason: Option<WaitReason>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -210,10 +179,9 @@ struct CompletedAttempt {
     outcome: BuildOutcome,
     #[schema(required, value_type = Option<String>)]
     failure_class: Option<FailureClass>,
-    /// Log excerpt; omitted without build log access.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<String>)]
-    evidence: Option<Option<String>>,
+    /// Recorded reason to retry or stop after this attempt.
+    #[schema(required)]
+    resolution_reason: Option<String>,
     #[schema(required)]
     main_wall_ms: Option<u64>,
     #[schema(required)]
@@ -230,15 +198,12 @@ struct CompletedAttempt {
     disk_peak: Option<u64>,
     #[schema(required)]
     oom_kills: Option<u64>,
-    #[schema(required)]
-    quality: Option<i16>,
 }
 
 impl CompletedAttempt {
-    fn new(row: TelemetryRow, admin: bool, can_read_logs: bool) -> Self {
+    fn new(row: TelemetryRow, admin: bool) -> Self {
         let ResourceTelemetry {
             failure_class,
-            evidence,
             main_wall_ms,
             main_cpu_ms,
             setup_ms,
@@ -247,7 +212,6 @@ impl CompletedAttempt {
             memory_peak,
             disk_peak,
             oom_kills,
-            quality,
             ..
         } = row.observations;
         Self {
@@ -255,13 +219,11 @@ impl CompletedAttempt {
                 row.job,
                 admin.then_some(Some(row.worker_id)),
                 row.grant,
-                row.shadow_grant,
-                row.decision,
             ),
             finished_at: row.finished_at.unix_timestamp(),
             outcome: row.outcome,
             failure_class,
-            evidence: can_read_logs.then_some(evidence),
+            resolution_reason: row.resolution_reason,
             main_wall_ms,
             main_cpu_ms,
             setup_ms,
@@ -270,12 +232,11 @@ impl CompletedAttempt {
             memory_peak,
             disk_peak,
             oom_kills,
-            quality,
         }
     }
 }
 
-/// Read sizing parameters, the active assignment, and recent attempt telemetry.
+/// Read package resource high-water marks, dispatch status, and recent attempt telemetry.
 #[utoipa::path(
     get, path = RESOURCES, operation_id = "getBuildResources",
     params(ResourcePath, ResourceQuery),
@@ -305,11 +266,6 @@ async fn get_resources(
         return Err(invalid("limit must be between 1 and 100").into());
     }
     let prpa = Prpa::new(path.project, path.repository, path.arch);
-    let can_read_logs = match access::log(&state, &subject, &prpa, &source).await {
-        Ok(()) => true,
-        Err(Denial::SourceAccess | Denial::BinaryDownload) => false,
-        Err(denial) => return Err(denial.into()),
-    };
     let admin = subject.is_admin();
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     let target = find_target(&mut conn, &prpa, project_id).await?;
@@ -323,68 +279,54 @@ async fn get_resources(
     .pop()
     .flatten()
     .map(ProfileSummary::from);
-    let current = current_attempt(&mut conn, &prpa, &target, &path.package, admin).await?;
+    let status = PgBuildJobs
+        .package_dispatch_status(&mut conn, &target, &path.package)
+        .await
+        .map_err(ApiError::internal)?;
+    let resource_retries = status.as_ref().map(|status| status.resource_retries);
+    let current = if let Some(status) = status.filter(|status| {
+        matches!(
+            status.state,
+            BuildJobState::Scheduled
+                | BuildJobState::Dispatched
+                | BuildJobState::Building
+                | BuildJobState::Signing
+        )
+    }) {
+        let grant = if status.state == BuildJobState::Scheduled {
+            None
+        } else {
+            PgBuildJobs
+                .resource_grant(&mut conn, status.job)
+                .await
+                .map_err(ApiError::internal)?
+                .map(|record| record.actual)
+        };
+        Some(CurrentAttempt {
+            resources: AttemptResources::new(status.job, admin.then_some(status.worker_id), grant),
+            state: status.state.as_str(),
+            wait_reason: status.wait_reason,
+        })
+    } else {
+        None
+    };
     let rows = telemetry::package_history(&mut conn, &target, &path.package, limit)
         .await
         .map_err(ApiError::internal)?;
     drop(conn);
     let builds = rows
         .into_iter()
-        .map(|row| CompletedAttempt::new(row, admin, can_read_logs))
+        .map(|row| CompletedAttempt::new(row, admin))
         .collect();
     Ok(Json(BuildResources {
         profile,
         current,
+        resource_retries,
         builds,
     }))
 }
 
-async fn current_attempt(
-    conn: &mut PgConnection,
-    prpa: &Prpa,
-    target: &Target,
-    package: &MultibuildName,
-    admin: bool,
-) -> Result<Option<CurrentAttempt>, ApiError> {
-    let Some(job) = PgBuildJobs
-        .active_for_package(conn, target, package)
-        .await
-        .map_err(ApiError::internal)?
-    else {
-        return Ok(None);
-    };
-    let worker = if admin {
-        Some(
-            PgBuildJobs
-                .active_jobs(conn)
-                .await
-                .map_err(ApiError::internal)?
-                .into_iter()
-                .find(|row| row.job == job && row.prpa == *prpa && row.package_name == *package)
-                .map(|row| row.worker_id),
-        )
-    } else {
-        None
-    };
-    let record = PgBuildJobs
-        .resource_grant(conn, job)
-        .await
-        .map_err(ApiError::internal)?;
-    let (grant, shadow, decision) = match record {
-        Some(GrantRecord {
-            actual,
-            shadow,
-            decision,
-            ..
-        }) => (Some(actual), shadow, decision),
-        None => (None, None, None),
-    };
-    Ok(Some(CurrentAttempt {
-        resources: AttemptResources::new(job, worker, grant, shadow, decision),
-    }))
-}
-
-/// Reset the learned package profile without deleting its attempt history.
+/// Reset the package resource high-water marks without deleting its attempt history.
 #[utoipa::path(
     delete, path = PROFILE, operation_id = "resetBuildResourceProfile",
     params(ResourcePath, ("X-CSRF-Token" = String, Header)),

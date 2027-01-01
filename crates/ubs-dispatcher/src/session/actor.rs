@@ -14,10 +14,10 @@ use ubs_db::build::jobs::{
     JobLease, PgBuildJobs, RetryContext, YoctoAssignmentView, YoctoClaim,
 };
 use ubs_db::build::workers::{PgWorkers, Worker, WorkerRepository, next_component_registration};
-use ubs_db::build::{Target, describe_target, policies, reservations};
+use ubs_db::build::{Target, describe_target, policies};
 use ubs_db::lease::Claim;
 use ubs_db::wakeup::{Topic, WakeupBus};
-use ubs_model::types::{ExecutionProvider, JobId, ResourceGrant, ResourceVector, SizingMode};
+use ubs_model::types::{ExecutionProvider, JobId, ResourceGrant, ResourceVector};
 use ubs_model::xml::BuildInfo;
 use ubs_proto::execution::Selection;
 use ubs_proto::worker::v1::session_request::Message as Request;
@@ -32,7 +32,7 @@ use ubs_proto::{MAX_MESSAGE_BYTES, WORKER_PROTOCOL_REVISION};
 use uuid::Uuid;
 
 use crate::auth::Identity;
-use crate::dispatch::{Admission, ClaimResult, Offer, Scan, SessionClaims};
+use crate::dispatch::{ClaimResult, Offer, Scan, SessionClaims};
 use crate::lease::resume::Action;
 use crate::lease::{self, Event, Phase};
 use crate::liveness::{Readiness, record_execution_offers, record_readiness};
@@ -124,6 +124,7 @@ pub async fn open(
                     session: session_id,
                     generation,
                     accepting: false,
+                    free: None,
                 },
                 ttl,
             )
@@ -266,6 +267,7 @@ impl Connection {
                 session: session_id,
                 generation: build_registration,
                 accepting: false,
+                free: None,
             },
             gateway.0.settings.heartbeat_ttl.as_std(),
         )
@@ -367,7 +369,6 @@ struct Assignment {
     deadline: OffsetDateTime,
     grants: capability::Grants,
     phase: Phase,
-    sent_assign: bool,
     cancel: Option<CancelMode>,
     last_seen: Option<i64>,
     progress: Option<Box<YoctoProgress>>,
@@ -479,14 +480,12 @@ impl Actor<'_> {
             ClaimResult::Completed(Ok(result)) => {
                 self.claims.db_succeeded();
                 // A scan already underway can commit after a Ready changes the
-                // budget. Keep slot-only delivery semantics, but don't pass a
-                // resource-priced claim that no longer fits the latest Ready.
-                if let Scan::Assigned(claim, admission) = result {
+                // budget. Don't deliver a claim that no longer fits the latest
+                // Ready. The cutoff still lets an already committed claim finish.
+                if let Scan::Assigned(claim) = result {
                     if self.drained
-                        || admission.required().is_some_and(|required| {
-                            (self.can_claim() && self.credits == 0)
-                                || !lease::fits(required, self.free)
-                        })
+                        || (self.can_claim() && self.credits == 0)
+                        || !lease::fits(claim.charge(), self.free)
                     {
                         self.release(claim.lease(), None).await?;
                     } else {
@@ -496,15 +495,14 @@ impl Actor<'_> {
                                 selection,
                                 grant,
                             } => {
-                                self.assign(claim, selection, grant, admission).await?;
+                                self.assign(claim, selection, grant).await?;
                             }
                             Offer::Yocto {
                                 claim,
                                 selection,
                                 grant,
                             } => {
-                                self.assign_yocto(claim, selection, grant, admission)
-                                    .await?;
+                                self.assign_yocto(claim, selection, grant).await?;
                             }
                         }
                     }
@@ -683,10 +681,12 @@ impl Actor<'_> {
     }
 
     fn readiness(&self) -> Readiness<'_> {
+        let free = self.profile.free();
         Readiness {
             session: self.session_id,
             generation: self.generation,
             accepting: self.accepting && self.can_claim(),
+            free: lease::has_resource_credit(free).then_some(free),
         }
     }
 
@@ -701,67 +701,60 @@ impl Actor<'_> {
     }
 
     async fn set_accepting(&mut self, accepting: bool) {
-        if self.accepting != accepting {
-            self.accepting = accepting;
+        let changed = std::mem::replace(&mut self.accepting, accepting) != accepting;
+        let free = if self.credits > 0 && accepting && self.can_claim() {
+            self.free
+        } else {
+            ResourceVector::default()
+        };
+        if self.profile.set_free(free) || changed {
             self.publish_readiness(self.readiness()).await;
         }
     }
 
     async fn ready(&mut self, ready: Ready) {
-        let advertised = ready.free_slots > 0;
+        if ready.free_slots == 0 {
+            self.free = ResourceVector::default();
+            self.credits = 0;
+            self.claims.pause();
+            self.set_accepting(false).await;
+            return;
+        }
         if !self.can_claim() {
             self.set_accepting(false).await;
             return;
         }
-        // A Ready preceding the response to an enforced assignment may have
-        // been generated before the worker accounted for it. Only a withdrawal
-        // is authoritative until that assignment's response arrives.
+        // The worker sends a fresh Ready after it acknowledges or rejects an
+        // assignment. An earlier report might not account for that debit.
         if self.awaiting_resolution.is_some() {
-            if !advertised {
-                self.free = ResourceVector::default();
-                self.set_accepting(false).await;
-            }
             return;
         }
         self.claims.clear_ready_rejections();
-        let pending = self
-            .assignments
-            .values()
-            .filter(|assignment| assignment.sent_assign && assignment.phase.is_pending())
-            .count();
-        // Unacknowledged slot-only assignments have no reliable debit.
-        let free = match ready.free {
-            Some(free) if advertised && pending == 0 => ResourceVector {
+        let free = ready
+            .free
+            .map_or_else(ResourceVector::default, |free| ResourceVector {
                 cpu_millis: free.cpu_millis,
                 memory_bytes: free.memory_bytes,
                 disk_bytes: free.disk_bytes,
-            },
-            _ => ResourceVector::default(),
+            });
+        let advertised = lease::has_resource_credit(free);
+        let credit = if advertised {
+            available_credit(self.profile.slots, self.assignments.len(), ready.free_slots)
+        } else {
+            0
         };
-        let credit = available_credit(
-            self.profile.slots,
-            self.assignments.len(),
-            ready.free_slots,
-            pending,
-        );
         let slots_opened = self.credits == 0 && credit > 0;
         if slots_opened {
             self.claims.available_since(Instant::now());
         }
-        let enforce = self
-            .gateway
-            .0
-            .sizing
-            .mode(&self.gateway.0.settings.sizing, &self.profile.pool)
-            == SizingMode::Enforce;
-        if enforce && !lease::fits(free, self.free) {
+        if !lease::fits(free, self.free) {
             self.claims.restart_scan();
         }
         self.free = free;
         self.credits = credit;
         if credit == 0 {
             self.claims.pause();
-        } else if !enforce || slots_opened {
+        } else if slots_opened {
             self.claims.wake();
         }
         self.set_accepting(advertised).await;
@@ -1085,7 +1078,6 @@ impl Actor<'_> {
             deadline: handed.lease_expires_at,
             grants,
             phase,
-            sent_assign: false,
             cancel: None,
             last_seen: None,
             progress,
@@ -1148,16 +1140,7 @@ impl Actor<'_> {
         requires_pesign: bool,
     ) -> Result<Selection, matching::RouteError> {
         let grant = context.grant.actual;
-        if !crate::sizing::fixed_package_fits(
-            &self.profile,
-            &context.policy,
-            context.grant.mode,
-            grant.charged,
-        ) || self.profile.fixed_package_resources.is_some_and(|shape| {
-            grant.cpu_limit_millis != shape.cpu_limit_millis
-                || grant.charged.cpu_millis != shape.cpu_request_millis
-                || grant.charged.memory_bytes != shape.memory_bytes
-        }) {
+        if !crate::sizing::fixed_package_fits(&self.profile, &context.policy, grant) {
             return Err(matching::RouteError::Policy(
                 ubs_model::types::WaitReason::Capacity,
             ));
@@ -1175,15 +1158,12 @@ impl Actor<'_> {
     fn matches_grant(&self, context: &RetryContext) -> bool {
         let grant = context.grant.actual;
         let policy = &context.policy;
+        let capacity = self.gateway.0.sizing.capacity(&self.profile);
         context.worker_id == self.profile.worker_id
             && context.grant.execution_class == self.profile.execution.execution_class()
             && context.grant.pool == self.profile.pool
-            && self
-                .profile
-                .effective_capacity()
-                .map_or(context.grant.mode != SizingMode::Enforce, |capacity| {
-                    lease::fits(grant.charged, capacity)
-                })
+            && lease::fits(grant.charged, capacity)
+            && grant.cpu_limit_millis <= capacity.cpu_millis
             && policy.max_jobs.is_none_or(|max| grant.jobs <= max)
             && policy
                 .cap_cpu
@@ -1224,7 +1204,6 @@ impl Actor<'_> {
         claim: Claim<BuildAssignment>,
         selection: Selection,
         grant: ResourceGrant,
-        admission: Admission,
     ) -> Result<(), Status> {
         // Package claim queries only return this XML payload. A typed claim
         // must use its own input assembly and grants before reaching offer.
@@ -1286,12 +1265,11 @@ impl Actor<'_> {
                 deadline,
                 grants,
                 phase: Phase::Assigned,
-                sent_assign: true,
                 cancel: None,
                 last_seen: None,
                 progress: None,
             },
-            admission,
+            grant.charged,
         )
         .await
     }
@@ -1301,7 +1279,6 @@ impl Actor<'_> {
         claim: Claim<YoctoClaim>,
         selection: Selection,
         grant: ResourceGrant,
-        admission: Admission,
     ) -> Result<(), Status> {
         let lease = claim.item.lease;
         let deadline = claim.lease_expires_at;
@@ -1381,12 +1358,11 @@ impl Actor<'_> {
                 deadline,
                 grants,
                 phase: Phase::Assigned,
-                sent_assign: true,
                 cancel: None,
                 last_seen: None,
                 progress,
             },
-            admission,
+            grant.charged,
         )
         .await
     }
@@ -1395,20 +1371,20 @@ impl Actor<'_> {
         &mut self,
         message: AssignJob,
         assignment: Assignment,
-        admission: Admission,
+        charge: ResourceVector,
     ) -> Result<(), Status> {
         let lease = assignment.lease;
         self.assignments.insert(lease.job.id, assignment);
-        if let Some(charged) = admission.required() {
-            self.free = lease::resource_credit(self.free, charged);
-            self.awaiting_resolution = Some(lease.job.id);
-            self.credits = 0;
-            self.claims.pause();
-        } else {
-            self.free = ResourceVector::default();
-            self.credits = credit_after_assignment(self.credits);
+        self.free = lease::resource_credit(self.free, charge);
+        self.awaiting_resolution = Some(lease.job.id);
+        self.credits = 0;
+        self.claims.pause();
+        let changed = self.profile.set_free(ResourceVector::default());
+        send(self.outbox, Response::AssignJob(message)).await?;
+        if changed {
+            self.publish_readiness(self.readiness()).await;
         }
-        send(self.outbox, Response::AssignJob(message)).await
+        Ok(())
     }
 
     fn progress(&mut self, report: JobProgress) {
@@ -1562,27 +1538,13 @@ impl Actor<'_> {
             Err(BuildError::Fenced) => return Ok(false),
             Err(error) => return Err(unavailable(error)),
         }
-        let mut released_hold = None;
         if let Some(reason) = rejection {
-            if let Some(hold) = reservations::active_for_worker(&mut tx, &self.profile.worker_id)
-                .await
-                .map_err(unavailable)?
-                .filter(|hold| hold.job_id == lease.job.id)
-                && reservations::release(&mut tx, &hold)
-                    .await
-                    .map_err(unavailable)?
-            {
-                released_hold = Some(hold);
-            }
             // The lane may be scanning concurrently. Block this ID before the
             // transaction makes it visible as scheduled again.
             self.claims
                 .reject(lease.job.id, reason == RejectReason::InsufficientResources);
         }
         tx.commit().await.map_err(unavailable)?;
-        if let Some(hold) = released_hold {
-            crate::reservations::record(&hold.pool, "released");
-        }
         Ok(true)
     }
 
@@ -1753,15 +1715,9 @@ impl Actor<'_> {
     }
 }
 
-// Ready(0) or the cutoff can revoke credit while the claim commits.
-fn credit_after_assignment(credits: u32) -> u32 {
-    lease::credit(credits, 1)
-}
-
-fn available_credit(slots: u32, active: usize, reported: u32, pending: usize) -> u32 {
+fn available_credit(slots: u32, active: usize, reported: u32) -> u32 {
     let active = u32::try_from(active).unwrap_or(u32::MAX);
-    let pending = u32::try_from(pending).unwrap_or(u32::MAX);
-    lease::credit(reported, pending).min(slots.saturating_sub(active))
+    reported.min(slots.saturating_sub(active))
 }
 
 fn report_id(id: u64) -> Option<JobId> {
@@ -2000,20 +1956,10 @@ mod tests {
     }
 
     #[test]
-    fn late_assignment_cannot_underflow_revoked_credit() {
-        assert_eq!(credit_after_assignment(0), 0);
-        assert_eq!(credit_after_assignment(2), 1);
-    }
-
-    #[test]
-    fn ready_accounts_for_unacknowledged_assigns_without_double_counting() {
-        // A three-slot worker queued Ready before seeing the first AssignJob.
-        assert_eq!(available_credit(3, 1, 3, 1), 2);
-        // It now acknowledges that assignment and advertises the two free slots.
-        assert_eq!(available_credit(3, 1, 2, 0), 2);
-        // Resumed work already occupies a slot without any pending AssignJob.
-        assert_eq!(available_credit(3, 2, 9, 0), 1);
-        assert_eq!(available_credit(3, 2, 1, 2), 0);
+    fn ready_preserves_slots_occupied_by_resumed_work() {
+        assert_eq!(available_credit(3, 2, 9), 1);
+        assert_eq!(available_credit(3, 2, 1), 1);
+        assert_eq!(available_credit(3, 3, 9), 0);
     }
 
     #[test]

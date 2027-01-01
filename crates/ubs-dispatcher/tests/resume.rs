@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{DEADLINE, Fixture, assign, commit, heartbeat, reply, resume};
+use common::{DEADLINE, Fixture, assign, assigned, commit, heartbeat, reply, resume};
 use tokio::time::timeout;
 use tonic::{Code, Status};
 use ubs_db::build::jobs::{BuildJobRepository, PgBuildJobs};
@@ -10,8 +10,11 @@ use ubs_db::testing::expire_build_job_lease;
 use ubs_dispatcher::testing::{FakeWorker, OTHER_WORKER_BEARER, WORKER_BEARER, hello, offer};
 use ubs_model::types::{IsolationPolicy, JobId, PackageFormat, ResourcePolicy};
 use ubs_proto::execution::encode_offer;
+use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message;
-use ubs_proto::worker::v1::{AssignJob, CancelMode, CommitResultStatus, LeaseRenewed, ResumeJob};
+use ubs_proto::worker::v1::{
+    AssignJob, CancelMode, CommitResultStatus, LeaseRenewed, Ready, ResumeJob,
+};
 
 async fn expect_discard(worker: &mut FakeWorker, original: &AssignJob) {
     let Message::CancelJob(rejected) = reply(worker).await else {
@@ -389,9 +392,21 @@ async fn duplicate_entries_resume_only_the_newest_lease_for_an_attempt() {
     );
     assert!(renewed.lease_id > current.lease_id);
 
-    // A new assignment follows all resume replies, without relying on a silence timeout.
+    // Ready already accounts for the resumed job. Its remaining disk funds
+    // exactly one equivalent grant; charging the resumed job again would block it.
     fixture.enqueue("after-resume").await;
-    let next = assign(&mut third).await;
+    let free = original
+        .grant
+        .and_then(|grant| grant.charged)
+        .expect("original assignment has a funded grant");
+    third
+        .send(Request::Ready(Ready {
+            free_slots: 1,
+            free: Some(free),
+        }))
+        .await
+        .expect("send Ready with the remaining capacity");
+    let next = assigned(&mut third).await;
     assert_ne!(next.job_id, original.job_id);
 
     drop((second, third, replica));

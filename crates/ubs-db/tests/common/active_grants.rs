@@ -1,7 +1,7 @@
 use ubs_db::build::jobs::{BuildJobRepository, JobLease, MatchCursor, PgBuildJobs};
 use ubs_db::testing::expire_build_job_lease;
 use ubs_model::types::{
-    BuildOutcome, ExecutionClass, GrantRecord, JobId, ResourceGrant, ResourceVector, SizingMode,
+    BuildOutcome, ExecutionClass, GrantRecord, JobId, ResourceGrant, ResourceVector,
 };
 
 use super::{Fixture, LEASE, file, selector};
@@ -123,14 +123,13 @@ async fn claim_priced(
                         GrantRecord {
                             attempt: 0,
                             pool: "default".into(),
-                            mode: SizingMode::Enforce,
+
                             actual: ResourceGrant {
                                 charged,
                                 jobs: 1,
                                 cpu_limit_millis: charged.cpu_millis,
                             },
-                            shadow: None,
-                            decision: None,
+
                             recipe_type: "spec".into(),
                             execution_class: ExecutionClass::Kvm,
                         },

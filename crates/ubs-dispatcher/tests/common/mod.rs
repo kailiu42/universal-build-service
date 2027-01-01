@@ -20,7 +20,8 @@ use ubs_db::redis::Redis;
 use ubs_db::testing::TestDb;
 use ubs_dispatcher::liveness::RedisLiveness;
 use ubs_dispatcher::testing::{
-    FakeWorker, JobFixture, Loopback, WORKER_BEARER, gateway, hello, rpc_request, settings,
+    FakeWorker, JobFixture, Loopback, WORKER_BEARER, free_resources, gateway, hello, rpc_request,
+    settings,
 };
 use ubs_dispatcher::{Clock, Gateway, ManualClock};
 use ubs_model::types::JobId;
@@ -210,7 +211,7 @@ pub async fn assign(worker: &mut FakeWorker) -> AssignJob {
     worker
         .send(WorkerMessage::Ready(Ready {
             free_slots: 1,
-            free: None,
+            free: Some(free_resources(1)),
         }))
         .await
         .expect("send Ready");

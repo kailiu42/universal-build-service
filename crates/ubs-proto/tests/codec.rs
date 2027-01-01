@@ -7,7 +7,7 @@ use ubs_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, BootFailure, CancelJob,
     CancelMode, CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain,
     ExecutionClass, ExecutionOffer, ExecutionProvider, ExecutionSelection, Hardware, Heartbeat,
-    Hello, JobFinished, JobOutcome, JobProgress, JobStarted, LeaseRenewed, Linux, LogSignal,
+    Hello, JobFinished, JobOutcome, JobProgress, JobStarted, LeaseRenewed, Linux,
     ProjectCertificateGetRequest, ProjectCertificateGetResponse, ProjectPublicKeyGetRequest,
     ProjectPublicKeyGetResponse, Ready, RejectJob, RejectReason, ResolveInputsRequest,
     ResolveInputsResponse, ResourceGrant, ResourceTelemetry, ResourceVector, ResultFile, ResumeJob,
@@ -72,12 +72,6 @@ fn telemetry_fixture() -> ResourceTelemetry {
         io_pressure_us: Some(14),
         sample_interval_ms: Some(15),
         sample_count: Some(16),
-        log_signals: vec![
-            LogSignal::KernelOom as i32,
-            LogSignal::NoSpace as i32,
-            LogSignal::ParallelRace as i32,
-        ],
-        evidence: "oom".into(),
     }
 }
 
@@ -966,9 +960,8 @@ fn commit_result_telemetry_preserves_v1_wire_compatibility() {
     assert_additive_wire_fields::<_, legacy::CommitResultRequest>(
         &request,
         legacy,
-        b"\x32\x2d\x08\x01\x10\x02\x18\x03\x20\x04\x28\x05\x30\x06\x38\x07\x40\x08\
-          \x48\x09\x50\x0a\x58\x0b\x60\x0c\x68\x0d\x70\x0e\x78\x0f\x80\x01\x10\
-          \x8a\x01\x03\x01\x02\x03\x92\x01\x03oom",
+        b"\x32\x21\x08\x01\x10\x02\x18\x03\x20\x04\x28\x05\x30\x06\x38\x07\x40\x08\
+          \x48\x09\x50\x0a\x58\x0b\x60\x0c\x68\x0d\x70\x0e\x78\x0f\x80\x01\x10",
     );
 }
 
@@ -1148,8 +1141,6 @@ fn resource_telemetry_distinguishes_absent_measurements_from_zero() {
         io_pressure_us: None,
         sample_interval_ms: None,
         sample_count: None,
-        log_signals: Vec::new(),
-        evidence: String::new(),
     };
     assert_eq!(
         ResourceTelemetry::decode(&[][..]).expect("decode unreported measurements"),
@@ -1174,7 +1165,6 @@ fn resource_telemetry_distinguishes_absent_measurements_from_zero() {
         io_pressure_us: Some(0),
         sample_interval_ms: Some(0),
         sample_count: Some(0),
-        ..absent
     });
 }
 
@@ -1250,7 +1240,6 @@ fn resource_enum_discriminants_match_v1() {
         .map(|reason| reason as i32),
         [0, 1, 2, 3]
     );
-    assert_eq!(LogSignal::Unspecified as i32, 0);
 }
 
 #[test]
@@ -1262,23 +1251,6 @@ fn unknown_resource_enums_are_unspecified_to_typed_consumers() {
     let rejection = RejectJob::decode(&b"\x20\x63"[..]).expect("decode an unknown reject reason");
     assert_eq!(rejection.reason, 99);
     assert_eq!(rejection.reason(), RejectReason::Unspecified);
-
-    let telemetry = ResourceTelemetry::decode(&b"\x8a\x01\x03\x01\x63\x03"[..])
-        .expect("decode log signals that include an unknown value");
-    assert_eq!(telemetry.log_signals, [1, 99, 3]);
-    let signals: Vec<_> = telemetry
-        .log_signals
-        .into_iter()
-        .map(|value| LogSignal::try_from(value).unwrap_or(LogSignal::Unspecified))
-        .collect();
-    assert_eq!(
-        signals,
-        [
-            LogSignal::KernelOom,
-            LogSignal::Unspecified,
-            LogSignal::ParallelRace,
-        ]
-    );
 }
 
 #[test]
@@ -1310,21 +1282,13 @@ fn session_debug_does_not_expose_bearer_credentials() {
 }
 
 #[test]
-fn commit_result_debug_does_not_expose_telemetry_evidence() {
-    const EVIDENCE: &str = "private log excerpt: résumé";
-    let request = CommitResultRequest {
-        telemetry: Some(ResourceTelemetry {
-            evidence: EVIDENCE.into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let debug = format!("{request:?}");
-    assert!(
-        !debug.contains("private log excerpt"),
-        "commit result debug output leaked telemetry evidence"
-    );
-    assert!(debug.contains(&format!("evidence_bytes: {}", EVIDENCE.len())));
+fn legacy_telemetry_log_signals_and_text_are_ignored() {
+    let telemetry =
+        ResourceTelemetry::decode(&b"\x48\x04\x8a\x01\x03\x01\x02\x03\x92\x01\x03oom"[..])
+            .expect("decode legacy resource telemetry");
+    assert_eq!(telemetry.disk_peak_bytes, Some(4));
+    assert_eq!(telemetry.oom_kills, None);
+    assert_eq!(telemetry.encode_to_vec(), b"\x48\x04");
 }
 
 #[test]

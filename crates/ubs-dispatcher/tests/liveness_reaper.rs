@@ -13,7 +13,7 @@ use ubs_db::build::{BuildError, ReaperEpoch};
 use ubs_db::redis::{Redis, WorkerBuildSnapshot};
 use ubs_db::testing::{TestRedis, expire_build_job_lease, terminate_advisory_lock_holder};
 use ubs_dispatcher::reaper;
-use ubs_dispatcher::testing::{WORKER_BEARER, hello};
+use ubs_dispatcher::testing::{WORKER_BEARER, free_resources, hello};
 use ubs_proto::worker::v1::session_request::Message as WorkerMessage;
 use ubs_proto::worker::v1::session_response::Message;
 use ubs_proto::worker::v1::{CancelMode, CrateVersion, Heartbeat, Ready, SlotState, SlotStatus};
@@ -84,7 +84,7 @@ async fn registration_and_idle_heartbeat_publish_status_without_requiring_valid_
     worker
         .send(WorkerMessage::Ready(Ready {
             free_slots: 1,
-            free: None,
+            free: Some(free_resources(1)),
         }))
         .await
         .expect("advertise capacity in the original registration");
@@ -101,10 +101,9 @@ async fn registration_and_idle_heartbeat_publish_status_without_requiring_valid_
     assert_eq!(seen.generation, registered.generation);
     assert!(seen.online);
     assert_eq!(seen.metadata.as_ref(), Some(&metadata));
-    assert_eq!(
-        availability_hint(cache, WORKER, seen.generation).await,
-        json!({"session": welcome.session_id, "accepting": true})
-    );
+    let available = availability_hint(cache, WORKER, seen.generation).await;
+    assert_eq!(available["session"], welcome.session_id);
+    assert_eq!(available["accepting"], true);
 
     // Supersede a session that never sent Ready(0). The successor can still
     // dispatch work without inheriting the old session's build status.
@@ -135,10 +134,9 @@ async fn registration_and_idle_heartbeat_publish_status_without_requiring_valid_
         assign(&mut replacement).await.job_id,
         u64::try_from(id.get()).expect("fixture job has a positive ID")
     );
-    assert_eq!(
-        availability_hint(cache, WORKER, replaced.generation).await,
-        json!({"session": successor.session_id, "accepting": true})
-    );
+    let available = availability_hint(cache, WORKER, replaced.generation).await;
+    assert_eq!(available["session"], successor.session_id);
+    assert_eq!(available["accepting"], true);
 
     let legacy = a.worker("legacy-build-worker", 1).await;
     legacy

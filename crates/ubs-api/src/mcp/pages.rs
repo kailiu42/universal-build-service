@@ -287,7 +287,7 @@ fn collection_key(request: &ReadRequest<'_>) -> Option<&'static str> {
         ("ubs_yocto_read", "get_layer_tree") => "entries",
         ("ubs_yocto_read", "get_layer_diff") => "changes",
         ("ubs_instance_read", "get_components") => "components",
-        ("ubs_resource_read", "get_resource_pools" | "get_resource_statistics") => "pools",
+        ("ubs_resource_read", "get_resource_pools") => "pools",
         _ => return None,
     })
 }

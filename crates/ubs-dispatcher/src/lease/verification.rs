@@ -8,9 +8,9 @@ use ubs_model::types::ResourceVector;
 
 use super::badhost::effective_badhost_excluded;
 use super::{
-    Event, PHASE_TRANSITIONS, Phase, backoff, badhost_deadline, badhost_excluded, credit, db_edges,
-    fits, from_wire, matches, merge, model_cancel, not_after, reap_ready, renew_due,
-    resource_credit, wire_cancel,
+    Event, PHASE_TRANSITIONS, Phase, backoff, badhost_deadline, badhost_excluded, db_edges, fits,
+    from_wire, matches, merge, model_cancel, not_after, reap_ready, renew_due, resource_credit,
+    wire_cancel,
 };
 
 #[kani::proof]
@@ -176,15 +176,6 @@ fn renew_is_due_at_two_thirds_of_the_lease() {
             Duration::from_nanos(duration)
         ),
         remaining <= 2 * duration / 3
-    );
-}
-
-#[kani::proof]
-fn credit_is_saturating() {
-    let (ready, pending): (u32, u32) = kani::any();
-    assert_eq!(
-        credit(ready, pending),
-        ready.checked_sub(pending).unwrap_or(0)
     );
 }
 

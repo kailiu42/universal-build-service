@@ -44,7 +44,7 @@ impl PgBuildJobs {
         tx: &mut PgTransaction<'_>,
         repo_shard_id: i64,
         lease: JobLease,
-        commit: YoctoCommit<'_>,
+        mut commit: YoctoCommit<'_>,
     ) -> Result<CommitStatus, BuildError> {
         let (id, attempt, lease_id) = lease.db()?;
         let outcome = match (commit.outcome, commit.output) {
@@ -57,7 +57,7 @@ impl PgBuildJobs {
         let manifest = validated_manifest(commit.manifest, submission.as_ref(), outcome)?;
         let row = sqlx::query!(
             r#"SELECT sign, arch, cancel_mode, committed_lease_id, manifest_digest, max_attempts,
-                      resource_retries, weak_retry_used, race_retry_used,
+                      resource_retries, repository_id,
                       sha256(convert_to(jsonb_build_array('ubs.yocto_commit.v1'::text,
                           $1::bigint, $2::integer, $3::bigint, $5::text, $6::jsonb,
                           $7::jsonb)::text, 'UTF8')) AS "digest!"
@@ -99,14 +99,18 @@ impl PgBuildJobs {
             return Err(BuildError::InvalidTransition);
         }
 
-        let uncancelled_failure = outcome == "failed" && row.cancel_mode.is_none();
-        let retry = commit_retry(
-            commit.resolution.as_ref(),
-            uncancelled_failure && attempt < row.max_attempts,
-            row.resource_retries,
-            row.weak_retry_used,
-            row.race_retry_used,
-        )?;
+        let retry = if outcome == "failed" && row.cancel_mode.is_none() {
+            commit_retry(
+                tx,
+                (row.repository_id, None),
+                (attempt, row.max_attempts, row.resource_retries),
+                &mut commit.resolution,
+            )
+            .await?
+        } else {
+            commit.resolution = None;
+            None
+        };
         let requeued = retry.is_some();
         let import = submission.is_some() && !requeued;
         let lost = outcome == "failed" && !import && !requeued;
@@ -135,10 +139,7 @@ impl PgBuildJobs {
                      j.badhost_generations || jsonb_build_object(j.worker_id, j.claimed_badhost_generation)
                      ELSE j.badhost_generations END,
                  resource_retries = coalesce($9, j.resource_retries),
-                 weak_retry_used = coalesce($10, j.weak_retry_used),
-                 race_retry_used = coalesce($11, j.race_retry_used),
-                 resource_floor = coalesce($12, j.resource_floor),
-                 retry_jobs_cap = coalesce($13, j.retry_jobs_cap),
+                 resource_floor = coalesce($10, j.resource_floor),
                  finished_at = CASE WHEN $4 = 'finished' THEN live.checked_at END,
                  updated_at = live.checked_at, lease_id = NULL,
                  session_id = NULL, lease_expires_at = NULL, cancel_requested_at = NULL,
@@ -152,11 +153,8 @@ impl PgBuildJobs {
             Json(&manifest) as _,
             row.digest,
             penalty,
-            retry.map(|retry| i32::from(retry.state.resource_retries)),
-            retry.map(|retry| retry.state.weak_used),
-            retry.map(|retry| retry.state.race_used),
-            retry.map(|retry| Json(retry.floor)) as _,
-            retry.map(|retry| retry.jobs_cap),
+            retry.map(|(count, _)| count),
+            retry.map(|(_, floor)| Json(floor)) as _,
         )
         .execute(&mut **tx)
         .await
@@ -180,8 +178,6 @@ impl PgBuildJobs {
             outcome,
             commit.telemetry,
             commit.resolution,
-            uncancelled_failure,
-            requeued,
         )
         .await?;
         if import {

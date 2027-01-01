@@ -290,18 +290,18 @@ async fn priceable_page(
     .await?;
     let profiles = profiles::load_pricing_batch(
         conn,
-        arch,
+        "yocto_build",
         page.iter()
-            .map(|(row, _, _)| (row.repository_id, row.package_name.as_str())),
+            .map(|(row, _, _)| (row.repository_id, arch.as_str(), row.package_name.as_str())),
     )
     .await?;
     page.into_iter()
         .zip(policies)
         .zip(profiles)
-        .map(|(((mut row, task_spec, load), policy), profiles)| {
+        .map(|(((mut row, task_spec, load), policy), profile)| {
             let profile_name = std::mem::take(&mut row.package_name);
             Ok(YoctoPricedCandidate {
-                candidate: row.price(profile_name, policy, profiles, None)?,
+                candidate: row.price(profile_name, policy, profile, None)?,
                 task_spec,
                 domain: YoctoDomainRef {
                     id: load.id,

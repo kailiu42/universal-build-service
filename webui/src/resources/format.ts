@@ -72,20 +72,5 @@ export function groupAttempts<T extends Attempt>(
 }
 
 export function isMemoryFailure(failure: string | null | undefined): boolean {
-  return failure?.startsWith("memory_") ?? false;
-}
-
-export function isResourceRetry(
-  attempts: ReadonlyMap<
-    number,
-    Pick<Schema["CompletedAttempt"], "failure_class">
-  >,
-  attempt: number,
-): boolean {
-  const failure = attempts.get(attempt - 1)?.failure_class;
-  return (
-    isMemoryFailure(failure) ||
-    (failure?.startsWith("disk_") ?? false) ||
-    failure === "suspected_race"
-  );
+  return failure === "memory_strong";
 }

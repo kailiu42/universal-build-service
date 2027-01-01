@@ -11,12 +11,12 @@ use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 use ubs_db::build::jobs::BuildJobState;
-use ubs_dispatcher::testing::{FakeWorker, lane_hooks};
+use ubs_dispatcher::testing::{FakeWorker, free_resources, lane_hooks};
 use ubs_model::types::JobId;
 use ubs_proto::worker::v1::session_request::Message;
 use ubs_proto::worker::v1::session_response::Message as Reply;
 use ubs_proto::worker::v1::{
-    AssignJob, CommitResultStatus, JobFinished, JobOutcome, JobStarted, Ready,
+    AssignJob, CommitResultStatus, JobFinished, JobOutcome, JobStarted, Ready, ResourceVector,
 };
 
 async fn receive_claim(
@@ -61,27 +61,42 @@ async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
             worker
                 .send(Message::Ready(Ready {
                     free_slots: 2,
-                    free: None,
+                    free: Some(free_resources(2)),
                 }))
                 .await
                 .expect("advertise two free slots");
             let first = receive_claim(&mut worker, index, 0).await?;
-            let second = receive_claim(&mut worker, index, 1).await?;
-
-            // An unacknowledged assignment already consumes a reported free slot.
+            // A stale Ready cannot restore the first grant's credit while the
+            // worker is still processing it.
             worker
                 .send(Message::Ready(Ready {
                     free_slots: 2,
-                    free: None,
+                    free: Some(free_resources(2)),
                 }))
                 .await
-                .expect("repeat Ready before acknowledging assignments");
+                .expect("repeat Ready before acknowledging the first grant");
             assert!(
                 timeout(Duration::from_millis(200), worker.recv())
                     .await
                     .is_err(),
-                "replica assigned more than two jobs before the worker acknowledged either"
+                "replica accepted stale credit before JobStarted"
             );
+            worker
+                .send(Message::JobStarted(JobStarted {
+                    job_id: first.job_id,
+                    attempt: first.attempt,
+                    slot: 0,
+                }))
+                .await
+                .expect("acknowledge the first grant");
+            worker
+                .send(Message::Ready(Ready {
+                    free_slots: 1,
+                    free: Some(free_resources(1)),
+                }))
+                .await
+                .expect("advertise remaining credit");
+            let second = receive_claim(&mut worker, index, 1).await?;
             Ok::<_, String>((worker, [first, second]))
         });
     }
@@ -149,16 +164,14 @@ async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
 
     let (worker, assignments) = &mut workers[0];
     let [finished, retained] = &*assignments;
-    for (slot, assignment) in [(0, finished), (1, retained)] {
-        worker
-            .send(Message::JobStarted(JobStarted {
-                job_id: assignment.job_id,
-                attempt: assignment.attempt,
-                slot,
-            }))
-            .await
-            .expect("acknowledge the assignments in their occupied slots");
-    }
+    worker
+        .send(Message::JobStarted(JobStarted {
+            job_id: retained.job_id,
+            attempt: retained.attempt,
+            slot: 1,
+        }))
+        .await
+        .expect("acknowledge the second grant");
     // A worker must not commit until the gateway has consumed JobStarted:
     // the unary commit RPC and the session stream have independent ordering.
     let id = JobId::new(i64::try_from(finished.job_id).expect("valid job ID"));
@@ -183,7 +196,7 @@ async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
     worker
         .send(Message::Ready(Ready {
             free_slots: 1,
-            free: None,
+            free: Some(free_resources(1)),
         }))
         .await
         .expect("request work for the freed slot");
@@ -194,4 +207,58 @@ async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
 
     drop((workers, a, b));
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn another_slot_cannot_reuse_the_pending_grants_memory() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    let first = fixture.enqueue("first").await;
+    let second = fixture.enqueue("second").await;
+    let mut worker = replica.worker("limited-memory", 2).await;
+    let free = ResourceVector {
+        memory_bytes: 8 << 30,
+        ..free_resources(2)
+    };
+    let offer = Message::Ready(Ready {
+        free_slots: 2,
+        free: Some(free),
+    });
+    worker.send(offer.clone()).await?;
+    let assignment = assigned(&mut worker).await;
+    assert_eq!(assignment.job_id, first.get().cast_unsigned());
+    assert_eq!(
+        assignment
+            .grant
+            .as_ref()
+            .unwrap()
+            .charged
+            .unwrap()
+            .memory_bytes,
+        free.memory_bytes
+    );
+
+    // The second Ready was produced before the worker started the first job.
+    worker.send(offer.clone()).await?;
+    worker
+        .send(Message::JobStarted(JobStarted {
+            job_id: assignment.job_id,
+            attempt: assignment.attempt,
+            slot: 0,
+        }))
+        .await?;
+    assert!(
+        timeout(Duration::from_millis(50), worker.recv())
+            .await
+            .is_err(),
+        "neither the stale Ready nor JobStarted may restore the pending grant's memory"
+    );
+    assert_eq!(fixture.location(second).await.job.attempt.get(), 0);
+
+    worker.send(offer).await?;
+    let assignment = assigned(&mut worker).await;
+    assert_eq!(assignment.job_id, second.get().cast_unsigned());
+    drop((worker, replica));
+    fixture.close().await;
+    Ok(())
 }

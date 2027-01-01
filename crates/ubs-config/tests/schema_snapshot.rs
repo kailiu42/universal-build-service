@@ -154,10 +154,9 @@ fn dispatcher_schema_checks_sizing_settings() {
             .expect("parse dispatcher sample");
     assert!(validator.is_valid(&sample));
     sample["dispatcher"]["sizing"] = json!({
-        "params": {"Nested": [1.5, "7", false, null, {"extra": true}]},
         "pools": {
-            "canary": {"mode": "enforce", "enforce": ["memory", "disk", "jobs"]},
-            "native": {"mode": "off", "fixed_package_resources": {
+            "local": {"default_memory_bytes": 1, "default_disk_bytes": 1, "max_jobs": 1},
+            "native": {"fixed_package_resources": {
                 "cpu_request_millis": 500, "cpu_limit_millis": 1000, "memory_bytes": 8589934592_u64
             }},
         },
@@ -169,13 +168,13 @@ fn dispatcher_schema_checks_sizing_settings() {
     for invalid in [
         json!({"telemetry_retention_days": 0}),
         json!({"telemetry_retention_days": 2147483648_u64}),
-        json!({"params": null}),
-        json!({"params": [1, 2]}),
-        json!({"params": "text"}),
-        json!({"pools": {"canary": {"mode": "enforcing"}}}),
-        json!({"pools": {"canary": {"mode": "enforce", "enforce": ["cpu"]}}}),
-        json!({"pools": {"canary": {"mode": "enforce", "enforce": ["memory", "memory"]}}}),
-        json!({"pools": {"canary": {"mode": "shadow", "typo": true}}}),
+        json!({"params": {}}),
+        json!({"pools": {"local": {"mode": "shadow"}}}),
+        json!({"pools": {"local": {"enforce": []}}}),
+        json!({"pools": {"local": {"default_memory_bytes": 0}}}),
+        json!({"pools": {"local": {"default_disk_bytes": 0}}}),
+        json!({"pools": {"local": {"max_jobs": 0}}}),
+        json!({"pools": {"local": {"typo": true}}}),
     ] {
         sample["dispatcher"]["sizing"] = invalid;
         assert!(

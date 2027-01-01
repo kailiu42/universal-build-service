@@ -33,6 +33,20 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("pod.cancel", &["base.ready"]),
 ];
 
+pub(super) const SIZING_STEPS: &[(&str, &[&str])] = &[
+    ("auth.token", &[]),
+    ("osc.whois", &["auth.token"]),
+    ("pod.preflight", &["osc.whois"]),
+    ("pod.rpm.seed", &["pod.preflight"]),
+    ("pod.rpm.build", &["pod.rpm.seed"]),
+    ("pod.rpm.install", &["pod.rpm.build"]),
+    ("pod.debian.seed", &["pod.preflight"]),
+    ("pod.debian.build", &["pod.debian.seed"]),
+    ("pod.debian.install", &["pod.debian.build"]),
+    ("pod.oom", &["pod.rpm.install", "pod.debian.install"]),
+    ("pod.disk", &["pod.rpm.install", "pod.debian.install"]),
+];
+
 const MIB: u64 = 1024 * 1024;
 const CONTROL_NS: &str = "ubs";
 const OWNER_SELECTOR: &str = "app.kubernetes.io/name=ubs-build,ubs.build/owner=qa-pod-worker";
@@ -326,6 +340,8 @@ pub(super) async fn step(run: &mut Run, id: &str) -> Result<()> {
         "pod.isolation" => return isolation::verify(run, config(run)?),
         "pod.restart" => return lifecycle::run(run, Scenario::Restart).await,
         "pod.cancel" => return lifecycle::run(run, Scenario::Cancel).await,
+        "pod.oom" => return lifecycle::run(run, Scenario::Oom).await,
+        "pod.disk" => return lifecycle::run(run, Scenario::Disk).await,
         "pod.rpm.build" => Scenario::Success(1),
         "pod.debian.build" => Scenario::Success(3),
         "pod.arch.build" | "pod.alpine.build" => Scenario::Success(2),
@@ -334,8 +350,10 @@ pub(super) async fn step(run: &mut Run, id: &str) -> Result<()> {
     };
     let observation = Observation::start(config(run)?).await?;
     packages::step(run, id).await?;
-    let evidence = observation.finish(scenario, run.poll).await?;
-    lifecycle::match_package_attempts(run, id, &evidence).await?;
+    let mut evidence = observation.finish(scenario, run.poll).await?;
+    if let Some(sizing) = lifecycle::match_package_attempts(run, id, &evidence).await? {
+        evidence.summary["sizing"] = sizing;
+    }
     save(run, &evidence.summary)
 }
 

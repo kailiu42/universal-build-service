@@ -15,7 +15,7 @@ use ubs_db::pool::{Db, DbOptions};
 use ubs_db::testing::{expire_build_job_badhost, expire_build_job_lease};
 use ubs_db::wakeup::{PgWakeupBus, Topic, WakeupBus};
 use ubs_model::types::{
-    BuildOutcome, ExecutionClass, GrantRecord, JobId, ResourceGrant, ResourceVector, SizingMode,
+    BuildOutcome, ExecutionClass, GrantRecord, JobId, ResourceGrant, ResourceVector,
 };
 
 use super::{DEADLINE, Fixture, LEASE, expect_hint, selector};
@@ -245,7 +245,7 @@ fn rpm_grant() -> GrantRecord {
     GrantRecord {
         attempt: 0,
         pool: "pool".into(),
-        mode: SizingMode::Enforce,
+
         actual: ResourceGrant {
             charged: ResourceVector {
                 cpu_millis: 1_000,
@@ -255,8 +255,7 @@ fn rpm_grant() -> GrantRecord {
             jobs: 1,
             cpu_limit_millis: 1_000,
         },
-        shadow: None,
-        decision: None,
+
         recipe_type: "spec".into(),
         execution_class: ExecutionClass::Kvm,
     }

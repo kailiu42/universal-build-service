@@ -128,13 +128,12 @@ tests:
           any: true
           content: {name: oidc}
 
-  - it: renders mounted key paths and the certified native Package pool shape with sizing off
+  - it: renders mounted key paths and the Kubernetes Package pool shape
     templates: [templates/dispatcher/configmap.yaml]
     values: [../ci/gateway-values.yaml]
     set:
-      dispatcher.config.dispatcher.sizing.params: {}
       dispatcher.config.dispatcher.sizing.pools.native-build:
-        mode: "off"
+        default_disk_bytes: 21474836480
         fixed_package_resources:
           cpu_request_millis: 1000
           cpu_limit_millis: 2000
@@ -147,10 +146,9 @@ tests:
           value:
             listen: 0.0.0.0:9090
             sizing:
-              params: {}
               pools:
                 native-build:
-                  mode: "off"
+                  default_disk_bytes: 21474836480
                   fixed_package_resources:
                     cpu_request_millis: 1000
                     cpu_limit_millis: 2000

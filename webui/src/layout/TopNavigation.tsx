@@ -35,7 +35,7 @@ const destinations = [
 const adminDestinations = [
   { to: "/admin/configuration", label: "Site Configuration", icon: Settings2 },
   { to: "/admin/workers", label: "Worker Monitor", icon: Workflow },
-  { to: "/admin/resources", label: "Resource Sizing", icon: Gauge },
+  { to: "/admin/resources", label: "Worker Pools", icon: Gauge },
   { to: "/admin/sources", label: "Source Access", icon: KeyRound },
 ] as const;
 

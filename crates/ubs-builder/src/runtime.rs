@@ -52,6 +52,7 @@ pub mod archive;
 mod buildtime;
 mod debian;
 pub mod diagnostic;
+mod disk;
 mod guest;
 mod isolation;
 mod outputs;
@@ -159,6 +160,7 @@ pub fn run_once(
             objects,
             object_bytes: meta.len(),
             root,
+            disk: disk::DiskSource::SharedFilesystem,
             profile,
             cgroup: Some(isolation::CGROUP),
             procfs: "/proc",
@@ -237,6 +239,7 @@ pub fn run_local_container(mode: &str, profile: &TrustedProfile) -> Result<()> {
             objects: &objects,
             object_bytes: meta.len(),
             root,
+            disk: disk::DiskSource::DedicatedFilesystem,
             profile,
             cgroup: Some(isolation::CGROUP),
             procfs: "/proc",
@@ -314,6 +317,7 @@ struct StartContext<'a, F> {
     objects: &'a File,
     object_bytes: u64,
     root: &'a Path,
+    disk: disk::DiskSource,
     profile: &'a TrustedProfile,
     cgroup: Option<&'a str>,
     procfs: &'static str,
@@ -384,6 +388,7 @@ fn run_session_with_identity(
         objects,
         object_bytes,
         root,
+        disk,
         profile,
         cgroup,
         procfs,
@@ -540,9 +545,7 @@ fn run_session_with_identity(
                 let mut report = BuildReport::default();
                 if guest {
                     isolation::reap_children()?;
-                    let mut sample =
-                        isolation::sample(cgroup, root, started, None, SampleKind::Final);
-                    sample.root_used_peak_bytes = None;
+                    let sample = isolation::sample(cgroup, started, None, SampleKind::Final);
                     writer.send(Body::Sample(sample))?;
                     report.observations.push(sample);
                 }
@@ -577,7 +580,7 @@ fn run_session_with_identity(
         log_offset: 0,
         data_failed: false,
         current: None,
-        peak_root: 0,
+        peak_disk: disk::DiskPeak::new(disk),
         last_heartbeat,
         heartbeat_interval,
     };
@@ -1061,7 +1064,7 @@ struct Context<'a> {
     log_offset: u64,
     data_failed: bool,
     current: Option<Phase>,
-    peak_root: u64,
+    peak_disk: disk::DiskPeak,
     last_heartbeat: Instant,
     heartbeat_interval: Duration,
 }
@@ -1089,12 +1092,12 @@ impl Context<'_> {
     }
 
     fn sample(&mut self, kind: SampleKind) -> Result<()> {
-        let mut sample =
-            isolation::sample(self.cgroup, self.root, self.started, self.current, kind);
-        if let Some(used) = sample.root_used_peak_bytes {
-            self.peak_root = self.peak_root.max(used);
-            sample.root_used_peak_bytes = Some(self.peak_root);
-        }
+        let mut sample = isolation::sample(self.cgroup, self.started, self.current, kind);
+        sample.root_used_peak_bytes = self.peak_disk.sample(
+            self.root,
+            kind == SampleKind::Final,
+            self.heartbeat_interval,
+        );
         if kind != SampleKind::Periodic && self.report.observations.len() < 16 {
             self.report.observations.push(sample);
         }
@@ -1709,6 +1712,7 @@ mod tests {
                         objects: &objects,
                         object_bytes: 1,
                         root: root.path(),
+                        disk: super::disk::DiskSource::SharedFilesystem,
                         profile: &profile(),
                         cgroup: Some(super::isolation::CGROUP),
                         procfs: "/proc",

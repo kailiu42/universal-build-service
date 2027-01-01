@@ -2,7 +2,6 @@
 
 pub mod block;
 pub mod check;
-pub mod critical_path;
 pub mod flags;
 pub mod lookat;
 pub mod rebuild;

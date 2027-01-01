@@ -215,7 +215,7 @@ dispatcher:
       sizing:
         pools:
           k3s-pilot:
-            mode: "off"
+            default_disk_bytes: 21474836480
             fixed_package_resources:
               cpu_request_millis: 1000
               cpu_limit_millis: 2000
@@ -224,10 +224,16 @@ dispatcher:
 
 Replace the example numbers with the pool's reviewed CPU and memory shape,
 preserving a distinct CPU request and limit where needed. The worker's
-`capacity` is aggregate; it does not set per-Job resources. Keep workers
-with different approved CPU or memory shapes in separate pools. Configure
-the shape even in sizing mode `off`; verify the complete grant, including
-disk, before directing builds to the pool. Drain the pool before changing
+`capacity` is aggregate; it does not set per-Job resources. Set
+`default_disk_bytes` to the initial `/work` budget for packages without
+a measured disk peak. Later grants use the known peak. A confirmed OOM
+can queue a bounded retry with a higher memory requirement; a pool whose
+configured memory cannot meet that requirement cannot take it. Storage
+budget eviction does not trigger a resource retry.
+
+Verify the complete grant, including the workspace budget, before directing
+builds to the pool. Do not treat an absent or incompatible grant as
+permission to use static worker defaults. Drain the pool before changing
 its approved resource shape.
 
 Group repositories by intended pool and set `worker_pool` and any

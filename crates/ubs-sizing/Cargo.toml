@@ -1,6 +1,6 @@
 [package]
 name = "ubs-sizing"
-description = "Deterministic resource sizing and offline replay for UBS builds"
+description = "Resource allocation and bounded OOM retries for UBS builds"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,3 @@ workspace = true
 
 [dependencies]
 ubs-model.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-
-[dev-dependencies]
-proptest.workspace = true

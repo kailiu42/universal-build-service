@@ -30,9 +30,8 @@ pub use prpa::{Prp, Prpa};
 pub use resources::{
     EffectivePolicy, ExecutionClass, FailureClass, FailureResolution, GrantRecord,
     InvalidExecutionClass, InvalidFailureClass, InvalidIsolationPolicy, InvalidWaitReason,
-    IsolationPolicy, ProfileSample, ResourceGrant, ResourcePolicy, ResourceProfile,
-    ResourceTelemetry, ResourceVector, RetryState, SizingDecision, SizingMode,
-    TelemetryLogFeatures, TelemetryMetadata, WaitReason,
+    IsolationPolicy, ResourceGrant, ResourcePolicy, ResourceProfile, ResourceTelemetry,
+    ResourceVector, RetryState, TelemetryMetadata, WaitReason,
 };
 pub use rev::{
     Attempt, InvalidId, JobId, LeaseId, LinkRev, PublicationGeneration, RepositoryId, Rev, RevSpec,
