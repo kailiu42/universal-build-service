@@ -1,13 +1,18 @@
 use std::{
+    collections::VecDeque,
     io::{self, Write as _},
     net::{SocketAddr, UdpSocket},
     os::unix::fs::OpenOptionsExt as _,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use axum::{
-    Json, Router, body,
+    Json, Router,
+    body::{self, Body, Bytes},
     extract::{Request, State},
     http::header,
     response::{IntoResponse, Response},
@@ -25,7 +30,10 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::{
+    StreamExt as _,
+    wrappers::{ReceiverStream, TcpListenerStream},
+};
 use tonic::{
     Request as RpcRequest, Response as RpcResponse, Status, Streaming,
     transport::{Identity, Server, ServerTlsConfig},
@@ -759,6 +767,27 @@ fn yocto_succeeded_pod() -> Value {
     })
 }
 
+fn yocto_building_pod() -> Value {
+    json!({
+        "phase":"Running",
+        "initContainerStatuses":[terminated("fetch", 0), {"name":"build","state":{"running":{}}}]
+    })
+}
+
+async fn wait_for_yocto_log(path: &Path, expected: &[u8]) -> Result<()> {
+    loop {
+        let bytes = tokio::fs::read(path).await?;
+        if bytes.as_slice() == expected {
+            return Ok(());
+        }
+        assert!(
+            expected.starts_with(&bytes),
+            "unexpected live log: {bytes:?}, expected {expected:?}"
+        );
+        time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn yocto_receipt_frame() -> Result<(Vec<u8>, Vec<u8>)> {
     let output = YoctoBuildOutput {
         schema_version: 1,
@@ -836,6 +865,310 @@ async fn yocto_fixture(api: &Api, root: &Path) -> Result<(slot::Job, slot::Handl
         CapabilityToken::try_from(CAPABILITY.to_owned())?,
     );
     Ok((job, handle, payload))
+}
+
+#[tokio::test]
+async fn yocto_flushes_raw_follow_chunks_to_the_exact_remaining_cap() -> Result<()> {
+    let api = Api::start().await?;
+    let root = tempfile::tempdir()?;
+    let (job, handle, mut payload) = yocto_fixture(&api, root.path()).await?;
+    let path = job.root.join(".build.log");
+    let expected = b"existing\nsame\nsame\npart\xff";
+    fs::write(&path, b"existing\n")?;
+    payload.log_bytes = expected.len() as u64;
+    let mut logs = YoctoLogs::new(&path, Ok(b"same\nsame\npart\xffextra bytes"));
+    let follow = logs.follow();
+    {
+        let mut cluster = api.state();
+        cluster.pod_status = Some(yocto_building_pod());
+        cluster.yocto_logs = Some(logs);
+    }
+    let controller = job.runtime.kube.as_ref().context("controller")?;
+    let (events, mut received) = mpsc::unbounded_channel();
+    let execute = controller.execute_yocto_with_clock(
+        &job,
+        &payload,
+        YOCTO_IMAGE,
+        &events,
+        Instant::now,
+        Duration::from_millis(10),
+    );
+    let produce = async {
+        assert!(matches!(
+            received.recv().await,
+            Some(slot::Event::Started(..))
+        ));
+        follow.send(Bytes::from_static(b"same\nsa")).await?;
+        wait_for_yocto_log(&path, b"existing\nsame\nsa").await?;
+        follow
+            .send(Bytes::from_static(b"me\npart\xffextra bytes"))
+            .await?;
+        wait_for_yocto_log(&path, expected).await?;
+        assert_eq!(
+            api.state().jobs.len(),
+            1,
+            "raw bytes must be visible while running"
+        );
+        handle.stop(CancelMode::Discard);
+        Ok::<(), anyhow::Error>(())
+    };
+    let (result, produced) = timeout(Duration::from_secs(5), async {
+        tokio::join!(execute, produce)
+    })
+    .await?;
+    produced?;
+    assert!(matches!(result, YoctoCompletion::Discard), "{result:?}");
+    assert_eq!(fs::read(&path)?.as_slice(), expected.as_slice());
+    let cluster = api.state();
+    let logs = cluster.yocto_logs.as_ref().context("raw log fixture")?;
+    assert_eq!(logs.requests.first(), Some(&true));
+    assert_eq!(logs.at_delete.as_deref(), Some(expected.as_slice()));
+    drop(cluster);
+    api.assert_clean();
+    Ok(())
+}
+
+#[tokio::test]
+async fn yocto_reconciles_follow_replay_and_preserves_written_bytes_on_rotation() -> Result<()> {
+    for rotated in [false, true] {
+        let api = Api::start().await?;
+        let root = tempfile::tempdir()?;
+        let (job, handle, payload) = yocto_fixture(&api, root.path()).await?;
+        let path = job.root.join(".build.log");
+        let initial = b"same\nsame\n";
+        let (snapshot, expected): (&[u8], &[u8]) = if rotated {
+            (b"same\nlost\nrotated tail\n", initial)
+        } else {
+            let complete = b"same\nsame\nsame\nnext\xfftail\n";
+            (complete, complete)
+        };
+        let mut logs = YoctoLogs::new(&path, Ok(snapshot));
+        let first = logs.follow();
+        let second = logs.follow();
+        {
+            let mut cluster = api.state();
+            cluster.pod_status = Some(yocto_building_pod());
+            cluster.yocto_logs = Some(logs);
+        }
+        let controller = job.runtime.kube.as_ref().context("controller")?;
+        let (events, _received) = mpsc::unbounded_channel();
+        let execute = controller.execute_yocto_with_clock(
+            &job,
+            &payload,
+            YOCTO_IMAGE,
+            &events,
+            Instant::now,
+            Duration::from_millis(10),
+        );
+        let produce = async {
+            first.send(Bytes::from_static(initial)).await?;
+            wait_for_yocto_log(&path, initial).await?;
+            drop(first);
+            // Split the replay differently from the original stream, including
+            // a matching initial line before the potential mismatch.
+            second.send(Bytes::from_static(b"same\n")).await?;
+            if rotated {
+                second
+                    .send(Bytes::from_static(b"lost\nrotated tail\n"))
+                    .await?;
+                let polls = loop {
+                    let polls = {
+                        let cluster = api.state();
+                        cluster
+                            .yocto_logs
+                            .as_ref()
+                            .filter(|logs| logs.requests.starts_with(&[true, true]))
+                            .map(|_| cluster.polls)
+                    };
+                    if let Some(polls) = polls {
+                        break polls;
+                    }
+                    time::sleep(Duration::from_millis(5)).await;
+                };
+                // Leave the mismatching reply available across observation
+                // ticks before initiating the final snapshot.
+                while api.state().polls < polls + 2 {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            } else {
+                second.send(Bytes::from_static(b"sa")).await?;
+                second
+                    .send(Bytes::from_static(b"me\nsame\nnext\xff"))
+                    .await?;
+                wait_for_yocto_log(&path, b"same\nsame\nsame\nnext\xff").await?;
+            }
+            handle.stop(CancelMode::Discard);
+            Ok::<(), anyhow::Error>(())
+        };
+        let (result, produced) = timeout(Duration::from_secs(5), async {
+            tokio::join!(execute, produce)
+        })
+        .await?;
+        produced?;
+        assert!(matches!(result, YoctoCompletion::Discard), "{result:?}");
+        assert_eq!(fs::read(&path)?.as_slice(), expected, "rotation: {rotated}");
+        let cluster = api.state();
+        let logs = cluster.yocto_logs.as_ref().context("raw log fixture")?;
+        assert!(logs.requests.starts_with(&[true, true]));
+        assert_eq!(logs.requests.last(), Some(&false));
+        assert_eq!(logs.at_delete.as_deref(), Some(expected));
+        drop(cluster);
+        api.assert_clean();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn yocto_first_observation_terminal_snapshots_without_following() -> Result<()> {
+    for snapshot in [Ok(FINAL_LOG), Err(StatusCode::SERVICE_UNAVAILABLE)] {
+        let api = Api::start().await?;
+        let root = tempfile::tempdir()?;
+        let (job, _handle, payload) = yocto_fixture(&api, root.path()).await?;
+        let path = job.root.join(".build.log");
+        let (frame, output) = yocto_receipt_frame()?;
+        {
+            let mut cluster = api.state();
+            cluster.pod_status = Some(yocto_succeeded_pod());
+            cluster.yocto_receipt = Some(frame);
+            cluster.yocto_logs = Some(YoctoLogs::new(&path, snapshot));
+        }
+        let controller = job.runtime.kube.as_ref().context("controller")?;
+        let (events, _received) = mpsc::unbounded_channel();
+        let result = timeout(
+            Duration::from_secs(5),
+            controller.execute_yocto_with_clock(
+                &job,
+                &payload,
+                YOCTO_IMAGE,
+                &events,
+                Instant::now,
+                Duration::from_millis(10),
+            ),
+        )
+        .await?;
+        let YoctoCompletion::Report {
+            outcome: JobOutcome::Failed,
+            receipt: Some(receipt),
+            telemetry: None,
+        } = result
+        else {
+            anyhow::bail!("build log snapshot changed the receipt or outcome: {result:?}");
+        };
+        assert_eq!(receipt.output, output);
+        let cluster = api.state();
+        let logs = cluster.yocto_logs.as_ref().context("raw log fixture")?;
+        assert_eq!(logs.requests, [false]);
+        let at_delete = logs
+            .at_delete
+            .as_deref()
+            .context("log observed at deletion")?;
+        assert_eq!(
+            at_delete
+                .windows(FINAL_LOG.len())
+                .any(|bytes| bytes == FINAL_LOG),
+            snapshot.is_ok()
+        );
+        drop(cluster);
+        api.assert_clean();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn yocto_finalizes_build_log_on_local_deadline_api_deadline_and_eviction() -> Result<()> {
+    enum Stop {
+        LocalDeadline,
+        ApiDeadline,
+        Eviction,
+    }
+    for stop in [Stop::LocalDeadline, Stop::ApiDeadline, Stop::Eviction] {
+        let api = Api::start().await?;
+        let root = tempfile::tempdir()?;
+        let (job, _handle, payload) = yocto_fixture(&api, root.path()).await?;
+        let path = job.root.join(".build.log");
+        let mut logs = YoctoLogs::new(&path, Ok(b"build running\nlast pod bytes \xff\n"));
+        let follow = logs.follow();
+        {
+            let mut cluster = api.state();
+            cluster.pod_status = Some(yocto_building_pod());
+            cluster.yocto_logs = Some(logs);
+        }
+        let controller = job.runtime.kube.as_ref().context("controller")?;
+        let (events, _received) = mpsc::unbounded_channel();
+        let began = Instant::now();
+        let local_deadline = AtomicBool::new(false);
+        let execute = controller.execute_yocto_with_clock(
+            &job,
+            &payload,
+            YOCTO_IMAGE,
+            &events,
+            || {
+                if local_deadline.load(Ordering::Relaxed) {
+                    began + job.runtime.config.build.timeout
+                } else {
+                    began
+                }
+            },
+            Duration::from_millis(10),
+        );
+        let trigger = async {
+            follow.send(Bytes::from_static(LIVE_LOG)).await?;
+            wait_for_yocto_log(&path, LIVE_LOG).await?;
+            match stop {
+                Stop::LocalDeadline => local_deadline.store(true, Ordering::Relaxed),
+                Stop::ApiDeadline => api.state().job_deadline_exceeded = true,
+                Stop::Eviction => {
+                    api.state().pod_status = Some(json!({
+                        "phase":"Failed","reason":"Evicted",
+                        "message":"Usage of EmptyDir volume \"work\" exceeds the limit \"1Gi\"."
+                    }));
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        let (result, triggered) = timeout(Duration::from_secs(5), async {
+            tokio::join!(execute, trigger)
+        })
+        .await?;
+        triggered?;
+        let YoctoCompletion::Report {
+            outcome: JobOutcome::Failed,
+            receipt: None,
+            telemetry,
+        } = result
+        else {
+            anyhow::bail!("unexpected terminal Yocto outcome: {result:?}");
+        };
+        assert_eq!(
+            telemetry
+                .as_deref()
+                .and_then(|sample| sample.disk_evictions),
+            matches!(stop, Stop::Eviction).then_some(1)
+        );
+        let cluster = api.state();
+        let logs = cluster.yocto_logs.as_ref().context("raw log fixture")?;
+        assert_eq!(logs.requests, [true, false]);
+        let at_delete = logs
+            .at_delete
+            .as_deref()
+            .context("log observed at deletion")?;
+        let tail = b"last pod bytes \xff\n";
+        assert!(at_delete.starts_with(LIVE_LOG));
+        assert!(at_delete.windows(tail.len()).any(|bytes| bytes == tail));
+        let reason = if matches!(stop, Stop::Eviction) {
+            "evicted for exceeding its ephemeral storage budget"
+        } else {
+            "build timed out"
+        };
+        assert!(
+            at_delete
+                .windows(reason.len())
+                .any(|bytes| bytes == reason.as_bytes())
+        );
+        drop(cluster);
+        api.assert_clean();
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1093,21 +1426,46 @@ async fn yocto_cancellation_never_returns_a_receipt() -> Result<()> {
         (CancelMode::Badhost, Some(JobOutcome::Badhost)),
     ] {
         let api = Api::start().await?;
-        api.state().pod_status = Some(json!({"phase":"Running",
-            "initContainerStatuses":[{"name":"fetch","state":{"running":{}}}]
-        }));
         let root = tempfile::tempdir()?;
         let (job, handle, payload) = yocto_fixture(&api, root.path()).await?;
+        let path = job.root.join(".build.log");
+        let mut logs = YoctoLogs::new(&path, Ok(FINAL_LOG));
+        let _quiet = logs.follow();
+        {
+            let mut cluster = api.state();
+            cluster.pod_status = Some(yocto_building_pod());
+            cluster.yocto_logs = Some(logs);
+        }
         let controller = job.runtime.kube.as_ref().context("controller")?;
         let (events, mut received) = mpsc::unbounded_channel();
         let stop = async {
-            if matches!(received.recv().await, Some(slot::Event::Started(..))) {
-                handle.stop(mode);
+            assert!(matches!(
+                received.recv().await,
+                Some(slot::Event::Started(..))
+            ));
+            loop {
+                if api
+                    .state()
+                    .yocto_logs
+                    .as_ref()
+                    .is_some_and(|logs| logs.requests.contains(&true))
+                {
+                    break;
+                }
+                time::sleep(Duration::from_millis(5)).await;
             }
+            handle.stop(mode);
         };
         let result = timeout(Duration::from_secs(5), async {
             tokio::join!(
-                controller.execute_yocto(&job, &payload, YOCTO_IMAGE, &events),
+                controller.execute_yocto_with_clock(
+                    &job,
+                    &payload,
+                    YOCTO_IMAGE,
+                    &events,
+                    Instant::now,
+                    Duration::from_millis(10),
+                ),
                 stop
             )
             .0
@@ -1124,6 +1482,11 @@ async fn yocto_cancellation_never_returns_a_receipt() -> Result<()> {
             }
             _ => anyhow::bail!("unexpected Yocto cancellation for {mode:?}: {result:?}"),
         }
+        let cluster = api.state();
+        let logs = cluster.yocto_logs.as_ref().context("raw log fixture")?;
+        assert_eq!(logs.requests, [true, false]);
+        assert_eq!(logs.at_delete.as_deref(), Some(FINAL_LOG));
+        drop(cluster);
         api.assert_clean();
     }
     Ok(())
@@ -1373,6 +1736,51 @@ async fn yocto_never_publishes_the_receipt_of_a_replaced_pod() -> Result<()> {
     Ok(())
 }
 
+struct YoctoLogs {
+    follow: VecDeque<mpsc::Receiver<Bytes>>,
+    snapshot: Result<&'static [u8], StatusCode>,
+    requests: Vec<bool>,
+    local: PathBuf,
+    at_delete: Option<Vec<u8>>,
+}
+
+impl YoctoLogs {
+    fn new(local: &Path, snapshot: Result<&'static [u8], StatusCode>) -> Self {
+        Self {
+            follow: VecDeque::new(),
+            snapshot,
+            requests: Vec::new(),
+            local: local.to_owned(),
+            at_delete: None,
+        }
+    }
+
+    fn follow(&mut self) -> mpsc::Sender<Bytes> {
+        let (send, receive) = mpsc::channel(4);
+        self.follow.push_back(receive);
+        send
+    }
+
+    fn reply(&mut self, follow: bool) -> Response {
+        self.requests.push(follow);
+        if follow {
+            return self.follow.pop_front().map_or_else(
+                || StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                |receive| {
+                    Body::from_stream(
+                        ReceiverStream::new(receive).map(Ok::<_, std::convert::Infallible>),
+                    )
+                    .into_response()
+                },
+            );
+        }
+        match self.snapshot {
+            Ok(bytes) => bytes.into_response(),
+            Err(status) => status.into_response(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Cluster {
     jobs: BTreeMap<String, Value>,
@@ -1386,12 +1794,14 @@ struct Cluster {
     pod_job_uid: Option<String>,
     pod_patch: Value,
     package: Option<PackageCase>,
+    yocto_logs: Option<YoctoLogs>,
     yocto_receipt: Option<Vec<u8>>,
     yocto_wait_for_upload: bool,
     yocto_replace_pod_on_receipt: bool,
     yocto_hold_cleanup: bool,
     yocto_cleanup_checks: usize,
     fail_delete: bool,
+    job_deadline_exceeded: bool,
     polls: usize,
     upload_projected: bool,
     log_requests: Vec<(usize, bool)>,
@@ -1771,6 +2181,13 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
                 return StatusCode::NOT_FOUND.into_response();
             };
             match method {
+                Method::GET if cluster.job_deadline_exceeded => {
+                    let mut current = existing.clone();
+                    current["status"] = json!({"conditions":[
+                        {"type":"Failed","status":"True","reason":"DeadlineExceeded"}
+                    ]});
+                    Json(current).into_response()
+                }
                 Method::GET => Json(existing).into_response(),
                 Method::DELETE if cluster.fail_delete => {
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -1783,6 +2200,10 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
                         .as_str()
                         .expect("fixture UID")
                         .to_owned();
+                    if let Some(logs) = &mut cluster.yocto_logs {
+                        logs.at_delete =
+                            Some(fs::read(&logs.local).expect("read log before deletion"));
+                    }
                     cluster.deleted.push(id.clone());
                     cluster.jobs.remove(job_name);
                     cluster.companions.retain(|_, object| {
@@ -1961,6 +2382,11 @@ impl Cluster {
                 "follow" => follow = value == "true",
                 _ => {}
             }
+        }
+        if container.as_deref() == Some("build")
+            && let Some(logs) = &mut self.yocto_logs
+        {
+            return logs.reply(follow);
         }
         match container.as_deref() {
             Some("build") if self.yocto_receipt.is_some() => LIVE_LOG.into_response(),

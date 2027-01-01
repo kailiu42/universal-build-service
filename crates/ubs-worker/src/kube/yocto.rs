@@ -1,16 +1,21 @@
 //! Same-incarnation execution of an already prepared Yocto build.
 
-use std::time::Duration;
+use std::{
+    future::Future, io::SeekFrom, os::unix::fs::MetadataExt as _, path::Path, pin::Pin,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rustix::fs::OFlags;
 use serde_json::{Value, json};
 use tokio::{
     fs,
-    io::AsyncWriteExt as _,
+    io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _},
     sync::{mpsc, watch},
     time::{self, Instant},
 };
+use ubs_kube::PodLogs;
 use ubs_proto::worker::v1::{CancelMode, JobOutcome, ResourceTelemetry};
 
 use crate::{
@@ -29,6 +34,269 @@ const PHASES: &[&str] = &["fetch", "build", "transfer"];
 const FETCH: usize = 0;
 const BUILD: usize = 1;
 const TRANSFER: usize = 2;
+const FOLLOW_DRAIN: Duration = Duration::from_millis(250);
+
+struct LogTarget {
+    job: String,
+    owner: String,
+    pod: String,
+    uid: String,
+    build_seen: bool,
+}
+
+type OpenFollow<'a> = Pin<Box<dyn Future<Output = Result<PodLogs, ubs_kube::Error>> + Send + 'a>>;
+
+struct YoctoLogs<'a> {
+    target: Option<LogTarget>,
+    opening: Option<OpenFollow<'a>>,
+    stream: Option<PodLogs>,
+    file: Option<fs::File>,
+    remaining: u64,
+    start: u64,
+    written: u64,
+    replay: u64,
+    live: bool,
+    follow_gap: bool,
+    // Keep worker notes out of the contiguous byte range used for replay.
+    diagnostic: Option<&'static str>,
+}
+
+impl<'a> YoctoLogs<'a> {
+    fn new(limit: u64) -> Self {
+        Self {
+            target: None,
+            opening: None,
+            stream: None,
+            file: None,
+            remaining: limit,
+            start: 0,
+            written: 0,
+            replay: 0,
+            live: false,
+            follow_gap: false,
+            diagnostic: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.target = None;
+        self.opening = None;
+    }
+
+    async fn open_file(&mut self, root: &Path) -> Result<()> {
+        if self.file.is_none() {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+                .open(root.join(".build.log"))
+                .await?;
+            let metadata = file.metadata().await?;
+            ensure!(
+                metadata.is_file() && metadata.nlink() == 1,
+                "unsafe Kubernetes Yocto build logfile"
+            );
+            self.start = metadata.len();
+            self.remaining = self.remaining.saturating_sub(self.start);
+            self.file = Some(file);
+        }
+        Ok(())
+    }
+
+    // Each new response starts at the oldest available byte, which need not
+    // be byte zero after CRI rotation. Only skip bytes we can match exactly.
+    async fn append(&mut self, mut bytes: &[u8]) -> Result<bool> {
+        let Some(file) = &mut self.file else {
+            anyhow::bail!("Kubernetes Yocto build log is not open");
+        };
+        if self.replay < self.written {
+            file.seek(SeekFrom::Start(self.start + self.replay)).await?;
+            let mut previous = [0; 4096];
+            while self.replay < self.written && !bytes.is_empty() {
+                let take = bytes
+                    .len()
+                    .min(previous.len())
+                    .min(usize::try_from(self.written - self.replay).unwrap_or(usize::MAX));
+                file.read_exact(&mut previous[..take]).await?;
+                if previous[..take] != bytes[..take] {
+                    return Ok(false);
+                }
+                self.replay += take as u64;
+                bytes = &bytes[take..];
+            }
+        }
+        let take = bytes
+            .len()
+            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        if take > 0 {
+            file.write_all(&bytes[..take]).await?;
+            file.flush().await?;
+            self.remaining -= take as u64;
+            self.written += take as u64;
+            self.replay += take as u64;
+        }
+        Ok(true)
+    }
+
+    async fn follow_until<F: Future>(
+        &mut self,
+        controller: &'a Controller,
+        job: &Job,
+        wait: F,
+    ) -> F::Output {
+        // Race only the HTTP reads against control work, never a file write.
+        // Keep any in-flight open or body stream for the next polling turn.
+        tokio::pin!(wait);
+        let completed = match self.follow(controller, job, wait.as_mut()).await {
+            Ok(completed) => completed,
+            Err(error) => {
+                tracing::warn!(job_id = job.id, %error, "could not append Kubernetes Yocto build log");
+                self.remaining = 0;
+                None
+            }
+        };
+        if self.remaining == 0 {
+            self.stream = None;
+            self.opening = None;
+        }
+        match completed {
+            Some(value) => value,
+            None => wait.await,
+        }
+    }
+
+    async fn follow<F: Future>(
+        &mut self,
+        controller: &'a Controller,
+        job: &Job,
+        mut wait: Pin<&mut F>,
+    ) -> Result<Option<F::Output>> {
+        let Some(target) = &self.target else {
+            return Ok(None);
+        };
+        if self.follow_gap || self.remaining == 0 {
+            return Ok(None);
+        }
+        if self.stream.is_none() && self.opening.is_none() {
+            if !self.live {
+                return Ok(None);
+            }
+            let pod = target.pod.clone();
+            self.opening = Some(Box::pin(async move {
+                controller
+                    .client
+                    .follow_pod_logs(&controller.cfg.namespace, &pod, "build")
+                    .await
+            }));
+        }
+        self.open_file(&job.root).await?;
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        if let Some(opening) = &mut self.opening {
+            let response = tokio::select! {
+                biased;
+                value = &mut wait => return Ok(Some(value)),
+                response = opening => response,
+            };
+            self.opening = None;
+            self.stream = response.ok();
+            self.replay = 0;
+        }
+        while self.remaining > 0 {
+            let Some(stream) = &mut self.stream else {
+                break;
+            };
+            let chunk = tokio::select! {
+                biased;
+                value = &mut wait => return Ok(Some(value)),
+                chunk = stream.chunk() => chunk,
+            };
+            let Ok(Some(chunk)) = chunk else {
+                self.stream = None;
+                break;
+            };
+            if !self.append(chunk.as_ref()).await? {
+                tracing::warn!(
+                    job_id = job.id,
+                    "Kubernetes Yocto follow log has a gap after replay"
+                );
+                self.stream = None;
+                self.follow_gap = true;
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn finish(&mut self, controller: &Controller, job: &Job) {
+        if let Err(error) = self.finish_inner(controller, job).await {
+            tracing::warn!(job_id = job.id, %error, "could not finish Kubernetes Yocto build log");
+        }
+        if let Some(file) = &self.file
+            && let Err(error) = file.sync_data().await
+        {
+            tracing::warn!(job_id = job.id, %error, "could not sync Kubernetes Yocto build log");
+        }
+    }
+
+    async fn finish_inner(&mut self, controller: &Controller, job: &Job) -> Result<()> {
+        self.opening = None;
+        let stream = self.stream.take();
+        let target = self.target.take();
+        if self.remaining == 0 || (stream.is_none() && target.is_none()) {
+            return Ok(());
+        }
+        self.open_file(&job.root).await?;
+        if let Some(stream) = stream {
+            self.drain(stream, Instant::now() + FOLLOW_DRAIN, job.id)
+                .await?;
+        }
+        if self.remaining == 0 {
+            return Ok(());
+        }
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
+        let snapshot = time::timeout_at(deadline, async {
+            if !controller.yocto_log_target_is_current(&target).await? {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            Ok(Some(
+                controller
+                    .client
+                    .snapshot_pod_logs(&controller.cfg.namespace, &target.pod, "build")
+                    .await?,
+            ))
+        })
+        .await
+        .context("timed out opening Kubernetes Yocto build log snapshot")??;
+        if let Some(stream) = snapshot {
+            self.replay = 0;
+            self.drain(stream, deadline, job.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn drain(&mut self, mut stream: PodLogs, deadline: Instant, job_id: u64) -> Result<()> {
+        while self.remaining > 0 && Instant::now() < deadline {
+            let chunk = match time::timeout_at(deadline, stream.chunk()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) | Err(_) => break,
+                Ok(Err(error)) => {
+                    tracing::warn!(job_id, %error, "could not read Kubernetes Yocto build log");
+                    break;
+                }
+            };
+            if !self.append(chunk.as_ref()).await? {
+                tracing::warn!(job_id, "Kubernetes Yocto build log has a gap after replay");
+                break;
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum YoctoCompletion {
@@ -102,7 +370,8 @@ impl Controller {
     ) -> YoctoCompletion {
         let current = job_name(job.id, job.attempt);
         let mut lease = Lease::default();
-        let mut result = match self
+        let mut logs = YoctoLogs::new(payload.log_bytes);
+        let completed = self
             .run_yocto(
                 job,
                 payload,
@@ -110,12 +379,19 @@ impl Controller {
                 events,
                 &current,
                 &mut lease,
+                &mut logs,
                 &clock,
                 poll_interval,
             )
-            .await
-        {
-            Ok(result) => result,
+            .await;
+        logs.finish(self, job).await;
+        let mut result = match completed {
+            Ok(result) => {
+                if let Some(message) = logs.diagnostic {
+                    let _ = executor::note(&job.root, message).await;
+                }
+                result
+            }
             Err(error) => {
                 let _ = executor::note(&job.root, &format!("{error:#}")).await;
                 YoctoCompletion::report(JobOutcome::Badhost)
@@ -160,14 +436,15 @@ impl Controller {
         clippy::too_many_arguments,
         reason = "execution inputs and observation timing"
     )]
-    async fn run_yocto(
-        &self,
+    async fn run_yocto<'a>(
+        &'a self,
         job: &Job,
         payload: &YoctoPayload,
         image: &str,
         events: &mpsc::UnboundedSender<Event>,
         current: &str,
         lease: &mut Lease,
+        logs: &mut YoctoLogs<'a>,
         clock: &impl Fn() -> Instant,
         poll_interval: Duration,
     ) -> Result<YoctoCompletion> {
@@ -259,7 +536,6 @@ impl Controller {
             "Kubernetes Yocto input does not match its immutable Job companion"
         );
         let mut started = false;
-        let mut logged = false;
         let mut wait_since = None;
         let mut pull_since = None;
         let mut projected = None;
@@ -269,12 +545,24 @@ impl Controller {
             }
             let now = clock();
             if now.duration_since(began) >= timeout {
-                return Ok(report_failure(job, Outcome::DeadlineExceeded, &Value::Null).await);
+                return Ok(report_failure(
+                    logs,
+                    Outcome::DeadlineExceeded,
+                    &Value::Null,
+                ));
             }
-            let (pod_object, status) = match self.observe_job(&job.root, &object, PHASES).await? {
+            let observation = self.observe_job(&job.root, &object, PHASES).await;
+            if observation.is_err() || matches!(observation, Ok(Observation::Missing)) {
+                logs.invalidate();
+            }
+            let (pod_object, status) = match observation? {
                 Observation::Missing => anyhow::bail!("Kubernetes Yocto Job or Pod disappeared"),
                 Observation::DeadlineExceeded => {
-                    return Ok(report_failure(job, Outcome::DeadlineExceeded, &Value::Null).await);
+                    return Ok(report_failure(
+                        logs,
+                        Outcome::DeadlineExceeded,
+                        &Value::Null,
+                    ));
                 }
                 Observation::WaitingForPod => {
                     pull_since = None;
@@ -288,29 +576,40 @@ impl Controller {
                 Observation::Pod(pod, status) => (pod, status),
             };
             let pod_name = name(&pod_object)?;
-            layout.validate_images(&pod_object["spec"], &self.cfg.image)?;
+            if let Err(error) = layout.validate_images(&pod_object["spec"], &self.cfg.image) {
+                logs.invalidate();
+                return Err(error);
+            }
             let fetch = phase_state(&pod_object, PHASES, FETCH);
             let build = phase_state(&pod_object, PHASES, BUILD);
             let transfer = phase_state(&pod_object, PHASES, TRANSFER);
             if [fetch.exit_code, transfer.exit_code].contains(&Some(pod::PHASE_FENCED_EXIT_CODE)) {
-                let _ = executor::note(&job.root, "Kubernetes Yocto attempt was fenced by storage")
-                    .await;
+                logs.invalidate();
+                logs.diagnostic = Some("Kubernetes Yocto attempt was fenced by storage");
                 return Ok(YoctoCompletion::Discard);
             }
             if status.scheduled && !started {
                 started = true;
                 let _ = events.send(Event::Started(job.slot, job.id, job.attempt));
             }
-            if !logged
-                && (build.terminated
-                    || transfer.started
-                    || build.started && status.outcome != Outcome::Running)
-            {
-                logged = true;
-                if let Err(error) = self.yocto_build_log(job, pod_name, payload.log_bytes).await {
-                    tracing::warn!(job_id = job.id, %error, "could not read Kubernetes Yocto build log");
+            if logs.remaining > 0 {
+                let build_seen = build.started || transfer.started;
+                if let Some(target) = &mut logs.target {
+                    target.build_seen |= build_seen;
+                } else {
+                    logs.target = Some(LogTarget {
+                        job: current.to_owned(),
+                        owner: owner.to_owned(),
+                        pod: pod_name.to_owned(),
+                        uid: uid(&pod_object)?.to_owned(),
+                        build_seen,
+                    });
                 }
             }
+            logs.live = build.started
+                && !build.terminated
+                && !transfer.started
+                && status.outcome == Outcome::Running;
             if let Some(stopped) = lease.stop(job) {
                 return Ok(stopped);
             }
@@ -320,24 +619,25 @@ impl Controller {
                         [fetch.exit_code, build.exit_code, transfer.exit_code] == [Some(0); 3],
                         "Kubernetes Yocto Pod succeeded without three completed phases"
                     );
-                    let receipt = self.yocto_receipt(pod_name).await?;
+                    let receipt = logs
+                        .follow_until(self, job, self.yocto_receipt(pod_name))
+                        .await?;
                     // Log requests identify a Pod by name. Check the recorded
                     // UID again after consuming its receipt.
+                    let observation = self.observe_job(&job.root, &object, PHASES).await;
                     if !matches!(
-                        self.observe_job(&job.root, &object, PHASES).await?,
-                        Observation::Pod(observed, state)
+                        &observation,
+                        Ok(Observation::Pod(observed, state))
                             if state.outcome == Outcome::Succeeded
-                                && uid(&observed)? == uid(&pod_object)?
+                                && uid(observed)? == uid(&pod_object)?
                     ) {
+                        logs.invalidate();
+                        observation?;
                         return Ok(YoctoCompletion::Discard);
                     }
                     let outcome = JobOutcome::try_from(receipt.outcome)?;
                     if outcome == JobOutcome::Failed {
-                        let _ = executor::note(
-                            &job.root,
-                            "Kubernetes Yocto build reported failed units",
-                        )
-                        .await;
+                        logs.diagnostic = Some("Kubernetes Yocto build reported failed units");
                     }
                     return Ok(YoctoCompletion::Report {
                         outcome,
@@ -347,11 +647,7 @@ impl Controller {
                 }
                 Outcome::Unschedulable => {
                     if wait_elapsed(&mut wait_since, now, SCHEDULE_SECONDS) {
-                        let _ = executor::note(
-                            &job.root,
-                            "Kubernetes Yocto Pod could not be scheduled",
-                        )
-                        .await;
+                        logs.diagnostic = Some("Kubernetes Yocto Pod could not be scheduled");
                         return Ok(if started {
                             YoctoCompletion::report(JobOutcome::Badhost)
                         } else {
@@ -361,14 +657,12 @@ impl Controller {
                 }
                 Outcome::ImagePull => {
                     if wait_elapsed(&mut pull_since, now, PULL_SECONDS) {
-                        let _ =
-                            executor::note(&job.root, "Kubernetes Yocto image could not be pulled")
-                                .await;
+                        logs.diagnostic = Some("Kubernetes Yocto image could not be pulled");
                         return Ok(YoctoCompletion::report(JobOutcome::Badhost));
                     }
                 }
                 Outcome::Running => {}
-                outcome => return Ok(report_failure(job, outcome, &pod_object).await),
+                outcome => return Ok(report_failure(logs, outcome, &pod_object)),
             }
             if status.outcome != Outcome::Unschedulable {
                 wait_since = None;
@@ -380,13 +674,17 @@ impl Controller {
                 let projection = (connection.id, job.cap.borrow().clone(), transfer.started);
                 if projected.as_ref() != Some(&projection) {
                     let mut changes = job.lease_changes();
-                    let authorization = tokio::select! {
-                        biased;
-                        // Only authorization can be interrupted. Once a Kubernetes
-                        // write starts it must finish before foreground deletion.
-                        _ = changes.wait_for(|active| *active != Some(connection)) => Err(Failure::Retry),
-                        response = Self::authorize_projection(job) => response,
-                    };
+                    let authorization = logs
+                        .follow_until(self, job, async {
+                            tokio::select! {
+                                biased;
+                                // Once a Kubernetes write starts it must finish
+                                // before foreground deletion.
+                                _ = changes.wait_for(|active| *active != Some(connection)) => Err(Failure::Retry),
+                                response = Self::authorize_projection(job) => response,
+                            }
+                        })
+                        .await;
                     let applied = match authorization {
                         Ok(upload) if job.current_lease() == Some(connection) => {
                             self.write_projection(
@@ -410,26 +708,22 @@ impl Controller {
                                 return Ok(stopped);
                             }
                             if job.current_lease().is_some() {
-                                let _ = executor::note(
-                                    &job.root,
-                                    "Kubernetes Yocto ticket projection was fenced",
-                                )
-                                .await;
+                                logs.invalidate();
+                                logs.diagnostic =
+                                    Some("Kubernetes Yocto ticket projection was fenced");
                                 return Ok(YoctoCompletion::Discard);
                             }
                         }
                         Err(Failure::Outcome(outcome)) => {
-                            let _ = executor::note(
-                                &job.root,
-                                "could not project Kubernetes Yocto attempt ticket",
-                            )
-                            .await;
+                            logs.diagnostic =
+                                Some("could not project Kubernetes Yocto attempt ticket");
                             return Ok(YoctoCompletion::report(outcome));
                         }
                     }
                 }
             }
-            pause(&mut cancel, poll_interval).await;
+            logs.follow_until(self, job, pause(&mut cancel, poll_interval))
+                .await;
         }
     }
 
@@ -455,32 +749,28 @@ impl Controller {
         .context("timed out reading Kubernetes Yocto artifact receipt")?
     }
 
-    async fn yocto_build_log(&self, job: &Job, pod_name: &str, mut remaining: u64) -> Result<()> {
-        time::timeout(SNAPSHOT_TIMEOUT, async {
-            let mut logs = self
-                .client
-                .snapshot_pod_logs(&self.cfg.namespace, pod_name, "build")
-                .await?;
-            let mut local = fs::OpenOptions::new()
-                .append(true)
-                .open(job.root.join(".build.log"))
-                .await?;
-            while remaining > 0 {
-                let Some(chunk) = logs.chunk().await? else {
-                    break;
-                };
-                let bytes = chunk.as_ref();
-                let take = bytes
-                    .len()
-                    .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-                local.write_all(&bytes[..take]).await?;
-                remaining -= take as u64;
-            }
-            local.sync_data().await?;
-            Ok(())
-        })
-        .await
-        .context("timed out reading Kubernetes Yocto build log")?
+    async fn yocto_log_target_is_current(&self, target: &LogTarget) -> Result<bool> {
+        // `observe_job` returns before listing Pods once the Job deadline is
+        // exceeded. Check identity here even on that cleanup path.
+        let Some(job) = self.get("jobs", &target.job).await? else {
+            return Ok(false);
+        };
+        if uid(&job)? != target.owner {
+            return Ok(false);
+        }
+        let pods = self.job_pods(&target.job, &target.owner).await?;
+        let [pod] = pods.as_slice() else {
+            return Ok(false);
+        };
+        Ok(name(pod)? == target.pod
+            && uid(pod)? == target.uid
+            && (target.build_seen
+                || phase_state(pod, PHASES, BUILD).started
+                || phase_state(pod, PHASES, TRANSFER).started
+                || pod["status"]["reason"] == "Evicted")
+            && ![FETCH, TRANSFER].into_iter().any(|phase| {
+                phase_state(pod, PHASES, phase).exit_code == Some(pod::PHASE_FENCED_EXIT_CODE)
+            }))
     }
 }
 
@@ -495,7 +785,7 @@ async fn pause(cancel: &mut watch::Receiver<CancelMode>, interval: Duration) {
     }
 }
 
-async fn report_failure(job: &Job, failure: Outcome, pod: &Value) -> YoctoCompletion {
+fn report_failure(logs: &mut YoctoLogs<'_>, failure: Outcome, pod: &Value) -> YoctoCompletion {
     let (outcome, telemetry) = match failure {
         Outcome::OomKilled { phase: BUILD } => (
             JobOutcome::Failed,
@@ -518,7 +808,7 @@ async fn report_failure(job: &Job, failure: Outcome, pod: &Value) -> YoctoComple
         } => (JobOutcome::Failed, None),
         _ => (JobOutcome::Badhost, None),
     };
-    let _ = executor::note(&job.root, failure_reason(failure, pod)).await;
+    logs.diagnostic = Some(failure_reason(failure, pod));
     YoctoCompletion::Report {
         outcome,
         receipt: None,
