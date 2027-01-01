@@ -1011,12 +1011,9 @@ mod tests {
         use axum::{Json, Router, extract::Path as ProjectPath, http::HeaderMap, routing::get};
 
         let work = tempfile::tempdir()?;
-        fs::write(
-            work.path().join("deploy.env"),
-            "API_URL=https://api.localhost\n\
-             BUILD_NAMESPACE=build\nPOD_WORKER_DEPLOYMENT=worker\n\
-             POD_WORKER_POOL=fixture-pool\nDISK_OVERHEAD_MIB=512\n",
-        )?;
+        let deployment = "API_URL=https://api.localhost\n\
+                          BUILD_NAMESPACE=build\nPOD_WORKER_DEPLOYMENT=worker\n\
+                          BUILD_NODE=fixture-node\nPOD_WORKER_POOL=fixture-pool\n";
         let projects = [
             "ubs-e2e:hello",
             "ubs-e2e:arch",
@@ -1030,6 +1027,15 @@ mod tests {
             ("kata", "vm", Some(("vm", "other-pool"))),
         ] {
             fs::write(work.path().join("mode"), mode)?;
+            let runtime_class = if mode == "kata" {
+                "KATA_RUNTIME_CLASS=kata-qemu\n"
+            } else {
+                ""
+            };
+            fs::write(
+                work.path().join("deploy.env"),
+                format!("{deployment}{runtime_class}"),
+            )?;
             let config = crate::e2e::pod_worker::Config::load(work.path())?;
             let policies = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
             let read_policies = policies.clone();
