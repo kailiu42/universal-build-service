@@ -251,6 +251,7 @@ RUN set -eu; \
     zypper clean --all
 COPY --from=licenses /out/ /usr/share/licenses/ubs/
 COPY --from=worker-binary /out/ubs-worker /usr/bin/
+COPY --from=builder-runner-binary /out/ubs-builder-runner /usr/local/bin/
 RUN set -eu; \
     test ! -e /usr/bin/build; \
     test ! -L /usr/bin/build; \
