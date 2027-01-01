@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -119,140 +120,181 @@ pub(super) fn prepare(spec: &BuildSpec, recipe: &Path, changelog: Option<&[u8]>)
         content.len() as u64 <= MAX_SPEC_BYTES,
         "RPM recipe exceeds size limit"
     );
-    let source = std::str::from_utf8(&content)?;
     let transformed = rewrite(
-        source,
+        &content,
         &target.package,
         target.flavor.as_deref().unwrap_or_default(),
         release,
         vcs,
         changelog,
-    )?;
-    if transformed.as_bytes() != content {
+    );
+    if transformed != content {
         let mut file = OpenOptions::new().write(true).truncate(true).open(recipe)?;
-        file.write_all(transformed.as_bytes())?;
+        file.write_all(&transformed)?;
     }
     Ok(())
 }
 
 fn rewrite(
-    input: &str,
+    input: &[u8],
     package: &str,
     flavor: &str,
     release: Option<&str>,
     vcs: Option<&str>,
     changelog: Option<&[u8]>,
-) -> Result<String> {
-    let mut result = String::with_capacity(input.len());
+) -> Vec<u8> {
+    let mut result = Vec::with_capacity(input.len());
     let mut preamble = true;
     let mut in_changelog = false;
     let mut name_seen = false;
-    for line in input.split_inclusive('\n') {
-        let line = line
-            .replace("@BUILD_FLAVOR@", flavor)
-            .replace("@OBS_PACKAGE@", package);
+    for line in input.split_inclusive(|&byte| byte == b'\n') {
+        let line = replace_bytes(Cow::Borrowed(line), b"@BUILD_FLAVOR@", flavor.as_bytes());
+        let line = replace_bytes(line, b"@OBS_PACKAGE@", package.as_bytes());
         let directive = line
-            .trim_start()
-            .split_ascii_whitespace()
+            .trim_ascii_start()
+            .split(u8::is_ascii_whitespace)
             .next()
             .unwrap_or_default();
         if matches!(
             directive,
-            "%description"
-                | "%prep"
-                | "%generate_buildrequires"
-                | "%conf"
-                | "%build"
-                | "%install"
-                | "%check"
-                | "%clean"
-                | "%files"
-                | "%changelog"
-                | "%pre"
-                | "%post"
-                | "%preun"
-                | "%postun"
-                | "%pretrans"
-                | "%posttrans"
+            b"%description"
+                | b"%prep"
+                | b"%generate_buildrequires"
+                | b"%conf"
+                | b"%build"
+                | b"%install"
+                | b"%check"
+                | b"%clean"
+                | b"%files"
+                | b"%changelog"
+                | b"%pre"
+                | b"%post"
+                | b"%preun"
+                | b"%postun"
+                | b"%pretrans"
+                | b"%posttrans"
         ) {
             preamble = false;
-            in_changelog = directive == "%changelog";
-        } else if directive == "%package" {
+            in_changelog = directive == b"%changelog";
+        } else if directive == b"%package" {
             preamble = true;
             in_changelog = false;
         }
         if in_changelog && changelog.is_some() {
             continue;
         }
-        if preamble && let Some((field, value)) = line.split_once(':') {
-            let field = field.trim();
+        if preamble && let Some(colon) = line.iter().position(|&byte| byte == b':') {
+            let field = line[..colon].trim_ascii();
             if let Some(vcs) = vcs {
-                if field.eq_ignore_ascii_case("vcs") {
+                if field.eq_ignore_ascii_case(b"vcs") {
                     continue;
                 }
-                if !name_seen && field.eq_ignore_ascii_case("name") {
+                if !name_seen && field.eq_ignore_ascii_case(b"name") {
                     name_seen = true;
-                    result.push_str(line.trim_end_matches('\n'));
-                    result.push_str("\nVCS: ");
-                    result.push_str(&vcs.replace('%', "%%"));
-                    result.push('\n');
+                    result.extend_from_slice(&line);
+                    if !line.ends_with(b"\n") {
+                        result.push(b'\n');
+                    }
+                    result.extend_from_slice(b"VCS: ");
+                    result.extend_from_slice(vcs.replace('%', "%%").as_bytes());
+                    result.push(b'\n');
                     continue;
                 }
             }
-            if field.eq_ignore_ascii_case("release")
-                && let Some(new_value) = release_value(value.trim(), release)
+            if field.eq_ignore_ascii_case(b"release")
+                && let Some(new_value) = release_value(line[colon + 1..].trim_ascii(), release)
             {
-                result.push_str("Release: ");
-                result.push_str(&new_value);
-                result.push('\n');
+                result.extend_from_slice(b"Release: ");
+                result.extend_from_slice(&new_value);
+                result.push(b'\n');
                 continue;
             }
         }
-        result.push_str(&line);
+        result.extend_from_slice(&line);
     }
     if let Some(changelog) = changelog {
-        if !result.ends_with('\n') {
-            result.push('\n');
+        if !result.ends_with(b"\n") {
+            result.push(b'\n');
         }
-        result.push_str("\n%changelog\n");
-        result.push_str(std::str::from_utf8(changelog)?);
+        result.extend_from_slice(b"\n%changelog\n");
+        result.extend_from_slice(changelog);
     }
-    Ok(result)
+    result
 }
 
-fn release_value(original: &str, release: Option<&str>) -> Option<String> {
-    let release_macro = "<RELEASE";
-    let mut value = String::new();
-    let mut rest = original;
-    while let Some((prefix, after)) = rest.split_once(release_macro) {
-        value.push_str(prefix);
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        if let Some(after) = after[digits..].strip_prefix('>') {
-            value.push_str(release.unwrap_or("0"));
-            rest = after;
-        } else {
-            value.push_str(release_macro);
-            rest = after;
-        }
+fn split_bytes<'a>(input: &'a [u8], needle: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let start = input
+        .windows(needle.len())
+        .position(|part| part == needle)?;
+    Some((&input[..start], &input[start + needle.len()..]))
+}
+
+fn replace_bytes<'a>(input: Cow<'a, [u8]>, needle: &[u8], replacement: &[u8]) -> Cow<'a, [u8]> {
+    let Some((mut prefix, mut rest)) = split_bytes(&input, needle) else {
+        return input;
+    };
+    let mut output = Vec::with_capacity(input.len());
+    loop {
+        output.extend_from_slice(prefix);
+        output.extend_from_slice(replacement);
+        let Some((next_prefix, next_rest)) = split_bytes(rest, needle) else {
+            break;
+        };
+        prefix = next_prefix;
+        rest = next_rest;
     }
-    let matched = rest != original;
-    value.push_str(rest);
-    if value.contains("<CI_CNT>") || value.contains("<B_CNT>") {
+    output.extend_from_slice(rest);
+    Cow::Owned(output)
+}
+
+fn release_value<'a>(original: &'a [u8], release: Option<&'a str>) -> Option<Cow<'a, [u8]>> {
+    const RELEASE: &[u8] = b"<RELEASE";
+    const CI: &[u8] = b"<CI_CNT>";
+    const BUILD: &[u8] = b"<B_CNT>";
+
+    let value = if let Some((mut prefix, mut after)) = split_bytes(original, RELEASE) {
+        let mut value = Vec::with_capacity(original.len());
+        loop {
+            value.extend_from_slice(prefix);
+            let digits = after
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if let Some(rest) = after[digits..].strip_prefix(b">") {
+                value.extend_from_slice(release.unwrap_or("0").as_bytes());
+                after = rest;
+            } else {
+                value.extend_from_slice(RELEASE);
+            }
+            let Some((next_prefix, next_after)) = split_bytes(after, RELEASE) else {
+                break;
+            };
+            prefix = next_prefix;
+            after = next_after;
+        }
+        value.extend_from_slice(after);
+        Cow::Owned(value)
+    } else {
+        Cow::Borrowed(original)
+    };
+
+    let has_ci = split_bytes(&value, CI).is_some();
+    if has_ci || split_bytes(&value, BUILD).is_some() {
         let (ci, build) = release.map_or(("0", "0"), |release| {
-            release.rsplit_once('.').unwrap_or_else(|| {
-                if value.contains("<CI_CNT>") {
-                    (release, "0")
-                } else {
-                    ("0", release)
-                }
+            release.rsplit_once('.').unwrap_or(if has_ci {
+                (release, "0")
+            } else {
+                ("0", release)
             })
         });
-        return Some(value.replace("<CI_CNT>", ci).replace("<B_CNT>", build));
+        let value = replace_bytes(value, CI, ci.as_bytes());
+        return Some(replace_bytes(value, BUILD, build.as_bytes()));
     }
-    match (matched, release) {
-        (true, _) => Some(value),
-        (false, Some(release)) => Some(release.replace("<SPEC_REL>", original)),
-        (false, None) => None,
+    match value {
+        Cow::Owned(_) => Some(value),
+        Cow::Borrowed(_) => release.map(|release| {
+            replace_bytes(Cow::Borrowed(release.as_bytes()), b"<SPEC_REL>", original)
+        }),
     }
 }
 
@@ -260,7 +302,7 @@ fn release_value(original: &str, release: Option<&str>) -> Option<String> {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
-    use ubs_proto::builder::v1::{BuildOptions, CheckPolicy, MacroDefinition};
+    use ubs_proto::builder::v1::{BuildOptions, BuildTarget, CheckPolicy, MacroDefinition};
 
     #[test]
     fn disabling_recipe_checks_only_adds_nocheck() {
@@ -306,13 +348,109 @@ mod tests {
     }
 
     #[test]
-    fn replaces_release_tags_but_not_shell_content() -> anyhow::Result<()> {
-        let input = "Name: @OBS_PACKAGE@\nRelease: 1.<RELEASE42>\n%description\n@BUILD_FLAVOR@\n%build\nRelease: keep\n";
-        let output = super::rewrite(input, "my-pkg", "debug", Some("4"), None, None)?;
+    fn replaces_release_tags_but_not_shell_content() {
+        let input = b"Name: @OBS_PACKAGE@\nRelease: 1.<RELEASE42>\n%description\n@BUILD_FLAVOR@\n%build\nRelease: keep\n";
+        let output = rewrite(input, "my-pkg", "debug", Some("4"), None, None);
         assert_eq!(
             output,
-            "Name: my-pkg\nRelease: 1.4\n%description\ndebug\n%build\nRelease: keep\n"
+            b"Name: my-pkg\nRelease: 1.4\n%description\ndebug\n%build\nRelease: keep\n"
         );
+    }
+
+    #[test]
+    fn prepare_preserves_latin1_spec() -> Result<()> {
+        let recipe = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            recipe.path(),
+            b"vCs: old\nnAmE: @OBS_PACKAGE@\r\nVCS: duplicate\nrElEaSe: 1.<RELEASE>\n\
+              %description\r\ncaf\xe9 @BUILD_FLAVOR@\r\n%changelog\n- caf\xe9",
+        )?;
+        let spec = BuildSpec {
+            target: Some(BuildTarget {
+                package: "coffee".into(),
+                flavor: Some("@OBS_PACKAGE@-debug".into()),
+                ..Default::default()
+            }),
+            options: Some(BuildOptions {
+                release: Some("4".into()),
+                vcs: Some("repo%rev".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        prepare(&spec, recipe.path(), None)?;
+
+        assert_eq!(
+            std::fs::read(recipe.path())?,
+            b"nAmE: coffee\r\nVCS: repo%%rev\nRelease: 1.4\n\
+              %description\r\ncaf\xe9 coffee-debug\r\n%changelog\n- caf\xe9"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replaces_changelog_without_dropping_later_sections() {
+        let input = b"Release: caf\xe9\n%changelog\nold \xff\n%package extra\n\
+                      Release: <CI_CNT>.<B_CNT>\n%build\nRelease: keep \xe9";
+        let output = rewrite(
+            input,
+            "",
+            "",
+            Some("4.2.<SPEC_REL>"),
+            None,
+            Some(b"new \xe9"),
+        );
+        assert_eq!(
+            output,
+            b"Release: 4.2.caf\xe9\n%package extra\nRelease: 4.2.<SPEC_REL>\n\
+              %build\nRelease: keep \xe9\n\n%changelog\nnew \xe9"
+        );
+    }
+
+    #[test]
+    fn release_count_defaults_preserve_non_utf8_bytes() {
+        let input = b"Release: \xe9<CI_CNT>.<B_CNT>.<RELEASE42>\n";
+        assert_eq!(
+            rewrite(input, "", "", None, None, None),
+            b"Release: \xe90.0.0\n"
+        );
+        assert_eq!(
+            rewrite(input, "", "", Some("7"), None, None),
+            b"Release: \xe97.0.7\n"
+        );
+        assert_eq!(
+            rewrite(b"Release: \xe9<B_CNT>", "", "", Some("7"), None, None),
+            b"Release: \xe97\n"
+        );
+    }
+
+    #[test]
+    fn prepare_rejects_invalid_substitutions_and_oversized_recipes() -> Result<()> {
+        let recipe = tempfile::NamedTempFile::new()?;
+        let original = b"Name: @OBS_PACKAGE@\n";
+        std::fs::write(recipe.path(), original)?;
+        let mut spec = BuildSpec {
+            target: Some(BuildTarget {
+                package: "coffee".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for release in ["1\n2", "1\r2", "1\x002"] {
+            spec.options = Some(BuildOptions {
+                release: Some(release.into()),
+                ..Default::default()
+            });
+            let error = prepare(&spec, recipe.path(), None).unwrap_err();
+            assert_eq!(error.to_string(), "invalid RPM recipe substitution value");
+            assert_eq!(std::fs::read(recipe.path())?, original);
+        }
+
+        spec.options = None;
+        recipe.as_file().set_len(MAX_SPEC_BYTES + 1)?;
+        let error = prepare(&spec, recipe.path(), None).unwrap_err();
+        assert_eq!(error.to_string(), "RPM recipe exceeds size limit");
         Ok(())
     }
 }
