@@ -190,7 +190,9 @@ test("shows resource retries and the reason for the increased grant across attem
   await job
     .getByLabel("Details for job 710, attempt 1", { exact: true })
     .click();
-  await expect(job.getByText("Memory exhausted", { exact: true })).toBeVisible();
+  await expect(
+    job.getByText("Memory exhausted", { exact: true }),
+  ).toBeVisible();
   await expect(job.getByText(retryReason, { exact: true })).toBeVisible();
 });
 
@@ -218,7 +220,10 @@ for (const [viewer, session] of [
     await expect(
       page.getByRole("status").filter({ hasText: /read.only/i }),
     ).toBeVisible();
-    const jobsPolicy = page.getByRole("heading", { name: maxJobs, exact: true });
+    const jobsPolicy = page.getByRole("heading", {
+      name: maxJobs,
+      exact: true,
+    });
     await expect(
       jobsPolicy
         .locator("..")
@@ -392,9 +397,7 @@ test("worker pool capacity errors are shown rather than interpreted as an empty 
   await expect(page.getByText("No registered pools.")).toHaveCount(0);
 });
 
-test("shows overcommit alongside offline pools", async ({
-  page,
-}) => {
+test("shows overcommit alongside offline pools", async ({ page }) => {
   await page.route("/ui-api/v1/session", (route) =>
     route.fulfill({ json: admin }),
   );
