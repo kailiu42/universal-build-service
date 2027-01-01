@@ -57,8 +57,12 @@ axum.workspace = true
 proptest.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
+sqlx.workspace = true
 tokio-rustls.workspace = true
 tonic = { workspace = true, features = ["router"] }
+ubs-cachestore.workspace = true
+ubs-db = { workspace = true, features = ["testing"] }
+ubs-filestore.workspace = true
 
 [build-dependencies]
 serde_json.workspace = true

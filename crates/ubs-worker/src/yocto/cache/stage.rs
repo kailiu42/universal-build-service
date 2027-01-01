@@ -352,6 +352,9 @@ pub(in crate::yocto) async fn commit(
 }
 
 #[cfg(test)]
+mod round_trip;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

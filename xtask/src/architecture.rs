@@ -43,6 +43,8 @@ struct Architecture {
 struct CrateRule {
     domain: String,
     allowed_dependencies: BTreeSet<String>,
+    #[serde(default)]
+    allowed_dev_dependencies: BTreeSet<String>,
     allowed_closure: Option<BTreeSet<String>>,
     allowed_reexports: Option<BTreeSet<String>>,
     #[serde(default)]
@@ -326,7 +328,10 @@ fn validate(architecture: &Architecture, workspace: &Workspace) -> Vec<String> {
                 "{name} has invalid allow-unsafe policy: only {UNSAFE_EXCEPTION} must set allow-unsafe = true"
             ));
         }
-        for dependency in &rule.allowed_dependencies {
+        for dependency in rule
+            .allowed_dependencies
+            .union(&rule.allowed_dev_dependencies)
+        {
             if !architecture.crates.contains_key(dependency) {
                 violations.push(format!(
                     "{name}'s allowlist names unknown crate {dependency}; see RFC-0001 §4"
@@ -365,9 +370,9 @@ fn validate(architecture: &Architecture, workspace: &Workspace) -> Vec<String> {
 
         for edge in &krate.dependencies {
             let dependency = &edge.package;
-            if workspace.crates.contains_key(dependency)
-                && !rule.allowed_dependencies.contains(dependency)
-            {
+            let allowed = rule.allowed_dependencies.contains(dependency)
+                || (edge.kind == "dev" && rule.allowed_dev_dependencies.contains(dependency));
+            if workspace.crates.contains_key(dependency) && !allowed {
                 violations.push(format!(
                     "{name} -> {dependency} is not allowed ({}, {edge}); see RFC-0001 §4",
                     rule.domain

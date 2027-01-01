@@ -186,7 +186,7 @@ executor identity or an unlisted task schema.
   bytes before use. The ordinary resource grant and lease rules still apply.
   The worker leaves objects for BitBake PNs in `ignore_sstate` out of the
   local mirror, without changing signatures.
-- `AssignJob.yocto_prepare_task` is mutually exclusive with `yocto_task`
+- `AssignJob.yocto_prepare` is mutually exclusive with `yocto_task`
   and `buildinfo`. It carries a frozen resolve, plan, or fetch assignment.
   Plan material and fetch receipts are uploaded as staged files under the
   ordinary job lease; preparation does not send `yocto_output`.
@@ -306,7 +306,7 @@ The capability must grant each layer and BitBake snapshot via the exact
 `LayerGrant{project, snapshot_id}`. Every domain in `domain_chain` requires
 `CacheGrant` read access; the first also requires write access. Check pinned
 sstate objects in `inputs` before looking for sstate in chain order. Use only
-the first domain for sstate writes and bbserv. Payload validation does not
+the first domain for sstate writes and cache deltas. Payload validation does not
 confer grants or prove ancestry. The dispatcher must use the authoritative
 chain and refuse to dispatch if the required grants exceed the capability
 limits (256 grants combined or 8 KiB per token).
@@ -579,38 +579,31 @@ services read `plan` and `attribution` objects via
 `GET /v1/cache-internal/<domain>/<kind>/<path>` using a service credential.
 This internal route is read-only.
 
-BitBake hash equivalence and PR sessions use the same HTTPS origin.
-Send `GET /v1/bbserv/<domain>/<service>` over HTTP/1.1 with the worker
-capability, `Connection: Upgrade` and `Upgrade: ubs-bbserv.v1`. The service
-is `hashequiv` or `prserv`. The capability needs an explicit read grant for
-the requested domain and for each of its ancestors; otherwise the request
-returns `403`. With an explicit write grant for the requested domain the
-session can also write in that domain, but never in an ancestor. Without
-that write grant the session is read-only. The server responds with
-`101 Switching Protocols` and the matching Upgrade headers; exchange raw
-BitBake protocol bytes over the upgraded TLS stream.
+The trusted worker uses the storage HTTPS origin and its job capability for
+the staged BitBake cache protocol. The runner uses job-local native services;
+it has no storage capability.
 
-For assignments with a nonempty `check_disabled_units`, the trusted worker
-relay must keep shared sstate and hash equivalence independent of the check
-policy. Before forwarding any affected cache operation, bind the attempt's
-selected test tasks and their transitive runqueue dependents to their exact
-sstate object keys (including sidecars) and task hashes. Keep their cache use
-attempt-local: do not forward shared sstate reads or writes, or shared hash
-equivalence lookups or reports, for those tasks in any domain. This also
-applies to hash stream lookups and output-hash lookups. Unaffected tasks
-retain normal domain-scoped access; `ignore_sstate` still forces a miss.
+- `POST /v1/cache-query/<domain>` takes a JSON `kind` (`task`, `tasks`,
+  `output`, `begin`, or `pr`) with the corresponding `value` fields when
+  applicable. Task batches are returned in request order. For hash queries,
+  the server checks read grants on the current domain and its ancestors,
+  and returns the nearest mapping or a miss. Plan assignments can make hash
+  queries but cannot commit a delta. Feed builds reserve their current domain
+  with `begin` before reading local PR values with `pr`. A competing feed
+  build receives `429 feed_busy` with `Retry-After`.
+- `POST /v1/cache-commit/<domain>` takes a JSON object with `hashes` and
+  ordered `pr` observations. Only the live build attempt may commit to its
+  frozen write domain; ancestors are read-only. The server applies the delta
+  atomically and returns `accepted` or `already_committed` for an exact
+  replay. A valid capability alone does not authorize a write.
+- Both endpoints reject unauthorized scopes and stale leases. If the attempt
+  expires or is cancelled, it cannot use a cached capability to continue
+  with the old lease (`409 fenced`).
 
-The scheduler uses the complete unit inventory of the configured targets
-for exclusions, not the scheduling DAG, which can omit dependencies within
-a cycle. If a partial target selection cannot prove an exact exclusion set,
-the scheduler uses a batch of the full configured targets.
-
-Cache and hash endpoints authorize the operation and domain, not a recipe
-name or runqueue. They do not infer the affected set. If the executor cannot
-produce and enforce a complete and consistent binding, fail the attempt
-rather than forwarding unmatched operations or reporting a successful build.
-Integration tests must observe the shared endpoints and confirm no affected
-operations reach them while unaffected cache hits and reports still work.
+Before execution, the worker seeds the local mirror and hash equivalences
+from the allowed lookups. Keep `ignore_sstate` recipes out of the mirror.
+For `check_disabled_units`, the runner keeps affected tasks and their
+dependents out of shared cache reuse and reports only eligible changes.
 
 ### Resumable upload
 

@@ -19,7 +19,6 @@ hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
 libc.workspace = true
 metrics.workspace = true
-ubs-bbserv = { path = "../ubs-bbserv" }
 ubs-cachestore = { path = "../ubs-cachestore" }
 ubs-config.workspace = true
 ubs-db = { workspace = true, features = ["redis"] }

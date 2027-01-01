@@ -27,6 +27,15 @@ pub(crate) const BINARY_MD5: &str = "0123456789abcdef0123456789abcdef";
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
+pub(crate) async fn serve_https(
+    app: axum::Router,
+) -> (String, String, tokio::task::JoinHandle<()>) {
+    let (listener, address) = tls::bind().await;
+    let pki = tls::Pki::new();
+    let server = pki.http(listener, app);
+    (format!("https://{address}"), pki.ca, server)
+}
+
 pub(crate) fn project_public_key_armor() -> &'static [u8] {
     // Valid, noncanonical wire bytes make accidental normalization observable.
     static ARMOR: LazyLock<String> =
