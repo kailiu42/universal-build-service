@@ -602,9 +602,7 @@ fn run_session_with_identity(
             }
             Err(error) => return Err(error).context("create runtime lock directory"),
         }
-        if matches!(format, RecipeFormat::Arch | RecipeFormat::Alpine) {
-            isolation::link_process_descriptors(root)?;
-        }
+        isolation::link_process_descriptors(root)?;
         context.materialize(mode)?;
         if mode != Some(LocalMode::Build) {
             match format {

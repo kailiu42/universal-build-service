@@ -37,18 +37,26 @@ pub(super) const DEVICES: [(&str, u32, u32); 5] = [
 ];
 
 pub(super) fn link_process_descriptors(root: &Path) -> Result<()> {
-    // Package shell tools use /dev/fd for process substitution. Its target is
-    // always the private PID namespace's read-only proc mount.
-    let link = root.join("dev/fd");
-    let target = Path::new("/proc/self/fd");
-    match std::os::unix::fs::symlink(target, &link) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure!(fs::read_link(link)? == target, "invalid buildroot /dev/fd");
-            Ok(())
+    // Shell tools use /dev/fd for process substitution. All targets are on
+    // the private PID namespace's read-only proc mount.
+    for (name, target) in [
+        ("dev/fd", "/proc/self/fd"),
+        ("dev/stdin", "/proc/self/fd/0"),
+        ("dev/stdout", "/proc/self/fd/1"),
+        ("dev/stderr", "/proc/self/fd/2"),
+    ] {
+        let link = root.join(name);
+        match std::os::unix::fs::symlink(target, &link) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let existing =
+                    fs::read_link(&link).with_context(|| format!("read buildroot /{name}"))?;
+                ensure!(existing == Path::new(target), "invalid buildroot /{name}");
+            }
+            Err(error) => return Err(error).with_context(|| format!("create buildroot /{name}")),
         }
-        Err(error) => Err(error).context("create buildroot /dev/fd"),
     }
+    Ok(())
 }
 
 pub(super) fn preflight(
@@ -543,6 +551,55 @@ pub(super) fn reap_children_in(procfs: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_descriptor_links_are_created_and_idempotent() -> Result<()> {
+        for existing_fd in [false, true] {
+            let root = tempfile::tempdir()?;
+            let dev = root.path().join("dev");
+            fs::create_dir(&dev)?;
+            if existing_fd {
+                std::os::unix::fs::symlink("/proc/self/fd", dev.join("fd"))?;
+            }
+
+            for _ in 0..2 {
+                link_process_descriptors(root.path())?;
+                assert_eq!(fs::read_link(dev.join("fd"))?, Path::new("/proc/self/fd"));
+                assert_eq!(
+                    fs::read_link(dev.join("stdin"))?,
+                    Path::new("/proc/self/fd/0")
+                );
+                assert_eq!(
+                    fs::read_link(dev.join("stdout"))?,
+                    Path::new("/proc/self/fd/1")
+                );
+                assert_eq!(
+                    fs::read_link(dev.join("stderr"))?,
+                    Path::new("/proc/self/fd/2")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn process_descriptor_links_do_not_replace_conflicts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dev = root.path().join("dev");
+        fs::create_dir(&dev)?;
+        let stdout = dev.join("stdout");
+        std::os::unix::fs::symlink("/proc/self/fd/0", &stdout)?;
+        let error = link_process_descriptors(root.path()).unwrap_err();
+        assert_eq!(error.to_string(), "invalid buildroot /dev/stdout");
+        assert_eq!(fs::read_link(&stdout)?, Path::new("/proc/self/fd/0"));
+
+        fs::remove_file(&stdout)?;
+        fs::write(&stdout, "keep me")?;
+        let error = link_process_descriptors(root.path()).unwrap_err();
+        assert_eq!(error.to_string(), "read buildroot /dev/stdout");
+        assert_eq!(fs::read_to_string(&stdout)?, "keep me");
+        Ok(())
+    }
 
     #[test]
     fn service_accepts_shared_filesystem_but_checks_free_space() -> Result<()> {
