@@ -7,8 +7,6 @@
 
 mod cond;
 mod glob;
-#[cfg(kani)]
-mod verification;
 mod words;
 
 use std::{

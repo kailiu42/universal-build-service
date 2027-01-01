@@ -13,6 +13,3 @@ pub fn dispatch_score(priority: i8, load: u16, source_change: bool, wait: u64) -
     let rank = (rank << 1) | u64::from(source_change);
     ((rank << RANK_SHIFT) | wait.min(WAIT_MAX)) as f64
 }
-
-#[cfg(kani)]
-mod verification;

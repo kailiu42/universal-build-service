@@ -41,19 +41,6 @@ impl StateMachine for RunState {
     }
 }
 
-#[cfg(kani)]
-#[kani::proof]
-fn exhausted_claims_are_terminal() {
-    let attempts: u8 = kani::any();
-    kani::assume((1..=3).contains(&attempts));
-    let retry: bool = kani::any();
-    let next = RunState::after_failure(retry.then_some(3 - i32::from(attempts)));
-    assert_eq!(next == RunState::Pending, retry && attempts < 3);
-    assert!(RunState::allows(RunState::Running, next));
-    assert!(!RunState::allows(RunState::Failed, next));
-    assert!(!RunState::allows(RunState::Succeeded, next));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

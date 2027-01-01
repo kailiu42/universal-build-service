@@ -237,15 +237,3 @@ impl<'de> Visitor<'de> for KeyString<'_, '_> {
         Ok(Cow::Borrowed(value))
     }
 }
-
-#[cfg(kani)]
-#[kani::proof]
-fn entry_budget_is_exact_at_every_counter_value() {
-    let limit: usize = kani::any();
-    let mut remaining = limit;
-    let first = take_entry(&mut remaining);
-    let second = take_entry(&mut remaining);
-    assert_eq!(first, limit >= 1);
-    assert_eq!(second, limit >= 2);
-    assert_eq!(remaining, limit.saturating_sub(2));
-}

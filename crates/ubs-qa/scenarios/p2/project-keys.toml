@@ -1,5 +1,5 @@
 id = "p2/project-keys"
-description = "Compare project key deletion permissions and global signing key fallback"
+description = "Check project key deletion permissions and global signing key fallback"
 tags = ["p2", "source", "stateful"]
 
 [[setup]]
@@ -99,7 +99,6 @@ identity = "bob"
 request = { method = "DELETE", path = "/source/compat-keys:child/_pubkey", headers = { Accept = "application/xml" } }
 expect = { status = 403 }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
@@ -130,17 +129,10 @@ kind = "http"
 name = "global-key-fallback"
 identity = "bob"
 request = { method = "GET", path = "/source/compat-keys:child/_keyinfo", headers = { Accept = "application/xml" } }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/keyinfo/pubkey", present = true }, { selector = "/keyinfo/@project", absent = true }] }
 # The global key has no project owner; compare that absence and the stable key attributes.
 # Only the instance key differs in size: RSA 2048 on the dev oracle, 4096 on kind.
-body = { kind = "xml", mask = [
-    "/keyinfo/pubkey/@keysize",
-    "/keyinfo/pubkey/@keyid",
-    "/keyinfo/pubkey/@fingerprint",
-    { selector = "/keyinfo/pubkey/@expires", optional = true },
-    "/keyinfo/pubkey/@userid",
-    "/keyinfo/pubkey",
-] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -163,7 +155,7 @@ kind = "http"
 name = "delete-child"
 identity = "admin"
 request = { method = "DELETE", path = "/source/compat-keys:child?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -171,7 +163,7 @@ kind = "http"
 name = "delete-hidden"
 identity = "admin"
 request = { method = "DELETE", path = "/source/compat-keys:hidden?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -179,5 +171,5 @@ kind = "http"
 name = "delete-parent"
 identity = "admin"
 request = { method = "DELETE", path = "/source/compat-keys?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

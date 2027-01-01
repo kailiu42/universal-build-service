@@ -4,9 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-use super::{
-    Run, Scenario, alpine, arch, debian, p2_source, pending::Pending, pod_worker, report::Report,
-};
+use super::{Run, Scenario, alpine, arch, debian, p2_source, pod_worker, report::Report};
 
 // Only block consumers of a failed check. In particular, missing build APIs
 // must not prevent the Rust CLI or the source HTTP probes from running.
@@ -31,7 +29,6 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("publish.repomd-sig", &["publish.wait", "hello.signkey"]),
     ("install.zypper", &["publish.repomd-sig", "sign.rpm-k"]),
     ("install.dnf", &["publish.repomd-sig", "sign.rpm-k"]),
-    ("compat.smoke-replay", &[]),
 ];
 
 fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
@@ -53,9 +50,6 @@ fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
         "p2.clients" => Duration::from_secs(1800),
         "base.upload" | "debian.seed" | "alpine.seed" => Duration::from_secs(1800),
         "arch.seed" => Duration::from_secs(7200),
-        "arch.oracle" | "debian.oracle" | "alpine.oracle" => {
-            build_timeout.saturating_add(Duration::from_secs(900))
-        }
         "debian.install-v1" | "debian.install-v2" | "debian.restrict" => Duration::from_secs(2100),
         "arch.install-v1" | "arch.install-v2" | "arch.withdraw" | "alpine.install-v1"
         | "alpine.install-v2" | "alpine.withdraw" => Duration::from_secs(1200),
@@ -65,13 +59,8 @@ fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
 }
 
 impl Run {
-    pub(super) async fn execute(
-        &mut self,
-        scenario: Scenario,
-        pending: &Pending,
-    ) -> Result<ExitCode> {
+    pub(super) async fn execute(&mut self, scenario: Scenario) -> Result<ExitCode> {
         let mut report = Report::default();
-        let mut seed = Vec::new();
         let steps = match scenario {
             Scenario::Rpm => STEPS,
             Scenario::Arch => arch::STEPS,
@@ -91,16 +80,12 @@ impl Run {
                 report.skip(id, dep);
             } else {
                 println!("Running {id}");
-                let result = timeout(
-                    step_timeout(id, self.build_timeout),
-                    self.perform(&mut seed),
-                )
-                .await
-                .context("step timed out")
-                .and_then(|result| result);
+                let result = timeout(step_timeout(id, self.build_timeout), self.perform())
+                    .await
+                    .context("step timed out")
+                    .and_then(|result| result);
                 report.record(
                     id,
-                    pending.get(id).map(String::as_str),
                     result.err().map(|error| self.scrub(&format!("{error:#}"))),
                 );
             }
@@ -133,10 +118,7 @@ impl Run {
         Ok(ExitCode::SUCCESS)
     }
 
-    async fn perform(&mut self, seed: &mut Vec<std::path::PathBuf>) -> Result<()> {
-        if self.step == "compat.smoke-replay" {
-            return self.replay().await;
-        }
+    async fn perform(&mut self) -> Result<()> {
         self.refresh().await?;
         match self.step {
             "auth.token" => self.write_osc_config(),
@@ -175,7 +157,6 @@ impl Run {
             "debian.dsc" => self.debian_dsc().await,
             "debian.build-v1" => self.debian_build("v1").await,
             "debian.install-v1" => self.debian_install("v1").await,
-            "debian.oracle" => self.debian_oracle().await,
             "debian.support" => self.debian_build("support").await,
             "debian.build-v2" => self.debian_build("v2").await,
             "debian.install-v2" => self.debian_install("v2").await,
@@ -184,26 +165,18 @@ impl Run {
                 self.debian_install("restricted").await
             }
             "alpine.projects" => self.alpine_projects().await,
-            "alpine.seed" => {
-                *seed = self.alpine_seed().await?;
-                Ok(())
-            }
+            "alpine.seed" => self.alpine_seed().await,
             "alpine.key" => self.alpine_key().await,
             "alpine.explicit-repotype" => self.alpine_explicit_repotype().await,
             "alpine.build-v1" => self.alpine_build(false).await,
             "alpine.install-v1" => self.alpine_install("v1").await,
-            "alpine.oracle" => self.alpine_oracle(seed).await,
             "alpine.build-v2" => self.alpine_build(true).await,
             "alpine.install-v2" => self.alpine_install("v2").await,
             "alpine.withdraw" => self.alpine_install("withdrawn").await,
             "arch.projects" => self.arch_projects().await,
-            "arch.seed" => {
-                *seed = self.arch_seed().await?;
-                Ok(())
-            }
+            "arch.seed" => self.arch_seed().await,
             "arch.build-v1" => self.arch_build("1.0").await,
             "arch.install-v1" => self.arch_install("v1").await,
-            "arch.oracle" => self.arch_oracle(seed).await,
             "arch.build-v2" => self.arch_build("2.0").await,
             "arch.install-v2" => self.arch_install("v2").await,
             "arch.withdraw" => self.arch_install("withdrawn").await,

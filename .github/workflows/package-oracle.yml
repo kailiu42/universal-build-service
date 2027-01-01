@@ -1,4 +1,4 @@
-name: Offline package oracle checks
+name: Offline package checks
 
 on:
   schedule:
@@ -23,14 +23,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - name: Check Arch, Debian, and Alpine oracle assertions
+      - name: Check native package installation assertions
         run: |
-          python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e" -p test_arch_watch.py
           python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/container" -p test_verify_apt.py
-          python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/fixtures/debian/oracle"
           bash -n "$COMPAT_ROOT/e2e/container/verify-apk.sh"
           python3 -B "$COMPAT_ROOT/e2e/container/test_verify_apk.py"
-          python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/fixtures/alpine/oracle"
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:

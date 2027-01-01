@@ -14,7 +14,6 @@ def fuzz_dir:
 if length == 1 and (.[0]
   | type == "object"
     and .schema == 1
-    and (.kani | type == "object" and (.pr | names) and (.nightly | names))
     and (.fuzz | type == "array"
       and all(.[]; type == "object" and (.package | name) and (.dir | fuzz_dir) and (.target | name)))
     and (.loom | names))

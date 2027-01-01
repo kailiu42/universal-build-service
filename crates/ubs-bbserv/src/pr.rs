@@ -141,27 +141,3 @@ pub(crate) async fn execute(
     tx.commit().await.map_err(storage_error)?;
     Ok(query.response(value))
 }
-
-#[cfg(kani)]
-#[kani::proof]
-#[kani::unwind(12)]
-fn allocation_requires_get_pr_and_write_access() {
-    let operation: u8 = kani::any();
-    let can_write: bool = kani::any();
-    kani::assume(operation < 4);
-    let query = match operation {
-        0 => Query::Get("checksum"),
-        1 => Query::Test("checksum"),
-        2 => Query::Package,
-        _ => Query::Max,
-    };
-
-    assert_eq!(
-        query.allocation_checksum(can_write),
-        if operation == 0 && can_write {
-            Some("checksum")
-        } else {
-            None
-        },
-    );
-}

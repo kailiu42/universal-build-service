@@ -10,7 +10,6 @@ use super::{
     setup_catalog, snapshot, sources, write, xml,
 };
 
-// The recorded scenario also exercises search, which is outside this API contract.
 macro_rules! fixture {
     ($file:literal) => {
         include_str!(concat!(
@@ -20,17 +19,13 @@ macro_rules! fixture {
     };
 }
 
-macro_rules! recorded {
+macro_rules! expected {
     ($file:literal) => {
-        include_str!(concat!(
-            "../../../ubs-qa/recordings/upstream/p2-source/search-attributes/",
-            $file,
-            ".body.xml"
-        ))
+        include_str!(concat!("../fixtures/contracts/attributes/", $file, ".xml"))
     };
 }
 
-async fn assert_recorded(api: &SourceApi, path: &str, body: &str) {
+async fn assert_expected(api: &SourceApi, path: &str, body: &str) {
     assert_eq!(current(api, path).await, parse_attributes(body), "{path}");
 }
 
@@ -68,7 +63,7 @@ async fn upstream_attribute_workflow_preserves_wire_order_defaulting_and_scope()
     response.assert_api_xml(StatusCode::OK, "attribute_namespace_meta.xsd");
     assert_eq!(
         xml::from_str_strict::<Namespace>(response.text()).expect("namespace"),
-        xml::from_str_strict(recorded!("002-read-namespace")).expect("recorded namespace")
+        xml::from_str_strict(expected!("read-namespace")).expect("namespace fixture")
     );
     write(
         &api,
@@ -89,12 +84,12 @@ async fn upstream_attribute_workflow_preserves_wire_order_defaulting_and_scope()
     let listing = get(&api, "/attribute/Q0SourceSearch").await;
     listing.assert_api_xml(StatusCode::OK, "directory.xsd");
     let listing: Directory = xml::from_str_strict(listing.text()).expect("namespace listing");
-    let recorded: Directory = xml::from_str_strict(recorded!("005-list-namespace-definitions"))
-        .expect("recorded listing");
-    assert_eq!(listing.count, recorded.count);
-    assert_eq!(listing.items.len(), recorded.items.len());
+    let expected: Directory =
+        xml::from_str_strict(expected!("list-namespace-definitions")).expect("listing fixture");
+    assert_eq!(listing.count, expected.count);
+    assert_eq!(listing.items.len(), expected.items.len());
     assert!(
-        recorded
+        expected
             .items
             .iter()
             .all(|item| listing.items.contains(item))
@@ -104,8 +99,7 @@ async fn upstream_attribute_workflow_preserves_wire_order_defaulting_and_scope()
     response.assert_api_xml(StatusCode::OK, "attrib_type.rng");
     assert_eq!(
         xml::from_str_strict::<Definition>(response.text()).expect("definition"),
-        xml::from_str_strict(recorded!("006-read-ordered-definition"))
-            .expect("recorded definition")
+        xml::from_str_strict(expected!("read-ordered-definition")).expect("definition fixture")
     );
 
     write(
@@ -116,29 +110,29 @@ async fn upstream_attribute_workflow_preserves_wire_order_defaulting_and_scope()
         r#"<attributes><attribute namespace="Q0SourceSearch" name="Ordered"><value>project-z</value><value>project-a</value></attribute></attributes>"#,
     )
     .await;
-    assert_recorded(
+    assert_expected(
         &api,
         &format!("{PROJECT}/_attribute/Q0SourceSearch:Ordered"),
-        recorded!("008-read-project-value-order"),
+        expected!("read-project-value-order"),
     )
     .await;
     let with_default = format!("{ORDERED}?with_default=1");
-    assert_recorded(
+    assert_expected(
         &api,
         &with_default,
-        recorded!("011-with-default-does-not-create-missing-instance"),
+        expected!("with-default-does-not-create-missing-instance"),
     )
     .await;
     write(&api, Method::POST, ORDERED, ALICE, EMPTY).await;
     let empty_revision = history(&api, PKG).await;
-    assert_recorded(&api, ORDERED, recorded!("013-read-empty-instance")).await;
-    assert_recorded(
+    assert_expected(&api, ORDERED, expected!("read-empty-instance")).await;
+    assert_expected(
         &api,
         &with_default,
-        recorded!("014-with-default-fills-existing-empty-instance"),
+        expected!("with-default-fills-existing-empty-instance"),
     )
     .await;
-    assert_recorded(&api, ORDERED, recorded!("013-read-empty-instance")).await;
+    assert_expected(&api, ORDERED, expected!("read-empty-instance")).await;
     assert_eq!(history(&api, PKG).await, empty_revision);
 
     write(
@@ -149,10 +143,10 @@ async fn upstream_attribute_workflow_preserves_wire_order_defaulting_and_scope()
         fixture!("package-attributes.xml"),
     )
     .await;
-    assert_recorded(
+    assert_expected(
         &api,
         &format!("{ORDERED}?with_project=1&with_default=1"),
-        recorded!("016-with-project-appends-instead-of-overriding"),
+        expected!("with-project-appends-instead-of-overriding"),
     )
     .await;
     // osc meta --add reads the explicit instance, extends its values, and POSTs the replacement.
@@ -217,16 +211,16 @@ async fn upstream_attribute_workflow_preserves_wire_order_defaulting_and_scope()
             "change_attribute_no_permission",
             "User bob has no permission to change attribute",
         );
-    assert_recorded(
+    assert_expected(
         &api,
         ORDERED,
-        recorded!("023-rejected-writes-preserve-ordered-values"),
+        expected!("rejected-writes-preserve-ordered-values"),
     )
     .await;
-    assert_recorded(
+    assert_expected(
         &api,
         SINGLE,
-        recorded!("024-rejected-batch-preserves-fixed-count-value"),
+        expected!("rejected-batch-preserves-fixed-count-value"),
     )
     .await;
     assert_eq!(history(&api, PKG).await, before);
@@ -239,8 +233,8 @@ async fn upstream_attribute_workflow_preserves_wire_order_defaulting_and_scope()
         r#"<attributes><attribute namespace="Q0SourceSearch" name="Ordered"><value>binary-z</value><value>binary-a</value></attribute></attributes>"#,
     )
     .await;
-    let binary = recorded!("026-read-binary-value-order");
-    assert_recorded(&api, BINARY, binary).await;
+    let binary = expected!("read-binary-value-order");
+    assert_expected(&api, BINARY, binary).await;
     let all = current(&api, ORDERED).await;
     assert_eq!(all.attributes.len(), 2, "{all:?}");
     assert!(
@@ -249,18 +243,18 @@ async fn upstream_attribute_workflow_preserves_wire_order_defaulting_and_scope()
         "{all:?}"
     );
     assert!(all.attributes.contains(&edit.attributes[0]), "{all:?}");
-    assert_recorded(&api, &format!("{BINARY}?with_project=1"), binary).await;
-    assert_recorded(
+    assert_expected(&api, &format!("{BINARY}?with_project=1"), binary).await;
+    assert_expected(
         &api,
         &format!("{PKG}/q0-other-bin/_attribute/Q0SourceSearch:Ordered?with_default=1"),
-        recorded!("027-other-binary-has-no-instance"),
+        expected!("other-binary-has-no-instance"),
     )
     .await;
     write(&api, Method::DELETE, BINARY, ALICE, "").await;
-    assert_recorded(
+    assert_expected(
         &api,
         ORDERED,
-        recorded!("029-binary-deletion-removes-only-binary-instance"),
+        expected!("binary-deletion-removes-only-binary-instance"),
     )
     .await;
     let before = history(&api, PKG).await;

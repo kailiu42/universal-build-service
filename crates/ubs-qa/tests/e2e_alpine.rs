@@ -3,7 +3,7 @@
 mod lifecycle;
 
 #[test]
-fn alpine_cannot_use_rpm_waivers_or_insecure_bootstrap() -> anyhow::Result<()> {
+fn alpine_rejects_insecure_bootstrap() -> anyhow::Result<()> {
     lifecycle::check_bootstrap("alpine")
 }
 

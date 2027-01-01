@@ -36,11 +36,8 @@ pub struct TriggerRing<'a> {
     pub keys: &'a [(&'a str, [u8; 32])],
 }
 
-const API_OK: &[u8] = include_bytes!(
-    "../../../ubs-qa/recordings/upstream/p1/package-meta/001-create-package.body.xml"
-);
-const BACKEND_OK: &[u8] =
-    include_bytes!("../../../ubs-qa/recordings/upstream/p1/prjconf/002-write-config.body.xml");
+const API_OK: &[u8] = include_bytes!("../fixtures/contracts/package-meta/create-package.xml");
+const BACKEND_OK: &[u8] = include_bytes!("../fixtures/contracts/prjconf/write-config.xml");
 
 pub struct SourceApi {
     router: Router,

@@ -46,6 +46,7 @@ impl Attribute {
 #[derive(Debug)]
 pub(super) struct Element {
     pub(super) name: String,
+    #[cfg(test)]
     namespace: Option<String>,
     pub(super) parent: Option<usize>,
     pub(super) attributes: Vec<Attribute>,
@@ -54,14 +55,17 @@ pub(super) struct Element {
     pub(super) index: SiblingIndex,
     pub(super) protected: bool,
     pub(super) optional: bool,
+    #[cfg(test)]
     pub(super) unordered: bool,
 }
 
 impl Element {
+    #[cfg(test)]
     pub(super) fn expanded(&self) -> (Option<&str>, &str) {
         (self.namespace.as_deref(), &self.name)
     }
 
+    #[cfg(test)]
     pub(super) fn key(&self) -> (Option<&str>, &str, Option<&str>) {
         (self.namespace.as_deref(), &self.name, self.identity())
     }
@@ -130,7 +134,6 @@ impl Tree {
             "XML exceeds maximum element depth {MAX_DEPTH}"
         );
         let id = self.elements.len();
-        let tag = node.tag_name();
         // Expanded names lose the original prefix, which C14N must preserve even
         // when several prefixes map to the same namespace.
         let name = source[node.range().start + 1..]
@@ -178,7 +181,9 @@ impl Tree {
         attributes.sort_unstable_by(|a, b| a.expanded().cmp(&b.expanded()));
         self.elements.push(Element {
             name,
-            namespace: tag
+            #[cfg(test)]
+            namespace: node
+                .tag_name()
                 .namespace()
                 .filter(|uri| !uri.is_empty())
                 .map(str::to_owned),
@@ -189,6 +194,7 @@ impl Tree {
             index: SiblingIndex::default(),
             protected,
             optional: false,
+            #[cfg(test)]
             unordered: false,
         });
         let strip = match (whitespace, node.attribute((XML_NAMESPACE, "space"))) {
@@ -291,7 +297,10 @@ impl Tree {
     }
 
     pub(super) fn sort_children(&mut self, id: usize) -> Result<()> {
-        self.elements[id].unordered = true;
+        #[cfg(test)]
+        {
+            self.elements[id].unordered = true;
+        }
         let element = &self.elements[id];
         let count = element
             .children

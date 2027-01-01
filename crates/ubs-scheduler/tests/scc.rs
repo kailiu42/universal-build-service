@@ -6,7 +6,11 @@ mod common;
 #[path = "scc/progress.rs"]
 mod progress;
 
-use std::{collections::VecDeque, sync::Mutex, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Mutex,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, REPO};
@@ -15,6 +19,7 @@ use ubs_db::{
     build::{
         BuildError, SchedulerEpoch,
         jobs::{BuildJobRepository, ImportKey, PgBuildJobs, PrivateImport},
+        meta::meta_md5,
         prpa_state::{PgPrpaState, PrpaStateRepository},
         scc::{
             ledger::{self, CompletionStatus, Guard, Run},
@@ -32,14 +37,14 @@ use ubs_model::{
         ArtifactRef, OnLimit, PolicyMode, PolicyOptions, PolicyRevision, RunState, ViewRevision,
         WaveLimit,
     },
-    types::{BuildOutcome, JobId, MultibuildName, PackageCode},
+    types::{Attempt, BuildOutcome, JobId, MultibuildName, PackageCode},
 };
 use ubs_scheduler::checker::Checked;
 use ubs_storage_client::{
     ShardId, routes,
     scc::{
         InputSelection, PrepareRequest, PrepareResponse, SCC_SCHEDULER_VERSION,
-        SCC_SCHEDULER_VERSION_HEADER, Snapshot,
+        SCC_SCHEDULER_VERSION_HEADER, Snapshot, SnapshotMeta, SnapshotSuccess,
     },
 };
 use wiremock::{
@@ -127,6 +132,16 @@ async fn active(f: &Fixture, project: &str) -> Result<Run> {
 }
 
 async fn check(f: &mut Fixture, project: &str, run: Option<&Run>, jobs: usize) -> Result<Checked> {
+    check_with_success(f, project, run, jobs, BTreeMap::new()).await
+}
+
+async fn check_with_success(
+    f: &mut Fixture,
+    project: &str,
+    run: Option<&Run>,
+    jobs: usize,
+    last: BTreeMap<MultibuildName, SnapshotSuccess>,
+) -> Result<Checked> {
     let shard = ShardId(f.target(project).repo_shard_id);
     let has_seed = !f.target(project).paths.is_empty();
     let prpa = format!("{project}/{REPO}/{ARCH}");
@@ -147,8 +162,8 @@ async fn check(f: &mut Fixture, project: &str, run: Option<&Run>, jobs: usize) -
         .respond_with(ResponseTemplate::new(200).set_body_json(snapshot(None)))
         .mount_as_scoped(&f.server)
         .await;
-    // No replacement binaries and no certified success metadata: the private
-    // solve keeps selecting the seeded public binaries and remains runnable.
+    // No replacement binaries: the private solve still selects the seeded
+    // public binaries. Only certified success metadata can end the cycle.
     let candidate = if let Some(run) = run {
         let version = run.version;
         Some(
@@ -159,9 +174,10 @@ async fn check(f: &mut Fixture, project: &str, run: Option<&Run>, jobs: usize) -
                         "id": version.id, "generation": version.generation, "revision": version.revision
                     }
                 })))
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_json(snapshot(run.candidate_view)),
-                )
+                .respond_with(ResponseTemplate::new(200).set_body_json(Snapshot {
+                    last,
+                    ..snapshot(run.candidate_view)
+                }))
                 .mount_as_scoped(&f.server)
                 .await,
         )
@@ -324,16 +340,28 @@ async fn run_limit(limit: u8, action: OnLimit, terminal: RunState) -> Result<()>
     check(&mut f, PEER, Some(&peer), MEMBERS.len()).await?;
     let peer = active(&f, PEER).await?;
 
-    let mut conn = f.pool().acquire().await?;
-    let candidate = views::create_view(
-        &mut conn,
-        &target,
-        ViewKind::Candidate,
-        None,
-        &artifact("views"),
-    )
-    .await?;
-    drop(conn);
+    let candidates = {
+        let mut conn = f.pool().acquire().await?;
+        [
+            views::create_view(
+                &mut conn,
+                &target,
+                ViewKind::Candidate,
+                None,
+                &artifact("views/left"),
+            )
+            .await?,
+            views::create_view(
+                &mut conn,
+                &target,
+                ViewKind::Candidate,
+                None,
+                &artifact("views/right"),
+            )
+            .await?,
+        ]
+    };
+    let candidate_at = |wave: i16| candidates[usize::from(wave % 2 == 0)];
     for wave in 1..=i16::from(limit) {
         assert_eq!(run.wave, wave);
         check(&mut f, BOUNDED, Some(&run), MEMBERS.len()).await?;
@@ -344,10 +372,11 @@ async fn run_limit(limit: u8, action: OnLimit, terminal: RunState) -> Result<()>
             assert_eq!(active(&f, BOUNDED).await?.version, run.version);
         }
         for member in MEMBERS {
-            let replacement = (wave == 1 && member == MEMBERS[0]).then_some(candidate);
+            let replacement = (member == MEMBERS[1]).then(|| candidate_at(wave));
             finish(&f, &run, member, BuildOutcome::Unchanged, replacement).await?;
             run = active(&f, BOUNDED).await?;
         }
+        assert_eq!(run.candidate_view, Some(candidate_at(wave)));
         check(&mut f, BOUNDED, Some(&run), 0).await?;
         if wave < i16::from(limit) {
             run = active(&f, BOUNDED).await?;
@@ -362,7 +391,7 @@ async fn run_limit(limit: u8, action: OnLimit, terminal: RunState) -> Result<()>
     assert_eq!(stopped.wave, i16::from(limit));
     assert_eq!(
         stopped.candidate_view,
-        (terminal == RunState::Held).then_some(candidate)
+        (terminal == RunState::Held).then(|| candidate_at(i16::from(limit)))
     );
     assert!(
         views::pin_stable(&mut tx, &target, views::PinKind::Reader)
@@ -425,6 +454,88 @@ async fn checker_discards_at_two_waves() -> Result<()> {
 #[tokio::test]
 async fn checker_never_schedules_a_seventeenth_wave() -> Result<()> {
     run_limit(16, OnLimit::Held, RunState::Held).await
+}
+
+#[tokio::test]
+async fn checker_requests_promotion_instead_of_another_wave_after_convergence() -> Result<()> {
+    let mut f = fixture(2, OnLimit::Held).await?;
+    let target = f.target(BOUNDED).target.clone();
+    check(&mut f, BOUNDED, None, 0).await?;
+    let run = active(&f, BOUNDED).await?;
+    check(&mut f, BOUNDED, Some(&run), MEMBERS.len()).await?;
+    let candidate = {
+        let mut conn = f.pool().acquire().await?;
+        views::create_view(
+            &mut conn,
+            &target,
+            ViewKind::Candidate,
+            None,
+            &artifact("fixed"),
+        )
+        .await?
+    };
+    let mut run = active(&f, BOUNDED).await?;
+    for (index, member) in MEMBERS.into_iter().enumerate() {
+        finish(
+            &f,
+            &run,
+            member,
+            BuildOutcome::Unchanged,
+            (index == 0).then_some(candidate),
+        )
+        .await?;
+        run = active(&f, BOUNDED).await?;
+    }
+
+    // The repository shard returns the exact metadata of both completed jobs.
+    let mut conn = f.pool().acquire().await?;
+    let slots = ledger::spent_slots(&mut conn, &target, run.version.generation).await?;
+    assert_eq!(slots.len(), MEMBERS.len());
+    let mut last = BTreeMap::new();
+    for slot in slots {
+        let (source, text, attempt): (String, String, i32) = sqlx::query_as(
+            "SELECT coalesce(verifymd5, srcmd5), meta, attempt FROM build_jobs WHERE id = $1",
+        )
+        .bind(slot.job_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        last.insert(
+            slot.member.parse()?,
+            SnapshotSuccess {
+                srcmd5: source.parse()?,
+                meta_md5: meta_md5(&text),
+                job_id: JobId::new(slot.job_id),
+                job_attempt: Attempt::new(attempt.try_into()?),
+                is_fake: false,
+                contents: SnapshotMeta::Inline(text),
+            },
+        );
+    }
+    drop(conn);
+
+    let expected = json!({
+        "run": {
+            "id": run.version.id,
+            "generation": run.version.generation,
+            "revision": run.version.revision
+        },
+        "stable": null
+    });
+    let promote = Mock::given(method("POST"))
+        .and(path(routes::SCC_PROMOTE_PATH))
+        .and(move |req: &Request| {
+            serde_json::from_slice::<serde_json::Value>(&req.body)
+                .is_ok_and(|body| body["operation"]["guard"] == expected)
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(candidate))
+        .expect(1)
+        .mount_as_scoped(&f.server)
+        .await;
+    check_with_success(&mut f, BOUNDED, Some(&run), 0, last).await?;
+    drop(promote);
+    assert_eq!(f.job_count(BOUNDED).await?, i64::try_from(MEMBERS.len())?);
+    f.close().await;
+    Ok(())
 }
 
 #[tokio::test]

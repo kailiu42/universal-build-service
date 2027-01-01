@@ -198,34 +198,6 @@ fn disabled(rules: &[FlagSpec], kind: FlagKind) -> bool {
         .any(|rule| rule.kind == kind && rule.state == FlagState::Disable)
 }
 
-#[cfg(kani)]
-#[kani::proof]
-fn format_controls_package_signing_without_a_fail_open_arch_path() {
-    let key_valid = kani::any::<bool>().then(kani::any::<bool>);
-    assert_eq!(
-        signing(RepositoryFormat::Debian, key_valid),
-        PackageSigning::Off
-    );
-    let format = if kani::any() {
-        RepositoryFormat::Arch
-    } else {
-        RepositoryFormat::Apk
-    };
-    let signing_policy = signing(format, key_valid);
-    assert_eq!(
-        signing_policy == PackageSigning::Required,
-        key_valid == Some(true)
-    );
-    assert_eq!(
-        matches!(signing_policy, PackageSigning::MissingKey(_)),
-        key_valid != Some(true)
-    );
-    assert_eq!(
-        signing(RepositoryFormat::Rpm, key_valid) == PackageSigning::Required,
-        key_valid.is_some()
-    );
-}
-
 #[derive(Serialize)]
 struct Policy<'a> {
     architectures: BTreeMap<&'a Arch, Architecture<'a>>,

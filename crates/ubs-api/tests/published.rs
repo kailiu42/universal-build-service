@@ -300,7 +300,6 @@ async fn published_endpoints_require_bearer_and_hide_inaccessible_resources() {
             "No permission for binaries from project Restricted",
         );
     }
-    // crates/ubs-qa/recordings/upstream/p1/errors-backend: published-missing-file
     for path in [
         "/published/Core/standard/x86_64/missing.rpm",
         "/published/Core/missing",

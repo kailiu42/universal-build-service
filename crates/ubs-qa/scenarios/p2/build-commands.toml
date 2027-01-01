@@ -1,5 +1,5 @@
 id = "p2/build-commands"
-description = "Compare build commands for a settled package, rejected filters, and project permissions"
+description = "Check build commands for a settled package, rejected filters, and project permissions"
 tags = ["build", "stateful"]
 
 [[setup]]
@@ -63,15 +63,15 @@ until = [
     { selector = "//result/@dirty", absent = true },
     { selector = "//status[@package='disabled']/@code", equals = "disabled" },
 ]
-body = { kind = "ignore" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "unpublish-code"
 identity = "alice"
 request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=unpublish&code=failed" }
-expect = { status = 400 }
-body = { kind = "ignore" }
+expect = { status = 400, schema = "status.rng" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -112,25 +112,32 @@ kind = "http"
 name = "restartbuild-forbidden"
 identity = "bob"
 request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=restartbuild" }
-expect = { status = 403 }
-body = { kind = "ignore" }
-headers = ["x-opensuse-errorcode"]
+expect = { status = 403, error_code = "execute_cmd_no_permission", schema = "status.rng" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "restartbuild-hidden"
 identity = "bob"
 request = { method = "POST", path = "/build/home:alice:compat-build-commands-hidden?cmd=restartbuild" }
-expect = { status = 404 }
-body = { kind = "ignore" }
+expect = { status = 404, error_code = "unknown_project", schema = "status.rng" }
+body = { kind = "xml" }
 
-# Keep the command that can trigger scheduling after the other comparisons.
+# Keep scheduling commands after the read-only checks.
+[[steps]]
+kind = "http"
+name = "rebuild-package"
+identity = "alice"
+request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=rebuild&package=disabled&repository=standard&arch=x86_64" }
+expect = { status = 200, xml = [{ selector = "/status/@code", equals = "ok" }] }
+body = { kind = "xml" }
+
 [[steps]]
 kind = "http"
 name = "rebuild-lastbuild-failed"
 identity = "alice"
 request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=rebuild&lastbuild=1&code=failed" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/status/@code", equals = "ok" }] }
 body = { kind = "xml" }
 
 [[teardown]]
@@ -138,7 +145,7 @@ kind = "http"
 name = "remove-hidden-project"
 identity = "admin"
 request = { method = "DELETE", path = "/source/home:alice:compat-build-commands-hidden?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -146,5 +153,5 @@ kind = "http"
 name = "remove-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-build-commands?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

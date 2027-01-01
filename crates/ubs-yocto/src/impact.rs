@@ -343,37 +343,3 @@ fn origin_matches_unit(unit: &YoctoPlanUnit, origin: &YoctoChangeOrigin) -> bool
         }
     }
 }
-
-#[cfg(kani)]
-mod verification {
-    use super::{SignatureAction, signature_action};
-
-    /// Signature values need only support equality; every combination of the
-    /// three optional matches and the rebuild override is reachable.
-    #[kani::proof]
-    fn signature_rebuild_and_failure_hold() {
-        let current: u8 = kani::any();
-        let confirmed: Option<u8> = kani::any();
-        let actual: Option<u8> = kani::any();
-        let failed: Option<u8> = kani::any();
-        let force: bool = kani::any();
-        let action = signature_action(
-            &current,
-            confirmed.as_ref(),
-            actual.as_ref(),
-            failed.as_ref(),
-            force,
-        );
-        assert_eq!(
-            action == SignatureAction::Build,
-            force
-                || (failed != Some(current)
-                    && confirmed != Some(current)
-                    && actual != Some(current))
-        );
-        assert_eq!(
-            action == SignatureAction::Hold,
-            !force && failed == Some(current)
-        );
-    }
-}

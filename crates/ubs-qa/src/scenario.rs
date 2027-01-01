@@ -20,8 +20,6 @@ pub(crate) struct Scenario {
     _description: String,
     #[serde(default, rename = "tags")]
     _tags: Vec<String>,
-    pub pending: Option<Pending>,
-    pub unrecorded: Option<String>,
     pub(crate) steps: Vec<Step>,
     #[serde(default)]
     pub(crate) setup: Vec<Step>,
@@ -48,71 +46,41 @@ pub(crate) struct Step {
     pub(crate) capture: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) headers: Vec<String>,
-    pub pending: Option<Pending>,
-    until: Option<Vec<Until>>,
+    until: Option<Vec<Predicate>>,
+    #[serde(default)]
+    retry_status: Vec<u16>,
     timeout: Option<u64>,
     interval: Option<u64>,
 }
 
-/// Known missing behavior on a non-oracle target.
+/// XML predicate applied to an unmodified response.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Pending {
-    pub refs: Vec<String>,
-    pub reason: String,
-    pub(crate) only: Option<crate::report::Status>,
-    pub(crate) http: Option<u16>,
-}
-
-impl Pending {
-    fn validate(&self) -> Result<()> {
-        use crate::report::Status;
-        if let Some(http) = self.http {
-            StatusCode::from_u16(http).context("invalid pending HTTP status")?;
-        }
-        ensure!(
-            !matches!(
-                self.only,
-                Some(
-                    Status::Pass
-                        | Status::ExpectedDiff
-                        | Status::Pending
-                        | Status::ChecksumMismatch
-                )
-            ),
-            "pending.only must be diff, schema-invalid or error"
-        );
-        ensure!(
-            !self.refs.is_empty(),
-            "pending must list at least one issue"
-        );
-        for reference in &self.refs {
-            let valid = reference.strip_prefix("UBS-").is_some_and(|number| {
-                matches!(number.as_bytes().first(), Some(b'1'..=b'9'))
-                    && number.bytes().all(|byte| byte.is_ascii_digit())
-            });
-            ensure!(valid, "invalid pending UBS issue reference {reference:?}");
-        }
-        ensure!(!self.reason.trim().is_empty(), "pending reason is blank");
-        Ok(())
-    }
-}
-
-/// XML predicate applied to each candidate response.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Until {
+pub(crate) struct Predicate {
     pub(crate) selector: String,
     pub(crate) equals: Option<String>,
     absent: Option<bool>,
-    #[serde(default)]
-    pub(crate) runner_only: bool,
+    present: Option<bool>,
+}
+
+impl Predicate {
+    pub(crate) fn compile(&self) -> Result<xml::Condition<'_>> {
+        match (self.present, self.absent, &self.equals) {
+            (Some(true), None, None) => xml::Condition::present(&self.selector),
+            (None, Some(true), None) => xml::Condition::new(&self.selector, None),
+            (None, None, Some(value)) => xml::Condition::new(&self.selector, Some(value)),
+            _ => anyhow::bail!(
+                "condition must set exactly one of present = true, absent = true or equals"
+            ),
+        }
+    }
 }
 
 /// Polling budget and the conditions a response must satisfy.
 #[derive(Debug)]
 pub(crate) struct Poll<'a> {
-    pub(crate) until: &'a [Until],
+    pub(crate) until: &'a [Predicate],
+    pub(crate) retry_status: &'a [u16],
     pub(crate) timeout: Duration,
     pub(crate) interval: Duration,
 }
@@ -121,6 +89,7 @@ impl Step {
     pub(crate) fn poll(&self) -> Option<Poll<'_>> {
         Some(Poll {
             until: self.until.as_deref()?,
+            retry_status: &self.retry_status,
             timeout: Duration::from_secs(self.timeout.unwrap_or(300)),
             interval: Duration::from_secs(self.interval.unwrap_or(2)),
         })
@@ -151,16 +120,29 @@ pub(crate) struct Expect {
     pub(crate) media_type: Option<String>,
     pub(crate) error_code: Option<String>,
     pub(crate) body_md5: Option<String>,
+    pub(crate) body_file: Option<PathBuf>,
+    pub(crate) body_contains: Option<String>,
+    pub(crate) body_size: Option<u64>,
+    pub(crate) members: Option<Vec<Member>>,
     pub(crate) schema: Option<String>,
-    pub(crate) oracle_schema: Option<String>,
+    #[serde(default)]
+    pub(crate) xml: Vec<Predicate>,
     #[serde(default)]
     pub(crate) allow_not_found: bool,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Member {
+    pub(crate) name: String,
+    pub(crate) body_file: Option<PathBuf>,
+    pub(crate) body_contains: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(from = "BodyConfig")]
 pub(crate) enum Body {
-    Xml(xml::Options),
+    Xml,
     Cpio,
     Bytes,
     Text,
@@ -170,7 +152,7 @@ pub(crate) enum Body {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 enum BodyConfig {
-    Xml(xml::Options),
+    Xml {},
     Cpio {},
     Bytes {},
     Text {},
@@ -180,7 +162,7 @@ enum BodyConfig {
 impl From<BodyConfig> for Body {
     fn from(config: BodyConfig) -> Self {
         match config {
-            BodyConfig::Xml(options) => Self::Xml(options),
+            BodyConfig::Xml {} => Self::Xml,
             BodyConfig::Cpio {} => Self::Cpio,
             BodyConfig::Bytes {} => Self::Bytes,
             BodyConfig::Text {} => Self::Text,
@@ -285,27 +267,21 @@ fn read_scenario(path: &Path) -> Result<Scenario> {
         !scenario.steps.is_empty(),
         "scenario must contain at least one step"
     );
-    if let Some(pending) = &scenario.pending {
-        pending.validate()?;
-    }
-    if let Some(reason) = &scenario.unrecorded {
-        ensure!(!reason.trim().is_empty(), "unrecorded reason is blank");
-    }
     let directory = path.parent().context("scenario path has no directory")?;
     let mut names = BTreeSet::new();
-    for (step, setup) in scenario.setup.iter_mut().map(|step| (step, true)).chain(
-        scenario
-            .steps
-            .iter_mut()
-            .chain(&mut scenario.teardown)
-            .map(|step| (step, false)),
-    ) {
+    for (step, measured) in scenario
+        .setup
+        .iter_mut()
+        .chain(&mut scenario.teardown)
+        .map(|step| (step, false))
+        .chain(scenario.steps.iter_mut().map(|step| (step, true)))
+    {
         ensure!(
             valid_component(&step.name),
             "invalid step name {:?}",
             step.name
         );
-        validate_step(step, directory, setup)
+        validate_step(step, directory, measured)
             .with_context(|| format!("validating step {:?}", step.name))?;
         ensure!(
             names.insert(step.name.as_str()),
@@ -318,7 +294,7 @@ fn read_scenario(path: &Path) -> Result<Scenario> {
     Ok(scenario)
 }
 
-fn validate_step(step: &mut Step, directory: &Path, setup: bool) -> Result<()> {
+fn validate_step(step: &mut Step, directory: &Path, measured: bool) -> Result<()> {
     ensure!(valid_component(&step.identity), "invalid identity name");
     let method: Method = step.request.method.parse().context("invalid HTTP method")?;
     ensure!(
@@ -326,9 +302,6 @@ fn validate_step(step: &mut Step, directory: &Path, setup: bool) -> Result<()> {
         "CONNECT and TRACE requests are not supported"
     );
     validate_poll(step, &method)?;
-    if let Some(pending) = &step.pending {
-        pending.validate()?;
-    }
     let request = &step.request;
     validate_request_path(&request.path)?;
     token::lint_step(step, &method)?;
@@ -359,14 +332,18 @@ fn validate_step(step: &mut Step, directory: &Path, setup: bool) -> Result<()> {
     }
     if step.expect.allow_not_found {
         ensure!(
-            setup && method == Method::DELETE,
-            "allow_not_found is only supported for setup DELETE steps"
+            !measured && method == Method::DELETE,
+            "allow_not_found is only supported for setup and teardown DELETE steps"
         );
         ensure!(
             step.expect.status.is_none(),
             "allow_not_found cannot be combined with an explicit status"
         );
     }
+    ensure!(
+        !measured || step.expect.status.is_some(),
+        "contract step requires an explicit expected HTTP status"
+    );
     for (variable, selector) in &step.capture {
         ensure!(
             valid_component(variable),
@@ -375,16 +352,53 @@ fn validate_step(step: &mut Step, directory: &Path, setup: bool) -> Result<()> {
         xml::validate_selector(selector)
             .with_context(|| format!("invalid selector for capture {variable:?}"))?;
     }
-    if let Body::Xml(options) = &step.body {
-        options.validate()?;
+    for predicate in &step.expect.xml {
+        predicate
+            .compile()
+            .context("invalid expected XML predicate")?;
     }
     ensure!(
-        !matches!(step.body, Body::Cpio)
-            || (step.expect.schema.is_none() && step.expect.oracle_schema.is_none()),
-        "cpio responses cannot be validated against an XML schema"
+        matches!(step.body, Body::Xml)
+            || (step.expect.xml.is_empty()
+                && step.expect.error_code.is_none()
+                && step.capture.is_empty()),
+        "XML assertions require an XML body"
     );
-    if step.token.is_some() {
-        // The private HTTP path admits only the status code it checked in memory.
+    if let Some(file) = &step.expect.body_file {
+        resolve_body_file(directory, file)?;
+    }
+    if let Some(md5) = &step.expect.body_md5 {
+        ensure!(
+            md5.len() == 32 && md5.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "expected body_md5 must be a lowercase MD5 checksum"
+        );
+    }
+    if let Some(text) = &step.expect.body_contains {
+        ensure!(!text.is_empty(), "body_contains may not be empty");
+    }
+    ensure!(
+        matches!(step.body, Body::Cpio) == step.expect.members.is_some(),
+        "CPIO body requires declared members, and only CPIO bodies can declare members"
+    );
+    ensure!(
+        !matches!(step.body, Body::Cpio) || step.expect.schema.is_none(),
+        "CPIO bodies cannot declare an XML schema"
+    );
+    if let Some(members) = &step.expect.members {
+        for member in members {
+            ensure!(!member.name.is_empty(), "CPIO member name may not be empty");
+            if let Some(file) = &member.body_file {
+                resolve_body_file(directory, file)?;
+            }
+        }
+    }
+    if step.token.is_none()
+        && step.expect.error_code.is_some()
+        && !step
+            .headers
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(token::ERROR_CODE))
+    {
         step.headers.push(token::ERROR_CODE.to_owned());
     }
     names.clear();
@@ -402,8 +416,8 @@ fn validate_step(step: &mut Step, directory: &Path, setup: bool) -> Result<()> {
 fn validate_poll(step: &Step, method: &Method) -> Result<()> {
     let Some(poll) = step.poll() else {
         ensure!(
-            step.timeout.is_none() && step.interval.is_none(),
-            "poll timeout and interval require until"
+            step.timeout.is_none() && step.interval.is_none() && step.retry_status.is_empty(),
+            "poll timeout, interval and retry_status require until"
         );
         return Ok(());
     };
@@ -417,35 +431,32 @@ fn validate_poll(step: &Step, method: &Method) -> Result<()> {
     );
     ensure!(!poll.timeout.is_zero(), "poll timeout must be positive");
     ensure!(!poll.interval.is_zero(), "poll interval must be positive");
+    for &status in poll.retry_status {
+        StatusCode::from_u16(status).context("invalid retry status")?;
+        ensure!(
+            !step
+                .expect
+                .status
+                .map_or((200..300).contains(&status), |expected| expected == status),
+            "retry_status cannot include an expected HTTP status"
+        );
+    }
     if method == Method::HEAD {
         ensure!(
             matches!(poll.until, [condition] if condition.selector == "/response/@status"
-                && !condition.runner_only
                 && condition.equals.as_deref().is_some_and(|s| s.parse::<StatusCode>().is_ok())),
             "HEAD polling requires one /response/@status equality"
         );
+    } else {
+        ensure!(
+            matches!(step.body, Body::Xml),
+            "GET polling requires an XML body"
+        );
     }
     for condition in poll.until {
-        ensure!(
-            !condition.runner_only
-                || matches!(
-                    (step.request.path.as_str(), condition.selector.as_str()),
-                    (
-                        "/status/workerstatus",
-                        "//partition/daemon[@type='service']/@state"
-                            | "//partition/daemon[@type='servicedispatch']/@state"
-                    )
-                ),
-            "runner_only is limited to source-service workerstatus conditions"
-        );
-        ensure!(
-            matches!(
-                (condition.absent, &condition.equals),
-                (Some(true), None) | (None, Some(_))
-            ),
-            "until condition must set exactly one of absent = true or equals"
-        );
-        xml::validate_selector(&condition.selector).context("invalid until selector")?;
+        condition
+            .compile()
+            .context("invalid until selector or condition")?;
     }
     Ok(())
 }
@@ -583,7 +594,7 @@ name = "about"
 identity = "anonymous"
 request = { method = "GET", path = "/about" }
 expect = { status = 200, schema = "about.xsd" }
-body = { kind = "xml", mask = ["/about/last_deployment"] }
+body = { kind = "xml" }
 capture = { rev = "/about/@rev" }
 headers = ["ETag"]
 "#;
@@ -610,11 +621,8 @@ headers = ["ETag"]
         let file = root.path().join("scenario.toml");
         for source in [
             XML_SCENARIO.replace("schema =", "schmea ="),
-            XML_SCENARIO.replace("mask = [\"/about/last_deployment\"]", "mk = []"),
-            XML_SCENARIO.replace(
-                "kind = \"xml\", mask = [\"/about/last_deployment\"]",
-                "kind = \"bytes\", mask = []",
-            ),
+            XML_SCENARIO.replace("kind = \"xml\"", "kind = \"xml\", mk = []"),
+            XML_SCENARIO.replace("kind = \"xml\"", "kind = \"bytes\""),
             XML_SCENARIO.replace("[\"ETag\"]", "[\"sEt-CoOkIe\"]"),
             XML_SCENARIO.replace(
                 "path = \"/about\"",
@@ -677,47 +685,17 @@ headers = ["ETag"]
     }
 
     #[test]
-    fn requires_issue_refs_and_nonblank_pending_and_unrecorded_reasons() -> Result<()> {
+    fn requires_explicit_contract_status() -> Result<()> {
         let root = tempfile::tempdir()?;
         let file = root.path().join("scenario.toml");
-        let scenario_note = r#"pending = { refs = ["UBS-27"], reason = "missing build API" }"#;
-        let step_note = r#"pending = { refs = ["UBS-124"], reason = "missing import API" }"#;
-        let source = XML_SCENARIO.replace(
-            "[[steps]]",
-            &format!("{scenario_note}\nunrecorded = \"oracle unavailable\"\n[[steps]]"),
-        );
-        let source = format!("{source}{step_note}\n");
-        fs::write(&file, &source)?;
-        let scenario = read_scenario(&file)?;
-        assert_eq!(
-            scenario.pending.context("missing pending")?.refs,
-            ["UBS-27"]
-        );
-        assert_eq!(
-            scenario.steps[0]
-                .pending
-                .as_ref()
-                .context("missing step pending")?
-                .refs,
-            ["UBS-124"]
-        );
-        assert_eq!(scenario.unrecorded.as_deref(), Some("oracle unavailable"));
-
-        for (from, to, message) in [
-            (r#"["UBS-27"]"#, "[]", "at least one issue"),
-            ("UBS-124", "unknown", "invalid pending UBS issue reference"),
-            ("missing import API", " ", "pending reason is blank"),
-            ("oracle unavailable", " ", "unrecorded reason is blank"),
-        ] {
-            fs::write(&file, source.replace(from, to))?;
-            let error = read_scenario(&file).expect_err("invalid annotation must fail lint");
-            assert!(format!("{error:#}").contains(message), "{error:#}");
-        }
+        fs::write(&file, XML_SCENARIO.replace("status = 200, ", ""))?;
+        let error = read_scenario(&file).expect_err("missing status must fail lint");
+        assert!(format!("{error:#}").contains("explicit expected HTTP status"));
         Ok(())
     }
 
     #[test]
-    fn allows_missing_resources_only_for_setup_deletes() -> Result<()> {
+    fn allows_missing_resources_only_for_cleanup_deletes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let file = root.path().join("scenario.toml");
         let cleanup = r#"
@@ -734,7 +712,6 @@ body = { kind = "ignore" }
         for cleanup in [
             cleanup.replace("DELETE", "GET"),
             cleanup.replace("[[setup]]", "[[steps]]"),
-            cleanup.replace("[[setup]]", "[[teardown]]"),
             cleanup.replace(
                 "allow_not_found = true",
                 "allow_not_found = true, status = 200",

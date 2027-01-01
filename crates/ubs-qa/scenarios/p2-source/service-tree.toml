@@ -40,7 +40,7 @@ name = "tree-seed"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-services/chain/chain.spec?comment=seed%20spec", body_file = "data/services/chain.spec", headers = { "Content-Type" = "application/octet-stream" } }
 expect = { status = 200 }
-body = { kind = "xml", mask = ["/revision/time"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -48,18 +48,19 @@ name = "tree-first-commit"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-services/chain/_service?comment=commit%20service%20chain", body_file = "data/services/chain.xml", headers = { "Content-Type" = "application/xml" } }
 expect = { status = 200 }
-body = { kind = "xml", mask = ["/revision/time"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "tree-first-raw"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=2" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+expect = { status = 200, schema = "directory.xsd" }
 until = [{ selector = "/directory/@rev", equals = "2" }, { selector = "/directory/serviceinfo/@code", equals = "succeeded" }]
+retry_status = [404]
 timeout = 300
 interval = 1
-body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+body = { kind = "xml" }
 capture = { tree_first_mark = "/directory/serviceinfo/@xsrcmd5" }
 
 [[steps]]
@@ -67,23 +68,23 @@ kind = "http"
 name = "tree-first-by-mark"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev={{tree_first_mark}}" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "tree-first-expanded"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=2&expand=1" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "tree-first-info"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?view=info&rev=2&nofilename=1" }
-expect = { status = 200, oracle_schema = "compat/oracle-service-sourceinfo.rng" }
+expect = { status = 200 }
 body = { kind = "xml" }
 
 [[steps]]
@@ -147,11 +148,12 @@ kind = "http"
 name = "tree-rerun-raw"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=3" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+expect = { status = 200, schema = "directory.xsd" }
 until = [{ selector = "/directory/@rev", equals = "3" }, { selector = "/directory/serviceinfo/@code", equals = "succeeded" }]
+retry_status = [404]
 timeout = 300
 interval = 1
-body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+body = { kind = "xml" }
 capture = { tree_rerun_mark = "/directory/serviceinfo/@xsrcmd5" }
 
 [[steps]]
@@ -159,23 +161,23 @@ kind = "http"
 name = "tree-rerun-by-mark"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev={{tree_rerun_mark}}" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "tree-rerun-expanded"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=3&expand=1" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "tree-rerun-info"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?view=info&rev=3&nofilename=1" }
-expect = { status = 200, oracle_schema = "compat/oracle-service-sourceinfo.rng" }
+expect = { status = 200 }
 body = { kind = "xml" }
 
 [[steps]]
@@ -216,7 +218,7 @@ name = "tree-history"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain/_history" }
 expect = { status = 200, schema = "revisionlist.rng" }
-body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -224,30 +226,30 @@ name = "create-source-link"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-services/linked/_link?comment=link%20service%20result", body = '<link package="chain" rev="3"/>', headers = { "Content-Type" = "application/xml" } }
 expect = { status = 200 }
-body = { kind = "xml", mask = ["/revision/time"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "tree-linked-raw"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/linked?rev=1" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-pinned-link-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "tree-linked-expanded"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/linked?rev=1&expand=1" }
-expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-pinned-link-directory.rng" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "tree-linked-info"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/linked?view=info&rev=1&nofilename=1" }
-expect = { status = 200, oracle_schema = "compat/oracle-service-sourceinfo.rng" }
+expect = { status = 200 }
 body = { kind = "xml" }
 
 [[steps]]
@@ -272,7 +274,7 @@ name = "tree-merge"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:q0-services/chain?cmd=mergeservice&comment=merge%20generated%20files" }
 expect = { status = 200 }
-body = { kind = "xml", mask = ["/revision/time"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -280,7 +282,7 @@ name = "tree-merged-raw"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=4" }
 expect = { status = 200, schema = "directory.xsd" }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -328,12 +330,12 @@ name = "tree-merged-history"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain/_history" }
 expect = { status = 200, schema = "revisionlist.rng" }
-body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+body = { kind = "xml" }
 
 [[teardown]]
 kind = "http"
 name = "delete-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-services?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

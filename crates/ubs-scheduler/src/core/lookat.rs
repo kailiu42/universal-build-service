@@ -153,6 +153,3 @@ mod diagnostics {
         assert_eq!(queue.oldest_queued_at(), None);
     }
 }
-
-#[cfg(kani)]
-mod verification;

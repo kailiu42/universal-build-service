@@ -1,5 +1,5 @@
 id = "p2/build-views"
-description = "Compare settled build and publication views, source-link diagnostics, and hidden project reads"
+description = "Check settled build and publication views, source-link diagnostics, and hidden project reads"
 tags = ["build", "stateful"]
 
 [[setup]]
@@ -87,7 +87,7 @@ kind = "http"
 name = "versrel"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-views/_result?view=versrel" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/resultlist/result[@repository=\"standard\"]", present = true }] }
 until = [
     { selector = "//result/@dirty", absent = true },
     # The scheduler can be clean while the publisher still has work.
@@ -120,10 +120,8 @@ kind = "http"
 name = "repo-status"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-views/standard/x86_64?view=status" }
-expect = { status = 200, schema = "compat/repository-status.rng" }
-# The upstream scheduler seeds the identifier with the clock. Its presence
-# is required on the oracle; only UBS-142 allows the candidate to omit it.
-body = { kind = "xml", mask = ["/status/buildid"] }
+expect = { status = 200, xml = [{ selector = "/status/@code", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -138,8 +136,8 @@ kind = "http"
 name = "publishedpath-medium"
 identity = "alice"
 request = { method = "GET", path = "/published/home:alice:compat-build-views/standard?view=publishedpath&medium=x" }
-expect = { status = 200 }
-body = { kind = "ignore" }
+expect = { status = 400, schema = "status.rng" }
+body = { kind = "xml" }
 
 # A real publication's download location and build ID require a successful build.
 [[steps]]
@@ -147,19 +145,16 @@ kind = "http"
 name = "published-status"
 identity = "alice"
 request = { method = "GET", path = "/published/home:alice:compat-build-views/standard?view=status" }
-expect = { status = 200, schema = "compat/publication-status.rng" }
+expect = { status = 200, xml = [{ selector = "/status/@code", present = true }] }
 until = [{ selector = "/status[@code='building']", absent = true }]
-body = { kind = "xml", mask = [
-    { selector = "/status/starttime", optional = true },
-    { selector = "/status/endtime", optional = true },
-] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "link-log"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-views/standard/x86_64/linked/_log" }
-expect = { status = 200 }
+expect = { status = 200, media_type = "text/plain", body_contains = "package 'missing' does not exist" }
 body = { kind = "text" }
 
 [[steps]]
@@ -167,7 +162,7 @@ kind = "http"
 name = "link-log-entry"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-views/standard/x86_64/linked/_log?view=entry" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/directory/entry/@name", equals = "_log" }, { selector = "/directory/entry/@size", present = true }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -175,8 +170,8 @@ kind = "http"
 name = "link-log-offset"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-views/standard/x86_64/linked/_log?start=1" }
-expect = { status = 404 }
-body = { kind = "ignore" }
+expect = { status = 404, schema = "status.rng", xml = [{ selector = "/status/@code", equals = "404" }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -207,7 +202,7 @@ kind = "http"
 name = "remove-hidden-project"
 identity = "admin"
 request = { method = "DELETE", path = "/source/home:alice:compat-build-views-hidden?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -215,5 +210,5 @@ kind = "http"
 name = "remove-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-build-views?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

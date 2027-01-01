@@ -1,10 +1,13 @@
 pub mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ubs_db::advisory;
+use ubs_db::publish::PublishState;
 use ubs_db::sign::{PgSigningKeys, SigningKeyRepository as _};
 use ubs_db::source::meta::FlagSpec;
 use ubs_db::source::packages::{PackageMetaSpec, PackageRepository as _, PgPackages};
@@ -12,6 +15,7 @@ use ubs_db::source::projects::{PgProjects, ProjectRepository as _};
 use ubs_filestore::SnapshotName;
 use ubs_model::types::{FlagKind, FlagState, RepoStateCode};
 use ubs_publisher::{Publisher, testing};
+use ubs_storage_client::sign::testing::Fault;
 
 use common::{ARM, FIRST, Fixture, PROJECT, RPM1, RPM2, SECOND, X86, verify_metadata};
 
@@ -176,6 +180,72 @@ async fn readers_see_complete_snapshots_across_crash_and_restart_at_every_bounda
         }
     }
     verify_metadata(&f.current()?.join("tree"))?;
+    f.close().await;
+    Ok(())
+}
+
+fn tree_contents(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut files = BTreeMap::new();
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                pending.push(path);
+            } else {
+                files.insert(path.strip_prefix(root)?.to_path_buf(), fs::read(path)?);
+            }
+        }
+    }
+    Ok(files)
+}
+
+#[tokio::test]
+async fn metadata_and_signing_failures_leave_the_entire_old_snapshot_until_retry() -> Result<()> {
+    let f = Fixture::start().await?;
+    f.import(X86, 1).await?;
+    f.publisher.publish(f.id, None).await?;
+    let before = f.status().await?;
+    let previous = f.current()?;
+    let old_tree = tree_contents(&previous.join("tree"))?;
+    verify_metadata(&previous.join("tree"))?;
+    assert_eq!(old_tree[Path::new("noarch").join(FIRST).as_path()], RPM1);
+
+    let generation = f.import(X86, 2).await?;
+    let broken_tool = f.with_tool("/bin/false");
+    for (publisher, fault) in [
+        (&broken_tool, Fault::None),
+        (&f.publisher, Fault::BackendError),
+    ] {
+        f.signer.set_fault(fault);
+        publisher
+            .publish(f.id, None)
+            .await
+            .expect_err("the publication round must fail before serving the new generation");
+        let failed = f.status().await?;
+        assert_eq!(failed.state, PublishState::Failed);
+        assert_eq!(failed.current_snapshot, before.current_snapshot);
+        assert_eq!(failed.inputs, before.inputs);
+        let serving = f.current()?;
+        assert_eq!(serving, previous);
+        assert!(
+            tree_contents(&serving.join("tree"))? == old_tree,
+            "publication failure changed the contents of the serving tree"
+        );
+    }
+
+    f.signer.set_fault(Fault::None);
+    f.publisher.publish(f.id, None).await?;
+    let published = f.status().await?;
+    assert_eq!(published.state, PublishState::Published);
+    assert_eq!(published.inputs[&f.target(X86)?.arch], generation);
+    let serving = f.current()?;
+    assert_ne!(serving, previous);
+    let tree = serving.join("tree");
+    verify_metadata(&tree)?;
+    assert_eq!(fs::read(tree.join("noarch").join(SECOND))?, RPM2);
+    assert!(!tree.join("noarch").join(FIRST).exists());
     f.close().await;
     Ok(())
 }

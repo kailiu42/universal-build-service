@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<grammar xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <start>
+    <element name="status">
+      <attribute name="code"><value>ok</value></attribute>
+      <interleave>
+        <optional><element name="summary"><text/></element></optional>
+        <choice>
+          <group><ref name="id"/><ref name="token"/></group>
+          <group><ref name="token"/><ref name="id"/></group>
+        </choice>
+      </interleave>
+    </element>
+  </start>
+  <define name="id">
+    <element name="data">
+      <attribute name="name"><value>id</value></attribute>
+      <data type="positiveInteger"/>
+    </element>
+  </define>
+  <define name="token">
+    <element name="data">
+      <attribute name="name"><value>token</value></attribute>
+      <text/>
+    </element>
+  </define>
+</grammar>

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -309,7 +309,7 @@ impl Run {
         staging: &Path,
         packages: &[Package<'_>],
     ) -> Result<()> {
-        // Match the oracle's lock-ordered, per-package update history for libsolv tie ordering.
+        // Preserve lock order for deterministic provider selection.
         for (index, package) in packages.iter().enumerate() {
             let wipe = if index == 0 { "?wipe=1" } else { "" };
             let upload = format!("{path}/{}{wipe}", package.filename);
@@ -332,7 +332,7 @@ impl Run {
     }
 
     /// Seeds the build repository with release-signed, locked Alpine packages.
-    pub(in crate::e2e) async fn alpine_seed(&mut self) -> Result<Vec<PathBuf>> {
+    pub(in crate::e2e) async fn alpine_seed(&mut self) -> Result<()> {
         let lock = fs::read_to_string(self.root.join(FIXTURE).join("packages.lock"))
             .context("reading Alpine seed lock")?;
         let packages = parse_lock(&lock)?;
@@ -388,7 +388,7 @@ impl Run {
             fs::rename(staging.path().join(filename), cache.join(filename))?;
         }
         fs::write(self.artifacts.join("alpine-seed.tsv"), &lock)?;
-        Ok(packages.iter().map(|p| cache.join(p.filename)).collect())
+        Ok(())
     }
 }
 

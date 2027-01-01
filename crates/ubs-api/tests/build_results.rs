@@ -1,13 +1,13 @@
 #[path = "support/build_reads.rs"]
 pub mod build_reads;
-#[path = "support/source.rs"]
-pub mod support;
 #[expect(
     dead_code,
-    reason = "source revision helpers are unused in this replay"
+    reason = "source revision helpers are unused in these result contracts"
 )]
-#[path = "support/upstream.rs"]
-mod upstream;
+#[path = "support/contract_xml.rs"]
+mod contract_xml;
+#[path = "support/source.rs"]
+pub mod support;
 
 use std::{
     sync::Arc,
@@ -16,6 +16,7 @@ use std::{
 
 use axum::http::{Method, StatusCode, header};
 use build_reads::FakeBuildReads;
+use contract_xml::{assert_xml_eq, golden_body, scenario_body};
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 use time::OffsetDateTime;
 use tokio::{
@@ -45,7 +46,6 @@ use ubs_model::{
         result::{RepositoryResult, ResultEntry},
     },
 };
-use upstream::{Recording, assert_xml_eq, scenario_body};
 
 const RESULTS: &str = "/build/Core/_result";
 const WAIT: Duration = Duration::from_secs(10);
@@ -607,22 +607,20 @@ async fn combines_summary_and_binarylist_without_emitting_unrequested_statuses()
 }
 
 #[tokio::test]
-async fn replays_upstream_build_results() {
+async fn build_results_match_wire_contract() {
     const SUITE: &str = "build-results";
     const PROJECT: &str = "home:alice:compat-build-results";
 
-    let recording = Recording::load(SUITE);
-    let steps = &recording.steps[..6];
-    let bodies: [_; 6] = std::array::from_fn(|index| recording.body(index, &steps[index]));
-    let snapshot = |index: usize| {
-        let body = std::str::from_utf8(&bodies[index]).expect("UTF-8 upstream results");
-        let mut list: ResultList = xml::from_str(body).expect("upstream result list");
+    let snapshot = |name| {
+        let body = golden_body(SUITE, name, "xml");
+        let body = std::str::from_utf8(&body).expect("UTF-8 result fixture");
+        let mut list: ResultList = xml::from_str(body).expect("result list fixture");
         list.state = None;
         list
     };
     let reads = Arc::new(FakeBuildReads::default());
-    reads.set_results(snapshot(0));
-    reads.set_lastbuild(snapshot(4));
+    reads.set_results(snapshot("results"));
+    reads.set_lastbuild(snapshot("filter-lastbuild"));
     let api = SourceApi::configured(Some("http://repo.test"), |api, _| {
         api.with_build_reads(reads)
     })
@@ -644,18 +642,28 @@ async fn replays_upstream_build_results() {
         .assert_ok();
     }
 
-    for (step, body) in steps.iter().zip(&bodies) {
-        let context = format!("p1/{SUITE}/{}", step.name);
-        assert_eq!(step.identity, "alice", "{context}: replay identity");
-        let method = step.method.parse().expect("recorded HTTP method");
-        let response = api.call(method, &step.path, Some(ALICE), "").await;
-        response.assert_status(StatusCode::from_u16(step.status).expect("recorded HTTP status"));
+    for (name, query) in [
+        ("results", ""),
+        ("filter-package", "?package=unresolvable"),
+        ("filter-repository", "?repository=standard"),
+        ("filter-arch", "?arch=aarch64"),
+        (
+            "filter-lastbuild",
+            "?repository=standard&arch=x86_64&lastbuild=1",
+        ),
+        ("filter-multibuild", "?package=unresolvable&multibuild=1"),
+    ] {
+        let context = format!("p1/{SUITE}/{name}");
+        let path = format!("/build/{PROJECT}/_result{query}");
+        let response = api.call(Method::GET, &path, Some(ALICE), "").await;
+        response.assert_status(StatusCode::OK);
         assert_eq!(
             response.headers[header::CONTENT_TYPE],
             "application/xml",
             "{context}: content type"
         );
-        assert_xml_eq(&response.body, body, &[], &[], &context);
+        let expected = golden_body(SUITE, name, "xml");
+        assert_xml_eq(&response.body, &expected, &[], &[], &context);
     }
 
     api.close().await;

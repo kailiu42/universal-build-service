@@ -1,5 +1,6 @@
 //! OBS XML normalization, structural comparison, and selector-based captures.
 
+#[cfg(test)]
 mod diff;
 mod selector;
 mod tree;
@@ -7,17 +8,18 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-pub(crate) use self::diff::Difference;
 use self::selector::{Selector, Target};
 use self::tree::{Content, Tree, is_checksum};
 use crate::rewrite::Rewrites;
 
 const MASKED: &str = "{{masked}}";
+#[cfg(test)]
 static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn check_error_status<'a>(root: roxmltree::Node<'a, '_>) -> Result<&'a str> {
@@ -79,6 +81,7 @@ impl Mask {
 }
 
 impl Options {
+    #[cfg(test)]
     pub(crate) fn validate(&self) -> Result<()> {
         self.selectors().map(|_| ())
     }
@@ -117,8 +120,11 @@ impl Options {
 #[derive(Debug)]
 pub(crate) struct Normalized {
     pub(crate) canonical: String,
+    #[cfg(test)]
     pub(crate) hits: Vec<usize>,
+    #[cfg(test)]
     tree: Tree,
+    #[cfg(test)]
     document: u64,
 }
 
@@ -127,16 +133,12 @@ pub(crate) fn validate_selector(selector: &str) -> Result<()> {
     Selector::parse(selector).map(|_| ())
 }
 
-/// Writes a literal value for a double-quoted XML attribute.
-pub(crate) fn escape_attribute(output: &mut String, value: &str) {
-    tree::escape(output, value, tree::Escape::Attribute);
-}
-
 /// Matches either the absence of a selection or the value of a single match.
 #[derive(Debug)]
 pub(crate) struct Condition<'a> {
     selector: Selector<'a>,
     equals: Option<&'a str>,
+    present: bool,
 }
 
 impl<'a> Condition<'a> {
@@ -144,11 +146,23 @@ impl<'a> Condition<'a> {
         Ok(Self {
             selector: Selector::parse(selector)?,
             equals,
+            present: false,
+        })
+    }
+
+    pub(crate) fn present(selector: &'a str) -> Result<Self> {
+        Ok(Self {
+            selector: Selector::parse(selector)?,
+            equals: None,
+            present: true,
         })
     }
 
     fn matches(&self, tree: &Tree) -> bool {
         let targets = tree.select(&self.selector);
+        if self.present {
+            return !targets.is_empty();
+        }
         match (self.equals, targets.as_slice()) {
             (None, []) => true,
             (Some(expected), [Target::Element(id)]) => tree.string_value(*id) == expected,
@@ -162,8 +176,14 @@ impl<'a> Condition<'a> {
 
 /// Evaluates every predicate against a single unnormalized XML document.
 pub(crate) fn conditions_met(input: &[u8], conditions: &[Condition<'_>]) -> Result<bool> {
+    Ok(first_unmet(input, conditions)?.is_none())
+}
+
+pub(crate) fn first_unmet(input: &[u8], conditions: &[Condition<'_>]) -> Result<Option<usize>> {
     let tree = Tree::parse(input, tree::Whitespace::Preserve)?;
-    Ok(conditions.iter().all(|condition| condition.matches(&tree)))
+    Ok(conditions
+        .iter()
+        .position(|condition| !condition.matches(&tree)))
 }
 
 /// Returns the decoded, unnormalized value of exactly one selected XML target.
@@ -275,8 +295,11 @@ pub(crate) fn normalize(
 
     Ok(Normalized {
         canonical: tree.canonical(0),
+        #[cfg(test)]
         hits: masks.iter().map(Vec::len).collect(),
+        #[cfg(test)]
         tree,
+        #[cfg(test)]
         document: NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed),
     })
 }

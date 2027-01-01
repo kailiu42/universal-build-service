@@ -1,9 +1,7 @@
 //! Arch lifecycle. Only the authenticated API supplies trust and build identities.
 
 mod build;
-pub(super) mod oracle;
 mod seed;
-mod snapshot;
 
 use std::fs;
 use std::time::Duration;
@@ -25,8 +23,6 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("arch.seed", &["arch.projects"]),
     ("arch.build-v1", &["arch.seed"]),
     ("arch.install-v1", &["arch.build-v1"]),
-    ("arch.oracle", &["arch.install-v1"]),
-    // A differential failure is fatal but should not suppress the upgrade evidence.
     ("arch.build-v2", &["arch.install-v1"]),
     ("arch.install-v2", &["arch.build-v2"]),
     ("arch.withdraw", &["arch.install-v2"]),
@@ -54,7 +50,6 @@ impl Run {
                     "ubs-lib/ubs.c",
                     "ubs-app/PKGBUILD",
                     "ubs-app/main.c",
-                    "oracle/PKGBUILD.missing",
                 ]),
         )
         .await?;

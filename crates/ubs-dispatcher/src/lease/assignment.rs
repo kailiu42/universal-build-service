@@ -2,7 +2,6 @@ use ubs_db::build::jobs::BuildJobState;
 
 /// The session's view of a single assignment, not the durable job record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Phase {
     /// No assignment has been sent.
     Unassigned,
@@ -16,7 +15,6 @@ pub enum Phase {
 
 /// An event applied to a session assignment after any required durable operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Event {
     /// Send a newly claimed attempt.
     Claim,

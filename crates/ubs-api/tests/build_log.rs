@@ -304,7 +304,6 @@ async fn broken_source_link_takes_precedence_for_initial_log_requests() {
 #[tokio::test]
 async fn archive_selection_entry_and_exclusive_offsets() {
     let fixture = Fixture::start().await;
-    // crates/ubs-qa/recordings/upstream/p1/errors-backend: build-log-unbuilt
     for query in ["", "?start=1"] {
         fixture.get(query).await.assert_error_summary(
             StatusCode::NOT_FOUND,

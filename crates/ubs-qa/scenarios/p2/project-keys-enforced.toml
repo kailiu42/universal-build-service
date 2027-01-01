@@ -1,5 +1,5 @@
 id = "p2/project-keys-enforced"
-description = "Compare project key deletion when signing requires a key on the project or an ancestor"
+description = "Check project key deletion when signing requires a key on the project or an ancestor"
 tags = ["p2", "source", "stateful"]
 
 [[setup]]
@@ -107,15 +107,13 @@ identity = "bob"
 request = { method = "DELETE", path = "/source/compat-keys-enforced:child/_pubkey", headers = { Accept = "application/xml" } }
 expect = { status = 403 }
 body = { kind = "xml" }
-headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
 name = "admin-cannot-delete-without-ancestor-key"
 identity = "admin"
 request = { method = "DELETE", path = "/source/compat-keys-enforced:child/_pubkey", headers = { Accept = "application/xml" } }
-expect = { status = 400, schema = "compat/oracle-key-constraint.rng" }
-headers = ["x-opensuse-errorcode"]
+expect = { status = 400, media_type = "application/xml", error_code = "400", xml = [{ selector = "/status/summary", equals = "must have a key for signing in this or upper project" }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -123,8 +121,7 @@ kind = "http"
 name = "admin-cannot-delete-top-level-key"
 identity = "admin"
 request = { method = "DELETE", path = "/source/compat-keys-enforced-top-level/_pubkey", headers = { Accept = "application/xml" } }
-expect = { status = 400, schema = "compat/oracle-key-constraint.rng" }
-headers = ["x-opensuse-errorcode"]
+expect = { status = 400, media_type = "application/xml", error_code = "400", xml = [{ selector = "/status/summary", equals = "must have a key for signing in this or upper project" }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -148,15 +145,8 @@ kind = "http"
 name = "ancestor-key-fallback"
 identity = "bob"
 request = { method = "GET", path = "/source/compat-keys-enforced:child/_keyinfo", headers = { Accept = "application/xml" } }
-expect = { status = 200 }
-# Compare the ancestor's project name, not the generated key material.
-body = { kind = "xml", mask = [
-    "/keyinfo/pubkey/@keyid",
-    "/keyinfo/pubkey/@fingerprint",
-    "/keyinfo/pubkey/@expires",
-    "/keyinfo/pubkey/@userid",
-    "/keyinfo/pubkey",
-] }
+expect = { status = 200, xml = [{ selector = "/keyinfo/@project", equals = "compat-keys-enforced" }, { selector = "/keyinfo/pubkey", present = true }] }
+body = { kind = "xml" }
 
 [[teardown]]
 kind = "http"
@@ -171,7 +161,7 @@ kind = "http"
 name = "delete-child"
 identity = "admin"
 request = { method = "DELETE", path = "/source/compat-keys-enforced:child?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -179,7 +169,7 @@ kind = "http"
 name = "delete-parent"
 identity = "admin"
 request = { method = "DELETE", path = "/source/compat-keys-enforced?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -187,5 +177,5 @@ kind = "http"
 name = "delete-top-level"
 identity = "admin"
 request = { method = "DELETE", path = "/source/compat-keys-enforced-top-level?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

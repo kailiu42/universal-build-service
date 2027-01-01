@@ -1,8 +1,0 @@
-pkgname=ubs-oracle-unresolvable
-pkgver=1.0
-pkgrel=1
-arch=('x86_64')
-depends_x86_64=('ubs-oracle-missing')
-package() {
-    :
-}

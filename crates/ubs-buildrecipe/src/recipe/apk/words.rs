@@ -226,46 +226,6 @@ impl<'a> References<'a> {
     }
 }
 
-#[cfg(kani)]
-impl<'a> References<'a> {
-    pub(super) fn arbitrary(input: &'a [u8]) -> Self {
-        Self {
-            input,
-            brace: kani::any(),
-            paren: kani::any(),
-            newline: kani::any(),
-        }
-    }
-
-    /// No cursor has passed a candidate that a query at or after `index` needs.
-    pub(super) fn valid_at(&self, index: usize) -> bool {
-        if self.newline > self.input.len()
-            || self.brace > self.input.len() + 1
-            || self.paren > self.input.len() + 1
-        {
-            return false;
-        }
-        for (i, &byte) in self.input.iter().enumerate() {
-            if i >= index + 2 && i < self.newline && byte == b'\n' {
-                return false;
-            }
-            if i >= index + 3
-                && ((i < self.brace && byte == b'}') || (i < self.paren && byte == b')'))
-                && self.input.get(i + 1) != Some(&byte)
-            {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-/// Matches `\$([a-zA-Z0-9_]+|\{(.+?)\}(?!\})|\((.+?)\)(?!\)))` at `input[0] == '$'`.
-#[cfg(kani)]
-pub(super) fn reference(input: &[u8]) -> Option<(Reference<'_>, usize)> {
-    References::new(input).at(0)
-}
-
 impl Shell {
     /// Upstream `expandvars`: replaces each variable reference once, left to right.
     pub(super) fn expandvars(&mut self, input: &[u8]) -> Result<Vec<u8>, RecipeError> {

@@ -31,16 +31,16 @@ kind = "http"
 name = "commit-spec"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-commit-direct/demo/demo.spec?comment=add%20spec", body_file = "data/commit-direct/demo.spec", headers = { "Content-Type" = "application/octet-stream" } }
-expect = { status = 200 }
-body = { kind = "xml", mask = ["/revision/time"] }
+expect = { status = 200, xml = [{ selector = "/revision/@rev", equals = "1" }, { selector = "/revision/srcmd5", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "commit-file"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-commit-direct/demo/notes.txt?comment=add%20notes", body_file = "data/commit-direct/notes.txt", headers = { "Content-Type" = "application/octet-stream" } }
-expect = { status = 200 }
-body = { kind = "xml", mask = ["/revision/time"] }
+expect = { status = 200, xml = [{ selector = "/revision/@rev", equals = "2" }, { selector = "/revision/srcmd5", present = true }] }
+body = { kind = "xml" }
 capture = { notes_srcmd5 = "/revision/srcmd5" }
 
 [[steps]]
@@ -48,15 +48,15 @@ kind = "http"
 name = "list-files"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo" }
-expect = { status = 200 }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, xml = [{ selector = "/directory/entry[@name=\"demo.spec\"]", present = true }, { selector = "/directory/entry[@name=\"notes.txt\"]", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "download-file"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo/notes.txt" }
-expect = { status = 200 }
+expect = { status = 200, body_file = "data/commit-direct/notes.txt" }
 body = { kind = "bytes" }
 
 [[steps]]
@@ -72,23 +72,23 @@ kind = "http"
 name = "list-after-delete"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo" }
-expect = { status = 200 }
-body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+expect = { status = 200, xml = [{ selector = "/directory/entry[@name=\"demo.spec\"]", present = true }, { selector = "/directory/entry[@name=\"notes.txt\"]", absent = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "source-history"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo/_history" }
-expect = { status = 200 }
-body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+expect = { status = 200, xml = [{ selector = "/revisionlist/revision[@rev=\"2\"]", present = true }, { selector = "/revisionlist/revision[@rev=\"3\"]", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "download-by-revision"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo/notes.txt?rev=2" }
-expect = { status = 200 }
+expect = { status = 200, body_file = "data/commit-direct/notes.txt" }
 body = { kind = "bytes" }
 
 [[steps]]
@@ -96,7 +96,7 @@ kind = "http"
 name = "download-by-srcmd5"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo/notes.txt?rev={{notes_srcmd5}}" }
-expect = { status = 200 }
+expect = { status = 200, body_file = "data/commit-direct/notes.txt" }
 body = { kind = "bytes" }
 
 [[teardown]]
@@ -104,5 +104,5 @@ kind = "http"
 name = "delete-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-commit-direct?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

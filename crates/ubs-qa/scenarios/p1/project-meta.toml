@@ -23,7 +23,7 @@ kind = "http"
 name = "read-auto-maintainer"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-project-meta/_meta" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/project/person[@userid=\"alice\"]/@role", equals = "maintainer" }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -39,7 +39,7 @@ kind = "http"
 name = "read-updated-meta"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-project-meta/_meta" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/project/@name", equals = "home:alice:compat-project-meta" }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -47,7 +47,7 @@ kind = "http"
 name = "list-empty-project"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-project-meta" }
-expect = { status = 200 }
+expect = { status = 200, media_type = "application/xml", xml = [{ selector = "/directory/@count", equals = "0" }, { selector = "/directory/entry", absent = true }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -55,13 +55,13 @@ kind = "http"
 name = "meta-history"
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-project-meta/_project/_history?meta=1" }
-expect = { status = 200, schema = "compat/source-metadata-history.rng" }
-body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+expect = { status = 200, xml = [{ selector = "/revisionlist/revision[@rev=\"1\"]/comment", equals = "create project" }, { selector = "/revisionlist/revision[@rev=\"2\"]/comment", equals = "update project" }] }
+body = { kind = "xml" }
 
 [[teardown]]
 kind = "http"
 name = "delete-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-project-meta?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

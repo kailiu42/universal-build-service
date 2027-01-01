@@ -6,12 +6,11 @@ use anyhow::{Context, Result, ensure};
 use super::{Plan, Workspace};
 use crate::ci_changes::ChangePlan;
 
-// Include optional and target-specific edges conservatively. Dev dependencies
-// are inputs only for a root tested directly, never for its dependencies.
+// Include optional and target-specific edges conservatively; these gates
+// exercise production dependencies, not workspace dev dependencies.
 fn closure<'a, 'r>(
     workspace: &'a Workspace,
     roots: impl IntoIterator<Item = &'r str>,
-    root_dev: bool,
 ) -> Result<BTreeSet<&'a str>> {
     let mut seen = BTreeSet::new();
     let mut pending = Vec::new();
@@ -21,15 +20,14 @@ fn closure<'a, 'r>(
             .get_key_value(root)
             .with_context(|| format!("unknown CI package {root}"))?;
         if seen.insert(name.as_str()) {
-            pending.push((name.as_str(), root_dev));
+            pending.push(name.as_str());
         }
     }
-    while let Some((name, dev)) = pending.pop() {
+    while let Some(name) = pending.pop() {
         for edge in &workspace.crates[name].dependencies {
             let dep = edge.package.as_str();
-            if (dev || edge.kind != "dev") && workspace.crates.contains_key(dep) && seen.insert(dep)
-            {
-                pending.push((dep, false));
+            if edge.kind != "dev" && workspace.crates.contains_key(dep) && seen.insert(dep) {
+                pending.push(dep);
             }
         }
     }
@@ -46,13 +44,8 @@ pub(super) fn select<'a>(
     for (name, info) in &workspace.crates {
         members.insert(info.dir.strip_prefix(&workspace.root)?, name.as_str());
     }
-    let helm = closure(workspace, ["ubs-admin"], false)?;
-    let kani = closure(workspace, plan.kani.pr.iter().map(String::as_str), true)?;
-    let fuzz = closure(
-        workspace,
-        plan.fuzz.iter().map(|f| f.package.as_str()),
-        false,
-    )?;
+    let helm = closure(workspace, ["ubs-admin"])?;
+    let fuzz = closure(workspace, plan.fuzz.iter().map(|f| f.package.as_str()))?;
     let mut reasons = BTreeMap::new();
     for path in input.split_terminator('\0') {
         ensure!(
@@ -95,9 +88,6 @@ pub(super) fn select<'a>(
         if ci || path.starts_with("crates/ubs-proto/") {
             reasons.entry("proto").or_insert(path);
         }
-        if verify || affected(&kani) || path.starts_with(".github/actions/setup-kani/") {
-            reasons.entry("kani").or_insert(path);
-        }
         if verify || affected(&fuzz) {
             reasons.entry("fuzz").or_insert(path);
         }
@@ -107,7 +97,6 @@ pub(super) fn select<'a>(
         schema: 1,
         helm: reasons.contains_key("helm"),
         proto: reasons.contains_key("proto"),
-        kani: reasons.contains_key("kani"),
         fuzz: reasons.contains_key("fuzz"),
         rust_tests: reasons.contains_key("rust_tests"),
         reasons,

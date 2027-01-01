@@ -8,7 +8,6 @@ use crate::architecture;
 #[derive(Serialize)]
 pub(crate) struct Plan {
     schema: u8,
-    pub(crate) kani: Kani,
     pub(crate) fuzz: Vec<FuzzTarget>,
     pub(crate) loom: Vec<String>,
 }
@@ -17,17 +16,10 @@ impl Default for Plan {
     fn default() -> Self {
         Self {
             schema: 1,
-            kani: Kani::default(),
             fuzz: Vec::new(),
             loom: Vec::new(),
         }
     }
-}
-
-#[derive(Default, Serialize)]
-pub(crate) struct Kani {
-    pub(crate) pr: Vec<String>,
-    pub(crate) nightly: Vec<String>,
 }
 
 #[derive(Serialize)]

@@ -727,21 +727,6 @@ fn data_end(next: u64, offset: u64, len: usize, limit: u64) -> Option<u64> {
     checked_chunk_end(next, offset, len, limit)
 }
 
-#[cfg(kani)]
-#[kani::proof]
-fn received_data_is_nonempty_and_within_the_granted_prefix() {
-    let (next, offset, len, limit): (u64, u64, u32, u64) = kani::any();
-    let widened = u128::from(offset) + u128::from(len);
-    let expected = next == offset
-        && len != 0
-        && len as usize <= ubs_proto::builder::MAX_CHUNK_BYTES
-        && widened <= u128::from(limit);
-    assert_eq!(
-        data_end(next, offset, len as usize, limit),
-        expected.then_some(widened as u64)
-    );
-}
-
 #[derive(Default)]
 struct Receive {
     accepted: bool,

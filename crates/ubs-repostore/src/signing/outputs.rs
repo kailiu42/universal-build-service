@@ -101,13 +101,13 @@ pub async fn write_arch_outputs(
     write_private_outputs(store, claimed, client, SignedFormat::Arch).await
 }
 
-/// Writes same-name APK replacements under the model run's signing attempt.
+/// Writes same-name APK replacements under the claimed signing attempt.
 ///
 /// # Errors
 ///
 /// Returns an error if the claim, scheduled format, or sealed inputs are invalid,
 /// or if signing or verification fails.
-#[cfg(any(test, feature = "mbt"))]
+#[cfg(test)]
 pub async fn write_apk_outputs(
     store: &Repostore,
     claimed: &Claim<SignTask>,

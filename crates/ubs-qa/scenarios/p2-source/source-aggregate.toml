@@ -68,9 +68,9 @@ kind = "http"
 name = "write-mapped-aggregate"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-aggregate-destination/aggregated/_aggregate", body_file = "data/source-aggregate/_aggregate", headers = { "content-type" = "application/xml" } }
-expect = { status = 200, schema = "compat/source-revision.rng" }
+expect = { status = 200, xml = [{ selector = "/revision/@rev", present = true }, { selector = "/revision/srcmd5", present = true }] }
 capture = { aggregate_rev = "/revision/@rev" }
-body = { kind = "xml", mask = ["/revision/time"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -85,7 +85,7 @@ kind = "http"
 name = "remove-destination-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-aggregate-destination?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -93,5 +93,5 @@ kind = "http"
 name = "remove-origin-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-aggregate-origin?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

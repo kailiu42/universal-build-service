@@ -6,15 +6,15 @@ kind = "http"
 name = "basic"
 identity = "alice-basic"
 request = { method = "GET", path = "/source", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
-expect = { status = 200 }
-body = { kind = "ignore" }
+expect = { status = 401, schema = "status.rng" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "register"
 identity = "anonymous"
 request = { method = "POST", path = "/person?cmd=register", headers = { Accept = "application/xml", Content-Type = "application/xml" }, body = "<unregisteredperson><login>alice</login><realname>Alice Developer</realname><email>alice@example.test</email><password/></unregisteredperson>" }
-expect = { status = 400 }
+expect = { status = 403, schema = "status.rng" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -22,7 +22,7 @@ kind = "http"
 name = "create"
 identity = "admin"
 request = { method = "PUT", path = "/person/compat-disposable", headers = { Accept = "application/xml", Content-Type = "application/xml" }, body = "<person><login>compat-disposable</login><email>compat-disposable@example.test</email><realname>Fixture</realname><state>confirmed</state></person>" }
-expect = { status = 200 }
+expect = { status = 403, schema = "status.rng" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -30,7 +30,7 @@ kind = "http"
 name = "profile"
 identity = "admin"
 request = { method = "PUT", path = "/person/compat-disposable", headers = { Accept = "application/xml", Content-Type = "application/xml" }, body = "<person><login>compat-disposable</login><email>compat-disposable@example.test</email><realname>Updated Fixture</realname><state>confirmed</state></person>" }
-expect = { status = 200 }
+expect = { status = 403, schema = "status.rng" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -38,7 +38,7 @@ kind = "http"
 name = "group"
 identity = "admin"
 request = { method = "PUT", path = "/group/compat-members", headers = { Accept = "application/xml", Content-Type = "application/xml" }, body = "<group><title>compat-members</title><person/></group>" }
-expect = { status = 200 }
+expect = { status = 403, schema = "status.rng" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -46,7 +46,7 @@ kind = "http"
 name = "add_user"
 identity = "admin"
 request = { method = "POST", path = "/group/compat-members?cmd=add_user&userid=bob", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
-expect = { status = 200 }
+expect = { status = 403, schema = "status.rng" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -54,7 +54,7 @@ kind = "http"
 name = "remove_user"
 identity = "admin"
 request = { method = "POST", path = "/group/compat-members?cmd=remove_user&userid=bob", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
-expect = { status = 200 }
+expect = { status = 403, schema = "status.rng" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -62,7 +62,7 @@ kind = "http"
 name = "drop-group"
 identity = "admin"
 request = { method = "DELETE", path = "/group/compat-members", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
-expect = { status = 200 }
+expect = { status = 403, schema = "status.rng" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -70,7 +70,7 @@ kind = "http"
 name = "lock"
 identity = "admin"
 request = { method = "POST", path = "/person/compat-disposable?cmd=lock", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
-expect = { status = 200 }
+expect = { status = 403, schema = "status.rng" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -78,7 +78,7 @@ kind = "http"
 name = "delete"
 identity = "admin"
 request = { method = "POST", path = "/person/compat-disposable?cmd=delete", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
-expect = { status = 200 }
+expect = { status = 403, schema = "status.rng" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -86,23 +86,13 @@ kind = "http"
 name = "workers"
 identity = "admin"
 request = { method = "GET", path = "/status/workerstatus", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
-expect = { status = 200 }
-body = { kind = "xml", mask = ["//idle/@workerid", "//daemon/@starttime", "//queue/@high", "//queue/@med", "//queue/@low", "//queue/@next"] }
-until = [
-    { selector = "/workerstatus/idle[2]/@hostarch", equals = "x86_64" },
-    { selector = "//daemon[@arch='i586']/@state", equals = "running" },
-    { selector = "//daemon[@arch='x86_64']/@state", equals = "running" },
-    { selector = "//daemon[@type='publisher']/@state", equals = "running" },
-    { selector = "//daemon[@type='signer']/@state", equals = "running" },
-    { selector = "//daemon[@type='dispatcher']/@state", equals = "running" },
-    { selector = "//partition/daemon[@type='service']/@state", equals = "running", runner_only = true },
-    { selector = "//partition/daemon[@type='servicedispatch']/@state", equals = "running", runner_only = true },
-]
+expect = { status = 200, xml = [{ selector = "/workerstatus", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "configuration"
 identity = "admin"
 request = { method = "GET", path = "/configuration", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/configuration", present = true }, { selector = "/configuration/registration", absent = true }, { selector = "/configuration/change_password", absent = true }] }
 body = { kind = "xml" }

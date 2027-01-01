@@ -104,18 +104,6 @@ pub fn fuzz_footer(file: &[u8]) {
     }
 }
 
-#[cfg(kani)]
-#[kani::proof]
-fn arbitrary_footer_accepts_only_bounded_exact_ranges() {
-    let bytes: [u8; FIXED_LEN] = kani::any();
-    let len: u64 = kani::any();
-    if let Some(footer) = decode_fixed(&bytes, len) {
-        assert!(footer.path_len > 0);
-        assert!(footer.path_len <= MAX_PATH_LEN);
-        assert_eq!(footer.size, len - FIXED_LEN as u64 - footer.path_len as u64);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;

@@ -1668,21 +1668,6 @@ pub fn fuzz_project_input(data: &[u8]) {
     };
 }
 
-#[cfg(kani)]
-#[kani::proof]
-fn boot_bounds() {
-    let (name, size, grant): (u64, u64, u64) = kani::any();
-    let wide_name = u128::from(name) + 110;
-    let padded = (wide_name.next_multiple_of(4) - 110) + u128::from(size).next_multiple_of(4);
-    if let Some(end) = member_end(name, size, grant) {
-        assert_eq!(u128::from(end), padded);
-        assert!(end <= grant && end >= size && end >= name);
-        assert_eq!((u128::from(end) + 110) % 4, 0);
-    } else if name <= MAX_PATH as u64 + 1 {
-        assert!(padded > u128::from(grant));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{

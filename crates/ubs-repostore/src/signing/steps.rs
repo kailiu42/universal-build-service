@@ -1,4 +1,4 @@
-//! Individually callable signing actions for the executor and model-based tests.
+//! Individually callable signing actions for the executor and signing tests.
 
 use std::fs::File;
 #[cfg(any(test, feature = "testing"))]
@@ -40,7 +40,7 @@ pub use super::outputs::{WrittenOutputs, complete_with_outputs, write_arch_outpu
 use super::rpm::RpmFile;
 use super::select::{self, Artifact, Batch};
 
-#[cfg(any(test, feature = "mbt"))]
+#[cfg(test)]
 pub use super::outputs::write_apk_outputs;
 const LEASE: Duration = Duration::from_secs(60);
 const REAP_LIMIT: u32 = 100;
@@ -198,16 +198,6 @@ pub async fn defer(
 /// Returns a queue error if the recovery transaction fails.
 pub async fn reap(queue: &PgSignTaskQueue) -> Result<u64, SignTaskError> {
     queue.requeue_expired(&(), REAP_LIMIT).await
-}
-
-/// Process exactly one available import without running the background drain loop.
-///
-/// # Errors
-///
-/// Returns an error if claiming, settling or installing the result fails.
-#[cfg(feature = "mbt")]
-pub async fn import_one(store: &Repostore) -> anyhow::Result<bool> {
-    crate::importer::import_package(&store.state).await
 }
 
 /// Reopen a crashed executor's volume, cleaning unpublished staging files without touching PG.

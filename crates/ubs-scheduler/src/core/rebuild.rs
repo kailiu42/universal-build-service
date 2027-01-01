@@ -121,6 +121,3 @@ pub(super) fn decide(
         },
     }
 }
-
-#[cfg(kani)]
-mod verification;

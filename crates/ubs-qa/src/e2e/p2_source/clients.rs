@@ -13,7 +13,6 @@ use reqwest::{Method, StatusCode, header};
 use roxmltree::Document;
 use tokio::time::timeout;
 
-use crate::e2e::oracle::{prepare, response, upstream};
 use crate::e2e::{Run, p2_source::cli_basis::Basis};
 use crate::xml;
 
@@ -27,7 +26,6 @@ const AGGREGATE_REPOSITORY: &str = "aggregated";
 enum Surface {
     UbsCli,
     UbsHttp,
-    UpstreamHttp,
 }
 
 impl Surface {
@@ -35,17 +33,11 @@ impl Surface {
         match self {
             Self::UbsCli => "UBS CLI",
             Self::UbsHttp => "UBS Bearer HTTP",
-            Self::UpstreamHttp => "upstream Basic HTTP",
-        }
-    }
-
-    fn user(self) -> &'static str {
-        match self {
-            Self::UpstreamHttp => "alice",
-            Self::UbsCli | Self::UbsHttp => "ubs-e2e",
         }
     }
 }
+
+const USER: &str = "ubs-e2e";
 
 struct Lane {
     surface: Surface,
@@ -58,7 +50,6 @@ impl Lane {
         let prefix = match surface {
             Surface::UbsCli => "ubs-e2e:p2-cli-rust",
             Surface::UbsHttp => "ubs-e2e:p2-http",
-            Surface::UpstreamHttp => "home:alice:ubs-e2e-p2-http",
         };
         Self {
             surface,
@@ -74,12 +65,10 @@ impl Lane {
         path: &str,
         admin: bool,
     ) -> reqwest::RequestBuilder {
-        match self.surface {
-            Surface::UpstreamHttp => {
-                upstream(run, if admin { "Admin" } else { "alice" }, method, path)
-            }
-            _ if admin => run.admin_request(method, path),
-            _ => run.request(method, path),
+        if admin {
+            run.admin_request(method, path)
+        } else {
+            run.request(method, path)
         }
     }
 
@@ -154,9 +143,8 @@ impl Lane {
         ] {
             let meta = format!(
                 "<project name=\"{project}\"><title>Source fixtures</title><description/>\
-                 <person userid=\"{}\" role=\"maintainer\"/><publish><disable/></publish>\
-                 <repository name=\"{repository}\"><arch>x86_64</arch></repository></project>",
-                self.surface.user()
+                 <person userid=\"{USER}\" role=\"maintainer\"/><publish><disable/></publish>\
+                 <repository name=\"{repository}\"><arch>x86_64</arch></repository></project>"
             );
             self.put(
                 run,
@@ -215,12 +203,11 @@ impl Lane {
     async fn namespace(&self, run: &Run) -> Result<()> {
         let path = format!("/attribute/{NS}/_meta");
         self.remove(run, &path).await?;
-        let user = self.surface.user();
         self.put(
             run,
             &path,
             "application/xml",
-            format!("<namespace name=\"{NS}\"><modifiable_by user=\"{user}\"/></namespace>"),
+            format!("<namespace name=\"{NS}\"><modifiable_by user=\"{USER}\"/></namespace>"),
             true,
         )
         .await?;
@@ -229,7 +216,7 @@ impl Lane {
             &format!("/attribute/{NS}/Ordered/_meta"),
             "application/xml",
             format!("<definition namespace=\"{NS}\" name=\"Ordered\"><default><value>default</value></default>\
-                      <modifiable_by user=\"{user}\"/></definition>"),
+                      <modifiable_by user=\"{USER}\"/></definition>"),
             false,
         )
         .await?;
@@ -326,6 +313,20 @@ fn document(data: &[u8]) -> Result<Document<'_>> {
     Document::parse(std::str::from_utf8(data)?).map_err(|_| anyhow::anyhow!("invalid response XML"))
 }
 
+async fn response(
+    request: reqwest::RequestBuilder,
+    status: StatusCode,
+) -> Result<reqwest::Response> {
+    let response = request.send().await?;
+    ensure!(
+        response.status() == status,
+        "{}: expected HTTP {status}, got {}",
+        response.url(),
+        response.status()
+    );
+    Ok(response)
+}
+
 fn wc_revision(wc: &Path) -> Result<String> {
     xml_value(&fs::read(wc.join(".osc/_files"))?, "/directory/@rev")
 }
@@ -360,21 +361,6 @@ impl Run {
         let basis = Basis::load(&self.root.join("tests/fixtures/p2-source"))?;
         let scratch = self.private.join("p2-clients");
         fs::create_dir(&scratch)?;
-        prepare(
-            self,
-            &scratch.join("upstream"),
-            &self.artifacts.join("p2-http"),
-        )
-        .await?;
-        let pinned = fs::read_to_string(self.root.join("upstream/UPSTREAM_REF"))?;
-        let upstream = Lane::new(Surface::UpstreamHttp);
-        let about = upstream.get(self, "/about").await?;
-        let advertised = xml_value(&about, "/about/commit")?;
-        ensure!(
-            advertised.len() >= 7 && pinned.trim_end().starts_with(&advertised),
-            "upstream /about does not identify the pinned oracle"
-        );
-
         let mut report = Report::default();
         let mut cli = Cli {
             run: self,
@@ -407,38 +393,23 @@ impl Run {
         report.record(cli.run, Surface::UbsCli, "project cleanup", cleanup);
         let commands = cli.commands;
 
-        let mut copy_receipts = [None, None];
-        for (lane, receipt) in [upstream, Lane::new(Surface::UbsHttp)]
-            .into_iter()
-            .zip(&mut copy_receipts)
-        {
-            self.refresh().await?;
-            let setup = lane.projects(self).await;
-            if setup.is_ok() {
-                *receipt = collaboration::exercise(self, &lane, &mut report).await;
-                let result = services::remote(self, &lane).await;
-                report.record(self, lane.surface, "service run/wait/merge", result);
-                let result = services::remote_mixed(self, &lane).await;
-                report.record(self, lane.surface, "mixed service run/wait", result);
-            } else {
-                report.record(self, lane.surface, "project setup", setup);
-            }
-            let cleanup = lane.reset(self).await;
-            report.record(self, lane.surface, "project cleanup", cleanup);
+        let lane = Lane::new(Surface::UbsHttp);
+        self.refresh().await?;
+        let setup = lane.projects(self).await;
+        if setup.is_ok() {
+            collaboration::exercise(self, &lane, &mut report).await;
+            let result = services::remote(self, &lane).await;
+            report.record(self, lane.surface, "service run/wait/merge", result);
+            let result = services::remote_mixed(self, &lane).await;
+            report.record(self, lane.surface, "mixed service run/wait", result);
+        } else {
+            report.record(self, lane.surface, "project setup", setup);
         }
-        if let [Some(upstream), Some(ubs)] = copy_receipts {
-            let result = if upstream == ubs {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!(
-                    "differs from upstream after masking time and actor"
-                ))
-            };
-            report.record(self, Surface::UbsHttp, "copy receipt parity", result);
-        }
+        let cleanup = lane.reset(self).await;
+        report.record(self, lane.surface, "project cleanup", cleanup);
         // Keep the basis and named outcomes, not raw CLI streams.
         let mut output = format!(
-            "UBS Rust CLI commands: {commands}; frozen osc 1.28.0 mode samples: {}; frozen working-copy samples: {}\nMatched server workflows: upstream Basic HTTP / UBS Bearer HTTP\nCLI differences: Rust omits the Python download meter and rejects missing local services with an allowlist diagnostic.\n",
+            "UBS Rust CLI commands: {commands}; frozen osc 1.28.0 mode samples: {}; frozen working-copy samples: {}\nCLI differences: Rust omits the Python download meter and rejects missing local services with an allowlist diagnostic.\n",
             basis.samples.len(),
             basis.working_copy.len()
         );

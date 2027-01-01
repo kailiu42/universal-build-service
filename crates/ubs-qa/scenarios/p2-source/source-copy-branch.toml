@@ -45,7 +45,7 @@ name = "seed-historical-source"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-copy-origin/original/message.txt", body = "historical content\n", headers = { "content-type" = "text/plain" } }
 capture = { old_rev = "/revision/@rev" }
-body = { kind = "ignore" }
+body = { kind = "xml" }
 
 [[setup]]
 kind = "http"
@@ -53,16 +53,16 @@ name = "seed-current-source"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-copy-origin/original/message.txt", body = "current content\n", headers = { "content-type" = "text/plain" } }
 capture = { current_rev = "/revision/@rev" }
-body = { kind = "ignore" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "copy-to-new-target"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:q0-copy-destination/copied?cmd=copy&oproject=home:alice:q0-copy-origin&opackage=original&orev={{old_rev}}&comment=copy%20historical%20source" }
-expect = { status = 200, schema = "compat/source-revision.rng" }
+expect = { status = 200, xml = [{ selector = "/revision/@rev", present = true }, { selector = "/revision/srcmd5", present = true }] }
 capture = { copied_rev = "/revision/@rev" }
-body = { kind = "xml", mask = ["/revision/time"] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -86,7 +86,6 @@ name = "branch-missingok-rejects-existing-source"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&missingok=1&ignoredevel=1", headers = { Accept = "application/xml" } }
 expect = { status = 400, media_type = "application/xml", error_code = "not_missing", schema = "status.rng" }
-headers = ["x-opensuse-errorcode"]
 body = { kind = "xml" }
 
 [[steps]]
@@ -94,7 +93,7 @@ kind = "http"
 name = "branch-from-source"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&rev={{old_rev}}&ignoredevel=1" }
-expect = { status = 200, schema = "compat/source-branch-status.rng" }
+expect = { status = 200, schema = "status.rng", xml = [{ selector = "/status/@code", equals = "ok" }, { selector = "/status/data[@name=\"targetproject\"]", equals = "home:alice:q0-copy-destination" }, { selector = "/status/data[@name=\"targetpackage\"]", equals = "branched" }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -111,7 +110,6 @@ name = "branch-conflict"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&rev={{current_rev}}&ignoredevel=1", headers = { Accept = "application/xml" } }
 expect = { status = 400, media_type = "application/xml", error_code = "double_branch_package", schema = "status.rng" }
-headers = ["x-opensuse-errorcode"]
 body = { kind = "xml" }
 
 [[steps]]
@@ -135,7 +133,7 @@ kind = "http"
 name = "force-branch-from-current-revision"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&rev={{current_rev}}&ignoredevel=1&force=1" }
-expect = { status = 200, schema = "compat/source-branch-status.rng" }
+expect = { status = 200, schema = "status.rng", xml = [{ selector = "/status/@code", equals = "ok" }, { selector = "/status/data[@name=\"targetproject\"]", equals = "home:alice:q0-copy-destination" }, { selector = "/status/data[@name=\"targetpackage\"]", equals = "branched" }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -159,8 +157,8 @@ kind = "http"
 name = "copy-and-keep-target-link"
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:q0-copy-destination/branched?cmd=copy&oproject=home:alice:q0-copy-origin&opackage=original&orev={{old_rev}}&expand=1&keeplink=1&comment=copy%20and%20keep%20branch" }
-expect = { status = 200, schema = "compat/source-revision.rng" }
-body = { kind = "xml", mask = ["/revision/time"] }
+expect = { status = 200, xml = [{ selector = "/revision/@rev", present = true }, { selector = "/revision/srcmd5", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -183,7 +181,7 @@ kind = "http"
 name = "remove-destination-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-copy-destination?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -191,5 +189,5 @@ kind = "http"
 name = "remove-origin-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-copy-origin?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

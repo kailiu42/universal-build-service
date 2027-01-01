@@ -3,11 +3,11 @@
 mod lifecycle;
 
 #[test]
-fn arch_cannot_use_rpm_waivers_or_insecure_bootstrap() -> anyhow::Result<()> {
+fn arch_rejects_insecure_bootstrap() -> anyhow::Result<()> {
     lifecycle::check_bootstrap("arch")
 }
 
 #[test]
-fn arch_auth_failure_is_fatal_even_with_default_pending_file() -> anyhow::Result<()> {
+fn arch_auth_failure_skips_the_package_lifecycle() -> anyhow::Result<()> {
     lifecycle::check_auth_failure("arch", "arch.withdraw")
 }

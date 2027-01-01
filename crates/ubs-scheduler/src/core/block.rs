@@ -54,9 +54,6 @@ pub(super) fn details(mut blocked: impl Iterator<Item = impl AsRef<str>>) -> Opt
     Some(details)
 }
 
-#[cfg(kani)]
-mod verification;
-
 #[cfg(test)]
 mod tests {
     use super::*;

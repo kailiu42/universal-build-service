@@ -1,4 +1,4 @@
-//! Validate XML responses against pinned upstream XSD and Relax NG schemas.
+//! Validate XML responses against pinned upstream and local contract schemas.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -28,6 +28,7 @@ pub(crate) enum Validation {
 #[derive(Debug)]
 pub(crate) struct Validator {
     api: Option<PathBuf>,
+    local: PathBuf,
     by_root: BTreeMap<String, String>,
 }
 
@@ -61,6 +62,7 @@ impl Validator {
 
         let validator = Self {
             api,
+            local: root.join("schemas"),
             by_root: catalog.schemas,
         };
         if validator.api.is_some() {
@@ -92,7 +94,7 @@ impl Validator {
         // xmllint diagnostics can quote arbitrary response content, including element values.
         let mut cmd = Command::new("xmllint");
         cmd.args(["--nonet", "--noout", "--noenc", "--nocatalogs"]);
-        if self.api.is_some() {
+        if self.api.is_some() || name.starts_with("local/") {
             let (option, schema) = self.resolve(name)?;
             cmd.arg(option).arg(schema);
         }
@@ -126,7 +128,7 @@ impl Validator {
         }
     }
 
-    /// Validate against a named schema in `upstream/api`, without root fallback.
+    /// Validate against a named upstream or local schema, without root fallback.
     ///
     /// # Errors
     ///
@@ -140,7 +142,7 @@ impl Validator {
         ensure!(root_name(input).is_ok(), "invalid token document");
         let mut cmd = Command::new("xmllint");
         cmd.args(["--nonet", "--noout", "--noenc", "--nocatalogs"]);
-        if self.api.is_some() {
+        if self.api.is_some() || name.starts_with("local/") {
             let (option, schema) = self.resolve(name)?;
             cmd.arg(option).arg(schema);
         }
@@ -166,7 +168,7 @@ impl Validator {
     }
 
     pub(crate) fn check_name(&self, name: &str) -> Result<()> {
-        if self.api.is_none() {
+        if self.api.is_none() && !name.starts_with("local/") {
             let relative = Path::new(name);
             ensure!(
                 matches!(
@@ -184,11 +186,24 @@ impl Validator {
         self.resolve(name).map(|_| ())
     }
 
+    pub(crate) fn require_named(&self, name: &str) -> Result<()> {
+        self.resolve(name).map(|_| ())
+    }
+
     fn resolve(&self, name: &str) -> Result<(&'static str, PathBuf)> {
-        let api = self
-            .api
-            .as_ref()
-            .context("upstream schema directory is not present")?;
+        let local_directory;
+        let (directory, name, location) = if let Some(local) = name.strip_prefix("local/") {
+            local_directory = self
+                .local
+                .canonicalize()
+                .context("opening local contract schemas")?;
+            (local_directory.as_path(), local, "local schemas")
+        } else {
+            let api = self.api.as_ref().context(
+                "upstream schema directory is not present; run crates/ubs-qa/scripts/sync-upstream-api.sh",
+            )?;
+            (api.as_path(), name, "upstream/api")
+        };
         let relative = Path::new(name);
         let option = match relative.extension().and_then(OsStr::to_str) {
             Some("xsd") => "--schema",
@@ -197,15 +212,15 @@ impl Validator {
         };
         ensure!(
             relative.is_relative(),
-            "schema {name:?} must be relative to upstream/api"
+            "schema {name:?} must be relative to {location}"
         );
-        let schema = api
+        let schema = directory
             .join(relative)
             .canonicalize()
-            .with_context(|| format!("locating schema {name:?} under upstream/api"))?;
+            .with_context(|| format!("locating schema {name:?} under {location}"))?;
         ensure!(
-            schema.starts_with(api) && schema.is_file(),
-            "schema {name:?} must be a file under upstream/api"
+            schema.starts_with(directory) && schema.is_file(),
+            "schema {name:?} must be a file under {location}"
         );
         Ok((option, schema))
     }

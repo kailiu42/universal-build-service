@@ -1,7 +1,6 @@
 //! Debian 12: compare two build generations through the public flat repository.
 
 mod build;
-mod oracle;
 mod seed;
 
 use std::fs;
@@ -30,8 +29,6 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("debian.dsc", &["debian.seed"]),
     ("debian.build-v1", &["debian.dsc"]),
     ("debian.install-v1", &["debian.build-v1"]),
-    ("debian.oracle", &["debian.install-v1"]),
-    // Preserve upgrade evidence even when comparison with OBS fails.
     ("debian.support", &["debian.install-v1"]),
     ("debian.build-v2", &["debian.support"]),
     ("debian.install-v2", &["debian.build-v2"]),

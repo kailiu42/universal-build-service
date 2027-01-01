@@ -143,7 +143,7 @@ fn replay() -> Result<()> {
     let root = manifest_path.parent().context("manifest has no parent")?;
     let manifest: Manifest = read_json(&manifest_path)?;
     ensure!(
-        manifest.schema_version == 1 && hex(&manifest.revision, 40),
+        manifest.schema_version == 2 && hex(&manifest.revision, 40),
         "unsupported manifest version or invalid revision"
     );
     let status = Command::new("python3")

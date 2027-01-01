@@ -6,8 +6,6 @@ mod directives;
 mod format;
 mod search_path;
 mod substitute;
-#[cfg(kani)]
-mod verification;
 
 use std::collections::{BTreeMap, BTreeSet};
 

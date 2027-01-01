@@ -9,7 +9,6 @@ use anyhow::Result;
 fn source_acceptance_fails_before_authentication_on_unsafe_configuration() -> Result<()> {
     for (args, expected) in [
         (&["--scenario", "arch"][..], "is an RPM acceptance scenario"),
-        (&["--pending", "absent.toml"], "--pending is forbidden"),
         (&[], "requires --ca"),
         (
             &[

@@ -4,17 +4,17 @@ use anyhow::{Context as _, Result, ensure};
 use reqwest::{Method, StatusCode, header};
 use tokio::time::{Instant, sleep};
 
-use crate::{rewrite::Rewrites, xml};
+use crate::xml;
 
 use super::{
-    AGGREGATE_REPOSITORY, ATTRIBUTE, Lane, NS, REPOSITORY, Report, Run, Surface, document,
+    AGGREGATE_REPOSITORY, ATTRIBUTE, Lane, NS, REPOSITORY, Report, Run, USER, document,
     next_revision, response, xml_value,
 };
 
 const OLD: &[u8] = b"historical content\n";
 const NEW: &[u8] = b"current content\n";
 
-pub(super) async fn exercise(run: &mut Run, lane: &Lane, report: &mut Report) -> Option<String> {
+pub(super) async fn exercise(run: &mut Run, lane: &Lane, report: &mut Report) {
     macro_rules! check {
         ($name:literal, $workflow:ident) => {
             let result = async {
@@ -25,23 +25,13 @@ pub(super) async fn exercise(run: &mut Run, lane: &Lane, report: &mut Report) ->
             report.record(run, lane.surface, $name, result);
         };
     }
-    let copy = match copy(run, lane).await {
-        Ok(receipt) => {
-            report.record(run, lane.surface, "historical copy direction", Ok(()));
-            Some(receipt)
-        }
-        Err(error) => {
-            report.record(run, lane.surface, "historical copy direction", Err(error));
-            None
-        }
-    };
+    check!("historical copy direction", copy);
     check!("rev-0 diff", rdiff);
     check!("pinned source link", link);
     check!("independent branches and conflict", branch);
     check!("aggregate descriptor", aggregate);
     check!("multibuild flavor selection", flavors);
     check!("attribute CRUD and search", attributes);
-    copy
 }
 
 async fn history(run: &Run, lane: &Lane, name: &str) -> Result<(String, String, String)> {
@@ -55,7 +45,7 @@ async fn history(run: &Run, lane: &Lane, name: &str) -> Result<(String, String, 
     Ok((path, old, new))
 }
 
-async fn copy(run: &Run, lane: &Lane) -> Result<String> {
+async fn copy(run: &Run, lane: &Lane) -> Result<()> {
     let (path, old, new) = history(run, lane, "copy-input").await?;
     let target = format!("/source/{}/copied", lane.target);
     let receipt = lane.post(run, &format!("{target}?cmd=copy&oproject={}&opackage=copy-input&orev={old}&comment=Copy%20pinned%20CLI%20fixture", lane.origin)).await?;
@@ -65,7 +55,7 @@ async fn copy(run: &Run, lane: &Lane) -> Result<String> {
         "copy did not create the first target revision"
     );
     ensure!(
-        xml_value(&receipt, "/revision/user")? == lane.surface.user(),
+        xml_value(&receipt, "/revision/user")? == USER,
         "copy revision identifies the wrong actor"
     );
     ensure!(
@@ -89,14 +79,7 @@ async fn copy(run: &Run, lane: &Lane) -> Result<String> {
             && lane.get(run, &format!("{path}/message.txt")).await? == NEW,
         "copy changed the source package"
     );
-    let options = xml::Options {
-        mask: vec![
-            xml::Mask::Required("/revision/time".to_owned()),
-            xml::Mask::Required("/revision/user".to_owned()),
-        ],
-        ..Default::default()
-    };
-    Ok(xml::normalize(&receipt, &options, &Rewrites::default())?.canonical)
+    Ok(())
 }
 
 async fn rdiff(run: &Run, lane: &Lane) -> Result<()> {
@@ -115,27 +98,25 @@ async fn rdiff(run: &Run, lane: &Lane) -> Result<()> {
                 .any(|line| line == "-historical content" || line == "+current content"),
         "diff from revision zero did not report only the pinned source addition"
     );
-    if !matches!(lane.surface, Surface::UpstreamHttp) {
-        let path = format!("{path}?cmd=diff&orev=0&rev={old}&view=xml");
-        let response = response(
-            lane.request(run, Method::POST, &path, false),
-            StatusCode::OK,
-        )
-        .await?;
-        ensure!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .is_some_and(|value| value == "application/xml"),
-            "structured source diff must be application/xml"
-        );
-        ensure!(
-            document(&response.bytes().await?)?
-                .root_element()
-                .has_tag_name("sourcediff"),
-            "structured source diff has the wrong XML root"
-        );
-    }
+    let path = format!("{path}?cmd=diff&orev=0&rev={old}&view=xml");
+    let response = response(
+        lane.request(run, Method::POST, &path, false),
+        StatusCode::OK,
+    )
+    .await?;
+    ensure!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value == "application/xml"),
+        "structured source diff must be application/xml"
+    );
+    ensure!(
+        document(&response.bytes().await?)?
+            .root_element()
+            .has_tag_name("sourcediff"),
+        "structured source diff has the wrong XML root"
+    );
     Ok(())
 }
 
@@ -217,17 +198,11 @@ async fn branch(run: &Run, lane: &Lane) -> Result<()> {
         StatusCode::BAD_REQUEST,
     )
     .await?;
-    let content_type = conflict
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok());
-    let upstream = matches!(lane.surface, Surface::UpstreamHttp);
     ensure!(
-        (if upstream {
-            content_type.and_then(|value| value.split(';').next())
-        } else {
-            content_type
-        }) == Some("application/xml"),
+        conflict
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value == "application/xml"),
         "branch conflict has the wrong response media type"
     );
     ensure!(
@@ -239,15 +214,8 @@ async fn branch(run: &Run, lane: &Lane) -> Result<()> {
     );
     let body = conflict.bytes().await?;
     let status = document(&body)?;
-    let root = status.root_element();
-    let code = if upstream {
-        root.attribute("code")
-            .filter(|_| root.has_tag_name("status"))
-    } else {
-        Some(xml::check_error_status(root)?)
-    };
     ensure!(
-        code == Some("double_branch_package"),
+        xml::check_error_status(status.root_element())? == "double_branch_package",
         "branch conflict has the wrong XML error code"
     );
     ensure!(

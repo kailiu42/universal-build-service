@@ -1,16 +1,22 @@
-//! Non-secret literals that are normalized across compatibility targets.
+//! Non-secret literals for XML normalization.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::HashSet;
+#[cfg(test)]
 use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
 use crate::scenario;
 
-/// Target-specific literals used by the XML normalizer and saved in recordings.
+/// Optional public identifiers used by the XML normalizer.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Rewrites {
@@ -19,6 +25,7 @@ pub(crate) struct Rewrites {
 }
 
 impl Rewrites {
+    #[cfg(test)]
     pub(crate) fn validate(&self) -> Result<()> {
         if let Some(base_url) = &self.base_url {
             ensure!(
@@ -132,6 +139,7 @@ impl Rules<'_> {
     pub(crate) fn apply(&self, value: &mut String) -> Option<Box<Origin>> {
         let mut cursor = 0;
         let mut output = String::new();
+        #[cfg(test)]
         let mut spans = Vec::new();
         while let Some((start, rule)) = self
             .0
@@ -142,22 +150,30 @@ impl Rules<'_> {
             output.push_str(&value[cursor..start]);
             rule.push_placeholder(&mut output);
             cursor = start + rule.literal.len();
+            #[cfg(test)]
             spans.push(Span {
                 raw: start..cursor,
                 key: rule.kind.clone(),
             });
         }
-        if spans.is_empty() {
+        if cursor == 0 {
             return None;
         }
         output.push_str(&value[cursor..]);
-        Some(Box::new(Origin {
+        #[cfg(test)]
+        return Some(Box::new(Origin {
             raw: std::mem::replace(value, output),
             spans,
-        }))
+        }));
+        #[cfg(not(test))]
+        {
+            *value = output;
+            None
+        }
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct Span {
     raw: Range<usize>,
@@ -167,10 +183,13 @@ struct Span {
 /// Decoded XML value before substitution, retained only for paired comparison.
 #[derive(Debug)]
 pub(crate) struct Origin {
+    #[cfg(test)]
     raw: String,
+    #[cfg(test)]
     spans: Vec<Span>,
 }
 
+#[cfg(test)]
 impl Origin {
     fn at(&self, pos: usize) -> Option<&Span> {
         let index = self
@@ -181,6 +200,7 @@ impl Origin {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn equivalent(left: (&str, Option<&Origin>), right: (&str, Option<&Origin>)) -> bool {
     let (a, l) = left;
     let (b, r) = right;
@@ -197,6 +217,7 @@ pub(crate) fn equivalent(left: (&str, Option<&Origin>), right: (&str, Option<&Or
 
 // A match can be ordinary prose even when both sides recognize a login.
 // Try paired substitutions first, retaining the literal path for backtracking.
+#[cfg(test)]
 fn paired(left: &Origin, right: &Origin, mut budget: usize) -> bool {
     let mut pending = vec![(0, 0)];
     let mut visited = HashSet::new();

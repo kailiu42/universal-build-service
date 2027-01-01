@@ -1524,7 +1524,6 @@ async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_
             .assert_error(StatusCode::NOT_FOUND, code);
     }
     for (path, summary) in [
-        // recordings/upstream/p1/errors-backend/007-build-binary-missing.body.xml
         (RPM, "app-1-1.x86_64.rpm: No such file or directory"),
         (FULL, "no such binary 'app.deb'"),
         (

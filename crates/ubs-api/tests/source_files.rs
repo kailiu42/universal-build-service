@@ -540,7 +540,6 @@ async fn file_writes_validate_permissions_options_and_xml_without_creating_revis
     api.call(Method::GET, FILE, Some(ALICE), "")
         .await
         .assert_error_summary(StatusCode::NOT_FOUND, "unknown_file", "foo: no such file");
-    // recordings/upstream/p1/errors-backend/001-delete-missing-file.body.xml
     api.call(Method::DELETE, FILE, Some(ALICE), "")
         .await
         .assert_error_summary(
@@ -733,9 +732,8 @@ async fn constraints_are_committed_and_read_as_ordinary_source_bytes() {
 }
 
 #[tokio::test]
-async fn missing_source_and_metadata_revisions_use_backend_errors() {
+async fn missing_source_and_metadata_revisions_report_unknown_revision() {
     let api = fixture().await;
-    // recordings/upstream/p1/errors-backend/002-filelist-unknown-revision.body.xml
     api.call(Method::GET, &format!("{PACKAGE}?rev=999"), Some(ALICE), "")
         .await
         .assert_error_summary(
@@ -743,7 +741,6 @@ async fn missing_source_and_metadata_revisions_use_backend_errors() {
             "unknown_revision",
             "no such revision",
         );
-    // recordings/upstream/p1/errors-backend/003-meta-unknown-revision.body.xml
     api.call(Method::GET, &format!("{METADATA}?rev=999"), Some(ALICE), "")
         .await
         .assert_error_summary(
@@ -837,7 +834,6 @@ async fn expanded_link_can_be_downloaded_by_digest_but_not_through_source_protec
     let before = api.call(Method::GET, METADATA, Some(ALICE), "").await;
     before.assert_api_xml(StatusCode::OK, "package.rng");
     let protect = "<package><sourceaccess><disable/></sourceaccess></package>";
-    // recordings/upstream/p1/errors-protection/001-raise-source-protection.body.xml
     api.call(Method::PUT, METADATA, Some(ALICE), protect)
         .await
         .assert_error_summary(
@@ -845,7 +841,6 @@ async fn expanded_link_can_be_downloaded_by_digest_but_not_through_source_protec
             "change_package_protection_level",
             "admin rights are required to raise the protection level of a package",
         );
-    // recordings/upstream/p1/errors-protection/002-meta-unchanged.body.xml
     let after = api.call(Method::GET, METADATA, Some(ALICE), "").await;
     after.assert_status(StatusCode::OK);
     assert_eq!(

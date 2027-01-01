@@ -1,5 +1,5 @@
 id = "p1/errors"
-description = "Compare source API authentication, lookup, validation, dispatch and permission errors"
+description = "Check source API authentication, lookup, validation, dispatch and permission errors"
 tags = ["p1", "source"]
 
 [[setup]]
@@ -39,7 +39,7 @@ kind = "http"
 name = "unknown-project"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors:missing", headers = { Accept = "application/xml" } }
-expect = { status = 404, schema = "status.rng" }
+expect = { status = 404, schema = "status.rng", error_code = "unknown_project" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -47,7 +47,7 @@ kind = "http"
 name = "unknown-package"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors/missing", headers = { Accept = "application/xml" } }
-expect = { status = 404, schema = "status.rng" }
+expect = { status = 404, schema = "status.rng", error_code = "unknown_package" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -127,5 +127,5 @@ kind = "http"
 name = "delete-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-errors?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

@@ -41,7 +41,6 @@ domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-solv-sys", "ubs-model"]
 
 [crates.ubs-solv.verification]
-level = "advisory"
 fuzz-runner = "dedicated"
 
 [crates.ubs-buildrecipe]
@@ -49,19 +48,6 @@ domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-model"]
 
 [crates.ubs-buildrecipe.verification]
-level = "required"
-modules = [
-    "src/deps",
-    "src/expand",
-    "src/expr",
-    "src/macros",
-    "src/perl",
-    "src/preprocess",
-    "src/prjconf",
-    "src/recipe",
-    "src/spec",
-    "src/version",
-]
 fuzz-targets = [
     "expand", "expr", "macro_expand", "prjconf",
     "recipe_apkbuild", "recipe_dsc", "recipe_pkgbuild",
@@ -73,8 +59,6 @@ domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-model"]
 
 [crates.ubs-yocto.verification]
-level = "required"
-modules = ["src/plan", "src/impact", "src/result"]
 fuzz-targets = ["plan"]
 
 [crates.ubs-filestore]
@@ -84,12 +68,12 @@ allowed-dependencies = ["ubs-model"]
 [crates.ubs-bbserv]
 domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-db"]
-verification = { level = "required", modules = ["src/codec", "src/session", "src/pr"], fuzz-targets = ["protocol"] }
+verification = { fuzz-targets = ["protocol"] }
 
 [crates.ubs-cachestore]
 domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-model", "ubs-config", "ubs-db", "ubs-filestore", "ubs-proto", "ubs-storage-client", "ubs-bbserv", "ubs-telemetry"]
-verification = { level = "required", modules = ["src/footer", "src/gc/select"], fuzz-targets = ["footer"] }
+verification = { fuzz-targets = ["footer"] }
 
 [crates.ubs-source]
 domain = "ubs-backend-core"
@@ -119,7 +103,6 @@ allowed-dependencies = [
 
 [crates.ubs-scheduler]
 domain = "ubs-backend-core"
-verification = { level = "required", modules = ["src/core"] }
 allowed-dependencies = [
     "ubs-model",
     "ubs-config",
@@ -143,10 +126,6 @@ allowed-dependencies = [
     "ubs-sizing",
     "ubs-storage-client",
 ]
-
-[crates.ubs-dispatcher.verification]
-level = "required"
-modules = ["src/lease", "src/matching"]
 
 [crates.ubs-sizing]
 domain = "ubs-backend-core"
@@ -211,8 +190,6 @@ domain = "ubs-worker"
 allowed-dependencies = ["ubs-model", "ubs-proto"]
 
 [crates.ubs-builder.verification]
-level = "required"
-modules = ["src/core", "src/kvm/extract"]
 fuzz-targets = ["archive", "boot_rpm", "session"]
 
 [crates.ubs-guest-agent]

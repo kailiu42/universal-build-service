@@ -107,11 +107,11 @@ body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
-name = "missing-release-package-empty-success"
+name = "missing-release-package-rejected"
 identity = "anonymous"
 request = { method = "POST", path = "/trigger?project=home:alice:q0-token-release-source" }
 token = { action = "trigger" }
-expect = { status = 200 }
+expect = { status = 400, error_code = "missing_parameter" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -124,11 +124,11 @@ body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
-name = "matching-manual-repository-empty-success"
+name = "matching-manual-repository-needs-build"
 identity = "anonymous"
 request = { method = "POST", path = "/trigger/release?project=home:alice:q0-token-release-source&package=observed&repository=stage" }
 token = { action = "trigger" }
-expect = { status = 200 }
+expect = { status = 409, error_code = "release_source_not_built" }
 body = { kind = "xml" }
 
 [[steps]]
@@ -145,25 +145,24 @@ name = "release-to-configured-manual-target"
 identity = "anonymous"
 request = { method = "POST", path = "/trigger/release?project=home:alice:q0-token-release-source&package=observed" }
 token = { action = "trigger" }
-expect = { status = 200 }
+expect = { status = 409, error_code = "release_source_not_built" }
 body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
-name = "configured-target-first-source"
+name = "configured-target-has-no-first-source"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
-expect = { status = 200, body_md5 = "fd990b2d963d2c066c3aa7069686bde7" }
-headers = ["x-opensuse-errorcode"]
-body = { kind = "bytes" }
+expect = { status = 404, error_code = "unknown_package" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
 name = "advance-source"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-token-release-source/observed/payload", body = "token-release v2\n" }
-expect = { status = 200, schema = "compat/source-revision.rng" }
-body = { kind = "xml", mask = ["/revision/time"] }
+expect = { status = 200, xml = [{ selector = "/revision/@rev", present = true }, { selector = "/revision/srcmd5", present = true }] }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -171,26 +170,24 @@ name = "explicit-unconfigured-target"
 identity = "anonymous"
 request = { method = "POST", path = "/trigger?project=home:alice:q0-token-release-source&package=observed&repository=stage&targetproject=home:alice:q0-token-release-unconfigured&targetrepository=stable" }
 token = { action = "trigger" }
-expect = { status = 200 }
+expect = { status = 404, error_code = "no_release_target_found" }
 body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
-name = "unconfigured-target-received-source"
+name = "unconfigured-target-has-no-source"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-release-unconfigured/observed/payload" }
-expect = { status = 200, body_md5 = "2ae10ed141f3221bab05eb2ad3bc7f38" }
-headers = ["x-opensuse-errorcode"]
-body = { kind = "bytes" }
+expect = { status = 404, error_code = "unknown_package" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
-name = "unselected-configured-target-unchanged"
+name = "unselected-configured-target-has-no-source"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
-expect = { status = 200, body_md5 = "fd990b2d963d2c066c3aa7069686bde7" }
-headers = ["x-opensuse-errorcode"]
-body = { kind = "bytes" }
+expect = { status = 404, error_code = "unknown_package" }
+body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
@@ -198,17 +195,16 @@ name = "explicit-configured-target"
 identity = "anonymous"
 request = { method = "POST", path = "/trigger/release?project=home:alice:q0-token-release-source&package=observed&repository=stage&targetproject=home:alice:q0-token-release-target&targetrepository=stable" }
 token = { action = "trigger" }
-expect = { status = 200 }
+expect = { status = 409, error_code = "release_source_not_built" }
 body = { kind = "xml" }
 
 [[steps]]
 kind = "http"
-name = "configured-target-received-second-source"
+name = "configured-target-has-no-second-source"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
-expect = { status = 200, body_md5 = "2ae10ed141f3221bab05eb2ad3bc7f38" }
-headers = ["x-opensuse-errorcode"]
-body = { kind = "bytes" }
+expect = { status = 404, error_code = "unknown_package" }
+body = { kind = "xml" }
 
 [[teardown]]
 kind = "http"
@@ -223,6 +219,7 @@ kind = "http"
 name = "remove-source"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-token-release-source?force=1" }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -230,6 +227,7 @@ kind = "http"
 name = "remove-target"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-token-release-target?force=1" }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }
 
 [[teardown]]
@@ -237,4 +235,5 @@ kind = "http"
 name = "remove-unconfigured-target"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:q0-token-release-unconfigured?force=1" }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

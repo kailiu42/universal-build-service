@@ -24,7 +24,6 @@ const SURFACES: [&str; 6] = [
     "jobs",
     "rebuild",
 ];
-const OSC_REVISION: &str = "5471c710af05139f9e39b2fad3b43e425629e69f";
 const DEBIAN_PACKAGES: [&str; 3] = ["ubs-app", "ubs-lib", "ubs-support"];
 const INSTALL_COMMAND: &str = concat!(
     "grep -qx ID=debian /etc/os-release;",
@@ -370,7 +369,7 @@ fn stable<'a>(node: Node<'a, '_>, surface: &str) -> Result<Xml<'a>> {
     let mut value = xml(node)?;
     match surface {
         // Opaque polling cursor, wall clocks and lab worker endpoints can
-        // differ between independent deployments. Row order and everything
+        // differ between runs in different modes. Row order and everything
         // else, including build reasons, are part of the comparison.
         "result" => {
             value.attrs.remove("state");
@@ -424,12 +423,12 @@ fn surfaces(capture: &Capture, target: &Target, expected: &[&str]) -> Result<()>
     Ok(())
 }
 
-fn compare(obs: &Capture, ubs: &Capture) -> Result<()> {
+fn compare(previous: &Capture, current: &Capture) -> Result<()> {
     for surface in SURFACES {
-        let (obs, ubs) = (body(obs, surface)?, body(ubs, surface)?);
+        let (before, after) = (body(previous, surface)?, body(current, surface)?);
         ensure!(
-            stable(obs.root_element(), surface)? == stable(ubs.root_element(), surface)?,
-            "OBS and UBS {surface} differ"
+            stable(before.root_element(), surface)? == stable(after.root_element(), surface)?,
+            "{surface} changed between scheduler modes"
         );
     }
     Ok(())
@@ -521,16 +520,8 @@ struct Client {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Frozen {
-    osc: Client,
     ubsc: Client,
-    commands: BTreeMap<String, CliPair>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CliPair {
-    osc: Invocation,
-    ubsc: Invocation,
+    commands: BTreeMap<String, Invocation>,
 }
 
 #[derive(Deserialize)]
@@ -543,50 +534,40 @@ struct Invocation {
     requests: Vec<Request>,
 }
 
-fn frozen(data: &Frozen, obs: &Capture, target: &Target, revision: &str) -> Result<()> {
+fn frozen(data: &Frozen, ubs: &Capture, target: &Target, revision: &str) -> Result<()> {
     ensure!(
-        data.osc.revision == OSC_REVISION
-            && data.osc.version.trim() == "1.28.0"
-            && data.ubsc.revision == revision
+        data.ubsc.revision == revision
             && !data.ubsc.version.trim().is_empty()
-            && hex(&data.osc.executable_sha256, 64)
             && hex(&data.ubsc.executable_sha256, 64)
-            && data.osc.executable_sha256 != data.ubsc.executable_sha256
             && data.commands.len() == SURFACES.len(),
-        "missing pinned client executable observations"
+        "missing UBS client executable observations"
     );
     for surface in SURFACES {
-        let CliPair { osc, ubsc } = data
+        let command = data
             .commands
             .get(surface)
             .context("missing frozen command")?;
         let argv = target.argv(surface);
-        let server = reply(obs, surface)?;
-        for (command, python) in [(osc, true), (ubsc, false)] {
-            let [request] = command.requests.as_slice() else {
-                anyhow::bail!("{surface}: expected exactly one HTTP request from each client");
-            };
-            ensure!(
-                command.argv == argv && command.exit == 0 && command.stderr.is_empty(),
-                "{surface}: wrong argv, execution failed, or unexpected stderr"
-            );
-            verify_request(
-                request,
-                &server.request.method,
-                &target.path(surface),
-                surface == "buildinfo" && python,
-            )?;
-            // Both prjresults implementations print a trailing LF. Only
-            // Python does so for buildinfo (see ubs-cli golden PROVENANCE).
-            let output = match surface {
-                "rebuild" => command.stdout == "ok\n",
-                "result" | "buildinfo" if surface == "result" || python => {
-                    command.stdout.strip_suffix('\n') == Some(server.body.as_str())
-                }
-                _ => command.stdout == server.body,
-            };
-            ensure!(output, "{surface}: changed frozen CLI output");
-        }
+        let server = reply(ubs, surface)?;
+        let [request] = command.requests.as_slice() else {
+            anyhow::bail!("{surface}: expected exactly one HTTP request from ubsc");
+        };
+        ensure!(
+            command.argv == argv && command.exit == 0 && command.stderr.is_empty(),
+            "{surface}: wrong argv, execution failed, or unexpected stderr"
+        );
+        verify_request(
+            request,
+            &server.request.method,
+            &target.path(surface),
+            false,
+        )?;
+        let output = match surface {
+            "rebuild" => command.stdout == "ok\n",
+            "result" => command.stdout.strip_suffix('\n') == Some(server.body.as_str()),
+            _ => command.stdout == server.body,
+        };
+        ensure!(output, "{surface}: changed frozen CLI output");
     }
     Ok(())
 }
@@ -1030,29 +1011,21 @@ fn ordinary(path: &Path, target: &Target, revision: &str) -> Result<()> {
             let dir = path.join(mode);
             let policy = read_json(&dir.join("policy.json"))?;
             verify_policy(&policy, target, mode)?;
-            let obs: Capture = read_json(&dir.join("obs.json"))?;
-            surfaces(&obs, target, &SURFACES).context("OBS live XML")?;
-            rebuilt(&obs, &read_json(&dir.join("obs-before.json"))?, target)?;
-            let live = (|| {
-                let ubs: Capture = read_json(&dir.join("ubs.json"))?;
-                surfaces(&ubs, target, &SURFACES).context("UBS live XML")?;
-                rebuilt(&ubs, &read_json(&dir.join("ubs-before.json"))?, target)?;
-                compare(&obs, &ubs)?;
-                if let Some(previous) = &previous {
-                    compare(previous, &ubs)?;
-                }
-                previous = Some(ubs);
-                Ok(())
-            })();
-            let cli = (|| {
-                frozen(
-                    &read_json(&dir.join("frozen.json"))?,
-                    &obs,
-                    target,
-                    revision,
-                )
-            })();
-            collected([("live", live), ("frozen CLI", cli)])
+            let ubs: Capture = read_json(&dir.join("ubs.json"))?;
+            surfaces(&ubs, target, &SURFACES).context("UBS live XML")?;
+            rebuilt(&ubs, &read_json(&dir.join("ubs-before.json"))?, target)?;
+            if let Some(previous) = &previous {
+                compare(previous, &ubs)?;
+            }
+            let cli = frozen(
+                &read_json(&dir.join("frozen.json"))?,
+                &ubs,
+                target,
+                revision,
+            )
+            .context("frozen CLI");
+            previous = Some(ubs);
+            cli
         })();
         if let Err(failure) = verified {
             failures.push(format!("{mode}: {failure:#}"));
@@ -1083,7 +1056,7 @@ pub(super) fn verify(path: &Path) -> Result<()> {
     target.validate()?;
     collected([
         (
-            "OBS and CLI compatibility",
+            "UBS public HTTP and CLI",
             ordinary(&path, &target, revision),
         ),
         (
@@ -1102,7 +1075,7 @@ pub(super) fn verify(path: &Path) -> Result<()> {
 }
 
 #[test]
-fn obs_reason_xml_with_a_ubs_not_found_status_is_not_compatible() -> Result<()> {
+fn valid_reason_xml_with_a_not_found_status_is_rejected() -> Result<()> {
     let target = Target {
         project: "QA:Cycle".into(),
         repository: "standard".into(),
@@ -1150,7 +1123,7 @@ fn absent_live_capture_cannot_be_replaced_by_client_or_artifact_notes() -> Resul
         r#"{"request":{"method":"GET","path":"/ubs/v1/projects/QA:Cycle/scc-policy","body":""},"status":200,"body":"{\"revision\":0,\"effective_revision\":0,\"explicit\":{},\"effective\":{\"mode\":\"legacy\"}}"}"#,
     )?;
     fs::write(mode.join("frozen.json"), r#"{"success":true}"#)?;
-    let failure = verify(root).expect_err("missing live OBS evidence must fail");
-    assert!(format!("{failure:#}").contains("compat/unconfigured/obs.json"));
+    let failure = verify(root).expect_err("missing live UBS evidence must fail");
+    assert!(format!("{failure:#}").contains("compat/unconfigured/ubs.json"));
     Ok(())
 }

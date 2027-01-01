@@ -2,8 +2,8 @@
 
 Use a disposable Linux x86_64 runner. **The default RPM run deletes `ubs-e2e:hello` and
 `ubs-e2e:base` before recreating them. Arch resets `ubs-e2e:arch` and
-`ubs-e2e:archbase`; Debian resets `ubs-e2e:debian` and `ubs-e2e:debianbase`
-on both test instances.** The test-only Helm overlay maps the
+`ubs-e2e:archbase`; Debian resets `ubs-e2e:debian` and `ubs-e2e:debianbase`.**
+The test-only Helm overlay maps the
 `ubs-ci` client to `ubs-e2e`. The runner signs in as the kind test user
 `admin` with Authorization Code + PKCE only for instance setup, project
 creation with `ubs-e2e` as maintainer, build-root import and tightening
@@ -24,8 +24,7 @@ they use the same `ubs-dev` cluster name and `deploy/kind/.state` directory.
 ### RFC-0008 SCC convergence and compatibility
 
 Use a disposable deployment with the API, UI, `ubsc`, schedulers, publisher,
-and real RPM/deb workers from the same recorded revision. Use a separate
-OBS oracle and a pinned `osc` reference. Do not use shared instances:
+and real RPM/deb workers from the same recorded revision. Do not use shared instances:
 capture changes policy, kills **test** schedulers, and destroys test
 projects during cleanup.
 
@@ -36,7 +35,7 @@ bash crates/ubs-qa/e2e/scc.sh replay "$ARCHIVE/manifest.json" "$NEW_REPORT"
 
 `LAB` is private. It contains `disposable-scc-lab`, a reviewed executable
 `scc-lab`, `policy.json`, and `manifest.json`. Use
-`{"schema_version":1,"revision":"<full Git commit>","distributions":[]}` if
+`{"schema_version":2,"revision":"<full Git commit>","distributions":[]}` if
 no authorized Leap 16.0 / SLFO captures are available. Never substitute
 a fixture for an authorized distribution. `UBS_QA_SCC_TIMEOUT` (default
 3600 seconds) bounds each collection operation. Keep the adapter's stdout,
@@ -62,28 +61,27 @@ evidence with matching API, UI, and CLI builds.
 | Invocation | What to collect |
 | --- | --- |
 | `setup ARCHIVE` | Start the pinned services, prepare projects and roles, seed immutable base repos and wait for readiness. |
-| `compatibility ARCHIVE` | Capture the OBS/UBS HTTP comparison, frozen and native CLI observations, and real Debian build/download/install. |
+| `compatibility ARCHIVE` | Capture UBS HTTP and CLI observations and real Debian build/download/install. |
 | `build CASE FILE` | Run the named RPM scenario in an isolated project and write one chronological JSON trial. |
 | `distributions ARCHIVE` | For each named authorized dataset, capture the comparative metrics and bounded trials under its own directory. Do not write entries for absent datasets. |
 | `cleanup ARCHIVE` | Stop lab-owned processes and restore or remove disposable resources, including on partial setup or failure. |
 
-For compatibility, write `compat/target.json` with the shared OBS/UBS
+For compatibility, write `compat/target.json` with the UBS
 `project`, `repository`, `arch`, and `package`. Under each of
-`compat/{unconfigured,legacy,observe}/`, archive `obs.json` and `ubs.json`
+`compat/{unconfigured,legacy,observe}/`, archive `ubs.json`
 with the raw `reason`, `result`, `buildinfo`, `history`, `jobs`, and `rebuild`
-HTTP observations; add `obs-before.json` and `ubs-before.json` job history
+HTTP observations; add `ubs-before.json` job history
 from before the actual rebuild, and the UBS policy GET in `policy.json`.
 Archive each HTTP observation as `{request:{method,path,body},status,body}`
 with UTF-8 bodies and no credential headers. A missing or non-successful
 `_reason` is a compatibility failure, not a substitute for `_jobhistory`.
 Capture bounded transitions in `compat/bounded/` as `policy.json` and
 `{before,waiting,frozen,promoted}.json`; include `rebuild` only in the last
-snapshot. Freeze the CLI reference against the archived real HTTP results,
-not a live upstream CLI session:
+snapshot. Collect the `ubsc` projection against the archived UBS HTTP results:
 
 ```sh
 python3 crates/ubs-qa/e2e/scc/compat-freeze.py \
-  "$ARCHIVE" "$PINNED_OSC_CHECKOUT" "$UBSC"
+  "$ARCHIVE" "$UBSC"
 ```
 
 For Debian, use the existing `ubs-e2e:debian/standard/x86_64` fixture, with
@@ -582,9 +580,8 @@ available in each selected Kind node. Use the prerequisites from
 [kind](../../../deploy/kind/README.md), Docker,
 Rust, `xmllint`, `cpio`, `rpmkeys`, GNU coreutils, Python 3.12 and Ubuntu's
 `python3-rpm` for the independent verifiers. `env.sh tools` installs only
-the pinned amd64 `kind`, `kubectl`, and `helm` binaries. No Python `osc`
-installation is needed: live OBS/UBS comparisons use direct HTTP, and
-client runs use `ubsc`. Ensure
+the pinned amd64 `kind`, `kubectl`, and `helm` binaries. Client runs use
+`ubsc`; Python `osc` is not required. Ensure
 `api.ubs.localhost`, `id.ubs.localhost`, `storage.ubs.localhost`
 and `download.ubs.localhost` resolve to `127.0.0.1`. Use a clean checkout with
 no existing `ubs-dev` cluster or `deploy/kind/.state` directory.
@@ -621,9 +618,8 @@ target/debug/ubs-qa --report-dir "$work/report" e2e run \
   --cache "$work/cache" --osc "$PWD/target/debug/ubsc"
 ```
 
-Trust `deploy/kind/.state/ca.crt` in the disposable runner's system trust
-store after `up` if needed for smoke replay. `down` purges the managed kind
-state. Keep `private/` out of artifacts; delete it after use. Only `report/`
+`down` purges the managed kind state. Keep `private/` out of artifacts;
+delete it after use. Only `report/`
 contains the JSON and Markdown summary, per-step logs and cluster diagnostics.
 The scheduled **Kind MCP routes** workflow runs the workerless MCP route and
 Keycloak checks daily at 04:41 UTC. It is not native-build evidence.
@@ -658,8 +654,8 @@ result. Reports omit credentials
 and are written to `target/compat/e2e-sizing/report/` by default, or a fresh
 directory named by `UBS_QA_POD_REPORT`. This is not an isolation signoff.
 
-The retired B12 `checkconstraints` request remains covered separately by
-the upstream compatibility recording in `sizing/checkconstraints`.
+The retired B12 `checkconstraints` request is covered separately by the
+[direct UBS HTTP contract](../scenarios/sizing/checkconstraints.toml).
 
 ## P2 XML/Web search contract
 
@@ -688,7 +684,7 @@ other endpoint; anonymous XML must return 401 while anonymous Web search
 must return only public results. A skipped step or offline parser test is
 not live acceptance. Run `env.sh down` when finished.
 
-## P2 source differential and RPM acceptance
+## P2 source and RPM acceptance
 
 Run after merge on a dedicated Linux runner with a **verified source-service
 sandbox**. Stock kind is not sufficient. Follow the chart's
@@ -699,13 +695,8 @@ Supply a prepared kind configuration in `UBS_E2E_P2_KIND_CONFIG` and its
 verified `serviceRunner` Helm values in `UBS_E2E_P2_RUNNER_VALUES`; the values
 file is not an isolation attestation. For `ubsc`, install rootless Podman
 and preload the digest-pinned local service image named
-by `UBS_OSC_SOURCE_SERVICES_IMAGE`. Reserve loopback port 3000 for the OBS
-oracle and resolve `build.ubs.localhost` to loopback for the BFF.
-
-The scheduled Compatibility job's stock kind replay accepts missing
-`service` and `servicedispatch` heartbeats. The Runner-enabled replay and
-differential below still require both to be running. Stock kind is not
-evidence of source-service sandbox behavior.
+by `UBS_OSC_SOURCE_SERVICES_IMAGE`. Resolve `build.ubs.localhost` to loopback
+for the BFF. Stock kind is not evidence of source-service sandbox behavior.
 
 ### Prepare the Leap build inputs
 
@@ -730,32 +721,17 @@ On that disposable instance only, upload each resulting
 `PUT /build/<project>/standard/x86_64/_repository/base.cpio` as an authenticated
 administrator. Wait for the repositories to settle before starting P2.
 
-Prepare the upstream reference on the same runner. Preload both pinned images
-and cache the signature-checked Leap service RPMs. No image pulls or network
-access are allowed in the reference build itself.
-
-```bash
-docker pull registry.opensuse.org/opensuse/leap@sha256:613e8f412410c9e4ea2b11da08ecb27d8e87a05d7fb5d3805ba1366a469075f3
-docker pull registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/backend@sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7
-export UBS_P2_LEAP_RPM_CACHE="$work/leap-reference"
-bash crates/ubs-builder/tests/fixtures/buildtime/prepare.sh "$UBS_P2_LEAP_RPM_CACHE"
-```
-
 Install `rpm`, `rpm2cpio`, GNU `cpio` and `tar`, `gzip`, `xz`, and `zstd`
-to inspect artifacts. The reference runs the services in the pinned
-container and `rpmbuild` inside bubblewrap; the runner needs `rpmbuild` and
-unprivileged user namespaces. The reference and UBS use the same reduced
-source fixture, with no pre-generated tar archive.
+to inspect artifacts. The build exercises the reduced source fixture with no
+pre-generated tar archive.
 
-### Run the differential and RPM acceptance
+### Run the source and RPM acceptance
 
 Set `UBS_E2E_P2_KIND_CONFIG` and `UBS_E2E_P2_RUNNER_VALUES` before the
 default preparation above (`tools`, `images`, `up`, `deploy`). The P2 overlay
 also enables the Web UI and projects a separate throwaway Token key into
 the API. The proxy permits the commit-pinned
-`service-input.tar` printed by `env.sh p2-source-url`. Both servers download the
-same bytes. Do not edit the fixture URL independently for either side of the
-differential.
+`service-input.tar` printed by `env.sh p2-source-url`.
 
 Keep xtrace, HTTP tracing, and access logs containing credentials disabled. From
 the repository root, after preparing the cluster:
@@ -767,54 +743,31 @@ the repository root, after preparing the cluster:
   qa=crates/ubs-qa/e2e
   work=$PWD/target/compat/e2e
   export PATH="$work/bin:$PATH"
-  export SSL_CERT_FILE="$PWD/deploy/kind/.state/ca.crt"
-  export UBS_COMPAT_P2_SOURCE=1 UBS_COMPAT_TOKEN_ORACLE=1
-  export UBS_COMPAT_UBS_URL=https://api.ubs.localhost:8443
-  trap 'bash "$qa/../oracle/down.sh"; bash "$qa/env.sh" down' EXIT
-  bash "$qa/../oracle/up.sh"
-  UBS_COMPAT_UBS_TOKEN=$(bash "$qa/env.sh" admin-login "$UBS_COMPAT_UBS_URL")
-  UBS_COMPAT_UBS_ALICE_TOKEN=$(bash "$qa/env.sh" writer-login "$UBS_COMPAT_UBS_URL")
-  UBS_COMPAT_UBS_BOB_TOKEN=$(bash "$qa/env.sh" reader-login "$UBS_COMPAT_UBS_URL")
-  export UBS_COMPAT_UBS_TOKEN UBS_COMPAT_UBS_ALICE_TOKEN UBS_COMPAT_UBS_BOB_TOKEN
-  for token in "$UBS_COMPAT_UBS_TOKEN" "$UBS_COMPAT_UBS_ALICE_TOKEN" "$UBS_COMPAT_UBS_BOB_TOKEN"; do
-    printf 'Authorization: Bearer %s\n' "$token" |
-      curl --disable --fail --silent --show-error --noproxy '*' --max-time 20 \
-        --cacert "$SSL_CERT_FILE" --header @- "$UBS_COMPAT_UBS_URL/source" -o /dev/null
-  done
-  unset token
-  outcome=0
-  cargo run -p ubs-qa --locked -- --report-dir "$work/p2-source-diff" \
-    diff --left upstream --right ubs-kind --suite p2-source || outcome=1
-  cargo run -p ubs-qa --locked -- --report-dir "$work/p1-breaking-diff" \
-    diff --left upstream --right ubs-kind --suite p1/breaking || outcome=1
-  unset UBS_COMPAT_UBS_TOKEN UBS_COMPAT_UBS_ALICE_TOKEN UBS_COMPAT_UBS_BOB_TOKEN
+  trap 'bash "$qa/env.sh" down' EXIT
   target/debug/ubs-qa --report-dir "$work/p2-source-rpm" e2e run --p2-source \
-    --api "$UBS_COMPAT_UBS_URL" \
+    --api https://api.ubs.localhost:8443 \
     --download-url https://download.ubs.localhost:8443/repositories \
     --token-url https://id.ubs.localhost:8443/realms/ubs/protocol/openid-connect/token \
-    --secret-file "$work/private/client-secret" --ca "$SSL_CERT_FILE" \
-    --cache "$work/cache" --osc target/debug/ubsc || outcome=1
-  exit "$outcome"
+    --secret-file "$work/private/client-secret" --ca deploy/kind/.state/ca.crt \
+    --cache "$work/cache" --osc target/debug/ubsc
 )
 ```
 
 The full P2 run also executes `p2.search`; retain its TSV separately from
 build evidence. Export the checked image digests and service versions along
-with the three reports, client comparisons, target snapshot digests, and
+with the report, client results, input digests, and
 native installation evidence. Do not export `private/`, session cookies, or
 raw token responses.
 Keep `p2-leap-evidence.tsv` and the `p2.leap` step log. For each of `zst`, `xz`,
 and `gz`, check the separate records for source submission, service/build
 completion, SRPM archive inspection and binary RPM payload inspection. A
-successful commit is not a successful build. The two builds must agree on the
-archive format, root and member bytes and the installed payload; the RPM files
-themselves need not have identical digests.
-The P2 command has no `--pending` mode. Passing `check-recordings` is not live
-acceptance: a missing sandbox, incomplete upstream/UBS comparison, or missing
-verified RPM in the destination is a failure to verify. Debian and Arch
-coverage does not replace the RPM acceptance.
+successful commit is not a successful build. The generated archive and the
+binary RPM must contain the expected payloads. An offline contract check, a
+missing sandbox, or a missing verified RPM
+in the destination is not live acceptance. Debian and Arch coverage does not
+replace RPM acceptance.
 
-The client report distinguishes direct OBS/UBS HTTP observations from Rust CLI
+The client report distinguishes direct UBS HTTP observations from Rust CLI
 observations on UBS and from the [frozen CLI baseline](../tests/fixtures/p2-source/PROVENANCE).
 The baseline covers local service modes, checkout and update with `-s` and
 `-S`, and four independent commit variants. Compare default commit
@@ -827,9 +780,7 @@ The HTTP checks cover direct PUT, `commitfilelist` missing-file negotiation,
 staging without a revision, and reading back the committed inputs at that
 revision. The no-op and mixed `runservice` cases distinguish the response
 from what was actually generated. UBS's `400 unsupported` and execution
-step limit must leave committed source unchanged. The report separately
-checks whether upstream OBS commits the source before reporting a service
-execution failure; it does not apply the UBS allowlist to upstream.
+step limit must leave committed source unchanged.
 
 The API checks do not attest to job-level isolation. Collect separate
 evidence for denied egress, redirect policy, rejected output, runtime quotas,
@@ -840,23 +791,15 @@ client-side timeout is not sufficient evidence.
 
 Use a disposable native userns Pod deployment, not the ordinary KVM
 Kind worker. Prepare it as in [Per-build Pod acceptance](#per-build-pod-acceptance-k3s).
-Also install GnuPG, `libarchive-tools`, `jq` and Docker Compose with
-`!override` and `!reset` support. Building UBS's standalone snapshot decoder
-needs CMake, libclang, and development headers for zlib, liblzma, and zstd.
-Build it in the same target directory and profile as the harness; the harness
-calls `examples/arch-solv` next to its executable. Reserve loopback port 3000
-for the [upstream oracle](../oracle/up.sh). On the post-merge disposable
-userns runner:
+Install GnuPG, `libarchive-tools`, and `jq`. With the certified userns
+artifacts configured:
 
 ```bash
 qa=crates/ubs-qa/e2e
-trap 'bash "$qa/../oracle/down.sh"' EXIT
-bash "$qa/../oracle/up.sh"
 bash "$qa/pod-worker.sh" userns --scenario arch
 ```
 
-Arch requires HTTPS and the fixture CA. It neither accepts `--pending` nor
-loads RPM waivers. `fixtures/arch/lock.tsv` pins the 2026-12-01 Arch Archive
+Arch requires HTTPS and the fixture CA. `fixtures/arch/lock.tsv` pins the 2026-12-01 Arch Archive
 packages and signatures. The seed verifier uses the separately reviewed
 distribution keys even on cache hits. Only packages enter the disabled
 base repository. The maintainer creates a project key and commits the split
@@ -864,50 +807,13 @@ base repository. The maintainer creates a project key and commits the split
 authenticated `_keyinfo` fingerprint must match `_pubkey` before any build.
 The download server's `.key` is never a trust root.
 
-The v1 run compares the same inputs over HTTP on the pinned upstream OBS
-stack and UBS. The upstream oracle uses Basic auth; UBS uses Bearer auth.
-Arch requires a disposable Linux
-Docker host with a local Docker daemon and access to the QA-owned native Pod
-cluster, its local-path volume, and the independently started Compose
-oracle. Do not use a shared cluster or allow concurrent writers to the
-base repository. The observation containers use the oracle backend image
-and have no network access. The OBS observer uses the oracle writer's PID
-namespace. The UBS observer does not share a PID namespace or use
-`SYS_PTRACE`: Docker mounts only the owned repostore PVC subdirectory,
-read-only with copying disabled. Use a Docker engine with `volume-subpath`
-support. The observer checks the PVC root, target and `.tmp` device/inode
-against the writer and requires all three to be on the same read-only mount.
-An unrecognized layout or mount fails before any PUT. The harness uses
-Docker/Kubernetes operator access only for isolated setup and observation;
-it does not change PVC permissions or grant new privileges to test identities.
+The harness uploads the verified seed in lock order and waits for the
+authenticated binary list to contain all locked packages at their expected
+sizes. Keep `arch-seed.tsv` and `arch-seed-binarylist.xml` with the build and
+client evidence. Do not use a shared cluster or allow concurrent writers
+to the base repository.
 
-The Arch harness first tries two locked packages, then resets both bases
-and imports the full lock. Both phases use the same sequence of individual
-package PUTs. Only the first PUT carries `wipe=1`; no next package is sent
-until both observers report one `:full.solv` rename and independent
-decoders agree on the cumulative members and original `requires` order.
-For the known writers in the isolated repositories, both ends of the
-rename are watched so Linux cannot merge adjacent same-name destination
-events. Only destination events count as publications.
-The UBS observer records `:full.gen` without assuming it increments by
-one. Report directories `report/arch-oracle/seed-{pilot,full}/` contain the
-PUT and observer timelines, snapshot bytes and ordered readbacks. A
-missing event or first mismatch fails the seed step and prevents buildinfo
-comparison. For startup failures, `timeline.jsonl` distinguishes directory
-access, mount verification, inotify registration, baseline reads and report
-writes, and records the operation, path role and errno where available.
-The three buildinfo comparisons save both the complete raw
-XML (`*.xml`) and the outputs used for comparison (`*.txt`).
-
-In `report/arch-oracle/`, `v1-result.upstream.xml` records the published or timed-out
-result. `v1-first-failure/` preserves the first observed library failure
-with the stored log, job history, effective build config and buildinfo.
-Buildinfo reflects the state when queried, not a historical job snapshot.
-At timeout, `v1-timeout/` adds any missing evidence without replacing the
-first snapshot. Evidence responses are bounded and scrubbed; logs mark
-truncation and `.unavailable.txt` files explain failed reads.
-Any unexplained difference fails the run. Only the library source changes for
-v2. Require a new downstream job, changed app
+Only the library source changes for v2. Require a new downstream job, changed app
 bytes, and `compiled=1.0 runtime=1.0` followed by `compiled=2.0 runtime=2.0`.
 The client in `images.toml` starts fresh for each phase. It checks detached
 signatures, the embedded package signatures and both signed indexes, then
@@ -916,7 +822,7 @@ replacement key or an install from the saved v1 database against v2 must
 fail for the expected reason. After `unpublish`, the app and signature must
 return 404 and the resynced indexes must still allow installing the split pair.
 
-### Replay the native pacman client
+### Run the native pacman client independently
 
 While the v1 publication is still available over HTTPS, use a writable
 directory `pacman_work` containing `ca.pem` (the HTTPS CA), `project.asc`
@@ -950,27 +856,24 @@ packages.
 
 Run `cargo test --locked -p ubs-qa --bin ubs-qa e2e` and
 `cargo test --locked -p ubs-qa --test e2e_arch --test e2e_mock`
-for the offline gates. For live acceptance, dispatch
-`gh workflow run e2e-kind.yml --ref main` after merge. Record the run URL,
-commit and both matrix artifacts (`e2e-kind-arch-*`, `e2e-kind-rpm-*`).
+for the offline checks. For live evidence, run the Arch scenario above on a
+disposable Pod deployment. Record the commit and retain the archived report.
 Review input and image digests, key fingerprint, job histories, installed
-versions, positive and negative client logs, and the differential report.
-Neither merging the tests nor passing offline checks qualifies as a live
-result. A failed run blocks acceptance; Debian and Arch both need successful
-client evidence before starting Alpine.
+versions, and positive and negative client logs. Passing offline checks does
+not qualify as a live result.
 
 ## Debian 12: builds, dependency changes and APT trust
 
-Use the Arch setup and oracle commands above on a fresh runner, replacing
-`--scenario arch` with `--scenario debian`. Use a separate report directory
-for each run. Install `dpkg-dev`, GnuPG, `xz-utils` and GNU `cpio` on the
-host. HTTPS and `--ca` are mandatory. `--pending` is not supported.
-The workflow jobs run independently; a failed job does not cancel
-the others.
+Use a fresh disposable native userns Pod deployment as in
+[Per-build Pod acceptance](#per-build-pod-acceptance-k3s). Install `dpkg-dev`,
+GnuPG, `xz-utils` and GNU `cpio` on the host. HTTPS and `--ca` are mandatory.
 
-`fixtures/debian/recipes/prepare.sh OUTPUT_ROOT` creates deterministic
-native `.dsc` source groups. Only the independent upstream oracle uses the
-archived `debian.control` with `source.obscpio`.
+```bash
+bash crates/ubs-qa/e2e/pod-worker.sh userns --scenario debian
+```
+
+Use a separate report directory for each run. The harness creates deterministic
+native `.dsc` source groups with `fixtures/debian/recipes/prepare.sh`.
 The administrator imports 142 packages locked to the 2026-06-01 Bookworm
 snapshot into the disabled
 base repository. The maintainer creates a project signing key and builds
@@ -1000,18 +903,17 @@ with a 404. A bad signature is not a reason to fall back.
 For offline checks run `cargo test --locked -p ubs-qa --bin
 ubs-qa e2e` and `cargo test --locked -p ubs-qa --test
 e2e_debian --test e2e_arch --test e2e_mock`. For live acceptance, retain
-the deployed image and input hashes, project fingerprint, client logs,
-Job evidence and oracle differences. Offline tests do not exercise the
+the deployed image and input hashes, project fingerprint, client logs and
+job evidence. Offline tests do not exercise the
 worker or package installation.
 
 ## Alpine 3.22: APK v2 build, upgrade and trust
 
-Start a disposable x86_64 native userns Pod instance using the Arch setup above, start the
-reference with `UBS_COMPAT_ALPINE=1 crates/ubs-qa/oracle/up.sh`,
-and run `e2e run --scenario alpine` with a separate report directory. Install
+Start a disposable x86_64 native userns Pod instance using the Arch setup above,
+and use `pod-worker.sh userns --scenario alpine` with a separate report directory. Install
 GnuPG, `ssh-keygen`, OpenSSL, Python 3, GNU `cpio` and `bsdtar`
 (`libarchive-tools` on Ubuntu) on the host. Pass `--ca`
-and use HTTPS for all UBS endpoints. This scenario does not accept `--pending`.
+and use HTTPS for all UBS endpoints.
 
 The Alpine client and trust roots are pinned in `images.toml`. The administrator
 imports only the 61 signed, SHA-256-pinned Alpine 3.22 x86_64 build-root packages
@@ -1028,9 +930,7 @@ imported as a trust anchor. The client runs `apk update`, `apk verify`, `apk add
 and `apk upgrade`, checks installed payloads and executable output, and tests
 clean v2 installation and withdrawal. Negative checks use local copies so
 representation, signature and digest failures cannot be mistaken for network
-failures. The OBS reference uses v2 RSA/SHA-1 where UBS uses RSA256 (UBS-220
-decision 4A); this is an intentional signing difference, not an exception to
-the native trust checks.
+failures.
 
 Offline checks from the repository root:
 
@@ -1039,19 +939,15 @@ cargo test --locked -p ubs-qa --bin ubs-qa e2e
 cargo test --locked -p ubs-qa --test e2e_alpine --test e2e_arch --test e2e_debian --test e2e_mock
 bash -n crates/ubs-qa/e2e/container/verify-apk.sh
 python3 -B crates/ubs-qa/e2e/container/test_verify_apk.py
-python3 -B -m unittest discover -s crates/ubs-qa/e2e/fixtures/alpine/oracle
 ```
 
 Set `UBS_QA_ALPINE_IMAGE` to the `alpine` image from `images.toml` when running
 the Python test to also apply the native client assertions to fixture packages
 over loopback TLS. This requires Docker and a host C compiler.
 
-For live acceptance, dispatch `gh workflow run e2e-kind.yml --ref main` after
-merge. Retain the run URL and commit, all four matrix reports, image/input
-hashes, fingerprint, commands, versions, job histories, client output and
-OBS/osc differences. A merged test or green offline run does not qualify as
-Alpine acceptance. A failure in any of Alpine, Debian, Arch or RPM (including
-zypper and dnf) blocks release.
+For live evidence, run the Alpine scenario above and retain the report,
+commit, image/input hashes, fingerprint, commands, versions, job histories
+and client output. Passing offline checks does not qualify as a live result.
 
 ## Interpret the RPM run
 
@@ -1063,8 +959,9 @@ Authenticated HTTP reads back source metadata, revisions, build results and
 logs; the Rust CLI also reads results and logs. The Rust CLI reads a
 [frozen osc v2 working copy](../tests/fixtures/osc-wc/README.md), and QA
 checks the structure and contents of the checkout written by the Rust CLI.
-The smoke replay compares `/about` against the committed upstream baseline;
-the ordinary RPM run does not require the Compose oracle.
+Use the [kind setup](#kind) above to run the complete RPM scenario. This
+is separate from the HTTP-only compatibility contract; passing one does not
+provide evidence for the other.
 
 `--build-timeout-secs` sets the `build.wait` limit (default 1800, minimum 1).
 Timeouts include the last package status and details, if available. A continuous
@@ -1073,14 +970,9 @@ limit, whichever is shorter. A status change restarts that grace period.
 Verification containers map the domain from `--download-url` to `127.0.0.1`
 with `--add-host`; IP literals need no mapping.
 
-All steps in the default run are required.
-For local investigation, `--pending` accepts a TOML map of step IDs to tracking
-issues. A marked failure is `xfail`;
-only dependent checks are `skipped`. A marked success is `xpass` and emits a
-warning. Remove its entry when the corresponding API or service is available.
-Exit codes are
-0 for no unexpected failures, 1 for a failed check and 2 for configuration or
-harness errors. An `xfail` is not evidence of a working build or installation.
+All steps in the default run are required. A failed step skips its dependents,
+not independent probes. Exit codes are 0 on success, 1 for a failed check and
+2 for configuration or harness errors.
 
 Only RPMs verified against the lock and signing keys are cached. Invalid entries
 are discarded and fetched again. The default download source is the

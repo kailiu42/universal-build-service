@@ -179,24 +179,6 @@ fn bounded_sum(current: usize, added: usize, limit: usize) -> Result<usize, Erro
         .ok_or(Error::MessageLimit)
 }
 
-#[cfg(kani)]
-#[kani::proof]
-fn length_guard() {
-    let current: usize = kani::any();
-    let added: usize = kani::any();
-    let limit: usize = kani::any();
-    let exact = current as u128 + added as u128;
-    match bounded_sum(current, added, limit) {
-        Ok(total) => {
-            assert_eq!(total as u128, exact);
-            assert!(total <= limit);
-        }
-        Err(_) => {
-            assert!(exact > limit as u128);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;

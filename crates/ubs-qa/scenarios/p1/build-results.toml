@@ -1,5 +1,5 @@
 id = "p1/build-results"
-description = "Compare settled package build results, filters, and the absence of build artifacts"
+description = "Check settled package build results, filters, and the absence of build artifacts"
 tags = ["build", "stateful"]
 
 [[setup]]
@@ -92,9 +92,9 @@ kind = "http"
 name = "results"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/resultlist/result[@repository=\"standard\"]", present = true }, { selector = "//status[@package=\"unresolvable\"]/@code", equals = "unresolvable" }, { selector = "//status[@package=\"disabled\"]/@code", equals = "disabled" }] }
 # Wait for the flavor and last package, not for the expected repository
-# state: a clean but incorrect state must reach the XML comparison.
+# state: once settled, check its package results explicitly.
 until = [
     { selector = "//result/@dirty", absent = true },
     { selector = "//status[@package='unresolvable:extra']/@package", equals = "unresolvable:extra" },
@@ -108,7 +108,7 @@ name = "filter-package"
 until = [{ selector = "//result/@dirty", absent = true }]
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?package=unresolvable" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "//status[@package=\"unresolvable\"]", present = true }, { selector = "//status[@package=\"disabled\"]", absent = true }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -117,7 +117,7 @@ name = "filter-repository"
 until = [{ selector = "//result/@dirty", absent = true }]
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?repository=standard" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/resultlist/result[@repository=\"standard\"]", present = true }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -126,7 +126,7 @@ name = "filter-arch"
 until = [{ selector = "//result/@dirty", absent = true }]
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?arch=aarch64" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/resultlist", present = true }, { selector = "/resultlist/result[@arch=\"x86_64\"]", absent = true }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -135,7 +135,7 @@ name = "filter-lastbuild"
 until = [{ selector = "//result/@dirty", absent = true }]
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?repository=standard&arch=x86_64&lastbuild=1" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/resultlist", present = true }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -144,7 +144,7 @@ name = "filter-multibuild"
 until = [{ selector = "//result/@dirty", absent = true }]
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?package=unresolvable&multibuild=1" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "//status[@package=\"unresolvable:extra\"]", present = true }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -152,7 +152,7 @@ kind = "http"
 name = "build-history"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/standard/x86_64/unresolvable/_history" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/buildhistory", present = true }, { selector = "/buildhistory/entry", absent = true }] }
 body = { kind = "xml" }
 
 [[steps]]
@@ -160,7 +160,7 @@ kind = "http"
 name = "binary-list"
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/standard/x86_64/unresolvable" }
-expect = { status = 200 }
+expect = { status = 200, xml = [{ selector = "/binarylist", present = true }, { selector = "/binarylist/binary", absent = true }] }
 body = { kind = "xml" }
 
 [[teardown]]
@@ -168,5 +168,5 @@ kind = "http"
 name = "remove-project"
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-build-results?force=1" }
-expect = { status = 200 }
+expect = { allow_not_found = true }
 body = { kind = "ignore" }

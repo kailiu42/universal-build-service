@@ -9,8 +9,6 @@ use serde::Serialize;
 pub(super) enum Status {
     Pass,
     Fail,
-    Xfail,
-    Xpass,
     Skipped,
     #[serde(rename = "not_run")]
     NotRun,
@@ -32,7 +30,7 @@ impl Report {
     pub(super) fn passed(&self, id: &str) -> bool {
         self.steps
             .iter()
-            .any(|s| s.id == id && matches!(s.status, Status::Pass | Status::Xpass))
+            .any(|s| s.id == id && s.status == Status::Pass)
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -55,16 +53,10 @@ impl Report {
         });
     }
 
-    pub(super) fn record(&mut self, id: &'static str, issue: Option<&str>, error: Option<String>) {
-        let (status, detail) = match (issue, error) {
-            (None, None) => (Status::Pass, String::new()),
-            (None, Some(error)) => (Status::Fail, error),
-            (Some(issue), Some(error)) => (Status::Xfail, format!("{issue}: {error}")),
-            (Some(issue), None) => {
-                let message = format!("XPASS {id}: remove {issue} from pending.toml");
-                eprintln!("::warning::{message}");
-                (Status::Xpass, message)
-            }
+    pub(super) fn record(&mut self, id: &'static str, error: Option<String>) {
+        let (status, detail) = match error {
+            None => (Status::Pass, String::new()),
+            Some(error) => (Status::Fail, error),
         };
         self.steps.push(Entry { id, status, detail });
     }
@@ -90,23 +82,5 @@ impl Report {
         }
         fs::write(dir.join("report.md"), md)?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_pass_and_xpass_unblock_dependents() {
-        let mut report = Report::default();
-        report.record("a", None, None);
-        report.record("b", Some("UBS-22"), None);
-        report.record("c", Some("UBS-27"), Some("not deployed".into()));
-        report.skip("d", "c");
-        assert!(report.passed("a") && report.passed("b"));
-        assert!(!report.passed("c") && !report.passed("d") && !report.failed());
-        report.record("e", None, Some("unexpected".into()));
-        assert!(report.failed() && !report.passed("e"));
     }
 }

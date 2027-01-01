@@ -10,7 +10,7 @@ use common::{DEADLINE, Fixture, assigned, commit};
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
-use ubs_db::build::jobs::BuildJobState;
+use ubs_db::build::jobs::{BuildJobRepository, BuildJobState, JobLease, PgBuildJobs};
 use ubs_dispatcher::testing::{FakeWorker, free_resources, lane_hooks};
 use ubs_model::types::JobId;
 use ubs_proto::worker::v1::session_request::Message;
@@ -143,6 +143,29 @@ async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
             );
         }
         workers.push((worker, assignments));
+    }
+    {
+        let mut conn = fixture.db().pool().acquire().await.expect("read claims");
+        for (_, [started, pending]) in &workers {
+            for (assignment, expected_state) in [
+                (started, BuildJobState::Building),
+                (pending, BuildJobState::Dispatched),
+            ] {
+                let lease =
+                    JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)
+                        .expect("valid issued lease");
+                let durable = PgBuildJobs
+                    .dispatch_inputs(&mut conn, lease.job.id)
+                    .await
+                    .expect("load durable claim")
+                    .expect("claimed job exists");
+                assert_eq!(durable.state, expected_state);
+                assert_eq!(
+                    (durable.job, durable.lease_id),
+                    (lease.job, Some(lease.lease_id))
+                );
+            }
+        }
     }
     assert_eq!(
         scheduled.len(),

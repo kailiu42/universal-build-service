@@ -22,15 +22,6 @@ fn command(scenario: &str) -> Command {
 
 pub fn check_bootstrap(scenario: &str) -> Result<()> {
     for (args, expected) in [
-        (
-            &[
-                "--token-url",
-                "https://localhost",
-                "--pending",
-                "waivers.toml",
-            ][..],
-            "--pending is forbidden",
-        ),
         (&["--token-url", "https://localhost"][..], "requires --ca"),
         (
             &["--token-url", "http://127.0.0.1", "--ca", "not-read"][..],
@@ -51,11 +42,6 @@ pub fn check_bootstrap(scenario: &str) -> Result<()> {
 
 pub fn check_auth_failure(scenario: &str, last_step: &str) -> Result<()> {
     let root = tempfile::tempdir()?;
-    fs::create_dir(root.path().join("e2e"))?;
-    fs::write(
-        root.path().join("e2e/pending.toml"),
-        "'auth.token' = 'UBS-230'",
-    )?;
     let secret = "disposable-e2e-secret";
     fs::write(root.path().join("secret"), secret)?;
     fs::write(root.path().join("empty-bundle"), "")?;

@@ -70,15 +70,11 @@ fn empty_tree_diff_matches_q0_bytes_in_both_directions() {
     };
     assert_eq!(
         render_test(&empty, &base, &[], BASE_FILES, &options),
-        include_str!(
-            "../../../../ubs-qa/recordings/upstream/p2-source/source-link-diff/008-diff-from-empty-xml.body.xml"
-        ),
+        include_str!("fixtures/diff-from-empty.xml"),
     );
     assert_eq!(
         render_test(&base, &empty, BASE_FILES, &[], &options),
-        include_str!(
-            "../../../../ubs-qa/recordings/upstream/p2-source/source-link-diff/009-diff-to-empty-xml.body.xml"
-        ),
+        include_str!("fixtures/diff-to-empty.xml"),
     );
     let unified = DiffOptions {
         unified: true,
@@ -88,9 +84,7 @@ fn empty_tree_diff_matches_q0_bytes_in_both_directions() {
     };
     assert_eq!(
         render_test(&empty, &base, &[], BASE_FILES, &unified).as_bytes(),
-        include_bytes!(
-            "../../../../ubs-qa/recordings/upstream/p2-source/source-link-diff/007-diff-from-empty-text.body.bin"
-        ),
+        include_bytes!("fixtures/diff-from-empty.diff"),
     );
 }
 
@@ -114,9 +108,7 @@ fn linkdiff_matches_q0_with_source_hash_revisions() {
     };
     assert_eq!(
         render_test(&origin, &linked, BASE_FILES, &files, &options),
-        include_str!(
-            "../../../../ubs-qa/recordings/upstream/p2-source/source-link-diff/013-linkdiff-xml.body.xml"
-        ),
+        include_str!("fixtures/linkdiff.xml"),
     );
     let unified = DiffOptions {
         unified: true,
@@ -124,9 +116,7 @@ fn linkdiff_matches_q0_with_source_hash_revisions() {
     };
     assert_eq!(
         render_test(&origin, &linked, BASE_FILES, &files, &unified).as_bytes(),
-        include_bytes!(
-            "../../../../ubs-qa/recordings/upstream/p2-source/source-link-diff/012-linkdiff-text.body.bin"
-        ),
+        include_bytes!("fixtures/linkdiff.diff"),
     );
 }
 

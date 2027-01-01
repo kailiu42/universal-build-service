@@ -1,37 +1,9 @@
-//! Normalizes SVR4 newc archives into ordered XML member manifests.
-
-use std::fmt::Write as _;
+//! Parses SVR4 newc archives without extracting members to disk.
 
 use anyhow::{Context, Result, ensure};
-use md5::{Digest, Md5};
-
-use crate::checksum::lowercase_hex;
-use crate::rewrite::Rewrites;
-use crate::xml::{self, Normalized};
 
 const MAGIC_LEN: usize = 6;
 const HEADER_LEN: usize = MAGIC_LEN + 13 * 8;
-
-/// Compare member contents without comparing metadata such as timestamps or mode.
-pub(crate) fn normalize(input: &[u8]) -> Result<Normalized> {
-    let mut manifest = String::from("<cpio>");
-    for_each_member(input, |name, data| {
-        let size = data.len();
-        let md5 = lowercase_hex(&Md5::digest(data));
-        manifest.push_str("<member name=\"");
-        xml::escape_attribute(&mut manifest, name);
-        write!(manifest, "\" size=\"{size}\" md5=\"{md5}\"/>")?;
-        Ok(())
-    })?;
-    manifest.push_str("</cpio>");
-    // Member names are literal, not target-specific identifiers to rewrite.
-    xml::normalize(
-        manifest.as_bytes(),
-        &xml::Options::default(),
-        &Rewrites::default(),
-    )
-    .context("normalize cpio member manifest")
-}
 
 /// Visit each member in archive order without extracting anything to disk.
 pub(crate) fn for_each_member<'archive>(
@@ -138,21 +110,24 @@ mod tests {
     }
 
     #[test]
-    fn manifest_preserves_names_and_payloads_but_not_archive_metadata() -> Result<()> {
+    fn visits_names_and_exact_payloads_in_archive_order() -> Result<()> {
         let mut archive = Vec::new();
         member(&mut archive, b"070701", b"a&\"<\t.rpm\0\0", b"abc");
         member(&mut archive, b"070702", b".errors\0", b"hello");
         member(&mut archive, b"070701", b"TRAILER!!!\0", b"");
         archive.resize(archive.len().next_multiple_of(512), 0);
 
+        let mut members = Vec::new();
+        for_each_member(&archive, |name, data| {
+            members.push((name, data));
+            Ok(())
+        })?;
         assert_eq!(
-            normalize(&archive)?.canonical,
-            concat!(
-                "<cpio>",
-                r#"<member md5="900150983cd24fb0d6963f7d28e17f72" name="a&amp;&quot;&lt;&#x9;.rpm" size="3"></member>"#,
-                r#"<member md5="5d41402abc4b2a76b9719d911017c592" name=".errors" size="5"></member>"#,
-                "</cpio>",
-            ),
+            members,
+            [
+                ("a&\"<\t.rpm", b"abc".as_slice()),
+                (".errors", b"hello".as_slice())
+            ]
         );
         Ok(())
     }
@@ -163,7 +138,8 @@ mod tests {
         member(&mut archive, b"070701", b"a.rpm\0", b"abc");
         member(&mut archive, b"070701", b"TRAILER!!!\0", b"");
         for end in 0..archive.len() {
-            let error = normalize(&archive[..end]).expect_err("truncated archive");
+            let error =
+                for_each_member(&archive[..end], |_, _| Ok(())).expect_err("truncated archive");
             assert!(error.to_string().contains("truncated"), "{end}: {error}");
         }
         for (offset, byte, expected) in [
@@ -172,7 +148,7 @@ mod tests {
             (HEADER_LEN + b"a.rpm".len(), b'x', "missing its NUL"),
         ] {
             let original = std::mem::replace(&mut archive[offset], byte);
-            let error = normalize(&archive).expect_err("malformed archive");
+            let error = for_each_member(&archive, |_, _| Ok(())).expect_err("malformed archive");
             assert!(error.to_string().contains(expected), "{error}");
             archive[offset] = original;
         }

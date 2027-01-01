@@ -6,8 +6,6 @@ mod repo;
 mod request;
 mod rich;
 mod solver;
-#[cfg(kani)]
-mod verification;
 
 pub use buildenv::{BuildEnv, VmInstallExpansion};
 pub use intrepo::IntrepoOptions;

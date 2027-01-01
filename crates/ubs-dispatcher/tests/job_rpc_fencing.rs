@@ -177,6 +177,15 @@ async fn reaping_fences_all_live_rpcs_before_redispatch() {
     let replacement = assign(&mut successor).await;
     assert_eq!(replacement.job_id, job.job_id);
     assert!(replacement.attempt > job.attempt);
+    let stale = commit(&replica, &job)
+        .await
+        .expect_err("a superseded attempt must not commit a result");
+    assert_eq!(stale.code(), Code::FailedPrecondition);
+    let current = fixture.location(id).await;
+    assert_eq!(current.state, BuildJobState::Dispatched);
+    assert_eq!(current.job.attempt.get(), replacement.attempt);
+    assert_eq!(current.committed_lease_id, None);
+
     let stale = project_certificate(&replica, &job, token)
         .await
         .expect_err("a superseded attempt must not resolve the project certificate");
@@ -259,6 +268,7 @@ async fn resuming_fences_the_old_lease_but_accepts_the_replacement() -> anyhow::
 async fn kill_allows_log_upload_and_the_failed_result_can_be_retried() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let replica = fixture.replica(None).await;
+    let other = fixture.replica(None).await;
     let id = fixture.enqueue("killed").await;
     let mut worker = replica.worker("killed-worker", 1).await;
     let job = assign(&mut worker).await;
@@ -279,10 +289,19 @@ async fn kill_allows_log_upload_and_the_failed_result_can_be_retried() -> anyhow
         .expect_err("the cancelled but live lease reaches the empty public key lookup");
     assert_eq!(missing.code(), Code::NotFound);
 
-    let result = commit(&replica, &job)
-        .await
-        .expect("the cancelled worker may publish a failed result");
-    assert_eq!(result.status, CommitResultStatus::Accepted as i32);
+    let (first, second) = tokio::join!(commit(&replica, &job), commit(&other, &job));
+    let mut statuses = [first?.status(), second?.status()];
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        [
+            CommitResultStatus::Accepted,
+            CommitResultStatus::AlreadyCommitted
+        ]
+    );
+    let committed = fixture.location(id).await;
+    assert_eq!(committed.state, BuildJobState::Finished);
+    assert_eq!(committed.committed_lease_id, Some(lease.lease_id));
     let key = project_public_key(&replica, &job, &job.capability_token)
         .await
         .expect_err("a completed attempt must not resolve the project public key");
@@ -292,7 +311,7 @@ async fn kill_allows_log_upload_and_the_failed_result_can_be_retried() -> anyhow
         .expect("an identical commit may retry after the job loses its lease");
     assert_eq!(retry.status, CommitResultStatus::AlreadyCommitted as i32);
 
-    drop((worker, replica));
+    drop((worker, replica, other));
     fixture.close().await;
     Ok(())
 }
