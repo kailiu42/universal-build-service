@@ -23,7 +23,7 @@ use crate::wire::{
     AssignJob, BeginUploadRequest, CommitResultRequest, CommitResultStatus, ExecutionClass,
     ExecutionDiskClass, ExecutionDiskRange, ExecutionOffer, ExecutionProvider, ExecutionWorkload,
     Hardware, Heartbeat, Hello, IsolationPolicy, JobFinished, JobOutcome, JobStarted, LeaseRenewed,
-    PackageFormat, Ready, SessionRequest, SessionResponse, SlotState, SlotStatus,
+    PackageFormat, Ready, ResourceVector, SessionRequest, SessionResponse, SlotState, SlotStatus,
     session_request::Message as Request, session_response::Message as Reply,
     worker_gateway_client::WorkerGatewayClient,
 };
@@ -51,6 +51,15 @@ const MAIN_PACKAGE: &str = "protocol-active";
 const NEXT_PACKAGE: &str = "protocol-waiting";
 const GENERATION_PACKAGE: &str = "protocol-generation";
 static SERIAL: Mutex<()> = Mutex::const_new(());
+
+fn wire_capacity(slots: u32) -> ResourceVector {
+    let slots = u64::from(slots);
+    ResourceVector {
+        cpu_millis: 2_000 * slots,
+        memory_bytes: (8 << 30) * slots,
+        disk_bytes: (32 << 30) * slots,
+    }
+}
 
 fn wire_offer() -> ExecutionOffer {
     let mib = 1024 * 1024;
@@ -223,7 +232,7 @@ impl Worker {
     fn ready(&self, slots: u32) -> Result<()> {
         self.send(Request::Ready(Ready {
             free_slots: slots,
-            free: None,
+            free: Some(wire_capacity(slots)),
         }))
     }
 
@@ -601,6 +610,7 @@ impl Lab {
                 worker_version: "1.0.0".into(),
                 protocol_revision: SESSION_REVISION,
                 slots: 2,
+                capacity: Some(wire_capacity(2)),
                 execution_class: ExecutionClass::Kata.into(),
                 provider: ExecutionProvider::Kubernetes.into(),
                 offers: vec![wire_offer()],
@@ -978,8 +988,8 @@ async fn competing_work(
     let mut b = lab.worker(&lab.b, &worker_id("control")).await?;
     b.ready(1)?;
     // Leave the offer unread until the second replica has durably claimed it.
-    // A pre-fence claim is allowed to reach the worker after it publishes zero.
-    // The controlled client rejects that offer without sending JobStarted.
+    // Withdraw credit after the offer reaches the worker. The controlled client
+    // releases that assignment without sending JobStarted.
     let claimed = async {
         timeout(RPC, async {
             loop {
@@ -1007,8 +1017,8 @@ async fn competing_work(
             bail!("second replica did not dispatch the waiting job");
         }
     };
-    b.ready(0)?;
     let alternative = b.assign(second.id.try_into()?).await?;
+    b.ready(0)?;
     ensure!(
         alternative.attempt == 1
             && claimed.attempt == 1
