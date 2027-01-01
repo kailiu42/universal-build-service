@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     env, fs,
     os::unix::fs::MetadataExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
@@ -34,14 +34,7 @@ impl Engine {
             .prefix("ubs-podman-")
             .tempdir_in(&runtime)?;
         fs::create_dir(tooling.path().join("hooks"))?;
-        fs::write(
-            tooling.path().join("containers.conf"),
-            "[containers]\n\
-             env = []\n\
-             volumes = []\n\
-             [engine]\n\
-             events_logger = \"none\"\n",
-        )?;
+        write_containers_conf(tooling.path())?;
         let engine = Self {
             home,
             runtime,
@@ -117,6 +110,18 @@ impl Engine {
         images.insert(reference.to_owned(), image.clone());
         Ok(image)
     }
+}
+
+fn write_containers_conf(tooling: &Path) -> std::io::Result<()> {
+    fs::write(
+        tooling.join("containers.conf"),
+        "[containers]\n\
+         env = []\n\
+         volumes = []\n\
+         [engine]\n\
+         cgroup_manager = \"cgroupfs\"\n\
+         events_logger = \"none\"\n",
+    )
 }
 
 fn owned_env_dir(key: &str, uid: u32, private: bool) -> Result<PathBuf> {
@@ -447,6 +452,36 @@ mod tests {
         assert_eq!(resolved.manifest_digest, resolved.id);
         assert_eq!(cached.id, resolved.id);
         assert_eq!(cached.manifest_digest, resolved.manifest_digest);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_commands_use_cgroupfs_without_a_user_session() -> Result<()> {
+        let tooling = tempfile::tempdir()?;
+        write_containers_conf(tooling.path())?;
+        let config_path = tooling.path().join("containers.conf");
+        let engine = Engine {
+            home: tooling.path().to_path_buf(),
+            runtime: tooling.path().to_path_buf(),
+            tooling,
+            images: Mutex::new(HashMap::new()),
+        };
+        let command = engine.command_until(Instant::now() + Duration::from_secs(8))?;
+        let config = command
+            .get_envs()
+            .find_map(|(key, value)| (key == "CONTAINERS_CONF").then_some(value).flatten())
+            .context("missing Podman engine config")?;
+        assert_eq!(Path::new(config), config_path);
+        let contents = fs::read_to_string(config)?;
+        let (_, settings) = contents
+            .split_once("[engine]\n")
+            .context("missing [engine] section")?;
+        assert!(
+            settings
+                .lines()
+                .take_while(|line| !line.starts_with('['))
+                .any(|line| line == r#"cgroup_manager = "cgroupfs""#)
+        );
         Ok(())
     }
 

@@ -8,6 +8,7 @@ Type=exec
 User=%i
 Group=%i
 Delegate=yes
+DelegateSubgroup=supervisor
 StateDirectory=ubs-worker-podman-%i
 StateDirectoryMode=0700
 CacheDirectory=ubs-worker-podman-%i

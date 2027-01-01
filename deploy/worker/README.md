@@ -118,8 +118,9 @@ Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
 - Use normal Podman registry authentication for private images. Keep registry
   and other host credentials out of build containers, including any mounts
   supplied by the host's Podman configuration.
-- Use a unified cgroup v2 hierarchy with `cpu`, `memory` and `pids`
-  available to rootless Podman. Let systemd and Podman manage the cgroup
+- Use a unified cgroup v2 hierarchy with the `cpu`, `memory` and `pids`
+  controllers delegated to the service, and a systemd version that
+  supports `DelegateSubgroup=`. Let systemd and Podman manage the cgroup
   hierarchy; the worker does not move its own processes. Do not impose
   `NoNewPrivileges=yes` on the **outer service**: it would prevent the
   setuid mapping helpers from installing subordinate ID maps. The
@@ -154,8 +155,11 @@ Set the build path with `build.root_dir`, and see
 
 Install [`ubs-worker-podman@.service`](ubs-worker-podman@.service) and use
 `ubs-worker-podman@<account>.service` with
-`/etc/ubs/worker-<account>.yaml`. The unit provides `Delegate=yes` and
-validates the file before starting the daemon. To run the worker directly
+`/etc/ubs/worker-<account>.yaml`. The unit validates the file before starting
+the daemon. With `Delegate=yes` and `DelegateSubgroup=supervisor`, systemd
+places the worker in a subgroup, leaving the delegated parent free of worker
+processes. The worker configures Podman to use `cgroupfs`, so it doesn't need
+a user session D-Bus socket. To run the worker directly
 with `ubs-worker run --config /path/to/worker.yaml`, use the dedicated
 account in a systemd session or unit where rootless Podman can apply CPU,
 memory and PID limits. Set `HOME` and `XDG_RUNTIME_DIR` to private
@@ -223,11 +227,13 @@ Move the remaining Yocto settings into `workloads.yocto` and remove the old
 `profile` key. Do not run an upgraded worker with old executor images.
 
 Replace the binary and unit, remove every old `provider.podman` key
-except `userns_size`, and remove the old privileged unit hooks and any
-local `DelegateSubgroup` override. Use a clean `build.root_dir` workspace.
-Reload systemd and validate the updated YAML before starting
-qualification. Requalify the images, host and offers, and verify
-registration and `/readyz` before resuming dispatch.
+except `userns_size`, and remove the old privileged unit hooks. Remove local
+overrides that conflict with `Delegate=yes` or `DelegateSubgroup=supervisor`
+in the shipped template. Use a clean `build.root_dir` workspace. Run
+`systemctl daemon-reload` and validate the updated YAML before starting the
+instance again. Check `systemctl status ubs-worker-podman@<account>.service`
+to confirm the worker is in `supervisor`. Requalify the images, host and
+offers, and verify registration and `/readyz` before resuming dispatch.
 
 ### Qualify additional package formats
 
