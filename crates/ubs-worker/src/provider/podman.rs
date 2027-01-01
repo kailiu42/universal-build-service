@@ -7,11 +7,11 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, Write},
+    io,
     os::{
         fd::OwnedFd,
         unix::{
-            fs::{FileTypeExt, MetadataExt, PermissionsExt},
+            fs::{FileTypeExt, MetadataExt},
             process::CommandExt as _,
         },
     },
@@ -41,7 +41,7 @@ use crate::config::WorkerConfig;
 const OWNER_LABEL: &str = "io.universalbuildservice.worker-owner";
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 const REAP_TIMEOUT: Duration = Duration::from_secs(8);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const START_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) struct Podman {
     inner: Arc<Inner>,
@@ -93,7 +93,7 @@ impl Podman {
                     workspace.root().as_os_str().as_encoded_bytes()
                 ))
             );
-            let engine = probe::Engine::open(&owner)?;
+            let engine = probe::Engine::open()?;
             let inner = Arc::new(Inner {
                 workspace,
                 engine,
@@ -103,7 +103,6 @@ impl Podman {
                 yocto_images: Mutex::new(HashSet::new()),
             });
             inner.recover()?;
-            inner.engine.require_no_job_cgroups()?;
             for slot in 0..slots {
                 inner.clear(slot)?;
             }
@@ -113,19 +112,9 @@ impl Podman {
                 package: HashMap::new(),
             };
             for (format, reference) in package {
-                let qualified = provider
-                    .inner
-                    .engine
-                    .resolve_image(&reference)
-                    .and_then(|image| {
-                        provider.probe_package(&image.id, format == PackageFormat::Arch)?;
-                        Ok(image.id)
-                    });
-                let id = match qualified {
-                    Ok(id) => id,
-                    Err(error) if error.downcast_ref::<ReapError>().is_some() => return Err(error),
+                let id = match provider.inner.engine.resolve_image(&reference) {
+                    Ok(image) => image.id,
                     Err(error) => {
-                        provider.check_host()?;
                         tracing::warn!(
                             ?format,
                             error = %format!("{error:#}"),
@@ -146,8 +135,7 @@ impl Podman {
         self.package.get(&format).map(|(_, id)| id.as_str())
     }
 
-    pub(crate) fn check_host(&self) -> Result<()> {
-        self.inner.engine.check_active()?;
+    pub(crate) fn check_workspace(&self) -> Result<()> {
         self.inner.workspace.check()
     }
 
@@ -236,7 +224,6 @@ impl Podman {
             objects: objects_path,
             budget: launch.budget,
             setfcap: launch.setfcap,
-            probe: false,
             argv: &launch.args,
             deadline: launch.deadline,
         })?;
@@ -252,50 +239,6 @@ impl Podman {
         ))
     }
 
-    fn probe_package(&self, image: &str, setfcap: bool) -> Result<()> {
-        let run = || -> Result<()> {
-            let workspace = self.slot_root(0)?;
-            let mut object = tempfile::NamedTempFile::new_in(workspace.join("input"))?;
-            object.write_all(b"ubs-podman-probe")?;
-            object
-                .as_file()
-                .set_permissions(fs::Permissions::from_mode(0o444))?;
-            let deadline = Instant::now() + PROBE_TIMEOUT;
-            let budget = Budget {
-                cpu_limit_millis: 100,
-                memory_bytes: 64 << 20,
-                disk_bytes: 0,
-                jobs: 1,
-            };
-            let mut attached = self.start_package(PackageStart {
-                slot: 0,
-                workspace,
-                image,
-                objects: object.path(),
-                budget,
-                setfcap,
-                probe: true,
-                argv: &[],
-                deadline,
-            })?;
-            drop(attached.take_stdin());
-            let result = attached.wait_until(deadline);
-            attached.reap(result.is_ok())?;
-            result?;
-            object.close()?;
-            Ok(())
-        };
-        let result = run();
-        if result
-            .as_ref()
-            .is_err_and(|error| error.downcast_ref::<ReapError>().is_some())
-        {
-            return result;
-        }
-        self.cleanup_slot(0)?;
-        result
-    }
-
     fn start_package(&self, start: PackageStart<'_>) -> Result<YoctoAttached> {
         let PackageStart {
             slot,
@@ -304,7 +247,6 @@ impl Podman {
             objects,
             budget,
             setfcap,
-            probe,
             argv,
             deadline,
         } = start;
@@ -320,13 +262,9 @@ impl Podman {
                 "--user=0:0",
                 "--cap-add=CHOWN,DAC_OVERRIDE,FOWNER,KILL,SETGID,SETUID,SYS_CHROOT,SYS_ADMIN,SETPCAP",
                 "--entrypoint=/usr/bin/sh",
-                "--env",
-                &format!("UBS_PROBE_CPU={}", budget.cpu_limit_millis),
-                "--env",
-                &format!("UBS_PROBE_MEMORY={}", budget.memory_bytes),
             ]);
         if setfcap {
-            command.args(["--cap-add=SETFCAP", "--env=UBS_PROBE_SETFCAP=1"]);
+            command.arg("--cap-add=SETFCAP");
         }
         bind(
             &mut command,
@@ -342,20 +280,9 @@ impl Podman {
         )?;
         command
             .args(["--", image, "-ec", ROOT_SETUP, "ubs-setup"])
-            .arg(if probe { "probe" } else { "run" })
-            .arg(PACKAGE_PROBE)
             .args(argv);
-        self.inner.start(
-            slot,
-            image,
-            command,
-            deadline,
-            if probe {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            },
-        )
+        self.inner
+            .start(slot, image, command, deadline, Stdio::null())
     }
 
     pub(super) async fn resolve_yocto_image(&self, reference: &str) -> Result<(String, String)> {
@@ -381,27 +308,6 @@ impl Podman {
         budget: Budget,
         mounts: &[YoctoMount<'_>],
     ) -> Result<YoctoAttached> {
-        self.start_yocto(slot, image, budget, mounts, false)
-    }
-
-    pub(crate) fn probe_yocto(
-        &self,
-        slot: u32,
-        image: &str,
-        budget: Budget,
-        mounts: &[YoctoMount<'_>],
-    ) -> Result<YoctoAttached> {
-        self.start_yocto(slot, image, budget, mounts, true)
-    }
-
-    fn start_yocto(
-        &self,
-        slot: u32,
-        image: &str,
-        budget: Budget,
-        mounts: &[YoctoMount<'_>],
-        qualification: bool,
-    ) -> Result<YoctoAttached> {
         ensure!(
             self.inner
                 .yocto_images
@@ -415,7 +321,7 @@ impl Podman {
             "Yocto requires UID/GID 1000 in its user namespace"
         );
         let workspace = self.slot_root(slot)?;
-        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let deadline = Instant::now() + START_TIMEOUT;
         let mut command = self.inner.create(slot, budget, deadline)?;
         command
             .arg(format!("--userns=auto:size={}", self.inner.userns_size))
@@ -427,9 +333,6 @@ impl Podman {
             ]);
         add_yocto_mounts(&mut command, workspace, mounts)?;
         command.args(["--", image, "-E", "-B", "-c", YOCTO_GATE]);
-        if qualification {
-            command.arg(super::podman_yocto::PROBE);
-        }
         self.inner
             .start(slot, image, command, deadline, Stdio::piped())
     }
@@ -442,7 +345,6 @@ struct PackageStart<'a> {
     objects: &'a Path,
     budget: Budget,
     setfcap: bool,
-    probe: bool,
     argv: &'a [&'a str],
     deadline: Instant,
 }
@@ -472,7 +374,6 @@ impl Inner {
     }
 
     fn create(&self, slot: u32, budget: Budget, deadline: Instant) -> Result<Command> {
-        self.engine.check_active()?;
         let cpu = budget
             .cpu_limit_millis
             .checked_mul(100)
@@ -494,9 +395,6 @@ impl Inner {
             "--ipc=private",
             "--uts=private",
             "--cgroupns=private",
-            "--cgroups=no-conmon",
-            "--cgroup-parent",
-            self.engine.cgroup(),
             "--cpu-period=100000",
             "--cpu-quota",
             &cpu.to_string(),
@@ -646,10 +544,7 @@ impl Inner {
 
     fn remove(&self, name: &str, expected: Option<&str>) -> Result<()> {
         if !exists(self.engine.command(true), name)? {
-            return expected.map_or(Ok(()), |id| {
-                require_absent(&self.engine, id)?;
-                self.engine.require_dead_cgroup(id)
-            });
+            return expected.map_or(Ok(()), |id| require_absent(&self.engine, id));
         }
         let template = format!("{{{{.ID}}}} {{{{index .Config.Labels \"{OWNER_LABEL}\"}}}}");
         let owner = probe::capture(
@@ -678,8 +573,7 @@ impl Inner {
             "remove owned Podman container",
         )?;
         require_absent(&self.engine, id)?;
-        require_absent(&self.engine, name)?;
-        self.engine.require_dead_cgroup(id)
+        require_absent(&self.engine, name)
     }
 
     fn clear(&self, slot: u32) -> Result<()> {
@@ -1011,43 +905,11 @@ mount -t devpts -o newinstance,max=128,ptmxmode=0666,mode=0620,nosuid,noexec dev
 ln -s pts/ptmx /buildroot/dev/ptmx
 mount -t tmpfs -o size=16m,nr_inodes=4096,mode=1777,nosuid,nodev,noexec tmpfs /buildroot/dev/shm
 mount -t tmpfs -o size=16m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec tmpfs /buildroot/run
-action=$1 probe=$2
-shift 2
-if test "$action" = probe; then
-    exec /usr/bin/setpriv --bounding-set=-sys_admin,-setpcap --inh-caps=-all --ambient-caps=-all /usr/bin/sh -ec "$probe"
-fi
-unset UBS_PROBE_CPU UBS_PROBE_MEMORY UBS_PROBE_SETFCAP
 exec /usr/bin/setpriv --bounding-set=-sys_admin,-setpcap --inh-caps=-all --ambient-caps=-all /usr/local/bin/ubs-builder-runner "$@""#;
-
-const PACKAGE_PROBE: &str = r#"
-test "$$" = 1
-test -x /usr/local/bin/ubs-builder-runner
-test "$(cat /objects)" = ubs-podman-probe
-test "$(cat /proc/self/cgroup)" = '0::/'
-test "$(cat /sys/fs/cgroup/memory.max)" = "$UBS_PROBE_MEMORY"
-test "$(cat /sys/fs/cgroup/memory.swap.max)" = 0
-test "$(cat /sys/fs/cgroup/pids.max)" = 256
-test "$(cat /sys/fs/cgroup/cpu.max)" = "$((UBS_PROBE_CPU * 100)) 100000"
-grep -Eq '^NoNewPrivs:[[:blank:]]+1$' /proc/self/status
-grep -Eq '^Seccomp:[[:blank:]]+2$' /proc/self/status
-awk -F: 'NR > 2 && $1 !~ /^[[:space:]]*lo$/ {exit 1}' /proc/net/dev
-awk '$5 == "/" && $6 ~ /^ro(,|$)/ {root=1}
-     $5 == "/objects" && $6 ~ /^ro(,|$)/ {objects=1}
-     $5 == "/sys/fs/cgroup" && $6 ~ /^ro(,|$)/ {cgroup=1}
-     $5 == "/buildroot" && $6 ~ /^rw(,|$)/ {scratch=1}
-     $5 == "/buildroot/proc" && $6 ~ /^ro(,|$)/ {proc=1}
-     END {exit !(root && objects && cgroup && scratch && proc)}' /proc/self/mountinfo
-touch /buildroot/.ubs-probe
-if test "${UBS_PROBE_SETFCAP:-}" = 1; then
-    setcap cap_chown=ep /buildroot/.ubs-probe
-fi
-rm /buildroot/.ubs-probe
-"#;
 
 const YOCTO_GATE: &str = r#"
 import os
 import socket
-import sys
 from pathlib import Path
 status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
 read = lambda path: Path(path).read_text().strip()
@@ -1063,11 +925,8 @@ assert read('/sys/fs/cgroup/cpu.max') == f"{int(os.environ.pop('UBS_CPU_MILLIS')
 assert {name for _, name in socket.if_nameindex()} == {'lo'}
 for path in ('/', '/sys/fs/cgroup', '/ubs/bitbake', '/ubs/bitbake/source', '/ubs/downloads', '/ubs/sockets'):
     assert os.statvfs(path).f_flag & os.ST_RDONLY
-if len(sys.argv) == 2:
-    exec(sys.argv[1])
-else:
-    os.environ['UBS_PODMAN_WORKSPACE'] = '1'
-    os.execv('/usr/bin/python3', ('/usr/bin/python3', '-E', '-B', '/opt/ubs/runner/main.py', 'build'))
+os.environ['UBS_PODMAN_WORKSPACE'] = '1'
+os.execv('/usr/bin/python3', ('/usr/bin/python3', '-E', '-B', '/opt/ubs/runner/main.py', 'build'))
 "#;
 
 #[cfg(test)]

@@ -478,9 +478,9 @@ impl Supervisor {
     async fn sample_disk(&mut self) -> bool {
         if let Some(podman) = &self.runtime.podman
             && !matches!(self.drain_source, Some(DrainSource::Host))
-            && let Err(error) = podman.check_host()
+            && let Err(error) = podman.check_workspace()
         {
-            tracing::error!(%error, "Podman isolation evidence lost; withdrawing capacity");
+            tracing::error!(%error, "Podman workspace check failed; withdrawing capacity");
             for assignment in self.slots.entries.iter_mut().flatten() {
                 assignment.reject();
             }

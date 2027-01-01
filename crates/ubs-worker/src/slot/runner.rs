@@ -948,7 +948,7 @@ impl Job {
                 Effect::Commit(_) => {
                     if let Some(podman) = &self.runtime.podman {
                         let podman = podman.clone();
-                        let health = tokio::task::spawn_blocking(move || podman.check_host())
+                        let health = tokio::task::spawn_blocking(move || podman.check_workspace())
                             .await
                             .map_err(anyhow::Error::from)
                             .and_then(std::convert::identity);
