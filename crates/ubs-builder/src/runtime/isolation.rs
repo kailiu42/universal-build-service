@@ -38,12 +38,13 @@ pub(super) const DEVICES: [(&str, u32, u32); 5] = [
 
 pub(super) fn link_process_descriptors(root: &Path) -> Result<()> {
     // Shell tools use /dev/fd for process substitution. All targets are on
-    // the private PID namespace's read-only proc mount.
-    for (name, target) in [
-        ("dev/fd", "/proc/self/fd"),
-        ("dev/stdin", "/proc/self/fd/0"),
-        ("dev/stdout", "/proc/self/fd/1"),
-        ("dev/stderr", "/proc/self/fd/2"),
+    // the private PID namespace's read-only proc mount. Establish /dev/fd
+    // first so the relative stdio links from KVM and Pod setup are equivalent.
+    for (name, target, relative_target) in [
+        ("dev/fd", "/proc/self/fd", None),
+        ("dev/stdin", "/proc/self/fd/0", Some("fd/0")),
+        ("dev/stdout", "/proc/self/fd/1", Some("fd/1")),
+        ("dev/stderr", "/proc/self/fd/2", Some("fd/2")),
     ] {
         let link = root.join(name);
         match std::os::unix::fs::symlink(target, &link) {
@@ -51,7 +52,11 @@ pub(super) fn link_process_descriptors(root: &Path) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let existing =
                     fs::read_link(&link).with_context(|| format!("read buildroot /{name}"))?;
-                ensure!(existing == Path::new(target), "invalid buildroot /{name}");
+                ensure!(
+                    existing == Path::new(target)
+                        || relative_target.is_some_and(|path| existing == Path::new(path)),
+                    "invalid buildroot /{name}"
+                );
             }
             Err(error) => return Err(error).with_context(|| format!("create buildroot /{name}")),
         }
@@ -583,17 +588,47 @@ mod tests {
     }
 
     #[test]
+    fn process_descriptor_links_accept_kvm_and_pod_layout() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dev = root.path().join("dev");
+        fs::create_dir(&dev)?;
+        let links = [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "fd/0"),
+            ("stdout", "fd/1"),
+            ("stderr", "fd/2"),
+        ];
+        for (name, target) in links {
+            std::os::unix::fs::symlink(target, dev.join(name))?;
+        }
+        link_process_descriptors(root.path())?;
+        for (name, target) in links {
+            assert_eq!(fs::read_link(dev.join(name))?, Path::new(target));
+        }
+
+        let fd = dev.join("fd");
+        fs::remove_file(&fd)?;
+        std::os::unix::fs::symlink("/proc/1/fd", &fd)?;
+        let error = link_process_descriptors(root.path()).unwrap_err();
+        assert_eq!(error.to_string(), "invalid buildroot /dev/fd");
+        assert_eq!(fs::read_link(fd)?, Path::new("/proc/1/fd"));
+        Ok(())
+    }
+
+    #[test]
     fn process_descriptor_links_do_not_replace_conflicts() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dev = root.path().join("dev");
         fs::create_dir(&dev)?;
         let stdout = dev.join("stdout");
-        std::os::unix::fs::symlink("/proc/self/fd/0", &stdout)?;
-        let error = link_process_descriptors(root.path()).unwrap_err();
-        assert_eq!(error.to_string(), "invalid buildroot /dev/stdout");
-        assert_eq!(fs::read_link(&stdout)?, Path::new("/proc/self/fd/0"));
+        for target in ["/proc/self/fd/0", "fd/0"] {
+            std::os::unix::fs::symlink(target, &stdout)?;
+            let error = link_process_descriptors(root.path()).unwrap_err();
+            assert_eq!(error.to_string(), "invalid buildroot /dev/stdout");
+            assert_eq!(fs::read_link(&stdout)?, Path::new(target));
+            fs::remove_file(&stdout)?;
+        }
 
-        fs::remove_file(&stdout)?;
         fs::write(&stdout, "keep me")?;
         let error = link_process_descriptors(root.path()).unwrap_err();
         assert_eq!(error.to_string(), "read buildroot /dev/stdout");
