@@ -33,8 +33,10 @@ The bundled oe-core `meta` comes first and uses the `core_project` name (default
 `ubs:oe-core`) in the report. Extra layers follow in the supplied order. Mount
 each source tree read-only at `/ubs/layers/<mount>`; `subdir` is relative to the
 source tree root (default `.`). Mount `/ubs/downloads` read-only, even when empty.
-Mount a fresh writable xfs/ext4 workspace on `/ubs/work` per job. `TOPDIR`,
-`TMPDIR`, `DL_DIR`, the layer and tool paths are identical between jobs.
+Mount a fresh private writable workspace on `/ubs/work` per job. The worker's
+rootless Podman launcher bind-mounts a directory from the worker filesystem;
+direct invocations require XFS or ext4. `TOPDIR`, `TMPDIR`, `DL_DIR`, the layer
+and tool paths are identical between jobs.
 
 Select `bitbake_commit` from the immutable build context. The trusted caller
 stages that source snapshot in `/ubs/bitbake/source` with a sibling `commit`

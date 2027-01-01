@@ -1,7 +1,7 @@
 //! Trusted rootless OCI launcher. Workload code does not control Podman argv.
 
 mod probe;
-mod quota;
+mod workspace;
 
 use std::{
     borrow::Cow,
@@ -15,7 +15,7 @@ use std::{
             process::CommandExt as _,
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, MutexGuard},
     thread,
@@ -39,7 +39,7 @@ use ubs_model::types::PackageFormat;
 
 use crate::config::WorkerConfig;
 
-const OWNER_LABEL: &str = "io.universalbuildservice.quota-owner";
+const OWNER_LABEL: &str = "io.universalbuildservice.worker-owner";
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 const REAP_TIMEOUT: Duration = Duration::from_secs(8);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -50,7 +50,7 @@ pub(crate) struct Podman {
 }
 
 struct Inner {
-    layout: quota::Layout,
+    workspace: workspace::Workspace,
     engine: probe::Engine,
     owner: String,
     userns_size: u32,
@@ -61,12 +61,17 @@ struct Inner {
     yocto_images: Mutex<HashSet<String>>,
 }
 
+pub(crate) fn slot_workspace_path(build_root: &Path, slot: u32) -> PathBuf {
+    build_root.join("podman").join(slot.to_string())
+}
+
 impl Podman {
     pub(crate) async fn open(config: &WorkerConfig) -> Result<Self> {
-        let settings = config
+        let userns_size = config
             .podman()
             .context("missing Podman provider settings")?
-            .clone();
+            .userns_size;
+        let build_root = config.build.root_dir.clone();
         let slots = config.worker.slots;
         let package = [
             PackageFormat::Rpm,
@@ -83,16 +88,16 @@ impl Podman {
         .collect::<Vec<_>>();
         tokio::task::spawn_blocking(move || {
             let engine = probe::Engine::open()?;
-            let layout = quota::Layout::open(&settings, slots)?;
+            let workspace = workspace::Workspace::open(build_root, slots)?;
             let owner = format!(
                 "ubs-{}",
-                hex::encode(Sha256::digest(settings.quota_root.as_os_str().as_encoded_bytes()))
+                hex::encode(Sha256::digest(workspace.root().as_os_str().as_encoded_bytes()))
             );
             let inner = Arc::new(Inner {
-                layout,
+                workspace,
                 engine,
                 owner,
-                userns_size: settings.userns_size,
+                userns_size,
                 slots,
                 occupied: Mutex::new(HashSet::new()),
                 yocto_images: Mutex::new(HashSet::new()),
@@ -102,6 +107,7 @@ impl Podman {
             for slot in 0..slots {
                 inner.clear(slot)?;
             }
+            inner.workspace.check()?;
             let mut provider = Self { inner, package: HashMap::new() };
             for (format, reference) in package {
                 let (_, digest) = reference.rsplit_once('@').context("missing Package image manifest digest")?;
@@ -115,7 +121,7 @@ impl Podman {
                     Err(error) if error.downcast_ref::<ReapError>().is_some() => return Err(error),
                     Err(error) => {
                         provider.inner.engine.check()?;
-                        provider.inner.layout.check()?;
+                        provider.inner.workspace.check()?;
                         tracing::warn!(?format, error = %format!("{error:#}"), "withholding failed Podman Package format");
                         continue;
                     }
@@ -137,11 +143,22 @@ impl Podman {
 
     pub(crate) fn check_host(&self) -> Result<()> {
         self.inner.engine.check_active()?;
-        self.inner.layout.check()
+        self.inner.workspace.check()
+    }
+
+    pub(crate) fn slot_root(&self, slot: u32) -> Result<&Path> {
+        if self.inner.occupied()?.contains(&slot) {
+            return Err(ReapError::new(anyhow::anyhow!(
+                "Podman slot {slot} is active or quarantined"
+            ))
+            .into());
+        }
+        self.inner.workspace.slot(slot)
     }
 
     pub(crate) fn cleanup_slot(&self, slot: u32) -> Result<()> {
         let result = (|| {
+            self.inner.workspace.path(slot)?;
             self.inner.reserve(slot)?;
             self.inner.remove(&self.inner.name(slot), None)?;
             self.inner.clear(slot)?;
@@ -152,10 +169,11 @@ impl Podman {
 
     pub(crate) fn restore_yocto_output(&self, slot: u32) -> Result<()> {
         let restore = || -> Result<()> {
+            self.inner.workspace.path(slot)?;
             self.inner.reserve(slot)?;
             require_absent(&self.inner.engine, &self.inner.name(slot))?;
-            let layout = self.inner.layout.slot(slot)?;
-            let work = layout.path("root").join("yocto");
+            let root = self.inner.workspace.slot(slot)?;
+            let work = root.join("root/yocto");
             ensure!(
                 fs::symlink_metadata(&work)?.is_dir()
                     && work.canonicalize()?.as_os_str() == work.as_os_str(),
@@ -164,11 +182,10 @@ impl Podman {
             // The OCI process is gone. In the rootless storage namespace 0:0
             // denotes the worker's host UID/GID. Keep the walk within the
             // already-verified mount and never dereference workload symlinks.
+            let mut shell = self.inner.cleanup_command();
             probe::capture(
-                self.inner
-                    .engine
-                    .command_for(Duration::from_secs(30))
-                    .args(["unshare", "/usr/bin/find", "-P"])
+                workspace::guard(&mut shell, root)
+                    .args(["/usr/bin/find", "-P"])
                     .arg(&work)
                     .args([
                         "-xdev",
@@ -205,15 +222,11 @@ impl Podman {
             .values()
             .find(|(reference, _)| reference == image)
             .context("package image has not been qualified by Podman")?;
-        let layout = self.inner.layout.slot(slot)?;
-        ensure!(
-            layout.root_bytes() == launch.budget.disk_bytes,
-            "Package grant does not match root quota"
-        );
-        check_objects(layout, objects_path, launch.objects)?;
+        let workspace = self.slot_root(slot)?;
+        check_objects(workspace, objects_path, launch.objects)?;
         let mut attached = self.start_package(PackageStart {
             slot,
-            layout,
+            workspace,
             image: id,
             objects: objects_path,
             budget: launch.budget,
@@ -236,8 +249,8 @@ impl Podman {
 
     fn probe_package(&self, image: &str, setfcap: bool) -> Result<()> {
         let run = || -> Result<()> {
-            let layout = self.inner.layout.slot(0)?;
-            let mut object = tempfile::NamedTempFile::new_in(layout.path("input"))?;
+            let workspace = self.slot_root(0)?;
+            let mut object = tempfile::NamedTempFile::new_in(workspace.join("input"))?;
             object.write_all(b"ubs-podman-probe")?;
             object
                 .as_file()
@@ -246,12 +259,12 @@ impl Podman {
             let budget = Budget {
                 cpu_limit_millis: 100,
                 memory_bytes: 64 << 20,
-                disk_bytes: layout.root_bytes(),
+                disk_bytes: 0,
                 jobs: 1,
             };
             let mut attached = self.start_package(PackageStart {
                 slot: 0,
-                layout,
+                workspace,
                 image,
                 objects: object.path(),
                 budget,
@@ -281,7 +294,7 @@ impl Podman {
     fn start_package(&self, start: PackageStart<'_>) -> Result<YoctoAttached> {
         let PackageStart {
             slot,
-            layout,
+            workspace,
             image,
             objects,
             budget,
@@ -290,10 +303,10 @@ impl Podman {
             argv,
             deadline,
         } = start;
-        let root = layout.path("root");
+        let root = workspace.join("root");
         ensure!(
-            fs::read_dir(&root)?.next().is_none(),
-            "Package root project is not empty"
+            fs::read_dir(&root)?.next().transpose()?.is_none(),
+            "Package build root is not empty"
         );
         let mut command = self.inner.create(slot, budget, deadline)?;
         command
@@ -306,8 +319,6 @@ impl Podman {
                 &format!("UBS_PROBE_CPU={}", budget.cpu_limit_millis),
                 "--env",
                 &format!("UBS_PROBE_MEMORY={}", budget.memory_bytes),
-                "--env",
-                &format!("UBS_PROBE_ROOT={}", budget.disk_bytes),
             ]);
         if setfcap {
             command.args(["--cap-add=SETFCAP", "--env=UBS_PROBE_SETFCAP=1"]);
@@ -316,13 +327,13 @@ impl Podman {
             &mut command,
             &root,
             "/buildroot",
-            "rw,exec,nosuid,nodev,rprivate,Z",
+            "rw,exec,nosuid,nodev,rprivate",
         )?;
         bind(
             &mut command,
             objects,
             "/objects",
-            "ro,noexec,nosuid,nodev,rprivate,Z",
+            "ro,noexec,nosuid,nodev,rprivate",
         )?;
         command
             .args(["--", image, "-ec", ROOT_SETUP, "ubs-setup"])
@@ -399,11 +410,7 @@ impl Podman {
             self.inner.userns_size > 1000,
             "Yocto requires UID/GID 1000 in its user namespace"
         );
-        let layout = self.inner.layout.slot(slot)?;
-        ensure!(
-            layout.root_bytes() == budget.disk_bytes,
-            "Yocto grant does not match root quota"
-        );
+        let workspace = self.slot_root(slot)?;
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let mut command = self.inner.create(slot, budget, deadline)?;
         command
@@ -414,7 +421,7 @@ impl Podman {
                 &format!("--env=UBS_CPU_MILLIS={}", budget.cpu_limit_millis),
                 &format!("--env=UBS_MEMORY_BYTES={}", budget.memory_bytes),
             ]);
-        add_yocto_mounts(&mut command, layout, mounts)?;
+        add_yocto_mounts(&mut command, workspace, mounts)?;
         command.args(["--", image, "-E", "-B", "-c", YOCTO_GATE]);
         if qualification {
             command.arg(super::podman_yocto::PROBE);
@@ -425,7 +432,7 @@ impl Podman {
 
 struct PackageStart<'a> {
     slot: u32,
-    layout: &'a quota::Slot,
+    workspace: &'a Path,
     image: &'a str,
     objects: &'a Path,
     budget: Budget,
@@ -627,7 +634,7 @@ impl Inner {
             }
             Ok(attached)
         };
-        // These run before registration, with neither quota nor relay mounts.
+        // These run before registration, without workspace or relay mounts.
         qualify_namespace_capacity(
             self.slots,
             launch,
@@ -750,34 +757,16 @@ impl Inner {
     }
 
     fn clear(&self, slot: u32) -> Result<()> {
-        let layout = self.layout.slot(slot)?;
-        if projects_empty(layout)? {
-            return Ok(());
-        }
-        // The root may belong to an automatic subuid. The ordinary rootless
-        // storage namespace maps those IDs, without granting host privileges.
-        let mut command = self.engine.command_for(Duration::from_secs(30));
-        command.args(["unshare", "/usr/bin/find"]);
-        for role in quota::ROLES {
-            command.arg(layout.path(role));
-        }
-        command.args(["-xdev", "-mindepth", "1", "-delete"]);
-        probe::capture(&mut command, "clear verified Podman slot projects")?;
-        ensure!(
-            projects_empty(layout)?,
-            "Podman slot projects are not empty"
-        );
-        Ok(())
+        self.workspace.reset(slot, self.cleanup_command())
     }
-}
 
-fn projects_empty(slot: &quota::Slot) -> Result<bool> {
-    for role in quota::ROLES {
-        if fs::read_dir(slot.path(role))?.next().transpose()?.is_some() {
-            return Ok(false);
-        }
+    fn cleanup_command(&self) -> Command {
+        // The ordinary rootless storage namespace maps automatic subuids
+        // which may own staged files, without granting host privileges.
+        let mut command = self.engine.command_for(Duration::from_secs(30));
+        command.args(["unshare", "/usr/bin/sh"]);
+        command
     }
-    Ok(true)
 }
 
 fn exists(mut command: Command, name: &str) -> Result<bool> {
@@ -942,11 +931,11 @@ impl Drop for YoctoAttached {
     }
 }
 
-fn check_objects(slot: &quota::Slot, path: &Path, file: &File) -> Result<()> {
+fn check_objects(slot: &Path, path: &Path, file: &File) -> Result<()> {
     ensure!(
-        path.starts_with(slot.path("input"))
+        path.starts_with(slot.join("input"))
             && path.canonicalize()?.as_os_str() == path.as_os_str(),
-        "objects path is not inside the slot input project"
+        "objects path is not inside the slot input directory"
     );
     let opened = file.metadata()?;
     let named = fs::symlink_metadata(path)?;
@@ -973,47 +962,43 @@ pub(crate) enum YoctoMount<'a> {
     Tmp(&'a Path),
 }
 
-fn add_yocto_mounts(
-    command: &mut Command,
-    slot: &quota::Slot,
-    mounts: &[YoctoMount<'_>],
-) -> Result<()> {
+fn add_yocto_mounts(command: &mut Command, slot: &Path, mounts: &[YoctoMount<'_>]) -> Result<()> {
     let mut targets = HashSet::new();
     for mount in mounts {
         let (path, expected, target, options) = match *mount {
             YoctoMount::Downloads(path) => (
                 path,
-                slot.path("input/yocto/downloads"),
+                slot.join("input/yocto/downloads"),
                 Cow::Borrowed("/ubs/downloads"),
                 "ro,noexec",
             ),
             YoctoMount::Bitbake(path) => (
                 path,
-                slot.path("input/yocto/bitbake"),
+                slot.join("input/yocto/bitbake"),
                 Cow::Borrowed("/ubs/bitbake"),
                 "ro,noexec",
             ),
             YoctoMount::BitbakeSource(path) => (
                 path,
-                slot.path("input/yocto/bitbake/source"),
+                slot.join("input/yocto/bitbake/source"),
                 Cow::Borrowed("/ubs/bitbake/source"),
                 "ro,exec",
             ),
             YoctoMount::Sockets(path) => (
                 path,
-                slot.path("input/yocto/sockets"),
+                slot.join("input/yocto/sockets"),
                 Cow::Borrowed("/ubs/sockets"),
                 "ro,noexec",
             ),
             YoctoMount::Work(path) => (
                 path,
-                slot.path("root/yocto"),
+                slot.join("root/yocto"),
                 Cow::Borrowed("/ubs/work"),
                 "rw,exec",
             ),
             YoctoMount::Tmp(path) => (
                 path,
-                slot.path("tmp/yocto"),
+                slot.join("tmp/yocto"),
                 Cow::Borrowed("/tmp"),
                 "rw,noexec",
             ),
@@ -1021,7 +1006,7 @@ fn add_yocto_mounts(
                 ensure!(layer_name(name), "invalid Yocto layer directory name");
                 (
                     path,
-                    slot.path("input/yocto/layers").join(name),
+                    slot.join("input/yocto/layers").join(name),
                     Cow::Owned(format!("/ubs/layers/{name}")),
                     "ro,exec",
                 )
@@ -1045,11 +1030,11 @@ fn add_yocto_mounts(
             verify_sockets(path)?;
         }
         // All sources are exclusive to this attempt. The parent BitBake bind
-        // already relabels and chowns its source tree recursively.
+        // already chowns its source tree recursively.
         let ownership = if matches!(mount, YoctoMount::BitbakeSource(_)) {
             ""
         } else {
-            ",U,Z"
+            ",U"
         };
         bind(
             command,
@@ -1150,7 +1135,7 @@ shift 2
 if test "$action" = probe; then
     exec /usr/bin/setpriv --bounding-set=-sys_admin,-setpcap --inh-caps=-all --ambient-caps=-all /usr/bin/sh -ec "$probe"
 fi
-unset UBS_PROBE_CPU UBS_PROBE_MEMORY UBS_PROBE_ROOT UBS_PROBE_SETFCAP
+unset UBS_PROBE_CPU UBS_PROBE_MEMORY UBS_PROBE_SETFCAP
 exec /usr/bin/setpriv --bounding-set=-sys_admin,-setpcap --inh-caps=-all --ambient-caps=-all /usr/local/bin/ubs-builder-runner "$@""#;
 
 const PACKAGE_PROBE: &str = r#"
@@ -1162,12 +1147,8 @@ test "$(cat /sys/fs/cgroup/memory.max)" = "$UBS_PROBE_MEMORY"
 test "$(cat /sys/fs/cgroup/memory.swap.max)" = 0
 test "$(cat /sys/fs/cgroup/pids.max)" = 256
 test "$(cat /sys/fs/cgroup/cpu.max)" = "$((UBS_PROBE_CPU * 100)) 100000"
-test "$(stat -f -c %T /buildroot)" = xfs
-set -- $(stat -f -c '%b %S' /buildroot)
-test "$(($1 * $2))" = "$UBS_PROBE_ROOT"
 grep -Eq '^NoNewPrivs:[[:blank:]]+1$' /proc/self/status
 grep -Eq '^Seccomp:[[:blank:]]+2$' /proc/self/status
-grep -Eq ':container_t:s0:c[0-9]+,c[0-9]+$' /proc/self/attr/current
 awk -F: 'NR > 2 && $1 !~ /^[[:space:]]*lo$/ {exit 1}' /proc/net/dev
 awk '$5 == "/" && $6 ~ /^ro(,|$)/ {root=1}
      $5 == "/objects" && $6 ~ /^ro(,|$)/ {objects=1}
@@ -1193,7 +1174,6 @@ assert os.getpid() == 1 and os.getuid() == os.getgid() == 1000
 assert status['NoNewPrivs'].strip() == '1' and status['Seccomp'].strip() == '2'
 for key in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb'):
     assert int(status[key], 16) == 0
-assert ':container_t:s0:c' in read('/proc/self/attr/current')
 assert read('/proc/self/cgroup') == '0::/'
 assert read('/sys/fs/cgroup/pids.max') == '256'
 assert read('/sys/fs/cgroup/memory.swap.max') == '0'
@@ -1205,6 +1185,7 @@ for path in ('/', '/sys/fs/cgroup', '/ubs/bitbake', '/ubs/bitbake/source', '/ubs
 if len(sys.argv) == 2:
     exec(sys.argv[1])
 else:
+    os.environ['UBS_PODMAN_WORKSPACE'] = '1'
     os.execv('/usr/bin/python3', ('/usr/bin/python3', '-E', '-B', '/opt/ubs/runner/main.py', 'build'))
 "#;
 
@@ -1292,21 +1273,24 @@ mod tests {
         for path in [
             "relative",
             "/",
-            "/quota//root",
-            "/quota/../root",
-            "/quota:Z",
-            "/quota,exec",
-            "/quota\n--privileged",
+            "/workspace//root",
+            "/workspace/../root",
+            "/workspace:U",
+            "/workspace,exec",
+            "/workspace\n--privileged",
         ] {
             assert!(bind_path(Path::new(path)).is_err(), "{path}");
         }
-        assert_eq!(bind_path(Path::new("/quota/0/root"))?, "/quota/0/root");
+        assert_eq!(
+            bind_path(Path::new("/workspace/0/root"))?,
+            "/workspace/0/root"
+        );
         Ok(())
     }
 
     #[test]
     fn rejects_layer_destination_traversal_and_options() {
-        for name in ["", ".", "..", "/outside", "good:Z", "good,exec", "a/b"] {
+        for name in ["", ".", "..", "/outside", "good:U", "good,exec", "a/b"] {
             assert!(!layer_name(name), "{name}");
         }
         assert!(layer_name("meta-board_0.1+test"));

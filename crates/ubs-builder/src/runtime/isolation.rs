@@ -190,13 +190,7 @@ pub(super) fn preflight(
             .is_char_device(),
         "private /dev/null is missing"
     );
-    // The launcher owns quota enforcement and the backing filesystem. Check
-    // the usable capacity visible to the runner, regardless of filesystem type.
-    ensure!(
-        mount_capacity(root)? == Some(budget.disk_bytes),
-        "buildroot capacity does not match build budget"
-    );
-    Ok(())
+    check_root_capacity(root, budget.disk_bytes, service)
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -319,6 +313,23 @@ fn mount_capacity(path: impl AsRef<Path>) -> Result<Option<u64>> {
     let path = path.as_ref();
     let capacity = statvfs(path)?;
     Ok(capacity.f_blocks.checked_mul(capacity.f_frsize))
+}
+
+fn check_root_capacity(path: &Path, required: u64, service: bool) -> Result<()> {
+    let stats = statvfs(path)?;
+    if service {
+        // The service uses a private directory on a shared filesystem.
+        ensure!(
+            stats.f_bavail.saturating_mul(stats.f_frsize) >= required,
+            "not enough space for the buildroot budget"
+        );
+    } else {
+        ensure!(
+            stats.f_blocks.checked_mul(stats.f_frsize) == Some(required),
+            "buildroot capacity does not match build budget"
+        );
+    }
+    Ok(())
 }
 
 fn check_writable_mount(path: &str, fs_type: &str, has: impl Fn(&str) -> bool) -> Result<()> {
@@ -534,6 +545,17 @@ pub(super) fn reap_children_in(procfs: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_accepts_shared_filesystem_but_checks_free_space() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        check_root_capacity(dir.path(), 1, true)?;
+        assert!(check_root_capacity(dir.path(), 1, false).is_err());
+        let stats = statvfs(dir.path())?;
+        let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+        assert!(check_root_capacity(dir.path(), free + 1, true).is_err());
+        Ok(())
+    }
 
     #[test]
     fn service_rejects_mounts_that_bypass_isolation_or_disk_limits() {

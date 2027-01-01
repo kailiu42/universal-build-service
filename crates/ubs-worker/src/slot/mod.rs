@@ -304,7 +304,11 @@ fn start(
         generation: assign.lease_id,
         root: kube.map_or_else(
             || match runtime.config.podman() {
-                Some(settings) => settings.slot_root(slot).join("output/job"),
+                Some(_) => crate::provider::podman::slot_workspace_path(
+                    &runtime.config.build.root_dir,
+                    slot,
+                )
+                .join("output/job"),
                 None => runtime.config.build.root_dir.join(slot.to_string()),
             },
             |kube| kube.slot_root(slot),

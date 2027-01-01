@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
 from main import unique_object
-from session import Session, _proxy_ca_bundle, layer_subdir, proxy_settings, relay_address
+from session import (
+    Session, _proxy_ca_bundle, check_workspace, layer_subdir, proxy_settings, relay_address,
+)
 
 
 def request(**fields):
@@ -17,6 +21,20 @@ def request(**fields):
 
 
 class RequestTests(unittest.TestCase):
+    def test_podman_workspace_must_be_a_writable_mount_but_need_not_be_ext4_or_xfs(self):
+        work = Path("/ubs/work")
+        with patch("session.mount_type", return_value="btrfs"), \
+                patch("session.os.statvfs", return_value=SimpleNamespace(f_flag=0)):
+            check_workspace(work, podman=True)
+            with self.assertRaisesRegex(RuntimeError, "xfs or ext4"):
+                check_workspace(work, podman=False)
+        for filesystem, flags in ((None, 0), ("btrfs", os.ST_RDONLY)):
+            with self.subTest(filesystem=filesystem, flags=flags), \
+                    patch("session.mount_type", return_value=filesystem), \
+                    patch("session.os.statvfs", return_value=SimpleNamespace(f_flag=flags)), \
+                    self.assertRaisesRegex(RuntimeError, "private writable workspace"):
+                check_workspace(work, podman=True)
+
     def test_invalid_versions_and_duplicate_json(self):
         for version in [0, 2, True, "1", None]:
             with self.subTest(version=version), self.assertRaisesRegex(ValueError, "schema"):

@@ -101,6 +101,14 @@ def mount_type(path):
     return None
 
 
+def check_workspace(path, *, podman):
+    filesystem = mount_type(path)
+    if not filesystem or (not podman and filesystem not in ("ext4", "xfs")) \
+            or os.statvfs(path).f_flag & os.ST_RDONLY:
+        kind = "writable" if podman else "writable xfs or ext4"
+        raise RuntimeError(f"mount a private {kind} workspace at /ubs/work")
+
+
 def bitbake_source(snapshot, commit):
     if not mount_type(snapshot) or not os.statvfs(snapshot).f_flag & os.ST_RDONLY:
         raise ValueError("mount the selected BitBake snapshot read-only at /ubs/bitbake")
@@ -318,8 +326,7 @@ class Session:
     def activate(self):
         if os.geteuid() == 0:
             raise RuntimeError("the runner must not run as root")
-        if mount_type(self.top) not in ("ext4", "xfs"):
-            raise RuntimeError("mount a private xfs or ext4 workspace at /ubs/work")
+        check_workspace(self.top, podman=os.environ.get("UBS_PODMAN_WORKSPACE") == "1")
         if any(os.path.lexists(path) for path in (self.tmp, self.dl, self.conf.parent)):
             raise RuntimeError("BitBake needs a fresh work directory")
         if not self.mirror.is_dir():

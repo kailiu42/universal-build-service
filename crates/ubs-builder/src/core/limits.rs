@@ -14,7 +14,7 @@ pub struct Budget {
     pub cpu_limit_millis: u64,
     /// Hard memory ceiling in bytes.
     pub memory_bytes: u64,
-    /// Hard writable root ceiling in bytes.
+    /// Writable root budget in bytes; enforcement depends on the provider.
     pub disk_bytes: u64,
     /// Number of jobs after applying the project cap.
     pub jobs: u32,

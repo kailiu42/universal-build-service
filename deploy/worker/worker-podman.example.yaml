@@ -1,6 +1,6 @@
 # Example paths for ubs-worker-podman@staging-bootstrap.service.
-# Replace site settings and provision the account, profile, secret and quotas
-# before qualification. This file does not enable a worker.
+# Replace site settings and provision the account, profile, secret and build
+# filesystem before qualification. This file does not enable a worker.
 worker:
   id: staging-bootstrap-01
   pool: staging-bootstrap
@@ -23,15 +23,14 @@ storage:
 build:
   root_dir: /var/lib/ubs-worker-podman-staging-bootstrap/roots
 
+capacity:
+  # Certified total build disk budget, not a disk limit. Size for this host.
+  disk: 32GiB
+
 provider:
   kind: podman
   podman:
-    quota_root: /srv/ubs/podman-quota/staging-bootstrap
     userns_size: 65536
-    root: {bytes: 16GiB, inodes: 524288}
-    input: {bytes: 4GiB, inodes: 65536}
-    output: {bytes: 2GiB, inodes: 4096}
-    tmp: {bytes: 4GiB, inodes: 65536}
 
 workloads:
   package:
