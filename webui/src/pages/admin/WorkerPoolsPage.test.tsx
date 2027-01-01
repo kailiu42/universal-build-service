@@ -122,7 +122,9 @@ test("keeps a stale pool snapshot on service failure but drops it on denial", as
   const user = userEvent.setup();
   start();
   const busy = within(await screen.findByRole("region", { name: "Pool busy" }));
-  const table = busy.getByRole("table", { name: "Capacity and in-flight jobs" });
+  const table = busy.getByRole("table", {
+    name: "Capacity and in-flight jobs",
+  });
   const panel = within(screen.getByRole("region", { name: "Pools" }));
   const refresh = panel.getByRole("button", { name: "Refresh pools" });
   const updated = panel.getByText(/Last updated:/).textContent;

@@ -323,4 +323,3 @@ function Utilization({ ratio }: { ratio: number | null | undefined }) {
     </div>
   );
 }
-

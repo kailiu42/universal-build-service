@@ -39,4 +39,3 @@ test("converts the wire units without hiding sub-core values or utilization over
   expect(formatPercent(1.0123)).toBe("101.23%");
   expect(formatPercent(0.9896)).toBe("98.96%");
 });
-

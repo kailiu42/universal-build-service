@@ -194,4 +194,3 @@ export function resourcePoolsOptions(login: string) {
       readAdminSnapshot(api.GET("/ui-api/v1/resource-pools", { signal })),
   });
 }
-

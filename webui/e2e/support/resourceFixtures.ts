@@ -190,7 +190,6 @@ const resourcePools = {
   ],
 } satisfies Schema["ResourcePools"];
 
-
 export async function mockPackageResources(
   page: Page,
   {
