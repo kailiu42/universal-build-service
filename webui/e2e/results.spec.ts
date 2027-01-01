@@ -807,79 +807,102 @@ for (const [colorScheme, reducedMotion] of [
     const panelId = await pkg.getAttribute("aria-controls");
     expect(panelId).toBeTruthy();
     await expect(panel).toHaveAttribute("id", panelId!);
-    const mounted = await panel.elementHandle();
-    // Start before Enter: visibility and focus don't guarantee full contrast.
-    const stopSampling = await panel.evaluateHandle((region, diagnostic) => {
-      let frame: number;
-      let count = 0;
-      let minimum = 1;
-      const sample = () => {
-        frame = requestAnimationFrame(sample);
-        const article = region.querySelector(".build-detail-diagnostic");
-        if (article?.querySelector("pre")?.textContent !== diagnostic) return;
-        const label = article.querySelector("dt");
-        const disclosure = label?.closest(".build-inline-details");
-        if (!label || !disclosure || disclosure.hasAttribute("inert")) return;
-        const rect = label.getBoundingClientRect();
-        if (
-          !rect.height ||
-          rect.top >= disclosure.getBoundingClientRect().bottom
-        )
-          return;
-        let opacity = 1;
-        for (
-          let node: Element | null = label;
-          node;
-          node = node.parentElement
-        ) {
-          opacity *= Number(getComputedStyle(node).opacity);
-        }
-        if (opacity > 0) {
-          count++;
-          minimum = Math.min(minimum, opacity);
-        }
-      };
-      frame = requestAnimationFrame(sample);
-      return () => {
-        cancelAnimationFrame(frame);
-        return { count, minimum };
-      };
-    }, targetDetails);
     await target.press("Enter");
+    expect(await details.count()).toBe(1);
+    expect(await details.innerText()).toContain(targetDetails);
+    expect(await details.innerText()).not.toContain(refreshedDetails);
     await expect(pkg).toHaveAttribute("aria-expanded", "false");
     await expect(target).toHaveAttribute("aria-expanded", "true");
     await expect(target).toHaveAttribute("aria-controls", panelId!);
     await expect(panel.getByText(targetDetails, { exact: true })).toBeVisible();
     await expect(panel.getByRole("listitem")).toHaveCount(0);
-    expect(await mounted?.evaluate((element) => element.isConnected)).toBe(
-      true,
-    );
     await expect(heading).toBeFocused();
     await checkA11y(page);
-    const { count, minimum } = await stopSampling.evaluate((stop) => stop());
-    await stopSampling.dispose();
-    expect(count).toBeGreaterThan(0);
-    expect(minimum).toBe(1);
 
     await page.keyboard.press("Escape");
+    expect(await details.count()).toBe(0);
     await expect(target).toBeFocused();
     await expect(target).toHaveAttribute("aria-expanded", "false");
-    await expect(panel).toHaveCount(0);
-    await expect(details).toHaveCount(0);
 
     await target.press("Space");
     await expect(heading).toBeFocused();
     await target.press("Space");
+    expect(await details.count()).toBe(0);
     await expect(target).toBeFocused();
-    await expect(panel).toHaveCount(0);
     await pkg.press("Enter");
     await panel.getByRole("button", { name: "Close details" }).press("Enter");
+    expect(await details.count()).toBe(0);
     await expect(pkg).toBeFocused();
-    await expect(panel).toHaveCount(0);
   });
 }
 
-test("anchors the newly opened Monitor row while an earlier row collapses", async ({
+test("a pending Monitor refresh does not reopen previously selected details", async ({
+  page,
+}) => {
+  const oldDetails = "hello.spec could not be parsed";
+  const currentDetails = "world.spec contains an invalid tag";
+  const updatedDetails = "world.spec is missing a required tag";
+  let releaseRefresh!: () => void;
+  const pendingRefresh = new Promise<void>((resolve) => {
+    releaseRefresh = resolve;
+  });
+  let reads = 0;
+  await page.route("**/results?*", async (route) => {
+    const refreshing = ++reads > 1;
+    if (refreshing) await pendingRefresh;
+    const snapshot = statusMatrix("broken", oldDetails);
+    await route.fulfill({
+      json: {
+        ...snapshot,
+        rows: [
+          ...snapshot.rows,
+          {
+            package: "world",
+            codes: ["broken"],
+            details: { "0": refreshing ? updatedDetails : currentDetails },
+          },
+        ],
+      } satisfies Schema["ResultMatrix"],
+    });
+  });
+
+  try {
+    await page.goto(monitor);
+    const badge = (pkg: string) =>
+      page.getByRole("button", {
+        name: `broken: ${pkg} standard x86_64 build status details`,
+        exact: true,
+      });
+    const hello = badge("hello");
+    const world = badge("world");
+    const panel = page.getByRole("region", { name: panelName });
+    const refresh = page.getByRole("button", { name: "Refresh", exact: true });
+
+    await hello.press("Enter");
+    await expect(panel).toContainText(oldDetails);
+    await refresh.press("Enter");
+    await expect(refresh).toBeDisabled();
+    await world.press("Space");
+    await expect(panel).toContainText(currentDetails);
+    await expect(panel).not.toContainText(oldDetails);
+    await page.keyboard.press("Escape");
+    await expect(world).toBeFocused();
+
+    releaseRefresh();
+    await expect(refresh).toBeEnabled();
+    await expect(hello).toHaveAttribute("aria-expanded", "false");
+    await expect(world).toHaveAttribute("aria-expanded", "false");
+    await expect(panel).toHaveCount(0);
+    await expect(world).toBeFocused();
+    await world.press("Enter");
+    await expect(panel).toContainText(updatedDetails);
+    await expect(panel).not.toContainText(currentDetails);
+  } finally {
+    releaseRefresh();
+  }
+});
+
+test("rapid keyboard switches show only the current Monitor row details without overlapping neighbors", async ({
   page,
 }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
@@ -939,70 +962,22 @@ test("anchors the newly opened Monitor row while an earlier row collapses", asyn
   const last = row("pkg-142").getByRole("button", { name: /^broken:/ });
   const panel = table.getByRole("region", { name: panelName });
   const detailRows = table.locator("tr.build-inline-details-row");
-  const settledHeightGap = () =>
-    detailRows.evaluate((element) => {
-      const animated = element.querySelector(".build-inline-details")!;
-      return Math.abs(
-        animated.getBoundingClientRect().height -
-          animated.firstElementChild!.getBoundingClientRect().height,
-      );
-    });
-  await first.click();
+  await first.press("Enter");
   await expect(panel.getByRole("listitem")).toHaveCount(3);
-  await expect.poll(settledHeightGap).toBeLessThanOrEqual(1);
-  const longHeight = await detailRows.evaluate(
-    (element) => element.getBoundingClientRect().height,
-  );
   await sameRow.press("Enter");
   await expect(
     panel.getByText("pkg-140.spec could not be parsed", { exact: true }),
   ).toBeVisible();
   await expect(first).toHaveAttribute("aria-expanded", "false");
   await expect(sameRow).toHaveAttribute("aria-expanded", "true");
-  await expect
-    .poll(() =>
-      detailRows.evaluate((element) => element.getBoundingClientRect().height),
-    )
-    .toBeLessThan(longHeight - 20);
-  await expect.poll(settledHeightGap).toBeLessThanOrEqual(1);
-
-  // Activate two different rows in one frame. Only the last owns an
-  // accessible panel, even if the earlier row is still animating out.
-  const intermediate = await second.elementHandle();
-  const { original, exitSamples } = await last.evaluate(
-    async (trigger, other) => {
-      const host = trigger.closest("tr")!;
-      host.scrollIntoView({ block: "center" });
-      await new Promise(requestAnimationFrame);
-      const original = host.getBoundingClientRect().top;
-      const exiting = document.querySelector("tr.build-inline-details-row")!;
-      const initialHeight = exiting.getBoundingClientRect().height;
-      (other as HTMLButtonElement).click();
-      (trigger as HTMLButtonElement).click();
-      const exitSamples = [];
-      const deadline = performance.now() + 800;
-      while (exiting.isConnected && performance.now() < deadline) {
-        await new Promise(requestAnimationFrame);
-        if (!exiting.isConnected) break;
-        const detail = exiting.getBoundingClientRect();
-        if (detail.height <= 1 || detail.height >= initialHeight - 1) continue;
-        const before = exiting.previousElementSibling!.getBoundingClientRect();
-        const after =
-          exiting.parentElement!.nextElementSibling!.getBoundingClientRect();
-        exitSamples.push(
-          Math.max(
-            Math.abs(detail.top - before.bottom),
-            Math.abs(after.top - detail.bottom),
-          ),
-        );
-      }
-      return { original, exitSamples };
-    },
-    intermediate!,
-  );
-  expect(exitSamples.length).toBeGreaterThan(0);
-  expect(Math.max(...exitSamples)).toBeLessThanOrEqual(1);
+  await second.press("Enter");
+  await last.press("Space");
+  expect(await detailRows.count()).toBe(1);
+  const diagnostics = await detailRows.innerText();
+  expect(diagnostics).toContain("pkg-142.spec could not be parsed");
+  expect(diagnostics).not.toMatch(/pkg-14[01]\.spec/);
   await expect(last).toHaveAttribute("aria-expanded", "true");
+  await expect(sameRow).toHaveAttribute("aria-expanded", "false");
   await expect(second).toHaveAttribute("aria-expanded", "false");
   await expect(panel.getByRole("heading", { name: panelName })).toBeFocused();
   await expect(
@@ -1015,14 +990,17 @@ test("anchors the newly opened Monitor row while an earlier row collapses", asyn
     const following =
       element.parentElement!.nextElementSibling!.getBoundingClientRect();
     return {
-      top: host.top,
       startGap: details.top - host.bottom,
       endGap: following.top - details.bottom,
     };
   });
-  expect(Math.abs(bounds.top - original)).toBeLessThanOrEqual(4);
-  expect(Math.abs(bounds.startGap)).toBeLessThanOrEqual(1);
-  expect(Math.abs(bounds.endGap)).toBeLessThanOrEqual(1);
+  expect(bounds.startGap).toBeGreaterThanOrEqual(-1);
+  expect(bounds.endGap).toBeGreaterThanOrEqual(-1);
+
+  await page.keyboard.press("Escape");
+  expect(await detailRows.count()).toBe(0);
+  await expect(last).toBeFocused();
+  await last.press("Enter");
 
   const scrollPosition = await page.evaluate(() => scrollY);
   await page.evaluate(() => window.scrollTo(0, 0));

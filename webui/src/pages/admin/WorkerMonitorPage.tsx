@@ -5,8 +5,6 @@ import type { Schema } from "../../api/client";
 import { workerStatusOptions } from "../../api/queries/instance";
 import { sourcePackageName } from "../../build/sourcePackage";
 import { ArchitectureReadiness } from "../../components/ArchitectureReadiness";
-import { SlidingNumber } from "../../components/motion-primitives/sliding-number";
-import { Spotlight } from "../../components/motion-primitives/spotlight";
 import { Pagination, type PaginationProps } from "../../components/Pagination";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
@@ -112,17 +110,13 @@ function WorkerMonitor() {
             >
               {workerCounts.map(([key, label]) => (
                 <li key={key} className="tw:flex">
-                  <Card size="sm" className="tw:relative tw:w-full">
-                    <Spotlight
-                      size={140}
-                      className="tw:from-primary/12 tw:via-primary/6 tw:to-transparent tw:dark:from-primary/16 tw:dark:via-primary/8 tw:dark:to-transparent"
-                    />
-                    <CardContent className="tw:relative tw:grid tw:gap-2">
+                  <Card size="sm" className="tw:w-full">
+                    <CardContent className="tw:grid tw:gap-2">
                       <span className="tw:text-sm tw:font-medium tw:text-muted-foreground">
                         {label}
                       </span>
-                      <span className="tw:text-3xl tw:leading-none tw:font-semibold">
-                        <SlidingNumber value={snapshot.workers[key]} />
+                      <span className="tw:text-3xl tw:leading-none tw:font-semibold tw:tabular-nums">
+                        {snapshot.workers[key]}
                       </span>
                     </CardContent>
                   </Card>

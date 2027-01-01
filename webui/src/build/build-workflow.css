@@ -100,16 +100,6 @@
   min-inline-size: 0;
 }
 
-.build-inline-details {
-  min-inline-size: 0;
-  overflow: hidden;
-}
-
-.build-inline-details > div {
-  /* Include the panel's margins in the measured content height. */
-  display: flow-root;
-}
-
 :is(.core-table, .virtual-table) tbody tr > td.build-inline-details-cell {
   padding: 0;
   border: 0;
@@ -361,10 +351,6 @@
 
 .build-rebuild-feedback {
   color: var(--status-success-text);
-}
-
-.core-rebuild-dialog {
-  transition: none;
 }
 
 .core-rebuild-dialog h2 {

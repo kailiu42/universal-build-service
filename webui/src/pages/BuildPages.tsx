@@ -3,10 +3,6 @@ import { Link } from "@tanstack/react-router";
 import { ArrowRight, FolderGit2, Layers3 } from "lucide-react";
 import { useEffect } from "react";
 import { projectsOptions } from "../api/queries/projects";
-import { InView } from "../components/motion-primitives/in-view";
-import { SlidingNumber } from "../components/motion-primitives/sliding-number";
-import { Spotlight } from "../components/motion-primitives/spotlight";
-import { TextEffect } from "../components/motion-primitives/text-effect";
 import { Button, buttonVariants } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import "./core.css";
@@ -25,9 +21,7 @@ export function HomePage() {
         <div aria-hidden="true" className="core-dashboard-mark">
           <Layers3 />
         </div>
-        <TextEffect as="h1" per="word" preset="fade">
-          Welcome to UBS
-        </TextEffect>
+        <h1>Welcome to UBS</h1>
         <p className="core-muted">
           Build and distribute software packages across Linux distributions.
           Start with a project to find its packages, build results, and logs.
@@ -42,7 +36,7 @@ export function HomePage() {
           <h2 id="dashboard-projects">Public Projects</h2>
           {items && (
             <span className="core-dashboard-count">
-              <SlidingNumber value={items.length} /> on the first page
+              {items.length} on the first page
             </span>
           )}
         </div>
@@ -64,17 +58,14 @@ export function HomePage() {
             </Button>
           </div>
         ) : items.length === 0 ? (
-          <InView once>
-            <p className="core-panel core-dashboard-empty core-muted">
-              No public projects are available.
-            </p>
-          </InView>
+          <p className="core-panel core-dashboard-empty core-muted">
+            No public projects are available.
+          </p>
         ) : (
           <ul className="core-dashboard-grid">
             {items.slice(0, 6).map(({ name, title }) => (
               <li key={name}>
                 <Card className="core-dashboard-card">
-                  <Spotlight className="core-dashboard-light" />
                   <Link to="/project/show/$project" params={{ project: name }}>
                     <FolderGit2 aria-hidden="true" />
                     <span>

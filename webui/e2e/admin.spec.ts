@@ -414,8 +414,10 @@ test("worker monitor compares architectures and refreshes without exposing maske
 }) => {
   await mockSession(page, admin);
   let online = workers.workers.online;
-  await page.route(workersPath, (route) =>
-    route.fulfill({
+  let reads = 0;
+  await page.route(workersPath, (route) => {
+    reads++;
+    return route.fulfill({
       json:
         online !== workers.workers.online
           ? {
@@ -424,8 +426,8 @@ test("worker monitor compares architectures and refreshes without exposing maske
               waiting: [{ arch: "x86_64", jobs: 12 }],
             }
           : workers,
-    }),
-  );
+    });
+  });
   await page.goto("/admin/workers");
   await expect(
     page.getByText(
@@ -509,7 +511,6 @@ test("worker monitor compares architectures and refreshes without exposing maske
   ).toBeVisible();
   await expectAccessibleMain(page);
 
-  await page.emulateMedia({ reducedMotion: "reduce" });
   const counts = page
     .getByRole("region", { name: "Worker counts" })
     .getByRole("listitem");
@@ -521,24 +522,20 @@ test("worker monitor compares architectures and refreshes without exposing maske
     /^Dead\s*1$/,
     /^Away\s*0$/,
   ]);
-  await page.emulateMedia({ reducedMotion: "no-preference" });
+  expect(reads).toBe(1);
   online = 8;
   await refresh.press("Enter");
   await expect(waiting.getByRole("cell")).toHaveText(["12", "0"]);
-  const animatedDigit = counts
-    .filter({ hasText: "Online" })
-    .locator('[aria-hidden="true"]')
-    .getByText("8", { exact: true });
-  await expect
-    .poll(() =>
-      animatedDigit.evaluate((digit) => {
-        const glyph = digit.getBoundingClientRect();
-        const slot = digit.parentElement!.getBoundingClientRect();
-        return Math.abs(glyph.top - slot.top);
-      }),
-    )
-    .toBeLessThan(1);
-  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(counts).toHaveText([
+    /^Online\s*8$/,
+    /^Building\s*2$/,
+    /^Available\s*12$/,
+    /^Down\s*1$/,
+    /^Dead\s*1$/,
+    /^Away\s*0$/,
+  ]);
+  expect(reads).toBe(2);
+  await expect(refresh).toBeEnabled();
   online = 13;
   await refresh.press("Enter");
   await expect(counts).toHaveText([
@@ -553,4 +550,5 @@ test("worker monitor compares architectures and refreshes without exposing maske
   await expect
     .poll(async () => Math.abs((await fillRatio("2")) - 1 / 6))
     .toBeLessThan(0.005);
+  expect(reads).toBe(3);
 });
