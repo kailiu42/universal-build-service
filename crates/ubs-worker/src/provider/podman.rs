@@ -376,7 +376,7 @@ impl VerifiedNetwork {
                 "--dns-option=ndots:1",
             ]);
         } else {
-            command.args(["--network=none", "--dns=none"]);
+            command.arg("--network=none");
         }
     }
 }
@@ -1101,6 +1101,13 @@ mod tests {
     use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
 
     use super::*;
+
+    #[test]
+    fn offline_podman_disables_network_without_dns_options() {
+        let mut command = Command::new("podman");
+        VerifiedNetwork::args(&mut command, None);
+        assert!(command.get_args().eq(["--network=none"]));
+    }
 
     #[test]
     fn podman_source_network_must_be_exact_and_routable_without_embedded_dns() -> Result<()> {
