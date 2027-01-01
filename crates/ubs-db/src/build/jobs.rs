@@ -288,7 +288,7 @@ impl CancelMode {
         }
     }
 
-    pub(super) fn parse(value: &str) -> Result<Self, BuildError> {
+    pub(crate) fn parse(value: &str) -> Result<Self, BuildError> {
         match value {
             "kill" => Ok(Self::Kill),
             "discard" => Ok(Self::Discard),

@@ -6,7 +6,7 @@ use sqlx::{Acquire, PgTransaction};
 use ubs_model::{egress::EgressOrigin, types::Sha256, yocto::LayerPath};
 
 use super::tasks::{self, Completion, TaskError, TaskKind};
-use crate::build::jobs::JobLease;
+use crate::build::{Target, jobs::JobLease};
 
 /// Maximum number of per-recipe failures recorded for one fetch.
 pub const MAX_FETCH_FAILURES: usize = 4096;
@@ -46,6 +46,24 @@ pub enum DownloadError {
     /// PostgreSQL rejected the audit or the enclosing savepoint.
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+}
+
+pub(super) async fn lock_domain(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+) -> Result<Option<i64>, sqlx::Error> {
+    // Metadata writers lock project rows before cascading to the job. Hold
+    // both domain authority rows before taking the target and job locks.
+    sqlx::query_scalar(
+        "SELECT y.domain_id FROM repositories r
+         JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
+         JOIN yocto_projects y ON y.project_id = p.id
+         WHERE r.id = $1 AND y.role = 'composition' AND y.domain_id IS NOT NULL
+         FOR SHARE OF p, y",
+    )
+    .bind(target.repository_id)
+    .fetch_optional(&mut **tx)
+    .await
 }
 
 /// Atomically records the download audit and completes a live fetch.
@@ -94,18 +112,7 @@ pub async fn complete_fetch(
     if task.write_domain != Some(authorized_domain) {
         return Err(DownloadError::Scope);
     }
-    // Metadata writers lock project rows before cascading to the job. Hold
-    // both domain authority rows before taking the target and job locks.
-    let domain = sqlx::query_scalar::<_, i64>(
-        "SELECT y.domain_id FROM repositories r
-         JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
-         JOIN yocto_projects y ON y.project_id = p.id
-         WHERE r.id = $1 AND y.role = 'composition' AND y.domain_id IS NOT NULL
-         FOR SHARE OF p, y",
-    )
-    .bind(task.target.repository_id)
-    .fetch_optional(&mut *savepoint)
-    .await?;
+    let domain = lock_domain(&mut savepoint, &task.target).await?;
     super::plans::lock_target(&mut savepoint, &task.target).await?;
     let locked = tasks::lock_for_target(&mut savepoint, &task.target, lease).await?;
     if !locked.replay {

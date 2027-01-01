@@ -301,6 +301,7 @@ async fn start_task(
          WHERE t.repository_id = $1 AND t.arch = $2 AND t.requested_generation = $3
            AND t.requested_generation > 0
            AND CASE WHEN $5 THEN p.review_required AND p.generation = $3 AND p.context_id = $4
+                                 AND p.blob_sha256 IS NOT NULL AND NOT p.review_only
                     ELSE COALESCE(p.generation, 0) < $3 END
            AND NOT EXISTS (
                SELECT 1 FROM yocto_preparation_state q
@@ -804,8 +805,9 @@ pub(super) async fn lock_repository_targets(
 /// Prunes plans older than the newest `keep` plans in a repository, across its arches.
 ///
 /// If no override is supplied, keeps the newest [`DEFAULT_RETENTION`] plans.
-/// Current plans and plans referenced by an unsettled job, a current unit result,
-/// or a served publication remain. This does not delete cachestore objects or task receipts.
+/// Current plans and plans referenced by a queued or running preparation, an unsettled job,
+/// a current unit result, or a served publication remain. This does not delete cachestore
+/// objects or task receipts.
 /// Run pruning before acquiring any individual target lock in the transaction.
 ///
 /// # Errors
@@ -833,6 +835,11 @@ pub async fn prune(
                SELECT 1 FROM yocto_job_units u WHERE u.plan_id = p.id
                  AND NOT EXISTS (SELECT 1 FROM yocto_job_settlements s WHERE s.job_id = u.job_id)
            )
+           AND NOT EXISTS (
+               SELECT 1 FROM yocto_preparations q JOIN build_jobs j ON j.id = q.job_id
+               WHERE q.baseline_plan_id = p.id AND q.state IS NULL
+                 AND j.state IN ('scheduled', 'dispatched', 'building')
+           )
            AND NOT EXISTS (SELECT 1 FROM yocto_unit_results r WHERE r.plan_id = p.id)
            AND NOT EXISTS (SELECT 1 FROM yocto_plan_publication_refs r WHERE r.plan_id = p.id)",
     )
@@ -847,7 +854,9 @@ pub async fn prune(
 /// Lists distinct retained plan artifacts in `(domain_id, digest)` order.
 ///
 /// Pass the last pair as the exclusive cursor for the next page. Failed plans
-/// have no blob. Use a repeatable-read transaction if pages need to share one
+/// have no blob. Live preparations also retain their baseline in the frozen
+/// context's domain, even if the project's current domain has changed.
+/// Use a repeatable-read transaction if pages need to share one
 /// snapshot while plans or domain assignments are changing.
 ///
 /// # Errors

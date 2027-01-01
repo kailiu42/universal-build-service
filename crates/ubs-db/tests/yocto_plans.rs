@@ -1952,6 +1952,13 @@ async fn fetch_success_since_plan_requires_another_matching_completed_fetch() {
 
     let plan = install(pool, &epoch, &target, context_id, "b").await;
     assert!(
+        tasks::latest_fetch_for_plan(&mut conn, plan)
+            .await
+            .unwrap()
+            .is_none(),
+        "a fetch enqueued for the replaced plan does not block the new plan",
+    );
+    assert!(
         !tasks::fetch_succeeded_since_plan(&mut conn, plan, current.id)
             .await
             .unwrap(),
@@ -1989,33 +1996,33 @@ async fn fetch_success_since_plan_requires_another_matching_completed_fetch() {
         .await
         .unwrap();
     assert!(
-        tasks::fetch_succeeded_since_plan(&mut tx, plan, running.id)
+        !tasks::fetch_succeeded_since_plan(&mut tx, plan, running.id)
             .await
             .unwrap(),
-        "completion after installation counts even for a task enqueued earlier",
+        "late completion for the replaced plan does not count for its replacement",
     );
-    sqlx::query(
-        "UPDATE yocto_preparations SET updated_at = (SELECT created_at FROM yocto_plans WHERE id = $1)
-         WHERE id = $2",
-    )
-    .bind(plan)
-    .bind(current.id)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
+    assert!(
+        tasks::fetch_succeeded_since_plan(&mut tx, first_plan, -1)
+            .await
+            .unwrap(),
+        "the original fetch is recorded against its immutable plan",
+    );
+    tasks::complete(&mut tx, running.lease, Completion::Succeeded(&output))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
 
     assert!(
-        !tasks::fetch_succeeded_since_plan(&mut conn, plan, current.id)
+        !tasks::fetch_succeeded_since_plan(&mut conn, plan, running.id)
             .await
             .unwrap(),
         "a task's own success does not count",
     );
     assert!(
-        tasks::fetch_succeeded_since_plan(&mut conn, plan, running.id)
+        tasks::fetch_succeeded_since_plan(&mut conn, plan, current.id)
             .await
             .unwrap(),
-        "completion exactly at installation also counts",
+        "completion from a different fetch bound to the same plan counts",
     );
     assert!(
         !tasks::fetch_succeeded_since_plan(&mut conn, -1, running.id)
@@ -2024,6 +2031,191 @@ async fn fetch_success_since_plan_requires_another_matching_completed_fetch() {
         "an unknown plan does not match a successful fetch",
     );
     drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn preparation_baselines_survive_replacement_until_the_last_live_preparation_finishes() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let mut tx = pool.begin().await.unwrap();
+    let old = domains::create_domain(&mut tx, "old", None).await.unwrap();
+    let new = domains::create_domain(&mut tx, "new", None).await.unwrap();
+    let project: i64 = sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
+        .bind(target.repository_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    projects::set_domain(&mut tx, project, Some(old.id))
+        .await
+        .unwrap();
+    let mut inputs = json!({
+        "bitbake": {"project": "Composition"},
+        "layers": [],
+        "domain_id": old.id,
+    });
+    let context = tasks::store_context(&mut tx, &target, &digest("f"), &inputs)
+        .await
+        .unwrap();
+    inputs["config"] = json!("replacement");
+    let next_context = tasks::store_context(&mut tx, &target, &digest("e"), &inputs)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let generation = request(pool, &target).await;
+    let primary = start(pool, &epoch, &target, generation, context, 1).await;
+    let mut tx = pool.begin().await.unwrap();
+    let lease = lease_preparation(&mut tx, primary).await.lease;
+    let first = tasks::assignment(&mut tx, lease).await.unwrap().unwrap();
+    assert!(first.baseline.is_none());
+    let (blob, sigdata) = (digest("a"), digest("c"));
+    let plan = plans::complete_and_ingest(
+        &mut tx,
+        &epoch,
+        &target,
+        lease,
+        PlanCompletion::Planned {
+            index: PlanIndex {
+                blob_sha256: &blob,
+                units: &[unit("demo", "a")],
+            },
+            stats: &json!({
+                "context_id": context,
+                "attribution": {"sigdata_sha256": sigdata},
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE yocto_plans SET review_required = true WHERE id = $1")
+        .bind(plan)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    let fetch = tasks::enqueue_fetch(&mut tx, &target, plan, attempts(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let review = plans::start_review(&mut tx, &epoch, &target, generation, context, attempts(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let review_lease = lease_preparation(&mut tx, review).await.lease;
+    let assigned = tasks::assignment(&mut tx, review_lease)
+        .await
+        .unwrap()
+        .unwrap();
+    let baseline = assigned.baseline.unwrap();
+    assert!(assigned.review_only);
+    assert_eq!(baseline.plan_id, plan);
+    assert_eq!(baseline.context_id, context);
+    assert_eq!(baseline.blob_sha256, blob);
+    assert_eq!(baseline.sigdata_sha256, Some(sigdata));
+    tasks::complete(
+        &mut tx,
+        review_lease,
+        Completion::Failed(&json!({"code": "fixture"})),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let generation = request(pool, &target).await;
+    let replacement = start(pool, &epoch, &target, generation, next_context, 1).await;
+    let mut tx = pool.begin().await.unwrap();
+    let lease = lease_preparation(&mut tx, replacement).await.lease;
+    let assigned = tasks::assignment(&mut tx, lease).await.unwrap().unwrap();
+    assert_eq!(assigned.context.id, next_context);
+    assert_eq!(assigned.baseline.as_ref(), Some(&baseline));
+    assert!(!assigned.review_only);
+    let replacement_blob = digest("b");
+    finish(&mut tx, lease, &replacement_blob).await;
+    plans::ingest(
+        &mut tx,
+        &epoch,
+        &target,
+        replacement,
+        Some(PlanIndex {
+            blob_sha256: &replacement_blob,
+            units: &[unit("demo", "b")],
+        }),
+    )
+    .await
+    .unwrap();
+    projects::set_domain(&mut tx, project, Some(new.id))
+        .await
+        .unwrap();
+    assert!(
+        tasks::enqueue_fetch(&mut tx, &target, plan, attempts(1))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, Some(0))
+            .await
+            .unwrap(),
+        0,
+    );
+    assert_eq!(
+        plans::retained_blobs(&mut tx, &[old.id], None, 10)
+            .await
+            .unwrap(),
+        [(old.id, blob)],
+    );
+    let fetch_lease = lease_preparation(&mut tx, fetch).await.lease;
+    let assigned = tasks::assignment(&mut tx, fetch_lease)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(assigned.baseline.as_ref(), Some(&baseline));
+    assert!(!assigned.review_only);
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, Some(0))
+            .await
+            .unwrap(),
+        0,
+    );
+    let failure = json!({"code": "fixture"});
+    tasks::complete(&mut tx, fetch_lease, Completion::Failed(&failure))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, Some(0))
+            .await
+            .unwrap(),
+        1,
+    );
+    assert!(
+        plans::retained_blobs(&mut tx, &[old.id], None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tasks::complete(&mut tx, fetch_lease, Completion::Failed(&failure))
+        .await
+        .unwrap();
+    let receipt_baseline: i64 =
+        sqlx::query_scalar("SELECT baseline_plan_id FROM yocto_preparations WHERE id = $1")
+            .bind(fetch)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(receipt_baseline, plan);
+    tx.commit().await.unwrap();
     fixture.close().await;
 }
 

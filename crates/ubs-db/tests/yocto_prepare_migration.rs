@@ -7,6 +7,8 @@ use ubs_db::testing::TestDb;
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const LEGACY: i64 = 20261229001000;
 const PREPARE_JOBS: i64 = 20270101000000;
+const PLAN_REVIEW: i64 = 20270101000004;
+const PREPARE_BASELINE: i64 = 20270101000005;
 
 #[tokio::test]
 async fn upgrade_requeues_live_work_and_preserves_preparation_provenance() {
@@ -135,6 +137,67 @@ async fn upgrade_requeues_live_work_and_preserves_preparation_provenance() {
     .await
     .unwrap();
     assert!(new_id > last_task);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn baseline_upgrade_cancels_an_unbound_fetch_without_claiming_the_current_plan() {
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR.run_to(LEGACY, pool).await.unwrap();
+    seed_legacy_schema(pool).await;
+    MIGRATOR.run_to(PLAN_REVIEW, pool).await.unwrap();
+
+    let (fetch, job, live_plan): (i64, i64, i64) = sqlx::query_as(
+        "WITH job AS (
+             INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id, job_name,
+                                     srcmd5, versrel, bcnt, epoch, kind, task_spec, max_attempts,
+                                     state, attempt, lease_id, lease_expires_at, session_id)
+             SELECT p.repository_id, p.arch, '_yocto_prepare:fetch:legacy', j.repo_shard_id,
+                    'legacy-fetch', c.digest, '', 0, j.epoch, 'yocto_prepare', c.inputs, 3,
+                    'dispatched', 2, nextval('build_job_lease_seq'), now() + interval '1 hour', 'worker'
+             FROM yocto_preparations p JOIN build_jobs j ON j.id = p.job_id
+             JOIN yocto_contexts c ON c.id = p.context_id
+             WHERE p.kind = 'plan' AND p.state IS NULL
+             RETURNING id, repository_id, arch
+         ), fetch_receipt AS (
+             INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, job_id)
+             SELECT 'fetch', c.id, j.repository_id, j.arch, j.id
+             FROM job j JOIN yocto_contexts c USING (repository_id, arch)
+             RETURNING id, job_id, repository_id, arch
+         )
+         SELECT f.id, f.job_id, t.current_plan_id
+         FROM fetch_receipt f JOIN yocto_targets t USING (repository_id, arch)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let before = linked_provenance(pool).await;
+
+    MIGRATOR.run_to(PREPARE_BASELINE, pool).await.unwrap();
+
+    assert_eq!(
+        task_state(pool, fetch).await,
+        ("cancelled".into(), Some(job)),
+    );
+    let (attempt, baseline, output, still_current, released): (i32, Option<i64>, Value, i64, bool) =
+        sqlx::query_as(
+            "SELECT q.attempt, q.baseline_plan_id, q.output, t.current_plan_id,
+                    j.state = 'cancelled' AND j.lease_id IS NULL AND j.session_id IS NULL
+             FROM yocto_preparations q JOIN build_jobs j ON j.id = q.job_id
+             JOIN yocto_targets t ON (t.repository_id, t.arch) = (q.repository_id, q.arch)
+             WHERE q.id = $1",
+        )
+        .bind(fetch)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(attempt, 2);
+    assert!(baseline.is_none());
+    assert_eq!(output["code"], "baseline_unbound");
+    assert_eq!(still_current, live_plan);
+    assert!(released);
+    assert_eq!(linked_provenance(pool).await, before);
     fixture.close().await;
 }
 

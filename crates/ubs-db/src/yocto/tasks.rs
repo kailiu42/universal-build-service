@@ -1,5 +1,8 @@
 //! Immutable composition contexts and ordinary build-job preparation receipts.
 
+mod route;
+pub use route::{PreparationRoute, completion_epoch, locate_preparation};
+
 use std::{collections::BTreeMap, num::NonZeroU16};
 
 use serde::Deserialize as _;
@@ -107,14 +110,32 @@ pub struct LeasedTask {
     pub write_domain: Option<i64>,
 }
 
+/// Immutable reference to the installed plan selected when a preparation was queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Baseline {
+    /// Installed plan ID; it remains the receipt's identity after plan pruning.
+    pub plan_id: i64,
+    /// Fixed context that produced the installed plan.
+    pub context_id: i64,
+    /// Digest of the verified plan artifact.
+    pub blob_sha256: Sha256,
+    /// Digest of the signature evidence, when recorded by that plan's receipt.
+    pub sigdata_sha256: Option<Sha256>,
+}
+
 /// Committed preparation inputs and source routes; never serialize routes to the runner.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Assignment {
     /// Lease scope.
     pub task: LeasedTask,
-    /// Frozen context for this preparation (without an obligatory plan ID).
+    /// Frozen context for this preparation.
     pub context: Context,
+    /// Plan inputs pinned at enqueue, never inferred from the current pointer at assignment.
+    pub baseline: Option<Baseline>,
+    /// This plan preparation compares signatures without replacing the primary plan.
+    pub review_only: bool,
     /// Source-shard URLs for the BitBake and layer projects.
     pub storage_urls: BTreeMap<ProjectName, String>,
 }
@@ -160,6 +181,9 @@ pub enum TaskError {
     /// The exact ordinary job lease is no longer active or has been cancelled.
     #[error("Yocto preparation lease lost")]
     LeaseLost,
+    /// No current scheduler epoch exists for the preparation's architecture.
+    #[error("Yocto preparation scheduler epoch unavailable")]
+    EpochUnavailable,
     /// The completion does not match the already accepted receipt.
     #[error("conflicting Yocto preparation completion")]
     Conflict,
@@ -253,6 +277,7 @@ pub async fn context(conn: &mut PgConnection, id: i64) -> Result<Option<Context>
 ///
 /// Prefer [`super::planning::reconcile`] for scheduler resolve work. An active
 /// resolve for the same context is reused. Plan work must use [`super::plans::start_plan`].
+/// Use [`enqueue_fetch`] when scheduling from an observed installed plan.
 /// Rejects a missing context, an invalid target, or a conflicting resolve.
 pub async fn enqueue(
     tx: &mut PgTransaction<'_>,
@@ -291,6 +316,47 @@ pub async fn enqueue(
     enqueue_locked(tx, &target, kind, context_id, max_attempts, None, false).await
 }
 
+/// Enqueues a fetch for the specified installed plan only if it is still current.
+///
+/// # Errors
+///
+/// Requires READ COMMITTED and a live target. Returns a database error if the
+/// plan cannot be read or the preparation cannot be enqueued.
+pub async fn enqueue_fetch(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    plan_id: i64,
+    max_attempts: NonZeroU16,
+) -> Result<Option<i64>, TaskError> {
+    super::plans::lock_target(tx, target).await?;
+    require_live_target(tx, target).await?;
+    let context_id = sqlx::query_scalar(
+        "SELECT p.context_id FROM yocto_targets t JOIN yocto_plans p ON p.id = t.current_plan_id
+         WHERE t.repository_id = $1 AND t.arch = $2 AND p.id = $3
+           AND p.blob_sha256 IS NOT NULL AND NOT p.review_only",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(plan_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(context_id) = context_id else {
+        return Ok(None);
+    };
+    Ok(Some(
+        enqueue_locked(
+            tx,
+            target,
+            TaskKind::Fetch,
+            context_id,
+            max_attempts,
+            None,
+            false,
+        )
+        .await?,
+    ))
+}
+
 pub(super) async fn enqueue_locked(
     tx: &mut PgTransaction<'_>,
     target: &Target,
@@ -305,11 +371,31 @@ pub(super) async fn enqueue_locked(
         "WITH input AS MATERIALIZED (
              SELECT nextval(pg_get_serial_sequence('yocto_preparations', 'id')::regclass) AS id,
                     c.repository_id, c.arch, c.inputs, c.digest, p.repo_shard_id,
-                    coalesce(e.epoch, 1) AS epoch
-             FROM yocto_contexts c JOIN repositories r ON r.id = c.repository_id
+                    coalesce(e.epoch, 1) AS epoch, t.current_plan_id
+             FROM yocto_contexts c JOIN yocto_targets t USING (repository_id, arch)
+             JOIN repositories r ON r.id = c.repository_id
              JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
              LEFT JOIN leader_epochs e ON e.name = 'scheduler:' || c.arch AND e.epoch > 0
              WHERE c.id = $1 AND c.repository_id = $2 AND c.arch = $3
+         ), baseline AS (
+             SELECT p.id, p.context_id, p.blob_sha256,
+                    CASE WHEN q.state = 'succeeded' AND q.output ->> 'blob_sha256' = p.blob_sha256
+                              AND q.output #> '{stats,context_id}' = to_jsonb(p.context_id)
+                              AND jsonb_typeof(q.output #> '{stats,attribution,sigdata_sha256}') = 'string'
+                              AND q.output #>> '{stats,attribution,sigdata_sha256}' ~ '^[0-9a-f]{64}$'
+                         THEN q.output #>> '{stats,attribution,sigdata_sha256}'
+                    END AS sigdata_sha256
+             FROM input i JOIN yocto_plans p ON p.id = i.current_plan_id
+             JOIN yocto_preparations q ON q.id = p.task_id
+             JOIN yocto_contexts c ON c.id = p.context_id
+             WHERE p.blob_sha256 IS NOT NULL AND NOT p.review_only
+               AND CASE
+                   WHEN $4 = 'fetch' THEN p.context_id = $1
+                   WHEN $8 THEN p.context_id = $1 AND p.generation = $6 AND p.review_required
+                   WHEN $4 = 'plan' THEN p.generation < $6
+                       AND c.inputs -> 'domain_id' IS NOT DISTINCT FROM i.inputs -> 'domain_id'
+                   ELSE false
+               END
          ), job AS (
              INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id, job_name,
                                      srcmd5, versrel, bcnt, epoch, kind, task_spec, max_attempts)
@@ -319,10 +405,13 @@ pub(super) async fn enqueue_locked(
              RETURNING id AS job_id
          )
          INSERT INTO yocto_preparations (id, kind, context_id, repository_id, arch,
-                                         generation, settled_at, job_id, review_only)
+                                         generation, settled_at, job_id, review_only,
+                                         baseline_plan_id, baseline_context_id, baseline_blob_sha256,
+                                         baseline_sigdata_sha256)
          OVERRIDING SYSTEM VALUE
-         SELECT input.id, $4, $1, repository_id, arch, $6, $7, job.job_id, $8
-         FROM input CROSS JOIN job
+         SELECT input.id, $4, $1, repository_id, arch, $6, $7, job.job_id, $8,
+                baseline.id, baseline.context_id, baseline.blob_sha256, baseline.sigdata_sha256
+         FROM (input CROSS JOIN job) LEFT JOIN baseline ON true
          RETURNING id",
     )
     .bind(context_id)
@@ -363,27 +452,16 @@ pub(super) async fn read_preparation(
     lease: JobLease,
     include_replay: bool,
 ) -> Result<Option<LeasedTask>, TaskError> {
-    let (job_id, attempt, lease_id) = token(lease)?;
-    sqlx::query_as::<_, PreparationRow>(
-        "SELECT q.id, q.kind, q.context_id, q.repository_id, q.arch,
-                (j.task_spec ->> 'domain_id')::bigint AS write_domain
-         FROM yocto_preparations q JOIN build_jobs j ON j.id = q.job_id
-         WHERE j.id = $1 AND j.kind = 'yocto_prepare' AND j.attempt = $2
-           AND ($4::bigint IS NULL OR j.repo_shard_id = $4)
-           AND (($5 AND j.committed_lease_id = $3)
-                OR (j.lease_id = $3 AND j.state IN ('dispatched', 'building')
-                    AND j.lease_expires_at > clock_timestamp()
-                    AND (j.cancel_requested_at IS NULL OR ($5 AND j.cancel_mode = 'badhost'))))",
-    )
-    .bind(job_id)
-    .bind(attempt)
-    .bind(lease_id)
-    .bind(repo_shard_id)
-    .bind(include_replay)
-    .fetch_optional(conn)
-    .await?
-    .map(|row| row.leased(lease))
-    .transpose()
+    use crate::build::jobs::CancelMode;
+    Ok(route::read_route(conn, repo_shard_id, lease)
+        .await?
+        .filter(|route| {
+            (include_replay && route.committed)
+                || (!route.committed
+                    && (route.cancel_mode.is_none()
+                        || (include_replay && route.cancel_mode == Some(CancelMode::BadHost))))
+        })
+        .map(|route| route.task))
 }
 
 /// Returns the frozen preparation and trusted source routes for an active ordinary lease.
@@ -399,9 +477,45 @@ pub async fn assignment(
     let Some(task) = read_preparation(conn, None, lease, false).await? else {
         return Ok(None);
     };
-    let context = context(conn, task.context_id)
-        .await?
-        .ok_or(TaskError::ContextNotFound)?;
+    let row = sqlx::query_as::<_, AssignmentRow>(
+        "SELECT q.review_only, q.baseline_plan_id, q.baseline_context_id,
+                q.baseline_blob_sha256, q.baseline_sigdata_sha256, c.digest, c.inputs
+         FROM yocto_preparations q JOIN yocto_contexts c ON c.id = q.context_id
+         WHERE q.id = $1",
+    )
+    .bind(task.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let baseline = match (
+        row.baseline_plan_id,
+        row.baseline_context_id,
+        row.baseline_blob_sha256,
+        row.baseline_sigdata_sha256,
+    ) {
+        (Some(plan_id), Some(context_id), Some(blob), sigdata) => Some(Baseline {
+            plan_id,
+            context_id,
+            blob_sha256: blob.try_into().map_err(|_| TaskError::InvalidStoredValue)?,
+            sigdata_sha256: sigdata
+                .map(Sha256::try_from)
+                .transpose()
+                .map_err(|_| TaskError::InvalidStoredValue)?,
+        }),
+        (None, None, None, None) => None,
+        _ => return Err(TaskError::InvalidStoredValue),
+    };
+    let context = Context {
+        id: task.context_id,
+        target: task.target.clone(),
+        digest: row
+            .digest
+            .try_into()
+            .map_err(|_| TaskError::InvalidStoredValue)?,
+        inputs: row.inputs,
+    };
     let inputs = &context.inputs;
     let bitbake = inputs["bitbake"]["project"]
         .as_str()
@@ -430,6 +544,8 @@ pub async fn assignment(
     Ok(Some(Assignment {
         task,
         context,
+        baseline,
+        review_only: row.review_only,
         storage_urls: urls
             .into_iter()
             .map(|(name, url)| {
@@ -439,6 +555,17 @@ pub async fn assignment(
             })
             .collect::<Result<_, _>>()?,
     }))
+}
+
+#[derive(sqlx::FromRow)]
+struct AssignmentRow {
+    review_only: bool,
+    baseline_plan_id: Option<i64>,
+    baseline_context_id: Option<i64>,
+    baseline_blob_sha256: Option<String>,
+    baseline_sigdata_sha256: Option<String>,
+    digest: String,
+    inputs: Value,
 }
 
 /// Locks a preparation target and verifies the exact live ordinary job lease.
@@ -733,7 +860,8 @@ pub async fn latest_fetch(
     let row: Option<(i64, String)> = sqlx::query_as(
         "SELECT id, state FROM yocto_preparation_state
          WHERE repository_id = $1 AND arch = $2 AND context_id = $3 AND kind = 'fetch'
-           AND id > $4 ORDER BY id DESC LIMIT 1",
+           AND id > $4 AND (output ->> 'code') IS DISTINCT FROM 'baseline_unbound'
+         ORDER BY id DESC LIMIT 1",
     )
     .bind(target.repository_id)
     .bind(target.arch.as_str())
@@ -741,15 +869,40 @@ pub async fn latest_fetch(
     .bind(after_task_id)
     .fetch_optional(conn)
     .await?;
-    row.map(|(id, state)| {
-        let state = TaskState::deserialize(StrDeserializer::<DeserializeError>::new(&state))
-            .map_err(|_| TaskError::InvalidStoredValue)?;
-        Ok((id, state))
-    })
+    row.map(decode_fetch_state).transpose()
+}
+
+/// Reads the newest fetch specifically enqueued against this installed plan.
+///
+/// A fetch for a replaced plan never blocks or satisfies this query, even
+/// when the replacement uses the same context.
+///
+/// # Errors
+///
+/// Returns a database or decoding error if the fetch state could not be read.
+pub async fn latest_fetch_for_plan(
+    conn: &mut PgConnection,
+    plan_id: i64,
+) -> Result<Option<(i64, TaskState)>, TaskError> {
+    sqlx::query_as(
+        "SELECT s.id, s.state FROM yocto_preparations q
+         JOIN yocto_preparation_state s ON s.id = q.id
+         WHERE q.kind = 'fetch' AND q.baseline_plan_id = $1 ORDER BY q.id DESC LIMIT 1",
+    )
+    .bind(plan_id)
+    .fetch_optional(conn)
+    .await?
+    .map(decode_fetch_state)
     .transpose()
 }
 
-/// Reports whether another fetch for the plan's exact context and target succeeded since install.
+fn decode_fetch_state((id, state): (i64, String)) -> Result<(i64, TaskState), TaskError> {
+    let state = TaskState::deserialize(StrDeserializer::<DeserializeError>::new(&state))
+        .map_err(|_| TaskError::InvalidStoredValue)?;
+    Ok((id, state))
+}
+
+/// Reports whether another fetch bound to this exact plan succeeded.
 ///
 /// # Errors
 ///
@@ -761,10 +914,9 @@ pub async fn fetch_succeeded_since_plan(
 ) -> Result<bool, TaskError> {
     Ok(sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (
-             SELECT 1 FROM yocto_plans p JOIN yocto_preparations t
-               ON t.repository_id = p.repository_id AND t.arch = p.arch AND t.context_id = p.context_id
-             WHERE p.id = $1 AND t.kind = 'fetch' AND t.state = 'succeeded'
-               AND t.id <> $2 AND t.updated_at >= p.created_at
+             SELECT FROM yocto_preparations t
+             WHERE t.baseline_plan_id = $1 AND t.kind = 'fetch' AND t.state = 'succeeded'
+               AND t.id <> $2
          )",
     )
     .bind(plan_id)
@@ -796,7 +948,7 @@ pub(super) async fn require_live_target(
     Ok(())
 }
 
-fn token(lease: JobLease) -> Result<(i64, i32, i64), TaskError> {
+pub(super) fn token(lease: JobLease) -> Result<(i64, i32, i64), TaskError> {
     let attempt = i32::try_from(lease.job.attempt.get()).map_err(|_| TaskError::LeaseLost)?;
     let lease_id = i64::try_from(lease.lease_id.get()).map_err(|_| TaskError::LeaseLost)?;
     Ok((lease.job.id.get(), attempt, lease_id))
@@ -865,7 +1017,7 @@ pub(super) struct Locked {
     output: Option<Value>,
     badhost: bool,
     cancel_mode: Option<String>,
-    max_attempts: i32,
+    pub(super) max_attempts: i32,
 }
 
 impl Locked {

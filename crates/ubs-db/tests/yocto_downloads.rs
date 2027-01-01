@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use ubs_db::{
-    build::jobs::{CommitStatus, JobAttempt, JobLease},
+    build::jobs::{BuildJobState, CancelMode, CommitStatus, JobAttempt, JobLease},
     testing::TestDb,
     yocto::{
         downloads::{
@@ -70,6 +70,93 @@ async fn leased_fetch(pool: &PgPool) -> (LeasedTask, i64, OffsetDateTime) {
         .expect("read the leased job's expiration");
     tx.commit().await.expect("commit fetch fixture");
     (task, domain, expires_at)
+}
+
+#[tokio::test]
+async fn gateway_reads_exact_route_cancellation_and_current_scheduler_epoch() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let (task, _, expires_at) = leased_fetch(pool).await;
+    let mut tx = pool.begin().await.expect("begin route query");
+    let (shard, name): (i64, String) =
+        sqlx::query_as("SELECT repo_shard_id, job_name FROM build_jobs WHERE id = $1")
+            .bind(task.lease.job.id.get())
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read trusted route");
+    let route = tasks::locate_preparation(&mut tx, task.lease)
+        .await
+        .expect("read exact preparation assignment")
+        .expect("lease is live");
+    assert_eq!(route.task, task);
+    assert_eq!(route.repo_shard_id, shard);
+    assert_eq!(route.job_name, name);
+    assert_eq!(route.state, BuildJobState::Dispatched);
+    assert_eq!(route.lease_expires_at, Some(expires_at));
+    assert_eq!(route.cancel_mode, None);
+    assert!(!route.committed);
+    assert_eq!(route.max_attempts, NonZeroU16::MIN);
+
+    assert!(matches!(
+        tasks::completion_epoch(&mut tx, &task.target).await,
+        Err(TaskError::EpochUnavailable)
+    ));
+    sqlx::query(
+        "INSERT INTO leader_epochs (name, epoch, holder, acquired_at)
+         VALUES ('scheduler:x86_64', 3, 'replacement', clock_timestamp())",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("set successor epoch");
+    assert_eq!(
+        tasks::completion_epoch(&mut tx, &task.target)
+            .await
+            .expect("fence the successor epoch")
+            .epoch,
+        3
+    );
+    sqlx::query(
+        "UPDATE build_jobs SET cancel_mode = 'discard', cancel_requested_at = clock_timestamp()
+         WHERE id = $1",
+    )
+    .bind(task.lease.job.id.get())
+    .execute(&mut *tx)
+    .await
+    .expect("request cancellation");
+    assert_eq!(
+        tasks::locate_preparation(&mut tx, task.lease)
+            .await
+            .expect("load cancelled route")
+            .expect("Gateway can still locate the active lease")
+            .cancel_mode,
+        Some(CancelMode::Discard)
+    );
+    let wrong_attempt = JobLease {
+        job: JobAttempt {
+            attempt: Attempt::new(2),
+            ..task.lease.job
+        },
+        ..task.lease
+    };
+    assert!(
+        tasks::locate_preparation(&mut tx, wrong_attempt)
+            .await
+            .expect("check replaced attempt")
+            .is_none()
+    );
+    sqlx::query("UPDATE build_jobs SET lease_expires_at = clock_timestamp() WHERE id = $1")
+        .bind(task.lease.job.id.get())
+        .execute(&mut *tx)
+        .await
+        .expect("expire the lease");
+    assert!(
+        tasks::locate_preparation(&mut tx, task.lease)
+            .await
+            .expect("check expired lease")
+            .is_none()
+    );
+    tx.rollback().await.expect("release route fixture locks");
+    db.close().await;
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ pub mod layers;
 pub mod planning;
 pub mod plans;
 pub mod pr;
+pub mod prepare_commit;
 pub mod projects;
 pub mod publications;
 pub mod rebuilds;
