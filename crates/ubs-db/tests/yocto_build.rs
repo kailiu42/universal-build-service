@@ -32,7 +32,7 @@ use ubs_db::yocto::results::{
     enqueue_precise_wave, enqueue_wave, import_committed, job_units, reject_import, settle_lost,
     unit_results, unsettled_lost,
 };
-use ubs_db::yocto::tasks::{self, Completion, TaskKind};
+use ubs_db::yocto::tasks::{self, Completion};
 use ubs_db::yocto::views::unit_history;
 use ubs_model::types::{
     Attempt, BuildOutcome, FailureResolution, JobId, LeaseId, MultibuildName, RepoStateCode,
@@ -50,8 +50,12 @@ const LEASE: LeaseId = LeaseId::new(7);
 const DEADLINE: Duration = Duration::from_secs(5);
 const MD5: &str = "0123456789abcdef0123456789abcdef";
 
+#[path = "common/yocto_preparations.rs"]
+mod preparations;
 #[path = "common/yocto_rebuild_requests.rs"]
 mod rebuild_requests;
+
+use preparations::lease_preparation;
 
 #[tokio::test]
 async fn precise_wave_rejects_invalid_members_and_contexts_without_dispatching() {
@@ -327,12 +331,8 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
     tx.commit().await.expect("commit post-settlement planning");
 
     let mut tx = f.pool().begin().await.expect("begin planner completion");
-    let task = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(30))
-        .await
-        .expect("claim the post-settlement plan")
-        .pop()
-        .expect("post-settlement task is pending");
-    assert_eq!((task.lease.task_id, task.context_id), (task_id, f.context));
+    let task = lease_preparation(&mut tx, task_id).await;
+    assert_eq!(task.context_id, f.context);
     let blob = signature(B);
     tasks::complete(
         &mut tx,
@@ -2456,9 +2456,9 @@ impl Fixture {
             .expect("begin plan fixture transaction");
         let plan = sqlx::query_scalar(
             "WITH task AS (
-                 INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
-                     max_attempts, attempt, generation, settled_at, output)
-                 VALUES ('plan', $1, $2, $3, 'succeeded', 2, 1, $4, $5, '{}') RETURNING id
+                 INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, state,
+                     attempt, generation, settled_at, output)
+                 VALUES ('plan', $1, $2, $3, 'succeeded', 1, $4, $5, '{}') RETURNING id
              ) INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
                  settled_at, task_id, blob_sha256)
                SELECT $1, $2, $3, $6, $4, $5, id, $7 FROM task RETURNING id",

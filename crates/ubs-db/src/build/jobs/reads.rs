@@ -635,21 +635,21 @@ pub(super) async fn active_leases_for_worker(
     connection: &mut PgConnection,
     worker_id: &str,
 ) -> Result<Vec<JobLease>, BuildError> {
-    sqlx::query!(
-        r#"SELECT id, attempt, lease_id AS "lease_id!"
+    sqlx::query_as::<_, (i64, i32, i64)>(
+        "SELECT id, attempt, lease_id
            FROM build_jobs
-           WHERE worker_id = $1 AND kind IN ('package', 'yocto_build')
+           WHERE worker_id = $1 AND kind IN ('package', 'yocto_build', 'yocto_prepare')
                AND state IN ('dispatched', 'building')
-           ORDER BY id"#,
-        worker_id,
+           ORDER BY id",
     )
+    .bind(worker_id)
     .fetch_all(connection)
     .await?
     .into_iter()
-    .map(|row| {
+    .map(|(id, attempt, lease_id)| {
         Ok(JobLease {
-            job: from_db_attempt(row.id, row.attempt)?,
-            lease_id: from_db_lease(row.lease_id)?,
+            job: from_db_attempt(id, attempt)?,
+            lease_id: from_db_lease(lease_id)?,
         })
     })
     .collect()

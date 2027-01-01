@@ -45,14 +45,35 @@ pub async fn get_pr(
         return Err(AllocationError::RequiresReadCommitted);
     }
 
-    let lock = format!("{domain_id}:{}:{version}{pkgarch}", version.len());
-    advisory::xact_lock(tx, "yocto-pr-series", &lock).await?;
+    lock_series(tx, domain_id, version, pkgarch).await?;
 
     // Read in a separate statement so the snapshot includes the previous lock holder's commit.
     let value = match resolve_pr(tx, domain_id, version, pkgarch, checksum).await? {
         Revision::Reuse(value) => return Ok(value),
         Revision::Append(value) => value,
     };
+    append_pr(tx, domain_id, version, pkgarch, checksum, value).await?;
+    Ok(value)
+}
+
+pub(super) async fn lock_series(
+    tx: &mut PgTransaction<'_>,
+    domain_id: i64,
+    version: &str,
+    pkgarch: &str,
+) -> Result<(), sqlx::Error> {
+    let lock = format!("{domain_id}:{}:{version}{pkgarch}", version.len());
+    advisory::xact_lock(tx, "yocto-pr-series", &lock).await
+}
+
+pub(super) async fn append_pr(
+    conn: &mut PgConnection,
+    domain_id: i64,
+    version: &str,
+    pkgarch: &str,
+    checksum: &str,
+    value: i64,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO yocto_pr_values (domain_id, version, pkgarch, checksum, value)
          VALUES ($1, $2, $3, $4, $5)",
@@ -62,9 +83,9 @@ pub async fn get_pr(
     .bind(pkgarch)
     .bind(checksum)
     .bind(value)
-    .execute(&mut **tx)
+    .execute(conn)
     .await?;
-    Ok(value)
+    Ok(())
 }
 
 /// Returns the current checksum and revision of the local series, if any.

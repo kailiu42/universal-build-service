@@ -379,9 +379,9 @@ async fn install_plan(pool: &PgPool, repo: i64, generation: i64, units: &[(&str,
              VALUES ($1, 'x86_64', lpad($2::bigint::text, 64, '0'), '{}')
              RETURNING id, repository_id, arch
          ), task AS (
-             INSERT INTO yocto_tasks
-                 (kind, context_id, repository_id, arch, state, max_attempts, attempt, generation, settled_at)
-             SELECT 'plan', id, repository_id, arch, 'succeeded', 1, 1, $2, 0 FROM context
+             INSERT INTO yocto_preparations
+                 (kind, context_id, repository_id, arch, state, attempt, generation, settled_at)
+             SELECT 'plan', id, repository_id, arch, 'succeeded', 1, $2, 0 FROM context
              RETURNING context_id, repository_id, arch, id, generation
          )
          INSERT INTO yocto_plans

@@ -9,10 +9,10 @@ use sqlx::{Acquire, PgConnection, PgTransaction, Postgres, QueryBuilder, types::
 use ubs_model::types::Sha256;
 use ubs_model::yocto::YoctoPlanUnit;
 
-use super::tasks::{TaskError, require_live_target};
+use super::tasks::{self, Completion, TaskError, TaskKind, require_live_target};
 use crate::{
     advisory,
-    build::{BuildError, SchedulerEpoch, Target},
+    build::{BuildError, SchedulerEpoch, Target, jobs::JobLease},
     pool,
 };
 
@@ -241,28 +241,37 @@ pub async fn start_plan(
     if !owns_context {
         return Err(PlanError::WrongContext);
     }
-    Ok(sqlx::query_scalar(
-        "INSERT INTO yocto_tasks
-             (kind, context_id, repository_id, arch, generation, settled_at, max_attempts)
-         SELECT 'plan', $1, t.repository_id, t.arch, t.requested_generation, t.settle_seq, $5
+    let planning: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT t.requested_generation, t.settle_seq
          FROM yocto_targets t
-         WHERE t.repository_id = $2 AND t.arch = $3 AND t.requested_generation = $4
+         WHERE t.repository_id = $1 AND t.arch = $2 AND t.requested_generation = $3
            AND t.requested_generation > 0
            AND NOT EXISTS (
-               SELECT 1 FROM yocto_tasks q
+               SELECT 1 FROM yocto_preparation_state q
                WHERE q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'plan'
                  AND (q.state IN ('pending', 'running')
                       OR (q.generation = t.requested_generation AND q.state IN ('succeeded', 'failed')))
-           )
-         RETURNING id",
+           )",
     )
-    .bind(context_id)
     .bind(target.repository_id)
     .bind(target.arch.as_str())
     .bind(requested_generation)
-    .bind(i32::from(max_attempts.get()))
     .fetch_optional(&mut **tx)
-    .await?)
+    .await?;
+    if planning.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(
+        tasks::enqueue_locked(
+            tx,
+            target,
+            TaskKind::Plan,
+            context_id,
+            max_attempts,
+            planning,
+        )
+        .await?,
+    ))
 }
 
 /// Finds the newest completed plan task for the target that has not been superseded.
@@ -276,7 +285,7 @@ pub async fn ready_plan(
 ) -> Result<Option<ReadyPlan>, PlanError> {
     let row: Option<(i64, Option<String>)> = sqlx::query_as(
         "SELECT q.id, CASE WHEN q.state = 'succeeded' THEN q.output ->> 'blob_sha256' END
-         FROM yocto_tasks q
+         FROM yocto_preparations q
          JOIN yocto_targets t USING (repository_id, arch)
          LEFT JOIN yocto_plans p ON p.id = t.current_plan_id
          WHERE q.repository_id = $1 AND q.arch = $2 AND q.kind = 'plan'
@@ -360,6 +369,75 @@ pub async fn ingest(
     .await
 }
 
+/// Verified plan completion to store and install atomically.
+#[derive(Debug, Clone, Copy)]
+pub enum PlanCompletion<'a> {
+    /// Artifact and index verified by the trusted caller.
+    Planned {
+        /// Indexed units and verified artifact digest.
+        index: PlanIndex<'a>,
+        /// Validated plan summary.
+        stats: &'a Value,
+    },
+    /// Sanitized planner failure, with no artifact to index.
+    Failed(&'a Value),
+}
+
+/// Installs a verified plan and settles its ordinary job in the same transaction.
+///
+/// # Errors
+///
+/// Rejects a superseded input, wrong phase, conflicting receipt, lost lease,
+/// stale scheduler epoch, or failure to install the index.
+pub async fn complete_and_ingest(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    lease: JobLease,
+    completion: PlanCompletion<'_>,
+) -> Result<i64, PlanError> {
+    let mut savepoint = tx.begin().await?;
+    let result = async {
+        fence_target(&mut savepoint, epoch, target).await?;
+        lock_target(&mut savepoint, target).await?;
+        let id = tasks::preparation_id(&mut savepoint, lease).await?;
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM yocto_preparations q
+                 LEFT JOIN yocto_planning_cursors c USING (repository_id, arch)
+                 WHERE q.id = $1 AND q.repository_id = $2 AND q.arch = $3 AND q.kind = 'plan'
+                   AND (c.repository_id IS NULL OR
+                        (c.effective_context_id = q.context_id AND c.effective_round = c.input_round
+                         AND c.effective_generation = q.generation))
+             )",
+        )
+        .bind(id)
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .fetch_one(&mut *savepoint)
+        .await?;
+        if !current {
+            return Err(PlanError::Superseded);
+        }
+        let (receipt, write) = match completion {
+            PlanCompletion::Planned { index, stats } => (
+                Completion::Planned {
+                    blob_sha256: index.blob_sha256,
+                    stats,
+                },
+                PlanWrite::Index(index),
+            ),
+            PlanCompletion::Failed(failure) => {
+                (Completion::Failed(failure), PlanWrite::TaskFailure)
+            }
+        };
+        tasks::complete(&mut savepoint, lease, receipt).await?;
+        write_plan_locked(&mut savepoint, epoch, target, id, write).await
+    }
+    .await;
+    pool::finish(savepoint, result).await
+}
+
 /// Records a failed plan for a successful task whose artifact is deterministically invalid.
 ///
 /// The caller supplies the matching artifact digest and a sanitized, deterministic failure
@@ -432,7 +510,7 @@ async fn write_plan_locked(
     lock_target(tx, target).await?;
     require_live_target(tx, target).await?;
     let task = sqlx::query_as::<_, PlanTask>(
-        "SELECT state, context_id, generation, settled_at, output FROM yocto_tasks
+        "SELECT state, context_id, generation, settled_at, output FROM yocto_preparations
          WHERE id = $1 AND repository_id = $2 AND arch = $3 AND kind = 'plan'
            AND state IN ('succeeded', 'failed')",
     )

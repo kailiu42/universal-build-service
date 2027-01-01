@@ -1,4 +1,4 @@
-//! Durable scheduler coordination for composition planning. Planner leases stay in [`tasks`].
+//! Durable scheduler coordination for composition planning.
 
 use std::num::NonZeroU16;
 
@@ -9,10 +9,10 @@ use ubs_model::types::Sha256;
 
 use super::{
     plans::{self, PlanError, PlanningState},
-    tasks::{self, TaskKind},
+    tasks::{self, Completion, TaskKind},
 };
 use crate::{
-    build::{SchedulerEpoch, Target},
+    build::{SchedulerEpoch, Target, jobs::JobLease},
     pool,
 };
 
@@ -272,6 +272,102 @@ pub async fn reconcile(
     pool::finish(savepoint, result).await
 }
 
+/// Validated resolve output and, on success, the resulting fixed inputs.
+#[derive(Debug, Clone, Copy)]
+pub enum ResolveCompletion<'a> {
+    /// The trusted caller validated the report against the original context.
+    Resolved {
+        /// Sanitized resolve receipt.
+        output: &'a Value,
+        /// Frozen inputs with the verified revisions.
+        input: Input<'a>,
+    },
+    /// Sanitized terminal resolve failure.
+    Failed(&'a Value),
+}
+
+/// Settles a resolve lease, installs its fixed inputs, and starts planning atomically.
+///
+/// # Errors
+///
+/// Rejects stale leadership, a superseded input, a fenced lease, or failure to
+/// persist the fixed inputs or enqueue planning. All writes roll back together.
+pub async fn complete_resolve(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    lease: JobLease,
+    completion: ResolveCompletion<'_>,
+    max_attempts: NonZeroU16,
+) -> Result<Reconcile, PlanError> {
+    let mut savepoint = tx.begin().await?;
+    let result = async {
+        plans::fence_target(&mut savepoint, epoch, target).await?;
+        plans::lock_target(&mut savepoint, target).await?;
+        let id = tasks::preparation_id(&mut savepoint, lease).await?;
+        let row = load(&mut savepoint, target, false).await?;
+        let cursor = row
+            .as_ref()
+            .and_then(|row| row.cursor.as_deref())
+            .filter(|c| {
+                c.desired_resolve
+                    && c.resolve_round == Some(c.input_round)
+                    && c.resolve_task_id == Some(id)
+                    && c.resolve_context_id == Some(c.desired_context_id)
+            })
+            .ok_or(PlanError::Superseded)?;
+        let attempt =
+            i32::try_from(lease.job.attempt.get()).map_err(|_| tasks::TaskError::LeaseLost)?;
+        let receipt = ResolveAttempt {
+            task_id: id,
+            attempt,
+        };
+        let (completed, action) = match completion {
+            ResolveCompletion::Resolved { output, input } => (
+                Completion::Succeeded(output),
+                InputAction::Resolved { receipt, input },
+            ),
+            ResolveCompletion::Failed(failure) => (
+                Completion::Failed(failure),
+                InputAction::ResolveFailed(receipt),
+            ),
+        };
+        tasks::complete(&mut savepoint, lease, completed).await?;
+        if cursor.resolve_consumed {
+            if let ResolveCompletion::Resolved { input, .. } = completion {
+                let effective = tasks::context(
+                    &mut savepoint,
+                    cursor
+                        .effective_context_id
+                        .ok_or(PlanError::ArtifactMismatch)?,
+                )
+                .await?
+                .ok_or(PlanError::ArtifactMismatch)?;
+                if &effective.digest != input.digest || &effective.inputs != input.inputs {
+                    return Err(PlanError::ArtifactMismatch);
+                }
+            }
+            return Ok(Reconcile::Unchanged);
+        }
+        let observed = snapshot(&mut savepoint, target).await?.map(|s| s.version);
+        match reconcile_locked(
+            &mut savepoint,
+            epoch,
+            target,
+            observed,
+            action,
+            max_attempts,
+        )
+        .await?
+        {
+            Reconcile::Stale => Err(PlanError::Superseded),
+            result => Ok(result),
+        }
+    }
+    .await;
+    pool::finish(savepoint, result).await
+}
+
 async fn reconcile_locked(
     tx: &mut PgTransaction<'_>,
     epoch: &SchedulerEpoch,
@@ -323,7 +419,7 @@ async fn reconcile_locked(
                 "failed"
             };
             if !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM yocto_tasks
+                "SELECT EXISTS (SELECT 1 FROM yocto_preparations
                  WHERE id = $1 AND kind = 'resolve' AND attempt = $2 AND state = $3)",
             )
             .bind(receipt.task_id)
@@ -448,7 +544,7 @@ async fn start_fixed(
 
 async fn resolve_cancelled(conn: &mut PgConnection, id: Option<i64>) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM yocto_tasks WHERE id = $1 AND state = 'cancelled')",
+        "SELECT EXISTS (SELECT 1 FROM yocto_preparation_state WHERE id = $1 AND state = 'cancelled')",
     )
     .bind(id)
     .fetch_one(conn)

@@ -1653,9 +1653,9 @@ impl Composition {
         let mut tx = pool.begin().await.expect("begin plan setup");
         let plan = sqlx::query_scalar(
             "WITH task AS (
-                 INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state, max_attempts,
+                 INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, state,
                      attempt, generation, settled_at, output)
-                 SELECT 'plan', $1, t.repository_id, t.arch, 'succeeded', 1, 1,
+                 SELECT 'plan', $1, t.repository_id, t.arch, 'succeeded', 1,
                      GREATEST(t.requested_generation, COALESCE((
                          SELECT max(p.generation) + 1 FROM yocto_plans p
                          WHERE p.repository_id = t.repository_id AND p.arch = t.arch

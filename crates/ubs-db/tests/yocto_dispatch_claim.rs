@@ -16,7 +16,7 @@ use ubs_db::advisory;
 use ubs_db::build::jobs::{
     BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, CancelOutcome, JobAttempt,
     MatchCursor, NewYoctoBuildJob, PgBuildJobQueue, PgBuildJobs, YoctoClaim, YoctoCommit,
-    YoctoDomainCaps, kill_building_job, yocto_control_jobs,
+    YoctoDispatchKind, YoctoDispatchSpec, YoctoDomainCaps, kill_building_job, yocto_control_jobs,
 };
 use ubs_db::build::reservations::{self, ReservationRequest};
 use ubs_db::build::workers::PgWorkers;
@@ -220,7 +220,7 @@ async fn queues_reservations_resume_and_retry_use_the_correct_kind_and_scope() {
     let package_claim = claimed.pop().unwrap();
     assert_eq!(package_claim.item.lease.job.id, package);
     assert_eq!(package_claim.item.buildinfo, "<buildinfo/>");
-    let lease = f
+    let claim = f
         .queue
         .claim_yocto_priced(
             &selector,
@@ -231,6 +231,7 @@ async fn queues_reservations_resume_and_retry_use_the_correct_kind_and_scope() {
             |page| {
                 let first = &page[0];
                 assert_eq!(first.candidate.id, yocto);
+                assert!(matches!(&first.task_spec, YoctoDispatchSpec::Build(_)));
                 assert_eq!(first.candidate.package_name, "_yocto_build:1");
                 assert_eq!(first.candidate.profile.as_ref().unwrap().model_version, 2);
                 let sibling = &page[1].candidate;
@@ -250,8 +251,9 @@ async fn queues_reservations_resume_and_retry_use_the_correct_kind_and_scope() {
         .await
         .unwrap()
         .unwrap()
-        .item
-        .lease;
+        .item;
+    assert_eq!(claim.kind, YoctoDispatchKind::Build);
+    let lease = claim.lease;
     let mut conn = f.pool().acquire().await.unwrap();
     assert_eq!(
         PgBuildJobs
@@ -1146,9 +1148,9 @@ impl Fixture {
                  INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
                  VALUES ($1, $2, $3, '{}') RETURNING id
              ), task AS (
-                 INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
-                                          max_attempts, attempt, generation, settled_at, output)
-                 SELECT 'plan', id, $1, $2, 'succeeded', 2, 1, 1, 0, '{}' FROM context
+                 INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, state,
+                                                 attempt, generation, settled_at, output)
+                 SELECT 'plan', id, $1, $2, 'succeeded', 1, 1, 0, '{}' FROM context
                  RETURNING id, context_id
              ), plan AS (
                  INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
