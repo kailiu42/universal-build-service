@@ -12,7 +12,7 @@ import {
 
 type Details = NonNullable<ReturnType<typeof useInlineBuildDetails>>;
 type WrapDetails = (content: ReactNode, open: boolean) => ReactNode;
-const collapsed = { height: 0, opacity: 0 };
+const collapsed = { height: 0 };
 const ease = "easeInOut";
 
 function Disclosure({
@@ -46,22 +46,19 @@ function Disclosure({
       inert={!open}
       aria-hidden={open ? undefined : true}
       initial={reduced ? false : collapsed}
-      animate={{ height: reduced ? "auto" : (height ?? "auto"), opacity: 1 }}
+      animate={{ height: reduced ? "auto" : (height ?? "auto") }}
       exit={collapsed}
       transition={{ duration, ease }}
     >
       <div ref={content}>
         <BuildStatusDetails {...details}>
           {(diagnostics) => (
-            <motion.div
+            <div
               className="build-detail-diagnostics"
               key={JSON.stringify([pkg, repository, arch])}
-              initial={reduced ? false : { opacity: 0.35 }}
-              animate={{ opacity: 1 }}
-              transition={{ duration, ease }}
             >
               {diagnostics}
-            </motion.div>
+            </div>
           )}
         </BuildStatusDetails>
       </div>

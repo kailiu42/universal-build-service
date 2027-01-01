@@ -764,11 +764,16 @@ test("opens package and target status on a narrow project page without changing 
   await expect(page.getByLabel("Architecture")).toHaveValue("x86_64");
 });
 
-for (const reducedMotion of ["reduce", "no-preference"] as const) {
-  test(`Package Build Results switches same-target diagnostics by keyboard (${reducedMotion})`, async ({
+for (const [colorScheme, reducedMotion] of [
+  ["light", "reduce"],
+  ["light", "no-preference"],
+  ["dark", "reduce"],
+  ["dark", "no-preference"],
+] as const) {
+  test(`Package Build Results switches same-target diagnostics by keyboard (${colorScheme}, ${reducedMotion})`, async ({
     page,
   }) => {
-    await page.emulateMedia({ reducedMotion });
+    await page.emulateMedia({ colorScheme, reducedMotion });
     const targetDetails = "Repository metadata is being republished";
     const pkgDetails = `${refreshedDetails}\n${liveDetails}\n${additionalDetails}`;
     const fixture = statusMatrix("unresolvable", pkgDetails);
@@ -803,6 +808,43 @@ for (const reducedMotion of ["reduce", "no-preference"] as const) {
     expect(panelId).toBeTruthy();
     await expect(panel).toHaveAttribute("id", panelId!);
     const mounted = await panel.elementHandle();
+    // Start before Enter: visibility and focus don't guarantee full contrast.
+    const stopSampling = await panel.evaluateHandle((region, diagnostic) => {
+      let frame: number;
+      let count = 0;
+      let minimum = 1;
+      const sample = () => {
+        frame = requestAnimationFrame(sample);
+        const article = region.querySelector(".build-detail-diagnostic");
+        if (article?.querySelector("pre")?.textContent !== diagnostic) return;
+        const label = article.querySelector("dt");
+        const disclosure = label?.closest(".build-inline-details");
+        if (!label || !disclosure || disclosure.hasAttribute("inert")) return;
+        const rect = label.getBoundingClientRect();
+        if (
+          !rect.height ||
+          rect.top >= disclosure.getBoundingClientRect().bottom
+        )
+          return;
+        let opacity = 1;
+        for (
+          let node: Element | null = label;
+          node;
+          node = node.parentElement
+        ) {
+          opacity *= Number(getComputedStyle(node).opacity);
+        }
+        if (opacity > 0) {
+          count++;
+          minimum = Math.min(minimum, opacity);
+        }
+      };
+      frame = requestAnimationFrame(sample);
+      return () => {
+        cancelAnimationFrame(frame);
+        return { count, minimum };
+      };
+    }, targetDetails);
     await target.press("Enter");
     await expect(pkg).toHaveAttribute("aria-expanded", "false");
     await expect(target).toHaveAttribute("aria-expanded", "true");
@@ -814,6 +856,10 @@ for (const reducedMotion of ["reduce", "no-preference"] as const) {
     );
     await expect(heading).toBeFocused();
     await checkA11y(page);
+    const { count, minimum } = await stopSampling.evaluate((stop) => stop());
+    await stopSampling.dispose();
+    expect(count).toBeGreaterThan(0);
+    expect(minimum).toBe(1);
 
     await page.keyboard.press("Escape");
     await expect(target).toBeFocused();
