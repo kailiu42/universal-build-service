@@ -21,6 +21,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
 use std::{
     env, fs,
+    io::{Read as _, Seek as _},
     path::{Path, PathBuf},
 };
 use tempfile::tempdir;
@@ -28,6 +29,7 @@ use tempfile::tempdir;
 const DSC: &str = "patch_2.7.6-7.dsc";
 const PATCH_DEB: &str = "patch_2.7.6-7_amd64.deb";
 const BUILDINFO: &str = "patch_2.7.6-7_amd64.buildinfo";
+const CHANGES: &str = "patch_2.7.6-7_amd64.changes";
 const SOURCES: [(&str, &str); 3] = [
     (
         DSC,
@@ -175,15 +177,49 @@ fn setup() -> Result<TestSetup> {
     })
 }
 
+fn assert_deb_member_epochs(path: &Path, expected_epoch: u64) -> Result<()> {
+    let mut deb = File::open(path)?;
+    let mut magic = [0; 8];
+    deb.read_exact(&mut magic)?;
+    ensure!(&magic == b"!<arch>\n", "invalid Debian ar magic");
+    // dpkg-deb writes SOURCE_DATE_EPOCH to each outer ar member. The inner
+    // tar members instead clamp their mtimes, so older source files can stay older.
+    for stem in ["debian-binary", "control.tar", "data.tar"] {
+        let mut header = [0; 60];
+        deb.read_exact(&mut header)?;
+        let name = std::str::from_utf8(&header[..16])?.trim();
+        ensure!(
+            name == stem
+                || name
+                    .strip_prefix(stem)
+                    .is_some_and(|suffix| suffix.starts_with('.')),
+            "expected {stem} member, found {name}"
+        );
+        let epoch = std::str::from_utf8(&header[16..28])?
+            .trim()
+            .parse::<u64>()?;
+        ensure!(
+            epoch == expected_epoch,
+            "{name} ar header epoch {epoch}, expected {expected_epoch}"
+        );
+        let size = std::str::from_utf8(&header[48..58])?
+            .trim()
+            .parse::<i64>()?;
+        deb.seek_relative(size + size % 2)?;
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a capped rootless Podman filesystem and pinned Debian patch inputs"]
 fn reproducibility_patch_on_fresh_merged_usr_roots() -> Result<()> {
     use super::{
-        Command, FreshRoot, LocalCancellation, LocalEvent, LocalRun, OciRoot, REPLAY_SOURCE_MTIMES,
-        Session, ShellExit, TerminalAction, WorkRoot, assert_artifacts, assert_native_build_date,
-        assert_reproducibility, bind, checked, inspect_offline, log_tail, podman_unshare,
-        relocate_sources, terminal, unix_seconds,
+        Command, FreshRoot, LocalCancellation, LocalEvent, LocalRun, OciRoot, REPLAY_EPOCH,
+        REPLAY_SOURCE_MTIMES, Session, ShellExit, TerminalAction, WorkRoot, assert_artifacts,
+        assert_native_build_date, assert_reproducibility, bind, checked, inspect_offline, log_tail,
+        podman_unshare, relocate_sources, terminal, unix_seconds,
     };
+    use ubs_builder::local::LocalBuildPolicy;
 
     let TestSetup {
         fixture,
@@ -194,12 +230,19 @@ fn reproducibility_patch_on_fresh_merged_usr_roots() -> Result<()> {
         mut harness,
     } = setup()?;
     let install_image = env::var("UBS_DEBIAN_INSTALL_IMAGE")?;
-    for mtime in REPLAY_SOURCE_MTIMES {
+    for (buildtime, mtime) in [None, Some(REPLAY_EPOCH)]
+        .into_iter()
+        .flat_map(|buildtime| REPLAY_SOURCE_MTIMES.map(|mtime| (buildtime, mtime)))
+    {
         let attempt = tempdir()?;
-        let run = LocalRun::new(
+        let run = LocalRun::new_with_policy(
             relocate_sources(inputs(&fixture)?, attempt.path(), mtime)?,
             profile.clone(),
             budget,
+            LocalBuildPolicy {
+                buildtime,
+                ..Default::default()
+            },
         )?;
         let baseline = OciRoot::new(&mounts)?;
         let working = OciRoot::new(&mounts)?;
@@ -221,39 +264,80 @@ fn reproducibility_patch_on_fresh_merged_usr_roots() -> Result<()> {
         let started = unix_seconds()?;
         let (outputs, log) = harness.observe(attempt.path(), |session| run.build(root(), session));
         let finished = unix_seconds()?;
-        let outputs =
-            outputs.with_context(|| format!("build Debian patch:\n{}", log_tail(&log)))?;
-        assert_reproducibility(&log, "debian", attempt.path())?;
-        assert_artifacts(&outputs, &[PATCH_DEB, DSC, BUILDINFO])?;
+        let outputs = outputs.with_context(|| {
+            format!(
+                "build Debian patch with {buildtime:?}, source mtime {mtime}:\n{}",
+                log_tail(&log)
+            )
+        })?;
+        assert_reproducibility(&log, "debian", attempt.path(), buildtime)?;
+        assert_artifacts(&outputs, &[PATCH_DEB, DSC, BUILDINFO, CHANGES])?;
+        // Inspect the original linked executable: dh_strip removes its DWARF
+        // from the main package. Bookworm's native dpkg-buildflags supplies
+        // the prefix map; UBS does not supply one.
+        const PROBE: &[u8] = br#"
+test "$(id -u)" = 399 &&
+test -t 0 &&
+test "$(readlink /bin)" = usr/bin &&
+test "$(dpkg-query -W -f='${Status}' usrmerge)" = 'install ok installed' &&
+awk '$5 ~ /^\/(usr|bin|lib[^/]*)(\/|$)/ {bad=1} END {exit bad}' /proc/self/mountinfo &&
+cd /ubs-build/DEBS/tree &&
+changelog_date=$(dpkg-parsechangelog -SDate) &&
+test -n "$changelog_date" &&
+grep -Fx "Date: $changelog_date" ../patch_2.7.6-7_amd64.changes &&
+LC_ALL=C readelf --debug-dump=info src/patch > /tmp/patch-dwarf &&
+awk '/DW_AT_comp_dir/ {
+    if ($NF ~ /^\.\// || $NF == ".") mapped = $NF
+    if ($NF ~ /^\//) { print; absolute = 1 }
+} END {
+    if (mapped) print "Mapped DW_AT_comp_dir:", mapped
+    exit (absolute || !mapped)
+}' /tmp/patch-dwarf
+exit $?
+"#;
         let (exit, transcript) = terminal(
             &mut harness,
             root(),
             &profile,
             budget,
             staging.path(),
-            [(b"" as &[u8], TerminalAction::Bytes(br#"
-test "$(id -u)" = 399 &&
-test -t 0 &&
-test "$(readlink /bin)" = usr/bin &&
-test "$(dpkg-query -W -f='${Status}' usrmerge)" = 'install ok installed' &&
-awk '$5 ~ /^\/(usr|bin|lib[^/]*)(\/|$)/ {bad=1} END {exit bad}' /proc/self/mountinfo &&
-native_epoch=$(dpkg-parsechangelog -l/ubs-build/DEBS/tree/debian/changelog -STimestamp) &&
-test -n "$native_epoch" &&
-recorded_epoch=$(sed -n 's/^ SOURCE_DATE_EPOCH="\([0-9][0-9]*\)"$/\1/p' /ubs-build/DEBS/patch_2.7.6-7_amd64.buildinfo) &&
-test "$recorded_epoch" = "$native_epoch"
-exit $?
-"#))],
+            [(b"" as &[u8], TerminalAction::Bytes(PROBE))],
         )?;
         ensure!(
             exit == ShellExit::Code(0),
             "Debian terminal check failed: {}",
             log_tail(&transcript)
         );
-        let date = inspect_offline(
+        let info = fs::read_to_string(outputs.path().join(BUILDINFO))?;
+        for field in [
+            "Source: patch",
+            "Version: 2.7.6-7",
+            "Build-Architecture: amd64",
+        ] {
+            ensure!(
+                info.lines().any(|line| line == field),
+                "{BUILDINFO}: missing {field}"
+            );
+        }
+        ensure!(
+            !info.lines().any(|line| line.starts_with("Build-Path:")),
+            "{BUILDINFO}: dpkg must not disclose a build path outside its /build/ allowlist"
+        );
+        let epoch = info
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(" SOURCE_DATE_EPOCH=\"")?
+                    .strip_suffix('"')
+            })
+            .context("missing recorded SOURCE_DATE_EPOCH in Debian buildinfo")?
+            .parse()?;
+        assert_deb_member_epochs(&outputs.path().join(PATCH_DEB), epoch)?;
+        let dates = inspect_offline(
             &install_image,
             &[
                 (&outputs.path().join(PATCH_DEB), "/patch.deb"),
                 (&outputs.path().join(BUILDINFO), "/buildinfo"),
+                (&outputs.path().join(CHANGES), "/changes"),
             ],
             r#"
             dpkg -i /patch.deb >&2
@@ -265,14 +349,23 @@ exit $?
             build_date=$(sed -n 's/^Build-Date: //p' /buildinfo)
             test -n "$build_date"
             date --date "$build_date" +%s
+            changelog_date=$(sed -n 's/^Date: //p' /changes)
+            test -n "$changelog_date"
+            date --date "$changelog_date" +%s
         "#,
         )?;
-        assert_native_build_date(
-            BUILDINFO,
-            std::str::from_utf8(&date)?.trim().parse()?,
-            started,
-            finished,
-        )?;
+        // Bookworm's dpkg-buildpackage preserves an explicit SOURCE_DATE_EPOCH,
+        // but dpkg-genbuildinfo still uses localtime for Build-Date, even on
+        // the frozen replay. dpkg-genchanges keeps the changelog's Date.
+        let mut dates = std::str::from_utf8(&dates)?.lines();
+        let wall_clock = dates.next().context("missing Debian build date")?.parse()?;
+        let changelog = dates
+            .next()
+            .context("missing Debian changelog date")?
+            .parse()?;
+        assert_eq!(epoch, buildtime.unwrap_or(changelog));
+        assert_native_build_date(BUILDINFO, wall_clock, started, finished)?;
+        eprintln!("Debian replay {buildtime:?}, source mtime {mtime}: ar member epoch {epoch}");
         ensure!(
             !baseline.0.path().join("ubs-build").exists(),
             "working build mutated baseline"

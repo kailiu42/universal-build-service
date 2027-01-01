@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempPath};
 use ubs_proto::builder::v1;
 
-use super::{LocalBudget, LocalCancellation, LocalMode, Session, root};
+use super::{
+    LocalBudget, LocalBuildPolicy, LocalCancellation, LocalMode, Session, resolve_checks, root,
+};
 use crate::core::{self, TrustedProfile};
 
 /// Checked size and digest of one opened regular input object.
@@ -212,9 +214,11 @@ impl Inputs {
         inputs: PublicInputs,
         trusted: &TrustedProfile,
         budget: LocalBudget,
-        recipe_checks: bool,
+        policy: LocalBuildPolicy,
         resolve_profile: impl FnOnce(&[u8], &[InputObject]) -> Result<([u8; 32], T)>,
-    ) -> Result<(Self, T)> {
+    ) -> Result<(Self, T, &'static str)> {
+        let (recipe_checks, check_source) =
+            resolve_checks(policy.snapshot_checks, policy.override_checks);
         let format = core::recipe_format(&inputs.recipe).context("unsupported local recipe")?;
         let run_id = format!("local-{}", hex::encode(root::nonce()?));
         let mut table = Table::default();
@@ -327,6 +331,12 @@ impl Inputs {
         build_inputs.objects = table.blobs;
         wire.inputs = Some(build_inputs);
         wire.recipe = inputs.recipe;
+        if let Some(buildtime) = policy.buildtime.filter(|&time| time != 0) {
+            wire.options = Some(v1::BuildOptions {
+                buildtime: Some(buildtime),
+                ..Default::default()
+            });
+        }
         wire.checks = Some(v1::CheckPolicy {
             recipe_checks: Some(recipe_checks),
             ..Default::default()
@@ -356,6 +366,7 @@ impl Inputs {
                 install_objects,
             },
             selection,
+            check_source,
         ))
     }
 

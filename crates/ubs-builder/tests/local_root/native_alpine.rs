@@ -20,20 +20,23 @@
 
 use super::{
     ARCH, CheckCase, Command, Dependency, File, Harness, ID_MAP, INTERRUPT, InputObject,
-    InstallFlags, LocalBudget, LocalProfile, LocalRun, Podman, PublicInputs, PublicOrigin, Root,
-    RootIdentity, Session, ShellExit, Source, TerminalAction, WAIT, assert_check_marker, bind,
-    budget, checked, fingerprint, log_tail, podman_unshare, required_path, source_bytes, terminal,
+    InstallFlags, LocalBudget, LocalProfile, LocalRun, Podman, PublicInputs, PublicOrigin,
+    REPLAY_SOURCE_MTIMES, Root, RootIdentity, Session, ShellExit, Source, TerminalAction, WAIT,
+    assert_check_marker, assert_native_build_date, assert_reproducibility, bind, budget, checked,
+    fingerprint, log_tail, metadata_field, podman_unshare, relocate_sources, required_path,
+    source_bytes, terminal, unix_seconds,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use rustix::fs::{FallocateFlags, fallocate, statfs, statvfs};
 use sha2::{Digest as _, Sha256};
 use std::{
     env, fs,
-    io::{Seek as _, Write as _},
+    io::{Read as _, Seek as _, Write as _},
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 use tempfile::{NamedTempFile, TempDir, tempdir, tempfile};
-use ubs_builder::local::VerifiedOutputs;
+use ubs_builder::local::{LocalBuildPolicy, VerifiedOutputs};
 
 const LOCK: &str =
     include_str!("../../../ubs-worker/tests/fixtures/multiformat/alpine-packages.lock");
@@ -643,25 +646,86 @@ fn negatives(
     test.assert_no_staging()
 }
 
-#[test]
-#[ignore = "requires pinned Alpine patch inputs, rootless Podman and a dedicated capped reflink block filesystem"]
-fn reproducibility_locked_patch_reenters_cleans_and_rejects_failures() -> Result<()> {
-    use super::{
-        REPLAY_SOURCE_MTIMES, archive_metadata, assert_native_build_date, assert_reproducibility,
-        metadata_field, relocate_sources, unix_seconds,
-    };
-    use std::time::UNIX_EPOCH;
+fn assert_patch_archive(
+    outputs: &VerifiedOutputs,
+    artifact: &str,
+    name: &str,
+    arch: &str,
+    member: &str,
+    epoch: u64,
+) -> Result<()> {
+    let reader = flate2::read::MultiGzDecoder::new(File::open(outputs.path().join(artifact))?);
+    let mut archive = tar::Archive::new(reader);
+    // APK v2 concatenates signature, control and data streams. The ephemeral
+    // key changes the signature; compare the control and payload evidence instead.
+    archive.set_ignore_zeros(true);
+    let (mut pkginfo, mut payload) = (false, false);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        match entry.path()?.to_str() {
+            Some(".PKGINFO") => {
+                let mut info = String::new();
+                entry.read_to_string(&mut info)?;
+                for (field, expected) in [
+                    ("pkgname", name),
+                    ("pkgver", "2.8-r0"),
+                    ("origin", "patch"),
+                    ("arch", arch),
+                ] {
+                    assert_eq!(
+                        metadata_field(&info, field)?,
+                        expected,
+                        "{artifact}: {field}"
+                    );
+                }
+                assert_eq!(
+                    metadata_field(&info, "builddate")?.parse::<u64>()?,
+                    epoch,
+                    "{artifact}: abuild builddate"
+                );
+                assert_eq!(
+                    entry.header().mtime()?,
+                    epoch,
+                    "{artifact}: .PKGINFO tar mtime"
+                );
+                pkginfo = true;
+            }
+            Some(path) if path == member => {
+                ensure!(
+                    entry.header().entry_type().is_file(),
+                    "{artifact}: {member} is not a regular file"
+                );
+                assert_eq!(
+                    entry.header().mtime()?,
+                    epoch,
+                    "{artifact}: {member} tar mtime"
+                );
+                payload = true;
+            }
+            _ => {}
+        }
+    }
+    ensure!(pkginfo, "{artifact}: missing .PKGINFO");
+    ensure!(payload, "{artifact}: missing {member}");
+    Ok(())
+}
 
+fn replay_patch(buildtime: Option<u64>) -> Result<()> {
     const APKBUILD: &str = "/ubs-build/alpine-input/APKS/recipe/APKBUILD";
+    const BUILD_DIR: &str = "/ubs-build/alpine-home/src/patch-2.8";
 
     let mut test = Setup::new()?;
     let mut previous = None;
     for (index, mtime) in REPLAY_SOURCE_MTIMES.into_iter().enumerate() {
         let attempt = tempdir()?;
-        let run = LocalRun::new(
+        let run = LocalRun::new_with_policy(
             relocate_sources(patch_inputs(&test.fixture)?, attempt.path(), mtime)?,
             test.profile.clone(),
             test.budget,
+            LocalBuildPolicy {
+                buildtime,
+                ..Default::default()
+            },
         )?;
         let baseline = Root::directory(&test.mounts.join("baseline"))?;
         let (installed, log) = test.observe(|session| run.install(baseline.fresh(), session));
@@ -681,38 +745,51 @@ fn reproducibility_locked_patch_reenters_cleans_and_rejects_failures() -> Result
         let outputs = built.with_context(|| {
             format!("build Alpine patch for mtime {mtime}:\n{}", log_tail(&log))
         })?;
-        assert_reproducibility(&log, "alpine", attempt.path())?;
+        assert_reproducibility(&log, "alpine", attempt.path(), buildtime)?;
+        let log_text = String::from_utf8_lossy(&log);
         ensure!(
-            String::from_utf8_lossy(&log).contains(&format!("Validating {APKBUILD}")),
+            log_text.contains(&format!("Validating {APKBUILD}")),
             "abuild did not validate its recipe under the guest prefix:\n{}",
             log_tail(&log)
         );
-        let Root::Directory(root) = &working else {
-            unreachable!()
+        ensure!(
+            log_text.lines().any(|line| {
+                line.starts_with("make[")
+                    && line.contains("Entering directory")
+                    && line.contains(BUILD_DIR)
+            }),
+            "GNU make did not report the guest source tree:\n{}",
+            log_tail(&log)
+        );
+        let epoch = if let Some(epoch) = buildtime {
+            epoch
+        } else {
+            let Root::Directory(root) = &working else {
+                unreachable!()
+            };
+            // Without an explicit epoch, abuild uses the staged APKBUILD
+            // mtime inside its guest, not the mtime of the host-side input.
+            let recipe_mtime = fs::metadata(root.0.path().join(APKBUILD.trim_start_matches('/')))?
+                .modified()?
+                .duration_since(UNIX_EPOCH)?
+                .as_secs();
+            assert_native_build_date("staged APKBUILD", recipe_mtime, started, finished)?;
+            assert_no_key(&working, &log)?;
+            recipe_mtime
         };
-        // With no UBS epoch the pinned abuild derives it from the APKBUILD
-        // inside its guest, not from the mtime of the host-side input.
-        let recipe_mtime = fs::metadata(root.0.path().join(APKBUILD.trim_start_matches('/')))?
-            .modified()?
-            .duration_since(UNIX_EPOCH)?
-            .as_secs();
-        for (artifact, name) in [(PATCH, "patch"), (DOC, "patch-doc")] {
-            let reader =
-                flate2::read::MultiGzDecoder::new(File::open(outputs.path().join(artifact))?);
-            let info = archive_metadata(reader, ".PKGINFO")?;
-            assert_eq!(metadata_field(&info, "pkgname")?, name);
-            assert_eq!(metadata_field(&info, "pkgver")?, "2.8-r0");
-            let stamp = metadata_field(&info, "builddate")?.parse()?;
-            assert_native_build_date(artifact, stamp, started, finished)?;
-            assert_eq!(
-                stamp, recipe_mtime,
-                "{artifact}: abuild's APKBUILD mtime fallback"
-            );
+        for (artifact, name, arch, member) in [
+            (PATCH, "patch", ARCH, "usr/bin/patch"),
+            (DOC, "patch-doc", "noarch", "usr/share/man/man1/patch.1.gz"),
+        ] {
+            assert_patch_archive(&outputs, artifact, name, arch, member, epoch)?;
         }
-        assert_no_key(&working, &log)?;
         install_offline(&outputs)?;
         drop(outputs);
         test.assert_no_staging()?;
+        if buildtime.is_some() {
+            continue;
+        }
+
         exercise_terminal(&mut test, &working, identity)?;
         drop(working);
         let clean = pristine.snapshot(&working_slot)?;
@@ -732,4 +809,16 @@ fn reproducibility_locked_patch_reenters_cleans_and_rejects_failures() -> Result
         }
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned Alpine patch inputs, rootless Podman and a dedicated capped reflink block filesystem"]
+fn reproducibility_locked_patch_reenters_cleans_and_rejects_failures() -> Result<()> {
+    replay_patch(None)
+}
+
+#[test]
+#[ignore = "requires pinned Alpine patch inputs, rootless Podman and a dedicated capped reflink block filesystem"]
+fn reproducibility_locked_patch_with_frozen_epoch() -> Result<()> {
+    replay_patch(Some(super::REPLAY_EPOCH))
 }
