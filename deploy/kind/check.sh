@@ -349,7 +349,7 @@ SH
         local user=$1 password=$2 jar="$tmp/device-$1" location request interval action code consent
         local tokens attempt status refresh valid=true
         request=$(check_host_curl --data client_id=ubs-cli --data-urlencode 'scope=openid offline_access' \
-            "$oidc/auth/device") || check_fail "osc device authorization failed for $user"
+            "$oidc/auth/device") || check_fail "ubsc device authorization failed for $user"
         location=$(jq -er '.verification_uri_complete' <<<"$request")
         [[ $location == "$issuer/device?"* ]] || check_fail "unexpected device URL for $user"
         interval=$(jq -er '.interval // 5' <<<"$request")
@@ -405,8 +405,8 @@ SH
             --data grant_type=refresh_token --data-urlencode 'refresh_token@-' "$oidc/token" 2>/dev/null |
             jq -e '.error == "invalid_grant"' >/dev/null 2>&1 ||
             check_fail "revoked refresh token did not return invalid_grant for $user"
-        [[ $valid == true ]] || check_fail "unexpected osc token claims or API response for $user"
-        printf '  ok osc device login with offline refresh token for %s\n' "$user"
+        [[ $valid == true ]] || check_fail "unexpected ubsc token claims or API response for $user"
+        printf '  ok ubsc device login with offline refresh token for %s\n' "$user"
     }
 
     check_client_claim() {

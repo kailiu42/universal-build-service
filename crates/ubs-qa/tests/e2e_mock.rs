@@ -310,9 +310,13 @@ async fn respond_seed(server: &Server, request: Request) -> Response {
 }
 
 fn mock_archive() -> Vec<u8> {
+    build_mock_archive(RPM, b"abc")
+}
+
+fn build_mock_archive(first: &str, first_bytes: &[u8]) -> Vec<u8> {
     let mut archive = Vec::new();
     for (name, contents) in [
-        (RPM, &b"abc"[..]),
+        (first, first_bytes),
         (SECOND_RPM, &b"hello"[..]),
         ("TRAILER!!!", &b""[..]),
     ] {
@@ -1179,6 +1183,36 @@ async fn seed_base_falls_back_to_uploading_individual_rpms() -> Result<()> {
     let archive = fixture.seed_archive()?;
     assert_exit(&fixture.seed(&server, &archive).await?, 0);
     assert_seed_requests(&server, &["base.cpio", RPM, SECOND_RPM], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn seed_base_rejects_stale_or_modified_archive_members() -> Result<()> {
+    let server = server(Mode::SeedArchive).await?;
+    let fixture = Fixture::new()?;
+    let archive = fixture.seed_archive()?;
+    for (first, bytes, diagnostic) in [
+        (
+            "kernel-obs-build-6.12.0-160000.43.1.x86_64.rpm",
+            &b"old"[..],
+            "unexpected or duplicate base archive member kernel-obs-build",
+        ),
+        (RPM, &b"wrong"[..], "base archive sha256 mismatch"),
+    ] {
+        fs::write(&archive, build_mock_archive(first, bytes))?;
+        let output = fixture.seed(&server, &archive).await?;
+        assert_exit(&output, 2);
+        assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+    }
+    assert!(
+        !server
+            .seed_requests
+            .lock()
+            .expect("seed request log")
+            .iter()
+            .any(|(_, path)| path.starts_with(&seed_build_path())),
+        "invalid archive reached the repository"
+    );
     Ok(())
 }
 

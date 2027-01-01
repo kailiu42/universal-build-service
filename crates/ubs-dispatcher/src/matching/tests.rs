@@ -98,9 +98,9 @@ fn rpm_route(arch: &str, boot: bool) -> PackageRoute {
     let digest = "a".repeat(64);
     let dependency = if boot {
         format!(
-            r#"<bdep name="kernel-obs-build" vminstall="1" arch="{arch}" repoarch="{arch}" version="1"
- project="Toolchain" repository="standard" package="kernel-obs-build"
- binary="kernel-obs-build-1.rpm" hdrmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            r#"<bdep name="kernel-ubs" vminstall="1" arch="{arch}" repoarch="{arch}" version="1"
+ project="Toolchain" repository="standard" package="kernel-ubs"
+ binary="kernel-ubs-1.rpm" hdrmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
  annotation="ubs-buildtime-rpm-sha256:{digest}"/>"#
         )
     } else {
@@ -236,7 +236,7 @@ fn a_container_cannot_ignore_declared_unfrozen_boot_or_mismatched_recipe() {
     for (file, config, reason) in [
         (
             "hello.spec",
-            "Type: spec\nBinarytype: rpm\nRepotype: rpm-md\nVMinstall: kernel-obs-build",
+            "Type: spec\nBinarytype: rpm\nRepotype: rpm-md\nVMinstall: kernel-ubs",
             RouteError::UnfrozenBootstrap,
         ),
         (

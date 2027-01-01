@@ -4,7 +4,7 @@
 //! Prepare `UBS_LEAP_PATCH_FIXTURE` as for `local_root.rs`. Set
 //! `UBS_LOCAL_KVM_TEST_AGENT` to the freshly built static builder runner,
 //! `UBS_LOCAL_KVM_PROJECT_RPMS` to a colon-separated list of the project's
-//! `kernel-obs-build` RPM and any missing early-tool RPMs, and
+//! `kernel-ubs` RPM and any missing early-tool RPMs, and
 //! `UBS_LOCAL_KVM_REFLINK_DIR` to writable storage supporting raw file reflinks.
 //! The project initrd needs the matching virtio-vsock driver.
 //!

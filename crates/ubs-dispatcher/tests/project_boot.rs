@@ -56,11 +56,11 @@ fn unpinned_deb_buildinfo(package: &str) -> String {
 <file>{package}.dsc</file><config>Type: dsc
 Binarytype: deb
 Repotype: debian
-VMinstall: kernel-obs-build
+VMinstall: kernel-ubs
 </config><path project="Toolchain" repository="standard"/>
-<bdep name="kernel-obs-build" vminstall="1" arch="amd64" repoarch="x86_64" version="1"
- project="Toolchain" repository="standard" package="kernel-obs-build"
- binary="kernel-obs-build_1_amd64.deb" hdrmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>
+<bdep name="kernel-ubs" vminstall="1" arch="amd64" repoarch="x86_64" version="1"
+ project="Toolchain" repository="standard" package="kernel-ubs"
+ binary="kernel-ubs_1_amd64.deb" hdrmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>
 </buildinfo>"#,
     )
 }

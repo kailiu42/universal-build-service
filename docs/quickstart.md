@@ -1,6 +1,6 @@
 # Build and install an RPM with UBS
 
-This quickstart runs a local UBS prototype on Linux x86_64. You'll use `osc`
+This quickstart runs a local UBS prototype on Linux x86_64. You'll use `ubsc`
 to build a spec-based RPM, inspect the result and log in the Web UI, and
 install the signed RPM from the published repository.
 
@@ -22,11 +22,11 @@ install the signed RPM from the published repository.
   enabled when the host is a VM). The kind node must see `/dev/kvm` and
   `/dev/vhost-vsock`, and the worker needs writable cgroup v2 CPU and
   memory controllers. Make the devices available before creating the cluster.
-- A trusted x86-64 `kernel-obs-build` RPM with a matching kernel and initrd
+- A trusted x86-64 `kernel-ubs` RPM with a matching kernel and initrd
   verified to boot with virtio-vsock. For this example the initrd must
   provide `modprobe` and `mkfs.ext4` with their dependencies. Use a project
   boot RPM verified on the native KVM worker; the
-  [inspected stock Leap RPM](../deploy/worker/kernel-obs-build-initrd.md)
+  [inspected stock Leap RPM](../deploy/worker/leap-16-stock-initrd.md)
   does not establish these prerequisites. The worker does not use host
   boot files.
 - Bash, [rustup](https://rustup.rs/) and a host compiler/linker, OpenSSL, `jq`,
@@ -77,7 +77,7 @@ Run the commands from the repository root in Bash:
 
 ```bash
 cargo build --locked -p ubs-cli -p ubs-qa
-boot_rpm=/absolute/path/to/your/kernel-obs-build.x86_64.rpm
+boot_rpm=/absolute/path/to/your/kernel-ubs.x86_64.rpm
 deploy/kind/ubs-kind.sh quickstart "$boot_rpm"
 ```
 
@@ -86,7 +86,7 @@ the API, Web UI, build and publication services, and worker, then seeds
 `ubs-quickstart:base` with the verified Leap 16.0 build dependencies and
 adds the supplied RPM to the project's `VMinstall` inputs. It
 configures the instance's download URL and writes a credential-free
-`deploy/kind/.state/oscrc` with the API URL and development CA.
+`deploy/kind/.state/ubsc.conf` with the API URL and development CA.
 
 Use `deploy/kind/ubs-kind.sh quickstart --skip-build "$boot_rpm"` to reuse
 the seven local images when they match this checkout, for example after
@@ -99,10 +99,10 @@ In a **private terminal**, run `deploy/kind/ubs-kind.sh creds` to view the
 generated password for `alice`. Don't publish this output, the kubeconfig,
 or files from `deploy/kind/.state/`.
 
-Use this shell function for the remaining commands. It selects UBS's own
-`ubsc` binary via a local `osc` wrapper and keeps token storage separate
-from your regular `osc` configuration. By default `ubsc` uses the system keyring; the global
-`--no-keyring` option uses a private token file under
+Use this shell function for the remaining commands. It runs the locally
+built `ubsc` with the quickstart configuration and an isolated token store.
+By default `ubsc` uses the system keyring; the global `--no-keyring` option
+uses a private token file under
 `$XDG_STATE_HOME/osc/tokens` instead.
 
 ```bash
@@ -112,20 +112,20 @@ work=$repo/target/quickstart
 qa=$repo/crates/ubs-qa/e2e
 domain=$(<"$state/domain")
 
-osc() {
-  XDG_STATE_HOME="$work/osc-state" "$repo/target/debug/ubsc" \
-    --config "$state/oscrc" --no-keyring "$@"
+ubsc() {
+  XDG_STATE_HOME="$work/ubsc-state" "$repo/target/debug/ubsc" \
+    --config "$state/ubsc.conf" --no-keyring "$@"
 }
 
-osc login
+ubsc login
 ```
 
 Import `deploy/kind/.state/ca.crt` as a trusted CA in a dedicated browser
 profile for sign-in and the Web UI. Don't bypass certificate verification.
-Open the device sign-in URL shown by `osc` in that profile, enter the displayed
+Open the device sign-in URL shown by `ubsc` in that profile, enter the displayed
 code, sign in as `alice` in Keycloak and grant access to `ubs-cli`. Wait for
-**Device Login Successful** before returning to `osc`. If you authorize the wrong
-account, sign out of Keycloak in that browser and repeat with `osc login --force`.
+**Device Login Successful** before returning to `ubsc`. If you authorize the
+wrong account, sign out of Keycloak in that browser and repeat with `ubsc login --force`.
 
 ### Configuring `ubsc` outside the quickstart
 
@@ -158,7 +158,7 @@ Create Alice's project with a `standard` repository that uses the seeded
 build root:
 
 ```bash
-osc meta prj home:alice -F - <<'XML'
+ubsc meta prj home:alice -F - <<'XML'
 <project name="home:alice">
   <title>Alice's UBS quickstart</title>
   <description>Local RPM build and publication example.</description>
@@ -176,14 +176,14 @@ Keep the project's default VM isolation; the native RPM/KVM worker satisfies it.
 Create a package and generate the project signing key:
 
 ```bash
-osc meta pkg home:alice ubs-e2e-hello -F - <<'XML'
+ubsc meta pkg home:alice ubs-e2e-hello -F - <<'XML'
 <package name="ubs-e2e-hello" project="home:alice">
   <title>UBS hello</title>
   <description>A small package for the quickstart.</description>
 </package>
 XML
 
-osc api -X POST '/source/home:alice?cmd=createkey'
+ubsc api -X POST '/source/home:alice?cmd=createkey'
 ```
 
 Check out the package and copy the
@@ -192,14 +192,14 @@ Check out the package and copy the
 This leaves the fixture in the Git checkout unchanged.
 
 ```bash
-osc checkout home:alice ubs-e2e-hello -o "$work/ubs-e2e-hello"
+ubsc checkout home:alice ubs-e2e-hello -o "$work/ubs-e2e-hello"
 (
   set -e
   cd "$work/ubs-e2e-hello"
   cp "$qa"/fixtures/hello/* .
   sed -i 's/^Version:.*$/Version:        2.0/' ubs-e2e-hello.spec
-  osc add hello.sh ubs-e2e-hello.spec
-  osc commit -m "Add the hello package"
+  ubsc add hello.sh ubs-e2e-hello.spec
+  ubsc commit -m "Add the hello package"
 )
 ```
 
@@ -208,8 +208,8 @@ Repeat `results` if the build is still scheduled or running. Read the build
 log after the worker starts:
 
 ```bash
-osc results home:alice ubs-e2e-hello
-osc buildlog home:alice ubs-e2e-hello standard x86_64
+ubsc results home:alice ubs-e2e-hello
+ubsc buildlog home:alice ubs-e2e-hello standard x86_64
 ```
 
 ## Browse the build
@@ -227,7 +227,7 @@ as `alice`. Then open:
   When a log is available, the status badge in the monitor also links to it.
 
 The Web UI can browse sources, revisions, build results and logs, and edit
-metadata and project configuration where permitted. Use `osc` to submit
+metadata and project configuration where permitted. Use `ubsc` to submit
 source files.
 
 ## Install the published RPM
@@ -236,7 +236,7 @@ A successful build can precede publication. Wait until the `standard` /
 `x86_64` repository result has `code="published"`:
 
 ```bash
-osc results --xml home:alice ubs-e2e-hello
+ubsc results --xml home:alice ubs-e2e-hello
 ```
 
 Prepare the three inputs for the existing
@@ -247,7 +247,7 @@ The download path turns `home:alice` into `home:/alice`.
 inputs=$work/install
 mkdir -p "$inputs"
 cp "$state/ca.crt" "$inputs/ca.crt"
-osc api '/source/home:alice/_pubkey' > "$inputs/pubkey.asc"
+ubsc api '/source/home:alice/_pubkey' > "$inputs/pubkey.asc"
 download_host=download.$domain
 repository_url="https://$download_host:8443/repositories/home:/alice/standard"
 printf '%s\n' "$repository_url" > "$inputs/repository.url"
@@ -282,7 +282,7 @@ its volumes, and its local credentials and keys. Remove the seven image tags
 and the quickstart working files, including the isolated token store:
 
 ```bash
-osc logout
+ubsc logout
 deploy/kind/ubs-kind.sh down --purge
 engine=${KIND_EXPERIMENTAL_PROVIDER:-docker}
 prefix=
@@ -317,7 +317,7 @@ profile) and remove any `/etc/hosts` entries you added for this cluster.
 
   If startup failed before you set `state`, use
   `state="$PWD/deploy/kind/.state"` from the repository root.
-- **Build stays `scheduled`:** Check `osc results --xml home:alice
+- **Build stays `scheduled`:** Check `ubsc results --xml home:alice
   ubs-e2e-hello` for a `details` message about worker availability or
   policy requirements. Check worker readiness; do not change isolation to
   recover an unavailable KVM worker.
@@ -330,9 +330,9 @@ profile) and remove any `/etc/hosts` entries you added for this cluster.
   RPMs in the [build-root lock](../crates/ubs-qa/e2e/fixtures/base/rpms.lock):
 
   ```bash
-  osc results --xml home:alice ubs-e2e-hello
-  osc meta prj home:alice
-  osc api '/build/ubs-quickstart:base/standard/x86_64/_repository'
+  ubsc results --xml home:alice ubs-e2e-hello
+  ubsc meta prj home:alice
+  ubsc api '/build/ubs-quickstart:base/standard/x86_64/_repository'
   ```
 
   If the listing is incomplete, rerun `quickstart --skip-build "$boot_rpm"`

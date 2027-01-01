@@ -174,7 +174,7 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
         missing.downcast_ref::<SelectionError>(),
         Some(SelectionError::Project(_))
     ));
-    assert!(format!("{missing:#}").contains("VMinstall: kernel-obs-build"));
+    assert!(format!("{missing:#}").contains("VMinstall: kernel-ubs"));
     cancellation.stop(v1::StopReason::Canceled);
     assert!(matches!(
         select().downcast_ref::<SelectionError>(),

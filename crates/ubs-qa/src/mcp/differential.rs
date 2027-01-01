@@ -2041,7 +2041,7 @@ async fn write_twins(
             }
         }
         if let Err(error) = remove_project(api, &other).await {
-            errors.push(format!("Rust osc fixture cleanup: {error:#}"));
+            errors.push(format!("ubsc fixture cleanup: {error:#}"));
         }
     }
     let upload_checks = repository_uploads::run(api, tools, [a, b], evidence).await;

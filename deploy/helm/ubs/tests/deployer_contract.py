@@ -53,8 +53,8 @@ EXPANDED_TARGETS = TARGETS | {"publisher-v2": f"sha256:{len(TARGETS) + 1:064x}"}
 SEED_ASSETS = ("base.lock", "sources.lock", "slfo.xml", "backports.xml", "leap.xml",
                "home.xml", "bootstrap.xml", "slfo.prjconf", "backports.prjconf",
                "bootstrap.prjconf", "prjconf")
-SEED_RECIPE_DIR = Path("deploy/worker/kernel-obs-build/rpm")
-SEED_RECIPE_FILES = ("kernel-obs-build.spec", "build-images.sh", "dracut.conf")
+SEED_RECIPE_DIR = Path("deploy/worker/kernel-ubs/rpm")
+SEED_RECIPE_FILES = ("kernel-ubs.spec", "build-images.sh", "dracut.conf")
 LOCK = "ubs-staging-deploy-lock"
 NIGHTLY = "ubs-staging-deployer"
 JOB = "operator-chose-this-name"
@@ -1110,11 +1110,11 @@ class DeployerContract(unittest.TestCase):
 
     def test_clean_preflight_rejects_missing_local_recipe_before_cleanup(self):
         with self.fixture_repo() as repo:
-            missing = SEED_RECIPE_DIR / "kernel-obs-build.spec"
+            missing = SEED_RECIPE_DIR / SEED_RECIPE_FILES[0]
             (repo / missing).unlink()
             head = self.commit(repo, "omit the bundled bootstrap spec")
             self.deploy(clean=True, current=self.head, images={head: TARGETS}, repo=repo)
-            missing_from_checkout = SEED.parent / "../../worker/kernel-obs-build/rpm" / missing.name
+            missing_from_checkout = SEED.parent / "../../worker/kernel-ubs/rpm" / missing.name
             self.assert_rejected(f"Required file is missing, empty or unreadable: {missing_from_checkout}.")
             self.assert_no_cleanup()
             self.assertFalse(self.kube_calls("apply"))

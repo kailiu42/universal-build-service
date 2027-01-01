@@ -1952,7 +1952,7 @@ fn preflight(
             let mut boot = info
                 .build_dependencies
                 .iter()
-                .filter(|dep| dep.name.as_deref() == Some("kernel-obs-build"));
+                .filter(|dep| dep.name.as_deref() == Some("kernel-ubs"));
             let project_boot_verified = boot.next().is_some_and(|dep| {
                 let allowed_repository = dep
                     .project
@@ -2468,7 +2468,7 @@ workloads:
 
     pub(super) fn buildinfo(recipe: &str, config: &str) -> Vec<u8> {
         let startup = if recipe.ends_with(".spec") {
-            r#"<bdep name="kernel-obs-build" version="1" release="1" arch="x86_64" project="Replay" repository="standard" repoarch="x86_64" package="kernel-obs-build" binary="kernel-obs-build-1-1.x86_64.rpm" hdrmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" vminstall="1"/>"#
+            r#"<bdep name="kernel-ubs" version="1" release="1" arch="x86_64" project="Replay" repository="standard" repoarch="x86_64" package="kernel-ubs" binary="kernel-ubs-1-1.x86_64.rpm" hdrmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" vminstall="1"/>"#
         } else {
             ""
         };

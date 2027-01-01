@@ -2277,7 +2277,7 @@ Macros:
 Support: python-rpm-macros
 
 # Add to the consumer configuration after adding the bootstrap repository path.
-VMinstall: kernel-obs-build
+VMinstall: kernel-ubs
 
 # The worker validates the complete RPM transaction. SLFO's mini providers
 # intentionally have requirements that OBS ignores but RPM cannot satisfy.

@@ -13,7 +13,7 @@ Exceptions (GPL-licensed components and fixtures):
 - images/yocto-executor (GPL-2.0-only; standalone BitBake subprocess runner)
 - crates/ubs-qa/fixtures/pesign (GPL-2.0-only; Linux kernel module test fixture)
 - deploy/worker/obs-build-podman-dsc.patch (GPL-2.0-only OR GPL-3.0-only; upstream obs-build patch)
-- deploy/worker/kernel-obs-build (packaging recipe scripts are Apache-2.0; binary package metadata declares GPL-2.0-or-later / GPL-2+ for the packaged Linux kernel and initramfs payloads)
+- deploy/worker/kernel-ubs (packaging recipe scripts are Apache-2.0; binary package metadata declares GPL-2.0-or-later / GPL-2+ for the packaged Linux kernel and initramfs payloads)
 
 Compiled binaries that statically link any of the GPL-licensed crates above
 (ubs-backend, ubs-api, ubs-worker) and their OCI images (ubs-backend,

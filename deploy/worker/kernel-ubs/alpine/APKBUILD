@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Maintainer: UBS Maintainers <kailiu42@users.noreply.github.com>
-pkgname=kernel-obs-build
+pkgname=kernel-ubs
 pkgver=1
 pkgrel=0
 pkgdesc="Kernel and initramfs for UBS KVM build guests"
@@ -89,7 +89,7 @@ package() {
 }
 
 sha512sums="
-3ef13cd2e2b28006a4f761b1d701901bbece382b0f79df1ac21f483f2f2c7843a5293c06a4e61fa7735125c242048a81345e91a7267718f6fc590373313accfc  mkinitfs.conf
-37bfb4fdc3b3bfa561a03588dbdcf409f10426fd284d2b40855184df31037644ba28653814e69ab407104ca88a3c6ed85fbf6be7211daf0c5dc4c6d8dabf3dad  ubs-kvm.files
-610eaf5f2ed6bc855b4203d8e54c8b6960a103910c89f2a0e523f2e3540267fe06447d714d650c1ba4271ac8e525a7a8312ade14948727b7c1d3024ba3f94e4d  ubs-kvm.modules
+fe08c4acc008a823186d3eb8453ff8b3d879343eb215ee87765250541855162fa39ebc308d80511b418fa8ea0edf7c66925a872c6a460374cc277105f8314c6a  mkinitfs.conf
+22f58aa1cac9d35f5ac65ba9ab26092c4dfc983432b2615e5ef47b2497f3a7d4d9ae02b22a4a077c7550884522dc037250ade177e0c166ad129c7b80c029f020  ubs-kvm.files
+c18b80baefac3cdb6fdb929ebf1b8741f1f721336aec11ec834936c053f55eeb0d6b0284c089f79b2e1cd721dda85f7a4f44dcb729695402641f72ea8843127b  ubs-kvm.modules
 "

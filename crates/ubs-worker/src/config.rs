@@ -478,7 +478,7 @@ impl WorkerConfig {
                     ) =>
                 {
                     Cow::Owned(format!(
-                        "provider.kvm.budget.{field} was removed; remove it and provide kernel-obs-build in the project's frozen VM-install inputs"
+                        "provider.kvm.budget.{field} was removed; remove it and provide kernel-ubs in the project's frozen VM-install inputs"
                     ))
                 }
                 _ => Cow::Borrowed("check field names, value types, and required settings"),

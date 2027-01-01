@@ -291,8 +291,8 @@ async fn startup_rpms_require_exact_objects_before_and_after_offer() -> anyhow::
 
 #[tokio::test]
 async fn deb_bootstrap_is_bound_at_offer_and_resolve_inputs() -> anyhow::Result<()> {
-    const BOOT: &str = "kernel-obs-build";
-    const FILE: &str = "kernel-obs-build_1-1_amd64.deb";
+    const BOOT: &str = "kernel-ubs";
+    const FILE: &str = "kernel-ubs_1-1_amd64.deb";
     const PRODUCER: &str = "boot-producer:flavor";
     let db = TestDb::start().await;
     let jobs = JobFixture::seed(db.db()).await?;
@@ -412,7 +412,7 @@ VMinstall: {BOOT}</config>
             size: 5,
             url: concat!(
                 "https://far.test/cache/far/v1/worker/repo/Repo:Far/standard/x86_64/",
-                "boot-producer:flavor/kernel-obs-build_1-1_amd64.deb"
+                "boot-producer:flavor/kernel-ubs_1-1_amd64.deb"
             )
             .into(),
         }]
@@ -449,7 +449,7 @@ VMinstall: {BOOT}</config>
 
 #[tokio::test]
 async fn deb_kernel_rebuild_binds_expanded_dependencies() -> anyhow::Result<()> {
-    const BOOT: &str = "kernel-obs-build";
+    const BOOT: &str = "kernel-ubs";
     const META: &str = "kernel-meta";
     const META_FILE: &str = "kernel-meta_1-1_all.deb";
     const IMAGE: &str = "kernel-image";
@@ -470,7 +470,7 @@ async fn deb_kernel_rebuild_binds_expanded_dependencies() -> anyhow::Result<()> 
         ..ResourcePolicy::default()
     })
     .await?;
-    store_package_source(db.db(), BOOT, "kernel-obs-build.dsc", false).await?;
+    store_package_source(db.db(), BOOT, "kernel-ubs.dsc", false).await?;
     let repo = repository(db.db(), "Repo:Far", "https://far.test/cache/far/").await?;
     let mut meta = file(META, META_FILE, CURRENT, META_SHA)?;
     let BinaryKind::Package(header) = &mut meta.kind else {
@@ -496,7 +496,7 @@ async fn deb_kernel_rebuild_binds_expanded_dependencies() -> anyhow::Result<()> 
             r#"<buildinfo project="Source:Upstream" repository="standard" package="{BOOT}">
             <arch>x86_64</arch>
             <srcmd5>{TREE}</srcmd5>
-            <file>kernel-obs-build.dsc</file>
+            <file>kernel-ubs.dsc</file>
             <config>Type: dsc</config>
             <path project="Repo:Far" repository="standard"/>
             <bdep name="{META}" arch="all" repoarch="x86_64" project="Repo:Far"

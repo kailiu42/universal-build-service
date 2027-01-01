@@ -289,7 +289,7 @@ projects:
       Preinstall: ubs-guest-agent inherited-tool
       VMinstall: ubs-guest-agent inherited-kernel
       %ifarch x86_64
-      VMinstall: kernel-obs-build
+      VMinstall: kernel-ubs
       %endif
       %ifarch aarch64
       VMinstall: kernel-arm
@@ -311,7 +311,7 @@ projects:
     )
     .await?;
 
-    for (arch, kernel) in [(ARCH, "kernel-obs-build"), ("aarch64", "kernel-arm")] {
+    for (arch, kernel) in [(ARCH, "kernel-ubs"), ("aarch64", "kernel-arm")] {
         if arch != ARCH {
             select_scheduler_arch(&mut fixture, arch.parse()?).await?;
         }
@@ -428,21 +428,21 @@ async fn non_rpm_boot_inputs_freeze_the_inherited_native_object() -> Result<()> 
             "app.dsc: \"Format: 3.0 (quilt)\\nSource: app\\nVersion: 1-1\\n\"",
             "amd64",
             "all",
-            "kernel-obs-build_1-2_amd64.deb",
+            "kernel-ubs_1-2_amd64.deb",
         ),
         (
             RepositoryFormat::Arch,
             "PKGBUILD: \"pkgname=app\\npkgver=1\\npkgrel=1\\narch=('any')\\n\"",
             "x86_64",
             "any",
-            "kernel-obs-build-1-2-x86_64.pkg.tar.zst",
+            "kernel-ubs-1-2-x86_64.pkg.tar.zst",
         ),
         (
             RepositoryFormat::Apk,
             "APKBUILD: \"pkgname=app\\npkgver=1\\npkgrel=0\\narch=all\\n\"",
             "x86_64",
             "noarch",
-            "kernel-obs-build-1-r2.apk",
+            "kernel-ubs-1-r2.apk",
         ),
     ] {
         let pending_recipe = recipe.replace("app", "pending");
@@ -453,7 +453,7 @@ projects:
     config: |
       Type: {}
       Repotype: {}
-      VMinstall: kernel-obs-build
+      VMinstall: kernel-ubs
   Shadow: {{}}
   Boot:Consumer:
     paths: [Boot, Shadow]
@@ -490,7 +490,7 @@ projects:
             tx.commit().await?;
         }
         let kernel = |arch: &str| {
-            let mut kernel = binary("kernel-obs-build", "bootstrap-source", HDR);
+            let mut kernel = binary("kernel-ubs", "bootstrap-source", HDR);
             kernel.arch = arch.to_owned();
             if format == RepositoryFormat::Apk {
                 kernel.release = Some("r2".to_owned());
@@ -540,7 +540,7 @@ projects:
             .await?;
         assert!(public.error.is_none(), "{format:?}: {:?}", public.error);
         assert!(public.build_dependencies.iter().any(|dep| {
-            dep.name.as_deref() == Some("kernel-obs-build")
+            dep.name.as_deref() == Some("kernel-ubs")
                 && dep.vminstall == Some(true)
                 && dep.annotation.is_none()
         }));
@@ -552,8 +552,8 @@ projects:
         let boot = job
             .build_dependencies
             .iter()
-            .find(|dep| dep.name.as_deref() == Some("kernel-obs-build"))
-            .context("frozen kernel-obs-build")?;
+            .find(|dep| dep.name.as_deref() == Some("kernel-ubs"))
+            .context("frozen kernel-ubs")?;
         assert_eq!(boot.vminstall, Some(true));
         assert_eq!(boot.notmeta, Some(true));
         assert_eq!(boot.project.as_ref().map(|p| p.as_str()), Some("Boot"));
@@ -601,24 +601,21 @@ async fn bootstrap_source_cannot_use_its_own_inherited_vminstall() -> Result<()>
         r#"
 projects:
   Conf:
-    config: "Type: spec\nVMinstall: kernel-obs-build\n"
+    config: "Type: spec\nVMinstall: kernel-ubs\n"
   Bootstrap:
     paths: [Conf]
     packages:
-      kernel-obs-build:
+      kernel-ubs:
         files:
-          kernel-obs-build.spec: "Name: kernel-obs-build\nVersion: 1\nRelease: 1\n"
+          kernel-ubs.spec: "Name: kernel-ubs\nVersion: 1\nRelease: 1\n"
 "#,
     )
     .await?;
     fixture
-        .update_solv(
-            "Conf",
-            [binary("kernel-obs-build", "kernel-obs-build", HDR)],
-        )
+        .update_solv("Conf", [binary("kernel-ubs", "kernel-ubs", HDR)])
         .await?;
     let checked = fixture.check("Bootstrap").await?;
-    let bootstrap: MultibuildName = "kernel-obs-build".parse()?;
+    let bootstrap: MultibuildName = "kernel-ubs".parse()?;
     let status = &checked.state.packstatus.packages[&bootstrap];
     assert_eq!(status.code, PackageCode::Unresolvable);
     assert!(
@@ -820,7 +817,7 @@ projects:
 
 #[tokio::test]
 async fn invalid_bootstrap_config_withdraws_only_the_unclaimed_job() -> Result<()> {
-    const CONFIG: &str = "Type: spec\nVMinstall: kernel-obs-build\n";
+    const CONFIG: &str = "Type: spec\nVMinstall: kernel-ubs\n";
     let mut fixture = Fixture::start_inline(
         r#"
 projects:
@@ -837,7 +834,7 @@ projects:
 "#,
     )
     .await?;
-    let kernel = || binary("kernel-obs-build", "kernel-obs-build", HDR);
+    let kernel = || binary("kernel-ubs", "kernel-ubs", HDR);
     fixture
         .update_rpm_selection("Inputs", [(kernel(), Some(BASE_OBJECT.parse()?))])
         .await?;
@@ -895,7 +892,7 @@ fn kernel_object(info: &BuildInfo) -> Result<Option<&str>> {
             info.build_dependencies
         );
     };
-    assert_eq!(kernel.name.as_deref(), Some("kernel-obs-build"));
+    assert_eq!(kernel.name.as_deref(), Some("kernel-ubs"));
     assert_eq!(kernel.vminstall, Some(true));
     Ok(kernel
         .annotation

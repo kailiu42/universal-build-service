@@ -51,7 +51,7 @@ use crate::{
 
 type CandidateInputs = BTreeMap<MultibuildName, Vec<InputSelection>>;
 
-const BOOT_PACKAGE: &str = "kernel-obs-build";
+const BOOT_PACKAGE: &str = "kernel-ubs";
 
 /// Dependency order and per-package build inputs for a single scheduler target.
 #[derive(Debug)]

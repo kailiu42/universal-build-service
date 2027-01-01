@@ -271,8 +271,8 @@ async fn seed_linked_target(fixture: &Fixture, sign: bool) -> anyhow::Result<(i6
     let header = "900150983cd24fb0d6963f7d28e17f72";
     let sha256 = "a".repeat(64);
     let boot = if sign {
-        let origin = "kernel-obs-build";
-        let filename = "kernel-obs-build-1-1.x86_64.rpm";
+        let origin = "kernel-ubs";
+        let filename = "kernel-ubs-1-1.x86_64.rpm";
         PgBinaries
             .replace_package_results(
                 &mut tx,

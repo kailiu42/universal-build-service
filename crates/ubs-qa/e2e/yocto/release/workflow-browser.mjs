@@ -266,7 +266,7 @@ try {
   let done = false;
   const liveWaves = new Map();
   const collect = async () => {
-    const receipt = await eventually("osc plan receipt", () => readSignal("receipt.json"));
+    const receipt = await eventually("ubsc plan receipt", () => readSignal("receipt.json"));
     const settled = await settle(context, receipt, baseline);
     const installed = { id: settled.plan_id, generation: settled.generation };
     const page = await context.newPage();

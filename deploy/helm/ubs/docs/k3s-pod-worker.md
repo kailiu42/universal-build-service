@@ -272,7 +272,7 @@ For a build demonstration, use a test project with a small known-good
 package, select the pilot pool and an isolation policy that permits that
 runtime, and request a rebuild. Roll out the dispatcher that sends
 `AssignJob.grant` before using the Kubernetes worker for builds. Verify
-via the UBS Rust CLI (`osc results`) and the OBS build log that the build
+via the UBS CLI (`ubsc results`) and the OBS build log that the build
 completed and the resulting package arrived in repository storage. Watch the
 Job Pod by its owner label:
 it should show `fetch` and `build` as init containers and `transfer` as
@@ -292,14 +292,14 @@ bash crates/ubs-builder/tests/fixtures/leap_patch/prepare.sh /tmp/ubs-leap-patch
 export UBS_LEAP_PATCH_FIXTURE=/tmp/ubs-leap-patch
 
 cargo build --locked -p ubs-cli --bin ubsc
-export UBS_NATIVE_POD_OSC="$PWD/target/debug/ubsc"
-"$UBS_NATIVE_POD_OSC" -A "$UBS_NATIVE_POD_API" login
+export UBS_NATIVE_POD_UBSC="$PWD/target/debug/ubsc"
+"$UBS_NATIVE_POD_UBSC" -A "$UBS_NATIVE_POD_API" login
 
 cargo test --locked -p ubs-worker --test native_pod -- \
   --ignored --exact real_native_pod_builds_and_installs_rpm --nocapture
 ```
 
-If Cargo uses a custom target directory, point `UBS_NATIVE_POD_OSC` at the
+If Cargo uses a custom target directory, point `UBS_NATIVE_POD_UBSC` at the
 actual UBS Rust binary. An absolute path or an explicit relative path such
 as `./target/debug/ubsc` is required; the test does not search `PATH` or use
 the upstream Python `osc`. Before contacting the pilot API, it checks that the

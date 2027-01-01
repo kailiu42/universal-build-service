@@ -642,11 +642,7 @@ fn only_project_boot_objects_can_repeat_in_kvm_vminstall() {
     trusted.isolation = v1::IsolationClass::Kvm;
     spec.profile.as_mut().unwrap().isolation = trusted.isolation.into();
     let validate = |spec: &v1::BuildSpec| validate(&start(spec.encode_to_vec()), RUN, &trusted, 32);
-    let kernel = add_dep(
-        &mut spec,
-        "kernel-obs-build",
-        v1::DependencyFlags::default(),
-    );
+    let kernel = add_dep(&mut spec, "kernel-ubs", v1::DependencyFlags::default());
     let ordinary = add_dep(&mut spec, "libdemo", v1::DependencyFlags::default());
     let set_vminstall = |spec: &mut v1::BuildSpec, ids| {
         spec.inputs

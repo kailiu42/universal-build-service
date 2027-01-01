@@ -616,7 +616,7 @@ pub(super) async fn run(
                     osc_config_edit(api, osc, &osc_project, &config, outcomes.evidence).await
                 }
                 .await;
-                outcomes.add("Rust osc put_config", result);
+                outcomes.add("ubsc put_config", result);
             }
             if initial {
                 outcomes.write(

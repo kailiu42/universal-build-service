@@ -19,7 +19,8 @@ my $work = tempdir(TMPDIR => 1, CLEANUP => 1);
 my $build = '/usr/lib/build';
 $ENV{LC_ALL} = 'C';
 
-my $boot_package = 'kernel-obs-build';
+my $boot_package = 'kernel-ubs';
+my $upstream_boot_package = 'kernel-obs-build';
 my $bootstrap_config = "$out/bootstrap.prjconf";
 my $leap_config = "$out/leap-offline.prjconf";
 my $bootstrap = Build::read_config_dist($bootstrap_config, 'x86_64', "$build/configs");
@@ -30,6 +31,7 @@ my $leap_offline = Build::read_config_dist($leap_config, 'x86_64', "$build/confi
 my @leap_vm = @{$leap->{vminstall}};
 my @external_vm = grep { $_ ne $boot_package } @leap_vm;
 @external_vm && @leap_vm == @external_vm + 1
+    && !grep($_ eq $upstream_boot_package, @external_vm)
     && "@external_vm" eq "@{$leap_offline->{vminstall}}"
     or die "Offline Leap config must exclude only its local boot package\n";
 
@@ -201,7 +203,8 @@ sub obs_packages {
             && $evr =~ /\A(?:(\d+):)?([^\s-]+)-([^\s-]+)\z/
             or die "Unexpected package in $project: $name $arch $evr\n";
         my ($epoch, $version, $release) = ($1 || 0, $2, $3);
-        next if $name =~ /\A\Q$boot_package\E(?:-|\z)/ || exists $packages{$name};
+        next if $name =~ /\A(?:\Q$boot_package\E|\Q$upstream_boot_package\E)(?:-|\z)/
+            || exists $packages{$name};
         my $location = "$repo{$project}/$file";
         my %pkg = (name => $name, arch => $arch, epoch => $epoch, version => $version,
             release => $release, location => local_path($location), path => $location);

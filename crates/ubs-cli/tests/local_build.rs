@@ -269,7 +269,7 @@ async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Resu
             );
         } else {
             assert!(
-                error.contains("kernel-obs-build") && error.contains("VMinstall"),
+                error.contains("kernel-ubs") && error.contains("VMinstall"),
                 "{error}"
             );
         }

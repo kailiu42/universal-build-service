@@ -224,7 +224,7 @@ class ReleaseTest(unittest.TestCase):
                 yield member, data
         self.rewrite_tar(component, transform, arch)
 
-    def replace_osc(self, binary, record, arch=ARCH):
+    def replace_ubsc(self, binary, record, arch=ARCH):
         # Bind the replacement in the tar manifest so failures are due to
         # independent ELF and embedded-agent checks, not the outer file hash.
         def transform(entries):
@@ -365,17 +365,17 @@ class ReleaseTest(unittest.TestCase):
         args = SimpleNamespace(**{**vars(self.args), "mode": "collect"},
                                incoming=root, out=self.assets)
         folder = root / f"release-{ARCH}"
-        osc = folder / asset_name("ubs-cli")
-        payload = osc.read_bytes()
-        osc.unlink()
+        cli = folder / asset_name("ubs-cli")
+        payload = cli.read_bytes()
+        cli.unlink()
         with self.assertRaisesRegex(ValueError, "missing:.*ubs-cli"):
             verify.verify(args)
-        saved = self.write(self.temp, osc.name, payload)
-        osc.symlink_to(saved)
+        saved = self.write(self.temp, cli.name, payload)
+        cli.symlink_to(saved)
         with self.assertRaisesRegex(ValueError, "not a regular file"):
             verify.verify(args)
-        osc.unlink()
-        osc.write_bytes(payload)
+        cli.unlink()
+        cli.write_bytes(payload)
         for name in (asset_name("ubs-native-runner"), asset_name("ubs-cli", ARM)):
             bad = self.write(folder, name, payload)
             with self.assertRaisesRegex(ValueError, f"unexpected:.*{name}"):
@@ -395,7 +395,7 @@ class ReleaseTest(unittest.TestCase):
             verify.verify(args)
         folder.unlink()
         saved_dir.rename(folder)
-        collision = self.write(self.assets, osc.name, b"existing")
+        collision = self.write(self.assets, cli.name, b"existing")
         with self.assertRaisesRegex(ValueError, "unexpected:.*ubs-cli"):
             verify.verify(args)
         self.assertEqual(collision.read_bytes(), b"existing")
@@ -430,8 +430,8 @@ class ReleaseTest(unittest.TestCase):
 
     def test_release_inventory_rejects_a_missing_package(self):
         self.build_release()
-        osc = self.assets / asset_name("ubs-cli")
-        osc.unlink()
+        cli = self.assets / asset_name("ubs-cli")
+        cli.unlink()
         with self.assertRaisesRegex(ValueError, "missing:.*ubs-cli"):
             verify.verify(self.args)
 
@@ -562,7 +562,7 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "x86_64 ELF64"):
             self.build(binary=host_elf(ARM, elf(ARCH)))
         self.build()
-        self.replace_osc(host_elf(ARM, elf(ARCH)), {})
+        self.replace_ubsc(host_elf(ARM, elf(ARCH)), {})
         with self.assertRaisesRegex(ValueError, "x86_64 ELF64"):
             verify.verify(self.args)
         for path in self.assets.iterdir():
@@ -623,8 +623,8 @@ class ReleaseTest(unittest.TestCase):
                           host_elf(ARCH, replacement, load_flags=7 if location == "writable" else 5))
                 recorded = replacement[:limit]
                 offset = len(binary) if location == "past-end" else binary.index(replacement)
-                self.replace_osc(binary, {"offset": offset, "length": len(recorded),
-                                          "sha256": digest or hashlib.sha256(recorded).hexdigest()})
+                self.replace_ubsc(binary, {"offset": offset, "length": len(recorded),
+                                           "sha256": digest or hashlib.sha256(recorded).hexdigest()})
                 with self.assertRaisesRegex(ValueError, diagnostic):
                     verify.verify(self.args)
 
@@ -639,8 +639,8 @@ class ReleaseTest(unittest.TestCase):
         path.write_bytes(original)
         replacement = elf(ARM, embedded=b"different aarch64 agent")
         binary = host_elf(ARM, replacement)
-        self.replace_osc(binary, {"offset": binary.index(replacement), "length": len(replacement),
-                                  "sha256": hashlib.sha256(replacement).hexdigest()}, ARM)
+        self.replace_ubsc(binary, {"offset": binary.index(replacement), "length": len(replacement),
+                                   "sha256": hashlib.sha256(replacement).hexdigest()}, ARM)
         self.checksums()
         with self.assertRaisesRegex(ValueError, "agent digests differ for aarch64"):
             verify.verify(self.args)

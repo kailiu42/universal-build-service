@@ -5,8 +5,8 @@
 //! routed exclusively to the certified native worker. Set
 //! `UBS_NATIVE_POD_API`, `UBS_NATIVE_POD_PROJECT`, `UBS_NATIVE_POD_REPOSITORY`,
 //! `UBS_NATIVE_POD_WORKER`, and `UBS_NATIVE_POD_RUNTIME` (`userns` or `kata`).
-//! Build `osc` with `cargo build --locked -p ubs-cli --bin ubsc` and set
-//! `UBS_NATIVE_POD_OSC` to its explicit path. Authenticate that binary
+//! Build `ubsc` with `cargo build --locked -p ubs-cli --bin ubsc` and set
+//! `UBS_NATIVE_POD_UBSC` to its explicit path. Authenticate that binary
 //! against the pilot API before running. Prepare `UBS_LEAP_PATCH_FIXTURE`
 //! as for `native_kvm`.
 //! This test requests three real rebuilds and never supplies an engine fallback.
@@ -36,31 +36,39 @@ use ubs_model::{
     xml::{self, binary::BinaryList, history::JobHistList},
 };
 
-const OSC_SETUP: &str = "set UBS_NATIVE_POD_OSC to the UBS Rust osc binary \
+const UBSC_SETUP: &str = "set UBS_NATIVE_POD_UBSC to the ubsc binary \
     built with `cargo build --locked -p ubs-cli --bin ubsc`";
 
-fn osc_path(value: Option<OsString>) -> Result<PathBuf> {
-    let path = PathBuf::from(value.filter(|value| !value.is_empty()).context(OSC_SETUP)?);
+fn ubsc_path(value: Option<OsString>) -> Result<PathBuf> {
+    let path = PathBuf::from(
+        value
+            .filter(|value| !value.is_empty())
+            .context(UBSC_SETUP)?,
+    );
     ensure!(
         path.as_os_str().as_encoded_bytes().contains(&b'/'),
-        "UBS_NATIVE_POD_OSC must be an explicit path, not a PATH command: {}; {OSC_SETUP}",
+        "UBS_NATIVE_POD_UBSC must be an explicit path, not a PATH command: {}; {UBSC_SETUP}",
         path.display()
     );
-    fs::canonicalize(&path)
-        .with_context(|| format!("could not resolve OSC path {}: {OSC_SETUP}", path.display()))
+    fs::canonicalize(&path).with_context(|| {
+        format!(
+            "could not resolve UBSC path {}: {UBSC_SETUP}",
+            path.display()
+        )
+    })
 }
 
-async fn check_osc(path: &Path) -> Result<()> {
+async fn check_ubsc(path: &Path) -> Result<()> {
     let output = time::timeout(
         Duration::from_secs(45),
         Command::new(path).arg("--help").kill_on_drop(true).output(),
     )
     .await
-    .with_context(|| format!("{} --help timed out: {OSC_SETUP}", path.display()))?
-    .with_context(|| format!("could not execute {} --help: {OSC_SETUP}", path.display()))?;
+    .with_context(|| format!("{} --help timed out: {UBSC_SETUP}", path.display()))?
+    .with_context(|| format!("could not execute {} --help: {UBSC_SETUP}", path.display()))?;
     ensure!(
         output.status.success(),
-        "{} --help failed ({}): {OSC_SETUP}",
+        "{} --help failed ({}): {UBSC_SETUP}",
         path.display(),
         output.status
     );
@@ -76,14 +84,14 @@ async fn check_osc(path: &Path) -> Result<()> {
     };
     ensure!(
         has_command("login") && has_command("yocto"),
-        "{} is not the expected UBS Rust osc: --help must list login and yocto commands; {OSC_SETUP}",
+        "{} is not the expected UBS ubsc: --help must list login and yocto commands; {UBSC_SETUP}",
         path.display()
     );
     Ok(())
 }
 
 struct Pilot {
-    osc: PathBuf,
+    ubsc: PathBuf,
     api: String,
     project: String,
     repository: String,
@@ -92,7 +100,7 @@ struct Pilot {
 }
 
 impl Pilot {
-    fn from_env(osc: PathBuf) -> Result<Self> {
+    fn from_env(ubsc: PathBuf) -> Result<Self> {
         let required = |key| env::var(key).with_context(|| format!("set {key} for the pilot"));
         let project = required("UBS_NATIVE_POD_PROJECT")?;
         let repository = required("UBS_NATIVE_POD_REPOSITORY")?;
@@ -112,7 +120,7 @@ impl Pilot {
             "invalid pilot runtime"
         );
         Ok(Self {
-            osc,
+            ubsc,
             api: required("UBS_NATIVE_POD_API")?,
             project,
             repository,
@@ -124,7 +132,7 @@ impl Pilot {
     async fn command(&self, args: &[&str]) -> Result<Vec<u8>> {
         let output = time::timeout(
             Duration::from_secs(45),
-            Command::new(&self.osc)
+            Command::new(&self.ubsc)
                 .args(["-A", &self.api])
                 .args(args)
                 .kill_on_drop(true)
@@ -133,7 +141,7 @@ impl Pilot {
         .await??;
         ensure!(
             output.status.success(),
-            "osc {} failed: {}",
+            "ubsc {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -216,7 +224,7 @@ impl Pilot {
             *artifact = dir.join(filename);
             let status = time::timeout(
                 Duration::from_secs(45),
-                Command::new(&self.osc)
+                Command::new(&self.ubsc)
                     .args(["-A", &self.api, "api", &format!("{path}/{filename}")])
                     .stdout(Stdio::from(File::create_new(&*artifact)?))
                     .kill_on_drop(true)
@@ -230,66 +238,69 @@ impl Pilot {
 }
 
 #[test]
-fn osc_requires_an_explicit_path() -> Result<()> {
+fn ubsc_requires_an_explicit_path() -> Result<()> {
     for value in [None, Some(OsString::new())] {
-        let error = osc_path(value).unwrap_err().to_string();
-        assert!(error.contains("set UBS_NATIVE_POD_OSC"));
+        let error = ubsc_path(value).unwrap_err().to_string();
+        assert!(error.contains("set UBS_NATIVE_POD_UBSC"));
         assert!(error.contains("cargo build --locked -p ubs-cli --bin ubsc"));
     }
-    let error = osc_path(Some("osc".into())).unwrap_err().to_string();
-    assert!(error.contains("not a PATH command: osc"));
+    let error = ubsc_path(Some("ubsc".into())).unwrap_err().to_string();
+    assert!(error.contains("not a PATH command: ubsc"));
 
     let expected = fs::canonicalize("Cargo.toml")?;
-    assert_eq!(osc_path(Some("./Cargo.toml".into()))?, expected);
-    assert_eq!(osc_path(Some(expected.clone().into_os_string()))?, expected);
+    assert_eq!(ubsc_path(Some("./Cargo.toml".into()))?, expected);
+    assert_eq!(
+        ubsc_path(Some(expected.clone().into_os_string()))?,
+        expected
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn osc_preflight_reports_unusable_clients() -> Result<()> {
+async fn ubsc_preflight_reports_unusable_clients() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("osc");
-    let error = osc_path(Some(path.clone().into_os_string())).unwrap_err();
-    assert!(error.to_string().contains("could not resolve OSC path"));
-    assert!(error.to_string().contains("UBS_NATIVE_POD_OSC"));
+    let path = dir.path().join("ubsc");
+    let error = ubsc_path(Some(path.clone().into_os_string())).unwrap_err();
+    assert!(error.to_string().contains("could not resolve UBSC path"));
+    assert!(error.to_string().contains("UBS_NATIVE_POD_UBSC"));
     assert!(error.to_string().contains(&*path.to_string_lossy()));
 
     fs::write(&path, "#!/bin/sh\nexit 7\n")?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    let path = osc_path(Some(path.into_os_string()))?;
-    let error = check_osc(&path).await.unwrap_err().to_string();
+    let path = ubsc_path(Some(path.into_os_string()))?;
+    let error = check_ubsc(&path).await.unwrap_err().to_string();
     assert!(error.contains("could not execute"));
     assert!(error.contains(&*path.to_string_lossy()));
 
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-    let error = check_osc(&path).await.unwrap_err().to_string();
+    let error = check_ubsc(&path).await.unwrap_err().to_string();
     assert!(error.contains("--help failed (exit status: 7)"));
 
     fs::write(
         &path,
-        "#!/bin/sh\nprintf 'Usage: osc\\n\\nCommands:\\n  login  Sign in\\n  info  yocto details\\n'",
+        "#!/bin/sh\nprintf 'Usage: ubsc\\n\\nCommands:\\n  login  Sign in\\n  info  yocto details\\n'",
     )?;
-    let error = check_osc(&path).await.unwrap_err().to_string();
+    let error = check_ubsc(&path).await.unwrap_err().to_string();
     assert!(error.contains("--help must list login and yocto commands"));
-    assert!(error.contains("set UBS_NATIVE_POD_OSC"));
+    assert!(error.contains("set UBS_NATIVE_POD_UBSC"));
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "requires an explicit path to the built UBS Rust osc"]
-async fn rust_osc_preflight() -> Result<()> {
-    let path = osc_path(env::var_os("UBS_NATIVE_POD_OSC"))?;
-    check_osc(&path).await
+#[ignore = "requires an explicit path to the built ubsc"]
+async fn rust_ubsc_preflight() -> Result<()> {
+    let path = ubsc_path(env::var_os("UBS_NATIVE_POD_UBSC"))?;
+    check_ubsc(&path).await
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable real K3s native RPM pilot and offline inspection image"]
 async fn real_native_pod_builds_and_installs_rpm() -> Result<()> {
-    let osc = osc_path(env::var_os("UBS_NATIVE_POD_OSC"))?;
-    check_osc(&osc).await?;
-    let pilot = Pilot::from_env(osc)?;
+    let ubsc = ubsc_path(env::var_os("UBS_NATIVE_POD_UBSC"))?;
+    check_ubsc(&ubsc).await?;
+    let pilot = Pilot::from_env(ubsc)?;
     for _ in 0..2 {
         let tmp = tempfile::tempdir()?;
         let [binary, source] = pilot

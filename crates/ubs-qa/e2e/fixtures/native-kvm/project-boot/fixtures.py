@@ -22,7 +22,7 @@ import tempfile
 import zlib
 
 
-NAME = "kernel-obs-build"
+NAME = "kernel-ubs"
 KERNEL = ".build.kernel.kvm"
 INITRD = ".build.initrd.kvm"
 EPOCH = 1704067200

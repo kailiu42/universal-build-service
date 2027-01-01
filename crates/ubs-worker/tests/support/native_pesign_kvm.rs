@@ -34,7 +34,7 @@ const CHANGES: &str = "pesign-repackage.changes";
 const PASS_RPM: &str = "ubs-pesign-fixture-pass-1-1.noarch.rpm";
 const MODULE_PATH: &str = "usr/lib/ubs-pesign/fixture.ko";
 const EFI_PATH: &str = "usr/lib/ubs-pesign/fixture.efi";
-const BOOT_PACKAGE: &str = "kernel-obs-build";
+const BOOT_PACKAGE: &str = "kernel-ubs";
 const MEMORY: u64 = 2048;
 const DISK: u64 = 4096;
 const PESIGN_INTEGRATION_SHA256: &str =
@@ -521,9 +521,7 @@ fn verify_boot_pins(
         pins.is_empty(),
         "boot lock includes RPMs not tagged in the stage resolution: {pins:?}"
     );
-    Ok(kernel
-        .context("missing VMinstall: kernel-obs-build")?
-        .into())
+    Ok(kernel.context("missing VMinstall: kernel-ubs")?.into())
 }
 
 fn archive_members(archive: &Path) -> Result<Vec<String>> {

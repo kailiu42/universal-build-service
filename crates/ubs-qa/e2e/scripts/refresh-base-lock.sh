@@ -16,12 +16,14 @@ chmod 777 "$tmp"
   zypper --root /target -n --gpg-auto-import-keys refresh
   zypper --root /target -n install --download-only --no-recommends \
     rpm-build bash coreutils gzip make sed grep gawk tar xz diffutils findutils patch which perl-base hostname \
-    kernel-obs-build e2fsprogs libext2fs2 libcom_err2 libz1
+    e2fsprogs libext2fs2 libcom_err2 libz1
   {
     printf "# NEVRA\trepository path\tsha256\n"
     for file in /target/var/cache/zypp/packages/oss/*/*.rpm; do
+      header=$(rpm -qp --qf "%{NAME} %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}" "$file")
+      case ${header%% *} in kernel-obs-build|kernel-ubs) continue ;; esac
       rpmkeys --root /target --checksig "$file" >&2
-      nevra=$(rpm -qp --qf "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}" "$file")
+      nevra=${header#* }
       arch=${nevra##*.}
       sum=$(sha256sum "$file")
       printf "%s\t%s/%s.rpm\t%s\n" "$nevra" "$arch" "$nevra" "${sum%% *}"

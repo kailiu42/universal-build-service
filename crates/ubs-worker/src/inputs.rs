@@ -471,10 +471,7 @@ fn binaries<'a>(
 
 pub(crate) fn startup_reference(dep: &BuildDependency) -> bool {
     dep.vminstall == Some(true)
-        && matches!(
-            dep.name.as_deref(),
-            Some("kernel-obs-build" | "ubs-guest-agent")
-        )
+        && matches!(dep.name.as_deref(), Some("kernel-ubs" | "ubs-guest-agent"))
 }
 
 /// The assignment no longer includes the scheduler's private digest annotation.
@@ -1054,7 +1051,7 @@ mod tests {
 
     #[test]
     fn kvm_collapses_only_identical_frozen_startup_references() -> anyhow::Result<()> {
-        for name in ["kernel-obs-build", "ubs-guest-agent", "ordinary"] {
+        for name in ["kernel-ubs", "ubs-guest-agent", "ordinary"] {
             let filename = format!("{name}_1-1_amd64.deb");
             let (mut info, mut record) = binary_fixture("demo.dsc", "Type: dsc", &filename);
             info.project = Some("Build".parse()?);

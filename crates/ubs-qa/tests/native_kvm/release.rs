@@ -1,4 +1,4 @@
-//! Independent RFC-0009 verifier for the four worker/osc release packages,
+//! Independent RFC-0009 verifier for the four worker/ubsc release packages,
 //! SHA256SUMS, and the output of `gh attestation verify --format json`.
 
 use std::{
@@ -127,10 +127,10 @@ impl ReleaseSummary {
         for arch in ARCHES {
             let worker =
                 &self.packages[&format!("ubs-worker-{version}-{arch}.tar.gz")].embedded_agent;
-            let osc = &self.packages[&format!("ubs-cli-{version}-{arch}.tar.gz")].embedded_agent;
+            let ubsc = &self.packages[&format!("ubs-cli-{version}-{arch}.tar.gz")].embedded_agent;
             ensure!(
-                worker.sha256 == osc.sha256 && worker.length == osc.length,
-                "worker and osc embedded agents differ for {arch}"
+                worker.sha256 == ubsc.sha256 && worker.length == ubsc.length,
+                "worker and ubsc embedded agents differ for {arch}"
             );
         }
         Ok(())
@@ -772,7 +772,7 @@ pub fn check_set(
         if let Some(other) = glibc_versions.insert(arch, glibc) {
             ensure!(
                 glibc_versions[arch] == other,
-                "worker and osc builder glibc versions differ for {arch}"
+                "worker and ubsc builder glibc versions differ for {arch}"
             );
         }
         packages.insert(filename, package);
@@ -1253,7 +1253,7 @@ mod tests {
         fs::remove_file(runner)?;
         fs::remove_file(assets.path().join(ALTERED_PACKAGE))?;
         let err =
-            check_set(assets.path(), VERSION, TAG, COMMIT, REPO).expect_err("missing arm osc");
+            check_set(assets.path(), VERSION, TAG, COMMIT, REPO).expect_err("missing arm ubsc");
         assert!(
             err.to_string().contains("missing required assets"),
             "{err:#}"
@@ -1300,7 +1300,7 @@ mod tests {
                 Fault::TruncatedAgentSegment,
                 "embedded agent: segment is out of bounds",
             ),
-            (Fault::MixedAgent, "worker and osc embedded agents differ"),
+            (Fault::MixedAgent, "worker and ubsc embedded agents differ"),
             (Fault::DuplicateTarMember, "duplicate tar member"),
             (Fault::RunnerPayload, "unexpected payload file"),
             (Fault::Symlink, "unsupported tar entry type"),

@@ -281,7 +281,7 @@ pub(super) fn summarize(report: &Path) -> Result<()> {
     )?;
     writeln!(
         &mut evidence,
-        "- Rust osc RPM/deb 构建：{}\n  - RPM：{}\n  - deb：{}",
+        "- ubsc RPM/deb 构建：{}\n  - RPM：{}\n  - deb：{}",
         if rust_osc_build_passed {
             "通过"
         } else {
@@ -454,7 +454,7 @@ mod tests {
             assert_eq!(json["passed"], exit.is_ok(), "{input}");
             let text = fs::read_to_string(report.path().join("report.md"))?;
             assert!(
-                text.contains(&format!("Rust osc RPM/deb 构建：{markdown}\n")),
+                text.contains(&format!("ubsc RPM/deb 构建：{markdown}\n")),
                 "{input}",
             );
         }

@@ -778,7 +778,7 @@ projects:
 async fn kernel_bootstrap_rebuilds_on_a_debian_build_dependency_object_change() -> Result<()> {
     const ROOT: &str = "Bootstrap";
     const INPUTS: &str = "DebianInputs";
-    const BOOTSTRAP: &str = "kernel-obs-build";
+    const BOOTSTRAP: &str = "kernel-ubs";
     const CONSUMER: &str = "Consumer";
     let mut f = Fixture::start_inline(
         r#"
@@ -792,11 +792,11 @@ projects:
       Type: dsc
       Support: system-tool
     packages:
-      kernel-obs-build:
+      kernel-ubs:
         files:
-          kernel-obs-build.dsc: |
+          kernel-ubs.dsc: |
             Format: 3.0 (native)
-            Source: kernel-obs-build
+            Source: kernel-ubs
             Version: 1
             Build-Depends: kernel-meta
       app:
@@ -808,7 +808,7 @@ projects:
             Build-Depends: kernel-meta
   Consumer:
     paths: [Bootstrap]
-    config: "VMinstall: kernel-obs-build\n"
+    config: "VMinstall: kernel-ubs\n"
     packages:
       app:
         files:
@@ -902,7 +902,7 @@ projects:
     let checked = f.check(ROOT).await?;
     assert_eq!(
         checked.created, 1,
-        "an object change below the metapackage must rebuild only kernel-obs-build"
+        "an object change below the metapackage must rebuild only kernel-ubs"
     );
     f.import_binary(
         ROOT,

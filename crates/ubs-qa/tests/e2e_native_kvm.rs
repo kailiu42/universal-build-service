@@ -17,7 +17,7 @@ mod project_boot;
 #[path = "native_kvm/release.rs"]
 mod release;
 
-const KERNEL: &str = "kernel-obs-build";
+const KERNEL: &str = "kernel-ubs";
 const AGENT: &str = "ubs-guest-agent";
 const INSTALL_ONLY: &str = "install-only-buildinfo.xml";
 const TRACKED: &str = "tracked-buildinfo.xml";
@@ -98,7 +98,7 @@ fn native_kvm_public_xml() -> Result<()> {
 #[test]
 fn public_buildinfo_rejects_private_native_boot_fields() -> Result<()> {
     let xml = fixture!("install-only-buildinfo.xml");
-    let deps = r#"<bdep name="kernel-obs-build""#;
+    let deps = r#"<bdep name="kernel-ubs""#;
     for (field, anchor, replacement) in [
         (
             "boot_failure",
@@ -108,12 +108,12 @@ fn public_buildinfo_rejects_private_native_boot_fields() -> Result<()> {
         (
             "kernel_sha256",
             deps,
-            r#"<bdep kernel_sha256="digest" name="kernel-obs-build""#,
+            r#"<bdep kernel_sha256="digest" name="kernel-ubs""#,
         ),
         (
             "kernel_sha256",
             deps,
-            r#"<bdep xmlns:worker="urn:ubs:worker" worker:kernel_sha256="digest" name="kernel-obs-build""#,
+            r#"<bdep xmlns:worker="urn:ubs:worker" worker:kernel_sha256="digest" name="kernel-ubs""#,
         ),
         (
             "project_boot_capable",
@@ -123,7 +123,7 @@ fn public_buildinfo_rejects_private_native_boot_fields() -> Result<()> {
         (
             "agent_rpm_sha256",
             deps,
-            r#"<bdep agent_rpm_sha256="digest" name="kernel-obs-build""#,
+            r#"<bdep agent_rpm_sha256="digest" name="kernel-ubs""#,
         ),
     ] {
         let modified = xml.replacen(anchor, replacement, 1);
@@ -192,15 +192,15 @@ fn live_buildinfo() -> Result<()> {
 fn check_agent_xml(arch: &str, leap: &str, bootstrap: &str) -> Result<()> {
     let leap = Document::parse(leap)?;
     let leap = leap.root_element();
-    let kernel = resolved_vm_dep(leap, KERNEL, arch, true).context("stock Leap boot input")?;
+    let kernel = resolved_vm_dep(leap, KERNEL, arch, true).context("Leap-based UBS boot input")?;
     ensure!(
         kernel.arch == arch,
-        "stock Leap {KERNEL} must target {arch}, got {}",
+        "Leap-based {KERNEL} must target {arch}, got {}",
         kernel.arch
     );
     ensure!(
         named_deps(leap, AGENT).next().is_none(),
-        "stock Leap must not gain a synthetic {AGENT} dependency"
+        "the Leap-based fixture must not gain a synthetic {AGENT} dependency"
     );
     let bootstrap = Document::parse(bootstrap)?;
     let bootstrap = bootstrap.root_element();

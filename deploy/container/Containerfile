@@ -47,7 +47,7 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p ubs-webui \
     && install -Dm755 -t /out target/release/ubs-webui
 
-# Builds the Linux guest agent embedded in the worker and osc binaries.
+# Builds the Linux guest agent embedded in the worker and ubsc binaries.
 FROM builder AS guest-agent-builder
 RUN zypper --non-interactive install --no-recommends --download-as-needed \
       binutils glibc-devel-static \
@@ -68,7 +68,7 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p ubs-builder --bin ubs-builder-runner \
     && install -Dm755 -t /out target/release/ubs-builder-runner
 
-FROM guest-agent-builder AS osc-binary
+FROM guest-agent-builder AS ubsc-binary
 ARG TARGETARCH
 COPY --exclude=webui . .
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \

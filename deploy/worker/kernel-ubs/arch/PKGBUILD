@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Maintainer: UBS Maintainers <kailiu42@users.noreply.github.com>
-pkgname=kernel-obs-build
+pkgname=kernel-ubs
 pkgver=1
 pkgrel=1
 pkgdesc='Project kernel and initramfs for UBS KVM builds'
@@ -11,8 +11,8 @@ makedepends=('linux' 'mkinitcpio' 'kmod' 'e2fsprogs')
 options=('!strip' '!debug')
 PKGEXT='.pkg.tar.zst'
 source=('mkinitcpio.conf' 'ubs-early')
-sha256sums=('b92a447029377705f207aa2f90368013fa77b9b3573c92ede1f44a6b39cbecb1'
-            '9ebc27917f64e68b3ca2b8b35129fd6706f79a136330bfca73441063db7fd743')
+sha256sums=('5281271cc838e8cbd6fab17e367e16b9d82f7221ddc171d7b78649d699be0538'
+            '66255f6df16060736eec92f7ffa9fe87a341c63d12919f150a813adfc10cf851')
 
 _require_boot_file() {
   local path=$1 limit=$2 size

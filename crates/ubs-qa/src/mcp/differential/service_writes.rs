@@ -459,10 +459,7 @@ async fn osc_pair(
     osc: &Osc<'_>,
     evidence: &mut BTreeMap<String, Evidence>,
 ) -> Result<()> {
-    let before = fixture
-        .seed()
-        .await
-        .context("seed Rust osc service fixture")?;
+    let before = fixture.seed().await.context("seed ubsc service fixture")?;
     let cwd = osc.cwd();
     let rerun = async {
         osc.command(
@@ -474,7 +471,7 @@ async fn osc_pair(
     }
     .await;
     observe_rust_osc(evidence, TOOL, "run", rerun.is_ok());
-    let run = rerun.context("Rust osc service remoterun")?;
+    let run = rerun.context("ubsc service remoterun")?;
     let merged = async {
         osc.command(cwd, &["service", "merge", fixture.project, fixture.package])
             .await?;
@@ -482,7 +479,7 @@ async fn osc_pair(
     }
     .await;
     observe_rust_osc(evidence, TOOL, "merge", merged.is_ok());
-    merged.context("Rust osc service merge")
+    merged.context("ubsc service merge")
 }
 
 pub(super) async fn run(

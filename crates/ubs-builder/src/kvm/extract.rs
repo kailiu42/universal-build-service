@@ -50,7 +50,7 @@ use crate::{
 
 pub(super) mod packages;
 
-const PACKAGE: &str = "kernel-obs-build";
+const PACKAGE: &str = "kernel-ubs";
 const AGENT_PACKAGE: &str = "ubs-guest-agent";
 /// Internal worker mode dispatched before normal worker startup.
 #[doc(hidden)]
@@ -139,7 +139,7 @@ pub(super) fn boot_objects(
     repository: &str,
 ) -> Result<(FrozenObject, Option<FrozenObject>), SelectionError> {
     let (dep, kernel) = candidate(spec, PACKAGE)?
-        .ok_or_else(|| SelectionError::Project(anyhow!("缺少 VMinstall: kernel-obs-build")))?;
+        .ok_or_else(|| SelectionError::Project(anyhow!("缺少 VMinstall: {PACKAGE}")))?;
     if source_repository(dep) != repository {
         return Err(SelectionError::Project(anyhow!(
             "sealed kernel provenance does not match the frozen VMinstall source"
@@ -391,7 +391,7 @@ fn extract_pair(selection: &Selection<'_>) -> Result<ProjectPair, SelectionError
     } = *selection;
     let format = spec.spec().format();
     let (dep, blob) = candidate(spec, PACKAGE)?
-        .ok_or_else(|| SelectionError::Project(anyhow!("缺少 VMinstall: kernel-obs-build")))?;
+        .ok_or_else(|| SelectionError::Project(anyhow!("缺少 VMinstall: {PACKAGE}")))?;
     let object = FrozenObject::try_from(blob)?;
     object.validate_range(objects)?;
     // The streaming extractor authenticates the bytes it consumes. Even an
@@ -1815,7 +1815,7 @@ mod tests {
     use super::{
         Blob, Cancellation, Dependency, Extractor, ExtractorChild, FrozenObject, Instant, Nevra,
         PACKAGE, RecipeFormat, Request, SelectionError, WALL, candidate_dependency, exchange,
-        read_cpio,
+        extract_rpm, read_cpio,
     };
     use sha2::{Digest, Sha256};
     use std::{
@@ -2010,7 +2010,8 @@ mod tests {
             }
         }
         let deps = [
-            dep("kernel-obs-build-debug", 1),
+            dep("kernel-ubs-debug", 2),
+            dep("kernel-obs-build", 2),
             dep(PACKAGE, 2),
             dep(PACKAGE, 2),
             dep(PACKAGE, 3),
@@ -2037,7 +2038,7 @@ mod tests {
             },
         ];
         assert!(
-            candidate_dependency(&deps, &blobs, &[1], PACKAGE)
+            candidate_dependency(&deps[..2], &blobs, &[2], PACKAGE)
                 .expect("exact name required")
                 .is_none()
         );
@@ -2142,6 +2143,31 @@ mod tests {
         assert_eq!(kernel, b"kernel");
         assert_eq!(initrd, b"original opaque initrd");
         assert_eq!(reply.cmdline_sha256, Some(Sha256::digest(cmdline).into()));
+    }
+
+    #[test]
+    fn rpm_fuzz_seed_extracts_the_project_boot_pair() {
+        let seed = include_bytes!("../../fuzz/regressions/boot_rpm/rpm-with-pair");
+        let (kind, rpm) = seed.split_first().expect("fuzz input selector");
+        assert_eq!(kind % 3, 2, "seed must select the RPM parser");
+        let nevra = Nevra {
+            name: PACKAGE.to_owned(),
+            arch: Some("x86_64".into()),
+            ..Nevra::default()
+        };
+        let (mut kernel, mut initrd) = (Vec::new(), Vec::new());
+        extract_rpm(
+            rpm,
+            rpm.len() as u64,
+            64 * 1024,
+            &nevra,
+            None,
+            &mut kernel,
+            &mut initrd,
+        )
+        .expect("extract the regression seed");
+        assert_eq!(kernel, b"kernel");
+        assert_eq!(initrd, b"opaque initrd");
     }
 
     #[test]

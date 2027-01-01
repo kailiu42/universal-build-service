@@ -6,7 +6,7 @@ export PATH="/usr/sbin:/sbin:$PATH"
 umask 022
 
 fail() {
-    echo "kernel-obs-build: $*" >&2
+    echo "kernel-ubs: $*" >&2
     exit 1
 }
 

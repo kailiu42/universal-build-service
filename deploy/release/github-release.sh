@@ -57,8 +57,8 @@ case "${1:-}" in
         version=${GITHUB_REF_NAME#v}
         assets=(./SHA256SUMS)
         for arch in aarch64 x86_64; do
-            for program in osc worker; do
-                assets+=("./ubs-$program-$version-$arch.tar.gz")
+            for package in ubs-cli ubs-worker; do
+                assets+=("./$package-$version-$arch.tar.gz")
             done
         done
         for asset in "${assets[@]}"; do

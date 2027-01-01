@@ -28,7 +28,7 @@ use crate::{Gateway, pesign, unavailable};
 const RPM_SHA256_ANNOTATION: &str = "ubs-buildtime-rpm-sha256:";
 const BOOTSTRAP_SHA256_ANNOTATION: &str = "ubs-bootstrap-sha256:";
 const REBUILD_SHA256_ANNOTATION: &str = "ubs-rebuild-sha256:";
-const BOOTSTRAP_PACKAGE: &str = "kernel-obs-build";
+const BOOTSTRAP_PACKAGE: &str = "kernel-ubs";
 
 fn rpm_sha256_annotation(dep: &BuildDependency) -> Option<&str> {
     dep.annotation
@@ -144,13 +144,13 @@ impl<'info> BinaryContext<'info> {
     ) -> Result<Self, Status> {
         if missing_rebuild_pins(info, arch) {
             return Err(Status::failed_precondition(
-                "kernel-obs-build has unfrozen build dependencies",
+                "kernel-ubs has unfrozen build dependencies",
             ));
         }
         let bootstrap = if required {
             Some(bootstrap_binding(info, arch, format).ok_or_else(|| {
                 Status::failed_precondition(
-                    "kernel-obs-build requires one native VMinstall binary with frozen provenance and digest",
+                    "kernel-ubs requires one native VMinstall binary with frozen provenance and digest",
                 )
             })?)
         } else {
@@ -1114,7 +1114,7 @@ mod tests {
                  <bdep name="{BOOTSTRAP_PACKAGE}" vminstall="1" project="Upstream"
                        repository="standard" repoarch="x86_64" arch="amd64"
                        version="1" release="1"
-                       package="producer:flavor" binary="kernel-obs-build_1-1_amd64.deb"
+                       package="producer:flavor" binary="kernel-ubs_1-1_amd64.deb"
                        hdrmd5="{HEADER}" annotation="{BOOTSTRAP_SHA256_ANNOTATION}{SHA}"/>
                </buildinfo>"#
         ))
@@ -1123,9 +1123,7 @@ mod tests {
         let fixture = |sha| FixedInput {
             name: BOOTSTRAP_PACKAGE.into(),
             prpa: "Upstream/standard/x86_64".parse().expect("boot repository"),
-            filename: "kernel-obs-build_1-1_amd64.deb"
-                .parse()
-                .expect("boot filename"),
+            filename: "kernel-ubs_1-1_amd64.deb".parse().expect("boot filename"),
             ..fixed(sha)
         };
         let resolve = |record| {
@@ -1165,6 +1163,20 @@ mod tests {
         outside_path.paths.clear();
         assert!(BinaryContext::for_offer(&outside_path, true).is_err());
 
+        let mut legacy = info.clone();
+        legacy.build_dependencies[0].name = Some("kernel-obs-build".into());
+        assert!(BinaryContext::for_offer(&legacy, true).is_err());
+
+        let mut wrong_arch = info.clone();
+        wrong_arch.build_dependencies[0].arch = Some("all".parse().expect("valid arch"));
+        assert!(BinaryContext::for_offer(&wrong_arch, true).is_err());
+
+        let mut duplicate = info.clone();
+        duplicate
+            .build_dependencies
+            .push(info.build_dependencies[0].clone());
+        assert!(BinaryContext::for_offer(&duplicate, true).is_err());
+
         let mut missing_pin = info;
         missing_pin.build_dependencies[0].annotation = None;
         let Err(error) = BinaryContext::for_offer(&missing_pin, true) else {
@@ -1181,7 +1193,7 @@ mod tests {
                  <bdep name="{BOOTSTRAP_PACKAGE}" vminstall="1" project="Upstream"
                        repository="standard" repoarch="x86_64" arch="x86_64"
                        version="1" release="1"
-                       package="kernel-producer" binary="kernel-obs-build-1-1.x86_64.rpm"
+                       package="kernel-producer" binary="kernel-ubs-1-1.x86_64.rpm"
                        hdrmd5="{HEADER}" annotation="{RPM_SHA256_ANNOTATION}{SHA}"/>
                </buildinfo>"#
         ))
@@ -1190,9 +1202,7 @@ mod tests {
         let mut record = FixedInput {
             name: BOOTSTRAP_PACKAGE.into(),
             prpa: "Upstream/standard/x86_64".parse().expect("boot repository"),
-            filename: "kernel-obs-build-1-1.x86_64.rpm"
-                .parse()
-                .expect("boot filename"),
+            filename: "kernel-ubs-1-1.x86_64.rpm".parse().expect("boot filename"),
             ..fixed(SHA)
         };
         assert_eq!(
@@ -1221,7 +1231,7 @@ mod tests {
         let info: BuildInfo = xml::from_str(
             r#"<buildinfo arch="x86_64">
                  <config>Type: dsc
-%define boot kernel-obs-build
+%define boot kernel-ubs
 VMinstall: %{boot}</config>
                  <bdep name="virtual-provider" vminstall="1"/>
                </buildinfo>"#,

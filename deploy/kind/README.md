@@ -1,7 +1,7 @@
 # UBS on kind
 
 Use the [quickstart](../../docs/quickstart.md) to deploy the complete local
-prototype, build a package with `osc`, and install the published RPM. Use the
+prototype, build a package with `ubsc`, and install the published RPM. Use the
 commands below if you only need the dependencies or want to deploy individual
 components.
 
@@ -23,11 +23,11 @@ deploy/kind/ubs-kind.sh quickstart --skip-build "$boot_rpm"
 
 `quickstart` starts the cluster, builds and loads the local images, rolls out
 UBS, MCP and the worker, and seeds the `ubs-quickstart:base` build root. It writes
-`deploy/kind/.state/oscrc` with the API URL and CA path, not credentials.
+`deploy/kind/.state/ubsc.conf` with the API URL and CA path, not credentials.
 It uses a privileged native RPM/KVM worker. See the
 [quickstart prerequisites](../../docs/quickstart.md#prerequisites) for
-required host devices, cgroup delegation, and the trusted project boot RPM
-to pass as `boot_rpm`.
+required host devices, cgroup delegation, and the trusted `kernel-ubs`
+x86_64 RPM to pass as `boot_rpm`.
 
 `build-images TAG [TARGET...]` only builds local images. With no targets
 specified, it builds `admin`, `backend`, `api`, `webui`, `mcp`, `publisher` and
@@ -79,7 +79,7 @@ Authorization Code with PKCE S256;
 the output, the kubeconfig or any `.state/` files.
 
 Rerun `deploy/kind/ubs-kind.sh up` after a realm change to restart
-Keycloak and import the new settings. Sign in again with `osc` after
+Keycloak and import the new settings. Sign in again with `ubsc` after
 Keycloak restarts: its ephemeral database loses sessions, including
 those needed to refresh offline tokens. Users and service accounts keep
 their `sub` across restarts. If an older cluster has bindings to random
@@ -164,7 +164,7 @@ protected-resource metadata is at `/.well-known/oauth-protected-resource`
 for read/write and `/.well-known/oauth-protected-resource/readonly` for
 read-only. The read/write token audience is the HTTPS origin **without**
 the trailing slash; the read-only audience includes `/readonly`. Do not
-reuse Web UI, `osc`, or opposite-endpoint access tokens.
+reuse Web UI, `ubsc`, or opposite-endpoint access tokens.
 
 `creds` lists the generated client-credentials secrets as
 `UBS_MCP_CI_SECRET` and `UBS_MCP_CI_READONLY_SECRET`. They let you obtain
@@ -191,7 +191,7 @@ authenticated calls across replicas, the private network and mTLS boundary,
 and early SSE delivery through a disposable Gateway route.
 `mcp-rollout-check` starts from `both`, changes to `readonly` (read/write
 paths return 404), disables MCP (all routes and the API listener go away),
-then restores the original Helm revision. It verifies `osc` access to
+then restores the original Helm revision. It verifies `ubsc` access to
 `/source` and Web UI login at each step, and attempts to restore the
 original revision if interrupted or a check fails. Run it only against a
 development release you can interrupt; do not deploy concurrently.
@@ -340,7 +340,7 @@ workloads on a shared cluster.
 This worker runs RPM builds only and satisfies default VM isolation (`vm`).
 Do not relax the project isolation policy. If no worker matches the
 effective policy, the build remains `scheduled`; read `details` in
-`osc results --xml` for the reason. For a separate test of a certified
+`ubsc results --xml` for the reason. For a separate test of a certified
 native Pod worker, use the [Pod worker guide](../helm/ubs/docs/k3s-pod-worker.md).
 
 ## Deploy and tear down
@@ -359,7 +359,7 @@ its volumes; use `--purge` to also delete local credentials and CA. Repeated
 fails, run `status` and use the isolated kubeconfig to inspect the
 `kube-system`, `cnpg-system`, and `ubs-deps` workloads, Gateway conditions,
 and namespace events. `check` always exercises the dependencies, filesystem
-operations, default-deny policy, osc device authorization and real PKCE
+operations, default-deny policy, `ubsc` device authorization and real PKCE
 logins and token claims for `admin`, `alice` and `bob`. Before `deploy`,
 it skips authenticated API checks. Once `ubs-api` is deployed, it also
 checks that `/source` rejects anonymous requests and accepts all three
