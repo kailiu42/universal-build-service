@@ -21,7 +21,7 @@ use ubs_db::{
         plans::{self, PlanIndex},
         projects,
         results::{self, YoctoWaveJob},
-        tasks::{self, Completion, TaskKind},
+        tasks,
     },
 };
 use ubs_model::{
@@ -213,6 +213,8 @@ fn unit(name: &str, path: &str) -> YoctoPlanUnit {
         signature: digest("e"),
         dependencies: Vec::new(),
         missing_sstate: Vec::new(),
+        sstate: Default::default(),
+        pr_series: Vec::new(),
         downloads: Vec::new(),
         skip_reason: None,
         reason: None,
@@ -252,36 +254,17 @@ async fn install(
         .await
         .expect("start plan task")
         .expect("new generation");
-    let lease = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(60))
-        .await
-        .expect("claim plan task")
-        .pop()
-        .expect("one pending plan task")
-        .lease;
-    assert_eq!(lease.task_id, task);
     let blob = digest("c");
-    tasks::complete(
-        &mut tx,
-        lease,
-        Completion::Planned {
-            blob_sha256: &blob,
-            stats: &json!({"attribution": {
-                "diff_sha256": digest("d"),
-                "sigdata_sha256": digest("f")
-            }}),
-        },
-    )
-    .await
-    .expect("complete plan task");
-    let plan = plans::ingest(
+    let plan = support::complete_yocto_plan(
         &mut tx,
         epoch,
         &target,
         task,
-        Some(PlanIndex {
+        PlanIndex {
             blob_sha256: &blob,
             units,
-        }),
+        },
+        &json!({"attribution": {"diff_sha256": digest("d"), "sigdata_sha256": digest("f")}}),
     )
     .await
     .expect("install completed plan");
@@ -334,7 +317,7 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
     let inputs = json!({
         "schema_version": 1,
         "domain_id": domain.id,
-        "release": "kirkstone",
+        "release": "scarthgap",
         "executor_image": format!("sha256:{}", digest("a")),
         "bitbake": {"project": "Tool", "snapshot_id": tool, "commit": COMMIT},
         "core_project": "Core",
@@ -386,18 +369,30 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
         arch: epoch.arch.clone(),
     };
     let names = units.each_ref().map(|unit| unit.unit.clone());
+    let mut execution = ubs_db::testing::yocto_execution();
+    execution.context_digest = digest("b");
+    execution.bitbake =
+        serde_json::from_value(inputs["bitbake"].clone()).expect("fixture bitbake snapshot");
+    execution.core_project = Some("Core".parse().expect("fixture core project"));
+    execution.layers = serde_json::from_value(inputs["layers"].clone()).expect("fixture layers");
+    execution.machine = "qemux86".into();
+    execution.local_conf = "PRIVATE = \"not sent\"".into();
+    execution.targets = vec!["image".into()];
+    execution.revisions =
+        serde_json::from_value(inputs["revisions"].clone()).expect("fixture revisions");
+    execution.domain_chain = vec![domain.id];
     let mut spec = YoctoJobSpec {
         version: YoctoSchemaVersion::V1,
         plan_id: prior,
         mode: YoctoJobMode::Batch,
         mode_reason: Some(YoctoModeReason::ColdStart),
-        execution: Some(ubs_db::testing::yocto_execution()),
+        execution: Some(execution),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
         check_disabled_units: Vec::new(),
     };
     let mut tx = pool.begin().await.expect("begin first wave");
-    let first = results::enqueue_wave(
+    let first_job = results::enqueue_wave(
         &mut tx,
         &epoch,
         &target,
@@ -412,13 +407,13 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
     .expect("enqueue batch wave")[0];
     let attempt: i32 = sqlx::query_scalar(
         "UPDATE build_jobs SET state = 'cancelled', finished_at = now() WHERE id = $1 RETURNING attempt",
-    ).bind(first.get()).fetch_one(&mut *tx).await.expect("cancel batch wave");
+    ).bind(first_job.get()).fetch_one(&mut *tx).await.expect("cancel batch wave");
     results::settle_lost(
         &mut tx,
         &epoch,
         &target,
         JobAttempt {
-            id: first,
+            id: first_job,
             attempt: Attempt::new(attempt.cast_unsigned()),
         },
         "fixture cancellation",
@@ -428,32 +423,26 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
     tx.commit().await.expect("commit first wave");
     let installed = install(&api, "Alpha", &inputs, &epoch, &units).await;
     spec.plan_id = installed;
-    spec.mode = YoctoJobMode::Precise;
     spec.mode_reason = None;
-    let execution = spec.execution.as_mut().expect("fixture execution");
-    execution.context_digest = digest("b");
-    execution.targets = vec!["image".into()];
     let mut tx = pool.begin().await.expect("begin second wave");
-    let second = results::enqueue_precise_wave(
+    let second_job = results::enqueue_wave(
         &mut tx,
         &epoch,
         &target,
-        &[(
-            YoctoWaveJob {
-                job_name: "second-wave",
-                units: &names[..1],
-                dispatch_score: 0.0,
-            },
-            &spec,
-        )],
+        &spec,
+        &[YoctoWaveJob {
+            job_name: "second-wave",
+            units: &names,
+            dispatch_score: 0.0,
+        }],
     )
     .await
-    .expect("enqueue precise wave")[0];
+    .expect("enqueue second batch wave")[0];
     tx.commit().await.expect("commit second wave");
     composition(&api, "Hidden", HIDDEN, recipes_path).await;
     install(&api, "Hidden", &inputs, &epoch, &units).await;
     composition(&api, "Tail", "", recipes_path).await;
-    install(&api, "Tail", &inputs, &epoch, &units).await;
+    let foreign_plan = install(&api, "Tail", &inputs, &epoch, &units).await;
     composition(
         &api,
         "WithFrozen",
@@ -664,21 +653,27 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
 
     let listed = body(&get(&api, PLANS, None).await, StatusCode::OK);
     assert_eq!(listed[0]["installed"]["id"], installed);
+    get(&api, &format!("{PLAN}?plan={foreign_plan}"), Some(&bob))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
     let detail = get(&api, PLAN, None).await;
     let plan = body(&detail, StatusCode::OK);
     assert_eq!(plan["context"]["autorev"]["image"], COMMIT);
     let waves = plan["waves"].as_array().expect("wave list");
     assert_eq!(waves.len(), 2);
     assert_eq!(waves[0]["plan_id"], installed);
-    assert_eq!(waves[0]["total_units"], 1);
+    assert_eq!(waves[0]["dispatched_jobs"], 1);
+    assert_eq!(waves[0]["total_units"], 2);
     assert_eq!(waves[0]["settled_jobs"], 0);
-    assert_eq!(waves[0]["jobs"][0]["job_id"], second.get());
-    assert_eq!(waves[0]["jobs"][0]["mode"], "precise");
+    assert_eq!(waves[0]["jobs"][0]["job_id"], second_job.get());
+    assert_eq!(waves[0]["jobs"][0]["mode"], "batch");
     assert!(waves[0]["jobs"][0]["mode_reason"].is_null());
     assert_eq!(waves[1]["plan_id"], prior);
+    assert_eq!(waves[1]["dispatched_jobs"], 1);
     assert_eq!(waves[1]["total_units"], 2);
     assert_eq!(waves[1]["settled_jobs"], 1);
     assert_eq!(waves[1]["settled_units"], 2);
+    assert_eq!(waves[1]["jobs"][0]["job_id"], first_job.get());
     assert_eq!(waves[1]["jobs"][0]["mode"], "batch");
     assert_eq!(waves[1]["jobs"][0]["mode_reason"], "cold_start");
     let prior_detail = body(
@@ -689,8 +684,8 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
         prior_detail["waves"]
             .as_array()
             .expect("historical waves")
-            .len(),
-        1
+            .as_slice(),
+        &waves[1..]
     );
     assert!(!detail.text().contains("domain_id"));
     assert!(!detail.text().contains("local_conf"));

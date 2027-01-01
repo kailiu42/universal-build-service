@@ -177,7 +177,7 @@ impl Checkpoints {
                 || lastcheck.get("yocto_plan_id").and_then(Value::as_i64) != Some(plan.id)
                 || plan.context_digest != checkpoint.context.digest
                 || plan.blob_sha256.is_none()
-                || plan.settled_at != planning.state.settle_seq
+                || plan.review_required
                 || planning.state.requested_generation != plan.generation
                 || planning.active_resolve.is_some()
                 || planning.plan_active
@@ -335,7 +335,10 @@ async fn verify_jobs(
                     "Yocto target is no longer in the installed plan",
                 ))?;
             ensure!(
-                current.signature == origin.signature,
+                current.signature == origin.signature
+                    || (job.plan_id == plan_id
+                        && current.signature == job.expected_signature
+                        && job.last_success_signature.as_ref() == Some(&origin.signature)),
                 RoundInvalidated("Yocto target signature changed")
             );
         }

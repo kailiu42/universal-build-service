@@ -1,7 +1,7 @@
 //! Shared SCM queue consumer and per-attempt lease and sandbox lifecycles.
 
 mod upload;
-mod wire;
+pub(crate) mod wire;
 
 use std::{
     fs::OpenOptions, num::NonZeroU32, os::unix::fs::OpenOptionsExt, path::PathBuf, sync::Arc,
@@ -307,6 +307,7 @@ impl LayerSync {
             proxy_ca: self.control.ca_pem.clone(),
             session_token: session.token.clone(),
             origin_ca: session.origin_ca.clone(),
+            authorization: session.authorization.clone(),
             rewritten_ssh: rewritten_ssh(url),
         };
         let transfer = self
@@ -369,6 +370,7 @@ impl LayerSync {
             proxy_ca: self.control.ca_pem.clone(),
             session_token: session.token.clone(),
             origin_ca: session.origin_ca.clone(),
+            authorization: session.authorization.clone(),
             rewritten_ssh: rewritten_ssh(url),
         };
         let limits = ArchiveLimits {

@@ -406,7 +406,7 @@ impl ConfigEdit {
     fn new(bitbake: &str, revision: u64) -> Self {
         Self {
             yaml: format!(
-                "# differential revision {revision}\nversion: 1\nrelease: kirkstone\n\
+                "# differential revision {revision}\nversion: 1\nrelease: scarthgap\n\
                  bitbake: {{ project: {bitbake} }}\ndistro: poky\n\
                  repositories: {{ standard: {{ machine: qemux86 }} }}\ntargets: [core-image-minimal]\n"
             ),

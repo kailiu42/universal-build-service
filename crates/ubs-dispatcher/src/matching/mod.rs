@@ -8,7 +8,7 @@ mod tests;
 mod verification;
 
 pub(crate) use policy::{
-    JobLane, PackageRoute, RouteError, WorkerSnapshot, admit_yocto, quote_package, quote_yocto,
-    wait_reason, yocto_wait_reason,
+    JobLane, PackageRoute, RouteError, WorkerSnapshot, admit_preparation, admit_yocto,
+    quote_package, quote_yocto, wait_reason, yocto_wait_reason,
 };
 pub(crate) use profile::{SessionProfile, session_profile};

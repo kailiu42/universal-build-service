@@ -123,7 +123,7 @@ async function mockYoctoBuild(page: Page) {
           ...snapshot(),
           context: {
             digest: "d".repeat(64),
-            release: "kirkstone",
+            release: "scarthgap",
             executor_image: "bitbake-test",
             bitbake: { project: composition, commit },
             layers: [{ project: layer, commit }],

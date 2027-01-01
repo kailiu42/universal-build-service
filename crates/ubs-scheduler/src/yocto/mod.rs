@@ -1,4 +1,4 @@
-//! Composition planning, wave scheduling, and recovery.
+//! Composition preparation, build scheduling, and recovery.
 
 mod context;
 mod dispatch;
@@ -24,7 +24,9 @@ use ubs_db::build::prpa_state::{
 use ubs_db::build::scheduling::SchedulingTarget;
 use ubs_db::yocto::results::YoctoResultState;
 use ubs_db::yocto::{
-    planning::{self, Input, InputAction, PlanReceipt, Reconcile, Snapshot, TaskState},
+    planning::{
+        self, Input, InputAction, InstalledPlan, PlanReceipt, Reconcile, Snapshot, TaskState,
+    },
     plans::{self, PlanError, PlanIndex},
     projects, results,
 };
@@ -38,7 +40,6 @@ use ubs_yocto::context::ContextInputs;
 use ubs_yocto::impact::History;
 use ubs_yocto::plan::{TargetResolution, ValidatedPlan};
 use ubs_yocto::result::{Activity, classify};
-use ubs_yocto::wave::PreciseLimits;
 
 const ATTEMPTS: NonZeroU16 = NonZeroU16::new(3).expect("planner retry budget is nonzero");
 
@@ -58,8 +59,6 @@ pub struct ExecutorImage {
 /// Executor pins for the supported BitBake releases.
 #[derive(Debug)]
 pub struct ExecutorImages {
-    /// Executor for Yocto 4.0.
-    pub kirkstone: ExecutorImage,
     /// Executor for Yocto 5.0.
     pub scarthgap: ExecutorImage,
 }
@@ -76,10 +75,6 @@ pub struct YoctoOptions {
     pub autorev_interval: Duration,
     /// Optional per-repository polling interval.
     pub autorev_overrides: BTreeMap<Prp, Duration>,
-    /// Repositories that opt in to precise waves.
-    pub precise_overrides: BTreeMap<Prp, PreciseLimits>,
-    /// Maximum automatic batch rounds per dispatch cycle.
-    pub max_batch_rounds: u32,
     /// Maximum concurrent download lookups against cachestore.
     pub download_probe_concurrency: usize,
     /// Retry budget for the single fetch task per plan.
@@ -115,6 +110,20 @@ fn recover() -> Check {
         update: None,
         next: Recheck::Recover,
     }
+}
+
+fn current(view: &Snapshot) -> Option<(&InstalledPlan, i64)> {
+    let current = view.current_plan.as_ref()?;
+    let effective = view.effective.as_ref()?;
+    (!current.review_required
+        && current.generation == view.state.requested_generation
+        && (current.dispatched || current.settled_at == view.state.settle_seq)
+        && current.context_digest == effective.input.digest
+        && view.active_resolve.is_none()
+        && !view.resolve_consumable
+        && view.ready_plan.is_none()
+        && !view.plan_active)
+        .then_some((current, effective.input.id))
 }
 
 pub(crate) async fn check(
@@ -203,10 +212,13 @@ pub(crate) async fn check(
         }
         return match &ready.receipt {
             PlanReceipt::Failed(failure) => {
-                let state = planner_failure(failure);
+                let state = (!ready.review_only).then(|| planner_failure(failure));
                 let mut tx = pool.begin().await?;
-                plans::ingest(&mut tx, epoch, &target.target, ready.task_id, None).await?;
-                publish(tx, epoch, target, Some(state), Recheck::Recover).await
+                match plans::ingest(&mut tx, epoch, &target.target, ready.task_id, None).await {
+                    Ok(_) => publish(tx, epoch, target, state, Recheck::Recover).await,
+                    Err(PlanError::Superseded) => Ok(recover()),
+                    Err(error) => Err(error.into()),
+                }
             }
             PlanReceipt::Artifact(blob) => {
                 let plan = match ingest::prepare(options, storage, pool, &view, ready).await? {
@@ -223,7 +235,10 @@ pub(crate) async fn check(
                         next: Recheck::Recover,
                     });
                 }
-                let installed = install(tx, epoch, target, ready.task_id, blob, &plan).await?;
+                let installed = install(tx, epoch, target, ready, blob, &plan).await?;
+                if ready.review_only {
+                    return Ok(installed);
+                }
                 let mut conn = pool.acquire().await?;
                 let latest = planning::snapshot(&mut conn, &target.target).await?;
                 drop(conn);
@@ -325,7 +340,7 @@ pub(crate) async fn check(
     if busy {
         // A new unresolved context can still queue resolve above. Periodic
         // AUTOREV refresh can also queue resolve, but consuming it (or resuming
-        // fixed inputs) might start a plan before the running wave settles.
+        // fixed inputs) might start a plan before the running build settles.
         if matches!(action, InputAction::Poll)
             && view.active_resolve.is_none()
             && !view.resolve_consumable
@@ -334,8 +349,16 @@ pub(crate) async fn check(
         }
         return project_active_job(pool, epoch, target).await;
     }
-    if matches!(action, InputAction::Resume)
-        && let Some(dispatched) = dispatch
+    // A pending review bypasses dispatch. Reconciliation starts it via
+    // plans::start_review, under the same snapshot fence as ordinary planning.
+    let state = if matches!(action, InputAction::Resume) {
+        // A plan completed atomically under its lease may already be installed
+        // when the scheduler first sees the terminal outcome.
+        if let Some((plan, _)) = current(&view)
+            && let Some(failure) = &plan.failure
+        {
+            Some(planner_failure(failure))
+        } else if let Some(dispatched) = dispatch
             .resume(
                 storage,
                 &view,
@@ -343,10 +366,15 @@ pub(crate) async fn check(
                 future_poll.map_or(Recheck::Idle, Recheck::PollAfter),
             )
             .await?
-    {
-        return Ok(dispatched);
-    }
-    reconcile(pool, epoch, target, Some(view), action, None, future_poll).await
+        {
+            return Ok(dispatched);
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    reconcile(pool, epoch, target, Some(view), action, state, future_poll).await
 }
 
 async fn project_active_job(
@@ -362,24 +390,19 @@ async fn project_active_job(
     else {
         return Ok(recover());
     };
-    let lastcheck = state.lastcheck.as_ref();
-    let wave_jobs = lastcheck.and_then(|value| value["yocto_job_ids"].as_array());
-    let batch_job = lastcheck.and_then(|value| value["yocto_job_id"].as_i64());
-    let jobs = if wave_jobs.is_some() || batch_job.is_some() {
-        let mut jobs = Vec::new();
-        for id in wave_jobs
+    let jobs = if let Some(id) = state
+        .lastcheck
+        .as_ref()
+        .and_then(|value| value["yocto_job_id"].as_i64())
+    {
+        PgBuildJobs
+            .yocto_job(&mut tx, JobId::new(id))
+            .await?
             .into_iter()
-            .flatten()
-            .filter_map(Value::as_i64)
-            .chain(batch_job)
-        {
-            if let Some(job) = PgBuildJobs.yocto_job(&mut tx, JobId::new(id)).await? {
-                jobs.push((job.job.id, job.state));
-            }
-        }
-        jobs
+            .map(|job| (job.job.id, job.state))
+            .collect()
     } else {
-        yocto_control_jobs(&mut tx, &target.target, None, i64::MAX)
+        yocto_control_jobs(&mut tx, &target.target, None, 1)
             .await?
             .into_iter()
             .map(|job| (job.job.id, job.state))
@@ -467,6 +490,13 @@ async fn reconcile(
     let (state, next) = match result {
         Reconcile::Stale => (None, Recheck::Recover),
         Reconcile::Unchanged => {
+            let state = match state {
+                Some(state) if matches!(action, InputAction::Resume) => {
+                    let previous = PgPrpaState.load(&mut tx, &target.target).await?;
+                    (!previous.is_some_and(|row| row.content == state)).then_some(state)
+                }
+                state => state,
+            };
             let next = if active
                 || matches!(
                     action,
@@ -526,11 +556,11 @@ async fn reject(
         }
     };
     match artifact {
-        Ok(_) => publish(tx, epoch, target, Some(broken(details)), Recheck::Recover).await,
-        Err(PlanError::Superseded) => Ok(Check::Composition {
-            update: None,
-            next: Recheck::Recover,
-        }),
+        Ok(_) => {
+            let state = (!ready.review_only).then(|| broken(details));
+            publish(tx, epoch, target, state, Recheck::Recover).await
+        }
+        Err(PlanError::Superseded) => Ok(recover()),
         Err(error) => Err(error.into()),
     }
 }
@@ -539,21 +569,29 @@ async fn install(
     mut tx: PgTransaction<'_>,
     epoch: &SchedulerEpoch,
     target: &SchedulingTarget,
-    task_id: i64,
+    ready: &planning::CompletedPlan,
     blob: &Sha256,
     plan: &ValidatedPlan,
 ) -> Result<Check> {
-    let plan_id = plans::ingest(
+    let plan_id = match plans::ingest(
         &mut tx,
         epoch,
         &target.target,
-        task_id,
+        ready.task_id,
         Some(PlanIndex {
             blob_sha256: blob,
             units: &plan.output().units,
         }),
     )
-    .await?;
+    .await
+    {
+        Ok(id) => id,
+        Err(PlanError::Superseded) => return Ok(recover()),
+        Err(error) => return Err(error.into()),
+    };
+    if ready.review_only {
+        return publish(tx, epoch, target, None, Recheck::Recover).await;
+    }
     let history = history(results::unit_results(&mut tx, &target.target).await?);
     publish(
         tx,

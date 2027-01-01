@@ -44,10 +44,38 @@ fn yocto() -> Selection {
             manifest_digest: "cd".repeat(32).parse().expect("manifest digest"),
         },
         task_schemas: vec![YoctoTaskSchema::V2, YoctoTaskSchema::V1],
+        prepare_schemas: Vec::new(),
     };
     selection.offer.features.clear();
     selection.required_features.clear();
     selection
+}
+
+#[test]
+fn preparation_support_is_bound_to_the_selection() {
+    let build = yocto();
+    let mut prepare = build.clone();
+    let OfferedWorkload::Yocto {
+        prepare_schemas, ..
+    } = &mut prepare.offer.workload
+    else {
+        unreachable!("Yocto fixture");
+    };
+    prepare_schemas.push(1);
+
+    let decoded = Selection::from_wire(&prepare.to_wire()).unwrap();
+    assert_eq!(decoded, prepare);
+    assert_ne!(decoded, build);
+    let mut retired = prepare.to_wire();
+    retired
+        .offer
+        .as_mut()
+        .unwrap()
+        .yocto
+        .as_mut()
+        .unwrap()
+        .release = 1;
+    assert!(Selection::from_wire(&retired).is_err());
 }
 
 fn hello() -> wire::Hello {

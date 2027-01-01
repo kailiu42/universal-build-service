@@ -6,6 +6,8 @@
 
 {{- define "ubs.storageDataDir" -}}/var/lib/ubs/data{{- end -}}
 
+{{- define "ubs.repostore.fetchTokenDirectory" -}}/var/run/secrets/ubs/cache-fetch{{- end -}}
+
 {{- define "ubs.storageName" -}}
 {{- /* Leave room in StatefulSet pod hostnames for the only ordinal, -0. */ -}}
 {{- include "ubs.suffixedName" (dict "root" .root "suffix" (printf "%s-%s" .component .shard.name) "maxLength" 61) -}}
@@ -126,6 +128,12 @@
     {{- end -}}
     {{- $_ := set $config "plan_cache" $cache -}}
   {{- end -}}
+  {{- if $role.fetchTokenSecret -}}
+    {{- if not $config.plan_cache -}}
+      {{- fail "repostore.fetchTokenSecret requires cachestore.enabled or repostore.config.plan_cache" -}}
+    {{- end -}}
+    {{- $_ := set $config "fetch_token_file" (printf "%s/token" (include "ubs.repostore.fetchTokenDirectory" .)) -}}
+  {{- end -}}
 {{- end -}}
 {{- $keys := include "ubs.capabilityKeyConfig" (dict "refs" $role.capabilityKeys "valuesPath" (printf "%s.capabilityKeys" .component)) | fromYamlArray -}}
 {{- $probes := $config.probes | default dict -}}
@@ -160,18 +168,6 @@
   {{- $accounts = append $accounts (include "ubs.serviceRunner.identity" .root) | mustUniq -}}
   {{- $_ := set $config "source_service" (include "ubs.serviceRunner.sourcePolicy" .root | fromJson) -}}
 {{- end -}}
-{{- if and (eq .component "srcstore") .root.Values.planner.enabled -}}
-  {{- $plannerAccount := include "ubs.planner.identity" .root -}}
-  {{- $plannerAudience := include "ubs.planner.audience" .root -}}
-  {{- if has $plannerAudience (list $storageAudience "ubs-storage" "ubs.source.service.v1") -}}
-    {{- fail "srcstore planner audience must differ from storageAuth.audience, ubs-storage, and ubs.source.service.v1" -}}
-  {{- end -}}
-  {{- if has $plannerAccount $accounts -}}
-    {{- fail "srcstore.serviceAuth.allowedServiceAccounts must not include the planner ServiceAccount" -}}
-  {{- end -}}
-  {{- $_ := set $storage "planner_auth" (dict "allowed_service_accounts" (list $plannerAccount)
-      "audience" $plannerAudience "token_review" $tokenReview) -}}
-{{- end -}}
 {{- $_ := set $auth "allowed_service_accounts" $accounts -}}
 {{- $_ := set $auth "token_review" $tokenReview -}}
 {{- $_ := set $storage "service_auth" $auth -}}
@@ -191,6 +187,15 @@
 {{- include "ubs.tokenReviewVolume" . | nindent 2 }}
 {{- if eq .component "repostore" }}
 {{- include "ubs.signer.tokenVolume" . | nindent 2 }}
+  - name: repostore-tmp
+    emptyDir: {}
+  {{- with .root.Values.repostore.fetchTokenSecret }}
+  - name: cache-fetch-token
+    secret:
+      secretName: {{ . | quote }}
+      defaultMode: 288 # 0440
+      items: [{key: token, path: token}]
+  {{- end }}
   {{- if and .root.Values.cachestore.enabled .root.Values.cachestore.tls.caSecret }}
   {{- include "ubs.cachestore.caVolume" . | nindent 2 }}
   {{- end }}
@@ -225,6 +230,15 @@
   {{- end }}
   {{- if or (eq .component "repostore") (eq .component "publisher") }}
   {{- include "ubs.signer.tokenMount" . | nindent 2 }}
+  {{- end }}
+  {{- if and (eq .component "repostore") .root.Values.repostore.fetchTokenSecret }}
+  - name: cache-fetch-token
+    mountPath: {{ include "ubs.repostore.fetchTokenDirectory" . }}
+    readOnly: true
+  {{- end }}
+  {{- if eq .component "repostore" }}
+  - name: repostore-tmp
+    mountPath: /tmp
   {{- end }}
   {{- if and (eq .component "repostore") .root.Values.cachestore.enabled .root.Values.cachestore.tls.caSecret }}
   {{- include "ubs.cachestore.caMount" . | nindent 2 }}

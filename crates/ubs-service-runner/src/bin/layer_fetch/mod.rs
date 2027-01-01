@@ -1,7 +1,6 @@
 pub(crate) mod git;
 pub(crate) mod tree;
-#[path = "../../layer_sync/wire.rs"]
-pub(crate) mod wire;
+pub(crate) use crate::layer_sync_wire as wire;
 
 use std::fs::{self, File};
 use std::io::{self, Read};

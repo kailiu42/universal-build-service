@@ -156,7 +156,7 @@ fn authorize_layer(
     snapshot_id: i64,
 ) -> Result<(), AuthError> {
     match caller {
-        LayerReadCaller::Service | LayerReadCaller::Planner => Ok(()),
+        LayerReadCaller::Service => Ok(()),
         LayerReadCaller::Worker(capability) => capability
             .authorize(&StorageAccess::ReadLayer {
                 project: project.as_str(),

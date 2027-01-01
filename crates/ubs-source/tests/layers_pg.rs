@@ -47,9 +47,7 @@ use ubs_proto::worker::v1::{CapabilityClaims, LayerGrant};
 use ubs_source::placement::PgShardCatalog;
 use ubs_source::srcstore::{SrcstoreState, router};
 use ubs_storage_client::layer_tree::{LayerBlobSource, LayerCache};
-use ubs_storage_client::server::auth::{
-    AuthError, RunnerTokenVerifier, RunnerVerification, ServiceTokenVerifier, Verification,
-};
+use ubs_storage_client::server::auth::{AuthError, RunnerTokenVerifier, RunnerVerification};
 use ubs_storage_client::v1::ErrorBody;
 use ubs_storage_client::v1::layers::{
     LayerEntry, LayerEntryKind, LayerFinish, LayerManifest, LayerMissing, LayerRejection,
@@ -64,7 +62,6 @@ const URL: &str = "https://git.example.invalid/meta.git?subdir=meta#main";
 const RUNNER: &str = "system:serviceaccount:test:ubs-service-runner";
 const RUNNER_TOKEN: &str = "layer-test-runner";
 const OTHER_RUNNER_TOKEN: &str = "layer-test-other-runner";
-const PLANNER_TOKEN: &str = "layer-test-planner";
 const LEASE: Duration = Duration::from_secs(180);
 const LAYOUT: &[u8] = b"BBFILE_COLLECTIONS += 'test'\n";
 const FIRST_FILE: &[u8] = b"original recipe\n";
@@ -82,20 +79,6 @@ impl RunnerTokenVerifier for RunnerTokens {
                 }
                 SERVICE_TOKEN => Err(AuthError::Forbidden),
                 _ => Err(AuthError::InvalidToken),
-            }
-        })
-    }
-}
-
-struct PlannerToken;
-
-impl ServiceTokenVerifier for PlannerToken {
-    fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a> {
-        Box::pin(async move {
-            if bearer == PLANNER_TOKEN {
-                Ok(())
-            } else {
-                Err(AuthError::InvalidToken)
             }
         })
     }
@@ -292,9 +275,7 @@ async fn open_state(
         volume,
         &endpoint,
         db.clone(),
-        authenticator(keys)
-            .with_runner(RunnerTokens)
-            .with_planner_service(PlannerToken),
+        authenticator(keys).with_runner(RunnerTokens),
     )
     .expect("layer storage state")
 }
@@ -713,47 +694,38 @@ async fn worker_reads_granted_layer_and_bitbake_snapshots() {
 }
 
 #[tokio::test]
-async fn planner_reads_only_internal_layer_manifest_and_blob() {
+async fn service_reads_internal_layer_manifest_and_blob_but_not_worker_routes() {
     let fixture = Fixture::start().await;
     let repo = GitFixture::new("sha1");
     let files = [
         ("meta/conf/layer.conf", LAYOUT),
         ("meta/recipes/test_1.bb", FIRST_FILE),
     ];
-    let upload = repo.commit("planner layer snapshot", write_files(&repo, &files));
+    let upload = repo.commit("layer snapshot", write_files(&repo, &files));
     let claim = fixture.claim().await;
     for (_, bytes) in files {
         fixture.upload(&claim, bytes).await;
     }
     let id = fixture.finish(&claim, &upload).await.snapshot_id;
     let base = format!("/v1/layers/{PROJECT}/{id}");
-    for token in [PLANNER_TOKEN, SERVICE_TOKEN] {
-        let manifest = assert_layer_reads(&fixture.app, &base, token, FIRST_FILE).await;
-        assert_eq!(manifest, upload.manifest);
-    }
+    let manifest = assert_layer_reads(&fixture.app, &base, SERVICE_TOKEN, FIRST_FILE).await;
+    assert_eq!(manifest, upload.manifest);
 
     let digest = sha256(FIRST_FILE);
+    for path in [format!("{base}/manifest"), format!("{base}/blobs/{digest}")] {
+        let response = get_with_token(&fixture.app, &path, RUNNER_TOKEN).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "GET {path}");
+    }
     for (method, path) in [
-        (Method::GET, format!("{base}/tree?path=")),
-        (Method::GET, format!("{base}/file?path=recipes/test_1.bb")),
-        (
-            Method::GET,
-            format!("/v1/layers/{PROJECT}/diff?from={id}&to={id}"),
-        ),
-        (Method::PUT, format!("/v1/src/{PROJECT}/test/recipe")),
-        (Method::POST, format!("/v1/package/{PROJECT}/test/commit")),
-        (Method::GET, "/v1/shard".into()),
-        (Method::POST, attempt(&claim, "negotiate")),
-        (Method::PUT, attempt(&claim, &format!("blobs/{digest}"))),
         (Method::GET, format!("/worker{base}/manifest")),
         (Method::GET, format!("/worker{base}/blobs/{digest}")),
         (Method::HEAD, format!("/worker{base}/blobs/{digest}")),
     ] {
         let response = send(
             &fixture.app,
-            request(method.clone(), &path, PLANNER_TOKEN)
+            request(method.clone(), &path, SERVICE_TOKEN)
                 .body(Body::empty())
-                .expect("build planner request"),
+                .expect("build worker route request"),
         )
         .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");

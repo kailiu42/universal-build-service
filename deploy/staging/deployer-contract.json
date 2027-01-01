@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "targets": ["admin", "backend", "publisher", "api", "mcp", "webui", "service-runner", "source-services", "planner"],
+  "targets": ["admin", "backend", "publisher", "api", "mcp", "webui", "service-runner", "source-services"],
   "roles": [
     {"role": "migrations", "target": "admin", "mode": "tag-and-digest"},
     {"role": "api", "target": "api", "mode": "tag-and-digest"},
@@ -11,8 +11,7 @@
     {"role": "repostore", "target": "backend", "mode": "tag-and-digest"},
     {"role": "scheduler", "target": "backend", "mode": "tag-and-digest"},
     {"role": "dispatcher", "target": "backend", "mode": "tag-and-digest"},
-    {"role": "signer", "target": "backend", "mode": "tag-and-digest"},
-    {"role": "planner", "target": "planner", "mode": "digest-only"}
+    {"role": "signer", "target": "backend", "mode": "tag-and-digest"}
   ],
   "pesignPolicies": [
     {

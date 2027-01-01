@@ -7,12 +7,11 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$here/releases.lock"
 
 usage() {
-    printf 'Usage: %s [all|kirkstone|scarthgap] [output-dir]\n' "$0"
+    printf 'Usage: %s [scarthgap] [output-dir]\n' "$0"
     printf 'Default output: %s/out. Set UBS_BUILD_CA to override the host CA bundle.\n' "$here"
 }
-case ${1:-all} in
-    all) releases=(kirkstone scarthgap) ;;
-    kirkstone|scarthgap) releases=("$1") ;;
+case ${1:-scarthgap} in
+    scarthgap) release=scarthgap ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -42,19 +41,14 @@ fi
 output=${2:-"$here/out"}
 mkdir -p -- "$output"
 output=$(cd -- "$output" && pwd)
-for release in "${releases[@]}"; do
-    if [[ -e $output/$release ]]; then
-        printf 'Output already exists: %s/%s\n' "$output" "$release" >&2
-        exit 2
-    fi
-done
+if [[ -e $output/$release ]]; then
+    printf 'Output already exists: %s/%s\n' "$output" "$release" >&2
+    exit 2
+fi
 
 build() (
-    release=$1
-    case "$release" in
-        kirkstone) oe_core=$KIRKSTONE_OE_CORE; bitbake=$KIRKSTONE_BITBAKE ;;
-        scarthgap) oe_core=$SCARTHGAP_OE_CORE; bitbake=$SCARTHGAP_BITBAKE ;;
-    esac
+    oe_core=$SCARTHGAP_OE_CORE
+    bitbake=$SCARTHGAP_BITBAKE
     image=localhost/ubs-yocto-executor:$release
     work=$(mktemp -d "$output/.$release.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
@@ -85,6 +79,10 @@ build() (
         image=$1 out=$2 kernel=$3
         root=$(podman image mount "$image")
         trap '\''podman image unmount "$image" >/dev/null'\'' EXIT
+        test -f "$root/etc/resolv.conf" && test ! -L "$root/etc/resolv.conf" || {
+            echo "Guest needs a regular resolver mountpoint" >&2
+            exit 1
+        }
         cp -L -- "$root/boot/vmlinuz-$kernel" "$out/vmlinuz-$kernel"
         cp -L -- "$root/boot/initrd.img-$kernel" "$out/initrd.img-$kernel"
         size=$(du -sk --apparent-size "$root")
@@ -137,6 +135,7 @@ manifest = {
     "bitbake_snapshot": artifact("bitbake.tar"),
     "oci": {**artifact(archive), "image": image, "digest": digest, "config_digest": config_digest},
     "guest": {
+        "source_network": "static-ipv4-v1",
         "kernel_abi": kernel,
         "kernel_package_version": kernel_package_version,
         "kernel": artifact(f"vmlinuz-{kernel}"),
@@ -151,6 +150,4 @@ PY
     printf 'Wrote %s/%s/manifest.json\n' "$output" "$release"
 )
 
-for release in "${releases[@]}"; do
-    build "$release"
-done
+build

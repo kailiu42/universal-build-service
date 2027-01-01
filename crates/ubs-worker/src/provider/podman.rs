@@ -8,6 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io,
+    net::Ipv4Addr,
     os::{
         fd::OwnedFd,
         unix::{
@@ -27,7 +28,7 @@ use rustix::{
     io::Errno,
     process::{Pid, Signal, kill_process_group},
 };
-use serde::Serialize;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use ubs_builder::{
     container::{ContainerConnection, ContainerLaunch},
@@ -36,6 +37,7 @@ use ubs_builder::{
 };
 use ubs_model::types::PackageFormat;
 
+use super::{SourceNetwork, kvm::Stage, stage_network};
 use crate::config::WorkerConfig;
 
 const OWNER_LABEL: &str = "io.universalbuildservice.worker-owner";
@@ -251,7 +253,7 @@ impl Podman {
             fs::read_dir(&root)?.next().transpose()?.is_none(),
             "Package build root is not empty"
         );
-        let mut command = self.inner.create(slot, budget, deadline)?;
+        let mut command = self.inner.create(slot, budget, deadline, None)?;
         command
             .arg(format!("--userns=auto:size={}", self.inner.userns_size))
             .args([
@@ -297,12 +299,20 @@ impl Podman {
         .context("join Podman Yocto image resolution")?
     }
 
-    pub(crate) fn launch_yocto(
+    pub(crate) fn check_source_network(&self, network: &SourceNetwork) -> Result<()> {
+        self.inner
+            .source_network(network, Instant::now() + START_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub(super) fn launch_yocto(
         &self,
         slot: u32,
         image: &str,
         budget: Budget,
         mounts: &[YoctoMount<'_>],
+        stage: Stage,
+        network: Option<&SourceNetwork>,
     ) -> Result<YoctoAttached> {
         ensure!(
             self.inner
@@ -318,7 +328,10 @@ impl Podman {
         );
         let workspace = self.slot_root(slot)?;
         let deadline = Instant::now() + START_TIMEOUT;
-        let mut command = self.inner.create(slot, budget, deadline)?;
+        let source = stage_network(stage, network)?
+            .map(|network| self.inner.source_network(network, deadline))
+            .transpose()?;
+        let mut command = self.inner.create(slot, budget, deadline, source.as_ref())?;
         command
             .arg(format!("--userns=auto:size={}", self.inner.userns_size))
             .args([
@@ -327,8 +340,11 @@ impl Podman {
                 &format!("--env=UBS_CPU_MILLIS={}", budget.cpu_limit_millis),
                 &format!("--env=UBS_MEMORY_BYTES={}", budget.memory_bytes),
             ]);
-        add_yocto_mounts(&mut command, workspace, mounts)?;
-        command.args(["--", image, "-E", "-B", "-c", YOCTO_GATE]);
+        add_yocto_mounts(&mut command, workspace, stage, mounts)?;
+        command.args(["--", image, "-E", "-B", "-c", YOCTO_GATE, stage.name()]);
+        if let Some(source) = &source {
+            command.arg(source.dns.to_string());
+        }
         self.inner
             .start(slot, image, command, deadline, Stdio::piped())
     }
@@ -345,7 +361,94 @@ struct PackageStart<'a> {
     deadline: Instant,
 }
 
+struct VerifiedNetwork {
+    id: String,
+    dns: Ipv4Addr,
+}
+
+impl VerifiedNetwork {
+    fn args(command: &mut Command, source: Option<&Self>) {
+        if let Some(source) = source {
+            command.args([
+                &format!("--network={}", source.id),
+                &format!("--dns={}", source.dns),
+                "--dns-search=.",
+                "--dns-option=ndots:1",
+            ]);
+        } else {
+            command.args(["--network=none", "--dns=none"]);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct InspectedNetwork {
+    id: String,
+    name: String,
+    driver: String,
+    internal: bool,
+    dns_enabled: bool,
+    ipv6_enabled: bool,
+    subnets: Vec<Subnet>,
+    #[serde(default)]
+    options: HashMap<String, String>,
+    #[serde(default)]
+    ipam_options: HashMap<String, String>,
+    #[serde(default)]
+    network_dns_servers: Vec<Ipv4Addr>,
+}
+
+#[derive(Deserialize)]
+struct Subnet {
+    gateway: Ipv4Addr,
+}
+
+fn inspect_source_network(stdout: &[u8], name: &str, dns: Ipv4Addr) -> Result<VerifiedNetwork> {
+    let [inspected]: [InspectedNetwork; 1] = serde_json::from_slice(stdout)
+        .with_context(|| format!("decoding Podman source network {name}"))?;
+    ensure!(
+        inspected.name == name
+            && hex_id(&inspected.id)
+            && inspected.driver == "bridge"
+            && !inspected.internal
+            && !inspected.dns_enabled
+            && !inspected.ipv6_enabled
+            && inspected.network_dns_servers.is_empty()
+            && inspected
+                .ipam_options
+                .get("driver")
+                .is_none_or(|driver| driver != "none")
+            && inspected
+                .options
+                .get("no_default_route")
+                .is_none_or(|value| value == "false")
+            && inspected
+                .subnets
+                .iter()
+                .any(|subnet| super::unicast(subnet.gateway)),
+        "Podman source network {name} must be a routable IPv4-only bridge with embedded DNS disabled"
+    );
+    Ok(VerifiedNetwork {
+        id: inspected.id,
+        dns,
+    })
+}
+
 impl Inner {
+    fn source_network(&self, source: &SourceNetwork, deadline: Instant) -> Result<VerifiedNetwork> {
+        let SourceNetwork::Podman { network, dns } = source else {
+            bail!("Yocto Podman requires a Podman source network")
+        };
+        source.validate()?;
+        let output = probe::capture(
+            self.engine
+                .command_until(deadline)?
+                .args(["network", "inspect", "--", network]),
+            "inspect configured rootless Podman source network",
+        )?;
+        inspect_source_network(&output.stdout, network, *dns)
+    }
+
     fn name(&self, slot: u32) -> String {
         format!("{}-{slot}", self.owner)
     }
@@ -369,7 +472,13 @@ impl Inner {
         Ok(())
     }
 
-    fn create(&self, slot: u32, budget: Budget, deadline: Instant) -> Result<Command> {
+    fn create(
+        &self,
+        slot: u32,
+        budget: Budget,
+        deadline: Instant,
+        source: Option<&VerifiedNetwork>,
+    ) -> Result<Command> {
         let cpu = budget
             .cpu_limit_millis
             .checked_mul(100)
@@ -383,10 +492,9 @@ impl Inner {
         command.args([
             "create",
             "--interactive",
-            "--network=none",
             "--no-hosts",
             "--no-hostname",
-            "--dns=none",
+            "--pull=never",
             "--pid=private",
             "--ipc=private",
             "--uts=private",
@@ -423,6 +531,7 @@ impl Inner {
             "--label",
             &format!("{OWNER_LABEL}={}", self.owner),
         ]);
+        VerifiedNetwork::args(&mut command, source);
         Ok(command)
     }
 
@@ -721,19 +830,25 @@ fn check_objects(slot: &Path, path: &Path, file: &File) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum YoctoMount<'a> {
+pub(super) enum YoctoMount<'a> {
     Downloads(&'a Path),
+    SstateMirror(&'a Path),
+    SourceAuth(&'a Path),
+    Previous(&'a Path),
     Bitbake(&'a Path),
     BitbakeSource(&'a Path),
     Layer { name: &'a str, path: &'a Path },
-    Sockets(&'a Path),
+    Progress(&'a Path),
     Work(&'a Path),
     Tmp(&'a Path),
 }
 
-fn add_yocto_mounts(command: &mut Command, slot: &Path, mounts: &[YoctoMount<'_>]) -> Result<()> {
+fn add_yocto_mounts(
+    command: &mut Command,
+    slot: &Path,
+    stage: Stage,
+    mounts: &[YoctoMount<'_>],
+) -> Result<()> {
     let mut targets = HashSet::new();
     for mount in mounts {
         let (path, expected, target, options) = match *mount {
@@ -743,6 +858,36 @@ fn add_yocto_mounts(command: &mut Command, slot: &Path, mounts: &[YoctoMount<'_>
                 Cow::Borrowed("/ubs/downloads"),
                 "ro,noexec",
             ),
+            YoctoMount::SstateMirror(path) => (
+                path,
+                slot.join("input/yocto/sstate-mirror"),
+                Cow::Borrowed("/ubs/sstate-mirror"),
+                "ro,noexec",
+            ),
+            YoctoMount::SourceAuth(path) => {
+                ensure!(
+                    stage.needs_source_network(),
+                    "Yocto source credentials require a source stage"
+                );
+                (
+                    path,
+                    slot.join("input/yocto/source-auth"),
+                    Cow::Borrowed("/ubs/source-auth"),
+                    "ro,noexec",
+                )
+            }
+            YoctoMount::Previous(path) => {
+                ensure!(
+                    stage == Stage::Plan,
+                    "Yocto previous inputs require the plan stage"
+                );
+                (
+                    path,
+                    slot.join("input/yocto/previous"),
+                    Cow::Borrowed("/ubs/previous"),
+                    "ro,noexec",
+                )
+            }
             YoctoMount::Bitbake(path) => (
                 path,
                 slot.join("input/yocto/bitbake"),
@@ -755,7 +900,7 @@ fn add_yocto_mounts(command: &mut Command, slot: &Path, mounts: &[YoctoMount<'_>
                 Cow::Borrowed("/ubs/bitbake/source"),
                 "ro,exec",
             ),
-            YoctoMount::Sockets(path) => (
+            YoctoMount::Progress(path) => (
                 path,
                 slot.join("input/yocto/sockets"),
                 Cow::Borrowed("/ubs/sockets"),
@@ -797,8 +942,8 @@ fn add_yocto_mounts(command: &mut Command, slot: &Path, mounts: &[YoctoMount<'_>
             "untrusted Yocto mount source {}",
             path.display()
         );
-        if matches!(mount, YoctoMount::Sockets(_)) {
-            verify_sockets(path)?;
+        if matches!(mount, YoctoMount::Progress(_)) {
+            verify_progress(path)?;
         }
         // All sources are exclusive to this attempt. The parent BitBake bind
         // already chowns its source tree recursively.
@@ -818,6 +963,7 @@ fn add_yocto_mounts(command: &mut Command, slot: &Path, mounts: &[YoctoMount<'_>
     ensure!(
         [
             "/ubs/downloads",
+            "/ubs/sstate-mirror",
             "/ubs/bitbake",
             "/ubs/bitbake/source",
             "/ubs/sockets",
@@ -841,16 +987,18 @@ fn layer_name(name: &str) -> bool {
         && bytes.all(|byte| base(byte) || matches!(byte, b'.' | b'-'))
 }
 
-fn verify_sockets(path: &Path) -> Result<()> {
+fn verify_progress(path: &Path) -> Result<()> {
     let uid = rustix::process::geteuid().as_raw();
     for entry in fs::read_dir(path)? {
-        let meta = fs::symlink_metadata(entry?.path())?;
+        let entry = entry?;
+        let meta = entry.metadata()?;
         ensure!(
-            meta.file_type().is_socket()
+            entry.file_name() == "progress"
+                && meta.file_type().is_socket()
                 && meta.nlink() == 1
                 && meta.uid() == uid
                 && meta.mode() & 0o7777 == 0o600,
-            "Yocto relay mount may expose only private, worker-owned Unix sockets"
+            "Yocto progress mount may expose only the private, worker-owned progress socket"
         );
     }
     Ok(())
@@ -906,6 +1054,7 @@ exec /usr/bin/setpriv --bounding-set=-sys_admin,-setpcap --inh-caps=-all --ambie
 const YOCTO_GATE: &str = r#"
 import os
 import socket
+import sys
 from pathlib import Path
 status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
 read = lambda path: Path(path).read_text().strip()
@@ -918,16 +1067,86 @@ assert read('/sys/fs/cgroup/pids.max') == '256'
 assert read('/sys/fs/cgroup/memory.swap.max') == '0'
 assert read('/sys/fs/cgroup/memory.max') == os.environ.pop('UBS_MEMORY_BYTES')
 assert read('/sys/fs/cgroup/cpu.max') == f"{int(os.environ.pop('UBS_CPU_MILLIS')) * 100} 100000"
-assert {name for _, name in socket.if_nameindex()} == {'lo'}
-for path in ('/', '/sys/fs/cgroup', '/ubs/bitbake', '/ubs/bitbake/source', '/ubs/downloads', '/ubs/sockets'):
+mode = sys.argv[1]
+interfaces = {name for _, name in socket.if_nameindex()}
+if mode in ('resolve', 'fetch'):
+    def require_source(condition, reason):
+        if not condition:
+            print(f"Podman Yocto source network refused: {reason}", file=sys.stderr)
+            raise SystemExit(125)
+    require_source('lo' in interfaces and len(interfaces) == 2,
+                   'expected one source interface')
+    routes = [line.split() for line in read('/proc/net/route').splitlines()[1:]]
+    require_source(any(route[0] in interfaces - {'lo'} and route[1] == '00000000'
+                       and int(route[3], 16) & 0x3 == 0x3 for route in routes),
+                   'missing IPv4 default route')
+    resolver = [line.split() for line in read('/etc/resolv.conf').splitlines()
+                if line.strip() and not line.lstrip().startswith(('#', ';'))]
+    require_source([entry for entry in resolver if entry[0] == 'nameserver']
+                   == [['nameserver', sys.argv[2]]], 'unexpected DNS server')
+    require_source(not any(entry[0] == 'domain' or
+                           (entry[0] == 'search' and entry[1:] != ['.']) for entry in resolver),
+                   'unexpected DNS search domain')
+else:
+    assert mode in ('plan', 'build') and interfaces == {'lo'}
+for path in ('/', '/sys/fs/cgroup', '/ubs/bitbake', '/ubs/bitbake/source', '/ubs/downloads',
+             '/ubs/sstate-mirror', '/ubs/sockets'):
     assert os.statvfs(path).f_flag & os.ST_RDONLY
 os.environ['UBS_PODMAN_WORKSPACE'] = '1'
-os.execv('/usr/bin/python3', ('/usr/bin/python3', '-E', '-B', '/opt/ubs/runner/main.py', 'build'))
+os.execv('/usr/bin/python3', ('/usr/bin/python3', '-E', '-B', '/opt/ubs/runner/main.py', mode))
 "#;
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
+
     use super::*;
+
+    #[test]
+    fn podman_source_network_must_be_exact_and_routable_without_embedded_dns() -> Result<()> {
+        let id = "f".repeat(64);
+        let inspected = serde_json::json!({
+            "id": id, "name": "source-3-0", "driver": "bridge", "internal": false,
+            "dns_enabled": false, "ipv6_enabled": false,
+            "subnets": [{"subnet": "192.0.2.0/24", "gateway": "192.0.2.1"}],
+        });
+        let dns = "192.0.2.53".parse()?;
+        let verify =
+            |network| inspect_source_network(&serde_json::to_vec(&[network])?, "source-3-0", dns);
+        let source = verify(inspected.clone())?;
+        assert_eq!(source.id, id);
+        for (key, value) in [
+            ("name", serde_json::json!("another-network")),
+            ("driver", serde_json::json!("macvlan")),
+            ("id", serde_json::json!("f")),
+            ("internal", true.into()),
+            ("dns_enabled", true.into()),
+            ("ipv6_enabled", true.into()),
+            ("subnets", serde_json::json!([])),
+            ("options", serde_json::json!({"no_default_route": "true"})),
+            ("network_dns_servers", serde_json::json!(["192.0.2.99"])),
+        ] {
+            let mut invalid = inspected.clone();
+            invalid[key] = value;
+            assert!(verify(invalid).is_err(), "{key}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_progress_socket_can_be_exposed_to_yocto() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let progress = root.path().join("progress");
+        let _progress = UnixListener::bind(&progress)?;
+        fs::set_permissions(&progress, fs::Permissions::from_mode(0o600))?;
+        verify_progress(root.path())?;
+
+        let cache = root.path().join("sstate.sock");
+        let _cache = UnixListener::bind(&cache)?;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o600))?;
+        assert!(verify_progress(root.path()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn rejects_bind_argument_injection() -> Result<()> {

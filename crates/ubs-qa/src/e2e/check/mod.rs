@@ -15,8 +15,6 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const ORDINARY: [&str; 4] = ["rpm", "debian", "arch", "alpine"];
-const RELEASES: [&str; 2] = ["kirkstone", "scarthgap"];
-const WAVES: [&str; 2] = ["precise", "batch"];
 const CACHES: [&str; 2] = ["cold", "warm"];
 
 #[derive(clap::Subcommand)]
@@ -111,9 +109,9 @@ impl Matrix {
             ensure!(seen.insert(parts), "duplicate cell {}", cell.id());
             if format == "yocto" {
                 ensure!(
-                    RELEASES.contains(&version)
+                    version == "scarthgap"
                         && mode == "server"
-                        && WAVES.contains(&wave)
+                        && wave == "batch"
                         && CACHES.contains(&cache),
                     "invalid Yocto cell {}",
                     cell.id()

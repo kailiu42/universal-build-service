@@ -37,9 +37,6 @@
 {{- if include "ubs.api.yoctoEnabled" . -}}
   {{- $clients = append $clients "api" -}}
 {{- end -}}
-{{- if .Values.planner.enabled -}}
-  {{- $clients = append $clients "planner" -}}
-{{- end -}}
 {{- toYaml $clients -}}
 {{- end -}}
 
@@ -52,7 +49,6 @@
 {{- end -}}
 {{- $fetch := $role.fetchSupervisor -}}
 {{- $fetchAccount := printf "system:serviceaccount:%s:%s" $fetch.namespace $fetch.serviceAccountName -}}
-{{- $fetchAccounts := list $fetchAccount -}}
 {{- $scheduler := include "ubs.componentFullname" (dict "root" $root "component" "scheduler") -}}
 {{- $serviceAccounts := list (printf "system:serviceaccount:%s:%s" $root.Release.Namespace $scheduler) -}}
 {{- if $root.Values.repostore.enabled -}}
@@ -87,25 +83,12 @@
 {{- else -}}
   {{- $_ := unset $storage "artifact_read_auth" -}}
 {{- end -}}
-{{- if $root.Values.planner.enabled -}}
-  {{- $plannerAccount := include "ubs.planner.identity" $root -}}
-  {{- $plannerAudience := include "ubs.planner.audience" $root -}}
-  {{- if or (eq $plannerAudience $root.Values.storageAuth.audience) (eq $plannerAudience $fetch.audience) (eq $plannerAccount $fetchAccount) -}}
-    {{- fail "planner requires a dedicated cachestore audience and ServiceAccount" -}}
-  {{- end -}}
-  {{- $serviceAccounts = append $serviceAccounts $plannerAccount -}}
-  {{- $_ := set $storage "planner_auth" (dict "allowed_service_accounts" (list $plannerAccount)
-      "audience" $plannerAudience "token_review" $tokenReview) -}}
-  {{- if $root.Values.planner.egress.enabled -}}
-    {{- $fetchAccounts = append $fetchAccounts $plannerAccount -}}
-  {{- end -}}
-{{- end -}}
 {{- $serviceAuth := $storage.service_auth | default dict -}}
 {{- $_ := set $serviceAuth "allowed_service_accounts" $serviceAccounts -}}
 {{- $_ := set $serviceAuth "audience" $root.Values.storageAuth.audience -}}
 {{- $_ := set $serviceAuth "token_review" $tokenReview -}}
 {{- $fetchAuth := $storage.fetch_auth | default dict -}}
-{{- $_ := set $fetchAuth "allowed_service_accounts" $fetchAccounts -}}
+{{- $_ := set $fetchAuth "allowed_service_accounts" (list $fetchAccount) -}}
 {{- $_ := set $fetchAuth "audience" $fetch.audience -}}
 {{- $_ := set $fetchAuth "token_review" $tokenReview -}}
 {{- $port := include "ubs.cachestore.port" . -}}

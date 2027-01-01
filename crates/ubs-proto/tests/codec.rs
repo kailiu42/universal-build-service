@@ -391,6 +391,7 @@ fn gateway_session_messages_round_trip() {
                 cpu_limit_millis: 6_000,
             }),
             yocto_task: None,
+            yocto_prepare: None,
             selection: Some(ExecutionSelection {
                 provider: ExecutionProvider::Kvm.into(),
                 ..Default::default()
@@ -440,6 +441,7 @@ fn assign_job_grant_and_selection_keep_their_wire_tags() {
         capability_token: "t".into(),
         grant: None,
         yocto_task: None,
+        yocto_prepare: None,
         selection: None,
     };
     assert_eq!(
@@ -516,7 +518,9 @@ fn ordinary_recipe_check_keeps_literal_buildinfo_at_tag_six() {
         assert_eq!(current.encode_to_vec(), wire);
         let check = assignment_payload(&current).map(|payload| match payload {
             AssignmentPayload::Ordinary { check } => check,
-            AssignmentPayload::Yocto(_) => panic!("field 6 must not select Yocto"),
+            AssignmentPayload::Yocto(_) | AssignmentPayload::YoctoPrepare(_) => {
+                panic!("field 6 must not select Yocto")
+            }
         });
         assert_eq!(check, expected);
     }
@@ -524,7 +528,7 @@ fn ordinary_recipe_check_keeps_literal_buildinfo_at_tag_six() {
 
 #[test]
 fn assignment_requires_exactly_one_payload() {
-    // The same wire envelope can encode both fields: protobuf alone does not
+    // The same wire envelope can encode multiple fields: protobuf alone does not
     // enforce the contract, and a conflicting payload must not prefer either.
     let empty = AssignJob::decode(&[][..]).expect("empty envelope decodes");
     assert!(matches!(
@@ -540,6 +544,21 @@ fn assignment_requires_exactly_one_payload() {
 
     let conflicting = AssignJob::decode(&b"\x32\x0c<buildinfo/>\x4a\x02\x08\x01"[..])
         .expect("conflicting envelope decodes");
+    assert!(matches!(
+        assignment_payload(&conflicting),
+        Err(AssignmentPayloadError::Conflicting)
+    ));
+
+    let prepare = AssignJob::decode(&b"\x62\x06\x08\x01\x10\x02\x18\x07"[..])
+        .expect("preparation envelope decodes");
+    assert!(matches!(
+        assignment_payload(&prepare),
+        Ok(AssignmentPayload::YoctoPrepare(task)) if task.context_id == 7
+    ));
+    let conflicting = AssignJob {
+        yocto_task: yocto.yocto_task,
+        ..prepare
+    };
     assert!(matches!(
         assignment_payload(&conflicting),
         Err(AssignmentPayloadError::Conflicting)
@@ -589,6 +608,7 @@ fn yocto_task_is_an_additive_assign_job_field() {
             check_disabled_units: Vec::new(),
         }),
         selection: None,
+        yocto_prepare: None,
     };
     let fields = [
         &b"\x4a\x61\x08\x01\x10\x18\x18\x01\x22\x01f\x22\x01g\
@@ -606,16 +626,16 @@ fn yocto_task_is_an_additive_assign_job_field() {
 #[test]
 fn yocto_recipe_check_schema_versions_have_fixed_wire_layouts() {
     const V1: &[u8] = b"\x08\x01\x10\x18\x18\x01\x22\x08f:flavor\x22\x01g\
-                        \x3a\x02\x08\x01\x42\x04zlib";
+                        \x3a\x02\x08\x02\x42\x04zlib";
     const V2: &[u8] = b"\x08\x02\x10\x18\x18\x01\x22\x08f:flavor\x22\x01g\
-                        \x3a\x02\x08\x01\x42\x04zlib\x4a\x08f:flavor\x4a\x01g";
+                        \x3a\x02\x08\x02\x42\x04zlib\x4a\x08f:flavor\x4a\x01g";
     let mut task = YoctoTask {
         schema_version: 1,
         plan_id: 24,
         mode: YoctoMode::Batch.into(),
         units: vec!["f:flavor".into(), "g".into()],
         execution: Some(YoctoExecution {
-            release: YoctoRelease::Kirkstone.into(),
+            release: YoctoRelease::Scarthgap.into(),
             ..Default::default()
         }),
         ignore_sstate: vec!["zlib".into()],
@@ -651,10 +671,10 @@ fn yocto_execution_is_additive() {
     assert_eq!(task.encode_to_vec(), old.as_slice());
 
     task.execution = Some(YoctoExecution {
-        release: YoctoRelease::Kirkstone.into(),
+        release: YoctoRelease::Scarthgap.into(),
         ..Default::default()
     });
-    let execution = b"\x3a\x02\x08\x01";
+    let execution = b"\x3a\x02\x08\x02";
     assert_additive_wire_fields::<_, legacy::YoctoTask>(&task, old, execution);
     assert_eq!(task.encode_to_vec(), [old.as_slice(), execution].concat());
     task.ignore_sstate = vec!["zlib".into()];
@@ -666,8 +686,8 @@ fn yocto_execution_is_additive() {
     let layer = &mut task.layers[0];
     layer.mount = "m".into();
     layer.subdir = "s".into();
-    assert_additive_wire_fields::<_, legacy::YoctoLayerSnapshot>(
-        layer,
+    assert_additive_wire_fields::<YoctoLayerSnapshot, legacy::YoctoLayerSnapshot>(
+        &*layer,
         b"\x0a\x01p\x12\x01g\x18\x17",
         b"\x22\x01m\x2a\x01s",
     );
@@ -708,7 +728,7 @@ fn yocto_execution_fixture() -> YoctoTask {
     YoctoTask {
         schema_version: 1,
         plan_id: 24,
-        mode: YoctoMode::Precise.into(),
+        mode: YoctoMode::Batch.into(),
         units: vec!["core-image-minimal".into()],
         layers: vec![YoctoLayerSnapshot {
             project: "Yocto:Products".into(),
@@ -733,6 +753,7 @@ fn yocto_execution_fixture() -> YoctoTask {
                 commit: COMMIT.into(),
                 snapshot_id: 23,
                 storage_url: "https://bitbake.example/src".into(),
+                subdir: String::new(),
             }),
             machine: "qemux86-64".into(),
             distro: "nodistro".into(),
@@ -745,6 +766,7 @@ fn yocto_execution_fixture() -> YoctoTask {
             .into(),
             core_project: Some("Yocto:Core".into()),
             domain_chain: vec![8, 7],
+            feed_enabled: false,
         }),
         ignore_sstate: vec!["core-image-minimal".into()],
         check_disabled_units: Vec::new(),
@@ -1310,9 +1332,10 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
         commit: SECRET.into(),
         snapshot_id: 19,
         storage_url: BITBAKE_URL.into(),
+        subdir: SECRET.into(),
     };
     let execution = YoctoExecution {
-        release: YoctoRelease::Kirkstone.into(),
+        release: YoctoRelease::Scarthgap.into(),
         executor_image: SECRET.into(),
         context_digest: SHA256.into(),
         bitbake: Some(bitbake.clone()),
@@ -1323,6 +1346,7 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
         revisions: [(SECRET.into(), SECRET.into())].into(),
         core_project: Some(SECRET.into()),
         domain_chain: vec![7, 1],
+        feed_enabled: false,
     };
     let debug = format!("{execution:?}");
     assert!(debug.contains(SHA256));

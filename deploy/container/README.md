@@ -17,7 +17,7 @@ automatically; it identifies the commit, not uncommitted edits.
 revision=$(git rev-parse HEAD)
 git_commit=$(printf '%.12s' "$revision")
 tag=dev-$git_commit
-for target in admin backend publisher api mcp webui service-runner source-services planner; do
+for target in admin backend publisher api mcp webui service-runner source-services; do
   image=${UBS_IMAGE_REGISTRY:?set image registry (see deploy/helm/ubs/values.yaml)}/ubs-$target:$tag
   docker buildx build --platform linux/amd64 --load -f deploy/container/Containerfile \
     --build-arg "UBS_GIT_COMMIT=$git_commit" --target "$target" -t "$image" .
@@ -103,14 +103,14 @@ the same origin; `ubs-webui` only serves static content.
 ## Image contract
 
 - Image names follow their binaries: `ubs-admin`, `ubs-backend`,
-  `ubs-api`, `ubs-mcp`, `ubs-webui`, `ubs-service-runner`, `ubs-planner`, and `ubs-worker`.
+  `ubs-api`, `ubs-mcp`, `ubs-webui`, `ubs-service-runner`, and `ubs-worker`.
   Entrypoints are `/usr/bin/ubs-<name>` with no default arguments. The
   migrate hook uses `admin`; backend role templates pass `imageName: backend`
   to the chart's image helper. The `ubs-publisher` image runs
   `/usr/bin/ubs-backend` with the `publisher` subcommand supplied by the
   chart. Only this backend variant adds `createrepo_c` and its runtime
   libraries.
-- The `admin`, `backend`, `publisher`, `api`, `mcp`, `webui`, `service-runner`, `planner`, and
+- The `admin`, `backend`, `publisher`, `api`, `mcp`, `webui`, `service-runner`, and
   `source-services` images declare numeric `USER 10001:10001` and contain
   no setuid files. They support a read-only root filesystem and dropped
   capabilities. Mount an `emptyDir` at `/tmp` in the workload if it
@@ -139,8 +139,6 @@ the same origin; `ubs-webui` only serves static content.
   includes the Apache-2.0 `rmcp` license. The OCI source and revision labels
   identify the corresponding UBS sources for published images.
   The Web UI image includes `THIRD-PARTY-NOTICES.txt` for its JS dependencies.
-- The Yocto planner controller and its trusted transfer containers use the
-  `planner` image. BitBake runs in a separate, digest-allowlisted executor.
 - The source service controller uses the `service-runner` image. Its Jobs use a separate,
   digest-pinned `source-services` image with no default command or control-plane
   credentials. The five supported upstream programs are installed under

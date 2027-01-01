@@ -130,6 +130,8 @@ message YoctoOffer {
   // Lowercase hexadecimal SHA-256 of the OCI manifest, without `sha256:`.
   string manifest_digest = 2;
   repeated uint32 task_schemas = 3;
+  // Supported preparation assignment schemas. Empty advertises build only.
+  repeated uint32 prepare_schemas = 4;
 }
 
 message ExecutionSelection {
@@ -303,6 +305,42 @@ message AssignJob {
   YoctoTask yocto_task = 9;
   // Required in every revision 4 assignment, including reassignment.
   ExecutionSelection selection = 10;
+  // Mutually exclusive with buildinfo and yocto_task.
+  YoctoPrepareTask yocto_prepare = 12;
+}
+
+message YoctoPrepareTask {
+  uint32 schema_version = 1;
+  YoctoPrepareStage stage = 2;
+  int64 context_id = 3;
+  YoctoExecution execution = 4;
+  repeated YoctoLayerSnapshot layers = 5;
+  // Previous sigdata object, when available for a plan comparison.
+  YoctoInputRef baseline = 6;
+  // Exact installed plan from which a fetch must derive its requirements.
+  // Required for Fetch, absent for all other stages.
+  YoctoInputRef fetch_plan = 7;
+  // Exact previous plan selected at enqueue for Plan comparisons, if available.
+  YoctoInputRef baseline_plan = 8;
+  // Source identities of the previous plan; never includes transfer routes.
+  YoctoPreviousContext baseline_context = 9;
+}
+
+message YoctoPreviousContext {
+  map<string, string> revisions = 1;
+  repeated YoctoPreviousLayer layers = 2;
+}
+
+message YoctoPreviousLayer {
+  string project = 1;
+  string commit = 2;
+}
+
+enum YoctoPrepareStage {
+  YOCTO_PREPARE_STAGE_UNSPECIFIED = 0;
+  YOCTO_PREPARE_STAGE_RESOLVE = 1;
+  YOCTO_PREPARE_STAGE_PLAN = 2;
+  YOCTO_PREPARE_STAGE_FETCH = 3;
 }
 
 message YoctoTask {
@@ -325,11 +363,12 @@ message YoctoTask {
 }
 
 enum YoctoMode {
+  reserved 2;
+  reserved "YOCTO_MODE_PRECISE";
+
   YOCTO_MODE_UNSPECIFIED = 0;
   // Run the configured targets together.
   YOCTO_MODE_BATCH = 1;
-  // Run a single root or follow-up unit in a precise wave.
-  YOCTO_MODE_PRECISE = 2;
 }
 
 message YoctoLayerSnapshot {
@@ -369,6 +408,8 @@ message YoctoExecution {
   // Trust domain IDs in lookup order, starting with the job's write domain
   // and following ancestors toward the root.
   repeated int64 domain_chain = 11;
+  // Whether this planned build may update domain PR/hash feeds.
+  bool feed_enabled = 12;
 }
 
 message YoctoBitbakeSnapshot {
@@ -382,11 +423,14 @@ message YoctoBitbakeSnapshot {
   // Required for schema version 1. Check against local trusted origins before
   // attaching a capability. Do not log.
   string storage_url = 4;
+  // Tool root relative to the snapshot tree; empty means the tree root.
+  string subdir = 5;
 }
 
 enum YoctoRelease {
+  reserved 1;
+  reserved "YOCTO_RELEASE_KIRKSTONE";
   YOCTO_RELEASE_UNSPECIFIED = 0;
-  YOCTO_RELEASE_KIRKSTONE = 1;
   YOCTO_RELEASE_SCARTHGAP = 2;
 }
 

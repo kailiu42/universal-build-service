@@ -150,7 +150,13 @@ impl ResultCommitter for PgDirectCommitter {
         shard: ShardId,
         job: JobAttempt,
         result: &CommitRequest,
+        capability: Option<&str>,
     ) -> Result<CommitResponse, Status> {
+        if capability.is_some() {
+            return Err(Status::failed_precondition(
+                "preparation settlement requires repository storage",
+            ));
+        }
         let manifest: Vec<_> = result
             .files
             .iter()

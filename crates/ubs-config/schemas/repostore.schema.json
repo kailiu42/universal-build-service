@@ -372,17 +372,6 @@
           "minimum": 1,
           "type": "integer"
         },
-        "planner_auth": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ServiceAuthConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Identity verification settings for planner layer reads, supported only by srcstore."
-        },
         "reserve_free_bytes": {
           "default": 1073741824,
           "description": "Number of bytes to keep free on the shard's volume.",
@@ -452,6 +441,13 @@
         }
       ],
       "description": "Local evidence archive for isolated test builds. Omitted by default."
+    },
+    "fetch_token_file": {
+      "description": "Absolute token file for the dedicated cache fetch identity. Requires `plan_cache`.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "log": {
       "$ref": "#/$defs/LogConfig",

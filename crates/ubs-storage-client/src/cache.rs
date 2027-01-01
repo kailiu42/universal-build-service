@@ -21,6 +21,104 @@ pub mod attribution;
 /// The checksum of the complete PUT body, using the v1 SHA-256 digest syntax.
 pub(crate) const CONTENT_DIGEST: &str = "content-digest";
 
+/// Signed job capability accompanying the service bearer on trusted cache writes.
+pub const CACHE_CAPABILITY: &str = "x-ubs-cache-capability";
+
+/// Structured requests from a trusted Yocto build supervisor.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum CacheQuery {
+    /// Authorize the build and reserve its package revision series if it publishes a feed.
+    Begin,
+    /// Look up the nearest task equivalence.
+    Task { method: String, taskhash: String },
+    /// Look up task equivalences in order, under one authorization snapshot.
+    Tasks(Vec<CacheTaskKey>),
+    /// Look up the nearest canonical equivalent signature for an output.
+    Output { method: String, outhash: String },
+    /// Read the current local package revision for a feed build.
+    Pr { version: String, pkgarch: String },
+}
+
+/// Cache query results. `None` is an ordinary miss, not an authorization failure.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum CacheQueryResult {
+    Begun,
+    Task(Option<String>),
+    Tasks(Vec<Option<String>>),
+    Output(Option<String>),
+    Pr(Option<CachePrRevision>),
+}
+
+/// One task signature to resolve in a batch of cache lookups.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheTaskKey {
+    pub method: String,
+    pub taskhash: String,
+}
+
+/// Maximum number of signatures in one `CacheQuery::Tasks` request.
+pub const MAX_CACHE_TASKS: usize = 512;
+
+/// Ordered cache observations to commit atomically for the current build lease.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheDelta {
+    pub hashes: Vec<CacheHashChange>,
+    pub pr: Vec<CachePrChange>,
+}
+
+/// Hash evidence staged by the job-local BitBake session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CacheHashChange {
+    Equivalence {
+        method: String,
+        taskhash: String,
+        unihash: String,
+    },
+    Output {
+        method: String,
+        taskhash: String,
+        outhash: String,
+        unihash: String,
+        source: Option<serde_json::Value>,
+    },
+}
+
+/// A validation or append to a package revision series, in observation order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachePrChange {
+    pub version: String,
+    pub pkgarch: String,
+    pub expected: Option<CachePrRevision>,
+    pub append: Option<CachePrRevision>,
+}
+
+/// A package checksum and its assigned local revision.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachePrRevision {
+    pub checksum: String,
+    pub value: i64,
+}
+
+/// The cache delta was committed by this exact lease, now or on a prior attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheCommitStatus {
+    Accepted,
+    AlreadyCommitted,
+}
+
 /// Object namespaces within each explicitly selected trust domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CacheClass {

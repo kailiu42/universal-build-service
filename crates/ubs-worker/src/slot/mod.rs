@@ -14,7 +14,8 @@ use tonic::{Code, Request, Response, Status};
 use ubs_proto::{
     capability::CapabilityToken,
     worker::v1::{
-        AssignJob, CancelMode, JobFinished, JobOutcome, JobProgress, ResourceGrant, YoctoTask,
+        AssignJob, CancelMode, JobFinished, JobOutcome, JobProgress, ResourceGrant,
+        YoctoPrepareTask, YoctoTask,
     },
 };
 
@@ -215,6 +216,7 @@ pub(crate) struct Launch {
     pub(super) deadline: Instant,
     pub(super) pesign_admitted: bool,
     pub(super) yocto: Option<Arc<YoctoTask>>,
+    pub(super) yocto_prepare: Option<Arc<YoctoPrepareTask>>,
 }
 
 pub(super) fn spawn(
@@ -272,7 +274,7 @@ fn start(
         Some(kube) if accepted.is_some() => kube.initialize(slot, &assign),
         _ => Ok(()),
     };
-    let (cap, lease, pesign_admitted, yocto) = match accepted {
+    let (cap, lease, pesign_admitted, yocto, yocto_prepare) = match accepted {
         Some((token, launch)) => (
             token,
             Some(LeaseConnection {
@@ -281,6 +283,7 @@ fn start(
             }),
             launch.pesign_admitted,
             launch.yocto,
+            launch.yocto_prepare,
         ),
         // The recovery task must not consume this value. No gateway or storage
         // call is allowed before the session confirms a fresh lease.
@@ -289,6 +292,7 @@ fn start(
                 .expect("fixed inert recovery token is syntactically valid"),
             None,
             false,
+            None,
             None,
         ),
     };
@@ -347,7 +351,23 @@ fn start(
                 cancel: job.cancel.clone(),
                 updates,
             });
-            job.run_yocto(&task, control, notifications, progress).await
+            job.run_yocto(
+                crate::yocto::Workload::Build(&task),
+                control,
+                notifications,
+                progress,
+            )
+            .await
+        })
+    } else if let Some(task) = yocto_prepare {
+        tokio::spawn(async move {
+            job.run_yocto(
+                crate::yocto::Workload::Prepare(&task),
+                control,
+                notifications,
+                None,
+            )
+            .await
         })
     } else {
         tokio::spawn(async move { job.run(assign.buildinfo, control, notifications).await })

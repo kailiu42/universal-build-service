@@ -1,4 +1,4 @@
-use std::{num::NonZeroU16, time::Duration};
+use std::num::NonZeroU16;
 
 use serde_json::json;
 use sqlx::PgConnection;
@@ -12,7 +12,7 @@ use ubs_db::yocto::{
 };
 use ubs_model::{types::MultibuildName, yocto::YoctoJobMode};
 
-use super::{A, B, DEADLINE, Fixture, job, plan_unit, signature, spec, unit};
+use super::{A, B, DEADLINE, Fixture, job, lease_preparation, plan_unit, signature, spec, unit};
 
 async fn pending(conn: &mut PgConnection, f: &Fixture) -> Vec<MultibuildName> {
     pending_rebuilds(conn, &f.target)
@@ -48,12 +48,7 @@ async fn a_wave_consumes_only_requests_covered_by_its_plan() {
     .await
     .unwrap()
     .unwrap();
-    let task = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(30))
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-    assert_eq!(task.lease.task_id, task_id);
+    let task = lease_preparation(&mut tx, task_id).await;
     let blob = signature(B);
     tasks::complete(
         &mut tx,
@@ -97,12 +92,6 @@ async fn a_wave_consumes_only_requests_covered_by_its_plan() {
     tx.commit().await.unwrap();
 
     let mut tx = f.pool().begin().await.unwrap();
-    assert_eq!(
-        plans::dispatched_rounds(&mut tx, &f.target, f.context)
-            .await
-            .unwrap(),
-        0,
-    );
     enqueue_wave(&mut tx, &f.epoch, &f.target, &spec, &wave)
         .await
         .unwrap();
@@ -149,17 +138,6 @@ async fn a_wave_consumes_only_requests_covered_by_its_plan() {
         [unit("a"), unit("b"), unit("c")],
     );
     assert!(unsettled_job(&mut conn, &f.target).await.unwrap());
-    let history = plans::dispatch_history(&mut conn, &f.target, f.context)
-        .await
-        .unwrap();
-    assert_eq!(history.cycle.rebuild_generation, generation);
-    assert_eq!(history.rounds.unwrap().batch_rounds, 1);
-    assert_eq!(
-        plans::dispatched_rounds(&mut conn, &f.target, f.context)
-            .await
-            .unwrap(),
-        1,
-    );
     drop(conn);
     f.db.close().await;
 }
@@ -178,10 +156,7 @@ async fn scheduling_reads_keep_contexts_separate_and_fetch_cursor_exclusive() {
     let first = tasks::enqueue(&mut tx, TaskKind::Fetch, f.context, NonZeroU16::MIN)
         .await
         .unwrap();
-    let lease = tasks::claim(&mut tx, TaskKind::Fetch, 1, Duration::from_secs(30))
-        .await
-        .unwrap()[0]
-        .lease;
+    let lease = lease_preparation(&mut tx, first).await.lease;
     tasks::complete(&mut tx, lease, Completion::Succeeded(&json!({})))
         .await
         .unwrap();
@@ -217,12 +192,6 @@ async fn scheduling_reads_keep_contexts_separate_and_fetch_cursor_exclusive() {
             .await
             .unwrap(),
         Some((other_fetch, TaskState::Pending)),
-    );
-    assert_eq!(
-        plans::dispatched_rounds(&mut tx, &f.target, other)
-            .await
-            .unwrap(),
-        0,
     );
     tx.commit().await.unwrap();
     f.db.close().await;

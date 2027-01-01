@@ -11,8 +11,7 @@
 {{- end -}}
 {{- if or (eq $kube.namespace .root.Release.Namespace)
     (has $kube.namespace (list "default" "kube-system" "kube-public" "kube-node-lease"))
-    (and .root.Values.serviceRunner.enabled (eq $kube.namespace .root.Values.serviceRunner.sandbox.namespace))
-    (and .root.Values.planner.enabled (eq $kube.namespace .root.Values.planner.namespace)) -}}
+    (and .root.Values.serviceRunner.enabled (eq $kube.namespace .root.Values.serviceRunner.sandbox.namespace)) -}}
   {{- fail "podWorker.config.kubernetes.namespace must be a dedicated Job namespace" -}}
 {{- end -}}
 {{- if not .root.Values.networkPolicy.enabled -}}

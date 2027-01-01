@@ -7,10 +7,16 @@ use time::OffsetDateTime;
 use tonic::{Status, metadata::MetadataMap};
 use ubs_config::components::DispatcherConfig;
 use ubs_db::build::{
-    jobs::{BuildJobRepository, BuildJobState, DispatchInputs, JobAttempt, JobLease, PgBuildJobs},
+    jobs::{
+        BuildJobRepository, BuildJobState, CancelMode, DispatchInputs, JobAttempt, JobLease,
+        PgBuildJobs,
+    },
     workers::{PgWorkers, Worker, WorkerRepository},
 };
-use ubs_db::yocto::results::{self, YoctoJobUnit};
+use ubs_db::yocto::{
+    results::{self, YoctoJobUnit},
+    tasks,
+};
 use ubs_model::{
     types::{Arch, ExecutionClass, ExecutionProvider, JobId, LeaseId, ProjectName, Prp, SrcMd5},
     xml::{
@@ -24,7 +30,9 @@ use ubs_proto::{
         CAPABILITY_METADATA_KEY, CapabilityKeyring, CapabilitySigner, VerifiedCapability,
     },
     execution::Selection,
-    worker::v1::{BinaryGrant, CapabilityClaims, CommitResultRequest, PesignPhase, SourceGrant},
+    worker::v1::{
+        BinaryGrant, CapabilityClaims, CommitResultRequest, JobOutcome, PesignPhase, SourceGrant,
+    },
     yocto::grant_claims,
 };
 
@@ -282,7 +290,22 @@ pub(crate) async fn authorize_active_attempt(
             .map_err(unavailable)?,
     )?;
     let stale = || Status::failed_precondition("job attempt is no longer current");
-    let id = JobId::new(i64::try_from(job).map_err(|_| stale())?);
+    let (_, _, lease_id) = capability.lease();
+    let lease = JobLease::from_wire(job, attempt, lease_id).map_err(|_| stale())?;
+    if let Some(route) = tasks::locate_preparation(&mut conn, lease)
+        .await
+        .map_err(unavailable)?
+    {
+        if route.committed
+            || route
+                .cancel_mode
+                .is_some_and(|mode| mode != CancelMode::BadHost)
+        {
+            return Err(stale());
+        }
+        return Ok((capability, lease.job, route.repo_shard_id));
+    }
+    let id = lease.job.id;
     let (current, shard, state, lease_id) = if let Some(assignment) = PgBuildJobs
         .dispatch_inputs(&mut conn, id)
         .await
@@ -322,6 +345,10 @@ pub(crate) enum CommitTarget {
         arch: Arch,
         units: Vec<YoctoJobUnit>,
     },
+    Prepare {
+        job: JobAttempt,
+        shard: i64,
+    },
 }
 
 /// Selects the result path by durable job kind, even if the runner reported no output.
@@ -344,6 +371,29 @@ pub(crate) async fn authorize_commit(
             .map_err(unavailable)?,
     )?;
     let id = JobId::new(i64::try_from(job).map_err(|_| stale())?);
+    let lease = JobLease::from_wire(job, attempt, lease_id).map_err(|_| stale())?;
+    if let Some(route) = tasks::locate_preparation(&mut conn, lease)
+        .await
+        .map_err(unavailable)?
+    {
+        capability
+            .ensure_lease(job, attempt, lease_id)
+            .map_err(|_| stale())?;
+        if !route.committed
+            && route.cancel_mode.is_some_and(|mode| {
+                mode != CancelMode::BadHost || request.outcome != i32::from(JobOutcome::Badhost)
+            })
+        {
+            return Err(stale());
+        }
+        return Ok((
+            capability,
+            CommitTarget::Prepare {
+                job: lease.job,
+                shard: route.repo_shard_id,
+            },
+        ));
+    }
     if let Some(inputs) = PgBuildJobs
         .dispatch_inputs(&mut conn, id)
         .await

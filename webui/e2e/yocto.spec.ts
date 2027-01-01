@@ -9,21 +9,21 @@ const configPath = `${rolePath}/config`;
 const revisionsPath = `${configPath}/revisions`;
 const configPage = "/projects/Factory/yocto";
 const title = "Yocto configuration";
-const kirkstone = [
+const scarthgap = [
   "version: 1",
-  "release: kirkstone",
+  "release: scarthgap",
   "bitbake: { project: Tool }",
   "distro: poky",
   "repositories: { standard: { machine: qemux86 } }",
   "targets: [core-image-minimal]",
 ].join("\n");
-const scarthgap = kirkstone.replace("kirkstone", "scarthgap");
+const editedScarthgap = scarthgap.replace("qemux86", "qemux86-64");
 const digest = "a".repeat(64);
 const revision = {
   rev: 2,
   time: Date.parse("2026-12-10T10:00:00Z") / 1000,
   user: "<strong>maintainer</strong>",
-  comment: "<img src=x> update release",
+  comment: "<img src=x> update machine",
   sha256: digest,
 } satisfies Schema["YoctoConfigRevisionItem"];
 
@@ -66,7 +66,7 @@ async function edit(page: Page, content: string) {
   await page.keyboard.insertText(content);
 }
 
-test("first save uses the quoted zero ETag, preserves YAML, and updates the overview advisory", async ({
+test("first save uses the quoted zero ETag and later edits preserve YAML", async ({
   page,
 }) => {
   await mockComposition(page);
@@ -89,7 +89,7 @@ test("first save uses the quoted zero ETag, preserves YAML, and updates the over
   await page.goto(configPage);
   await expect(page.getByText("This project has no saved")).toBeVisible();
   await expect(editor(page)).toBeEmpty();
-  await edit(page, kirkstone);
+  await edit(page, scarthgap);
   await expectHighlight(editor(page), "release");
   await page
     .getByLabel("Commit comment (optional)")
@@ -100,43 +100,32 @@ test("first save uses the quoted zero ETag, preserves YAML, and updates the over
   expect(request.headers()["if-match"]).toBe('"0"');
   expect(request.headers()["x-csrf-token"]).toBeTruthy();
   expect(request.postDataJSON()).toEqual({
-    content: kirkstone,
+    content: scarthgap,
     comment: "Install composition",
   });
   await expect(page.getByText("Changes saved")).toBeVisible();
-  await expect(editor(page)).toHaveText(kirkstone, { useInnerText: true });
+  await expect(editor(page)).toHaveText(scarthgap, { useInnerText: true });
   await expect(editor(page)).toHaveAttribute("aria-readonly", "true");
-  const hint = page.getByText(
-    "The Yocto Project no longer maintains kirkstone.",
-  );
-  await expect(hint).toBeVisible();
-  const overview = page.getByRole("link", { name: "Overview", exact: true });
-  await overview.click();
-  await expect(hint).toBeVisible();
-
-  await page.goto(configPage);
-  await edit(page, scarthgap);
+  await edit(page, editedScarthgap);
   const second = waitForSave(page);
   await page.getByRole("button", { name: "Save", exact: true }).click();
   const update = await second;
   expect(update.headers()["if-match"]).toBe('"config-1"');
-  expect(update.postDataJSON()).toEqual({ content: scarthgap });
+  expect(update.postDataJSON()).toEqual({ content: editedScarthgap });
   await expect(page.getByText("Changes saved")).toBeVisible();
-  await overview.click();
-  await expect(page).toHaveURL(/\/project\/show\/Factory$/u);
-  await expect(hint).toHaveCount(0);
+  await expect(editor(page)).toHaveText(editedScarthgap, { useInnerText: true });
 });
 
 test("a stale ETag preserves the YAML and its comment until an explicit reload", async ({
   page,
 }) => {
   await mockComposition(page);
-  let current = document(kirkstone, 1);
+  let current = document(scarthgap, 1);
   await page.route(
     (url) => url.pathname === configPath,
     (route) => {
       if (route.request().method() === "PUT") {
-        current = document(scarthgap, 2);
+        current = document(editedScarthgap, 2);
         return route.fulfill(
           problem(412, "precondition_failed", "Configuration has changed"),
         );
@@ -145,7 +134,7 @@ test("a stale ETag preserves the YAML and its comment until an explicit reload",
     },
   );
   await page.goto(configPage);
-  const draft = `# My local draft\n${kirkstone}`;
+  const draft = `# My local draft\n${scarthgap}`;
   await edit(page, draft);
   const comment = page.getByLabel("Commit comment (optional)");
   await comment.fill("Keep this comment");
@@ -157,7 +146,7 @@ test("a stale ETag preserves the YAML and its comment until an explicit reload",
   await expect(save).toBeDisabled();
   await page.getByRole("button", { name: "Reload latest" }).click();
   await expect(editor(page)).toHaveAttribute("aria-readonly", "true");
-  await expect(editor(page)).toHaveText(scarthgap, { useInnerText: true });
+  await expect(editor(page)).toHaveText(editedScarthgap, { useInnerText: true });
   await expect(comment).toHaveCount(0);
 });
 
@@ -189,17 +178,17 @@ test("a forbidden write reports the denial and keeps the draft editable", async 
       route.fulfill(
         route.request().method() === "PUT"
           ? problem(403, "permission_denied", "Maintainer permission required")
-          : document(kirkstone, 1),
+          : document(scarthgap, 1),
       ),
   );
   await page.goto(configPage);
-  await edit(page, scarthgap);
+  await edit(page, editedScarthgap);
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText(
     "Maintainer permission required",
   );
   await expect(editor(page)).toBeEditable();
-  await expect(editor(page)).toHaveText(scarthgap, { useInnerText: true });
+  await expect(editor(page)).toHaveText(editedScarthgap, { useInnerText: true });
 });
 
 async function mockHistory(page: Page) {
@@ -226,7 +215,7 @@ async function mockHistory(page: Page) {
     (route) => {
       const rev = new URL(route.request().url()).searchParams.get("rev");
       return route.fulfill(
-        rev === "1" ? document(kirkstone, 1) : document(scarthgap, 2),
+        rev === "1" ? document(scarthgap, 1) : document(editedScarthgap, 2),
       );
     },
   );
@@ -246,20 +235,20 @@ test("revision history paginates, shows comments as text, and opens historical Y
     .click();
   await page.getByRole("link", { name: "Revision 1", exact: true }).click();
   await expect(page).toHaveURL(/\/yocto\?rev=1$/u);
-  await expect(editor(page)).toHaveText(kirkstone, { useInnerText: true });
+  await expect(editor(page)).toHaveText(scarthgap, { useInnerText: true });
   await expect(editor(page)).toHaveAttribute("aria-readonly", "true");
   await expect(
     page.getByRole("button", { name: "Edit", exact: true }),
   ).toHaveCount(0);
   await page.getByRole("link", { name: "Current configuration" }).click();
-  await expect(editor(page)).toHaveText(scarthgap, { useInnerText: true });
+  await expect(editor(page)).toHaveText(editedScarthgap, { useInnerText: true });
 });
 
 test("invisible controls display a labeled marker without changing the YAML", async ({
   page,
 }) => {
   await mockComposition(page);
-  const content = `${kirkstone}\n# direction control \u202e`;
+  const content = `${scarthgap}\n# direction control \u202e`;
   await page.route(
     (url) => url.pathname === configPath,
     (route) =>

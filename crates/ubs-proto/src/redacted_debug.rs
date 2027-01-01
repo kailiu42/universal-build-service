@@ -4,8 +4,8 @@ use crate::builder::v1::{BuildSpec, Capabilities, File, Hello, Log, Start};
 use crate::worker::v1::{
     AssignJob, CommitResultRequest, JobProgress, LeaseRenewed, ResourceTelemetry,
     YoctoBitbakeSnapshot, YoctoBlocked, YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution,
-    YoctoFailed, YoctoInputRef, YoctoLayerSnapshot, YoctoSucceeded, YoctoTask, YoctoUnitResult,
-    yocto_unit_result,
+    YoctoFailed, YoctoInputRef, YoctoLayerSnapshot, YoctoPrepareTask, YoctoSucceeded, YoctoTask,
+    YoctoUnitResult, yocto_unit_result,
 };
 use crate::yocto::is_context_digest;
 
@@ -18,6 +18,7 @@ impl fmt::Debug for AssignJob {
             .field("lease_expires_at", &self.lease_expires_at)
             .field("grant", &self.grant)
             .field("yocto_task", &self.yocto_task)
+            .field("yocto_prepare", &self.yocto_prepare)
             .finish_non_exhaustive()
     }
 }
@@ -68,6 +69,18 @@ impl fmt::Debug for YoctoLayerSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("YoctoLayerSnapshot")
             .field("snapshot_id", &self.snapshot_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoPrepareTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoPrepareTask")
+            .field("schema_version", &self.schema_version)
+            .field("stage", &self.stage())
+            .field("context_id", &self.context_id)
+            .field("layer_count", &self.layers.len())
+            .field("execution", &self.execution)
             .finish_non_exhaustive()
     }
 }

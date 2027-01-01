@@ -2,13 +2,15 @@
 
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming, metadata::MetadataMap};
+use ubs_proto::capability::CAPABILITY_METADATA_KEY;
 use ubs_proto::worker::v1::{
     self, project_certificate_server::ProjectCertificate,
     project_public_key_server::ProjectPublicKey, worker_gateway_server::WorkerGateway,
 };
 
 use crate::{
-    Gateway, capability, inputs, logs, project_certificate, project_public_key, session, upload,
+    Gateway, auth, capability, inputs, logs, project_certificate, project_public_key, session,
+    upload,
 };
 
 impl Gateway {
@@ -124,11 +126,10 @@ impl WorkerGateway for Gateway {
                     );
                 }
             })?;
-        let req = request.into_inner();
         match target {
             capability::CommitTarget::Package(inputs) => {
                 let grant = capability::Authorized { inputs, capability };
-                upload::commit(self, &grant, req).await
+                upload::commit(self, &grant, request.into_inner()).await
             }
             capability::CommitTarget::Yocto {
                 job,
@@ -141,10 +142,16 @@ impl WorkerGateway for Gateway {
                     job,
                     shard,
                     &arch,
-                    req,
+                    request.into_inner(),
                     units.iter().map(|unit| &unit.unit),
                 )
                 .await
+            }
+            capability::CommitTarget::Prepare { job, shard } => {
+                let (metadata, _, result) = request.into_parts();
+                let token = auth::metadata_value(&metadata, CAPABILITY_METADATA_KEY)
+                    .ok_or_else(|| Status::unauthenticated("valid job capability required"))?;
+                upload::commit_preparation(self, job, shard, result, token).await
             }
         }
         .map(Response::new)

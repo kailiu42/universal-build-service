@@ -1325,7 +1325,9 @@ fn check_receipt(
         expected == observed
             && observed.len() == receipt.units.len()
             && expected.len() == frozen.units.len()
-            && expected.contains(ROOT_UNIT),
+            && [ROOT_UNIT, A, B, NATIVE]
+                .into_iter()
+                .all(|unit| expected.contains(unit)),
         "receipt unit set differs from the frozen assignment"
     );
     let mut succeeded = BTreeSet::new();
@@ -1421,11 +1423,7 @@ fn check_receipt(
 
 fn verify_yocto(scope: &Scope<'_>, cell: &BuildCell, ids: &mut BTreeSet<String>) -> Result<()> {
     let evidence: Yocto = read_json(scope.root, &format!("{}/evidence.json", scope.dir))?;
-    let bitbake = if cell.version == "kirkstone" {
-        "2.0"
-    } else {
-        "2.8"
-    };
+    let bitbake = "2.8";
     ensure!(
         evidence.cell == cell.id()
             && (evidence.bitbake_version == bitbake
@@ -1517,12 +1515,6 @@ fn verify_yocto(scope: &Scope<'_>, cell: &BuildCell, ids: &mut BTreeSet<String>)
                 .any(|target| target == "ubs-check-root:ubs_report"),
             "Yocto job omitted the common closure target"
         );
-        if cell.wave == "precise" {
-            ensure!(
-                frozen.units == [ROOT_UNIT],
-                "precise job did not use one report root"
-            );
-        }
         let queue: Queue = decode(
             observation
                 .queue

@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Common interfaces of the pinned BitBake releases."""
+"""Tinfoil interfaces for the pinned BitBake release."""
 
-from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPConnection, HTTPException
 import logging
 from pathlib import Path, PurePosixPath
 import re
 import sys
-from urllib.parse import quote
+
+from session import SSTATE_MIRROR
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +77,7 @@ def dependency_tree(t, targets, task):
 
 def prepare_plan(t, s):
     persist = s.request.get("cache", {}).get("parse", False)
-    t.run_command("ubsPreparePlan", s.release, s.expected, s.request.get("revisions", {}), persist)
+    t.run_command("ubsPreparePlan", s.expected, s.request.get("revisions", {}), persist)
 
 
 def wait_for_plan_cache(t):
@@ -128,46 +127,19 @@ def dump_sigdata(t, outputs):
         t.run_command("ubsDumpPlanSigdata", batch)
 
 
-def _probe_sstate(entries):
-    connection = HTTPConnection("127.0.0.1", 18080, timeout=30)
-    try:
-        for tid, path in entries:
-            connection.request("HEAD", "/" + quote(path, safe="/:"))
-            response = connection.getresponse()
-            response.read()
-            if response.status == 404:
-                yield tid
-            elif response.status != 200:
-                raise RuntimeError(f"sstate mirror returned HTTP {response.status}")
-    except (OSError, HTTPException) as error:
-        raise RuntimeError(f"sstate mirror lookup failed: {error}") from error
-    finally:
-        connection.close()
-
-
 def missing_sstate(d, archives):
-    """Check real archive paths without modifying the cache or following redirects."""
+    """Check native archive paths in the workspace and staged read-only mirror."""
     if not archives:
         return set()
     local = Path(d.getVar("SSTATE_DIR"))
-    absent = []
-    for tid, path in archives:
-        relative = PurePosixPath(path)
+    absent = set()
+    for tid, archive in archives.items():
+        relative = PurePosixPath(archive["path"])
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError("BitBake produced a nonrelative sstate path")
-        if not (local / path).is_file():
-            absent.append((tid, path))
-    if not absent or not d.getVar("SSTATE_MIRRORS"):
-        return {tid for tid, _ in absent}
-
-    workers = min(16, len(absent), int(d.getVar("BB_NUMBER_THREADS")))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return {
-            tid
-            for batch in pool.map(lambda entries: list(_probe_sstate(entries)),
-                                  (absent[index::workers] for index in range(workers)))
-            for tid in batch
-        }
+        if not (local / relative).is_file() and not (SSTATE_MIRROR / relative).is_file():
+            absent.add(tid)
+    return absent
 
 
 def compare_sigfiles(before, after):

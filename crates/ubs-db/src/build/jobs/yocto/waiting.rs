@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use sqlx::PgTransaction;
 use ubs_model::types::{Arch, JobId};
-use ubs_model::yocto::YoctoJobSpec;
 
 use super::super::{
-    BuildError, PgBuildJobQueue, PricedCandidate, ReaperEpoch, check, policies, pool, profiles,
+    BuildError, DispatchKind, PgBuildJobQueue, PricedCandidate, ReaperEpoch, check, policies, pool,
+    profiles,
     waiting::{store_reasons, waiting_rows},
 };
 use super::claim::{YoctoDomainCaps, YoctoDomainRef, domain_load};
+use super::{YoctoDispatchKind, YoctoDispatchSpec};
 use crate::build::scheduling::WaitDiagnostic;
 
 /// A scheduled Yocto job and its current inputs for wait-reason classification.
@@ -19,8 +20,10 @@ pub struct WaitingYoctoJob {
     pub arch: Arch,
     /// The same resource pricing inputs used for a Yocto claim.
     pub candidate: PricedCandidate<String>,
+    /// Execution contract, even if the stored snapshot is invalid.
+    pub kind: YoctoDispatchKind,
     /// Frozen task inputs, when valid, independent of whether the domain still exists.
-    pub task_spec: Option<YoctoJobSpec>,
+    pub task_spec: Option<YoctoDispatchSpec>,
     /// Frozen write domain, or `None` when validation fails or the domain was removed.
     pub domain: Option<YoctoDomainRef>,
     /// Whether the write domain's active job count meets its cap in this snapshot.
@@ -71,19 +74,24 @@ async fn refresh_in_tx(
     mut classify: impl FnMut(&WaitingYoctoJob) -> Option<WaitDiagnostic> + Send,
 ) -> Result<Option<JobId>, BuildError> {
     fence.fence(tx).await?;
-    let mut rows = waiting_rows(tx, "yocto_build", after, limit).await?;
+    let mut rows = waiting_rows(tx, DispatchKind::Yocto.kinds(), after, limit).await?;
     let Some(last) = rows.last() else {
         return Ok(None);
     };
     let next = (rows.len() == limit as usize).then(|| JobId::new(last.candidate.id));
     let snapshots: Vec<_> = rows
         .iter_mut()
-        .map(|row| check::yocto_snapshot(row.candidate.task_spec.take().as_deref()))
+        .map(|row| {
+            let kind = YoctoDispatchKind::from_prepare(row.candidate.prepare);
+            (
+                kind,
+                check::yocto_snapshot(kind, row.candidate.task_spec.take().as_deref()),
+            )
+        })
         .collect();
     let mut domain_ids: Vec<_> = snapshots
         .iter()
-        .flatten()
-        .map(|(_, domain)| *domain)
+        .filter_map(|(_, snapshot)| snapshot.as_ref().map(|(_, domain)| *domain))
         .collect();
     domain_ids.sort_unstable();
     domain_ids.dedup();
@@ -119,7 +127,7 @@ async fn refresh_in_tx(
     let mut ids = Vec::with_capacity(rows.len());
     let mut attempts = Vec::with_capacity(rows.len());
     let mut diagnostics = Vec::with_capacity(rows.len());
-    for (((mut row, snapshot), policy), profile) in
+    for (((mut row, (kind, snapshot)), policy), profile) in
         rows.into_iter().zip(snapshots).zip(policies).zip(profiles)
     {
         let domain = snapshot.as_ref().and_then(|(_, id)| domains.get(id));
@@ -129,6 +137,7 @@ async fn refresh_in_tx(
         diagnostics.push(classify(&WaitingYoctoJob {
             arch: row.arch.try_into()?,
             candidate: row.candidate.price(name, policy, profile, None)?,
+            kind,
             task_spec: snapshot.map(|(spec, _)| spec),
             domain: domain.map(|(domain, _)| domain.clone()),
             domain_full: domain.is_some_and(|(_, full)| *full),

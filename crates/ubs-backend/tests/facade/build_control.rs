@@ -7,7 +7,7 @@ use ubs_backend::{
     BuildControl, BuildControlAction, BuildControlQuery, ControlExecution, ItemOutcome, ResultQuery,
 };
 use ubs_db::build::ReaperEpoch;
-use ubs_db::build::jobs::{BuildJobState, JobLease, NewYoctoBuildJob};
+use ubs_db::build::jobs::{BuildJobState, CancelMode, JobLease, NewYoctoBuildJob};
 use ubs_db::build::meta::{
     BuildMeta, BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5,
 };
@@ -62,9 +62,9 @@ async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch
              INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
              VALUES ($1, $2, $3, '{}') RETURNING id
          ), task AS (
-             INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
-                                      max_attempts, attempt, generation, settled_at, output)
-             SELECT 'plan', id, $1, $2, 'succeeded', 2, 1, 1, 0, '{}' FROM context
+             INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, state,
+                                             attempt, generation, settled_at, output)
+             SELECT 'plan', id, $1, $2, 'succeeded', 1, 1, 0, '{}' FROM context
              RETURNING id, context_id
          ), plan AS (
              INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
@@ -96,7 +96,6 @@ async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch
             &leader.epoch,
             NewYoctoBuildJob {
                 target: &fixture.target,
-                slot: 0,
                 job_name: "yocto-batch",
                 plan_digest: &digest,
                 task_spec: &task_spec,
@@ -200,19 +199,43 @@ async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch
     let mut tx = pool.begin().await?;
     let shared = dispatch_yocto_fixture_job(&mut tx, batch).await?;
     PgBuildJobs.mark_started(&mut tx, shared).await?;
+    tx.commit().await?;
+
+    let before = abort_event_count(&fixture).await?;
+    query.packages = vec![first];
+    fixture.backend.abort_running(&query).await?;
+    assert_eq!(abort_event_count(&fixture).await?, before, "shared job");
+
+    let mut tx = pool.begin().await?;
+    PgBuildJobs
+        .cancel_yocto(
+            &mut tx,
+            &leader.epoch,
+            &fixture.target,
+            shared.job,
+            None,
+            CancelMode::Discard,
+        )
+        .await?
+        .context("cancel shared fixture batch")?;
+    PgBuildJobs.release(&mut tx, shared).await?;
+    ubs_db::yocto::results::settle_lost(
+        &mut tx,
+        &leader.epoch,
+        &fixture.target,
+        shared.job,
+        "cancelled",
+    )
+    .await?;
     let sole = PgBuildJobs
         .create_yocto(
             &mut tx,
             &leader.epoch,
             NewYoctoBuildJob {
                 target: &fixture.target,
-                slot: 1,
                 job_name: "yocto-sole",
                 plan_digest: &digest,
-                task_spec: &YoctoJobSpec {
-                    mode: YoctoJobMode::Precise,
-                    ..task_spec
-                },
+                task_spec: &task_spec,
                 dispatch_score: 0.0,
             },
         )
@@ -229,10 +252,6 @@ async fn composition_controls_select_inherited_units_and_bind_abort_to_one_batch
     let sole_lease = dispatch_yocto_fixture_job(&mut tx, sole).await?;
     tx.commit().await?;
 
-    let before = abort_event_count(&fixture).await?;
-    query.packages = vec![first];
-    fixture.backend.abort_running(&query).await?;
-    assert_eq!(abort_event_count(&fixture).await?, before, "shared job");
     query.packages = vec![outside_job.clone()];
     fixture.backend.abort_running(&query).await?;
     assert_eq!(

@@ -122,6 +122,7 @@ class DownloadTests(unittest.TestCase):
         self.assertIsNone(uninative_requirement(self.session, d))
         verify_uninative(self.session, d)
         path.write_bytes(b"wrong bytes")
+        self.assertEqual(uninative_requirement(self.session, d)["filename"], filename)
         with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
             verify_uninative(self.session, d)
 
@@ -174,6 +175,14 @@ class DownloadTests(unittest.TestCase):
             archives = ((filename, False, (("a" * 40, "refs/heads/main"),)),) if pn == "d-bad-git" else ()
             cases[pn] = {filename: (uri, record, archives)}
 
+        earlier = {
+            "filename": "a-earlier",
+            "source_uri": "https://example.invalid/a-earlier",
+            "sha256": checksum,
+        }
+        requests["a-command-failed"].append(earlier)
+        cases["a-command-failed"]["a-earlier"] = (earlier["source_uri"], earlier, ())
+
         tarball = "native.tar.xz"
         requests[""] = [{
             "filename": f"uninative/{checksum}/{tarball}",
@@ -209,6 +218,7 @@ class DownloadTests(unittest.TestCase):
             if pn != "b-no-output":
                 (self.session.dl / filename).write_bytes(content if pn.endswith("good") else b"bad")
             if pn == "a-command-failed":
+                (self.session.dl / earlier["filename"]).write_bytes(content)
                 on_output(b"ERROR: Fetcher failure using https://example.invalid/?access_token=secret: 404 Not Found")
             return SimpleNamespace(returncode=int(pn == "a-command-failed"))
 
@@ -230,9 +240,12 @@ class DownloadTests(unittest.TestCase):
         ):
             report = fetch(self.session)
 
-        self.assertEqual(report["downloads"], [{**requests["z-good"][0], "size": len(content)}])
+        self.assertEqual(report["downloads"], [
+            {**earlier, "size": len(content)},
+            {**requests["z-good"][0], "size": len(content)},
+        ])
         for pn, message in {
-            "": "uninative fetch failed: origin unavailable",
+            "": "uninative fetch failed",
             "a-command-failed": "source not found (HTTP 404)",
             "b-no-output": "did not produce the required download",
             "c-bad-checksum": "SHA256 mismatch",

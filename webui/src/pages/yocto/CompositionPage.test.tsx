@@ -46,7 +46,7 @@ const detail = (generation: number): Schema["YoctoPlanDetail"] => ({
   ...installed(generation),
   context: {
     digest: "context",
-    release: "kirkstone",
+    release: "scarthgap",
     executor_image: "worker",
     bitbake: { project: "BitBake", commit: "bitbake-commit" },
     layers: [

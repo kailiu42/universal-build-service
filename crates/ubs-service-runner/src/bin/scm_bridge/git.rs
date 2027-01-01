@@ -19,6 +19,7 @@ const LOOPBACK_PROXY: &str = "UBS_BRIDGE_LOOPBACK_PROXY";
 const PUBLIC_CA: &str = "/var/lib/ca-certificates/ca-bundle.pem";
 const SCRATCH: &str = "UBS_BRIDGE_SCRATCH";
 const REPOSITORY: &str = "UBS_BRIDGE_REPOSITORY";
+const GIT_READ_CONFIG: &str = "git-read.conf";
 const SUBDIR: &str = "UBS_BRIDGE_SUBDIR";
 const COMMIT: &str = "checkout-commit";
 const REJECTED: &str = "checkout-rejected";
@@ -194,6 +195,35 @@ fn setup(scratch: &Path, request: &BridgeRequest) -> io::Result<PathBuf> {
     symlink(launcher, scratch.join("git-lfs"))?;
     fs::create_dir(scratch.join("empty-ca"))?;
     fs::write(scratch.join("proxy-ca.pem"), &request.proxy_ca)?;
+    use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+    let source = ScmUrl::parse(&request.repository).map_err(io::Error::other)?;
+    let repository = source.repository_url();
+    if repository.contains(['"', '\\']) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // Only Git and Git LFS receive the repository-scoped credential.
+    let mut config = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(scratch.join(GIT_READ_CONFIG))?;
+    if source.lfs_enabled() {
+        writeln!(config, "[lfs]\n\turl = {repository}/info/lfs")?;
+    }
+    if let Some(header) = &request.authorization {
+        if header.is_empty()
+            || !header
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+            || header.contains(['"', '\\'])
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        writeln!(
+            config,
+            "[http \"{repository}\"]\n\textraHeader = Authorization: {header}"
+        )?;
+    }
     if let Some(ca) = &request.origin_ca {
         let path = scratch.join("origin-ca.pem");
         fs::write(&path, ca)?;
@@ -208,13 +238,18 @@ pub(super) fn configure_lfs(command: &mut Command, proxy: &str) {
 }
 
 pub(super) fn run_lfs(args: impl Iterator<Item = OsString>) {
-    if let Some(proxy) = env::var_os(LOOPBACK_PROXY) {
+    if let (Some(proxy), Some(scratch)) = (env::var_os(LOOPBACK_PROXY), env::var_os(SCRATCH)) {
         // Git LFS uses one TLS root store for both proxy and origin, and its
         // http.proxy setting overrides https_proxy. Only this child takes the
         // plaintext loopback hop; the adapter authenticates the HTTPS proxy.
         let _ = Command::new(GIT_LFS)
             .args(args)
             .env(GIT_PROXY, proxy)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                Path::new(&scratch).join(GIT_READ_CONFIG),
+            )
+            .env("GIT_LFS_SKIP_PUSH", "1")
             .exec();
     }
 }
@@ -225,7 +260,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<ExitStatus
     let mut args: Vec<_> = args.collect();
     let checkout = checked_out(&args, &scratch, &repository);
     full_ref_clone(&mut args, &repository);
-    let status = Command::new(GIT).args(&args).status()?;
+    let status = Command::new(GIT)
+        .env("GIT_CONFIG_GLOBAL", scratch.join(GIT_READ_CONFIG))
+        .args(&args)
+        .status()?;
     if status.success()
         && let Some(path) = checkout
     {

@@ -11,11 +11,10 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use ubs_db::build::jobs::{JobAttempt, PgBuildJobQueue, PgBuildJobs};
 use ubs_db::build::{ReaperEpoch, Target};
-use ubs_db::yocto::plans::{self, PlanIndex};
+use ubs_db::yocto::plans::{self, PlanCompletion, PlanIndex};
 use ubs_db::yocto::results::{
     YoctoImportPlan, YoctoResultState, YoctoStoredUnit, YoctoWaveJob, enqueue_wave, unit_results,
 };
-use ubs_db::yocto::tasks::{self, Completion, TaskKind};
 use ubs_filestore::VolumePath;
 use ubs_model::types::{Attempt, JobId, LeaseId, MultibuildName, ResourceTelemetry};
 use ubs_model::yocto::{
@@ -111,11 +110,33 @@ impl Composition {
         };
         let bytes = serde_json::to_vec(&output)?;
         let digest = hex::encode(Sha256::digest(&bytes)).parse()?;
+        let lease = self.lease_plan(NonZeroU16::MIN).await?;
+
+        let mut tx = self.repo.db().pool().begin().await?;
+        let plan_id = plans::complete_and_ingest(
+            &mut tx,
+            &self.epoch,
+            &self.repo.target,
+            lease,
+            PlanCompletion::Planned {
+                index: PlanIndex {
+                    blob_sha256: &digest,
+                    units: &output.units,
+                },
+                stats: &json!({}),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        self.graphs.insert(plan_id, bytes);
+        Ok(plan_id)
+    }
+
+    async fn lease_plan(&self, attempts: NonZeroU16) -> anyhow::Result<JobLease> {
         let target = &self.repo.target;
         let mut tx = self.repo.db().pool().begin().await?;
         let generation = plans::request(&mut tx, target).await?;
         tx.commit().await?;
-
         let mut tx = self.repo.db().pool().begin().await?;
         let task_id = plans::start_plan(
             &mut tx,
@@ -123,37 +144,33 @@ impl Composition {
             target,
             generation,
             self.context,
-            NonZeroU16::MIN,
+            attempts,
         )
         .await?
         .expect("queue fixture plan");
-        let claims = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(60)).await?;
-        let [claim] = claims.as_slice() else {
-            anyhow::bail!("expected one planning task");
-        };
-        tasks::complete(
-            &mut tx,
-            claim.lease,
-            Completion::Planned {
-                blob_sha256: &digest,
-                stats: &json!({}),
-            },
+        let (job, attempt, lease): (i64, i32, i64) = sqlx::query_as(
+            "UPDATE build_jobs j
+             SET state = 'dispatched', attempt = j.attempt + 1,
+                 lease_id = nextval('build_job_lease_seq'),
+                 worker_id = 'prepare-fixture', session_id = 'prepare-fixture',
+                 dispatched_at = clock_timestamp(),
+                 lease_expires_at = clock_timestamp() + interval '10 minutes'
+             FROM yocto_preparations p
+             WHERE p.id = $1 AND p.job_id = j.id AND j.kind = 'yocto_prepare'
+                AND j.state = 'scheduled'
+             RETURNING j.id, j.attempt, j.lease_id",
         )
-        .await?;
-        let plan_id = plans::ingest(
-            &mut tx,
-            &self.epoch,
-            target,
-            task_id,
-            Some(PlanIndex {
-                blob_sha256: &digest,
-                units: &output.units,
-            }),
-        )
+        .bind(task_id)
+        .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.graphs.insert(plan_id, bytes);
-        Ok(plan_id)
+        Ok(JobLease {
+            job: JobAttempt {
+                id: JobId::new(job),
+                attempt: Attempt::new(attempt.try_into()?),
+            },
+            lease_id: LeaseId::new(lease.try_into()?),
+        })
     }
 
     async fn schedule(&self, plan_id: i64, units: &[MultibuildName]) -> anyhow::Result<JobLease> {
@@ -498,6 +515,71 @@ impl Composition {
     }
 }
 
+#[tokio::test]
+async fn preparation_badhost_replays_exact_manifest_after_staging_cleanup() -> anyhow::Result<()> {
+    let fixture = Composition::start().await?;
+    let lease = fixture
+        .lease_plan(NonZeroU16::new(2).expect("nonzero"))
+        .await?;
+    let cap = super::capability(lease, 0, 0);
+    let log = b"temporary failure";
+    let uploaded = super::patch(
+        &fixture.repo.app,
+        &super::upload_path(lease, "logfile"),
+        cap.as_str(),
+        "0",
+        &log[..],
+    )
+    .await;
+    assert_eq!(uploaded.status(), StatusCode::NO_CONTENT);
+    let path = format!("/v1/jobs/{}/{}/commit", lease.job.id, lease.job.attempt);
+    let bearer = format!("Bearer {}", cap.as_str());
+    let submit = async |logfile| {
+        let request = CommitRequest {
+            lease_id: lease.lease_id,
+            outcome: BuildOutcome::BadHost,
+            files: vec![logfile],
+            telemetry: None,
+            resolution: None,
+            yocto_output: None,
+        };
+        send(
+            &fixture.repo.app,
+            Method::POST,
+            &path,
+            SERVICE,
+            &[
+                ("content-type", "application/json"),
+                (ubs_storage_client::cache::CACHE_CAPABILITY, &bearer),
+            ],
+            serde_json::to_vec(&request).expect("encode preparation commit"),
+        )
+        .await
+    };
+    let wrong = file("logfile", b"changed manifest");
+    let mismatch = submit(wrong.clone()).await;
+    assert_eq!(mismatch.status(), StatusCode::OK);
+    assert!(matches!(
+        serde_json::from_slice::<CommitResponse>(&bytes(mismatch).await)?,
+        CommitResponse::Mismatch { mismatched } if mismatched == ["logfile"]
+    ));
+    let logfile = file("logfile", log);
+    let first = submit(logfile.clone()).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert!(matches!(
+        serde_json::from_slice::<CommitResponse>(&bytes(first).await)?,
+        CommitResponse::Requeued
+    ));
+    let replay = submit(logfile).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert!(matches!(
+        serde_json::from_slice::<CommitResponse>(&bytes(replay).await)?,
+        CommitResponse::AlreadyCommitted
+    ));
+    assert_eq!(submit(wrong).await.status(), StatusCode::CONFLICT);
+    Ok(())
+}
+
 fn fixture_cache() -> anyhow::Result<PlanCache> {
     // Injected graph loaders never contact this endpoint.
     let client = CacheClient::builder("https://cache.test")?.build()?;
@@ -539,6 +621,8 @@ fn planned(name: &str, signature: &str, dependencies: &[&str]) -> YoctoPlanUnit 
             .map(|name| name.parse().expect("dependency name"))
             .collect(),
         missing_sstate: vec![],
+        sstate: Default::default(),
+        pr_series: vec![],
         downloads: vec![],
         skip_reason: None,
         reason: None,
@@ -750,7 +834,7 @@ async fn typed_commit_without_runner_output_handles_badhost_and_terminal_failure
 }
 
 #[tokio::test]
-async fn stale_attempt_and_old_plan_cannot_publish_outdated_artifacts() -> anyhow::Result<()> {
+async fn stale_attempt_is_fenced_and_new_plan_waits_for_settlement() -> anyhow::Result<()> {
     let mut fixture = Composition::start().await?;
     let pinned = fixture
         .install(vec![planned("foo", A, &[]), planned("keep", A, &[])])
@@ -802,7 +886,7 @@ async fn stale_attempt_and_old_plan_cannot_publish_outdated_artifacts() -> anyho
             reports,
             &[("foo", ARTIFACT), ("keep", keep)],
             &[
-                (ARTIFACT, b"outdated plan"),
+                (ARTIFACT, b"current plan"),
                 (keep, b"compatible"),
                 ("logfile", b"retry"),
             ],
@@ -813,23 +897,52 @@ async fn stale_attempt_and_old_plan_cannot_publish_outdated_artifacts() -> anyho
         CommitResponse::Accepted,
     );
 
-    fixture
-        .install(vec![planned("foo", B, &[]), planned("keep", A, &[])])
-        .await?;
+    let target = &fixture.repo.target;
+    let mut tx = fixture.repo.db().pool().begin().await?;
+    let pending = plans::request(&mut tx, target).await?;
+    assert!(
+        plans::start_plan(
+            &mut tx,
+            &fixture.epoch,
+            target,
+            pending,
+            fixture.context,
+            NonZeroU16::MIN,
+        )
+        .await?
+        .is_none()
+    );
+    tx.commit().await?;
     assert!(fixture.import().await?);
     let results = fixture.results().await?;
-    let [unit] = results.as_slice() else {
-        panic!("only the unit with an unchanged signature may be adopted");
-    };
-    assert_eq!(unit.result.unit.as_str(), "keep");
-    assert_eq!(unit.job, live.job);
-    assert_eq!(unit.result.state, YoctoResultState::Succeeded);
-    assert!(!fixture.package("foo")?.join(ARTIFACT).try_exists()?);
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .all(|unit| unit.job == live.job && unit.result.state == YoctoResultState::Succeeded)
+    );
+    assert_eq!(
+        std::fs::read(fixture.package("foo")?.join(ARTIFACT))?,
+        b"current plan"
+    );
     assert_eq!(
         std::fs::read(fixture.package("keep")?.join(keep))?,
         b"compatible"
     );
-    assert_eq!(fixture.counts().await?, (1, 1, 1, 1));
+    let mut tx = fixture.repo.db().pool().begin().await?;
+    assert!(
+        plans::start_plan(
+            &mut tx,
+            &fixture.epoch,
+            target,
+            pending,
+            fixture.context,
+            NonZeroU16::MIN,
+        )
+        .await?
+        .is_some()
+    );
+    tx.commit().await?;
     drop(reaper);
     fixture.repo.close().await;
     Ok(())

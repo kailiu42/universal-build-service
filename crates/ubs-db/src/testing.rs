@@ -44,6 +44,7 @@ pub fn yocto_execution() -> ubs_model::yocto::YoctoExecution {
 
     let context_digest = "a".repeat(64);
     YoctoExecution {
+        feed_enabled: false,
         release: YoctoRelease::Scarthgap,
         executor_image: format!("sha256:{context_digest}"),
         context_digest: context_digest.parse().expect("fixture digest"),

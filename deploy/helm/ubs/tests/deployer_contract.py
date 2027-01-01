@@ -47,7 +47,7 @@ ROLES = {
     "migrations": "admin", "api": "api", "mcp": "mcp", "webui": "webui",
     "publisher": "publisher",
     "srcstore": "backend", "repostore": "backend", "scheduler": "backend",
-    "dispatcher": "backend", "signer": "backend", "planner": "planner",
+    "dispatcher": "backend", "signer": "backend",
 }
 EXPANDED_TARGETS = TARGETS | {"publisher-v2": f"sha256:{len(TARGETS) + 1:064x}"}
 SEED_ASSETS = ("base.lock", "sources.lock", "slfo.xml", "backports.xml", "leap.xml",
@@ -101,7 +101,7 @@ def write_contract(repo, *, targets=TARGETS, roles=ROLES, policies=(LEGACY_POLIC
         "version": 1,
         "targets": list(targets),
         "roles": [
-            {"role": role, "target": target, "mode": "digest-only" if role == "planner" else "tag-and-digest"}
+            {"role": role, "target": target, "mode": "tag-and-digest"}
             for role, target in roles.items()
         ],
         "pesignPolicies": list(policies),
@@ -523,8 +523,7 @@ class DeployerContract(unittest.TestCase):
         expected = ["global.image.registry=ghcr.io/kailiu42"]
         for role, target in roles.items():
             expected.append(f"{role}.image.name={target}")
-            if role != "planner":
-                expected.append(f"{role}.image.tag=sha-{commit}")
+            expected.append(f"{role}.image.tag=sha-{commit}")
             expected.append(f"{role}.image.digest={targets[target]}")
         self.assertEqual(pins, expected)
 
@@ -597,27 +596,18 @@ class DeployerContract(unittest.TestCase):
                     )
                     self.assertEqual(rendered.returncode, 0, rendered.stderr)
 
-                    rejected = subprocess.run(
-                        [*command, "--set-string", f"planner.image.tag=sha-{self.head}"],
-                        cwd=REPO_ROOT, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE, text=True, timeout=10,
-                    )
-                    self.assertNotEqual(rejected.returncode, 0)
-                    self.assertIn("values don't meet the specifications of the schema", rejected.stderr)
-                    self.assertIn("/planner/image", rejected.stderr)
-
     def test_both_deployers_report_render_failures_without_leaking_stderr(self):
         sensitive = ("PRIVATE_SITE_PASSWORD=fixture-secret", "PRIVATE_SITE_TOKEN=fixture-token")
         secret_lines = "\n".join(sensitive)
         render_error = r"Could not render the selected Helm chart and site values \(Helm exit"
         cases = (
-            ("planner-schema", {
+            ("invalid-schema", {
                 "template_exit": 29,
                 "template_stderr": (
                     "Error: values don't meet the specifications of the schema(s) in the following chart(s):\n"
-                    "ubs:\n- at '/planner/image': 'not' failed\n" + secret_lines
+                    "ubs:\n- at '/routing/mode': 'enum' failed\n" + secret_lines
                 ),
-            }, rf"{render_error} 29\)[^\n]*/planner/image[^\n]*'not' failed[^\n]*tag is forbidden"),
+            }, rf"{render_error} 29\): Helm values schema validation failed\."),
             ("unknown-helm", {
                 "template_exit": 31,
                 "template_stderr": "Unexpected render failure\n" + secret_lines,
@@ -834,8 +824,7 @@ class DeployerContract(unittest.TestCase):
 
     def test_incomplete_checker_output_blocks_fallback(self):
         partial = "\n".join([
-            *(f"{target} {digest}" for target, digest in TARGETS.items() if target not in ("mcp", "planner")),
-            "planner missing",
+            *(f"{target} {digest}" for target, digest in TARGETS.items() if target != "mcp"),
         ])
         for report, omitted in (("", RELEASE_TARGETS[0]), (partial, "mcp")):
             with self.subTest(omitted=omitted):

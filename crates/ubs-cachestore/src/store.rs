@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    future::{Future, ready},
     ops::ControlFlow,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -118,20 +119,39 @@ impl CacheStore {
         key: &CacheKey,
         lease: Option<SystemTime>,
     ) -> Result<CacheCreation, StoreError> {
-        let address = Address::new(key)?;
+        self.publish_with(writer, key.clone(), lease, ready(Ok(|| Ok(()))))
+            .await
+    }
+
+    pub(super) async fn publish_with<E, F, G>(
+        &self,
+        writer: ObjectWriter,
+        key: CacheKey,
+        lease: Option<SystemTime>,
+        authorize: impl Future<Output = Result<F, E>> + Send + 'static,
+    ) -> Result<CacheCreation, E>
+    where
+        E: From<StoreError> + Send + 'static,
+        F: FnOnce() -> Result<G, E> + Send + 'static,
+    {
+        let address = Address::new(&key)?;
         let info = writer.info();
         let trailer = footer::encode(info.size, info.sha256, key.path().as_str())?;
         let store = self.clone();
-        let key = key.clone();
-        // Publication and the accounting update must finish together even on client cancellation.
+        // The owned task must retain the fence and finish accounting even if HTTP disconnects.
         tokio::spawn(async move {
             let bucket = address.bucket;
             let _gate = store.accounting.gate(bucket).lock().await;
             let existing_address = address.clone();
             let outcome = store
                 .volume
-                .commit_new_with_trailer(writer, &address.path, trailer, lease, move |object| {
-                    match inspect(object.reader(), &key, &existing_address.path)? {
+                .commit_guarded_new_with_trailer(
+                    writer,
+                    &address.path,
+                    trailer,
+                    lease,
+                    authorize,
+                    move |object| match inspect(object.reader(), &key, &existing_address.path)? {
                         Inspection::Valid(found)
                             if found.size == info.size && found.sha256 == info.sha256 =>
                         {
@@ -146,8 +166,8 @@ impl CacheStore {
                             report_corruption(&existing_address);
                             Ok(false)
                         }
-                    }
-                })
+                    },
+                )
                 .await?;
             Ok(match outcome {
                 NewObject::Created => {
@@ -161,7 +181,8 @@ impl CacheStore {
                 }
             })
         })
-        .await?
+        .await
+        .map_err(StoreError::from)?
     }
 
     /// Opens a validated object and protects it from GC until at least `lease`, if supplied.
@@ -627,7 +648,7 @@ fn report_corruption(address: &Address) {
 mod tests {
     use std::{fs, path::Path};
 
-    use tokio::{io::AsyncReadExt as _, task::JoinSet};
+    use tokio::{io::AsyncReadExt as _, sync::oneshot, task::JoinSet, time::timeout};
     use ubs_filestore::{VolumeIdentity, VolumeOptions};
 
     use super::*;
@@ -660,6 +681,55 @@ mod tests {
                 ControlFlow::Continue(())
             })
             .await
+    }
+
+    #[tokio::test]
+    async fn disconnected_waiter_does_not_release_the_link_fence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Fence(Option<oneshot::Sender<()>>);
+
+        impl Drop for Fence {
+            fn drop(&mut self) {
+                if let Some(released) = self.0.take() {
+                    let _ = released.send(());
+                }
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let store = open_volume(root.path()).await?;
+        let key = CacheKey::new(1, CacheClass::Sstate, "hash/key")?;
+        let mut writer = store.stage().await?;
+        writer.write_chunk(b"complete").await?;
+        let (acquired, wait_acquired) = oneshot::channel();
+        let (resume, wait_resume) = oneshot::channel();
+        let (released, wait_released) = oneshot::channel();
+        let publish_store = store.clone();
+        let publish_key = key.clone();
+        let caller = tokio::spawn(async move {
+            publish_store
+                .publish_with(writer, publish_key, None, async move {
+                    let fence = Fence(Some(released));
+                    acquired.send(()).expect("authorization observer");
+                    wait_resume.await.expect("publication allowed");
+                    Ok::<_, StoreError>(move || Ok(fence))
+                })
+                .await
+        });
+        timeout(Duration::from_secs(5), wait_acquired).await??;
+        caller.abort();
+        assert!(caller.await.expect_err("caller cancelled").is_cancelled());
+        resume.send(()).expect("owned publisher is still running");
+        timeout(Duration::from_secs(5), wait_released).await??;
+        let object = store.get_untouched(&key).await?;
+        let mut content = Vec::new();
+        object
+            .file
+            .take(object.metadata.size)
+            .read_to_end(&mut content)
+            .await?;
+        assert_eq!(content, b"complete");
+        Ok(())
     }
 
     #[tokio::test]

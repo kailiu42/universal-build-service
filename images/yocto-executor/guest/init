@@ -32,19 +32,22 @@ mount -t tmpfs -o nodev,nosuid,mode=1777 tmpfs /tmp
 ip link set lo up
 
 # The worker attaches the xattr-capable job disk second and enforces read-only
-# virtiofs exports on the host for inputs. No NIC is attached to the VM.
+# virtiofs exports on the host for inputs.
 mount -t ext4 -o nodev,nosuid /dev/vdb /ubs/work
 # The seeded request inherits the host worker's UID, GID and umask.
 chown 1000:1000 /ubs/work /ubs/work/request.json
 chmod 0600 /ubs/work/request.json
+if [[ -f /ubs/work/cache-seed.json ]]; then
+    chown 1000:1000 /ubs/work/cache-seed.json
+    chmod 0600 /ubs/work/cache-seed.json
+fi
 modprobe vmw_vsock_virtio_transport
-for mountpoint in /ubs/proxy /ubs/sockets; do
-    mount -t tmpfs -o nodev,nosuid,noexec,mode=0700,uid=1000,gid=1000 tmpfs "$mountpoint"
-done
+mount -t tmpfs -o nodev,nosuid,noexec,mode=0700,uid=1000,gid=1000 tmpfs /ubs/sockets
 
 mode=
 output_port=
 progress_port=
+network=
 valid_port() {
     [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 <= 4294967295 ))
 }
@@ -66,9 +69,22 @@ for arg in "${cmdline[@]}"; do
             fi
             progress_port=${arg#*=}
             ;;
-        ubs.share=layers|ubs.share=downloads|ubs.share=previous|ubs.share=bitbake)
+        ubs.net=*)
+            if [[ -n "$network" || ! ${arg#*=} =~ ^[0-9.]+/[0-9]+,[0-9.]+,[0-9.]+$ ]]; then
+                printf 'Expected one static IPv4 source network\n' >&2
+                exit 2
+            fi
+            network=${arg#*=}
+            ;;
+        ubs.share=layers|ubs.share=downloads|ubs.share=previous|ubs.share=bitbake|ubs.share=sstate-mirror)
             share=${arg#*=}
             mount -t virtiofs -o ro,nodev,nosuid "ubs-$share" "/ubs/$share"
+            ;;
+        ubs.share=source-auth)
+            case "$mode" in
+                resolve|fetch) mount -t virtiofs -o ro,nodev,nosuid,noexec ubs-source-auth /ubs/source-auth ;;
+                *) printf 'Source authentication requires a source stage\n' >&2; exit 2 ;;
+            esac
             ;;
         ubs.share=parse-cache)
             mount -t virtiofs -o nodev,nosuid ubs-parse-cache /ubs/parse-cache
@@ -77,49 +93,68 @@ for arg in "${cmdline[@]}"; do
     esac
 done
 case "$mode" in
-    resolve|plan|fetch|build) ;;
+    resolve|fetch)
+        if [[ -z "$network" ]]; then
+            printf 'Yocto %s requires a source network\n' "$mode" >&2
+            exit 2
+        fi
+        modprobe virtio_net
+        interfaces=(/sys/class/net/*)
+        if [[ ${#interfaces[@]} != 2 || ! -e /sys/class/net/eth0 || ! -e /sys/class/net/lo ]]; then
+            printf 'Expected exactly one source NIC\n' >&2
+            exit 2
+        fi
+        IFS=, read -r address gateway dns <<<"$network"
+        ip -4 address add "$address" dev eth0
+        ip link set eth0 up
+        ip -4 route add default via "$gateway" dev eth0
+        printf 'nameserver %s\n' "$dns" >/tmp/ubs-resolv.conf
+        chmod 0644 /tmp/ubs-resolv.conf
+        mount --bind /tmp/ubs-resolv.conf /etc/resolv.conf
+        mount -o remount,bind,ro /etc/resolv.conf
+        ;;
+    plan|build)
+        interfaces=(/sys/class/net/*)
+        if [[ -n "$network" || ${interfaces[*]} != /sys/class/net/lo ]]; then
+            printf 'Yocto %s must run offline\n' "$mode" >&2
+            exit 2
+        fi
+        ;;
     *) printf 'Expected ubs.mode=resolve|plan|fetch|build\n' >&2; exit 2 ;;
 esac
 
 cd /ubs/work
 as_job_user=(setpriv --reuid=1000 --regid=1000 --clear-groups)
-if [[ "$mode" == build ]]; then
-    as_job_user+=(--no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all)
-fi
+as_job_user+=(--no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all)
 # The guest shell receives the runner mode as its first argument.
 # shellcheck disable=SC2016
 runner=("${as_job_user[@]}" /bin/sh -c '
     exec /usr/bin/python3 /opt/ubs/runner/main.py "$1" <request.json >result.json
 ' ubs-runner "$mode")
-if [[ "$mode" != build ]]; then
-    if [[ -n "$output_port" || -n "$progress_port" ]]; then
-        printf 'Output and progress ports are only valid in build mode\n' >&2
-        exit 2
-    fi
-    "${runner[@]}"
-    exit
-fi
-if [[ -z "$output_port" || -z "$progress_port" ]]; then
-    printf 'Build mode requires output and progress ports\n' >&2
+if [[ -z "$output_port" ]] ||
+    [[ "$mode" == build && -z "$progress_port" || "$mode" != build && -n "$progress_port" ]]; then
+    printf 'An output port is required; a progress port is required only in build mode\n' >&2
     exit 2
 fi
 
-# This is the socket name used by runner/build_observations.py.
-progress_socket=/ubs/sockets/progress
-setsid "${as_job_user[@]}" socat -u \
-    "UNIX-LISTEN:$progress_socket,mode=0600,fork,max-children=4" \
-    "VSOCK-CONNECT:2:$progress_port,connect-timeout=5" </dev/null &
-progress_pid=$!
-for ((attempt = 0; attempt < 100; attempt++)); do
-    [[ -S "$progress_socket" ]] && break
-    sleep 0.02
-done
+if [[ "$mode" == build ]]; then
+    # This is the socket name used by runner/build_observations.py.
+    progress_socket=/ubs/sockets/progress
+    setsid "${as_job_user[@]}" socat -u \
+        "UNIX-LISTEN:$progress_socket,mode=0600,fork,max-children=4" \
+        "VSOCK-CONNECT:2:$progress_port,connect-timeout=5" </dev/null &
+    progress_pid=$!
+    for ((attempt = 0; attempt < 100; attempt++)); do
+        [[ -S "$progress_socket" ]] && break
+        sleep 0.02
+    done
+fi
 
 # A private pipe carries one status record from PID 1 after the direct runner
 # exits, even by signal. Its write end is not inherited by the runner or
 # BitBake, and the helper doesn't need to wait for EOF or guest shutdown.
 exec {completion_fd}> >(exec "${as_job_user[@]}" /usr/bin/python3 \
-    /opt/ubs/guest/send-output.py "$output_port")
+    /opt/ubs/guest/send-output.py "$output_port" "$mode")
 output_pid=$!
 runner_status=0
 (exec {completion_fd}>&-; exec "${runner[@]}") || runner_status=$?

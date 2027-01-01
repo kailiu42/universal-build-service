@@ -1,6 +1,6 @@
 //! Construction, sizing, and validation of Yocto worker assignments.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use prost::Message;
 use thiserror::Error;
@@ -13,7 +13,8 @@ use crate::capability::{IssueError, encoded_claims_len, valid_claims};
 use crate::execution::encode_release;
 use crate::worker::v1::{
     AssignJob, CacheGrant, CapabilityClaims, LayerGrant, YoctoBitbakeSnapshot, YoctoExecution,
-    YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoTask,
+    YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoPrepareStage,
+    YoctoPrepareTask, YoctoPreviousContext, YoctoRelease, YoctoTask,
 };
 use crate::{MAX_MESSAGE_BYTES, MAX_WORKER_ID_BYTES};
 
@@ -28,6 +29,8 @@ const MAX_REVISIONS: usize = 4096;
 const MAX_DOMAINS: usize = 16;
 const TASK_SCHEMA_V1: u32 = YoctoTaskSchema::V1 as u32;
 const TASK_SCHEMA_V2: u32 = YoctoTaskSchema::V2 as u32;
+/// First preparation schema, independent of the build task schemas.
+pub const PREPARE_SCHEMA_V1: u32 = 1;
 
 // Allow for the capability token, job identity, selection, grant, and protobuf framing.
 const YOCTO_ASSIGN_RESERVE: usize = 16 * 1024;
@@ -58,21 +61,68 @@ impl YoctoTaskTooLarge {
 ///
 /// # Errors
 ///
-/// Returns an error if the execution context or a snapshot's storage route is missing,
-/// or if check exclusions are duplicated or out of order.
+/// Returns an error if the stored mode is retired, execution context or a
+/// snapshot's storage route is missing, or check exclusions are not strictly ordered.
 /// The caller must still validate the resulting task before sending it.
 pub fn task(
     spec: YoctoJobSpec,
     units: impl IntoIterator<Item = String>,
-    mut storage_url: impl FnMut(&ProjectName) -> Option<String>,
+    storage_url: impl FnMut(&ProjectName) -> Option<String>,
 ) -> Result<YoctoTask, YoctoTaskError> {
+    if spec.mode != YoctoJobMode::Batch {
+        return Err(YoctoTaskError::Mode);
+    }
     validate_check_order(&spec.check_disabled_units)?;
     let schema_version = if spec.check_disabled_units.is_empty() {
         TASK_SCHEMA_V1
     } else {
         TASK_SCHEMA_V2
     };
-    let execution = spec.execution.ok_or(YoctoTaskError::MissingExecution)?;
+    let (execution, layers) = execution_payload(
+        spec.execution.ok_or(YoctoTaskError::MissingExecution)?,
+        storage_url,
+    )?;
+    Ok(YoctoTask {
+        schema_version,
+        plan_id: spec.plan_id,
+        mode: YoctoMode::Batch.into(),
+        units: units.into_iter().collect(),
+        layers,
+        inputs: spec
+            .inputs
+            .into_iter()
+            .map(|input| YoctoInputRef {
+                domain: input.domain,
+                kind: match input.kind {
+                    ModelInputKind::Sstate => YoctoInputKind::Sstate,
+                    ModelInputKind::Download => YoctoInputKind::Download,
+                    ModelInputKind::Plan => YoctoInputKind::Plan,
+                    ModelInputKind::Attribution => YoctoInputKind::Attribution,
+                }
+                .into(),
+                path: input.path,
+                sha256: input.sha256.into(),
+            })
+            .collect(),
+        execution: Some(execution),
+        ignore_sstate: spec.ignore_sstate,
+        check_disabled_units: spec
+            .check_disabled_units
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+    })
+}
+
+/// Encodes frozen execution inputs and routes each source to its own shard.
+///
+/// # Errors
+///
+/// Returns an error if a BitBake or layer source route is missing.
+pub fn execution_payload(
+    execution: FrozenExecution,
+    mut storage_url: impl FnMut(&ProjectName) -> Option<String>,
+) -> Result<(YoctoExecution, Vec<YoctoLayerSnapshot>), YoctoTaskError> {
     let bitbake = execution.bitbake;
     let url = storage_url(&bitbake.project).ok_or(YoctoTaskError::BitbakeStorageUrl)?;
     let bitbake = YoctoBitbakeSnapshot {
@@ -80,6 +130,7 @@ pub fn task(
         commit: bitbake.commit.as_str().to_owned(),
         snapshot_id: bitbake.snapshot_id,
         storage_url: url,
+        subdir: String::new(),
     };
     let layers = execution
         .layers
@@ -99,33 +150,8 @@ pub fn task(
             })
         })
         .collect::<Result<_, YoctoTaskError>>()?;
-    Ok(YoctoTask {
-        schema_version,
-        plan_id: spec.plan_id,
-        mode: match spec.mode {
-            YoctoJobMode::Batch => YoctoMode::Batch,
-            YoctoJobMode::Precise => YoctoMode::Precise,
-        }
-        .into(),
-        units: units.into_iter().collect(),
-        layers,
-        inputs: spec
-            .inputs
-            .into_iter()
-            .map(|input| YoctoInputRef {
-                domain: input.domain,
-                kind: match input.kind {
-                    ModelInputKind::Sstate => YoctoInputKind::Sstate,
-                    ModelInputKind::Download => YoctoInputKind::Download,
-                    ModelInputKind::Plan => YoctoInputKind::Plan,
-                    ModelInputKind::Attribution => YoctoInputKind::Attribution,
-                }
-                .into(),
-                path: input.path,
-                sha256: input.sha256.into(),
-            })
-            .collect(),
-        execution: Some(YoctoExecution {
+    Ok((
+        YoctoExecution {
             release: encode_release(execution.release).into(),
             executor_image: execution.executor_image,
             context_digest: execution.context_digest.into(),
@@ -141,14 +167,10 @@ pub fn task(
                 .collect(),
             core_project: execution.core_project.map(Into::into),
             domain_chain: execution.domain_chain,
-        }),
-        ignore_sstate: spec.ignore_sstate,
-        check_disabled_units: spec
-            .check_disabled_units
-            .into_iter()
-            .map(Into::into)
-            .collect(),
-    })
+            feed_enabled: execution.feed_enabled,
+        },
+        layers,
+    ))
 }
 
 /// Checks that frozen check exclusions belong to the actual execution closure.
@@ -175,8 +197,8 @@ pub fn validate_check_disabled_units_in_closure(
 ///
 /// # Errors
 ///
-/// Returns an error if the execution context is missing, check exclusions are
-/// duplicated or out of order, or the estimated task is too large.
+/// Returns an error if the mode is retired, the execution context is missing,
+/// check exclusions are not strictly ordered, or the estimate is too large.
 pub fn task_budget<'a>(
     spec: &YoctoJobSpec,
     units: impl IntoIterator<Item = &'a MultibuildName>,
@@ -286,6 +308,15 @@ pub enum YoctoTaskError {
     /// The task does not use schema version 1.
     #[error("unsupported Yocto task schema version")]
     SchemaVersion,
+    /// A preparation has no recognized stage or positive frozen context ID.
+    #[error("invalid Yocto preparation stage or context")]
+    PrepareIdentity,
+    /// A preparation's baseline is invalid or is not scoped to its plan stage.
+    #[error("invalid Yocto preparation baseline")]
+    PrepareBaseline,
+    /// A fetch preparation needs its exact content-addressed plan.
+    #[error("invalid Yocto fetch plan reference")]
+    PrepareFetchPlan,
     /// The plan ID is not positive.
     #[error("Yocto plan ID must be positive")]
     PlanId,
@@ -484,10 +515,7 @@ pub fn validate_task_payload(task: &YoctoTask) -> Result<(), YoctoTaskError> {
     if task.plan_id <= 0 {
         return Err(E::PlanId);
     }
-    if !matches!(
-        YoctoMode::try_from(task.mode),
-        Ok(YoctoMode::Batch | YoctoMode::Precise)
-    ) {
+    if task.mode != i32::from(YoctoMode::Batch) {
         return Err(E::Mode);
     }
     validate_units(&task.units)?;
@@ -554,12 +582,91 @@ fn validate_units(units: &[String]) -> Result<(), YoctoTaskError> {
     Ok(())
 }
 
+/// Checks the syntax, stage-specific fields and transport budget of preparation inputs.
+///
+/// # Errors
+///
+/// Returns an error if the assignment is malformed or exceeds its size budget.
+pub fn validate_prepare(task: &YoctoPrepareTask) -> Result<(), YoctoTaskError> {
+    use YoctoTaskError as E;
+
+    if task.schema_version != PREPARE_SCHEMA_V1 {
+        return Err(E::SchemaVersion);
+    }
+    let stage = YoctoPrepareStage::try_from(task.stage).map_err(|_| E::PrepareIdentity)?;
+    if stage == YoctoPrepareStage::Unspecified || task.context_id <= 0 {
+        return Err(E::PrepareIdentity);
+    }
+    let execution = task.execution.as_ref().ok_or(E::MissingExecution)?;
+    if execution.feed_enabled {
+        return Err(E::PrepareIdentity);
+    }
+    let core = validate_execution(execution)?;
+    validate_layers(&task.layers, core)?;
+    if let Some(baseline) = &task.baseline
+        && (stage != YoctoPrepareStage::Plan
+            || baseline.kind != YoctoInputKind::Attribution as i32
+            || !execution.domain_chain.contains(&baseline.domain)
+            || !is_cache_path(&baseline.path)
+            || !is_context_digest(&baseline.sha256))
+    {
+        return Err(E::PrepareBaseline);
+    }
+    if let Some(plan) = &task.baseline_plan
+        && (stage != YoctoPrepareStage::Plan || !scoped_prepare_plan(execution, plan))
+    {
+        return Err(E::PrepareBaseline);
+    }
+    if let Some(context) = &task.baseline_context {
+        if task.baseline_plan.is_none() {
+            return Err(E::PrepareBaseline);
+        }
+        validate_previous_context(context)?;
+    }
+    match (stage, &task.fetch_plan) {
+        (YoctoPrepareStage::Fetch, Some(plan)) if scoped_prepare_plan(execution, plan) => {}
+        (YoctoPrepareStage::Resolve | YoctoPrepareStage::Plan, None) => {}
+        _ => return Err(E::PrepareFetchPlan),
+    }
+    YoctoTaskTooLarge::check(task.encoded_len(), MAX_YOCTO_TASK_BYTES)?;
+    Ok(())
+}
+
+fn scoped_prepare_plan(execution: &YoctoExecution, plan: &YoctoInputRef) -> bool {
+    plan.kind == YoctoInputKind::Plan as i32
+        && execution.domain_chain.first() == Some(&plan.domain)
+        && is_context_digest(&plan.sha256)
+        && plan.path.strip_suffix(".json.zst") == Some(plan.sha256.as_str())
+}
+
+fn validate_previous_context(context: &YoctoPreviousContext) -> Result<(), YoctoTaskError> {
+    use YoctoTaskError as E;
+
+    validate_revisions(&context.revisions)?;
+    if context.layers.len() > MAX_LAYERS {
+        return Err(E::TooManyLayers);
+    }
+    let mut projects = HashSet::with_capacity(context.layers.len());
+    for layer in &context.layers {
+        if !is_project(&layer.project) {
+            return Err(E::LayerProject);
+        }
+        if !projects.insert(layer.project.as_str()) {
+            return Err(E::DuplicateLayerProject);
+        }
+        if !is_lower_hex(&layer.commit, 40) {
+            return Err(E::LayerCommit);
+        }
+    }
+    Ok(())
+}
+
 fn validate_execution(execution: &YoctoExecution) -> Result<&str, YoctoTaskError> {
     use YoctoTaskError as E;
 
     if !matches!(
         YoctoRelease::try_from(execution.release),
-        Ok(YoctoRelease::Kirkstone | YoctoRelease::Scarthgap)
+        Ok(YoctoRelease::Scarthgap)
     ) {
         return Err(E::Release);
     }
@@ -585,6 +692,15 @@ fn validate_execution(execution: &YoctoExecution) -> Result<&str, YoctoTaskError
     }
     if !is_storage_url(&bitbake.storage_url) {
         return Err(E::BitbakeStorageUrl);
+    }
+    if !bitbake.subdir.is_empty()
+        && (bitbake.subdir.len() > MAX_SUBDIR_BYTES
+            || bitbake
+                .subdir
+                .parse::<ubs_model::yocto::LayerPath>()
+                .is_err())
+    {
+        return Err(E::LayerSubdir);
     }
     if !is_token(&execution.machine) {
         return Err(E::Machine);
@@ -612,17 +728,7 @@ fn validate_execution(execution: &YoctoExecution) -> Result<&str, YoctoTaskError
         }
     }
 
-    if execution.revisions.len() > MAX_REVISIONS {
-        return Err(E::TooManyRevisions);
-    }
-    for (pn, commit) in &execution.revisions {
-        if !is_token(pn) {
-            return Err(E::RevisionPn);
-        }
-        if !is_lower_hex(commit, 40) {
-            return Err(E::RevisionCommit);
-        }
-    }
+    validate_revisions(&execution.revisions)?;
     let core_project = execution
         .core_project
         .as_deref()
@@ -644,6 +750,23 @@ fn validate_execution(execution: &YoctoExecution) -> Result<&str, YoctoTaskError
         }
     }
     Ok(core_project)
+}
+
+fn validate_revisions(revisions: &BTreeMap<String, String>) -> Result<(), YoctoTaskError> {
+    use YoctoTaskError as E;
+
+    if revisions.len() > MAX_REVISIONS {
+        return Err(E::TooManyRevisions);
+    }
+    for (pn, commit) in revisions {
+        if !is_token(pn) {
+            return Err(E::RevisionPn);
+        }
+        if !is_lower_hex(commit, 40) {
+            return Err(E::RevisionCommit);
+        }
+    }
+    Ok(())
 }
 
 fn validate_layers(
@@ -804,6 +927,7 @@ mod tests {
                     commit: "ef12".repeat(10),
                     snapshot_id: 11,
                     storage_url: "https://bitbake.example/src".into(),
+                    subdir: String::new(),
                 }),
                 machine: "qemux86-64".into(),
                 distro: "poky".into(),
@@ -812,6 +936,7 @@ mod tests {
                 revisions: [("linux-yocto".into(), "abcd1234".repeat(5))].into(),
                 core_project: None,
                 domain_chain: vec![21, 5],
+                feed_enabled: false,
             }),
             ignore_sstate: vec!["linux-yocto".into()],
             check_disabled_units: Vec::new(),
@@ -822,6 +947,82 @@ mod tests {
         let mut assignment = task();
         change(&mut assignment);
         assert_eq!(validate_task(&assignment), Err(expected));
+    }
+
+    #[test]
+    fn preparation_baseline_is_plan_only_and_must_be_in_scope() {
+        let build = task();
+        let mut prepare = YoctoPrepareTask {
+            schema_version: PREPARE_SCHEMA_V1,
+            stage: YoctoPrepareStage::Plan.into(),
+            context_id: 42,
+            execution: build.execution,
+            layers: build.layers,
+            baseline: Some(YoctoInputRef {
+                domain: 5,
+                kind: YoctoInputKind::Attribution.into(),
+                path: "sigdata.tar.zst".into(),
+                sha256: "a1".repeat(32),
+            }),
+            fetch_plan: None,
+            baseline_plan: None,
+            baseline_context: None,
+        };
+        assert_eq!(validate_prepare(&prepare), Ok(()));
+        prepare.stage = YoctoPrepareStage::Fetch.into();
+        assert_eq!(validate_prepare(&prepare), Err(E::PrepareBaseline));
+        prepare.stage = YoctoPrepareStage::Plan.into();
+        prepare.baseline.as_mut().unwrap().domain = 99;
+        assert_eq!(validate_prepare(&prepare), Err(E::PrepareBaseline));
+
+        prepare.stage = YoctoPrepareStage::Fetch.into();
+        prepare.baseline = None;
+        assert_eq!(validate_prepare(&prepare), Err(E::PrepareFetchPlan));
+        prepare.fetch_plan = Some(YoctoInputRef {
+            domain: 21,
+            kind: YoctoInputKind::Plan.into(),
+            path: format!("{}.json.zst", "a1".repeat(32)),
+            sha256: "a1".repeat(32),
+        });
+        assert_eq!(validate_prepare(&prepare), Ok(()));
+        prepare.stage = YoctoPrepareStage::Plan.into();
+        assert_eq!(validate_prepare(&prepare), Err(E::PrepareFetchPlan));
+        prepare.stage = YoctoPrepareStage::Fetch.into();
+        prepare.fetch_plan.as_mut().unwrap().domain = 5;
+        assert_eq!(validate_prepare(&prepare), Err(E::PrepareFetchPlan));
+        prepare.fetch_plan.as_mut().unwrap().domain = 21;
+        prepare.fetch_plan.as_mut().unwrap().path = format!("{}.json.zst", "a2".repeat(32));
+        assert_eq!(validate_prepare(&prepare), Err(E::PrepareFetchPlan));
+    }
+
+    #[test]
+    fn previous_context_requires_a_content_addressed_plan_in_the_write_domain() {
+        let build = task();
+        let digest = "a1".repeat(32);
+        let mut prepare = YoctoPrepareTask {
+            schema_version: PREPARE_SCHEMA_V1,
+            stage: YoctoPrepareStage::Plan.into(),
+            context_id: 42,
+            execution: build.execution,
+            layers: build.layers,
+            baseline_context: Some(YoctoPreviousContext {
+                revisions: [("linux-yocto".into(), "a1".repeat(20))].into(),
+                layers: Vec::new(),
+            }),
+            ..YoctoPrepareTask::default()
+        };
+        assert_eq!(validate_prepare(&prepare), Err(E::PrepareBaseline));
+        prepare.baseline_plan = Some(YoctoInputRef {
+            domain: 5,
+            kind: YoctoInputKind::Plan.into(),
+            path: format!("{digest}.json.zst"),
+            sha256: digest,
+        });
+        assert_eq!(validate_prepare(&prepare), Err(E::PrepareBaseline));
+        prepare.baseline_plan.as_mut().unwrap().domain = 21;
+        assert_eq!(validate_prepare(&prepare), Ok(()));
+        prepare.stage = YoctoPrepareStage::Resolve.into();
+        assert_eq!(validate_prepare(&prepare), Err(E::PrepareBaseline));
     }
 
     #[test]
@@ -854,6 +1055,7 @@ mod tests {
             targets: wire.targets,
             revisions: Default::default(),
             domain_chain: wire.domain_chain,
+            feed_enabled: wire.feed_enabled,
         }
     }
 
@@ -899,6 +1101,13 @@ mod tests {
         };
         let v1 = convert(spec.clone()).expect("legacy task");
         assert_eq!(validate_task(&v1), Ok(()));
+        assert_eq!(
+            convert(YoctoJobSpec {
+                mode: YoctoJobMode::Precise,
+                ..spec.clone()
+            }),
+            Err(E::Mode)
+        );
 
         spec.check_disabled_units = vec![dep.clone(), unit.clone()];
         assert_eq!(
@@ -1026,6 +1235,7 @@ mod tests {
                 cpu_limit_millis: u64::MAX,
             }),
             yocto_task: Some(task),
+            yocto_prepare: None,
             buildinfo: Vec::new(),
             selection: Some(crate::worker::v1::ExecutionSelection {
                 provider: crate::worker::v1::ExecutionProvider::Kvm.into(),
@@ -1041,6 +1251,7 @@ mod tests {
                         release: YoctoRelease::Scarthgap.into(),
                         manifest_digest: "b2".repeat(32),
                         task_schemas: vec![1, 2],
+                        prepare_schemas: Vec::new(),
                     }),
                     ..Default::default()
                 }),
@@ -1101,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_batch_and_minimal_precise_tasks() {
+    fn accepts_valid_batch_tasks() {
         let mut batch = task();
         batch.inputs.extend([
             YoctoInputRef {
@@ -1118,27 +1329,8 @@ mod tests {
             },
         ]);
         assert_eq!(validate_task(&batch), Ok(()));
-
-        let mut precise = task();
-        precise.plan_id = 1;
-        precise.mode = YoctoMode::Precise as i32;
-        precise.units.truncate(1);
-        precise.layers.clear();
-        precise.inputs.clear();
-        let exec = execution(&mut precise);
-        exec.release = YoctoRelease::Kirkstone as i32;
-        exec.machine = "q".into();
-        exec.distro = "+".into();
-        exec.bitbake
-            .as_mut()
-            .expect("fixture has BitBake")
-            .snapshot_id = 1;
-        exec.local_conf.clear();
-        exec.targets = vec!["_".into()];
-        exec.revisions.clear();
-        exec.core_project = Some("o".into());
-        exec.domain_chain = vec![1];
-        assert_eq!(validate_task(&precise), Ok(()));
+        batch.mode = 2; // Retired precise mode.
+        assert_eq!(validate_task(&batch), Err(YoctoTaskError::Mode));
     }
 
     #[test]

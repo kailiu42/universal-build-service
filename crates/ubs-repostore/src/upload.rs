@@ -1,5 +1,7 @@
 //! Capability-scoped uploads and fenced promotion to the sealed job tree.
 
+mod prepare;
+
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -240,11 +242,39 @@ async fn authorize_typed_upload(
     capability: &VerifiedCapability,
 ) -> Result<bool, ApiError> {
     let mut connection = state.db.pool().acquire().await.map_err(db_error)?;
-    let Some(location) = PgBuildJobs
+    let location = PgBuildJobs
         .yocto_job(&mut connection, job.id)
         .await
-        .map_err(db_error)?
-    else {
+        .map_err(db_error)?;
+    let Some(location) = location else {
+        let (id, attempt, lease_id) = capability.lease();
+        let lease = JobLease::from_wire(id, attempt, lease_id).map_err(|_| fenced())?;
+        if let Some(route) = ubs_db::yocto::tasks::locate_preparation(&mut connection, lease)
+            .await
+            .map_err(prepare::task_error)?
+        {
+            check_shard(state, route.repo_shard_id)?;
+            if route.committed {
+                return Err(conflict("already_committed", "attempt is sealed"));
+            }
+            if route
+                .cancel_mode
+                .is_some_and(|mode| mode != ubs_db::build::jobs::CancelMode::BadHost)
+            {
+                return Err(fenced());
+            }
+            return Ok(true);
+        }
+        // Unlike a package attempt, a stale preparation has no package route.
+        let location = PgBuildJobs
+            .locate(&mut connection, job.id)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(fenced)?;
+        check_shard(state, location.repo_shard_id)?;
+        if location.job != job {
+            return Err(fenced());
+        }
         return Ok(false);
     };
     check_shard(state, location.repo_shard_id)?;
@@ -329,6 +359,7 @@ async fn commit(
     _caller: ServiceCaller,
     State(state): State<RepostoreHandle>,
     route: CommitPath,
+    headers: HeaderMap,
     request: Result<Json<CommitRequest>, JsonRejection>,
 ) -> Result<Json<CommitResponse>, ApiError> {
     let Path((id, attempt)) = route.map_err(|_| invalid_path())?;
@@ -351,11 +382,21 @@ async fn commit(
     validate_manifest(&mut request)?;
     // A cancelled HTTP request cannot release the attempt lock between the
     // durable filesystem transitions and the authoritative DB transaction.
-    tokio::spawn(commit_locked(state, lease, request))
-        .await
-        .map_err(StoreError::from)
-        .map_err(store_error)?
-        .map(Json)
+    let capability = if headers.contains_key(ubs_storage_client::cache::CACHE_CAPABILITY) {
+        Some(prepare::authenticate(&state, &headers, lease)?)
+    } else {
+        None
+    };
+    tokio::spawn(async move {
+        match capability {
+            Some(capability) => prepare::commit(state, lease, request, capability).await,
+            None => commit_locked(state, lease, request).await,
+        }
+    })
+    .await
+    .map_err(StoreError::from)
+    .map_err(store_error)?
+    .map(Json)
 }
 
 fn validate_manifest(request: &mut CommitRequest) -> Result<(), ApiError> {

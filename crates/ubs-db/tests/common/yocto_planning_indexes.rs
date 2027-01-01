@@ -9,7 +9,7 @@ use ubs_db::yocto::planning;
 
 use super::{context, setup, setup_on};
 
-const READY_INDEX: &str = "yocto_tasks_ready_plan_idx";
+const READY_INDEX: &str = "yocto_preparations_ready_plan_idx";
 const WAIT: Duration = Duration::from_secs(5);
 
 #[tokio::test]
@@ -20,7 +20,7 @@ async fn planning_index_upgrade_preserves_legacy_tasks_and_allows_writes() {
     const INDEXES: [(i64, &str); 3] = [
         (20261225000401, "yocto_tasks_target_kind_idx"),
         (20261225000402, "yocto_tasks_active_resolve_idx"),
-        (20261225000403, READY_INDEX),
+        (20261225000403, "yocto_tasks_ready_plan_idx"),
     ];
 
     let fixture = TestDb::empty().await;
@@ -164,12 +164,12 @@ async fn snapshot_ready_plan_lookup_does_not_scan_superseded_receipts() {
     let context_id = context(pool, &target).await;
     sqlx::query(
         "WITH receipts AS (
-             INSERT INTO yocto_tasks
-                 (context_id, repository_id, arch, kind, state, max_attempts, attempt,
+             INSERT INTO yocto_preparations
+                 (context_id, repository_id, arch, kind, state, attempt,
                   generation, settled_at)
              SELECT c.id, c.repository_id, c.arch, 'plan',
                     CASE WHEN g % 2 = 0 THEN 'succeeded' ELSE 'failed' END,
-                    1, 1, g, g
+                    1, g, g
              FROM yocto_contexts c CROSS JOIN generate_series(1::bigint, $2) g
              WHERE c.id = $1
              RETURNING id, repository_id, arch, context_id, generation, settled_at
@@ -192,7 +192,7 @@ async fn snapshot_ready_plan_lookup_does_not_scan_superseded_receipts() {
     .execute(pool)
     .await
     .expect("seed plan receipts through the installed generation");
-    sqlx::query("ANALYZE yocto_tasks, yocto_plans, yocto_targets, yocto_contexts")
+    sqlx::query("ANALYZE yocto_preparations, yocto_plans, yocto_targets, yocto_contexts")
         .execute(pool)
         .await
         .expect("collect planner statistics without forcing index selection");

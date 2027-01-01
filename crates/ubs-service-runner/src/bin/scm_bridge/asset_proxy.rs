@@ -22,7 +22,7 @@ const TUNNEL: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 
 /// Leap's Perl LWP can CONNECT through HTTP but not HTTPS proxies. The adapter
 /// wraps only the CONNECT hop in TLS; the session proxy remains the sole network
-/// policy and authentication point, and LWP verifies the intercepted origin.
+/// policy and authentication point, and LWP verifies the upstream origin.
 pub(super) struct Proxy {
     addr: SocketAddr,
     task: JoinHandle<()>,

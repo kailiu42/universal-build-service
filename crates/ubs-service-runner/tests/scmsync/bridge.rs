@@ -1,5 +1,4 @@
-#[path = "../../src/scmsync/wire.rs"]
-mod wire;
+use crate::scmsync::wire;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -35,7 +34,7 @@ const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 
 // Run after building the source-services target locally:
 // UBS_TEST_SCM_IMAGE=ubs-source-services:test cargo test -p ubs-service-runner \
-//   --test layer_sync -- --ignored --exact scmsync::packaged_bridge
+//   --bin ubs-service-runner -- --ignored --exact layer_sync_tests::scmsync::packaged_bridge
 // Uses Podman by default; UBS_TEST_SCM_ENGINE=docker selects a local Docker engine.
 #[tokio::test]
 #[ignore = "requires the locally built source-services image and a native Linux container engine"]
@@ -294,7 +293,7 @@ impl Repository {
             self.root.path(),
             Route::Bridge {
                 authorization,
-                lfs: true,
+
                 extra_response: serve_bridge_assets,
             },
         )
@@ -392,11 +391,11 @@ impl Image {
             proxy_ca: https.proxy_ca().to_owned(),
             session_token: https.session_token().to_owned(),
             origin_ca: Some(https.client_origin_ca().to_owned()),
+            authorization: https.authorization(REPO),
             rewritten_ssh: false,
         };
         let request_path = path.join("input/request.json");
         let bytes = serde_json::to_vec(&request).expect("encode bridge request");
-        assert_no_secrets(&bytes, &[UPSTREAM_SECRET]);
         fs::write(&request_path, bytes).expect("write SCM Job request");
         fs::set_permissions(request_path, fs::Permissions::from_mode(0o644))
             .expect("allow the unprivileged Job to read its request");

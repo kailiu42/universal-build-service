@@ -2,7 +2,7 @@ use anyhow::Context as _;
 use tokio_util::sync::CancellationToken;
 use ubs_db::advisory;
 use ubs_db::build::{
-    BuildError, ReaperEpoch, Target,
+    BuildError, ReaperEpoch,
     jobs::{
         BuildJobRepository, BuildJobState, CancelMode, JobAttempt, JobLease, PgBuildJobQueue,
         PgBuildJobs, YoctoBuildJob, YoctoCommit, yocto_control_jobs,
@@ -25,9 +25,7 @@ use ubs_db::yocto::{
 };
 use ubs_model::events::{AbortMode, RepoAbortJob, RepoAbortV3, RepoFinishedV2};
 use ubs_model::types::{Attempt, BuildOutcome, FlagKind, FlagState, JobId, LeaseId, Prpa};
-use ubs_model::yocto::{
-    LayerPath, YoctoBuildOutput, YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoModeReason,
-};
+use ubs_model::yocto::{LayerPath, YoctoBuildOutput, YoctoInputKind, YoctoInputRef, YoctoJobMode};
 use ubs_yocto::plan::{LayerSnapshot, PlanContext, parse_plan};
 
 use super::*;
@@ -39,7 +37,7 @@ use crate::state::ArchState;
 
 const CONFIG: &str = "\
 version: 1
-release: kirkstone
+release: scarthgap
 bitbake: { project: BitBake }
 distro: poky
 repositories: { standard: { machine: qemux86-64 } }
@@ -132,13 +130,10 @@ impl Composition {
                 cache: CacheClient::builder("https://cache.test")?.build()?,
                 credential: ServiceToken::new(cache.path().join("unused-token")),
                 images: ExecutorImages {
-                    kirkstone: image()?,
                     scarthgap: image()?,
                 },
                 autorev_interval: Duration::from_secs(600),
                 autorev_overrides: BTreeMap::new(),
-                precise_overrides: BTreeMap::new(),
-                max_batch_rounds: 3,
                 download_probe_concurrency: 16,
                 fetch_attempts: 3,
             },
@@ -222,10 +217,20 @@ impl Composition {
 }
 
 async fn claim(tx: &mut PgTransaction<'_>, kind: TaskKind) -> Result<LeasedTask> {
-    tasks::claim(tx, kind, 1, Duration::from_secs(30))
-        .await?
-        .pop()
-        .context("missing queued worker task")
+    let kind = match kind {
+        TaskKind::Resolve => "resolve",
+        TaskKind::Plan => "plan",
+        TaskKind::Fetch => "fetch",
+    };
+    let id = sqlx::query_scalar(
+        "SELECT job_id FROM yocto_preparation_state WHERE kind = $1 AND state = 'pending'
+         ORDER BY id LIMIT 1",
+    )
+    .bind(kind)
+    .fetch_one(&mut **tx)
+    .await?;
+    let lease = assign_in(tx, JobId::new(id)).await?;
+    Ok(tasks::lock_lease(tx, lease).await?)
 }
 
 async fn complete(pool: &PgPool, kind: TaskKind, completion: Completion<'_>) -> Result<LeasedTask> {
@@ -238,7 +243,7 @@ async fn complete(pool: &PgPool, kind: TaskKind, completion: Completion<'_>) -> 
 
 async fn age_receipt(pool: &PgPool, task_id: i64) -> Result<()> {
     sqlx::query(
-        "UPDATE yocto_tasks SET updated_at = clock_timestamp() - interval '1 day' WHERE id = $1",
+        "UPDATE yocto_preparations SET updated_at = clock_timestamp() - interval '1 day' WHERE id = $1",
     )
     .bind(task_id)
     .execute(pool)
@@ -279,17 +284,24 @@ async fn static_composition_resolves_once_then_does_not_poll() -> Result<()> {
         composition.check(pool, &fixture.epoch).await?,
         (None, Recheck::Recover),
     );
-    let failed = complete(
-        pool,
-        TaskKind::Plan,
-        Completion::Failed(&json!({"code": "missing_provider", "message": "virtual/kernel"})),
+    let mut tx = pool.begin().await?;
+    let failed = claim(&mut tx, TaskKind::Plan).await?;
+    plans::complete_and_ingest(
+        &mut tx,
+        &fixture.epoch,
+        &composition.target.target,
+        failed.lease,
+        plans::PlanCompletion::Failed(&json!({
+            "code": "missing_provider", "message": "virtual/kernel",
+        })),
     )
     .await?;
+    tx.commit().await?;
     let (installed, next) = composition.check(pool, &fixture.epoch).await?;
     let installed = installed.context("installed plan result")?;
     assert_eq!(installed.state, RepoStateCode::from("unresolvable"));
-    assert_eq!(next, Recheck::Recover);
-    age_receipt(pool, resolved.lease.task_id).await?;
+    assert_eq!(next, Recheck::Idle);
+    age_receipt(pool, resolved.id).await?;
 
     for _ in 0..2 {
         assert_eq!(
@@ -309,11 +321,11 @@ async fn static_composition_resolves_once_then_does_not_poll() -> Result<()> {
             .context("original resolve receipt")?
             .receipt
             .task_id,
-        resolved.lease.task_id,
+        resolved.id,
     );
     assert_eq!(
         state.current_plan.context("installed plan")?.task_id,
-        failed.lease.task_id,
+        failed.id,
     );
     assert_eq!(composition.status(pool).await?.content, installed);
     drop(fixture);
@@ -363,7 +375,7 @@ async fn unusable_composition_is_idle_and_failed_resolve_recovers_once() -> Resu
     );
     assert_eq!(next, Recheck::Recover);
 
-    age_receipt(pool, failed.lease.task_id).await?;
+    age_receipt(pool, failed.id).await?;
     assert_eq!(
         composition.check(pool, &fixture.epoch).await?,
         (None, Recheck::Idle),
@@ -408,13 +420,13 @@ async fn autorev_poll_preserves_unchanged_result_and_successor_plans_changed_rec
     let published = composition.status(pool).await?;
     assert_eq!(published.content.state, RepoStateCode::from("unresolvable"));
 
-    age_receipt(pool, initial.lease.task_id).await?;
+    age_receipt(pool, initial.id).await?;
     assert_eq!(
         composition.check(pool, &fixture.epoch).await?,
         (None, Recheck::Recover),
     );
     let repeated = complete(pool, TaskKind::Resolve, Completion::Succeeded(&original)).await?;
-    assert_ne!(repeated.lease.task_id, initial.lease.task_id);
+    assert_ne!(repeated.id, initial.id);
     assert_eq!(
         composition.check(pool, &fixture.epoch).await?,
         (None, Recheck::Recover),
@@ -437,7 +449,7 @@ async fn autorev_poll_preserves_unchanged_result_and_successor_plans_changed_rec
     );
     assert_eq!(composition.status(pool).await?, published);
 
-    age_receipt(pool, repeated.lease.task_id).await?;
+    age_receipt(pool, repeated.id).await?;
     assert_eq!(
         composition.check(pool, &fixture.epoch).await?,
         (None, Recheck::Recover),
@@ -449,7 +461,7 @@ async fn autorev_poll_preserves_unchanged_result_and_successor_plans_changed_rec
         .completed_resolve
         .as_ref()
         .context("persisted change")?;
-    assert_eq!(receipt.receipt.task_id, polled.lease.task_id);
+    assert_eq!(receipt.receipt.task_id, polled.id);
     assert!(observed.resolve_consumable);
     let mut fixed = ContextInputs::deserialize(&receipt.input.inputs)?;
     fixed.revisions = BTreeMap::from([("linux-yocto".into(), NEXT_REVISION.parse()?)]);
@@ -620,18 +632,24 @@ async fn planner_recovery_installs_validated_units_once_and_rejects_a_late_attem
         (None, Recheck::Recover),
     );
 
+    let reaper = LeaderElector::new(test.db())
+        .acquire(ReaperEpoch::ELECTION_NAME, "test-reaper")
+        .await?
+        .context("reaper leadership")?;
+    let reaper_epoch = ReaperEpoch {
+        epoch: reaper.epoch(),
+    };
+    assert!(expire_build_job_lease(pool, crashed.lease.job.id).await?);
+    let reaped = PgBuildJobQueue::new(test.db())
+        .reap(&reaper_epoch, &[crashed.lease])
+        .await?;
+    assert_eq!(reaped[0].state, BuildJobState::Scheduled);
+    drop(reaper);
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "UPDATE yocto_tasks SET lease_expires_at = clock_timestamp() - interval '1 second'
-         WHERE id = $1",
-    )
-    .bind(crashed.lease.task_id)
-    .execute(&mut *tx)
-    .await?;
-    assert_eq!(tasks::reap_expired(&mut tx, 1).await?, 1);
     let replacement = claim(&mut tx, TaskKind::Plan).await?;
-    assert_eq!(crashed.lease.task_id, replacement.lease.task_id);
-    assert_ne!(crashed.lease.attempt, replacement.lease.attempt);
+    assert_eq!(crashed.id, replacement.id);
+    assert_eq!(crashed.lease.job.id, replacement.lease.job.id);
+    assert_ne!(crashed.lease.job.attempt, replacement.lease.job.attempt);
     let blob = DIGEST.parse()?;
     let stats = json!({"target_overrides": {"virtual/kernel": "linux-yocto"}});
     let planned = Completion::Planned {
@@ -664,12 +682,18 @@ async fn planner_recovery_installs_validated_units_once_and_rejects_a_late_attem
         "recipe_path": recipe, "signature": DIGEST, "reason": attribution,
     }]});
     let validated = parse_plan(&serde_json::to_vec(&report)?, &context)?;
+    let ready = composition
+        .snapshot(pool)
+        .await?
+        .ready_plan
+        .context("replacement plan receipt")?;
+    assert_eq!(ready.task_id, replacement.id);
     for _ in 0..2 {
         let result = install(
             pool.begin().await?,
             &fixture.epoch,
             &composition.target,
-            replacement.lease.task_id,
+            &ready,
             &blob,
             &validated,
         )
@@ -692,7 +716,7 @@ async fn planner_recovery_installs_validated_units_once_and_rejects_a_late_attem
             .await?;
     assert_eq!(units, [attribution]);
     let plan_count: i64 = sqlx::query_scalar("SELECT count(*) FROM yocto_plans WHERE task_id = $1")
-        .bind(replacement.lease.task_id)
+        .bind(replacement.id)
         .fetch_one(pool)
         .await?;
     assert_eq!(
@@ -719,10 +743,7 @@ async fn planner_recovery_installs_validated_units_once_and_rejects_a_late_attem
     assert_eq!(job.package_name, "_yocto_build:0");
     assert_eq!(job.task_spec.plan_id, plan.id);
     assert_eq!(job.task_spec.mode, YoctoJobMode::Batch);
-    assert_eq!(
-        job.task_spec.mode_reason,
-        Some(YoctoModeReason::PreciseDisabled)
-    );
+    assert_eq!(job.task_spec.mode_reason, None);
     let execution = job.task_spec.execution.context("frozen job execution")?;
     assert_eq!(execution.context_digest, frozen.digest()?);
     assert_eq!(execution.targets, frozen.targets);
@@ -812,11 +833,17 @@ async fn install_fixture_plan(
     };
     let report = json!({"schema_version": 1, "units": units});
     let plan = parse_plan(&serde_json::to_vec(&report)?, &bindings)?;
+    let ready = composition
+        .snapshot(pool)
+        .await?
+        .ready_plan
+        .context("completed plan receipt")?;
+    assert_eq!(ready.task_id, task.id);
     install(
         pool.begin().await?,
         epoch,
         &composition.target,
-        task.lease.task_id,
+        &ready,
         &blob,
         &plan,
     )
@@ -825,12 +852,19 @@ async fn install_fixture_plan(
 }
 
 async fn assign(pool: &PgPool, id: JobId) -> Result<JobLease> {
+    let mut tx = pool.begin().await?;
+    let lease = assign_in(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(lease)
+}
+
+async fn assign_in(tx: &mut PgTransaction<'_>, id: JobId) -> Result<JobLease> {
     let (attempt, lease): (i32, i64) = sqlx::query_as(
         "UPDATE build_jobs SET state = 'dispatched', attempt = attempt + 1,
-             lease_id = attempt + 1, lease_expires_at = clock_timestamp() + interval '1 minute',
+             lease_id = nextval('build_job_lease_seq'), lease_expires_at = clock_timestamp() + interval '1 minute',
              session_id = 'worker', worker_id = 'worker', host_arch = arch, dispatched_at = clock_timestamp()
          WHERE id = $1 AND state = 'scheduled' AND attempt < max_attempts RETURNING attempt, lease_id",
-    ).bind(id.get()).fetch_one(pool).await?;
+    ).bind(id.get()).fetch_one(&mut **tx).await?;
     let lease = JobLease {
         job: JobAttempt {
             id,
@@ -838,9 +872,7 @@ async fn assign(pool: &PgPool, id: JobId) -> Result<JobLease> {
         },
         lease_id: LeaseId::new(u64::try_from(lease)?),
     };
-    let mut tx = pool.begin().await?;
-    PgBuildJobs.mark_started(&mut tx, lease).await?;
-    tx.commit().await?;
+    PgBuildJobs.mark_started(tx, lease).await?;
     Ok(lease)
 }
 
@@ -860,450 +892,6 @@ async fn package_check_rule(
             arch: Some(target.target.arch.clone()),
         }])
         .await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn precise_wave_waits_for_every_job_before_replanning() -> Result<()> {
-    use std::collections::BTreeSet;
-
-    use results::{YoctoAppliedUnit, YoctoImportStart};
-    use ubs_db::yocto::views::{self, WaveFilter};
-    use ubs_yocto::wave::PreciseLimits;
-
-    async fn probe(
-        _: &YoctoOptions,
-        domains: &[i64],
-        paths: BTreeSet<&LayerPath>,
-    ) -> Result<dispatch::Downloads> {
-        Ok(dispatch::Downloads {
-            inputs: paths
-                .into_iter()
-                .map(|path| {
-                    Ok(YoctoInputRef {
-                        domain: domains[0],
-                        kind: YoctoInputKind::Download,
-                        path: path.to_string(),
-                        sha256: DIGEST.parse()?,
-                    })
-                })
-                .collect::<Result<_>>()?,
-            missing: BTreeSet::new(),
-        })
-    }
-
-    async fn invalid_probe(
-        options: &YoctoOptions,
-        domains: &[i64],
-        paths: BTreeSet<&LayerPath>,
-    ) -> Result<dispatch::Downloads> {
-        let mut downloads = probe(options, domains, paths).await?;
-        let tool = downloads
-            .inputs
-            .iter()
-            .find(|input| input.path == "tool.tar")
-            .context("tool download")?
-            .clone();
-        downloads.inputs.push(tool);
-        Ok(downloads)
-    }
-
-    async fn settle(
-        pool: &PgPool,
-        target: &Target,
-        job: &YoctoBuildJob,
-        units: &[(&str, &str)],
-    ) -> Result<()> {
-        let lease = assign(pool, job.job.id).await?;
-        let report: YoctoBuildOutput = serde_json::from_value(json!({
-            "schema_version": 1,
-            "units": units.iter().map(|(unit, signature)| json!({
-                "unit": unit,
-                "status": {"code": "succeeded", "actual_signature": signature}
-            })).collect::<Vec<_>>()
-        }))?;
-        let mut tx = pool.begin().await?;
-        PgBuildJobs
-            .commit_yocto_result(
-                &mut tx,
-                job.repo_shard_id,
-                lease,
-                YoctoCommit {
-                    outcome: &BuildOutcome::Succeeded,
-                    manifest: &[],
-                    output: Some(&report),
-                    telemetry: None,
-                    resolution: None,
-                },
-            )
-            .await?;
-        tx.commit().await?;
-        let mut tx = pool.begin().await?;
-        let YoctoImportStart::Pending(import) = results::begin_import(
-            &mut tx,
-            job.repo_shard_id,
-            target,
-            lease.job,
-            lease.lease_id,
-            &report,
-        )
-        .await?
-        else {
-            anyhow::bail!("first import should not replay");
-        };
-        let applied = units
-            .iter()
-            .map(|(unit, signature)| {
-                Ok::<_, anyhow::Error>(YoctoAppliedUnit {
-                    unit: unit.parse()?,
-                    state: YoctoResultState::Succeeded,
-                    actual_signature: Some(signature.parse()?),
-                    details: None,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        import.apply(&applied, &[]).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    let test = TestDb::start().await;
-    let pool = test.db().pool();
-    let fixture = Fixture::new(test.db()).await;
-    let epoch = &fixture.epoch;
-    let mut composition = Composition::new(pool, &fixture).await?;
-    composition.options.precise_overrides.insert(
-        Prp::new(
-            composition.target.project.clone(),
-            composition.target.repository.clone(),
-        ),
-        PreciseLimits {
-            max_waves: 2,
-            ..PreciseLimits::default()
-        },
-    );
-    let target = &composition.target.target;
-    let dispatch = composition.dispatcher(pool, epoch);
-    let units = || {
-        let mut base = planned_unit("base", "base", &[]);
-        base["missing_sstate"] = json!(["do_compile"]);
-        base["downloads"] = json!([
-            {"filename": "base.tar", "source_uri": "https://example.test/base.tar"}
-        ]);
-        let mut tool = planned_unit("tool:native", "tool-native", &[]);
-        tool["downloads"] = json!([
-            {"filename": "tool.tar", "source_uri": "https://example.test/tool.tar"}
-        ]);
-        vec![
-            planned_unit("kernel", "linux", &["glib-2.0", "shared-mime-info"]),
-            planned_unit("glib-2.0", "glib-2.0", &["base", "tool:native"]),
-            base,
-            tool,
-            // Kirkstone projects out glib-2.0's runtime SPDX edge to
-            // shared-mime-info but keeps the reverse build-provider edge.
-            planned_unit("shared-mime-info", "shared-mime-info", &["glib-2.0"]),
-        ]
-    };
-    composition.check(pool, epoch).await?;
-    let first_resolve = complete(
-        pool,
-        TaskKind::Resolve,
-        Completion::Succeeded(&json!({
-            "schema_version": 1, "revisions": {"base": FIRST_REVISION}
-        })),
-    )
-    .await?;
-    composition.check(pool, epoch).await?;
-    let (initial, plan) = install_fixture_plan(pool, &composition, epoch, units()).await?;
-    dispatch
-        .run(
-            &initial,
-            frozen_context(pool, &initial).await?,
-            &plan,
-            Recheck::Idle,
-            probe,
-        )
-        .await?;
-    let batch = composition.job(pool).await?;
-    assert_eq!(batch.task_spec.mode, YoctoJobMode::Batch);
-    assert_eq!(
-        batch.task_spec.mode_reason,
-        Some(YoctoModeReason::ColdStart)
-    );
-    settle(
-        pool,
-        target,
-        &batch,
-        &[
-            ("base", DIGEST),
-            ("tool:native", DIGEST),
-            ("glib-2.0", DIGEST),
-            ("kernel", DIGEST),
-            ("shared-mime-info", DIGEST),
-        ],
-    )
-    .await?;
-    composition.check(pool, epoch).await?;
-    let (confirmed, plan) = install_fixture_plan(pool, &composition, epoch, units()).await?;
-    dispatch
-        .run(
-            &confirmed,
-            frozen_context(pool, &confirmed).await?,
-            &plan,
-            Recheck::Idle,
-            probe,
-        )
-        .await?;
-
-    age_receipt(pool, first_resolve.lease.task_id).await?;
-    composition.check(pool, epoch).await?;
-    complete(
-        pool,
-        TaskKind::Resolve,
-        Completion::Succeeded(&json!({
-            "schema_version": 1, "revisions": {"base": NEXT_REVISION}
-        })),
-    )
-    .await?;
-    composition.check(pool, epoch).await?;
-    let next_signature = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-    let mut changed = units();
-    for unit in &mut changed[..4] {
-        unit["signature"] = json!(next_signature);
-    }
-    for root in &mut changed[2..4] {
-        root["reason"] = json!({
-            "direct": [{"kind": "file", "layer": "Core", "path": "meta/linux.bb"}]
-        });
-    }
-    changed[3]["missing_sstate"] = json!(["do_compile"]);
-    let (view, plan) = install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
-    let input = frozen_context(pool, &view).await?;
-    dispatch
-        .run(&view, input.clone(), &plan, Recheck::Idle, invalid_probe)
-        .await?;
-    let mut conn = pool.acquire().await?;
-    assert!(
-        yocto_control_jobs(&mut conn, target, None, 10)
-            .await?
-            .is_empty()
-    );
-    drop(conn);
-    let rejected = composition.status(pool).await?.content;
-    for unit in ["base", "tool:native"] {
-        let status = &rejected.packstatus.packages[&unit.parse::<MultibuildName>()?];
-        assert_eq!(status.code, PackageCode::Failed);
-        assert_eq!(
-            status.details.as_deref(),
-            Some("invalid Yocto job specification")
-        );
-    }
-    dispatch
-        .run(
-            &composition.snapshot(pool).await?,
-            input,
-            &plan,
-            Recheck::Idle,
-            probe,
-        )
-        .await?;
-    let mut conn = pool.acquire().await?;
-    let jobs = yocto_control_jobs(&mut conn, target, None, 10).await?;
-    assert_eq!(jobs.len(), 2);
-    let mut precise = BTreeMap::new();
-    for entry in jobs {
-        let job = PgBuildJobs
-            .yocto_job(&mut conn, entry.job.id)
-            .await?
-            .context("precise job")?;
-        assert_eq!(job.task_spec.mode, YoctoJobMode::Precise);
-        let members = results::job_units(&mut conn, job.job.id).await?;
-        let [member] = members.as_slice() else {
-            anyhow::bail!("precise job must have one member");
-        };
-        precise.insert(member.unit.to_string(), job);
-    }
-    assert_eq!(
-        precise.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["base", "tool:native"]
-    );
-    for (unit, pn, path) in [
-        ("base", "base", "base.tar"),
-        ("tool:native", "tool-native", "tool.tar"),
-    ] {
-        let job = &precise[unit];
-        assert_eq!(
-            job.task_spec
-                .execution
-                .as_ref()
-                .context("execution")?
-                .targets,
-            [pn]
-        );
-        assert!(job.task_spec.ignore_sstate.is_empty());
-        assert!(job.task_spec.check_disabled_units.is_empty());
-        let [input] = job.task_spec.inputs.as_slice() else {
-            anyhow::bail!("precise job must only freeze its own download");
-        };
-        assert_eq!(input.path, path);
-    }
-    drop(conn);
-    settle(pool, target, &precise["base"], &[("base", next_signature)]).await?;
-    composition.check(pool, epoch).await?;
-    let mut conn = pool.acquire().await?;
-    let waves = views::plan_waves(
-        &mut conn,
-        composition.target.project_id,
-        target,
-        &WaveFilter {
-            after: None,
-            limit: 10,
-        },
-    )
-    .await?;
-    assert_eq!(waves[0].mode, Some(YoctoJobMode::Precise));
-    assert_eq!(waves[0].settled_jobs, 1);
-    assert!(waves[0].elapsed.is_none());
-    drop(conn);
-    assert!(!composition.snapshot(pool).await?.plan_active);
-    settle(
-        pool,
-        target,
-        &precise["tool:native"],
-        &[("tool:native", next_signature)],
-    )
-    .await?;
-    composition.check(pool, epoch).await?;
-    let mut conn = pool.acquire().await?;
-    let waves = views::plan_waves(
-        &mut conn,
-        composition.target.project_id,
-        target,
-        &WaveFilter {
-            after: None,
-            limit: 10,
-        },
-    )
-    .await?;
-    assert_eq!(waves[0].settled_jobs, 2);
-    assert!(waves[0].elapsed.is_some());
-    assert_eq!(waves[1].mode, Some(YoctoJobMode::Batch));
-    assert!(waves[1].elapsed.is_some());
-    drop(conn);
-    assert!(composition.snapshot(pool).await?.plan_active);
-    changed[3]["missing_sstate"] = json!([]);
-    let (follow_up, plan) =
-        install_fixture_plan(pool, &composition, epoch, changed.clone()).await?;
-    let context = frozen_context(pool, &follow_up).await?;
-    let probe_with_check_change =
-        async |options: &YoctoOptions, domains: &[i64], paths: BTreeSet<&LayerPath>| {
-            let mut tx = pool.begin().await?;
-            package_check_rule(
-                &mut tx,
-                &composition.target,
-                "shared-mime-info",
-                FlagState::Disable,
-            )
-            .await?;
-            tx.commit().await?;
-            probe(options, domains, paths).await
-        };
-    // A rule becoming effective between the precise selection and commit
-    // must not disappear from the frozen job's policy or consume a wave.
-    dispatch
-        .run(
-            &follow_up,
-            context.clone(),
-            &plan,
-            Recheck::Idle,
-            probe_with_check_change,
-        )
-        .await?;
-    let mut conn = pool.acquire().await?;
-    assert!(
-        yocto_control_jobs(&mut conn, target, None, 10)
-            .await?
-            .is_empty()
-    );
-    drop(conn);
-    // Reconstruct the dispatcher; progress and wave counts must come from PG.
-    composition
-        .dispatcher(pool, epoch)
-        .run(
-            &composition.snapshot(pool).await?,
-            context,
-            &plan,
-            Recheck::Idle,
-            probe,
-        )
-        .await?;
-    let job = composition.job(pool).await?;
-    assert_eq!(job.task_spec.mode, YoctoJobMode::Batch);
-    assert_eq!(
-        job.task_spec.mode_reason,
-        Some(YoctoModeReason::PreciseDisabled)
-    );
-    assert_eq!(
-        job.task_spec
-            .execution
-            .as_ref()
-            .context("execution")?
-            .targets,
-        ["virtual/kernel"]
-    );
-    assert_eq!(
-        job.task_spec.check_disabled_units,
-        ["shared-mime-info".parse::<MultibuildName>()?]
-    );
-    let mut conn = pool.acquire().await?;
-    let members = results::job_units(&mut conn, job.job.id).await?;
-    assert!(
-        !members
-            .iter()
-            .any(|member| member.unit.as_str() == "shared-mime-info")
-    );
-    drop(conn);
-    settle(
-        pool,
-        target,
-        &job,
-        &[("glib-2.0", next_signature), ("kernel", next_signature)],
-    )
-    .await?;
-    composition.check(pool, epoch).await?;
-
-    let (converged, plan) = install_fixture_plan(pool, &composition, epoch, changed).await?;
-    dispatch
-        .run(
-            &converged,
-            frozen_context(pool, &converged).await?,
-            &plan,
-            Recheck::Idle,
-            probe,
-        )
-        .await?;
-    let state = composition.status(pool).await?.content;
-    assert_eq!(state.state, RepoStateCode::Finished);
-    assert!(
-        state
-            .packstatus
-            .packages
-            .values()
-            .all(|pkg| pkg.code == PackageCode::Succeeded)
-    );
-    let mut conn = pool.acquire().await?;
-    let context_id = converged.effective.context("effective context")?.input.id;
-    let rounds = plans::dispatch_history(&mut conn, target, context_id)
-        .await?
-        .rounds
-        .context("dispatch history")?;
-    assert_eq!(
-        (rounds.precise_waves, rounds.batch_rounds, rounds.fell_back),
-        (1, 1, true)
-    );
-    drop(conn);
-    drop(fixture);
-    test.close().await;
     Ok(())
 }
 
@@ -1361,8 +949,19 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
     ]);
     let (installed, plan) =
         install_fixture_plan(pool, &composition, &fixture.epoch, vec![kernel, boot]).await?;
+    let (primary, context_id) = current(&installed).context("installed plan")?;
     let input = frozen_context(pool, &installed).await?;
     let mut tx = pool.begin().await?;
+    // A migrated terminal fetch for the same context cannot satisfy this plan.
+    sqlx::query(
+        "INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, state, attempt)
+         VALUES ('fetch', $1, $2, $3, 'failed', 1)",
+    )
+    .bind(context_id)
+    .bind(composition.target.target.repository_id)
+    .bind(composition.target.target.arch.as_str())
+    .execute(&mut *tx)
+    .await?;
     let parent = domains::create_domain(&mut tx, "cache-parent", None).await?;
     domains::set_parent(&mut tx, input.domain_id, Some(parent.id)).await?;
     tx.commit().await?;
@@ -1380,6 +979,10 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
     );
     let mut tx = pool.begin().await?;
     let fetch = claim(&mut tx, TaskKind::Fetch).await?;
+    assert_eq!(
+        tasks::latest_fetch_for_plan(&mut tx, primary.id).await?,
+        Some((fetch.id, TaskState::Running))
+    );
     tx.commit().await?;
     assert_eq!(
         composition.check(pool, &fixture.epoch).await?,
@@ -1406,10 +1009,14 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
         .run(&installed, input.clone(), &plan, Recheck::Idle, probe)
         .await?;
     let job = composition.job(pool).await?;
-    assert_eq!(job.task_spec.inputs.len(), 1);
+    assert_eq!(job.task_spec.inputs.len(), 2);
     assert_eq!(job.task_spec.inputs[0].path, "present.tar");
     assert_eq!(job.task_spec.inputs[0].sha256.as_str(), DIGEST);
     assert_eq!(job.task_spec.inputs[0].domain, parent.id);
+    assert_eq!(job.task_spec.inputs[1].kind, YoctoInputKind::Plan);
+    assert_eq!(job.task_spec.inputs[1].domain, input.domain_id);
+    assert_eq!(job.task_spec.inputs[1].path, format!("{DIGEST}.json.zst"));
+    assert_eq!(job.task_spec.inputs[1].sha256.as_str(), DIGEST);
     assert_eq!(
         job.task_spec.check_disabled_units,
         ["boot:native".parse::<MultibuildName>()?]
@@ -1418,13 +1025,13 @@ async fn fetch_is_queued_once_and_a_failed_fetch_does_not_prevent_the_batch() ->
         job.task_spec.execution.context("execution")?.domain_chain,
         [input.domain_id, parent.id]
     );
-    let mut tx = pool.begin().await?;
-    assert!(
-        tasks::claim(&mut tx, TaskKind::Fetch, 1, Duration::from_secs(30))
-            .await?
-            .is_empty()
-    );
-    tx.rollback().await?;
+    let fetch_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM yocto_preparations WHERE kind = 'fetch' AND baseline_plan_id = $1",
+    )
+    .bind(primary.id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(fetch_count, 1);
     let mut tx = pool.begin().await?;
     package_check_rule(&mut tx, &composition.target, "boot", FlagState::Enable).await?;
     tx.commit().await?;
@@ -1618,9 +1225,7 @@ async fn settled_targets_announce_each_generation_with_exact_attempt_provenance(
         ]
     };
     initialize(pool, &composition, epoch).await?;
-    let mut initial_units = units();
-    initial_units[0]["signature"] = json!(format!("{:064x}", 1));
-    let (view, plan) = install_fixture_plan(pool, &composition, epoch, initial_units).await?;
+    let (view, plan) = install_fixture_plan(pool, &composition, epoch, units()).await?;
     let input = frozen_context(pool, &view).await?;
     let source_plan = view.current_plan.as_ref().context("original plan")?;
     dispatch
@@ -1702,8 +1307,7 @@ async fn settled_targets_announce_each_generation_with_exact_attempt_provenance(
                 },
                 YoctoAppliedUnit {
                     unit: "kernel".parse()?,
-                    // Its actual signature doesn't match the pinned plan.
-                    state: YoctoResultState::Finished,
+                    state: YoctoResultState::Succeeded,
                     actual_signature: Some(DIGEST.parse()?),
                     details: None,
                 },
@@ -1712,10 +1316,7 @@ async fn settled_targets_announce_each_generation_with_exact_attempt_provenance(
         )
         .await?;
     tx.commit().await?;
-    composition.check(pool, epoch).await?;
-    assert!(publication_events(pool).await?.is_empty());
-
-    let (view, plan) = install_fixture_plan(pool, &composition, epoch, units()).await?;
+    let view = composition.snapshot(pool).await?;
     let input = frozen_context(pool, &view).await?;
     let check = || {
         dispatch.run(
@@ -1927,15 +1528,15 @@ async fn settled_targets_announce_each_generation_with_exact_attempt_provenance(
 }
 
 #[tokio::test]
-async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap() -> Result<()> {
+async fn partial_import_settles_without_retrying_drift_and_explicit_rebuild_runs_full_closure()
+-> Result<()> {
     use results::{YoctoAppliedUnit, YoctoImportStart};
 
     let test = TestDb::start().await;
     let pool = test.db().pool();
     let fixture = Fixture::new(test.db()).await;
     let epoch = &fixture.epoch;
-    let mut composition = Composition::new(pool, &fixture).await?;
-    composition.options.max_batch_rounds = 1;
+    let composition = Composition::new(pool, &fixture).await?;
     composition
         .set_config(
             pool,
@@ -1964,6 +1565,13 @@ async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap(
             .context("worker context")?
             .local_conf,
         "PACKAGE_CLASSES = \"package_ipk\"\n"
+    );
+    assert!(
+        job.task_spec
+            .execution
+            .as_ref()
+            .context("worker context")?
+            .feed_enabled
     );
     let lease = assign(pool, job.job.id).await?;
     let (building, _) = composition.check(pool, epoch).await?;
@@ -2011,7 +1619,7 @@ async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap(
     );
     assert!(
         !composition.snapshot(pool).await?.plan_active,
-        "finished but unimported job still owns the wave"
+        "finished but unimported job still owns its plan"
     );
 
     let mut tx = pool.begin().await?;
@@ -2045,43 +1653,81 @@ async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap(
     .collect::<Result<Vec<_>>>()?;
     import.apply(&applied, &[]).await?;
     tx.commit().await?;
-    composition.check(pool, epoch).await?;
-    let (replanned, plan) = install_fixture_plan(pool, &composition, epoch, partial_plan()).await?;
-    let mut conn = pool.acquire().await?;
-    let effective = replanned.effective.as_ref().context("effective context")?;
+    let settled = composition.snapshot(pool).await?;
     assert_eq!(
-        plans::dispatched_rounds(&mut conn, target, effective.input.id).await?,
-        1
+        settled.state.requested_generation,
+        view.state.requested_generation
     );
-    drop(conn);
+    assert_eq!(settled.state.current_plan_id, view.state.current_plan_id);
+    assert_eq!(settled.state.settle_seq, view.state.settle_seq + 1);
+    let original = settled.current_plan.as_ref().context("dispatched plan")?;
+    assert!(original.dispatched && original.review_required);
+    assert_eq!(composition.check(pool, epoch).await?.1, Recheck::Recover);
+    assert!(composition.snapshot(pool).await?.plan_active);
+    assert_eq!(composition.check(pool, epoch).await?.1, Recheck::Recover);
+    let reviews: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM yocto_preparations
+         WHERE repository_id = $1 AND arch = $2 AND kind = 'plan' AND review_only",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        reviews, 1,
+        "reconciliation starts just one read-only review"
+    );
+    assert!(publication_events(pool).await?.is_empty());
+
+    let mut reviewed_units = partial_plan();
+    let adapter = reviewed_units
+        .iter_mut()
+        .find(|unit| unit["unit"] == "adapter")
+        .context("adapter in the review graph")?;
+    adapter["signature"] = json!(actual);
+    let (reviewed, _) = install_fixture_plan(pool, &composition, epoch, reviewed_units).await?;
+    assert_eq!(reviewed.state, settled.state);
+    let current = reviewed
+        .current_plan
+        .as_ref()
+        .context("original plan after review")?;
+    assert_eq!(current.id, original.id);
+    assert!(current.dispatched && !current.review_required);
     dispatch
         .run(
-            &replanned,
-            frozen_context(pool, &replanned).await?,
+            &reviewed,
+            frozen_context(pool, &reviewed).await?,
             &plan,
             Recheck::Idle,
             dispatch::probe_downloads,
         )
         .await?;
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM build_jobs WHERE kind = 'yocto_build'")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(jobs, 1, "signature drift must not schedule another build");
     let state = composition.status(pool).await?.content;
     let lastcheck = state.lastcheck.as_ref().context("finished plan")?;
     assert_eq!(state.state, RepoStateCode::Finished);
     assert_eq!(
         lastcheck["publication"]["targets"]["virtual/kernel"],
-        json!({"unit": "kernel", "state": "blocked", "details": "waiting for adapter", "origin": null}),
+        json!({"unit": "kernel", "state": "blocked", "details": null, "origin": null}),
     );
     let feed = &lastcheck["publication"]["feed"];
     assert_eq!(feed["format"], "ipk");
     assert_eq!(feed["complete"], false);
     assert_eq!(feed["units"]["boot"]["origin"]["job"], json!(job.job.id));
-    for name in ["adapter", "broken:board", "kernel"] {
+    assert_eq!(feed["units"]["adapter"]["origin"]["job"], json!(job.job.id));
+    assert_eq!(feed["units"]["adapter"]["origin"]["signature"], actual);
+    for name in ["broken:board", "kernel"] {
         assert!(feed["units"][name].is_object());
         assert!(feed["units"][name]["origin"].is_null());
     }
     for (name, code) in [
         ("boot", PackageCode::Succeeded),
         ("broken:board", PackageCode::Failed),
-        ("adapter", PackageCode::Failed),
+        ("adapter", PackageCode::Succeeded),
         ("kernel", PackageCode::Blocked),
     ] {
         assert_eq!(
@@ -2089,12 +1735,6 @@ async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap(
             code
         );
     }
-    assert_eq!(
-        state.packstatus.packages[&"adapter".parse::<MultibuildName>()?]
-            .details
-            .as_deref(),
-        Some("batch did not converge"),
-    );
 
     let forced = "broken:board".parse::<MultibuildName>()?;
     let mut tx = pool.begin().await?;
@@ -2114,6 +1754,23 @@ async fn partial_import_preserves_failures_and_rebuild_can_bypass_the_round_cap(
     let forced_job = composition.job(pool).await?;
     assert_ne!(forced_job.job.id, job.job.id);
     assert_eq!(forced_job.task_spec.ignore_sstate, ["broken"]);
+    assert_eq!(
+        forced_job
+            .task_spec
+            .execution
+            .as_ref()
+            .context("worker context")?
+            .targets,
+        ["virtual/kernel"]
+    );
+    let mut conn = pool.acquire().await?;
+    let units = results::job_units(&mut conn, forced_job.job.id)
+        .await?
+        .into_iter()
+        .map(|unit| unit.unit.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(units, ["adapter", "boot", "broken:board", "kernel"]);
+    drop(conn);
     let mut tx = pool.begin().await?;
     assert!(
         rebuilds::pending_rebuilds(&mut tx, target)
@@ -2188,12 +1845,31 @@ async fn retry_and_leader_failover_defer_and_coalesce_planning() -> Result<()> {
         .await?;
         tx.commit().await?;
         composition.check(pool, &fixture.epoch).await?;
-        complete(
-            pool,
-            TaskKind::Resolve,
-            Completion::Succeeded(&json!({"schema_version": 1, "revisions": {}})),
-        )
-        .await?;
+        let mut tx = pool.begin().await?;
+        let resolve = claim(&mut tx, TaskKind::Resolve).await?;
+        let fixed = tasks::context(&mut tx, resolve.context_id)
+            .await?
+            .context("resolve inputs")?;
+        assert_eq!(
+            planning::complete_resolve(
+                &mut tx,
+                &fixture.epoch,
+                &composition.target.target,
+                resolve.lease,
+                planning::ResolveCompletion::Resolved {
+                    output: &json!({"schema_version": 1, "revisions": {}}),
+                    input: Input {
+                        digest: &fixed.digest,
+                        inputs: &fixed.inputs,
+                    },
+                },
+                ATTEMPTS,
+            )
+            .await?,
+            Reconcile::Unchanged,
+            "persist the latest fixed inputs without starting a plan before settlement",
+        );
+        tx.commit().await?;
         composition.check(pool, &fixture.epoch).await?;
         assert!(!composition.snapshot(pool).await?.plan_active);
         assert_eq!(composition.job(pool).await?.job, first.job);
@@ -2258,10 +1934,16 @@ async fn retry_and_leader_failover_defer_and_coalesce_planning() -> Result<()> {
 
     composition.check(pool, &successor.epoch).await?;
     let mut tx = pool.begin().await?;
-    let queued = tasks::claim(&mut tx, TaskKind::Plan, 2, Duration::from_secs(30)).await?;
-    let [queued] = queued.as_slice() else {
-        anyhow::bail!("one successor plan must use the latest input");
-    };
+    let queued = claim(&mut tx, TaskKind::Plan).await?;
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM yocto_preparation_state WHERE kind = 'plan' AND state = 'pending'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(
+        pending, 0,
+        "only one successor plan must use the latest input"
+    );
     let context = tasks::context(&mut tx, queued.context_id)
         .await?
         .context("new context")?;
@@ -2310,8 +1992,7 @@ async fn kill_without_output_discard_and_missing_routes_are_settled() -> Result<
     let pool = test.db().pool();
     let fixture = Fixture::new(test.db()).await;
     let epoch = &fixture.epoch;
-    let mut composition = Composition::new(pool, &fixture).await?;
-    composition.options.max_batch_rounds = 4;
+    let composition = Composition::new(pool, &fixture).await?;
     let target = &composition.target.target;
     let dispatch = composition.dispatcher(pool, epoch);
     initialize(pool, &composition, epoch).await?;
@@ -2324,6 +2005,12 @@ async fn kill_without_output_discard_and_missing_routes_are_settled() -> Result<
     .into_iter()
     .enumerate()
     {
+        if i > 0 {
+            let mut tx = pool.begin().await?;
+            plans::request(&mut tx, target).await?;
+            tx.commit().await?;
+            composition.check(pool, epoch).await?;
+        }
         let mut kernel = planned_unit("kernel", "linux", &[]);
         kernel["signature"] = json!(format!("{:064x}", i + 1));
         let (view, plan) = install_fixture_plan(pool, &composition, epoch, vec![kernel]).await?;
@@ -2416,9 +2103,7 @@ async fn kill_without_output_discard_and_missing_routes_are_settled() -> Result<
         assert_eq!(history[0].result.state, YoctoResultState::Failed);
         assert!(!results::unsettled_job(&mut conn, target).await?);
         drop(conn);
-        if mode.is_some() {
-            composition.check(pool, epoch).await?;
-        } else {
+        if mode.is_none() {
             assert_eq!(
                 history[0].result.details.as_deref(),
                 Some("Yocto build inputs or storage routes are unavailable")

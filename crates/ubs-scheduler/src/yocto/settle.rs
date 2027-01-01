@@ -1,4 +1,4 @@
-//! Fenced recovery for batches that cannot produce an importable result.
+//! Fenced recovery for builds that cannot produce an importable result.
 
 use anyhow::Result;
 use sqlx::{Acquire as _, PgPool};

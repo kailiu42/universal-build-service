@@ -289,9 +289,20 @@ scale or change the shard name on an existing volume.
   a token for its dedicated `audience` (`ubs-cache-fetch` by default).
   Do not install that credential in a worker or sandbox. The chart
   does not create the supervisor or project its caller token.
+- Preparation publication needs both Repository Storage's own projected
+  storage token for artifacts and a dedicated fetch token for downloads. Set
+  `repostore.fetchTokenSecret` to an existing Secret in the release namespace
+  whose `token` key holds a credential for the configured fetch supervisor
+  ServiceAccount and fetch audience. The chart mounts that Secret read-only
+  only in Repostore; it neither creates a default Secret nor uses the storage
+  token as a substitute. Issue a fresh fetch token before expiration and
+  update the `token` key in place. After Kubernetes refreshes the mount,
+  Repostore reads the new token without a restart. Without a fetch credential,
+  Repostore refuses preparation publication; configuring the cache alone still
+  permits existing plan reads.
 - `networkPolicy.enabled` and a NetworkPolicy-enforcing CNI are
   required. Incoming TCP 8443 is limited to Worker, Pod Worker
-  controller, Scheduler, Repository Storage, enabled Planner, and
+  controller, Scheduler, Repository Storage, and
   Yocto-enabled API Pods in the release namespace and to the specified
   fetch supervisor Pods. With egress isolation on, the chart also grants a
   Yocto-enabled API access to the cache on TCP 8443. The cache itself can reach only
@@ -310,140 +321,6 @@ scale or change the shard name on an existing volume.
   `storage.reserve_free_bytes` or `gc.download_retention`. Download GC
   is off by default. See [the backup and restore guide](docs/cachestore-backup.md)
   before managing the persistent volume.
-
-## Isolated Yocto planning
-
-The planner is off by default. To enable it on Kubernetes 1.34 or later, enable
-the chart's srcstore, cachestore, RBAC and NetworkPolicy and set
-`planner.enabled: true`. The controller runs one replica with `Recreate`;
-do not run a second controller for the same deployment.
-
-- Reserve a dedicated `planner.namespace` for the chart to create. Do not
-  install any other workloads, NetworkPolicies or mutating injectors there.
-  The namespace, default-deny policy and denial policies are retained when
-  disabling or uninstalling the planner. Remove them only after its Jobs
-  and Pods are gone.
-- Set `planner.runtimeClassName` to an installed Kata RuntimeClass and
-  `planner.runtimeHandler` to its exact Kata handler. Label dedicated nodes
-  `ubs.io.node-restriction.kubernetes.io/planner=<runtimeClassName>` and taint
-  them `ubs.io/planner=true:NoSchedule`. Configure an enforced Pod PID limit
-  and attest the same value (default 128, maximum 128) on the RuntimeClass
-  with the `ubs.io/pod-pids-limit` annotation. An annotation alone does not
-  enforce the limit. The executor needs a functioning `/dev/shm` in Kata.
-- Pin `planner.image.digest` and list full `registry/repository@sha256:…`
-  references in `planner.executors`. Use a block-backed
-  `planner.workStorageClass` that Kata presents inside the guest as ext4 or
-  xfs, not virtiofs. `planner.domainStorageClass` must support
-  `ReadWriteOncePod` for the per-domain cache.
-- Reserve the internal IPv4 `planner.transfer.clusterIP`. Supply an existing
-  TLS Secret in the release namespace (`tls.crt`, `tls.key`) for the planner
-  Service's `<fullname>-planner.<release-namespace>.svc` DNS name and set
-  `planner.transfer.caBundle` to the certificate's public trust bundle.
-  The CNI must enforce default-deny and the Service-to-Pod policy on TCP 8443.
-  Sandbox Pods get no DNS, service-account token or direct storage access.
-  When release-wide egress isolation is enabled, add controller-only rules
-  for PostgreSQL, the API server and DNS in `planner.controllerEgress`.
-- `planner.diffFileBytes` (default 1 MiB) and `planner.diffTotalBytes`
-  (default 64 MiB) bound individual BitBake sigdata diffs and the complete
-  uncompressed diff archive per plan, including tar overhead. Set
-  `0 < diffFileBytes <= diffTotalBytes <= 256 MiB`. Both the upload
-  container and the controller enforce these limits. The upload container
-  keeps its 256 MiB memory limit and uses node-local disk for temporary
-  archives: budget `64 MiB + diffTotalBytes + 1 MiB`, rounded up to the
-  next whole MiB, per active upload.
-- The controller still buffers uploads in memory. Size
-  `planner.resources` for approximately
-  `slots × (planLimit + 64 MiB + 2 × diffTotalBytes) + baseline`,
-  where `planLimit` is the plan size cap (16 MiB by default) and the
-  baseline covers the controller and other overhead.
-
-The controller has two projected storage credentials:
-
-| File environment variable | Audience | Access |
-| --- | --- | --- |
-| `UBS_PLANNER_SERVICE_TOKEN` | `ubs.planner.service.v1` | Srcstore layer manifest and blob reads; dedicated planner routes on cachestore |
-| `UBS_PLANNER_CACHE_READ_TOKEN` | `storageAuth.audience` | Internal plan reads on cachestore; no access to srcstore |
-
-Do not add the planner ServiceAccount to
-`srcstore.serviceAuth.allowedServiceAccounts`. The chart uses a separate
-`storage.planner_auth` verifier on each srcstore shard and on cachestore.
-That verifier admits only the planner controller identity, not sandbox Pods.
-
-Upgrade the chart and planner and srcstore images together. If the
-components are deployed separately, stop the planner controller during the
-credential cutover. Configure `storage.planner_auth` with the planner
-identity, a dedicated audience and Kubernetes TokenReview settings on every
-srcstore shard and on cachestore. The planner audience must differ from
-the configured storage audience, `ubs-storage`, and
-`ubs.source.service.v1`. Remove the planner identity from the generic
-`storage.service_auth` allowlist on every srcstore shard but retain it
-on cachestore for internal reads. Deploy both token projections with
-the new variable names above (replacing `UBS_PLANNER_SRCSTORE_TOKEN` and
-`UBS_PLANNER_CACHESTORE_TOKEN`), and restart the updated controller only
-after all verifiers use the matching configuration.
-
-The controller will not claim tasks if its admission, RBAC, runtime, storage
-or network isolation checks fail. A controller restart removes leftover
-runtime probe Pods and their owned work claims before running fresh probes.
-Review the reported preflight error rather than widening sandbox access or
-switching to an unrestricted runtime.
-
-### Optional Yocto resolve and fetch
-
-Without `planner.egress.enabled`, the planner runs offline plan tasks only.
-To enable resolve and fetch, enable `planner.egress.enabled`,
-`serviceRunner.enabled`, `serviceRunner.proxy.enabled`, and
-`serviceRunner.layerSync.enabled` in the same release. Reuse the existing
-session proxy and its `serviceRunner.transfer.caBundle`. The certificate in
-`serviceRunner.proxy.tlsSecret` must cover both the proxy and proxy-control
-Service DNS names. Reserve distinct IPs for the planner transfer and proxy
-Services.
-
-If the shared proxy control Secret has not been provisioned, create it in
-the release namespace before installing the chart:
-
-```sh
-openssl rand -hex 32 | tr -d '\n' |
-  kubectl -n <release-namespace> create secret generic <proxy-control-secret> \
-    --from-file=token=/dev/stdin
-```
-
-Set `serviceRunner.proxy.controlSecret` to the Secret name, not the token.
-Only the proxy and trusted controllers mount this token. The planner
-controller's fetch token is a projected ServiceAccount token for
-`cachestore.fetchSupervisor.audience`; no static cachestore token is needed.
-BitBake gets the public origin CA and a credential-free loopback proxy URL.
-The trusted sidecar obtains the short-lived session token separately.
-The proxy applies the configured origins and the trust domain's credential
-grants; no upstream credentials are mounted in the Job.
-
-The CNI must enforce Service-to-Pod policy for all three proxy listeners.
-Only `ubs.dev/planner-egress: "true"` resolve and fetch Pods can reach the
-session listener on TCP 8446. The planner controller can reach the separate
-control listener on TCP 8445. The planner sandbox cannot reach control,
-the legacy listener on TCP 8444, or external endpoints directly. Preflight
-checks the exact sandbox policies, proxy ingress and Service selectors,
-and probes from both ordinary and egress-labeled Kata Pods. A labeled probe
-must reach the session listener over verified TLS but be refused a tunnel
-without a session token. If release-wide controller egress isolation is
-enabled, the chart supplies the proxy control rule; keep the existing
-controller-only DNS, PostgreSQL, and Kubernetes API rules.
-
-- `planner.egress.lifetimeSeconds` defaults to 7200 and must exceed
-  `planner.deadlineSeconds`. It bounds the whole session, not one tunnel.
-  The proxy's limits of 2 GiB per direction and 300 seconds per connection
-  still apply to opaque tunnels. Large downloads must fit those limits or
-  use a source/client combination that can resume across connections.
-- `planner.fetch.workStorageSize` defaults to `200Gi` for each fetch Job's
-  block-backed work claim. Allow room for unpacked Git repositories and
-  archives at the same time. `planner.memory` still controls executor memory;
-  size it for the recipes rather than counting work storage as memory.
-- `planner.fetch.fileLimit` and `planner.fetch.totalLimit` are byte counts
-  (defaults: 16 GiB per file and 200 GiB per task). The trusted controller
-  streams uploads to a separate disk-backed `emptyDir`, bounded by
-  `planner.fetch.totalLimit × planner.slots`. Reserve that ephemeral disk
-  capacity on the controller node; the controller staging directory is
-  mounted writable and does not use RAM-backed storage.
 
 ## Server-side source services
 
@@ -524,8 +401,7 @@ existing unlocked packages excluded by the selector are removed on sync.
 
 - The sandbox uses the proxy **data** Service (`<release>-service-runner-proxy`)
   through its fixed IPv4 hosts entry, not DNS. Only `download_files` Jobs
-  can reach the legacy download listener on TCP 8444. Git sync Jobs and
-  optionally egress-labeled Yocto planner Pods can reach the session-authenticated
+  can reach the legacy download listener on TCP 8444. Git sync Jobs can reach the session-authenticated
   listener on TCP 8446, which is present when Git synchronization is enabled.
   The controller resolves the separate **control** Service
   (`<release>-service-runner-proxy-control` on TCP 8445) via cluster DNS.
@@ -549,8 +425,10 @@ existing unlocked packages excluded by the selector are removed on sync.
   `proxy.credentials`. The prefix matches on path segments, not a partial
   segment; choose the smallest repository scope. The database's credential
   reference must use the same name and may not widen the proxy scope.
-  Only the proxy mounts the Secret and injects the upstream credential.
-  Use a read-only credential; mounted credential updates apply to new sessions.
+  Only the trusted proxy service mounts the Secret. It releases the credential
+  for an authorized repository to the trusted SCM launcher, which sends it
+  through Git’s repository-scoped HTTPS configuration. Use a read-only
+  credential; mounted credential updates apply to new sessions.
 - For private Git, separately list the exact `origin`, specific IPv4 `cidrs`,
   and the upstream public `caBundle` (PEM) in `proxy.privateOrigins`. This
   allows Layer sync to reach that origin only on its TCP port and only
@@ -568,8 +446,9 @@ existing unlocked packages excluded by the selector are removed on sync.
   this egress.
 - The same fail-closed Job and Pod admission policies enforce the fixed
   `layer-sync` template only when enabled. The fetcher gets its scoped
-  session over the one-shot input transfer; no repository credentials,
-  bearer token, or transfer tickets are mounted in the fetcher.
+  session and any authorized repository credential over the one-shot input
+  transfer. The control bearer token and transfer tickets are not mounted in
+  the fetcher. Git verifies the upstream HTTPS certificate directly.
 
 Drain sandbox Jobs before disabling or uninstalling the runner. The chart
 keeps the namespace, default-deny policy and admission policies/bindings
@@ -1353,11 +1232,11 @@ Do not downgrade the dispatcher to a version that ignores isolation
 policies, or downgrade repostore while a newer dispatcher can send
 telemetry. Do not use an automatic rollback that would mix those versions.
 
-### Configure Yocto batch limits
+### Configure Yocto scheduling
 
-Use `scheduler.config.scheduler.yocto` to set `max_batch_rounds`,
-`download_probe_concurrency`, or `fetch_attempts` when enabling Yocto
-scheduling. Use `dispatcher.config.dispatcher.yocto.domain_concurrency`
+Set the pinned `scarthgap` executor under `scheduler.config.scheduler.yocto`
+when enabling Yocto scheduling. Adjust `download_probe_concurrency` or
+`fetch_attempts` there if needed. Use `dispatcher.config.dispatcher.yocto.domain_concurrency`
 to adjust the default cap of one concurrently leased job per write
 domain, or set an override under `overrides` for a named domain.
 

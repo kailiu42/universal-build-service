@@ -35,7 +35,6 @@ import {
   useClientPagination,
   useCursorPagination,
 } from "../../pagination/usePagination";
-import { kirkstoneAdvisory } from "../project/yoctoRelease";
 import { CompositionCheckEditor } from "./CompositionCheckEditor";
 
 const targetsRoute = "/projects/$project/yocto-builds";
@@ -514,7 +513,6 @@ function PlanSummary({
             Planning failed ({plan.failure.code}): {plan.failure.message}
           </p>
         )}
-        {context.release === "kirkstone" && <p>{kirkstoneAdvisory}</p>}
         <dl className="tw:grid tw:grid-cols-[max-content_minmax(0,1fr)] tw:gap-x-4 tw:gap-y-1 tw:text-sm">
           <dt>Release</dt>
           <dd>{context.release}</dd>

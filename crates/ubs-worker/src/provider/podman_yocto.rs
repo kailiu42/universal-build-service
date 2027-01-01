@@ -1,4 +1,4 @@
-//! Image resolution and attached execution of the fixed offline Yocto runner.
+//! Image resolution and attached execution of the fixed Yocto runner.
 
 use std::{
     fs::{self, File},
@@ -22,7 +22,8 @@ use ubs_builder::{core::Budget, driver::ReapError};
 use ubs_proto::worker::v1::{CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry};
 
 use super::{
-    kvm::RunResult,
+    SourceNetwork,
+    kvm::{RunResult, Stage},
     podman::{Podman, YoctoAttached, YoctoMount},
 };
 use crate::{slot::DrainCause, yocto::workspace};
@@ -84,16 +85,24 @@ impl PodmanYocto {
         let launcher = podman.clone();
         let slot = spec.slot;
         let budget = spec.budget;
+        let stage = spec.stage;
+        let network = spec.network.cloned();
         let launch = tokio::task::spawn_blocking(move || {
             let layer_paths = layers
                 .iter()
                 .map(|name| paths.layer(name))
                 .collect::<Vec<_>>();
             let mut mounts = paths.mounts();
+            if stage.needs_source_network() && paths.source_auth.try_exists()? {
+                mounts.push(YoctoMount::SourceAuth(&paths.source_auth));
+            }
+            if stage == Stage::Plan && paths.previous.try_exists()? {
+                mounts.push(YoctoMount::Previous(&paths.previous));
+            }
             for (name, path) in layers.iter().zip(&layer_paths) {
                 mounts.push(YoctoMount::Layer { name, path });
             }
-            launcher.launch_yocto(slot, &image, budget, &mounts)
+            launcher.launch_yocto(slot, &image, budget, &mounts, stage, network.as_ref())
         })
         .await
         .map_err(|error| ReapError::new(error.into()))?;
@@ -110,6 +119,7 @@ impl PodmanYocto {
             &mut stop,
             spec.build_timeout.saturating_sub(started.elapsed()),
             spec.reserve,
+            stage.report_limit(),
         )
         .await;
         reap(attached, clean).await?;
@@ -155,9 +165,11 @@ pub(crate) struct Paths {
     pub(crate) bitbake: PathBuf,
     pub(crate) bitbake_source: PathBuf,
     pub(crate) downloads: PathBuf,
+    pub(crate) sstate_mirror: PathBuf,
+    pub(crate) source_auth: PathBuf,
+    pub(crate) previous: PathBuf,
     layers: PathBuf,
     pub(crate) sockets: PathBuf,
-    pub(crate) spool: PathBuf,
     tmp: PathBuf,
 }
 
@@ -170,9 +182,11 @@ impl Paths {
             bitbake_source: bitbake.join("source"),
             bitbake,
             downloads: input.join("downloads"),
+            sstate_mirror: input.join("sstate-mirror"),
+            source_auth: input.join("source-auth"),
+            previous: input.join("previous"),
             layers: input.join("layers"),
             sockets: input.join("sockets"),
-            spool: slot.join("tmp/yocto-relays"),
             tmp: slot.join("tmp/yocto"),
             input,
         };
@@ -182,15 +196,15 @@ impl Paths {
             &paths.bitbake,
             &paths.bitbake_source,
             &paths.downloads,
+            &paths.sstate_mirror,
             &paths.layers,
             &paths.sockets,
-            &paths.spool,
             &paths.tmp,
         ] {
             private_dir(path)?;
         }
-        // Only the daemon can traverse the enclosing slot (0700). Give its
-        // confined sstate scanner read/search access after `:U` remaps this leaf.
+        // Only the daemon can traverse the enclosing slot (0700). Keep the
+        // live workspace readable after `:U` remaps this leaf.
         fs::set_permissions(&paths.work, fs::Permissions::from_mode(0o755))?;
         Ok(paths)
     }
@@ -202,9 +216,10 @@ impl Paths {
     fn mounts(&self) -> Vec<YoctoMount<'_>> {
         vec![
             YoctoMount::Downloads(&self.downloads),
+            YoctoMount::SstateMirror(&self.sstate_mirror),
             YoctoMount::Bitbake(&self.bitbake),
             YoctoMount::BitbakeSource(&self.bitbake_source),
-            YoctoMount::Sockets(&self.sockets),
+            YoctoMount::Progress(&self.sockets),
             YoctoMount::Work(&self.work),
             YoctoMount::Tmp(&self.tmp),
         ]
@@ -216,6 +231,8 @@ fn private_dir(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) struct Run<'a> {
+    pub(crate) stage: Stage,
+    pub(crate) network: Option<&'a SourceNetwork>,
     pub(crate) podman: Arc<Podman>,
     pub(crate) slot: u32,
     pub(crate) root: &'a Path,
@@ -283,6 +300,7 @@ async fn drive(
     stop: &mut watch::Receiver<CancelMode>,
     timeout: Duration,
     reserve: Reserve<'_>,
+    report_limit: usize,
 ) -> (Result<End>, bool) {
     let transfer = async {
         let mut stdin =
@@ -308,8 +326,12 @@ async fn drive(
                 }
             }
         };
-        let ((), stdout, (), status) =
-            tokio::try_join!(send, read_report(stdout), copy_log(stderr, log), wait)?;
+        let ((), stdout, (), status) = tokio::try_join!(
+            send,
+            read_report(stdout, report_limit),
+            copy_log(stderr, log),
+            wait
+        )?;
         Ok(End::Exited(status, stdout))
     };
     tokio::select! {
@@ -341,13 +363,16 @@ async fn monitor_reserve(reserve: Reserve<'_>) -> Result<End> {
     }
 }
 
-async fn read_report(mut stdout: impl AsyncRead + Unpin) -> io::Result<Option<Vec<u8>>> {
+async fn read_report(
+    mut stdout: impl AsyncRead + Unpin,
+    limit: usize,
+) -> io::Result<Option<Vec<u8>>> {
     let mut report = Vec::new();
     let truncated = (&mut stdout)
-        .take((crate::yocto::MAX_REPORT_BYTES + 1) as u64)
+        .take((limit + 1) as u64)
         .read_to_end(&mut report)
         .await?
-        > crate::yocto::MAX_REPORT_BYTES;
+        > limit;
     if truncated {
         // Keep draining so an oversized report cannot stall attached reaping.
         tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
@@ -448,12 +473,24 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_report_is_not_used_even_when_its_prefix_is_valid_json() -> Result<()> {
-        let payload = b"{}";
-        let report = read_report(&payload[..]).await?;
-        assert_eq!(report.as_deref(), Some(payload.as_slice()));
-        let mut oversized = payload.to_vec();
-        oversized.resize(crate::yocto::MAX_REPORT_BYTES + 1, b' ');
-        assert!(read_report(&oversized[..]).await?.is_none());
+        let mut report = b"{}".to_vec();
+        report.resize(Stage::Plan.report_limit(), b' ');
+        assert!(
+            read_report(&report[..], Stage::Plan.report_limit())
+                .await?
+                .is_some()
+        );
+        assert!(
+            read_report(&report[..], Stage::Fetch.report_limit())
+                .await?
+                .is_none()
+        );
+        report.push(b' ');
+        assert!(
+            read_report(&report[..], Stage::Plan.report_limit())
+                .await?
+                .is_none()
+        );
         Ok(())
     }
 }

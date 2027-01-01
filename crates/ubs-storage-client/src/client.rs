@@ -20,7 +20,7 @@ use ubs_model::yocto::LayerPath;
 use ubs_proto::dataplane::REPR_DIGEST;
 use url::Url;
 
-use crate::cache::single_header;
+use crate::cache::{CACHE_CAPABILITY, single_header};
 use crate::routes::{self, RouteError};
 use crate::scc::{FixedInput, LegacyInput, MAX_INPUT_OPERATION_BYTES};
 use crate::v1::{
@@ -91,6 +91,9 @@ pub enum ClientError {
     /// A success response did not contain the expected v1 JSON document.
     #[error("invalid storage metadata response")]
     Metadata(#[source] serde_json::Error),
+    /// A forwarded job capability did not fit the HTTP header syntax.
+    #[error("invalid job capability header")]
+    InvalidCapability,
     /// An SCC manifest did not match its immutable reference.
     #[error("invalid SCC job input manifest")]
     InvalidSccManifest,
@@ -311,14 +314,34 @@ impl StorageClient {
         attempt: Attempt,
         result: &CommitRequest,
     ) -> Result<CommitResponse, ClientError> {
+        self.commit_result_with_capability(shard, job, attempt, result, None)
+            .await
+    }
+
+    /// Submits a preparation manifest, forwarding the exact job capability
+    /// separately from the trusted dispatcher service credential.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] for routing, transport or rejected settlement.
+    pub async fn commit_result_with_capability(
+        &self,
+        shard: ShardId,
+        job: JobId,
+        attempt: Attempt,
+        result: &CommitRequest,
+        capability: Option<&str>,
+    ) -> Result<CommitResponse, ClientError> {
         let endpoint = self.router.endpoint(ShardKind::Repository, shard).await?;
         let url = routes::commit_url(&endpoint.internal_url, job, attempt)?;
-        let response = self
-            .request(Method::POST, url)
-            .await?
-            .json(result)
-            .send()
-            .await?;
+        let mut request = self.request(Method::POST, url).await?.json(result);
+        if let Some(capability) = capability {
+            let mut value = header::HeaderValue::from_str(&format!("Bearer {capability}"))
+                .map_err(|_| ClientError::InvalidCapability)?;
+            value.set_sensitive(true);
+            request = request.header(CACHE_CAPABILITY, value);
+        }
+        let response = request.send().await?;
         let response = self.check_misdirected(None, response).await?;
         let response = expect_status(response, &[StatusCode::OK]).await?;
         decode_json(response, crate::v1::MAX_COMMIT_RESPONSE_BYTES).await

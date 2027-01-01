@@ -1,4 +1,4 @@
-//! Atomic Yocto wave creation and result settlement for a composition target.
+//! Atomic Yocto batch creation and result settlement for a composition target.
 
 mod artifacts;
 mod import;
@@ -9,9 +9,9 @@ use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{Acquire as _, PgConnection, PgTransaction};
 use ubs_model::types::{Arch, Attempt, JobId, LeaseId, MultibuildName, Sha256};
-use ubs_model::yocto::{YoctoExecution, YoctoJobMode, YoctoJobSpec};
+use ubs_model::yocto::{YoctoJobMode, YoctoJobSpec};
 
-use super::plans::{history, lock_target};
+use super::plans::lock_target;
 use crate::build::jobs::{BuildJobState, JobAttempt, NewYoctoBuildJob, PgBuildJobs};
 use crate::build::{BuildError, SchedulerEpoch, Target};
 use crate::pool;
@@ -23,7 +23,7 @@ pub use import::{
     import_committed,
 };
 
-/// One batch job or one singleton in an independent precise wave.
+/// Single build job for the current plan.
 #[derive(Debug, Clone, Copy)]
 pub struct YoctoWaveJob<'a> {
     /// OBS backend job name.
@@ -36,8 +36,7 @@ pub struct YoctoWaveJob<'a> {
 
 /// Enqueues one batch job for the current plan.
 ///
-/// Use [`enqueue_precise_wave`] for precise jobs. The batch consumes rebuild
-/// requests for its units through the plan's generation.
+/// The batch consumes rebuild requests for its units through the plan's generation.
 ///
 /// # Errors
 ///
@@ -56,95 +55,9 @@ pub async fn enqueue_wave(
     if spec.mode != YoctoJobMode::Batch || job.units.is_empty() {
         return Err(BuildError::InvalidInput);
     }
-    enqueue(tx, epoch, target, spec, &[(*job, spec)]).await
-}
-
-/// Enqueues one atomic precise wave, freezing each job's own execution spec.
-///
-/// Each job must cover a distinct singleton unit. The caller validates graph
-/// independence and selects the native targets, inputs and forced rebuild PNs.
-/// Returns IDs in input order and consumes only the covered rebuild requests
-/// through the plan's generation.
-///
-/// # Errors
-///
-/// Rejects an empty or inconsistent wave, an invalid job spec, a context digest
-/// that does not match the plan, or any error documented by [`enqueue_wave`].
-/// Failed validation or insertion rolls back the entire wave to a savepoint.
-pub async fn enqueue_precise_wave(
-    tx: &mut PgTransaction<'_>,
-    epoch: &SchedulerEpoch,
-    target: &Target,
-    jobs: &[(YoctoWaveJob<'_>, &YoctoJobSpec)],
-) -> Result<Vec<JobId>, BuildError> {
-    let Some((_, first)) = jobs.first() else {
-        return Err(BuildError::InvalidInput);
-    };
-    let execution = first.execution.as_ref().ok_or(BuildError::InvalidInput)?;
-    if jobs.iter().any(|(job, spec)| {
-        job.units.len() != 1
-            || spec.mode != YoctoJobMode::Precise
-            || spec.plan_id != first.plan_id
-            || spec.version != first.version
-            || spec.mode_reason != first.mode_reason
-            || !spec
-                .execution
-                .as_ref()
-                .is_some_and(|other| same_context(execution, other))
-    }) {
-        return Err(BuildError::InvalidInput);
-    }
-    enqueue(tx, epoch, target, first, jobs).await
-}
-
-fn same_context(execution: &YoctoExecution, other: &YoctoExecution) -> bool {
-    let YoctoExecution {
-        release,
-        executor_image,
-        context_digest,
-        bitbake,
-        core_project,
-        layers,
-        machine,
-        distro,
-        local_conf,
-        targets: _,
-        revisions,
-        domain_chain,
-    } = execution;
-    *release == other.release
-        && *executor_image == other.executor_image
-        && *context_digest == other.context_digest
-        && *bitbake == other.bitbake
-        && *core_project == other.core_project
-        && *layers == other.layers
-        && *machine == other.machine
-        && *distro == other.distro
-        && *local_conf == other.local_conf
-        && *revisions == other.revisions
-        && *domain_chain == other.domain_chain
-}
-
-async fn enqueue(
-    tx: &mut PgTransaction<'_>,
-    epoch: &SchedulerEpoch,
-    target: &Target,
-    spec: &YoctoJobSpec,
-    jobs: &[(YoctoWaveJob<'_>, &YoctoJobSpec)],
-) -> Result<Vec<JobId>, BuildError> {
-    let mut units: Vec<_> = jobs
-        .iter()
-        .flat_map(|(job, _)| job.units)
-        .map(MultibuildName::as_str)
-        .collect();
-    units.sort_unstable();
-    if units.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(BuildError::InvalidInput);
-    }
-
-    let mut wave = tx.begin().await?;
-    let result = enqueue_locked(&mut wave, epoch, target, spec, jobs, &units).await;
-    pool::finish(wave, result).await
+    let mut batch = tx.begin().await?;
+    let result = enqueue_locked(&mut batch, epoch, target, spec, job).await;
+    Ok(vec![pool::finish(batch, result).await?])
 }
 
 async fn enqueue_locked(
@@ -152,85 +65,58 @@ async fn enqueue_locked(
     epoch: &SchedulerEpoch,
     target: &Target,
     spec: &YoctoJobSpec,
-    jobs: &[(YoctoWaveJob<'_>, &YoctoJobSpec)],
-    units: &[&str],
-) -> Result<Vec<JobId>, BuildError> {
+    job: &YoctoWaveJob<'_>,
+) -> Result<JobId, BuildError> {
     fence_target(tx, epoch, target).await?;
     lock_target(tx, target).await?;
     if unsettled_job(tx, target).await? {
         return Err(BuildError::Conflict);
     }
-    let mode = match spec.mode {
-        YoctoJobMode::Batch => "batch",
-        YoctoJobMode::Precise => "precise",
-    };
-    let (digest, generation, context_id, context_digest): (String, i64, i64, String) =
-        sqlx::query_as(
-            "UPDATE yocto_plans AS plan SET dispatched = true, dispatched_job_count = $4,
-             wave_mode = $5, wave_mode_reason = $6, wave_enqueued_at = clock_timestamp(),
+    let (digest, generation): (String, i64) = sqlx::query_as(
+        "UPDATE yocto_plans AS plan SET dispatched = true, dispatched_job_count = 1,
+             wave_mode = 'batch', wave_mode_reason = $4, wave_enqueued_at = clock_timestamp(),
              wave_settled_job_count = 0
-         FROM yocto_targets AS target, yocto_contexts AS context
+         FROM yocto_targets AS target
          WHERE target.repository_id = $1 AND target.arch = $2
            AND plan.id = target.current_plan_id AND plan.id = $3
-           AND NOT plan.dispatched AND plan.settled_at = target.settle_seq
+           AND NOT plan.dispatched AND NOT plan.review_only AND plan.settled_at = target.settle_seq
            AND plan.failure IS NULL AND plan.blob_sha256 IS NOT NULL
-           AND context.id = plan.context_id
-         RETURNING plan.blob_sha256, plan.generation, context.id, context.digest",
-        )
-        .bind(target.repository_id)
-        .bind(target.arch.as_str())
-        .bind(spec.plan_id)
-        .bind(i64::try_from(jobs.len()).map_err(|_| BuildError::InvalidInput)?)
-        .bind(mode)
-        .bind(spec.mode_reason.map(Json))
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(BuildError::Conflict)?;
-    if spec.mode == YoctoJobMode::Precise
-        && !spec
-            .execution
-            .as_ref()
-            .is_some_and(|execution| execution.context_digest.as_str() == context_digest)
-    {
-        return Err(BuildError::InvalidInput);
-    }
+         RETURNING plan.blob_sha256, plan.generation",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(spec.plan_id)
+    .bind(spec.mode_reason.map(Json))
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(BuildError::Conflict)?;
     let digest: Sha256 = digest.parse()?;
-    let mut ids = Vec::with_capacity(jobs.len());
-    for (index, (job, spec)) in jobs.iter().enumerate() {
-        let slot = if spec.mode == YoctoJobMode::Batch {
-            0
-        } else {
-            u32::try_from(index + 1).map_err(|_| BuildError::InvalidInput)?
-        };
-        let id = PgBuildJobs
-            .create_yocto(
-                tx,
-                epoch,
-                NewYoctoBuildJob {
-                    target,
-                    slot,
-                    job_name: job.job_name,
-                    plan_digest: &digest,
-                    task_spec: spec,
-                    dispatch_score: job.dispatch_score,
-                },
-            )
-            .await?;
-        let units: Vec<_> = job.units.iter().map(|unit| unit.as_str()).collect();
-        let inserted = sqlx::query(
-            "INSERT INTO yocto_job_units (job_id, plan_id, unit, expected_signature)
+    let id = PgBuildJobs
+        .create_yocto(
+            tx,
+            epoch,
+            NewYoctoBuildJob {
+                target,
+                job_name: job.job_name,
+                plan_digest: &digest,
+                task_spec: spec,
+                dispatch_score: job.dispatch_score,
+            },
+        )
+        .await?;
+    let units: Vec<_> = job.units.iter().map(MultibuildName::as_str).collect();
+    let inserted = sqlx::query(
+        "INSERT INTO yocto_job_units (job_id, plan_id, unit, expected_signature)
              SELECT $1, plan_id, unit, signature FROM yocto_plan_units
              WHERE plan_id = $2 AND unit = ANY($3)",
-        )
-        .bind(id.get())
-        .bind(spec.plan_id)
-        .bind(units)
-        .execute(&mut **tx)
-        .await?;
-        if inserted.rows_affected() != job.units.len() as u64 {
-            return Err(BuildError::InvalidInput);
-        }
-        ids.push(id);
+    )
+    .bind(id.get())
+    .bind(spec.plan_id)
+    .bind(&units)
+    .execute(&mut **tx)
+    .await?;
+    if inserted.rows_affected() != job.units.len() as u64 {
+        return Err(BuildError::InvalidInput);
     }
     sqlx::query(
         "DELETE FROM yocto_rebuild_requests
@@ -242,8 +128,7 @@ async fn enqueue_locked(
     .bind(generation)
     .execute(&mut **tx)
     .await?;
-    history::record_dispatch(tx, target, context_id, spec.mode).await?;
-    Ok(ids)
+    Ok(id)
 }
 
 /// Reports whether a Yocto job at the target still lacks a settlement receipt.
@@ -552,8 +437,8 @@ pub async fn unsettled_lost(
 
 /// Accounts for a cancelled, failed, or retry-exhausted job with no importable output.
 ///
-/// Applies failure at each expected signature that is still relevant, advances
-/// the settlement watermark, and requests another plan. Replays are a no-op.
+/// Applies failure at each expected signature that is still relevant and advances
+/// the settlement watermark without requesting another plan. Replays are a no-op.
 ///
 /// # Errors
 ///
@@ -613,8 +498,8 @@ pub async fn settle_lost(
         .await?;
     }
     let plan_id = row.task_spec.plan_id;
-    write_results(&mut lost, target, job, row.attempt, plan_id, &applied).await?;
-    record_settlement(&mut lost, target, job.id, row.attempt, plan_id, None).await?;
+    write_results(&mut lost, target, job, row.attempt, &applied).await?;
+    record_settlement(&mut lost, target, job.id, row.attempt, plan_id, None, false).await?;
     lost.commit().await?;
     Ok(YoctoImport::Applied(applied))
 }
@@ -687,6 +572,7 @@ async fn record_settlement(
     attempt: i32,
     plan_id: i64,
     imported: Option<(i64, Value)>,
+    review_required: bool,
 ) -> Result<(), BuildError> {
     let (lease, submission) = imported.map_or((None, None), |(lease, value)| {
         (Some(lease), Some(Json(value)))
@@ -697,21 +583,24 @@ async fn record_settlement(
              VALUES ($1, $2, $3, $4)
          )
          UPDATE yocto_plans SET
-             wave_settled_job_count = wave_settled_job_count + 1,
-             wave_completed_at = CASE WHEN wave_settled_job_count + 1 = dispatched_job_count
+             review_required = review_required OR $6,
+             wave_settled_job_count = CASE WHEN wave_enqueued_at IS NOT NULL
+                                           THEN wave_settled_job_count + 1 ELSE wave_settled_job_count END,
+             wave_completed_at = CASE WHEN wave_enqueued_at IS NOT NULL
+                                      AND wave_settled_job_count + 1 = dispatched_job_count
                                       THEN clock_timestamp() END
-         WHERE id = $5 AND wave_enqueued_at IS NOT NULL",
+         WHERE id = $5 AND (wave_enqueued_at IS NOT NULL OR $6)",
     )
     .bind(job.get())
     .bind(attempt)
     .bind(lease)
     .bind(submission)
     .bind(plan_id)
+    .bind(review_required)
     .execute(&mut **tx)
     .await?;
     let advanced = sqlx::query(
-        "UPDATE yocto_targets SET settle_seq = settle_seq + 1,
-                                  requested_generation = requested_generation + 1
+        "UPDATE yocto_targets SET settle_seq = settle_seq + 1
          WHERE repository_id = $1 AND arch = $2",
     )
     .bind(target.repository_id)
@@ -770,7 +659,6 @@ async fn write_results(
     target: &Target,
     job: JobAttempt,
     attempt: i32,
-    plan_id: i64,
     applied: &[YoctoAppliedUnit],
 ) -> Result<(), BuildError> {
     if applied.is_empty() {
@@ -810,11 +698,5 @@ async fn write_results(
     .bind(details)
     .execute(&mut **tx)
     .await?;
-    if applied
-        .iter()
-        .any(|unit| unit.state == YoctoResultState::Succeeded && unit.actual_signature.is_some())
-    {
-        history::record_success(tx, target, plan_id).await?;
-    }
     Ok(())
 }

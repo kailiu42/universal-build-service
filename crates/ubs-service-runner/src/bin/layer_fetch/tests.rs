@@ -266,6 +266,7 @@ fn fixed_sha_equal_to_current_never_uses_remote_or_work_volume() {
         proxy_ca: String::new(),
         session_token: String::new(),
         origin_ca: None,
+        authorization: None,
         rewritten_ssh: false,
     };
     serde_json::to_writer(

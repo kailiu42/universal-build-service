@@ -11,8 +11,11 @@
 
 mod codec;
 mod hash;
+mod lookup;
 mod pr;
 mod session;
+
+pub use lookup::{LookupError, ReadMappings};
 
 use std::error::Error as StdError;
 use std::io;

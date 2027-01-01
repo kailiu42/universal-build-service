@@ -3,7 +3,7 @@
 mod backoff;
 pub(super) mod journal;
 mod markers;
-mod plan;
+pub(crate) mod plan;
 pub(crate) mod retained;
 
 use std::collections::{BTreeMap, BTreeSet};

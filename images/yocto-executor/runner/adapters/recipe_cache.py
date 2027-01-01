@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Planner extensions to the pinned BitBake cooker's recipe cache."""
 
-from copy import copy
 import hashlib
 import json
 from pathlib import Path
@@ -32,7 +31,7 @@ class PlanInputs:
 class PlanRecipeInfo(bb.cache.RecipeInfoCommon):
     # Bump when changing cached metadata or policy. BitBake checks that this
     # cache and its core cache both exist before using either for a recipe.
-    cachefile = "bb_cache_ubs_plan_4.dat"
+    cachefile = "bb_cache_ubs_plan_5.dat"
     inputs = None
 
     def __init__(self, filename, d):
@@ -41,13 +40,14 @@ class PlanRecipeInfo(bb.cache.RecipeInfoCommon):
         self.bpn = d.getVar("BPN")
         self.appends = self.listvar("__BBAPPEND", d)
         self.sources = ()
+        self.pr = ()
         self.error = None
         self.source_error = None
-        inputs = d.getVar("__ubs_siggen_inputs", False)
-        values = inputs[2] if inputs is not None else d.getVar("__siggen_varvals", False)
-        self.immediate = signed_immediate_inputs(d, values)
+        self.immediate = signed_immediate_inputs(d, d.getVar("__siggen_varvals", False))
         try:
             self.inputs.validate(d, recipe=True)
+            if "do_packagedata" in (d.getVar("__BBTASKS", False) or ()):
+                self.pr = _pr_series(d)
         except ValueError as error:
             self.error = str(error)
             return
@@ -66,41 +66,25 @@ class PlanRecipeInfo(bb.cache.RecipeInfoCommon):
         cachedata.ubs_recipes[fn] = self
 
 
-class KirkstoneSiggenRecipeInfo(bb.cache.RecipeInfoCommon):
-    """The 2.0 equivalent of 2.8's native SiggenRecipeInfo."""
-
-    cachefile = "bb_cache_ubs_kirkstone_siggen_1.dat"
-
-    def __init__(self, filename, d):
-        if not d.getVar("__SKIPPED", False):
-            self.inputs = d.getVar("__ubs_siggen_inputs", False)
-
-    @classmethod
-    def init_cacheData(cls, cachedata):
-        cachedata.ubs_siggen = {}
-
-    def add_cacheData(self, cachedata, fn):
-        cachedata.ubs_siggen[fn] = self.inputs
-
-
-def _capture_kirkstone_inputs(siggen):
-    from bb.cache import realfn2virtual
-
-    finalise = siggen.finalise
-
-    def save_inputs(fn, d, variant):
-        finalise(fn, d, variant)
-        mc = d.getVar("__BBMULTICONFIG", False) or ""
-        key = realfn2virtual(fn, variant, mc)
-        d.setVar("__ubs_siggen_inputs", (
-            siggen.taskdeps[key], siggen.gendeps[key], siggen.lookupcache[key],
-        ))
-
-    siggen.finalise = save_inputs
+def _pr_series(data):
+    # Use the same task overrides and version keys as OE's do_packagedata.
+    # package_setup_pkgv runs before package_get_auto_pr.
+    d = data.createCopy()
+    d.setVar("OVERRIDES", "task-packagedata:" + d.getVar("OVERRIDES"))
+    pkgarch = d.getVar("PACKAGE_ARCH")
+    version = d.getVar("PRAUTOINX")
+    pkgv = d.getVar("PKGV")
+    if not pkgarch or not version:
+        return ()
+    # get_pkgv_string can introduce AUTOINC for a version ending in '+'.
+    if pkgv and ("AUTOINC" in pkgv or "+" in pkgv and "AUTOINC" in (bb.fetch.get_pkgv_string(d) or "")):
+        srcpv = bb.fetch2.get_srcrev(d)
+        return ((version, pkgarch), ("AUTOINC-" + version[:version.find(srcpv)], pkgarch))
+    return ((version, pkgarch),)
 
 
 def _prepare_plan(_commands, command, args):
-    release, expected, revisions, persist = args
+    expected, revisions, persist = args
     PlanRecipeInfo.inputs = PlanInputs(expected, revisions)
     cooker = command.cooker
     # Some managed variables are not part of BitBake's configuration hash.
@@ -108,11 +92,7 @@ def _prepare_plan(_commands, command, args):
     policy = json.dumps((expected, revisions), sort_keys=True).encode()
     cooker.data_hash += "-" + hashlib.sha256(policy).hexdigest()
     cooker.caches_array.append(PlanRecipeInfo)
-    if release == "kirkstone":
-        _capture_kirkstone_inputs(bb.parse.siggen)
-        cooker.caches_array.append(KirkstoneSiggenRecipeInfo)
-    else:
-        cooker.caches_array.append(bb.cache.SiggenRecipeInfo)
+    cooker.caches_array.append(bb.cache.SiggenRecipeInfo)
     if not persist:
         # CacheData still serves the runqueue; only the write of these
         # per-invocation recipe records to disk is unnecessary.
@@ -171,7 +151,7 @@ def _metadata(_commands, command, args):
     files, details, attribution = args
     cooker = command.cooker
     siggen = bb.parse.siggen
-    recipes, hashes, archives, checksums = {}, {}, [], {}
+    recipes, hashes, archives, checksums = {}, {}, {}, {}
     namespaces = {}
     from bb.cache import virtualfn2realfn
 
@@ -185,11 +165,9 @@ def _metadata(_commands, command, args):
         if "do_fetch" in tasks and recipe.source_error:
             return f"{pn}: {recipe.source_error}", None
         recipes[fn] = (pn, recipe.bpn, recipe.appends,
-                       recipe.sources if details and "do_fetch" in tasks else ())
-        if hasattr(cache, "ubs_siggen"):
-            taskdeps = cache.ubs_siggen[fn][0]
-        else:
-            taskdeps = cache.siggen_taskdeps[fn]
+                       recipe.sources if details and "do_fetch" in tasks else (),
+                       recipe.pr if details and "do_packagedata" in tasks else ())
+        taskdeps = cache.siggen_taskdeps[fn]
         for task in tasks:
             tid = f"{fn}:{task}"
             deps = taskdeps[task]
@@ -202,7 +180,10 @@ def _metadata(_commands, command, args):
             unihash = hashes[tid] = siggen.get_unihash(tid)
             if details and tid in siggen.setscenetasks:
                 d = cooker.databuilder.mcdata[mc]
-                archives.append((tid, _archive(tid, task, cache.hashfn[fn], unihash, d, namespaces, mc)))
+                archives[tid] = {
+                    "method": siggen.method, "taskhash": siggen.taskhash[tid], "unihash": unihash,
+                    "path": _archive(tid, task, cache.hashfn[fn], unihash, d, namespaces, mc),
+                }
             if attribution and (cs := siggen.file_checksum_values.get(tid)):
                 checksums[tid] = [path for path, _ in cs]
     return None, (recipes, hashes, archives, checksums)
@@ -216,18 +197,9 @@ def _dump(_commands, command, args):
     for fn, paths in outputs.items():
         _, _, mc = virtualfn2realfn(fn)
         cache = command.cooker.recipecaches[mc]
-        dumper = siggen
-        if hasattr(cache, "ubs_siggen"):
-            # 2.0's upstream dumper reads its parser instance fields. Don't
-            # mutate the runqueue siggen or re-finalise the recipe to fill them.
-            dumper = copy(siggen)
-            deps, gendeps, varvals = cache.ubs_siggen[fn]
-            dumper.taskdeps = {fn: deps}
-            dumper.gendeps = {fn: gendeps}
-            dumper.lookupcache = {fn: varvals}
         stamp = "customfile:" + cache.stamp[fn]
         for task, path in paths:
-            dumper.dump_sigtask(fn, task, path, stamp)
+            siggen.dump_sigtask(fn, task, path, stamp)
     return True
 
 

@@ -1437,9 +1437,9 @@ mod tests {
                  INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
                  VALUES ($1, $2, repeat('a', 64), '{}') RETURNING id
              ), task AS (
-                 INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
-                                          max_attempts, attempt, generation, settled_at)
-                 SELECT 'plan', id, $1, $2, 'succeeded', 1, 1, $3, 0 FROM context
+                 INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, state,
+                                          attempt, generation, settled_at)
+                 SELECT 'plan', id, $1, $2, 'succeeded', 1, $3, 0 FROM context
                  RETURNING id, context_id
              ), plan AS (
                  INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
@@ -1589,7 +1589,7 @@ mod tests {
                 install_role(&mut tx, project.id, YoctoRole::Composition).await?;
                 for bitbake in ["Project", "BitBake"] {
                     let yaml = format!(
-                        "version: 1\nrelease: kirkstone\nbitbake: {{ project: {bitbake} }}\n\
+                        "version: 1\nrelease: scarthgap\nbitbake: {{ project: {bitbake} }}\n\
                          distro: poky\nrepositories: {{ standard: {{ machine: raspberrypi5 }} }}\n\
                          targets: [core-image-minimal]\n"
                     );

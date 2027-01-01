@@ -18,7 +18,7 @@ use super::{Mount, Run};
 const NS: &str = "/usr/bin/unshare";
 const STARTUP_LIMIT: Duration = Duration::from_secs(15);
 const READY: &str = "Waiting for vhost-user socket connection...";
-const EXPORTS: [&str; 3] = ["layers", "downloads", "bitbake"];
+const EXPORTS: [&str; 4] = ["layers", "downloads", "bitbake", "sstate-mirror"];
 
 // Every bind is nonrecursive: unrelated submounts of source trees must not
 // enter the sandbox. The second mount changes only this namespace's view of
@@ -43,6 +43,8 @@ struct Inputs<'a> {
     downloads: &'a Path,
     bitbake: &'a Path,
     bitbake_source: &'a Path,
+    sstate_mirror: Option<&'a Path>,
+    extra: Option<(&'static str, &'a Path)>,
 }
 
 impl<'a> Inputs<'a> {
@@ -50,12 +52,15 @@ impl<'a> Inputs<'a> {
         let mut layers = Vec::new();
         let mut names = HashSet::new();
         let (mut downloads, mut bitbake, mut bitbake_source) = (None, None, None);
+        let mut sstate_mirror = None;
+        let mut extra = None;
         for mount in mounts {
             let destination = mount.destination.as_path();
             let slot = match destination.to_str() {
                 Some("/ubs/downloads") => Some(&mut downloads),
                 Some("/ubs/bitbake") => Some(&mut bitbake),
                 Some("/ubs/bitbake/source") => Some(&mut bitbake_source),
+                Some("/ubs/sstate-mirror") => Some(&mut sstate_mirror),
                 _ => None,
             };
             ensure!(
@@ -70,7 +75,12 @@ impl<'a> Inputs<'a> {
                 source.display()
             );
             directory(source)?;
-            if let Some(slot) = slot {
+            if let Some(name) = extra_name(destination) {
+                ensure!(
+                    extra.replace((name, source)).is_none(),
+                    "multiple extra Yocto exports"
+                );
+            } else if let Some(slot) = slot {
                 ensure!(
                     slot.replace(source).is_none(),
                     "duplicate KVM export: {}",
@@ -105,7 +115,17 @@ impl<'a> Inputs<'a> {
             downloads: downloads.context("missing downloads export")?,
             bitbake,
             bitbake_source: bitbake_source.context("missing nested BitBake source export")?,
+            sstate_mirror,
+            extra,
         })
+    }
+}
+
+pub(super) fn extra_name(path: &Path) -> Option<&'static str> {
+    match path.to_str()? {
+        "/ubs/source-auth" => Some("source-auth"),
+        "/ubs/previous" => Some("previous"),
+        _ => None,
     }
 }
 
@@ -121,7 +141,8 @@ fn directory(path: &Path) -> Result<()> {
 }
 
 pub(super) struct Shares {
-    daemons: [Daemon; 3],
+    daemons: [Daemon; 4],
+    extra: Option<(&'static str, Daemon)>,
     socket_dir: String,
     _directory: TempDir,
 }
@@ -140,8 +161,8 @@ pub(super) async fn start(spec: &Run<'_>, virtiofsd: &Path) -> Result<Shares> {
         .context("invalid virtiofs directory name")?
         .to_owned();
     let relative = Path::new(&socket_dir);
-    let [layers, downloads, bitbake] = EXPORTS.map(|name| relative.join(name));
-    for root in [&layers, &downloads, &bitbake] {
+    let [layers, downloads, bitbake, mirror] = EXPORTS.map(|name| relative.join(name));
+    for root in [&layers, &downloads, &bitbake, &mirror] {
         fs::create_dir(spec.workspace.join(root))?;
     }
     for (_, name) in &inputs.layers {
@@ -170,15 +191,50 @@ pub(super) async fn start(spec: &Run<'_>, virtiofsd: &Path) -> Result<Shares> {
         .arg("")
         .arg(inputs.bitbake_source)
         .arg("source");
+    let mut mirror_cmd = launch(&mirror);
+    mirror_cmd
+        .arg(inputs.sstate_mirror.unwrap_or(&mirror))
+        .arg("");
+    let mut extra = if let Some((name, source)) = inputs.extra {
+        ensure!(
+            match name {
+                "source-auth" => spec.stage.needs_source_network(),
+                "previous" => spec.stage == super::Stage::Plan,
+                _ => false,
+            },
+            "extra Yocto export is not allowed for this stage"
+        );
+        let target = relative.join(name);
+        fs::create_dir(spec.workspace.join(&target))?;
+        let mut cmd = launch(&target);
+        cmd.arg(source).arg("");
+        Some((name, Daemon::spawn(&mut cmd, name)?))
+    } else {
+        None
+    };
     let mut daemons = [
         Daemon::spawn(&mut layer_cmd, EXPORTS[0])?,
         Daemon::spawn(&mut downloads_cmd, EXPORTS[1])?,
         Daemon::spawn(&mut bitbake_cmd, EXPORTS[2])?,
+        Daemon::spawn(&mut mirror_cmd, EXPORTS[3])?,
     ];
-    let [layers, downloads, bitbake] = &mut daemons;
-    tokio::try_join!(layers.ready(), downloads.ready(), bitbake.ready())?;
+    let [layers, downloads, bitbake, mirror] = &mut daemons;
+    tokio::try_join!(
+        layers.ready(),
+        downloads.ready(),
+        bitbake.ready(),
+        mirror.ready(),
+        async {
+            if let Some((_, daemon)) = extra.as_mut() {
+                daemon.ready().await
+            } else {
+                Ok(())
+            }
+        }
+    )?;
     Ok(Shares {
         daemons,
+        extra,
         socket_dir,
         _directory: directory,
     })
@@ -187,7 +243,10 @@ pub(super) async fn start(spec: &Run<'_>, virtiofsd: &Path) -> Result<Shares> {
 impl Shares {
     pub(super) fn qemu_args(&self, cmd: &mut Command) {
         let directory = &self.socket_dir;
-        for name in EXPORTS {
+        for name in EXPORTS
+            .into_iter()
+            .chain(self.extra.iter().map(|(name, _)| *name))
+        {
             cmd.arg("-chardev")
                 .arg(format!("socket,id=ubs-{name},path={directory}/{name}.sock"))
                 .arg("-device")
@@ -198,11 +257,18 @@ impl Shares {
     }
 
     pub(super) async fn exited(&mut self) -> Result<()> {
-        let [layers, downloads, bitbake] = &mut self.daemons;
+        let [layers, downloads, bitbake, mirror] = &mut self.daemons;
         tokio::select! {
             result = layers.exited() => result,
             result = downloads.exited() => result,
             result = bitbake.exited() => result,
+            result = mirror.exited() => result,
+            result = async {
+                match self.extra.as_mut() {
+                    Some((_, daemon)) => daemon.exited().await,
+                    None => std::future::pending().await,
+                }
+            } => result,
         }
     }
 }

@@ -14,7 +14,7 @@ use futures_util::TryStreamExt as _;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgTransaction};
 use ubs_model::types::{JobId, LeaseId, MultibuildName, Sha256};
-use ubs_model::yocto::{YoctoJobMode, YoctoJobSpec};
+use ubs_model::yocto::{YoctoJobMode, YoctoJobSpec, YoctoRelease, YoctoSchemaVersion};
 
 use super::{
     BuildError, BuildJobState, CancelMode, CancelOutcome, JobAttempt, PgBuildJobs, SchedulerEpoch,
@@ -26,8 +26,6 @@ use super::{
 pub struct NewYoctoBuildJob<'a> {
     /// Build destination selected by the scheduler.
     pub target: &'a Target,
-    /// Batch jobs use zero; precise jobs use distinct positive slots within a wave.
-    pub slot: u32,
     /// Name of the job's staging area.
     pub job_name: &'a str,
     /// Digest of the immutable plan used as the job's input identity.
@@ -82,6 +80,61 @@ pub(super) struct LockedYoctoCancellation {
     pub(super) attempt: i32,
     pub(super) state: String,
     pub(super) cancel_mode: Option<String>,
+}
+
+/// Which execution contract a Yocto job uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YoctoDispatchKind {
+    /// Execute an existing plan.
+    Build,
+    /// Discover or refresh the plan for a frozen context.
+    Prepare,
+}
+
+impl YoctoDispatchKind {
+    pub(super) fn from_prepare(prepare: bool) -> Self {
+        if prepare { Self::Prepare } else { Self::Build }
+    }
+
+    pub(super) fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "yocto_build" => Some(Self::Build),
+            "yocto_prepare" => Some(Self::Prepare),
+            _ => None,
+        }
+    }
+}
+
+/// Immutable execution inputs needed to price and route a Yocto preparation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[non_exhaustive]
+pub struct YoctoPrepareSpec {
+    #[serde(rename = "schema_version")]
+    _schema_version: YoctoSchemaVersion,
+    /// Pinned OCI manifest digest.
+    pub executor_image: String,
+    /// Frozen write domain ID.
+    pub domain_id: i64,
+    /// Yocto release supported by the pinned image.
+    pub release: YoctoRelease,
+}
+
+/// The frozen pricing and routing inputs for either type of Yocto job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YoctoDispatchSpec {
+    /// Execute an existing plan.
+    Build(Box<YoctoJobSpec>),
+    /// Discover or refresh the plan for a frozen context.
+    Prepare(YoctoPrepareSpec),
+}
+
+impl YoctoDispatchSpec {
+    pub(super) fn kind(&self) -> YoctoDispatchKind {
+        match self {
+            Self::Build(_) => YoctoDispatchKind::Build,
+            Self::Prepare(_) => YoctoDispatchKind::Prepare,
+        }
+    }
 }
 
 pub(super) async fn lock_for_cancel(
@@ -172,7 +225,7 @@ impl PgBuildJobs {
     /// # Errors
     ///
     /// Rejects stale leadership, invalid pinned execution data, an invalid
-    /// target or profile slot, a conflicting runnable job, or a database
+    /// target or non-batch payload, a conflicting runnable job, or a database
     /// failure. Roll back the transaction on error.
     pub async fn create_yocto(
         &self,
@@ -181,16 +234,13 @@ impl PgBuildJobs {
         job: NewYoctoBuildJob<'_>,
     ) -> Result<JobId, BuildError> {
         epoch.fence_arch(tx, &job.target.arch).await?;
-        if !matches!(
-            (job.task_spec.mode, job.slot),
-            (YoctoJobMode::Batch, 0) | (YoctoJobMode::Precise, 1..)
-        ) || !job.dispatch_score.is_finite()
+        if job.task_spec.mode != YoctoJobMode::Batch
+            || !job.dispatch_score.is_finite()
             || job.task_spec.plan_id <= 0
             || job.task_spec.validate().is_err()
         {
             return Err(BuildError::InvalidInput);
         }
-        let package_name = format!("_yocto_build:{}", job.slot);
         // The shared row's legacy non-null source identity carries the plan digest;
         // no package reader interprets it as a source checksum.
         let id = sqlx::query_scalar!(
@@ -204,7 +254,7 @@ impl PgBuildJobs {
              RETURNING id",
             job.target.repository_id,
             job.target.arch.as_str(),
-            package_name,
+            "_yocto_build:0",
             job.job_name,
             job.plan_digest.as_str(),
             epoch.epoch,
