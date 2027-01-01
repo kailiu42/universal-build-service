@@ -113,7 +113,9 @@ test("first save uses the quoted zero ETag and later edits preserve YAML", async
   expect(update.headers()["if-match"]).toBe('"config-1"');
   expect(update.postDataJSON()).toEqual({ content: editedScarthgap });
   await expect(page.getByText("Changes saved")).toBeVisible();
-  await expect(editor(page)).toHaveText(editedScarthgap, { useInnerText: true });
+  await expect(editor(page)).toHaveText(editedScarthgap, {
+    useInnerText: true,
+  });
 });
 
 test("a stale ETag preserves the YAML and its comment until an explicit reload", async ({
@@ -146,7 +148,9 @@ test("a stale ETag preserves the YAML and its comment until an explicit reload",
   await expect(save).toBeDisabled();
   await page.getByRole("button", { name: "Reload latest" }).click();
   await expect(editor(page)).toHaveAttribute("aria-readonly", "true");
-  await expect(editor(page)).toHaveText(editedScarthgap, { useInnerText: true });
+  await expect(editor(page)).toHaveText(editedScarthgap, {
+    useInnerText: true,
+  });
   await expect(comment).toHaveCount(0);
 });
 
@@ -188,7 +192,9 @@ test("a forbidden write reports the denial and keeps the draft editable", async 
     "Maintainer permission required",
   );
   await expect(editor(page)).toBeEditable();
-  await expect(editor(page)).toHaveText(editedScarthgap, { useInnerText: true });
+  await expect(editor(page)).toHaveText(editedScarthgap, {
+    useInnerText: true,
+  });
 });
 
 async function mockHistory(page: Page) {
@@ -241,7 +247,9 @@ test("revision history paginates, shows comments as text, and opens historical Y
     page.getByRole("button", { name: "Edit", exact: true }),
   ).toHaveCount(0);
   await page.getByRole("link", { name: "Current configuration" }).click();
-  await expect(editor(page)).toHaveText(editedScarthgap, { useInnerText: true });
+  await expect(editor(page)).toHaveText(editedScarthgap, {
+    useInnerText: true,
+  });
 });
 
 test("invisible controls display a labeled marker without changing the YAML", async ({
