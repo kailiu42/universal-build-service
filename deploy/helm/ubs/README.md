@@ -1090,17 +1090,20 @@ and disk watermarks into `worker.config.provider`. Remove `build.vm_type`,
 settings. Supply frozen project boot inputs and select the intended
 formats as shown below. For native Pod workers, keep the certified
 `podWorker.config.kubernetes` settings and remove the old `build.vm_type`.
+Before switching to inline package settings, follow the
+[Pod worker drain and recovery requirements](docs/k3s-pod-worker.md#certified-scratch-settings).
 Podman is disabled, and the chart only deploys package workers.
 Use the [binary size settings](#build-capacity-and-cgroup-delegation)
 below to migrate numeric Worker sizes in retained values. Validate the
 rendered worker configuration with the new worker image and the same
-package profile, credential, and CA mounts as the intended deployment:
+credential and CA mounts as the intended deployment:
 
 ```sh
 ubs-worker config validate --config /etc/ubs/worker.yaml
 ```
 
-Use the updated values to upgrade the release only after validation succeeds.
+For Pod workers use `/etc/ubs/pod-worker.yaml` instead. Use the updated
+values to upgrade the release only after validation succeeds.
 
 ### Configure a worker release
 
@@ -1143,8 +1146,8 @@ worker:
         formats: [rpm]
 ```
 
-The chart generates a standalone worker configuration and a package profile
-mounted read-only with mode `0444`; don't supply a profile path in values.
+The chart mounts the worker configuration read-only with mode `0444`.
+Package formats are configured directly in that file.
 For x86-64 KVM you can also select `deb`, `arch`, and `apk` when the projects
 have compatible frozen boot inputs. On AArch64, select `rpm` only.
 `global.config` does not apply. For private CAs, set `global.trustedCA` to

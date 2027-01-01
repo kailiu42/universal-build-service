@@ -26,8 +26,8 @@ use crate::{
     executor::{VmType, native},
     hostinfo,
 };
-pub(crate) use profiles::pinned_image;
 use profiles::{PackageSettings, Workloads};
+pub(crate) use profiles::{image_reference, pinned_image};
 pub(crate) use provider::PodmanSettings;
 use provider::Provider;
 
@@ -348,10 +348,8 @@ impl WorkerConfig {
     }
 
     pub(crate) fn podman_package_image(&self, format: PackageFormat) -> Option<&str> {
-        self.profiles
-            .podman_images
-            .iter()
-            .find_map(|(key, image)| (*key == format).then_some(image.as_str()))
+        self.podman()?;
+        self.package()?.image(format)
     }
 
     pub(crate) fn disk_pressure_path(&self) -> &Path {
@@ -367,7 +365,7 @@ impl WorkerConfig {
     }
 
     pub(crate) fn yocto(&self) -> Option<&crate::yocto::Settings> {
-        self.profiles.yocto.as_ref().map(|(settings, _)| settings)
+        self.workloads.yocto.as_ref()
     }
 
     pub(crate) fn disk_watermarks(&self) -> (u8, u8) {
@@ -387,7 +385,7 @@ impl WorkerConfig {
     }
 
     pub(crate) fn yocto_profile_digest(&self) -> Option<[u8; 32]> {
-        self.profiles.yocto.as_ref().map(|(_, digest)| *digest)
+        self.profiles.yocto_digest
     }
 
     fn parse(text: &str) -> Result<Self> {
@@ -536,7 +534,7 @@ impl WorkerConfig {
         if self.podman().is_some() {
             ensure!(
                 self.worker.hostarch == "x86_64",
-                "rootless Podman certification is limited to x86_64"
+                "rootless Podman workers require x86_64"
             );
         }
         if let Some(capacity) = &self.capacity {
@@ -771,7 +769,7 @@ fn absolute_path(field: &str, path: &Path) -> Result<()> {
 }
 
 // Omitted sections default to None; explicitly setting one requires a real value.
-fn optional_section<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn optional_section<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -1086,7 +1084,7 @@ oidc: {issuer: 'https://idp.example/realms/ubs', client_id: worker, client_secre
 storage: {trusted_origins: ['https://storage.example']}
 build: {root_dir: /var/lib/ubs-worker/roots}
 provider: {kind: kvm, kvm: {vm: {}, budget: {}}}
-workloads: {package: {formats: [rpm], profile: /package.yaml}}
+workloads: {package: {formats: [rpm]}}
 cache: {dir: /var/cache/ubs-worker}
 "#;
 
@@ -1371,6 +1369,7 @@ cache: {dir: /var/cache/ubs-worker}
     }
 
     const KVM_PROVIDER: &str = "provider: {kind: kvm, kvm: {vm: {}, budget: {}}}";
+    const PACKAGE_WORKLOAD: &str = "workloads: {package: {formats: [rpm]}}";
     const PODMAN_PROVIDER: &str = "provider: {kind: podman, podman: {userns_size: 65536}}";
 
     #[test]
@@ -1387,6 +1386,7 @@ cache: {dir: /var/cache/ubs-worker}
         }
         Ok(())
     }
+
     const KUBE_PROVIDER: &str = r#"provider:
   kind: kubernetes
   kubernetes:
@@ -1433,79 +1433,101 @@ cache: {dir: /var/cache/ubs-worker}
     }
 
     #[test]
-    fn yocto_loads_profiles_without_enabling_package_execution() -> Result<()> {
+    fn yocto_loads_inline_without_enabling_package_execution() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let digest = "a".repeat(64);
+        let manifest =
+            format!("manifest: /var/lib/ubs-yocto/scarthgap.json, digest: sha256:{digest}");
+        let podman_image = "image: localhost/ubs-yocto-scarthgap";
         for (provider, image) in [
-            (KVM_PROVIDER, "manifest: /var/lib/ubs-yocto/scarthgap.json"),
-            (PODMAN_PROVIDER, "image: localhost/ubs-yocto-scarthgap"),
+            (KVM_PROVIDER, manifest.as_str()),
+            (PODMAN_PROVIDER, podman_image),
         ] {
-            let profile = dir.path().join(if provider == KVM_PROVIDER {
-                "kvm.yaml"
-            } else {
-                "podman.yaml"
-            });
-            fs::write(
-                &profile,
-                format!(
-                    "version: 1\ncachestore_url: https://cache.example\n\
-                     trusted_origins: ['https://source.example']\nexecutors:\n  \
-                     scarthgap:\n    digest: sha256:{}\n    {image}\n",
-                    "a".repeat(64),
-                ),
-            )?;
-            fs::set_permissions(&profile, fs::Permissions::from_mode(0o444))?;
             let workload = format!(
-                "workloads: {{yocto: {{profile: {}, workspace_dir: /var/lib/ubs-yocto/workspaces, \
-                 cache_dir: /var/lib/ubs-yocto/cache}}}}",
-                profile.display(),
+                "workloads: {{yocto: {{workspace_dir: /workspace, cache_dir: /yocto-cache, \
+                 cachestore_url: https://cache.example, trusted_origins: [https://source.example], \
+                 executors: {{scarthgap: {{{image}}}}}}}}}",
             );
-            let yaml = YAML.replace(KVM_PROVIDER, provider).replace(
-                "workloads: {package: {formats: [rpm], profile: /package.yaml}}",
-                &workload,
-            );
+            let yaml = YAML
+                .replace(KVM_PROVIDER, provider)
+                .replace(PACKAGE_WORKLOAD, &workload);
             let config = load_test_config(dir.path(), &yaml)?;
             assert!(config.yocto().is_some());
             assert!(config.yocto_profile_digest().is_some());
             assert!(config.package_profile_digest().is_none());
             assert!(config.native_kvm().is_none());
+            let reordered = yaml.replace(
+                "workspace_dir: /workspace, cache_dir: /yocto-cache",
+                "disk_reserve: 8192MiB, cache_dir: /yocto-cache, workspace_dir: /workspace",
+            );
+            assert_eq!(
+                config.yocto_profile_digest(),
+                load_test_config(dir.path(), &reordered)?.yocto_profile_digest()
+            );
+            let changed = if provider == KVM_PROVIDER {
+                yaml.replace(&digest, &"b".repeat(64))
+            } else {
+                yaml.replace(podman_image, "image: localhost/ubs-yocto-scarthgap:other")
+            };
+            assert_ne!(
+                config.yocto_profile_digest(),
+                load_test_config(dir.path(), &changed)?.yocto_profile_digest()
+            );
+            for invalid in [
+                yaml.replace("/yocto-cache", "/workspace/cache"),
+                yaml.replace("yocto: {", "yocto: {profile: /yocto.yaml, "),
+                yaml.replace("yocto: {", "yocto: {version: 1, "),
+                yaml.replace("yocto: {", "yocto: {vm: {}, "),
+                yaml.replace("scarthgap: {", "scarthgap: {podman_certified: true, "),
+                yaml.replace(
+                    image,
+                    if provider == KVM_PROVIDER {
+                        podman_image
+                    } else {
+                        &manifest
+                    },
+                ),
+            ] {
+                assert!(load_test_config(dir.path(), &invalid).is_err(), "{invalid}");
+            }
             if let Some(podman) = config.podman() {
                 assert_eq!(podman.userns_size, 65_536);
+                let invalid = yaml.replace(
+                    podman_image,
+                    &format!("{podman_image}, digest: sha256:{digest}"),
+                );
+                assert!(load_test_config(dir.path(), &invalid).is_err());
+            } else {
+                for invalid in [
+                    yaml.replace(&digest, "not-a-digest"),
+                    yaml.replace("/var/lib/ubs-yocto/scarthgap.json", "relative.json"),
+                    yaml.replace(&format!(", digest: sha256:{digest}"), ""),
+                ] {
+                    assert!(load_test_config(dir.path(), &invalid).is_err(), "{invalid}");
+                }
             }
         }
         Ok(())
     }
 
     #[test]
-    fn package_settings_load_read_only_profiles_through_configmap_symlinks() -> Result<()> {
-        use sha2::{Digest as _, Sha256};
-        use std::os::unix::fs::symlink;
-
+    fn inline_package_settings_supply_stable_lease_identity() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let data = dir.path().join("data");
-        fs::create_dir(&data)?;
-        let profile = data.join("package.yaml");
-        let contents = b"version: 1\nrpm: {boot: project}\ndeb: {boot: project}\n";
-        fs::write(&profile, contents)?;
-        symlink("data", dir.path().join("..data"))?;
-        let link = dir.path().join("package.yaml");
-        symlink("..data/package.yaml", &link)?;
-        let yaml = YAML.replace(
-            "formats: [rpm], profile: /package.yaml",
-            &format!(
-                "formats: [rpm, deb], pesign: true, profile: {}",
-                link.display()
-            ),
-        );
-        let error = load_test_config(dir.path(), &yaml).unwrap_err();
-        assert!(
-            error.to_string().contains("read-only regular file"),
-            "{error:#}"
-        );
-        fs::set_permissions(&profile, fs::Permissions::from_mode(0o444))?;
+        let yaml = YAML.replace("formats: [rpm]", "formats: [rpm, deb], pesign: true");
         let config = load_test_config(dir.path(), &yaml)?;
+        let digest = config.package_profile_digest().unwrap();
+        let reordered = yaml.replace(
+            "formats: [rpm, deb], pesign: true",
+            "pesign: true, formats: [deb, rpm]",
+        );
         assert_eq!(
-            config.package_profile_digest(),
-            Some(Sha256::digest(contents).into())
+            load_test_config(dir.path(), &reordered)?.package_profile_digest(),
+            Some(digest)
+        );
+        let changed = yaml.replace("pesign: true", "pesign: false");
+        assert_ne!(
+            load_test_config(dir.path(), &changed)?.package_profile_digest(),
+            Some(digest)
         );
         assert!(config.package().is_some_and(PackageSettings::pesign));
         assert!(config.admits_package(PackageFormat::Rpm));
@@ -1515,7 +1537,9 @@ cache: {dir: /var/cache/ubs-worker}
 
         let conflicting = yaml.replace(
             "workloads: {package:",
-            "workloads: {yocto: {profile: /yocto.yaml, workspace_dir: /workspace, cache_dir: /cache}, package:",
+            "workloads: {yocto: {workspace_dir: /workspace, cache_dir: /cache, \
+             trusted_origins: [https://source.example], cachestore_url: https://cache.example, \
+             executors: {}}, package:",
         );
         let error = load_test_config(dir.path(), &conflicting).unwrap_err();
         assert!(
@@ -1528,6 +1552,34 @@ cache: {dir: /var/cache/ubs-worker}
         for formats in ["[]", "[rpm, rpm]", "[deb]"] {
             let invalid = yaml.replace("[rpm, deb]", formats);
             assert!(load_test_config(dir.path(), &invalid).is_err(), "{formats}");
+        }
+        for key in ["profile: /package.yaml", "signs: true", "version: 1"] {
+            let invalid = yaml.replace("package: {", &format!("package: {{{key}, "));
+            assert!(WorkerConfig::parse(&invalid).is_err(), "{key}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn schema_describes_inline_workload_fields() -> Result<()> {
+        let schema = serde_json::to_value(crate::schema())?;
+        let defs = &schema["$defs"];
+        let package = &defs["PackageSettings"];
+        assert_eq!(package["additionalProperties"], false);
+        assert!(package["properties"]["images"].is_object());
+        assert!(package["properties"]["profile"].is_null());
+        let images = &defs["PackageImages"];
+        assert_eq!(images["additionalProperties"], false);
+        for format in ["rpm", "deb", "arch", "apk"] {
+            assert!(images["properties"][format].is_object());
+        }
+        let yocto = &defs["Settings"];
+        assert_eq!(yocto["additionalProperties"], false);
+        for field in ["workspace_dir", "cache_dir", "executors"] {
+            assert!(yocto["properties"][field].is_object());
+        }
+        for removed in ["profile", "version", "vm"] {
+            assert!(yocto["properties"][removed].is_null(), "{removed}");
         }
         Ok(())
     }

@@ -402,7 +402,7 @@ worker:
         budget: {}
     workloads:
       package:
-        # The chart renders the project-boot profile for these formats.
+        # KVM boots from frozen project inputs for each enabled format.
         formats: [rpm]
         pesign: false
 podWorker:
@@ -438,7 +438,7 @@ podWorker:
       trusted_origins: []
     workloads:
       package:
-        # The chart renders the package profile with the pinned Pod worker image.
+        # The chart supplies the same digest-pinned Pod worker image for each format.
         formats: [rpm, deb, arch, apk]
     # All three dimensions are required when enabled: CPU in millicores and
     # memory and disk as binary size strings aligned to MiB. Budget scratch

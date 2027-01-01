@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     io::{self, Write as _},
     net::{SocketAddr, UdpSocket},
-    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    os::unix::fs::OpenOptionsExt as _,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -1004,15 +1004,6 @@ impl Api {
     }
 
     fn config(&self, root: &Path) -> Result<WorkerConfig> {
-        let profile = root.join("package-profile.yaml");
-        fs::write(
-            &profile,
-            format!(
-                "version: 1\nrpm: {{image: {BUILD_IMAGE}}}\ndeb: {{image: {BUILD_IMAGE}}}\n\
-                 arch: {{image: {BUILD_IMAGE}}}\napk: {{image: {BUILD_IMAGE}}}\n"
-            ),
-        )?;
-        fs::set_permissions(&profile, fs::Permissions::from_mode(0o444))?;
         let ca = self.account.path().join("ca.crt");
         let config = json!({
             "worker": {"id": "test-controller", "pool": "test", "hostarch": "x86_64"},
@@ -1041,7 +1032,12 @@ impl Api {
                 }
             },
             "workloads": {
-                "package": {"formats": ["rpm", "deb", "arch", "apk"], "profile": profile}
+                "package": {
+                    "formats": ["rpm", "deb", "arch", "apk"],
+                    "images": {
+                        "rpm": BUILD_IMAGE, "deb": BUILD_IMAGE, "arch": BUILD_IMAGE, "apk": BUILD_IMAGE
+                    }
+                }
             }
         });
         let path = root.join("worker.yaml");

@@ -766,7 +766,7 @@ build: {root_dir: /unused/build}
 cache: {dir: /unused/cache}
 capacity: {disk: 20GiB}
 provider: {kind: podman, podman: {userns_size: 65536}}
-workloads: {package: {formats: [rpm], profile: /unused/package.yaml}}
+workloads: {package: {formats: [rpm], images: {rpm: 'registry.example/rpm:stable'}}}
 ",
         )?;
         let total = 20 * 1024 * MIB;
@@ -840,9 +840,6 @@ workloads: {package: {formats: [rpm], profile: /unused/package.yaml}}
         let secret = dir.path().join("secret");
         fs::write(&secret, b"test-secret")?;
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
-        let profile = dir.path().join("package.yaml");
-        fs::write(&profile, "version: 1\nrpm: {boot: project}\n")?;
-        fs::set_permissions(&profile, fs::Permissions::from_mode(0o444))?;
         let yaml = format!(
             "\
 worker: {{id: worker-1, pool: default, hostarch: x86_64}}
@@ -851,7 +848,7 @@ oidc: {{issuer: 'https://idp.example', client_id: worker, client_secret_file: {r
 storage: {{trusted_origins: ['https://storage.example']}}
 build: {{root_dir: {root}/roots}}
 provider: {{kind: kvm, kvm: {{vm: {{}}, budget: {{}}}}}}
-workloads: {{package: {{formats: [rpm], profile: {root}/package.yaml}}}}
+workloads: {{package: {{formats: [rpm]}}}}
 cache: {{dir: {root}/cache}}
 "
         );

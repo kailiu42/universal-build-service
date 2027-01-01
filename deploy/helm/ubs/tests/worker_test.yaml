@@ -75,8 +75,8 @@ tests:
           path: spec.template.spec.containers[0].volumeMounts
           content:
             name: config
-            mountPath: /etc/ubs/profiles/package.yaml
-            subPath: package.yaml
+            mountPath: /etc/ubs/worker.yaml
+            subPath: worker.yaml
             readOnly: true
       - contains:
           path: spec.template.spec.volumes
@@ -218,7 +218,7 @@ tests:
           path: 'data["worker.yaml"]'
           pattern: '(?m)^  size: "?18446744073709551615B"?$'
 
-  - it: pairs the KVM workload with a project-boot profile for the selected formats
+  - it: configures selected KVM package formats and PESIGN inline
     values: [../../../kind/values-worker.yaml]
     set:
       worker.config.workloads.package.formats: [rpm, apk]
@@ -230,10 +230,9 @@ tests:
           pattern: '(?m)^  kind: kvm$'
       - matchRegex:
           path: 'data["worker.yaml"]'
-          pattern: '(?m)^    pesign: true\n    profile: /etc/ubs/profiles/package\.yaml$'
-      - matchRegex:
+          pattern: 'workloads:\n  package:\n    formats:\n    - rpm\n    - apk\n    pesign: true\n?$'
+      - notExists:
           path: 'data["package.yaml"]'
-          pattern: '^apk:\n  boot: project\nrpm:\n  boot: project\nversion: 1\n?$'
 
   - it: points at projected CA and mTLS files rather than embedding credentials
     values: [../../../kind/values-worker.yaml]

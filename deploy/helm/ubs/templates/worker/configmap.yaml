@@ -1,5 +1,4 @@
 {{- if .Values.worker.enabled }}
 {{- $ctx := dict "root" . "component" "worker" "configData" (include "ubs.workerConfig" .) -}}
-{{- $_ := set $ctx "packageProfileData" (include "ubs.worker.packageProfile" (dict "formats" .Values.worker.config.workloads.package.formats "entry" (dict "boot" "project"))) -}}
 {{- include "ubs.configMap" $ctx }}
 {{- end }}

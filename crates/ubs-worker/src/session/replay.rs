@@ -10,7 +10,6 @@ use ubs_proto::worker::v1::Drain;
 
 use super::*;
 use crate::executor::VmType;
-use crate::gateway::tests::support::package_profile;
 use trace::{Event, Phase, State};
 
 const JOB: u64 = 1;
@@ -378,7 +377,6 @@ fn result() -> JobFinished {
 async fn runtime(root: &std::path::Path) -> Result<Arc<Runtime>> {
     // The private replay does not contact these endpoints; the TLS sibling
     // covers the real network path without adding test hooks to Runtime.
-    let profile = package_profile::write_kvm_rpm(root)?;
     let secret = root.join("secret");
     fs::write(&secret, "unused")?;
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
@@ -394,12 +392,11 @@ storage: {{trusted_origins: ["https://localhost:1"]}}
 build: {{root_dir: "{root}/build"}}
 provider: {{kind: kvm, kvm: {{vm: {{}}, budget: {{}}}}}}
 workloads:
-  package: {{formats: [rpm], profile: "{profile}"}}
+  package: {{formats: [rpm]}}
 cache: {{dir: "{root}/cache"}}
 "#,
             root = root.display(),
             secret = secret.display(),
-            profile = profile.display(),
         ),
     )?;
     let config = crate::config::WorkerConfig::load(&config_path)?;

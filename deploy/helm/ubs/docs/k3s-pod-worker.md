@@ -176,11 +176,22 @@ native pool; do not reuse its build namespace. Set
 The chart uses these settings both for admission and for the controller's
 Kubernetes provider. Remove legacy `podWorker.config.build.vm_type` from
 old values; do not supply a separate `podWorker.config.provider`. The chart
-also renders a read-only package profile for
+sets `workloads.package.images` in the controller configuration for
 `podWorker.config.workloads.package.formats` (RPM, Debian, Arch and Alpine
-by default), with the same digest-pinned image as the controller and Job
-phases. This workload profile does not replace the scratch certification
-or the admission policies. Pod workers do not support Yocto or PESIGN.
+by default), using the same digest-pinned image for the controller and all
+Job phases. Do not set images per format in Helm values. Scratch
+certification and admission policies still apply. Pod workers do not
+support Yocto or PESIGN.
+
+Before upgrading from a separate package profile to inline settings, stop
+dispatch to the pool and let the old controller drain. Wait for build Jobs
+to finish and verify that the controller has reconciled its saved slots and
+released their scratch reservations. The new configuration has a different
+workload fingerprint even if the formats and image are unchanged, so it
+cannot adopt outstanding recovery state from the old configuration. If
+cleanup is incomplete, keep dispatch stopped and reconcile with the old
+controller and configuration. Do not delete the state claim to force an
+upgrade.
 
 For every native build phase, `disk_overhead` configures **E**, the
 Kubernetes ephemeral-storage request and limit; it is not D, I or A.

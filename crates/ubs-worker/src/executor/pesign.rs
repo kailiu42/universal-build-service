@@ -298,7 +298,6 @@ cache: {dir: /unused/cache}
 workloads:
   package:
     formats: [rpm]
-    profile: /unused/package.yaml
 "#;
         let disabled: WorkerConfig = serde_saphyr::from_str(base)?;
         check_opt_in(&disabled, Mode::Normal, false)?;

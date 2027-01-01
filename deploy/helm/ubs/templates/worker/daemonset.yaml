@@ -1,7 +1,6 @@
 {{- if .Values.worker.enabled }}
 {{- $worker := .Values.worker }}
 {{- $ctx := dict "root" . "component" "worker" "configData" (include "ubs.workerConfig" .) }}
-{{- $_ := set $ctx "packageProfileData" (include "ubs.worker.packageProfile" (dict "formats" $worker.config.workloads.package.formats "entry" (dict "boot" "project"))) }}
 {{- $capacity := $worker.config.capacity | default dict }}
 {{- $resources := $worker.resources | default dict }}
 {{- if or (hasKey $capacity "cpu_millis") (hasKey $capacity "memory") }}
@@ -82,7 +81,6 @@ spec:
               mountPath: /etc/ubs/worker.yaml
               subPath: worker.yaml
               readOnly: true
-            - {{- include "ubs.worker.packageProfileMount" . | nindent 14 }}
             - name: oidc
               mountPath: /etc/ubs/secrets/oidc
               readOnly: true

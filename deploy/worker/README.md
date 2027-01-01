@@ -45,12 +45,12 @@ settings omitted unless you intend to override them.
 | `provider.kvm.budget` | `filesystem_mib: 1024` | `filesystem: 1GiB` | Log, staging metadata, and filesystem allowance |
 | `provider.kvm.budget` | `guest_reserved_mib: 512` | `guest_reserved: 512MiB` | Guest system RAM in addition to VM overhead |
 | `provider.kubernetes` | `disk_overhead_mib: 512` | `disk_overhead: 512MiB` | Per-build ephemeral storage overhead, separate from the build disk |
-| Yocto profile | `disk_reserve_bytes: 8589934592` | `disk_reserve: 8GiB` | Free disk space to leave for Yocto |
+| `workloads.yocto` | `disk_reserve_bytes: 8589934592` | `disk_reserve: 8GiB` | Free disk space to leave for Yocto |
 | `cache` | `size: 10737418240` | `size: 10GiB` | Shared binary cache limit |
 | `build` | `logsizelimit: 500000000` | `logsizelimit: 500000000B` | Maximum build log size |
 
 The old keys are rejected, so replace them rather than adding the new keys
-alongside them. Only the Yocto profile's `disk_reserve`, `cache.size`, and
+alongside them. Only `workloads.yocto.disk_reserve`, `cache.size`, and
 `build.logsizelimit` accept any positive byte count. All the other sizes in
 the table must be exact multiples of `1MiB`: `1024KiB` works, but `1025KiB`
 does not, and nothing is rounded. Every size must fit in an unsigned
@@ -110,19 +110,17 @@ Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
   Install the supported rootless Podman runtime and its host-provided
   `newuidmap` and `newgidmap` helpers. Give the account nonoverlapping
   `/etc/subuid` and `/etc/subgid` ranges sufficient for the configured
-  `userns_size` for every configured slot at once (at least two mappings
-  even for a one-slot worker). Before advertising capacity, the worker
-  holds that many startup probes live and checks their UID and GID maps
-  for overlap. Budget ranges the runtime can actually
-  allocate, not merely a sum of free IDs. Do not share the account or
-  its Podman stores with another service. Preload and inspect the exact
-  certified `linux/amd64` image in
-  this account's rootless image store using the service's home and runtime
-  environment; the worker must not pull or substitute an image on demand.
+  `userns_size` for every configured slot at once. Do not share the
+  account or its Podman stores with another service. At startup the worker
+  resolves each configured `linux/amd64` image through the account's
+  rootless Podman, pulling it if absent. The worker retains the immutable
+  image ID for the session and withholds offers for images it cannot qualify.
+- Use normal Podman registry authentication for private images. Keep registry
+  and other host credentials out of build containers, including any mounts
+  supplied by the host's Podman configuration.
 - Require a unified cgroup v2 hierarchy with `cpu`, `memory` and `pids`
-  controllers delegated to the worker (`Delegate=yes`). The supplied
-  unit uses `DelegateSubgroup=supervisor` (systemd 254 or later) to keep
-  the daemon separate from the job cgroups under the delegated service.
+  controllers delegated to the worker. The worker separates its own
+  processes from the job cgroups under that delegation.
   Podman uses `cgroupfs` and the unit's private `HOME` and `XDG_RUNTIME_DIR`;
   no user manager, login session, or Podman socket is needed. Do not impose
   `NoNewPrivileges=yes` on the **outer service**: it would prevent the
@@ -130,7 +128,7 @@ Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
   isolated build runner still runs with no-new-privileges. Do not grant
   the daemon capabilities or run it as root to work around a failed
   mapping or delegation check. Keep the worker in the host PID namespace
-  with access to the probe containers' `/proc/<pid>/uid_map`, `gid_map`
+  with access to the containers' `/proc/<pid>/uid_map`, `gid_map`
   and `cgroup` files. Do not add `ProcSubset=pid` or restrictive
   `ProtectProc` settings to the outer unit.
 - Use a local ext4, XFS or btrfs filesystem for `build.root_dir`. Keep it
@@ -146,18 +144,13 @@ Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
 
 ### Configure and qualify the worker
 
-Use the [Podman worker example](worker-podman.example.yaml) and
-[RPM profile](package-podman.example.yaml). Install the profile and
-configuration under `/etc/ubs`, administrator-owned and not writable by
-the worker. The profile uses `rpm.image` with an approved digest reference
-and no `boot` entry. Leave `rpm.podman_certified: false` until the exact
-image and host profile have positive certification evidence; setting
-the flag is not a substitute for qualification.
-Replace the example image, endpoints, worker ID and pool with approved
-values. Install a worker-role OIDC client credential
-readable only by the service account, and allow only the actual HTTPS
-storage origins. Do not put credentials in the configuration or shell
-environment.
+Use the [Podman worker example](worker-podman.example.yaml). Install the
+configuration under `/etc/ubs`, administrator-owned and not writable by the
+worker. Set `workloads.package.images.rpm` to the approved image name.
+Replace the example endpoints, worker ID and pool with approved values.
+Install a worker-role OIDC client credential readable only by the service
+account, and allow only the actual HTTPS storage origins. Do not put
+credentials in the configuration or shell environment.
 
 Set `provider.kind: podman` and `workloads.package.formats: [rpm]`.
 The only setting under `provider.podman` is the numeric `userns_size`.
@@ -166,8 +159,15 @@ Set the build path with `build.root_dir`, and see
 
 Install [`ubs-worker-podman@.service`](ubs-worker-podman@.service) and use
 `ubs-worker-podman@<account>.service` with
-`/etc/ubs/worker-<account>.yaml`. The unit validates the file before
-starting the daemon. Configuration validation is not host qualification.
+`/etc/ubs/worker-<account>.yaml`. The unit provides `Delegate=yes` and
+validates the file before starting the daemon. To run the worker directly
+with `ubs-worker run --config /path/to/worker.yaml`, launch it as the
+dedicated account in a writable cgroup v2 delegation owned by that account
+with all three controllers available. Set `HOME` and `XDG_RUNTIME_DIR` to
+private directories owned by that account. Running from an ordinary shell
+or switching users alone does not supply delegation.
+
+Configuration validation is not host qualification.
 Start the instance for qualification before routing builds. A failed
 `--userns=auto` allocation or any other failed host or image check means
 **keep the pool out of service**. Do not change the isolation policy or
@@ -217,13 +217,15 @@ filesystem, including image storage or caches on the same filesystem.
 
 Stop new dispatch, drain or fence outstanding attempts, stop the old
 unit and confirm the old worker is unregistered. Rebuild and publish the
-Package or Yocto executor images from the upgraded release, preload them in the service
-account's rootless store, and update the profile to pin their exact
-digests. Do not run an upgraded worker with old executor images.
+package or Yocto executor images from the upgraded release. Set their
+references in `workloads.package.images` or `workloads.yocto.executors`,
+respectively.
+Move the remaining Yocto settings into `workloads.yocto` and remove the old
+`profile` key. Do not run an upgraded worker with old executor images.
 
 Replace the binary and unit, remove every old `provider.podman` key
-except `userns_size`, and remove the old privileged unit hooks
-(including any local drop-ins). Use a clean `build.root_dir` workspace.
+except `userns_size`, and remove the old privileged unit hooks and any
+local `DelegateSubgroup` override. Use a clean `build.root_dir` workspace.
 Reload systemd and validate the updated YAML before starting
 qualification. Requalify the images, host and offers, and verify
 registration and `/readyz` before resuming dispatch.
@@ -231,10 +233,11 @@ registration and `/readyz` before resuming dispatch.
 ### Qualify additional package formats
 
 Keep a separate evidence record for each image digest, format and slot
-geometry. Add matching entries to `workloads.package.formats` and to the
-Package profile only for the formats this pool is intended to serve:
+geometry. For each format this pool is intended to serve, add it to
+`workloads.package.formats` and set its image reference in
+`workloads.package.images`:
 
-| Profile entry | Required recipe | Offline install check |
+| Format | Required recipe | Offline install check |
 | --- | --- | --- |
 | `rpm` | `.spec` | `rpm` in a clean RPM root |
 | `deb` | `.dsc` | `dpkg` in a clean Debian root |
@@ -273,8 +276,8 @@ cgroup v2 `cpu`, `memory`, and `pids` controllers (`Delegate=yes`). Select
 Yocto KVM uses `/usr/bin/qemu-system-x86_64`, `mke2fs`, and `fallocate`.
 Give the service account access to `/dev/kvm` and `/dev/vhost-vsock` and
 enable unprivileged user namespaces for virtiofsd. Use a virtiofsd build that
-supports `--translate-uid` and `--translate-gid`; set `virtiofsd` in the
-profile if its path differs from `/usr/libexec/virtiofsd`.
+supports `--translate-uid` and `--translate-gid`; set
+`workloads.yocto.virtiofsd` if its path differs from `/usr/libexec/virtiofsd`.
 
 Install the `manifest.json`, kernel, initramfs, and `rootfs.ext4` produced by
 `images/yocto-executor/build.sh` together in a trusted release directory.
@@ -294,28 +297,17 @@ provider:
     budget: {}
 workloads:
   yocto:
-    profile: /etc/ubs/yocto.yaml
     workspace_dir: /srv/ubs/yocto-work
     cache_dir: /srv/ubs/yocto-cache
+    disk_reserve: 8GiB
+    trusted_origins: [https://source.example.net]
+    cachestore_url: https://cache.example.net
+    # cachestore_ca_file: /etc/ubs/ca/cache.crt
+    executors:
+      scarthgap:
+        manifest: /srv/ubs/executors/scarthgap/manifest.json
+        digest: 'sha256:<local OCI manifest digest>'
 ```
-
-Install this profile at `/etc/ubs/yocto.yaml`, root-owned with mode `0444`:
-
-```yaml
-version: 1
-disk_reserve: 8GiB
-trusted_origins: [https://source.example.net]
-cachestore_url: https://cache.example.net
-# cachestore_ca_file: /etc/ubs/ca/cache.crt
-executors:
-  scarthgap:
-    manifest: /srv/ubs/executors/scarthgap/manifest.json
-    digest: 'sha256:<local OCI manifest digest>'
-```
-
-When migrating an existing KVM pool, remove the top-level `yocto` block.
-Move `workspace_dir` and `cache_dir` to `workloads.yocto` and the remaining
-settings into the versioned profile.
 
 The worker advertises `yocto` after preflight; do not add it to
 `worker.capabilities`. The source shard
@@ -326,8 +318,9 @@ Create the cache and workspace directories with mode `0700` on the same local
 ext4 or XFS NVMe filesystem, separate from `build.root_dir`. Each attempt gets
 a private writable workspace; it cannot write the shared trees or download
 mirror. Reserve free space and inodes with `disk_reserve` and
-`min_free_inodes` in the profile. Tune `capacity` for the local disk and memory budget;
-when the dispatcher omits a grant, each slot uses its share of that budget.
+`min_free_inodes` under `workloads.yocto`. Tune `capacity` for the local disk
+and memory budget; when the dispatcher omits a grant, each slot uses its
+share of that budget.
 KVM uses the grant for vCPUs, CPU quota, guest RAM, and disk. It reserves
 additional host memory for QEMU and virtiofsd; the disk grant covers both
 the disposable ext4 job disk and staging on the host. Guests have no NIC.
@@ -341,31 +334,25 @@ different local service account, worker ID, pool and `build.root_dir`. Set
 `provider.kind: podman` and set `provider.podman.userns_size` for this
 worker. Follow the [upgrade procedure](#upgrade-an-existing-podman-worker)
 and [disk budget guidance](#disk-budget-and-pressure).
-Configure only `workloads.yocto` (with its `profile`, `workspace_dir` and
-`cache_dir`), not `workloads.package`. Keep the worker-owned Yocto
+Configure only `workloads.yocto`, not `workloads.package`. Keep the worker-owned Yocto
 workspace and cache separate from each other and from `build.root_dir`.
 Writable container build data belongs under the worker's private Podman
 slot workspace; do not mount host caches writable.
 
-In the versioned Yocto profile, keep `disk_reserve`, `trusted_origins`
-and `cachestore_url`. For each intended release, use the approved local
-image reference and expected OCI manifest digest instead of the KVM
-`manifest` path. For example, replace the KVM executor entry with this
-unqualified shape:
+Under `workloads.yocto`, keep `disk_reserve`, `trusted_origins` and
+`cachestore_url`. For each intended release, configure only the approved
+image reference in its executor entry:
 
 ```yaml
 executors:
   scarthgap:
-    image: localhost/ubs-yocto-scarthgap:example
-    digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-    podman_certified: false
+    image: registry.example.invalid/ubs/yocto-scarthgap:example
 ```
 
-Replace the placeholders, preload the exact image in the service
-account's rootless store, and verify the release and manifest digest.
-Leave `podman_certified` false for any release without positive evidence
-for its executor and profile. Enable only workloads that pass live
-qualification and independent review. Confirm a matching grant and
+Replace the example image name. The worker advertises the resolved image's
+OCI manifest digest, accepts only tasks frozen to that digest, and launches
+the immutable local image ID resolved at startup. Enable only releases that
+pass live qualification and independent review. Confirm a matching grant and
 successful Yocto build on this separate pool before returning it to
 service. Route only jobs whose approved policy explicitly permits
 `any` isolation and selects this pool. If qualification fails, keep the
@@ -387,15 +374,12 @@ provider:
 workloads:
   package:
     formats: [rpm]
-    profile: /etc/ubs/package.yaml
 ```
 
-Install the [example package profile](package.example.yaml) at that path
-with owner `root:root` and mode `0444`, outside any build or cache
-directory. The profile has `version: 1` and exactly one `boot: project`
-entry per configured format. To opt into additional formats on x86-64,
-add them to `formats` and add the matching keys to the profile. AArch64
-workers must use `rpm` only. After KVM host preflight, the worker advertises
+KVM uses the project's frozen boot inputs; do not configure local images or
+boot paths. To opt into additional formats on x86-64,
+add them to `formats`. AArch64 workers must use `rpm` only. After KVM host
+preflight, the worker advertises
 typed RPM (`.spec`), Debian (`.dsc`), Arch (`PKGBUILD`) or Alpine (`APKBUILD`)
 offers for the enabled formats. `worker.capabilities` contains only
 deployment-authorized policy labels, never workload routing.
@@ -601,9 +585,9 @@ Follow the [revision-4 cutover procedure](../helm/ubs/README.md#cut-over-workerg
 Drain the old workers before replacing their binaries. Remove `build.vm_type`.
 For KVM, move `build.vm` to `provider.kvm.vm` and native KVM budget settings
 to `provider.kvm.budget`. Move the low/high disk watermarks to `provider`.
-Select a package or Yocto workload and install its trusted profile. For
-KVM package workers, supply frozen project VM-install inputs before restoring
-service. Remove `build.obs_build`, old VM
+Configure the package or Yocto workload in `worker.yaml`. For KVM package
+workers, supply frozen project VM-install inputs before restoring service.
+Remove `build.obs_build`, old VM
 swap/filesystem knobs, `worker.threads`, `rollout`, and any runner, fallback
 boot, or signed-bundle settings. For an opt-in Podman pool, use the
 [RPM](#rootless-podman-rpm-worker) or [Yocto](#rootless-podman-yocto-workers)
@@ -711,7 +695,6 @@ for a fresh installation from a source checkout:
 sudo install -m 0755 target/release/ubs-worker /usr/bin/ubs-worker
 sudo install -d -m 0755 /etc/ubs
 sudo install -m 0644 deploy/worker/worker.example.yaml /etc/ubs/worker.yaml
-sudo install -o root -g root -m 0444 deploy/worker/package.example.yaml /etc/ubs/package.yaml
 sudo install -d -m 0700 /etc/ubs/secrets/oidc
 sudo install -o root -g root -m 0600 /secure/path/client-secret \
   /etc/ubs/secrets/oidc/client-secret
@@ -792,7 +775,6 @@ provider:
 workloads:
   package:
     formats: [rpm]
-    profile: /etc/ubs/package.yaml
 cache:
   dir: /var/cache/ubs-worker-staging
   size: 10GiB
@@ -830,7 +812,6 @@ provider:
 workloads:
   package:
     formats: [rpm]
-    profile: /etc/ubs/package.yaml
 cache:
   dir: /var/cache/ubs-worker-prod
   size: 10GiB
@@ -839,13 +820,11 @@ telemetry:
 ```
 
 Install the shared binary at `/usr/bin/ubs-worker` as above, then install
-the configurations and credentials. The examples can share the same
-read-only profile because they select identical formats:
+the configurations and credentials:
 
 ```sh
 sudo install -d -m 0755 /etc/ubs
 sudo install -o root -g root -m 0644 worker-staging.yaml worker-prod.yaml /etc/ubs/
-sudo install -o root -g root -m 0444 deploy/worker/package.example.yaml /etc/ubs/package.yaml
 sudo install -d -o root -g root -m 0700 /etc/ubs/secrets/staging /etc/ubs/secrets/prod
 sudo install -o root -g root -m 0600 /secure/path/staging-client-secret \
   /etc/ubs/secrets/staging/client-secret

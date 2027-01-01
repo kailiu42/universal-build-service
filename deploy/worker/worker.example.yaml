@@ -55,8 +55,6 @@ provider:
 workloads:
   package:
     formats: [rpm]
-    # Install package.example.yaml here as root:root with mode 0444.
-    profile: /etc/ubs/package.yaml
     # pesign: true  # Enable only in an authorized RPM/KVM pool.
 
 cache:
