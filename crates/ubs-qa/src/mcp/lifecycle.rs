@@ -277,10 +277,12 @@ pub(super) async fn project_worker(
 }
 
 async fn create_key(tools: &Tools<'_>, project: &str) -> Result<()> {
-    let mut args = json!({"action": "create_key", "project": project});
-    let preview = tools.call("ubs_key_write", args.clone()).await?;
-    args["confirmation_id"] = json!(string(&preview, "/structuredContent/data/confirmation/id")?);
-    tools.call("ubs_key_write", args).await?;
+    tools
+        .call(
+            "ubs_key_write",
+            json!({"action": "create_key", "project": project}),
+        )
+        .await?;
     Ok(())
 }
 
@@ -293,13 +295,10 @@ pub(super) async fn delete_project(tools: &Tools<'_>, project: &str) -> Result<(
     let existing = existing
         .into_success()
         .context("read project for cleanup")?;
-    let mut request = json!({
+    let request = json!({
         "action": "delete_project", "project": project,
         "if_match": string(&existing, "/structuredContent/revision")?
     });
-    let preview = tools.call("ubs_project_write", request.clone()).await?;
-    request["confirmation_id"] =
-        json!(string(&preview, "/structuredContent/data/confirmation/id")?);
     tools.call("ubs_project_write", request).await?;
     let absent = tools.request("ubs_meta_read", selector).await?;
     ensure!(
@@ -830,6 +829,61 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lifecycle_writes_once_and_checks_project_absence() -> Result<()> {
+        use axum::{Json, Router, extract::State, routing::post};
+        use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route("/mcp", post(
+                async |State(calls): State<Arc<AtomicUsize>>, Json(rpc): Json<Value>| {
+                    let call = (&rpc["params"]["name"], &rpc["params"]["arguments"]);
+                    let result = match calls.fetch_add(1, Ordering::Relaxed) {
+                        0 if call == (
+                            &json!("ubs_key_write"),
+                            &json!({"action":"create_key","project":"Fixture"}),
+                        ) => json!({"structuredContent":{"data":null}}),
+                        1 if call == (
+                            &json!("ubs_meta_read"),
+                            &json!({"action":"get_project_meta","project":"Fixture"}),
+                        ) => json!({"structuredContent":{"data":{},"revision":"\"current\""}}),
+                        2 if call == (
+                            &json!("ubs_project_write"),
+                            &json!({"action":"delete_project","project":"Fixture","if_match":"\"current\""}),
+                        ) => json!({"structuredContent":{"data":null}}),
+                        3 | 4 if call == (
+                            &json!("ubs_meta_read"),
+                            &json!({"action":"get_project_meta","project":"Fixture"}),
+                        ) => json!({"isError":true,"structuredContent":{"data":null,"upstream_status":404}}),
+                        _ => return Json(json!({"jsonrpc":"2.0","id":rpc["id"],"error":{"code":-32602,"message":"unexpected tool call"}})),
+                    };
+                    Json(json!({"jsonrpc":"2.0","id":rpc["id"],"result":result}))
+                },
+            ))
+            .with_state(Arc::clone(&calls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = Client::new(&format!("http://{}/mcp", listener.local_addr()?), None)?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let claims = BASE64_URL_SAFE_NO_PAD.encode(br#"{"typ":"Bearer","exp":4102444800}"#);
+        let token = format!("test.{claims}.test");
+        let tools = Tools::new(&client, &token, "/");
+        let result = async {
+            create_key(&tools, "Fixture").await?;
+            delete_project(&tools, "Fixture").await?;
+            delete_project(&tools, "Fixture").await
+        }
+        .await;
+        server.abort();
+        result?;
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        Ok(())
+    }
 
     #[test]
     fn write_retries_only_admission_rejection_with_retry_after() {
