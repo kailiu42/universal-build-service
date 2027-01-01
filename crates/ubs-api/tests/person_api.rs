@@ -17,7 +17,7 @@ use axum::{
 use futures_util::stream;
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 use ubs_db::auth::users::{PgUsers, User, UserRepository};
-use ubs_model::xml::{self, ApiStatus, Person, status::StatusItem};
+use ubs_model::xml::{self, Person};
 
 const DISPOSABLE: &str = "compat-disposable";
 const DISPOSABLE_PATH: &str = "/person/compat-disposable";
@@ -49,13 +49,7 @@ async fn stored_user(api: &SourceApi, login: &str) -> Option<User> {
 }
 
 fn assert_person_error(response: &TestResponse, status: StatusCode, code: &str, summary: &str) {
-    response.assert_error(status, code);
-    let document: ApiStatus = xml::from_str(response.text()).expect("decode status XML");
-    assert!(
-        matches!(document.items.as_slice(), [StatusItem::Summary(text)] if text == summary),
-        "expected summary {summary:?} in {}",
-        response.text()
-    );
+    response.assert_error_summary(status, code, summary);
 }
 
 #[tokio::test]

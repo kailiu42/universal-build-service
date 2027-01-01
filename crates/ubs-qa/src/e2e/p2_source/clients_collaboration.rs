@@ -7,8 +7,8 @@ use tokio::time::{Instant, sleep};
 use crate::{rewrite::Rewrites, xml};
 
 use super::{
-    AGGREGATE_REPOSITORY, ATTRIBUTE, Lane, NS, REPOSITORY, Report, Run, document, next_revision,
-    response, xml_value,
+    AGGREGATE_REPOSITORY, ATTRIBUTE, Lane, NS, REPOSITORY, Report, Run, Surface, document,
+    next_revision, response, xml_value,
 };
 
 const OLD: &[u8] = b"historical content\n";
@@ -115,6 +115,27 @@ async fn rdiff(run: &Run, lane: &Lane) -> Result<()> {
                 .any(|line| line == "-historical content" || line == "+current content"),
         "diff from revision zero did not report only the pinned source addition"
     );
+    if !matches!(lane.surface, Surface::UpstreamHttp) {
+        let path = format!("{path}?cmd=diff&orev=0&rev={old}&view=xml");
+        let response = response(
+            lane.request(run, Method::POST, &path, false),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|value| value == "application/xml"),
+            "structured source diff must be application/xml"
+        );
+        ensure!(
+            document(&response.bytes().await?)?
+                .root_element()
+                .has_tag_name("sourcediff"),
+            "structured source diff has the wrong XML root"
+        );
+    }
     Ok(())
 }
 
@@ -196,13 +217,17 @@ async fn branch(run: &Run, lane: &Lane) -> Result<()> {
         StatusCode::BAD_REQUEST,
     )
     .await?;
+    let content_type = conflict
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    let upstream = matches!(lane.surface, Surface::UpstreamHttp);
     ensure!(
-        conflict
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            == Some("application/xml"),
+        (if upstream {
+            content_type.and_then(|value| value.split(';').next())
+        } else {
+            content_type
+        }) == Some("application/xml"),
         "branch conflict has the wrong response media type"
     );
     ensure!(
@@ -212,8 +237,17 @@ async fn branch(run: &Run, lane: &Lane) -> Result<()> {
             .is_some_and(|code| code == "double_branch_package"),
         "branch conflict has the wrong error header"
     );
+    let body = conflict.bytes().await?;
+    let status = document(&body)?;
+    let root = status.root_element();
+    let code = if upstream {
+        root.attribute("code")
+            .filter(|_| root.has_tag_name("status"))
+    } else {
+        Some(xml::check_error_status(root)?)
+    };
     ensure!(
-        xml_value(&conflict.bytes().await?, "/status/@code")? == "double_branch_package",
+        code == Some("double_branch_package"),
         "branch conflict has the wrong XML error code"
     );
     ensure!(

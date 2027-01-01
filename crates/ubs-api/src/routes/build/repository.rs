@@ -187,7 +187,7 @@ pub(crate) async fn check_target(state: &AppState, id: i64, target: &Prpa) -> Re
             ProjectError::NotFound => Denial::UnknownProject(project.clone()).into(),
             other => ApiError::internal(other),
         })?;
-    target::check(&meta, target).map_err(|missing| missing.backend(target))
+    target::check(&meta, target).map_err(|missing| missing.into_api_error(target))
 }
 
 pub(super) async fn put(

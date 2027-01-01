@@ -16,7 +16,7 @@ use ubs_db::{
 };
 use ubs_model::{
     types::ProjectName,
-    xml::{self, ApiStatus, KeyInfo, ProjectMeta, status::StatusItem},
+    xml::{self, KeyInfo, ProjectMeta},
 };
 
 const UPSTREAM_KEYINFO: &str = r#"<keyinfo project="home:tom">
@@ -104,14 +104,7 @@ fn take_key_writes(keys: &FakeProjectKeys) -> Vec<Call> {
 }
 
 fn expect_error(response: &TestResponse, status: StatusCode, code: &str, summary: &str) {
-    response.assert_error(status, code);
-    let status: ApiStatus = xml::from_str(response.text()).expect("OBS error status");
-    assert_eq!(
-        status.items,
-        [StatusItem::Summary(summary.to_owned())],
-        "{}",
-        response.text()
-    );
+    response.assert_error_summary(status, code, summary);
 }
 
 fn expect_success(response: &TestResponse) {
@@ -287,7 +280,7 @@ async fn requires_bearer_auth_and_conceals_hidden_projects() {
     });
     for ((method, uri, code, summary), missing) in endpoints.into_iter().zip(missing) {
         let response = api.call(method.clone(), uri, None, "").await;
-        response.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        response.assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
         assert!(
             response.headers[header::WWW_AUTHENTICATE]
                 .to_str()
@@ -448,7 +441,7 @@ async fn enforced_deletion_requires_a_key_above_the_target_project() {
 
     api.call(Method::DELETE, LEAF_PUBKEY, Some(ADMIN), "")
         .await
-        .assert_rescued_backend_error(StatusCode::BAD_REQUEST, ENFORCED_KEY_REQUIRED);
+        .assert_error_summary(StatusCode::BAD_REQUEST, "400", ENFORCED_KEY_REQUIRED);
 
     keys.insert(ProjectKey {
         owner: KeyOwner::Project(project("Factory")),
@@ -456,7 +449,7 @@ async fn enforced_deletion_requires_a_key_above_the_target_project() {
     });
     api.call(Method::DELETE, "/source/Factory/_pubkey", Some(ADMIN), "")
         .await
-        .assert_rescued_backend_error(StatusCode::BAD_REQUEST, ENFORCED_KEY_REQUIRED);
+        .assert_error_summary(StatusCode::BAD_REQUEST, "400", ENFORCED_KEY_REQUIRED);
     assert!(
         take_key_writes(&keys).is_empty(),
         "enforcement failure reached a signer write"

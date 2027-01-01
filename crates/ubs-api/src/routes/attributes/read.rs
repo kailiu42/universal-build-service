@@ -20,7 +20,7 @@ use ubs_model::{
 };
 
 use crate::{
-    error::{ApiError, XML_CONTENT_TYPE},
+    error::ApiError,
     mcp::conditional::{self, Condition},
 };
 
@@ -158,7 +158,7 @@ async fn historical(
         .await
         .map_err(ApiError::internal)?
     {
-        return Ok(([(CONTENT_TYPE, XML_CONTENT_TYPE)], file.content).into_response());
+        return Ok(([(CONTENT_TYPE, crate::xml::XML_CONTENT_TYPE)], file.content).into_response());
     }
     if let (Some(revision), RevisionSelector::Number(_)) = (revision, selector)
         && PgMetaRevisions
@@ -169,14 +169,14 @@ async fn historical(
     {
         return Err(missing_revision(revision));
     }
-    Err(ApiError::rescued_backend(
+    Err(ApiError::numeric(
         StatusCode::NOT_FOUND,
         "_attribute: no such file",
     ))
 }
 
 fn missing_revision(revision: &str) -> ApiError {
-    ApiError::rescued_backend(
+    ApiError::numeric(
         StatusCode::NOT_FOUND,
         format!("revision '{revision}' does not exist"),
     )

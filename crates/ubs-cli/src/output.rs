@@ -51,15 +51,13 @@ pub(crate) fn report(error: &Error, traceback: bool, osc_output: bool) -> ExitCo
         Some(WcError::Api(error)) => Some(error),
         _ => None,
     });
-    if let Some(http @ ApiError::Http { code, .. }) = api {
+    if let Some(http @ ApiError::Http { .. }) = api {
         eprintln!("Server returned an error: {http}");
         let context = error.to_string();
         if context != http.to_string() {
             eprintln!("{}", visible(&context));
         }
-        if matches!(code.as_u16(), 400 | 403 | 404 | 500)
-            && let Some(summary) = http.summary()
-        {
+        if let Some(summary) = http.summary() {
             eprintln!("{}", visible(summary));
         }
     } else if matches!(

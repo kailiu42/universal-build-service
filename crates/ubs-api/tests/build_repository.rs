@@ -133,7 +133,7 @@ async fn visibility_and_permissions_precede_operation_and_parameter_checks() {
     }
     for method in [Method::PUT, Method::DELETE] {
         let reply = api.call(method, RPM, None, "").await;
-        reply.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        reply.assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
         assert!(
             reply.headers[header::WWW_AUTHENTICATE]
                 .to_str()
@@ -235,7 +235,7 @@ async fn visibility_and_permissions_precede_operation_and_parameter_checks() {
         ),
     ] {
         let response = api.call(method, &uri, Some(ADMIN), "").await;
-        response.assert_backend_error(StatusCode::NOT_FOUND, summary);
+        response.assert_error_summary(StatusCode::NOT_FOUND, "404", summary);
     }
     assert!(fake.writes.lock().expect("writes").is_empty());
     api.close().await;

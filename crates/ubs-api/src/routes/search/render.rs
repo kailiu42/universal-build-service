@@ -27,11 +27,7 @@ pub(super) fn collection(
             rows: &page.rows,
         },
     };
-    if published {
-        xml::backend_response(&wire)
-    } else {
-        xml::response(&wire)
-    }
+    xml::response(&wire)
 }
 
 #[derive(Serialize)]

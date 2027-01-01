@@ -248,7 +248,7 @@ pub(super) async fn diff(
         .await
         .map_err(|error| match error.code.as_str() {
             "not_link" if link_diff => {
-                ApiError::rescued_backend(StatusCode::BAD_REQUEST, "not a link")
+                ApiError::new(StatusCode::BAD_REQUEST, error.code, "not a link")
             }
             _ => command_error(error),
         })?;

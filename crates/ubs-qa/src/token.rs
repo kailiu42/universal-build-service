@@ -15,6 +15,7 @@ use crate::checksum::lowercase_hex;
 use crate::http::Response;
 use crate::scenario::{self, Body, Scenario};
 use crate::schema::Validator;
+use crate::xml;
 
 pub(crate) const ERROR_CODE: &str = "x-opensuse-errorcode";
 const ORACLE_OPT_IN: &str = "UBS_COMPAT_TOKEN_ORACLE";
@@ -199,7 +200,7 @@ impl<'a> Session<'a> {
         };
         self.validator.validate_sensitive(schema, &wire.body)?;
         let doc = parse(&wire.body)?;
-        let code = wire.status_code(doc.root_element())?;
+        let code = self.status_code(&wire, doc.root_element())?;
         if creating {
             let (id, secret) = create_values(doc.root_element())?;
             let mut kind = "runservice";
@@ -230,10 +231,27 @@ impl<'a> Session<'a> {
         Ok(status_evidence(wire.status, wire.media, code))
     }
 
+    fn status_code(&self, wire: &Wire, root: Node<'_, '_>) -> Result<&'static str> {
+        if !self.oracle {
+            ensure!(
+                wire.exact_xml,
+                "candidate token response is not application/xml"
+            );
+            if wire.status >= 400 {
+                xml::check_error_status(root)?;
+            }
+        }
+        wire.status_code(root)
+    }
+
     fn list<'doc>(&self, wire: &'doc Wire) -> Result<Document<'doc>> {
         ensure!(
             wire.status == 200 && wire.error.is_none(),
             "could not read token directory"
+        );
+        ensure!(
+            self.oracle || wire.exact_xml,
+            "candidate token directory is not application/xml"
         );
         self.validator
             .validate_sensitive("tokenlist.rng", &wire.body)?;
@@ -274,7 +292,7 @@ impl<'a> Session<'a> {
         self.validator
             .validate_sensitive("status.rng", &wire.body)
             .and_then(|()| parse(&wire.body))
-            .and_then(|doc| wire.status_code(doc.root_element()))
+            .and_then(|doc| self.status_code(&wire, doc.root_element()))
             .is_ok_and(|code| {
                 matches!((wire.status, code), (200, "ok") | (404, "not_found"))
                     || (!self.oracle && (wire.status, code) == (403, "invalid_token"))
@@ -347,6 +365,7 @@ impl<'a> Session<'a> {
 pub(crate) struct Wire {
     status: u16,
     media: &'static str,
+    exact_xml: bool,
     error: Option<&'static str>,
     body: Vec<u8>,
 }
@@ -354,8 +373,9 @@ pub(crate) struct Wire {
 impl Wire {
     pub(crate) fn new(status: u16, headers: &HeaderMap, body: Vec<u8>) -> Result<Self> {
         let mut types = headers.get_all(CONTENT_TYPE).iter();
-        let media = types.next().and_then(|header| {
-            let raw = header.to_str().ok()?.split(';').next()?.trim();
+        let content_type = types.next().and_then(|header| header.to_str().ok());
+        let media = content_type.and_then(|value| {
+            let raw = value.split(';').next()?.trim();
             ["application/xml", "text/xml"]
                 .into_iter()
                 .find(|allowed| raw.eq_ignore_ascii_case(allowed))
@@ -377,6 +397,7 @@ impl Wire {
         Ok(Self {
             status,
             media,
+            exact_xml: content_type == Some("application/xml"),
             error,
             body,
         })

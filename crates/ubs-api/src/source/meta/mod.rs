@@ -46,7 +46,7 @@ use crate::{
         Subject,
         protection::{self, ExistingPackage},
     },
-    error::{ApiError, XML_CONTENT_TYPE},
+    error::ApiError,
     mcp::conditional::Condition,
     routes::files::{byte_range, download_response, read_options},
     signing,
@@ -206,7 +206,7 @@ async fn get_package(
         let mut response = download_response(download)?;
         response.headers_mut().insert(
             header::CONTENT_TYPE,
-            HeaderValue::from_static(crate::xml::BACKEND_XML_CONTENT_TYPE),
+            HeaderValue::from_static(crate::xml::XML_CONTENT_TYPE),
         );
         return Ok(response);
     }
@@ -221,21 +221,20 @@ fn current_meta_response(content: String) -> Result<Response, ApiError> {
 }
 
 fn meta_read_error(error: SourceServiceError, rev: Option<&RevSpec>) -> ApiError {
-    if error.kind != SourceErrorKind::NotFound {
-        return error.into();
-    }
-    if error.code == "unknown_revision"
+    if error.kind == SourceErrorKind::NotFound
+        && error.code == "unknown_revision"
         && let Some(rev) = rev.map(RevSpec::as_str)
         // BSRevision treats 32 hex digits as a checksum, even if all are decimal.
         && rev.len() != 32
         && rev.bytes().all(|byte| byte.is_ascii_digit())
     {
-        return ApiError::backend(
+        return ApiError::new(
             StatusCode::NOT_FOUND,
+            error.code,
             format!("revision '{rev}' does not exist"),
         );
     }
-    ApiError::backend(StatusCode::NOT_FOUND, error.summary)
+    error.into()
 }
 
 /// Render current metadata after checking package visibility, not source access.
@@ -1171,7 +1170,7 @@ async fn finish_write(
 }
 
 fn xml_response(xml: String) -> Response {
-    ([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], xml).into_response()
+    ([(header::CONTENT_TYPE, crate::xml::XML_CONTENT_TYPE)], xml).into_response()
 }
 
 fn package_path(

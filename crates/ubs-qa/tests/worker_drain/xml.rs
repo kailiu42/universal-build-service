@@ -166,11 +166,10 @@ impl Api {
         let mime = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next());
+            .and_then(|value| value.to_str().ok());
         ensure!(
-            matches!(mime, Some("text/xml" | "application/xml")),
-            "GET {url} ({label}) returned non-XML Content-Type {mime:?}"
+            mime == Some("application/xml"),
+            "GET {url} ({label}) returned unexpected Content-Type {mime:?}"
         );
         let xml = response.text().await?;
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);

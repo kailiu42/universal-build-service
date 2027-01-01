@@ -91,7 +91,7 @@ async fn checks_visibility_then_command_then_permission() {
         "/build/Example?cmd=rebuild&package=pkg",
     ] {
         let anonymous = api.call(Method::POST, uri, None, "").await;
-        anonymous.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        anonymous.assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
         assert!(
             anonymous.headers[header::WWW_AUTHENTICATE]
                 .to_str()
@@ -415,8 +415,7 @@ async fn rejects_unpublish_without_matching_arches_or_with_code() {
                 "",
             )
             .await;
-        response.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
-        assert!(response.text().contains(summary), "{}", response.text());
+        response.assert_error_summary(StatusCode::BAD_REQUEST, "400", summary);
     }
     api.call(
         Method::POST,
@@ -550,10 +549,13 @@ async fn rejects_invalid_parameters_and_missing_resources_before_dispatch() {
         .await
         .assert_error(status, code);
     }
-    for query in [
-        "cmd=rebuild&cmd=wipe",
-        "cmd=rebuild&lastbuild=true",
-        "cmd=rebuild&other=1",
+    for (query, summary) in [
+        ("cmd=rebuild&cmd=wipe", "duplicate parameter 'cmd'"),
+        (
+            "cmd=rebuild&lastbuild=true",
+            "invalid boolean parameter 'lastbuild'",
+        ),
+        ("cmd=rebuild&other=1", "unknown parameter 'other'"),
     ] {
         let response = api
             .call(
@@ -563,10 +565,7 @@ async fn rejects_invalid_parameters_and_missing_resources_before_dispatch() {
                 "",
             )
             .await;
-        response.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
-        if query.ends_with("&other=1") {
-            assert!(response.text().contains("unknown parameter 'other'"));
-        }
+        response.assert_error_summary(StatusCode::BAD_REQUEST, "400", summary);
     }
     for command in ["rebuild", "restartbuild", "sendsysrq&sysrq=s"] {
         api.call(

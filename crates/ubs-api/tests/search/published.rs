@@ -4,7 +4,7 @@ use ubs_db::{
     search::projection::{PgSearchProjection, PublishedBinary, PublishedEntry, PublishedVersion},
 };
 
-use super::{BOB, SourceApi, children, collection, get, post_form, put};
+use super::{API_XML, BOB, SourceApi, children, collection, get, post_form, put};
 
 const BINARY_ID: &str = "/search/published/binary/id";
 const ARCH: &str = "x86_64";
@@ -126,7 +126,7 @@ fn assert_binary(node: Node<'_, '_>, version: &str, filename: &str) {
 
 async fn assert_count(api: &SourceApi, expected: usize, name: Option<&str>) {
     let response = get(api, BOB, BINARY_ID, &[]).await;
-    let document = collection(&response, "text/xml");
+    let document = collection(&response, API_XML);
     let root = document.root_element();
     assert_eq!(
         root.attribute("matches"),
@@ -207,7 +207,7 @@ async fn published_binary_search_pages_and_orders_only_the_live_served_snapshot(
     .await;
 
     let response = get(&api, BOB, BINARY_ID, &[]).await;
-    let document = collection(&response, "text/xml");
+    let document = collection(&response, API_XML);
     let root = document.root_element();
     assert_eq!(root.attribute("matches"), Some("1001"));
     assert_eq!(root.attribute("limited"), Some("true"));
@@ -229,7 +229,7 @@ async fn published_binary_search_pages_and_orders_only_the_live_served_snapshot(
     );
 
     let response = get(&api, BOB, BINARY_ID, &[("match", "@name!='filler-998'")]).await;
-    let document = collection(&response, "text/xml");
+    let document = collection(&response, API_XML);
     let root = document.root_element();
     assert_eq!(root.attribute("matches"), Some("1000"));
     assert_eq!(root.attribute("limited"), None);
@@ -245,7 +245,7 @@ async fn published_binary_search_pages_and_orders_only_the_live_served_snapshot(
         )],
     )
     .await;
-    let document = collection(&response, "text/xml");
+    let document = collection(&response, API_XML);
     let root = document.root_element();
     assert_eq!(root.attribute("matches"), Some("1"));
     assert_eq!(root.attribute("limited"), None);
@@ -260,7 +260,7 @@ async fn published_binary_search_pages_and_orders_only_the_live_served_snapshot(
     assert!(binaries.next().is_none());
 
     let response = get(&api, BOB, BINARY_ID, &[("offset", "1000")]).await;
-    let document = collection(&response, "text/xml");
+    let document = collection(&response, API_XML);
     let root = document.root_element();
     assert_eq!(root.attribute("matches"), Some("1001"));
     assert_eq!(root.attribute("limited"), None);

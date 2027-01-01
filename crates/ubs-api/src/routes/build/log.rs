@@ -33,7 +33,7 @@ use crate::{
     error::ApiError,
     mcp::{PIN_HEADER, PureRead},
     source::{invalid, services::Access},
-    xml::{BACKEND_XML_CONTENT_TYPE, backend_response},
+    xml,
 };
 
 const PLAIN_TEXT_CONTENT_TYPE: &str = "text/plain";
@@ -143,12 +143,7 @@ pub(crate) async fn get(
             return if entry {
                 log_entry(len, None)
             } else {
-                // Upstream stdreply defaults to text/xml even for raw diagnostics.
-                Ok(text(
-                    Body::from(message),
-                    BACKEND_XML_CONTENT_TYPE,
-                    Some(len),
-                ))
+                Ok(text(Body::from(message), Some(len)))
             };
         }
     }
@@ -171,7 +166,7 @@ pub(crate) async fn get(
         let first = tokio::select! {
             biased;
             () = state.build_shutdown.cancelled() => {
-                return Ok(text(Body::empty(), PLAIN_TEXT_CONTENT_TYPE, Some(0)));
+                return Ok(text(Body::empty(), Some(0)));
             }
             first = reads.live_log(&target, &package, start, max_bytes) => first?,
         };
@@ -186,7 +181,7 @@ pub(crate) async fn get(
                 Mode::Follow
             };
             let body = live::body(&state, reads.clone(), target, package, offsets, first, mode)?;
-            return Ok(text(body, PLAIN_TEXT_CONTENT_TYPE, None));
+            return Ok(text(body, None));
         }
     }
 
@@ -219,11 +214,7 @@ fn follow_yocto(
         };
         Ok::<_, axum::Error>(body.into_data_stream())
     });
-    Ok(text(
-        Body::from_stream(stream.try_flatten()),
-        PLAIN_TEXT_CONTENT_TYPE,
-        None,
-    ))
+    Ok(text(Body::from_stream(stream.try_flatten()), None))
 }
 
 fn stream_error(error: ApiError) -> axum::Error {
@@ -291,7 +282,7 @@ async fn live_snapshot(
             .ok_or_else(live::unavailable)?;
         Body::from(chunk.data)
     };
-    let mut response = text(body, PLAIN_TEXT_CONTENT_TYPE, Some(len));
+    let mut response = text(body, Some(len));
     pin_attempt(&mut response, probe.job)?;
     Ok(Some(response))
 }
@@ -353,7 +344,7 @@ async fn archived(
             .end
             .map_or(size, |end| u64::try_from(end).unwrap_or_default().min(size));
         if end <= start {
-            return Ok(text(Body::empty(), PLAIN_TEXT_CONTENT_TYPE, Some(0)));
+            return Ok(text(Body::empty(), Some(0)));
         }
         Some(ByteRange::Inclusive {
             start,
@@ -364,18 +355,14 @@ async fn archived(
         .open(range)
         .await
         .map_err(|error| archive_error(package, error, false))?;
-    Ok(text(
-        Body::from_stream(log.body),
-        PLAIN_TEXT_CONTENT_TYPE,
-        Some(log.len),
-    ))
+    Ok(text(Body::from_stream(log.body), Some(log.len)))
 }
 
 fn archive_error(package: &MultibuildName, error: BuildReadError, entry: bool) -> ApiError {
     if error.kind() == BackendErrorKind::NotFound {
         // Only the log stream goes through the upstream watcher handoff.
         let prefix = if entry { "" } else { "remote error: " };
-        ApiError::backend(
+        ApiError::numeric(
             StatusCode::NOT_FOUND,
             format!("{prefix}package '{package}' has no logfile"),
         )
@@ -385,7 +372,7 @@ fn archive_error(package: &MultibuildName, error: BuildReadError, entry: bool) -
 }
 
 fn log_entry(len: u64, mtime: Option<u64>) -> Result<Response, ApiError> {
-    backend_response(&Directory {
+    xml::response(&Directory {
         items: vec![DirectoryItem::Entry(DirectoryEntry {
             name: Some("_log".into()),
             size: Some(len),
@@ -396,10 +383,13 @@ fn log_entry(len: u64, mtime: Option<u64>) -> Result<Response, ApiError> {
     })
 }
 
-fn text(body: Body, content_type: &'static str, len: Option<u64>) -> Response {
+fn text(body: Body, len: Option<u64>) -> Response {
     let mut response = Response::new(body);
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(PLAIN_TEXT_CONTENT_TYPE),
+    );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

@@ -120,12 +120,10 @@ fn response(document: &Value, etag: &str) -> ResponseTemplate {
 }
 
 fn error(status: u16, code: &str) -> ResponseTemplate {
-    ResponseTemplate::new(status)
-        .set_body_raw(
-            format!(r#"<status code="{code}"><summary>Policy request rejected</summary></status>"#),
-            "application/xml; charset=utf-8",
-        )
-        .insert_header("x-opensuse-errorcode", code)
+    ResponseTemplate::new(status).set_body_raw(
+        format!(r#"<status code="{code}"><summary>Policy request rejected</summary></status>"#),
+        "application/xml",
+    )
 }
 
 fn stdout(output: &Output) -> &str {
@@ -393,20 +391,25 @@ async fn preserves_api_errors_and_never_falls_back_to_upstream_xml_endpoints() {
         diagnostic(&fixture.run(&["show", PROJECT, "--json"]).await, expected);
         fixture.requests(&["GET"]).await;
     }
-    for (status, code, expected) in [
-        (400, "invalid_scc_policy", "invalid scc policy"),
-        (403, "update_project_not_authorized", "permission denied"),
+    for (wire, expected) in [
+        (error(400, "invalid_scc_policy"), "invalid scc policy"),
         (
-            409,
-            "scc_capability_unavailable",
+            error(403, "update_project_not_authorized"),
+            "permission denied",
+        ),
+        (
+            ResponseTemplate::new(409)
+                .set_body_raw(
+                    r#"{"code":"scc_capability_unavailable"}"#,
+                    "application/problem+json",
+                )
+                .insert_header("x-opensuse-errorcode", "unrecognized"),
             "scc_capability_unavailable",
         ),
     ] {
         let fixture = Fixture::new().await;
         fixture.get(response(&document(0, json!({})), ETAG)).await;
-        fixture
-            .put(&json!({"mode": "bounded"}), error(status, code))
-            .await;
+        fixture.put(&json!({"mode": "bounded"}), wire).await;
         diagnostic(
             &fixture
                 .run(&["set", PROJECT, "--mode", "bounded", "--json"])

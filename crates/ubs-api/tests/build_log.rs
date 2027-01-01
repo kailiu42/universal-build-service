@@ -16,7 +16,7 @@ use tokio::time::{pause, resume, timeout};
 use tokio_util::sync::CancellationToken;
 use ubs_api::Api;
 use ubs_backend::LogSelect;
-use ubs_model::xml::{self, ApiStatus, Directory, directory::DirectoryItem, status::StatusItem};
+use ubs_model::xml::{self, Directory, directory::DirectoryItem};
 
 const LOG: &str = "/build/Core/standard/x86_64/app/_log";
 const PROJECT: &str = "/source/Core/_meta";
@@ -79,19 +79,10 @@ impl Fixture {
     }
 }
 
-fn assert_summary(response: &TestResponse, expected: &str) {
-    let status: ApiStatus = xml::from_str(response.text()).expect("OBS status");
-    assert!(
-        status.items.contains(&StatusItem::Summary(expected.into())),
-        "expected summary {expected:?}: {:?}",
-        status.items
-    );
-}
-
 fn assert_source_diagnostic(response: &TestResponse, expected: &str) {
     response.assert_status(StatusCode::OK);
     assert_eq!(response.text(), expected);
-    assert_eq!(response.headers[header::CONTENT_TYPE], "text/xml");
+    assert_eq!(response.headers[header::CONTENT_TYPE], "text/plain");
     assert_eq!(
         response.headers[header::CONTENT_LENGTH],
         expected.len().to_string().as_str()
@@ -125,7 +116,7 @@ async fn log_access_checks_package_before_download_policy() {
     let fixture = Fixture::start().await;
     let source = &fixture.source;
     let anonymous = source.call(Method::GET, LOG, None, "").await;
-    anonymous.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
+    anonymous.assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
     assert!(
         anonymous.headers[header::WWW_AUTHENTICATE]
             .to_str()
@@ -190,9 +181,9 @@ async fn log_access_checks_package_before_download_policy() {
         .await
         .assert_ok();
     let denied = source.call(Method::GET, flavor, Some(BOB), "").await;
-    denied.assert_error(StatusCode::FORBIDDEN, "download_binary_no_permission");
-    assert_summary(
-        &denied,
+    denied.assert_error_summary(
+        StatusCode::FORBIDDEN,
+        "download_binary_no_permission",
         "No permission to download binaries from package app:debug, project Core",
     );
     fixture.close().await;
@@ -210,8 +201,9 @@ async fn broken_source_link_takes_precedence_for_initial_log_requests() {
     source
         .call(Method::GET, FLAVOR_LOG, Some(BOB), "")
         .await
-        .assert_backend_error(
+        .assert_error_summary(
             StatusCode::NOT_FOUND,
+            "404",
             "remote error: package 'app:debug' has no logfile",
         );
 
@@ -236,8 +228,9 @@ async fn broken_source_link_takes_precedence_for_initial_log_requests() {
         .assert_ok();
 
     for query in ["?start=1", "?start=-1", "?start=00", "?start=-0"] {
-        fixture.get(query).await.assert_backend_error(
+        fixture.get(query).await.assert_error_summary(
             StatusCode::NOT_FOUND,
+            "404",
             "remote error: package 'app' has no logfile",
         );
     }
@@ -313,28 +306,33 @@ async fn archive_selection_entry_and_exclusive_offsets() {
     let fixture = Fixture::start().await;
     // crates/ubs-qa/recordings/upstream/p1/errors-backend: build-log-unbuilt
     for query in ["", "?start=1"] {
-        fixture.get(query).await.assert_backend_error(
+        fixture.get(query).await.assert_error_summary(
             StatusCode::NOT_FOUND,
+            "404",
             "remote error: package 'app' has no logfile",
         );
     }
-    fixture
-        .get("?view=entry")
-        .await
-        .assert_backend_error(StatusCode::NOT_FOUND, "package 'app' has no logfile");
-    for (query, summary) in [
-        ("?unexpected=1", "unknown parameter 'unexpected'"),
-        ("?start=nope", "Invalid parameter: start"),
+    fixture.get("?view=entry").await.assert_error_summary(
+        StatusCode::NOT_FOUND,
+        "404",
+        "package 'app' has no logfile",
+    );
+    for (query, code, summary) in [
+        ("?unexpected=1", "400", "unknown parameter 'unexpected'"),
+        (
+            "?start=nope",
+            "invalid_parameter",
+            "Invalid parameter: start",
+        ),
     ] {
         let response = fixture.get(query).await;
-        response.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
-        assert_summary(&response, summary);
+        response.assert_error_summary(StatusCode::BAD_REQUEST, code, summary);
     }
     for query in ["?start=0&start=1", "?nostream=true", "?last=0&last"] {
         fixture
             .get(query)
             .await
-            .assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
+            .assert_error(StatusCode::BAD_REQUEST, "400");
     }
     fixture
         .get("?view=fileinfo")
@@ -365,8 +363,11 @@ async fn archive_selection_entry_and_exclusive_offsets() {
         assert_eq!(response.body.as_ref(), expected, "{query}");
     }
     let out_of_range = fixture.get("?start=9").await;
-    out_of_range.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
-    assert_summary(&out_of_range, "start out of range: 9");
+    out_of_range.assert_error_summary(
+        StatusCode::BAD_REQUEST,
+        "invalid_parameter",
+        "start out of range: 9",
+    );
     fixture.reads.set_live(1, 0, b"live");
     for (query, expected) in [
         ("?last", raw),
@@ -410,8 +411,7 @@ async fn live_entry_and_worker_offset_rules() {
         ("?start=9", "Logfile is not that big"),
     ] {
         let response = fixture.get(query).await;
-        response.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
-        assert_summary(&response, summary);
+        response.assert_error_summary(StatusCode::BAD_REQUEST, "invalid_parameter", summary);
     }
     fixture.reads.set_live_unknown_end(1, 0, b"");
     fixture

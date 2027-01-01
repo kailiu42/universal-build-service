@@ -1,4 +1,6 @@
 mod support;
+#[path = "support/xml.rs"]
+pub mod xml;
 
 use std::{
     collections::HashMap,
@@ -492,10 +494,9 @@ async fn login_sets_session_and_mirrors_identity_without_persisting_plaintext_to
             .expect("challenge")
             .starts_with("Bearer ")
     );
-    assert_eq!(
-        xml.headers()[header::CONTENT_TYPE],
-        "application/xml; charset=utf-8"
-    );
+    let (parts, body) = xml.into_parts();
+    let body = to_bytes(body, 1 << 20).await.expect("read API error");
+    xml::assert_error(&parts.headers, &body, "authentication_required", None);
     let pretend_bearer =
         Request::get(SESSION).header(header::AUTHORIZATION, format!("Bearer {}", tokens.access));
     anonymous(send(&router, pretend_bearer).await, Some(LOGIN)).await;

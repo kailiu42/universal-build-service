@@ -17,9 +17,9 @@ use ubs_db::source::{
 };
 use ubs_model::types::ProjectName;
 
-use crate::error::{ApiError, XML_CONTENT_TYPE};
 pub(crate) use crate::xml::response as xml;
 use crate::{app::AppState, authz::Subject};
+use crate::{error::ApiError, xml::XML_CONTENT_TYPE};
 
 /// Resolve the caller's visibility in the database, not by enumerating
 /// hidden projects and authorizing them individually.
@@ -80,12 +80,10 @@ pub(crate) fn api_ok() -> Response {
         .into_response()
 }
 
-pub(crate) const BACKEND_OK_BODY: &str = "<status code=\"ok\" />\n";
-
 pub(crate) fn backend_ok() -> Response {
     (
-        [(header::CONTENT_TYPE, crate::xml::BACKEND_XML_CONTENT_TYPE)],
-        BACKEND_OK_BODY,
+        [(header::CONTENT_TYPE, XML_CONTENT_TYPE)],
+        "<status code=\"ok\" />\n",
     )
         .into_response()
 }

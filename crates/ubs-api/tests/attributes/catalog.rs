@@ -8,7 +8,7 @@ use ubs_model::xml::{
 
 use super::{
     ADMIN, ALICE, BOB, Method, PACKAGE_ATTRIBUTES, SourceApi, StatusCode, current, define, get,
-    identify, parse_attributes, rejected, setup_catalog, sources, write, xml,
+    identify, parse_attributes, setup_catalog, sources, write, xml,
 };
 
 async fn directory(api: &SourceApi, path: &str) -> Directory {
@@ -41,51 +41,65 @@ async fn catalog_validates_names_roots_defaults_and_rule_references() {
     setup_catalog(&api).await;
     assert_entries(&directory(&api, "/attribute").await, &["Catalog"]);
     assert_entries(&directory(&api, "/attribute/Catalog").await, &[]);
-    for (path, body) in [
+    for (path, body, code) in [
         (
             "/attribute/Catalog/_meta",
             r#"<definition name="Catalog" namespace="Catalog"/>"#,
+            "validation_failed",
         ),
-        ("/attribute/Catalog/_meta", r#"<namespace name="Other"/>"#),
+        (
+            "/attribute/Catalog/_meta",
+            r#"<namespace name="Other"/>"#,
+            "illegal_request",
+        ),
         (
             "/attribute/Catalog/_meta",
             r#"<namespace name="Catalog"><modifiable_by role="maintainer"/></namespace>"#,
+            "validation_failed",
         ),
         (
             "/attribute/Catalog/_meta",
             r#"<namespace name="Catalog"><modifiable_by/></namespace>"#,
+            "validation_failed",
         ),
         (
             "/attribute/Catalog/Probe/_meta",
             r#"<namespace name="Probe"/>"#,
+            "validation_failed",
         ),
         (
             "/attribute/Catalog/Probe/_meta",
             r#"<definition namespace="Other" name="Probe"/>"#,
+            "illegal_request",
         ),
         (
             "/attribute/Catalog/Probe/_meta",
             r#"<definition namespace="Catalog" name="Other"/>"#,
+            "illegal_request",
         ),
         (
             "/attribute/Catalog/Probe/_meta",
             r#"<definition namespace="Catalog" name="Probe"><default><value>two</value></default><allowed><value>one</value></allowed></definition>"#,
+            "Value 'two' is not allowed. Please use one of: one",
         ),
         (
             "/attribute/Catalog/Probe/_meta",
             r#"<definition namespace="Catalog" name="Probe"><count>0</count><default><value>one</value></default></definition>"#,
+            "has 1 values, but only 0 are allowed",
         ),
         (
             "/attribute/Catalog/Probe/_meta",
             r#"<definition namespace="Catalog" name="Probe"><modifiable_by role="no-such-role"/></definition>"#,
+            "validation_failed",
         ),
         (
             "/attribute/Catalog/Bad%3AName/_meta",
             r#"<definition namespace="Catalog" name="Bad:Name"/>"#,
+            "invalid_attribute_error",
         ),
     ] {
         let response = api.call(Method::PUT, path, Some(ADMIN), body).await;
-        rejected(&response, StatusCode::BAD_REQUEST);
+        response.assert_error(StatusCode::BAD_REQUEST, code);
     }
     for (path, body) in [
         (
@@ -218,17 +232,13 @@ async fn catalog_permissions_use_existing_rules_and_follow_namespace_revocation(
         r#"<definition namespace="Catalog" name="Probe"><modifiable_by user="bob"/></definition>"#;
     let alice_rule = r#"<definition namespace="Catalog" name="Probe"><modifiable_by user="alice"/></definition>"#;
 
-    rejected(
-        &api.call(Method::PUT, namespace_uri, Some(ALICE), group_namespace)
-            .await,
-        StatusCode::FORBIDDEN,
-    );
+    api.call(Method::PUT, namespace_uri, Some(ALICE), group_namespace)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "admin_required");
     write(&api, Method::POST, namespace_uri, ADMIN, group_namespace).await;
-    rejected(
-        &api.call(Method::DELETE, "/attribute/Catalog", Some(ALICE), "")
-            .await,
-        StatusCode::FORBIDDEN,
-    );
+    api.call(Method::DELETE, "/attribute/Catalog", Some(ALICE), "")
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "admin_required");
     api.call(Method::PUT, type_uri, Some(BOB), bob_rule)
         .await
         .assert_error(StatusCode::FORBIDDEN, "create_attrib_type_not_authorized");
@@ -248,16 +258,14 @@ async fn catalog_permissions_use_existing_rules_and_follow_namespace_revocation(
     )
     .await;
     setup_catalog(&api).await;
-    rejected(
-        &api.call(
-            Method::DELETE,
-            "/attribute/Catalog/NamespaceOnly",
-            Some(ALICE),
-            "",
-        )
-        .await,
-        StatusCode::FORBIDDEN,
-    );
+    api.call(
+        Method::DELETE,
+        "/attribute/Catalog/NamespaceOnly",
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "delete_attrib_type_not_authorized");
     write(&api, Method::DELETE, "/attribute/Catalog/Probe", ALICE, "").await;
     write(
         &api,

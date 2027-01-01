@@ -139,7 +139,7 @@ impl Remote<'_> {
         let response = match response {
             Err(error)
                 if matches!(options.source_mode, BranchSourceMode::AllowMissing)
-                    && has_status_code(&error, "not_missing") =>
+                    && error.error_code() == Some("not_missing") =>
             {
                 query.pop();
                 query.push(("newinstance", Bool(true)));
@@ -163,18 +163,8 @@ impl Remote<'_> {
     }
 }
 
-fn has_status_code(error: &ApiError, expected: &str) -> bool {
-    match error {
-        ApiError::Http {
-            status: Some(status),
-            ..
-        } => status.code == expected,
-        _ => error.error_code() == Some(expected),
-    }
-}
-
 fn existing_target(error: &ApiError) -> Option<BranchPackage> {
-    if !has_status_code(error, "double_branch_package") {
+    if error.error_code() != Some("double_branch_package") {
         return None;
     }
     let (project, package) = error

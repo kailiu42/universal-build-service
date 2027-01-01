@@ -796,16 +796,7 @@ pub(crate) fn read_error(error: SourceServiceError) -> ApiError {
 fn passthrough_error(error: SourceServiceError) -> ApiError {
     match error.kind {
         SourceErrorKind::NotFound if error.code == "unknown_revision" => {
-            ApiError::backend(StatusCode::NOT_FOUND, "no such revision")
-        }
-        SourceErrorKind::NotFound => ApiError::backend(StatusCode::NOT_FOUND, error.summary),
-        SourceErrorKind::BadRequest
-            if matches!(
-                error.code.as_str(),
-                "source_service_failed" | "source_service_running"
-            ) =>
-        {
-            ApiError::backend_summary(StatusCode::BAD_REQUEST, error.summary)
+            ApiError::new(StatusCode::NOT_FOUND, error.code, "no such revision")
         }
         _ => read_error(error),
     }
@@ -825,7 +816,7 @@ pub(crate) fn directory_response(mut directory: Directory) -> Result<Response, A
         })
         .count();
     directory.items.rotate_left(metadata);
-    xml::backend_list_response(&directory, directory.items.is_empty())
+    xml::list_response(&directory, directory.items.is_empty())
 }
 
 fn sanitize_link_errors(directory: &mut Directory, target: links::LinkTarget) {

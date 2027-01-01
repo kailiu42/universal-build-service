@@ -323,9 +323,8 @@ async fn replay(suite: &str, setup: &[Setup], steps: &[Step]) {
         let response = send(&api, method, &path, token, step.payload, suite, &captures).await;
         response
             .assert_status(StatusCode::from_u16(recorded.status).expect("recorded HTTP status"));
-        // The recording stores only the media type essence. Rails XML also sends a charset.
         let content_type = match recorded.media_type.as_str() {
-            "application/xml" => "application/xml; charset=utf-8",
+            "text/xml" => "application/xml",
             media_type => media_type,
         };
         assert_eq!(

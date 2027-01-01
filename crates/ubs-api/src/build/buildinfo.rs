@@ -90,7 +90,7 @@ impl From<BuildInfoError> for ApiError {
             BuildInfoError::Backend(error) => error.detail().map(str::to_owned),
             BuildInfoError::Kind { detail, .. } => detail,
         };
-        Self::backend(status, detail.map_or(Cow::Borrowed(fallback), Cow::Owned))
+        Self::numeric(status, detail.map_or(Cow::Borrowed(fallback), Cow::Owned))
     }
 }
 
@@ -102,7 +102,7 @@ mod tests {
     use crate::error::ERROR_CODE;
 
     #[tokio::test]
-    async fn client_errors_use_the_backend_xml_shape() {
+    async fn client_errors_with_no_business_code_use_the_http_status_number() {
         for (kind, detail, status, summary) in [
             (
                 BackendErrorKind::InvalidInput,
@@ -123,18 +123,16 @@ mod tests {
             })
             .into_response();
             assert_eq!(response.status(), status);
-            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/xml");
-            assert!(!response.headers().contains_key(ERROR_CODE));
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/xml");
+            assert_eq!(response.headers()[ERROR_CODE], status.as_str());
             let body = to_bytes(response.into_body(), 1024)
                 .await
                 .expect("status XML");
             let code = status.as_u16();
             assert_eq!(
                 body,
-                format!(
-                    "<status code=\"{code}\">\n  <summary>{summary}</summary>\n  <details>{code} {summary}</details>\n</status>\n"
-                )
-                .as_str()
+                format!("<status code=\"{code}\">\n  <summary>{summary}</summary>\n</status>\n")
+                    .as_str()
             );
         }
     }

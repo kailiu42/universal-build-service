@@ -447,16 +447,12 @@ async fn token_trigger_reports_safe_server_denials_without_resending() {
     ] {
         let server = MockServer::start().await;
         let dir = sandbox(&server);
-        let body = format!(
-            r#"<status code="{code}"><summary>{SECRET}</summary><details>{SECRET}</details></status>"#
-        );
+        let body = format!(r#"<status code="{code}"><summary>{SECRET}</summary></status>"#);
         respond(
             &server,
             "POST",
             "/trigger",
-            ResponseTemplate::new(status)
-                .insert_header("x-opensuse-errorcode", code)
-                .set_body_string(body),
+            ResponseTemplate::new(status).set_body_raw(body, "application/xml"),
         )
         .await;
 

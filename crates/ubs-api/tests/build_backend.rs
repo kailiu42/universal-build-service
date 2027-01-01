@@ -282,18 +282,20 @@ async fn binary_index_and_shard_ranges_agree() -> Result<()> {
             StatusCode::PARTIAL_CONTENT,
         )
         .await?;
+        assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
         assert_eq!(headers[header::CONTENT_RANGE], content_range);
         assert_eq!(headers[header::CONTENT_LENGTH], "3");
         assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
         assert_eq!(body.as_ref(), expected);
     }
-    let error = request(
+    let (headers, error) = request_with_body(
         &router,
         range("bytes=8-"),
+        Body::empty(),
         StatusCode::RANGE_NOT_SATISFIABLE,
     )
     .await?;
-    support::xml::validate(&error, "status.rng");
+    support::xml::assert_error(&headers, &error, "range_not_satisfiable", None);
     build.close().await;
     Ok(())
 }
@@ -380,7 +382,7 @@ async fn build_reason_is_reserved_and_requires_target_download_permission() -> R
     ] {
         api.call(Method::GET, uri, Some(BOB), "")
             .await
-            .assert_backend_error(StatusCode::NOT_FOUND, summary);
+            .assert_error_summary(StatusCode::NOT_FOUND, "404", summary);
     }
     api.call(
         Method::PUT,

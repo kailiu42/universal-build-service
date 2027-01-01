@@ -425,8 +425,7 @@ async fn manual_service_without_a_configured_sandbox_leaves_the_checkout_unchang
 #[tokio::test]
 async fn missing_package_falls_back_once_and_accepts_an_empty_project_plan() {
     let server = ScriptedServer::start([
-        post(PROJECT_SERVICES, 404, "")
-            .with_response_header("X-Opensuse-Errorcode", "unknown_package"),
+        post(PROJECT_SERVICES, 404, r#"<status code="unknown_package"/>"#),
         post(FALLBACK, 200, "<services/>"),
     ])
     .await;
@@ -455,16 +454,18 @@ async fn project_service_lookup_errors_are_reported_without_running_local_servic
         for (status, label, reason) in errors.into_iter().chain(cases.iter().copied()) {
             let mut steps = Vec::new();
             if path == FALLBACK {
-                steps.push(
-                    post(PROJECT_SERVICES, 404, "")
-                        .with_response_header("X-Opensuse-Errorcode", "unknown_package"),
-                );
+                steps.push(post(
+                    PROJECT_SERVICES,
+                    404,
+                    r#"<status code="unknown_package"/>"#,
+                ));
             }
-            let mut failure = post(path, status, "");
-            if !label.is_empty() {
-                failure = failure.with_response_header("X-Opensuse-Errorcode", label);
-            }
-            steps.push(failure);
+            let body = if label.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<status code="{label}"/>"#)
+            };
+            steps.push(post(path, status, body));
             let server = ScriptedServer::start(steps).await;
             let (dir, mut cli) = osc(&server.uri());
             let xml = "<services><service name='set_version' mode='localonly'/></services>";

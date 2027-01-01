@@ -23,7 +23,7 @@ use ubs_model::{
 use crate::{
     app::AppState,
     auth::Principal,
-    error::{ApiError, XML_CONTENT_TYPE},
+    error::ApiError,
     mcp::conditional::Condition,
     source::{api_ok, invalid, scm, unsupported, xml, yocto, yocto_plan},
 };
@@ -463,7 +463,7 @@ async fn write_check(
 fn check_response(document: yocto::check::Document) -> Response {
     (
         document.headers,
-        [(header::CONTENT_TYPE, XML_CONTENT_TYPE)],
+        [(header::CONTENT_TYPE, crate::xml::XML_CONTENT_TYPE)],
         document.xml,
     )
         .into_response()

@@ -12,12 +12,17 @@ use ubs_model::service::ServiceSelection;
 
 const PROJECT_SERVICES: &str =
     "<services><service name=\"set_version\" mode=\"manual\" /></services>";
+const UNKNOWN_PACKAGE: &str = r#"<status code="unknown_package"/>"#;
 
 #[tokio::test]
 async fn unselected_inherited_services_do_not_need_a_sandbox_or_clear_existing_results() {
     let server = ScriptedServer::start(vec![
-        ScriptedStep::new("POST", "/source/P/K?cmd=getprojectservices", 404, "")
-            .with_response_header("X-Opensuse-Errorcode", "unknown_package"),
+        ScriptedStep::new(
+            "POST",
+            "/source/P/K?cmd=getprojectservices",
+            404,
+            UNKNOWN_PACKAGE,
+        ),
         ScriptedStep::new(
             "POST",
             "/source/P/_project?cmd=getprojectservices",
@@ -82,9 +87,8 @@ async fn project_service_lookup_does_not_retry_the_project_itself() {
         "POST",
         "/source/P/_project?cmd=getprojectservices",
         404,
-        "",
-    )
-    .with_response_header("X-Opensuse-Errorcode", "unknown_package")])
+        UNKNOWN_PACKAGE,
+    )])
     .await;
     let temp = tempfile::tempdir().expect("test directory");
     let uri = server.uri();

@@ -41,9 +41,8 @@ use ubs_db::{
 use ubs_model::{
     types::{Attempt, JobId, PackageCode, Producer, Prpa, RepoStateCode},
     xml::{
-        self, ApiStatus, BuildStatus, ResultList, WireValue,
+        self, BuildStatus, ResultList, WireValue,
         result::{RepositoryResult, ResultEntry},
-        status::StatusItem,
     },
 };
 use upstream::{Recording, assert_xml_eq, scenario_body};
@@ -160,19 +159,6 @@ fn statuses(target: &RepositoryResult) -> Vec<(&str, &str)> {
         .collect()
 }
 
-fn assert_error(reply: &TestResponse, status: StatusCode, code: &str, message: &str) {
-    reply.assert_error(status, code);
-    let error: ApiStatus = xml::from_str(reply.text()).expect("OBS status");
-    assert!(
-        error
-            .items
-            .iter()
-            .any(|item| matches!(item, StatusItem::Summary(text) if text.contains(message))),
-        "{}",
-        reply.text(),
-    );
-}
-
 #[tokio::test]
 async fn validates_access_and_query_before_returning_results() {
     let (api, reads) = fixture(Duration::from_secs(3)).await;
@@ -222,17 +208,25 @@ async fn validates_access_and_query_before_returning_results() {
             "400",
             "invalid boolean parameter 'multibuild'",
         ),
-        ("?oldstate=123", "invalid_parameter", "oldstate"),
+        (
+            "?oldstate=123",
+            "invalid_parameter",
+            "Invalid parameter: oldstate",
+        ),
         (
             "?locallink=",
             "400",
             "invalid boolean parameter 'locallink'",
         ),
-        ("?view=versrel&view=info", "unsupported", "view 'info'"),
-        ("?view=stats", "unsupported", "view 'stats'"),
+        (
+            "?view=versrel&view=info",
+            "unsupported",
+            "Unsupported: view 'info'",
+        ),
+        ("?view=stats", "unsupported", "Unsupported: view 'stats'"),
     ] {
         let reply = response(&api, suffix).await;
-        assert_error(&reply, StatusCode::BAD_REQUEST, error, message);
+        reply.assert_error_summary(StatusCode::BAD_REQUEST, error, message);
     }
     for (suffix, error, message) in [
         (
@@ -247,7 +241,7 @@ async fn validates_access_and_query_before_returning_results() {
         ),
     ] {
         let reply = response(&api, suffix).await;
-        assert_error(&reply, StatusCode::NOT_FOUND, error, message);
+        reply.assert_error_summary(StatusCode::NOT_FOUND, error, message);
     }
     let visible = result(
         &api,
@@ -658,7 +652,7 @@ async fn replays_upstream_build_results() {
         response.assert_status(StatusCode::from_u16(step.status).expect("recorded HTTP status"));
         assert_eq!(
             response.headers[header::CONTENT_TYPE],
-            step.media_type.as_str(),
+            "application/xml",
             "{context}: content type"
         );
         assert_xml_eq(&response.body, body, &[], &[], &context);

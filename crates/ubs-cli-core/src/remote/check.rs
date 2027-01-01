@@ -162,16 +162,12 @@ impl<'client> Remote<'client> {
                 // Ordinary metadata checks exact source-package ownership. Only its
                 // typed absence can lead to the composition's logical-package API,
                 // which independently checks ownership by current plans or saved rules.
-                Err(ApiError::Http {
-                    code: StatusCode::NOT_FOUND,
-                    ref error_code,
-                    ref status,
-                    ..
-                }) if error_code
-                    .as_deref()
-                    .or_else(|| status.as_ref().map(|status| status.code.as_str()))
-                    == Some("unknown_package") =>
-                {
+                Err(
+                    error @ ApiError::Http {
+                        code: StatusCode::NOT_FOUND,
+                        ..
+                    },
+                ) if error.error_code() == Some("unknown_package") => {
                     let response = self
                         .send(
                             Method::GET,

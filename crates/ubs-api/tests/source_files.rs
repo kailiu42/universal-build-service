@@ -468,7 +468,7 @@ async fn streamed_upload_staging_and_ranges_preserve_files_and_revisions() {
         .assert_ok();
     api.call(Method::GET, FILE, Some(BOB), "")
         .await
-        .assert_backend_error(StatusCode::NOT_FOUND, "foo: no such file");
+        .assert_error_summary(StatusCode::NOT_FOUND, "unknown_file", "foo: no such file");
     let empty = api
         .call(
             Method::GET,
@@ -539,7 +539,7 @@ async fn file_writes_validate_permissions_options_and_xml_without_creating_revis
     }
     api.call(Method::GET, FILE, Some(ALICE), "")
         .await
-        .assert_backend_error(StatusCode::NOT_FOUND, "foo: no such file");
+        .assert_error_summary(StatusCode::NOT_FOUND, "unknown_file", "foo: no such file");
     // recordings/upstream/p1/errors-backend/001-delete-missing-file.body.xml
     api.call(Method::DELETE, FILE, Some(ALICE), "")
         .await
@@ -661,6 +661,10 @@ async fn file_writes_validate_permissions_options_and_xml_without_creating_revis
 async fn assert_source_bytes(api: &SourceApi, path: &str, contents: &[u8]) {
     let stored = api.call(Method::GET, path, Some(BOB), "").await;
     stored.assert_status(StatusCode::OK);
+    assert_eq!(
+        stored.headers[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
     assert_eq!(stored.body.as_ref(), contents, "{path}");
 }
 
@@ -734,11 +738,19 @@ async fn missing_source_and_metadata_revisions_use_backend_errors() {
     // recordings/upstream/p1/errors-backend/002-filelist-unknown-revision.body.xml
     api.call(Method::GET, &format!("{PACKAGE}?rev=999"), Some(ALICE), "")
         .await
-        .assert_backend_error(StatusCode::NOT_FOUND, "no such revision");
+        .assert_error_summary(
+            StatusCode::NOT_FOUND,
+            "unknown_revision",
+            "no such revision",
+        );
     // recordings/upstream/p1/errors-backend/003-meta-unknown-revision.body.xml
     api.call(Method::GET, &format!("{METADATA}?rev=999"), Some(ALICE), "")
         .await
-        .assert_backend_error(StatusCode::NOT_FOUND, "revision '999' does not exist");
+        .assert_error_summary(
+            StatusCode::NOT_FOUND,
+            "unknown_revision",
+            "revision '999' does not exist",
+        );
     api.close().await;
 }
 

@@ -843,7 +843,7 @@ async fn diff_defaults_to_previous_revision_and_reverses_to_empty() -> anyhow::R
     .await?;
 
     let result = f.service.diff_sources(diff(&source), &Gate::Allow).await?;
-    assert_eq!(result.content_type, "text/xml");
+    assert_eq!(result.content_type, "application/xml");
     assert!(
         result
             .body

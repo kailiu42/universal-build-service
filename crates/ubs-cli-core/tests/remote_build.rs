@@ -504,6 +504,7 @@ async fn one_shot_results_return_gateway_error_after_request_retries() {
         ),
         "expected a typed HTTP 502 error, got {error:?}"
     );
+    assert_eq!(error.error_code(), Some("bad_gateway"));
     assert_eq!(error.summary(), Some("upstream unavailable"));
     assert_eq!(error.http_body(), Some(ERROR_XML));
     let requests = server.received_requests().await.expect("recorded requests");

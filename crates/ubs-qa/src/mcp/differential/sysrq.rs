@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf, time::Duration};
 
 use anyhow::{Context as _, Result, ensure};
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -241,12 +241,23 @@ async fn exercise(
                 denied.status() == StatusCode::FORBIDDEN
                     && denied
                         .headers()
+                        .get(header::CONTENT_TYPE)
+                        .is_some_and(|value| value == "application/xml")
+                    && denied
+                        .headers()
                         .get("x-opensuse-errorcode")
                         .is_some_and(|code| code == DENIAL),
                 "expected public SysRq authorization denial {DENIAL}, got HTTP {}",
                 denied.status()
             );
-            denied.status().as_u16()
+            let status = denied.status().as_u16();
+            let body = denied.bytes().await?;
+            let doc = roxmltree::Document::parse(std::str::from_utf8(&body)?)?;
+            ensure!(
+                crate::xml::check_error_status(doc.root_element())? == DENIAL,
+                "public SysRq error body has the wrong status code"
+            );
+            status
         }
     };
     // Give an erroneous notification a chance to reach the independent observer

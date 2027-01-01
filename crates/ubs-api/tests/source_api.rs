@@ -147,7 +147,11 @@ async fn source_errors_match_obs_status_receipts() {
         "",
     )
     .await
-    .assert_backend_error(StatusCode::NOT_FOUND, "missing.txt: no such file");
+    .assert_error_summary(
+        StatusCode::NOT_FOUND,
+        "unknown_file",
+        "missing.txt: no such file",
+    );
 
     for (method, path, token, body, status, code, summary) in [
         (
@@ -690,12 +694,7 @@ async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
     create_core(&api).await;
     let empty = api.call(Method::GET, CONFIG, Some(BOB), "").await;
     empty.assert_status(StatusCode::OK);
-    assert!(
-        empty.headers[header::CONTENT_TYPE]
-            .to_str()
-            .expect("text type")
-            .starts_with("text/plain")
-    );
+    assert_eq!(empty.headers[header::CONTENT_TYPE], "text/plain");
     assert!(empty.body.is_empty());
     api.call(Method::PUT, CONFIG, Some(BOB), "Macros:\n")
         .await

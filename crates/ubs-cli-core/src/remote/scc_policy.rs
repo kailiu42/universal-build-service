@@ -250,10 +250,11 @@ fn request_failure(source: ApiError, write: bool) -> Failure {
         code: &'a str,
     }
 
-    let problem = source
-        .http_body()
-        .and_then(|body| serde_json::from_slice::<Problem<'_>>(body).ok());
-    let error_code = source.error_code().or(problem.map(|problem| problem.code));
+    let error_code = source.error_code().or_else(|| {
+        serde_json::from_slice::<Problem<'_>>(source.http_body()?)
+            .ok()
+            .map(|problem| problem.code)
+    });
     let (message, unknown) = match &source {
         ApiError::Http { code, .. } => match *code {
             StatusCode::BAD_REQUEST => ("invalid SCC policy or project", false),

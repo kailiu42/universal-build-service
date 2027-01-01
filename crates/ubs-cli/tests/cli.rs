@@ -355,8 +355,9 @@ async fn api_xml_404_uses_upstream_diagnostic_and_exit_code() {
     let server = MockServer::start().await;
     let dir = setup(&server, "");
     Mock::given(path("/missing"))
-        .respond_with(ResponseTemplate::new(404).set_body_string(
+        .respond_with(ResponseTemplate::new(404).set_body_raw(
             r#"<status code="unknown_package"><summary>No such package</summary></status>"#,
+            "application/xml",
         ))
         .expect(1)
         .mount(&server)
@@ -372,6 +373,59 @@ async fn api_xml_404_uses_upstream_diagnostic_and_exit_code() {
         String::from_utf8(output.stderr).expect("UTF-8 stderr"),
         "Server returned an error: HTTP Error 404: Not Found\nNo such package\n"
     );
+}
+
+#[tokio::test]
+async fn api_xml_401_and_409_report_only_the_safe_summary() {
+    let server = MockServer::start().await;
+    let dir = setup(&server, "");
+    for (route, status, body, diagnostic) in [
+        (
+            "/unauthorized",
+            401,
+            r#"<status code="authentication_required"><summary>Sign in to continue</summary></status>"#,
+            "Unauthorized\nSign in to continue",
+        ),
+        (
+            "/conflict",
+            409,
+            concat!(
+                r#"<status code="source_changed">"#,
+                "<summary>Source&#x9b; changed &amp; needs a refresh</summary>",
+                "</status>",
+            ),
+            "Conflict\nSource changed & needs a refresh",
+        ),
+        (
+            "/noncanonical",
+            409,
+            concat!(
+                r#"<status code="source_changed">"#,
+                "<summary>sensitive-server-summary</summary>",
+                "<details>sensitive-server-details</details>",
+                "</status>",
+            ),
+            "Conflict",
+        ),
+    ] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(status).set_body_raw(body, "application/xml"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = osc(&dir)
+            .args(["api", route])
+            .env("OSC_ACCESS_TOKEN", WC_TOKEN)
+            .output()
+            .await
+            .expect("osc error response");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).expect("UTF-8 stderr"),
+            format!("Server returned an error: HTTP Error {status}: {diagnostic}\n"),
+        );
+    }
 }
 
 #[tokio::test]

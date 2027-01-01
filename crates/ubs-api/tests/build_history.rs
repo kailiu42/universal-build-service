@@ -7,9 +7,8 @@ use ubs_db::auth::users::{PgUsers, Suspension, UserRepository};
 use ubs_model::{
     types::BuildOutcome,
     xml::{
-        self, ApiStatus, WireValue,
+        self, WireValue,
         history::{BuildHistory, JobHistList},
-        status::StatusItem,
     },
 };
 
@@ -369,7 +368,7 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
     let api = fixture().await;
     for uri in [PACKAGE, JOBS, PROJECT] {
         let response = api.call(Method::GET, uri, None, "").await;
-        response.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        response.assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
         assert!(
             response.headers[header::WWW_AUTHENTICATE]
                 .to_str()
@@ -382,20 +381,19 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
                 .assert_error(StatusCode::NOT_FOUND, "unknown_project");
         }
         let unknown = get(&api, &format!("{uri}?unexpected=1")).await;
-        unknown.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
-        let status: ApiStatus = xml::from_str(unknown.text()).expect("OBS error");
-        assert!(
-            status.items.iter().any(|item| matches!(
-                item,
-                StatusItem::Summary(summary) if summary.contains("unknown parameter 'unexpected'")
-            )),
-            "{}",
-            unknown.text()
+        unknown.assert_error_summary(
+            StatusCode::BAD_REQUEST,
+            "400",
+            "unknown parameter 'unexpected'",
         );
-        for query in ["limit=1&limit=2", "limit=-1", "limit=4294967296"] {
+        for (query, code) in [
+            ("limit=1&limit=2", "400"),
+            ("limit=-1", "invalid_parameter"),
+            ("limit=4294967296", "invalid_parameter"),
+        ] {
             get(&api, &format!("{uri}?{query}"))
                 .await
-                .assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
+                .assert_error(StatusCode::BAD_REQUEST, code);
         }
     }
     // recordings/upstream/p1/errors-backend/006-build-history-unknown-repository.body.xml
@@ -412,7 +410,7 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
         for endpoint in ["_jobhistory", "fakepackage/_history"] {
             get(&api, &format!("{target}/{endpoint}"))
                 .await
-                .assert_backend_error(StatusCode::NOT_FOUND, summary);
+                .assert_error_summary(StatusCode::NOT_FOUND, "404", summary);
         }
     }
     get(&api, "/build/Core/standard/x86_64/missing/_history")
@@ -420,7 +418,7 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
         .assert_error(StatusCode::NOT_FOUND, "unknown_package");
     get(&api, &format!("{PACKAGE}?code=lastfailures"))
         .await
-        .assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
+        .assert_error(StatusCode::BAD_REQUEST, "400");
     for uri in [JOBS, PROJECT] {
         get(
             &api,
@@ -438,13 +436,13 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
                 .await
                 .assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
         }
-        for query in [
-            "endtime_start=1&endtime_start=2",
-            "endtime_end=9223372036854775807",
+        for (query, code) in [
+            ("endtime_start=1&endtime_start=2", "400"),
+            ("endtime_end=9223372036854775807", "invalid_parameter"),
         ] {
             get(&api, &format!("{uri}?{query}"))
                 .await
-                .assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
+                .assert_error(StatusCode::BAD_REQUEST, code);
         }
     }
     let combinations = (0..17)

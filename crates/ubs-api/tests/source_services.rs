@@ -38,10 +38,9 @@ use ubs_model::{
     service::{ServiceRunId, ServiceSelection},
     types::{Rev, SrcMd5},
     xml::{
-        self, ApiStatus, Directory, RevisionList,
+        self, Directory, RevisionList,
         directory::{DirectoryItem, DirectorySource, ServiceInfo},
         services::Services,
-        status::StatusItem,
     },
 };
 
@@ -136,12 +135,11 @@ async fn waitservice_reports_a_scm_failure_using_the_source_service_error_format
         )
         .await
         .expect("record credential-free SCM failure");
-    post(&api, WAIT, ALICE, "")
-        .await
-        .assert_rescued_backend_error(
-            StatusCode::BAD_REQUEST,
-            "repository not found or access denied",
-        );
+    post(&api, WAIT, ALICE, "").await.assert_error_summary(
+        StatusCode::BAD_REQUEST,
+        "source_service_failed",
+        "repository not found or access denied",
+    );
 
     put(&api, &format!("{PACKAGE}/_meta"), "<package/>")
         .await
@@ -185,9 +183,11 @@ async fn waitservice_reports_a_scm_failure_using_the_source_service_error_format
     .await
     .expect("settle project sync");
     tx.commit().await.expect("commit SCM result");
-    post(&api, WAIT, ALICE, "")
-        .await
-        .assert_rescued_backend_error(StatusCode::BAD_REQUEST, "invalid package metadata");
+    post(&api, WAIT, ALICE, "").await.assert_error_summary(
+        StatusCode::BAD_REQUEST,
+        "source_service_failed",
+        "invalid package metadata",
+    );
     post(&api, &format!("{PROJECT}/other?cmd=waitservice"), ALICE, "")
         .await
         .assert_backend_ok();
@@ -228,9 +228,11 @@ async fn no_tasks(api: &SourceApi) {
 async fn project_service_definition_preserves_bytes_history_and_project_policy() {
     let api = fixture().await;
     let first = "<?xml version=\"1.0\"?>\n<services><!-- preserve formatting --></services>\n";
-    get(&api, PROJECT_DEFINITION)
-        .await
-        .assert_backend_error(StatusCode::NOT_FOUND, "_service: no such file");
+    get(&api, PROJECT_DEFINITION).await.assert_error_summary(
+        StatusCode::NOT_FOUND,
+        "unknown_file",
+        "_service: no such file",
+    );
     for (method, code) in [
         (Method::PUT, "put_file_no_permission"),
         (Method::DELETE, "delete_file_no_permission"),
@@ -285,9 +287,11 @@ async fn project_service_definition_preserves_bytes_history_and_project_policy()
     api.call(Method::DELETE, PROJECT_DEFINITION, Some(ALICE), "")
         .await
         .assert_ok();
-    get(&api, PROJECT_DEFINITION)
-        .await
-        .assert_backend_error(StatusCode::NOT_FOUND, "_service: no such file");
+    get(&api, PROJECT_DEFINITION).await.assert_error_summary(
+        StatusCode::NOT_FOUND,
+        "unknown_file",
+        "_service: no such file",
+    );
     for (rev, original) in [(1, first), (2, ACTIVE)] {
         let response = get(&api, &format!("{PROJECT_DEFINITION}?rev={rev}")).await;
         response.assert_status(StatusCode::OK);
@@ -582,7 +586,7 @@ async fn waiting_pins_the_run_and_disconnect_does_not_cancel_the_next_run() {
     drop(replica);
     get(&api, &format!("{PACKAGE}/{PRODUCT}?expand=1"))
         .await
-        .assert_backend_xml(StatusCode::BAD_REQUEST, "status.rng");
+        .assert_error(StatusCode::BAD_REQUEST, "source_service_running");
     assert_eq!(
         settle(
             &api,
@@ -595,9 +599,11 @@ async fn waiting_pins_the_run_and_disconnect_does_not_cancel_the_next_run() {
     );
     let summary = "source service verification failed";
     for (path, user) in [(WAIT, BOB), (MERGE, ALICE)] {
-        post(&api, path, user, "")
-            .await
-            .assert_rescued_backend_error(StatusCode::BAD_REQUEST, summary);
+        post(&api, path, user, "").await.assert_error_summary(
+            StatusCode::BAD_REQUEST,
+            "source_service_failed",
+            summary,
+        );
     }
     let raw = get(&api, &format!("{PACKAGE}?rev=latest")).await;
     let raw_directory = directory(&raw);
@@ -614,12 +620,11 @@ async fn waiting_pins_the_run_and_disconnect_does_not_cancel_the_next_run() {
         format!("{PACKAGE}?expand=1"),
         format!("{PACKAGE}/{PRODUCT}?expand=1"),
     ] {
-        let failed = get(&api, &path).await;
-        failed.assert_backend_xml(StatusCode::BAD_REQUEST, "status.rng");
-        let error: ApiStatus = xml::from_str_strict(failed.text()).expect("backend service error");
-        assert_eq!(error.origin, None);
-        assert_eq!(error.code, "400");
-        assert_eq!(error.items, [StatusItem::Summary(summary.into())]);
+        get(&api, &path).await.assert_error_summary(
+            StatusCode::BAD_REQUEST,
+            "source_service_failed",
+            summary,
+        );
     }
     let old = get(&api, &format!("{PACKAGE}/{PRODUCT}?rev={}", first_run.mark)).await;
     old.assert_status(StatusCode::OK);
@@ -699,7 +704,11 @@ async fn merge_is_conflict_safe_and_returns_the_checked_in_revision() {
     assert_eq!(committed.text(), OUTPUT);
     get(&api, &format!("{DEFINITION}?rev=latest"))
         .await
-        .assert_backend_error(StatusCode::NOT_FOUND, "_service: no such file");
+        .assert_error_summary(
+            StatusCode::NOT_FOUND,
+            "unknown_file",
+            "_service: no such file",
+        );
     no_tasks(&api).await;
     api.close().await;
 }

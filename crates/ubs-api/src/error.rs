@@ -6,17 +6,9 @@ use axum::{
 };
 use ubs_model::xml::{self, ApiStatus, status::StatusItem};
 
-pub(crate) const ERROR_CODE: HeaderName = HeaderName::from_static("x-opensuse-errorcode");
-pub(crate) const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
+use crate::xml::XML_CONTENT_TYPE;
 
-#[derive(Clone, Copy, Debug)]
-enum Origin {
-    Rails,
-    Backend,
-    BackendSummary,
-    // Rails rescue_handler.rb:25-31 adds origin to Backend::Error before rendering XML.
-    RescuedBackend,
-}
+pub(crate) const ERROR_CODE: HeaderName = HeaderName::from_static("x-opensuse-errorcode");
 
 #[derive(Clone)]
 pub(crate) struct ErrorCode(pub(crate) Cow<'static, str>);
@@ -27,7 +19,6 @@ pub(crate) struct CurrentValidator(pub(crate) HeaderValue);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ApiError {
-    origin: Origin,
     status: StatusCode,
     code: Cow<'static, str>,
     summary: Cow<'static, str>,
@@ -42,7 +33,6 @@ impl ApiError {
         summary: impl Into<Cow<'static, str>>,
     ) -> Self {
         Self {
-            origin: Origin::Rails,
             status,
             code: code.into(),
             summary: summary.into(),
@@ -51,33 +41,9 @@ impl ApiError {
         }
     }
 
-    pub(crate) fn backend(status: StatusCode, summary: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            origin: Origin::Backend,
-            ..Self::new(status, status.as_u16().to_string(), summary)
-        }
-    }
-
-    pub(crate) fn backend_summary(
-        status: StatusCode,
-        summary: impl Into<Cow<'static, str>>,
-    ) -> Self {
-        Self {
-            origin: Origin::BackendSummary,
-            ..Self::backend(status, summary)
-        }
-    }
-
-    pub(crate) fn rescued_backend(
-        status: StatusCode,
-        summary: impl Into<Cow<'static, str>>,
-    ) -> Self {
-        Self::backend(status, summary).with_backend_origin()
-    }
-
-    pub(crate) fn with_backend_origin(mut self) -> Self {
-        self.origin = Origin::RescuedBackend;
-        self
+    /// Use the HTTP status number when the operation has no named business code.
+    pub(crate) fn numeric(status: StatusCode, summary: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(status, status.as_u16().to_string(), summary)
     }
 
     pub(crate) fn authentication_required() -> Self {
@@ -155,54 +121,21 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(mut self) -> Response {
         let current_validator = self.take_current_validator();
-        let (content_type, origin, items) = match self.origin {
-            Origin::Rails => {
-                let Ok(code) = HeaderValue::from_str(&self.code) else {
-                    return ApiError::internal("Invalid OBS error code").into_response();
-                };
-                self.headers.insert(ERROR_CODE, code);
-                (
-                    XML_CONTENT_TYPE,
-                    None,
-                    vec![StatusItem::Summary(self.summary.into())],
-                )
-            }
-            Origin::RescuedBackend => (
-                XML_CONTENT_TYPE,
-                Some("backend".into()),
-                vec![StatusItem::Summary(self.summary.into())],
-            ),
-            Origin::BackendSummary => (
-                crate::xml::BACKEND_XML_CONTENT_TYPE,
-                None,
-                vec![StatusItem::Summary(self.summary.into())],
-            ),
-            Origin::Backend => {
-                let details = format!("{} {}", self.code, self.summary);
-                (
-                    crate::xml::BACKEND_XML_CONTENT_TYPE,
-                    None,
-                    vec![
-                        StatusItem::Summary(self.summary.into()),
-                        StatusItem::Details(details),
-                    ],
-                )
-            }
+        let Ok(code) = HeaderValue::from_str(&self.code) else {
+            return Self::internal("Invalid OBS error code").into_response();
         };
-        let code = if matches!(self.origin, Origin::RescuedBackend) {
-            self.status.as_u16().to_string()
-        } else {
-            self.code.into_owned()
-        };
+        self.headers.insert(ERROR_CODE, code);
         let wire = ApiStatus {
-            code,
-            origin,
-            items,
+            code: self.code.into_owned(),
+            origin: None,
+            items: vec![StatusItem::Summary(self.summary.into())],
         };
         let body =
             xml::to_string(&wire).expect("scalar status and summary always serialize as XML");
-        self.headers
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        self.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(XML_CONTENT_TYPE),
+        );
         let mut response = (
             self.status,
             self.headers,
@@ -223,70 +156,30 @@ mod tests {
     use axum::body::to_bytes;
 
     #[tokio::test]
-    async fn backend_errors_keep_the_audit_code_but_not_the_rails_header() {
-        let response =
-            ApiError::backend(StatusCode::NOT_FOUND, "missing.txt: no such file").into_response();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/xml");
-        assert!(!response.headers().contains_key(ERROR_CODE));
-        assert_eq!(
-            response
-                .extensions()
-                .get::<ErrorCode>()
-                .expect("audit code")
-                .0,
-            "404"
-        );
-        let body = to_bytes(response.into_body(), 1024)
-            .await
-            .expect("status XML");
-        assert_eq!(
-            body,
-            "<status code=\"404\">\n  <summary>missing.txt: no such file</summary>\n  <details>404 missing.txt: no such file</details>\n</status>\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn rescued_backend_errors_identify_the_origin_and_keep_the_audit_code() {
-        let response =
-            ApiError::rescued_backend(StatusCode::BAD_REQUEST, "key required").into_response();
+    async fn error_code_is_shared_by_xml_header_and_audit_extension() {
+        let response = ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+            "Invalid parameter: <a&b>",
+        )
+        .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            response.headers()[header::CONTENT_TYPE],
-            "application/xml; charset=utf-8"
-        );
-        assert!(!response.headers().contains_key(ERROR_CODE));
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/xml");
+        assert_eq!(response.headers()[ERROR_CODE], "invalid_parameter");
         assert_eq!(
             response
                 .extensions()
                 .get::<ErrorCode>()
                 .expect("audit code")
                 .0,
-            "400"
+            "invalid_parameter"
         );
         let body = to_bytes(response.into_body(), 1024)
             .await
             .expect("status XML");
         assert_eq!(
             body,
-            "<status code=\"400\" origin=\"backend\">\n  <summary>key required</summary>\n</status>\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn rails_errors_have_a_named_code_and_no_details() {
-        let response = ApiError::missing().into_response();
-        assert_eq!(
-            response.headers()[header::CONTENT_TYPE],
-            "application/xml; charset=utf-8"
-        );
-        assert_eq!(response.headers()[ERROR_CODE], "not_found");
-        let body = to_bytes(response.into_body(), 1024)
-            .await
-            .expect("status XML");
-        assert_eq!(
-            body,
-            "<status code=\"not_found\">\n  <summary>Not found</summary>\n</status>\n"
+            "<status code=\"invalid_parameter\">\n  <summary>Invalid parameter: &lt;a&amp;b&gt;</summary>\n</status>\n"
         );
     }
 }
