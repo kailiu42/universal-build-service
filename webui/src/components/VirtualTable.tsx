@@ -130,11 +130,21 @@ export function VirtualTable<T>({
     },
   });
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = getKey
-    ? (item, _delta, instance) => {
+    ? (item, delta, instance) => {
         const scrollOffset = instance.scrollOffset ?? window.scrollY;
-        return instance.itemSizeCache.has(item.key)
-          ? item.end <= scrollOffset && instance.scrollDirection !== "backward"
-          : item.start < scrollOffset;
+        if (!instance.itemSizeCache.has(item.key))
+          return item.start < scrollOffset;
+        // A partially visible details row can shrink past the viewport top
+        // when a later row opens. Keep that later row at its visible position.
+        if (
+          delta < 0 &&
+          item.index < expandedIndex &&
+          item.start < scrollOffset
+        )
+          return true;
+        return (
+          item.end <= scrollOffset && instance.scrollDirection !== "backward"
+        );
       }
     : undefined;
   const items = virtualizer.getVirtualItems();

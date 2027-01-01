@@ -962,6 +962,16 @@ test("rapid keyboard switches show only the current Monitor row details without 
   const last = row("pkg-142").getByRole("button", { name: /^broken:/ });
   const panel = table.getByRole("region", { name: panelName });
   const detailRows = table.locator("tr.build-inline-details-row");
+  const heading = panel.getByRole("heading", { name: panelName });
+  const visibleBelowHeader = (target: Locator) =>
+    target.evaluate((element) => {
+      const bounds = element.getBoundingClientRect();
+      const header = element.closest("table")!.tHead!.getBoundingClientRect();
+      return (
+        bounds.top >= Math.max(0, header.bottom) &&
+        bounds.bottom <= window.innerHeight
+      );
+    });
   await first.press("Enter");
   await expect(panel.getByRole("listitem")).toHaveCount(3);
   await sameRow.press("Enter");
@@ -970,6 +980,21 @@ test("rapid keyboard switches show only the current Monitor row details without 
   ).toBeVisible();
   await expect(first).toHaveAttribute("aria-expanded", "false");
   await expect(sameRow).toHaveAttribute("aria-expanded", "true");
+  await first.press("Enter");
+  await expect(panel.getByRole("listitem")).toHaveCount(3);
+  await detailRows.evaluate((element) =>
+    window.scrollTo(0, element.getBoundingClientRect().bottom + scrollY - 130),
+  );
+  const oldBounds = await detailRows.boundingBox();
+  expect(oldBounds!.y).toBeLessThan(0);
+  expect(oldBounds!.y + oldBounds!.height).toBeGreaterThan(0);
+  expect(await visibleBelowHeader(second)).toBe(true);
+  await second.press("Enter");
+  await expect(heading).toBeFocused();
+  await expect.poll(() => visibleBelowHeader(heading)).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(second).toBeFocused();
+  await expect.poll(() => visibleBelowHeader(second)).toBe(true);
   await second.press("Enter");
   await last.press("Space");
   expect(await detailRows.count()).toBe(1);
