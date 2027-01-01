@@ -43,12 +43,12 @@ use crate::{
         conditional::{self, Condition},
     },
     source::meta,
-    ui::{UiError, problem::Problem},
+    ui::{UiError, access::ProjectPolicyBearer, problem::Problem},
 };
 
 use super::meta::required_if_match;
 
-const PROJECT_POLICY: &str = "/ui-api/v1/projects/{project}/resource-policy";
+pub(in crate::ui) const PROJECT_POLICY: &str = "/ui-api/v1/projects/{project}/resource-policy";
 const PACKAGE_POLICY: &str = "/ui-api/v1/projects/{project}/packages/{package}/resource-policy";
 const OPTIONS: &str = "/ui-api/v1/resource-options";
 const CAPABILITY: &str = "/ui-api/v1/resource-capabilities/{name}";
@@ -152,37 +152,47 @@ struct ResourceOptions {
 }
 
 /// Read resource restrictions and edit permissions for a visible project.
+///
+/// If supplied, Authorization must authenticate an administrator using OIDC Bearer.
+/// Such requests do not use the session cookie.
 #[utoipa::path(
     get, path = PROJECT_POLICY, operation_id = "getProjectResourcePolicy",
-    security((), ("sessionCookie" = [])),
+    security((), ("sessionCookie" = []), ("oidcBearer" = [])),
     params(("project" = String, Path)),
     responses(
         (status = 200, body = ResourcePolicyDocument, headers(("ETag" = String))),
+        (status = 401, description = "Authentication required or invalid credentials", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, description = "Bearer identity is not an administrator", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 404, description = "Project is absent or not visible", body = Problem<'_>, content_type = "application/problem+json")
     )
 )]
 async fn get_project_resource_policy(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    bearer: Option<Extension<ProjectPolicyBearer>>,
     Path(project): Path<ProjectName>,
 ) -> Result<Response, UiError> {
-    Ok(get_policy(&state, &principal, &project, None).await?)
+    Ok(get_policy(&state, &principal, &project, None, bearer.is_some()).await?)
 }
 
 /// Replace project resource restrictions. Omit all overrides to clear the policy.
+///
+/// If supplied, Authorization must authenticate an administrator using OIDC Bearer.
+/// Such requests do not use the session cookie or require CSRF protection.
 #[utoipa::path(
     put, path = PROJECT_POLICY, operation_id = "putProjectResourcePolicy",
-    security(("sessionCookie" = [])),
+    security(("sessionCookie" = []), ("oidcBearer" = [])),
     params(
         ("project" = String, Path),
         ("If-Match" = String, Header, description = "The strong ETag from the last read"),
-        ("X-CSRF-Token" = String, Header)
+        ("X-CSRF-Token" = Option<String>, Header, description = "Required for session writes only; not used with administrator Bearer authentication")
     ),
     request_body = ResourcePolicyFields,
     responses(
         (status = 200, body = ResourcePolicyDocument, headers(("ETag" = String))),
         (status = 400, description = "Invalid policy value", body = Problem<'_>, content_type = "application/problem+json"),
-        (status = 403, description = "Edit, lock or field permission denied", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required or invalid credentials", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, description = "Administrator, CSRF, edit, lock or field permission check failed", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 404, description = "Project is absent or not visible", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 412, description = "Stale ETag", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 428, description = "Missing If-Match", body = Problem<'_>, content_type = "application/problem+json")
@@ -191,11 +201,21 @@ async fn get_project_resource_policy(
 async fn put_project_resource_policy(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    bearer: Option<Extension<ProjectPolicyBearer>>,
     Path(project): Path<ProjectName>,
     headers: HeaderMap,
     Json(new): Json<ResourcePolicy>,
 ) -> Result<Response, UiError> {
-    Ok(put_policy(&state, &principal, &project, None, &headers, &new).await?)
+    Ok(put_policy(
+        &state,
+        &principal,
+        &project,
+        None,
+        &headers,
+        &new,
+        bearer.is_some(),
+    )
+    .await?)
 }
 
 /// Read a package's resource restrictions and the project policy it inherits.
@@ -213,7 +233,7 @@ async fn get_package_resource_policy(
     Extension(principal): Extension<Principal>,
     Path((project, package)): Path<(ProjectName, PackageName)>,
 ) -> Result<Response, UiError> {
-    Ok(get_policy(&state, &principal, &project, Some(&package)).await?)
+    Ok(get_policy(&state, &principal, &project, Some(&package), false).await?)
 }
 
 /// Replace package resource restrictions. Omit all overrides to clear the policy.
@@ -245,7 +265,16 @@ async fn put_package_resource_policy(
     headers: HeaderMap,
     Json(new): Json<ResourcePolicy>,
 ) -> Result<Response, UiError> {
-    Ok(put_policy(&state, &principal, &project, Some(&package), &headers, &new).await?)
+    Ok(put_policy(
+        &state,
+        &principal,
+        &project,
+        Some(&package),
+        &headers,
+        &new,
+        false,
+    )
+    .await?)
 }
 
 #[derive(Clone, Copy)]
@@ -414,6 +443,7 @@ async fn get_policy(
     principal: &Principal,
     project: &ProjectName,
     package: Option<&PackageName>,
+    require_admin: bool,
 ) -> Result<Response, ApiError> {
     // Visibility, edit permissions and policy must come from the same snapshot.
     let mut tx = state
@@ -425,6 +455,9 @@ async fn get_policy(
         Principal::Anonymous => Subject::public(),
         Principal::User { user_id, .. } => Subject::for_owner(&mut tx, *user_id).await?,
     };
+    if require_admin {
+        subject.require_admin()?;
+    }
     let scope = subject.project_snapshot(&mut tx, project).await?;
     let project_id = scope.id();
     let (package_id, decision) = if let Some(package) = package {
@@ -464,6 +497,7 @@ async fn put_policy(
     package: Option<&PackageName>,
     headers: &HeaderMap,
     new: &ResourcePolicy,
+    require_admin: bool,
 ) -> Result<Response, ApiError> {
     let subject = state.authz.subject_uncached(principal).await?;
     let target = Target::resolve(state, &subject, project, package).await?;
@@ -484,6 +518,9 @@ async fn put_policy(
     } else {
         subject
     };
+    if require_admin {
+        subject.require_admin()?;
+    }
     let (scope, _) = subject.project_in(&mut tx, locked_project).await?;
     let decision = if let Some((package, id)) = package.zip(target.package) {
         let locked = PgPackages

@@ -1,4 +1,4 @@
-//! Browser session, JSON and event endpoints, separate from bearer routes.
+//! Browser session, JSON and event endpoints; project resource policy also accepts admin Bearer.
 
 mod access;
 mod auth;

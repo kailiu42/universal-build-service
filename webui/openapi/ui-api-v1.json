@@ -5767,6 +5767,7 @@
     "/ui-api/v1/projects/{project}/resource-policy": {
       "get": {
         "summary": "Read resource restrictions and edit permissions for a visible project.",
+        "description": "If supplied, Authorization must authenticate an administrator using OIDC Bearer.\nSuch requests do not use the session cookie.",
         "operationId": "getProjectResourcePolicy",
         "parameters": [
           {
@@ -5795,6 +5796,26 @@
               }
             }
           },
+          "401": {
+            "description": "Authentication required or invalid credentials",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Bearer identity is not an administrator",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Project is absent or not visible",
             "content": {
@@ -5813,11 +5834,15 @@
           {},
           {
             "sessionCookie": []
+          },
+          {
+            "oidcBearer": []
           }
         ]
       },
       "put": {
         "summary": "Replace project resource restrictions. Omit all overrides to clear the policy.",
+        "description": "If supplied, Authorization must authenticate an administrator using OIDC Bearer.\nSuch requests do not use the session cookie or require CSRF protection.",
         "operationId": "putProjectResourcePolicy",
         "parameters": [
           {
@@ -5840,9 +5865,10 @@
           {
             "name": "X-CSRF-Token",
             "in": "header",
-            "required": true,
+            "description": "Required for session writes only; not used with administrator Bearer authentication",
+            "required": false,
             "schema": {
-              "type": "string"
+              "type": ["string", "null"]
             }
           }
         ],
@@ -5883,8 +5909,18 @@
               }
             }
           },
+          "401": {
+            "description": "Authentication required or invalid credentials",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "403": {
-            "description": "Edit, lock or field permission denied",
+            "description": "Administrator, CSRF, edit, lock or field permission check failed",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5930,6 +5966,9 @@
         "security": [
           {
             "sessionCookie": []
+          },
+          {
+            "oidcBearer": []
           }
         ]
       }
@@ -14018,6 +14057,11 @@
       }
     },
     "securitySchemes": {
+      "oidcBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "OIDC access token for site administrators only, on project resource policy operations."
+      },
       "sessionCookie": {
         "type": "apiKey",
         "in": "cookie",
