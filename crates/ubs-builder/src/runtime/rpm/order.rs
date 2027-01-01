@@ -12,6 +12,7 @@ use rpm_version::Evr;
 pub(super) struct Package {
     pub id: u64,
     pub install: bool,
+    pub provides_usrmerge_links: bool,
     pub path: PathBuf,
     pub requirements: Vec<Dependency>,
     pub provides: Vec<Dependency>,
