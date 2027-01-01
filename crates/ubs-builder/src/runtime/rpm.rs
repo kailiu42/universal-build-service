@@ -754,7 +754,8 @@ fn output_role(metadata: &rpm::PackageMetadata, main_package: &str) -> Result<Fi
 ///
 /// # Errors
 /// Rejects missing, non-regular, or malformed artifacts, names that disagree with
-/// their headers, and manifests without exactly one source RPM and a main RPM.
+/// their headers, and manifests without exactly one source RPM and at least one
+/// binary RPM.
 pub(super) fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> Result<()> {
     let directory = open(
         staging,
@@ -799,7 +800,7 @@ pub(super) fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> R
         );
         meta.get_name()?.to_owned()
     };
-    let mut has_main = false;
+    let mut has_binary = false;
     for entry in manifest.files.iter().filter(|entry| !is_source(entry)) {
         let role = output_role(&inspect(entry)?, &main)?;
         ensure!(
@@ -807,9 +808,9 @@ pub(super) fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> R
             "staged RPM role disagrees with header: {:?}",
             entry.relative_name
         );
-        has_main |= role == FileRole::MainPackage;
+        has_binary = true;
     }
-    ensure!(has_main, "missing staged main RPM");
+    ensure!(has_binary, "missing staged binary RPM");
     Ok(())
 }
 
@@ -836,16 +837,21 @@ fn output_name_matches(meta: &rpm::PackageMetadata, filename: &str) -> Result<bo
 mod tests {
     use std::{
         collections::BTreeSet,
-        fs, io,
+        fs::{self, File},
+        io::{self, Write as _},
+        path::Path,
         sync::Mutex,
         time::{Duration, Instant},
     };
 
-    use anyhow::Context as _;
+    use anyhow::{Context as _, Result};
     use prost::Message;
+    use rpm::{Header, HeaderEntry, IndexData, IndexTag, Lead, PackageMetadata};
     use ubs_proto::builder::{PROTOCOL_MINOR, v1};
+    use v1::{FileEntry, FileRole, Manifest};
 
     use super::super::{Context, Credits, Inbox, Outputs, Wire, disk, guest};
+    use super::verify_rpm_artifacts;
     use crate::{
         core::{
             tests::{RUN, profile, spec, start},
@@ -929,6 +935,155 @@ mod tests {
             super::changelog(&mut context, "/ubs-build/SOURCES/demo.spec")?,
             None
         );
+        Ok(())
+    }
+
+    fn stage_rpm(staging: &Path, name: &str, role: FileRole) -> Result<FileEntry> {
+        let string = |tag: IndexTag, value: &str| {
+            HeaderEntry::new(tag.into(), IndexData::StringTag(value.into()))
+        };
+        let header_type = if role == FileRole::SourcePackage {
+            HeaderEntry::new(
+                IndexTag::RPMTAG_SOURCEPACKAGE.into(),
+                IndexData::Int32(vec![1]),
+            )
+        } else {
+            string(IndexTag::RPMTAG_SOURCERPM, "zlib-1-1.src.rpm")
+        };
+        let nvr = format!("{name}-1-1");
+        let metadata = PackageMetadata {
+            lead: Lead::new(&nvr),
+            signature: Header::new_empty(),
+            header: Header::from_entries(
+                [
+                    string(IndexTag::RPMTAG_NAME, name),
+                    string(IndexTag::RPMTAG_VERSION, "1"),
+                    string(IndexTag::RPMTAG_RELEASE, "1"),
+                    string(IndexTag::RPMTAG_ARCH, "x86_64"),
+                    header_type,
+                ],
+                IndexTag::RPMTAG_HEADERIMMUTABLE,
+            ),
+        };
+        let suffix = if role == FileRole::SourcePackage {
+            "src"
+        } else {
+            "x86_64"
+        };
+        let relative_name = format!("{nvr}.{suffix}.rpm");
+        let mut file = File::create(staging.join(&relative_name))?;
+        metadata.write(&mut file)?;
+        // The bounded header reader requires a byte after the headers but does not parse it.
+        file.write_all(&[0])?;
+        Ok(FileEntry {
+            relative_name,
+            size_bytes: file.metadata()?.len(),
+            role: role as i32,
+            ..Default::default()
+        })
+    }
+
+    fn assert_staged_rpm_error(staging: &Path, manifest: &Manifest, expected: &str) {
+        let error = verify_rpm_artifacts(staging, manifest).expect_err("invalid staged RPMs");
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
+
+    #[test]
+    fn staged_rpm_accepts_binaries_with_different_names_from_source() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let staging = staging.path();
+        let manifest = Manifest {
+            files: vec![
+                stage_rpm(staging, "zlib", FileRole::SourcePackage)?,
+                stage_rpm(staging, "libz1", FileRole::Package)?,
+                stage_rpm(staging, "zlib-devel", FileRole::Package)?,
+            ],
+        };
+        verify_rpm_artifacts(staging, &manifest)
+    }
+
+    #[test]
+    fn staged_rpm_requires_main_role_for_same_name_binary() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let staging = staging.path();
+        let mut manifest = Manifest {
+            files: vec![
+                stage_rpm(staging, "zlib", FileRole::SourcePackage)?,
+                stage_rpm(staging, "zlib", FileRole::MainPackage)?,
+            ],
+        };
+        verify_rpm_artifacts(staging, &manifest)?;
+        manifest.files[1].role = FileRole::Package as i32;
+        assert_staged_rpm_error(staging, &manifest, "staged RPM role disagrees with header");
+        Ok(())
+    }
+
+    #[test]
+    fn staged_rpm_requires_one_source_and_at_least_one_binary() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let staging = staging.path();
+        let source = stage_rpm(staging, "zlib", FileRole::SourcePackage)?;
+        let binary = stage_rpm(staging, "libz1", FileRole::Package)?;
+        let other_source = stage_rpm(staging, "other", FileRole::SourcePackage)?;
+        for (files, diagnostic) in [
+            (vec![source.clone()], "missing staged binary RPM"),
+            (vec![binary.clone()], "missing staged source RPM"),
+            (
+                vec![source, binary, other_source],
+                "expected exactly one staged source RPM",
+            ),
+        ] {
+            assert_staged_rpm_error(staging, &Manifest { files }, diagnostic);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staged_rpm_rejects_false_role_and_filename() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let staging = staging.path();
+        let mut manifest = Manifest {
+            files: vec![
+                stage_rpm(staging, "zlib", FileRole::SourcePackage)?,
+                stage_rpm(staging, "libz1", FileRole::Package)?,
+            ],
+        };
+        manifest.files[1].role = FileRole::MainPackage as i32;
+        assert_staged_rpm_error(staging, &manifest, "staged RPM role disagrees with header");
+
+        let binary = &mut manifest.files[1];
+        binary.role = FileRole::Package as i32;
+        let wrong_name = "libz1-2-1.x86_64.rpm";
+        fs::rename(
+            staging.join(&binary.relative_name),
+            staging.join(wrong_name),
+        )?;
+        binary.relative_name = wrong_name.into();
+        assert_staged_rpm_error(staging, &manifest, "staged RPM name disagrees with header");
+        Ok(())
+    }
+
+    #[test]
+    fn staged_rpm_rejects_wrong_size_non_regular_and_empty_binaries() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let staging = staging.path();
+        let mut manifest = Manifest {
+            files: vec![
+                stage_rpm(staging, "zlib", FileRole::SourcePackage)?,
+                stage_rpm(staging, "libz1", FileRole::Package)?,
+            ],
+        };
+        let path = staging.join(&manifest.files[1].relative_name);
+        manifest.files[1].size_bytes += 1;
+        assert_staged_rpm_error(staging, &manifest, "invalid staged artifact");
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        manifest.files[1].size_bytes = fs::metadata(&path)?.len();
+        assert_staged_rpm_error(staging, &manifest, "invalid staged artifact");
+        fs::remove_dir(&path)?;
+        fs::write(path, [])?;
+        manifest.files[1].size_bytes = 0;
+        assert_staged_rpm_error(staging, &manifest, "read staged RPM header");
         Ok(())
     }
 

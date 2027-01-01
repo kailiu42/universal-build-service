@@ -418,7 +418,12 @@ fn receive_run(
                         && receive.stage.is_none(),
                     "unexpected output manifest"
                 );
-                validate_manifest(&manifest, limits.max_output_bytes, limits.max_output_files)?;
+                validate_manifest(
+                    &manifest,
+                    spec,
+                    limits.max_output_bytes,
+                    limits.max_output_files,
+                )?;
                 let stage = Stage::new(staging, manifest, message.seq, spec.pesign_handoff())?;
                 for entry in stage
                     .manifest
@@ -1071,11 +1076,13 @@ mod tests {
             }
             self.begin(Collect);
             self.push(Body::Manifest(manifest.clone()));
-            self.push(Body::File(File {
-                id: 1,
-                offset: 0,
-                data: ARTIFACT_DATA.to_vec(),
-            }));
+            for entry in manifest.files.iter().filter(|entry| entry.size_bytes > 0) {
+                self.push(Body::File(File {
+                    id: entry.id,
+                    offset: 0,
+                    data: ARTIFACT_DATA.to_vec(),
+                }));
+            }
         }
 
         fn success(&mut self, manifest: Manifest) {
@@ -1513,6 +1520,51 @@ mod tests {
         let (mut spec, profile) = project_material_spec(&["_projectcert.crt"]);
         spec.required_features.push(PESIGN_HANDOFF_FEATURE.into());
         (spec, profile)
+    }
+
+    #[test]
+    fn receives_rpm_subpackages_without_a_main_package() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let trace = Trace::default();
+        let products = [
+            ("zlib-1-1.src.rpm", FileRole::SourcePackage),
+            ("libz1-1-1.x86_64.rpm", FileRole::Package),
+            ("zlib-devel-1-1.x86_64.rpm", FileRole::Package),
+        ];
+        let result = execute_replay(staging.path(), &trace, |run| {
+            run.end(v1::Phase::Bootstrap);
+            let manifest = Manifest {
+                files: products
+                    .into_iter()
+                    .zip(1..)
+                    .map(|((name, role), id)| FileEntry {
+                        id,
+                        relative_name: name.into(),
+                        size_bytes: ARTIFACT_DATA.len() as u64,
+                        sha256: Sha256::digest(ARTIFACT_DATA).to_vec(),
+                        md5: Md5::digest(ARTIFACT_DATA).to_vec(),
+                        role: role.into(),
+                    })
+                    .collect(),
+            };
+            run.stream_artifacts(&manifest);
+            run.success(manifest);
+        })?;
+        let artifacts = result.artifacts.context("expected verified artifacts")?;
+        assert_eq!(result.report.outcome(), v1::Outcome::Success);
+        let manifest = result.report.manifest.context("expected report manifest")?;
+        assert_eq!(
+            manifest
+                .files
+                .iter()
+                .map(|entry| (entry.relative_name.as_str(), entry.role()))
+                .collect::<Vec<_>>(),
+            products
+        );
+        for (name, _) in products {
+            assert_eq!(std::fs::read(artifacts.path().join(name))?, ARTIFACT_DATA);
+        }
+        Ok(())
     }
 
     fn empty_sidecar_manifest(name: &str, role: FileRole) -> Manifest {

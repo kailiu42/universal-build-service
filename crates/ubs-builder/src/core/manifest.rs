@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use md5::{Digest, Md5};
 use ubs_proto::{builder::v1, dataplane::validate_result_name};
 
-use super::{ValidationError, checked_span};
+use super::{
+    PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE, ValidatedSpec, ValidationError, checked_span,
+};
 
 pub(super) enum ProjectMaterial {
     Certificate,
@@ -79,11 +81,15 @@ pub(crate) fn optional_empty_pesign_handoff(name: &str) -> bool {
 
 /// Validate a successful result manifest before verifying any file bytes.
 ///
+/// Ordinary RPM builds may produce only subpackages. Their source RPM and
+/// package identities are checked by the format-specific verifier.
+///
 /// # Errors
 /// Rejects unsafe/duplicate names, duplicate or zero IDs, bad digest sizes,
-/// unknown roles, missing or empty main packages, and limit overruns.
+/// unknown roles, missing or empty required packages, and limit overruns.
 pub fn validate_manifest(
     manifest: &v1::Manifest,
+    spec: &ValidatedSpec,
     max_bytes: u64,
     max_files: u32,
 ) -> Result<(), ValidationError> {
@@ -93,7 +99,15 @@ pub fn validate_manifest(
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let mut total = 0;
-    let mut has_main = false;
+    let wire_spec = spec.spec();
+    let allow_subpackages = wire_spec.format() == v1::RecipeFormat::Rpm
+        && !wire_spec.required_features.iter().any(|feature| {
+            matches!(
+                feature.as_str(),
+                PESIGN_HANDOFF_FEATURE | PESIGN_REPACKAGE_FEATURE
+            )
+        });
+    let mut has_required_package = false;
     for entry in &manifest.files {
         validate_output_name(&entry.relative_name)?;
         if !insert_entry_id(entry.id, |id| ids.insert(id))
@@ -105,9 +119,17 @@ pub fn validate_manifest(
             return Err(ValidationError::Manifest("digest length"));
         }
         match v1::FileRole::try_from(entry.role) {
-            Ok(v1::FileRole::MainPackage) if entry.size_bytes > 0 => has_main = true,
             Ok(v1::FileRole::MainPackage) => {
-                return Err(ValidationError::Manifest("empty main package"));
+                if entry.size_bytes == 0 {
+                    return Err(ValidationError::Manifest("empty main package"));
+                }
+                has_required_package = true;
+            }
+            Ok(v1::FileRole::Package) if allow_subpackages => {
+                if entry.size_bytes == 0 {
+                    return Err(ValidationError::Manifest("empty binary RPM"));
+                }
+                has_required_package = true;
             }
             Ok(v1::FileRole::Package | v1::FileRole::SourcePackage | v1::FileRole::Auxiliary) => {}
             Ok(v1::FileRole::Unspecified) | Err(_) => {
@@ -117,8 +139,12 @@ pub fn validate_manifest(
         total = checked_span(total, entry.size_bytes, max_bytes)
             .ok_or(ValidationError::Limit("output bytes"))?;
     }
-    if !has_main {
-        return Err(ValidationError::Manifest("missing main package"));
+    if !has_required_package {
+        return Err(ValidationError::Manifest(if allow_subpackages {
+            "missing binary RPM"
+        } else {
+            "missing main package"
+        }));
     }
     Ok(())
 }
