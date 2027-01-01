@@ -11,12 +11,12 @@ use ubs_db::yocto::{domains, projects};
 use ubs_model::yocto::YoctoRole;
 
 const YAML: &str = "version: 1\n\
-release: kirkstone\n\
+release: scarthgap\n\
 bitbake: { project: home:alice }\n\
 distro: poky\n\
 repositories: { rpi5: { machine: raspberrypi5 } }\n\
 targets: [core-image-minimal]\n";
-const SHA256: &str = "5d225ecc339296a375e7c456c6be8e3b2ed9d419692fb175a0ecf5b2b2839922";
+const SHA256: &str = "16c434c2746428841be791190629524129b962c265794cc3918921b75c819fbf";
 
 #[tokio::test]
 async fn revisions_preserve_original_yaml_history_and_publish_matching_events() {

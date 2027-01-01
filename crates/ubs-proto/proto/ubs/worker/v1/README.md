@@ -171,8 +171,8 @@ replace worker authentication, job or lease fencing, or storage authorization.
 ## Yocto
 
 Yocto additionally requires a matching typed Yocto offer, including on
-resume. The worker task schema is distinct from the session revision and
-the planner's JSON schema. The offer authorizes no task with a different
+resume. The worker task schema is distinct from the session revision.
+The offer authorizes no task with a different
 executor identity or an unlisted task schema.
 
 - `AssignJob.yocto_task` replaces, and must not accompany, ordinary `buildinfo`.
@@ -184,9 +184,12 @@ executor identity or an unlisted task schema.
   commit alone. Cache inputs identify a trust domain, object kind, relative
   path, and SHA-256; they are not arbitrary URLs or grants. Verify retrieved
   bytes before use. The ordinary resource grant and lease rules still apply.
-  The sstate relay reports cache misses for objects belonging to BitBake PNs
-  in `ignore_sstate`, equivalent to rebuilding after `cleansstate` without
-  changing signatures.
+  The worker leaves objects for BitBake PNs in `ignore_sstate` out of the
+  local mirror, without changing signatures.
+- `AssignJob.yocto_prepare_task` is mutually exclusive with `yocto_task`
+  and `buildinfo`. It carries a frozen resolve, plan, or fetch assignment.
+  Plan material and fetch receipts are uploaded as staged files under the
+  ordinary job lease; preparation does not send `yocto_output`.
 - `SessionRequest.job_progress` is optional and may be coalesced or dropped.
   Report progress only for an assignment received or resumed by the session,
   with its current job, attempt, lease, and an assigned unit. Advance the sequence
@@ -194,7 +197,7 @@ executor identity or an unlisted task schema.
   new sequence. Stale or out-of-order reports do not affect the job. Progress
   does not renew the lease, commit results, or block heartbeats and terminal
   messages.
-- `CommitResultRequest.yocto_output` is for a Yocto assignment only and
+- `CommitResultRequest.yocto_output` is for a Yocto build assignment only and
   cannot accompany `boot_failure`. It reports outcomes for build units
   including successes in a partially failed batch. Success includes cache
   restoration and carries the actual signature, which may differ from the
@@ -233,10 +236,11 @@ runner or call `CommitResult`.
   assignment.
 - `schema_version` must be `1` or `2` and obey the
   [recipe check policy](#recipe-check-policy). `plan_id` must be positive,
-  and `mode` either `BATCH` or `PRECISE`. The `units` list must be nonempty,
+  and `mode` must be `BATCH`. The `units` list must be nonempty,
   with nonempty, distinct entries. Units are OBS identifiers, not BitBake
   targets.
-- `release` must be `KIRKSTONE` or `SCARTHGAP`. `executor_image` is an OCI
+- `release` must be `SCARTHGAP`. `PRECISE` and `KIRKSTONE` remain on the
+  wire for compatibility but are rejected in new work. `executor_image` is an OCI
   **manifest** digest (`sha256:` followed by 64 lowercase hex digits).
   `context_digest` is the frozen `yocto_contexts.digest` (64 lowercase hex
   digits, no prefix); it is for audit, not recomputation or authorization.
@@ -273,22 +277,24 @@ runner or call `CommitResult`.
   kind (`SSTATE`, `DOWNLOAD`, `PLAN`, or `ATTRIBUTION`), a relative object
   path, and a 64-digit lowercase hex SHA-256 of the object.
 
-Use the same frozen inputs and sandbox paths as the planner (RFC-0005 §8.1).
+Use the frozen inputs and sandbox paths defined in RFC-0005 §8.1.
 The worker uses `release` to select its executor configuration and must match
 the local image's manifest digest to `executor_image`. Neither field is sent
 in the runner JSON. Construct the runner's `build` request as follows:
 
 | Runner field | Source |
 | --- | --- |
-| `schema_version` | The runner's own schema version (`1` for the existing runner), not the worker protocol's `YoctoTask.schema_version` |
+| `schema_version` | `YoctoTask.schema_version` |
 | `bitbake_commit` | `execution.bitbake.commit` |
 | `core_project` | `execution.core_project` when present; otherwise omit |
 | `machine`, `distro`, `targets`, `local_conf`, `revisions` | Corresponding `execution` fields, unchanged |
 | `layers` | `{project, mount, subdir, commit}` for each `YoctoTask.layers` entry in order; convert an empty `subdir` to `"."` |
 | `units` | `YoctoTask.units` |
+| `check_disabled_units` | Nonempty `YoctoTask.check_disabled_units` |
 | `jobs` | `AssignJob.grant.jobs`, or the worker's local static configuration if the grant is absent |
-| `cache` | Worker-owned relays (`sstate`, `hashserv`, `prserv`), as `{"unix":"<filename>"}` under `/ubs/sockets` or `{"vsock":<port>}` on host CID 2; omit `parse` |
-| `proxy`, `proxy_ca` | Omit for `build` |
+
+Stage cache objects in a local sstate mirror. The runner uses BitBake-native
+hashserv and PR services; no control-plane URL or proxy is sent to `build`.
 
 The bundled oe-core is not in `layers`. Mount each layer's snapshot tree
 read-only at `/ubs/layers/<mount>`. Stage the BitBake snapshot tree at
