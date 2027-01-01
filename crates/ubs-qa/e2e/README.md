@@ -21,6 +21,131 @@ they use the same `ubs-dev` cluster name and `deploy/kind/.state` directory.
 
 ## Run from the repository root
 
+### RFC-0008 SCC convergence and compatibility
+
+Use a disposable deployment with the API, UI, `ubsc`, schedulers, publisher,
+and real RPM/deb workers from the same recorded revision. Use a separate
+OBS oracle and a pinned `osc` reference. Do not use shared instances:
+capture changes policy, kills **test** schedulers, and destroys test
+projects during cleanup.
+
+```sh
+bash crates/ubs-qa/e2e/scc.sh live "$LAB" "$NEW_ARCHIVE"
+bash crates/ubs-qa/e2e/scc.sh replay "$ARCHIVE/manifest.json" "$NEW_REPORT"
+```
+
+`LAB` is private. It contains `disposable-scc-lab`, a reviewed executable
+`scc-lab`, `policy.json`, and `manifest.json`. Use
+`{"schema_version":1,"revision":"<full Git commit>","distributions":[]}` if
+no authorized Leap 16.0 / SLFO captures are available. Never substitute
+a fixture for an authorized distribution. `UBS_QA_SCC_TIMEOUT` (default
+3600 seconds) bounds each collection operation. Keep the adapter's stdout,
+private logs, tokens and Playwright state out of the exported archive.
+
+The policy collector accepts `base_url`, `storage_state`, `ubsc`,
+`ubsc_config`, `owner_token_file`, `viewer_token_file`, `capability_hook`
+and `projects`. Supply exactly two `{name, repository, arch}` projects
+with unconfigured policy. The owner can edit both; the viewer can read
+the first but cannot edit it and cannot see the second. The Playwright
+storage state is for the owner. The capability hook takes `disable` or
+`enable` and returns only when the API observes the change; start with both
+observe and bounded available. Install the lab's Playwright/Chromium
+runtime. Use the real Project settings page; a request to `/ui-api` by
+itself is not UI evidence. Compare ETags on the public API and retain the
+separate revision and effective revision on every surface that exposes them.
+
+`scc-lab` is specific to the disposable deployment. Its commands are:
+
+| Invocation | What to collect |
+| --- | --- |
+| `setup ARCHIVE` | Start the pinned services, prepare projects and roles, seed immutable base repos and wait for readiness. |
+| `compatibility ARCHIVE` | Capture the OBS/UBS HTTP comparison, frozen and native CLI observations, and real Debian build/download/install. |
+| `build CASE FILE` | Run the named RPM scenario in an isolated project and write one chronological JSON trial. |
+| `distributions ARCHIVE` | For each named authorized dataset, capture the comparative metrics and bounded trials under its own directory. Do not write entries for absent datasets. |
+| `cleanup ARCHIVE` | Stop lab-owned processes and restore or remove disposable resources, including on partial setup or failure. |
+
+For compatibility, write `compat/target.json` with the shared OBS/UBS
+`project`, `repository`, `arch`, and `package`. Under each of
+`compat/{unconfigured,legacy,observe}/`, archive `obs.json` and `ubs.json`
+with the raw `reason`, `result`, `buildinfo`, `history`, `jobs`, and `rebuild`
+HTTP observations; add `obs-before.json` and `ubs-before.json` job history
+from before the actual rebuild, and the UBS policy GET in `policy.json`.
+Archive each HTTP observation as `{request:{method,path,body},status,body}`
+with UTF-8 bodies and no credential headers. A missing or non-successful
+`_reason` is a compatibility failure, not a substitute for `_jobhistory`.
+Capture bounded transitions in `compat/bounded/` as `policy.json` and
+`{before,waiting,frozen,promoted}.json`; include `rebuild` only in the last
+snapshot. Freeze the CLI reference against the archived real HTTP results,
+not a live upstream CLI session:
+
+```sh
+python3 crates/ubs-qa/e2e/scc/compat-freeze.py \
+  "$ARCHIVE" "$PINNED_OSC_CHECKOUT" "$UBSC"
+```
+
+For Debian, use the existing `ubs-e2e:debian/standard/x86_64` fixture, with
+bounded selected but inapplicable to the format. Archive policy, source,
+build configuration, buildinfo, result, history, job history, binary
+listings, download provenance (including the quoted SHA-256 ETag), and
+the actually downloaded `.deb` files under `compat/debian/`. Use a
+preloaded, digest-pinned Debian image for
+native installation; the install command does not contact a package mirror.
+Replay requires `dpkg-deb`.
+
+```sh
+python3 crates/ubs-qa/e2e/scc/compat-debian-install.py "$ARCHIVE" "$DEBIAN_IMAGE"
+```
+
+The runner supplies `UBS_QA_SCC_LAB`, `UBS_QA_SCC_FIXTURES`, and
+`UBS_QA_SCC_DEBIAN`. Upload the original spec fixtures by package, building
+each seed in the separate seed project before adding it as a repository
+path. The copied base, seed and candidate RPMs must resolve to real worker
+downloads. Never drive a scenario by inserting or hand-editing a scheduler
+result, a candidate view or the database. Read-only event, attempt and
+repository observations may be correlated with externally observed
+downloads. For controlled lease failures and completion delivery changes,
+use lab-owned processes or a test transport with raw attempt provenance.
+
+Capture cases in these projects/conditions:
+
+| Case | Perturbation and expected observation |
+| --- | --- |
+| `bootstrap` | Seeded stable SCC with no old public view, W=2; compare the first actual imported seed digest and later local digest consumed by the same member; only the fixed point becomes public. |
+| `semantic-change` | Change stable A's `payload.txt` after a stable baseline; a dependent must consume A's new content before promotion. |
+| `unchanged-counter-sync` | With `build-compare`, submit a rebuild with equal payload but changed counters; correlate the unchanged result and actual retained counter. |
+| `oscillating-w1-held`, `oscillating-w2-discard`, `oscillating-w16-held` | Hold the external stimulus fixed, observe each terminal budget and reference outcome, then observe an unrelated target finishing. In a separate probe, rebuild the same source from the same pinned inputs and environment twice, retaining the two different payload digests. |
+| `cold-start` | Remove seed paths with an empty stable view; all cyclic members are unbuildable. Capture the blocked reason and empty views, not a successful build. |
+| `failover` | With in-flight dispatch, stop only the active lab scheduler and start its replacement; observe the new epoch. Fail and retry an attempt in its original slot, deliver an older/duplicate completion, and exercise a split and rejoin without replenishing the generation budget. |
+| `switch-in-flight` | Observe a private candidate, switch/revert effective policy with another job in flight, then let the old job finish. Record rejection and prove the old view did not become public. |
+| `rebuild` | From a frozen baseline, an authorized rebuild opens a new generation; correlate the operation and actual dispatch. |
+
+The `Trial`/`Event` types in [`tests/scc/trace.rs`](../tests/scc/trace.rs)
+define the build projection. Event `type` values are snake_case. The stable
+view maps and `inputs` contain only fixture members/binaries and their
+SHA-256 payload digests; use the same logical keys when resolving names
+across views. Record job/attempt IDs and epochs, not merely counts.
+For each `public_sample`, bracket the read batch with the observed stable
+pointer; collect download, repository index, publisher, actual ring-external
+inputs, and actual `block=never` inputs independently. Do not fill these from
+the scheduler's computed answer. Keep the crossing samples and repeat until
+there are complete same-view samples before, during, and after the experiment.
+Capture `expected_inputs` for all final active members independently of the
+job's recorded inputs. A timeout or missing terminal observation is not a
+fixed point.
+
+An authorized archive with `distributions` containing `leap-16.0` or `slfo`
+also contains `<dataset>/summary.json` and `<dataset>/builds.json`.
+`summary.json` records the dataset, revision, graph/stimuli checksums,
+three event-stream and artifact-manifest checksums in legacy/observe/bounded
+order, the named `comparison_case` in the dataset's trials, and `legacy`,
+`observe`, `bounded` metrics (`jobs`, `peak_queue`,
+`waves`, `elapsed_ms`, `storage_bytes`, `freeze_reason`). Use an identical
+external stimulus stream across modes. Preserve the original capture and
+digest index privately. Pin inputs, retain the run/environment identity,
+and run in each required deployment environment separately. A replay proves
+consistency of the supplied evidence, not its origin, and a single lab run
+does not clear the cross-environment rollout gate.
+
 ### RFC-0009 recipe check policy
 
 #### Isolated lab capture and replay
