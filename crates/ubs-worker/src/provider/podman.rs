@@ -381,6 +381,13 @@ impl VerifiedNetwork {
     }
 }
 
+fn shared_memory_args(command: &mut Command) {
+    command.args([
+        "--shm-size=16m",
+        "--tmpfs=/dev/shm:rw,noexec,nosuid,nodev,size=16m,mode=1777",
+    ]);
+}
+
 #[derive(Deserialize)]
 struct InspectedNetwork {
     id: String,
@@ -507,8 +514,9 @@ impl Inner {
             &memory,
             "--memory-swap",
             &memory,
-            "--shm-size=16m",
-            "--tmpfs=/dev/shm:rw,noexec,nosuid,nodev,size=16m,nr_inodes=4096,mode=1777",
+        ]);
+        shared_memory_args(&mut command);
+        command.args([
             "--http-proxy=false",
             "--unsetenv-all",
             "--env",
@@ -1101,6 +1109,16 @@ mod tests {
     use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
 
     use super::*;
+
+    #[test]
+    fn podman_shared_memory_args_keep_supported_mount_options() {
+        let mut command = Command::new("podman");
+        shared_memory_args(&mut command);
+        assert!(command.get_args().eq([
+            "--shm-size=16m",
+            "--tmpfs=/dev/shm:rw,noexec,nosuid,nodev,size=16m,mode=1777",
+        ]));
+    }
 
     #[test]
     fn offline_podman_disables_network_without_dns_options() {
