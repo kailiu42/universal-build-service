@@ -69,14 +69,14 @@ require_success() {
 }
 
 authenticate() {
-    local secret ttl started=$SECONDS
+    local timeout=${1:-20} secret ttl started=$SECONDS
     secret=$(<"$secret_file")
     [[ -n $secret ]] || die 'empty OIDC client secret'
     # Bash's printf builtin feeds the secret to curl via stdin, not argv.
     printf '%s' "$secret" | (
         exchange 'OIDC token' "$response" \
             "${issuer_flags[@]}" \
-            --max-time 20 \
+            --max-time "$timeout" \
             --data 'grant_type=client_credentials&client_id=ubs-staging-seed' \
             --data-urlencode 'client_secret@-' \
             "${issuer%/}/protocol/openid-connect/token"
@@ -96,14 +96,18 @@ authenticate() {
 }
 
 api_exchange() {
+    if (( SECONDS >= refresh_at )); then
+        authenticate
+    fi
+    authenticated_api_exchange "$@"
+}
+
+authenticated_api_exchange() {
     local method=$1 path=$2 origin=$api
     local -a origin_flags=()
     shift 2
     [[ $path != /ui-api/v1/* ]] || origin=$ui_api
     [[ ${origin%/} != "$staging_api" ]] || origin_flags=(--noproxy '*')
-    if (( SECONDS >= refresh_at )); then
-        authenticate
-    fi
     status=$(curl "${curl_flags[@]}" "${origin_flags[@]}" --output "$response" --header "@$authorization" \
         --request "$method" "$@" "${origin%/}$path")
 }
@@ -494,66 +498,53 @@ policy_etag() {
     ' "$1"
 }
 
-# jq builds without decimal support round large integer quota values. Mask
-# JSON numbers before parsing and restore their exact tokens only for the PUT.
-# The NUL marker cannot occur in the API's validated policy strings.
-policy_json() {
-    jq -Rser '
-        gsub("(?<quoted>\"(?:[^\"\\\\]|\\\\.)*\")|(?<num>-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)";
-            .quoted // ("\"\\u0000" + .num + "\""))
-        | fromjson
-        | select(has("policy"))
-        | .policy
-        | if . == null then {} else objects end
-        | tojson
-    ' "$response"
-}
-
 ensure_project_policy() {
     local project=$1 isolation=$2 pool=$3 endpoint=/ui-api/v1/projects/$1/resource-policy
     local headers=$work/policy.headers body=$work/policy.json
-    local stored desired etag remaining deadline wrote=false
+    local stored etag remaining deadline wrote=false
     api_request GET "$endpoint" --max-time 10 --dump-header "$headers"
     require_success "GET $endpoint"
-    stored=$(policy_json) || die "$project: invalid stored resource policy"
-    desired=$(jq -ce --arg isolation "$isolation" --arg pool "$pool" \
-        '. + {isolation_policy: $isolation, worker_pool: $pool}' <<< "$stored") ||
+    stored=$(jq -ce 'objects | select(has("policy")) | .policy |
+        if . == null then {} else objects end' "$response") ||
+        die "$project: invalid stored resource policy"
+    jq -ce --arg isolation "$isolation" --arg pool "$pool" \
+        '. + {isolation_policy: $isolation, worker_pool: $pool}' <<< "$stored" > "$body" ||
         die "$project: could not prepare resource policy"
-    if [[ $stored != "$desired" ]]; then
+    if [[ $stored != "$(<"$body")" ]]; then
         etag=$(policy_etag "$headers") || die "$project: missing or invalid resource policy ETag"
-        jq -Rre 'gsub("(?<literal>\"(?:[^\"\\\\]|\\\\.)*\")";
-            .literal | fromjson | if startswith("\u0000") then .[1:] else tojson end)' \
-            <<< "$desired" > "$body" || die "$project: could not encode resource policy"
         deadline=$((SECONDS + 300))
-        while :; do
-            remaining=$((deadline - SECONDS))
-            (( remaining > 0 )) ||
-                die "$project: worker pool $pool did not register after 300s; rerun seed.sh without cleaning the database"
-            api_request PUT "$endpoint" --max-time "$((remaining < 10 ? remaining : 10))" --header "If-Match: $etag" \
-                --header 'Content-Type: application/json' --upload-file "$body"
-            if [[ $status != 400 ]] || ! jq -se 'length == 1 and
-                (.[0] | .code == "invalid_resource_policy" and .detail == "Select an existing worker_pool")' \
-                "$response" >/dev/null 2>&1; then
+        # Keep the original body and If-Match across retries. A concurrent
+        # policy edit must fail, even if the pool has now registered.
+        while (( (remaining = deadline - SECONDS) > 0 )); do
+            if (( SECONDS >= refresh_at )); then
+                authenticate "$((remaining < 10 ? remaining : 10))"
+                remaining=$((deadline - SECONDS))
+                (( remaining > 0 )) || break
+            fi
+            authenticated_api_exchange PUT "$endpoint" --max-time "$((remaining < 10 ? remaining : 10))" \
+                --header "If-Match: $etag" --header 'Content-Type: application/json' --upload-file "$body" ||
+                die "PUT $endpoint: transfer failed"
+            if [[ $status != 400 && $status != 422 ]] ||
+                ! jq -se 'length == 1 and (.[0].code == "invalid_resource_policy")' "$response" >/dev/null 2>&1; then
                 require_success "PUT $endpoint"
+                wrote=true
                 break
             fi
             remaining=$((deadline - SECONDS))
-            # Keep the original If-Match. A concurrent policy edit must fail,
-            # even if the worker pool has now registered.
             if (( remaining > 0 )); then
                 sleep "$((remaining < 5 ? remaining : 5))"
             fi
         done
+        "$wrote" ||
+            die "$project: resource policy for pool $pool still rejected after 300s; rerun seed.sh without cleaning the database"
         api_request GET "$endpoint" --max-time 10
         require_success "GET $endpoint"
-        wrote=true
     fi
     jq -e --arg isolation "$isolation" --arg pool "$pool" '
         [.policy, .effective] | all(.isolation_policy == $isolation and .worker_pool == $pool)
     ' "$response" >/dev/null || die "$project: stored or effective resource policy disagrees with $isolation + $pool"
     if "$wrote"; then
-        stored=$(policy_json) || die "$project: invalid stored resource policy"
-        jq -e --argjson desired "$desired" '. == $desired' <<< "$stored" >/dev/null ||
+        jq -e --slurpfile desired "$body" '.policy == $desired[0]' "$response" >/dev/null ||
             die "$project: stored resource policy changed after PUT"
         changed "set resource policy for $project to $isolation + $pool"
     fi

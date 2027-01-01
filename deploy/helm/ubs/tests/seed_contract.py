@@ -196,6 +196,8 @@ class State:
         self.effective_policies = {}
         self.pool_delays = {}
         self.pool_problem = UNKNOWN_POOL
+        self.pool_status = 400
+        self.policy_response_overrides = {}
         self.conflicting_policy = None
         self.boot_result = ("published", "succeeded")
         self.boot_results = []
@@ -320,11 +322,12 @@ class State:
         if method == "GET":
             assert not body and "If-Match" not in headers
             self.policy_calls.append((method, route, etag))
-            return 200, json.dumps({
+            document = self.policy_response_overrides.get(route, {
                 "policy": policy,
                 "effective": (policy or {"isolation_policy": "any", "worker_pool": None})
                 | self.effective_policies.get(route, {}),
-            }).encode(), {"eTaG": f"\t{etag} "}
+            })
+            return 200, json.dumps(document).encode(), {"eTaG": f"\t{etag} "}
         assert method == "PUT" and headers.get("Content-Type") == "application/json"
         submitted = json.loads(body)
         token = headers.get("If-Match")
@@ -340,7 +343,7 @@ class State:
             if self.conflicting_policy == route:
                 self.project_policies[route] = {"max_jobs": 7}
                 self.policy_etags[route] = '"changed-by-admin"'
-            return 400, json.dumps(self.pool_problem).encode()
+            return self.pool_status, json.dumps(self.pool_problem).encode()
         self.project_policies[route] = submitted
         self.policy_etags[route] = etag.removesuffix('"') + '-changed"'
         self.writes.append((method, route))
@@ -992,24 +995,32 @@ curl() {
         self.assertEqual(self.state.writes, [])
         self.assertEqual(self.probe_objects(), [])
 
-    def test_waits_for_worker_registration_using_original_etag(self):
-        self.state.project_policies[BOOTSTRAP_POLICY] = None
-        self.state.pool_delays[BOOTSTRAP_POOL] = 2
-        etag = self.state.policy_etags[BOOTSTRAP_POLICY]
-        self.seed()
-        self.assertEqual(self.state.policy_calls[:5], [
-            ("GET", BOOTSTRAP_POLICY, etag),
-            *[("PUT", BOOTSTRAP_POLICY, etag)] * 3,
-            ("GET", BOOTSTRAP_POLICY, self.state.policy_etags[BOOTSTRAP_POLICY]),
-        ])
-        self.assertEqual(self.state.project_policies[BOOTSTRAP_POLICY], PROJECT_POLICIES[BOOTSTRAP_POLICY])
-        self.assertEqual(self.state.committed, self.state.expected_sources)
+    def test_retries_policy_rejection_without_relying_on_detail(self):
+        for status, problem in (
+            (400, UNKNOWN_POOL | {"detail": "请选择已有的 worker pool"}),
+            (422, {"code": UNKNOWN_POOL["code"]}),
+        ):
+            with self.subTest(status=status, problem=problem):
+                self.reset_state()
+                self.state.project_policies[BOOTSTRAP_POLICY] = None
+                self.state.pool_delays[BOOTSTRAP_POOL] = 2
+                self.state.pool_status = status
+                self.state.pool_problem = problem
+                etag = self.state.policy_etags[BOOTSTRAP_POLICY]
+                self.seed()
+                self.assertEqual(self.state.policy_calls[:5], [
+                    ("GET", BOOTSTRAP_POLICY, etag),
+                    *[("PUT", BOOTSTRAP_POLICY, etag)] * 3,
+                    ("GET", BOOTSTRAP_POLICY, self.state.policy_etags[BOOTSTRAP_POLICY]),
+                ])
+                self.assertEqual(self.state.project_policies[BOOTSTRAP_POLICY], PROJECT_POLICIES[BOOTSTRAP_POLICY])
+                self.assertEqual(self.state.committed, self.state.expected_sources)
 
     def test_pool_registration_timeout_does_not_relax_policy_or_upload_sources(self):
         self.state.project_policies[BOOTSTRAP_POLICY] = None
         self.state.pool_delays[BOOTSTRAP_POOL] = 100
         etag = self.state.policy_etags[BOOTSTRAP_POLICY]
-        self.seed(f"worker pool {BOOTSTRAP_POOL} did not register after 300s")
+        self.seed(f"resource policy for pool {BOOTSTRAP_POOL} still rejected after 300s")
         self.assertEqual(self.state.policy_calls[0], ("GET", BOOTSTRAP_POLICY, etag))
         attempts = self.state.policy_calls[1:]
         self.assertGreater(len(attempts), 1)
@@ -1033,15 +1044,35 @@ curl() {
         self.assertEqual(self.state.writes, INITIAL_WRITES + PACKAGE_WRITES)
         self.assertEqual(self.state.committed, {})
 
-    def test_non_pool_bad_request_is_not_retried(self):
-        for problem in (UNKNOWN_POOL | {"code": "other"}, UNKNOWN_POOL | {"detail": "Different validation error"}):
-            with self.subTest(problem=problem):
+    def test_only_policy_error_code_on_http_400_or_422_is_retried(self):
+        for status, problem in (
+            (400, UNKNOWN_POOL | {"code": "other"}),
+            (422, {"detail": UNKNOWN_POOL["detail"]}),
+            (401, UNKNOWN_POOL),
+            (403, UNKNOWN_POOL),
+        ):
+            with self.subTest(status=status, problem=problem):
                 self.reset_state()
                 self.state.project_policies[BOOTSTRAP_POLICY] = None
                 self.state.pool_delays[BOOTSTRAP_POOL] = 1
+                self.state.pool_status = status
                 self.state.pool_problem = problem
-                self.seed("HTTP 400")
+                self.seed(f"HTTP {status}")
                 self.assertEqual([method for method, _, _ in self.state.policy_calls], ["GET", "PUT"])
+                self.assertIsNone(self.state.project_policies[BOOTSTRAP_POLICY])
+                self.assertEqual(self.state.writes, INITIAL_WRITES + PACKAGE_WRITES)
+                self.assertEqual(self.state.downloads, RPM_ROUTES)
+                self.assertEqual(self.state.committed, {})
+
+    def test_missing_or_non_object_stored_policy_stops_without_put(self):
+        for document in ({}, {"policy": False}, {"policy": []}):
+            with self.subTest(document=document):
+                self.reset_state()
+                self.state.policy_response_overrides[BOOTSTRAP_POLICY] = document
+                self.seed("invalid stored resource policy")
+                self.assertEqual([method for method, _, _ in self.state.policy_calls], ["GET"])
+                self.assertEqual(self.state.writes, INITIAL_WRITES + PACKAGE_WRITES)
+                self.assertEqual(self.state.downloads, RPM_ROUTES)
                 self.assertEqual(self.state.committed, {})
 
     def test_project_policy_must_be_verified_effective_after_write(self):
