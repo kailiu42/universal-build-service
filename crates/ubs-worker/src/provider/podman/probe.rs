@@ -3,8 +3,9 @@
 use std::{
     collections::HashMap,
     env, fs,
+    io::Write as _,
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
@@ -21,6 +22,7 @@ pub(super) struct Engine {
     home: PathBuf,
     runtime: PathBuf,
     tooling: TempDir,
+    cgroup_parent: Option<String>,
     images: Mutex<HashMap<String, ImageIdentity>>,
 }
 
@@ -35,14 +37,21 @@ impl Engine {
             .tempdir_in(&runtime)?;
         fs::create_dir(tooling.path().join("hooks"))?;
         write_containers_conf(tooling.path())?;
+        let cgroup_parent =
+            prepare_cgroup_parent(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"))?;
         let engine = Self {
             home,
             runtime,
             tooling,
+            cgroup_parent,
             images: Mutex::new(HashMap::new()),
         };
         probe_engine(&mut engine.command(true))?;
         Ok(engine)
+    }
+
+    pub(super) fn cgroup_parent(&self) -> Option<&str> {
+        self.cgroup_parent.as_deref()
     }
 
     pub(super) fn command(&self, bounded: bool) -> Command {
@@ -110,6 +119,31 @@ impl Engine {
         images.insert(reference.to_owned(), image.clone());
         Ok(image)
     }
+}
+
+fn prepare_cgroup_parent(proc_cgroup: &Path, cgroup_root: &Path) -> Result<Option<String>> {
+    let membership = fs::read_to_string(proc_cgroup)
+        .with_context(|| format!("read {}", proc_cgroup.display()))?;
+    let Some((parent, relative)) = membership.lines().find_map(|line| {
+        let parent = line.strip_prefix("0::")?.strip_suffix("/supervisor")?;
+        let relative = Path::new(parent).strip_prefix("/").ok()?;
+        // Do not follow /../ entries referring to cgroups outside the namespace root.
+        (!relative.as_os_str().is_empty()
+            && relative
+                .components()
+                .all(|component| matches!(component, Component::Normal(_))))
+        .then_some((parent, relative))
+    }) else {
+        return Ok(None);
+    };
+
+    let control = cgroup_root.join(relative).join("cgroup.subtree_control");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&control)
+        .and_then(|mut file| file.write_all(b"+cpu +memory +pids"))
+        .with_context(|| format!("enable cgroup controllers in {}", control.display()))?;
+    Ok(Some(parent.to_owned()))
 }
 
 fn write_containers_conf(tooling: &Path) -> std::io::Result<()> {
@@ -282,6 +316,95 @@ mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt as _;
 
+    #[test]
+    fn enables_controllers_in_the_escaped_parent_on_each_open() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let membership = root.path().join("self.cgroup");
+        let parent = r"/system.slice/ubs\x2dworker.service";
+        fs::write(
+            &membership,
+            format!("7:cpu:/other/supervisor\n0::{parent}/supervisor\n"),
+        )?;
+        let directory = root.path().join(r"system.slice/ubs\x2dworker.service");
+        fs::create_dir_all(&directory)?;
+        let control = directory.join("cgroup.subtree_control");
+
+        for _ in 0..2 {
+            fs::write(&control, "cpu")?;
+            assert_eq!(
+                prepare_cgroup_parent(&membership, root.path())?.as_deref(),
+                Some(parent)
+            );
+            assert_eq!(fs::read_to_string(&control)?, "+cpu +memory +pids");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skips_memberships_without_a_non_root_unified_supervisor_parent() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let membership = root.path().join("self.cgroup");
+        for entry in [
+            "1:cpu:/worker/supervisor",
+            "0:cpu:/worker/supervisor",
+            "0::/",
+            "0::/supervisor",
+            "0::/worker",
+            "0::/worker/supervisor/child",
+            "0::/worker/not-supervisor",
+            "0::worker/supervisor",
+            "0::/../worker/supervisor",
+        ] {
+            fs::write(&membership, entry)?;
+            assert_eq!(
+                prepare_cgroup_parent(&membership, root.path())?,
+                None,
+                "{entry}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reports_missing_membership_path_and_os_error() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let membership = root.path().join("self.cgroup");
+        let error = prepare_cgroup_parent(&membership, root.path()).unwrap_err();
+        assert!(error.to_string().contains(membership.to_str().unwrap()));
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reports_control_file_errors_without_creating_the_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let membership = root.path().join("self.cgroup");
+        fs::write(&membership, "0::/worker/supervisor\n")?;
+        let directory = root.path().join("worker");
+        fs::create_dir(&directory)?;
+        let control = directory.join("cgroup.subtree_control");
+
+        let error = prepare_cgroup_parent(&membership, root.path()).unwrap_err();
+        assert!(error.to_string().contains(control.to_str().unwrap()));
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!control.exists());
+
+        std::os::unix::fs::symlink("/dev/full", &control)?;
+        let error = prepare_cgroup_parent(&membership, root.path()).unwrap_err();
+        assert!(error.to_string().contains(control.to_str().unwrap()));
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::StorageFull
+        );
+        Ok(())
+    }
+
     fn result(status: i32, stdout: Vec<u8>) -> Output {
         Output {
             status: std::process::ExitStatus::from_raw(status << 8),
@@ -421,6 +544,7 @@ mod tests {
             home: tooling.path().to_path_buf(),
             runtime: tooling.path().to_path_buf(),
             tooling,
+            cgroup_parent: None,
             images: Mutex::new(HashMap::new()),
         };
         let tag = "localhost/retry:tag";
@@ -464,6 +588,7 @@ mod tests {
             home: tooling.path().to_path_buf(),
             runtime: tooling.path().to_path_buf(),
             tooling,
+            cgroup_parent: None,
             images: Mutex::new(HashMap::new()),
         };
         let command = engine.command_until(Instant::now() + Duration::from_secs(8))?;
