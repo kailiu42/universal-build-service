@@ -127,7 +127,9 @@ podWorker:
 
 For Kata, set `mode: kata` and `runtime_class` to the installed RuntimeClass
 name (a nonempty DNS label), omit `apparmor_profile`, and select the Kata
-node pool. Do not set `runtime_class` in `userns` mode. Match the namespace
+node pool. Do not set `runtime_class` in `userns` mode. `mode` selects the
+chart's admission rules and is not written to the worker configuration;
+the worker selects Kata when `runtime_class` is present. Match the namespace
 and selector to one controller; `owner` is its stable worker ID. Set
 `podWorker.nodeSelector` to your trusted services node pool separately.
 Install only one Pod worker controller release per build namespace. Use a

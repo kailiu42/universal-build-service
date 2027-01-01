@@ -52,6 +52,7 @@
 {{- if not $kube.apparmor_profile -}}
   {{- $_ := unset $kube "apparmor_profile" -}}
 {{- end -}}
+{{- $_ := unset $kube "mode" -}}
 {{- $_ := unset $config "kubernetes" -}}
 {{- $_ := set $config "provider" (dict "kind" "kubernetes" "kubernetes" $kube) -}}
 {{- $packageImages := dict -}}
