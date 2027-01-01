@@ -522,6 +522,7 @@ impl Inner {
             "--env",
             &format!("PATH={PATH}"),
             "--security-opt=no-new-privileges",
+            "--security-opt=label=disable",
             "--read-only",
             "--read-only-tmpfs=false",
             "--umask=0022",
