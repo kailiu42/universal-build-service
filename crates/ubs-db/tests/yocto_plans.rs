@@ -512,22 +512,22 @@ async fn newer_requests_and_settlements_survive_inflight_planning_and_old_epochs
     let after_commit = plans::request(&mut writer, &target)
         .await
         .expect("request a plan for a newer source revision");
-    // The settlement writer advances both counters under the same target lock.
-    let latest: i64 = sqlx::query_scalar(
+    // Settlement advances only its watermark, under the same target lock.
+    let (latest, settled_at): (i64, i64) = sqlx::query_as(
         "UPDATE yocto_targets
-         SET settle_seq = settle_seq + 1, requested_generation = requested_generation + 1
-         WHERE repository_id = $1 AND arch = $2 RETURNING requested_generation",
+         SET settle_seq = settle_seq + 1
+         WHERE repository_id = $1 AND arch = $2 RETURNING requested_generation, settle_seq",
     )
     .bind(target.repository_id)
     .bind(target.arch.as_str())
     .fetch_one(&mut *writer)
     .await
-    .expect("advance settlement and request watermarks");
+    .expect("advance the settlement watermark");
     writer
         .commit()
         .await
         .expect("commit the newer source request and settlement");
-    assert_eq!(latest, after_commit + 1);
+    assert_eq!((latest, settled_at), (after_commit, 1));
 
     let mut tx = pool.begin().await.expect("begin planner handoff");
     assert_eq!(
@@ -695,6 +695,141 @@ async fn atomic_plan_completion_rolls_back_invalid_indexes_and_replays_the_insta
         .await,
         Err(PlanError::ArtifactMismatch),
     ));
+    let observed = planning::snapshot(&mut tx, &target).await.unwrap().unwrap();
+    let successor = set_epoch(&mut tx, &target, 2).await;
+    let planning::Reconcile::PlanStarted(next_task) = planning::reconcile(
+        &mut tx,
+        &successor,
+        &target,
+        Some(observed.version),
+        planning::InputAction::Fixed(planning::Input {
+            digest: &digest("b"),
+            inputs: &json!({"revision": "next"}),
+        }),
+        attempts(1),
+    )
+    .await
+    .unwrap() else {
+        panic!("a new fixed input must start a new plan");
+    };
+    let next_lease = lease_preparation(&mut tx, next_task).await.lease;
+    let next_plan =
+        plans::complete_and_ingest(&mut tx, &successor, &target, next_lease, completion)
+            .await
+            .expect("install a newer plan under the successor epoch");
+    assert!(matches!(
+        plans::complete_and_ingest(&mut tx, &epoch, &target, lease, completion).await,
+        Err(PlanError::Scheduler(BuildError::Fenced)),
+    ));
+    assert_eq!(
+        plans::complete_and_ingest(&mut tx, &successor, &target, lease, completion)
+            .await
+            .expect("replay the exact earlier receipt after the cursor advances"),
+        plan,
+    );
+    assert!(matches!(
+        plans::complete_and_ingest(
+            &mut tx,
+            &successor,
+            &target,
+            lease,
+            PlanCompletion::Planned {
+                index: PlanIndex {
+                    blob_sha256: &blob,
+                    units: &units,
+                },
+                stats: &json!({"units": 2}),
+            }
+        )
+        .await,
+        Err(PlanError::Task(TaskError::Conflict)),
+    ));
+    assert_eq!(
+        plans::state(&mut tx, &target)
+            .await
+            .unwrap()
+            .unwrap()
+            .current_plan_id,
+        Some(next_plan),
+        "an older replay must not replace the current plan",
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, Some(0))
+            .await
+            .unwrap(),
+        1,
+    );
+    assert!(matches!(
+        plans::complete_and_ingest(&mut tx, &successor, &target, lease, completion).await,
+        Err(PlanError::TaskNotReady),
+    ));
+    assert_eq!(remaining(&mut tx).await, [next_plan]);
+    tx.commit().await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn settlement_without_a_new_request_invalidates_inflight_plan_completion() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let context = context(pool, &target).await;
+    let generation = request(pool, &target).await;
+    let task = start(pool, &epoch, &target, generation, context, 1).await;
+    let mut tx = pool.begin().await.unwrap();
+    let lease = lease_preparation(&mut tx, task).await.lease;
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE yocto_targets SET settle_seq = settle_seq + 1
+         WHERE repository_id = $1 AND arch = $2",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .execute(&mut *tx)
+    .await
+    .expect("simulate settlement without a source request");
+    tx.commit().await.unwrap();
+
+    let blob = digest("a");
+    let units = [unit("demo", "a")];
+    let index = PlanIndex {
+        blob_sha256: &blob,
+        units: &units,
+    };
+    let stats = json!({"units": 1});
+    let completion = PlanCompletion::Planned {
+        index,
+        stats: &stats,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    assert!(matches!(
+        plans::complete_and_ingest(&mut tx, &epoch, &target, lease, completion).await,
+        Err(PlanError::Superseded),
+    ));
+    assert_eq!(tasks::output(&mut tx, task).await.unwrap(), None);
+    finish(&mut tx, lease, &blob).await;
+    assert!(plans::ready_plan(&mut tx, &target).await.unwrap().is_none());
+    let replacement = plans::start_plan(&mut tx, &epoch, &target, generation, context, attempts(1))
+        .await
+        .unwrap()
+        .expect("retry the same request at the new settlement watermark");
+    let lease = lease_preparation(&mut tx, replacement).await.lease;
+    let plan = plans::complete_and_ingest(&mut tx, &epoch, &target, lease, completion)
+        .await
+        .expect("install a plan with the current settlement watermark");
+    let state = plans::state(&mut tx, &target).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            state.requested_generation,
+            state.settle_seq,
+            state.current_plan_id,
+        ),
+        (generation, 1, Some(plan)),
+    );
     tx.commit().await.unwrap();
     fixture.close().await;
 }
@@ -709,6 +844,7 @@ async fn invalid_artifact_rejection_rolls_back_and_projects_only_a_failed_plan()
     let task = start(pool, &epoch, &target, generation, context_id, 1).await;
     let mut tx = pool.begin().await.expect("begin rejection transaction");
     let job = reference_job(&mut tx, &epoch, &target, previous, 1).await;
+    mark_settled(&mut tx, job).await;
     let blob = digest("b");
     sqlx::query(
         "INSERT INTO yocto_unit_results
@@ -834,7 +970,7 @@ async fn invalid_artifact_rejection_rolls_back_and_projects_only_a_failed_plan()
 }
 
 #[tokio::test]
-async fn invalid_artifact_rejection_replays_but_conflicts_and_stale_writes_do_not() {
+async fn invalid_artifact_rejection_replays_without_replacing_a_newer_plan() {
     let (fixture, target, epoch) = setup().await;
     let pool = fixture.db().pool();
     let context_id = context(pool, &target).await;
@@ -915,10 +1051,12 @@ async fn invalid_artifact_rejection_replays_but_conflicts_and_stale_writes_do_no
         plans::reject_invalid(&mut tx, &successor, &target, next, &blob, &failure).await,
         Err(PlanError::ArtifactMismatch),
     ));
-    assert!(matches!(
-        plans::reject_invalid(&mut tx, &successor, &target, task, &blob, &failure).await,
-        Err(PlanError::Superseded),
-    ));
+    assert_eq!(
+        plans::reject_invalid(&mut tx, &successor, &target, task, &blob, &failure)
+            .await
+            .expect("replay the retained rejection without making it current"),
+        rejected,
+    );
     let state = plans::state(&mut tx, &target)
         .await
         .expect("read target after conflicting requests")
@@ -1016,14 +1154,12 @@ async fn retention_preserves_references_and_confirms_only_matching_actual_signat
     )
     .await
     .expect("retain the published plan");
-    let pending_job = reference_job(&mut tx, &epoch, &target, unsettled, 1).await;
     let result_job = reference_job(&mut tx, &epoch, &target, result_plan, 2).await;
-    sqlx::query("UPDATE build_jobs SET state = 'cancelled' WHERE id IN ($1, $2)")
-        .bind(pending_job)
+    sqlx::query("UPDATE build_jobs SET state = 'cancelled' WHERE id = $1")
         .bind(result_job)
         .execute(&mut *tx)
         .await
-        .expect("cancel both referenced jobs");
+        .expect("cancel the settled fixture job");
     mark_settled(&mut tx, result_job).await;
     sqlx::query(
         "INSERT INTO yocto_unit_results
@@ -1080,6 +1216,12 @@ async fn retention_preserves_references_and_confirms_only_matching_actual_signat
             ),
         ],
     );
+    let pending_job = reference_job(&mut tx, &epoch, &target, unsettled, 1).await;
+    sqlx::query("UPDATE build_jobs SET state = 'cancelled' WHERE id = $1")
+        .bind(pending_job)
+        .execute(&mut *tx)
+        .await
+        .expect("leave a cancelled job awaiting settlement to pin its plan");
     assert_eq!(
         plans::prune(&mut tx, target.repository_id, None)
             .await

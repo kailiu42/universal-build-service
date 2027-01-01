@@ -10,12 +10,16 @@ use ubs_model::types::{ProjectName, Sha256};
 
 use super::planning::TaskState;
 use crate::{
-    build::{Target, jobs::JobLease},
+    build::{
+        Target,
+        jobs::{BADHOST_PENALTY, CommitStatus, JobLease},
+    },
     pool,
     wakeup::{self, Topic},
 };
 
 const SCHEDULER_HINT_PREFIX: &str = "yocto:";
+const BADHOST_RECEIPT: &str = "ubs.yocto_prepare.badhost.v1";
 
 /// Parses a Yocto scheduler wakeup into the architecture and repository ID.
 #[must_use]
@@ -284,7 +288,7 @@ pub async fn enqueue(
             Err(TaskError::ResolveInFlight)
         };
     }
-    enqueue_locked(tx, &target, kind, context_id, max_attempts, None).await
+    enqueue_locked(tx, &target, kind, context_id, max_attempts, None, false).await
 }
 
 pub(super) async fn enqueue_locked(
@@ -293,9 +297,10 @@ pub(super) async fn enqueue_locked(
     kind: TaskKind,
     context_id: i64,
     max_attempts: NonZeroU16,
-    plan: Option<(i64, i64)>,
+    watermarks: Option<(i64, i64)>,
+    review_only: bool,
 ) -> Result<i64, TaskError> {
-    let (generation, settled_at) = plan.unzip();
+    let (generation, settled_at) = watermarks.unzip();
     let id = sqlx::query_scalar(
         "WITH input AS MATERIALIZED (
              SELECT nextval(pg_get_serial_sequence('yocto_preparations', 'id')::regclass) AS id,
@@ -314,9 +319,10 @@ pub(super) async fn enqueue_locked(
              RETURNING id AS job_id
          )
          INSERT INTO yocto_preparations (id, kind, context_id, repository_id, arch,
-                                         generation, settled_at, job_id)
+                                         generation, settled_at, job_id, review_only)
          OVERRIDING SYSTEM VALUE
-         SELECT input.id, $4, $1, repository_id, arch, $6, $7, job.job_id FROM input CROSS JOIN job
+         SELECT input.id, $4, $1, repository_id, arch, $6, $7, job.job_id, $8
+         FROM input CROSS JOIN job
          RETURNING id",
     )
     .bind(context_id)
@@ -326,11 +332,58 @@ pub(super) async fn enqueue_locked(
     .bind(i32::from(max_attempts.get()))
     .bind(generation)
     .bind(settled_at)
+    .bind(review_only)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(TaskError::ContextNotFound)?;
     wakeup::notify(tx, Topic::Dispatch, &format!("job:{}", target.arch)).await?;
     Ok(id)
+}
+
+/// Locates the preparation linked to the exact lease on the specified repository shard.
+///
+/// Includes a committed lease for replay while its attempt is still recorded,
+/// and a live lease marked `badhost` for recovery. Does not load source routes
+/// or authorize a write. Use [`assignment`] to obtain an active assignment.
+///
+/// # Errors
+///
+/// Returns an error for malformed data or PostgreSQL failures.
+pub async fn lookup(
+    conn: &mut PgConnection,
+    repo_shard_id: i64,
+    lease: JobLease,
+) -> Result<Option<LeasedTask>, TaskError> {
+    read_preparation(conn, Some(repo_shard_id), lease, true).await
+}
+
+pub(super) async fn read_preparation(
+    conn: &mut PgConnection,
+    repo_shard_id: Option<i64>,
+    lease: JobLease,
+    include_replay: bool,
+) -> Result<Option<LeasedTask>, TaskError> {
+    let (job_id, attempt, lease_id) = token(lease)?;
+    sqlx::query_as::<_, PreparationRow>(
+        "SELECT q.id, q.kind, q.context_id, q.repository_id, q.arch,
+                (j.task_spec ->> 'domain_id')::bigint AS write_domain
+         FROM yocto_preparations q JOIN build_jobs j ON j.id = q.job_id
+         WHERE j.id = $1 AND j.kind = 'yocto_prepare' AND j.attempt = $2
+           AND ($4::bigint IS NULL OR j.repo_shard_id = $4)
+           AND (($5 AND j.committed_lease_id = $3)
+                OR (j.lease_id = $3 AND j.state IN ('dispatched', 'building')
+                    AND j.lease_expires_at > clock_timestamp()
+                    AND (j.cancel_requested_at IS NULL OR ($5 AND j.cancel_mode = 'badhost'))))",
+    )
+    .bind(job_id)
+    .bind(attempt)
+    .bind(lease_id)
+    .bind(repo_shard_id)
+    .bind(include_replay)
+    .fetch_optional(conn)
+    .await?
+    .map(|row| row.leased(lease))
+    .transpose()
 }
 
 /// Returns the frozen preparation and trusted source routes for an active ordinary lease.
@@ -343,22 +396,9 @@ pub async fn assignment(
     conn: &mut PgConnection,
     lease: JobLease,
 ) -> Result<Option<Assignment>, TaskError> {
-    let (job_id, attempt, lease_id) = token(lease)?;
-    let row = sqlx::query_as::<_, PreparationRow>(
-        "SELECT q.id, q.kind, q.context_id, q.repository_id, q.arch,
-                (j.task_spec ->> 'domain_id')::bigint AS write_domain
-         FROM yocto_preparations q JOIN build_jobs j ON j.id = q.job_id
-         WHERE j.id = $1 AND j.kind = 'yocto_prepare' AND j.attempt = $2 AND j.lease_id = $3
-           AND j.state IN ('dispatched', 'building') AND j.cancel_requested_at IS NULL
-           AND j.lease_expires_at > clock_timestamp()",
-    )
-    .bind(job_id)
-    .bind(attempt)
-    .bind(lease_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some(row) = row else { return Ok(None) };
-    let task = row.leased(lease)?;
+    let Some(task) = read_preparation(conn, None, lease, false).await? else {
+        return Ok(None);
+    };
     let context = context(conn, task.context_id)
         .await?
         .ok_or(TaskError::ContextNotFound)?;
@@ -410,59 +450,87 @@ pub async fn lock_lease(
     tx: &mut PgTransaction<'_>,
     lease: JobLease,
 ) -> Result<LeasedTask, TaskError> {
-    lock_preparation(tx, lease).await?.live(lease)
+    let locked = lock_preparation(tx, None, lease).await?;
+    locked.require_live(false)?;
+    Ok(locked.task)
 }
 
-pub(super) async fn lock_fetch(
+pub(super) async fn lock_for_target(
     tx: &mut PgTransaction<'_>,
-    lease: JobLease,
-) -> Result<(LeasedTask, bool), TaskError> {
-    let locked = lock_preparation(tx, lease).await?;
-    let replay = locked.committed_lease_id == Some(token(lease)?.2);
-    let task = if replay {
-        locked.preparation.leased(lease)?
-    } else {
-        locked.live(lease)?
-    };
-    if task.kind != TaskKind::Fetch {
-        return Err(TaskError::InvalidKind);
-    }
-    Ok((task, replay))
-}
-
-async fn lock_preparation(
-    tx: &mut PgTransaction<'_>,
+    target: &Target,
     lease: JobLease,
 ) -> Result<Locked, TaskError> {
-    let (job_id, attempt, _) = token(lease)?;
-    let (repository_id, arch) =
-        sqlx::query_as("SELECT repository_id, arch FROM yocto_preparations WHERE job_id = $1")
-            .bind(job_id)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or(TaskError::LeaseLost)?;
-    super::plans::lock_target(tx, &decode_target(repository_id, arch)?).await?;
-    let row = sqlx::query_as::<_, Locked>(
+    // The caller fences the epoch and acquires only this target lock before
+    // the job lock. An unrelated target in a submitted lease cannot add a lock.
+    lock_linked_job(tx, target, None, lease).await
+}
+
+pub(super) async fn lock_preparation(
+    tx: &mut PgTransaction<'_>,
+    repo_shard_id: Option<i64>,
+    lease: JobLease,
+) -> Result<Locked, TaskError> {
+    let task = read_preparation(tx, repo_shard_id, lease, true)
+        .await?
+        .ok_or(TaskError::LeaseLost)?;
+    super::plans::lock_target(tx, &task.target).await?;
+    lock_linked_job(tx, &task.target, repo_shard_id, lease).await
+}
+
+async fn lock_linked_job(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    repo_shard_id: Option<i64>,
+    lease: JobLease,
+) -> Result<Locked, TaskError> {
+    let (job_id, attempt, lease_id) = token(lease)?;
+    let row = sqlx::query_as::<_, LockedRow>(
         "SELECT q.id, q.kind, q.context_id, q.repository_id, q.arch,
                 (j.task_spec ->> 'domain_id')::bigint AS write_domain,
-                q.state, q.output, q.committed_lease_id, j.lease_id, j.lease_expires_at,
-                j.cancel_requested_at IS NOT NULL AS cancelled
+                q.state, q.output, q.resolved_context_id, q.generation, q.settled_at,
+                j.lease_expires_at, j.cancel_mode,
+                (j.committed_lease_id = $3) IS TRUE AS replay,
+                (j.manifest_digest = sha256(convert_to($7, 'UTF8'))) IS TRUE AS badhost,
+                j.max_attempts
          FROM yocto_preparations q JOIN build_jobs j ON j.id = q.job_id
          WHERE j.id = $1 AND j.kind = 'yocto_prepare' AND j.attempt = $2
+           AND q.repository_id = $4 AND q.arch = $5
+           AND ($6::bigint IS NULL OR j.repo_shard_id = $6)
+           AND (j.committed_lease_id = $3 OR
+                (j.lease_id = $3 AND j.state IN ('dispatched', 'building')))
          FOR UPDATE OF j",
     )
     .bind(job_id)
     .bind(attempt)
+    .bind(lease_id)
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(repo_shard_id)
+    .bind(BADHOST_RECEIPT)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(TaskError::LeaseLost)?;
-    let now: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&mut **tx)
-        .await?;
-    if row.committed_lease_id.is_none() && row.lease_expires_at.is_none_or(|expiry| expiry <= now) {
-        return Err(TaskError::LeaseLost);
+    if !row.replay {
+        let live: bool = sqlx::query_scalar("SELECT ($1::timestamptz > clock_timestamp()) IS TRUE")
+            .bind(row.lease_expires_at)
+            .fetch_one(&mut **tx)
+            .await?;
+        if !live {
+            return Err(TaskError::LeaseLost);
+        }
     }
-    Ok(row)
+    Ok(Locked {
+        task: row.preparation.leased(lease)?,
+        state: row.state,
+        output: row.output,
+        resolved_context_id: row.resolved_context_id,
+        generation: row.generation,
+        settled_at: row.settled_at,
+        replay: row.replay,
+        badhost: row.badhost,
+        cancel_mode: row.cancel_mode,
+        max_attempts: row.max_attempts,
+    })
 }
 
 /// Stores the exact completion receipt and releases the ordinary build-job lease.
@@ -479,18 +547,22 @@ pub async fn complete(
     completion: Completion<'_>,
 ) -> Result<(), TaskError> {
     let mut savepoint = tx.begin().await?;
-    let result = complete_locked(&mut savepoint, lease, completion).await;
+    let result = async {
+        let locked = lock_preparation(&mut savepoint, None, lease).await?;
+        complete_locked(&mut savepoint, &locked, completion).await
+    }
+    .await;
     pool::finish(savepoint, result).await
 }
 
-async fn complete_locked(
+pub(super) async fn complete_locked(
     tx: &mut PgTransaction<'_>,
-    lease: JobLease,
+    locked: &Locked,
     completion: Completion<'_>,
 ) -> Result<(), TaskError> {
-    let locked = lock_preparation(tx, lease).await?;
-    let kind = TaskKind::try_from(locked.preparation.kind.clone())?;
-    let (id, attempt, lease_id) = token(lease)?;
+    let task = &locked.task;
+    let kind = task.kind;
+    let (id, attempt, lease_id) = token(task.lease)?;
     let artifact;
     let (state, output) = match completion {
         Completion::Planned { blob_sha256, stats } if kind == TaskKind::Plan => {
@@ -503,14 +575,14 @@ async fn complete_locked(
         _ => return Err(TaskError::InvalidKind),
     };
     require_object(output)?;
-    if locked.committed_lease_id == Some(lease_id) {
+    if locked.replay {
         return if locked.state.as_deref() == Some(state) && locked.output.as_ref() == Some(output) {
             Ok(())
         } else {
             Err(TaskError::Conflict)
         };
     }
-    let task = locked.live(lease)?;
+    locked.require_live(false)?;
     let updated = sqlx::query(
         "UPDATE build_jobs SET state = 'finished', result = $2, manifest = '[]',
              manifest_digest = sha256(convert_to($3::jsonb::text, 'UTF8')),
@@ -546,26 +618,91 @@ async fn complete_locked(
     Ok(())
 }
 
-/// Returns the provenance ID for this preparation attempt, even after completion.
+/// Settles a preparation's `BADHOST` outcome on its assigned repository shard.
+///
+/// The ordinary job records the worker-generation penalty. If attempts remain,
+/// the same preparation is requeued; otherwise it is cancelled and the
+/// scheduler is woken to reconcile its target. An exact replay does no work.
 ///
 /// # Errors
 ///
-/// Returns a fencing error if the job does not identify the preparation attempt.
-pub(super) async fn preparation_id(
-    conn: &mut PgConnection,
+/// Rejects wrong routes, expired or superseded leases, incompatible cancellation,
+/// and conflicts with an already committed result.
+pub async fn bad_host(
+    tx: &mut PgTransaction<'_>,
+    repo_shard_id: i64,
     lease: JobLease,
-) -> Result<i64, TaskError> {
+) -> Result<CommitStatus, TaskError> {
+    let mut savepoint = tx.begin().await?;
+    let result = bad_host_locked(&mut savepoint, repo_shard_id, lease).await;
+    pool::finish(savepoint, result).await
+}
+
+async fn bad_host_locked(
+    tx: &mut PgTransaction<'_>,
+    repo_shard_id: i64,
+    lease: JobLease,
+) -> Result<CommitStatus, TaskError> {
+    let locked = lock_preparation(tx, Some(repo_shard_id), lease).await?;
+    if locked.replay {
+        return if locked.badhost {
+            Ok(CommitStatus::AlreadyCommitted)
+        } else {
+            Err(TaskError::Conflict)
+        };
+    }
+    locked.require_live(true)?;
     let (id, attempt, lease_id) = token(lease)?;
-    sqlx::query_scalar(
-        "SELECT q.id FROM yocto_preparations q JOIN build_jobs j ON j.id = q.job_id
-         WHERE j.id = $1 AND j.attempt = $2 AND (j.lease_id = $3 OR q.committed_lease_id = $3)",
+    let updated = sqlx::query(
+        "WITH live AS MATERIALIZED (
+             SELECT id, checked_at FROM build_jobs,
+                    (SELECT clock_timestamp() AS checked_at) AS clock
+             WHERE id = $1 AND attempt = $2 AND lease_id = $3 AND lease_expires_at > checked_at
+         )
+         UPDATE build_jobs j SET state = 'scheduled', result = NULL, manifest = '[]',
+             manifest_digest = sha256(convert_to($4, 'UTF8')),
+             committed_lease_id = $3, committed_at = live.checked_at,
+             badhosts = j.badhosts || jsonb_build_object(
+                 j.worker_id, live.checked_at + $5::double precision * interval '1 second'),
+             badhost_generations = j.badhost_generations ||
+                 jsonb_build_object(j.worker_id, j.claimed_badhost_generation),
+             updated_at = live.checked_at, lease_id = NULL, lease_expires_at = NULL,
+             session_id = NULL, cancel_requested_at = NULL, cancel_mode = NULL
+         FROM live WHERE j.id = live.id",
     )
     .bind(id)
     .bind(attempt)
     .bind(lease_id)
-    .fetch_optional(conn)
-    .await?
-    .ok_or(TaskError::LeaseLost)
+    .bind(BADHOST_RECEIPT)
+    .bind(BADHOST_PENALTY.as_secs_f64())
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(TaskError::LeaseLost);
+    }
+    let target = &locked.task.target;
+    if attempt < locked.max_attempts {
+        wakeup::notify(tx, Topic::Dispatch, &format!("job:{}", target.arch)).await?;
+        return Ok(CommitStatus::Requeued);
+    }
+    sqlx::query(
+        "UPDATE build_jobs SET state = 'failed', failure_reason = 'lease_retry_exhausted',
+             finished_at = committed_at WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE yocto_preparations SET state = 'cancelled', attempt = $2,
+             committed_lease_id = $3, updated_at = clock_timestamp() WHERE id = $1",
+    )
+    .bind(locked.task.id)
+    .bind(attempt)
+    .bind(lease_id)
+    .execute(&mut **tx)
+    .await?;
+    notify_scheduler(tx, target.arch.as_str(), target.repository_id).await?;
+    Ok(CommitStatus::Accepted)
 }
 
 /// Reads the output of a completed preparation, including sanitized errors.
@@ -703,23 +840,42 @@ impl PreparationRow {
 }
 
 #[derive(sqlx::FromRow)]
-struct Locked {
+struct LockedRow {
     #[sqlx(flatten)]
     preparation: PreparationRow,
     state: Option<String>,
     output: Option<Value>,
-    committed_lease_id: Option<i64>,
-    lease_id: Option<i64>,
+    resolved_context_id: Option<i64>,
+    generation: Option<i64>,
+    settled_at: Option<i64>,
     lease_expires_at: Option<time::OffsetDateTime>,
-    cancelled: bool,
+    cancel_mode: Option<String>,
+    replay: bool,
+    badhost: bool,
+    max_attempts: i32,
+}
+
+pub(super) struct Locked {
+    pub(super) task: LeasedTask,
+    pub(super) resolved_context_id: Option<i64>,
+    pub(super) generation: Option<i64>,
+    pub(super) settled_at: Option<i64>,
+    pub(super) replay: bool,
+    state: Option<String>,
+    output: Option<Value>,
+    badhost: bool,
+    cancel_mode: Option<String>,
+    max_attempts: i32,
 }
 
 impl Locked {
-    fn live(self, lease: JobLease) -> Result<LeasedTask, TaskError> {
-        let (_, _, lease_id) = token(lease)?;
-        if self.cancelled || self.lease_id != Some(lease_id) {
+    pub(super) fn require_live(&self, allow_badhost_cancel: bool) -> Result<(), TaskError> {
+        if self.replay
+            || (self.cancel_mode.is_some()
+                && !(allow_badhost_cancel && self.cancel_mode.as_deref() == Some("badhost")))
+        {
             return Err(TaskError::LeaseLost);
         }
-        self.preparation.leased(lease)
+        Ok(())
     }
 }

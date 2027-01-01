@@ -6,14 +6,14 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use ubs_db::{
-    build::jobs::{JobAttempt, JobLease},
+    build::jobs::{CommitStatus, JobAttempt, JobLease},
     testing::TestDb,
     yocto::{
         downloads::{
             self, DownloadError, MAX_FAILURE_MESSAGE_BYTES, MAX_FAILURE_PN_BYTES,
             MAX_FETCH_FAILURES, VerifiedDownload,
         },
-        tasks::{self, LeasedTask, TaskKind},
+        tasks::{self, LeasedTask, TaskError, TaskKind},
     },
 };
 use ubs_model::{egress::EgressOrigin, types::Attempt};
@@ -70,6 +70,81 @@ async fn leased_fetch(pool: &PgPool) -> (LeasedTask, i64, OffsetDateTime) {
         .expect("read the leased job's expiration");
     tx.commit().await.expect("commit fetch fixture");
     (task, domain, expires_at)
+}
+
+#[tokio::test]
+async fn badhost_requeues_then_exhausts_with_shard_bound_replay() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let (task, _, _) = leased_fetch(pool).await;
+    let job_id = task.lease.job.id.get();
+    let shard: i64 = sqlx::query_scalar("SELECT repo_shard_id FROM build_jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(pool)
+        .await
+        .expect("read preparation route");
+    let mut tx = pool.begin().await.expect("begin badhost result");
+    sqlx::query("UPDATE build_jobs SET max_attempts = 2 WHERE id = $1")
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await
+        .expect("allow one replacement attempt");
+    assert!(
+        tasks::lookup(&mut tx, shard + 1, task.lease)
+            .await
+            .expect("check wrong route")
+            .is_none()
+    );
+    assert!(matches!(
+        tasks::bad_host(&mut tx, shard + 1, task.lease).await,
+        Err(TaskError::LeaseLost)
+    ));
+    assert_eq!(
+        tasks::bad_host(&mut tx, shard, task.lease)
+            .await
+            .expect("accept badhost"),
+        CommitStatus::Requeued
+    );
+    tx.commit().await.expect("commit requeued preparation");
+
+    let mut tx = pool.begin().await.expect("begin badhost replay");
+    assert_eq!(
+        tasks::lookup(&mut tx, shard, task.lease)
+            .await
+            .expect("locate committed lease"),
+        Some(task.clone())
+    );
+    assert_eq!(
+        tasks::bad_host(&mut tx, shard, task.lease)
+            .await
+            .expect("replay badhost"),
+        CommitStatus::AlreadyCommitted
+    );
+    let retry = lease_preparation(&mut tx, task.id).await;
+    assert_ne!(retry.lease, task.lease);
+    assert!(matches!(
+        tasks::bad_host(&mut tx, shard, task.lease).await,
+        Err(TaskError::LeaseLost)
+    ));
+    assert_eq!(
+        tasks::bad_host(&mut tx, shard, retry.lease)
+            .await
+            .expect("exhaust retry"),
+        CommitStatus::Accepted
+    );
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM yocto_preparation_state WHERE id = $1")
+            .bind(task.id)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read terminal preparation");
+    assert_eq!(state, "cancelled");
+    assert!(matches!(
+        tasks::lock_lease(&mut tx, retry.lease).await,
+        Err(TaskError::LeaseLost)
+    ));
+    tx.rollback().await.expect("release replay locks");
+    db.close().await;
 }
 
 #[tokio::test]

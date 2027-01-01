@@ -243,12 +243,16 @@ pub struct YoctoExecution {
     pub revisions: BTreeMap<String, CommitSha>,
     /// Trust domains in lookup order, starting at the write domain.
     pub domain_chain: Vec<i64>,
+    /// Whether this frozen build uses the domain's persistent package revisions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub feed_enabled: bool,
 }
 
 impl fmt::Debug for YoctoExecution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("YoctoExecution")
             .field("release", &self.release)
+            .field("feed_enabled", &self.feed_enabled)
             .field("context_digest", &self.context_digest)
             .field(
                 "local_conf",

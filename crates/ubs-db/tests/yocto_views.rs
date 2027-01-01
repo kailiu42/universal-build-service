@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, num::NonZeroU16, time::Duration};
 
 use serde_json::{Value, json};
-use sqlx::{PgPool, PgTransaction};
+use sqlx::{PgPool, PgTransaction, types::Json};
 use ubs_db::build::{
     SchedulerEpoch, Target,
     jobs::{
@@ -772,7 +772,7 @@ async fn waves_page_real_batches_and_match_only_the_settled_attempt() {
         Some(retry)
     );
 
-    let (superseding, _) = install(pool, &epoch, &target, ctx, Some(&members[1..])).await;
+    let superseding = legacy_supersede(pool, &epoch, &target, ctx, Some(&members[1..])).await;
     let decisions = [
         ("a", Succeeded),
         ("b", Failed),
@@ -880,7 +880,7 @@ async fn waves_page_real_batches_and_match_only_the_settled_attempt() {
         ..output
     };
     let shard = commit_view_job(pool, zero_lease, &zero_output).await;
-    install(pool, &epoch, &target, ctx, None).await;
+    legacy_supersede(pool, &epoch, &target, ctx, None).await;
     import_view_job(pool, &target, zero_lease, shard, &zero_output, &[]).await;
     assert_eq!(
         view_jobs(&mut read, project, &target, PlanRef::Id(latest), &job_page).await[0].mode_reason,
@@ -1192,7 +1192,7 @@ async fn precise_wave_pages_jobs_and_distinguishes_partial_and_full_pruning() {
     assert!(cancelled[0].cancel_requested_at.is_some());
     assert_eq!(cancelled[0].active_lease, None);
 
-    let (next, _) = install(pool, &epoch, &target, ctx, Some(&[])).await;
+    let next = legacy_supersede(pool, &epoch, &target, ctx, Some(&[])).await;
     let mut tx = pool.begin().await.unwrap();
     let a_attempt = JobAttempt {
         id: a,
@@ -1233,7 +1233,7 @@ async fn precise_wave_pages_jobs_and_distinguishes_partial_and_full_pruning() {
             )
             .await
             .unwrap(),
-        3 // The settled build and both preparations; plan provenance survives.
+        2 // The settled build and its preparation; plan provenance survives.
     );
     tx.commit().await.unwrap();
     let partial = views::plan_waves(&mut read, project, &target, &wave_page)
@@ -1638,6 +1638,66 @@ async fn install(
     .expect("ingest plan");
     tx.commit().await.expect("commit installed plan");
     (plan, task)
+}
+
+// Older deployments could install a new plan while a prior build was still
+// active. Seed that historical layout without bypassing current scheduling.
+async fn legacy_supersede(
+    pool: &PgPool,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    ctx: i64,
+    units: Option<&[YoctoPlanUnit]>,
+) -> i64 {
+    let mut tx = pool.begin().await.expect("begin legacy plan fixture");
+    let generation = plans::request(&mut tx, target)
+        .await
+        .expect("request newer inputs");
+    let blob = units.is_some().then(|| digest("f"));
+    let failure = units.is_none().then(|| json!({"code": "missing_target"}));
+    let id = sqlx::query_scalar(
+        "WITH receipt AS (
+             INSERT INTO yocto_preparations (context_id, repository_id, arch, kind, state,
+                                             attempt, generation, settled_at, output)
+             SELECT $1, $2, $3, 'plan', CASE WHEN $6::text IS NULL THEN 'failed' ELSE 'succeeded' END,
+                    1, $4, settle_seq, '{}' FROM yocto_targets WHERE repository_id = $2 AND arch = $3
+             RETURNING id, settled_at
+         ), plan AS (
+             INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation, settled_at,
+                                      task_id, blob_sha256, failure)
+             SELECT $1, $2, $3, $5, $4, settled_at, id, $6, $7 FROM receipt RETURNING id
+         )
+         UPDATE yocto_targets SET current_plan_id = plan.id FROM plan
+         WHERE repository_id = $2 AND arch = $3 RETURNING plan.id",
+    )
+    .bind(ctx)
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(generation)
+    .bind(epoch.epoch)
+    .bind(blob.as_ref().map(Sha256::as_str))
+    .bind(failure)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("preserve legacy plan pointer while a build is still active");
+    for unit in units.into_iter().flatten() {
+        sqlx::query(
+            "INSERT INTO yocto_plan_units (plan_id, unit, pn, layer, recipe_path, appends, signature)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
+        .bind(unit.unit.as_str())
+        .bind(&unit.pn)
+        .bind(unit.layer.as_str())
+        .bind(unit.recipe_path.as_str())
+        .bind(Json(&unit.appends))
+        .bind(unit.signature.as_str())
+        .execute(&mut *tx)
+        .await
+        .expect("seed legacy plan membership");
+    }
+    tx.commit().await.expect("commit legacy plan fixture");
+    id
 }
 
 fn status(code: PackageCode) -> PackageStatus {

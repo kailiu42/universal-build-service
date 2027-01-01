@@ -21,6 +21,27 @@ pub enum BuildCacheMode {
     Feed,
 }
 
+/// The kind of cache object authorized by a particular preparation or build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachePublishStage {
+    /// A verified plan or its attribution artifacts.
+    Plan,
+    /// A verified download object.
+    Fetch,
+    /// A verified shared-state object.
+    Build,
+}
+
+impl CachePublishStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Fetch => "fetch",
+            Self::Build => "build",
+        }
+    }
+}
+
 /// Hash evidence to apply in the domain, in worker observation order.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -122,6 +143,26 @@ pub enum CacheCommitError {
     Database(#[from] sqlx::Error),
 }
 
+/// Fences the final publication of an already staged and verified object.
+///
+/// Call after streaming and after acquiring any publication queue or bucket
+/// lock, immediately before linking the object. The task that performs the
+/// link must own the transaction until the link returns, even on client
+/// disconnect. The caller still validates the key, digest and token claims.
+///
+/// # Errors
+///
+/// Rejects stale or cancelled leases and mismatched phase or write domain.
+pub async fn authorize_cache_publish(
+    tx: &mut PgTransaction<'_>,
+    lease: JobLease,
+    domain_id: i64,
+    stage: CachePublishStage,
+) -> Result<time::OffsetDateTime, CacheCommitError> {
+    let (job, _) = lock_scope(tx, lease, domain_id, stage).await?;
+    active_deadline(tx, job).await
+}
+
 /// Authorizes a build-stage cache read and, for feeds, claims the write domain.
 ///
 /// Call this before the first cache read of a feed build, then commit the
@@ -141,7 +182,7 @@ pub async fn begin_build_cache(
 ) -> Result<(), CacheCommitError> {
     let mut savepoint = tx.begin().await?;
     let result = async {
-        let job = lock_build(&mut savepoint, lease, domain_id).await?;
+        let job = lock_build(&mut savepoint, lease, domain_id, mode).await?;
         authorize_read(&mut savepoint, job, domain_id, mode).await?;
         ensure_live(&mut savepoint, job).await
     }
@@ -166,7 +207,7 @@ pub async fn read_build_pr(
 ) -> Result<Option<(String, i64)>, CacheCommitError> {
     let mut savepoint = tx.begin().await?;
     let result = async {
-        let job = lock_build(&mut savepoint, lease, domain_id).await?;
+        let job = lock_build(&mut savepoint, lease, domain_id, BuildCacheMode::Feed).await?;
         authorize_read(&mut savepoint, job, domain_id, BuildCacheMode::Feed).await?;
         let current = pr::current_pr(&mut savepoint, domain_id, version, pkgarch).await?;
         ensure_live(&mut savepoint, job).await?;
@@ -205,7 +246,22 @@ async fn lock_build(
     tx: &mut PgTransaction<'_>,
     lease: JobLease,
     domain_id: i64,
+    mode: BuildCacheMode,
 ) -> Result<BuildKey, CacheCommitError> {
+    let (job, feed) = lock_scope(tx, lease, domain_id, CachePublishStage::Build).await?;
+    ensure_live(tx, job).await?;
+    if feed != (mode == BuildCacheMode::Feed) {
+        return Err(CacheCommitError::InvalidDelta);
+    }
+    Ok(job)
+}
+
+async fn lock_scope(
+    tx: &mut PgTransaction<'_>,
+    lease: JobLease,
+    domain_id: i64,
+    stage: CachePublishStage,
+) -> Result<(BuildKey, bool), CacheCommitError> {
     let id = lease.job.id.get();
     let attempt = i32::try_from(lease.job.attempt.get()).map_err(|_| CacheCommitError::Fenced)?;
     let lease_id = i64::try_from(lease.lease_id.get()).map_err(|_| CacheCommitError::Fenced)?;
@@ -242,12 +298,19 @@ async fn lock_build(
     .await?
     .ok_or(CacheCommitError::Fenced)?;
 
-    sqlx::query_scalar::<_, i64>(
-        "SELECT j.id FROM build_jobs j JOIN repositories r ON r.id = j.repository_id
+    let feed = sqlx::query_scalar::<_, bool>(
+        "SELECT COALESCE(j.task_spec #> '{execution,feed_enabled}' = 'true'::jsonb, false)
+         FROM build_jobs j JOIN repositories r ON r.id = j.repository_id
          WHERE j.id = $1 AND j.attempt = $2 AND j.lease_id = $3 AND r.project_id = $4
-           AND j.kind = 'yocto_build' AND j.state IN ('dispatched', 'building')
-           AND j.cancel_mode IS NULL
-           AND j.task_spec #> '{execution,domain_chain,0}' = to_jsonb($5::bigint)
+           AND j.state IN ('dispatched', 'building') AND j.cancel_requested_at IS NULL
+           AND (CASE WHEN $6 = 'build'
+                     THEN j.kind = 'yocto_build'
+                          AND j.task_spec #> '{execution,domain_chain,0}' = to_jsonb($5::bigint)
+                     ELSE j.kind = 'yocto_prepare'
+                          AND j.task_spec -> 'domain_id' = to_jsonb($5::bigint)
+                          AND EXISTS (SELECT FROM yocto_preparations q
+                                      WHERE q.job_id = j.id AND q.kind = $6 AND q.state IS NULL)
+                END)
          FOR UPDATE OF j",
     )
     .bind(id)
@@ -255,33 +318,33 @@ async fn lock_build(
     .bind(lease_id)
     .bind(project)
     .bind(domain_id)
+    .bind(stage.as_str())
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(CacheCommitError::Fenced)?;
     let job = (id, attempt, lease_id);
-    ensure_live(tx, job).await?;
-    Ok(job)
+    Ok((job, feed))
 }
 
-async fn ensure_live(
+async fn ensure_live(conn: &mut PgConnection, job: BuildKey) -> Result<(), CacheCommitError> {
+    active_deadline(conn, job).await.map(|_| ())
+}
+
+async fn active_deadline(
     conn: &mut PgConnection,
     (id, attempt, lease): BuildKey,
-) -> Result<(), CacheCommitError> {
-    let live: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT FROM build_jobs WHERE id = $1 AND attempt = $2 AND lease_id = $3
-               AND lease_expires_at > clock_timestamp()
-         )",
+) -> Result<time::OffsetDateTime, CacheCommitError> {
+    sqlx::query_scalar(
+        "SELECT lease_expires_at FROM build_jobs
+         WHERE id = $1 AND attempt = $2 AND lease_id = $3
+           AND lease_expires_at > clock_timestamp()",
     )
     .bind(id)
     .bind(attempt)
     .bind(lease)
-    .fetch_one(conn)
-    .await?;
-    if !live {
-        return Err(CacheCommitError::Fenced);
-    }
-    Ok(())
+    .fetch_optional(conn)
+    .await?
+    .ok_or(CacheCommitError::Fenced)
 }
 
 async fn lock_domain(tx: &mut PgTransaction<'_>, domain_id: i64) -> Result<(), sqlx::Error> {
@@ -390,7 +453,7 @@ async fn commit_delta(
     mode: BuildCacheMode,
     delta: BuildCacheDelta<'_>,
 ) -> Result<CacheCommitStatus, CacheCommitError> {
-    let job = lock_build(tx, lease, domain_id).await?;
+    let job = lock_build(tx, lease, domain_id, mode).await?;
     let is_feed = mode == BuildCacheMode::Feed;
     let digest: Vec<u8> = sqlx::query_scalar(
         "SELECT sha256(convert_to(jsonb_build_array(

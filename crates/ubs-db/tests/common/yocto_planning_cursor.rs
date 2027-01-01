@@ -322,6 +322,103 @@ async fn resolve_single_flight_survives_newer_inputs_and_leader_turnover() {
         pending_plan.input.context_id
     );
     assert!(!deduped.resolve_consumable);
+
+    let mut worker = pool.begin().await.expect("begin historical replay");
+    assert_eq!(
+        planning::complete_resolve(
+            &mut worker,
+            &next,
+            &target,
+            replacement_claim.lease,
+            completion,
+            attempts(1),
+        )
+        .await
+        .expect("replay the exact receipt after the cursor selected a newer resolve"),
+        Reconcile::Unchanged,
+    );
+    assert!(matches!(
+        planning::complete_resolve(
+            &mut worker,
+            &next,
+            &target,
+            replacement_claim.lease,
+            ResolveCompletion::Resolved {
+                output: &output,
+                input: Input {
+                    digest: &fixed_digest,
+                    inputs: &json!({"revision":"different"}),
+                },
+            },
+            attempts(1),
+        )
+        .await,
+        Err(PlanError::ArtifactMismatch),
+    ));
+    worker.commit().await.expect("commit historical replay");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn resolve_cannot_apply_after_its_settlement_watermark_moves() {
+    let (db, target, epoch) = setup().await;
+    let pool = db.db().pool();
+    let checksum = digest("a");
+    let inputs = json!({"revision":"AUTOREV"});
+    let Reconcile::ResolveQueued(task) = apply(
+        pool,
+        &epoch,
+        &target,
+        None,
+        InputAction::Resolve(Input {
+            digest: &checksum,
+            inputs: &inputs,
+        }),
+    )
+    .await
+    .expect("queue resolve") else {
+        panic!("expected resolve")
+    };
+
+    let mut tx = pool.begin().await.expect("begin resolve claim");
+    let lease = lease_preparation(&mut tx, task).await.lease;
+    sqlx::query(
+        "UPDATE yocto_targets SET settle_seq = settle_seq + 1
+         WHERE repository_id = $1 AND arch = $2",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .execute(&mut *tx)
+    .await
+    .expect("simulate settlement without a fresh build request");
+    tx.commit().await.expect("commit claim and settlement");
+
+    let failure = json!({"kind":"missing_revision"});
+    let mut tx = pool.begin().await.expect("attempt stale completion");
+    assert!(matches!(
+        planning::complete_resolve(
+            &mut tx,
+            &epoch,
+            &target,
+            lease,
+            ResolveCompletion::Failed(&failure),
+            attempts(1),
+        )
+        .await,
+        Err(PlanError::Superseded),
+    ));
+    assert_eq!(tasks::output(&mut tx, task).await.unwrap(), None);
+    tx.commit().await.expect("commit after rejected completion");
+
+    complete_resolve(pool, lease, Completion::Failed(&failure)).await;
+    let snapshot = read(pool, &target).await;
+    assert!(!snapshot.resolve_consumable);
+    assert!(matches!(
+        apply(pool, &epoch, &target, Some(snapshot.version), InputAction::Resume)
+            .await
+            .expect("resume with the current watermark"),
+        Reconcile::ResolveQueued(id) if id != task
+    ));
     db.close().await;
 }
 

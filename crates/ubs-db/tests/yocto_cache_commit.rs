@@ -4,8 +4,9 @@ use sqlx::{PgPool, PgTransaction};
 use ubs_db::build::jobs::JobLease;
 use ubs_db::testing::{TestDb, expire_build_job_lease};
 use ubs_db::yocto::cache_commit::{
-    BuildCacheDelta, BuildCacheMode, CacheCommitError, CacheCommitStatus, HashChange, PrChange,
-    PrRevision, begin_build_cache, commit_build_cache, read_build_pr,
+    BuildCacheDelta, BuildCacheMode, CacheCommitError, CacheCommitStatus, CachePublishStage,
+    HashChange, PrChange, PrRevision, authorize_cache_publish, begin_build_cache,
+    commit_build_cache, read_build_pr,
 };
 use ubs_db::yocto::{hashequiv, pr};
 
@@ -129,7 +130,7 @@ async fn feed_reservation_excludes_other_jobs_across_transactions_until_commit_o
     let f = Fixture::new().await;
     let owner = f.job("owner", f.domain, true).await;
     let next = f.job("next", f.domain, true).await;
-    let hash_job = f.job("hash-only", f.domain, true).await;
+    let hash_job = f.leased_job("hash-only", f.domain, Some(false)).await;
     let last = f.job("last", f.domain, true).await;
 
     assert!(matches!(
@@ -151,6 +152,10 @@ async fn feed_reservation_excludes_other_jobs_across_transactions_until_commit_o
     assert!(matches!(
         f.commit(owner, BuildCacheMode::HashOnly, BuildCacheDelta::default())
             .await,
+        Err(CacheCommitError::InvalidDelta)
+    ));
+    assert!(matches!(
+        f.start_feed(hash_job).await,
         Err(CacheCommitError::InvalidDelta)
     ));
     assert_eq!(
@@ -385,6 +390,57 @@ async fn read_and_commit_fence_wrong_stage_attempt_generation_domains_and_inacti
     f.db.close().await;
 }
 
+#[tokio::test]
+async fn object_publication_checks_active_lease_phase_and_current_domain() {
+    let f = Fixture::new().await;
+    let build = f.job("build", f.domain, true).await;
+    let mut tx = f.begin().await;
+    authorize_cache_publish(&mut tx, build, f.domain, CachePublishStage::Build)
+        .await
+        .expect("authorize staged sstate object");
+    tx.commit().await.expect("commit cache publication");
+    let fetch = f.leased_preparation("fetch").await;
+    let plan = f.leased_preparation("plan").await;
+    let resolve = f.leased_preparation("resolve").await;
+    for (lease, stage) in [
+        (fetch, CachePublishStage::Fetch),
+        (plan, CachePublishStage::Plan),
+    ] {
+        let mut tx = f.begin().await;
+        authorize_cache_publish(&mut tx, lease, f.domain, stage)
+            .await
+            .expect("authorize object for its preparation phase");
+        tx.commit().await.expect("release publication locks");
+    }
+
+    for (lease, domain, phase) in [
+        (build, f.domain, CachePublishStage::Fetch),
+        (build, f.domain, CachePublishStage::Plan),
+        (build, f.other_domain, CachePublishStage::Build),
+        (fetch, f.domain, CachePublishStage::Plan),
+        (plan, f.domain, CachePublishStage::Build),
+        (resolve, f.domain, CachePublishStage::Fetch),
+    ] {
+        let mut tx = f.begin().await;
+        assert!(matches!(
+            authorize_cache_publish(&mut tx, lease, domain, phase).await,
+            Err(CacheCommitError::Fenced)
+        ));
+    }
+    assert!(
+        expire_build_job_lease(f.pool(), build.job.id)
+            .await
+            .expect("expire build lease")
+    );
+    let mut tx = f.begin().await;
+    assert!(matches!(
+        authorize_cache_publish(&mut tx, build, f.domain, CachePublishStage::Build).await,
+        Err(CacheCommitError::Fenced)
+    ));
+    tx.rollback().await.expect("release cache locks");
+    f.db.close().await;
+}
+
 fn equiv<'a>(taskhash: &'a str, unihash: &'a str) -> HashChange<'a> {
     HashChange::Equivalence {
         method: METHOD,
@@ -466,15 +522,21 @@ impl Fixture {
     }
 
     async fn job(&self, name: &str, domain: i64, yocto: bool) -> JobLease {
+        self.leased_job(name, domain, yocto.then_some(true)).await
+    }
+
+    async fn leased_job(&self, name: &str, domain: i64, feed_enabled: Option<bool>) -> JobLease {
         let (id, lease): (i64, i64) = sqlx::query_as(
             "INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id,
                  job_name, srcmd5, versrel, bcnt, epoch, kind, buildinfo, task_spec, state,
                  attempt, lease_id, lease_expires_at, session_id, worker_id)
              VALUES ($1, $2, $3, $4, $3, '0123456789abcdef0123456789abcdef', '1-1', 1, 1,
-                 CASE WHEN $5 THEN 'yocto_build' ELSE 'package' END,
-                 CASE WHEN NOT $5 THEN '<buildinfo/>' END,
-                 CASE WHEN $5 THEN jsonb_build_object(
-                     'execution', jsonb_build_object('domain_chain', jsonb_build_array($6::bigint))
+                 CASE WHEN $5::boolean IS NOT NULL THEN 'yocto_build' ELSE 'package' END,
+                 CASE WHEN $5 IS NULL THEN '<buildinfo/>' END,
+                 CASE WHEN $5 IS NOT NULL THEN jsonb_build_object(
+                     'execution', jsonb_build_object(
+                         'domain_chain', jsonb_build_array($6::bigint), 'feed_enabled', $5
+                     )
                  ) END,
                  'dispatched', 1, nextval('build_job_lease_seq'),
                  clock_timestamp() + interval '5 minutes', 'session', 'worker')
@@ -484,7 +546,7 @@ impl Fixture {
         .bind(ARCH)
         .bind(name)
         .bind(self.repo_shard)
-        .bind(yocto)
+        .bind(feed_enabled)
         .bind(domain)
         .fetch_one(self.pool())
         .await
@@ -495,6 +557,50 @@ impl Fixture {
             lease.try_into().expect("positive lease ID"),
         )
         .expect("valid job lease")
+    }
+
+    async fn leased_preparation(&self, stage: &str) -> JobLease {
+        let (id, lease): (i64, i64) = sqlx::query_as(
+            "WITH target AS (
+                 INSERT INTO yocto_targets (repository_id, arch) VALUES ($1, $2)
+                 ON CONFLICT DO NOTHING
+             ), context AS (
+                 INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
+                 VALUES ($1, $2, encode(sha256(convert_to($3::text, 'UTF8')), 'hex'),
+                         jsonb_build_object('domain_id', $4::bigint))
+                 RETURNING id, inputs
+             ), job AS (
+                 INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id,
+                     job_name, srcmd5, versrel, bcnt, epoch, kind, task_spec, state, attempt,
+                     lease_id, lease_expires_at, session_id, worker_id)
+                 SELECT $1, $2, $3, $5, $3, 'fixture', '', 0, 1, 'yocto_prepare', inputs,
+                        'building', 1, nextval('build_job_lease_seq'),
+                        clock_timestamp() + interval '5 minutes', 'session', 'worker'
+                 FROM context RETURNING id, lease_id
+             ), preparation AS (
+                 INSERT INTO yocto_preparations
+                     (kind, context_id, repository_id, arch, job_id, generation, settled_at)
+                 SELECT $3, context.id, $1, $2, job.id,
+                        CASE WHEN $3 = 'plan' THEN 1 END,
+                        CASE WHEN $3 = 'plan' THEN 0 END
+                 FROM context CROSS JOIN job
+             )
+             SELECT id, lease_id FROM job",
+        )
+        .bind(self.repository)
+        .bind(ARCH)
+        .bind(stage)
+        .bind(self.domain)
+        .bind(self.repo_shard)
+        .fetch_one(self.pool())
+        .await
+        .expect("create leased preparation");
+        JobLease::from_wire(
+            id.try_into().expect("positive job ID"),
+            1,
+            lease.try_into().expect("positive lease ID"),
+        )
+        .expect("valid preparation lease")
     }
 
     async fn start_feed(&self, lease: JobLease) -> Result<(), CacheCommitError> {

@@ -13,6 +13,7 @@ pub(crate) async fn lease_preparation(tx: &mut PgTransaction<'_>, id: i64) -> Le
              lease_id = nextval('build_job_lease_seq'),
              worker_id = 'prepare-fixture', session_id = 'prepare-fixture',
              dispatched_at = clock_timestamp(),
+             manifest = NULL, manifest_digest = NULL, committed_lease_id = NULL, committed_at = NULL,
              lease_expires_at = clock_timestamp() + interval '10 minutes'
          FROM yocto_preparations p
          WHERE p.id = $1 AND p.job_id = j.id

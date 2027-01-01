@@ -372,7 +372,22 @@ async fn racing_imports_and_receipt_checks_observe_only_committed_settlement() {
     tokio::join!(recover, replay_same, reject_conflict, commit);
     assert_eq!(
         settlement_state(pool, job).await,
-        (1, 1, 1, 1, 1, "done".into(), 2, 1)
+        (1, 1, 1, 1, 1, "done".into(), 1, 1)
+    );
+    let mut conn = pool
+        .acquire()
+        .await
+        .expect("acquire planning snapshot reader");
+    let installed = ubs_db::yocto::planning::snapshot(&mut conn, &composition.target)
+        .await
+        .expect("read successful settlement")
+        .and_then(|snapshot| snapshot.current_plan)
+        .expect("retain installed plan");
+    drop(conn);
+    assert!(installed.dispatched);
+    assert!(
+        !installed.review_required,
+        "matching signatures do not trigger review"
     );
     let history: (i64, i32, String, i64, String, Option<String>, String, Option<String>) =
         sqlx::query_as(
@@ -487,7 +502,7 @@ async fn zero_adoption_can_replay_after_plan_pruning_and_recover_after_job_purge
     tx.commit().await.expect("commit zero-adoption settlement");
     assert_eq!(
         settlement_state(pool, job).await,
-        (0, 0, 0, 0, 1, "done".into(), 3, 1)
+        (0, 0, 0, 0, 1, "done".into(), 2, 1)
     );
 
     let mut tx = pool.begin().await.expect("begin plan pruning");
@@ -511,7 +526,7 @@ async fn zero_adoption_can_replay_after_plan_pruning_and_recover_after_job_purge
     tx.commit().await.expect("close post-prune replay");
     assert_eq!(
         settlement_state(pool, job).await,
-        (0, 0, 0, 0, 1, "done".into(), 3, 1)
+        (0, 0, 0, 0, 1, "done".into(), 2, 1)
     );
 
     let other = Composition::seed(pool, "WrongRoute").await;
@@ -581,7 +596,7 @@ async fn zero_adoption_can_replay_after_plan_pruning_and_recover_after_job_purge
     .fetch_one(pool)
     .await
     .expect("read job and replay receipt existence and target watermarks");
-    assert_eq!(state, (false, false, 3, 1));
+    assert_eq!(state, (false, false, 2, 1));
     db.close().await;
 }
 
