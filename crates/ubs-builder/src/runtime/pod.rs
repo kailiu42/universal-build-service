@@ -167,7 +167,7 @@ fn prepare(runtime: PodRuntime, profile: &TrustedProfile) -> Result<Option<Strin
         }
     }
     let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    check_workspace_mounts(&mounts)?;
+    check_workspace_mounts(runtime, &mounts)?;
     for path in [WORK, INPUT, OUTPUT] {
         owned_dir(path)?;
     }
@@ -288,7 +288,7 @@ fn owned_dir(path: &str) -> Result<fs::Metadata> {
     Ok(meta)
 }
 
-fn check_workspace_mounts(mounts: &str) -> Result<()> {
+fn check_workspace_mounts(runtime: PodRuntime, mounts: &str) -> Result<()> {
     let mut outer = false;
     let roles = [(WORK, false), (INPUT, true), (OUTPUT, false)];
     let mut sources = [None; 3];
@@ -316,6 +316,18 @@ fn check_workspace_mounts(mounts: &str) -> Result<()> {
                         .any(|flag| flag.starts_with("shared:") || flag.starts_with("master:")),
                 "wrong filesystem, permissions or propagation at {name}"
             );
+            if path == WORK && runtime == PodRuntime::Kata {
+                // Kata bind-mounts the disk workspace from its guest filesystem
+                // share. A generic VM flag would also match a virtualized node.
+                let mut filesystem = filesystem.split_ascii_whitespace();
+                ensure!(
+                    matches!(filesystem.next(), Some("virtiofs" | "9p"))
+                        && filesystem.next() == Some("kataShared")
+                        && filesystem.next().is_some()
+                        && filesystem.next().is_none(),
+                    "Kata guest workspace at {WORK} must be mounted from virtiofs or 9p kataShared"
+                );
+            }
             sources[i] = Some((device, root));
         } else {
             ensure!(
@@ -508,6 +520,14 @@ fn check_cgroup(cgroup: &str, budget: Budget) -> Result<()> {
 mod tests {
     use super::*;
 
+    const DISK_MOUNTS: &str = concat!(
+        "1 0 0:1 / / ro - overlay overlay rw\n",
+        "2 1 8:1 /volumes/work /work rw - xfs /dev/sda rw\n",
+        "3 1 8:1 /volumes/input /input ro - xfs /dev/sda rw\n",
+        "4 1 8:1 /volumes/output /output rw - xfs /dev/sda rw\n",
+    );
+    const DISK_WORK: &str = "2 1 8:1 /volumes/work /work rw - xfs /dev/sda rw\n";
+
     #[test]
     fn mismatched_pod_profile_is_rejected_before_build_setup() {
         let profile = TrustedProfile {
@@ -523,20 +543,50 @@ mod tests {
 
     #[test]
     fn disk_emptydirs_can_share_a_device_but_not_a_directory() {
-        let mounts = concat!(
-            "1 0 0:1 / / ro - overlay overlay rw\n",
-            "2 1 8:1 /volumes/work /work rw - xfs /dev/sda rw\n",
-            "3 1 8:1 /volumes/input /input ro - xfs /dev/sda rw\n",
-            "4 1 8:1 /volumes/output /output rw - xfs /dev/sda rw\n",
-        );
-        assert!(check_workspace_mounts(mounts).is_ok());
+        assert!(check_workspace_mounts(PodRuntime::Userns, DISK_MOUNTS).is_ok());
         for wrong in [
-            mounts.replace("/volumes/output", "/volumes/work"),
-            mounts.replace("/input ro", "/input rw"),
-            mounts.replace("/output rw", "/output rw shared:17"),
-            mounts.replace("xfs /dev/sda", "tmpfs tmpfs"),
+            DISK_MOUNTS.replace("/volumes/output", "/volumes/work"),
+            DISK_MOUNTS.replace("/input ro", "/input rw"),
+            DISK_MOUNTS.replace("/output rw", "/output rw shared:17"),
+            DISK_MOUNTS.replace("xfs /dev/sda", "tmpfs tmpfs"),
         ] {
-            assert!(check_workspace_mounts(&wrong).is_err(), "{wrong}");
+            assert!(
+                check_workspace_mounts(PodRuntime::Userns, &wrong).is_err(),
+                "{wrong}"
+            );
         }
+    }
+
+    #[test]
+    fn kata_requires_guest_shared_filesystem_at_work() -> Result<()> {
+        for fs in ["virtiofs", "9p"] {
+            let mounts = DISK_MOUNTS.replace("xfs /dev/sda", &format!("{fs} kataShared"));
+            check_workspace_mounts(PodRuntime::Kata, &mounts)?;
+        }
+
+        let virtual_node = DISK_MOUNTS.replace("xfs /dev/sda", "ext4 /dev/vda");
+        for mounts in [DISK_MOUNTS, &virtual_node] {
+            check_workspace_mounts(PodRuntime::Userns, mounts)?;
+            let error = check_workspace_mounts(PodRuntime::Kata, mounts).unwrap_err();
+            assert!(error.to_string().contains("Kata guest workspace at /work"));
+        }
+
+        for row in [
+            "2 1 8:1 /volumes/work /work rw - ext4 kataShared rw\n",
+            "2 1 8:1 /volumes/work /work rw - virtiofs kataSharedExtra rw\n",
+            "2 1 8:1 /volumes/work /work rw - virtiofs other rw,kataShared\n",
+            "2 1 8:1 /volumes/work /work rw virtiofs kataShared rw\n",
+            "2 1 8:1 /volumes/work /work rw - virtiofs kataShared\n",
+            "",
+        ] {
+            let wrong = DISK_MOUNTS.replace(DISK_WORK, row);
+            assert!(
+                check_workspace_mounts(PodRuntime::Kata, &wrong).is_err(),
+                "{wrong}"
+            );
+        }
+        let wrong = format!("{DISK_MOUNTS}5 1 0:9 / /unrelated rw - virtiofs kataShared rw\n");
+        assert!(check_workspace_mounts(PodRuntime::Kata, &wrong).is_err());
+        Ok(())
     }
 }

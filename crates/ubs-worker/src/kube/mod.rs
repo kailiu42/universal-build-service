@@ -293,9 +293,14 @@ impl Controller {
             .client
             .get(&format!("/apis/node.k8s.io/v1/runtimeclasses/{runtime}"))
             .await?;
+        let handler = class["handler"]
+            .as_str()
+            .filter(|handler| dns_label(handler))
+            .context("invalid Kata RuntimeClass handler")?;
         ensure!(
-            class["handler"].as_str().is_some_and(dns_label),
-            "invalid Kata RuntimeClass handler"
+            !matches!(handler, "runc" | "crun"),
+            "Kata RuntimeClass {runtime:?} uses non-Kata handler {handler:?}; \
+             configure a RuntimeClass backed by Kata Containers"
         );
         let fixed = &class["overhead"]["podFixed"];
         let memory_bytes = quantity(
