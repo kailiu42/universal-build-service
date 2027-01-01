@@ -5,6 +5,7 @@ mod common;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::time::Duration;
 
+use anyhow::Context;
 use common::{
     DEADLINE, Fixture, Replica, assign, assigned, failed_result, heartbeat, reply, resume,
 };
@@ -1349,43 +1350,62 @@ async fn domain_cap_applies_across_replicas_and_accepts_a_named_override() -> an
         .connect(WORKER_BEARER, yocto_worker("b", ExecutionClass::Kvm))
         .await;
     let (left, right) = tokio::join!(scan(&a, &worker_a), scan(&b, &worker_b));
-    left?;
-    right?;
-    let rows = [
+    left.context("replica a did not complete its initial claim scan")?;
+    right.context("replica b did not complete its initial claim scan")?;
+    let [first, second] = [
         yocto_job(&fixture, jobs[0]).await?,
         yocto_job(&fixture, jobs[1]).await?,
     ];
-    assert_eq!(
-        rows.iter()
-            .filter(|job| job.state == BuildJobState::Dispatched)
-            .count(),
-        1
-    );
-    let queued = rows
-        .iter()
-        .find(|job| job.state == BuildJobState::Scheduled)
-        .unwrap();
-    worker_b
-        .send(Request::Heartbeat(Heartbeat::default()))
+    let (active, queued) = match (first.state, second.state) {
+        (BuildJobState::Dispatched, BuildJobState::Scheduled) => (&first, &second),
+        (BuildJobState::Scheduled, BuildJobState::Dispatched) => (&second, &first),
+        states => anyhow::bail!("expected one dispatched and one scheduled Yocto job: {states:?}"),
+    };
+    let queued = queued.job.id;
+    let winner: String = sqlx::query_scalar("SELECT worker_id FROM build_jobs WHERE id = $1")
+        .bind(active.job.id.get())
+        .fetch_one(fixture.db().pool())
         .await?;
+    let (idle_id, idle_replica, idle_worker) = match winner.as_str() {
+        "a" => ("b", &b, &worker_b),
+        "b" => ("a", &a, &worker_a),
+        _ => anyhow::bail!("unexpected worker {winner} dispatched the active Yocto job"),
+    };
+    eprintln!("replica {winner} won the domain slot; job {queued} is queued");
+
+    // A retrying claim scan can lock the queued row and make maintenance skip it.
+    // Hold the idle worker's lane before it can lock a row, but advertise its capacity.
+    let mut batch = lane_hooks(&idle_replica.gateway).hold_next_batch();
+    idle_worker.send(Request::Ready(Ready::default())).await?;
+    ready(idle_worker).await?;
+    timeout(DEADLINE, batch.entered())
+        .await
+        .with_context(|| format!("idle replica {idle_id} did not reach the claim lane"))?;
     timeout(DEADLINE, async {
-        while redis_client.heartbeat("b").await?.is_none() {
+        idle_worker
+            .send(Request::Heartbeat(Heartbeat::default()))
+            .await?;
+        while redis_client.heartbeat(idle_id).await?.is_none() {
             sleep(Duration::from_millis(10)).await;
         }
         Ok::<_, anyhow::Error>(())
     })
-    .await??;
+    .await
+    .with_context(|| format!("idle worker {idle_id} did not publish its Redis heartbeat"))??;
+
     let reaper = tokio::spawn(ubs_dispatcher::reaper::run(a.gateway.clone()));
     let wait_reason = || async {
         sqlx::query_scalar::<_, Option<String>>("SELECT wait_reason FROM build_jobs WHERE id = $1")
-            .bind(queued.job.id.get())
+            .bind(queued.get())
             .fetch_one(fixture.db().pool())
             .await
     };
+    let mut last_reason = None;
     let classified = timeout(DEADLINE, async {
         loop {
-            if wait_reason().await?.as_deref() == Some("capacity") {
-                return Ok::<_, anyhow::Error>(());
+            last_reason = wait_reason().await?;
+            if last_reason.as_deref() == Some("capacity") {
+                return Ok::<_, sqlx::Error>(());
             }
             sleep(Duration::from_millis(10)).await;
         }
@@ -1393,7 +1413,11 @@ async fn domain_cap_applies_across_replicas_and_accepts_a_named_override() -> an
     .await;
     reaper.abort();
     let _ = reaper.await;
-    classified??;
+    classified.with_context(|| {
+        format!("job {queued} was not classified as capacity (winner {winner}, last reason {last_reason:?})")
+    })??;
+    batch.release();
+
     let mut config = settings();
     config
         .yocto
@@ -1405,11 +1429,14 @@ async fn domain_cap_applies_across_replicas_and_accepts_a_named_override() -> an
         .connect(WORKER_BEARER, yocto_worker("override", ExecutionClass::Kvm))
         .await;
     let assignment = assign(&mut worker).await;
-    assert_eq!(assignment.job_id, queued.job.id.get().cast_unsigned());
+    assert_eq!(assignment.job_id, queued.get().cast_unsigned());
     let task = assignment.yocto_task.expect("typed assignment");
     assert_eq!(task.schema_version, 2);
     assert_eq!(task.check_disabled_units, task.units);
     assert_eq!(wait_reason().await?, None);
+    let still_active = yocto_job(&fixture, active.job.id).await?;
+    assert_eq!(still_active.state, BuildJobState::Dispatched);
+    assert_eq!(still_active.lease_id, active.lease_id);
     drop((worker_a, worker_b, worker, a, b, other));
     redis.close().await;
     fixture.close().await;
