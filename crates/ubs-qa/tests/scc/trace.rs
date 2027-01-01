@@ -206,7 +206,8 @@ impl Trial {
         let mut candidate = &self.baseline;
         let mut terminal = None;
         let mut switched = false;
-        let mut rejected = false;
+        let mut in_flight_at_switch = BTreeSet::new();
+        let mut rejected_in_flight = false;
         let mut out_of_order = false;
         let mut retried_after_failover = false;
         let mut duplicate = false;
@@ -286,19 +287,19 @@ impl Trial {
                     attempts += 1;
                 }
                 Event::Completion {
-                    job,
+                    job: id,
                     attempt,
                     result,
                     output,
                 } => {
-                    let job = jobs.get_mut(job).context("completion without dispatch")?;
+                    let job = jobs.get_mut(id).context("completion without dispatch")?;
                     match result {
                         Completion::Rejected => {
                             ensure!(
                                 *attempt > 0 && *attempt <= job.attempt && output.is_none(),
                                 "invalid rejected completion"
                             );
-                            rejected |= switched;
+                            rejected_in_flight |= in_flight_at_switch.contains(&(*id, *attempt));
                             out_of_order |= *attempt < job.attempt && job.completion.is_some();
                         }
                         Completion::Succeeded | Completion::Unchanged | Completion::Failed => {
@@ -419,11 +420,16 @@ impl Trial {
                             "authorized rebuild did not precede the new generation"
                         ),
                         "policy_change" => {
+                            in_flight_at_switch.extend(
+                                jobs.iter()
+                                    .filter(|(_, job)| job.completion.is_none())
+                                    .map(|(&id, job)| (id, job.attempt)),
+                            );
                             ensure!(
                                 *previous_generation == self.generation
                                     && *generation > self.generation
                                     && terminal.is_none()
-                                    && jobs.values().any(|job| job.completion.is_none()),
+                                    && !in_flight_at_switch.is_empty(),
                                 "policy change did not replace an in-flight generation"
                             );
                             switched = true;
@@ -533,10 +539,29 @@ impl Trial {
                         );
                     }
                     match outcome {
-                        Outcome::Stable => ensure!(
-                            reason.is_none() && *candidate_refs == 0,
-                            "promotion retained private candidate references"
-                        ),
+                        Outcome::Stable => {
+                            ensure!(
+                                reason.is_none() && *candidate_refs == 0,
+                                "promotion retained private candidate references"
+                            );
+                            for member in active {
+                                let output = latest
+                                    .get(member.as_str())
+                                    .and_then(|id| jobs.get(id))
+                                    .and_then(|job| match job.completion {
+                                        Some((
+                                            Completion::Succeeded | Completion::Unchanged,
+                                            hash,
+                                        )) => hash,
+                                        _ => None,
+                                    });
+                                ensure!(
+                                    output.is_some()
+                                        && candidate.get(member).map(String::as_str) == output,
+                                    "promotion missing the final output for {member}"
+                                );
+                            }
+                        }
                         Outcome::Held | Outcome::Discard => ensure!(
                             wave == limit && (*candidate_refs > 0) == (*outcome == Outcome::Held),
                             "incorrect budget or candidate retention at freeze"
@@ -629,8 +654,8 @@ impl Trial {
                 "missing failover/retry, late or duplicate completion, or topology round trip"
             ),
             "switch-in-flight" => ensure!(
-                rejected && private_sample,
-                "missing rejected old completion or pre-switch candidate observation"
+                rejected_in_flight && private_sample,
+                "missing rejected in-flight attempt or pre-switch candidate observation"
             ),
             "rebuild" => ensure!(
                 external == Some("rebuild") && !jobs.is_empty(),
@@ -797,6 +822,46 @@ mod tests {
     }
 
     #[test]
+    fn promotion_requires_each_final_output_but_allows_partial_candidates() -> Result<()> {
+        let mut trial = stable_trial();
+        let Event::Candidate { view } = &mut trial.events[3] else {
+            panic!("expected candidate");
+        };
+        let full = view.clone();
+        view.remove("b");
+        let partial = view.clone();
+        trial.events.insert(7, Event::Candidate { view: full });
+        trial.verify(2, Outcome::Stable)?;
+
+        let Event::Completion { output, .. } = &mut trial.events[6] else {
+            panic!("expected completion");
+        };
+        let retained = output.replace("2".repeat(64));
+        assert!(
+            trial
+                .verify(2, Outcome::Stable)
+                .expect_err("accepted an incorrect retained digest")
+                .to_string()
+                .contains("promotion missing the final output for b")
+        );
+        let Event::Completion { output, .. } = &mut trial.events[6] else {
+            panic!("expected completion");
+        };
+        *output = retained;
+
+        trial.events.remove(7);
+        trial.events[8] = sample("new", &partial);
+        assert!(
+            trial
+                .verify(2, Outcome::Stable)
+                .expect_err("accepted a public snapshot missing unchanged b")
+                .to_string()
+                .contains("promotion missing the final output for b")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_old_completion_after_policy_switch() {
         let mut trial = stable_trial();
         trial.events.insert(
@@ -814,5 +879,62 @@ mod tests {
                 .to_string()
                 .contains("stale acceptance")
         );
+    }
+
+    #[test]
+    fn policy_switch_requires_rejection_of_an_attempt_in_flight_at_switch() -> Result<()> {
+        let mut trial = stable_trial();
+        trial.case = "switch-in-flight".into();
+        trial.events.truncate(6);
+        let Event::Dispatch { inputs, .. } = &trial.events[5] else {
+            panic!("expected dispatch");
+        };
+        trial.events.extend([
+            Event::Dispatch {
+                generation: 1,
+                job: 2,
+                attempt: 2,
+                epoch: 1,
+                member: "b".into(),
+                wave: 1,
+                inputs: inputs.clone(),
+            },
+            Event::External {
+                operation: "policy_change".into(),
+                previous_generation: 1,
+                generation: 2,
+            },
+            Event::Terminal {
+                outcome: Outcome::Superseded,
+                wave: 1,
+                reason: Some("policy changed".into()),
+                candidate_refs: 0,
+                expected_inputs: BTreeMap::new(),
+            },
+            sample("old", &trial.baseline),
+        ]);
+        let rejection = |job, attempt| Event::Completion {
+            job,
+            attempt,
+            result: Completion::Rejected,
+            output: None,
+        };
+        for (job, attempt) in [(1, 1), (2, 1)] {
+            trial.events.push(rejection(job, attempt));
+            assert!(
+                trial
+                    .verify(2, Outcome::Superseded)
+                    .expect_err("accepted rejection of an attempt not in flight at the switch")
+                    .to_string()
+                    .contains("missing rejected in-flight attempt")
+            );
+            trial.events.pop();
+        }
+        trial.events.push(rejection(2, 2));
+        assert_eq!(
+            trial.verify(2, Outcome::Superseded)?.outcome,
+            Outcome::Superseded
+        );
+        Ok(())
     }
 }
