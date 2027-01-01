@@ -334,11 +334,10 @@ pub(super) fn mapped_ranges(source: &str, expected: u32, worker: u32) -> Result<
     Ok(ranges)
 }
 
-pub(super) fn disjoint(left: &[IdRange], right: &[IdRange]) -> Result<()> {
+pub(super) fn disjoint(ranges: &mut [IdRange]) -> Result<()> {
+    ranges.sort_unstable_by_key(|range| range.start);
     ensure!(
-        !left
-            .iter()
-            .any(|a| right.iter().any(|b| a.start < b.end && b.start < a.end)),
+        ranges.windows(2).all(|pair| pair[0].end <= pair[1].start),
         "concurrent Podman automatic user namespaces share host IDs"
     );
     Ok(())
@@ -448,11 +447,15 @@ mod tests {
 
     #[test]
     fn automatic_namespaces_exclude_worker_and_do_not_overlap() -> Result<()> {
-        let ranges = mapped_ranges("0 100000 1000\n1000 102000 1000", 2000, 1000)?;
-        let adjacent = mapped_ranges("0 103000 2000", 2000, 1000)?;
-        let overlap = mapped_ranges("0 102999 2000", 2000, 1000)?;
-        assert!(disjoint(&ranges, &adjacent).is_ok());
-        assert!(disjoint(&ranges, &overlap).is_err());
+        let mut ranges = mapped_ranges("0 103000 2000", 2000, 1000)?;
+        ranges.extend(mapped_ranges(
+            "0 100000 1000\n1000 102000 1000",
+            2000,
+            1000,
+        )?);
+        assert!(disjoint(&mut ranges).is_ok());
+        ranges.extend(mapped_ranges("0 102999 2000", 2000, 1000)?);
+        assert!(disjoint(&mut ranges).is_err());
         assert!(mapped_ranges("0 1000 2000", 2000, 1000).is_err());
         assert!(mapped_ranges("0 0 2000", 2000, 1000).is_err());
         assert!(mapped_ranges("0 100000 1999", 2000, 1000).is_err());
