@@ -1292,8 +1292,9 @@ After clean reinstalls the services, reconnect both pools and verify
 that the dispatcher accepts the new registrations under their intended
 names; the new database has no old registrations. A browser
 administrator can check the available `worker_pools` with
-`GET /ui-api/v1/resource-options`. The seed retries every five seconds
-for up to 300 seconds per project if its pool has not registered yet.
+`GET /ui-api/v1/resource-options`. A missing pool causes a policy
+validation error; the seed retries that error every five seconds for
+up to 300 seconds per project.
 Registration does not replace certification or confirm that a worker
 can run the build.
 
@@ -1302,7 +1303,9 @@ can run the build.
 The seed uses its admin OIDC Bearer credential to set both fields
 through `GET` and conditional `PUT` on
 `/ui-api/v1/projects/{project}/resource-policy`, preserving unrelated
-policy fields. No browser edit is needed. The intended policies are:
+policy fields. No browser edit is needed. If existing policies contain
+integer quotas above `2^53 - 1`, use a `jq` build with decimal support
+to preserve their exact values. The intended policies are:
 
 | Project | `isolation_policy` | `worker_pool` |
 | --- | --- | --- |
@@ -1311,9 +1314,10 @@ policy fields. No browser edit is needed. The intended policies are:
 
 The seed verifies both effective project values and the packages'
 effective isolation. A stale `ETag`, mismatched readback or conflicting
-package isolation stops the seed immediately; it retries only the
-missing-pool response, using the original `ETag`. To verify routing
-independently, a Staging browser administrator can read back both fields
+package isolation stops the seed immediately. The seed retries only HTTP
+400 with `invalid_resource_policy`, using the original `ETag`. If the
+error persists, check both pool registration and policy validity.
+To verify routing independently, a Staging browser administrator can read back both fields
 in `effective` from the project endpoint and
 `GET /ui-api/v1/projects/{project}/packages/{package}/resource-policy`
 for `kernel-ubs` and each Leap package. These checks are read-only.

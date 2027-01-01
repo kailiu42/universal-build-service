@@ -494,18 +494,9 @@ policy_etag() {
     ' "$1"
 }
 
-# jq builds without decimal support round large integer quota values. Mask
-# JSON numbers before parsing and restore their exact tokens only for the PUT.
-# The NUL marker cannot occur in the API's validated policy strings.
 policy_json() {
-    jq -Rser '
-        gsub("(?<quoted>\"(?:[^\"\\\\]|\\\\.)*\")|(?<num>-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)";
-            .quoted // ("\"\\u0000" + .num + "\""))
-        | fromjson
-        | select(has("policy"))
-        | .policy
-        | if . == null then {} else objects end
-        | tojson
+    jq -ce '
+        select(has("policy")) | .policy | if . == null then {} else objects end
     ' "$response"
 }
 
@@ -521,19 +512,16 @@ ensure_project_policy() {
         die "$project: could not prepare resource policy"
     if [[ $stored != "$desired" ]]; then
         etag=$(policy_etag "$headers") || die "$project: missing or invalid resource policy ETag"
-        jq -Rre 'gsub("(?<literal>\"(?:[^\"\\\\]|\\\\.)*\")";
-            .literal | fromjson | if startswith("\u0000") then .[1:] else tojson end)' \
-            <<< "$desired" > "$body" || die "$project: could not encode resource policy"
+        printf '%s\n' "$desired" > "$body"
         deadline=$((SECONDS + 300))
         while :; do
             remaining=$((deadline - SECONDS))
             (( remaining > 0 )) ||
-                die "$project: worker pool $pool did not register after 300s; rerun seed.sh without cleaning the database"
+                die "$project: policy for worker pool $pool still rejected (invalid_resource_policy) after 300s; check pool registration and policy before retrying seed.sh"
             api_request PUT "$endpoint" --max-time "$((remaining < 10 ? remaining : 10))" --header "If-Match: $etag" \
                 --header 'Content-Type: application/json' --upload-file "$body"
-            if [[ $status != 400 ]] || ! jq -se 'length == 1 and
-                (.[0] | .code == "invalid_resource_policy" and .detail == "Select an existing worker_pool")' \
-                "$response" >/dev/null 2>&1; then
+            # This code covers both missing pools and other policy validation errors.
+            if [[ $status != 400 ]] || ! jq -e '.code == "invalid_resource_policy"' "$response" >/dev/null 2>&1; then
                 require_success "PUT $endpoint"
                 break
             fi
@@ -552,8 +540,7 @@ ensure_project_policy() {
         [.policy, .effective] | all(.isolation_policy == $isolation and .worker_pool == $pool)
     ' "$response" >/dev/null || die "$project: stored or effective resource policy disagrees with $isolation + $pool"
     if "$wrote"; then
-        stored=$(policy_json) || die "$project: invalid stored resource policy"
-        jq -e --argjson desired "$desired" '. == $desired' <<< "$stored" >/dev/null ||
+        jq -e --argjson desired "$desired" '.policy == $desired' "$response" >/dev/null ||
             die "$project: stored resource policy changed after PUT"
         changed "set resource policy for $project to $isolation + $pool"
     fi

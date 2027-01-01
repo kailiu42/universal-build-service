@@ -930,7 +930,7 @@ curl() {
         old_policies = {
             BOOTSTRAP_POLICY: {"isolation_policy": "kvm", "worker_pool": "prior-pool",
                                "capabilities": ['large-2026', 'literal "worker_pool": 42'],
-                               "max_jobs": 5, "cap_disk": 9223372036854775807},
+                               "max_jobs": 5, "cap_disk": 2**40},
             LEAP_POLICY: {"worker_pool": "prior-kvm", "cap_cpu": 2, "cap_memory": 64000},
         }
         self.state.project_policies = old_policies.copy()
@@ -995,6 +995,7 @@ curl() {
     def test_waits_for_worker_registration_using_original_etag(self):
         self.state.project_policies[BOOTSTRAP_POLICY] = None
         self.state.pool_delays[BOOTSTRAP_POOL] = 2
+        self.state.pool_problem = UNKNOWN_POOL | {"detail": "Worker pool is not registered yet"}
         etag = self.state.policy_etags[BOOTSTRAP_POLICY]
         self.seed()
         self.assertEqual(self.state.policy_calls[:5], [
@@ -1009,7 +1010,7 @@ curl() {
         self.state.project_policies[BOOTSTRAP_POLICY] = None
         self.state.pool_delays[BOOTSTRAP_POOL] = 100
         etag = self.state.policy_etags[BOOTSTRAP_POLICY]
-        self.seed(f"worker pool {BOOTSTRAP_POOL} did not register after 300s")
+        self.seed(f"policy for worker pool {BOOTSTRAP_POOL} still rejected (invalid_resource_policy) after 300s")
         self.assertEqual(self.state.policy_calls[0], ("GET", BOOTSTRAP_POLICY, etag))
         attempts = self.state.policy_calls[1:]
         self.assertGreater(len(attempts), 1)
@@ -1033,16 +1034,13 @@ curl() {
         self.assertEqual(self.state.writes, INITIAL_WRITES + PACKAGE_WRITES)
         self.assertEqual(self.state.committed, {})
 
-    def test_non_pool_bad_request_is_not_retried(self):
-        for problem in (UNKNOWN_POOL | {"code": "other"}, UNKNOWN_POOL | {"detail": "Different validation error"}):
-            with self.subTest(problem=problem):
-                self.reset_state()
-                self.state.project_policies[BOOTSTRAP_POLICY] = None
-                self.state.pool_delays[BOOTSTRAP_POOL] = 1
-                self.state.pool_problem = problem
-                self.seed("HTTP 400")
-                self.assertEqual([method for method, _, _ in self.state.policy_calls], ["GET", "PUT"])
-                self.assertEqual(self.state.committed, {})
+    def test_other_bad_request_code_is_not_retried(self):
+        self.state.project_policies[BOOTSTRAP_POLICY] = None
+        self.state.pool_delays[BOOTSTRAP_POOL] = 1
+        self.state.pool_problem = UNKNOWN_POOL | {"code": "other"}
+        self.seed("HTTP 400")
+        self.assertEqual([method for method, _, _ in self.state.policy_calls], ["GET", "PUT"])
+        self.assertEqual(self.state.committed, {})
 
     def test_project_policy_must_be_verified_effective_after_write(self):
         self.state.project_policies[BOOTSTRAP_POLICY] = None
