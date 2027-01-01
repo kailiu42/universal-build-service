@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Config, Run, save};
+use super::{Config, Run, evidence::named, save};
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -18,8 +18,7 @@ pub(super) struct Scope {
     pub(super) image: String,
     pub(super) mode: String,
     pub(super) node_uid: String,
-    pub(super) profile_digest: String,
-    pub(super) runtime: String,
+    pub(super) runtime_class: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -116,7 +115,7 @@ pub(super) fn verify(run: &Run, config: &Config) -> Result<()> {
     save(run, &assess(&scope, &review)?)
 }
 
-pub(super) fn validate_pod(pod: &Value, mode: &str) -> Result<()> {
+pub(super) fn validate_pod(pod: &Value, runtime_class: Option<&str>) -> Result<()> {
     let spec = &pod["spec"];
     let init = spec["initContainers"]
         .as_array()
@@ -144,21 +143,15 @@ pub(super) fn validate_pod(pod: &Value, mode: &str) -> Result<()> {
     let mounts = |container: &Value, expected: &[(&str, &str, bool)]| {
         container["volumeMounts"].as_array().is_some_and(|actual| {
             actual.len() == expected.len()
-                && actual
-                    .iter()
-                    .zip(expected)
-                    .all(|(mount, (name, path, ro))| {
-                        mount["name"] == *name
-                            && mount["mountPath"] == *path
-                            && mount["readOnly"].as_bool().unwrap_or(false) == *ro
-                            && mount["subPath"].is_null()
-                            && mount["subPathExpr"].is_null()
-                            && matches!(mount["mountPropagation"].as_str(), None | Some("None"))
-                            && matches!(
-                                mount["recursiveReadOnly"].as_str(),
-                                None | Some("Disabled")
-                            )
-                    })
+                && expected.iter().all(|(name, path, ro)| {
+                    let mount = named(&container["volumeMounts"], name);
+                    mount["mountPath"] == *path
+                        && mount["readOnly"].as_bool().unwrap_or(false) == *ro
+                        && mount["subPath"].is_null()
+                        && mount["subPathExpr"].is_null()
+                        && matches!(mount["mountPropagation"].as_str(), None | Some("None"))
+                        && matches!(mount["recursiveReadOnly"].as_str(), None | Some("Disabled"))
+                })
         })
     };
     ensure!(
@@ -174,22 +167,19 @@ pub(super) fn validate_pod(pod: &Value, mode: &str) -> Result<()> {
             &[
                 ("input", "/input", false),
                 ("job", "/job", true),
-                ("ticket", "/ticket", true)
+                ("fetch-ticket", "/ticket", true)
             ]
         ) && mounts(
             &apps[0],
             &[
                 ("output", "/output", true),
                 ("job", "/job", true),
-                ("ticket", "/ticket", true)
+                ("transfer-ticket", "/ticket", true)
             ]
         ) && build["envFrom"].as_array().is_none_or(Vec::is_empty)
             && build["env"].as_array().is_some_and(|env| {
-                let mut expected = vec![
-                    ("LIBMOUNT_FORCE_MOUNT2", "always"),
-                    ("UBS_POD_ENGINE", "native-rpm"),
-                ];
-                if mode == "kata" {
+                let mut expected = vec![("LIBMOUNT_FORCE_MOUNT2", "always")];
+                if runtime_class.is_some() {
                     expected.push(("UBS_POD_ISOLATION", "kata"));
                 }
                 env.len() == expected.len()
@@ -212,19 +202,67 @@ pub(super) fn validate_pod(pod: &Value, mode: &str) -> Result<()> {
     let volumes = spec["volumes"]
         .as_array()
         .context("build Pod volumes missing")?;
+    ensure!(volumes.len() == 6, "unexpected volumes in the build Pod");
+    for name in ["work", "input", "output"] {
+        ensure!(
+            named(&spec["volumes"], name)
+                .as_object()
+                .is_some_and(|volume| {
+                    volume.len() == 2
+                        && volume.get("emptyDir").is_some_and(|dir| {
+                            dir.is_object() && matches!(dir["medium"].as_str(), None | Some(""))
+                        })
+                }),
+            "{name} must be a disk-backed emptyDir"
+        );
+    }
+    let owner = pod["metadata"]["ownerReferences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|owner| owner["controller"] == true && owner["kind"] == "Job")
+        .context("Pod has no controlling Job")?;
+    let name = super::evidence::identity(owner, "name")?;
+    let companion = |volume: &str, kind: &str, ref_key: &str, items: Value| {
+        let source = named(&spec["volumes"], volume);
+        let projection = &source[kind];
+        source.as_object().is_some_and(|source| source.len() == 2)
+            && projection[ref_key] == name
+            && projection["optional"] != true
+            && projection["items"] == items
+    };
     ensure!(
-        volumes.len() == 5
-            && volumes[3]["name"] == "job"
-            && volumes[3]["configMap"].is_object()
-            && volumes[4]["name"] == "ticket"
-            && volumes[4]["secret"].is_object(),
-        "unexpected projected data in the build Pod"
+        companion(
+            "job",
+            "configMap",
+            "name",
+            json!([{"key": "input.gz", "path": "input.gz"}])
+        ) && companion(
+            "fetch-ticket",
+            "secret",
+            "secretName",
+            json!([{"key": "token", "path": "token"}])
+        ) && companion(
+            "transfer-ticket",
+            "secret",
+            "secretName",
+            json!([
+                {"key": "token", "path": "token"}, {"key": "upload", "path": "upload"}
+            ])
+        ),
+        "build input or phase-specific credential projections differ from the Job"
     );
-    reservation(pod)?;
-    if mode == "userns" {
+    if let Some(class) = runtime_class {
+        ensure!(
+            spec["runtimeClassName"] == class
+                && spec["hostUsers"] != false
+                && build["securityContext"]["appArmorProfile"].is_null(),
+            "Kata Pod is not using the configured VM RuntimeClass"
+        );
+    } else {
         ensure!(
             spec["hostUsers"] == false
-                && spec["runtimeClassName"] == "ubs-scratch-userns"
+                && spec["runtimeClassName"].is_null()
                 && build["securityContext"]["procMount"] == "Unmasked"
                 && build["securityContext"]["appArmorProfile"]
                     == json!({
@@ -232,48 +270,8 @@ pub(super) fn validate_pod(pod: &Value, mode: &str) -> Result<()> {
                     }),
             "userns Pod is not using the approved AppArmor profile and user namespace"
         );
-    } else {
-        ensure!(
-            mode == "kata"
-                && spec["runtimeClassName"] == "ubs-scratch-kata"
-                && spec["hostUsers"].as_bool() != Some(false)
-                && build["securityContext"]["appArmorProfile"].is_null(),
-            "Kata Pod is not using the dedicated native VM RuntimeClass"
-        );
     }
     Ok(())
-}
-
-pub(super) fn reservation(pod: &Value) -> Result<&str> {
-    let volumes = &pod["spec"]["volumes"];
-    let id = volumes[0]["csi"]["volumeAttributes"]["reservationID"]
-        .as_str()
-        .filter(|id| {
-            id.len() == 32
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-        .context("missing native scratch reservation ID")?;
-    for (i, (name, role)) in [("work", "D"), ("input", "I"), ("output", "A")]
-        .into_iter()
-        .enumerate()
-    {
-        let v = &volumes[i];
-        ensure!(
-            v["name"] == name
-                && v.as_object().is_some_and(|fields| fields.len() == 2)
-                && v["csi"]
-                    == json!({
-                        "driver": "scratch.ubs.build",
-                        "fsType": "ext4",
-                        "readOnly": false,
-                        "volumeAttributes": {"reservationID": id, "role": role}
-                    }),
-            "native scratch must use one reservation across separate D, I and A inline CSI volumes"
-        );
-    }
-    Ok(id)
 }
 
 pub(super) fn validate_network(network: &Value) -> Result<()> {
@@ -283,10 +281,6 @@ pub(super) fn validate_network(network: &Value) -> Result<()> {
     let [policy] = items.as_slice() else {
         anyhow::bail!("expected exactly one native sandbox NetworkPolicy");
     };
-    ensure!(
-        policy["metadata"]["name"] == "ubs-scratch-builds",
-        "native sandbox NetworkPolicy is missing"
-    );
     let spec = &policy["spec"];
     let types = spec["policyTypes"]
         .as_array()
@@ -327,8 +321,7 @@ mod tests {
             image: "test".into(),
             mode: mode.into(),
             node_uid: "node1".into(),
-            profile_digest: "profile1".into(),
-            runtime: format!("ubs-scratch-{mode}"),
+            runtime_class: (mode == "kata").then(|| "qa-vm-runtime".into()),
         };
         let checks = if mode == "userns" {
             USERNS_BOUNDARIES

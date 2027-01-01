@@ -6,39 +6,39 @@
 {{- $worker := .root.Values.podWorker -}}
 {{- $config := deepCopy $worker.config -}}
 {{- $kube := $config.kubernetes -}}
-{{- $native := $kube.native -}}
 {{- if not (semverCompare ">=1.36.0-0" .root.Capabilities.KubeVersion.Version) -}}
   {{- fail "podWorker requires Kubernetes 1.36 or newer" -}}
 {{- end -}}
 {{- if or (eq $kube.namespace .root.Release.Namespace)
     (has $kube.namespace (list "default" "kube-system" "kube-public" "kube-node-lease"))
-    (and .root.Values.serviceRunner.enabled (eq $kube.namespace .root.Values.serviceRunner.sandbox.namespace)) -}}
+    (and .root.Values.serviceRunner.enabled (eq $kube.namespace .root.Values.serviceRunner.sandbox.namespace))
+    (and .root.Values.planner.enabled (eq $kube.namespace .root.Values.planner.namespace)) -}}
   {{- fail "podWorker.config.kubernetes.namespace must be a dedicated Job namespace" -}}
 {{- end -}}
 {{- if not .root.Values.networkPolicy.enabled -}}
   {{- fail "podWorker requires networkPolicy.enabled" -}}
 {{- end -}}
 {{- if and .root.Values.networkPolicy.egress.enabled (not ((get .root.Values.networkPolicy.allow "podWorker") | default dict).egress) -}}
-  {{- fail "networkPolicy.allow.podWorker.egress must allow the Kubernetes API, DNS, worker gateway, OIDC, storage and the scratch broker" -}}
-{{- end -}}
-{{- if or (and (eq $native.runtime "ubs-scratch-userns") (ne $kube.apparmor_profile "ubs-pod-build"))
-          (and (eq $native.runtime "ubs-scratch-kata") $kube.apparmor_profile) -}}
-  {{- fail "podWorker native userns requires the shipped AppArmor profile; native Kata must omit it" -}}
+  {{- fail "networkPolicy.allow.podWorker.egress must allow the Kubernetes API, DNS, worker gateway, OIDC and storage" -}}
 {{- end -}}
 {{- include "ubs.worker.checkSizes" (dict "config" $config "path" "podWorker.config") -}}
-{{- $memoryMiB := include "ubs.worker.size" (dict "value" $config.capacity.memory "path" "podWorker.config.capacity.memory" "maxMiB" "17592186044415") | int64 -}}
 {{- $diskMiB := include "ubs.worker.size" (dict "value" $config.capacity.disk "path" "podWorker.config.capacity.disk" "maxMiB" "17592186044415") | int64 -}}
-{{- $diskOverheadMiB := include "ubs.podWorker.diskOverheadMiB" $kube.disk_overhead | int64 -}}
-{{- $nativeMemoryMiB := add 1 (div (sub $native.memory_bytes 1) 1048576) -}}
-{{- if or (gt (int64 $native.cpu_request_millis) (int64 $native.cpu_limit_millis))
-          (gt (int64 $native.cpu_limit_millis) (int64 $config.capacity.cpu_millis))
-          (gt $nativeMemoryMiB $memoryMiB) -}}
-  {{- fail "podWorker native certified CPU and memory must fit the controller's capacity" -}}
+{{- $_ := include "ubs.worker.size" (dict "value" $config.capacity.memory "path" "podWorker.config.capacity.memory" "maxMiB" "17592186044415") -}}
+{{- $overheadMiB := 0 -}}
+{{- range $key := list "disk_overhead" "input_budget" "output_budget" -}}
+  {{- $value := get $kube $key | default "1GiB" -}}
+  {{- $mib := include "ubs.worker.size" (dict "value" $value "path" (printf "podWorker.config.kubernetes.%s" $key) "maxMiB" "8796093022207") | int64 -}}
+  {{- if and (eq $key "input_budget") (lt $mib 2) -}}
+    {{- fail "podWorker.config.kubernetes.input_budget must be at least 2 MiB" -}}
+  {{- end -}}
+  {{- $overheadMiB = add $overheadMiB $mib -}}
+  {{- $_ := set $kube $key $value -}}
 {{- end -}}
-{{- $_ := set $native "ca" "/etc/ubs/secrets/scratch/ca.crt" -}}
-{{- $_ := set $native "identity" "/etc/ubs/secrets/scratch/identity.pem" -}}
-{{- if ge $diskOverheadMiB $diskMiB -}}
-  {{- fail "podWorker.config.capacity.disk must exceed kubernetes.disk_overhead" -}}
+{{- if gt $overheadMiB 8796093022207 -}}
+  {{- fail "podWorker disk_overhead, input_budget and output_budget combined must not exceed 8796093022207 MiB" -}}
+{{- end -}}
+{{- if ge $overheadMiB $diskMiB -}}
+  {{- fail "podWorker.config.capacity.disk must exceed the sum of disk_overhead, input_budget and output_budget" -}}
 {{- end -}}
 {{- if not (regexMatch `^[a-z0-9][a-z0-9.-]*[.:][a-z0-9][a-z0-9.:-]*$` (first (splitList "/" .root.Values.global.image.registry))) -}}
   {{- fail "podWorker requires global.image.registry to include a fully qualified registry" -}}
@@ -49,14 +49,6 @@
     $config.storage.client_identity_file -}}
   {{- fail "podWorker storage must use only https://<kubernetes.storage_hostname> and job-scoped tickets, not a client identity" -}}
 {{- end -}}
-{{- if eq $native.runtime "ubs-scratch-kata" -}}
-  {{- $_ := set $kube "mode" "kata" -}}
-  {{- $_ := set $kube "runtime_class" $native.runtime -}}
-{{- else -}}
-  {{- $_ := set $kube "mode" "userns" -}}
-{{- end -}}
-{{- $_ := set $kube "volume" (omit $native "runtime") -}}
-{{- $_ := unset $kube "native" -}}
 {{- if not $kube.apparmor_profile -}}
   {{- $_ := unset $kube "apparmor_profile" -}}
 {{- end -}}
@@ -87,6 +79,3 @@
 {{- mustMergeOverwrite $config $mounts | toYaml -}}
 {{- end -}}
 
-{{- define "ubs.podWorker.diskOverheadMiB" -}}
-{{- include "ubs.worker.size" (dict "value" . "path" "podWorker.config.kubernetes.disk_overhead" "maxMiB" "8796093021183") -}}
-{{- end -}}

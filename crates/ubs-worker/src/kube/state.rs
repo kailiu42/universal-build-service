@@ -11,42 +11,112 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use ubs_proto::worker::v1::{AssignJob, ResourceTelemetry};
 
-pub(super) const ASSIGNMENT: &str = "assignment.pb";
+use super::{INTENT, name, uid};
+
+const ASSIGNMENT: &str = "assignment.pb";
 const LEASE: &str = "lease";
 const PROGRESS: &str = "progress.json";
+const JOB_IDENTITY: &str = "job-identity.json";
 pub(super) const RESULT: &str = "result.pb";
-pub(super) const NATIVE_RESULT: &str = "retired-native-result.pb";
 pub(super) const REJECT: &str = "rejected";
 pub(super) const DISCARD: &str = "discarded";
 pub(super) const QUARANTINE: &str = "quarantined";
 
-pub(super) fn terminal(root: &Path) -> Result<bool> {
-    for marker in [RESULT, NATIVE_RESULT, REJECT, DISCARD, QUARANTINE] {
-        if root.join(marker).try_exists()? {
-            return Ok(true);
+/// The creation intent recognizes a Job after a lost API response. Once its
+/// UID is recorded, that annotation alone is never sufficient to adopt it.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JobIdentity {
+    pub(super) name: String,
+    pub(super) intent: String,
+    pub(super) uid: Option<String>,
+    pub(super) pod_uid: Option<String>,
+    pub(super) removed: bool,
+}
+
+impl JobIdentity {
+    pub(super) fn begin(root: &Path, expected: &str) -> Result<Self> {
+        if let Some(identity) = Self::load(root)? {
+            ensure!(identity.name == expected, "Kubernetes Job name changed");
+            return Ok(identity);
         }
+        let mut file = tempfile::Builder::new().rand_bytes(32).tempfile_in(root)?;
+        let identity = Self {
+            name: expected.to_owned(),
+            intent: file
+                .path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("missing Kubernetes creation intent ID")?
+                .to_owned(),
+            uid: None,
+            pod_uid: None,
+            removed: false,
+        };
+        serde_json::to_writer(&mut file, &identity)?;
+        sync_and_persist(root, JOB_IDENTITY, file)?;
+        Ok(identity)
     }
-    Ok(false)
+
+    pub(super) fn load(root: &Path) -> Result<Option<Self>> {
+        read_optional(root, JOB_IDENTITY)?
+            .map(|bytes| serde_json::from_slice(&bytes).context("decoding Kubernetes Job identity"))
+            .transpose()
+    }
+
+    pub(super) fn check(&self, object: &Value) -> Result<()> {
+        let actual_uid = uid(object)?;
+        ensure!(
+            !self.removed
+                && name(object)? == self.name
+                && object["metadata"]["annotations"][INTENT].as_str() == Some(self.intent.as_str())
+                && self
+                    .uid
+                    .as_deref()
+                    .is_none_or(|expected| expected == actual_uid),
+            "Kubernetes Job does not match its durable identity"
+        );
+        Ok(())
+    }
+
+    pub(super) fn record_uid(&mut self, root: &Path, object: &Value) -> Result<()> {
+        self.check(object)?;
+        if self.uid.is_none() {
+            self.uid = Some(uid(object)?.to_owned());
+            self.save(root)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_pod_uid(&mut self, root: &Path, pod: &Value) -> Result<()> {
+        let actual = uid(pod)?;
+        match &self.pod_uid {
+            Some(expected) => ensure!(actual == expected, "Kubernetes Pod identity changed"),
+            None => {
+                self.pod_uid = Some(actual.to_owned());
+                self.save(root)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn save(&self, root: &Path) -> Result<()> {
+        atomic(root, JOB_IDENTITY, &serde_json::to_vec(self)?)
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Progress {
-    // Read old native round-zero progress, but never resume legacy replacement
-    // state or write any of its fields.
-    #[serde(default, skip_serializing)]
-    round: u8,
-    #[serde(default, skip_serializing)]
-    excluded: Vec<String>,
     pub(super) started: bool,
     pub(super) transfer_started: bool,
     pub(super) wait_since: Option<u64>,
     pub(super) pull_since: Option<u64>,
     pub(super) deadline: u64,
     pub(super) began: u64,
-    #[serde(default, skip_serializing)]
-    replacement: Option<serde::de::IgnoredAny>,
     pub(super) last_log: u64,
     pub(super) source_offset: u64,
     pub(super) log_bytes: u64,
@@ -59,17 +129,7 @@ pub(super) struct Progress {
 impl Progress {
     pub(super) fn load(root: &Path) -> Result<Self> {
         match fs::read(root.join(PROGRESS)) {
-            Ok(bytes) => {
-                let progress: Self =
-                    serde_json::from_slice(&bytes).context("decoding Kubernetes job state")?;
-                ensure!(
-                    progress.round == 0
-                        && progress.excluded.is_empty()
-                        && progress.replacement.is_none(),
-                    "legacy Kubernetes node replacement cannot be recovered"
-                );
-                Ok(progress)
-            }
+            Ok(bytes) => serde_json::from_slice(&bytes).context("decoding Kubernetes job state"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
@@ -93,6 +153,10 @@ impl Progress {
     }
 }
 
+pub(super) fn terminal(root: &Path) -> io::Result<bool> {
+    Ok(root.join(RESULT).try_exists()? || root.join(REJECT).try_exists()?)
+}
+
 pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -103,6 +167,10 @@ pub(super) fn now() -> u64 {
 pub(super) fn atomic(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(root)?;
     file.write_all(bytes)?;
+    sync_and_persist(root, name, file)
+}
+
+fn sync_and_persist(root: &Path, name: &str, file: tempfile::NamedTempFile) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(root.join(name)).map_err(|error| error.error)?;
     fs::File::open(root)?.sync_all()?;

@@ -65,7 +65,7 @@ pub use buildtime::prepare_obs_build_services;
 pub(crate) use debian::{DebianVersion, debian_identity, visit_deb};
 pub use guest::run_guest;
 pub use outputs::{verify_artifacts, verify_pesign_artifacts};
-pub use pod::{POD_PREFLIGHT_EXIT_CODE, PodPreflightError, PodRuntime, run_pod, run_pod_preflight};
+pub use pod::{POD_ISOLATION_EXIT_CODE, PodIsolationError, PodRuntime, run_pod};
 pub(crate) use rpm::read_boot_rpm;
 
 /// Exercise the Debian archive reader and bounded unpacker on a disposable root.
@@ -249,7 +249,7 @@ pub fn run_local_container(mode: &str, profile: &TrustedProfile) -> Result<()> {
     )
 }
 
-/// Dispatch the container's private terminal or file-capability probe helper.
+/// Dispatch the container's private terminal or Alpine build helper.
 ///
 /// # Errors
 /// Returns an error if the requested helper cannot be started.
@@ -267,7 +267,6 @@ pub fn dispatch_container_tool() -> Result<()> {
             let program = args.next().context("missing Alpine build tool path")?;
             guest::exec_alpine_tool(Command::new(program).args(args)).map(|never| match never {})
         }
-        Some(arg) if arg == pod::PROBE_ARG => pod::exec_capability_probe(args),
         _ => Ok(()),
     }
 }

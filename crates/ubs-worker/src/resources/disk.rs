@@ -50,8 +50,8 @@ impl DiskPressure {
     }
 
     /// Sample the build filesystem, returning whether admission changed.
-    pub(crate) fn sample(&mut self, path: &Path, pool: io::Result<Option<PoolUsage>>) -> bool {
-        self.sample_with_pool(path, pool, |path| {
+    pub(crate) fn sample(&mut self, path: &Path) -> bool {
+        self.sample_stat(path, |path| {
             let stats = statvfs(path)?;
             Ok(Sample {
                 blocks: (stats.f_blocks, stats.f_bavail),
@@ -67,7 +67,7 @@ impl DiskPressure {
         path: &Path,
         read: impl FnOnce(&Path) -> io::Result<(u64, u64, u64, u64, u64)>,
     ) -> bool {
-        self.sample_with_pool(path, Ok(None), |path| {
+        self.sample_stat(path, |path| {
             let (blocks, available, fragment_size, inodes, available_inodes) = read(path)?;
             Ok(Sample {
                 blocks: (blocks, available),
@@ -77,28 +77,15 @@ impl DiskPressure {
         })
     }
 
-    /// All backing stores must be at or below low before admission resumes.
-    fn sample_with_pool(
-        &mut self,
-        path: &Path,
-        pool: io::Result<Option<PoolUsage>>,
-        read: impl FnOnce(&Path) -> io::Result<Sample>,
-    ) -> bool {
+    /// Both block and inode usage must reach the low watermark before admission resumes.
+    fn sample_stat(&mut self, path: &Path, read: impl FnOnce(&Path) -> io::Result<Sample>) -> bool {
         let was_paused = self.paused;
-        match pool.and_then(|pool| {
-            if pool.is_some_and(|pool| pool.total == 0 || pool.allocated > pool.total) {
-                return Err(io::Errno::INVAL);
-            }
-            read(path).map(|sample| (sample, pool))
-        }) {
-            Ok((
-                Sample {
-                    blocks: (blocks, available_blocks),
-                    fragment_size,
-                    inodes,
-                },
-                pool,
-            )) if blocks > 0 && available_blocks <= blocks && fragment_size > 0 => {
+        match read(path) {
+            Ok(Sample {
+                blocks: (blocks, available_blocks),
+                fragment_size,
+                inodes,
+            }) if blocks > 0 && available_blocks <= blocks && fragment_size > 0 => {
                 let available_bytes = available_blocks.saturating_mul(fragment_size);
                 metrics::gauge!("ubs_worker_disk_available_bytes").set(available_bytes as f64);
 
@@ -110,21 +97,18 @@ impl DiskPressure {
                         || inodes.is_some_and(|(total, free)| {
                             u128::from(total - free) * 100 > u128::from(total) * low
                         })
-                        || pool.is_some_and(|pool| pool.usage() > u128::from(pool.total) * low)
                 } else {
                     let high = u128::from(self.high);
                     used_blocks >= blocks * high
                         || inodes.is_some_and(|(total, free)| {
                             u128::from(total - free) * 100 >= u128::from(total) * high
                         })
-                        || pool.is_some_and(|pool| pool.usage() >= u128::from(pool.total) * high)
                 };
                 if !was_paused && self.paused {
                     tracing::warn!(
                         path = %path.display(),
                         available_bytes,
                         available_inodes = ?inodes.map(|(_, free)| free),
-                        ?pool,
                         high_percent = self.high,
                         "pausing build admission at the disk high watermark"
                     );
@@ -133,13 +117,12 @@ impl DiskPressure {
                         path = %path.display(),
                         available_bytes,
                         available_inodes = ?inodes.map(|(_, free)| free),
-                        ?pool,
                         low_percent = self.low,
                         "resuming build admission at or below the disk low watermark"
                     );
                 }
             }
-            Ok((sample, _)) => {
+            Ok(sample) => {
                 self.paused = true;
                 metrics::counter!("ubs_worker_disk_sample_errors_total").increment(1);
                 if !was_paused {
@@ -165,19 +148,6 @@ impl DiskPressure {
         }
         metrics::gauge!("ubs_worker_disk_pressure_paused").set(if self.paused { 1.0 } else { 0.0 });
         self.paused != was_paused
-    }
-}
-
-/// A thick-provisioned pool whose volumes have independent inode budgets.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PoolUsage {
-    pub(crate) allocated: u64,
-    pub(crate) total: u64,
-}
-
-impl PoolUsage {
-    fn usage(self) -> u128 {
-        u128::from(self.allocated) * 100
     }
 }
 
@@ -249,45 +219,10 @@ mod tests {
     }
 
     #[test]
-    fn kubernetes_requires_fresh_pool_evidence_and_both_stores_below_low() {
-        let path = Path::new("/controller-state");
-        let mut pressure = DiskPressure::new(75, 85);
-        for (pool, blocks_free, inodes_free, paused) in [
-            (Ok(30), 100, 100, false),
-            (Ok(85), 100, 100, true),
-            (Ok(75), 24, 100, true),
-            (Ok(75), 25, 24, true),
-            (Ok(75), 25, 25, false),
-            (Ok(30), 100, 15, true),
-            (Ok(76), 100, 100, true),
-            (Ok(75), 100, 100, false),
-            (Err(io::Errno::TIMEDOUT), 100, 100, true),
-            (Ok(76), 100, 100, true),
-            (Ok(75), 100, 100, false),
-            (Ok(101), 100, 100, true),
-        ] {
-            let pool = pool.map(|allocated| {
-                Some(PoolUsage {
-                    total: 100,
-                    allocated,
-                })
-            });
-            pressure.sample_with_pool(path, pool, |_| {
-                Ok(Sample {
-                    blocks: (100, blocks_free),
-                    fragment_size: 4096,
-                    inodes: Some((100, inodes_free)),
-                })
-            });
-            assert_eq!(pressure.paused(), paused);
-        }
-    }
-
-    #[test]
     fn dynamic_inodes_follow_space_watermarks() {
         let mut pressure = DiskPressure::new(75, 85);
         for (available, paused) in [(16, false), (15, true), (24, true), (25, false)] {
-            pressure.sample_with_pool(Path::new("/builds"), Ok(None), |_| {
+            pressure.sample_stat(Path::new("/builds"), |_| {
                 Ok(Sample {
                     blocks: (100, available),
                     fragment_size: 4096,

@@ -11,8 +11,6 @@ die() { printf 'pod-worker deploy: %s\n' "$*" >&2; exit 1; }
 k() { kubectl --kubeconfig "$work/kubeconfig" "$@"; }
 h() { helm --kubeconfig "$work/kubeconfig" "$@"; }
 vm() { bash "$here/vm.sh" "$@"; }
-# shellcheck source=deploy-native.sh
-source "$here/deploy-native.sh"
 
 [[ $# == 2 ]] || die 'use deploy.sh WORK userns|kata'
 work=$(cd -- "$1" && pwd -P)
@@ -28,6 +26,14 @@ done
 [[ -s $work/kubeconfig && -s $work/nodes.env ]] || die 'missing disposable VM kubeconfig or node metadata'
 # shellcheck source=/dev/null
 source "$work/nodes.env"
+[[ $BUILD_MODE == "$mode" ]] || die 'VM mode does not match the requested Job mode'
+provider=(--set-string "podWorker.config.kubernetes.mode=$mode")
+if [[ $mode == kata ]]; then
+    [[ ${KATA_RUNTIME_CLASS:-} =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ||
+        die 'Kata requires a DNS-label RuntimeClass name'
+    provider+=(--set-string "podWorker.config.kubernetes.runtime_class=$KATA_RUNTIME_CLASS")
+    k get runtimeclass "$KATA_RUNTIME_CLASS" >/dev/null
+fi
 # shellcheck source=/dev/null
 source "$kind/versions.env"
 [[ $(k config view --minify -o jsonpath='{.clusters[0].cluster.server}') =~ ^https://127\.0\.0\.1:[0-9]+$ ]] ||
@@ -42,7 +48,7 @@ jq -e --arg control "$CONTROL_NODE" --arg build "$BUILD_NODE" '
 ' <<<"$nodes" >/dev/null || die 'expected one ready trusted x86_64 node and one distinct ready x86_64 build node'
 [[ $CONTROL_NODE != "$BUILD_NODE" && $STORAGE_IP != "$CONTROL_IP" && $STORAGE_IP != "$BUILD_IP" ]] ||
     die 'control, build and storage must be distinct'
-existing=$(k get ns ubs ubs-deps cnpg-system ubs-scratch-builds ubs-scratch-system --ignore-not-found -o name)
+existing=$(k get ns ubs ubs-deps cnpg-system ubs-builds --ignore-not-found -o name)
 [[ -z $existing ]] ||
     die 'refusing to redeploy on an existing UBS stack'
 control_cidr=$(jq -er --arg control "$CONTROL_NODE" '
@@ -54,7 +60,6 @@ storage_host=storage.qa-pod-worker.test
 issuer=https://id.$domain:8443/realms/ubs
 registry=ubs-qa.invalid/local
 tag=qa-local
-scratch_inputs
 
 # Never send the build context to a remote builder or publish any images.
 [[ -z ${DOCKER_HOST:-} || $DOCKER_HOST == unix:///* ]] || die 'Docker must use a local Unix socket'
@@ -94,18 +99,12 @@ download() {
 import_image() {
     local node=$1 archive=$2 ref=$3
     local guest=/home/ubuntu/ubs-qa-image.tar
-    local -a ctr=() crictl=()
-    if [[ $node == build ]]; then
-        ctr=(--address /run/containerd/containerd.sock)
-        crictl=(--runtime-endpoint unix:///run/containerd/containerd.sock
-            --image-endpoint unix:///run/containerd/containerd.sock)
-    fi
     shift 3
     vm put "$work" "$node" "$archive" "$guest"
-    vm ssh "$work" "$node" sudo k3s ctr "${ctr[@]}" -n k8s.io images import --local \
+    vm ssh "$work" "$node" sudo k3s ctr -n k8s.io images import --local \
         --platform linux/amd64 "$@" "$guest" >&2
     vm ssh "$work" "$node" rm -- "$guest"
-    vm ssh "$work" "$node" sudo k3s crictl "${crictl[@]}" inspecti "$ref" >/dev/null ||
+    vm ssh "$work" "$node" sudo k3s crictl inspecti "$ref" >/dev/null ||
         die "$ref is not available to CRI on $node"
 }
 
@@ -133,7 +132,7 @@ pull_dependency() {
 printf '%s\n' 'Building and importing checkout images on the disposable nodes' >&2
 revision=$(git -C "$repo" rev-parse HEAD)
 declare -A digests=()
-for target in admin api backend publisher webui; do
+for target in admin api backend publisher webui pod-worker; do
     base=$registry/ubs-$target
     archive=$state/local.tar
     docker buildx build --builder "$builder" --platform linux/amd64 --provenance=false --sbom=false \
@@ -146,12 +145,11 @@ for target in admin api backend publisher webui; do
     digests[$target]=sha256:${sum%% *}
     ref=$base@${digests[$target]}
     import_image control "$archive" "$ref" --index-name "$ref"
+    if [[ $target == pod-worker ]]; then
+        import_image build "$archive" "$ref" --index-name "$ref"
+    fi
     rm -- "$archive"
 done
-import_image control "$certified/pod-worker.tar" "$worker_image" --index-name "$worker_image"
-import_image build "$certified/pod-worker.tar" "$worker_image" --index-name "$worker_image"
-digests[pod-worker]=${worker_image#*@}
-import_image control "$certified/webhook.tar" "$webhook_image" --index-name "$webhook_image"
 
 printf '%s\n' 'Importing pinned dependency images on the trusted node' >&2
 traefik_image=$(pull_dependency "docker.io/library/traefik:v3.8.1@$TRAEFIK_IMAGE_DIGEST")
@@ -310,10 +308,9 @@ for binding in migrations:admin api:api webui:webui dispatcher:backend scheduler
         --set-string "$component.image.digest=${digests[$target]}")
 done
 render "$here/deploy-values.yaml" >"$state/ubs-values.yaml"
-scratch_install
 h install ubs "$repo/deploy/helm/ubs" --namespace ubs --timeout 10m --wait \
     -f "$kind/values-dev.yaml" -f "$kind/values-build.yaml" -f "$state/ubs-values.yaml" \
-    -f "$state/native-values.json" \
+    "${provider[@]}" \
     --set-string "global.domain=$domain" --set-string "global.image.registry=$registry" \
     --set-string "api.config.oidc.issuer=$issuer" --set-string "dispatcher.config.oidc.issuer=$issuer" \
     --set-string "api.config.api.trusted_proxies[0]=$control_cidr" \
@@ -333,8 +330,10 @@ k -n ubs rollout status deployment/ubs-pod-worker --timeout=120s
     printf 'DOWNLOAD_URL=%q\n' "https://download.$domain:8443/repositories"
     printf 'ISSUER_URL=%q\n' "$issuer"
     printf 'CA_FILE=%q\n' "$work/ca.crt"
-    printf 'BUILD_NAMESPACE=ubs-scratch-builds\nPOD_WORKER_DEPLOYMENT=ubs-pod-worker\n'
-    printf 'POD_WORKER_POOL=qa-pod-worker\nDISK_OVERHEAD_MIB=512\n'
-    printf 'BUILD_NODE=%s\nBUILD_NODE_UID=%s\nSCRATCH_RUNTIME=%s\n' "$BUILD_NODE" "$node_uid" "$SCRATCH_RUNTIME"
-    printf 'SCRATCH_PROFILE_DIGEST=%s\nSCRATCH_BROKER_URL=%s\n' "$profile_digest" "$broker"
+    printf 'BUILD_NAMESPACE=ubs-builds\nPOD_WORKER_DEPLOYMENT=ubs-pod-worker\n'
+    printf 'POD_WORKER_POOL=qa-pod-worker\nDISK_OVERHEAD_MIB=512\nINPUT_BUDGET_MIB=1024\nOUTPUT_BUDGET_MIB=1024\n'
+    printf 'BUILD_NODE=%s\n' "$BUILD_NODE"
+    if [[ $mode == kata ]]; then
+        printf 'KATA_RUNTIME_CLASS=%s\n' "$KATA_RUNTIME_CLASS"
+    fi
 } >"$work/deploy.env"

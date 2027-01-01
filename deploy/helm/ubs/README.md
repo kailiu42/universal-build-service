@@ -1009,9 +1009,10 @@ rounds in an authorized RPM/KVM pool, set `worker.config.workloads.package.pesig
 this is separate from the control plane's `pesign.allowedPackages`.
 The opt-in `podWorker` component supports RPM, Debian, Arch, and Alpine
 on certified user namespace or Kata nodes. It runs one controller with
-a durable claim and creates one Job per attempt in a dedicated scratch
-namespace. See the [Pod worker guide](docs/k3s-pod-worker.md) for
-runtime prerequisites, explicit resource grants, and verification.
+a durable claim and creates one Job per attempt with disk-backed `emptyDir`
+volumes in a dedicated build namespace. See the
+[Pod worker guide](docs/k3s-pod-worker.md) for runtime prerequisites,
+explicit resource grants, and verification.
 
 Run the worker chart in a separate namespace where the cluster administrator
 allows privileged Pods. Use a dedicated, labelled build node pool, preferably
@@ -1086,10 +1087,10 @@ For the KVM DaemonSet, move VM and budget settings into `worker.config.provider.
 and disk watermarks into `worker.config.provider`. Remove `build.vm_type`,
 `build.vm`, `build.native_kvm`, `obs_build`, `rollout`, and VM swap/filesystem
 settings. Supply frozen project boot inputs and select the intended
-formats as shown below. For native Pod workers, keep the certified
-`podWorker.config.kubernetes` settings and remove the old `build.vm_type`.
-Before switching to inline package settings, follow the
-[Pod worker drain and recovery requirements](docs/k3s-pod-worker.md#certified-scratch-settings).
+formats as shown below. For native Pod workers, set
+`podWorker.config.kubernetes` to the intended isolation mode and remove the old
+`build.vm_type`. Before upgrading, follow the
+[Pod worker drain and migration requirements](docs/k3s-pod-worker.md#job-storage-and-migration).
 Podman is disabled, and the chart only deploys package workers.
 Use the [binary size settings](#build-capacity-and-cgroup-delegation)
 below to migrate numeric Worker sizes in retained values. Validate the

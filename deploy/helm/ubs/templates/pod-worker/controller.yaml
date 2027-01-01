@@ -87,9 +87,6 @@ spec:
               readOnly: true
             - name: workspace
               mountPath: /var/lib/ubs-worker
-            - name: scratch-broker
-              mountPath: /etc/ubs/secrets/scratch
-              readOnly: true
             {{- if $worker.gatewayMtls.existingSecret }}
             - name: gateway-mtls
               mountPath: /etc/ubs/secrets/gateway
@@ -132,15 +129,6 @@ spec:
         - name: workspace
           persistentVolumeClaim:
             claimName: {{ $name }}
-        - name: scratch-broker
-          secret:
-            secretName: {{ $worker.scratch.existingSecret | quote }}
-            defaultMode: 384 # 0600
-            items:
-              - key: ca.crt
-                path: ca.crt
-              - key: identity.pem
-                path: identity.pem
         {{- if $worker.gatewayMtls.existingSecret }}
         - name: gateway-mtls
           secret:

@@ -110,7 +110,6 @@ impl Probed {
     pub(crate) async fn qualify(&self, resources: &mut Resources) -> Result<()> {
         if let Some(controller) = &self.kube {
             resources.include_runtime_overhead(controller.overhead().await?)?;
-            controller.preflight().await?;
         }
         Ok(())
     }

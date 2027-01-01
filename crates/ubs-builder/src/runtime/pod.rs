@@ -2,12 +2,9 @@
 
 use std::{
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink},
-        process::CommandExt,
-    },
+    os::unix::fs::{FileTypeExt, MetadataExt, symlink},
     path::{Component, Path, PathBuf},
     process::Command,
     str::FromStr,
@@ -16,16 +13,13 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use capctl::{Cap, CapSet, CapState, caps::ambient};
 use rustix::{
-    fs::{
-        Mode, OFlags, StatVfsMountFlags, XattrFlags, fgetxattr, fsetxattr, major, minor, open,
-        statvfs,
-    },
+    fs::{Mode, OFlags, major, minor, open},
     mount::{MountFlags, UnmountFlags, mount, mount_bind, unmount},
-    process::{Resource, geteuid, getrlimit},
+    process::geteuid,
 };
 use ubs_proto::builder::{PROTOCOL_MINOR, v1::IsolationClass};
 
-use super::{BUILD_GID, BUILD_UID, Outputs, StartContext, guest, isolation, run_session};
+use super::{BUILD_UID, Outputs, StartContext, guest, isolation, run_session};
 use crate::{
     core::{Budget, TrustedProfile},
     driver::read_frame,
@@ -38,30 +32,24 @@ const ROOT: &str = "/work/.mount";
 const PROC: &str = "/work/.mount/proc";
 const PROC_STATUS: &str = "/work/.mount/proc/self/status";
 const STATUS_TOOL: &str = "/usr/bin/cat";
-const PROBE_DIR: &str = "/work/.mount/.filecap-probe";
-const PROBE_TOOL: &str = "/work/.mount/.filecap-probe/status";
-pub(super) const PROBE_ARG: &str = "--ubs-pod-filecap";
-const BLOCK: u64 = 4096;
-// VFS revision 2, effective flag, CAP_CHOWN in permitted, no inheritable bits.
-const FILE_CAP: [u8; 20] = [1, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const PRIVATE_FS: MountFlags = MountFlags::NOSUID
     .union(MountFlags::NODEV)
     .union(MountFlags::NOEXEC);
 
-/// Exit status reserved for the trusted runner's native Pod preflight refusal.
-pub const POD_PREFLIGHT_EXIT_CODE: i32 = 79;
+/// Exit status reserved for the trusted runner's Pod isolation refusal.
+pub const POD_ISOLATION_EXIT_CODE: i32 = 79;
 
 /// The native Pod runner could not establish its required isolation.
 #[derive(Debug, thiserror::Error)]
-#[error("native Pod preflight refused: {0:#}")]
-pub struct PodPreflightError(#[source] anyhow::Error);
+#[error("Pod isolation setup refused: {0:#}")]
+pub struct PodIsolationError(#[source] anyhow::Error);
 
 /// Platform runtime pinned by the trusted Pod launcher.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PodRuntime {
-    /// An idmapped ext4 filesystem in the dedicated Pod user namespace.
+    /// A Pod in its own user namespace.
     Userns,
-    /// An ext4 device mounted by the dedicated Kata guest agent.
+    /// A Kata Pod with a VM boundary.
     Kata,
 }
 
@@ -91,14 +79,12 @@ impl FromStr for PodRuntime {
 /// Run the native Pod builder as PID 1 with framed input and output on private pipes.
 ///
 /// The launcher must create fresh mount, PID and network namespaces, preserve
-/// `/work` as cwd, and supply the trusted profile and D's usable bytes from the
-/// reservation. The host/guest gate, not the runner, attests device identity.
+/// `/work` as cwd, and supply the trusted execution profile.
 ///
 /// # Errors
-/// Returns [`PodPreflightError`] for mismatched launch evidence, scratch or isolation.
-/// Errors handling Start, the session or its output are not preflight refusals.
-pub fn run_pod(runtime: PodRuntime, grant: u64, profile: &TrustedProfile) -> Result<()> {
-    let cgroup = prepare_build(runtime, grant, profile).map_err(PodPreflightError)?;
+/// Returns [`PodIsolationError`] if the configured isolation cannot be established.
+pub fn run_pod(runtime: PodRuntime, profile: &TrustedProfile) -> Result<()> {
+    let cgroup = prepare(runtime, profile).map_err(PodIsolationError)?;
     let objects = File::from(open(
         "/input/objects",
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -129,10 +115,6 @@ pub fn run_pod(runtime: PodRuntime, grant: u64, profile: &TrustedProfile) -> Res
             procfs: PROC,
             local: None,
             preflight: |budget: Budget, arch_install, _: &mut dyn FnMut() -> Result<()>| {
-                ensure!(
-                    budget.disk_bytes == grant,
-                    "Start disk ceiling differs from grant"
-                );
                 if let Some(cgroup) = cgroup.as_deref() {
                     check_cgroup(cgroup, budget)?;
                 }
@@ -143,34 +125,11 @@ pub fn run_pod(runtime: PodRuntime, grant: u64, profile: &TrustedProfile) -> Res
     )
 }
 
-fn prepare_build(
-    runtime: PodRuntime,
-    grant: u64,
-    profile: &TrustedProfile,
-) -> Result<Option<String>> {
+fn prepare(runtime: PodRuntime, profile: &TrustedProfile) -> Result<Option<String>> {
     ensure!(
         runtime.isolation() == profile.isolation,
         "mismatched Pod runner execution profile"
     );
-    prepare(runtime, grant, Launch::Build)
-}
-
-/// Check a pinned, credential-free Pod sandbox without reading a Start or running RPM.
-///
-/// # Errors
-/// Rejects invalid scratch volumes, isolation, or missing file-capability semantics.
-pub fn run_pod_preflight(runtime: PodRuntime, grant: u64) -> Result<()> {
-    prepare(runtime, grant, Launch::Preflight)?;
-    Ok(())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Launch {
-    Build,
-    Preflight,
-}
-
-fn prepare(runtime: PodRuntime, grant: u64, launch: Launch) -> Result<Option<String>> {
     ensure!(
         std::process::id() == 1 && geteuid().is_root() && env::current_dir()? == Path::new(WORK),
         "Pod builder requires namespaced PID 1, root setup and /work as cwd"
@@ -182,7 +141,7 @@ fn prepare(runtime: PodRuntime, grant: u64, launch: Launch) -> Result<Option<Str
             "Pod builder has no private {kind} namespace"
         );
     }
-    check_descriptors(launch)?;
+    check_descriptors()?;
     let network = fs::read_to_string("/proc/self/net/dev")?;
     let mut interfaces = network.lines().skip(2);
     ensure!(
@@ -207,10 +166,10 @@ fn prepare(runtime: PodRuntime, grant: u64, launch: Launch) -> Result<Option<Str
         }
     }
     let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    check_scratch_mounts(
-        &mounts,
-        runtime == PodRuntime::Kata || launch == Launch::Build,
-    )?;
+    check_workspace_mounts(&mounts)?;
+    for path in [WORK, INPUT, OUTPUT] {
+        owned_dir(path)?;
+    }
     let cgroup = unified_cgroup(&mounts)?;
     ensure!(
         cgroup.is_some() || runtime == PodRuntime::Kata,
@@ -226,28 +185,14 @@ fn prepare(runtime: PodRuntime, grant: u64, launch: Launch) -> Result<Option<Str
         root.dev() == owned_dir(WORK)?.dev(),
         "build root is not on the checked work filesystem"
     );
-    let stat = statvfs(ROOT)?;
-    ensure!(
-        stat.f_frsize == BLOCK
-            && stat.f_bsize == BLOCK
-            && stat.f_blocks != 0
-            && stat.f_files != 0
-            && stat.f_flag.contains(StatVfsMountFlags::NODEV)
-            && !stat.f_flag.intersects(
-                StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOSUID | StatVfsMountFlags::NOEXEC
-            )
-            && stat.f_blocks.checked_mul(stat.f_frsize) == Some(grant),
-        "actual build root filesystem capacity or flags differ from the approved grant"
-    );
     mount_root()?;
     guest::restrict_vsock()?;
-    check_file_capability()?;
-    // Keep SETFCAP for builds only until Start determines whether Arch needs it.
-    drop_setup_capabilities(launch == Launch::Build)?;
+    // Keep SETFCAP only until Start determines whether Arch needs it.
+    drop_setup_capabilities(true)?;
     Ok(cgroup)
 }
 
-fn check_descriptors(launch: Launch) -> Result<()> {
+fn check_descriptors() -> Result<()> {
     // Keep the paths, not DirEntry handles, so the enumeration FD closes.
     let paths = fs::read_dir("/proc/self/fd")?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -263,15 +208,13 @@ fn check_descriptors(launch: Launch) -> Result<()> {
             "unexpected inherited Pod descriptor {fd}"
         );
     }
-    if launch == Launch::Build {
-        for fd in 0..=2 {
-            ensure!(
-                fs::metadata(format!("/proc/self/fd/{fd}"))?
-                    .file_type()
-                    .is_fifo(),
-                "Pod builder stdio must use private pipes"
-            );
-        }
+    for fd in 0..=2 {
+        ensure!(
+            fs::metadata(format!("/proc/self/fd/{fd}"))?
+                .file_type()
+                .is_fifo(),
+            "Pod builder stdio must use private pipes"
+        );
     }
     Ok(())
 }
@@ -308,21 +251,15 @@ fn check_profile(runtime: PodRuntime) -> Result<()> {
     for name in ["CapInh", "CapAmb"] {
         ensure!(status_caps(&status, name)? == 0, "unexpected Pod {name}");
     }
-    match runtime {
-        PodRuntime::Userns => {
-            for name in ["uid_map", "gid_map"] {
-                let map = fs::read_to_string(format!("/proc/self/{name}"))?;
-                ensure!(mapped_build_ids(&map), "missing non-host Pod {name}");
-            }
-            ensure!(
-                fs::read_to_string("/proc/self/attr/current")?.trim() == "ubs-pod-build (enforce)",
-                "the approved AppArmor profile is not enforcing"
-            );
+    if runtime == PodRuntime::Userns {
+        for name in ["uid_map", "gid_map"] {
+            let map = fs::read_to_string(format!("/proc/self/{name}"))?;
+            ensure!(mapped_build_ids(&map), "missing non-host Pod {name}");
         }
-        PodRuntime::Kata => ensure!(
-            getrlimit(Resource::Nofile).current == Some(1024),
-            "Kata guest soft nofile limit differs from the approved profile"
-        ),
+        ensure!(
+            fs::read_to_string("/proc/self/attr/current")?.trim() == "ubs-pod-build (enforce)",
+            "the approved AppArmor profile is not enforcing"
+        );
     }
     Ok(())
 }
@@ -350,13 +287,14 @@ fn owned_dir(path: &str) -> Result<fs::Metadata> {
     Ok(meta)
 }
 
-fn check_scratch_mounts(mounts: &str, input_ro: bool) -> Result<()> {
+fn check_workspace_mounts(mounts: &str) -> Result<()> {
     let mut outer = false;
-    let roles = [(WORK, false), (INPUT, input_ro), (OUTPUT, false)];
-    let mut seen = [false; 3];
+    let roles = [(WORK, false), (INPUT, true), (OUTPUT, false)];
+    let mut sources = [None; 3];
     for row in mounts.lines() {
         let (mount, filesystem) = row.split_once(" - ").context("invalid mountinfo")?;
-        let mut fields = mount.split_ascii_whitespace().skip(3);
+        let mut fields = mount.split_ascii_whitespace().skip(2);
+        let device = fields.next().context("missing mount device")?;
         let root = fields.next().context("missing mount root")?;
         let path = fields.next().context("missing mount target")?;
         let options = fields.next().context("missing mount options")?;
@@ -367,17 +305,17 @@ fn check_scratch_mounts(mounts: &str, input_ro: bool) -> Result<()> {
         } else if let Some(i) = roles.iter().position(|&(target, _)| path == target) {
             let (name, ro) = roles[i];
             ensure!(
-                !seen[i]
-                    && root == "/"
-                    && filesystem.starts_with("ext4 ")
+                sources[i].is_none()
+                    && !filesystem.starts_with("tmpfs ")
+                    && !filesystem.starts_with("ramfs ")
                     && has("ro") == ro
                     && has("rw") != ro
-                    && has("nodev")
+                    && (path != WORK || !has("noexec"))
                     && !fields
                         .any(|flag| flag.starts_with("shared:") || flag.starts_with("master:")),
                 "wrong filesystem, permissions or propagation at {name}"
             );
-            seen[i] = true;
+            sources[i] = Some((device, root));
         } else {
             ensure!(
                 !roles
@@ -387,14 +325,14 @@ fn check_scratch_mounts(mounts: &str, input_ro: bool) -> Result<()> {
             );
         }
     }
-    ensure!(outer && seen == [true; 3], "missing approved Pod mounts");
-    let [work, input, output] = [owned_dir(WORK)?, owned_dir(INPUT)?, owned_dir(OUTPUT)?];
     ensure!(
-        work.dev() != input.dev()
-            && work.dev() != output.dev()
-            && input.dev() != output.dev()
-            && statvfs(INPUT)?.f_flag.contains(StatVfsMountFlags::RDONLY) == input_ro,
-        "actual Pod scratch mounts are not distinct or input mode differs"
+        outer && sources.iter().all(Option::is_some),
+        "missing approved Pod mounts"
+    );
+    let [work, input, output] = sources;
+    ensure!(
+        work != input && work != output && input != output,
+        "Pod workspace mounts are not distinct"
     );
     Ok(())
 }
@@ -459,86 +397,6 @@ fn child_status(command: &mut Command) -> Result<String> {
         output.status
     );
     Ok(String::from_utf8(output.stdout)?)
-}
-
-fn check_file_capability() -> Result<()> {
-    fs::create_dir(PROBE_DIR)?;
-    fs::set_permissions(PROBE_DIR, fs::Permissions::from_mode(0o755))?;
-    {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(PROBE_TOOL)?;
-        io::copy(&mut File::open(STATUS_TOOL)?, &mut file)?;
-        file.set_permissions(fs::Permissions::from_mode(0o755))?;
-        let mut observed = [0; 24];
-        fsetxattr(&file, c"security.capability", &FILE_CAP, XattrFlags::CREATE)
-            .context("write benign file capability on the actual build root")?;
-        let read = fgetxattr(&file, c"security.capability", &mut observed)?;
-        ensure!(
-            observed[..read] == FILE_CAP,
-            "work root did not preserve file capability"
-        );
-    }
-    let mut command = Command::new(env::current_exe()?);
-    command.arg(PROBE_ARG);
-    let status = child_status(&mut command)?;
-    let identity_matches = |value: &str, id| {
-        let mut fields = value.split_ascii_whitespace();
-        (0..4).all(|_| fields.next().and_then(|n| n.parse::<u32>().ok()) == Some(id))
-            && fields.next().is_none()
-    };
-    ensure!(
-        identity_matches(status_value(&status, "Uid")?, BUILD_UID)
-            && identity_matches(status_value(&status, "Gid")?, BUILD_GID)
-            && status_value(&status, "Groups")?.is_empty()
-            && status_value(&status, "NoNewPrivs")? == "1"
-            && status_value(&status, "Seccomp")? == "2",
-        "file capability probe did not run as an isolated build user"
-    );
-    for name in ["CapPrm", "CapEff"] {
-        ensure!(
-            status_caps(&status, name)? == 1,
-            "file capability probe did not retain only CAP_CHOWN in {name}"
-        );
-    }
-    for name in ["CapInh", "CapAmb"] {
-        ensure!(
-            status_caps(&status, name)? == 0,
-            "file capability probe acquired {name}"
-        );
-    }
-    fs::remove_file(PROBE_TOOL)?;
-    fs::remove_dir(PROBE_DIR)?;
-    Ok(())
-}
-
-pub(super) fn exec_capability_probe(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Result<()> {
-    let status = fs::read_to_string(PROC_STATUS)?;
-    ensure!(
-        args.next().as_deref() == Some(PROC_STATUS.as_ref())
-            && args.next().is_none()
-            && status_value(&status, "Pid")? != "1"
-            && status_value(&status, "NoNewPrivs")? == "1"
-            && status_value(&status, "Seccomp")? == "2",
-        "invalid Pod capability probe entry"
-    );
-    // Use a fresh process, not a post-fork hook: cap_set_ids changes the
-    // calling thread's IDs and clears effective capabilities.
-    capctl::cap_set_ids(Some(BUILD_UID), Some(BUILD_GID), Some(&[]))?;
-    CapState {
-        effective: CapSet::empty(),
-        permitted: [Cap::CHOWN].into_iter().collect(),
-        inheritable: CapSet::empty(),
-    }
-    .set_current()?;
-    // The file activates only a capability this non-root probe already has in
-    // permitted. NNP prevents any expansion past that set.
-    Err(Command::new(PROBE_TOOL).env_clear().arg(PROC_STATUS).exec())
-        .context("execute trusted Pod status probe")
 }
 
 fn drop_setup_capabilities(arch_install: bool) -> Result<()> {
@@ -650,7 +508,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mismatched_pod_profile_is_rejected_as_preflight() {
+    fn mismatched_pod_profile_is_rejected_before_build_setup() {
         let profile = TrustedProfile {
             id: "native-pod".into(),
             bootstrap_id: "pod-bootstrap".into(),
@@ -658,7 +516,26 @@ mod tests {
             isolation: IsolationClass::Container,
             architecture: "x86_64".into(),
         };
-        let error = run_pod(PodRuntime::Kata, 1 << 30, &profile).unwrap_err();
-        assert!(error.is::<PodPreflightError>(), "{error:#}");
+        let error = run_pod(PodRuntime::Kata, &profile).unwrap_err();
+        assert!(error.is::<PodIsolationError>(), "{error:#}");
+    }
+
+    #[test]
+    fn disk_emptydirs_can_share_a_device_but_not_a_directory() {
+        let mounts = concat!(
+            "1 0 0:1 / / ro - overlay overlay rw\n",
+            "2 1 8:1 /volumes/work /work rw - xfs /dev/sda rw\n",
+            "3 1 8:1 /volumes/input /input ro - xfs /dev/sda rw\n",
+            "4 1 8:1 /volumes/output /output rw - xfs /dev/sda rw\n",
+        );
+        assert!(check_workspace_mounts(mounts).is_ok());
+        for wrong in [
+            mounts.replace("/volumes/output", "/volumes/work"),
+            mounts.replace("/input ro", "/input rw"),
+            mounts.replace("/output rw", "/output rw shared:17"),
+            mounts.replace("xfs /dev/sda", "tmpfs tmpfs"),
+        ] {
+            assert!(check_workspace_mounts(&wrong).is_err(), "{wrong}");
+        }
     }
 }

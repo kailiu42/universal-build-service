@@ -287,7 +287,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
             .context("native Pod scenario requires a disposable runner workspace")?;
         let config = pod_worker::Config::load(std::path::Path::new(&work))?;
         config.check_api(&api)?;
-        // The standalone package scenarios use the certified runtime of either deployment.
+        // The standalone package scenarios use the configured runtime of either deployment.
         match scenario {
             Scenario::PodWorkerVm => ensure!(
                 config.isolation() == "vm",

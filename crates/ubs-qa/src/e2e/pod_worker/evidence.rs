@@ -1,130 +1,127 @@
-//! Reduce a continuous Pod watch to workload identities, limits, and native outcomes.
+//! Reduce a continuous Pod watch to attempt identities, resources, and outcomes.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use super::isolation;
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(super) enum Scenario {
-    Oom,
-    Disk,
     Restart,
     Cancel,
     Success(usize),
 }
 
-#[derive(Debug)]
-pub(super) struct Evidence {
-    namespace: String,
-    owner: String,
-    pods: Vec<Pod>,
-    ordinal: usize,
-    lost: bool,
-    restart_started: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Budgets {
+    pub(super) input: u64,
+    pub(super) output: u64,
+    pub(super) margin: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Attempt {
-    job: u64,
-    number: u32,
-    round: u8,
-}
-
-impl Attempt {
-    fn parse(job_name: &str) -> Option<Self> {
-        let mut parts = job_name.strip_prefix("ubsb-")?.split('-');
-        let job = u64::from_str_radix(parts.next()?, 16).ok()?;
-        let number = u32::from_str_radix(parts.next()?, 16).ok()?;
-        let round = parts.next()?.parse().ok()?;
-        (parts.next().is_none() && job != 0 && number != 0).then_some(Self { job, number, round })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Limits {
-    memory: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Limits {
+    pub(super) memory: u64,
+    pub(super) work: u64,
+    pub(super) cpu_request: u64,
+    pub(super) cpu_limit: u64,
     ephemeral_storage: u64,
 }
 
 impl Limits {
-    fn from_pod(pod: &Value) -> Result<Self> {
-        let resources = &named(&pod["spec"]["initContainers"], "build")["resources"]["limits"];
-        let memory = resources["memory"].as_str().and_then(quantity);
-        let disk = resources["ephemeral-storage"].as_str().and_then(quantity);
-        match (memory, disk) {
-            (Some(memory), Some(ephemeral_storage)) => Ok(Self {
-                memory,
-                ephemeral_storage,
-            }),
-            _ => bail!("Pod build memory or ephemeral storage limit is missing"),
-        }
+    fn from_pod(pod: &Value, budgets: Budgets) -> Result<Self> {
+        let spec = &pod["spec"];
+        let disk = |name| {
+            named(&spec["volumes"], name)["emptyDir"]["sizeLimit"]
+                .as_str()
+                .and_then(quantity)
+                .with_context(|| format!("missing {name} volume sizeLimit"))
+        };
+        let work = disk("work")?;
+        ensure!(
+            disk("input")? == budgets.input && disk("output")? == budgets.output,
+            "input or output emptyDir differs from the configured budget"
+        );
+        let ephemeral_storage = work
+            .checked_add(budgets.input)
+            .and_then(|total| total.checked_add(budgets.output))
+            .and_then(|total| total.checked_add(budgets.margin))
+            .context("ephemeral-storage budget overflow")?;
+        let build = &named(&spec["initContainers"], "build")["resources"];
+        let memory = build["limits"]["memory"]
+            .as_str()
+            .and_then(quantity)
+            .context("build memory limit is missing")?;
+        let cpu = |resources: &Value, kind: &str| {
+            let raw = resources[kind]["cpu"].as_str()?;
+            if let Some(millis) = raw.strip_suffix('m') {
+                return millis.parse::<u64>().ok().filter(|n| *n > 0);
+            }
+            raw.parse::<u64>()
+                .ok()?
+                .checked_mul(1000)
+                .filter(|n| *n > 0)
+        };
+        let cpu_request = cpu(build, "requests").context("build CPU request is missing")?;
+        let cpu_limit = cpu(build, "limits").context("build CPU limit is missing")?;
+        ensure!(
+            spec["initContainers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(spec["containers"].as_array().into_iter().flatten())
+                .all(|container| {
+                    let resource = &container["resources"];
+                    cpu(resource, "requests") == Some(cpu_request)
+                        && cpu(resource, "limits") == Some(cpu_limit)
+                        && ["requests", "limits"].into_iter().all(|kind| {
+                            resource[kind]["ephemeral-storage"]
+                                .as_str()
+                                .and_then(quantity)
+                                == Some(ephemeral_storage)
+                                && resource[kind]["memory"].as_str().and_then(quantity)
+                                    == Some(memory)
+                        })
+                }),
+            "Pod phases do not share the admitted CPU, memory and ephemeral-storage budgets"
+        );
+        Ok(Self {
+            memory,
+            work,
+            cpu_request,
+            cpu_limit,
+            ephemeral_storage,
+        })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Terminal {
-    Succeeded,
-    OtherSuccess,
-    Oom,
-    OtherFailure,
-}
-
-impl Terminal {
-    fn refine(self, observed: Self) -> Result<Self> {
-        match (self, observed) {
-            (Self::OtherSuccess, Self::Succeeded) | (Self::OtherFailure, Self::Oom) => Ok(observed),
-            (Self::Succeeded, Self::OtherSuccess) | (Self::Oom, Self::OtherFailure) => Ok(self),
-            (first, next) if first == next => Ok(first),
-            _ => bail!("Pod watch contains contradictory terminal outcomes"),
-        }
-    }
-}
-
-#[derive(Debug)]
 struct Pod {
     uid: String,
-    name: String,
     job_uid: String,
     job_name: String,
-    reservation_id: String,
-    disk: Option<u64>,
-    exhausted: bool,
-    reclaimed: bool,
-    attempt: Attempt,
+    attempt: (u64, u32),
     limits: Limits,
-    added_at: usize,
-    terminal: Option<(Terminal, usize)>,
-    running_build: bool,
-    build_finished: bool,
-    deleting: bool,
+    running: bool,
+    succeeded: bool,
+    handed_off: bool,
     deleted: bool,
 }
 
-impl Pod {
-    fn has_running_build(&self) -> bool {
-        self.running_build && !self.build_finished && !self.deleting && self.terminal.is_none()
-    }
-
-    fn handed_off(&self) -> bool {
-        self.terminal
-            .is_some_and(|(result, _)| result == Terminal::Succeeded)
-    }
+pub(super) struct Evidence {
+    budgets: Budgets,
+    pods: Vec<Pod>,
+    lost: bool,
+    restart_started: bool,
 }
 
 impl Evidence {
-    pub(super) fn new(namespace: &str, owner: &str) -> Self {
+    pub(super) fn new(budgets: Budgets) -> Self {
         Self {
-            namespace: namespace.into(),
-            owner: owner.into(),
+            budgets,
             pods: Vec::new(),
-            ordinal: 0,
             lost: false,
             restart_started: false,
         }
     }
 
-    /// Append a watch event in delivery order. Do not retry or relist after a watch error.
     pub(super) fn append(&mut self, event: &Value) -> Result<()> {
         let result = self.observe(event);
         self.lost |= result.is_err();
@@ -134,121 +131,71 @@ impl Evidence {
     fn observe(&mut self, event: &Value) -> Result<()> {
         let event_type = match event["type"].as_str() {
             Some("BOOKMARK") => return Ok(()),
-            Some(event_type @ ("ADDED" | "MODIFIED" | "DELETED")) => event_type,
+            Some(kind @ ("ADDED" | "MODIFIED" | "DELETED")) => kind,
             _ => bail!("Pod watch lost continuity or delivered an invalid event"),
         };
         let object = &event["object"];
-        ensure!(
-            object["kind"] == "Pod",
-            "Pod watch delivered an invalid object"
-        );
+        ensure!(object["kind"] == "Pod", "invalid watched Pod");
         let meta = &object["metadata"];
-        let namespace = required(&meta["namespace"])?;
-        if namespace != self.namespace
-            || meta["labels"]["app.kubernetes.io/name"] != "ubs-build"
-            || meta["labels"]["ubs.build/owner"] != self.owner.as_str()
-        {
-            return Ok(());
-        }
-
         let owner = job_owner(meta)?;
-        let job_name = required(&owner["name"])?;
-        if job_name == "ubsb-preflight" {
-            return Ok(());
-        }
-        let attempt = Attempt::parse(job_name)
-            .ok_or_else(|| anyhow::anyhow!("Pod watch delivered an invalid build Job name"))?;
-        let uid = required(&meta["uid"])?;
-        let name = required(&meta["name"])?;
-        let job_uid = required(&owner["uid"])?;
-        let reservation_id = isolation::reservation(object)?;
-        let limits = Limits::from_pod(object)?;
-        let deleted = event_type == "DELETED";
-        let deleting = deleted || !meta["deletionTimestamp"].is_null();
+        let job_name = identity(owner, "name")?;
+        let attempt = attempt(job_name).context("invalid build Job name")?;
+        let uid = identity(meta, "uid")?;
+        let job_uid = identity(owner, "uid")?;
+        let limits = Limits::from_pod(object, self.budgets)?;
         let status = &object["status"];
         let build = &named(&status["initContainerStatuses"], "build")["state"];
-        let running_build = build["running"].is_object();
-        let build_finished = build["terminated"].is_object();
-        let terminal = classify(status, &build["terminated"]);
-        self.ordinal += 1;
+        let transfer = &named(&status["containerStatuses"], "transfer")["state"];
+        let deleted = event_type == "DELETED";
+        let succeeded = status["phase"] == "Succeeded";
+        let handed_off = succeeded
+            && build["terminated"]["exitCode"] == 0
+            && transfer["terminated"]["exitCode"] == 0;
+        let running =
+            !deleted && meta["deletionTimestamp"].is_null() && build["running"].is_object();
         if let Some(pod) = self.pods.iter_mut().find(|pod| pod.uid == uid) {
             ensure!(
-                pod.job_uid == job_uid
-                    && pod.job_name == job_name
-                    && pod.name == name
-                    && pod.limits == limits
-                    && pod.reservation_id == reservation_id,
-                "Pod watch changed the Job identity or resource limits of an observed Pod"
+                pod.job_uid == job_uid && pod.job_name == job_name && pod.limits == limits,
+                "Pod changed Job identity or resource budgets"
             );
             if !pod.deleted && event_type != "ADDED" {
-                if let Some(observed) = terminal {
-                    let previous = pod.terminal;
-                    let terminal = match previous {
-                        Some((first, _)) => first.refine(observed)?,
-                        None => observed,
-                    };
-                    if previous.is_none_or(|(first, _)| first != terminal) {
-                        pod.terminal = Some((terminal, self.ordinal));
-                    }
-                }
-                pod.running_build = running_build;
-                pod.build_finished |= build_finished;
-                pod.deleting |= deleting;
+                pod.running = running;
+                pod.succeeded |= succeeded;
+                pod.handed_off |= handed_off;
                 pod.deleted = deleted;
             }
             return Ok(());
         }
-        ensure!(
-            event_type == "ADDED",
-            "Pod watch did not observe an original Pod add"
-        );
+        ensure!(event_type == "ADDED", "watch missed original Pod add");
         ensure!(
             self.pods
                 .iter()
-                .all(|pod| pod.reservation_id != reservation_id),
-            "two Pods reference the same one-shot scratch reservation"
+                .all(|pod| pod.attempt != attempt && pod.job_uid != job_uid),
+            "one attempt created multiple Pods"
         );
         self.pods.push(Pod {
             uid: uid.into(),
-            name: name.into(),
             job_uid: job_uid.into(),
             job_name: job_name.into(),
-            reservation_id: reservation_id.into(),
-            disk: None,
-            exhausted: false,
-            reclaimed: false,
             attempt,
             limits,
-            added_at: self.ordinal,
-            terminal: terminal.map(|result| (result, self.ordinal)),
-            running_build,
-            build_finished,
-            deleting,
+            running,
+            succeeded,
+            handed_off,
             deleted,
         });
         Ok(())
     }
 
-    pub(super) fn pod_count(&self) -> usize {
-        self.pods.len()
-    }
-
-    pub(super) fn has_running_build(&self) -> bool {
-        self.pods.iter().any(Pod::has_running_build)
-    }
-
-    pub(super) fn only_job_name(&self) -> Option<&str> {
+    pub(super) fn running_job(&self) -> Option<&str> {
         match self.pods.as_slice() {
-            [pod] => Some(&pod.job_name),
+            [pod] if pod.running => Some(&pod.job_name),
             _ => None,
         }
     }
 
-    /// Numeric dispatcher identities for matching successful native evidence to OBS.
-    pub(super) fn attempts(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
-        self.pods
-            .iter()
-            .map(|pod| (pod.attempt.job, pod.attempt.number))
+    pub(super) fn attempts(&self) -> impl Iterator<Item = ((u64, u32), Limits)> + '_ {
+        self.pods.iter().map(|pod| (pod.attempt, pod.limits))
     }
 
     pub(super) fn job_owners(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
@@ -257,205 +204,77 @@ impl Evidence {
             .map(|pod| (pod.job_name.as_str(), pod.job_uid.as_str()))
     }
 
-    pub(super) fn reservations(&self) -> impl Iterator<Item = Reservation<'_>> + '_ {
-        self.pods
-            .iter()
-            .filter(|pod| !pod.reclaimed)
-            .map(|pod| Reservation {
-                name: &pod.name,
-                pod_uid: &pod.uid,
-                job_uid: &pod.job_uid,
-                id: &pod.reservation_id,
-                probe_seen: pod.exhausted,
-            })
-    }
-
-    pub(super) fn released(&mut self, id: &str, disk: u64) -> Result<()> {
-        let pod = self.by_reservation(id)?;
-        ensure!(
-            pod.disk.is_none_or(|prior| prior == disk),
-            "scratch D grant changed"
-        );
-        pod.disk = Some(disk);
-        Ok(())
-    }
-
-    pub(super) fn exhausted(&mut self, id: &str, disk: u64) -> Result<()> {
-        let pod = self.by_reservation(id)?;
-        ensure!(
-            pod.disk == Some(disk),
-            "D exhaustion probe disagrees with the mounted grant"
-        );
-        pod.exhausted = true;
-        Ok(())
-    }
-
-    pub(super) fn reclaimed(&mut self, id: &str) -> Result<()> {
-        let pod = self.by_reservation(id)?;
-        ensure!(
-            pod.disk.is_some(),
-            "scratch was reclaimed before observing its released mounts"
-        );
-        pod.reclaimed = true;
-        Ok(())
-    }
-
-    fn by_reservation(&mut self, id: &str) -> Result<&mut Pod> {
-        self.pods
-            .iter_mut()
-            .find(|pod| pod.reservation_id == id)
-            .ok_or_else(|| anyhow::anyhow!("unexpected scratch reservation"))
-    }
-
-    /// Admitted build memory and mounted D (not ephemeral storage), in attempt order.
-    pub(super) fn attempt_limits(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.pods
-            .iter()
-            .filter_map(|pod| pod.disk.map(|disk| (pod.limits.memory, disk)))
-    }
-
     pub(super) fn all_deleted(&self) -> bool {
-        !self.pods.is_empty() && self.pods.iter().all(|pod| pod.deleted && pod.reclaimed)
+        !self.pods.is_empty() && self.pods.iter().all(|pod| pod.deleted)
     }
 
     pub(super) fn restart_boundary(&mut self) -> Result<()> {
         ensure!(
-            !self.lost
-                && !self.restart_started
-                && matches!(self.pods.as_slice(), [pod] if pod.has_running_build()),
-            "controller restart requires one original running build in the continuous Pod watch"
+            !self.lost && !self.restart_started && self.running_job().is_some(),
+            "restart requires the original build to be running"
         );
         self.restart_started = true;
         Ok(())
     }
 
-    /// Validate the completed scenario and return only aggregate, allowlisted evidence.
-    pub(super) fn validate(&self, scenario: Scenario, ephemeral_bytes: u64) -> Result<Value> {
-        ensure!(!self.lost, "Pod watch evidence was lost");
+    pub(super) fn validate(&self, scenario: Scenario) -> Result<Value> {
         ensure!(
-            self.all_deleted()
-                && self.pods.iter().all(|pod| {
-                    pod.attempt.round == 0 && pod.limits.ephemeral_storage == ephemeral_bytes
-                }),
-            "expected original native Pods, exact ephemeral limits and reclaimed scratch"
+            !self.lost && self.all_deleted(),
+            "missing continuous Pod retirement evidence"
         );
-        let summary: Result<Value> = match scenario {
-            Scenario::Oom => {
-                ensure!(
-                    matches!(self.pods.as_slice(), [pod] if matches!(pod.terminal, Some((Terminal::Oom, _)))),
-                    "fixed memory profile requires a native OOM and no replacement build"
-                );
-                Ok(json!({"pod_count": 1, "native_failure": "OOMKilled", "retry_started": false}))
-            }
-            Scenario::Disk => self.validate_disk_retry(),
+        let mut summary = match scenario {
             Scenario::Restart => {
                 ensure!(
-                    self.restart_started
-                        && matches!(self.pods.as_slice(), [pod] if pod.handed_off()),
-                    "controller restart did not retain one original Job/Pod through native success"
+                    self.restart_started && matches!(self.pods.as_slice(), [pod] if pod.handed_off),
+                    "restart did not retain the original Pod through successful transfer"
                 );
-                Ok(json!({
-                    "pod_count": self.pod_count(),
-                    "original_pod_succeeded": true,
-                }))
+                json!({"original_pod_succeeded": true})
             }
             Scenario::Cancel => {
                 ensure!(
-                    matches!(self.pods.as_slice(), [pod] if pod.deleted
-                        && !matches!(pod.terminal, Some((Terminal::Succeeded | Terminal::OtherSuccess, _)))),
+                    matches!(self.pods.as_slice(), [pod] if !pod.succeeded),
                     "cancellation did not delete exactly the original Pod without success"
                 );
-                Ok(json!({
-                    "pod_count": self.pod_count(),
-                    "original_pod_deleted": true,
-                }))
+                json!({"original_pod_deleted": true})
             }
             Scenario::Success(count) => {
                 ensure!(
-                    count > 0 && self.pods.len() == count && self.pods.iter().all(Pod::handed_off),
-                    "Pod watch did not observe the expected successful builds and transfers"
+                    self.pods.len() == count && self.pods.iter().all(|pod| pod.handed_off),
+                    "watch did not observe the expected successful builds and transfers"
                 );
-                for (index, pod) in self.pods.iter().enumerate() {
-                    ensure!(
-                        self.pods[..index].iter().all(|prior| {
-                            prior.attempt.job != pod.attempt.job && prior.job_uid != pod.job_uid
-                        }),
-                        "successful workload repeated an OBS job or Kubernetes Job"
-                    );
-                }
-                Ok(json!({
-                    "pod_count": self.pod_count(),
-                    "successful_transfers": count,
-                }))
+                json!({"successful_transfers": count})
             }
         };
-        let mut summary = summary?;
-        summary["scratch_reclaimed"] = json!(true);
-        summary["ephemeral_storage_limit_bytes"] = json!(ephemeral_bytes);
-        summary["scratch_work_grants_bytes"] = json!(
-            self.attempt_limits()
-                .map(|(_, disk)| disk)
+        summary["pod_count"] = json!(self.pods.len());
+        summary["input_budget_bytes"] = json!(self.budgets.input);
+        summary["output_budget_bytes"] = json!(self.budgets.output);
+        summary["writable_layer_margin_bytes"] = json!(self.budgets.margin);
+        summary["resources"] = json!(
+            self.pods
+                .iter()
+                .map(|pod| json!({
+                    "workspace_budget_bytes": pod.limits.work,
+                    "ephemeral_storage_bytes": pod.limits.ephemeral_storage,
+                    "memory_bytes": pod.limits.memory,
+                }))
                 .collect::<Vec<_>>()
         );
         Ok(summary)
     }
-
-    fn validate_disk_retry(&self) -> Result<Value> {
-        let [first, retry] = self.pods.as_slice() else {
-            bail!("resource retry requires exactly two distinct Pods");
-        };
-        ensure!(
-            first.exhausted
-                && !retry.exhausted
-                && first.terminal.is_some_and(
-                    |(terminal, at)| terminal == Terminal::Succeeded && at < retry.added_at
-                )
-                && retry.handed_off(),
-            "did not observe D exhaustion and delivery of its package failure before the retry"
-        );
-        ensure!(
-            first.job_uid != retry.job_uid
-                && first.attempt.job == retry.attempt.job
-                && first.attempt.number.checked_add(1) == Some(retry.attempt.number),
-            "resource retry must create a new Kubernetes Job for the next OBS attempt"
-        );
-        let first_disk = first
-            .disk
-            .ok_or_else(|| anyhow::anyhow!("first D grant is absent"))?;
-        let retry_disk = retry
-            .disk
-            .ok_or_else(|| anyhow::anyhow!("retry D grant is absent"))?;
-        ensure!(
-            first_disk
-                .checked_mul(2)
-                .is_some_and(|floor| retry_disk >= floor),
-            "retry native D grant did not reach the 2x floor"
-        );
-        Ok(json!({
-            "pod_count": self.pod_count(),
-            "native_failure": "WorkScratchEnospc",
-            "retry_phase": "Succeeded",
-            "first_memory_limit_bytes": first.limits.memory,
-            "retry_memory_limit_bytes": retry.limits.memory,
-            "first_disk_limit_bytes": first_disk,
-            "retry_disk_limit_bytes": retry_disk,
-        }))
-    }
 }
 
-pub(super) struct Reservation<'a> {
-    pub(super) name: &'a str,
-    pub(super) pod_uid: &'a str,
-    pub(super) job_uid: &'a str,
-    pub(super) id: &'a str,
-    pub(super) probe_seen: bool,
+fn attempt(name: &str) -> Option<(u64, u32)> {
+    let mut parts = name.strip_prefix("ubsb-")?.split('-');
+    let job = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let number = u32::from_str_radix(parts.next()?, 16).ok()?;
+    (parts.next().is_none() && job != 0 && number != 0).then_some((job, number))
 }
 
-fn required(field: &Value) -> Result<&str> {
-    field
+pub(super) fn identity<'a>(meta: &'a Value, field: &str) -> Result<&'a str> {
+    meta[field]
         .as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Pod watch is missing required identity metadata"))
+        .with_context(|| format!("watch missing identity field {field}"))
 }
 
 fn job_owner(meta: &Value) -> Result<&Value> {
@@ -472,18 +291,16 @@ fn job_owner(meta: &Value) -> Result<&Value> {
     }
 }
 
-fn named<'a>(group: &'a Value, name: &str) -> &'a Value {
+pub(super) fn named<'a>(group: &'a Value, name: &str) -> &'a Value {
     group
         .as_array()
         .into_iter()
         .flatten()
-        .find(|entry| entry["name"] == name)
+        .find(|item| item["name"] == name)
         .unwrap_or(&Value::Null)
 }
 
 fn quantity(raw: &str) -> Option<u64> {
-    // The controller submits integer byte quantities; the API can canonicalize
-    // these to an integral SI suffix.
     let end = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
     let amount: u64 = raw[..end].parse().ok()?;
     let multiplier = match &raw[end..] {
@@ -505,61 +322,42 @@ fn quantity(raw: &str) -> Option<u64> {
     amount.checked_mul(multiplier).filter(|bytes| *bytes > 0)
 }
 
-fn classify(status: &Value, build: &Value) -> Option<Terminal> {
-    match status["phase"].as_str()? {
-        "Succeeded" => {
-            let transfer = &named(&status["containerStatuses"], "transfer")["state"]["terminated"];
-            if build["exitCode"] == 0 && transfer["exitCode"] == 0 {
-                Some(Terminal::Succeeded)
-            } else {
-                Some(Terminal::OtherSuccess)
-            }
-        }
-        "Failed"
-            if matches!(status["reason"].as_str(), None | Some("" | "Error"))
-                && build["reason"] == "OOMKilled" =>
-        {
-            Some(Terminal::Oom)
-        }
-        "Failed" => Some(Terminal::OtherFailure),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Evidence, Scenario};
-    use serde_json::{Value, json};
+    use super::*;
 
-    fn pod(uid: &str, job: &str, job_uid: &str, memory: &str, disk: &str) -> Value {
-        let id = if uid == "pod-retry" { "2" } else { "1" }.repeat(32);
-        let volumes: Vec<_> = [("work", "D"), ("input", "I"), ("output", "A")]
-            .into_iter()
-            .map(|(name, role)| {
-                json!({
-                    "name": name, "csi": {
-                        "driver": "scratch.ubs.build", "fsType": "ext4", "readOnly": false,
-                        "volumeAttributes": {"reservationID": id, "role": role}
-                    }
-                })
-            })
-            .collect();
+    const GIB: u64 = 1 << 30;
+    const BUDGETS: Budgets = Budgets {
+        input: GIB,
+        output: 2 * GIB,
+        margin: GIB,
+    };
+
+    fn pod(ephemeral: &str) -> Value {
+        let resources = json!({
+            "requests": {"cpu": "1", "memory": "512Mi", "ephemeral-storage": ephemeral},
+            "limits": {"cpu": "1500m", "memory": "512Mi", "ephemeral-storage": ephemeral},
+        });
         json!({
             "kind": "Pod",
             "metadata": {
-                "uid": uid,
-                "name": uid,
-                "namespace": "qa-builds",
-                "labels": {"app.kubernetes.io/name": "ubs-build", "ubs.build/owner": "qa-controller"},
+                "uid": "pod-original",
                 "ownerReferences": [
-                    {"controller": true, "apiVersion": "batch/v1", "kind": "Job", "uid": job_uid, "name": job}
-                ]
+                    {"controller": true, "apiVersion": "batch/v1", "kind": "Job",
+                     "uid": "job-original", "name": "ubsb-29-1"}
+                ],
             },
             "spec": {
-                "initContainers": [
-                    {"name": "build", "resources": {"limits": {"memory": memory, "ephemeral-storage": disk}}}
+                "volumes": [
+                    {"name": "work", "emptyDir": {"sizeLimit": "3Gi"}},
+                    {"name": "input", "emptyDir": {"sizeLimit": "1Gi"}},
+                    {"name": "output", "emptyDir": {"sizeLimit": "2Gi"}},
                 ],
-                "volumes": volumes
+                "initContainers": [
+                    {"name": "fetch", "resources": resources},
+                    {"name": "build", "resources": resources}
+                ],
+                "containers": [{"name": "transfer", "resources": resources}]
             },
             "status": {
                 "phase": "Pending",
@@ -568,169 +366,48 @@ mod tests {
         })
     }
 
-    fn success() -> Value {
-        json!({
+    fn event(kind: &str, pod: &Value) -> Value {
+        json!({"type": kind, "object": pod})
+    }
+
+    #[test]
+    fn restart_accepts_only_the_original_successful_attempt() -> Result<()> {
+        let mut trace = Evidence::new(BUDGETS);
+        let mut original = pod("7Gi");
+        trace.append(&event("ADDED", &original))?;
+        trace.restart_boundary()?;
+        original["status"] = json!({
             "phase": "Succeeded",
             "initContainerStatuses": [{"name": "build", "state": {"terminated": {"exitCode": 0}}}],
             "containerStatuses": [{"name": "transfer", "state": {"terminated": {"exitCode": 0}}}]
-        })
-    }
-
-    fn build_failure(reason: &str) -> Value {
-        json!({
-            "phase": "Failed",
-            "initContainerStatuses": [
-                {"name": "build", "state": {"terminated": {"reason": reason, "exitCode": 137}}}
-            ]
-        })
-    }
-
-    fn append(trace: &mut Evidence, kind: &str, pod: &Value) {
-        trace
-            .append(&json!({"type": kind, "object": pod}))
-            .expect("valid Pod watch event");
-    }
-
-    fn finish(trace: &mut Evidence, pod: &Value, disk: u64, exhausted: bool) {
-        append(trace, "MODIFIED", pod);
-        append(trace, "DELETED", pod);
-        let id = super::isolation::reservation(pod)
-            .expect("reservation")
-            .to_owned();
-        trace.released(&id, disk).expect("mount release");
-        if exhausted {
-            trace.exhausted(&id, disk).expect("native D limit");
-        }
-        trace.reclaimed(&id).expect("scratch reclaim");
-    }
-
-    const EPHEMERAL: u64 = 1 << 30;
-
-    #[test]
-    fn exit_137_and_previous_state_do_not_substitute_for_native_build_oom() {
-        let mut historical = build_failure("Error");
-        historical["initContainerStatuses"][0]["lastState"]["terminated"]["reason"] =
-            json!("OOMKilled");
-        for (state, native) in [
-            (build_failure("Error"), false),
-            (historical, false),
-            (build_failure("OOMKilled"), true),
-        ] {
-            let mut trace = Evidence::new("qa-builds", "qa-controller");
-            let mut first = pod("pod-first", "ubsb-29-1-0", "job-first", "101", "1Gi");
-            append(&mut trace, "ADDED", &first);
-            first["status"] = state;
-            finish(&mut trace, &first, EPHEMERAL, false);
-            assert_eq!(trace.validate(Scenario::Oom, EPHEMERAL).is_ok(), native);
-        }
+        });
+        trace.append(&event("MODIFIED", &original))?;
+        assert!(trace.validate(Scenario::Restart).is_err());
+        trace.append(&event("DELETED", &original))?;
+        trace.validate(Scenario::Restart)?;
+        original["metadata"]["uid"] = json!("different-pod");
+        assert!(trace.append(&event("ADDED", &original)).is_err());
+        assert!(trace.validate(Scenario::Restart).is_err());
+        Ok(())
     }
 
     #[test]
-    fn disk_retry_requires_native_exhaustion_and_twice_the_measured_work_grant() {
-        for (status, exhausted, retry_job, retry_disk, expected) in [
-            (
-                json!({"phase": "Failed", "reason": "Evicted"}),
-                false,
-                "ubsb-29-2-0",
-                2 * EPHEMERAL,
-                false,
-            ),
-            (success(), false, "ubsb-29-2-0", 2 * EPHEMERAL, false),
-            (success(), true, "ubsb-29-2-0", 2 * EPHEMERAL - 4096, false),
-            (success(), true, "ubsb-29-3-0", 2 * EPHEMERAL, false),
-            (success(), true, "ubsb-29-2-0", 2 * EPHEMERAL, true),
-        ] {
-            let mut trace = Evidence::new("qa-builds", "qa-controller");
-            let mut first = pod("pod-first", "ubsb-29-1-0", "job-first", "101", "1Gi");
-            append(&mut trace, "ADDED", &first);
-            first["status"] = status;
-            finish(&mut trace, &first, EPHEMERAL, exhausted);
-            let mut retry = pod("pod-retry", retry_job, "job-retry", "101", "1Gi");
-            append(&mut trace, "ADDED", &retry);
-            retry["status"] = success();
-            finish(&mut trace, &retry, retry_disk, false);
-            assert_eq!(trace.validate(Scenario::Disk, EPHEMERAL).is_ok(), expected);
-        }
+    fn aggregate_storage_covers_work_transfer_and_writable_layers_in_every_phase() {
+        assert!(Limits::from_pod(&pod("7Gi"), BUDGETS).is_ok());
+        assert!(Limits::from_pod(&pod("6Gi"), BUDGETS).is_err());
+        let mut inconsistent = pod("7Gi");
+        inconsistent["containers"][0]["resources"]["requests"]["ephemeral-storage"] = json!("6Gi");
+        assert!(Limits::from_pod(&inconsistent, BUDGETS).is_err());
     }
 
     #[test]
-    fn retry_before_native_failure_does_not_validate() {
-        let mut trace = Evidence::new("qa-builds", "qa-controller");
-        let mut first = pod("pod-first", "ubsb-29-1-0", "job-first", "101", "1Gi");
-        let mut retry = pod("pod-retry", "ubsb-29-2-0", "job-retry", "101", "1Gi");
-        append(&mut trace, "ADDED", &first);
-        append(&mut trace, "ADDED", &retry);
-        first["status"] = success();
-        finish(&mut trace, &first, EPHEMERAL, true);
-        retry["status"] = success();
-        finish(&mut trace, &retry, 2 * EPHEMERAL, false);
-        assert!(trace.validate(Scenario::Disk, EPHEMERAL).is_err());
-    }
-
-    #[test]
-    fn restart_keeps_one_identity_despite_duplicates_but_not_replacement() {
-        let mut trace = Evidence::new("qa-builds", "qa-controller");
-        let mut original = pod("pod-original", "ubsb-29-1-0", "job-original", "1Gi", "1Gi");
-        append(&mut trace, "ADDED", &original);
-        append(&mut trace, "ADDED", &original);
-        trace.restart_boundary().expect("original build is running");
-        original["status"] = success();
-        append(&mut trace, "MODIFIED", &original);
-        append(&mut trace, "MODIFIED", &original);
-        assert!(
-            trace.validate(Scenario::Restart, EPHEMERAL).is_err(),
-            "missing reclaim"
-        );
-        finish(&mut trace, &original, EPHEMERAL, false);
-        assert_eq!(
-            trace
-                .validate(Scenario::Restart, EPHEMERAL)
-                .expect("original success")["pod_count"],
-            1
-        );
-        original["metadata"]["uid"] = json!("replacement");
-        assert!(
-            trace
-                .append(&json!({"type":"ADDED", "object":original}))
-                .is_err()
-        );
-        assert!(trace.validate(Scenario::Restart, EPHEMERAL).is_err());
-    }
-
-    #[test]
-    fn cancel_requires_deletion_and_a_continuous_watch() {
-        let mut trace = Evidence::new("qa-builds", "qa-controller");
-        let mut original = pod("pod-original", "ubsb-29-1-0", "job-original", "1Gi", "12Gi");
-        append(&mut trace, "ADDED", &original);
-        original["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
-        append(&mut trace, "MODIFIED", &original);
-        assert!(trace.validate(Scenario::Cancel, 0).is_err());
-        assert!(
-            trace
-                .append(&json!({
-                    "type": "ERROR",
-                    "object": {"reason": "Expired", "message": "private"},
-                }))
-                .is_err()
-        );
-        append(&mut trace, "DELETED", &original);
-        assert!(
-            trace.validate(Scenario::Cancel, 0).is_err(),
-            "later deletion cannot repair watch loss"
-        );
-    }
-
-    #[test]
-    fn a_missing_pod_add_cannot_be_repaired_by_relisting() {
-        let mut trace = Evidence::new("qa-builds", "qa-controller");
-        let mut original = pod("pod-original", "ubsb-29-1-0", "job-original", "1Gi", "12Gi");
-        original["status"] = success();
-        assert!(
-            trace
-                .append(&json!({"type": "MODIFIED", "object": &original}))
-                .is_err()
-        );
-        append(&mut trace, "ADDED", &original);
-        assert!(trace.validate(Scenario::Success(1), 0).is_err());
+    fn a_watch_gap_is_not_repaired_by_later_deletion() -> Result<()> {
+        let mut trace = Evidence::new(BUDGETS);
+        let original = pod("7Gi");
+        trace.append(&event("ADDED", &original))?;
+        assert!(trace.append(&event("ERROR", &Value::Null)).is_err());
+        trace.append(&event("DELETED", &original))?;
+        assert!(trace.validate(Scenario::Cancel).is_err());
+        Ok(())
     }
 }

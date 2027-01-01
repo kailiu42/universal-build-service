@@ -56,7 +56,6 @@ const RETRY_MIN: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
-const POOL_SAMPLE_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MIN_REPORT_GRACE: Duration = Duration::from_secs(1);
 const MINIMUM_VERSION_LOG_LIMIT: usize = 80;
@@ -203,12 +202,6 @@ impl SessionSink<'_> {
 
     fn validates_yocto(self, task: &YoctoTask) -> bool {
         self.yocto.is_some_and(|host| host.validate(task).is_ok())
-    }
-
-    fn native_quarantined(self) -> bool {
-        self.persistence
-            .and_then(|runtime| runtime.kube.as_ref())
-            .is_some_and(crate::kube::Controller::native_quarantined)
     }
 }
 
@@ -452,8 +445,10 @@ impl Supervisor {
         let (progress_tx, progress) = mpsc::channel(PROGRESS_BUFFER);
         let mut slots = Slots::new(slots);
         slots.deferred_start = runtime.kube.is_some();
-        let (low, high) = runtime.config.disk_watermarks();
-        slots.disk = Some(DiskPressure::new(low, high));
+        if runtime.kube.is_none() {
+            let (low, high) = runtime.config.disk_watermarks();
+            slots.disk = Some(DiskPressure::new(low, high));
+        }
         slots.update_metrics(&runtime.resources);
         let mut disk_ticks =
             time::interval_at(Instant::now() + DISK_SAMPLE_INTERVAL, DISK_SAMPLE_INTERVAL);
@@ -473,7 +468,7 @@ impl Supervisor {
         }
     }
 
-    async fn sample_disk(&mut self) -> bool {
+    fn sample_disk(&mut self) -> bool {
         if let Some(podman) = &self.runtime.podman
             && !matches!(self.drain_source, Some(DrainSource::Host))
             && let Err(error) = podman.check_workspace()
@@ -484,21 +479,11 @@ impl Supervisor {
             }
             return self.drain(DrainSource::Host);
         }
-        let pool = match &self.runtime.kube {
-            Some(controller) => {
-                match time::timeout(POOL_SAMPLE_TIMEOUT, controller.pool_pressure()).await {
-                    Ok(Ok(sample)) => Ok(Some(sample)),
-                    Ok(Err(_)) => Err(rustix::io::Errno::IO),
-                    Err(_) => Err(rustix::io::Errno::TIMEDOUT),
-                }
-            }
-            None => Ok(None),
-        };
         let path = self.runtime.config.disk_pressure_path();
         self.slots
             .disk
             .as_mut()
-            .is_some_and(|disk| disk.sample(path, pool))
+            .is_some_and(|disk| disk.sample(path))
     }
 
     async fn recover(&mut self, capabilities: &ExecutionCapabilities) -> Result<()> {
@@ -715,7 +700,7 @@ impl Supervisor {
         let resume_deadline = now + heartbeat * 2;
         let mut ticks = time::interval_at(now + heartbeat, heartbeat);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        self.sample_disk().await;
+        self.sample_disk();
         let mut advertise = true;
         let mut withdrawn = false;
         loop {
@@ -743,11 +728,9 @@ impl Supervisor {
                     .advertise(sink, &self.runtime.resources, self.mode)?
             {
                 advertise = false;
-                self.runtime.ready.send_replace(
-                    self.mode == Mode::Accepting
-                        && !sink.native_quarantined()
-                        && !self.slots.disk_paused(),
-                );
+                self.runtime
+                    .ready
+                    .send_replace(self.mode == Mode::Accepting && !self.slots.disk_paused());
             }
             if self.exit() {
                 return Ok(());
@@ -774,7 +757,7 @@ impl Supervisor {
                 }
                 Some(event) = self.events.recv() => advertise |= self.event(event),
                 _ = self.disk_ticks.tick(), if self.slots.disk.is_some() => {
-                    advertise |= self.sample_disk().await;
+                    advertise |= self.sample_disk();
                 }
                 _ = ticks.tick() => {
                     self.slots.send_heartbeat(sink.outbox)?;
@@ -785,7 +768,7 @@ impl Supervisor {
                         && self.mode == Mode::Accepting
                         && self.slots.find(assign.job_id, assign.attempt).is_none()
                     {
-                        advertise |= self.sample_disk().await;
+                        advertise |= self.sample_disk();
                     }
                     self.control(sink, message)?;
                 }
@@ -1129,11 +1112,6 @@ impl Slots {
             attempt: assign.attempt,
             lease_id: assign.lease_id,
         };
-        let mode = if sink.native_quarantined() {
-            Mode::Draining
-        } else {
-            mode
-        };
         let existing = self
             .find(id.job_id, id.attempt)
             .map(|(_, slot)| slot.disabled_checks);
@@ -1413,7 +1391,7 @@ impl Slots {
     }
 
     fn advertise(&self, sink: SessionSink<'_>, resources: &Resources, mode: Mode) -> Result<bool> {
-        if sink.native_quarantined() || self.disk_paused() {
+        if self.disk_paused() {
             sink.withdraw_capacity()?;
             return Ok(true);
         }
@@ -2261,27 +2239,12 @@ mod tests {
 provider:
   kind: kubernetes
   kubernetes:
-    mode: userns
-    namespace: ubs-build-jobs
+    namespace: ubs-builds
     owner: test
     apparmor_profile: ubs-pod-build
     storage_ip: 10.0.0.1
     storage_hostname: storage.example
-    node_selector: {}
-    volume:
-      profile_digest: unused
-      node_name: node
-      node_uid: node
-      broker_url: https://10.0.0.1:9443/
-      ca: /unused/ca
-      identity: /unused/identity
-      cpu_request_millis: 1000
-      cpu_limit_millis: 1000
-      memory_bytes: 1048576
-      input_bytes: 4096
-      output_bytes: 4096
-      preflight_bytes: 4096
-      geometry: {}
+    node_selector: {ubs.io.node-restriction.kubernetes.io/build: 'true'}
 "
             }
             VmType::Podman => "provider: {kind: podman, podman: {userns_size: 65536}}\n",
@@ -2354,8 +2317,10 @@ workloads:
                 ExecutionProvider::Kubernetes,
                 ExecutionClass::Container,
                 IsolationPolicy::Any,
-                DiskClass::Fixed {
-                    bytes: 4 * resources::MIB,
+                DiskClass::Dynamic {
+                    min_bytes: resources::MIB,
+                    max_bytes: 68 * resources::MIB,
+                    step_bytes: resources::MIB,
                 },
             ),
             VmType::Podman => (
@@ -2897,26 +2862,26 @@ workloads:
     const POD_CHARGE: ResourceVector = ResourceVector {
         cpu_millis: 1_000,
         memory_bytes: 2 * resources::MIB,
-        disk_bytes: 32 * resources::MIB,
+        disk_bytes: 6 * resources::MIB,
     };
 
     const POD_REMAINING: ResourceVector = ResourceVector {
         cpu_millis: 3_000,
         memory_bytes: 6 * resources::MIB,
-        disk_bytes: 38 * resources::MIB,
+        disk_bytes: 64 * resources::MIB,
     };
 
     const POD_FREE: ResourceVector = ResourceVector {
-        disk_bytes: 8 * resources::MIB,
+        disk_bytes: 68 * resources::MIB,
         ..POD_CAPACITY
     };
 
     const POD_FREE_WITH_ONE_STARTED: ResourceVector = ResourceVector {
-        disk_bytes: 4 * resources::MIB,
+        disk_bytes: 62 * resources::MIB,
         ..POD_REMAINING
     };
 
-    fn pod_resources() -> Result<Resources> {
+    fn pod_resources() -> Resources {
         Resources::pod_fixture(
             POD_CAPACITY,
             ResourceVector {
@@ -3719,7 +3684,7 @@ workloads:
         let (mut slots, _) = fixture()?;
         let handle = take_handle(&mut slots)?;
         slots.deferred_start = true;
-        let resources = pod_resources()?;
+        let resources = pod_resources();
         let (send, mut receive) = mpsc::channel(2);
         let sink = pod_sink(&send);
         slots.assign(
@@ -3751,7 +3716,7 @@ workloads:
 
     #[test]
     fn kube_recovery_waits_for_fresh_lease_then_replays_start_before_ready() -> Result<()> {
-        let resources = pod_resources()?;
+        let resources = pod_resources();
         for start in [Start::Pending, Start::Scheduled] {
             let (mut slots, observed) = fixture()?;
             slots.disconnected();
@@ -3811,7 +3776,7 @@ workloads:
 
     #[test]
     fn kube_recovery_rejects_invalid_handles_and_holds_capacity() -> Result<()> {
-        let resources = pod_resources()?;
+        let resources = pod_resources();
         let persisted = AssignJob {
             selection: None,
             ..kube_assignment(JOB, "")
@@ -3845,7 +3810,7 @@ workloads:
         let (mut slots, _) = fixture()?;
         let handle = take_handle(&mut slots)?;
         slots.deferred_start = true;
-        let resources = pod_resources()?;
+        let resources = pod_resources();
         let (send, mut receive) = mpsc::channel(3);
         let sink = pod_sink(&send);
         slots.assign(
@@ -3905,7 +3870,7 @@ workloads:
         slots.at(0, JOB, ATTEMPT).unwrap().charge = POD_CHARGE;
         slots.entries.push(None);
         slots.deferred_start = true;
-        let resources = pod_resources()?;
+        let resources = pod_resources();
         let (send, mut receive) = mpsc::channel(2);
         let sink = pod_sink(&send);
         slots.assign(

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use md5::{Digest as _, Md5};
 use prost::Message;
-use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, fstat, open, openat2};
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, fchmod, fstat, open, openat2};
 use tokio::{
     sync::watch,
     task::JoinHandle,
@@ -24,8 +24,7 @@ use ubs_proto::{
 use ubs_storage_client::worker::{ConflictKind, DataPlaneError, TrustedOrigins, WorkerDataPlane};
 
 use super::{
-    NATIVE_PREFLIGHT_EXIT_CODE, PHASE_BADHOST_EXIT_CODE, PHASE_FAILED_EXIT_CODE,
-    PHASE_FENCED_EXIT_CODE,
+    PHASE_BADHOST_EXIT_CODE, PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE,
     frames::{MAX_FRAME_BYTES, Manifest, validate_names, validate_telemetry},
     local_arch, native, parse_buildinfo,
     payload::{INPUT, OUTPUT, Payload, bounded},
@@ -58,8 +57,6 @@ pub(super) enum PhaseError {
     InvalidJob(&'static str),
     #[error("{0}")]
     Infrastructure(&'static str),
-    #[error("{0}")]
-    NativePreflight(#[source] native::PreflightFailure),
     #[error("verifying and fetching inputs: {0}")]
     Inputs(inputs::InputError),
     #[error("staging build artifact: {0}")]
@@ -67,18 +64,10 @@ pub(super) enum PhaseError {
 }
 
 impl PhaseError {
-    fn scratch(error: anyhow::Error, operation: &'static str) -> Self {
-        match error.downcast::<native::PreflightFailure>() {
-            Ok(refusal) => Self::NativePreflight(refusal),
-            Err(_) => Self::Infrastructure(operation),
-        }
-    }
-
     pub(super) fn exit_code(&self) -> i32 {
         match self {
             Self::InvalidJob(_) => PHASE_FAILED_EXIT_CODE,
             Self::Infrastructure(_) => PHASE_BADHOST_EXIT_CODE,
-            Self::NativePreflight(_) => NATIVE_PREFLIGHT_EXIT_CODE,
             Self::Inputs(inputs::InputError::Storage(DataPlaneError::Conflict(
                 ConflictKind::Fenced,
             )))
@@ -124,8 +113,11 @@ pub(super) async fn fetch() -> Result<(), PhaseError> {
     let resolved = ResolveInputsResponse::decode(inputs.as_slice())
         .map_err(|_| PhaseError::InvalidJob("invalid resolved input manifest"))?;
     drop(inputs);
-    let cap = native::input_budget(&native)
-        .map_err(|error| PhaseError::scratch(error, "checking native input scratch"))?;
+    let cap = native
+        .packing_budget()
+        .map_err(|_| PhaseError::Infrastructure("checking native input budget"))?;
+    restrict_phase_directory(Path::new(INPUT))
+        .map_err(|_| PhaseError::Infrastructure("restricting native input directory"))?;
     let stage = tempfile::tempdir_in(INPUT)
         .map_err(|_| PhaseError::Infrastructure("creating native input staging"))?;
     let plane = data_plane(trusted_origins, storage_ca.as_deref())?;
@@ -179,9 +171,8 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
         local_arch().map_err(|_| PhaseError::Infrastructure("detecting worker architecture"))?;
     let plan = args::validate_pod_for_arch(&arch, &info)
         .map_err(|_| PhaseError::InvalidJob("invalid or unsupported buildinfo"))?;
-    let (mut result, mut outcome) = transfer_handoff(work, native.output_bytes)?;
-    let budget = native::output_budget(native.output_bytes)
-        .map_err(|_| PhaseError::Infrastructure("checking native output limits"))?;
+    let (mut result, mut outcome) = Handoff::read(work)
+        .map_err(|_| PhaseError::Infrastructure("reading build result handoff"))?;
     let format = ubs_builder::core::recipe_format(plan.name)
         .ok_or(PhaseError::InvalidJob("unsupported native recipe format"))?;
     if result.format != format as i32 {
@@ -189,7 +180,7 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
             "native artifact handoff disagrees with the assigned recipe format",
         ));
     }
-    let mut files = checked_artifacts(work, &result.names, budget)
+    let mut files = checked_artifacts(work, &result.names, native.output_bytes)
         .map_err(|_| PhaseError::Infrastructure("checking staged build artifacts"))?;
     if outcome == JobOutcome::Genbuildreqs {
         let repeated =
@@ -264,12 +255,6 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
     .map_err(|_| PhaseError::Infrastructure("emitting transfer manifest"))
 }
 
-fn transfer_handoff(work: &Path, native_bytes: u64) -> Result<(Handoff, JobOutcome), PhaseError> {
-    native::scratch(work, true, Some(native_bytes))
-        .map_err(|error| PhaseError::scratch(error, "checking native output scratch"))?;
-    Handoff::read(work).map_err(|_| PhaseError::Infrastructure("reading build result handoff"))
-}
-
 fn data_plane(origins: Vec<String>, ca: Option<&str>) -> Result<WorkerDataPlane, PhaseError> {
     let mut plane = WorkerDataPlane::builder(
         TrustedOrigins::new(origins)
@@ -308,6 +293,13 @@ pub(super) fn open_phase_file(root: &Path, name: impl AsRef<Path>) -> Result<Fil
     open_regular(&open(root, DIRECTORY, Mode::empty())?, name)
 }
 
+pub(super) fn restrict_phase_directory(root: &Path) -> Result<()> {
+    // Kubernetes disk emptyDirs can start out writable by any user. Use an
+    // opened directory so tightening the mode cannot follow a symlink.
+    fchmod(open(root, DIRECTORY, Mode::empty())?, Mode::RWXU)?;
+    Ok(())
+}
+
 fn repeated_requirements(root: &Path, pin: Option<&str>) -> Result<bool> {
     let path = Path::new(STAGED_RESULTS).join(native::GENERATED);
     let bytes = bounded(open_phase_file(root, path)?, native::GENERATED_MAX_BYTES)?;
@@ -329,12 +321,11 @@ fn repeated_requirements(root: &Path, pin: Option<&str>) -> Result<bool> {
 fn checked_artifacts(
     root: &Path,
     names: &[String],
-    (mut bytes_left, count): (u64, u32),
+    mut bytes_left: u64,
 ) -> Result<Vec<std::path::PathBuf>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    ensure!(names.len() <= count as usize, "too many native artifacts");
     let dir = open(root, DIRECTORY, Mode::empty())?;
     names
         .iter()
@@ -540,9 +531,26 @@ impl Drop for Tickets {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
+
+    #[test]
+    fn emptydir_tightening_does_not_follow_symlinks() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let volume = work.path().join("volume");
+        fs::create_dir(&volume)?;
+        fs::set_permissions(&volume, fs::Permissions::from_mode(0o777))?;
+        let link = work.path().join("link");
+        symlink(&volume, &link)?;
+
+        assert!(restrict_phase_directory(&link).is_err());
+        assert_eq!(fs::metadata(&volume)?.permissions().mode() & 0o777, 0o777);
+
+        restrict_phase_directory(&volume)?;
+        assert_eq!(fs::metadata(&volume)?.permissions().mode() & 0o777, 0o700);
+        Ok(())
+    }
 
     #[test]
     fn phase_errors_distinguish_job_input_host_and_fencing() {
@@ -580,36 +588,6 @@ mod tests {
         ] {
             assert_eq!(error.exit_code(), code, "{error}");
         }
-    }
-
-    #[test]
-    fn native_scratch_errors_reserve_preflight_exit_for_confirmed_mismatch() -> Result<()> {
-        let volume = tempfile::tempdir()?;
-        let missing = volume.path().join("missing");
-        let operation = "checking native input scratch";
-        for (path, expected) in [
-            (volume.path(), NATIVE_PREFLIGHT_EXIT_CODE),
-            (missing.as_path(), PHASE_BADHOST_EXIT_CODE),
-        ] {
-            let error = native::scratch(path, false, Some(0)).unwrap_err();
-            assert_eq!(PhaseError::scratch(error, operation).exit_code(), expected);
-        }
-        let budget_error = native::output_budget(0).unwrap_err();
-        assert_eq!(
-            PhaseError::scratch(budget_error, operation).exit_code(),
-            PHASE_BADHOST_EXIT_CODE
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn native_transfer_checks_geometry_before_opening_the_handoff() -> Result<()> {
-        let volume = tempfile::tempdir()?;
-        let mismatch = transfer_handoff(volume.path(), 0).unwrap_err();
-        assert_eq!(mismatch.exit_code(), NATIVE_PREFLIGHT_EXIT_CODE);
-        let missing_volume = transfer_handoff(&volume.path().join("missing"), 0).unwrap_err();
-        assert_eq!(missing_volume.exit_code(), PHASE_BADHOST_EXIT_CODE);
-        Ok(())
     }
 
     #[test]
@@ -688,15 +666,15 @@ mod tests {
         fs::create_dir(&staged).unwrap();
         let file = staged.join("valid.rpm");
         fs::write(&file, b"package").unwrap();
-        let paths = checked_artifacts(root, &["valid.rpm".into()], (100, 2)).unwrap();
+        let paths = checked_artifacts(root, &["valid.rpm".into()], 100).unwrap();
         assert_eq!(paths.as_slice(), std::slice::from_ref(&file));
         symlink(&file, staged.join("symlink.rpm")).unwrap();
-        assert!(checked_artifacts(root, &["symlink.rpm".into()], (100, 2)).is_err());
+        assert!(checked_artifacts(root, &["symlink.rpm".into()], 100).is_err());
         fs::hard_link(file, staged.join("hardlink.rpm")).unwrap();
-        assert!(checked_artifacts(root, &["hardlink.rpm".into()], (100, 2)).is_err());
+        assert!(checked_artifacts(root, &["hardlink.rpm".into()], 100).is_err());
         fs::rename(&staged, root.join("other")).unwrap();
         symlink("other", staged).unwrap();
-        assert!(checked_artifacts(root, &["valid.rpm".into()], (100, 2)).is_err());
+        assert!(checked_artifacts(root, &["valid.rpm".into()], 100).is_err());
     }
 
     #[test]
@@ -707,10 +685,9 @@ mod tests {
         let names = ["main.rpm".into(), "source.src.rpm".into()];
         fs::write(staged.join(&names[0]), b"main")?;
         fs::write(staged.join(&names[1]), b"source")?;
-        assert!(checked_artifacts(volume.path(), &names, (9, 2)).is_err());
-        assert!(checked_artifacts(volume.path(), &names, (10, 1)).is_err());
+        assert!(checked_artifacts(volume.path(), &names, 9).is_err());
         assert_eq!(
-            checked_artifacts(volume.path(), &names, (10, 2))?,
+            checked_artifacts(volume.path(), &names, 10)?,
             [staged.join(&names[0]), staged.join(&names[1])]
         );
         Ok(())

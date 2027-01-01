@@ -370,7 +370,7 @@ job, attempt and lease renewal events).
    attempt to settle once with the expected result. For an authorized
    host-failure event, require the expected reason and nonzero exit, not a
    signal or probe restart; verify the replacement PID (or Pod UID/container
-   ID), successful scratch recovery, and positive Ready before capacity
+   ID), successful build-state recovery, and positive Ready before capacity
    returns. Queue the next real RPM, verify its lease was granted to the
    replacement after Ready, and verify its successful result and RPM.
 3. **Run the administrative-disable control.** With a new in-flight build,
@@ -473,13 +473,12 @@ private run directories, tokens, or raw Pod logs.
 
 ### Per-build Pod acceptance (K3s)
 
-This is separate from the kind suite. From a disposable Ubuntu 24.04 amd64
+Run this after merge, separately from the kind suite. From a disposable Ubuntu 24.04 amd64
 runner with writable `/dev/kvm`, QEMU, `xorriso`, Docker/Buildx, `crane`,
-and the package tooling below, point `UBS_QA_SCRATCH_CERTIFIED` to the
-operator-reviewed artifacts for the tested commit and runtime. The build VM,
-worker and admission images, runtime profile, and calibrated CSI geometry
-must match that export; the runner does not invent a certification from
-its local configuration.
+and the package tooling below, use the following command to provision the
+userns cluster and build and import the controller and workload image from
+the tested checkout. Userns uses the standard K3s runtime with the repository
+AppArmor profile installed on the build node.
 
 ```sh
 bash crates/ubs-qa/e2e/pod-worker.sh userns --lifecycle-only
@@ -492,7 +491,12 @@ Use a single-node local Buildx builder with OCI export (for example the
 
 The runner owns two KVM guests on a private LAN. It deploys a single controller
 on the trusted node, and admits jobs only on the dedicated build node. Only
-fixture projects use the `qa-pod-worker` pool with enforced sizing. It refuses
+fixture projects use the `qa-pod-worker` pool with enforced disk sizing.
+Each attempt gets a Job and three disk-backed `emptyDir` volumes: work,
+input, and output. The Job namespace is `ubs-builds`. Helm configures
+`podWorker.config.kubernetes.mode` (`userns` or `kata`), `runtime_class` (Kata
+only), and optional `input_budget` and `output_budget` size strings (each
+defaults to `1GiB`). It refuses
 to substitute kind, TCG, a privileged Pod, or host user namespaces. Use a
 fresh `UBS_QA_POD_REPORT` directory for each rerun. The runner keeps
 credentials and verbose logs private and archives only step statuses,
@@ -501,21 +505,19 @@ aggregate Kubernetes/OBS observations and package archive digests.
 The userns and Kata RPM, Debian, Arch and Alpine fixtures each build one
 generation and install the downloaded binaries in fresh digest-pinned
 containers with networking disabled. A continuous Kubernetes watch starts at the initial
-list revision and correlates Job owners, Pod UIDs and OBS attempts. OOM and
-disk evidence require native scratch and Kubernetes observations and the
-actual OBS grants. The pinned profile admits one memory size; an OOM must
-not cause a retry with an inadmissible memory grant. Disk retry uses the
-second certified work-volume geometry after a measured ENOSPC; exit 137
-alone and node `DiskPressure` are not accepted. The restart
+list revision and correlates Job owners, Pod UIDs and OBS attempts. The
+runner checks phase mount visibility, workload budgets against OBS grants,
+and the aggregate ephemeral-storage request and limit. These are Kubernetes
+budgets, not proof of a hard disk quota or `ENOSPC`. The restart
 preserves the controller's original volume and verifies a single accepted
 result. Cancellation uses the OBS `abortbuild` command and requires
 cleanup within 120 seconds, followed by observation through 180 seconds.
 
-**Isolation is a separate acceptance gate (UBS-518).** The scheduled
-nightly runs `--lifecycle-only`: it still checks the actual Pod permissions,
+**Isolation is a separate acceptance gate (UBS-518).** A
+run with `--lifecycle-only` still checks the actual Pod permissions,
 admission policies and storage-only egress rules, but reports
 `pod.isolation: not_run` and `scope: lifecycle_only`. A green lifecycle
-nightly does not signify isolation approval.
+run does not signify isolation approval.
 
 Run `pod-worker.sh userns` without `--lifecycle-only` to require the
 independent evidence gate as part of acceptance.
@@ -537,16 +539,18 @@ a passing isolation review. The review file itself is never published.
 | userns | `external_network`, `storage_network`, `kubernetes_api`, `metadata_service`, `service_account`, `job_ticket`, `worker_credentials`, `pod_network_reentry`, `pod_abstract_socket` | — |
 | Kata | `external_network`, `kubernetes_api`, `metadata_service`, `host`, `worker_credentials` | `guest_root`, `job_ticket`, `storage_network` |
 
-**Kata (NOT RUN without a certified runtime).** Provision the two
-VMs with `vm.sh up "$work" kata` (use a private absolute directory created by
-`mktemp -d`). The certified build image for this run must already contain
-the pinned Kata runtime described in
-[the Pod worker deployment guide](../../../deploy/helm/ubs/docs/k3s-pod-worker.md).
-It uses a non-fallback RuntimeClass with VM CPU and memory overhead,
-guest seccomp, `block-plain` storage and the protected build-node selector.
-Then run:
+**Kata (NOT RUN without a VM runtime).** Provide a verified upstream Kata
+static release archive for amd64 and a DNS-label name for the RuntimeClass.
+The build VM requires nested KVM. The fixture configures the Kata QEMU
+handler in K3s containerd, enables guest seccomp and restricts the
+RuntimeClass to the dedicated build node, without changing the default runtime.
+Use a private absolute work directory:
 
 ```sh
+work=$(mktemp -d)
+UBS_QA_KATA_ARCHIVE=/absolute/path/to/kata-static.tar.xz \
+UBS_QA_KATA_RUNTIME_CLASS=qa-build-vm \
+  bash crates/ubs-qa/e2e/fixtures/pod-worker/vm.sh up "$work" kata
 UBS_QA_POD_REPORT="$PWD/target/compat/e2e-pod-worker/kata" \
   bash crates/ubs-qa/e2e/pod-worker.sh kata "$work"
 ```
@@ -562,6 +566,14 @@ lane requires `any`. The run fails if the effective policy differs.
 Review the full Kata report with the same independent-evidence gate. The runner
 destroys both VMs on exit; if you stop before invoking it, use
 `vm.sh down "$work"`. Never run the QA overlay on a shared cluster.
+
+For each completed full or lifecycle run, verify the redacted RPM and
+lifecycle evidence without accessing the cluster:
+
+```sh
+UBS_QA_POD_REPORT=/path/to/report cargo test --locked -p ubs-qa --test e2e_native_pod \
+  verify_native_pod_report -- --ignored --exact
+```
 
 ### kind
 
@@ -834,8 +846,8 @@ Also install GnuPG, `libarchive-tools`, `jq` and Docker Compose with
 needs CMake, libclang, and development headers for zlib, liblzma, and zstd.
 Build it in the same target directory and profile as the harness; the harness
 calls `examples/arch-solv` next to its executable. Reserve loopback port 3000
-for the [upstream oracle](../oracle/up.sh). With the certified userns
-artifacts configured:
+for the [upstream oracle](../oracle/up.sh). On the post-merge disposable
+userns runner:
 
 ```bash
 qa=crates/ubs-qa/e2e
@@ -1230,9 +1242,9 @@ Record PESIGN Stage 1 and Stage 2 separately, with the signed, repacked RPM
 and signing-service receipt. Keep captures private; remove credentials and
 lease or signing tokens. If access is unavailable, ask the authorized operator
 for the four-format capture and PESIGN evidence rather than asking for
-credentials to be posted to an issue. Disposable lab runs additionally need a
-certified userns/Kata scratch bundle, a VM-capable RPM boot fixture, and a
-separate MCP native Debian fixture.
+credentials to be posted to an issue. Disposable lab runs additionally need
+the corresponding userns or Kata build environment, a VM-capable RPM boot
+fixture, and a separate MCP native Debian fixture.
 
 Run `bash crates/ubs-qa/e2e/fixtures/m5/verify.sh CAPTURE REPORT`.
 This reads a private, operator-exported capture; it does not schedule jobs or
@@ -1518,117 +1530,6 @@ With egress disabled, use the same root and cache for `ubsc chroot --backend kvm
 ### Review and gate
 
 Run `bash "$runner" pool verify "$WORK"` for each native ISA. Preserve independent raw records behind each referenced proof; review them for identity, ordering and provenance. This command validates the projection, not the collector. Report per case and ISA as pass, fail, or not run with reasons. Do not describe release verification, static inspection or replay as native success. Remove the disposable projects and credentials and verify the fleet and filesystem have no residual test processes, leases, disks or handles. PESIGN two-stage acceptance belongs to UBS-703.
-
-## Native RPM Pod scratch acceptance (RFC-0006 §6.1)
-
-Keep production native execution disabled. Use three independent, authorized
-test groups: disposable Kind with the scratch admission and controller control
-path; a dedicated userns node; and a dedicated Kata runtime-rs/QEMU node. Follow
-the [scratch platform](../../../deploy/ubs-scratch/README.md),
-[Kata](../../../deploy/ubs-scratch/kata/README.md) and
-[Pod worker](../../../deploy/helm/ubs/docs/k3s-pod-worker.md#opt-in-to-native-rpm-on-dedicated-scratch)
-guides. Stock Kind, stock Kata and `emptyDir.sizeLimit` do not qualify a real
-volume. Do not reuse a production kubeconfig, pool, volume group, ticket or
-repository. Keep the worker, node and API identities separate. A host operator
-collects passive device and mount records; the worker identity acts on its own
-reservations; the workload has no management credential. No `kubectl exec`,
-new permissions or disabled security policy is needed.
-
-Use Linux, Rust, Bash, Python 3.11+, `kubectl` and GNU `sha256sum`. Replaying an
-RPM capability case also needs `rpm` on the verifier's `PATH` for an offline
-query of the returned package header. Review the RPM and bounded pressure
-probes, pin the images and both defaulted
-admission shapes, then obtain approval for the isolated test profile before
-starting live workloads. A runtime change requires a new bundle.
-
-### Before collecting: lock each group
-
-Run from the repository root:
-
-```bash
-qa=crates/ubs-qa/e2e/native-pod.sh
-umask 077
-mkdir -p "$OUT"
-bash "$qa" lock "$OUT/kind" "$PLANS/kind.json"
-bash "$qa" lock "$OUT/userns" "$PLANS/userns.json"
-bash "$qa" lock "$OUT/kata" "$PLANS/kata.json"
-```
-
-Lock only the available groups. Each plan has these fields:
-
-| Field | Value |
-| --- | --- |
-| `schema`, `run_id`, `runtime` | `1`, an operator-chosen folder-safe run ID, and `kind`, `userns` or `kata`. Use the same run ID for the two real pools. |
-| `profile`, `image`, `node_uid`, `boot_id` | Approved `sha256:` profile digest, full digest-pinned preflight image reference, and exact UUIDs from Kubernetes `metadata.uid` and `status.nodeInfo.bootID`. |
-| `worker_profile`, `worker_image` | Real pools only: separate reviewed worker profile and digest-pinned image for normal build, built-in preflight and control checks. The QA pressure container differs from the worker's built-in preflight and needs its own profile. |
-| `rpm_inspector_profile`, `rpm_inspector_image` | Real pools only: separately reviewed installation inspector profile and digest-pinned image. |
-| `fixture_sha256`, `rpm_sha256` | Bare SHA-256 of the fixed source and expected RPM from the reviewed reference build. Use the same pair on both real pools. For Kind use the source-fixture digest and omit `rpm_sha256`. |
-| `versions` | Component → bare SHA-256 of its separately recorded, redacted `inventory/<component>.txt`. Required in all groups: `api`, `worker`, `policy`, `tools`. Also on real nodes: `kernel`, `csi`, `runtime`, `image`; also on Kata: `guest`, `qemu`. Record exact versions **and** build, binary, policy or image digests, not names alone. |
-| `geometry` | `{}` for Kind. For real groups use the independently calibrated table keyed by decimal bytes; each entry has integer `length`, `free_blocks`, `inodes`, `journal_blocks`. Include 1073741824 and 2147483648, plus the calibrated sizes used for input, staging and RPM cases. |
-
-Keep the original lock and its digest with the test lead before submitting
-any job. Save independently observed version records under the runtime's
-`inventory/` and compare them to the pins. Do not refresh a lock to match the
-test outcome. Keep each observation associated with the group, case,
-reservation/attempt and Job/Pod, not just a runtime name or a log line.
-Inventory `image` and `policy` must cover all three approved profiles on each
-real node. Before switching profiles, drain the previous profile and
-confirm all of its allocations are erased; have the
-operator apply the separately approved worker config, not learn it from a
-submitted Job. Keep the stack and Node/boot the same; restart a run if the
-stack or boot changed.
-
-### Collect and reconcile
-
-- **Kind:** follow the [control matrix](fixtures/native-pod/control.md).
-  With the platform test fixtures and `UBS_SCRATCH_KIND_*` variables from
-  [`kind_admission`](../../ubs-scratch/tests/admission.rs) in a `kind-*` context,
-  `bash "$qa" kind "$OUT/kind"` saves the existing real API dry-run smoke
-  transcript. The remaining authorization, gate, teardown and commit checks
-  require the actual API, broker and controller records in the control matrix;
-  a dry-run or a rejected client command alone is not evidence of gate refusal.
-- **Real runtimes:** use
-  `bash "$qa" userns "$OUT/userns" …` and `bash "$qa" kata "$OUT/kata" …`
-  with the exact flags in the [pressure runner](fixtures/native-pod/runner.md).
-  Follow [limit evidence](fixtures/native-pod/limits.md) for real mount,
-  grant, `ENOSPC`, neighbor and reuse observations. The pressure collector
-  alone does not establish the host mapping, phase boundaries, or final refund.
-  Separately run the [control and recovery matrix](fixtures/native-pod/control.md)
-  and the [offline RPM/install comparison](fixtures/native-pod/rpm.md) on fresh
-  attempts. Do not use the full pressure volumes for the RPM case.
-- Perform disruption checks one at a time with the platform operator on
-  the disposable pool. Preserve failed attempts and drain only the test
-  pool. Reconcile stale leases, tickets, Jobs, mounts, mappings and storage
-  accounting using the platform cleanup and rollback procedures. No manual
-  ledger rewrite, forced erase or artificial refund is a passing result.
-
-### Seal and replay
-
-Keep redacted records for each attempted case under
-`WORK/cases/CASE/raw/`. Use distinct files for distinct sources or cases.
-Do not archive authentication headers, private keys, Secret bodies, job
-tickets, kubeconfigs, unfiltered controller traffic or process environments.
-Review the raw records and build the typed observation for each case using
-the linked field guides. Put no case directory in the bundle for a case that
-was not attempted; a started case with missing evidence is a failure.
-
-```bash
-# Example: raw filenames are local to WORK/cases/hard_limit/raw/.
-bash "$qa" seal "$OUT/userns" hard_limit "$NOTES/userns-limits.json" \
-  api=pods.json broker=reservations.json host=mounts.txt workload=pressure.log
-bash "$qa" verify "$OUT"
-```
-
-The sealer binds an observation and exact raw capture digests to the
-pre-run lock. Replay writes `report.txt` and separates PASS, FAIL and NOT RUN
-by runtime; an attempted failure makes the command exit nonzero. A zero exit
-with NOT RUN is **not** qualification. The verifier checks the projection
-against the contract, not its authenticity. Have the authorized reviewers
-compare it to the underlying records, especially the host/guest correlation,
-gateway settlement and file capability execution. An absent environment is
-NOT RUN, not PASS; record why it was unavailable. Publish only approved redacted
-bundles. These results do not replace security signoff, RFC-0006 6B or
-RFC-0004 S9, and do not enable a profile.
 
 ## Yocto precise rebuild acceptance (RFC-0005 §12 E2–E4)
 

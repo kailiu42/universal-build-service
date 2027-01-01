@@ -17,6 +17,7 @@ pub(super) const LOG_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Upper bound on a complete Pod protocol line, including its framing prefix.
 pub const MAX_FRAME_BYTES: usize = MAX_RESULT_FILES * 600 + 16 * 1024;
+pub(super) const MAX_ARTIFACT_FILES: usize = MAX_RESULT_FILES - 4;
 
 /// An offset-addressed slice of the builder's log. Consumers can discard replay.
 #[derive(Debug, PartialEq, Eq)]
@@ -188,7 +189,7 @@ pub(super) fn validate_names<'a>(
     files: impl Iterator<Item = &'a str>,
     count: usize,
 ) -> Result<()> {
-    ensure!(count <= MAX_RESULT_FILES - 4, "too many result files");
+    ensure!(count <= MAX_ARTIFACT_FILES, "too many result files");
     match outcome {
         JobOutcome::Succeeded => ensure!(count != 0, "successful result has no packages"),
         JobOutcome::Genbuildreqs => ensure!(count == 1, "invalid generated build requirements"),

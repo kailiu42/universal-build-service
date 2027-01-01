@@ -447,9 +447,6 @@ impl WorkerConfig {
                         "top-level kubernetes and yocto settings were removed; configure provider and workloads instead",
                     )
                 }
-                serde_saphyr::Error::SerdeMissingField {
-                    field: "volume", ..
-                } => Cow::Borrowed("Kubernetes workers require provider.kubernetes.volume"),
                 serde_saphyr::Error::SerdeUnknownField {
                     field, expected, ..
                 } if expected.contains(&"input")
@@ -1244,6 +1241,22 @@ cache: {dir: /var/cache/ubs-worker}
                 KVM_PROVIDER,
                 kube.as_str(),
             ),
+            (
+                "KubernetesSettings",
+                "input_budget",
+                "1GiB",
+                "",
+                KVM_PROVIDER,
+                kube.as_str(),
+            ),
+            (
+                "KubernetesSettings",
+                "output_budget",
+                "1GiB",
+                "",
+                KVM_PROVIDER,
+                kube.as_str(),
+            ),
         ];
         for (section, key, default, extra, from, to) in cases {
             let yaml = format!("{YAML}{extra}");
@@ -1382,44 +1395,76 @@ cache: {dir: /var/cache/ubs-worker}
     const KUBE_PROVIDER: &str = r#"provider:
   kind: kubernetes
   kubernetes:
-    mode: userns
-    namespace: ubs-scratch-builds
+    namespace: ubs-builds
     owner: worker-1
     apparmor_profile: ubs-pod-build
     storage_ip: 192.0.2.1
     storage_hostname: storage.example
     node_selector: {ubs.io.node-restriction.kubernetes.io/build: 'true'}
-    volume:
-      {profile_digest: test, node_name: node, node_uid: uid, broker_url: 'https://example',
-       ca: /ca, identity: /identity, cpu_request_millis: 1, cpu_limit_millis: 1,
-       memory_bytes: 1, input_bytes: 1, output_bytes: 1, preflight_bytes: 1, geometry: {}}
 "#;
 
     #[test]
-    fn kube_limits_runtime_class_to_kata_and_rejects_legacy_fields() -> Result<()> {
-        let yaml = YAML.replace(KVM_PROVIDER, KUBE_PROVIDER);
-        for (mode, runtime) in [
-            ("userns", "    runtime_class: ubs-scratch-userns"),
-            ("kata", ""),
-            ("kata", "    runtime_class: ubs-scratch-userns"),
+    fn kube_uses_runtime_class_presence_and_rejects_legacy_fields() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let image = format!("registry.example/worker@sha256:{}", "a".repeat(64));
+        let yaml = YAML.replace(KVM_PROVIDER, KUBE_PROVIDER).replace(
+            "formats: [rpm]",
+            &format!("formats: [rpm], images: {{rpm: '{image}'}}"),
+        ) + "\ncapacity: {cpu_millis: 4000, memory: 8GiB, disk: 32GiB}\n";
+        let with_setting = |setting: &str| {
+            yaml.replace(
+                "    owner: worker-1",
+                &format!("    owner: worker-1\n    {setting}"),
+            )
+        };
+        let userns = load_test_config(dir.path(), &yaml)?;
+        let kube = userns.kubernetes().context("missing Kubernetes settings")?;
+        assert!(!kube.is_kata());
+        assert_eq!(kube.input_bytes(), 1024 * crate::resources::MIB);
+        assert_eq!(kube.output_bytes(), 1024 * crate::resources::MIB);
+        assert_eq!(kube.disk_overhead_bytes(), 6144 * crate::resources::MIB);
+        let kata = load_test_config(dir.path(), &with_setting("runtime_class: kata-custom"))?;
+        assert!(
+            kata.kubernetes()
+                .is_some_and(crate::kube::Kubernetes::is_kata)
+        );
+        let larger = load_test_config(dir.path(), &with_setting("input_budget: 2GiB"))?;
+        assert_eq!(
+            larger
+                .kubernetes()
+                .context("missing larger Kubernetes budget")?
+                .input_bytes(),
+            2048 * crate::resources::MIB
+        );
+        for invalid in [
+            "runtime_class: ''",
+            "runtime_class: Kata",
+            "runtime_class: kata.example",
+            "runtime_class: -kata",
+            "runtime_class: null",
+            "input_budget: 8796093022207MiB",
         ] {
-            let edited = yaml.replace("    mode: userns", &format!("    mode: {mode}\n{runtime}"));
-            let error = WorkerConfig::parse(&edited)?.validate().unwrap_err();
-            assert!(error.to_string().contains("runtime_class"), "{error}");
+            assert!(
+                load_test_config(dir.path(), &with_setting(invalid)).is_err(),
+                "{invalid}"
+            );
         }
-        for (from, field) in [
-            ("    mode: userns", "    image: registry.example/worker"),
-            (
-                "      {profile_digest:",
-                "      {runtime: ubs-scratch-userns, profile_digest:",
-            ),
+        let schema = serde_json::to_value(schemars::schema_for!(WorkerConfig))?;
+        let settings = &schema["$defs"]["KubernetesSettings"];
+        assert_eq!(settings["properties"]["runtime_class"]["type"], "string");
+        assert!(
+            !settings["required"]
+                .as_array()
+                .context("missing Kubernetes required fields")?
+                .contains(&serde_json::json!("runtime_class"))
+        );
+        for (field, value) in [
+            ("mode", "userns"),
+            ("volume", "{}"),
+            ("image", "registry.example/worker"),
         ] {
-            let replacement = if field.contains('{') {
-                field.to_owned()
-            } else {
-                format!("{from}\n{field}")
-            };
-            assert!(WorkerConfig::parse(&yaml.replace(from, &replacement)).is_err());
+            assert!(settings["properties"].get(field).is_none());
+            assert!(WorkerConfig::parse(&with_setting(&format!("{field}: {value}"))).is_err());
         }
         Ok(())
     }

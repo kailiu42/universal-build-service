@@ -217,18 +217,26 @@ expect_schema_error_args /podWorker/image --set podWorker.enabled=true
 expect_schema_error_args /podWorker/config/capacity "${pod_worker_values[@]}" --set podWorker.config.capacity.disk=null
 expect_schema_error_args /podWorker/config/kubernetes/apparmor_profile "${pod_worker_values[@]}" \
   --set-string podWorker.config.kubernetes.apparmor_profile=unreviewed
-expect_schema_error_args /podWorker/config/kubernetes/native "${pod_worker_values[@]}" \
-  --set-string podWorker.config.kubernetes.native.runtime=unreviewed
 expect_schema_error_args /podWorker/config/kubernetes "${pod_worker_values[@]}" \
-  --set podWorker.config.kubernetes.native=null
-expect_schema_error /podWorker/config/kubernetes podWorker.config.kubernetes.runtime_class=kata
+  --set-string podWorker.config.kubernetes.runtime_class=ci-build-vm
+expect_schema_error_args /podWorker/config/kubernetes "${pod_worker_values[@]}" \
+  --set-string podWorker.config.kubernetes.mode=kata --set-string podWorker.config.kubernetes.apparmor_profile=
+expect_schema_error_args /podWorker/config/kubernetes/runtime_class "${pod_worker_values[@]}" \
+  --set-string podWorker.config.kubernetes.mode=kata --set-string podWorker.config.kubernetes.apparmor_profile= \
+  --set-string podWorker.config.kubernetes.runtime_class=Not-A-DNS-Label
+expect_schema_error_args /podWorker/config/kubernetes/mode "${pod_worker_values[@]}" \
+  --set-string podWorker.config.kubernetes.mode=oci
+expect_schema_error_args /podWorker/config/kubernetes "${pod_worker_values[@]}" \
+  --set-string podWorker.config.kubernetes.native.runtime=obsolete
 expect_schema_error_args /podWorker/config/kubernetes "${pod_worker_values[@]}" \
   --set podWorker.config.kubernetes.disk_overhead_mib=4096
 expect_schema_error_args /podWorker/config/kubernetes/disk_overhead "${pod_worker_values[@]}" \
   --set podWorker.config.kubernetes.disk_overhead=4096
+expect_schema_error_args /podWorker/config/kubernetes/input_budget "${pod_worker_values[@]}" \
+  --set podWorker.config.kubernetes.input_budget=4096
 expect_schema_error_args /podWorker/config/provider --set podWorker.config.provider.kind=podman
-expect_schema_error_args /podWorker/scratch/existingSecret "${pod_worker_values[@]}" \
-  --set-string podWorker.scratch.existingSecret=
+expect_schema_error_args /podWorker "${pod_worker_values[@]}" \
+  --set-string podWorker.scratch.existingSecret=obsolete
 
 expect_worker_size_render_error() {
   local reason=$1
@@ -251,13 +259,16 @@ expect_worker_size_render_error 'worker.config.cache.size exceeds the unsigned 6
   "${worker_values[@]}" --set-string worker.config.cache.size=18446744073709551616B
 expect_worker_size_render_error 'worker.config.capacity.disk exceeds the unsigned 64-bit byte range' \
   "${worker_values[@]}" --set-string worker.config.capacity.disk=16777216T
-expect_worker_size_render_error 'podWorker.config.kubernetes.disk_overhead must not exceed 8796093021183 MiB' \
+expect_worker_size_render_error 'podWorker.config.kubernetes.disk_overhead must not exceed 8796093022207 MiB' \
   "${pod_worker_values[@]}" --set-string podWorker.config.kubernetes.disk_overhead=9223372036854775808B
-expect_worker_size_render_error 'podWorker.config.capacity.disk must exceed kubernetes.disk_overhead' \
-  "${pod_worker_values[@]}" --set-string podWorker.config.capacity.disk=4096Mi
-expect_worker_size_render_error "podWorker native certified CPU and memory must fit the controller's capacity" \
-  "${pod_worker_values[@]}" --set-string podWorker.config.capacity.memory=1Gi \
-  --set podWorker.config.kubernetes.native.memory_bytes=1073741825
+expect_worker_size_render_error 'podWorker disk_overhead, input_budget and output_budget combined must not exceed 8796093022207 MiB' \
+  "${pod_worker_values[@]}" --set-string podWorker.config.kubernetes.output_budget=8796093022207MiB
+expect_worker_size_render_error 'podWorker.config.capacity.disk must exceed the sum of disk_overhead, input_budget and output_budget' \
+  "${pod_worker_values[@]}" --set-string podWorker.config.capacity.disk=6Gi
+expect_worker_size_render_error 'podWorker.config.kubernetes.input_budget must be at least 2 MiB' \
+  "${pod_worker_values[@]}" --set-string podWorker.config.kubernetes.input_budget=1Mi
+expect_worker_size_render_error 'podWorker.config.kubernetes.output_budget must be a whole number of MiB' \
+  "${pod_worker_values[@]}" --set-string podWorker.config.kubernetes.output_budget=1048577B
 
 expect_schema_error_args /signer/kek/existingSecret --set signer.enabled=true
 expect_schema_error_args /cachestore/replicas "${cachestore_values[@]}" --set cachestore.replicas=2
@@ -725,9 +736,12 @@ for version in 1.34.0 1.37.0; do
   if [[ "$version" == 1.37.0 ]]; then
     render_case "$version" "$render_dir" pod-worker-userns "${pod_worker_values[@]}"
     render_case "$version" "$render_dir" pod-worker-kata "${pod_worker_values[@]}" \
-      --set-string podWorker.config.kubernetes.native.runtime=ubs-scratch-kata \
+      --set-string podWorker.config.kubernetes.mode=kata \
+      --set-string podWorker.config.kubernetes.runtime_class=ci-build-vm \
+      --set-string podWorker.config.kubernetes.namespace=ci-kata-builds \
       --set-string podWorker.config.kubernetes.apparmor_profile= \
       --set-string podWorker.config.kubernetes.disk_overhead=4194304KiB \
+      --set-string podWorker.config.kubernetes.output_budget=2GiB \
       --set-json 'podWorker.config.workloads.package.formats=["rpm","apk"]' \
       --set-string podWorker.config.capacity.memory=1073741824B
     python3 "$chart_dir/tests/pod_worker_contract.py" "$render_dir/default.yaml" \

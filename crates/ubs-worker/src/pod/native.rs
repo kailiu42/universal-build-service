@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use prost::Message as _;
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl, statfs};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use sha2::{Digest as _, Sha256};
 use ubs_builder::{
     core::{self, TrustedProfile},
@@ -24,14 +24,13 @@ use ubs_proto::{
     builder::{PROTOCOL_MAJOR, PROTOCOL_MINOR, v1 as wire},
     worker::v1::{JobOutcome, ResourceGrant, ResourceTelemetry},
 };
-use ubs_storage_client::v1::MAX_RESULT_FILES;
 
 use super::{
-    NATIVE_PREFLIGHT_EXIT_CODE,
-    frames::{BuildLog, BuildSample, LOG_CHUNK_BYTES},
+    NATIVE_ISOLATION_EXIT_CODE,
+    frames::{BuildLog, BuildSample, LOG_CHUNK_BYTES, MAX_ARTIFACT_FILES},
     local_arch,
-    payload::{INPUT, NativeInput, OUTPUT, WORK, is_kata, require_native_engine},
-    storage::{Handoff, open_phase_file},
+    payload::{INPUT, NativeInput, OUTPUT, WORK, is_kata},
+    storage::{Handoff, open_phase_file, restrict_phase_directory},
 };
 use crate::{
     executor::{BuildPlan, BuildResult, native_inputs, results::STAGED_RESULTS},
@@ -41,8 +40,6 @@ use crate::{
 const RUNNER: &str = "/usr/local/bin/ubs-builder-runner";
 const START: &str = "start.pb";
 const OBJECTS: &str = "objects";
-const BLOCK_BYTES: u64 = 4096;
-const MIB: u64 = 1024 * 1024;
 const HANDSHAKE_MS: u64 = 30_000;
 const HEARTBEAT_MS: u64 = 15_000;
 const BOOTSTRAP: &str = "ubs-native-pod-bootstrap-v1";
@@ -51,20 +48,19 @@ pub(super) const GENERATED_MAX_BYTES: usize = 100_000;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0:#}")]
-pub(super) struct PreflightFailure(#[source] anyhow::Error);
+pub(super) struct IsolationFailure(#[source] anyhow::Error);
 
 fn profile() -> Result<(TrustedProfile, &'static str, &'static [u8])> {
-    require_native_engine()?;
     let (id, isolation, runtime, marker) = if is_kata()? {
         (
-            "ubs-scratch-kata",
+            "ubs-pod-kata",
             wire::IsolationClass::Kata,
             "kata",
             &b"[worker] native Pod (kata)\n"[..],
         )
     } else {
         (
-            "ubs-scratch-userns",
+            "ubs-pod-userns",
             wire::IsolationClass::Container,
             "userns",
             &b"[worker] native Pod (userns)\n"[..],
@@ -124,56 +120,6 @@ fn sandbox_command() -> Command {
     command
 }
 
-pub(super) fn scratch(path: &Path, readonly: bool, expected: Option<u64>) -> Result<(u64, u64)> {
-    let fs = statfs(path)?;
-    let bytes = fs
-        .f_blocks
-        .checked_mul(BLOCK_BYTES)
-        .context("invalid Pod scratch capacity")?;
-    if fs.f_type != 0xef53
-        || fs.f_frsize != 4096
-        || fs.f_bsize != 4096
-        || fs.f_blocks == 0
-        || (fs.f_flags & 1 != 0) != readonly
-        || expected.is_some_and(|expected| bytes != expected)
-    {
-        return Err(PreflightFailure(anyhow::anyhow!(
-            "unexpected geometry or mode for Pod scratch at {}",
-            path.display()
-        ))
-        .into());
-    }
-    Ok((
-        bytes,
-        fs.f_bavail
-            .checked_mul(BLOCK_BYTES)
-            .context("invalid Pod scratch free capacity")?,
-    ))
-}
-
-pub(super) fn input_budget(input: &NativeInput) -> Result<u64> {
-    let (_, free) = scratch(Path::new(INPUT), false, Some(input.input_bytes))?;
-    // Verified downloads and the packed object table coexist until packing
-    // completes. Reserve space for filesystem metadata and the bounded Start.
-    let budget = free.saturating_sub(2 * MIB) / 2;
-    ensure!(budget >= BLOCK_BYTES, "native input scratch is too small");
-    Ok(budget)
-}
-
-pub(super) fn output_budget(bytes: u64) -> Result<(u64, u32)> {
-    // Charge block tail slack once per file plus space for the handoff and
-    // ext4 metadata on a dedicated output filesystem.
-    let files = (bytes / 4 / BLOCK_BYTES).min((MAX_RESULT_FILES - 4) as u64);
-    let content = bytes
-        .checked_sub(2 * MIB + files * BLOCK_BYTES)
-        .context("native output scratch is too small")?;
-    ensure!(
-        files >= 2 && content >= GENERATED_MAX_BYTES as u64,
-        "native output scratch is too small"
-    );
-    Ok((content, u32::try_from(files)?))
-}
-
 pub(super) fn pack(
     staged: &Path,
     plan: &BuildPlan<'_>,
@@ -192,7 +138,6 @@ pub(super) fn pack(
         jobs == grant.jobs,
         "native Pod jobs disagree with resource grant"
     );
-    let (max_output_bytes, max_output_files) = output_budget(native.output_bytes)?;
     let max_log_bytes = plan
         .info
         .logsizelimit
@@ -222,8 +167,8 @@ pub(super) fn pack(
                 seconds.saturating_mul(1000).min(native.wall_timeout_ms)
             }),
         max_log_bytes,
-        max_output_bytes,
-        max_output_files,
+        max_output_bytes: native.output_bytes,
+        max_output_files: MAX_ARTIFACT_FILES as u32,
         handshake_timeout_ms: HANDSHAKE_MS,
         heartbeat_timeout_ms: HEARTBEAT_MS,
     };
@@ -271,34 +216,18 @@ pub(super) fn pack(
     Ok(())
 }
 
-pub(super) async fn preflight() -> Result<()> {
-    no_credentials()?;
-    let (_, runtime, _) = profile()?;
-    let (disk, _) = scratch(Path::new(WORK), false, None)?;
-    let mut command = tokio::process::Command::from(sandbox_command());
-    let status = command
-        .kill_on_drop(true)
-        .args([RUNNER, "--pod-preflight", runtime, &disk.to_string()])
-        .status()
-        .await?;
-    ensure!(status.success(), "native runner preflight failed: {status}");
-    Ok(())
-}
-
 pub(super) async fn run() -> Result<()> {
     tokio::task::spawn_blocking(build).await?
 }
 
 fn build() -> Result<()> {
     use wire::envelope::Body;
-    let (profile, runtime, marker) = profile().map_err(PreflightFailure)?;
-    no_credentials().map_err(PreflightFailure)?;
+    let (profile, runtime, marker) = profile().map_err(IsolationFailure)?;
+    no_credentials().map_err(IsolationFailure)?;
     let input = Path::new(INPUT);
     let output = Path::new(OUTPUT);
-    let (disk, _) = scratch(Path::new(WORK), false, None)?;
-    scratch(input, true, None)?;
-    let (output_bytes, _) = scratch(output, false, None)?;
-    let (bytes, files) = output_budget(output_bytes)?;
+    restrict_phase_directory(Path::new(WORK)).context("restricting native work directory")?;
+    restrict_phase_directory(output).context("restricting native output directory")?;
     let mut start = open_phase_file(input, START)?;
     let frame = driver::read_frame(&mut start)?;
     ensure!(
@@ -311,7 +240,7 @@ fn build() -> Result<()> {
     let objects = open_phase_file(input, OBJECTS)?;
     let cancellation = Cancellation::default();
     let mut samples = Observations::default();
-    let format = Cell::new(None);
+    let result_spec = Cell::new(None);
     let runner_refused = Rc::new(Cell::new(false));
     BuildLog::emit(0, marker);
     let run = driver::execute(
@@ -324,25 +253,13 @@ fn build() -> Result<()> {
             cancellation: &cancellation,
         },
         |_, spec| {
-            format.set(Some(spec.spec().format()));
             let limits = spec
                 .spec()
                 .limits
                 .as_ref()
                 .context("missing native Pod limits")?;
-            if spec.budget().disk_bytes != disk {
-                return Err(PreflightFailure(anyhow::anyhow!(
-                    "native Pod disk budget disagrees with work scratch"
-                ))
-                .into());
-            }
-            if limits.max_output_bytes != bytes || limits.max_output_files != files {
-                return Err(PreflightFailure(anyhow::anyhow!(
-                    "native Pod result limits disagree with output scratch"
-                ))
-                .into());
-            }
-            launch(&profile, runtime, disk, Rc::clone(&runner_refused))
+            result_spec.set(Some((spec.spec().format(), limits.max_output_bytes)));
+            launch(&profile, runtime, Rc::clone(&runner_refused))
         },
         |body| match body {
             Body::Log(log) => {
@@ -357,14 +274,16 @@ fn build() -> Result<()> {
         },
     );
     if runner_refused.get() {
-        return Err(PreflightFailure(anyhow::anyhow!(
-            "native runner refused isolation, scratch or file-capability checks"
+        return Err(IsolationFailure(anyhow::anyhow!(
+            "native runner refused sandbox isolation or file-capability checks"
         ))
         .into());
     }
     let run = run?;
     let report = run.report;
-    let format = format.get().context("missing validated recipe format")?;
+    let (format, max_output_bytes) = result_spec
+        .get()
+        .context("missing validated result limits")?;
     let outcome = match wire::Outcome::try_from(report.outcome)? {
         wire::Outcome::Success => JobOutcome::Succeeded,
         wire::Outcome::RecipeFailure | wire::Outcome::Timeout | wire::Outcome::Canceled => {
@@ -391,6 +310,10 @@ fn build() -> Result<()> {
         }
     } else if !report.unmet_dynamic_requirements.is_empty() {
         let bytes = generated_requirements(&report.unmet_dynamic_requirements)?;
+        ensure!(
+            bytes.len() as u64 <= max_output_bytes,
+            "native RPM dynamic requirements exceed the output byte limit"
+        );
         fs::create_dir(&results)?;
         let path = results.join(GENERATED);
         File::create_new(&path)?.write_all(&bytes)?;
@@ -403,7 +326,6 @@ fn build() -> Result<()> {
 fn launch(
     profile: &TrustedProfile,
     runtime: &str,
-    disk: u64,
     runner_refused: Rc<Cell<bool>>,
 ) -> Result<ContainerConnection> {
     let (child_read, parent_write) = io::pipe()?;
@@ -422,7 +344,6 @@ fn launch(
             RUNNER,
             "--pod",
             runtime,
-            &disk.to_string(),
             &profile.id,
             &profile.bootstrap_id,
             &hex::encode(profile.bootstrap_sha256),
@@ -442,7 +363,7 @@ fn launch(
 }
 
 fn reap(mut child: Child, success: bool) -> Result<bool> {
-    // A preflight refusal closes the runner's pipes before unshare has reaped
+    // An isolation refusal closes the runner's pipes before unshare has reaped
     // PID 1 and propagated its exit code. Give unshare a bounded chance to do
     // so rather than overwriting the evidence with SIGKILL on transport EOF.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -469,7 +390,7 @@ fn reap(mut child: Child, success: bool) -> Result<bool> {
     };
     // Only the fixed runner emits this exit code, before reading Start or
     // launching anything from the recipe. Logs are not evidence.
-    Ok(status.code() == Some(NATIVE_PREFLIGHT_EXIT_CODE))
+    Ok(status.code() == Some(NATIVE_ISOLATION_EXIT_CODE))
 }
 
 fn generated_requirements(requirements: &[String]) -> Result<Vec<u8>> {
@@ -576,19 +497,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_confirmed_scratch_geometry_mismatch_is_a_preflight_refusal() -> Result<()> {
-        let scratch_dir = tempfile::tempdir()?;
-        let error = scratch(scratch_dir.path(), false, Some(0)).unwrap_err();
-        assert!(error.is::<PreflightFailure>(), "{error:#}");
-        let error = scratch(&scratch_dir.path().join("missing"), false, Some(0)).unwrap_err();
-        assert!(error.is::<rustix::io::Errno>(), "{error:#}");
-        assert!(!error.is::<PreflightFailure>(), "{error:#}");
-        Ok(())
-    }
-
-    #[test]
-    fn runner_reap_preserves_only_the_reserved_preflight_exit() -> Result<()> {
-        for (code, expected) in [(0, false), (1, false), (NATIVE_PREFLIGHT_EXIT_CODE, true)] {
+    fn runner_reap_preserves_only_the_reserved_isolation_exit() -> Result<()> {
+        for (code, expected) in [(0, false), (1, false), (NATIVE_ISOLATION_EXIT_CODE, true)] {
             let child = Command::new("/bin/sh")
                 .args(["-c", "exit \"$1\"", "runner", &code.to_string()])
                 .spawn()?;

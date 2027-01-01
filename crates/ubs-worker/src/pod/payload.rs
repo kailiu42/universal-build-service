@@ -5,17 +5,17 @@ use anyhow::{Context, Result, ensure};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
-use ubs_proto::worker::v1::ResourceGrant;
+use ubs_proto::{builder::MAX_FRAME_BYTES, worker::v1::ResourceGrant};
 
 pub(super) const WORK: &str = "/work";
 pub(super) const INPUT: &str = "/input";
 pub(super) const OUTPUT: &str = "/output";
-pub(super) const ENGINE: &str = "UBS_POD_ENGINE";
 const JOB: &str = "/job/input.gz";
 
 // Leave room for the Kubernetes object and its other fields.
 const MAX_COMPRESSED_BYTES: usize = 768 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+const MAX_START_BYTES: u64 = MAX_FRAME_BYTES as u64 + size_of::<u32>() as u64;
 
 /// Controller-provided configuration and input manifest, without credentials.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +35,7 @@ pub struct Payload {
     pub job_id: u64,
     /// Dispatcher worker identity for OBS metadata.
     pub worker_id: String,
-    /// Dedicated scratch resource limits for a native attempt.
+    /// Resource limits for a native attempt.
     pub native: NativeInput,
 }
 
@@ -51,18 +51,10 @@ pub struct NativeInput {
     pub wall_timeout_ms: u64,
     /// Maximum retained build log size.
     pub max_log_bytes: u64,
-    /// Dedicated input filesystem size.
+    /// Maximum combined bytes for verified downloads, packed inputs and Start.
     pub input_bytes: u64,
-    /// Dedicated artifact filesystem size.
+    /// Maximum logical artifact bytes.
     pub output_bytes: u64,
-}
-
-pub(super) fn require_native_engine() -> Result<()> {
-    ensure!(
-        std::env::var(ENGINE).is_ok_and(|value| value == crate::kube::NATIVE_CAPABILITY),
-        "missing native Pod build engine"
-    );
-    Ok(())
 }
 
 pub(super) fn is_kata() -> Result<bool> {
@@ -70,6 +62,19 @@ pub(super) fn is_kata() -> Result<bool> {
         Err(std::env::VarError::NotPresent) => Ok(false),
         Ok(value) if value == "kata" => Ok(true),
         _ => anyhow::bail!("invalid Pod isolation mode"),
+    }
+}
+
+impl NativeInput {
+    pub(super) fn packing_budget(&self) -> Result<u64> {
+        // Downloads and their packed copies coexist until the fetch phase
+        // commits the bounded Start frame and deletes the downloaded files.
+        let budget = self.input_bytes.saturating_sub(MAX_START_BYTES) / 2;
+        ensure!(
+            budget != 0,
+            "native input budget cannot accommodate packing"
+        );
+        Ok(budget)
     }
 }
 
@@ -89,7 +94,6 @@ impl Payload {
     }
 
     pub(super) fn read() -> Result<Self> {
-        require_native_engine()?;
         let bytes = bounded(File::open(JOB)?, MAX_COMPRESSED_BYTES)?;
         Self::decode(bytes.as_slice())
     }

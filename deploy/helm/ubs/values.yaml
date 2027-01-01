@@ -407,7 +407,7 @@ worker:
         pesign: false
 podWorker:
   enabled: false
-  # One pinned ubs-pod-worker image, used by the controller and every Job phase.
+  # One pinned ubs-pod-worker image, used by the controller and Package Job phases.
   image: {}
   resources: {}
   terminationGracePeriodSeconds: 720
@@ -423,9 +423,6 @@ podWorker:
     existingSecret: ""
     certKey: tls.crt
     keyKey: tls.key
-  scratch:
-    # Required when enabled; contains ca.crt and identity.pem.
-    existingSecret: ""
   config:
     worker:
       pool: default
@@ -441,20 +438,22 @@ podWorker:
         # The chart supplies the same digest-pinned Pod worker image for each format.
         formats: [rpm, deb, arch, apk]
     # All three dimensions are required when enabled: CPU in millicores and
-    # memory and disk as binary size strings aligned to MiB. Budget scratch
-    # volumes and ephemeral storage in disk.
+    # memory and disk as binary size strings aligned to MiB. Include Job
+    # emptyDir volumes and writable-layer allowance in disk.
     capacity: {}
     kubernetes:
       namespace: ""
       owner: ""
-      # Required for certified userns; omit for certified Kata.
+      # Set runtime_class to the installed RuntimeClass name for Kata only.
+      mode: userns
+      # Required for userns; omit for Kata.
       apparmor_profile: ""
       storage_ip: ""
       storage_hostname: ""
       node_selector: {}
+      input_budget: "1GiB"
+      output_budget: "1GiB"
       disk_overhead: "4GiB"
-      # Required when enabled; use a certified profile (see docs/k3s-pod-worker.md).
-      native: null
 planner:
   enabled: false
   image: {}

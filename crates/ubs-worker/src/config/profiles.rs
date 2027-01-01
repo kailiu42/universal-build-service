@@ -176,7 +176,11 @@ impl Workloads {
                 .first()
                 .and_then(|&format| package.images.as_ref()?.get(format))
                 .context("missing Kubernetes package image")?;
-            resolved.kubernetes = provider.kubernetes(image.to_owned());
+            resolved.kubernetes = Some(
+                provider
+                    .kubernetes(image.to_owned())
+                    .context("missing Kubernetes provider settings")?,
+            );
         }
         Ok(resolved)
     }
@@ -184,7 +188,13 @@ impl Workloads {
 
 pub(crate) fn pinned_image(value: &str) -> bool {
     value.split_once('@').is_some_and(|(name, digest)| {
-        image_name(name) && ubs_scratch::protocol::valid_digest(digest)
+        image_name(name)
+            && digest.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
     })
 }
 
