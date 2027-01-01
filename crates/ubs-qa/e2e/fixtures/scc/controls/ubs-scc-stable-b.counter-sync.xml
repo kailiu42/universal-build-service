@@ -1,0 +1,5 @@
+<package name="ubs-scc-stable-b">
+  <title>Stable ring relay B</title>
+  <description>Counter synchronization control for the stable ring.</description>
+  <bcntsynctag>ubs-qa-scc-stable</bcntsynctag>
+</package>

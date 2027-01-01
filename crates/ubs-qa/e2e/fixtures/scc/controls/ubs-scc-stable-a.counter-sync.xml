@@ -1,0 +1,5 @@
+<package name="ubs-scc-stable-a">
+  <title>Stable ring producer A</title>
+  <description>Counter synchronization control for the stable ring.</description>
+  <bcntsynctag>ubs-qa-scc-stable</bcntsynctag>
+</package>
