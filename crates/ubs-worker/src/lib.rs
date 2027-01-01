@@ -96,9 +96,14 @@ pub async fn run(path: &Path) -> Result<()> {
         let plane = config.plane()?;
         let gateway = gateway::Gateway::new(&config).await?;
         let provider = provider::Probed::open(&config, &roots).await?;
+        let cache_growth = if provider.podman.is_some() {
+            0
+        } else {
+            cache.remaining_growth().await
+        };
         let mut resources = resources::Resources::discover(
             &config,
-            cache.remaining_growth().await,
+            cache_growth,
             provider.cgroups.is_some() || provider.podman.is_some(),
         )?;
         provider.qualify(&mut resources).await?;

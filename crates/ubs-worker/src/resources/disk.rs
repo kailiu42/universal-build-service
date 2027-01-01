@@ -34,7 +34,6 @@ pub(crate) struct DiskPressure {
     low: u8,
     high: u8,
     paused: bool,
-    available_bytes: u64,
 }
 
 impl DiskPressure {
@@ -43,16 +42,11 @@ impl DiskPressure {
             low,
             high,
             paused: false,
-            available_bytes: 0,
         }
     }
 
     pub(crate) const fn paused(&self) -> bool {
         self.paused
-    }
-
-    pub(crate) const fn available_bytes(&self) -> u64 {
-        self.available_bytes
     }
 
     /// Sample the build filesystem, returning whether admission changed.
@@ -91,7 +85,6 @@ impl DiskPressure {
         read: impl FnOnce(&Path) -> io::Result<Sample>,
     ) -> bool {
         let was_paused = self.paused;
-        self.available_bytes = 0;
         match pool.and_then(|pool| {
             if pool.is_some_and(|pool| pool.total == 0 || pool.allocated > pool.total) {
                 return Err(io::Errno::INVAL);
@@ -107,7 +100,6 @@ impl DiskPressure {
                 pool,
             )) if blocks > 0 && available_blocks <= blocks && fragment_size > 0 => {
                 let available_bytes = available_blocks.saturating_mul(fragment_size);
-                self.available_bytes = available_bytes;
                 metrics::gauge!("ubs_worker_disk_available_bytes").set(available_bytes as f64);
 
                 let used_blocks = u128::from(blocks - available_blocks) * 100;
@@ -303,7 +295,6 @@ mod tests {
                 })
             });
             assert_eq!(pressure.paused(), paused);
-            assert_eq!(pressure.available_bytes(), available * 4096);
         }
     }
 

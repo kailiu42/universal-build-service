@@ -497,12 +497,10 @@ impl Supervisor {
             None => Ok(None),
         };
         let path = self.runtime.config.disk_pressure_path();
-        self.slots.disk.as_mut().is_some_and(|disk| {
-            let resources = &self.runtime.resources;
-            let previous = resources.podman_disk_capacity(disk.available_bytes());
-            let changed = disk.sample(path, pool);
-            changed || previous != resources.podman_disk_capacity(disk.available_bytes())
-        })
+        self.slots
+            .disk
+            .as_mut()
+            .is_some_and(|disk| disk.sample(path, pool))
     }
 
     async fn recover(&mut self, capabilities: &ExecutionCapabilities) -> Result<()> {
@@ -1073,10 +1071,7 @@ impl Slots {
     }
 
     fn remaining(&self, resources: &Resources) -> ResourceVector {
-        resources.remaining_with_disk_sample(
-            self.entries.iter().flatten().map(|slot| slot.charge),
-            self.disk.as_ref().map(DiskPressure::available_bytes),
-        )
+        resources.remaining(self.entries.iter().flatten().map(|slot| slot.charge))
     }
 
     fn update_metrics(&self, resources: &Resources) {
@@ -1440,10 +1435,7 @@ impl Slots {
                     if cooled {
                         ResourceVector::default()
                     } else {
-                        resources.advertised(resources.remaining_with_disk_sample(
-                            started().map(|slot| slot.charge),
-                            self.disk.as_ref().map(DiskPressure::available_bytes),
-                        ))
+                        resources.advertised(resources.remaining(started().map(|slot| slot.charge)))
                     }
                 }),
             }),
@@ -2288,6 +2280,11 @@ provider:
             }
             VmType::Podman => "provider: {kind: podman, podman: {userns_size: 65536}}\n",
         };
+        let package = if vm == VmType::Podman {
+            "  package: {formats: [rpm], images: {rpm: 'registry.example/rpm:stable'}}\n"
+        } else {
+            "  package: {formats: [rpm, deb, arch, apk]}\n"
+        };
         let yaml = r#"
 worker: {id: worker, pool: test, hostarch: x86_64}
 gateway: {url: 'https://gateway.example'}
@@ -2296,9 +2293,8 @@ storage: {trusted_origins: ['https://storage.example']}
 build: {root_dir: /unused/build}
 cache: {dir: /unused/cache}
 workloads:
-  package: {formats: [rpm, deb, arch, apk]}
 "#;
-        serde_saphyr::from_str(&[yaml, provider].concat()).expect("valid worker fixture")
+        serde_saphyr::from_str(&[yaml, package, provider].concat()).expect("valid worker fixture")
     }
 
     #[test]
@@ -2528,6 +2524,95 @@ workloads:
             .sample_with(std::path::Path::new("."), |_| {
                 Ok((100, 100 - percent, 4096, 100, 100))
             })
+    }
+
+    #[test]
+    fn podman_write_below_high_watermark_does_not_cost_a_slot() -> Result<()> {
+        const GIB: u64 = 1024 * resources::MIB;
+        const BLOCK: u64 = 4096;
+        let mut config = config_fixture(VmType::Podman);
+        config.worker.slots = 2;
+        config.capacity = Some(crate::config::Capacity {
+            cpu_millis: None,
+            memory: None,
+            disk: Some(20 * 1024),
+        });
+        let resources = Resources::local_disk_fixture(&config, vector(2), 32 * GIB, 20 * GIB)?;
+        let charge = ResourceVector {
+            disk_bytes: 10 * GIB,
+            ..vector(1)
+        };
+        let mut selection = package_selection(VmType::Podman, "test");
+        selection.offer.disk_classes = vec![DiskClass::Fixed {
+            bytes: charge.disk_bytes,
+        }];
+        let capabilities = capabilities(&selection);
+        let job = |id| AssignJob {
+            selection: Some(selection.to_wire()),
+            grant: Some(ResourceGrant {
+                charged: Some(charge),
+                jobs: 1,
+                cpu_limit_millis: charge.cpu_millis,
+            }),
+            ..assign(id, GENERATION, TOKEN)
+        };
+        let (outbox, mut rx) = mpsc::channel(8);
+        let sink = SessionSink {
+            capabilities: &capabilities,
+            ..session_sink(&outbox)
+        };
+        let mut slots = Slots::new(2);
+        let disk = slots.disk.insert(DiskPressure::new(75, 85));
+        let sample = |free| Ok((32 * GIB / BLOCK, free, BLOCK, 100, 100));
+        let disk_path = std::path::Path::new(".");
+        assert!(!disk.sample_with(disk_path, |_| sample(20 * GIB / BLOCK)));
+
+        for (index, available) in [(0, charge), (1, ResourceVector::default())] {
+            if index == 1 {
+                let disk = slots.disk.as_mut().context("missing disk pressure")?;
+                assert!(!disk.sample_with(disk_path, |_| sample(20 * GIB / BLOCK - 1)));
+                slots.advertise(sink, &resources, Mode::Accepting)?;
+                assert_eq!(rx.try_recv()?.body, ready(1, charge));
+            }
+            let handle = take_handle(&mut fixture()?.0)?;
+            let job_id = JOB + u64::from(index);
+            slots.assign(
+                sink,
+                &resources,
+                &config,
+                Mode::Accepting,
+                job(job_id),
+                |_, _, _, _| handle,
+            )?;
+            assert_eq!(
+                rx.try_recv()?.body,
+                request(Outgoing::JobStarted(JobStarted {
+                    job_id,
+                    attempt: ATTEMPT,
+                    slot: index,
+                }))
+            );
+            assert_eq!(rx.try_recv()?.body, ready(1 - index, available));
+        }
+
+        slots.assign(
+            sink,
+            &resources,
+            &config,
+            Mode::Accepting,
+            job(JOB + 2),
+            unexpected_start,
+        )?;
+        assert_eq!(
+            rx.try_recv()?.body,
+            request(Outgoing::RejectJob(RejectJob {
+                job_id: JOB + 2,
+                attempt: ATTEMPT,
+                lease_id: GENERATION,
+                reason: RejectReason::InsufficientResources.into(),
+            }))
+        );
+        Ok(())
     }
 
     #[test]
