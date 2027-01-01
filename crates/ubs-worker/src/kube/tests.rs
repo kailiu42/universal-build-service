@@ -49,6 +49,7 @@ const JOBS: &str = "/apis/batch/v1/namespaces/ubs-builds/jobs";
 const PODS: &str = "/api/v1/namespaces/ubs-builds/pods";
 const MAPS: &str = "/api/v1/namespaces/ubs-builds/configmaps";
 const SECRETS: &str = "/api/v1/namespaces/ubs-builds/secrets";
+const RUNTIME_CLASS: &str = "kata-builds";
 const TOKEN: &str = "fixture-projected-identity";
 const ACCESS: &str = "fixture-access";
 const CAPABILITY: &str = "ubscap.fixture.lease";
@@ -147,6 +148,73 @@ fn disk_budget_rejects_tiny_input_and_overflowing_total() -> Result<()> {
     cfg.output_budget -= 1;
     cfg.input_budget = 1;
     assert!(cfg.validate(&origins).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_class_overhead_accepts_kata_and_custom_handlers() -> Result<()> {
+    let api = Api::start().await?;
+    let root = tempfile::tempdir()?;
+    let controller = api
+        .controller(&config(Some(RUNTIME_CLASS)), root.path())
+        .await?;
+    for (handler, cpu, cpu_millis) in [
+        ("kata", json!("250m"), 250),
+        ("runc-kata", json!("2"), 2000),
+        ("custom-sandbox", Value::Null, 0),
+    ] {
+        api.state().runtime_class = Some(json!({
+            "handler": handler,
+            "overhead": {"podFixed": {"memory": "128Mi", "cpu": cpu}}
+        }));
+        assert_eq!(
+            controller.overhead().await?,
+            ResourceVector {
+                cpu_millis,
+                memory_bytes: 128 * MIB,
+                disk_bytes: 0,
+            },
+            "handler {handler}"
+        );
+    }
+    drop(controller);
+    api.state().runtime_class = None;
+    let controller = api.controller(&config(None), root.path()).await?;
+    assert_eq!(controller.overhead().await?, ResourceVector::default());
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_class_overhead_rejects_invalid_handlers_and_resources() -> Result<()> {
+    let api = Api::start().await?;
+    let root = tempfile::tempdir()?;
+    let controller = api
+        .controller(&config(Some(RUNTIME_CLASS)), root.path())
+        .await?;
+    for (handler, memory, cpu, diagnostic) in [
+        (
+            "Not_DNS",
+            "128Mi",
+            "250m",
+            "invalid Kata RuntimeClass handler",
+        ),
+        ("runc", "128Mi", "250m", "non-Kata handler \"runc\""),
+        ("crun", "128Mi", "250m", "non-Kata handler \"crun\""),
+        ("kata", "0", "250m", "must declare guest memory overhead"),
+        (
+            "kata",
+            "128Mi",
+            "invalid",
+            "unsupported Kata RuntimeClass CPU overhead",
+        ),
+    ] {
+        api.state().runtime_class = Some(json!({
+            "handler": handler,
+            "overhead": {"podFixed": {"memory": memory, "cpu": cpu}}
+        }));
+        let error = controller.overhead().await.expect_err(diagnostic);
+        assert!(error.to_string().contains(diagnostic), "{error}");
+    }
     Ok(())
 }
 
@@ -527,6 +595,7 @@ async fn package_adapter_preserves_build_log_and_does_not_publish_on_storage_fen
 struct Cluster {
     jobs: BTreeMap<String, Value>,
     companions: BTreeMap<String, Value>,
+    runtime_class: Option<Value>,
     creates: usize,
     deleted: Vec<String>,
     lose_create_reply: bool,
@@ -848,6 +917,14 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
     let mut cluster = state.lock().expect("fake Kubernetes state");
     match (parts.method, parts.uri.path()) {
         (Method::GET, "/version") => Json(json!({"major":"1","minor":"36+"})).into_response(),
+        (Method::GET, path)
+            if path.strip_prefix("/apis/node.k8s.io/v1/runtimeclasses/") == Some(RUNTIME_CLASS) =>
+        {
+            match &cluster.runtime_class {
+                Some(class) => Json(class).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
         (Method::GET, JOBS) if selector.as_deref() == Some("ubs.build/owner=controller") => {
             let items: Vec<_> = cluster
                 .jobs
