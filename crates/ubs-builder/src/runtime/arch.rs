@@ -17,12 +17,11 @@ use anyhow::{Context as _, Result, ensure};
 use rustix::fs::{Gid, Uid, chown};
 use ubs_proto::builder::v1::{FileRole, Outcome, Phase};
 
-use super::{BUILD_GID, BUILD_UID, Context, LogPhase};
+use super::{BUILD_GID, BUILD_UID, Context, GUEST_WORKDIR, LogPhase, reproducibility};
 use crate::core::{arch::PackageInfo, is_arch_binary, validate_output_name};
 
 pub(super) use install::install;
 
-const TOP: &str = "/ubs-build";
 const SOURCES: &str = "/ubs-build/SOURCES";
 const RECIPE_DIR: &str = "/ubs-build/arch-recipe";
 const KEYS_DIR: &str = "/ubs-build/arch-recipe/keys";
@@ -333,7 +332,7 @@ fn makepkg(context: &mut Context<'_>, mode: &str) -> Result<Command> {
         .env("SRCDEST", RECIPE_DIR)
         .env("PKGDEST", OUTPUT_DIR)
         .env("SRCPKGDEST", OUTPUT_DIR)
-        .env("LOGDEST", TOP)
+        .env("LOGDEST", GUEST_WORKDIR)
         .env("MAKEFLAGS", &parallel)
         .env("NINJAFLAGS", &parallel);
     for variable in [
@@ -346,9 +345,7 @@ fn makepkg(context: &mut Context<'_>, mode: &str) -> Result<Command> {
     ] {
         command.env(variable, &jobs);
     }
-    if let Some(buildtime) = spec.options.as_ref().and_then(|options| options.buildtime) {
-        command.env("SOURCE_DATE_EPOCH", buildtime.to_string());
-    }
+    reproducibility::apply_epoch(&mut command, spec);
     let suppression = check_suppression_arg(
         mode,
         spec.checks.as_ref().and_then(|checks| checks.recipe_checks),

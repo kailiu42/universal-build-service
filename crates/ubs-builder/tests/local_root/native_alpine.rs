@@ -180,6 +180,14 @@ fn inputs(fixture: &Path, package: &str, sources: Vec<Source>) -> Result<PublicI
     })
 }
 
+fn patch_inputs(fixture: &Path) -> Result<PublicInputs> {
+    let sources = PATCH_SOURCES
+        .into_iter()
+        .map(|(name, size, hash)| Ok(source(name, object(&fixture.join(name), size, hash)?)))
+        .collect::<Result<_>>()?;
+    inputs(fixture, "patch", sources)
+}
+
 struct Setup {
     fixture: PathBuf,
     mounts: PathBuf,
@@ -266,17 +274,7 @@ impl Setup {
     }
 
     fn patch(&self, budget: LocalBudget) -> Result<LocalRun> {
-        let sources = PATCH_SOURCES
-            .into_iter()
-            .map(|(name, size, hash)| {
-                Ok(source(name, object(&self.fixture.join(name), size, hash)?))
-            })
-            .collect::<Result<_>>()?;
-        LocalRun::new(
-            inputs(&self.fixture, "patch", sources)?,
-            self.profile.clone(),
-            budget,
-        )
+        LocalRun::new(patch_inputs(&self.fixture)?, self.profile.clone(), budget)
     }
 
     fn observe<T>(&mut self, f: impl FnOnce(Session<'_>) -> Result<T>) -> (Result<T>, Vec<u8>) {
@@ -647,15 +645,28 @@ fn negatives(
 
 #[test]
 #[ignore = "requires pinned Alpine patch inputs, rootless Podman and a dedicated capped reflink block filesystem"]
-fn builds_locked_patch_twice_and_reenters_cleans_and_rejects_failures() -> Result<()> {
+fn reproducibility_locked_patch_reenters_cleans_and_rejects_failures() -> Result<()> {
+    use super::{
+        REPLAY_SOURCE_MTIMES, archive_metadata, assert_native_build_date, assert_reproducibility,
+        metadata_field, relocate_sources, unix_seconds,
+    };
+    use std::time::UNIX_EPOCH;
+
+    const APKBUILD: &str = "/ubs-build/alpine-input/APKS/recipe/APKBUILD";
+
     let mut test = Setup::new()?;
-    let run = test.patch(test.budget)?;
     let mut previous = None;
-    for attempt in 1..=2 {
+    for (index, mtime) in REPLAY_SOURCE_MTIMES.into_iter().enumerate() {
+        let attempt = tempdir()?;
+        let run = LocalRun::new(
+            relocate_sources(patch_inputs(&test.fixture)?, attempt.path(), mtime)?,
+            test.profile.clone(),
+            test.budget,
+        )?;
         let baseline = Root::directory(&test.mounts.join("baseline"))?;
         let (installed, log) = test.observe(|session| run.install(baseline.fresh(), session));
         let identity = installed
-            .with_context(|| format!("install Alpine root {attempt}:\n{}", log_tail(&log)))?
+            .with_context(|| format!("install Alpine root for mtime {mtime}:\n{}", log_tail(&log)))?
             .identity();
         ensure!(
             previous.replace(identity) != Some(identity),
@@ -664,9 +675,40 @@ fn builds_locked_patch_twice_and_reenters_cleans_and_rejects_failures() -> Resul
         let pristine = baseline.snapshot(&test.mounts.join("pristine"))?;
         let working_slot = test.mounts.join("working");
         let working = pristine.snapshot(&working_slot)?;
+        let started = unix_seconds()?;
         let (built, log) = test.observe(|session| run.build(working.work(identity), session));
-        let outputs =
-            built.with_context(|| format!("build Alpine patch {attempt}:\n{}", log_tail(&log)))?;
+        let finished = unix_seconds()?;
+        let outputs = built.with_context(|| {
+            format!("build Alpine patch for mtime {mtime}:\n{}", log_tail(&log))
+        })?;
+        assert_reproducibility(&log, "alpine", attempt.path())?;
+        ensure!(
+            String::from_utf8_lossy(&log).contains(&format!("Validating {APKBUILD}")),
+            "abuild did not validate its recipe under the guest prefix:\n{}",
+            log_tail(&log)
+        );
+        let Root::Directory(root) = &working else {
+            unreachable!()
+        };
+        // With no UBS epoch the pinned abuild derives it from the APKBUILD
+        // inside its guest, not from the mtime of the host-side input.
+        let recipe_mtime = fs::metadata(root.0.path().join(APKBUILD.trim_start_matches('/')))?
+            .modified()?
+            .duration_since(UNIX_EPOCH)?
+            .as_secs();
+        for (artifact, name) in [(PATCH, "patch"), (DOC, "patch-doc")] {
+            let reader =
+                flate2::read::MultiGzDecoder::new(File::open(outputs.path().join(artifact))?);
+            let info = archive_metadata(reader, ".PKGINFO")?;
+            assert_eq!(metadata_field(&info, "pkgname")?, name);
+            assert_eq!(metadata_field(&info, "pkgver")?, "2.8-r0");
+            let stamp = metadata_field(&info, "builddate")?.parse()?;
+            assert_native_build_date(artifact, stamp, started, finished)?;
+            assert_eq!(
+                stamp, recipe_mtime,
+                "{artifact}: abuild's APKBUILD mtime fallback"
+            );
+        }
         assert_no_key(&working, &log)?;
         install_offline(&outputs)?;
         drop(outputs);
@@ -685,7 +727,7 @@ fn builds_locked_patch_twice_and_reenters_cleans_and_rejects_failures() -> Resul
             log_tail(&transcript)
         );
         drop(clean);
-        if attempt == 2 {
+        if index + 1 == REPLAY_SOURCE_MTIMES.len() {
             negatives(&mut test, &run, &pristine, identity)?;
         }
     }

@@ -16,7 +16,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use rustix::fs::{Gid, Mode, OFlags, Uid, chown, open, openat};
 use ubs_proto::builder::v1::{self, FileRole, Outcome, Phase};
 
-use super::{BUILD_GID, BUILD_UID, Context, LogPhase};
+use super::{BUILD_GID, BUILD_UID, Context, LogPhase, reproducibility};
 use crate::core::{debian as declarations, debian_arch};
 
 pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
@@ -113,9 +113,7 @@ fn prepare_build(context: &mut Context<'_>) -> Result<Command> {
     let suppress_checks =
         spec.checks.as_ref().and_then(|policy| policy.recipe_checks) == Some(false);
     configure_build_environment(&mut build, configured, jobs, suppress_checks)?;
-    if let Some(buildtime) = spec.options.as_ref().and_then(|options| options.buildtime) {
-        build.env("SOURCE_DATE_EPOCH", buildtime.to_string());
-    }
+    reproducibility::apply_epoch(&mut build, spec);
     // -sa keeps original source archives in the upload declaration even on a
     // non-initial Debian revision. -j also sets dpkg's own parallelism policy.
     build.args(["-us", "-uc", "-sa", &format!("-j{jobs}")]);

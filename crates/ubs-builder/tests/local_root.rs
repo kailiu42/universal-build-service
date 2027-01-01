@@ -16,6 +16,12 @@
 //! The plain service comparisons are `rpm_service_entry_matches_local` and
 //! `native_debian::debian_service_entry_matches_local`. Allow room for two
 //! native roots on the capped filesystem; see the Debian module for its inputs.
+//! The `reproducibility` filter runs the four native package replays with
+//! different host paths and source mtimes. Prepare each module's pinned
+//! inputs and offline images, or use the individual module/test filter.
+//! The public local entry has no trusted epoch: these tests check guest paths,
+//! the missing-epoch policy, and native timestamp/installation evidence, not
+//! identical packages or signatures.
 //! The project KVM acceptance runs separately as `--test local_root_kvm`.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -41,7 +47,7 @@ use std::{
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -71,6 +77,7 @@ const LOCAL_ID: &str = "leap-patch-local";
 const ID_MAP: &str = "0:0:65536";
 const WALL: Duration = Duration::from_secs(240);
 const TERMINAL_WALL: Duration = Duration::from_secs(45);
+const REPLAY_SOURCE_MTIMES: [u64; 2] = [978_307_200, 1_009_843_200];
 
 #[derive(Clone, Copy, Debug)]
 enum CheckCase {
@@ -168,6 +175,104 @@ fn source_bytes(name: &str, contents: &[u8]) -> Result<Source> {
             sha256: Sha256::digest(contents).into(),
         },
     })
+}
+
+fn relocate_sources(
+    mut inputs: PublicInputs,
+    directory: &Path,
+    mtime: u64,
+) -> Result<PublicInputs> {
+    let timestamp = UNIX_EPOCH + Duration::from_secs(mtime);
+    for source in &mut inputs.sources {
+        let path = directory.join(&source.name);
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        source.object.file.rewind()?;
+        let copied = io::copy(&mut source.object.file, &mut file)?;
+        ensure!(
+            copied == source.object.size_bytes,
+            "wrong size for {path:?}"
+        );
+        file.set_modified(timestamp)?;
+        ensure!(
+            file.metadata()?.modified()? == timestamp,
+            "source mtime did not change for {path:?}"
+        );
+        file.rewind()?;
+        source.object.file = file;
+    }
+    Ok(inputs)
+}
+
+fn unix_seconds() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+fn assert_reproducibility(log: &[u8], format: &str, host_inputs: &Path) -> Result<()> {
+    let log_text = String::from_utf8_lossy(log);
+    let policy = format!("reproducibility policy=1 format={format} ");
+    let entry = log_text
+        .lines()
+        .find_map(|line| line.strip_prefix(&policy))
+        .with_context(|| {
+            format!(
+                "missing {format} reproducibility policy:\n{}",
+                log_tail(log)
+            )
+        })?;
+    for expected in [
+        "epoch=missing",
+        "source=missing",
+        "guest_workdir=/ubs-build",
+        "path_mapping=disabled",
+    ] {
+        ensure!(
+            entry
+                .split_ascii_whitespace()
+                .any(|field| field == expected),
+            "missing {expected}: {policy}{entry}"
+        );
+    }
+    ensure!(
+        !log_text.contains(host_inputs.to_string_lossy().as_ref()),
+        "{format} build log disclosed its host input path"
+    );
+    Ok(())
+}
+
+fn assert_native_build_date(artifact: &str, stamp: u64, started: u64, finished: u64) -> Result<()> {
+    ensure!(
+        (started..=finished).contains(&stamp),
+        "{artifact}: native build timestamp {stamp} is outside {started}..={finished}"
+    );
+    eprintln!("{artifact}: native build timestamp {stamp} in {started}..={finished}");
+    Ok(())
+}
+
+fn archive_metadata(reader: impl Read, name: &str) -> Result<String> {
+    let mut archive = tar::Archive::new(reader);
+    // APK v2 concatenates gzip streams for signature, control and payload.
+    archive.set_ignore_zeros(true);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path()?.file_name() == Some(OsStr::new(name)) {
+            let mut text = String::new();
+            entry.read_to_string(&mut text)?;
+            return Ok(text);
+        }
+    }
+    bail!("missing native metadata {name}")
+}
+
+fn metadata_field<'a>(metadata: &'a str, field: &str) -> Result<&'a str> {
+    metadata
+        .lines()
+        .filter_map(|line| line.split_once(" = "))
+        .find_map(|(name, value)| (name == field).then_some(value))
+        .with_context(|| format!("missing {field} in native metadata"))
 }
 
 fn budget(kvm: bool) -> LocalBudget {
@@ -1570,9 +1675,15 @@ fn container_profile(mapping: &[u8]) -> LocalProfile {
     )
 }
 
-#[test]
-#[ignore = "requires rootless Podman, a capped root filesystem, and the pinned Leap patch fixture"]
-fn rpm_service_entry_matches_local() -> Result<()> {
+struct LeapPatchSetup {
+    mounts: PathBuf,
+    budget: LocalBudget,
+    profile: LocalProfile,
+    staging: TempDir,
+    harness: Harness<'static>,
+}
+
+fn leap_patch_setup() -> Result<LeapPatchSetup> {
     ensure!(
         !rustix::process::geteuid().is_root(),
         "run this fixture as the rootless Podman user"
@@ -1584,8 +1695,8 @@ fn rpm_service_entry_matches_local() -> Result<()> {
         .checked_mul(cap.f_frsize)
         .context("root size overflow")?;
     ensure!(bytes >= DISK, "Leap fixture requires at least 1 GiB");
-    let runner = tempdir()?;
-    let runner_path = runner.path().join("runner");
+    let staging = tempdir()?;
+    let runner_path = staging.path().join("runner");
     fs::copy(env!("CARGO_BIN_EXE_ubs-builder-runner"), &runner_path)?;
     let mapping = podman_unshare()
         .args(["cat", "/proc/self/uid_map", "/proc/self/gid_map"])
@@ -1595,18 +1706,111 @@ fn rpm_service_entry_matches_local() -> Result<()> {
         "could not read Podman UID/GID maps: {}",
         String::from_utf8_lossy(&mapping.stderr)
     );
-    let mut harness = Harness::Oci(Podman {
-        runner: runner_path,
-        image: IMAGE.into(),
-    });
+    Ok(LeapPatchSetup {
+        mounts,
+        budget: LocalBudget {
+            disk_bytes: bytes,
+            root_bytes: bytes,
+            ..budget(false)
+        },
+        profile: container_profile(&mapping.stdout),
+        staging,
+        harness: Harness::Oci(Podman {
+            runner: runner_path,
+            image: IMAGE.into(),
+        }),
+    })
+}
+
+#[test]
+#[ignore = "requires rootless Podman, capped reflink roots, and the pinned Leap patch fixture"]
+fn reproducibility_rpm_patch_on_fresh_roots() -> Result<()> {
+    let LeapPatchSetup {
+        mounts,
+        budget,
+        profile,
+        staging: _runner_dir,
+        mut harness,
+    } = leap_patch_setup()?;
     let mut fixture = Fixture::prepare(false)?;
-    let staging = tempdir()?;
+    for mtime in REPLAY_SOURCE_MTIMES {
+        let attempt = tempdir()?;
+        let run = LocalRun::new(
+            relocate_sources(inputs(&mut fixture)?, attempt.path(), mtime)?,
+            profile.clone(),
+            budget,
+        )?;
+        let baseline = Root::directory(&mounts.join("baseline"))?;
+        let (installed, log) = harness.observe(attempt.path(), |session| {
+            run.install(baseline.fresh(), session)
+        });
+        let identity = installed
+            .with_context(|| format!("install Leap root for mtime {mtime}:\n{}", log_tail(&log)))?
+            .identity();
+        let working = baseline.snapshot(&mounts.join("working"))?;
+        let started = unix_seconds()?;
+        let (built, log) = harness.observe(attempt.path(), |session| {
+            run.build(working.work(identity), session)
+        });
+        let finished = unix_seconds()?;
+        let outputs = built
+            .with_context(|| format!("build Leap patch for mtime {mtime}:\n{}", log_tail(&log)))?;
+        assert_reproducibility(&log, "rpm", attempt.path())?;
+        assert_check_marker(&log, "# TOTAL: 45", true)?;
+        assert_check_marker(&log, "# FAIL:  0", true)?;
+        ensure!(
+            String::from_utf8_lossy(&log)
+                .contains(&format!("Wrote: /ubs-build/SRPMS/{}", fixture.source_rpm)),
+            "rpmbuild did not write its source RPM under the guest prefix:\n{}",
+            log_tail(&log)
+        );
+        assert_artifacts(&outputs, &[&fixture.binary, &fixture.source_rpm])?;
+        let dates = inspect_offline(
+            IMAGE,
+            &[
+                (&outputs.path().join(&fixture.binary), "/patch.rpm"),
+                (&outputs.path().join(&fixture.source_rpm), "/patch.src.rpm"),
+            ],
+            r#"
+            test "$(rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH}' /patch.rpm)" = 'patch 2.7.6 160000.5.1 x86_64'
+            test "$(rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{SOURCEPACKAGE}' /patch.src.rpm)" = 'patch 2.7.6 160000.5.1 1'
+            if rpm -q patch >&2; then exit 1; fi
+            rpm -i /patch.rpm >&2
+            rpm -V patch >&2
+            printf 'old\n' >/tmp/value
+            printf '%s\n' '--- /tmp/value' '+++ /tmp/value' '@@ -1 +1 @@' '-old' '+new' |
+                /usr/bin/patch /tmp/value >&2
+            grep -Fxq new /tmp/value
+            rpm -qp --qf '%{BUILDTIME}\n' /patch.rpm /patch.src.rpm
+            "#,
+        )?;
+        let dates: Vec<_> = std::str::from_utf8(&dates)?.lines().collect();
+        let [binary, source] = dates.as_slice() else {
+            bail!("expected timestamps from both RPMs, got {dates:?}");
+        };
+        assert_native_build_date(&fixture.binary, binary.parse()?, started, finished)?;
+        assert_native_build_date(&fixture.source_rpm, source.parse()?, started, finished)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires rootless Podman, a capped root filesystem, and the pinned Leap patch fixture"]
+fn rpm_service_entry_matches_local() -> Result<()> {
+    let LeapPatchSetup {
+        mounts,
+        budget,
+        profile,
+        staging,
+        mut harness,
+    } = leap_patch_setup()?;
+    let mut fixture = Fixture::prepare(false)?;
     let comparison = compare_native(
         &mut harness,
         staging.path(),
         &mounts,
         (
-            container_profile(&mapping.stdout),
+            profile,
             TrustedProfile {
                 id: PROFILE.into(),
                 bootstrap_id: BOOTSTRAP.into(),
@@ -1615,11 +1819,7 @@ fn rpm_service_entry_matches_local() -> Result<()> {
                 isolation: IsolationClass::Container,
             },
         ),
-        LocalBudget {
-            disk_bytes: bytes,
-            root_bytes: bytes,
-            ..budget(false)
-        },
+        budget,
         inputs(&mut fixture)?,
     )?;
     for log in &comparison.logs {

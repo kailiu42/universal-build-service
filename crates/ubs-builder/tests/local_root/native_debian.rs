@@ -27,6 +27,7 @@ use tempfile::tempdir;
 
 const DSC: &str = "patch_2.7.6-7.dsc";
 const PATCH_DEB: &str = "patch_2.7.6-7_amd64.deb";
+const BUILDINFO: &str = "patch_2.7.6-7_amd64.buildinfo";
 const SOURCES: [(&str, &str); 3] = [
     (
         DSC,
@@ -176,10 +177,12 @@ fn setup() -> Result<TestSetup> {
 
 #[test]
 #[ignore = "requires a capped rootless Podman filesystem and pinned Debian patch inputs"]
-fn builds_patch_twice_on_fresh_merged_usr_roots() -> Result<()> {
+fn reproducibility_patch_on_fresh_merged_usr_roots() -> Result<()> {
     use super::{
-        Command, FreshRoot, LocalCancellation, LocalEvent, LocalRun, OciRoot, Session, ShellExit,
-        TerminalAction, WorkRoot, bind, checked, log_tail, podman_unshare, terminal,
+        Command, FreshRoot, LocalCancellation, LocalEvent, LocalRun, OciRoot, REPLAY_SOURCE_MTIMES,
+        Session, ShellExit, TerminalAction, WorkRoot, assert_artifacts, assert_native_build_date,
+        assert_reproducibility, bind, checked, inspect_offline, log_tail, podman_unshare,
+        relocate_sources, terminal, unix_seconds,
     };
 
     let TestSetup {
@@ -191,25 +194,18 @@ fn builds_patch_twice_on_fresh_merged_usr_roots() -> Result<()> {
         mut harness,
     } = setup()?;
     let install_image = env::var("UBS_DEBIAN_INSTALL_IMAGE")?;
-    let run = LocalRun::new(inputs(&fixture)?, profile.clone(), budget)?;
-    for _ in 0..2 {
+    for mtime in REPLAY_SOURCE_MTIMES {
+        let attempt = tempdir()?;
+        let run = LocalRun::new(
+            relocate_sources(inputs(&fixture)?, attempt.path(), mtime)?,
+            profile.clone(),
+            budget,
+        )?;
         let baseline = OciRoot::new(&mounts)?;
         let working = OciRoot::new(&mounts)?;
-        let mut log = Vec::new();
-        let mut logger = |event: LocalEvent<'_>| {
-            if let LocalEvent::Log(bytes) = event {
-                log.extend_from_slice(bytes);
-            }
-        };
-        let installed = run.install(
-            FreshRoot::directory(baseline.0.path()),
-            Session {
-                backend: harness.backend(),
-                cancellation: &LocalCancellation::default(),
-                events: &mut logger,
-                staging: staging.path(),
-            },
-        );
+        let (installed, log) = harness.observe(attempt.path(), |session| {
+            run.install(FreshRoot::directory(baseline.0.path()), session)
+        });
         let identity = installed
             .with_context(|| format!("install Debian root:\n{}", log_tail(&log)))?
             .identity();
@@ -221,31 +217,30 @@ fn builds_patch_twice_on_fresh_merged_usr_roots() -> Result<()> {
                 .arg(baseline.0.path().join("."))
                 .arg(working.0.path()),
         )?;
-        log.clear();
-        let mut logger = |event: LocalEvent<'_>| {
-            if let LocalEvent::Log(bytes) = event {
-                log.extend_from_slice(bytes);
-            }
-        };
         let root = || WorkRoot::directory(working.0.path(), identity);
-        let outputs = run.build(
-            root(),
-            Session {
-                backend: harness.backend(),
-                cancellation: &LocalCancellation::default(),
-                events: &mut logger,
-                staging: staging.path(),
-            },
-        );
+        let started = unix_seconds()?;
+        let (outputs, log) = harness.observe(attempt.path(), |session| run.build(root(), session));
+        let finished = unix_seconds()?;
         let outputs =
             outputs.with_context(|| format!("build Debian patch:\n{}", log_tail(&log)))?;
+        assert_reproducibility(&log, "debian", attempt.path())?;
+        assert_artifacts(&outputs, &[PATCH_DEB, DSC, BUILDINFO])?;
         let (exit, transcript) = terminal(
             &mut harness,
             root(),
             &profile,
             budget,
             staging.path(),
-            [(b"" as &[u8], TerminalAction::Bytes(br#"test "$(id -u)" = 399 && test -t 0 && test "$(readlink /bin)" = usr/bin && test "$(dpkg-query -W -f='${Status}' usrmerge)" = 'install ok installed' && awk '$5 ~ /^\/(usr|bin|lib[^/]*)(\/|$)/ {bad=1} END {exit bad}' /proc/self/mountinfo
+            [(b"" as &[u8], TerminalAction::Bytes(br#"
+test "$(id -u)" = 399 &&
+test -t 0 &&
+test "$(readlink /bin)" = usr/bin &&
+test "$(dpkg-query -W -f='${Status}' usrmerge)" = 'install ok installed' &&
+awk '$5 ~ /^\/(usr|bin|lib[^/]*)(\/|$)/ {bad=1} END {exit bad}' /proc/self/mountinfo &&
+native_epoch=$(dpkg-parsechangelog -l/ubs-build/DEBS/tree/debian/changelog -STimestamp) &&
+test -n "$native_epoch" &&
+recorded_epoch=$(sed -n 's/^ SOURCE_DATE_EPOCH="\([0-9][0-9]*\)"$/\1/p' /ubs-build/DEBS/patch_2.7.6-7_amd64.buildinfo) &&
+test "$recorded_epoch" = "$native_epoch"
 exit $?
 "#))],
         )?;
@@ -254,26 +249,30 @@ exit $?
             "Debian terminal check failed: {}",
             log_tail(&transcript)
         );
-        let mut command = Command::new("podman");
-        command.args(["run", "--rm", "--pull=never", "--network=none"]);
-        bind(
-            &mut command,
-            &outputs.path().join(PATCH_DEB),
-            "/patch.deb",
-            "ro,private,Z",
-        )?;
-        checked(command.args([
+        let date = inspect_offline(
             &install_image,
-            "/bin/sh",
-            "-ec",
+            &[
+                (&outputs.path().join(PATCH_DEB), "/patch.deb"),
+                (&outputs.path().join(BUILDINFO), "/buildinfo"),
+            ],
             r#"
-            dpkg -i /patch.deb
+            dpkg -i /patch.deb >&2
+            test "$(dpkg-query -W -f='${Package} ${Version} ${Architecture} ${Status}' patch)" = 'patch 2.7.6-7 amd64 install ok installed'
             printf 'old\n' >/tmp/value
             printf '%s\n' '--- /tmp/value' '+++ /tmp/value' '@@ -1 +1 @@' '-old' '+new' |
-                patch /tmp/value
-            grep -Fx new /tmp/value
+                patch /tmp/value >&2
+            grep -Fxq new /tmp/value
+            build_date=$(sed -n 's/^Build-Date: //p' /buildinfo)
+            test -n "$build_date"
+            date --date "$build_date" +%s
         "#,
-        ]))?;
+        )?;
+        assert_native_build_date(
+            BUILDINFO,
+            std::str::from_utf8(&date)?.trim().parse()?,
+            started,
+            finished,
+        )?;
         ensure!(
             !baseline.0.path().join("ubs-build").exists(),
             "working build mutated baseline"
@@ -507,8 +506,6 @@ fn debian_service_entry_matches_local() -> Result<()> {
         IsolationClass, OciRoot, TrustedProfile, assert_artifacts, assert_check_marker,
         compare_native, inspect_offline,
     };
-
-    const BUILDINFO: &str = "patch_2.7.6-7_amd64.buildinfo";
 
     ensure!(
         !rustix::process::geteuid().is_root(),

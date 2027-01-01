@@ -599,6 +599,16 @@ fn builds_rpm_and_srpm_and_installs_offline() -> Result<()> {
     let replay = built.expect(Outcome::Success)?;
     let source = artifact(replay, &patch.source_rpm, FileRole::SourcePackage)?;
     ensure!(
+        String::from_utf8_lossy(&built.log).lines().any(|line| {
+            line.starts_with(
+                "reproducibility policy=1 format=rpm epoch=1735689600 source=explicit \
+                 guest_workdir=/ubs-build path_mapping=disabled ",
+            )
+        }),
+        "missing guest evidence for the frozen RPM epoch:\n{}",
+        log_tail(&built.log)
+    );
+    ensure!(
         has_log_line(&built.log, "# TOTAL: 45") && has_log_line(&built.log, "# FAIL:  0"),
         "native builder did not run the pinned GNU patch tests:\n{}",
         log_tail(&built.log)

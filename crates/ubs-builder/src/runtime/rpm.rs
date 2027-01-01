@@ -27,10 +27,11 @@ use ubs_proto::builder::v1::{
 
 use order::Package;
 
-use super::{Context, LogPhase, WorkerControl, archive, tool_status};
+use super::{
+    Context, GUEST_WORKDIR, LogPhase, WorkerControl, archive, reproducibility, tool_status,
+};
 use crate::core::{PESIGN_REPACKAGE_FEATURE, ValidatedSpec, validate_output_name};
 
-pub(super) const RPM_TOPDIR: &str = "/ubs-build";
 pub(super) const RPM_SOURCES: &str = "ubs-build/SOURCES";
 pub(super) const RPM_RPMS: &str = "ubs-build/RPMS";
 pub(super) const RPM_SRPMS: &str = "ubs-build/SRPMS";
@@ -160,7 +161,10 @@ fn prepare_build(
         changelog(context, &inside_recipe)?
     };
     if spec.pesign_handoff() || repackage || baselibs {
-        let top = checked_path(context.root, Path::new(RPM_TOPDIR.trim_start_matches('/')))?;
+        let top = checked_path(
+            context.root,
+            Path::new(GUEST_WORKDIR.trim_start_matches('/')),
+        )?;
         use std::io::Write;
         // BRP's rpm query and the repackage recipe's nested rpmbuild do not
         // inherit the outer command's --define flags.
@@ -393,7 +397,7 @@ fn chroot(root: &Path, program: &str, build_user: bool) -> Command {
         command.args(["--userspec=399:399", "--groups=399"]);
     }
     command.arg(root).arg(program);
-    command.env("HOME", if build_user { RPM_TOPDIR } else { "/root" });
+    command.env("HOME", if build_user { GUEST_WORKDIR } else { "/root" });
     command.env("LC_ALL", "C");
     command
 }
@@ -512,15 +516,7 @@ fn make_baselibs(context: &mut Context<'_>) -> Result<()> {
     } else if present(context.root, "usr/lib/build/baselibs.conf")? {
         command.args(["-c", "/usr/lib/build/baselibs.conf"]);
     }
-    if let Some(buildtime) = context
-        .spec
-        .spec()
-        .options
-        .as_ref()
-        .and_then(|options| options.buildtime)
-    {
-        command.env("SOURCE_DATE_EPOCH", buildtime.to_string());
-    }
+    reproducibility::apply_epoch(&mut command, context.spec.spec());
     command.args(pkgs.iter().map(|pkg| Path::new("/").join(pkg)));
     checked(context, &mut command, "generate RPM baselibs")
 }
@@ -646,7 +642,7 @@ fn postchecks(context: &mut Context<'_>) -> Result<Check> {
                 path.to_str().context("invalid check name")?,
                 true,
             );
-            command.envs([("BUILD_ROOT", "/"), ("TOPDIR", RPM_TOPDIR)]);
+            command.envs([("BUILD_ROOT", "/"), ("TOPDIR", GUEST_WORKDIR)]);
             let status = context.internal_phase(
                 LogPhase::PostCheck,
                 "Run RPM post-build check script",

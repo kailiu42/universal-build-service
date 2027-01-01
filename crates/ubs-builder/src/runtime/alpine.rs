@@ -11,17 +11,15 @@ use std::{
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
-    time::UNIX_EPOCH,
 };
 
 use anyhow::{Context as _, Result, ensure};
 use rustix::fs::{Gid, Uid, chown};
-use ubs_proto::builder::v1::{FileRole, Outcome, Phase};
+use ubs_proto::builder::v1::{BuildSpec, FileRole, Outcome, Phase};
 
-use super::{BUILD_GID, BUILD_UID, Context, LogPhase};
+use super::{BUILD_GID, BUILD_UID, Context, GUEST_WORKDIR, LogPhase, reproducibility};
 use crate::core::validate_output_name;
 
-const TOP: &str = "/ubs-build";
 const SOURCES: &str = "/ubs-build/SOURCES";
 const OUTPUT_DIR: &str = "/ubs-build/APKS";
 // abuild uses the basename of the recipe directory's parent as its repository.
@@ -75,12 +73,15 @@ pub(super) struct Expected {
 }
 
 pub(super) fn build(context: &mut Context<'_>) -> Result<Expected> {
-    let epoch = context.internal_phase(
+    context.internal_phase(
         LogPhase::BuildrootInit,
         "Prepare Alpine build environment",
         prepare_build,
     )?;
-    let mut command = abuild(context, &epoch);
+    let root = context.root;
+    let spec = context.spec;
+    let command_for_stage = || abuild(root, spec.spec(), spec.budget().jobs);
+    let mut command = command_for_stage();
     command.args([
         "check_arch",
         "validate",
@@ -95,12 +96,11 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<Expected> {
     })?;
 
     context.phase(Phase::Check)?;
-    let spec = context.spec;
     if spec.spec().checks.as_ref().and_then(|c| c.recipe_checks) == Some(false) {
         context.log(b"recipe_checks=disabled format=alpine action=skip-ubs_check\n")?;
     } else {
         context.log(b"recipe_checks=enabled format=alpine action=ubs_check-tool-decides\n")?;
-        let mut check = abuild(context, &epoch);
+        let mut check = command_for_stage();
         check.arg("ubs_check");
         context.log_phase(
             LogPhase::PostCheck,
@@ -114,16 +114,16 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<Expected> {
         )?;
     }
 
-    let (status, output) = context.capture(abuild(context, &epoch).arg("listpkg"))?;
+    let (status, output) = context.capture(command_for_stage().arg("listpkg"))?;
     checked(context, status, "listpkg")?;
     let limit = spec.spec().limits.as_ref().context("missing limits")?;
     let expected = expected_outputs(&output, limit.max_output_files)
         .inspect_err(|_| context.report.outcome = Outcome::RecipeFailure as i32)?;
-    rootpkg(context, &epoch)?;
+    rootpkg(context, command_for_stage())?;
     Ok(expected)
 }
 
-fn prepare_build(context: &mut Context<'_>) -> Result<String> {
+fn prepare_build(context: &mut Context<'_>) -> Result<()> {
     context.prepare_identity()?;
     context.phase(Phase::Build)?;
     let root = context.root;
@@ -164,16 +164,7 @@ fn prepare_build(context: &mut Context<'_>) -> Result<String> {
         }
     }
 
-    Ok(
-        match spec.spec().options.as_ref().and_then(|o| o.buildtime) {
-            Some(time) => time.to_string(),
-            None => fs::metadata(&recipe)?
-                .modified()?
-                .duration_since(UNIX_EPOCH)?
-                .as_secs()
-                .to_string(),
-        },
-    )
+    Ok(())
 }
 
 fn inside(root: &Path, absolute: &str) -> PathBuf {
@@ -201,27 +192,26 @@ fn chroot(root: &Path) -> Command {
     command
 }
 
-fn abuild(context: &Context<'_>, epoch: &str) -> Command {
-    let mut command = chroot(context.root);
-    let jobs = context.spec.budget().jobs.to_string();
+fn abuild(root: &Path, spec: &BuildSpec, jobs: u32) -> Command {
+    let mut command = chroot(root);
     command
         .args(["/usr/bin/abuild", "-m", "-d"])
         .env("APKBUILD", APKBUILD)
         .env("SRCDEST", SOURCES)
-        .env("REPODEST", TOP)
+        .env("REPODEST", GUEST_WORKDIR)
         .env("srcdir", SOURCETREE)
         .env("pkgbasedir", PKGTREE)
         .env("tmpdir", TEMP)
-        .env("CARCH", &context.spec.spec().target_arch)
+        .env("CARCH", &spec.target_arch)
         .env("PATH", format!("{TOOLS}:/usr/sbin:/usr/bin:/sbin:/bin"))
-        .env("UBS_JOBS", jobs)
+        .env("UBS_JOBS", jobs.to_string())
         // These sources are pinned snapshots, not an aports git checkout.
-        .env("ABUILD_LAST_COMMIT", "unknown")
-        .env("SOURCE_DATE_EPOCH", epoch);
+        .env("ABUILD_LAST_COMMIT", "unknown");
+    reproducibility::apply_epoch(&mut command, spec);
     command
 }
 
-fn rootpkg(context: &mut Context<'_>, epoch: &str) -> Result<()> {
+fn rootpkg(context: &mut Context<'_>, mut command: Command) -> Result<()> {
     // Every launcher supplies a fresh private tmpfs here. The private key is
     // never written to the build filesystem, even if the runner is killed.
     let key = tempfile::Builder::new()
@@ -260,7 +250,6 @@ rm "$1.pub"
             status.success(),
             "Alpine temporary key generation failed: {status}"
         );
-        let mut command = abuild(context, epoch);
         command
             .env("PACKAGER_PRIVKEY", key_home.join("signing.rsa"))
             .arg("rootpkg");
@@ -366,9 +355,46 @@ pub(super) fn roles(
 
 #[cfg(test)]
 mod tests {
-    use super::{CONFIG, expected_outputs};
-    use std::process::Command;
+    use super::{APKBUILD, CONFIG, RECIPE_DIR, abuild, expected_outputs, inside};
+    use std::{
+        ffi::OsStr,
+        fs::{self, File},
+        process::Command,
+        time::{Duration, UNIX_EPOCH},
+    };
+    use ubs_proto::builder::v1::{BuildOptions, BuildSpec};
 
+    #[test]
+    fn abuild_never_injects_copied_recipe_mtime() -> anyhow::Result<()> {
+        let mut spec = BuildSpec::default();
+        for mtime in [1_500_000_000, 1_600_000_000] {
+            let root = tempfile::tempdir()?;
+            fs::create_dir_all(inside(root.path(), RECIPE_DIR))?;
+            File::create(inside(root.path(), APKBUILD))?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(mtime))?;
+            for (options, epoch) in [
+                (None, None),
+                (
+                    Some(BuildOptions {
+                        buildtime: Some(1_735_689_600),
+                        ..Default::default()
+                    }),
+                    Some(OsStr::new("1735689600")),
+                ),
+            ] {
+                spec.options = options;
+                let command = abuild(root.path(), &spec, 1);
+                assert_eq!(
+                    command
+                        .get_envs()
+                        .find(|(name, _)| *name == "SOURCE_DATE_EPOCH")
+                        .and_then(|(_, value)| value),
+                    epoch
+                );
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn abuild_check_dispatch_respects_recipe_policy_and_checkroot() -> anyhow::Result<()> {
         let script = format!(
