@@ -66,6 +66,9 @@ fi
 run=("$engine" run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges --network=none)
 if [[ $target == ubs-publisher ]]; then
   "${run[@]}" --entrypoint /usr/bin/createrepo_c "$image" --version
+elif [[ $target == ubs-worker ]]; then
+  "${run[@]}" --entrypoint /bin/sh "$image" -ec \
+    'test -x /usr/local/bin/ubs-builder-runner'
 elif [[ $target == ubs-pod-worker ]]; then
   "${run[@]}" --entrypoint /bin/sh "$image" -ec \
     'test -x /usr/lib/build/build && command -v unshare'
