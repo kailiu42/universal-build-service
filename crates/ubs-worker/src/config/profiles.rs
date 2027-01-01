@@ -74,9 +74,21 @@ impl From<PackageFormat> for Format {
     }
 }
 
+impl From<Format> for PackageFormat {
+    fn from(value: Format) -> Self {
+        match value {
+            Format::Rpm => Self::Rpm,
+            Format::Deb => Self::Deb,
+            Format::Arch => Self::Arch,
+            Format::Apk => Self::Apk,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Resolved {
     pub(super) kubernetes: Option<Kubernetes>,
+    pub(super) podman_images: Vec<(PackageFormat, String)>,
     pub(super) package_digest: Option<[u8; 32]>,
     pub(super) yocto: Option<(yocto::Settings, [u8; 32])>,
 }
@@ -116,8 +128,16 @@ impl Workloads {
             let (profile, digest): (PackageProfile, _) =
                 load_profile("workloads.package.profile", &package.profile)?;
             resolved.package_digest = Some(digest);
-            if let Some(image) = profile.validate(vm, &package.formats)? {
-                resolved.kubernetes = provider.kubernetes(image);
+            let images = profile.validate(vm, &package.formats)?;
+            match vm {
+                VmType::Kube => {
+                    resolved.kubernetes = images
+                        .into_iter()
+                        .next()
+                        .and_then(|(_, image)| provider.kubernetes(image));
+                }
+                VmType::Podman => resolved.podman_images = images,
+                VmType::Kvm => {}
             }
         }
         if let Some(yocto) = &self.yocto {
@@ -155,6 +175,8 @@ struct Entry {
     boot: Option<Boot>,
     #[serde(default, deserialize_with = "optional_section")]
     image: Option<String>,
+    #[serde(default)]
+    podman_certified: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,7 +186,7 @@ enum Boot {
 }
 
 impl PackageProfile {
-    fn validate(self, vm: VmType, enabled: &[Format]) -> Result<Option<String>> {
+    fn validate(self, vm: VmType, enabled: &[Format]) -> Result<Vec<(PackageFormat, String)>> {
         ensure!(self.version == 1, "unsupported package profile version");
         let entries = [
             (Format::Rpm, self.rpm),
@@ -172,13 +194,17 @@ impl PackageProfile {
             (Format::Arch, self.arch),
             (Format::Apk, self.apk),
         ];
-        let mut image = None;
+        let mut images = Vec::<(PackageFormat, String)>::new();
         for (format, entry) in entries {
             ensure!(
                 enabled.contains(&format) == entry.is_some(),
                 "package profile entries must match workloads.package.formats (format: {format:?})"
             );
             let Some(entry) = entry else { continue };
+            ensure!(
+                !entry.podman_certified || vm == VmType::Podman,
+                "podman_certified is only meaningful on Podman Package entries"
+            );
             if vm == VmType::Kvm {
                 ensure!(
                     entry.boot.is_some() && entry.image.is_none(),
@@ -186,19 +212,23 @@ impl PackageProfile {
                 );
                 continue;
             }
-            ensure!(
-                entry.boot.is_none() && entry.image.as_deref().is_some_and(pinned_image),
-                "container package profiles require a SHA-256 pinned image and no boot (format: {format:?})"
-            );
+            let image = entry.image.filter(|image| entry.boot.is_none() && pinned_image(image))
+                .with_context(|| format!("container package profiles require a SHA-256 pinned image and no boot (format: {format:?})"))?;
+            if vm == VmType::Podman && !entry.podman_certified {
+                continue;
+            }
             if vm == VmType::Kube {
                 ensure!(
-                    image.is_none() || image == entry.image,
+                    images.first().is_none_or(|(_, first)| *first == image),
                     "Kubernetes package formats must use the same image"
                 );
-                image = entry.image;
+                if !images.is_empty() {
+                    continue;
+                }
             }
+            images.push((format.into(), image));
         }
-        Ok(image)
+        Ok(images)
     }
 }
 
@@ -273,7 +303,7 @@ mod tests {
         let boot = "version: 1\nrpm: {boot: project}\ndeb: {boot: project}";
         let both = [Format::Rpm, Format::Deb];
         let profile = |yaml: &str| serde_saphyr::from_str::<PackageProfile>(yaml);
-        assert!(profile(boot)?.validate(VmType::Kvm, &both)?.is_none());
+        assert!(profile(boot)?.validate(VmType::Kvm, &both)?.is_empty());
         assert!(
             profile(boot)?
                 .validate(VmType::Kvm, &[Format::Rpm])
@@ -286,20 +316,26 @@ mod tests {
         let container =
             |deb: &str| format!("version: 1\nrpm: {{image: {image}}}\ndeb: {{image: {deb}}}");
         assert_eq!(
-            profile(&container(&image))?
-                .validate(VmType::Kube, &both)?
-                .as_deref(),
-            Some(image.as_str())
+            profile(&container(&image))?.validate(VmType::Kube, &both)?,
+            vec![(PackageFormat::Rpm, image.clone())]
         );
         assert!(
             profile(&container(&other))?
                 .validate(VmType::Kube, &both)
                 .is_err()
         );
-        assert!(
-            profile(&container(&other))?
-                .validate(VmType::Podman, &both)?
-                .is_none()
+        let podman = container(&other).replace('}', ", podman_certified: true}");
+        assert_eq!(
+            profile(&podman)?.validate(VmType::Podman, &both)?,
+            vec![
+                (PackageFormat::Rpm, image.clone()),
+                (PackageFormat::Deb, other.clone())
+            ]
+        );
+        assert_eq!(
+            profile(&podman.replacen(", podman_certified: true", "", 1))?
+                .validate(VmType::Podman, &both)?,
+            vec![(PackageFormat::Deb, other)]
         );
         assert!(
             profile(&container("registry.example/worker:latest"))?

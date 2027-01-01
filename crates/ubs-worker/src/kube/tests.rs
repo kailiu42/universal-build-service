@@ -734,6 +734,7 @@ async fn runtime(config: WorkerConfig, controller: Controller) -> Result<Arc<Run
         native_kvm: None,
         ready: watch::channel(false).0,
         kube: Some(controller),
+        podman: None,
         config,
     }))
 }

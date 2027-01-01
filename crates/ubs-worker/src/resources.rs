@@ -24,6 +24,7 @@ const YOCTO_OVERHEAD: ResourceVector = ResourceVector {
 pub(crate) enum Execution {
     NativeKvm,
     NativePod,
+    RootlessPodman,
     Yocto,
 }
 
@@ -34,6 +35,7 @@ pub(crate) struct Resources {
     overhead: ResourceVector,
     native: Option<NativeCharge>,
     native_pod: Option<crate::kube::NativePod>,
+    podman_slot_disk: Option<u64>,
     vm: VmType,
     delegated: bool,
 }
@@ -105,11 +107,11 @@ impl Resources {
                 },
                 native: None,
                 native_pod: Some(kube.native.clone()),
+                podman_slot_disk: None,
                 vm: VmType::Kube,
                 delegated: false,
             });
         }
-        let build = &config.build;
         let (memory, _) = hostinfo::physical_memory()?;
         let limits = match cgroup::current_path() {
             Ok(path) => cgroup_limits(&path)?,
@@ -122,9 +124,7 @@ impl Resources {
         let default_memory = memory
             .saturating_sub(SUPERVISOR_MEMORY.max(memory / 20))
             .min(limits.memory_bytes.saturating_sub(SUPERVISOR_MEMORY));
-        let disk_path = config.yocto().map_or(build.root_dir.as_path(), |settings| {
-            settings.workspace_dir.as_path()
-        });
+        let disk_path = config.disk_pressure_path();
         let disk = statvfs(disk_path).context("reading available build disk space")?;
         let nominal = disk.f_blocks.saturating_mul(disk.f_frsize);
         let available = disk.f_bavail.saturating_mul(disk.f_frsize);
@@ -174,7 +174,7 @@ impl Resources {
             .saturating_sub(cache_growth)
             .saturating_sub(reserve);
         let explicit = config.capacity.as_ref().and_then(|cfg| cfg.disk);
-        let certified_disk_budget = configured("disk", explicit, MIB, nominal, nominal)
+        let mut certified_disk_budget = configured("disk", explicit, MIB, nominal, nominal)
             .context("configured disk budget exceeds nominal build filesystem capacity")?;
         // Keep startup reservations and inferred headroom in the live budget
         // only. A transient shortfall can limit Ready without changing offers.
@@ -184,6 +184,21 @@ impl Resources {
             free_budget
                 .saturating_sub(available / 20)
                 .min(certified_disk_budget)
+        };
+        let podman_slot_disk = if let Some(podman) = config.podman() {
+            let bytes = podman.total_bytes()?;
+            let all = bytes
+                .checked_mul(u64::from(config.worker.slots))
+                .context("Podman disk capacity overflows")?;
+            ensure!(
+                all <= certified_disk_budget,
+                "Podman slot quotas exceed the total certified disk budget"
+            );
+            certified_disk_budget = all;
+            capacity.disk_bytes = capacity.disk_bytes.min(all);
+            Some(bytes)
+        } else {
+            None
         };
         let native = config
             .native_kvm()
@@ -233,19 +248,28 @@ impl Resources {
                     } else {
                         YOCTO_OVERHEAD.memory_bytes
                     },
-                    ..YOCTO_OVERHEAD
+                    disk_bytes: if podman_slot_disk.is_some() {
+                        0 // Every writable volume already belongs to the fixed slot charge.
+                    } else {
+                        YOCTO_OVERHEAD.disk_bytes
+                    },
+                    cpu_millis: YOCTO_OVERHEAD.cpu_millis,
                 }
             } else {
                 ResourceVector::default()
             },
             native,
             native_pod: None,
+            podman_slot_disk,
             vm: config.vm_type(),
             delegated,
         })
     }
 
     pub(crate) fn package_disk_classes(&self) -> Vec<DiskClass> {
+        if let Some(bytes) = self.podman_slot_disk {
+            return vec![DiskClass::Fixed { bytes }];
+        }
         if let Some(native) = &self.native_pod {
             let budget = self
                 .certified_disk_budget
@@ -266,6 +290,9 @@ impl Resources {
     }
 
     pub(crate) fn yocto_disk_class(&self) -> Option<DiskClass> {
+        if let Some(bytes) = self.podman_slot_disk {
+            return Some(DiskClass::Fixed { bytes });
+        }
         let budget = self
             .certified_disk_budget
             .saturating_sub(self.overhead.disk_bytes)
@@ -306,7 +333,9 @@ impl Resources {
                 .as_ref()
                 .ok_or(RejectReason::ExceedsCapacity)?
                 .static_charge(self.capacity.disk_bytes),
-            Execution::NativePod | Execution::Yocto => Err(RejectReason::InvalidGrant),
+            Execution::NativePod | Execution::RootlessPodman | Execution::Yocto => {
+                Err(RejectReason::InvalidGrant)
+            }
         }
     }
 
@@ -335,6 +364,17 @@ impl Resources {
                 && (charge.cpu_millis > grant.cpu_limit_millis
                     || charge.memory_bytes > i64::MAX as u64
                     || charge.disk_bytes > i64::MAX as u64 - self.overhead.disk_bytes))
+        {
+            return Err(RejectReason::InvalidGrant);
+        }
+        if (execution == Execution::RootlessPodman && self.podman_slot_disk.is_none())
+            || self.podman_slot_disk.is_some_and(|bytes| {
+                !matches!(execution, Execution::RootlessPodman | Execution::Yocto)
+                    || charge.disk_bytes != bytes
+                    || charge.cpu_millis > grant.cpu_limit_millis
+                    || charge.memory_bytes > i64::MAX as u64
+                    || grant.jobs > 4096
+            })
         {
             return Err(RejectReason::InvalidGrant);
         }
@@ -369,7 +409,7 @@ impl Resources {
                     ..self.overhead
                 }
             }
-            Execution::Yocto => {
+            Execution::RootlessPodman | Execution::Yocto => {
                 // Reserve the enforced burst limit, not just the requested share.
                 charge.cpu_millis = charge.cpu_millis.max(grant.cpu_limit_millis);
                 self.overhead
@@ -452,6 +492,7 @@ impl Resources {
                 static_budget: static_charge,
             }),
             native_pod: None,
+            podman_slot_disk: None,
             vm: VmType::Podman,
             delegated: true,
         }
@@ -488,6 +529,7 @@ impl Resources {
             overhead,
             native: None,
             native_pod: Some(native_pod),
+            podman_slot_disk: None,
             vm: VmType::Kube,
             delegated: false,
         })
@@ -614,6 +656,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn podman_reserves_the_entire_fixed_slot_and_cpu_ceiling() {
+        let slot_disk = 8 * MIB;
+        let capacity = vector(4000, 8 * MIB, 2 * slot_disk);
+        let resources = Resources {
+            podman_slot_disk: Some(slot_disk),
+            native: None,
+            ..Resources::fixture(capacity, ResourceVector::default())
+        };
+        for execution in [Execution::RootlessPodman, Execution::Yocto] {
+            let mut grant = ResourceGrant {
+                charged: Some(vector(1000, 4 * MIB, slot_disk)),
+                jobs: 2,
+                cpu_limit_millis: 2000,
+            };
+            let charge = resources.charge(&grant, execution).unwrap();
+            assert_eq!(charge, vector(2000, 4 * MIB, slot_disk));
+            assert!(fits(charge, resources.remaining([charge])));
+            assert!(!fits(charge, resources.remaining([charge, charge])));
+            assert_eq!(resources.remaining([charge]), charge);
+            for bad_disk in [slot_disk - 1, slot_disk + 1] {
+                grant.charged.as_mut().unwrap().disk_bytes = bad_disk;
+                assert_eq!(
+                    resources.charge(&grant, execution),
+                    Err(RejectReason::InvalidGrant)
+                );
+            }
+        }
+        assert_eq!(
+            resources.static_charge(Execution::RootlessPodman),
+            Err(RejectReason::InvalidGrant)
+        );
+    }
+
     fn native_resources(capacity: ResourceVector) -> Resources {
         Resources {
             vm: VmType::Kvm,
@@ -664,6 +740,7 @@ cache: {{dir: {root}/cache}}
             native_kvm: None,
             cgroups: None,
             kube: None,
+            podman: None,
             yocto: None,
         };
         let qualify = |config: &WorkerConfig, nominal, free, growth| -> Result<_> {

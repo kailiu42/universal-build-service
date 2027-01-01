@@ -1,4 +1,4 @@
-//! Prepare and supervise native builds.
+//! Prepare and supervise Package builds.
 
 pub(crate) mod args;
 mod log;
@@ -6,6 +6,7 @@ pub(crate) mod meta;
 pub(crate) mod native;
 pub(crate) mod native_inputs;
 pub(crate) mod pesign;
+pub(crate) mod podman;
 pub(crate) mod recipe;
 pub(crate) mod result_metadata;
 pub(crate) mod results;
@@ -13,14 +14,29 @@ pub(crate) mod vm;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
+use anyhow::Result;
+use ubs_model::xml::BuildInfo;
 use ubs_proto::worker::v1::{BootFailure, JobOutcome, ResourceTelemetry};
 
-use crate::slot::DrainCause;
+use crate::{config::WorkerConfig, resources::Execution, slot::DrainCause};
 
-pub(crate) use args::{BuildPlan, validate};
+pub(crate) use args::BuildPlan;
 pub(crate) use log::note;
 pub(crate) use result_metadata::BuildClock;
 pub(crate) use vm::{VmType, clear_root};
+
+pub(crate) fn validate<'a>(
+    config: &WorkerConfig,
+    info: &'a BuildInfo,
+    pesign_admitted: bool,
+    execution: Execution,
+) -> Result<BuildPlan<'a>> {
+    if execution == Execution::RootlessPodman {
+        podman::validate(config, info, pesign_admitted)
+    } else {
+        args::validate(config, info, pesign_admitted, execution)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct BuildResult {

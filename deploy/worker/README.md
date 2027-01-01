@@ -1,13 +1,15 @@
 # Run an UBS worker with systemd
 
-Use a dedicated Linux build host. The systemd examples run as root. For
-official Linux packages, follow the
+Use a dedicated Linux build host. The package KVM systemd examples run as root;
+the [rootless Podman worker](#rootless-podman-rpm-worker) uses a dedicated
+nonroot account. For official Linux packages, follow the
 [release verification and installation guide](../release/README.md) before
 installing the worker. On x86-64, systemd package workers use native KVM
 for RPM, Debian, Arch, and Alpine builds. On AArch64, native package KVM
 supports RPM only. The [Pod worker](../helm/ubs/docs/k3s-pod-worker.md)
-remains a separate route. [Yocto workers](#yocto-kvm-workers) use a dedicated
-pool and cannot serve package builds.
+remains a separate route.
+[Yocto workers](#yocto-workers-kvm-or-rootless-podman) use a dedicated pool
+and cannot serve package builds.
 
 Provide a WorkerGateway URL, an OIDC client authorized for workers and
 the HTTPS origins serving source inputs, binary inputs and result uploads.
@@ -73,8 +75,9 @@ connectivity or guarantee that the host can satisfy the configured budget.
 
 Projects without an explicit isolation policy require a VM (`vm`).
 KVM workers satisfy the default. Route repositories intended for native KVM
-to a KVM worker pool; a separate Pod worker pool can serve projects whose
-policy admits its runtime. See [worker pool routing](../helm/ubs/README.md#build-workers).
+to a KVM worker pool. A separate Pod worker pool can serve projects whose
+policy admits its runtime; rootless Podman requires explicit `any` isolation
+and an approved pool. See [worker pool routing](../helm/ubs/README.md#build-workers).
 If no worker matches the effective policy, jobs stay `scheduled` with a
 `details` message rather than falling back to weaker isolation.
 
@@ -89,12 +92,170 @@ Builds leave recipe tests to the tool by default. The worker honors the
 check policy frozen in the assignment; it does not change post-build validation.
 See the [worker protocol](../../crates/ubs-proto/proto/ubs/worker/v1/README.md#recipe-check-policy).
 
-## Yocto KVM workers
+## Rootless Podman RPM worker
+
+RFC-0011 profile E is an opt-in container provider. This section uses a
+dedicated pool for native `x86_64` RPM builds, including VM-free
+bootstrap builds. It does not satisfy `vm` or `kvm` isolation. Leave
+existing KVM and Kubernetes deployments unchanged. For a separate
+Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
+
+### Qualify the host
+
+- Use a dedicated physical `x86_64` Linux build host. Provision a dedicated
+  nonroot service account and group named for the unit instance, with a
+  stable UID/GID and no interactive access or elevated worker privileges.
+  Install the supported rootless Podman runtime and its host-provided
+  `newuidmap` and `newgidmap` helpers. Give the account nonoverlapping
+  `/etc/subuid` and `/etc/subgid` ranges sufficient for the configured
+  `userns_size` in **every** slot plus a simultaneous startup probe.
+  Qualification needs two concurrent automatic mappings even for a
+  one-slot worker. Budget contiguous ranges the runtime can actually
+  allocate, not merely a sum of free IDs. Do not share the account or
+  its Podman stores with another service. Preload and inspect the exact
+  certified `linux/amd64` image in
+  this account's rootless image store using the service's home and runtime
+  environment; the worker must not pull or substitute an image on demand.
+- Require SELinux **Enforcing**, with the host's supported container
+  policy, and a unified cgroup v2 hierarchy with `cpu`, `memory` and `pids`
+  controllers delegated to the worker (`Delegate=yes`). The supplied
+  unit uses `DelegateSubgroup=supervisor` (systemd 254 or later) to keep
+  the daemon separate from the job cgroups under the delegated service.
+  Podman uses `cgroupfs` and the unit's private `HOME` and `XDG_RUNTIME_DIR`;
+  no user manager, login session, or Podman socket is needed. Do not impose
+  `NoNewPrivileges=yes` on the **outer service**: it would prevent the
+  setuid mapping helpers from installing subordinate ID maps. The
+  isolated build runner still runs with no-new-privileges. Do not grant
+  the daemon capabilities or run it as root to work around a failed
+  mapping or delegation check. Keep the worker in the host PID namespace
+  with access to the probe containers' `/proc/<pid>/uid_map`, `gid_map`
+  and `cgroup` files. Do not add `ProcSubset=pid` or restrictive
+  `ProtectProc` settings to the outer unit.
+- Put `provider.podman.quota_root` on local XFS with `prjquota` enabled
+  and enforced. The administrator precreates `quota_root/<slot>/` for
+  each slot numbered from `0` to `worker.slots - 1`, with four initially
+  empty leaves named `root`, `input`, `output` and `tmp`. Give **each**
+  leaf a distinct nonzero XFS project ID, project inheritance (`+P`),
+  and hard byte and inode caps matching its configuration. Set both
+  soft limits to zero. Do not reuse project IDs elsewhere on that
+  filesystem. Drain and stop the worker before changing the layout or
+  quotas, then re-probe before admitting any builds. Reserve actual
+  space and inodes for all slots and host overhead: ceilings do not
+  reserve space.
+- Make the quota root, slots and leaves owned by the service account.
+  The quota root and slot parents are private (`0700`); so are `input`,
+  `output` and `tmp`. Set each `root` leaf to `0777`: the automatic user
+  namespace excludes the worker's host UID, so the mapped root needs
+  access there. Keep the private slot parent in place; never widen its
+  permissions. Builds use the leaf, not the slot parent.
+- Keep `build.root_dir`, the Podman image store and `cache.dir` (downloaded
+  binaries) private and outside `quota_root`. Per-attempt root, input,
+  output and temporary data go in their respective slot projects.
+  Do not expose writable shared caches, service credentials, or the
+  Podman runtime/socket to builds.
+
+### Configure and enroll
+
+Use the [Podman worker example](worker-podman.example.yaml) and
+[RPM profile](package-podman.example.yaml). Install the profile and
+configuration under `/etc/ubs`, administrator-owned and not writable by
+the worker. The profile uses `rpm.image` with an approved digest reference
+and no `boot` entry. Leave `rpm.podman_certified: false` until the exact
+image and host profile have positive certification evidence. The
+profile flag does not replace enrollment of the certified offer digest.
+Replace the example image, endpoints, worker ID and pool with approved
+values. Install a separate OIDC client credential
+readable only by the service account, and allow only the actual HTTPS
+storage origins. Do not put credentials in the configuration or shell
+environment.
+
+Set `provider.kind: podman` and `workloads.package.formats: [rpm]`.
+Under `provider.podman`, set the absolute `quota_root`, the numeric
+`userns_size`, and all four of `root`, `input`, `output` and `tmp`.
+Each quota entry has `bytes` (a positive [size string](#size-settings-and-migration)
+aligned to `1MiB`) and `inodes` (a positive integer). Match the actual
+XFS hard limits, including enough `output` quota for the maximum build log
+and result staging. These settings do not configure quotas on the host.
+
+The rootless daemon cannot query raw XFS hard and soft limits. Install
+[`ubs-podman-quota-proof`](ubs-podman-quota-proof) at
+`/usr/libexec/ubs-podman-quota-proof` as `root:root`, mode `0755`,
+with the host's `xfs_quota` from xfsprogs. Put the actual XFS mount point
+(not `quota_root`, unless it is the mount point) on the first line of
+`/etc/ubs/podman-quota-<account>.conf`. Put exactly the numeric project
+IDs for all four leaves of all slots, separated by spaces, on the second
+line. Keep the file `root:root` and mode `0600`, with no symlinks or
+worker-writable ancestors. The root-only unit hook reads these approved
+IDs and dumps their live quota limits; it neither changes quotas nor
+reads worker configuration. It writes an invocation-specific,
+root-owned proof under `/run/ubs-podman`. The nonroot daemon checks it
+against the live mount, projects and configured limits before offering
+work. Do not create or reuse proofs by hand.
+
+Install [`ubs-worker-podman@.service`](ubs-worker-podman@.service) and use
+`ubs-worker-podman@<account>.service` with
+`/etc/ubs/worker-<account>.yaml`. The unit validates the file and runs
+the quota hook before starting the daemon. Configuration validation is
+not host qualification. Start the instance for qualification before
+routing builds. SELinux Permissive,
+XFS mounted with `noquota`, a failed `--userns=auto` allocation, or any
+other failed host or image check means **keep the pool out of service**.
+Do not enroll it, change the isolation policy, or fall back to another
+runtime to make it pass.
+
+Have the platform administrator follow
+[revision-4 enrollment](../helm/ubs/README.md#cut-over-workergateway-to-revision-4).
+Authorize only the exact OIDC subject, worker ID, pool, `provider: podman`,
+`execution_class: container`, `host_arch: x86_64` and positively certified
+offer fingerprints. A digest in the log alone is not a certification.
+Confirm a matching resource grant, accepted registration and a live
+session (`/readyz`); requalify changes to the host, image, or offer before
+enrolling them. Use a distinct approved pool. Set `isolation_policy` to
+`any` **and** set `worker_pool` to that pool only for the intended
+bootstrap projects or packages. Check the effective package policy
+before submitting work.
+Do not enable this unit by default or repoint existing VM workloads.
+For an end-to-end check, see the
+[Staging bootstrap and KVM boot procedure](../staging/README.md#bootstrap-staging-with-rootless-podman).
+
+### Qualify additional package formats
+
+Keep a separate evidence record for each image digest, format and slot
+geometry. Add matching entries to `workloads.package.formats` and to the
+Package profile only for the formats this pool is intended to serve:
+
+| Profile entry | Required recipe | Offline install check |
+| --- | --- | --- |
+| `rpm` | `.spec` | `rpm` in a clean RPM root |
+| `deb` | `.dsc` | `dpkg` in a clean Debian root |
+| `arch` | `PKGBUILD` | `pacman` in a clean Arch root |
+| `apk` | `APKBUILD` | `apk` in a clean Alpine root |
+
+Use frozen dependencies and verify real offline builds and installs in
+disposable roots. Record the runner, image and offer digests, package
+metadata, file ownership, xattrs and Arch file capabilities. With two
+slots active, exhaust bytes and inodes separately in one slot; require
+quota failures without stopping the other build or granting either task
+access to the other's files. Also verify rejection of `vm`, `kvm`,
+PESIGN, and a mismatched disk grant. Verify that cancelling or fencing a
+job removes its processes and mounts without publishing. Keep formats
+without matching evidence disabled, even if another format qualifies.
+
+To retire the pool, stop new dispatch to it, drain or fence outstanding
+attempts, and remove its enrollment before reassigning the host. Restore
+only previously approved routing and keep jobs scheduled if no certified
+worker fits their policy.
+
+## Yocto workers: KVM or rootless Podman
+
+Use a dedicated Yocto pool. The provider must satisfy the build's effective
+isolation policy; moving a build between pools does not change that policy.
+
+### Yocto KVM workers
 
 Use a dedicated worker pool and an unprivileged service account. Delegate the
 cgroup v2 `cpu`, `memory`, and `pids` controllers (`Delegate=yes`). Select
 `provider.kind: kvm` for the default `vm` policy or explicit `kvm` isolation.
-Podman workers do not start and advertise neither Package nor Yocto workloads.
 Yocto KVM uses `/usr/bin/qemu-system-x86_64`, `mke2fs`, and `fallocate`.
 Give the service account access to `/dev/kvm` and `/dev/vhost-vsock` and
 enable unprivileged user namespaces for virtiofsd. Use a virtiofsd build that
@@ -156,6 +317,43 @@ when the dispatcher omits a grant, each slot uses its share of that budget.
 KVM uses the grant for vCPUs, CPU quota, guest RAM, and disk. It reserves
 additional host memory for QEMU and virtiofsd; the disk grant covers both
 the disposable ext4 job disk and staging on the host. Guests have no NIC.
+
+### Rootless Podman Yocto workers
+
+Requalify existing Podman Yocto pools before reopening them. Use the
+[same profile E host qualification](#qualify-the-host), [quota proof and
+systemd unit](#configure-and-enroll) as the RPM pool, but a different
+service account, worker ID, OIDC client, pool and slot layout. Set
+`provider.kind: podman` and retain the `provider.podman` quota settings.
+Configure only `workloads.yocto` (with its `profile`, `workspace_dir` and
+`cache_dir`), not `workloads.package`. Keep the worker-owned Yocto
+workspace and cache separate from each other, `build.root_dir`, and the
+quota root. Writable build data belongs in the attempt's quota-backed
+directories; do not mount host caches writable.
+
+In the versioned Yocto profile, keep `disk_reserve`, `trusted_origins`
+and `cachestore_url`. For each intended release, use the approved local
+image reference and expected OCI manifest digest instead of the KVM
+`manifest` path. For example, replace the KVM executor entry with this
+unqualified shape:
+
+```yaml
+executors:
+  scarthgap:
+    image: localhost/ubs-yocto-scarthgap:example
+    digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    podman_certified: false
+```
+
+Replace the placeholders, preload the exact image in the service
+account's rootless store, and verify the release and manifest digest.
+Leave `podman_certified` false for any release without positive evidence
+for its executor and profile. Enroll only the offers that pass live
+qualification and independent review. Confirm a matching grant and
+successful Yocto build on this separate pool before returning it to
+service. Route only jobs whose approved policy explicitly permits
+`any` isolation and selects this pool. If qualification fails, keep the
+pool closed; do not weaken a policy or reuse the RPM pool.
 
 ## Native package KVM worker
 
@@ -387,16 +585,17 @@ and compares the source and exempt RPMs byte for byte.
 ## Upgrade package workers
 
 Follow the [revision-4 cutover and enrollment procedure](../helm/ubs/README.md#cut-over-workergateway-to-revision-4).
-Drain the old workers before replacing their binaries. Remove `build.vm_type` and replace
-it with the KVM `provider` block above. Move `build.vm` to `provider.kvm.vm`,
-native KVM budget settings to `provider.kvm.budget`, and the low/high disk
-watermarks to `provider`. Select a package or Yocto workload and install its
-trusted profile. For a package worker, supply frozen project VM-install
-inputs before restoring service. Remove `build.obs_build`, old VM
+Drain the old workers before replacing their binaries. Remove `build.vm_type`.
+For KVM, move `build.vm` to `provider.kvm.vm` and native KVM budget settings
+to `provider.kvm.budget`. Move the low/high disk watermarks to `provider`.
+Select a package or Yocto workload and install its trusted profile. For
+KVM package workers, supply frozen project VM-install inputs before restoring
+service. Remove `build.obs_build`, old VM
 swap/filesystem knobs, `worker.threads`, `rollout`, and any runner, fallback
-boot, or signed-bundle settings. Do not weaken project isolation to use
-another pool. Podman is disabled; migrate affected Yocto pools to KVM only
-where their hosts and executor artifacts meet the KVM requirements.
+boot, or signed-bundle settings. For an opt-in Podman pool, use the
+[RPM](#rootless-podman-rpm-worker) or [Yocto](#rootless-podman-yocto-workers)
+procedure to qualify the new host and offers before restoring service.
+Do not weaken project isolation to use another pool.
 
 Migrate [size settings](#size-settings-and-migration) and validate each
 updated configuration with the new binary before restarting. Check

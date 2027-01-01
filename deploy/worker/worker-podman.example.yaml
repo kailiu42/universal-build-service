@@ -1,0 +1,45 @@
+# Example paths for ubs-worker-podman@staging-bootstrap.service.
+# Replace site settings and provision the account, profile, secret and quotas
+# before qualification. This file does not enable a worker.
+worker:
+  id: staging-bootstrap-01
+  pool: staging-bootstrap
+  slots: 1
+  jobs: 1
+  capabilities: []
+  shutdown_grace: 5m
+
+gateway:
+  url: https://worker.example.invalid
+
+oidc:
+  issuer: https://id.example.invalid/realms/ubs
+  client_id: ubs-worker-staging-bootstrap
+  client_secret_file: /etc/ubs/secrets/staging-bootstrap/client-secret
+
+storage:
+  trusted_origins: [https://storage.example.invalid]
+
+build:
+  root_dir: /var/lib/ubs-worker-podman-staging-bootstrap/roots
+
+provider:
+  kind: podman
+  podman:
+    quota_root: /srv/ubs/podman-quota/staging-bootstrap
+    userns_size: 65536
+    root: {bytes: 16GiB, inodes: 524288}
+    input: {bytes: 4GiB, inodes: 65536}
+    output: {bytes: 2GiB, inodes: 4096}
+    tmp: {bytes: 4GiB, inodes: 65536}
+
+workloads:
+  package:
+    formats: [rpm]
+    profile: /etc/ubs/package-podman.yaml
+
+cache:
+  dir: /var/cache/ubs-worker-podman-staging-bootstrap
+
+telemetry:
+  listen: 127.0.0.1:9466

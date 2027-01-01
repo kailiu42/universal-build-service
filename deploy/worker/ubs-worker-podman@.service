@@ -1,0 +1,30 @@
+[Unit]
+Description=UBS rootless Podman build worker (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=%i
+Group=%i
+Delegate=yes
+DelegateSubgroup=supervisor
+StateDirectory=ubs-worker-podman-%i
+StateDirectoryMode=0700
+CacheDirectory=ubs-worker-podman-%i
+CacheDirectoryMode=0700
+RuntimeDirectory=ubs-worker-podman-%i
+RuntimeDirectoryMode=0700
+Environment=HOME=%S/ubs-worker-podman-%i
+Environment=XDG_RUNTIME_DIR=%t/ubs-worker-podman-%i
+# Outer NNP would block setuid newuidmap/newgidmap; the build runner sets NNP.
+ExecStartPre=/usr/bin/ubs-worker config validate --config /etc/ubs/worker-%i.yaml
+ExecStartPre=+/usr/libexec/ubs-podman-quota-proof /etc/ubs/podman-quota-%i.conf
+ExecStart=/usr/bin/ubs-worker run --config /etc/ubs/worker-%i.yaml
+ExecStopPost=+/usr/libexec/ubs-podman-quota-proof --remove
+KillMode=mixed
+TimeoutStopSec=12min
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,103 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Run only as the root pre/post hook of the Podman worker system unit.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+
+die() {
+    printf 'ubs-podman-quota-proof: %s\n' "$*" >&2
+    exit 1
+}
+
+trusted() {
+    local type=$1 path=$2 owner mode
+    [[ ! -L $path ]] || die "unexpected symlink: $path"
+    case $type in
+        dir) [[ -d $path ]] ;;
+        file) [[ -f $path ]] ;;
+    esac || die "expected a $type: $path"
+    read -r owner mode < <(stat -c '%u %a' -- "$path")
+    if [[ $owner != 0 ]] || (( (8#$mode & 0022) != 0 )); then
+        die "expected a root-owned path not writable by group or other: $path"
+    fi
+}
+
+[[ $# == 1 && $EUID == 0 ]] || die 'expected one argument and a root unit hook'
+invocation=${INVOCATION_ID:-}
+[[ $invocation =~ ^[a-f0-9]{32}$ ]] || die 'invalid systemd invocation ID'
+proof_dir=/run/ubs-podman
+proof=$proof_dir/$invocation.json
+trusted dir /run
+if [[ $1 == --remove ]]; then
+    [[ -e $proof_dir || -L $proof_dir ]] || exit 0
+    trusted dir "$proof_dir"
+    rm -f -- "$proof"
+    exit 0
+fi
+
+[[ $1 =~ ^/etc/ubs/podman-quota-[A-Za-z0-9_.-]+\.conf$ ]] ||
+    die 'expected /etc/ubs/podman-quota-<account>.conf'
+trusted dir /etc
+trusted dir /etc/ubs
+trusted file "$1"
+mapfile -t settings < "$1"
+[[ ${#settings[@]} == 2 && ${settings[0]} == /* &&
+    ${settings[1]} =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ]] ||
+    die 'expected an absolute XFS mount point and a space-separated list of project IDs'
+mount_point=${settings[0]}
+mount=$(findmnt --noheadings --raw --output FSTYPE,MAJ:MIN --mountpoint "$mount_point")
+[[ $mount =~ ^xfs[[:blank:]]+([0-9]+:[0-9]+)$ ]] || die 'expected a single XFS mount'
+device=${BASH_REMATCH[1]}
+
+(umask 022; mkdir -p -- "$proof_dir")
+trusted dir "$proof_dir"
+tmp=$(mktemp -- "$proof_dir/.${invocation}.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+
+# The dump uses exact 512-byte basic blocks. Convert decimal strings digit
+# by digit so large unsigned limits do not round through awk floats.
+xfs_quota -x -c 'dump -p' -- "$mount_point" |
+    awk -v invocation="$invocation" -v device="$device" -v ids="${settings[1]}" '
+    function to_bytes(blocks,    i, n, carry, result) {
+        for (i = length(blocks); i > 0; --i) {
+            n = 512 * substr(blocks, i, 1) + carry
+            result = (n % 10) result
+            carry = int(n / 10)
+        }
+        return (carry ? carry result : result)
+    }
+    BEGIN {
+        count = split(ids, order, " ")
+        for (i = 1; i <= count; ++i) {
+            id = order[i]
+            if (id > 4294967295 || id in wanted)
+                bad = 1
+            wanted[id] = 1
+        }
+    }
+    $1 ~ /^-?[0-9]+$/ {
+        # xfs_quota dump prints the uint32 project ID as a signed decimal.
+        id = $1 < 0 ? sprintf("%.0f", $1 + 4294967296) : $1
+        if (!(id in wanted))
+            next
+        if (id in rows || NF != 5 || $2 != "0" || $4 != "0" ||
+            $3 !~ /^[1-9][0-9]*$/ || $5 !~ /^[1-9][0-9]*$/)
+            bad = 1
+        rows[id] = sprintf("{\"id\":%s,\"hard_bytes\":%s,\"hard_inodes\":%s,\"soft_bytes\":0,\"soft_inodes\":0}",
+                           id, to_bytes($3), $5)
+    }
+    END {
+        for (i = 1; i <= count; ++i)
+            if (!(order[i] in rows))
+                bad = 1
+        if (bad)
+            exit 1
+        printf "{\"invocation_id\":\"%s\",\"device\":\"%s\",\"projects\":[", invocation, device
+        for (i = 1; i <= count; ++i)
+            printf "%s%s", i == 1 ? "" : ",", rows[order[i]]
+        print "]}"
+    }' > "$tmp" || die 'missing, duplicate or unsuitable XFS project quota records'
+
+chmod 0444 -- "$tmp"
+mv -T -- "$tmp" "$proof"

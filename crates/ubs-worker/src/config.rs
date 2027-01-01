@@ -28,7 +28,8 @@ use crate::{
 };
 pub(crate) use profiles::pinned_image;
 use profiles::{PackageSettings, Workloads};
-use provider::{PodmanSettings, Provider};
+pub(crate) use provider::PodmanSettings;
+use provider::Provider;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -346,6 +347,21 @@ impl WorkerConfig {
         self.provider.podman()
     }
 
+    pub(crate) fn podman_package_image(&self, format: PackageFormat) -> Option<&str> {
+        self.profiles
+            .podman_images
+            .iter()
+            .find_map(|(key, image)| (*key == format).then_some(image.as_str()))
+    }
+
+    pub(crate) fn disk_pressure_path(&self) -> &Path {
+        if let Some(podman) = self.podman() {
+            return &podman.quota_root;
+        }
+        self.yocto()
+            .map_or(&self.build.root_dir, |yocto| &yocto.workspace_dir)
+    }
+
     pub(crate) fn kubernetes(&self) -> Option<&crate::kube::Kubernetes> {
         self.profiles.kubernetes.as_ref()
     }
@@ -517,6 +533,29 @@ impl WorkerConfig {
         }
         self.provider.validate()?;
         self.workloads.validate(self.vm_type())?;
+        if let Some(podman) = self.podman() {
+            ensure!(
+                self.worker.hostarch == "x86_64",
+                "rootless Podman certification is limited to x86_64"
+            );
+            for (field, path) in [
+                ("build.root_dir", &self.build.root_dir),
+                ("cache.dir", &self.cache.dir),
+            ] {
+                ensure!(
+                    !path.starts_with(&podman.quota_root) && !podman.quota_root.starts_with(path),
+                    "provider.podman.quota_root overlaps {field}"
+                );
+            }
+            if self.package().is_some() {
+                crate::executor::podman::validate_quotas(self)?;
+            } else {
+                ensure!(
+                    podman.output.bytes > self.build.logsizelimit,
+                    "provider.podman.output must cover the build log and result staging"
+                );
+            }
+        }
         if let Some(capacity) = &self.capacity {
             ensure!(
                 capacity.cpu_millis != Some(0),
@@ -857,9 +896,15 @@ pub(crate) mod size_text {
     }
 
     fn deserialize_mib<'de, D: Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
+        deserialize_aligned_bytes(de).map(|bytes| bytes / MIB)
+    }
+
+    pub(super) fn deserialize_aligned_bytes<'de, D: Deserializer<'de>>(
+        de: D,
+    ) -> Result<u64, D::Error> {
         let bytes = deserialize_bytes(de)?;
         if bytes.is_multiple_of(MIB) {
-            Ok(bytes / MIB)
+            Ok(bytes)
         } else {
             Err(de::Error::custom(ALIGNMENT))
         }
@@ -1049,6 +1094,12 @@ mod duration_text {
 
 #[cfg(test)]
 mod tests {
+    macro_rules! podman_settings {
+        () => {
+            "quota_root: /quota, userns_size: 65536, root: {bytes: 8GiB, inodes: 100000}, input: {bytes: 4GiB, inodes: 100000}, output: {bytes: 2GiB, inodes: 100000}, tmp: {bytes: 1GiB, inodes: 100000}"
+        };
+    }
+
     use super::*;
 
     const YAML: &str = r#"
@@ -1321,7 +1372,11 @@ cache: {dir: /var/cache/ubs-worker}
         for invalid in [
             "provider: {kind: kvm}",
             "provider: {kind: podman, kvm: {vm: {}, budget: {}}}",
-            "provider: {kind: kvm, kvm: {vm: {}, budget: {}}, podman: {quota_root: /quota, userns_size: 65536}}",
+            concat!(
+                "provider: {kind: kvm, kvm: {vm: {}, budget: {}}, podman: {",
+                podman_settings!(),
+                "}}"
+            ),
         ] {
             let config = WorkerConfig::parse(&YAML.replace(KVM_PROVIDER, invalid))?;
             assert!(
@@ -1343,8 +1398,11 @@ cache: {dir: /var/cache/ubs-worker}
     }
 
     const KVM_PROVIDER: &str = "provider: {kind: kvm, kvm: {vm: {}, budget: {}}}";
-    const PODMAN_PROVIDER: &str =
-        "provider: {kind: podman, podman: {quota_root: /quota, userns_size: 65536}}";
+    const PODMAN_PROVIDER: &str = concat!(
+        "provider: {kind: podman, podman: {",
+        podman_settings!(),
+        "}}"
+    );
     const KUBE_PROVIDER: &str = r#"provider:
   kind: kubernetes
   kubernetes:
@@ -1426,6 +1484,10 @@ cache: {dir: /var/cache/ubs-worker}
             assert!(config.yocto_profile_digest().is_some());
             assert!(config.package_profile_digest().is_none());
             assert!(config.native_kvm().is_none());
+            if let Some(podman) = config.podman() {
+                assert_eq!(podman.root.bytes, 8 << 30);
+                assert_eq!(podman.total_bytes()?, 15 << 30);
+            }
         }
         Ok(())
     }
