@@ -267,7 +267,7 @@ impl YoctoImportHandle<'_> {
         let submission = serde_json::to_value(&self.report)?;
         let tx = &mut self.tx;
         let plan_id = self.view.pinned_plan.id;
-        write_results(tx, self.target, self.job, self.attempt, plan_id, units).await?;
+        write_results(tx, self.target, self.job, self.attempt, units).await?;
         if !units.is_empty() {
             write_history(
                 tx,

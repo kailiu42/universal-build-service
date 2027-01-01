@@ -92,12 +92,6 @@ async fn a_wave_consumes_only_requests_covered_by_its_plan() {
     tx.commit().await.unwrap();
 
     let mut tx = f.pool().begin().await.unwrap();
-    assert_eq!(
-        plans::dispatched_rounds(&mut tx, &f.target, f.context)
-            .await
-            .unwrap(),
-        0,
-    );
     enqueue_wave(&mut tx, &f.epoch, &f.target, &spec, &wave)
         .await
         .unwrap();
@@ -144,17 +138,6 @@ async fn a_wave_consumes_only_requests_covered_by_its_plan() {
         [unit("a"), unit("b"), unit("c")],
     );
     assert!(unsettled_job(&mut conn, &f.target).await.unwrap());
-    let history = plans::dispatch_history(&mut conn, &f.target, f.context)
-        .await
-        .unwrap();
-    assert_eq!(history.cycle.rebuild_generation, generation);
-    assert_eq!(history.rounds.unwrap().batch_rounds, 1);
-    assert_eq!(
-        plans::dispatched_rounds(&mut conn, &f.target, f.context)
-            .await
-            .unwrap(),
-        1,
-    );
     drop(conn);
     f.db.close().await;
 }
@@ -209,12 +192,6 @@ async fn scheduling_reads_keep_contexts_separate_and_fetch_cursor_exclusive() {
             .await
             .unwrap(),
         Some((other_fetch, TaskState::Pending)),
-    );
-    assert_eq!(
-        plans::dispatched_rounds(&mut tx, &f.target, other)
-            .await
-            .unwrap(),
-        0,
     );
     tx.commit().await.unwrap();
     f.db.close().await;

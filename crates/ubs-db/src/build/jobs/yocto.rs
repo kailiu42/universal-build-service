@@ -26,8 +26,6 @@ use super::{
 pub struct NewYoctoBuildJob<'a> {
     /// Build destination selected by the scheduler.
     pub target: &'a Target,
-    /// Batch jobs use zero; precise jobs use distinct positive slots within a wave.
-    pub slot: u32,
     /// Name of the job's staging area.
     pub job_name: &'a str,
     /// Digest of the immutable plan used as the job's input identity.
@@ -227,7 +225,7 @@ impl PgBuildJobs {
     /// # Errors
     ///
     /// Rejects stale leadership, invalid pinned execution data, an invalid
-    /// target or profile slot, a conflicting runnable job, or a database
+    /// target or non-batch payload, a conflicting runnable job, or a database
     /// failure. Roll back the transaction on error.
     pub async fn create_yocto(
         &self,
@@ -236,16 +234,13 @@ impl PgBuildJobs {
         job: NewYoctoBuildJob<'_>,
     ) -> Result<JobId, BuildError> {
         epoch.fence_arch(tx, &job.target.arch).await?;
-        if !matches!(
-            (job.task_spec.mode, job.slot),
-            (YoctoJobMode::Batch, 0) | (YoctoJobMode::Precise, 1..)
-        ) || !job.dispatch_score.is_finite()
+        if job.task_spec.mode != YoctoJobMode::Batch
+            || !job.dispatch_score.is_finite()
             || job.task_spec.plan_id <= 0
             || job.task_spec.validate().is_err()
         {
             return Err(BuildError::InvalidInput);
         }
-        let package_name = format!("_yocto_build:{}", job.slot);
         // The shared row's legacy non-null source identity carries the plan digest;
         // no package reader interprets it as a source checksum.
         let id = sqlx::query_scalar!(
@@ -259,7 +254,7 @@ impl PgBuildJobs {
              RETURNING id",
             job.target.repository_id,
             job.target.arch.as_str(),
-            package_name,
+            "_yocto_build:0",
             job.job_name,
             job.plan_digest.as_str(),
             epoch.epoch,

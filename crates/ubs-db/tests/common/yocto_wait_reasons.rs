@@ -199,7 +199,7 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
         .queue
         .refresh_yocto_wait_reasons(&fence, None, 3, &caps(), |job| {
             seen.push(job.id);
-            assert_eq!(job.repository_id, f.repository);
+            assert_eq!(job.repository_id == f.repository, job.id != invalid_domain);
             assert_eq!(job.kind, YoctoDispatchKind::Build);
             assert!(!job.domain_full);
             if job.id == legacy {

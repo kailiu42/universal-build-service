@@ -12,8 +12,8 @@ use ubs_db::build::{BuildError, SchedulerEpoch, Target};
 use ubs_db::testing::TestDb;
 use ubs_db::yocto::plans;
 use ubs_db::yocto::results::{
-    YoctoAppliedUnit, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import,
-    enqueue_precise_wave, enqueue_wave, import_committed, unit_artifacts,
+    YoctoAppliedUnit, YoctoImportStart, YoctoResultState, YoctoWaveJob, begin_import, enqueue_wave,
+    import_committed, unit_artifacts, unit_results,
 };
 use ubs_db::yocto::views::{
     HistorySource, HistorySources, UnitAttemptHistory, UnitAttemptStatus, ViewError,
@@ -119,16 +119,34 @@ async fn discovery_is_shard_local_unlocked_and_rescans_late_smaller_jobs() {
     let plan = local
         .plan(pool, &[("late", A), ("second", A), ("third", A)])
         .await;
-    let jobs = local
-        .enqueue(pool, plan, &[&["late"], &["second"], &["third"]])
-        .await;
-    let late = finish(pool, jobs[0], true).await;
-    let second = finish(pool, jobs[1], false).await;
-    let third = finish(pool, jobs[2], false).await;
+    let late = finish(pool, local.enqueue(pool, plan, &["late"]).await, true).await;
+    // Seed additional committed jobs without scheduling over the unsettled one.
+    let seed_finished = |name: &'static str| async move {
+        let id = sqlx::query_scalar(
+            "INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id, job_name,
+                 srcmd5, versrel, bcnt, epoch, kind, task_spec, attempt, state, committed_lease_id,
+                 committed_at, finished_at, result, manifest, manifest_digest)
+             SELECT repository_id, arch, package_name, repo_shard_id, $2, srcmd5, versrel,
+                 bcnt, epoch, kind, task_spec, attempt, 'finished', committed_lease_id,
+                 committed_at, finished_at, result, manifest, manifest_digest
+             FROM build_jobs WHERE id = $1 RETURNING id",
+        )
+        .bind(late.id.get())
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        JobAttempt {
+            id: JobId::new(id),
+            attempt: late.attempt,
+        }
+    };
+    let second = seed_finished("second").await;
+    let third = seed_finished("third").await;
     let other_plan = other.plan(pool, &[("remote", A)]).await;
     let remote = finish(
         pool,
-        other.enqueue(pool, other_plan, &[&["remote"]]).await[0],
+        other.enqueue(pool, other_plan, &["remote"]).await,
         false,
     )
     .await;
@@ -227,7 +245,7 @@ async fn racing_imports_and_receipt_checks_observe_only_committed_settlement() {
     let plan = composition.plan(pool, &[("core", A)]).await;
     let job = finish(
         pool,
-        composition.enqueue(pool, plan, &[&["core"]]).await[0],
+        composition.enqueue(pool, plan, &["core"]).await,
         false,
     )
     .await;
@@ -468,12 +486,7 @@ async fn zero_adoption_can_replay_after_plan_pruning_and_recover_after_job_purge
     let pool = db.db().pool();
     let composition = Composition::seed(pool, "Pruned").await;
     let old = composition.plan(pool, &[("old", A)]).await;
-    let job = finish(
-        pool,
-        composition.enqueue(pool, old, &[&["old"]]).await[0],
-        false,
-    )
-    .await;
+    let job = finish(pool, composition.enqueue(pool, old, &["old"]).await, false).await;
     let current = composition.plan(pool, &[("different", B)]).await;
     let failure = json!({"reason": "metadata unavailable"});
     sqlx::query("UPDATE yocto_plans SET blob_sha256 = NULL, failure = $2 WHERE id = $1")
@@ -611,7 +624,7 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
     let plan = composition.plan(pool, units).await;
     let dependencies = finish(
         pool,
-        composition.enqueue(pool, plan, &[&["dep", "other"]]).await[0],
+        composition.enqueue(pool, plan, &["dep", "other"]).await,
         false,
     )
     .await;
@@ -649,7 +662,7 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
     let plan = composition.plan(pool, units).await;
     let consumer = finish(
         pool,
-        composition.enqueue(pool, plan, &[&["consumer"]]).await[0],
+        composition.enqueue(pool, plan, &["consumer"]).await,
         false,
     )
     .await;
@@ -689,9 +702,7 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
     let plan = composition.plan(pool, units).await;
     let batch = finish(
         pool,
-        composition
-            .enqueue(pool, plan, &[&["consumer", "dep"]])
-            .await[0],
+        composition.enqueue(pool, plan, &["consumer", "dep"]).await,
         false,
     )
     .await;
@@ -823,14 +834,12 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
 }
 
 #[tokio::test]
-async fn direct_success_context_survives_a_failure_under_new_inputs() {
+async fn last_success_signature_survives_a_failure_under_new_inputs() {
     let db = TestDb::start().await;
     let pool = db.db().pool();
     let mut composition = Composition::seed(pool, "SuccessContext").await;
-    let successful_context = composition.context;
-    let groups: &[&[&str]] = &[&["recipe"]];
     let first = composition.plan(pool, &[("recipe", A)]).await;
-    let job = composition.enqueue(pool, first, groups).await[0];
+    let job = composition.enqueue(pool, first, &["recipe"]).await;
     let job = finish(pool, job, false).await;
     let report = output(vec![succeeded("recipe", A)], vec![]);
     let mut tx = pool.begin().await.unwrap();
@@ -849,10 +858,6 @@ async fn direct_success_context_survives_a_failure_under_new_inputs() {
         )
         .await
         .unwrap();
-    let history = plans::dispatch_history(&mut tx, &composition.target, successful_context)
-        .await
-        .unwrap();
-    assert_eq!(history.last_success_context_id, Some(successful_context));
     composition.context = ubs_db::yocto::tasks::store_context(
         &mut tx,
         &composition.target,
@@ -864,7 +869,7 @@ async fn direct_success_context_survives_a_failure_under_new_inputs() {
     tx.commit().await.unwrap();
 
     let second = composition.plan(pool, &[("recipe", B)]).await;
-    let job = composition.enqueue(pool, second, groups).await[0];
+    let job = composition.enqueue(pool, second, &["recipe"]).await;
     let job = finish(pool, job, false).await;
     let report = output(
         vec![YoctoUnitResult {
@@ -890,10 +895,12 @@ async fn direct_success_context_survives_a_failure_under_new_inputs() {
     tx.commit().await.unwrap();
 
     let mut conn = pool.acquire().await.unwrap();
-    let history = plans::dispatch_history(&mut conn, &composition.target, composition.context)
-        .await
-        .unwrap();
-    assert_eq!(history.last_success_context_id, Some(successful_context));
+    let results = unit_results(&mut conn, &composition.target).await.unwrap();
+    let [result] = results.as_slice() else {
+        panic!("expected the recipe's current result");
+    };
+    assert_eq!(result.result.state, YoctoResultState::Failed);
+    assert_eq!(result.last_success_signature, Some(signature(A)));
     drop(conn);
     db.close().await;
 }
@@ -940,15 +947,15 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
         .enqueue(
             pool,
             old,
-            &[&[
+            &[
                 "image:small",
                 "image:large",
                 "image:broken",
                 "image:staged",
                 "image:stale",
-            ]],
+            ],
         )
-        .await[0];
+        .await;
     let first_lease = JobLease {
         job: JobAttempt {
             id,
@@ -1055,8 +1062,8 @@ async fn successful_flavors_keep_original_import_proof_after_retention() {
     let later = finish(
         pool,
         composition
-            .enqueue(pool, successor, &[&["image:staged"]])
-            .await[0],
+            .enqueue(pool, successor, &["image:staged"])
+            .await,
         false,
     )
     .await;
@@ -1713,22 +1720,15 @@ impl Composition {
         plan
     }
 
-    async fn enqueue(&self, pool: &PgPool, plan_id: i64, groups: &[&[&str]]) -> Vec<JobId> {
-        let units: Vec<Vec<_>> = groups
-            .iter()
-            .map(|group| group.iter().map(|name| unit(name)).collect())
-            .collect();
-        let jobs: Vec<_> = groups
-            .iter()
-            .zip(&units)
-            .map(|(group, units)| YoctoWaveJob {
-                job_name: group[0],
-                units,
-                dispatch_score: 0.0,
-            })
-            .collect();
+    async fn enqueue(&self, pool: &PgPool, plan_id: i64, members: &[&str]) -> JobId {
+        let units: Vec<_> = members.iter().map(|name| unit(name)).collect();
+        let wave = [YoctoWaveJob {
+            job_name: members[0],
+            units: &units,
+            dispatch_score: 0.0,
+        }];
         let mut tx = pool.begin().await.expect("begin enqueue");
-        let mut spec = YoctoJobSpec {
+        let spec = YoctoJobSpec {
             version: YoctoSchemaVersion::V1,
             plan_id,
             mode: YoctoJobMode::Batch,
@@ -1738,39 +1738,11 @@ impl Composition {
             ignore_sstate: Vec::new(),
             check_disabled_units: Vec::new(),
         };
-        let ids = if jobs.len() == 1 {
-            enqueue_wave(&mut tx, &self.epoch, &self.target, &spec, &jobs).await
-        } else {
-            let digest: String = sqlx::query_scalar(
-                "SELECT c.digest FROM yocto_plans p JOIN yocto_contexts c ON c.id = p.context_id
-                 WHERE p.id = $1",
-            )
-            .bind(plan_id)
-            .fetch_one(&mut *tx)
+        let ids = enqueue_wave(&mut tx, &self.epoch, &self.target, &spec, &wave)
             .await
-            .expect("read the installed plan's context digest");
-            spec.mode = YoctoJobMode::Precise;
-            spec.execution
-                .as_mut()
-                .expect("fixture has execution inputs")
-                .context_digest = digest.parse().expect("valid context digest");
-            let specs: Vec<_> = jobs
-                .iter()
-                .map(|job| {
-                    let mut spec = spec.clone();
-                    spec.execution
-                        .as_mut()
-                        .expect("fixture has execution inputs")
-                        .targets = vec![job.job_name.to_owned()];
-                    spec
-                })
-                .collect();
-            let wave: Vec<_> = jobs.into_iter().zip(&specs).collect();
-            enqueue_precise_wave(&mut tx, &self.epoch, &self.target, &wave).await
-        }
-        .expect("enqueue fixture jobs");
+            .expect("enqueue fixture batch");
         tx.commit().await.expect("commit enqueue");
-        ids
+        ids[0]
     }
 
     async fn begin<'a>(
