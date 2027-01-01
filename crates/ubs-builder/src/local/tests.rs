@@ -168,6 +168,65 @@ fn recipe_check_policy_applies_to_builds_without_affecting_installation() -> Res
 }
 
 #[test]
+fn supplied_epoch_changes_only_the_local_build_request() -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let source = staging.path().join("recipe");
+    fs::write(&source, b"fixture")?;
+    let profile = profile(1);
+    let session = Session {
+        backend: Backend::Container(&mut MustNotLaunch),
+        cancellation: &LocalCancellation::default(),
+        events: &mut |_| {},
+        staging: staging.path(),
+    };
+    let make = |buildtime| {
+        LocalRun::new_with_policy(
+            public_inputs(&source, b"fixture")?,
+            profile.clone(),
+            budget(),
+            LocalBuildPolicy {
+                buildtime,
+                ..LocalBuildPolicy::default()
+            },
+        )
+    };
+    let default = make(None)?;
+    let zero = make(Some(0))?;
+    let epoch = 1_735_689_600;
+    let explicit = make(Some(epoch))?;
+    for (run, expected) in [(&default, None), (&zero, None), (&explicit, Some(epoch))] {
+        assert_eq!(run.install_key(), default.install_key());
+        let install = run.inputs.prepare(LocalMode::Install, &session)?;
+        let installed = crate::core::validate_install_start(
+            &install.spec.start,
+            &install.spec.run_id,
+            &profile.trusted,
+            install.disk.file.metadata()?.len(),
+        )?;
+        assert_eq!(installed.spec().options, None);
+        let build = run.inputs.prepare(LocalMode::Build, &session)?;
+        let validated = crate::core::validate(
+            &build.spec.start,
+            &build.spec.run_id,
+            &profile.trusted,
+            build.disk.file.metadata()?.len(),
+        )?;
+        assert_eq!(
+            validated.spec().options.as_ref().and_then(|o| o.buildtime),
+            expected
+        );
+    }
+    let Err(error) = make(Some(i64::MAX as u64 + 1)) else {
+        anyhow::bail!("out-of-range local epoch reached the builder");
+    };
+    assert!(matches!(
+        error.downcast_ref::<crate::core::ValidationError>(),
+        Some(crate::core::ValidationError::Invalid("build time"))
+    ));
+    Ok(())
+}
+
+#[test]
 fn changing_recipe_checks_in_the_build_payload_invalidates_its_digest() -> Result<()> {
     let staging = tempfile::tempdir()?;
     let source = staging.path().join("recipe");

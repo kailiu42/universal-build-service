@@ -295,6 +295,19 @@ impl VerifiedOutputs {
     }
 }
 
+/// Policy resolved by the local caller from the selected build inputs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalBuildPolicy {
+    /// Explicit Unix seconds bound to these sources and configuration.
+    ///
+    /// Supply no value for unverified provenance. Zero is treated as missing.
+    pub buildtime: Option<u64>,
+    /// Recipe check policy from the current buildinfo or matching snapshot.
+    pub snapshot_checks: Option<bool>,
+    /// One-run recipe check override, taking precedence over the snapshot.
+    pub override_checks: Option<bool>,
+}
+
 /// Validated local inputs and their recipe-independent installation key.
 #[derive(Debug)]
 pub struct LocalRun {
@@ -329,15 +342,39 @@ impl LocalRun {
         snapshot_checks: Option<bool>,
         override_checks: Option<bool>,
     ) -> Result<Self> {
+        Self::new_with_policy(
+            inputs,
+            profile,
+            budget,
+            LocalBuildPolicy {
+                snapshot_checks,
+                override_checks,
+                ..LocalBuildPolicy::default()
+            },
+        )
+    }
+
+    /// Validate local container inputs with the caller's frozen build policy.
+    ///
+    /// The policy is applied to builds, not to installation or its cache key.
+    ///
+    /// # Errors
+    /// Rejects invalid inputs, epochs, profiles or budgets.
+    pub fn new_with_policy(
+        inputs: PublicInputs,
+        profile: LocalProfile,
+        budget: LocalBudget,
+        policy: LocalBuildPolicy,
+    ) -> Result<Self> {
         budget.validate()?;
         ensure!(
             profile.trusted.isolation == v1::IsolationClass::Container,
             "KVM requires project boot selection from the frozen local inputs"
         );
-        let (recipe_checks, check_source) = resolve_checks(snapshot_checks, override_checks);
-        let (inputs, ()) = Inputs::new(inputs, &profile.trusted, budget, recipe_checks, |_, _| {
-            Ok((profile.digest, ()))
-        })?;
+        let (inputs, (), check_source) =
+            Inputs::new(inputs, &profile.trusted, budget, policy, |_, _| {
+                Ok((profile.digest, ()))
+            })?;
         Ok(Self {
             inputs,
             profile,
@@ -378,13 +415,40 @@ impl LocalRun {
         snapshot_checks: Option<bool>,
         override_checks: Option<bool>,
     ) -> Result<(Self, BootPlan)> {
+        Self::new_kvm_with_policy(
+            inputs,
+            budget,
+            staging,
+            cancel,
+            agent,
+            LocalBuildPolicy {
+                snapshot_checks,
+                override_checks,
+                ..LocalBuildPolicy::default()
+            },
+        )
+    }
+
+    /// Select frozen project boot inputs and apply the caller's build policy.
+    ///
+    /// The policy does not change the boot plan or installation key.
+    ///
+    /// # Errors
+    /// Rejects invalid inputs, epochs or budgets, failed boot selection, or cancellation.
+    pub fn new_kvm_with_policy(
+        inputs: PublicInputs,
+        budget: LocalBudget,
+        staging: &Path,
+        cancel: &LocalCancellation,
+        agent: &[u8],
+        policy: LocalBuildPolicy,
+    ) -> Result<(Self, BootPlan)> {
         budget.validate()?;
-        let (recipe_checks, check_source) = resolve_checks(snapshot_checks, override_checks);
         let format =
             crate::core::recipe_format(&inputs.recipe).context("unsupported native recipe")?;
         let trusted = kvm::trusted_profile_for(format).context("unsupported native KVM recipe")?;
-        let (inputs, (plan, prepared)) =
-            Inputs::new(inputs, &trusted, budget, recipe_checks, |body, objects| {
+        let (inputs, (plan, prepared), check_source) =
+            Inputs::new(inputs, &trusted, budget, policy, |body, objects| {
                 let prepared = inputs::Prepared::freeze(body, objects, staging, cancel)?;
                 let plan = select_local_boot(
                     &prepared.spec,

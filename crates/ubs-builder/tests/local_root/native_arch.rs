@@ -26,8 +26,11 @@
 
 use super::{
     ARCH, Command, Dependency, File, Harness, ID_MAP, InputObject, InstallFlags, LocalBudget,
-    LocalProfile, LocalRun, Podman, PublicInputs, PublicOrigin, Root, Session, Source, bind,
-    budget, checked, log_tail, podman_unshare, required_path, source_bytes,
+    LocalProfile, LocalRun, Podman, PublicInputs, PublicOrigin, REPLAY_SOURCE_MTIMES, Root,
+    RootIdentity, Session, ShellExit, Source, TerminalAction, archive_metadata,
+    assert_native_build_date, assert_reproducibility, bind, budget, checked, log_tail,
+    metadata_field, podman_unshare, relocate_sources, required_path, source_bytes, terminal,
+    unix_seconds,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
@@ -37,7 +40,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::{TempDir, tempdir};
-use ubs_builder::local::VerifiedOutputs;
+use ubs_builder::local::{LocalBuildPolicy, VerifiedOutputs};
 
 const QA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ubs-qa/e2e/fixtures/arch");
 const LOCK: &str = include_str!("../../../ubs-qa/e2e/fixtures/arch/lock.tsv");
@@ -656,15 +659,102 @@ const ARCH_TERMINAL: &[u8] = br#"test "$(id -u):$(id -g)" = 399:399 && test -t 0
 exit $?
 "#;
 
-#[test]
-#[ignore = "requires a capped reflink filesystem, rootless Podman and the pinned Arch which fixture"]
-fn reproducibility_which_on_fresh_roots_and_installs_offline() -> Result<()> {
-    use super::{
-        REPLAY_SOURCE_MTIMES, ShellExit, TerminalAction, archive_metadata,
-        assert_native_build_date, assert_reproducibility, metadata_field, relocate_sources,
-        terminal, unix_seconds,
-    };
+fn assert_which_binary(outputs: &VerifiedOutputs) -> Result<u64> {
+    let decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+        File::open(outputs.path().join(WHICH))?,
+        64 * 1024 * 1024,
+    )?;
+    let mut archive = tar::Archive::new(decoder);
+    let mut info = String::new();
+    let (mut pkgdate, mut builddate, mut executable_mtime) = (None, None, None);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let (metadata, arch_field, date) = match entry.path()?.to_str() {
+            Some(".PKGINFO") => (".PKGINFO", "arch", &mut pkgdate),
+            Some(".BUILDINFO") => (".BUILDINFO", "pkgarch", &mut builddate),
+            Some("usr/bin/which") => {
+                ensure!(
+                    entry.header().entry_type().is_file(),
+                    "which is not a regular file"
+                );
+                executable_mtime = Some(entry.header().mtime()?);
+                continue;
+            }
+            _ => continue,
+        };
+        info.clear();
+        entry.read_to_string(&mut info)?;
+        for (field, expected) in [
+            ("pkgname", "which"),
+            ("pkgver", "2.26-1"),
+            (arch_field, ARCH),
+        ] {
+            assert_eq!(
+                metadata_field(&info, field)?,
+                expected,
+                "{metadata}: {field}"
+            );
+        }
+        if metadata == ".BUILDINFO" {
+            assert_eq!(metadata_field(&info, "startdir")?, "/ubs-build/arch-recipe");
+            assert_eq!(metadata_field(&info, "builddir")?, "/ubs-build/arch-build");
+        }
+        let stamp = metadata_field(&info, "builddate")?.parse()?;
+        assert_eq!(entry.header().mtime()?, stamp, "{metadata}: tar mtime");
+        *date = Some(stamp);
+    }
+    let stamp = pkgdate.context("missing which .PKGINFO")?;
+    assert_eq!(builddate.context("missing which .BUILDINFO")?, stamp);
+    assert_eq!(
+        executable_mtime.context("missing usr/bin/which")?,
+        stamp,
+        "usr/bin/which: tar mtime"
+    );
+    Ok(stamp)
+}
 
+fn exercise_which_terminal(
+    test: &mut Setup,
+    working: &Root,
+    pristine: &Root,
+    identity: RootIdentity,
+) -> Result<()> {
+    let (exit, transcript) = terminal(
+        &mut test.harness,
+        working.work(identity),
+        &test.profile,
+        test.budget,
+        test.staging.path(),
+        [
+            (b"" as &[u8], TerminalAction::Resize),
+            (b"", TerminalAction::Bytes(ARCH_TERMINAL)),
+        ],
+    )?;
+    ensure!(
+        exit == ShellExit::Code(0),
+        "Arch work root or file-capability confinement changed:\n{}",
+        log_tail(&transcript)
+    );
+    let (exit, transcript) = terminal(
+        &mut test.harness,
+        pristine.work(identity),
+        &test.profile,
+        test.budget,
+        test.staging.path(),
+        [(
+            b"" as &[u8],
+            TerminalAction::Bytes(b"test ! -e /ubs-build/arch-recipe/PKGBUILD\nexit $?\n"),
+        )],
+    )?;
+    ensure!(
+        exit == ShellExit::Code(0),
+        "Arch build mutated its pristine sibling:\n{}",
+        log_tail(&transcript)
+    );
+    Ok(())
+}
+
+fn replay_which(buildtime: Option<u64>) -> Result<()> {
     let mut test = Setup::new()?;
     for mtime in REPLAY_SOURCE_MTIMES {
         let attempt = tempdir()?;
@@ -673,7 +763,15 @@ fn reproducibility_which_on_fresh_roots_and_installs_offline() -> Result<()> {
             attempt.path(),
             mtime,
         )?;
-        let run = LocalRun::new(input, test.profile.clone(), test.budget)?;
+        let run = LocalRun::new_with_policy(
+            input,
+            test.profile.clone(),
+            test.budget,
+            LocalBuildPolicy {
+                buildtime,
+                ..Default::default()
+            },
+        )?;
         let baseline = test.baseline()?;
         let (installed, log) = test.harness.observe(attempt.path(), |session| {
             run.install(baseline.fresh(), session)
@@ -690,63 +788,48 @@ fn reproducibility_which_on_fresh_roots_and_installs_offline() -> Result<()> {
         let finished = unix_seconds()?;
         let outputs = outputs
             .with_context(|| format!("build GNU which for mtime {mtime}:\n{}", log_tail(&log)))?;
-        assert_reproducibility(&log, "arch", attempt.path())?;
+        assert_reproducibility(&log, "arch", attempt.path(), buildtime)?;
         assert_outputs(&outputs, &[WHICH, WHICH_SRC])?;
-        let decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
-            File::open(outputs.path().join(WHICH))?,
-            64 * 1024 * 1024,
-        )?;
-        let info = archive_metadata(decoder, ".BUILDINFO")?;
-        for (field, expected) in [
-            ("pkgname", "which"),
-            ("pkgver", "2.26-1"),
-            ("pkgarch", ARCH),
-            ("startdir", "/ubs-build/arch-recipe"),
-            ("builddir", "/ubs-build/arch-build"),
-        ] {
-            assert_eq!(metadata_field(&info, field)?, expected, "{field}");
+        let stamp = assert_which_binary(&outputs)?;
+        if let Some(epoch) = buildtime {
+            assert_eq!(
+                stamp, epoch,
+                "{WHICH}: makepkg did not adopt the frozen epoch"
+            );
+        } else {
+            assert_native_build_date(WHICH, stamp, started, finished)?;
+            exercise_which_terminal(&mut test, &working, &pristine, identity)?;
         }
-        assert_native_build_date(
-            WHICH,
-            metadata_field(&info, "builddate")?.parse()?,
-            started,
-            finished,
-        )?;
-        let (exit, transcript) = terminal(
-            &mut test.harness,
-            working.work(identity),
-            &test.profile,
-            test.budget,
-            test.staging.path(),
-            [
-                (b"" as &[u8], TerminalAction::Resize),
-                (b"", TerminalAction::Bytes(ARCH_TERMINAL)),
-            ],
-        )?;
-        ensure!(
-            exit == ShellExit::Code(0),
-            "Arch work root or file-capability confinement changed:\n{}",
-            log_tail(&transcript)
-        );
-        let (exit, transcript) = terminal(
-            &mut test.harness,
-            pristine.work(identity),
-            &test.profile,
-            test.budget,
-            test.staging.path(),
-            [(
-                b"" as &[u8],
-                TerminalAction::Bytes(b"test ! -e /ubs-build/arch-recipe/PKGBUILD\nexit $?\n"),
-            )],
-        )?;
-        ensure!(
-            exit == ShellExit::Code(0),
-            "Arch build mutated its pristine sibling:\n{}",
-            log_tail(&transcript)
-        );
+        // makepkg normalizes binary package members, not the generated source
+        // package members. Check the source identity without equating timestamps.
+        let reader = flate2::read::GzDecoder::new(File::open(outputs.path().join(WHICH_SRC))?);
+        let info = archive_metadata(reader, ".SRCINFO")?;
+        for line in [
+            "pkgbase = which",
+            "pkgname = which",
+            "pkgver = 2.26",
+            "pkgrel = 1",
+        ] {
+            ensure!(
+                info.lines().any(|entry| entry.trim() == line),
+                "{WHICH_SRC}: .SRCINFO has no {line}"
+            );
+        }
         install_which(&test.install_image, &outputs)?;
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires a capped reflink filesystem, rootless Podman and the pinned Arch which fixture"]
+fn reproducibility_which_on_fresh_roots_and_installs_offline() -> Result<()> {
+    replay_which(None)
+}
+
+#[test]
+#[ignore = "requires a capped reflink filesystem, rootless Podman and the pinned Arch which fixture"]
+fn reproducibility_which_with_frozen_epoch() -> Result<()> {
+    replay_which(Some(super::REPLAY_EPOCH))
 }
 
 #[test]

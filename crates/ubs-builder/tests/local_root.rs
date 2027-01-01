@@ -19,9 +19,9 @@
 //! The `reproducibility` filter runs the four native package replays with
 //! different host paths and source mtimes. Prepare each module's pinned
 //! inputs and offline images, or use the individual module/test filter.
-//! The public local entry has no trusted epoch: these tests check guest paths,
-//! the missing-epoch policy, and native timestamp/installation evidence, not
-//! identical packages or signatures.
+//! The replays exercise both native defaults and a fixed epoch supplied via
+//! the local build policy. They check guest paths, native metadata and
+//! installation evidence, not identical packages or signatures.
 //! The project KVM acceptance runs separately as `--test local_root_kvm`.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -78,6 +78,7 @@ const ID_MAP: &str = "0:0:65536";
 const WALL: Duration = Duration::from_secs(240);
 const TERMINAL_WALL: Duration = Duration::from_secs(45);
 const REPLAY_SOURCE_MTIMES: [u64; 2] = [978_307_200, 1_009_843_200];
+const REPLAY_EPOCH: u64 = 1_735_689_600;
 
 #[derive(Clone, Copy, Debug)]
 enum CheckCase {
@@ -211,7 +212,12 @@ fn unix_seconds() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-fn assert_reproducibility(log: &[u8], format: &str, host_inputs: &Path) -> Result<()> {
+fn assert_reproducibility(
+    log: &[u8],
+    format: &str,
+    host_inputs: &Path,
+    buildtime: Option<u64>,
+) -> Result<()> {
     let log_text = String::from_utf8_lossy(log);
     let policy = format!("reproducibility policy=1 format={format} ");
     let entry = log_text
@@ -223,9 +229,17 @@ fn assert_reproducibility(log: &[u8], format: &str, host_inputs: &Path) -> Resul
                 log_tail(log)
             )
         })?;
+    let epoch = buildtime.map_or_else(
+        || "epoch=missing".to_owned(),
+        |epoch| format!("epoch={epoch}"),
+    );
     for expected in [
-        "epoch=missing",
-        "source=missing",
+        epoch.as_str(),
+        if buildtime.is_some() {
+            "source=explicit"
+        } else {
+            "source=missing"
+        },
         "guest_workdir=/ubs-build",
         "path_mapping=disabled",
     ] {
@@ -1725,6 +1739,8 @@ fn leap_patch_setup() -> Result<LeapPatchSetup> {
 #[test]
 #[ignore = "requires rootless Podman, capped reflink roots, and the pinned Leap patch fixture"]
 fn reproducibility_rpm_patch_on_fresh_roots() -> Result<()> {
+    use ubs_builder::local::LocalBuildPolicy;
+
     let LeapPatchSetup {
         mounts,
         budget,
@@ -1733,12 +1749,46 @@ fn reproducibility_rpm_patch_on_fresh_roots() -> Result<()> {
         mut harness,
     } = leap_patch_setup()?;
     let mut fixture = Fixture::prepare(false)?;
-    for mtime in REPLAY_SOURCE_MTIMES {
+    // Keep one native-default run and replay the same explicit epoch on
+    // independently installed roots with different host input paths and mtimes.
+    let mut previous_payload_headers = None;
+    for (buildtime, mtime) in [
+        (None, REPLAY_SOURCE_MTIMES[0]),
+        (Some(REPLAY_EPOCH), REPLAY_SOURCE_MTIMES[0]),
+        (Some(REPLAY_EPOCH), REPLAY_SOURCE_MTIMES[1]),
+    ] {
         let attempt = tempdir()?;
-        let run = LocalRun::new(
-            relocate_sources(inputs(&mut fixture)?, attempt.path(), mtime)?,
+        let mut input = inputs(&mut fixture)?;
+        let source = input
+            .sources
+            .iter_mut()
+            .find(|s| s.name == "patch.spec")
+            .context("missing patch.spec")?;
+        let mut recipe = String::new();
+        source.object.file.read_to_string(&mut recipe)?;
+        let recipe = recipe.replacen(
+            "\n%build\n",
+            r#"
+%build
+cat > ubs-path-probe.c <<'EOF'
+extern int puts(const char *);
+int main(void) { puts("ubs-file-probe=" __FILE__); }
+EOF
+gcc -g "-ffile-prefix-map=$PWD=/usr/src/ubs-replay" "$PWD/ubs-path-probe.c" -o ubs-path-probe
+./ubs-path-probe
+rm ubs-path-probe ubs-path-probe.c
+"#,
+            1,
+        );
+        *source = source_bytes("patch.spec", recipe.as_bytes())?;
+        let run = LocalRun::new_with_policy(
+            relocate_sources(input, attempt.path(), mtime)?,
             profile.clone(),
             budget,
+            LocalBuildPolicy {
+                buildtime,
+                ..LocalBuildPolicy::default()
+            },
         )?;
         let baseline = Root::directory(&mounts.join("baseline"))?;
         let (installed, log) = harness.observe(attempt.path(), |session| {
@@ -1755,7 +1805,12 @@ fn reproducibility_rpm_patch_on_fresh_roots() -> Result<()> {
         let finished = unix_seconds()?;
         let outputs = built
             .with_context(|| format!("build Leap patch for mtime {mtime}:\n{}", log_tail(&log)))?;
-        assert_reproducibility(&log, "rpm", attempt.path())?;
+        assert_reproducibility(&log, "rpm", attempt.path(), buildtime)?;
+        assert_check_marker(
+            &log,
+            "ubs-file-probe=/usr/src/ubs-replay/ubs-path-probe.c",
+            true,
+        )?;
         assert_check_marker(&log, "# TOTAL: 45", true)?;
         assert_check_marker(&log, "# FAIL:  0", true)?;
         ensure!(
@@ -1781,15 +1836,48 @@ fn reproducibility_rpm_patch_on_fresh_roots() -> Result<()> {
             printf '%s\n' '--- /tmp/value' '+++ /tmp/value' '@@ -1 +1 @@' '-old' '+new' |
                 /usr/bin/patch /tmp/value >&2
             grep -Fxq new /tmp/value
-            rpm -qp --qf '%{BUILDTIME}\n' /patch.rpm /patch.src.rpm
+            rpm -qp --qf '%{BUILDTIME} %{BUILDHOST} %{PAYLOADFORMAT} %{PAYLOADCOMPRESSOR}\n' /patch.rpm /patch.src.rpm
             "#,
         )?;
         let dates: Vec<_> = std::str::from_utf8(&dates)?.lines().collect();
         let [binary, source] = dates.as_slice() else {
             bail!("expected timestamps from both RPMs, got {dates:?}");
         };
-        assert_native_build_date(&fixture.binary, binary.parse()?, started, finished)?;
-        assert_native_build_date(&fixture.source_rpm, source.parse()?, started, finished)?;
+        let mut compressors = [""; 2];
+        for (index, (artifact, header)) in
+            [(&fixture.binary, binary), (&fixture.source_rpm, source)]
+                .into_iter()
+                .enumerate()
+        {
+            let mut fields = header.split_ascii_whitespace();
+            let [
+                Some(stamp),
+                Some(host),
+                Some(format),
+                Some(compressor),
+                None,
+            ] = std::array::from_fn(|_| fields.next())
+            else {
+                bail!("invalid RPM build header: {header}");
+            };
+            assert_eq!(format, "cpio", "{artifact}: payload format");
+            let stamp = stamp.parse()?;
+            if let Some(epoch) = buildtime {
+                assert_eq!(stamp, epoch, "{artifact}: build time");
+                assert_eq!(host, "ubs.invalid", "{artifact}: build host");
+                compressors[index] = compressor;
+            } else {
+                assert_native_build_date(artifact, stamp, started, finished)?;
+            }
+        }
+        // rpm still owns the selected compressor and individual payload mtimes.
+        if buildtime.is_some() {
+            if let Some(previous) = &previous_payload_headers {
+                assert_eq!(*previous, compressors);
+            } else {
+                previous_payload_headers = Some(compressors.map(str::to_owned));
+            }
+        }
     }
     Ok(())
 }

@@ -818,6 +818,37 @@ fn leap_patch_offline_replay() -> Result<()> {
     expect_outcome(&second, Outcome::Success)?;
     for run in [&first, &second] {
         let source = artifact(run, &fixture.source_rpm, FileRole::SourcePackage)?;
+        let binary = artifact(run, &fixture.binary, FileRole::MainPackage)?;
+        ensure!(
+            String::from_utf8_lossy(&run.log).lines().any(|line| line.starts_with(
+                "reproducibility policy=1 format=rpm epoch=1735689600 source=explicit guest_workdir=/ubs-build ",
+            )),
+            "missing frozen RPM build epoch in guest log"
+        );
+        let mut inspect = docker();
+        mount_readonly(&mut inspect, &binary, "/result.rpm")?;
+        mount_readonly(&mut inspect, &source, "/result.src.rpm")?;
+        let headers = inspect
+            .args([
+                "--entrypoint",
+                "/usr/bin/rpm",
+                IMAGE,
+                "-qp",
+                "--qf",
+                "%{BUILDTIME} %{BUILDHOST}\n",
+                "/result.rpm",
+                "/result.src.rpm",
+            ])
+            .output()?;
+        ensure!(
+            headers.status.success(),
+            "could not read native RPM headers: {}",
+            String::from_utf8_lossy(&headers.stderr)
+        );
+        assert_eq!(
+            headers.stdout,
+            b"1735689600 ubs.invalid\n1735689600 ubs.invalid\n"
+        );
         let manifest = run
             .report
             .manifest
@@ -844,10 +875,7 @@ fn leap_patch_offline_replay() -> Result<()> {
             "runner did not pass output validation: {:?}",
             run.report.checks
         );
-        install_and_apply(
-            &artifact(run, &fixture.binary, FileRole::MainPackage)?,
-            &source,
-        )?;
+        install_and_apply(&binary, &source)?;
     }
     Ok(())
 }
