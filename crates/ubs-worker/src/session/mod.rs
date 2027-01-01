@@ -2296,7 +2296,7 @@ storage: {trusted_origins: ['https://storage.example']}
 build: {root_dir: /unused/build}
 cache: {dir: /unused/cache}
 workloads:
-  package: {formats: [rpm, deb, arch, apk], profile: /unused/package.yaml}
+  package: {formats: [rpm, deb, arch, apk]}
 "#;
         serde_saphyr::from_str(&[yaml, provider].concat()).expect("valid worker fixture")
     }

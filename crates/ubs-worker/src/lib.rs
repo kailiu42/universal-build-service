@@ -159,7 +159,7 @@ oidc: {issuer: 'https://idp.example', client_id: test, client_secret_file: /unus
 storage: {trusted_origins: ['https://storage.example']}
 build: {root_dir: /unused/build}
 provider: {kind: kvm, kvm: {vm: {}, budget: {}}}
-workloads: {package: {formats: [rpm], profile: /unused/package.yaml, pesign: true}}
+workloads: {package: {formats: [rpm], pesign: true}}
 cache: {dir: /unused/cache}
 "#,
         )?;

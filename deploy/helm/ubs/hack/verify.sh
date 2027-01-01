@@ -148,8 +148,10 @@ expect_schema_error /worker/config/provider/kvm/vm/disk worker.config.provider.k
 expect_schema_error /worker/config/cache/size worker.config.cache.size=20GB
 expect_schema_error /worker/config/build/logsizelimit worker.config.build.logsizelimit=0B
 expect_schema_error_args /worker/config/provider/kvm/budget --set worker.config.provider.kvm.budget.input_mib=4096
-expect_schema_error_args /worker/config/workloads --set worker.config.workloads.yocto.profile=/etc/ubs/yocto.yaml
+expect_schema_error_args /worker/config/workloads --set worker.config.workloads.yocto.workspace_dir=/srv/yocto
 expect_schema_error_args /worker/config/workloads/package --set worker.config.workloads.package.profile=/tmp/package.yaml
+expect_schema_error /worker/config/workloads/package worker.config.workloads.package.images.rpm=registry.example.net/builder:tag
+expect_schema_error /podWorker/config/workloads/package podWorker.config.workloads.package.images.rpm=registry.example.net/builder:tag
 expect_schema_error_args /worker/config/workloads/package/formats \
   --set-json 'worker.config.workloads.package.formats=["rpm","rpm"]'
 expect_schema_error_args /pesign/allowedPackages \

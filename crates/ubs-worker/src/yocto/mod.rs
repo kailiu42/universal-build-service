@@ -63,20 +63,13 @@ const PROGRESS_LINE_BYTES: usize = 4096;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 const INPUT_COPY_CHUNK: u64 = 4 * 1024 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     /// Dedicated local ext4/xfs directory for disposable KVM workspaces.
     pub(crate) workspace_dir: PathBuf,
     /// Trusted daemon-only cache directory, on the workspace filesystem.
     cache_dir: PathBuf,
-    pub(crate) disk_reserve: u64,
-    profile: Profile,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Profile {
-    version: u32,
     /// KVM only: path to the host's rootless virtiofs daemon.
     #[serde(default = "virtiofsd")]
     virtiofsd: PathBuf,
@@ -84,6 +77,7 @@ pub(crate) struct Profile {
     #[serde(default = "cache_max")]
     cache_max_bytes: u64,
     /// Allowed source shard HTTPS origins.
+    #[schemars(length(min = 1))]
     trusted_origins: Vec<String>,
     cachestore_url: String,
     cachestore_ca_file: Option<PathBuf>,
@@ -91,7 +85,7 @@ pub(crate) struct Profile {
     /// Minimum free workspace disk space, from 1 byte to `u64::MAX` bytes.
     #[serde(default = "disk_reserve", with = "crate::config::size_text::bytes_u64")]
     #[schemars(schema_with = "crate::config::size_text::bytes_u64_schema")]
-    disk_reserve: u64,
+    pub(crate) disk_reserve: u64,
     #[serde(default = "free_inodes")]
     min_free_inodes: u64,
     #[serde(default = "cache_age")]
@@ -130,7 +124,9 @@ fn cache_object_limit() -> u64 {
     2 * 1024 * 1024 * 1024
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Deserialize, JsonSchema, Eq, Ord, PartialEq, PartialOrd, Serialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Release {
     Kirkstone,
@@ -161,34 +157,15 @@ impl Release {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Image {
-    image: Option<String>,
-    manifest: Option<PathBuf>,
-    digest: String,
-    /// The deployment owner has certified this release on its Podman profile.
-    #[serde(default)]
-    podman_certified: bool,
+#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields, untagged)]
+enum Image {
+    Kvm { manifest: PathBuf, digest: String },
+    Podman { image: String },
 }
 
 impl Settings {
-    pub(crate) fn from_profile(
-        profile: Profile,
-        workspace_dir: PathBuf,
-        cache_dir: PathBuf,
-    ) -> Result<Self> {
-        ensure!(profile.version == 1, "unsupported Yocto profile version");
-        Ok(Self {
-            workspace_dir,
-            cache_dir,
-            disk_reserve: profile.disk_reserve,
-            profile,
-        })
-    }
-
     pub(crate) fn validate(&self, vm: VmType) -> Result<()> {
-        let profile = &self.profile;
         for path in [&self.workspace_dir, &self.cache_dir] {
             ensure!(
                 path.is_absolute()
@@ -210,54 +187,41 @@ impl Settings {
             "yocto workspace and cache must be disjoint"
         );
         ensure!(
-            !profile.trusted_origins.is_empty(),
+            !self.trusted_origins.is_empty(),
             "yocto.trusted_origins is empty"
         );
-        TrustedOrigins::new(profile.trusted_origins.iter().map(String::as_str))?;
-        let _ = CacheClient::builder(&profile.cachestore_url)?;
+        TrustedOrigins::new(self.trusted_origins.iter().map(String::as_str))?;
+        let _ = CacheClient::builder(&self.cachestore_url)?;
         ensure!(
-            !profile.executors.is_empty()
-                && profile
-                    .executors
-                    .values()
-                    .all(|image| valid_digest(&image.digest)),
-            "yocto.executors requires sha256 OCI manifest digests"
+            !self.executors.is_empty(),
+            "yocto.executors requires at least one release"
         );
         match vm {
             VmType::Podman => ensure!(
-                profile
-                    .executors
-                    .values()
-                    .all(|image| image.manifest.is_none()
-                        && image.image.as_ref().is_some_and(|reference| {
-                            !reference.is_empty()
-                                && !reference.starts_with('-')
-                                && !reference.contains('@')
-                                && !reference
-                                    .chars()
-                                    .any(|c| c.is_control() || c.is_whitespace())
-                        })),
-                "Podman Yocto executors require local image references"
+                self.executors.values().all(|image| matches!(
+                    image,
+                    Image::Podman { image } if !image.contains('@') && crate::config::image_reference(image)
+                )),
+                "Podman Yocto executors require local image references without a configured digest"
             ),
             VmType::Kvm => ensure!(
-                profile.virtiofsd.is_absolute()
-                    && profile.executors.values().all(|image| {
-                        image.image.is_none()
-                            && image.manifest.as_ref().is_some_and(|path| {
-                                path.is_absolute() && path.file_name().is_some()
-                            })
-                    }),
-                "KVM Yocto executors require absolute release manifest and virtiofsd paths"
+                self.virtiofsd.is_absolute()
+                    && self.executors.values().all(|image| matches!(
+                        image,
+                        Image::Kvm { manifest, digest } if manifest.is_absolute()
+                            && manifest.file_name().is_some() && valid_digest(digest)
+                    )),
+                "KVM Yocto executors require absolute release manifest and virtiofsd paths and SHA-256 OCI manifest digests"
             ),
             VmType::Kube => anyhow::bail!("Kubernetes is not a Yocto executor backend"),
         }
         ensure!(
-            profile.min_free_inodes > 0
-                && profile.cache_retention_seconds > 0
-                && profile.cache_max_bytes > 0
-                && (1..=86_400).contains(&profile.writeback_seconds)
-                && profile.unit_log_bytes > 0
-                && profile.cache_object_bytes > 0,
+            self.min_free_inodes > 0
+                && self.cache_retention_seconds > 0
+                && self.cache_max_bytes > 0
+                && (1..=86_400).contains(&self.writeback_seconds)
+                && self.unit_log_bytes > 0
+                && self.cache_object_bytes > 0,
             "invalid Yocto workspace or cache limits"
         );
         Ok(())
@@ -272,20 +236,19 @@ impl Settings {
         CacheClient,
         reqwest::Client,
     )> {
-        let profile = &self.profile;
-        let trust = TrustedOrigins::new(profile.trusted_origins.iter().map(String::as_str))?;
+        let trust = TrustedOrigins::new(self.trusted_origins.iter().map(String::as_str))?;
         let plane = config.plane_with_origins(trust)?;
-        let origins = profile
+        let origins = self
             .trusted_origins
             .iter()
             .map(|origin| Url::parse(origin).map(|url| url.origin()))
             .collect::<Result<_, _>>()?;
-        let mut cache = CacheClient::builder(&profile.cachestore_url)?;
+        let mut cache = CacheClient::builder(&self.cachestore_url)?;
         let mut probe = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(CACHE_PROBE_TIMEOUT);
-        let pem = profile
+        let pem = self
             .cachestore_ca_file
             .as_ref()
             .map(fs::read)
@@ -344,7 +307,6 @@ impl Host {
         config: &WorkerConfig,
         podman: Option<&Podman>,
     ) -> Result<Self> {
-        let profile = &settings.profile;
         let (trust, plane, cache, probe) = settings.clients(config)?;
         let workspace_lock = private_dir(&settings.workspace_dir)?;
         let cache_lock = private_dir(&settings.cache_dir)?;
@@ -366,14 +328,13 @@ impl Host {
                     workspace_lock.metadata()?.dev() == cache_lock.metadata()?.dev(),
                     "yocto cache and workspace must share a filesystem for download hard links"
                 );
-                Kvm::probe(&profile.virtiofsd).await?;
-                for (&release, image) in &profile.executors {
-                    let manifest = image
-                        .manifest
-                        .clone()
-                        .context("missing KVM release manifest")?;
-                    let digest = image.digest.clone();
-                    let virtiofsd = profile.virtiofsd.clone();
+                Kvm::probe(&settings.virtiofsd).await?;
+                for (&release, image) in &settings.executors {
+                    let Image::Kvm { manifest, digest } = image else {
+                        anyhow::bail!("missing KVM release manifest");
+                    };
+                    let (manifest, digest) = (manifest.clone(), digest.clone());
+                    let virtiofsd = settings.virtiofsd.clone();
                     let executor = tokio::task::spawn_blocking(move || {
                         Kvm::load(&manifest, &digest, release, virtiofsd)
                     })
@@ -384,28 +345,32 @@ impl Host {
             }
             VmType::Podman => {
                 let podman = podman.context("missing qualified Yocto Podman runtime")?;
-                for (&release, image) in &profile.executors {
-                    if !image.podman_certified {
-                        continue;
+                for (&release, image) in &settings.executors {
+                    let Image::Podman { image } = image else {
+                        anyhow::bail!("missing Podman Yocto image");
+                    };
+                    match PodmanYocto::qualify(podman, release.name(), image, cache::bind).await {
+                        Ok(executor) => {
+                            executors.insert(release, Backend::Podman(executor));
+                        }
+                        Err(error) if error.is::<ubs_builder::driver::ReapError>() => {
+                            return Err(error).with_context(|| {
+                                format!("qualifying Podman Yocto {}", release.name())
+                            });
+                        }
+                        Err(error) => {
+                            podman.check_host()?;
+                            tracing::warn!(
+                                release = release.name(),
+                                error = %error,
+                                "skipping unqualified Podman Yocto release"
+                            );
+                        }
                     }
-                    let reference = image
-                        .image
-                        .as_deref()
-                        .context("missing Podman Yocto image")?;
-                    let executor = PodmanYocto::qualify(
-                        podman,
-                        release.name(),
-                        reference,
-                        &image.digest,
-                        cache::bind,
-                    )
-                    .await
-                    .with_context(|| format!("qualifying Podman Yocto {}", release.name()))?;
-                    executors.insert(release, Backend::Podman(executor));
                 }
                 ensure!(
                     !executors.is_empty(),
-                    "no deployment-certified Podman Yocto releases"
+                    "no configured Podman Yocto releases qualified"
                 );
                 let mirrors = cache_dir.join("podman-mirrors");
                 match fs::remove_dir_all(&mirrors) {
@@ -421,7 +386,7 @@ impl Host {
             VmType::Kube => anyhow::bail!("Kubernetes is not a Yocto executor backend"),
         };
         let response = probe
-            .get(&profile.cachestore_url)
+            .get(&settings.cachestore_url)
             .send()
             .await
             .map_err(|error| error.without_url())
@@ -432,8 +397,8 @@ impl Host {
         );
         let layers = LayerCache::open(cache_dir.join("layers")).await?;
         let collector = layers.clone();
-        let age = Duration::from_secs(profile.cache_retention_seconds);
-        let limit = profile.cache_max_bytes;
+        let age = Duration::from_secs(settings.cache_retention_seconds);
+        let limit = settings.cache_max_bytes;
         let gc_dir = cache_dir.clone();
         let gc = tokio::spawn(async move {
             let mut ticks = time::interval(GC_PERIOD);
@@ -457,7 +422,7 @@ impl Host {
             workspaces,
             cache_dir,
             disk_reserve_bytes: settings.disk_reserve,
-            min_free_inodes: profile.min_free_inodes,
+            min_free_inodes: settings.min_free_inodes,
             podman_build_root,
             _workspace_lock: workspace_lock,
             _cache_lock: cache_lock,
@@ -873,12 +838,11 @@ async fn execute_job(
         .ok_or("missing Yocto host configuration")?;
     let config = &runtime.config;
     let settings = config.yocto().ok_or("missing Yocto settings")?;
-    let profile = &settings.profile;
     let context = task.execution.as_ref().ok_or("missing Yocto execution")?;
     let backend = host.executor(context).ok_or("missing Yocto executor")?;
     let backend = match backend {
         Backend::Podman(backend) => {
-            return execute_podman(host, profile, backend, job, task, context, progress).await;
+            return execute_podman(host, settings, backend, job, task, context, progress).await;
         }
         Backend::Kvm(backend) => backend,
     };
@@ -928,7 +892,7 @@ async fn execute_job(
             task,
             &sockets,
             &spool,
-            profile.cache_object_bytes.min(charged.disk_bytes),
+            settings.cache_object_bytes.min(charged.disk_bytes),
         )
         .map_err(|error| {
             ExecuteFailure::with_error("yocto_setup", "could not open Yocto cache relays", error)
@@ -979,18 +943,18 @@ async fn execute_job(
             build_timeout: config.build.timeout,
             kill_grace: config.build.kill_grace,
             reserve_bytes: settings.disk_reserve,
-            reserve_inodes: profile.min_free_inodes,
+            reserve_inodes: settings.min_free_inodes,
             log_limit: config.build.logsizelimit,
         }, &channels, job.cancel.clone());
         tokio::pin!(run);
         let mut sent = HashSet::new();
-        let interval = Duration::from_secs(profile.writeback_seconds);
+        let interval = Duration::from_secs(settings.writeback_seconds);
         let writes = async {
             let mut ticks = time::interval_at(Instant::now() + interval, interval);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 ticks.tick().await;
-                writeback(host, job, task, &work, &spool, &mut sent, profile.cache_object_bytes).await;
+                writeback(host, job, task, &work, &spool, &mut sent, settings.cache_object_bytes).await;
             }
         };
         let finished = tokio::select! {
@@ -1032,10 +996,10 @@ async fn execute_job(
         tokio::select! {
             biased;
             _ = cancelled.wait_for(|mode| *mode != CancelMode::Unspecified) => {}
-            _ = time::timeout(interval, writeback(host, job, task, &work, &spool, &mut sent, profile.cache_object_bytes)) => {}
+            _ = time::timeout(interval, writeback(host, job, task, &work, &spool, &mut sent, settings.cache_object_bytes)) => {}
         }
         if !finish.stdout.is_empty() {
-            match results::collect(task, &work, &job.root, &finish.stdout, profile.unit_log_bytes,
+            match results::collect(task, &work, &job.root, &finish.stdout, settings.unit_log_bytes,
                 config.build.logsizelimit, charged.disk_bytes).await
             {
                 Ok(report) => {
@@ -1052,7 +1016,7 @@ async fn execute_job(
         } else {
             completion.outcome = JobOutcome::Failed;
         }
-        let _ = results::logs(task, &work, &job.root, profile.unit_log_bytes, config.build.logsizelimit).await;
+        let _ = results::logs(task, &work, &job.root, settings.unit_log_bytes, config.build.logsizelimit).await;
         Ok(completion)
     }.await;
     // Never clean a workspace that may still back a live VM or virtiofs daemon.
@@ -1075,7 +1039,7 @@ async fn execute_job(
 
 async fn execute_podman(
     host: &Host,
-    profile: &Profile,
+    settings: &Settings,
     backend: &PodmanYocto,
     job: &Job,
     task: &YoctoTask,
@@ -1129,7 +1093,7 @@ async fn execute_podman(
     }
     let limits = PodmanDiskLimits::new(
         available - staged_bytes,
-        profile.cache_object_bytes,
+        settings.cache_object_bytes,
         config.build.logsizelimit,
     );
     let mut relays = cache::relays(
@@ -1169,7 +1133,7 @@ async fn execute_podman(
         encode_request(task, context, budget.jobs, RelayConfig::unix()).map_err(|error| {
             ExecuteFailure::with_error("yocto_setup", "could not encode Yocto request", error)
         })?;
-    let interval = Duration::from_secs(profile.writeback_seconds);
+    let interval = Duration::from_secs(settings.writeback_seconds);
     let mut sent = HashSet::new();
     let finish = {
         let run = backend.run(podman_yocto::Run {
@@ -1185,8 +1149,8 @@ async fn execute_podman(
             log_limit: limits.log_bytes,
             reserve: podman_yocto::Reserve {
                 root: slot,
-                bytes: profile.disk_reserve,
-                inodes: profile.min_free_inodes,
+                bytes: settings.disk_reserve,
+                inodes: settings.min_free_inodes,
             },
         });
         // During the build the scanner can read finalized, ordinary-mode
@@ -1261,7 +1225,7 @@ async fn execute_podman(
             &paths.work,
             &job.root,
             &finish.stdout,
-            profile.unit_log_bytes,
+            settings.unit_log_bytes,
             limits.log_bytes,
             limits.artifact_bytes,
         )
@@ -1289,7 +1253,7 @@ async fn execute_podman(
         task,
         &paths.work,
         &job.root,
-        profile.unit_log_bytes,
+        settings.unit_log_bytes,
         limits.log_bytes,
     )
     .await;

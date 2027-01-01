@@ -7,7 +7,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::{
         fd::OwnedFd,
         unix::{
@@ -24,7 +24,6 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
-    fs::{OFlags, fcntl_getfl, fcntl_setfl},
     io::Errno,
     process::{Pid, Signal, kill_process_group},
 };
@@ -54,7 +53,6 @@ struct Inner {
     engine: probe::Engine,
     owner: String,
     userns_size: u32,
-    slots: u32,
     // An occupied entry is either live or quarantined. Only a verified reap
     // clears it, including when the builder drops a connection without finish.
     occupied: Mutex<HashSet<u32>>,
@@ -88,18 +86,19 @@ impl Podman {
         })
         .collect::<Vec<_>>();
         tokio::task::spawn_blocking(move || {
-            let engine = probe::Engine::open()?;
             let workspace = workspace::Workspace::open(build_root, locked_root, slots)?;
             let owner = format!(
                 "ubs-{}",
-                hex::encode(Sha256::digest(workspace.root().as_os_str().as_encoded_bytes()))
+                hex::encode(Sha256::digest(
+                    workspace.root().as_os_str().as_encoded_bytes()
+                ))
             );
+            let engine = probe::Engine::open(&owner)?;
             let inner = Arc::new(Inner {
                 workspace,
                 engine,
                 owner,
                 userns_size,
-                slots,
                 occupied: Mutex::new(HashSet::new()),
                 yocto_images: Mutex::new(HashSet::new()),
             });
@@ -109,27 +108,32 @@ impl Podman {
                 inner.clear(slot)?;
             }
             inner.workspace.check()?;
-            let mut provider = Self { inner, package: HashMap::new() };
+            let mut provider = Self {
+                inner,
+                package: HashMap::new(),
+            };
             for (format, reference) in package {
-                let (_, digest) = reference.rsplit_once('@').context("missing Package image manifest digest")?;
-                let qualified = provider.inner.engine.inspect_image(&reference, digest)
-                    .and_then(|id| {
-                        provider.probe_package(&id, format == PackageFormat::Arch)?;
-                        Ok(id)
+                let qualified = provider
+                    .inner
+                    .engine
+                    .resolve_image(&reference)
+                    .and_then(|image| {
+                        provider.probe_package(&image.id, format == PackageFormat::Arch)?;
+                        Ok(image.id)
                     });
                 let id = match qualified {
                     Ok(id) => id,
                     Err(error) if error.downcast_ref::<ReapError>().is_some() => return Err(error),
                     Err(error) => {
-                        provider.inner.engine.check()?;
-                        provider.inner.workspace.check()?;
-                        tracing::warn!(?format, error = %format!("{error:#}"), "withholding failed Podman Package format");
+                        provider.check_host()?;
+                        tracing::warn!(
+                            ?format,
+                            error = %format!("{error:#}"),
+                            "withholding failed Podman Package format"
+                        );
                         continue;
                     }
                 };
-                if provider.package.is_empty() {
-                    provider.inner.probe_automatic_namespaces(&id, false)?;
-                }
                 provider.package.insert(format, (reference, id));
             }
             Ok(provider)
@@ -138,8 +142,8 @@ impl Podman {
         .context("join Podman host qualification")?
     }
 
-    pub(crate) fn qualifies_package(&self, format: PackageFormat) -> bool {
-        self.package.contains_key(&format)
+    pub(super) fn package_image_id(&self, format: PackageFormat) -> Option<&str> {
+        self.package.get(&format).map(|(_, id)| id.as_str())
     }
 
     pub(crate) fn check_host(&self) -> Result<()> {
@@ -343,6 +347,7 @@ impl Podman {
             .args(argv);
         self.inner.start(
             slot,
+            image,
             command,
             deadline,
             if probe {
@@ -353,22 +358,20 @@ impl Podman {
         )
     }
 
-    pub(crate) fn inspect_yocto_image(&self, reference: &str, digest: &str) -> Result<String> {
-        let digest = if digest.starts_with("sha256:") {
-            digest.to_owned()
-        } else {
-            format!("sha256:{digest}")
-        };
-        let id = self.inner.engine.inspect_image(reference, &digest)?;
-        if self.package.is_empty() {
-            self.inner.probe_automatic_namespaces(&id, true)?;
-        }
-        self.inner
-            .yocto_images
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Podman image state poisoned"))?
-            .insert(id.clone());
-        Ok(id)
+    pub(super) async fn resolve_yocto_image(&self, reference: &str) -> Result<(String, String)> {
+        let inner = Arc::clone(&self.inner);
+        let reference = reference.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let image = inner.engine.resolve_image(&reference)?;
+            inner
+                .yocto_images
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Podman image state poisoned"))?
+                .insert(image.id.clone());
+            Ok((image.id, image.manifest_digest))
+        })
+        .await
+        .context("join Podman Yocto image resolution")?
     }
 
     pub(crate) fn launch_yocto(
@@ -427,7 +430,8 @@ impl Podman {
         if qualification {
             command.arg(super::podman_yocto::PROBE);
         }
-        self.inner.start(slot, command, deadline, Stdio::piped())
+        self.inner
+            .start(slot, image, command, deadline, Stdio::piped())
     }
 }
 
@@ -468,7 +472,7 @@ impl Inner {
     }
 
     fn create(&self, slot: u32, budget: Budget, deadline: Instant) -> Result<Command> {
-        self.engine.check()?;
+        self.engine.check_active()?;
         let cpu = budget
             .cpu_limit_millis
             .checked_mul(100)
@@ -482,7 +486,6 @@ impl Inner {
         command.args([
             "create",
             "--interactive",
-            "--pull=never",
             "--network=none",
             "--no-hosts",
             "--no-hostname",
@@ -532,6 +535,7 @@ impl Inner {
     fn start(
         self: &Arc<Self>,
         slot: u32,
+        image: &str,
         mut create: Command,
         deadline: Instant,
         stderr: Stdio,
@@ -566,6 +570,22 @@ impl Inner {
                 "Podman create did not return a full container ID"
             );
             attached.id = Some(id.to_owned());
+            let inspected = probe::capture(
+                self.engine.command_until(deadline)?.args([
+                    "container",
+                    "inspect",
+                    "--format={{.Image}}",
+                    "--",
+                    id,
+                ]),
+                "verify immutable Podman container image",
+            )?;
+            let actual = std::str::from_utf8(&inspected.stdout)?.trim();
+            ensure!(
+                actual.strip_prefix("sha256:").unwrap_or(actual)
+                    == image.strip_prefix("sha256:").unwrap_or(image),
+                "Podman container image changed after qualification"
+            );
             ensure!(
                 Instant::now() < deadline,
                 "Podman startup deadline exceeded"
@@ -596,101 +616,6 @@ impl Inner {
             return Err(error);
         }
         Ok(attached)
-    }
-
-    fn probe_automatic_namespaces(self: &Arc<Self>, image: &str, python: bool) -> Result<()> {
-        let budget = Budget {
-            cpu_limit_millis: 100,
-            memory_bytes: 64 << 20,
-            disk_bytes: 0,
-            jobs: 1,
-        };
-        let launch = |slot| -> Result<YoctoAttached> {
-            let deadline = Instant::now() + PROBE_TIMEOUT;
-            let mut create = self.create(slot, budget, deadline)?;
-            create
-                .arg(format!("--userns=auto:size={}", self.userns_size))
-                .arg("--user=0:0");
-            if python {
-                create.args([
-                    "--entrypoint=/usr/bin/python3",
-                    "--",
-                    image,
-                    "-c",
-                    "import sys; sys.stdout.write('1'); sys.stdout.flush(); sys.stdin.read()",
-                ]);
-            } else {
-                create.args([
-                    "--entrypoint=/usr/bin/sh",
-                    "--",
-                    image,
-                    "-ec",
-                    "printf 1; read -r _",
-                ]);
-            }
-            let mut attached = self.start(slot, create, deadline, Stdio::inherit())?;
-            if let Err(error) = attached.wait_ready(deadline) {
-                attached.reap(false)?;
-                return Err(error);
-            }
-            Ok(attached)
-        };
-        // These run before registration, without workspace or relay mounts.
-        qualify_namespace_capacity(
-            self.slots,
-            launch,
-            |running| {
-                let mut uids = Vec::new();
-                let mut gids = Vec::new();
-                for attached in running {
-                    let (uid, gid) = self.maps(
-                        attached
-                            .id
-                            .as_deref()
-                            .context("missing namespace probe ID")?,
-                    )?;
-                    uids.extend(uid);
-                    gids.extend(gid);
-                }
-                probe::disjoint(&mut uids)?;
-                probe::disjoint(&mut gids)?;
-                self.engine.check_active()
-            },
-            |attached| attached.reap(false),
-        )
-    }
-
-    fn maps(&self, id: &str) -> Result<(Vec<probe::IdRange>, Vec<probe::IdRange>)> {
-        let output = probe::capture(
-            self.engine.command(true).args([
-                "container",
-                "inspect",
-                "--format={{.State.Pid}}",
-                "--",
-                id,
-            ]),
-            "inspect live Podman namespace probe",
-        )?;
-        let pid: u32 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
-        ensure!(pid > 1, "Podman namespace probe is not running");
-        let base = format!("/proc/{pid}");
-        let cgroup = fs::read_to_string(format!("{base}/cgroup"))?;
-        ensure!(
-            cgroup.trim().strip_prefix("0::") == Some(self.engine.container_cgroup(id).as_str()),
-            "Podman probe is not in its dedicated delegated cgroup"
-        );
-        Ok((
-            probe::mapped_ranges(
-                &fs::read_to_string(format!("{base}/uid_map"))?,
-                self.userns_size,
-                rustix::process::geteuid().as_raw(),
-            )?,
-            probe::mapped_ranges(
-                &fs::read_to_string(format!("{base}/gid_map"))?,
-                self.userns_size,
-                rustix::process::getegid().as_raw(),
-            )?,
-        ))
     }
 
     fn recover(&self) -> Result<()> {
@@ -842,30 +767,6 @@ impl YoctoAttached {
         }
     }
 
-    fn wait_ready(&mut self, deadline: Instant) -> Result<()> {
-        let pipe = self
-            .child
-            .as_mut()
-            .and_then(|child| child.stdout.as_mut())
-            .context("missing Podman probe readiness pipe")?;
-        fcntl_setfl(&*pipe, fcntl_getfl(&*pipe)? | OFlags::NONBLOCK)?;
-        loop {
-            ensure!(
-                Instant::now() < deadline,
-                "Podman namespace probe did not become ready"
-            );
-            let mut marker = [0];
-            match pipe.read(&mut marker) {
-                Ok(1) if marker == *b"1" => return Ok(()),
-                Ok(_) => bail!("Podman namespace probe exited before readiness"),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error).context("read Podman probe readiness"),
-            }
-        }
-    }
-
     pub(crate) fn reap(mut self, clean: bool) -> Result<()> {
         let exit = if clean {
             self.wait_until(Instant::now() + REAP_TIMEOUT)
@@ -899,27 +800,6 @@ impl YoctoAttached {
         stop.and(removal)?;
         self.inner.release(self.slot)
     }
-}
-
-fn qualify_namespace_capacity<T>(
-    slots: u32,
-    mut launch: impl FnMut(u32) -> Result<T>,
-    verify: impl FnOnce(&[T]) -> Result<()>,
-    mut reap: impl FnMut(T) -> Result<()>,
-) -> Result<()> {
-    let mut running = Vec::new();
-    let result = (|| {
-        for offset in 0..slots.max(2) {
-            running.push(launch(u32::MAX - offset)?);
-        }
-        verify(&running)
-    })();
-    let mut cleanup = Ok(());
-    for probe in running.into_iter().rev() {
-        let reaped = reap(probe);
-        cleanup = cleanup.and(reaped);
-    }
-    cleanup.and(result)
 }
 
 impl Drop for YoctoAttached {
@@ -1193,81 +1073,6 @@ else:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-
-    #[test]
-    fn namespace_capacity_holds_every_probe_and_reaps_even_on_failure() -> Result<()> {
-        for (slots, available, overlap, failed_reap) in [
-            (1, 2, None, None),
-            (4, 4, None, None),
-            (4, 2, None, None),
-            (4, 4, Some(3), None),
-            (4, 2, None, Some(1)),
-        ] {
-            let live = RefCell::new(HashSet::new());
-            let reaped = RefCell::new(Vec::new());
-            let result = qualify_namespace_capacity(
-                slots,
-                |id| {
-                    let mut live = live.borrow_mut();
-                    ensure!(live.len() < available, "subordinate IDs exhausted");
-                    assert!(live.insert(id));
-                    Ok(id)
-                },
-                |probes| {
-                    assert_eq!(probes.len(), slots.max(2) as usize);
-                    assert!(probes.iter().all(|id| live.borrow().contains(id)));
-                    // Insert a late GID overlap, leaving every UID unique.
-                    let mut groups = Vec::new();
-                    for (index, _) in probes.iter().enumerate() {
-                        let outside = 100_000
-                            + if overlap == Some(index) {
-                                0
-                            } else {
-                                index * 2000
-                            };
-                        groups.extend(probe::mapped_ranges(
-                            &format!("0 {outside} 2000"),
-                            2000,
-                            1000,
-                        )?);
-                    }
-                    probe::disjoint(&mut groups)
-                },
-                |id| {
-                    reaped.borrow_mut().push(id);
-                    if failed_reap == Some((u32::MAX - id) as usize) {
-                        bail!("reap failed");
-                    }
-                    assert!(live.borrow_mut().remove(&id));
-                    Ok(())
-                },
-            );
-            if let Some(diagnostic) = if failed_reap.is_some() {
-                Some("reap failed")
-            } else if available < slots.max(2) as usize {
-                Some("subordinate IDs exhausted")
-            } else if overlap.is_some() {
-                Some("share host IDs")
-            } else {
-                None
-            } {
-                assert!(result.unwrap_err().to_string().contains(diagnostic));
-            } else {
-                result?;
-            }
-            let count = available.min(slots.max(2) as usize) as u32;
-            assert_eq!(
-                *reaped.borrow(),
-                (0..count)
-                    .rev()
-                    .map(|offset| u32::MAX - offset)
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(live.borrow().len(), usize::from(failed_reap.is_some()));
-        }
-        Ok(())
-    }
 
     #[test]
     fn rejects_bind_argument_injection() -> Result<()> {

@@ -146,19 +146,12 @@ metadata:
 data:
   {{ include "ubs.configFilename" . }}: |
     {{- include "ubs.renderedConfig" . | nindent 4 }}
-  {{- with .packageProfileData }}
-  package.yaml: |
-    {{- . | nindent 4 }}
-  {{- end }}
 {{- end -}}
 
 {{- define "ubs.podAnnotations" -}}
 {{- $values := get .root.Values (include "ubs.valuesKey" .) | default dict -}}
 {{- $annotations := deepCopy ($values.podAnnotations | default dict) -}}
 {{- $_ := set $annotations "checksum/config" (include "ubs.renderedConfig" . | sha256sum) -}}
-{{- with .packageProfileData -}}
-  {{- $_ := set $annotations "checksum/package-profile" (. | sha256sum) -}}
-{{- end -}}
 {{- with .publisher -}}
   {{- $_ := set $annotations "checksum/publisher-config" (include "ubs.renderedConfig" . | sha256sum) -}}
 {{- end -}}

@@ -22,7 +22,6 @@
 {{- if and $config.workloads.package.pesign (not (has "rpm" $config.workloads.package.formats)) -}}
   {{- fail "worker.config.workloads.package.pesign requires the rpm format" -}}
 {{- end -}}
-{{- $_ := set $config.workloads.package "profile" (include "ubs.worker.packageProfilePath" .) -}}
 {{- $mounts := dict
     "oidc" (dict "client_secret_file" "/etc/ubs/secrets/oidc/client-secret")
     "build" (dict "root_dir" "/var/lib/ubs-worker/roots")
@@ -43,23 +42,4 @@
     "client_identity_file" "/etc/ubs/secrets/storage/identity.pem")) -}}
 {{- end -}}
 {{- mergeOverwrite $config $mounts | toYaml -}}
-{{- end -}}
-
-{{- define "ubs.worker.packageProfile" -}}
-{{- $profile := dict "version" 1 -}}
-{{- range .formats -}}
-  {{- $_ := set $profile . $.entry -}}
-{{- end -}}
-{{- toYaml $profile -}}
-{{- end -}}
-
-{{- define "ubs.worker.packageProfileMount" -}}
-name: config
-mountPath: {{ include "ubs.worker.packageProfilePath" . }}
-subPath: package.yaml
-readOnly: true
-{{- end -}}
-
-{{- define "ubs.worker.packageProfilePath" -}}
-/etc/ubs/profiles/package.yaml
 {{- end -}}

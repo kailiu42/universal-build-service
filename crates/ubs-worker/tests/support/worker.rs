@@ -19,7 +19,6 @@ use super::{
     GatewayServer, ProjectServices, StoreServer,
     gateway::Session,
     idp::{CLIENT_ID, Idp, SECRET},
-    package_profile,
     storage::ReplayInputs,
     tls::Pki,
     within, write_private,
@@ -60,7 +59,6 @@ impl Settings {
         fs::write(root.join("client.pem"), &pki.client_cert)?;
         write_private(&root.join("client.key"), &pki.client_key);
         write_private(&root.join("secret"), SECRET);
-        let profile = package_profile::write_kvm_rpm(root)?;
         let config = root.join("worker.yaml");
         fs::write(
             &config,
@@ -105,7 +103,7 @@ provider:
       max_output_files: {max_output_files}
       root_overcommit_ratio: 1
 workloads:
-  package: {{formats: [rpm], profile: "{profile}", pesign: {pesign}}}
+  package: {{formats: [rpm], pesign: {pesign}}}
 cache:
   dir: "{root}/cache"
   size: {cache}MiB
@@ -113,7 +111,6 @@ telemetry:
   listen: "127.0.0.1:0"
 "#,
                 root = root.display(),
-                profile = profile.display(),
                 pesign = self.pesign,
                 memory = self.memory_mib,
                 disk = self.root_mib,

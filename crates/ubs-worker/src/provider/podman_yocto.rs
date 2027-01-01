@@ -77,14 +77,10 @@ impl PodmanYocto {
         podman: &Podman,
         release: &str,
         reference: &str,
-        digest: &str,
         bind_socket: impl FnOnce(&Path, &str) -> io::Result<tokio::net::UnixListener>,
     ) -> Result<Self> {
-        let image_id = podman.inspect_yocto_image(reference, digest)?;
-        let backend = Self {
-            digest: digest.to_owned(),
-            image_id,
-        };
+        let (image_id, digest) = podman.resolve_yocto_image(reference).await?;
+        let backend = Self { digest, image_id };
         let result = match backend.probe(podman, release, bind_socket).await {
             Err(error) if error.is::<ReapError>() => return Err(error),
             result => result,

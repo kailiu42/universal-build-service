@@ -193,6 +193,7 @@ impl Probed {
                     profile,
                     boundary,
                     executor.manifest_digest.as_str().as_bytes(),
+                    None,
                 )?;
                 offers.push(ExecutionOffer {
                     arch: host.clone(),
@@ -250,16 +251,21 @@ impl Probed {
             ] {
                 if !config.admits_package(format)
                     || self
-                        .podman
-                        .as_ref()
-                        .is_some_and(|podman| !podman.qualifies_package(format))
-                    || self
                         .native_kvm
                         .as_ref()
                         .is_some_and(|p| !p.formats().any(|f| f == wire_format))
                 {
                     continue;
                 }
+                let image_id = match &self.podman {
+                    Some(podman) => {
+                        let Some(id) = podman.package_image_id(format) else {
+                            continue;
+                        };
+                        Some(id)
+                    }
+                    None => None,
+                };
                 let features = if format == PackageFormat::Rpm && pesign {
                     vec![ExecutionFeature::PesignFollowup]
                 } else {
@@ -268,7 +274,7 @@ impl Probed {
                 offers.push(ExecutionOffer {
                     arch: host.clone(),
                     workload: OfferedWorkload::Package { format },
-                    profile_digest: profile_digest(profile, boundary.as_bytes(), key)?,
+                    profile_digest: profile_digest(profile, boundary.as_bytes(), key, image_id)?,
                     features,
                     disk_classes: disk_classes.clone(),
                 });
@@ -314,13 +320,22 @@ pub(crate) fn offers_pesign(config: &WorkerConfig, agent: &[u8]) -> bool {
         && !agent.is_empty()
 }
 
-fn profile_digest(profile: [u8; 32], boundary: &[u8], workload: &[u8]) -> Result<Sha256> {
+fn profile_digest(
+    profile: [u8; 32],
+    boundary: &[u8],
+    workload: &[u8],
+    package_image_id: Option<&str>,
+) -> Result<Sha256> {
     let mut hash = Hasher::new();
     hash.update(b"ubs-worker/provider-probe/v1\0");
     hash.update(profile);
     hash.update(boundary);
     hash.update(b"\0");
     hash.update(workload);
+    if let Some(id) = package_image_id {
+        hash.update(b"\0");
+        hash.update(id.as_bytes());
+    }
     Ok(Sha256::try_from(hex::encode(hash.finalize()))?)
 }
 
@@ -357,4 +372,20 @@ async fn reap_local_slots(config: &WorkerConfig, groups: &cgroup::Cgroups) -> Re
         executor::clear_root(&root).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_offer_changes_when_the_same_configured_tag_resolves_to_a_new_image() -> Result<()> {
+        let profile = [1; 32];
+        let digest =
+            |image: &str| profile_digest(profile, b"podman-package-v1", b"rpm", Some(image));
+        let first = format!("sha256:{}", "1".repeat(64));
+        let second = format!("sha256:{}", "2".repeat(64));
+        assert_ne!(digest(&first)?, digest(&second)?);
+        Ok(())
+    }
 }

@@ -62,7 +62,12 @@
 {{- end -}}
 {{- $_ := unset $config "kubernetes" -}}
 {{- $_ := set $config "provider" (dict "kind" "kubernetes" "kubernetes" $kube) -}}
-{{- $_ := set $config.workloads.package "profile" (include "ubs.worker.packageProfilePath" .) -}}
+{{- $packageImages := dict -}}
+{{- $image := include "ubs.image" . -}}
+{{- range $config.workloads.package.formats -}}
+  {{- $_ := set $packageImages . $image -}}
+{{- end -}}
+{{- $_ := set $config.workloads.package "images" $packageImages -}}
 {{- $mounts := dict
     "worker" (dict "id" $kube.owner)
     "oidc" (dict "client_secret_file" "/etc/ubs/secrets/oidc/client-secret")

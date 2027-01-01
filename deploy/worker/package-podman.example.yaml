@@ -1,5 +1,0 @@
-version: 1
-rpm:
-  # Placeholder only; replace with the exact certified linux/amd64 image.
-  image: "registry.example.invalid/ubs/rpm-builder@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-  podman_certified: false

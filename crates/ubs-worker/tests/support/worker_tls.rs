@@ -32,7 +32,6 @@ use crate::config::WorkerConfig;
 use support::{
     GatewayServer, ProjectServices, StoreServer, capability,
     idp::{CLIENT_ID, Idp, SECRET},
-    package_profile,
     storage::PatchFault,
     tls::Pki,
     within, write_private,
@@ -67,7 +66,6 @@ impl Transport {
         fs::write(path.join("client.pem"), pki.client_cert)?;
         write_private(&path.join("client.key"), &pki.client_key);
         write_private(&path.join("secret"), SECRET);
-        let profile = package_profile::write_kvm_rpm(path)?;
         let config_path = path.join("worker.yaml");
         fs::write(
             &config_path,
@@ -91,7 +89,7 @@ storage:
 build: {{root_dir: "{path}/roots"}}
 provider: {{kind: kvm, kvm: {{vm: {{}}, budget: {{}}}}}}
 workloads:
-  package: {{formats: [rpm], profile: "{profile}"}}
+  package: {{formats: [rpm]}}
 cache:
   dir: "{path}/cache"
 "#,
@@ -99,7 +97,6 @@ cache:
                 issuer = idp.issuer,
                 storage = storage.origin,
                 path = path.display(),
-                profile = profile.display(),
             ),
         )?;
         let settings = WorkerConfig::load(&config_path)?;

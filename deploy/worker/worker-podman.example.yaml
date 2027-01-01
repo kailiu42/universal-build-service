@@ -1,6 +1,7 @@
 # Example paths for ubs-worker-podman@staging-bootstrap.service.
-# Replace site settings and provision the account, profile, secret and build
-# filesystem before qualification. This file does not enable a worker.
+# Replace site settings and provision the account, secret and build filesystem
+# before qualification. Give the account registry access for private images.
+# This file does not enable a worker.
 worker:
   id: staging-bootstrap-01
   pool: staging-bootstrap
@@ -36,7 +37,9 @@ provider:
 workloads:
   package:
     formats: [rpm]
-    profile: /etc/ubs/package-podman.yaml
+    images:
+      # Replace with the approved image. Podman pulls it if absent.
+      rpm: registry.example.invalid/ubs/rpm-builder:example
 
 cache:
   dir: /var/cache/ubs-worker-podman-staging-bootstrap
