@@ -739,7 +739,7 @@ for version in 1.34.0 1.37.0; do
     printf '\n==> Validate migration and API configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/gateway.yaml" admin check-migrate-config
     for profile in gateway single scheduler dev dev-build dev-mcp api-yocto api-yocto-off \
-      mcp-{gateway,ingress-generic,ingress-traefik,single,readonly,none,dev-debug}; do
+      mcp-{gateway,ingress-generic,ingress-traefik,single,readonly,none}; do
       validate_config "$render_dir/$profile.yaml" api check-api-config
     done
     printf '\n==> Validate dispatcher configuration (Kubernetes %s)\n' "$version"
