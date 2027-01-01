@@ -720,7 +720,7 @@ class DeployerContract(unittest.TestCase):
         self.assert_restored_and_unlocked()
 
     def test_clean_requires_a_distinct_bootstrap_pool_before_reset(self):
-        for pool in (None, "", "  ", "staging-primary"):
+        for pool in (None, "", "  ", "staging-kvm"):
             with self.subTest(pool=pool):
                 self.deploy(clean=True, images={self.head: TARGETS}, bootstrap_pool=pool)
                 self.assert_rejected("Configure a distinct bootstrap-worker-pool")

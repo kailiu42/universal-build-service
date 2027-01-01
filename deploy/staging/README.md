@@ -643,14 +643,16 @@ existing installation, follow the [one-time bootstrap rollout](#roll-out-the-con
 instead of the commands below. Manage the existing `ubs-staging-site`
 ConfigMap through the site configuration workflow. Preserve both keys:
 `values.yaml` holds the Helm overlay, and `bootstrap-worker-pool` holds
-the approved container pool name, distinct from `staging-primary`.
+the approved container pool name (`staging-podman` for the physical-host
+Podman workers), distinct from `staging-kvm`.
 Keep credentials out of this ConfigMap.
 
 On first install, create `ubs-staging-site` and install both templates.
 The base nightly manifest sets `spec.suspend: false`; to hold nightly
 until after the initial clean installation, apply a local copy with
 `spec.suspend: true` (`deployer-suspended.yaml` below). Keep the clean
-CronJob suspended. Set `UBS_SEED_BOOTSTRAP_POOL` to the approved name from
+CronJob suspended. Set `UBS_SEED_BOOTSTRAP_POOL=staging-podman` for the
+physical-host Podman pool, or use another approved container pool from
 [Prepare the Staging build pools](#prepare-the-staging-build-pools)
 before creating the ConfigMap:
 
@@ -1263,8 +1265,10 @@ Nightly does not upgrade seeded RPMs.
 
 Have the platform owner approve an independent, certified RPM-capable
 user-namespace container pool for `UBS:Bootstrap`, separate from the
-native KVM pool `staging-primary` used by Leap. A bootstrap worker must
-not require an existing boot RPM to run its container builds.
+native KVM pool `staging-kvm` used by Leap. Register the rootless Podman
+workers in `staging-podman` and set `ubs-staging-site.bootstrap-worker-pool`
+to the same name. A bootstrap worker must not require an existing boot
+RPM to run its container builds.
 Use the [native Pod pool guide](../helm/ubs/docs/k3s-pod-worker.md) for
 runtime certification, resource grants and registration, and the
 [Worker systemd guide](../worker/README.md) for native KVM. The seed
@@ -1275,6 +1279,8 @@ Use a Staging OIDC service-account client with the `ubs-dispatcher`
 audience and `ubs-worker` role in `roles`. The existing
 `ubs-worker-staging-primary` client can serve both pools if their operators
 and hosts share a trust boundary; do not use the API or seed credential.
+The client ID and `ubs-staging-worker-oidc` Secret do not change with
+the worker pool name.
 Configure each worker with its own stable ID, the approved pool name and
 `x86_64` support. Do not reuse a worker ID bound to another subject.
 Confirm a compatible CPU, memory and disk grant for the container worker. For a
@@ -1298,8 +1304,8 @@ policy fields. No browser edit is needed. The intended policies are:
 
 | Project | `isolation_policy` | `worker_pool` |
 | --- | --- | --- |
-| `UBS:Bootstrap` | `any` | Approved container pool from `UBS_SEED_BOOTSTRAP_POOL` |
-| `openSUSE:Leap:16.0` | `kvm` | `staging-primary` |
+| `UBS:Bootstrap` | `any` | `staging-podman` via `UBS_SEED_BOOTSTRAP_POOL` (or another approved container pool) |
+| `openSUSE:Leap:16.0` | `kvm` | `staging-kvm` |
 
 The seed verifies both effective project values and the packages'
 effective isolation. A stale `ETag`, mismatched readback or conflicting
@@ -1476,7 +1482,7 @@ It does not install the control plane or reset Staging. Follow
 to qualify and configure an independent physical-host pool for
 `UBS:Bootstrap`. Follow [Prepare the Staging build pools](#prepare-the-staging-build-pools)
 for the OIDC and grant checks. Use distinct worker IDs for the Podman
-worker and the native KVM worker in `staging-primary`.
+worker in `staging-podman` and the native KVM worker in `staging-kvm`.
 Record the current routing, configs, and known-good boot inputs before
 changing anything. If host or offer qualification fails, stop here.
 
@@ -1582,9 +1588,10 @@ bootstrap `kernel-ubs` VM-install input.
 Follow the [Worker systemd guide](../worker/README.md) to configure
 `ubs-worker@staging` for `https://grpc.ubs-stag.jcsmt.com:443` and the
 Staging issuer above. Install the `ubs-staging-worker-oidc` credential
-as its protected secret file. Additional pools can use the same Staging
-worker client within the same trust boundary, but must use distinct
-worker IDs. Do not share the client with production or the API.
+as its protected secret file. For a native KVM worker, set `worker.pool`
+to `staging-kvm` in the worker configuration. Additional pools can use
+the same Staging worker client within the same trust boundary, but must
+use distinct worker IDs. Do not share the client with production or the API.
 Confirm that each instance drains independently
 and that an RPM build publishes downloadable artifacts. Provide compatible
 `kernel-ubs` and early boot tools through each build project's frozen

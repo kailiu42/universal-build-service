@@ -69,7 +69,7 @@ POLICIES = {
     for pkg in packages
 }
 BOOTSTRAP_POOL = "staging-container-fixture"
-LEAP_POOL = "staging-primary"
+LEAP_POOL = "staging-kvm"
 BOOTSTRAP_POLICY = f"/ui-api/v1/projects/{BOOTSTRAP_NAME}/resource-policy"
 LEAP_POLICY = f"/ui-api/v1/projects/{LEAP_NAME}/resource-policy"
 PROJECT_POLICIES = {

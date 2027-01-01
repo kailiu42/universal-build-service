@@ -104,7 +104,7 @@ data:
     ' <<< "$clean_job" > /dev/null; then
       fail "Clean deploy requires a manual Job created from cronjob/ubs-staging-clean-deploy."
     fi
-    [[ ${UBS_SEED_BOOTSTRAP_POOL:-} == *[![:space:]]* && $UBS_SEED_BOOTSTRAP_POOL != staging-primary ]] ||
+    [[ ${UBS_SEED_BOOTSTRAP_POOL:-} == *[![:space:]]* && $UBS_SEED_BOOTSTRAP_POOL != staging-kvm ]] ||
       fail "Configure a distinct bootstrap-worker-pool in ubs-staging-site before resetting Staging."
     acquire_deploy_lock
     nightly_suspend=$(kube get cronjob "$nightly" -o json | jq -er '
