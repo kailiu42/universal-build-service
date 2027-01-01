@@ -2164,10 +2164,12 @@ impl Assignment {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::executor::VmType;
+    use std::borrow::Cow;
     use std::sync::LazyLock;
+    use ubs_buildrecipe::prjconf::{BuildConfigContext, ConfigLayer, concat_configs_for_arches};
     use ubs_model::types::{DiskClass, ExecutionClass, ExecutionOffer, IsolationPolicy};
 
     const JOB: u64 = 27;
@@ -2473,6 +2475,86 @@ workloads:
 </buildinfo>"#,
         )
         .into_bytes()
+    }
+
+    /// Raw SLFO, then SLFO with the bootstrap and consumer configs as nearest layers.
+    pub(crate) fn slfo_project_configs() -> [Cow<'static, str>; 3] {
+        const SLFO: &str = include_str!("../../../../deploy/staging/seed/slfo.prjconf");
+        const BOOTSTRAP: &str =
+            include_str!("../../../../deploy/worker/kernel-ubs/rpm/bootstrap.prjconf");
+        const CONSUMER: &str =
+            include_str!("../../../../deploy/worker/kernel-ubs/rpm/consumer.prjconf");
+
+        let merge = |config| {
+            let context = BuildConfigContext {
+                project: "Replay",
+                repository: "standard",
+                instance_name: "fixture",
+                vendor_project: "Replay",
+                download_url: None,
+            };
+            let layers = [
+                ConfigLayer {
+                    project: context.project,
+                    repository: context.repository,
+                    config,
+                },
+                ConfigLayer {
+                    project: "SUSE:SLFO:1.2",
+                    repository: "standard",
+                    config: SLFO,
+                },
+            ];
+            Cow::Owned(concat_configs_for_arches(
+                &context,
+                &layers,
+                [b"x86_64".as_slice()],
+            ))
+        };
+        [Cow::Borrowed(SLFO), merge(BOOTSTRAP), merge(CONSUMER)]
+    }
+
+    #[test]
+    fn slfo_project_configs_admit_native_kvm_and_rootless_podman() -> Result<()> {
+        let kvm = config_fixture(VmType::Kvm);
+        let podman = config_fixture(VmType::Podman);
+        let [raw, bootstrap, consumer] = slfo_project_configs();
+        for (label, config, project_boot) in [
+            ("raw SLFO", raw, false),
+            ("SLFO + bootstrap", bootstrap, false),
+            ("SLFO + consumer", consumer, true),
+        ] {
+            // These are synthetic assignments. Only the consumer fixture selects kernel-ubs.
+            let mut info = crate::pod::parse_buildinfo(&buildinfo("sample.spec", &config))?;
+            if !project_boot {
+                info.build_dependencies.clear();
+            }
+            let kvm_result = preflight(&kvm, &info, Execution::NativeKvm, false)
+                .with_context(|| format!("native KVM rejected {label}"))?;
+            assert_eq!(kvm_result, (PackageFormat::Rpm, project_boot), "{label}");
+            let podman_result = preflight(&podman, &info, Execution::RootlessPodman, false)
+                .with_context(|| format!("rootless Podman rejected {label}"))?;
+            assert_eq!(podman_result, (PackageFormat::Rpm, false), "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_preflight_accepts_vm_filesystem_hints_without_changing_project_boot() -> Result<()> {
+        let info = crate::pod::parse_buildinfo(&buildinfo(
+            "sample.spec",
+            "Type: spec\nBuildFlags: vmfstype:ext4 vmfsoptions:nodirindex",
+        ))?;
+        for (vm, execution, project_boot) in [
+            (VmType::Kvm, Execution::NativeKvm, true),
+            (VmType::Podman, Execution::RootlessPodman, false),
+        ] {
+            assert_eq!(
+                preflight(&config_fixture(vm), &info, execution, false)?,
+                (PackageFormat::Rpm, project_boot),
+            );
+        }
+        Ok(())
     }
 
     #[test]

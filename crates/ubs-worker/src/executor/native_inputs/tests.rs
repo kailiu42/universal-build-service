@@ -8,6 +8,7 @@ use ubs_builder::{
     driver::Cancellation,
     kvm::SelectionError,
 };
+use ubs_buildrecipe::prjconf::read_config;
 use ubs_model::xml::{BuildInfo, buildinfo::BuildDependency};
 use ubs_proto::builder::v1;
 
@@ -20,6 +21,7 @@ use crate::{
     inputs::{PreparedSource, SOURCES},
     project_certificate::ProjectCertificate,
     project_public_key::ProjectPublicKey,
+    session::tests::slfo_project_configs,
 };
 
 const CERTIFICATE: &[u8] = include_bytes!("../../../tests/fixtures/project-certificate.pem");
@@ -261,7 +263,7 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
     Ok(())
 }
 
-fn cert_inputs(root: &Path, recipe: &[u8]) -> Result<(BuildInfo, PreparedInputs)> {
+fn rpm_inputs(root: &Path, recipe: &[u8]) -> Result<(BuildInfo, PreparedInputs)> {
     let path = root.join("sample.spec");
     fs::write(&path, recipe)?;
     let source = PreparedSource {
@@ -289,15 +291,19 @@ fn cert_inputs(root: &Path, recipe: &[u8]) -> Result<(BuildInfo, PreparedInputs)
             dependencies: Vec::new(),
             sources: vec![source],
             package_pins: BTreeMap::new(),
-            recipe: RecipeFeatures {
-                needs_project_certificate: true,
-                ..RecipeFeatures::default()
-            },
-            project_certificate: Some(ProjectCertificate::parse(CERTIFICATE.to_vec())?),
+            recipe: RecipeFeatures::default(),
+            project_certificate: None,
             project_public_key: None,
             pesign_rpms: None,
         },
     ))
+}
+
+fn cert_inputs(root: &Path, recipe: &[u8]) -> Result<(BuildInfo, PreparedInputs)> {
+    let (info, mut prepared) = rpm_inputs(root, recipe)?;
+    prepared.recipe.needs_project_certificate = true;
+    prepared.project_certificate = Some(ProjectCertificate::parse(CERTIFICATE.to_vec())?);
+    Ok((info, prepared))
 }
 
 fn combined_inputs(root: &Path) -> Result<(BuildInfo, PreparedInputs)> {
@@ -330,6 +336,145 @@ fn pack(
         limits(root_capacity),
         disk_cap,
     )
+}
+
+#[test]
+fn packs_slfo_configs_using_only_native_options_and_buildinfo_install_flags() -> Result<()> {
+    const DISK_BYTES: u64 = 1024 * 1024;
+    let root = tempfile::tempdir()?;
+    let (mut info, mut prepared) = rpm_inputs(root.path(), b"Name: sample\nVersion: 1\n")?;
+    info.vcs = Some("git://example.test/sample#revision".into());
+    let configs = slfo_project_configs();
+    // The real SLFO maxjobs directive is active only for i586, not the x86_64 KVM path.
+    let i586 = read_config(b"i586", configs[0].as_bytes());
+    let i586_options = options(&info, &i586, "i586", v1::RecipeFormat::Rpm)?;
+    assert_eq!(i586_options.tools.and_then(|tools| tools.max_jobs), Some(4));
+    assert!(i586_options.macros.iter().any(|definition| {
+        definition.name == "optflags"
+            && definition
+                .value
+                .starts_with("-fomit-frame-pointer -O2 -Wall ")
+    }));
+
+    for name in ["rpm", "bash", "kernel-ubs", "gzip"] {
+        let path = root.path().join(name);
+        let package = name.as_bytes();
+        fs::write(&path, package)?;
+        prepared.packages.insert(name.into(), path);
+        prepared.package_pins.insert(
+            name.into(),
+            (package.len() as u64, hex::encode(Sha256::digest(package))),
+        );
+        let mut dep = BuildDependency::default();
+        dep.name = Some(name.into());
+        dep.project = Some("SUSE:SLFO:1.2".parse()?);
+        dep.repository = Some("standard".parse()?);
+        dep.binary = Some(format!("{name}-1.x86_64.rpm").parse()?);
+        dep.hdrmd5 = Some("00112233445566778899aabbccddeeff".parse()?);
+        dep.preinstall = (name == "rpm").then_some(true);
+        dep.installonly = (name == "rpm").then_some(true);
+        dep.runscripts = (name == "bash").then_some(true);
+        dep.noinstall = (name == "gzip").then_some(true);
+        dep.notmeta = (name == "gzip").then_some(true);
+        prepared.dependencies.push(dep);
+    }
+
+    let trusted = profile();
+    for ((project, consumer), config) in [
+        ("SUSE:SLFO:1.2", false),
+        ("Replay", false),
+        ("Replay", true),
+    ]
+    .into_iter()
+    .zip(configs)
+    {
+        info.project = Some(project.parse()?);
+        info.config = Some(config.into_owned());
+        prepared.dependencies[2].vminstall = Some(consumer);
+        info.build_dependencies.clone_from(&prepared.dependencies);
+
+        let plan = BuildPlan::new(&info)?;
+        assert_eq!(plan.format(), v1::RecipeFormat::Rpm);
+        assert_eq!(
+            plan.config
+                .vminstall
+                .iter()
+                .any(|name| name == "kernel-ubs"),
+            consumer
+        );
+        assert!(plan.config.buildflag(b"slsaversion").is_some());
+        super::validate(&plan, "x86_64", true)?;
+        let NativeInputs { start, objects } =
+            pack(root.path(), &info, &prepared, DISK_BYTES, DISK_BYTES)?;
+        let validated = validate(
+            &start,
+            "job-42-shadow",
+            &trusted,
+            objects.as_file().metadata()?.len(),
+        )?;
+        let spec = validated.spec();
+        assert_eq!(spec.format, v1::RecipeFormat::Rpm as i32);
+        assert_eq!(
+            spec.profile
+                .as_ref()
+                .context("execution profile")?
+                .isolation,
+            v1::IsolationClass::Kvm as i32
+        );
+        assert_eq!(spec.required_features, ["input-v1"]);
+        let packed_options = spec.options.as_ref().context("native build options")?;
+        assert_eq!(packed_options.vcs, info.vcs);
+        assert_eq!(packed_options.tools, None);
+        assert!(packed_options.macros.iter().any(|definition| {
+            definition.name == "default_firewall_backend" && definition.value == "nftables"
+        }));
+        assert!(packed_options.macros.iter().any(|definition| {
+            definition.name == "optflags" && definition.value.starts_with("-O2 -Wall ")
+        }));
+        assert!(!packed_options.macros.iter().any(|definition| {
+            matches!(
+                definition.name.as_str(),
+                "rubygem" | "suse_build_hwcaps_libs" | "slsaversion" | "cumulaterpms"
+            )
+        }));
+
+        let inputs = spec.inputs.as_ref().context("native build inputs")?;
+        let install = inputs.install.as_ref().context("native install plan")?;
+        assert_eq!(
+            install.order_basis,
+            v1::InstallOrderBasis::PackageMetadata as i32
+        );
+        let dependencies = &inputs
+            .dependencies
+            .as_ref()
+            .context("native dependencies")?
+            .entries;
+        let [rpm, bash, kernel, _gzip] = dependencies.as_slice() else {
+            anyhow::bail!("expected four pinned dependencies");
+        };
+        assert_eq!(validated.bootstrap().preinstall, [rpm.object_id]);
+        assert_eq!(validated.bootstrap().runscripts, [bash.object_id]);
+        if consumer {
+            assert_eq!(validated.bootstrap().vminstall, [kernel.object_id]);
+        } else {
+            assert!(validated.bootstrap().vminstall.is_empty());
+        }
+        assert_eq!(
+            validated
+                .recipe_dependencies()
+                .map(|(_, dep)| dep.object_id)
+                .collect::<Vec<_>>(),
+            [bash.object_id, kernel.object_id]
+        );
+        assert_eq!(
+            validated
+                .metadata_dependencies()
+                .map(|(_, dep)| dep.object_id)
+                .collect::<Vec<_>>(),
+            [rpm.object_id, bash.object_id, kernel.object_id]
+        );
+    }
+    Ok(())
 }
 
 fn debian_inputs(root: &Path, package: &[u8]) -> Result<(BuildInfo, PreparedInputs)> {
@@ -862,21 +1007,157 @@ fn a_stop_before_copying_objects_keeps_the_first_reason() -> Result<()> {
 }
 
 #[test]
-fn rejects_unsupported_project_settings_before_building() {
-    let info = BuildInfo::default();
-    for config in [
-        b"BuildFlags: vmfsoptions:nodirindex".as_slice(),
-        b"Order: foo:bar",
-        b"Macros:\n%_topdir /other\n:Macros\n",
+fn unrelated_build_flags_order_and_warnings_do_not_change_native_options() -> Result<()> {
+    let mut info = BuildInfo::default();
+    info.vcs = Some("git://example.test/sample#revision".into());
+    let baseline = read_config(b"x86_64", b"Type: spec\nBuildFlags: maxjobs:4 setvcs\n");
+    let expected = options(&info, &baseline, "x86_64", v1::RecipeFormat::Rpm)?;
+    let config = read_config(
+        b"x86_64",
+        b"Type: spec\nBuildFlags: maxjobs:4 setvcs vmfsoptions:nodirindex slsaversion:v1\n\
+          Order: foo:bar\nFutureDirective: opaque\n",
+    );
+    assert!(!config.order.is_empty());
+    assert!(!config.warnings.is_empty());
+    assert_eq!(
+        options(&info, &config, "x86_64", v1::RecipeFormat::Rpm)?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn only_active_nodisturl_suppresses_the_assigned_disturl() -> Result<()> {
+    let mut info = BuildInfo::default();
+    info.disturl = Some("obs://example.test/project/standard/sample".into());
+    for (flags, expected) in [
+        ("", info.disturl.as_deref()),
+        ("nodisturl:0", info.disturl.as_deref()),
+        ("nodisturl", None),
     ] {
-        let config = ubs_buildrecipe::prjconf::read_config(b"x86_64", config);
-        assert!(options(&info, &config, "x86_64", v1::RecipeFormat::Rpm).is_err());
+        let text = format!("Type: spec\nBuildFlags: {flags}\n");
+        let config = read_config(b"x86_64", text.as_bytes());
+        let selected = options(&info, &config, "x86_64", v1::RecipeFormat::Rpm)?;
+        assert_eq!(selected.disturl.as_deref(), expected, "{flags}");
     }
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_native_maxjobs() {
+    let info = BuildInfo::default();
+    for value in ["many", "-1", "4294967296"] {
+        let text = format!("Type: spec\nBuildFlags: maxjobs:{value}\n");
+        let config = read_config(b"x86_64", text.as_bytes());
+        let error = options(&info, &config, "x86_64", v1::RecipeFormat::Rpm)
+            .expect_err("invalid maxjobs was accepted");
+        assert!(
+            error.to_string().contains("invalid native maxjobs"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
+fn rejects_reserved_macro_names_before_skipping_unsupported_macro_shapes() {
+    let info = BuildInfo::default();
+    for definition in [
+        "%_topdir /other",
+        "%_topdir() /other",
+        "%_topdir /other \\\ncontinued",
+    ] {
+        let text = format!("Macros:\n{definition}\n:Macros\n");
+        let config = read_config(b"x86_64", text.as_bytes());
+        let error = options(&info, &config, "x86_64", v1::RecipeFormat::Rpm)
+            .expect_err("reserved macro was accepted");
+        assert!(
+            error.to_string().contains("project macro name: _topdir"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
+fn skips_continued_and_parameterized_macros_without_leaking_their_bodies() -> Result<()> {
+    let info = BuildInfo::default();
+    let config = read_config(
+        b"x86_64",
+        b"Macros:\n%example old\n%with_args(a:) %1\n%continued first \\\n\
+          %_topdir /not-a-definition \\\n%also_not_a_definition 1\n:Macros\n\
+          Macros:\n%example new\n%continued plain\n:Macros\n",
+    );
+    let selected = options(&info, &config, "x86_64", v1::RecipeFormat::Rpm)?;
+    assert_eq!(
+        selected.macros,
+        [
+            v1::MacroDefinition {
+                name: "example".into(),
+                value: "new".into(),
+            },
+            v1::MacroDefinition {
+                name: "continued".into(),
+                value: "plain".into(),
+            },
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_injected_project_macro_names_and_values() {
+    let info = BuildInfo::default();
+    for (definition, expected) in [
+        ("%example-bad value", "project macro name"),
+        ("%example value\0bad", "project macro value"),
+        ("%example() value\0bad", "project macro value"),
+        ("%example value \\\nmore\0bad", "project macro value"),
+    ] {
+        let text = format!("Macros:\n{definition}\n:Macros\n");
+        let config = read_config(b"x86_64", text.as_bytes());
+        let error = options(&info, &config, "x86_64", v1::RecipeFormat::Rpm)
+            .expect_err("injected project macro was accepted");
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
+}
+
+#[test]
+fn rejects_rpm_only_project_settings_for_debian() {
+    let info = BuildInfo::default();
     for config in [
         b"Type: dsc\nBuildFlags: setvcs\n".as_slice(),
         b"Type: dsc\nRelease: <B_CNT>\n",
     ] {
-        let config = ubs_buildrecipe::prjconf::read_config(b"x86_64", config);
+        let config = read_config(b"x86_64", config);
         assert!(options(&info, &config, "x86_64", v1::RecipeFormat::Debian).is_err());
     }
+}
+
+#[test]
+fn rejects_preinstall_dependencies_annotations_and_conflicting_bootstrap_flags() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut info, _) = rpm_inputs(root.path(), b"Name: sample\nVersion: 1\n")?;
+    let assert_rejected = |info: &BuildInfo, expected: &str| -> Result<()> {
+        let error = super::validate(&BuildPlan::new(info)?, "x86_64", true)
+            .expect_err("unsupported native dependency directives were accepted");
+        assert!(error.to_string().contains(expected), "{error:#}");
+        Ok(())
+    };
+
+    info.preinstall_dependencies.push("rpm".into());
+    assert_rejected(&info, "unsupported native build options")?;
+    info.preinstall_dependencies.clear();
+
+    let mut dep = BuildDependency::default();
+    dep.name = Some("rpm".into());
+    dep.hdrmd5 = Some("00112233445566778899aabbccddeeff".parse()?);
+    dep.annotation = Some("custom".into());
+    info.build_dependencies.push(dep);
+    assert_rejected(&info, "unsupported native build options")?;
+
+    let dep = &mut info.build_dependencies[0];
+    dep.annotation = None;
+    dep.noinstall = Some(true);
+    dep.vminstall = Some(true);
+    assert_rejected(&info, "noinstall dependency requests native bootstrap")?;
+    Ok(())
 }
