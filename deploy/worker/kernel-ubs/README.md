@@ -193,7 +193,7 @@ from SLFO or Backports. The seed uses `UBS_SEED_RECIPE_DIR`, defaulting
 to `../../worker/kernel-ubs/rpm` relative to `seed.sh`. Only the
 three recipe sources are uploaded. The bootstrap project uses `any`
 and its own container pool; the Leap consumer puts the bootstrap path
-first and uses `kvm` and `staging-primary`. `home:admin` inherits the
+first and uses `kvm` and `staging-kvm`. `home:admin` inherits the
 Leap build path. See the [Staging operator and acceptance procedure](../../staging/README.md#verify-and-maintain-the-staging-examples)
 for worker authorization, browser policy updates, and the checks that
 match the published RPM and raw boot payload digests to the resolved

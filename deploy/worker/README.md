@@ -756,7 +756,7 @@ inputs and accepts result uploads. Keep the origin lists free of paths.
 ```yaml
 worker:
   id: stag-builder-01-primary
-  pool: staging-primary
+  pool: staging-kvm
   slots: 1
   jobs: 2
 gateway:
