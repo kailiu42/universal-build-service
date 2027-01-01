@@ -477,14 +477,14 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         flavor,
     })
     .await;
-    let (inputs, boot_lock, snapshot_checks) = if offline_kvm {
+    let (inputs, boot_lock, mut build_policy) = if offline_kvm {
         resolved.context(KVM_REBUILD)?
     } else {
         resolved?
     };
     use ubs_builder::local::LocalRun;
 
-    let override_checks = if args.check {
+    build_policy.override_checks = if args.check {
         Some(true)
     } else if args.nocheck {
         Some(false)
@@ -493,12 +493,11 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     };
     let (mut runtime, run, staging) = match podman {
         Some(runtime) => {
-            let run = LocalRun::new_with_checks(
+            let run = LocalRun::new_with_policy(
                 inputs,
                 runtime.profile(),
                 runtime.budget(),
-                snapshot_checks,
-                override_checks,
+                build_policy,
             )?;
             (runtime, run, None)
         }
@@ -508,14 +507,13 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                 root.parent().context("missing build root parent")?,
             )?;
             let selected = run_local(context, move |cancel| {
-                let (run, plan) = LocalRun::new_kvm_with_checks(
+                let (run, plan) = LocalRun::new_kvm_with_policy(
                     inputs,
                     session::kvm_budget(),
                     staging.path(),
                     cancel,
                     EMBEDDED_AGENT,
-                    snapshot_checks,
-                    override_checks,
+                    build_policy,
                 )
                 .context("select the frozen project KVM boot inputs")?;
                 Ok((plan, run, staging))
@@ -560,13 +558,16 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         key: key.clone(),
         verify_signatures: verify,
     };
-    let source = match (override_checks, snapshot_checks) {
+    let source = match (build_policy.override_checks, build_policy.snapshot_checks) {
         (Some(_), _) => "override",
         (None, None) => "default",
         (None, Some(_)) if args.offline => "offline lock",
         (None, Some(_)) => "online buildinfo",
     };
-    let effective_checks = override_checks.or(snapshot_checks).unwrap_or(true);
+    let effective_checks = build_policy
+        .override_checks
+        .or(build_policy.snapshot_checks)
+        .unwrap_or(true);
     eprintln!("Recipe checks: {effective_checks} ({source})");
     run_local(context, move |cancel| {
         let _lock = lock;
