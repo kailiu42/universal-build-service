@@ -544,8 +544,12 @@ ensure_project_policy() {
         [.policy, .effective] | all(.isolation_policy == $isolation and .worker_pool == $pool)
     ' "$response" >/dev/null || die "$project: stored or effective resource policy disagrees with $isolation + $pool"
     if "$wrote"; then
-        jq -e --slurpfile desired "$body" '.policy == $desired[0]' "$response" >/dev/null ||
-            die "$project: stored resource policy changed after PUT"
+        # The API serializes unset limits as null and unset capabilities as [].
+        jq -e --slurpfile desired "$body" '
+            def without_defaults:
+                with_entries(select(.value != null and (.key != "capabilities" or .value != [])));
+            (.policy | without_defaults) == ($desired[0] | without_defaults)
+        ' "$response" >/dev/null || die "$project: stored resource policy changed after PUT"
         changed "set resource policy for $project to $isolation + $pool"
     fi
 }
