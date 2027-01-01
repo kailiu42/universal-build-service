@@ -41,33 +41,33 @@ LEFT JOIN yocto_contexts desired ON desired.id = c.desired_context_id
 LEFT JOIN yocto_plans p ON p.id = t.current_plan_id
 LEFT JOIN yocto_contexts installed ON installed.id = p.context_id
 LEFT JOIN LATERAL (
-    SELECT q.id, q.context_id, q.generation, q.settled_at, q.state FROM yocto_tasks q
+    SELECT q.id, q.context_id, q.generation, q.settled_at, q.state FROM yocto_preparation_state q
     WHERE q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'plan'
     ORDER BY q.id DESC LIMIT 1
 ) recent ON true
 LEFT JOIN yocto_contexts effective ON effective.id = COALESCE(c.effective_context_id, recent.context_id)
 LEFT JOIN LATERAL (
     SELECT q.id, q.context_id, q.generation, q.settled_at, q.attempt, q.state, q.output
-    FROM yocto_tasks q
+    FROM yocto_preparations q
     WHERE $3 AND q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'plan'
       AND q.state IN ('succeeded', 'failed') AND q.generation > COALESCE(p.generation, 0)
     ORDER BY q.generation DESC LIMIT 1
 ) ready ON true
 LEFT JOIN yocto_contexts rc ON rc.id = ready.context_id
 LEFT JOIN LATERAL (
-    SELECT q.id, q.context_id, q.attempt, q.state FROM yocto_tasks q
+    SELECT q.id, q.context_id, q.attempt, q.state FROM yocto_preparation_state q
     WHERE q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'resolve'
       AND q.state IN ('pending', 'running')
     ORDER BY q.id DESC LIMIT 1
 ) active ON true
 LEFT JOIN yocto_contexts ac ON $3 AND ac.id = active.context_id
-LEFT JOIN yocto_tasks completed ON completed.id = CASE WHEN $3 THEN COALESCE((
-    SELECT q.id FROM yocto_tasks q
+LEFT JOIN yocto_preparation_state completed ON completed.id = CASE WHEN $3 THEN COALESCE((
+    SELECT q.id FROM yocto_preparation_state q
     WHERE q.id = c.resolve_task_id AND NOT c.resolve_consumed
       AND q.state IN ('succeeded', 'failed', 'cancelled')
 ), (
     SELECT q.id
-    FROM yocto_tasks q
+    FROM yocto_preparation_state q
     WHERE q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'resolve'
       AND q.state IN ('succeeded', 'failed', 'cancelled')
     ORDER BY q.id DESC LIMIT 1

@@ -32,6 +32,7 @@ use crate::pool::{self, Db};
 use crate::sign::{SignedFormat, SignedOutputs};
 use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
+use crate::yocto::tasks::notify_scheduler;
 
 mod check;
 mod imports;
@@ -52,8 +53,8 @@ pub use sysrq::{SysrqHint, notify_sysrq};
 pub use waiting::WaitingJob;
 pub use yocto::{FinishedYoctoImport, NewYoctoBuildJob, YoctoBuildJob, YoctoCommit};
 pub use yocto::{
-    WaitingYoctoJob, YoctoAssignmentView, YoctoClaim, YoctoDomainCaps, YoctoDomainRef,
-    YoctoPricedCandidate,
+    WaitingYoctoJob, YoctoAssignmentView, YoctoClaim, YoctoDispatchKind, YoctoDispatchSpec,
+    YoctoDomainCaps, YoctoDomainRef, YoctoPrepareSpec, YoctoPricedCandidate,
 };
 
 const MATCH_BATCH: i64 = 64;
@@ -1277,26 +1278,29 @@ impl BuildJobRepository for PgBuildJobs {
     ) -> Result<CancelOutcome, BuildError> {
         epoch.fence(tx).await?;
         let (id, attempt) = job.db()?;
-        let row = sqlx::query!(
-            "SELECT state, cancel_mode, kind FROM build_jobs
-             WHERE id = $1 AND attempt = $2 AND arch = $3 FOR UPDATE",
-            id,
-            attempt,
-            epoch.arch.as_str(),
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(BuildError::Fenced)?;
-        let outcome = cancel_locked(
-            tx,
-            (id, attempt),
-            &row.state,
-            row.cancel_mode.as_deref(),
-            mode,
-        )
-        .await?;
-        if row.kind == "yocto_build" && outcome == CancelOutcome::Cancelled {
-            notify_job(tx, epoch.arch.as_str(), false).await?;
+        let (state, cancel_mode, kind, repository_id) =
+            sqlx::query_as::<_, (String, Option<String>, String, i64)>(
+                "SELECT state, cancel_mode, kind, repository_id FROM build_jobs
+                 WHERE id = $1 AND attempt = $2 AND arch = $3 FOR UPDATE",
+            )
+            .bind(id)
+            .bind(attempt)
+            .bind(epoch.arch.as_str())
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(BuildError::Fenced)?;
+        let outcome =
+            cancel_locked(tx, (id, attempt), &state, cancel_mode.as_deref(), mode).await?;
+        if outcome == CancelOutcome::Cancelled {
+            match YoctoDispatchKind::parse(&kind) {
+                Some(YoctoDispatchKind::Prepare) => {
+                    notify_scheduler(tx, epoch.arch.as_str(), repository_id).await?;
+                }
+                Some(YoctoDispatchKind::Build) => {
+                    notify_job(tx, epoch.arch.as_str(), false).await?;
+                }
+                None => {}
+            }
         }
         Ok(outcome)
     }
@@ -1447,25 +1451,37 @@ impl BuildJobRepository for PgBuildJobs {
     async fn release(&self, tx: &mut PgTransaction<'_>, lease: JobLease) -> Result<(), BuildError> {
         let (id, attempt, lease_id) = lease.db()?;
         lock_live(tx, id, attempt, lease_id).await?;
-        let row = sqlx::query!(
-            "UPDATE build_jobs SET
-                 state = CASE WHEN cancel_requested_at IS NULL THEN 'scheduled' ELSE 'cancelled' END,
-                 finished_at = CASE WHEN cancel_requested_at IS NOT NULL THEN clock_timestamp() END,
-                 updated_at = clock_timestamp(), lease_id = NULL, lease_expires_at = NULL, session_id = NULL
-             WHERE id = $1 AND lease_expires_at > clock_timestamp()
-             RETURNING state, arch, max_attempts, kind",
-            id,
-        )
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(job_write)?
-        .ok_or(BuildError::Fenced)?;
-        if row.kind == "yocto_build" {
-            notify_job(tx, &row.arch, false).await?;
-        } else if row.state == "scheduled" {
-            notify_job(tx, &row.arch, attempt >= row.max_attempts).await?;
-        } else {
-            emit_cancelled(tx, &[(id, attempt)]).await?;
+        let (state, arch, max_attempts, kind, repository_id) =
+            sqlx::query_as::<_, (String, String, i32, String, i64)>(
+                "UPDATE build_jobs SET
+                     state = CASE WHEN cancel_requested_at IS NULL THEN 'scheduled' ELSE 'cancelled' END,
+                     finished_at = CASE WHEN cancel_requested_at IS NOT NULL THEN clock_timestamp() END,
+                     updated_at = clock_timestamp(), lease_id = NULL, lease_expires_at = NULL, session_id = NULL
+                 WHERE id = $1 AND lease_expires_at > clock_timestamp()
+                 RETURNING state, arch, max_attempts, kind, repository_id",
+            )
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(job_write)?
+            .ok_or(BuildError::Fenced)?;
+        match YoctoDispatchKind::parse(&kind) {
+            Some(kind) => {
+                if kind == YoctoDispatchKind::Prepare {
+                    let exhausted = state == "scheduled" && attempt >= max_attempts;
+                    if exhausted {
+                        fail_exhausted_yocto(tx, &[id]).await?;
+                    }
+                    if exhausted || state == "cancelled" {
+                        notify_scheduler(tx, &arch, repository_id).await?;
+                    }
+                }
+                notify_job(tx, &arch, false).await?;
+            }
+            None if state == "scheduled" => {
+                notify_job(tx, &arch, attempt >= max_attempts).await?;
+            }
+            None => emit_cancelled(tx, &[(id, attempt)]).await?,
         }
         Ok(())
     }
@@ -1539,14 +1555,28 @@ impl BuildJobRepository for PgBuildJobs {
         tx: &mut PgTransaction<'_>,
         older_than: OffsetDateTime,
     ) -> Result<u64, BuildError> {
-        let deleted = sqlx::query!(
-            "DELETE FROM build_jobs j
-             WHERE state IN ('done', 'cancelled', 'failed') AND updated_at < $1
-               AND (kind = 'package' OR EXISTS (
-                   SELECT FROM yocto_job_settlements s WHERE s.job_id = j.id
-               ))",
-            older_than,
+        let deleted = sqlx::query(
+            "WITH expired_prepares AS MATERIALIZED (
+                 SELECT id, attempt FROM build_jobs
+                 WHERE kind = 'yocto_prepare' AND state IN ('done', 'cancelled', 'failed')
+                   AND updated_at < $1
+                 ORDER BY id FOR UPDATE SKIP LOCKED
+             ), detached AS (
+                 UPDATE yocto_preparations p
+                 SET job_id = NULL, state = coalesce(p.state, 'cancelled'),
+                     attempt = CASE WHEN p.state IS NULL THEN j.attempt ELSE p.attempt END
+                 FROM expired_prepares j WHERE p.job_id = j.id
+                 RETURNING j.id
+             )
+             DELETE FROM build_jobs j
+             WHERE j.state IN ('done', 'cancelled', 'failed') AND j.updated_at < $1
+               AND (j.kind = 'package'
+                 OR (j.kind = 'yocto_build' AND EXISTS (
+                     SELECT FROM yocto_job_settlements s WHERE s.job_id = j.id
+                 ))
+                 OR j.id IN (SELECT id FROM detached))",
         )
+        .bind(older_than)
         .execute(&mut **tx)
         .await?;
         Ok(deleted.rows_affected())
@@ -2052,10 +2082,10 @@ enum DispatchKind {
 }
 
 impl DispatchKind {
-    fn as_str(self) -> &'static str {
+    fn kinds(self) -> &'static [&'static str] {
         match self {
-            Self::Package => "package",
-            Self::Yocto => "yocto_build",
+            Self::Package => &["package"],
+            Self::Yocto => &["yocto_build", "yocto_prepare"],
         }
     }
 }
@@ -2225,13 +2255,11 @@ async fn reserved_in_tx(
         return Ok(ReservedClaim::Held(reservation));
     }
     let id = reservation.job_id.get();
-    let row = sqlx::query_as!(
-        CandidateRow,
-        r#"SELECT j.id, repository_id, package_name, versrel, recipe_type, recipe_max_jobs,
+    let row = sqlx::query_as::<_, CandidateRow>(
+        "SELECT j.id, repository_id, package_name, false AS prepare, versrel, recipe_type, recipe_max_jobs,
                   dispatch_score, ready_at, tail_seconds, resource_retries,
-                  resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
-                  (f.job_id IS NOT NULL) AS "pesign_followup!", j.buildinfo AS "buildinfo?",
-                  NULL::text AS task_spec
+                  resource_floor, retry_jobs_cap,
+                  (f.job_id IS NOT NULL) AS pesign_followup, j.buildinfo, NULL::text AS task_spec
            FROM build_jobs j
            LEFT JOIN build_followups f ON f.job_id = j.id
            WHERE j.id = $1 AND arch = $2 AND j.kind = 'package' AND j.state = 'scheduled'
@@ -2240,13 +2268,13 @@ async fn reserved_in_tx(
                AND (badhost_deadline(j.badhosts, j.badhost_generations, $3, $5)
                    > clock_timestamp()) IS NOT TRUE
                AND ($4 OR f.job_id IS NULL)
-           FOR UPDATE OF j SKIP LOCKED"#,
-        id,
-        selector.arch.as_str(),
-        worker.id,
-        worker.pesign_followups,
-        generation,
+           FOR UPDATE OF j SKIP LOCKED",
     )
+    .bind(id)
+    .bind(selector.arch.as_str())
+    .bind(worker.id)
+    .bind(worker.pesign_followups)
+    .bind(generation)
     .fetch_optional(&mut **tx)
     .await?;
     let Some(row) = row else {
@@ -2433,10 +2461,12 @@ async fn claim_policy_is_current(
     Ok(current.first() == Some(priced))
 }
 
+#[derive(sqlx::FromRow)]
 struct CandidateRow {
     id: i64,
     repository_id: i64,
     package_name: String,
+    prepare: bool,
     versrel: String,
     recipe_type: Option<String>,
     recipe_max_jobs: Option<i32>,
@@ -2461,10 +2491,9 @@ async fn candidate_page(
     priced: bool,
 ) -> Result<Vec<CandidateRow>, BuildError> {
     // Separate tied and lower scores so both index scans start at the cursor.
-    Ok(sqlx::query_as!(
-        CandidateRow,
-        r#"WITH tied AS MATERIALIZED (
-               SELECT j.id, repository_id, package_name,
+    Ok(sqlx::query_as::<_, CandidateRow>(
+        "WITH tied AS MATERIALIZED (
+               SELECT j.id, repository_id, package_name, j.kind = 'yocto_prepare' AS prepare,
                    CASE WHEN $6 THEN versrel ELSE '' END AS versrel,
                    CASE WHEN $6 THEN recipe_type END AS recipe_type,
                    CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,
@@ -2473,10 +2502,11 @@ async fn candidate_page(
                    CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap,
                    (f.job_id IS NOT NULL) AS pesign_followup,
                    CASE WHEN $6 AND j.kind = 'package' THEN j.buildinfo END AS buildinfo,
-                   CASE WHEN $6 AND j.kind = 'yocto_build' THEN j.task_spec::text END AS task_spec
+                   CASE WHEN $6 AND j.kind IN ('yocto_build', 'yocto_prepare')
+                        THEN j.task_spec::text END AS task_spec
                FROM build_jobs j
                LEFT JOIN build_followups f ON f.job_id = j.id
-               WHERE arch = $1 AND j.kind = $8 AND j.state = 'scheduled'
+               WHERE arch = $1 AND j.kind = ANY($8) AND j.state = 'scheduled'
                    AND dispatch_score = $2 AND j.id > $3
                    AND attempt < max_attempts
                    AND (badhost_deadline(j.badhosts, j.badhost_generations, $5, $9)
@@ -2484,7 +2514,7 @@ async fn candidate_page(
                    AND ($7 OR f.job_id IS NULL)
                ORDER BY j.id LIMIT $4 FOR UPDATE OF j SKIP LOCKED
            ), lower AS (
-               SELECT j.id, repository_id, package_name,
+               SELECT j.id, repository_id, package_name, j.kind = 'yocto_prepare' AS prepare,
                    CASE WHEN $6 THEN versrel ELSE '' END AS versrel,
                    CASE WHEN $6 THEN recipe_type END AS recipe_type,
                    CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,
@@ -2493,10 +2523,11 @@ async fn candidate_page(
                    CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap,
                    (f.job_id IS NOT NULL) AS pesign_followup,
                    CASE WHEN $6 AND j.kind = 'package' THEN j.buildinfo END AS buildinfo,
-                   CASE WHEN $6 AND j.kind = 'yocto_build' THEN j.task_spec::text END AS task_spec
+                   CASE WHEN $6 AND j.kind IN ('yocto_build', 'yocto_prepare')
+                        THEN j.task_spec::text END AS task_spec
                FROM build_jobs j
                LEFT JOIN build_followups f ON f.job_id = j.id
-               WHERE arch = $1 AND j.kind = $8 AND j.state = 'scheduled' AND dispatch_score < $2
+               WHERE arch = $1 AND j.kind = ANY($8) AND j.state = 'scheduled' AND dispatch_score < $2
                    AND attempt < max_attempts
                    AND (badhost_deadline(j.badhosts, j.badhost_generations, $5, $9)
                        > clock_timestamp()) IS NOT TRUE
@@ -2504,25 +2535,19 @@ async fn candidate_page(
                ORDER BY dispatch_score DESC, j.id
                LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE OF j SKIP LOCKED
            )
-           SELECT id AS "id!", repository_id AS "repository_id!",
-               package_name AS "package_name!", versrel AS "versrel!", recipe_type,
-               recipe_max_jobs, dispatch_score AS "dispatch_score!",
-               ready_at AS "ready_at!", tail_seconds, resource_retries AS "resource_retries!",
-               resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
-               pesign_followup AS "pesign_followup!", buildinfo, task_spec
-           FROM tied
+           SELECT * FROM tied
            UNION ALL SELECT * FROM lower
-           ORDER BY "dispatch_score!" DESC, "id!""#,
-        arch.as_str(),
-        score,
-        id,
-        size,
-        worker.id,
-        priced,
-        worker.pesign_followups,
-        worker.kind.as_str(),
-        generation,
+           ORDER BY dispatch_score DESC, id",
     )
+    .bind(arch.as_str())
+    .bind(score)
+    .bind(id)
+    .bind(size)
+    .bind(worker.id)
+    .bind(priced)
+    .bind(worker.pesign_followups)
+    .bind(worker.kind.kinds())
+    .bind(generation)
     .fetch_all(connection)
     .await?)
 }
@@ -2714,9 +2739,20 @@ async fn recover_jobs(
     generations: &[i64],
     mut output: Option<&mut Vec<Reaped>>,
 ) -> Result<u64, BuildError> {
+    #[derive(sqlx::FromRow)]
+    struct RecoveredRow {
+        id: i64,
+        attempt: i32,
+        arch: String,
+        state: String,
+        max_attempts: i32,
+        kind: String,
+        repository_id: i64,
+    }
+
     fence.fence(tx).await?;
-    let rows = sqlx::query!(
-            r#"WITH expired AS MATERIALIZED (
+    let rows = sqlx::query_as::<_, RecoveredRow>(
+            "WITH expired AS MATERIALIZED (
                    SELECT id, lease_expires_at FROM build_jobs
                    WHERE state IN ('dispatched', 'building')
                        AND lease_expires_at <= clock_timestamp()
@@ -2730,39 +2766,45 @@ async fn recover_jobs(
                    finished_at = CASE WHEN cancel_requested_at IS NOT NULL THEN clock_timestamp() END,
                    updated_at = clock_timestamp()
                FROM expired WHERE j.id = expired.id AND expired.lease_expires_at <= clock_timestamp()
-               RETURNING j.id, j.attempt, j.arch, j.state, j.max_attempts, j.kind"#,
-            limit,
-            ids,
-            attempts,
-            generations,
+               RETURNING j.id, j.attempt, j.arch, j.state, j.max_attempts, j.kind, j.repository_id",
         )
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(job_write)?;
+    .bind(limit)
+    .bind(ids)
+    .bind(attempts)
+    .bind(generations)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(job_write)?;
     let mut hints = HashSet::new();
     let mut cancelled = Vec::new();
     let mut yocto_exhausted = Vec::new();
+    let mut prepare_terminal_targets = HashSet::new();
     for row in &rows {
         let exhausted = row.attempt >= row.max_attempts;
-        let yocto = row.kind == "yocto_build";
-        if yocto {
+        let yocto = YoctoDispatchKind::parse(&row.kind);
+        if yocto.is_some() {
             hints.insert((&row.arch, false));
         }
         let state = match BuildJobState::parse(&row.state)? {
-            BuildJobState::Scheduled if exhausted && yocto => {
+            BuildJobState::Scheduled if exhausted && yocto.is_some() => {
                 yocto_exhausted.push(row.id);
                 BuildJobState::Failed
             }
-            BuildJobState::Scheduled if !yocto => {
+            BuildJobState::Scheduled if yocto.is_none() => {
                 hints.insert((&row.arch, exhausted));
                 BuildJobState::Scheduled
             }
             BuildJobState::Scheduled => BuildJobState::Scheduled,
             state => {
-                cancelled.push((row.id, row.attempt));
+                if yocto.is_none() {
+                    cancelled.push((row.id, row.attempt));
+                }
                 state
             }
         };
+        if yocto == Some(YoctoDispatchKind::Prepare) && state != BuildJobState::Scheduled {
+            prepare_terminal_targets.insert((&row.arch, row.repository_id));
+        }
         if let Some(output) = &mut output {
             output.push(Reaped {
                 job: from_db_attempt(row.id, row.attempt)?,
@@ -2770,25 +2812,31 @@ async fn recover_jobs(
             });
         }
     }
-    if !yocto_exhausted.is_empty() {
-        // The first update holds these rows until commit. Follow the same
-        // live -> scheduled -> failed transitions as package exhaustion,
-        // but do not expose Yocto work to the legacy package scheduler.
-        sqlx::query!(
-            "UPDATE build_jobs SET state = 'failed', failure_reason = 'lease_retry_exhausted',
-                 finished_at = clock_timestamp(), updated_at = clock_timestamp()
-             WHERE id = ANY($1::bigint[])",
-            &yocto_exhausted,
-        )
-        .execute(&mut **tx)
-        .await
-        .map_err(job_write)?;
+    fail_exhausted_yocto(tx, &yocto_exhausted).await?;
+    for (arch, repository_id) in prepare_terminal_targets {
+        notify_scheduler(tx, arch, repository_id).await?;
     }
     for (arch, exhausted) in hints {
         notify_job(tx, arch, exhausted).await?;
     }
     emit_cancelled(tx, &cancelled).await?;
     Ok(rows.len() as u64)
+}
+
+async fn fail_exhausted_yocto(tx: &mut PgTransaction<'_>, ids: &[i64]) -> Result<(), BuildError> {
+    if !ids.is_empty() {
+        // Finish the live -> scheduled -> failed transition under the caller's row lock.
+        sqlx::query!(
+            "UPDATE build_jobs SET state = 'failed', failure_reason = 'lease_retry_exhausted',
+                 finished_at = clock_timestamp(), updated_at = clock_timestamp()
+             WHERE id = ANY($1::bigint[])",
+            ids,
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(job_write)?;
+    }
+    Ok(())
 }
 
 async fn assign(
@@ -2868,7 +2916,7 @@ async fn assign_rows(
              ORDER BY j.dispatch_score DESC, j.id LIMIT $2 FOR UPDATE SKIP LOCKED",
             selector.arch.as_str(),
             limit,
-            worker.kind.as_str(),
+            "package",
             worker.id,
             generation,
             worker.pesign_followups,

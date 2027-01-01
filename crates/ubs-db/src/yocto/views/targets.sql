@@ -17,12 +17,12 @@ LEFT JOIN yocto_plans p ON p.id = t.current_plan_id
 LEFT JOIN prpa_state s ON s.repository_id = r.id AND s.arch = a.arch
 LEFT JOIN LATERAL (
     SELECT q.id, q.state, q.created_at
-    FROM yocto_tasks q
+    FROM yocto_preparation_state q
     WHERE q.repository_id = t.repository_id AND q.arch = t.arch
       AND q.kind = 'resolve' AND q.state IN ('pending', 'running')
     ORDER BY q.id DESC LIMIT 1
 ) resolving ON true
-LEFT JOIN yocto_tasks planning ON planning.repository_id = t.repository_id AND planning.arch = t.arch
+LEFT JOIN yocto_preparation_state planning ON planning.repository_id = t.repository_id AND planning.arch = t.arch
     AND planning.kind = 'plan' AND planning.state IN ('pending', 'running')
 WHERE prj.id = $1 AND prj.deleted_at IS NULL
   AND ($2::text IS NULL OR r.name = $2)

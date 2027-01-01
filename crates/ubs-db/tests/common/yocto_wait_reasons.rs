@@ -1,7 +1,7 @@
 use std::sync::mpsc;
 
 use tokio::sync::oneshot;
-use ubs_db::build::jobs::MatchCursor;
+use ubs_db::build::jobs::{MatchCursor, YoctoDispatchKind, YoctoDispatchSpec};
 use ubs_db::build::scheduling::WaitDiagnostic;
 use ubs_db::build::{BuildError, ReaperEpoch};
 use ubs_db::dispatch::DispatchQueue;
@@ -200,6 +200,7 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
         .refresh_yocto_wait_reasons(&fence, None, 3, &caps(), |job| {
             seen.push(job.id);
             assert_eq!(job.repository_id, f.repository);
+            assert_eq!(job.kind, YoctoDispatchKind::Build);
             assert!(!job.domain_full);
             if job.id == legacy {
                 assert_eq!(job.arch.as_str(), OTHER_ARCH);
@@ -213,6 +214,7 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
             } else {
                 assert_eq!(job.id, first);
                 assert!(job.snapshot_valid);
+                assert!(matches!(&job.task_spec, Some(YoctoDispatchSpec::Build(_))));
                 Some(WaitReason::Capacity.into())
             }
         })

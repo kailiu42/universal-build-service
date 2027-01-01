@@ -564,10 +564,10 @@ async fn plan(
              INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
              VALUES ($1, $2, lpad($3::bigint::text, 64, '0'), $5) RETURNING id
          ), task AS (
-             INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
-                                      max_attempts, attempt, generation, settled_at)
+             INSERT INTO yocto_preparations (kind, context_id, repository_id, arch, state,
+                                             attempt, generation, settled_at)
              SELECT 'plan', context.id, $1, $2, CASE WHEN $4 THEN 'failed' ELSE 'succeeded' END,
-                    1, 1, $3, 0 FROM context RETURNING id, context_id
+                    1, $3, 0 FROM context RETURNING id, context_id
          ), plan AS (
              INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
                                       settled_at, task_id, blob_sha256, failure)

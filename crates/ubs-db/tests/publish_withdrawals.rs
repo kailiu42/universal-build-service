@@ -793,10 +793,10 @@ async fn install_yocto_plan(
              VALUES ($1, $2, lpad(to_hex($3::bigint), 64, '0'), '{}')
              RETURNING id, repository_id, arch
          ), task AS (
-             INSERT INTO yocto_tasks (context_id, repository_id, arch, kind, state,
-                                      max_attempts, attempt, generation, settled_at)
+             INSERT INTO yocto_preparations (context_id, repository_id, arch, kind, state,
+                                             attempt, generation, settled_at)
              SELECT id, repository_id, arch, 'plan',
-                    CASE WHEN $4 THEN 'succeeded' ELSE 'failed' END, 1, 1, $3, 0
+                    CASE WHEN $4 THEN 'succeeded' ELSE 'failed' END, 1, $3, 0
              FROM context
              RETURNING id, context_id, repository_id, arch
          ), plan AS (

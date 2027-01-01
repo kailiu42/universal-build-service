@@ -20,7 +20,7 @@ use ubs_db::yocto::{
     plans::{self, PlanIndex},
     projects,
     results::{self, YoctoAppliedUnit, YoctoImportStart, YoctoResultState, YoctoWaveJob},
-    tasks::{self, Completion, TaskKind, TaskLease},
+    tasks::{self, Completion, TaskKind},
     views::{
         self, JobUnitFilter, PlanRef, RootGroup, UnitFilter, UnitRow, ViewError,
         WaveAdoptionCounts, WaveFilter, WaveJobFilter, WaveJobs, WaveRetention,
@@ -34,6 +34,11 @@ use ubs_model::yocto::{
     YoctoJobSpec, YoctoModeReason, YoctoPackageKind, YoctoPlanUnit, YoctoRole, YoctoSchemaVersion,
     YoctoUnitResult, YoctoUnitStatus,
 };
+
+#[path = "common/yocto_preparations.rs"]
+mod preparations;
+
+use preparations::lease_preparation;
 
 // Keep this input identical to ubs-yocto/src/context/tests.rs.
 const INPUT: &str = r#"{
@@ -103,8 +108,7 @@ async fn targets_report_configured_compositions_and_active_work() {
     let resolve_id = tasks::enqueue(&mut tx, TaskKind::Resolve, ctx, attempts())
         .await
         .unwrap();
-    let resolve_lease = claim(&mut tx, TaskKind::Resolve).await;
-    assert_eq!(resolve_lease.task_id, resolve_id);
+    lease_preparation(&mut tx, resolve_id).await;
     tasks::enqueue(&mut tx, TaskKind::Fetch, ctx, attempts())
         .await
         .unwrap();
@@ -1229,7 +1233,7 @@ async fn precise_wave_pages_jobs_and_distinguishes_partial_and_full_pruning() {
             )
             .await
             .unwrap(),
-        1
+        3 // The settled build and both preparations; plan provenance survives.
     );
     tx.commit().await.unwrap();
     let partial = views::plan_waves(&mut read, project, &target, &wave_page)
@@ -1583,15 +1587,6 @@ async fn store_context(pool: &PgPool, target: &Target, hex: &str, input: &Value)
     id
 }
 
-async fn claim(tx: &mut PgTransaction<'_>, kind: TaskKind) -> TaskLease {
-    tasks::claim(tx, kind, 1, Duration::from_secs(30))
-        .await
-        .expect("claim queued task")
-        .pop()
-        .expect("one task is ready")
-        .lease
-}
-
 async fn install(
     pool: &PgPool,
     epoch: &SchedulerEpoch,
@@ -1607,8 +1602,7 @@ async fn install(
         .await
         .expect("start plan task")
         .expect("generation has no active plan task");
-    let lease = claim(&mut tx, TaskKind::Plan).await;
-    assert_eq!(lease.task_id, task);
+    let lease = lease_preparation(&mut tx, task).await.lease;
     let blob = digest("f");
     if units.is_some() {
         tasks::complete(
