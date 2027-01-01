@@ -2688,6 +2688,16 @@ async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
         "storage_shard_rules",
         "architectures",
         "configuration",
+        "scc_project_policy",
+        "scc_project_policy_audit",
+        "scc_generation",
+        "scc_run",
+        "scc_slot",
+        "scc_job_input",
+        "repo_view",
+        "repo_view_pin",
+        "scc_root_pin",
+        "scc_root_sweep",
     ];
     let missing: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM unnest($1::text[]) AS t(name) WHERE to_regclass(name) IS NULL",
@@ -2697,6 +2707,14 @@ async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
     .await
     .expect("read core schema");
     assert!(missing.is_empty(), "missing core tables: {missing:?}");
+    let obsolete_roots_absent: bool = sqlx::query_scalar(
+        "SELECT to_regclass('binary_interface_evidence') IS NULL
+            AND to_regclass('scc_suppression') IS NULL",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("check the retired SCC roots");
+    assert!(obsolete_roots_absent);
 
     let (count, available): (i64, Vec<String>) = sqlx::query_as(
         "SELECT count(*), array_agg(name ORDER BY name) FILTER (WHERE available) FROM architectures",

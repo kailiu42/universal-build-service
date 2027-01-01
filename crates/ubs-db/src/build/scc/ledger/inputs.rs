@@ -1,10 +1,9 @@
 use sqlx::{Acquire, PgConnection, PgTransaction, types::Json};
 use ubs_model::{
     scc::{ArtifactRef, ViewRevision},
-    types::{JobId, MultibuildName},
+    types::JobId,
 };
 
-use super::{Guard, guarded_run};
 use crate::build::{
     SchedulerEpoch, Target,
     jobs::{JobLease, NewBuildJob, PgBuildJobs},
@@ -236,7 +235,7 @@ pub async fn actual_inputs(
     .map(|reference| reference.0))
 }
 
-/// Retires snapshots for a target after their job, slot, comparison and baseline references are gone.
+/// Retires snapshots for a target after their job, slot, and baseline references are gone.
 ///
 /// This releases database references only; the artifact store owns the bytes.
 ///
@@ -253,7 +252,6 @@ pub async fn collect_actual_inputs(
         "DELETE FROM scc_job_input i WHERE i.repository_id = $1 AND i.arch = $2
          AND NOT EXISTS (SELECT FROM build_jobs j WHERE j.id = i.job_id)
          AND NOT EXISTS (SELECT FROM scc_slot s WHERE s.job_id = i.job_id)
-         AND NOT EXISTS (SELECT FROM scc_suppression s WHERE s.baseline_job_id = i.job_id)
          AND NOT EXISTS (SELECT FROM stable_job_input_baseline b WHERE b.input_job_id = i.job_id)",
     )
     .bind(target.repository_id)
@@ -261,86 +259,4 @@ pub async fn collect_actual_inputs(
     .execute(&mut **tx)
     .await?
     .rows_affected())
-}
-
-/// Identifies an exact suppressed comparison relative to real consumption.
-#[derive(Debug, Clone, Copy)]
-pub struct Suppression<'a> {
-    /// Member that consumed the baseline.
-    pub member: &'a MultibuildName,
-    /// Exact previous consumer job.
-    pub baseline: JobId,
-    /// Identity of the proposed input vector and algorithm version.
-    pub key: &'a str,
-    /// Immutable record of the precise suppressed differences.
-    pub differences: &'a ArtifactRef,
-}
-
-/// Looks up an exact previously suppressed comparison.
-///
-/// # Errors
-///
-/// Returns a database or decoding error.
-pub async fn suppressed(
-    connection: &mut PgConnection,
-    target: &Target,
-    guard: Guard,
-    comparison: Suppression<'_>,
-) -> Result<Option<ArtifactRef>, SccError> {
-    Ok(sqlx::query_scalar::<_, Json<ArtifactRef>>(
-        "SELECT differences_ref FROM scc_suppression WHERE repository_id = $1 AND arch = $2
-         AND generation = $3 AND member = $4 AND baseline_job_id = $5 AND comparison_key = $6",
-    )
-    .bind(target.repository_id)
-    .bind(target.arch.as_str())
-    .bind(guard.run.generation.0)
-    .bind(comparison.member.as_str())
-    .bind(comparison.baseline.get())
-    .bind(comparison.key)
-    .fetch_optional(connection)
-    .await?
-    .map(|reference| reference.0))
-}
-
-/// Persists the comparison separately from the baseline job's real inputs.
-///
-/// # Errors
-///
-/// Rejects stale solver decisions, invalid or conflicting differences, and database errors.
-pub async fn record_suppression(
-    tx: &mut PgTransaction<'_>,
-    epoch: &SchedulerEpoch,
-    target: &Target,
-    guard: Guard,
-    comparison: Suppression<'_>,
-) -> Result<(), SccError> {
-    lock_target(tx, epoch, target).await?;
-    let run = guarded_run(tx, target, guard).await?;
-    if comparison.key.is_empty() || !comparison.differences.is_valid() {
-        return Err(SccError::InvalidInput);
-    }
-    let inserted = sqlx::query(
-        "INSERT INTO scc_suppression
-         (repository_id, arch, generation, member, baseline_job_id, comparison_key, differences_ref)
-         SELECT i.repository_id, i.arch, $3, i.member, i.job_id, $6, $7
-         FROM scc_job_input i WHERE i.repository_id = $1 AND i.arch = $2
-           AND i.member = $4 AND i.job_id = $5
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(target.repository_id)
-    .bind(target.arch.as_str())
-    .bind(run.version.generation.0)
-    .bind(comparison.member.as_str())
-    .bind(comparison.baseline.get())
-    .bind(comparison.key)
-    .bind(Json(comparison.differences))
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    if inserted == 0
-        && suppressed(tx, target, guard, comparison).await?.as_ref() != Some(comparison.differences)
-    {
-        return Err(SccError::Conflict);
-    }
-    Ok(())
 }

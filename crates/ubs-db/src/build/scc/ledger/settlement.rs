@@ -353,8 +353,6 @@ pub async fn retire_terminal(
                  AND j.state NOT IN ('done', 'failed', 'cancelled')
          ), slots AS (
              DELETE FROM scc_slot WHERE generation IN (SELECT generation FROM retired)
-         ), comparisons AS (
-             DELETE FROM scc_suppression WHERE generation IN (SELECT generation FROM retired)
          ), runs AS (
              DELETE FROM scc_run WHERE generation IN (SELECT generation FROM retired) RETURNING id
          )

@@ -234,29 +234,8 @@ impl Marked {
             .rsplit_once('/')
             .unwrap_or(("", reference.key.as_str()));
         let manifest = match (root.kind, class) {
-            (
-                RootKind::View | RootKind::Reader | RootKind::Evidence | RootKind::Suppression,
-                VIEWS,
-            ) => ManifestClass::View,
-            (
-                RootKind::ActualInput
-                | RootKind::Reader
-                | RootKind::Evidence
-                | RootKind::Suppression,
-                INPUTS,
-            ) => ManifestClass::Inputs,
-            (RootKind::Evidence | RootKind::Suppression, OBJECTS) => {
-                super::path(OBJECTS, reference)?;
-                self.objects.insert(reference.sha256.clone());
-                return Ok(());
-            }
-            // Evidence and differences are leaf documents in namespaces
-            // outside this sweep. Unknown SCC namespaces are not understood.
-            (RootKind::Evidence | RootKind::Suppression, _)
-                if !reference.key.starts_with("scc/") && reference.key != "scc" =>
-            {
-                return Ok(());
-            }
+            (RootKind::View | RootKind::Reader, VIEWS) => ManifestClass::View,
+            (RootKind::ActualInput | RootKind::Reader, INPUTS) => ManifestClass::Inputs,
             _ => bail!("unknown or invalid SCC root storage class"),
         };
         let path = super::path(manifest.directory(), reference)?;

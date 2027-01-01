@@ -3,7 +3,10 @@
 use serde_json::{Value, json};
 use sqlx::{PgPool, migrate::Migrator};
 use tokio::sync::Barrier;
-use ubs_db::build::scc::{SccError, policy};
+use ubs_db::build::{
+    Target,
+    scc::{SccError, ledger, policy},
+};
 use ubs_db::testing::TestDb;
 use ubs_model::events::{Event, EventPayload, SccPolicyChangedV1};
 use ubs_model::scc::{EffectivePolicy, OnLimit, PolicyMode, PolicyOptions, PolicyRevision};
@@ -42,7 +45,7 @@ async fn policy_changes_audit_explicit_settings_and_emit_only_committed_effectiv
     );
     assert!(policy_events(pool).await.is_empty());
 
-    let explicit_json = json!({"mode": "legacy", "internal_edges": []});
+    let explicit_json = json!({"mode": "legacy", "required_local_producers": []});
     let explicit: PolicyOptions = serde_json::from_value(explicit_json.clone()).unwrap();
     let mut tx = pool.begin().await.unwrap();
     let staged = policy::write_policy(
@@ -192,20 +195,6 @@ async fn concurrent_first_writes_have_one_winner_and_validate_exact_project_targ
             let explicit = serde_json::from_value(json!({
                 "mode": mode,
                 "max_waves": 1,
-                "equivalence": "rpm-interface-v1",
-                "scope": "internal-and-downstream",
-                "internal_edges": [{
-                    "target": "Factory/standard/x86_64",
-                    "producer": "example:libs",
-                    "binary": "libexample1",
-                    "consumer": "example-client"
-                }],
-                "downstream_edges": [{
-                    "target": "Factory/standard/x86_64",
-                    "producer": "example:libs",
-                    "binary": "libexample1",
-                    "consumer": "example-app"
-                }],
                 "required_local_producers": [{
                     "producer": "example:libs",
                     "target": "Factory/standard/x86_64"
@@ -282,6 +271,140 @@ async fn policy_migration_preserves_existing_projects_and_xml_jobs() {
     .unwrap();
     assert_eq!(legacy_xml, buildinfo);
     assert!(policy_events(pool).await.is_empty());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn policy_cutover_drops_obsolete_roots_but_preserves_policy_versions_and_history() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_CUTOVER: i64 = 20261229000900;
+    let db = TestDb::empty().await;
+    let pool = db.db().pool();
+    MIGRATOR.run_to(BEFORE_CUTOVER, pool).await.unwrap();
+    add_shards(pool).await;
+    let project = add_project(pool, "Factory").await;
+    let repository_id = add_target(pool, project, "standard").await;
+    let retained = json!({
+        "mode": "bounded",
+        "max_waves": 3,
+        "on_limit": "discard",
+        "required_local_producers": [{
+            "producer": "example:libs",
+            "target": "Factory/standard/x86_64"
+        }]
+    });
+    let mut legacy = retained.clone();
+    legacy["equivalence"] = json!("rpm-interface-v1");
+    legacy["scope"] = json!("internal-and-downstream");
+    legacy["internal_edges"] = json!([{
+        "target": "Factory/standard/x86_64",
+        "producer": "example:libs",
+        "binary": "libexample1",
+        "consumer": "example-client"
+    }]);
+    legacy["downstream_edges"] = json!([]);
+    let before = json!({"scope": "internal"});
+    sqlx::query(
+        "WITH policy AS (
+             INSERT INTO scc_project_policy (project_id, revision, effective_revision, options)
+             VALUES ($1, 7, 5, $2) RETURNING project_id, revision, options
+         )
+         INSERT INTO scc_project_policy_audit
+             (project_id, revision, actor, before_options, after_options, changed_at)
+         SELECT project_id, revision, 'maintainer', $3, options, '2026-12-29T01:00:00Z'
+         FROM policy",
+    )
+    .bind(project)
+    .bind(&legacy)
+    .bind(&before)
+    .execute(pool)
+    .await
+    .unwrap();
+    let actual = json!({"key": "actual", "sha256": "b".repeat(64), "size_bytes": 23});
+    let run_id: i64 = sqlx::query_scalar(
+        "WITH generation AS (
+             INSERT INTO scc_generation
+                 (repository_id, arch, policy_revision, effective_policy_revision, policy, wave_limit)
+             VALUES ($1, 'x86_64', 7, 5, $2, 3) RETURNING id
+         ), baseline AS (
+             INSERT INTO scc_job_input (job_id, repository_id, arch, member, actual_ref)
+             VALUES (1, $1, 'x86_64', 'example:libs', $3) RETURNING job_id
+         ), suppression AS (
+             INSERT INTO scc_suppression
+                 (repository_id, arch, generation, member, baseline_job_id, comparison_key, differences_ref)
+             SELECT $1, 'x86_64', generation.id, 'example:libs', baseline.job_id, 'comparison',
+                    '{\"key\":\"old-differences\"}'::jsonb FROM generation, baseline
+         )
+         INSERT INTO scc_run (repository_id, arch, generation, component, graph_hash, wave)
+         SELECT $1, 'x86_64', id, 'ring', 'graph', 1 FROM generation RETURNING scc_run.id",
+    )
+    .bind(repository_id)
+    .bind(&legacy)
+    .bind(&actual)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO binary_interface_evidence
+             (binary_identity, algorithm, status, digest, evidence_key, evidence_sha256, evidence_size_bytes)
+         VALUES (repeat('a', 64), 'rpm-interface/v1', 'verified', repeat('b', 64),
+                 'old-evidence', repeat('c', 64), 13)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    ubs_db::migrate::run(db.db()).await.unwrap();
+    let record = policy::get_policy(pool, project).await.unwrap();
+    assert_eq!(record.revision, PolicyRevision(7));
+    assert_eq!(record.effective_revision, PolicyRevision(5));
+    assert_eq!(serde_json::to_value(&record.explicit).unwrap(), retained);
+
+    let target = Target {
+        repository_id,
+        arch: "x86_64".parse().unwrap(),
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let run = ledger::read_run(&mut conn, &target, run_id)
+        .await
+        .unwrap()
+        .expect("historical run still loads");
+    assert_eq!(run.policy_revision, record.revision);
+    assert_eq!(run.effective_policy_revision, record.effective_revision);
+    assert_eq!(run.policy, record.effective);
+    let frozen: Value = sqlx::query_scalar("SELECT policy FROM scc_generation WHERE id = $1")
+        .bind(run.version.generation.0)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(frozen, legacy);
+    drop(conn);
+
+    let audit: Vec<(i64, String, Value, Value, bool)> = sqlx::query_as(
+        "SELECT revision, actor, before_options, after_options, changed_at = '2026-12-29T01:00:00Z'
+         FROM scc_project_policy_audit WHERE project_id = $1",
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, [(7, "maintainer".to_owned(), before, legacy, true)]);
+    assert!(policy_events(pool).await.is_empty());
+    let input: Value = sqlx::query_scalar("SELECT actual_ref FROM scc_job_input WHERE job_id = 1")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(input, actual);
+    let dropped: bool = sqlx::query_scalar(
+        "SELECT to_regclass('binary_interface_evidence') IS NULL
+            AND to_regclass('scc_suppression') IS NULL
+            AND to_regclass('scc_root_evidence_idx') IS NULL
+            AND to_regclass('scc_suppression_job_idx') IS NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(dropped);
     db.close().await;
 }
 

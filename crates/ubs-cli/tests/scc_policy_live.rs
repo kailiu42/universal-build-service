@@ -167,10 +167,6 @@ fn assert_defaults(document: &Value) {
             "mode": "legacy",
             "max_waves": 2,
             "on_limit": "held",
-            "equivalence": "meta",
-            "scope": "internal",
-            "internal_edges": [],
-            "downstream_edges": [],
             "required_local_producers": [],
         })
     );
@@ -179,13 +175,10 @@ fn assert_defaults(document: &Value) {
 async fn round_trip(project: &Project, write: &str, read: &str, target: &str) {
     let initial = project.success(read, "show", &[]).await;
     let stale = initial["etag"].as_str().expect("initial ETag");
-    let internal = json!([{"target": target, "producer": "lib:runtime", "binary": "libdemo1", "consumer": "loop-member"}]);
-    let downstream = json!([{"target": target, "producer": "lib:runtime", "binary": "libdemo1", "consumer": "downstream"}]);
     let seeds = json!([{"target": target, "producer": "lib:runtime"}]);
     let mut expected = json!({
         "mode": "bounded", "max_waves": 16, "on_limit": "discard",
-        "equivalence": "rpm-interface-v1", "scope": "internal-and-downstream",
-        "internal_edges": internal, "downstream_edges": downstream, "required_local_producers": seeds,
+        "required_local_producers": seeds,
     });
     let full = project
         .success(
@@ -198,14 +191,6 @@ async fn round_trip(project: &Project, write: &str, read: &str, target: &str) {
                 "16",
                 "--on-limit",
                 "discard",
-                "--equivalence",
-                "rpm-interface-v1",
-                "--scope",
-                "internal-and-downstream",
-                "--internal-edges",
-                &internal.to_string(),
-                "--downstream-edges",
-                &downstream.to_string(),
                 "--required-local-producers",
                 &seeds.to_string(),
                 "--if-match",
@@ -221,17 +206,35 @@ async fn round_trip(project: &Project, write: &str, read: &str, target: &str) {
     expected["max_waves"] = json!(1);
     assert_eq!(single["explicit"], expected);
     assert_eq!(single["effective"], expected);
-    let mut current = single;
-    for (flag, field) in [
-        ("--internal-edges", "internal_edges"),
-        ("--downstream-edges", "downstream_edges"),
-        ("--required-local-producers", "required_local_producers"),
-    ] {
-        current = project.success(write, "set", &[flag, "[]"]).await;
-        expected[field] = json!([]);
-        assert_eq!(current["explicit"], expected);
-        assert_eq!(current["effective"], expected);
-    }
+    assert_ne!(single["etag"], full["etag"]);
+    let current = project
+        .success(write, "set", &["--required-local-producers", "[]"])
+        .await;
+    expected["required_local_producers"] = json!([]);
+    assert_eq!(current["explicit"], expected);
+    assert_eq!(current["effective"], expected);
+    assert_ne!(current["etag"], single["etag"]);
+
+    let current_tag = current["etag"].as_str().expect("current ETag");
+    let mut retired_edit = expected.clone();
+    retired_edit["max_waves"] = json!(3);
+    retired_edit["equivalence"] = json!("meta");
+    let retired = project
+        .client
+        .put(project.endpoint.clone())
+        .bearer_auth(write)
+        .header(header::IF_MATCH, current_tag)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(retired_edit.to_string())
+        .send()
+        .await
+        .expect("send policy with retired field");
+    assert_eq!(retired.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        retired.headers()["x-opensuse-errorcode"],
+        "invalid_scc_policy"
+    );
+    assert_eq!(project.read(write).await, current);
 
     project
         .rejected(
@@ -255,7 +258,6 @@ async fn round_trip(project: &Project, write: &str, read: &str, target: &str) {
         .await;
     assert_eq!(project.read(write).await, current);
 
-    let current_tag = current["etag"].as_str().expect("current ETag");
     let reset = project
         .success(write, "reset", &["--if-match", current_tag])
         .await;

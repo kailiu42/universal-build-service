@@ -11,7 +11,7 @@ use serde::{
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use ubs_model::{
-    scc::{EffectivePolicy, PolicyError, PolicyOptions, PolicyRevision, Scope},
+    scc::{EffectivePolicy, PolicyError, PolicyOptions, PolicyRevision},
     types::ProjectName,
 };
 
@@ -139,7 +139,7 @@ impl Remote<'_> {
         }
         let explicit = if let Some(edit) = edit {
             let explicit = merge(snapshot.explicit, edit);
-            validate(&explicit, &project)?;
+            explicit.validate(&project)?;
             explicit
         } else {
             PolicyOptions::default()
@@ -314,28 +314,11 @@ fn strong_etag(tag: &str) -> bool {
         if opaque.iter().all(|byte| matches!(byte, 0x21 | 0x23..=0x7e)))
 }
 
-fn validate(options: &PolicyOptions, project: &ProjectName) -> Result<(), PolicyError> {
-    options.validate(project)?;
-    if options.scope.unwrap_or_default() == Scope::Internal
-        && options
-            .downstream_edges
-            .as_ref()
-            .is_some_and(|edges| !edges.is_empty())
-    {
-        return Err(PolicyError::DownstreamScope);
-    }
-    Ok(())
-}
-
 fn merge(current: PolicyOptions, edit: PolicyOptions) -> PolicyOptions {
     PolicyOptions {
         mode: edit.mode.or(current.mode),
         max_waves: edit.max_waves.or(current.max_waves),
         on_limit: edit.on_limit.or(current.on_limit),
-        equivalence: edit.equivalence.or(current.equivalence),
-        scope: edit.scope.or(current.scope),
-        internal_edges: edit.internal_edges.or(current.internal_edges),
-        downstream_edges: edit.downstream_edges.or(current.downstream_edges),
         required_local_producers: edit
             .required_local_producers
             .or(current.required_local_producers),
@@ -350,24 +333,14 @@ mod tests {
 
     #[test]
     fn merge_replaces_only_supplied_fields_and_is_idempotent() {
-        let edge = json!({
-            "target": "Factory/standard/x86_64", "producer": "a",
-            "binary": "a-devel", "consumer": "b"
-        });
         let baseline = json!({
             "mode": "bounded", "max_waves": 16, "on_limit": "discard",
-            "equivalence": "rpm-interface-v1", "scope": "internal-and-downstream",
-            "internal_edges": [edge], "downstream_edges": [edge],
             "required_local_producers": [{"target": "Factory/standard/x86_64", "producer": "a"}]
         });
         let changes = [
             ("mode", json!("legacy")),
             ("max_waves", json!(1)),
             ("on_limit", json!("held")),
-            ("equivalence", json!("meta")),
-            ("scope", json!("internal")),
-            ("internal_edges", json!([])),
-            ("downstream_edges", json!([])),
             ("required_local_producers", json!([])),
         ];
         for mask in 0..(1 << changes.len()) {
@@ -389,42 +362,10 @@ mod tests {
 
     #[test]
     fn explicit_defaults_and_empty_lists_do_not_infer_other_fields() {
-        let supplied = json!({"mode": "legacy", "downstream_edges": []});
+        let supplied = json!({"mode": "legacy", "required_local_producers": []});
         let edit = serde_json::from_value(supplied.clone()).unwrap();
         let merged = merge(PolicyOptions::default(), edit);
         assert_eq!(serde_json::to_value(merged).unwrap(), supplied);
-    }
-
-    #[test]
-    fn validates_server_scope_rule_and_exact_project_selectors() {
-        let project = "Factory".parse().unwrap();
-        for (target, scope, expected) in [
-            (
-                "Factory/standard/x86_64",
-                "internal",
-                Err(PolicyError::DownstreamScope),
-            ),
-            (
-                "Other/standard/x86_64",
-                "internal-and-downstream",
-                Err(PolicyError::ForeignProject),
-            ),
-            (
-                "Factory/*/x86_64",
-                "internal-and-downstream",
-                Err(PolicyError::InexactSelector),
-            ),
-            ("Factory/standard/x86_64", "internal-and-downstream", Ok(())),
-        ] {
-            let options = serde_json::from_value(json!({
-                "scope": scope,
-                "downstream_edges": [
-                    {"target": target, "producer": "a", "binary": "a", "consumer": "b"}
-                ]
-            }))
-            .unwrap();
-            assert_eq!(validate(&options, &project), expected);
-        }
     }
 
     #[test]

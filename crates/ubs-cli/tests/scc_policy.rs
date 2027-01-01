@@ -13,7 +13,7 @@ const PATH: &str = "/ubs/v1/projects/home:policy/scc-policy";
 const TOKEN: &str = "test-scc-access-token";
 const ETAG: &str = "\"opaque-policy-first\"";
 const NEXT_ETAG: &str = "\"opaque-policy-second\"";
-const EDGE: &str = r#"[{"target":"home:policy/standard/x86_64","producer":"lib:runtime","binary":"libdemo1","consumer":"client"}]"#;
+const SEEDS: &str = r#"[{"target":"home:policy/standard/x86_64","producer":"lib:runtime"}]"#;
 
 struct Fixture {
     server: MockServer,
@@ -95,10 +95,6 @@ fn document(revision: i64, explicit: Value) -> Value {
         "mode": "legacy",
         "max_waves": 2,
         "on_limit": "held",
-        "equivalence": "meta",
-        "scope": "internal",
-        "internal_edges": [],
-        "downstream_edges": [],
         "required_local_producers": [],
     });
     effective
@@ -162,14 +158,10 @@ async fn set_help_explains_array_replacement_and_conditional_writes() {
     let help = stdout(&output);
     for term in [
         "--if-match",
-        "--internal-edges",
-        "--downstream-edges",
         "--required-local-producers",
         "'[]'",
         "PROJECT/REPO/ARCH",
         "\"producer\"",
-        "\"binary\"",
-        "\"consumer\"",
     ] {
         assert!(help.contains(term), "missing {term} in help:\n{help}");
     }
@@ -200,26 +192,20 @@ async fn shows_server_policy_in_json_and_named_human_fields() {
 }
 
 #[tokio::test]
-async fn set_merges_only_explicit_fields_and_independently_replaces_arrays() {
+async fn set_merges_only_explicit_fields_and_clears_seeds() {
     let fixture = Fixture::new().await;
-    let edges: Value = serde_json::from_str(EDGE).expect("edge array");
-    let seeds = json!([{"target": "home:policy/standard/x86_64", "producer": "lib:runtime"}]);
+    let seeds: Value = serde_json::from_str(SEEDS).expect("seed array");
     let before = document(
         3,
         json!({
             "mode": "observe",
-            "scope": "internal-and-downstream",
-            "internal_edges": edges,
-            "downstream_edges": edges,
+            "required_local_producers": seeds,
         }),
     );
     let explicit = json!({
         "mode": "observe",
-        "scope": "internal-and-downstream",
         "max_waves": 16,
-        "internal_edges": [],
-        "downstream_edges": edges,
-        "required_local_producers": seeds,
+        "required_local_producers": [],
     });
     let after = document(4, explicit);
     fixture.get(response(&before, ETAG)).await;
@@ -232,10 +218,8 @@ async fn set_merges_only_explicit_fields_and_independently_replaces_arrays() {
             PROJECT,
             "--max-waves",
             "16",
-            "--internal-edges",
-            "[]",
             "--required-local-producers",
-            &seeds.to_string(),
+            "[]",
             "--if-match",
             ETAG,
             "--json",
@@ -337,7 +321,7 @@ async fn rejects_invalid_edits_without_sending_a_replacement() {
         &[][..],
         &["--max-waves", "0"],
         &["--max-waves", "17"],
-        &["--internal-edges", "{}"],
+        &["--required-local-producers", "{}"],
     ] {
         let mut args = vec!["set", PROJECT, "--json"];
         args.extend_from_slice(options);
@@ -348,10 +332,10 @@ async fn rejects_invalid_edits_without_sending_a_replacement() {
     }
     fixture.requests(&[]).await;
 
-    for (flag, selector) in [
-        ("--internal-edges", EDGE.replace("home:policy/", "other/")),
-        ("--internal-edges", EDGE.replace("standard", "*")),
-        ("--downstream-edges", EDGE.to_owned()),
+    for selector in [
+        SEEDS.replace("home:policy/", "other/"),
+        SEEDS.replace("standard", "*"),
+        SEEDS.replace("lib:runtime", "lib:*"),
     ] {
         let fixture = Fixture::new().await;
         Mock::given(method("GET"))
@@ -360,7 +344,13 @@ async fn rejects_invalid_edits_without_sending_a_replacement() {
             .mount(&fixture.server)
             .await;
         let output = fixture
-            .run(&["set", PROJECT, flag, &selector, "--json"])
+            .run(&[
+                "set",
+                PROJECT,
+                "--required-local-producers",
+                &selector,
+                "--json",
+            ])
             .await;
         assert!(!output.status.success(), "{selector}");
         assert!(output.stdout.is_empty(), "{selector}");

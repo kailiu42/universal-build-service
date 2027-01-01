@@ -16,37 +16,20 @@ type Props = {
   repositories: Schema["ProjectRepository"][];
 };
 type Options = Schema["SccPolicyOptions"];
-type ListKey =
-  "internal_edges" | "downstream_edges" | "required_local_producers";
-type Seed = Schema["SccPolicySeed"];
-type Edge = Schema["SccPolicyEdge"];
+type Effective = Schema["EffectiveSccPolicy"];
+type Seed = Effective["required_local_producers"][number];
 type Draft = Omit<Options, "max_waves"> & { max_waves?: string };
-type Scalar = Exclude<keyof Draft, ListKey | "max_waves">;
+type Scalar = "mode" | "on_limit";
 
 // Only used to preview an override being removed; all loaded values come
 // from the server. Save still omits the field and adopts its returned value.
-const inherited: Schema["EffectiveSccPolicy"] = {
+const inherited: Effective = {
   mode: "legacy",
   max_waves: 2,
   on_limit: "held",
-  equivalence: "meta",
-  scope: "internal",
-  internal_edges: [],
-  downstream_edges: [],
   required_local_producers: [],
 };
 
-const scalarFields = [
-  ["mode", "Mode", ["legacy", "observe", "bounded"]],
-  ["on_limit", "On limit", ["held", "discard"]],
-  ["equivalence", "Equivalence", ["meta", "rpm-interface-v1"]],
-  ["scope", "Scope", ["internal", "internal-and-downstream"]],
-] as const;
-const listFields = [
-  ["internal_edges", "Internal edges"],
-  ["downstream_edges", "Downstream edges"],
-  ["required_local_producers", "Required local producers"],
-] as const;
 const selectClass =
   "tw:w-full tw:rounded-md tw:border tw:border-input tw:bg-background tw:p-2 tw:text-sm";
 const groupClass = "tw:space-y-3 tw:rounded-md tw:border tw:p-4";
@@ -91,56 +74,33 @@ function problemText(error: unknown) {
   }
 }
 
-function rowError(
-  row: Seed | Edge,
-  index: number,
-  rows: (Seed | Edge)[],
-  targets: string[],
-) {
+function rowError(row: Seed, index: number, rows: Seed[], targets: string[]) {
   if (!targets.includes(row.target))
-    return "Select a build target in this project.";
-  if (!packageName.test(row.producer)) return "Enter an exact producer name.";
-  if ("binary" in row) {
-    if (!/^[A-Za-z0-9._+-]+$/.test(row.binary))
-      return "Enter an exact RPM header name.";
-    if (!packageName.test(row.consumer)) return "Enter an exact consumer name.";
-  }
+    return { field: "target", text: "Select a build target in this project." };
+  if (!packageName.test(row.producer))
+    return { field: "producer", text: "Enter an exact producer name." };
   if (
-    rows
-      .slice(0, index)
-      .some(
-        (other) =>
-          other.target === row.target &&
-          other.producer === row.producer &&
-          (!("binary" in row) ||
-            ("binary" in other &&
-              other.binary === row.binary &&
-              other.consumer === row.consumer)),
-      )
+    rows.findIndex(
+      (other) => other.target === row.target && other.producer === row.producer,
+    ) < index
   )
-    return "Remove the duplicate row.";
+    return { field: "producer", text: "Remove the duplicate row." };
 }
 
-function PolicyList({
-  label,
+function RequiredLocalProducers({
   rows,
   explicit,
-  edge,
   editable,
   targets,
   validate,
-  scopeError,
   change,
 }: {
-  label: string;
-  rows: (Seed | Edge)[];
+  rows: Seed[];
   explicit: boolean;
-  edge: boolean;
   editable: boolean;
   targets: string[];
   validate: boolean;
-  scopeError: boolean;
-  change: (rows: (Seed | Edge)[] | undefined) => void;
+  change: (rows: Seed[] | undefined) => void;
 }) {
   const id = useId();
   const group = useRef<HTMLFieldSetElement>(null);
@@ -151,13 +111,17 @@ function PolicyList({
       `[data-row-target="${focus.current}"]`,
     );
     (
-      target ?? group.current?.querySelector<HTMLElement>("[data-add-row]")
+      target ??
+      group.current?.querySelector<HTMLElement>("[data-add-row]:enabled") ??
+      group.current?.querySelector<HTMLElement>("[data-clear-list]")
     )?.focus();
     focus.current = null;
   }, [rows]);
   return (
     <fieldset ref={group} className={groupClass}>
-      <legend className="tw:px-1 tw:font-medium">{label}</legend>
+      <legend className="tw:px-1 tw:font-medium">
+        Required local producers
+      </legend>
       <p className={muted}>
         {source(explicit)}
         {rows.length === 0 && " · No entries"}
@@ -167,18 +131,14 @@ function PolicyList({
           ? rowError(row, index, rows, targets)
           : undefined;
         const errorId = `${id}-${index}-error`;
-        const update = (field: keyof Edge, value: string) =>
+        const update = (field: keyof Seed, value: string) =>
           change(
             rows.map((entry, i) =>
               i === index ? { ...entry, [field]: value } : entry,
             ),
           );
         return (
-          <fieldset
-            key={index}
-            className={groupClass}
-            aria-describedby={error ? errorId : undefined}
-          >
+          <fieldset key={index} className={groupClass}>
             <legend className="tw:px-1 tw:text-sm">Entry {index + 1}</legend>
             <div className="tw:grid tw:gap-3 tw:sm:grid-cols-2">
               <div className="tw:grid tw:gap-1 tw:text-sm">
@@ -189,6 +149,10 @@ function PolicyList({
                   data-row-target={index}
                   value={row.target}
                   disabled={!editable}
+                  aria-invalid={error?.field === "target"}
+                  aria-describedby={
+                    error?.field === "target" ? errorId : undefined
+                  }
                   onChange={(event) => update("target", event.target.value)}
                 >
                   <option value="">Select a target</option>
@@ -202,30 +166,22 @@ function PolicyList({
                   ))}
                 </select>
               </div>
-              {(
-                [
-                  ["producer", "Producer"],
-                  ...(edge
-                    ? ([
-                        ["binary", "Binary"],
-                        ["consumer", "Consumer"],
-                      ] as const)
-                    : []),
-                ] as const
-              ).map(([field, caption]) => (
-                <label key={field} className="tw:grid tw:gap-1 tw:text-sm">
-                  {caption}
-                  <Input
-                    value={(row as Edge)[field] ?? ""}
-                    readOnly={!editable}
-                    onChange={(event) => update(field, event.target.value)}
-                  />
-                </label>
-              ))}
+              <label className="tw:grid tw:gap-1 tw:text-sm">
+                Producer
+                <Input
+                  value={row.producer}
+                  readOnly={!editable}
+                  aria-invalid={error?.field === "producer"}
+                  aria-describedby={
+                    error?.field === "producer" ? errorId : undefined
+                  }
+                  onChange={(event) => update("producer", event.target.value)}
+                />
+              </label>
             </div>
             {error && (
               <p id={errorId} className="tw:text-sm tw:text-destructive">
-                {error}
+                {error.text}
               </p>
             )}
             {editable && (
@@ -243,11 +199,6 @@ function PolicyList({
           </fieldset>
         );
       })}
-      {scopeError && (
-        <p className="tw:text-sm tw:text-destructive">
-          Downstream edges require internal-and-downstream scope.
-        </p>
-      )}
       {editable && (
         <div className="tw:flex tw:flex-wrap tw:gap-2">
           <Button
@@ -257,23 +208,29 @@ function PolicyList({
             disabled={!targets.length}
             onClick={() => {
               focus.current = rows.length;
-              const seed = { target: "", producer: "" };
-              change([
-                ...rows,
-                edge ? { ...seed, binary: "", consumer: "" } : seed,
-              ]);
+              change([...rows, { target: "", producer: "" }]);
             }}
           >
             Add row
           </Button>
-          <Button type="button" variant="outline" onClick={() => change([])}>
+          <Button
+            type="button"
+            variant="outline"
+            data-clear-list
+            onClick={() => change([])}
+          >
             Set empty list
           </Button>
           {explicit && (
             <Button
               type="button"
               variant="outline"
-              onClick={() => change(undefined)}
+              onClick={() => {
+                group.current
+                  ?.querySelector<HTMLElement>("[data-clear-list]")
+                  ?.focus();
+                change(undefined);
+              }}
             >
               Use default
             </Button>
@@ -364,7 +321,7 @@ function PolicyEditor({
     ...explicit,
     max_waves: max_waves == null ? undefined : String(max_waves),
   };
-  const fallback = <K extends keyof Schema["EffectiveSccPolicy"]>(field: K) =>
+  const fallback = <K extends keyof Effective>(field: K) =>
     doc.explicit[field] == null ? doc.effective[field] : inherited[field];
   const editable = Boolean(
     login && canEdit && doc.etag && !blocked && !query.isError,
@@ -372,21 +329,14 @@ function PolicyEditor({
   const targets = repositories.flatMap(({ name, archs }) =>
     archs.map((arch) => `${project}/${name}/${arch}`),
   );
-  const list = (field: ListKey) => values[field] ?? fallback(field);
+  const seeds =
+    values.required_local_producers ?? fallback("required_local_producers");
   const wave =
     values.max_waves === undefined ? undefined : Number(values.max_waves);
   const waveError =
     wave !== undefined && (!Number.isInteger(wave) || wave < 1 || wave > 16);
-  const scopeError =
-    list("downstream_edges").length > 0 &&
-    (values.scope ?? fallback("scope")) !== "internal-and-downstream";
   const isInvalid = () =>
-    waveError ||
-    scopeError ||
-    listFields.some(([field]) => {
-      const rows = list(field);
-      return rows.some((row, i) => rowError(row, i, rows, targets));
-    });
+    waveError || seeds.some((row, i) => rowError(row, i, seeds, targets));
   const change = (next: Partial<Draft>) => {
     setDraft({ baseline: doc, values: { ...values, ...next } });
     if (save.isSuccess || save.isError) save.reset();
@@ -491,7 +441,7 @@ function PolicyEditor({
       <fieldset className="tw:space-y-4" disabled={save.isPending}>
         <legend className="tw:sr-only">Policy settings</legend>
         <div className="tw:grid tw:gap-4 tw:sm:grid-cols-2">
-          {renderScalar(...scalarFields[0])}
+          {renderScalar("mode", "Mode", ["legacy", "observe", "bounded"])}
           <div className="tw:space-y-1">
             <label className="tw:grid tw:gap-1 tw:text-sm">
               Maximum waves
@@ -538,33 +488,21 @@ function PolicyEditor({
               </Button>
             )}
           </div>
-          {renderScalar(...scalarFields[1])}
-          {renderScalar(...scalarFields[2])}
-          {renderScalar(...scalarFields[3])}
+          {renderScalar("on_limit", "On limit", ["held", "discard"])}
         </div>
         <p className={muted}>
           At the wave limit, held keeps candidates for diagnosis and discard
           releases them. Both stop cyclic feedback and preserve the prior stable
           view without promoting candidates.
         </p>
-        <p className={muted}>
-          Scope limits where interface equivalence may apply; it does not
-          authorize any edge on its own.
-        </p>
-        {listFields.map(([field, label]) => (
-          <PolicyList
-            key={field}
-            label={label}
-            rows={list(field)}
-            explicit={values[field] != null}
-            edge={field !== "required_local_producers"}
-            editable={editable}
-            targets={targets}
-            validate={attempted}
-            scopeError={attempted && scopeError && field === "downstream_edges"}
-            change={(rows) => change({ [field]: rows })}
-          />
-        ))}
+        <RequiredLocalProducers
+          rows={seeds}
+          explicit={values.required_local_producers != null}
+          editable={editable}
+          targets={targets}
+          validate={attempted}
+          change={(rows) => change({ required_local_producers: rows })}
+        />
         {login && canEdit && (
           <div className="tw:flex tw:flex-wrap tw:gap-2">
             <Button type="submit" disabled={!editable || !draft}>

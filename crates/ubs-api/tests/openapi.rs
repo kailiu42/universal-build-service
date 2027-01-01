@@ -1166,52 +1166,37 @@ fn scc_policy_schemas_distinguish_explicit_settings_from_effective_defaults() {
         );
         let effective = resolve_schema(&api, &document["properties"]["effective"]);
         let required = effective["required"].as_array().expect("effective fields");
-        for field in [
-            "mode",
-            "max_waves",
-            "on_limit",
-            "equivalence",
-            "scope",
-            "internal_edges",
-            "downstream_edges",
-            "required_local_producers",
-        ] {
+        let fields = ["mode", "max_waves", "on_limit", "required_local_producers"];
+        assert_eq!(required.len(), fields.len());
+        for field in fields {
             assert!(required.contains(&json!(field)), "{field}");
-            assert!(explicit["properties"][field].is_object(), "{field}");
         }
         for settings in [explicit, effective] {
-            let waves = &settings["properties"]["max_waves"];
+            let properties = settings["properties"].as_object().expect("policy fields");
+            assert_eq!(properties.len(), fields.len());
+            for field in fields {
+                assert!(properties[field].is_object(), "{field}");
+            }
+            let waves = &properties["max_waves"];
             assert_eq!(waves["minimum"].as_f64(), Some(1.0));
             assert_eq!(waves["maximum"].as_f64(), Some(16.0));
+            let seed = resolve_schema(&api, &properties["required_local_producers"]["items"]);
+            assert_eq!(seed["additionalProperties"], false);
+            let required = seed["required"].as_array().expect("selector fields");
+            let properties = seed["properties"].as_object().expect("selector properties");
+            assert_eq!(required.len(), 2);
+            assert_eq!(properties.len(), 2);
+            for key in ["target", "producer"] {
+                assert!(required.contains(&json!(key)), "{key}");
+                assert_eq!(properties[key]["type"], "string", "{key}");
+            }
         }
         for (field, variants) in [
             ("mode", json!(["legacy", "observe", "bounded"])),
             ("on_limit", json!(["held", "discard"])),
-            ("equivalence", json!(["meta", "rpm-interface-v1"])),
-            ("scope", json!(["internal", "internal-and-downstream"])),
         ] {
             let schema = resolve_schema(&api, &effective["properties"][field]);
             assert_eq!(schema["enum"], variants, "{field}");
-        }
-        for (field, keys) in [
-            (
-                "internal_edges",
-                &["target", "producer", "binary", "consumer"][..],
-            ),
-            (
-                "downstream_edges",
-                &["target", "producer", "binary", "consumer"][..],
-            ),
-            ("required_local_producers", &["target", "producer"][..]),
-        ] {
-            for settings in [explicit, effective] {
-                let item = resolve_schema(&api, &settings["properties"][field]["items"]);
-                let required = item["required"].as_array().expect("selector fields");
-                for key in keys {
-                    assert!(required.contains(&json!(key)), "{field}: {key}");
-                    assert_eq!(item["properties"][key]["type"], "string", "{field}: {key}");
-                }
-            }
         }
     }
     let examples = &json_request["examples"];
@@ -1221,11 +1206,8 @@ fn scc_policy_schemas_distinguish_explicit_settings_from_effective_defaults() {
         serde_json::from_value(configured.clone()).expect("example is valid wire JSON");
     let project = "Demo".parse().expect("valid project");
     parsed.validate(&project).expect("coherent policy example");
-    for field in [
-        "internal_edges",
-        "downstream_edges",
-        "required_local_producers",
-    ] {
-        assert_eq!(configured[field][0]["target"], "Demo/standard/x86_64");
-    }
+    assert_eq!(
+        configured["required_local_producers"][0]["target"],
+        "Demo/standard/x86_64"
+    );
 }

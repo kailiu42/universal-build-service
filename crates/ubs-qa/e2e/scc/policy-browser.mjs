@@ -10,14 +10,8 @@ const scalars = {
   mode: "Mode",
   max_waves: "Maximum waves",
   on_limit: "On limit",
-  equivalence: "Equivalence",
-  scope: "Scope",
 };
-const lists = {
-  internal_edges: "Internal edges",
-  downstream_edges: "Downstream edges",
-  required_local_producers: "Required local producers",
-};
+const seedField = "required_local_producers";
 
 function scalar(form, field) {
   return form.getByRole(field === "max_waves" ? "spinbutton" : "combobox", {
@@ -26,24 +20,21 @@ function scalar(form, field) {
   });
 }
 
-function group(form, field) {
-  return form.getByRole("group", { name: lists[field], exact: true });
+function producerList(form) {
+  return form.getByRole("group", {
+    name: "Required local producers",
+    exact: true,
+  });
 }
 
 function rowAt(list, index) {
   return list.getByRole("group", { name: `Entry ${index + 1}`, exact: true });
 }
 
-function rowControls(row, field) {
+function rowControls(row) {
   return {
     target: row.getByRole("combobox", { name: "Target", exact: true }),
     producer: row.getByRole("textbox", { name: "Producer", exact: true }),
-    ...(field === "required_local_producers"
-      ? {}
-      : {
-          binary: row.getByRole("textbox", { name: "Binary", exact: true }),
-          consumer: row.getByRole("textbox", { name: "Consumer", exact: true }),
-        }),
   };
 }
 
@@ -68,37 +59,39 @@ async function readEditor(form, document) {
     effective[field] = field === "max_waves" ? Number(value) : value;
     if ((await marker.innerText()).startsWith("Explicit")) explicit[field] = effective[field];
   }
-  for (const field of Object.keys(lists)) {
-    const list = group(form, field);
-    const marker = list.locator(":scope > p").first();
-    const rows = document.effective[field];
-    await expect(marker).toHaveText(
-      `${Object.hasOwn(document.explicit, field) ? "Explicit" : "Default"}${
-        rows.length ? "" : " · No entries"
-      }`,
-    );
-    await expect(list.getByRole("group", { name: /^Entry \d+$/ })).toHaveCount(rows.length);
-    effective[field] = [];
-    for (const [index, expected] of rows.entries()) {
-      const observed = {};
-      for (const [key, input] of Object.entries(rowControls(rowAt(list, index), field))) {
-        await expect(input).toHaveValue(expected[key]);
-        observed[key] = await input.inputValue();
-      }
-      effective[field].push(observed);
+  const list = producerList(form);
+  const marker = list.locator(":scope > p").first();
+  const rows = document.effective[seedField];
+  await expect(marker).toHaveText(
+    `${Object.hasOwn(document.explicit, seedField) ? "Explicit" : "Default"}${
+      rows.length ? "" : " · No entries"
+    }`,
+  );
+  await expect(list.getByRole("group", { name: /^Entry \d+$/ })).toHaveCount(rows.length);
+  effective[seedField] = [];
+  for (const [index, expected] of rows.entries()) {
+    const observed = {};
+    for (const [key, input] of Object.entries(rowControls(rowAt(list, index)))) {
+      await expect(input).toHaveValue(expected[key]);
+      observed[key] = await input.inputValue();
     }
-    if ((await marker.innerText()).startsWith("Explicit")) explicit[field] = effective[field];
+    effective[seedField].push(observed);
+  }
+  if ((await marker.innerText()).startsWith("Explicit")) {
+    explicit[seedField] = effective[seedField];
   }
   return { revision: Number(revision), effective_revision: Number(effectiveRevision), explicit, effective };
 }
 
-async function edit(form, explicit, oldEffective) {
+async function edit(form, explicit, previous) {
   for (const field of Object.keys(scalars)) {
     if (!Object.hasOwn(explicit, field)) continue;
     const input = scalar(form, field);
     const value = String(explicit[field]);
-    if (explicit[field] === oldEffective[field]) {
-      await input.locator("../..").getByRole("button", { name: "Use explicit value" }).press("Enter");
+    if (explicit[field] === previous.effective[field]) {
+      if (!Object.hasOwn(previous.explicit, field)) {
+        await input.locator("../..").getByRole("button", { name: "Use explicit value" }).press("Enter");
+      }
     } else if (field === "max_waves") {
       await input.fill(value);
     } else {
@@ -106,19 +99,17 @@ async function edit(form, explicit, oldEffective) {
     }
     await expect(input).toHaveValue(value);
   }
-  for (const field of Object.keys(lists)) {
-    if (!Object.hasOwn(explicit, field)) continue;
-    const list = group(form, field);
-    if (explicit[field].length === 0) {
-      await list.getByRole("button", { name: "Set empty list" }).press("Enter");
-    }
-    for (const [index, values] of explicit[field].entries()) {
-      await list.getByRole("button", { name: "Add row" }).press("Enter");
-      for (const [key, input] of Object.entries(rowControls(rowAt(list, index), field))) {
-        if (key === "target") await input.selectOption(values[key]);
-        else await input.fill(values[key]);
-      }
-    }
+  if (!Object.hasOwn(explicit, seedField)) return;
+  const list = producerList(form);
+  const seeds = explicit[seedField];
+  if (!seeds.length || previous.effective[seedField].length) {
+    await list.getByRole("button", { name: "Set empty list" }).press("Enter");
+  }
+  for (const [index, seed] of seeds.entries()) {
+    await list.getByRole("button", { name: "Add row" }).press("Enter");
+    const { target, producer } = rowControls(rowAt(list, index));
+    await target.selectOption(seed.target);
+    await producer.fill(seed.producer);
   }
 }
 
@@ -163,7 +154,7 @@ async function capture({ base_url, storage_state, project, operation, explicit }
     const read = await observe(loaded, form);
     const result = { path: decodeURIComponent(url.pathname), read };
     if (operation === "read" || read.status !== 200) return result;
-    if (operation === "set") await edit(form, explicit, read.document.effective);
+    if (operation === "set") await edit(form, explicit, read.document);
     const button = form.getByRole("button", {
       name: operation === "set" ? "Save SCC policy" : "Restore defaults",
       exact: true,

@@ -22,12 +22,9 @@ DEFAULTS = {
     "mode": "legacy",
     "max_waves": 2,
     "on_limit": "held",
-    "equivalence": "meta",
-    "scope": "internal",
-    "internal_edges": [],
-    "downstream_edges": [],
     "required_local_producers": [],
 }
+EVIDENCE_SCHEMA = 2
 WIRE_KEYS = {"status", "etags", "content_type", "cache_control", "document"}
 DOCUMENT_KEYS = {"revision", "effective_revision", "explicit", "effective"}
 VALIDATOR = re.compile(r'"[\x21\x23-\x7e]+"')
@@ -430,17 +427,19 @@ class ProjectRun:
         self.step("stale_if_match", lambda: self.deny(412, "scc_policy_conflict", {}, stale))
 
         configured = {
-            "mode": "observe", "max_waves": 1, "on_limit": "discard", "equivalence": "meta",
-            "scope": "internal-and-downstream", "internal_edges": [], "downstream_edges": [],
+            "mode": "observe", "max_waves": 1, "on_limit": "discard",
             "required_local_producers": [{"target": self.target, "producer": "scc-producer"}],
         }
         self.step("api_set", lambda: self.api_replace(configured, all_readers=True))
         self.step("api_reset", lambda: self.api_replace({}, all_readers=True))
         self.step("ubsc_set", lambda: self.cli_replace("set", configured))
         self.step("ubsc_partial_set", lambda: self.cli_replace("set", {"max_waves": 16}))
+        self.step("ubsc_clear_producers", lambda: self.cli_replace("set", {"required_local_producers": []}))
         self.step("ubsc_reset", lambda: self.cli_replace("reset", {}))
         browser_config = configured | {"mode": "bounded", "max_waves": 16}
         self.step("browser_set", lambda: self.browser_replace("set", browser_config))
+        browser_clear = browser_config | {"required_local_producers": []}
+        self.step("browser_clear_producers", lambda: self.browser_replace("set", browser_clear))
         self.step("browser_reset", lambda: self.browser_replace("reset", {}))
         self.step("concurrent_if_match", self.concurrent)
         self.step("concurrent_reset", lambda: self.api_replace({}, all_readers=True))
@@ -483,7 +482,7 @@ def suite(projects, live=None, evidence=None):
         require(len(distinct) == len(validators) and distinct.isdisjoint(used),
                 "reused validator across policy revisions or projects")
         used.update(distinct)
-    result = {"schema": 1, "projects": [visible.result, hidden.result]}
+    result = {"schema": EVIDENCE_SCHEMA, "projects": [visible.result, hidden.result]}
     if not live:
         equal(evidence, result, "unexpected or missing policy evidence")
     return result
@@ -512,6 +511,7 @@ def main():
             parser.error("use --replay OUTPUT without capture arguments")
         evidence = json.loads(args.replay.read_bytes())
         keys(evidence, {"schema", "projects"}, "policy evidence fields")
+        equal(evidence["schema"], EVIDENCE_SCHEMA, "unsupported policy evidence schema")
         observed = evidence["projects"]
         require(isinstance(observed, list) and len(observed) == 2, "require two recorded projects")
         projects = [{key: project[key] for key in ("name", "repository", "arch")} for project in observed]

@@ -29,8 +29,8 @@ use ubs_db::{
 };
 use ubs_model::{
     scc::{
-        ArtifactRef, Equivalence, OnLimit, PolicyMode, PolicyOptions, PolicyRevision, RunState,
-        ViewRevision, WaveLimit,
+        ArtifactRef, OnLimit, PolicyMode, PolicyOptions, PolicyRevision, RunState, ViewRevision,
+        WaveLimit,
     },
     types::{BuildOutcome, JobId, MultibuildName, PackageCode},
 };
@@ -486,26 +486,20 @@ async fn external_cause_survives_wait_for_unchanged_upstream_binaries() -> Resul
 }
 
 #[tokio::test]
-async fn observe_keeps_legacy_queue_and_interface_policy_cannot_dispatch() -> Result<()> {
+async fn observe_keeps_legacy_queue() -> Result<()> {
     let mut f = fixture(2, OnLimit::Held).await?;
     let mut tx = f.pool().begin().await?;
-    for (project, mode, equivalence) in [
-        (PEER, PolicyMode::Observe, Equivalence::Meta),
-        (BOUNDED, PolicyMode::Bounded, Equivalence::RpmInterfaceV1),
-    ] {
-        write_policy(
-            &mut tx,
-            f.target(project).project_id,
-            PolicyRevision(1),
-            PolicyOptions {
-                mode: Some(mode),
-                equivalence: Some(equivalence),
-                ..PolicyOptions::default()
-            },
-            &"scheduler-test".parse()?,
-        )
-        .await?;
-    }
+    write_policy(
+        &mut tx,
+        f.target(PEER).project_id,
+        PolicyRevision(1),
+        PolicyOptions {
+            mode: Some(PolicyMode::Observe),
+            ..PolicyOptions::default()
+        },
+        &"scheduler-test".parse()?,
+    )
+    .await?;
     tx.commit().await?;
     let legacy = f.check(LEGACY).await?;
     let observe = f.check(PEER).await?;
@@ -529,19 +523,6 @@ async fn observe_keeps_legacy_queue_and_interface_policy_cannot_dispatch() -> Re
                     .is_none()
             );
         }
-    }
-    let rejected = f.check(BOUNDED).await?;
-    assert_eq!(rejected.created, 0);
-    for member in MEMBERS {
-        let member: MultibuildName = member.parse()?;
-        let status = &rejected.state.packstatus.packages[&member];
-        assert_eq!(status.code, PackageCode::Blocked);
-        assert!(
-            status
-                .details
-                .as_deref()
-                .is_some_and(|details| details.contains("unavailable RPM interface evidence"))
-        );
     }
     f.close().await;
     Ok(())

@@ -57,8 +57,13 @@ deployment. Write your measured inventory as `checked-inventory.json`.
 For observe-only activation, only the scheduler group is needed. For bounded
 activation, include every group; `other_isolation` may be explicitly empty if
 the verified inventory has no other isolation roles. Missing, duplicate,
-unexpected or cross-deployment IDs cannot prove coverage. The API does not
-activate `rpm-interface-v1`.
+unexpected or cross-deployment IDs cannot prove coverage.
+
+When upgrading from the older SCC policy schema, pause policy writes, SCC
+scheduling and repository garbage collection. Let active SCC sweeps finish
+before migrating. Restart on the new versions before resuming writes or GC.
+The migration preserves the configured mode, limits and required local
+producers. Reload the policy to obtain the new ETag before writing.
 
 After checking the live inventory, stamp the proof with Unix seconds and
 publish it atomically on the same filesystem. For example, from the publishing

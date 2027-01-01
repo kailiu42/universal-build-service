@@ -1,10 +1,7 @@
-//! Versioned repository manifests, stable publication, and interface evidence.
+//! Versioned repository manifests and stable publication.
 
 use sqlx::{PgConnection, PgPool, PgTransaction};
-use ubs_model::{
-    scc::{ArtifactRef, ViewRevision},
-    types::Sha256,
-};
+use ubs_model::scc::{ArtifactRef, ViewRevision};
 
 use super::{SccError, lock_active_writer};
 use crate::build::{SchedulerEpoch, Target, lock_repository_writer};
@@ -56,26 +53,6 @@ pub struct PinnedView {
     pub id: ViewPinId,
     /// Revision to use when opening the manifest.
     pub revision: ViewRevision,
-}
-
-/// The content identity of an immutable binary, independent of its filename.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BinaryIdentity(pub Sha256);
-
-/// Evidence from a specific version of the interface extractor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InterfaceEvidence {
-    /// A valid digest backed by a checksummed evidence document.
-    Verified {
-        /// Digest of the extracted interface.
-        digest: Sha256,
-        /// Immutable evidence document.
-        evidence: ArtifactRef,
-    },
-    /// The extractor does not support this binary.
-    Unsupported(Option<ArtifactRef>),
-    /// Extraction failed; there is no usable interface digest.
-    Failed(Option<ArtifactRef>),
 }
 
 /// Registers an immutable view of both the artifact files and their success
@@ -371,115 +348,4 @@ pub async fn collect_view(
         Err(sqlx::Error::Database(error)) if error.is_foreign_key_violation() => Ok(false),
         Err(error) => Err(error.into()),
     }
-}
-
-/// Records immutable evidence keyed by binary identity and extractor version.
-/// Identical replays are allowed; conflicting evidence never replaces a result.
-///
-/// # Errors
-///
-/// Returns an error for invalid input, a conflicting record, or a database failure.
-pub async fn record_interface_evidence(
-    connection: &mut PgConnection,
-    binary: &BinaryIdentity,
-    algorithm: &str,
-    evidence: &InterfaceEvidence,
-) -> Result<(), SccError> {
-    let (status, digest, artifact) = match evidence {
-        InterfaceEvidence::Verified { digest, evidence } => {
-            ("verified", Some(digest.as_str()), Some(evidence))
-        }
-        InterfaceEvidence::Unsupported(evidence) => ("unsupported", None, evidence.as_ref()),
-        InterfaceEvidence::Failed(evidence) => ("failed", None, evidence.as_ref()),
-    };
-    if algorithm.trim().is_empty()
-        || algorithm.as_bytes().contains(&0)
-        || artifact.is_some_and(|reference| !reference.is_valid())
-    {
-        return Err(SccError::InvalidInput);
-    }
-
-    let result = sqlx::query(
-        "INSERT INTO binary_interface_evidence
-             (binary_identity, algorithm, status, digest,
-              evidence_key, evidence_sha256, evidence_size_bytes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (binary_identity, algorithm) DO NOTHING",
-    )
-    .bind(binary.0.as_str())
-    .bind(algorithm)
-    .bind(status)
-    .bind(digest)
-    .bind(artifact.map(|reference| reference.key.as_str()))
-    .bind(artifact.map(|reference| reference.sha256.as_str()))
-    .bind(artifact.map(|reference| reference.size_bytes))
-    .execute(&mut *connection)
-    .await?;
-    if result.rows_affected() != 0
-        || read_interface_evidence(connection, binary, algorithm)
-            .await?
-            .as_ref()
-            == Some(evidence)
-    {
-        Ok(())
-    } else {
-        Err(SccError::Conflict)
-    }
-}
-
-#[derive(sqlx::FromRow)]
-struct EvidenceRow {
-    status: String,
-    digest: Option<String>,
-    evidence_key: Option<String>,
-    evidence_sha256: Option<String>,
-    evidence_size_bytes: Option<i64>,
-}
-
-/// Looks up the evidence for a binary and extractor version. Missing or
-/// unverified evidence must not stand in for a verified digest.
-///
-/// # Errors
-///
-/// Returns an error if the evidence cannot be read or decoded.
-pub async fn read_interface_evidence(
-    connection: &mut PgConnection,
-    binary: &BinaryIdentity,
-    algorithm: &str,
-) -> Result<Option<InterfaceEvidence>, SccError> {
-    let Some(row) = sqlx::query_as::<_, EvidenceRow>(
-        "SELECT status, digest, evidence_key, evidence_sha256, evidence_size_bytes
-         FROM binary_interface_evidence WHERE binary_identity = $1 AND algorithm = $2",
-    )
-    .bind(binary.0.as_str())
-    .bind(algorithm)
-    .fetch_optional(connection)
-    .await?
-    else {
-        return Ok(None);
-    };
-
-    let evidence = match (
-        row.evidence_key,
-        row.evidence_sha256,
-        row.evidence_size_bytes,
-    ) {
-        (Some(key), Some(sha256), Some(size_bytes)) => Some(ArtifactRef {
-            key,
-            sha256,
-            size_bytes,
-        }),
-        (None, None, None) => None,
-        _ => return Err(SccError::InvalidInput),
-    };
-    let result = match (row.status.as_str(), row.digest, evidence) {
-        ("verified", Some(digest), Some(evidence)) => InterfaceEvidence::Verified {
-            digest: Sha256::try_from(digest).map_err(crate::build::BuildError::from)?,
-            evidence,
-        },
-        ("unsupported", None, evidence) => InterfaceEvidence::Unsupported(evidence),
-        ("failed", None, evidence) => InterfaceEvidence::Failed(evidence),
-        _ => return Err(SccError::InvalidInput),
-    };
-    Ok(Some(result))
 }

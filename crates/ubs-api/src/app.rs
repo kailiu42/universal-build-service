@@ -151,8 +151,6 @@ pub struct SccPolicyCapabilities {
     pub observe: bool,
     /// The control plane can enforce wave budgets and isolate private candidates.
     pub bounded: bool,
-    /// The control plane can evaluate versioned RPM interface evidence.
-    pub rpm_interface_v1: bool,
 }
 
 impl fmt::Debug for Api {

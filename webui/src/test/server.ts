@@ -34,10 +34,6 @@ export const defaultSccPolicy = {
     mode: "legacy",
     max_waves: 2,
     on_limit: "held",
-    equivalence: "meta",
-    scope: "internal",
-    internal_edges: [],
-    downstream_edges: [],
     required_local_producers: [],
   },
 } satisfies Schema["SccPolicyDocument"];

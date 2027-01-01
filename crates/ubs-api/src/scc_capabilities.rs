@@ -174,11 +174,7 @@ impl Proof {
                 })
             });
         Some(Snapshot {
-            capabilities: SccPolicyCapabilities {
-                observe,
-                bounded,
-                rpm_interface_v1: false,
-            },
+            capabilities: SccPolicyCapabilities { observe, bounded },
             validity: Some(validity),
         })
     }

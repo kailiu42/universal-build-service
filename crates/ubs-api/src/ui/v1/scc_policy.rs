@@ -35,10 +35,6 @@ pub(in crate::ui) fn router() -> OpenApiRouter<AppState> {
         "mode": "legacy",
         "max_waves": 2,
         "on_limit": "held",
-        "equivalence": "meta",
-        "scope": "internal",
-        "internal_edges": [],
-        "downstream_edges": [],
         "required_local_producers": []
     }
 })))]
@@ -65,12 +61,6 @@ struct SccPolicyOptions {
     #[schema(minimum = 1, maximum = 16)]
     max_waves: Option<u8>,
     on_limit: Option<SccOnLimit>,
-    equivalence: Option<SccEquivalence>,
-    scope: Option<SccScope>,
-    /// Interface equivalence allowlist within the component.
-    internal_edges: Option<Vec<SccPolicyEdge>>,
-    /// Interface equivalence allowlist for downstream consumers; requires internal-and-downstream scope.
-    downstream_edges: Option<Vec<SccPolicyEdge>>,
     /// Local outputs that must replace bootstrap inputs.
     required_local_producers: Option<Vec<SccPolicySeed>>,
 }
@@ -83,31 +73,8 @@ struct EffectiveSccPolicy {
     #[schema(minimum = 1, maximum = 16)]
     max_waves: u8,
     on_limit: SccOnLimit,
-    equivalence: SccEquivalence,
-    scope: SccScope,
-    /// Configured internal allowlist; inert under legacy mode or meta equivalence.
-    internal_edges: BTreeSet<SccPolicyEdge>,
-    /// Configured downstream allowlist; also gated by scope.
-    downstream_edges: BTreeSet<SccPolicyEdge>,
     /// Local outputs that must replace bootstrap inputs.
     required_local_producers: BTreeSet<SccPolicySeed>,
-}
-
-/// An exact producer output and consumer in a single build target.
-#[derive(ToSchema)]
-#[serde(deny_unknown_fields)]
-#[expect(dead_code, reason = "schema for ubs_model::scc::PolicyEdge")]
-struct SccPolicyEdge {
-    /// Configured target in this project, as project/repository/architecture.
-    #[schema(pattern = "^[^/]+/[^/]+/[^/]+$", example = "Demo/standard/x86_64")]
-    target: String,
-    /// Exact producing package or multibuild member.
-    producer: String,
-    /// Exact RPM header output name, without version or release.
-    #[schema(pattern = "^[A-Za-z0-9._+-]+$")]
-    binary: String,
-    /// Exact consuming package or multibuild member.
-    consumer: String,
 }
 
 /// A local producer that must replace a bootstrap input in a build target.
@@ -139,24 +106,6 @@ enum SccPolicyMode {
 enum SccOnLimit {
     Held,
     Discard,
-}
-
-/// Evidence used to compare consumed inputs.
-#[derive(ToSchema)]
-#[serde(rename_all = "kebab-case")]
-#[expect(dead_code, reason = "schema for ubs_model::scc::Equivalence")]
-enum SccEquivalence {
-    Meta,
-    RpmInterfaceV1,
-}
-
-/// Where interface equivalence may be used.
-#[derive(ToSchema)]
-#[serde(rename_all = "kebab-case")]
-#[expect(dead_code, reason = "schema for ubs_model::scc::Scope")]
-enum SccScope {
-    Internal,
-    InternalAndDownstream,
 }
 
 /// Read the build cycle policy for a visible project.
@@ -201,24 +150,10 @@ async fn get_project_scc_policy(
     request_body(
         content = SccPolicyOptions,
         examples(
-            ("configured" = (summary = "Enforce a wave limit with explicit edge and seed selectors", value = json!({
+            ("configured" = (summary = "Enforce a wave limit with an explicit seed selector", value = json!({
                 "mode": "bounded",
                 "max_waves": 3,
                 "on_limit": "held",
-                "equivalence": "rpm-interface-v1",
-                "scope": "internal-and-downstream",
-                "internal_edges": [{
-                    "target": "Demo/standard/x86_64",
-                    "producer": "libdemo",
-                    "binary": "libdemo-devel",
-                    "consumer": "demo-tools"
-                }],
-                "downstream_edges": [{
-                    "target": "Demo/standard/x86_64",
-                    "producer": "libdemo",
-                    "binary": "libdemo-devel",
-                    "consumer": "demo-app"
-                }],
                 "required_local_producers": [{
                     "target": "Demo/standard/x86_64",
                     "producer": "libdemo"
@@ -232,11 +167,11 @@ async fn get_project_scc_policy(
             ("ETag" = String, description = "Strong validator for the resulting project policy revision"),
             ("Cache-Control" = String, description = "private, no-store")
         )),
-        (status = 400, description = "`invalid_scc_policy`: Invalid body, selector or policy combination; `invalid_request`: Invalid project path", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 400, description = "`invalid_scc_policy`: Invalid body or selector; `invalid_request`: Invalid project path", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 401, description = "`authentication_required` or `session_expired`: A valid session is required", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 403, description = "`csrf_failed`: Browser origin or token check failed; `update_project_not_authorized`: Modification denied or project locked; `inactive_user`: The account is not active", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 404, description = "`unknown_project`: Project is absent or not visible", body = Problem<'_>, content_type = "application/problem+json"),
-        (status = 409, description = "`scc_capability_unavailable`: The instance cannot activate the requested mode or equivalence", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 409, description = "`scc_capability_unavailable`: The instance cannot activate the requested mode", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 412, description = "`scc_policy_conflict`: If-Match does not match the current validator; read the policy again before retrying", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 413, description = "`request_too_large`: The policy body exceeds the request size limit", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 428, description = "`precondition_required`: If-Match was not supplied", body = Problem<'_>, content_type = "application/problem+json"),

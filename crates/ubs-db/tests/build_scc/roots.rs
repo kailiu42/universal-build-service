@@ -4,7 +4,7 @@ use sqlx::PgTransaction;
 use tokio::time::timeout;
 use ubs_db::build::scc::{
     roots::{self, Root, RootKind, RootScan, SweepPermitId},
-    views::{BinaryIdentity, InterfaceEvidence, PinKind},
+    views::PinKind,
 };
 
 use super::{
@@ -147,21 +147,6 @@ async fn global_pages_keep_shared_objects_until_each_retention_path_releases() -
     .expect("one replacement run");
     let baseline = ordinary_input(&mut tx, &fixture.target, "shared").await?;
     ordinary_input(&mut tx, &other, "other-input").await?;
-    for (key, root) in [("a", "shared"), ("b", "other-difference")] {
-        ledger::record_suppression(
-            &mut tx,
-            &fixture.epoch,
-            &fixture.target,
-            guard(held, None),
-            ledger::Suppression {
-                member: &names[0],
-                baseline,
-                key,
-                differences: &artifact(root),
-            },
-        )
-        .await?;
-    }
     assert_eq!(
         ledger::stop(
             &mut tx,
@@ -183,20 +168,6 @@ async fn global_pages_keep_shared_objects_until_each_retention_path_releases() -
     let reader = roots::pin_reader(&mut tx, &artifact("shared")).await?;
     let stable = ordinary_view(&mut tx, &other, Some(rolled_back), "current").await?;
     views::publish_ordinary_with_writer(&mut tx, &other, Some(rolled_back), stable).await?;
-    let binary = BinaryIdentity("12".repeat(32).parse()?);
-    for (algorithm, evidence) in [
-        ("1", InterfaceEvidence::Failed(None)),
-        (
-            "2",
-            InterfaceEvidence::Unsupported(Some(artifact("unsupported-detail"))),
-        ),
-        (
-            "3",
-            InterfaceEvidence::Failed(Some(artifact("failed-detail"))),
-        ),
-    ] {
-        views::record_interface_evidence(&mut tx, &binary, algorithm, &evidence).await?;
-    }
     tx.commit().await?;
     let prepare = roots::begin_prepare(pool, &artifact("shared")).await?;
 
@@ -207,10 +178,6 @@ async fn global_pages_keep_shared_objects_until_each_retention_path_releases() -
         (RootKind::View, "current"),
         (RootKind::ActualInput, "shared"),
         (RootKind::ActualInput, "other-input"),
-        (RootKind::Suppression, "shared"),
-        (RootKind::Suppression, "other-difference"),
-        (RootKind::Evidence, "unsupported-detail"),
-        (RootKind::Evidence, "failed-detail"),
         (RootKind::Reader, "shared"),
         (RootKind::Prepare, "shared"),
     ]

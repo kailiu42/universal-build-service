@@ -25,11 +25,9 @@ const policyPath = (name: string) => `/ui-api/v1/projects/${name}/scc-policy`;
 const path = policyPath(project.name);
 const originalTag = '"opaque-policy:first"';
 const newTag = '"opaque-policy:second"';
-const edge = {
+const seed = {
   target: `${project.name}/standard/x86_64`,
   producer: "libdemo:bootstrap",
-  binary: "libdemo-devel",
-  consumer: "demo-tools",
 };
 const bob = {
   ...authenticated,
@@ -101,6 +99,8 @@ const save = () => screen.getByRole("button", { name: "Save SCC policy" });
 const mode = () => screen.getByLabelText("Mode");
 const waves = () => screen.getByLabelText("Maximum waves");
 const ready = () => screen.findByRole("form", { name: title });
+const seeds = () =>
+  within(screen.getByRole("group", { name: "Required local producers" }));
 
 async function confirmed(action: () => Promise<void>) {
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -114,7 +114,9 @@ async function confirmed(action: () => Promise<void>) {
 
 test("preserves explicit defaults and sends an explicit empty list when its last row is removed", async () => {
   server.use(
-    http.get(path, () => response({ max_waves: 2, internal_edges: [edge] })),
+    http.get(path, () =>
+      response({ max_waves: 2, required_local_producers: [seed] }),
+    ),
   );
   const writes = watchWrites();
   const { user } = open();
@@ -122,17 +124,12 @@ test("preserves explicit defaults and sends an explicit empty list when its last
 
   await user.selectOptions(mode(), "observe");
   await user.selectOptions(mode(), "legacy");
-  await user.click(
-    within(screen.getByRole("group", { name: "Internal edges" })).getByRole(
-      "button",
-      { name: "Remove row" },
-    ),
-  );
+  await user.click(seeds().getByRole("button", { name: "Remove row" }));
   await user.click(save());
 
   await waitFor(() =>
     expect(writes).toHaveBeenCalledExactlyOnceWith(
-      { mode: "legacy", max_waves: 2, internal_edges: [] },
+      { mode: "legacy", max_waves: 2, required_local_producers: [] },
       originalTag,
       authenticated.csrf_token,
     ),
@@ -201,11 +198,13 @@ test.each([
   }
 });
 
-test("does not write an edge whose target is no longer configured", async () => {
+test("does not write a required local producer whose target is no longer configured", async () => {
   server.use(
     http.get(path, () =>
       response({
-        internal_edges: [{ ...edge, target: "Other/standard/x86_64" }],
+        required_local_producers: [
+          { ...seed, target: "Other/standard/x86_64" },
+        ],
       }),
     ),
   );
@@ -214,51 +213,58 @@ test("does not write an edge whose target is no longer configured", async () => 
   await ready();
   await user.selectOptions(mode(), "observe");
   await user.click(save());
-  expect(
-    screen.getByText("Select a build target in this project."),
-  ).toBeVisible();
+  expect(seeds().getByLabelText("Target")).toHaveAccessibleDescription(
+    "Select a build target in this project.",
+  );
+  expect(screen.getByRole("alert")).toHaveFocus();
   expect(writes).not.toHaveBeenCalled();
 });
 
 test.each([
-  ["libdemo*.rpm", "Enter an exact RPM header name."],
-  [edge.binary, "Remove the duplicate row."],
-])("rejects invalid internal edge binary %s", async (binary, message) => {
-  server.use(http.get(path, () => response({ internal_edges: [edge] })));
-  const writes = watchWrites();
-  const { user } = open();
-  await ready();
-  await user.click(
-    within(screen.getByRole("group", { name: "Internal edges" })).getByRole(
-      "button",
-      { name: "Add row" },
-    ),
-  );
-  const row = within(screen.getByRole("group", { name: "Entry 2" }));
-  await user.selectOptions(row.getByLabelText("Target"), edge.target);
-  await user.type(row.getByLabelText("Producer"), edge.producer);
-  await user.type(row.getByLabelText("Binary"), binary);
-  await user.type(row.getByLabelText("Consumer"), edge.consumer);
-  await user.click(save());
-  expect(screen.getByText(message)).toBeVisible();
-  expect(writes).not.toHaveBeenCalled();
-});
+  ["libdemo*", "Enter an exact producer name."],
+  [seed.producer, "Remove the duplicate row."],
+])(
+  "rejects an invalid local producer row with %s",
+  async (producer, message) => {
+    server.use(
+      http.get(path, () => response({ required_local_producers: [seed] })),
+    );
+    const writes = watchWrites();
+    const { user } = open();
+    await ready();
+    await user.click(seeds().getByRole("button", { name: "Add row" }));
+    const row = within(screen.getByRole("group", { name: "Entry 2" }));
+    await user.selectOptions(row.getByLabelText("Target"), seed.target);
+    const input = row.getByLabelText("Producer");
+    await user.type(input, producer);
+    await user.click(save());
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input).toHaveAccessibleDescription(message);
+    expect(writes).not.toHaveBeenCalled();
+  },
+);
 
-test("rejects a change to internal scope with downstream edges still present", async () => {
+test("can inherit the producer list without resetting other explicit settings", async () => {
   server.use(
     http.get(path, () =>
-      response({ downstream_edges: [edge], scope: "internal-and-downstream" }),
+      response({ on_limit: "discard", required_local_producers: [] }),
     ),
   );
   const writes = watchWrites();
   const { user } = open();
   await ready();
-  await user.selectOptions(screen.getByLabelText("Scope"), "internal");
+  expect(seeds().getByText("Explicit · No entries")).toBeVisible();
+  await user.click(seeds().getByRole("button", { name: "Use default" }));
+  expect(seeds().getByText("Default · No entries")).toBeVisible();
+  expect(seeds().getByRole("button", { name: "Set empty list" })).toHaveFocus();
   await user.click(save());
-  expect(
-    screen.getByText("Downstream edges require internal-and-downstream scope."),
-  ).toBeVisible();
-  expect(writes).not.toHaveBeenCalled();
+  await waitFor(() =>
+    expect(writes).toHaveBeenCalledExactlyOnceWith(
+      { on_limit: "discard" },
+      originalTag,
+      authenticated.csrf_token,
+    ),
+  );
 });
 
 test.each([
