@@ -15,12 +15,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-use super::hex_digest;
 use super::install::{
     Discovery, Install, Reconnect, ReleaseLock, validate_discovery, validate_install,
     validate_reconnect,
 };
 use super::release::ReleaseSummary;
+use super::{KERNEL, hex_digest};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -59,14 +59,15 @@ impl Rpm {
     }
 
     fn validate(&self) -> Result<()> {
-        self.validate_package("kernel-obs-build")
+        self.validate_package(KERNEL)
     }
 
     fn validate_package(&self, package: &str) -> Result<()> {
         ensure!(
             self.nevra
-                .strip_prefix(package)
-                .is_some_and(|s| s.starts_with('-'))
+                .rsplit_once('-')
+                .and_then(|(name_version, _)| name_version.rsplit_once('-'))
+                .is_some_and(|(name, _)| name == package)
                 && !self.nevra.chars().any(char::is_whitespace)
                 && self
                     .repository
@@ -277,13 +278,13 @@ impl InitrdCase {
             Self::Leap => {
                 ensure!(
                     !declares_agent,
-                    "stock Leap must not declare an agent package"
+                    "the Leap-based UBS fixture must not declare an agent package"
                 );
                 ensure!(
                     raw.source_url.as_deref().is_some_and(|url| {
                         url.starts_with("https://") && !url.chars().any(char::is_whitespace)
                     }),
-                    "stock Leap must independently record upstream HTTPS provenance"
+                    "the Leap-based UBS fixture must record its kernel-ubs RPM source URL"
                 );
             }
             Self::PartialTools => ensure!(
@@ -1454,7 +1455,7 @@ pub(super) struct Validator<'a> {
     agents: BTreeMap<&'a str, &'a AgentCapture>,
     suppliers: BTreeSet<&'a str>,
     worker_agent: &'a str,
-    osc_agent: &'a str,
+    ubsc_agent: &'a str,
 }
 
 impl<'a> Validator<'a> {
@@ -1638,7 +1639,7 @@ impl<'a> Validator<'a> {
             );
         } else {
             let digest = if local {
-                self.osc_agent
+                self.ubsc_agent
             } else {
                 self.worker_agent
             };
@@ -1969,7 +1970,7 @@ impl<'a> Validator<'a> {
             fs::read_to_string(self.root.join(&build.trust_prompt_proof))?.contains(
                 "KVM boots a guest controlled by the build project; use only projects you trust."
             ),
-            "explicit osc KVM must warn about trusting project code"
+            "explicit ubsc KVM must warn about trusting project code"
         );
         self.local_selection(&build.online_install, project, "install")?;
         self.local_selection(&build.online_build, project, "build")?;
@@ -2003,22 +2004,22 @@ impl<'a> Validator<'a> {
             (
                 "missing_cache",
                 &local.missing_cache,
-                "osc build --backend kvm --clean",
+                "ubsc build --backend kvm --clean",
             ),
             (
                 "corrupt_cache",
                 &local.corrupt_cache,
-                "osc build --backend kvm --clean",
+                "ubsc build --backend kvm --clean",
             ),
             (
                 "changed_composition",
                 &local.changed_composition,
-                "osc build --backend kvm --clean",
+                "ubsc build --backend kvm --clean",
             ),
             (
                 "old_root",
                 &local.old_root,
-                "osc build --backend kvm --clean",
+                "ubsc build --backend kvm --clean",
             ),
             (
                 "wrong_isa",
@@ -2043,7 +2044,7 @@ impl<'a> Validator<'a> {
             container.tool == "podman"
                 && !container.explicit_backend
                 && container.qemu_launches == 0,
-            "ordinary osc build should keep the default rootless container backend"
+            "ordinary ubsc build should keep the default rootless container backend"
         );
         rpm_products(&container.packages)?;
         for package in &container.packages {
@@ -2362,7 +2363,7 @@ impl FailureKind {
 
     fn diagnostics(self) -> &'static [&'static str] {
         match self {
-            Self::KernelMissing => &["缺少 VMinstall: kernel-obs-build"],
+            Self::KernelMissing => &["缺少 VMinstall: kernel-ubs"],
             Self::BadPackage => &["project RPM must contain a nonempty kernel and matching initrd"],
             Self::CorruptInitrd => &[
                 "index project initramfs",
@@ -2468,7 +2469,7 @@ fn validate(
         agents: BTreeMap::new(),
         suppliers: BTreeSet::new(),
         worker_agent: embedded("ubs-worker")?,
-        osc_agent: embedded("ubs-cli")?,
+        ubsc_agent: embedded("ubs-cli")?,
     };
     verifier.proof(&observed.pool_proof)?;
     validate_install(&mut verifier, &observed.install, &expected.release).context("install")?;
@@ -2757,7 +2758,7 @@ mod tests {
         assert!(error.to_string().contains("replay samples"));
         let raw = RawInputs {
             rpm: Rpm {
-                nevra: format!("kernel-obs-build-0:1-1.{}", arch.as_str()),
+                nevra: format!("{KERNEL}-0:1-1.{}", arch.as_str()),
                 repository: "replay/standard".into(),
                 sha256: "f".repeat(64),
             },
@@ -2861,7 +2862,7 @@ mod tests {
     }
 
     #[test]
-    fn stock_leap_with_both_tools_needs_no_extraction() -> Result<()> {
+    fn leap_fixture_with_both_tools_needs_no_extraction() -> Result<()> {
         replay(serde_json::from_str(X86)?, Arch::X86_64, InitrdCase::Leap)?;
         let mut builtin: Replay = serde_json::from_str(X86)?;
         builtin.modprobe_required = false;

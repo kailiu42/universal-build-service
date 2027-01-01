@@ -4,21 +4,21 @@
 //! Every file reference is `{ "path": "relative/file", "sha256": "..." }`.
 //! A target is `{ project, repository, package, arch }`, with `arch: "x86_64"`;
 //! Debian binary architecture is `amd64`. Record actual paths and bytes, not
-//! projections of `osc` responses. References bind the supplied files, not the
+//! projections of `ubsc` responses. References bind the supplied files, not the
 //! identity of the operator, authenticity of the staging server, or completeness
 //! of the host observation. Capture successive snapshots before replacing them.
 //!
 //! - Each of `rpm`, `debian`, `arch`, `alpine` has `{format,target,worker}`.
 //!   `worker` has `run` (`job.attempt.lease_generation`), raw worker `log`
-//!   (tracing text or JSON lines), `guest` (osc build.log), `result`, `buildinfo`,
-//!   `buildconfig`, `binaries` (osc captures), `argv` (raw /proc/PID/cmdline),
+//!   (tracing text or JSON lines), `guest` (build.log), `result`, `buildinfo`,
+//!   `buildconfig`, `binaries` (`ubsc` captures), `argv` (raw /proc/PID/cmdline),
 //!   `artifact` (a produced native package from binaries.xml), `object` (the
 //!   selected bootstrap package bytes), `release` (known kernel uname -r), and
 //!   `trace` (ordered success observation, below). Both build logs use the probe
 //!   line `qa-native-kvm: package=NAME release=REL run=RUN`, with the guest's
 //!   `uname -r` and `ubs.run` from `/proc/cmdline`.
 //!   Only the Debian row adds `local:{run,argv,log,artifact,trace}`: the QEMU
-//!   `ubs.local=build` run, its raw cmdline, merged osc output (including its
+//!   `ubs.local=build` run, its raw cmdline, merged `ubsc` output (including its
 //!   `local_run` banner), produced .deb, and success observation.
 //! - Each success `trace` is a JSON array of `{target,run,sequence,event}`.
 //!   Record in order `{"launch":{"argv_sha256":"..."}}`, `"control_authenticated"`,
@@ -26,20 +26,20 @@
 //!   `{"guest_log":{"marker":"..."}}`, `{"artifact_verified":{"filename":"...",
 //!   "size":N,"sha256":"..."}}`, and one final success. For workers this is
 //!   `{"worker_succeeded":{"log_sha256":"...","guest_sha256":"...",
-//!   "result_sha256":"...","binaries_sha256":"..."}}`; for osc it is
+//!   "result_sha256":"...","binaries_sha256":"..."}}`; for `ubsc` it is
 //!   `{"local_succeeded":{"log_sha256":"..."}}`. Use positive, increasing
 //!   sequence numbers for the same run and target throughout.
 //!   Observe the host's successful lane authentications, accepted Build phase,
 //!   log marker on the log lane, and verified output on the artifact lane.
 //!   Record worker success only on durable committed settlement of that lease;
-//!   bind the raw worker/guest logs and osc XML captured for that settlement
+//!   bind the raw worker/guest logs and `ubsc` XML captured for that settlement
 //!   before the target changes. The binary listing provides filename and size;
 //!   the artifact-lane digest binds the actual downloaded bytes. Record local
-//!   success on osc's successful exit with the verified artifact. Do not infer
+//!   success on `ubsc`'s successful exit with the verified artifact. Do not infer
 //!   any of these observations from QEMU arguments or export protocol secrets.
 //! - `debian_update` has the bootstrap `source` target, plus `before` and
 //!   `recompiled` snapshots `{history,buildinfo,kernel_image:{name,artifact},
-//!   captured_at}`. `history` is osc _jobhistory XML; `kernel_image` is the
+//!   captured_at}`. `history` is `_jobhistory` XML; `kernel_image` is the
 //!   resolved versioned Linux image name and downloaded upstream .deb, not the
 //!   linux-image-amd64 metapackage. `upload:{target,directory,captured_at}` refers
 //!   to the upstream source upload and its raw commit response XML. The
@@ -47,7 +47,7 @@
 //!   target. `worker` is the updated Debian consumer's new W receipt. Include its
 //!   `consumer_before_history` and `consumer_after_history` XML (before and after
 //!   the update) and `consumer_captured_at`. Capture times are Unix seconds.
-//! - `missing_initrd` has `target`, `run`, worker `log`, osc `guest` build.log,
+//! - `missing_initrd` has `target`, `run`, worker `log`, guest `build.log`,
 //!   `result`, `binaries`, `buildinfo`, `buildconfig`, the captured Debian `object`,
 //!   and `trace` of bounded host observation from attempt entry through settlement.
 //!   Replay inspects the object's data archive with `dpkg-deb`. Trace is a JSON
@@ -68,9 +68,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use super::{evidence::sha256, hex_digest};
+use super::{KERNEL, evidence::sha256, hex_digest};
 
-const KERNEL: &str = "kernel-obs-build";
 const SELECTED: &str = "selected native KVM boot inputs";
 const FAILED: &str = "native KVM attempt failed";
 const PROBE: &str = "qa-native-kvm:";
@@ -810,7 +809,7 @@ fn inventory(
     if let Some((name, size)) = product {
         let binary = exactly_one(
             binaries.filter(|node| node.attribute("filename") == Some(name)),
-            "captured binary in osc inventory",
+            "captured binary in ubsc inventory",
         )?;
         ensure!(
             binary
@@ -914,11 +913,11 @@ fn boot_dependency(
     let dep = dependency(&document, target, KERNEL, format.arch())?;
     ensure!(
         dep.attribute("vminstall") == Some("1"),
-        "kernel-obs-build is not a selected VMinstall input"
+        "{KERNEL} is not a selected VMinstall input"
     );
     ensure!(
         !tracked || dep.attribute("notmeta") != Some("1"),
-        "Debian kernel-obs-build is not tracked for rebuilds"
+        "Debian {KERNEL} is not tracked for rebuilds"
     );
     dependency_binary(dep, format, KERNEL, object)?;
     Ok(format!(
@@ -939,7 +938,7 @@ fn worker(root: &Path, receipt: &Worker, target: &Target, format: Format) -> Res
     )?;
     ensure!(
         config_has_kernel(&receipt.buildconfig.text(root)?),
-        "consumer buildconfig does not select VMinstall kernel-obs-build"
+        "consumer buildconfig does not select VMinstall {KERNEL}"
     );
     let journal = receipt.log.text(root)?;
     let selected = exactly_one(
@@ -1138,7 +1137,7 @@ fn kernel_image(
         !element(document.root_element(), "bdep")
             .any(|dep| dep.attribute("name") == Some(KERNEL)
                 && dep.attribute("vminstall") == Some("1")),
-        "bootstrap build must not need kernel-obs-build in VMinstall"
+        "bootstrap build must not need {KERNEL} in VMinstall"
     );
     dependency_binary(dep, Format::Debian, &image.name, file)?;
     let header = attr(dep, "hdrmd5")?;
@@ -1300,7 +1299,7 @@ fn missing(root: &Path, receipt: &Missing) -> Result<()> {
     )?;
     ensure!(
         config_has_kernel(&receipt.buildconfig.text(root)?),
-        "missing-initrd project does not select VMinstall kernel-obs-build"
+        "missing-initrd project does not select VMinstall {KERNEL}"
     );
     verify_missing_initrd(&receipt.object.path(root)?)?;
     let log = receipt.log.text(root)?;
@@ -1482,11 +1481,13 @@ mod tests {
         }
         let data = archive.into_inner()?;
         let mut control = tar::Builder::new(Vec::new());
-        let package = b"Package: kernel-obs-build\nVersion: 1-1\nArchitecture: amd64\nDescription: QA boot fixture\n";
+        let package = format!(
+            "Package: {KERNEL}\nVersion: 1-1\nArchitecture: amd64\nDescription: QA boot fixture\n"
+        );
         let mut header = tar::Header::new_ustar();
         header.set_size(package.len() as u64);
         header.set_mode(0o644);
-        control.append_data(&mut header, "control", &package[..])?;
+        control.append_data(&mut header, "control", package.as_bytes())?;
         let control = control.into_inner()?;
         let mut deb = b"!<arch>\n".to_vec();
         for (name, member) in [
@@ -1527,7 +1528,7 @@ mod tests {
     }
 
     fn config(root: &Path) -> Value {
-        capture(root, "buildconfig", "VMinstall: kernel-obs-build\n")
+        capture(root, "buildconfig", format!("VMinstall: {KERNEL}\n"))
     }
 
     fn success_observations(
@@ -1746,7 +1747,7 @@ mod tests {
                 "binaries":capture(root,"bad/binaries.xml","<binarylist/>"),
                 "buildinfo":capture(root,"bad/buildinfo.xml",failed_info),
                 "buildconfig":config(root),
-                "object":capture(root,"bad/kernel-obs-build-bad.deb",debian_boot(&[BOOT_KERNEL]).unwrap()),
+                "object":capture(root,"bad/kernel-ubs-bad.deb",debian_boot(&[BOOT_KERNEL]).unwrap()),
                 "trace":capture(root,"bad/trace.json",json!([
                     {"target":failure,"run":"6.1.1","sequence":1,"event":"begin"},
                     {"target":failure,"run":"6.1.1","sequence":3,"event":"settled"}
@@ -1959,7 +1960,7 @@ mod tests {
         let mut manifest = fixture(root);
         manifest["missing_initrd"]["object"] = capture(
             root,
-            "bad/kernel-obs-build-bad.deb",
+            "bad/kernel-ubs-bad.deb",
             debian_boot(&[BOOT_KERNEL, BOOT_INITRD])?,
         );
         let error = replay(root, &manifest).unwrap_err();

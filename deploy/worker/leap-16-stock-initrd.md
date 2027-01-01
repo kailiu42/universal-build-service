@@ -1,4 +1,4 @@
-# Inspected project initramfs: openSUSE Leap 16.0, x86_64
+# Inspected stock initramfs: openSUSE Leap 16.0, x86_64
 
 Sample: [kernel-obs-build-6.12.0-160000.43.1.x86_64.rpm](https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/kernel-obs-build-6.12.0-160000.43.1.x86_64.rpm)
 from the Leap 16.0 OSS repository. `rpm -qp` reported
@@ -32,7 +32,8 @@ Reproduce in an empty directory as an unprivileged user: use `rpm -qpl`,
 out of the cpio stream and use `readelf -l -d`; inspect symlink targets from
 the archive listing. Do not run `ldd`, executables, or scripts from the image.
 
-This is static evidence for one RPM, not a guest boot result. The absent
+This is static evidence for one upstream RPM, not for UBS's `kernel-ubs`
+package or a guest boot result. The absent
 virtio-vsock registration evidence prevents treating this stock sample as an
 enablement pass for the mandatory vsock transport. Confirm the transport from
 matching project boot inputs at the live acceptance gate; no host component or

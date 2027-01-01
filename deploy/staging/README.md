@@ -784,7 +784,7 @@ Before deleting data, the clean Job selects a revision with a valid
 Staging deployer contract and every image it requires, then checks the
 site values, manifests, required Secrets and seed files. The preflight
 requires `bootstrap.xml`, `bootstrap.prjconf`, and the three local
-recipe sources `kernel-obs-build.spec`, `build-images.sh` and
+recipe sources `kernel-ubs.spec`, `build-images.sh` and
 `dracut.conf` from the selected checkout. It recreates
 PostgreSQL, Valkey and Keycloak, then installs the chart from that commit
 with images pinned by digest and, where required, by tag.
@@ -892,7 +892,7 @@ configuration or environment overrides.
    packages. Do not release the exclusive window until seed exits.
    The annotation initializes only the Leap key; it does not enable
    pesign, sign the bootstrap, or remove the bootstrap and pool
-   requirements. `UBS:Bootstrap/kernel-obs-build` does not belong in the
+   requirements. `UBS:Bootstrap/kernel-ubs` does not belong in the
    pesign allowlist.
    For an existing installation, do not run clean. A separately
    authorized operator may use the seed-only
@@ -1243,22 +1243,23 @@ On a fresh deployment, the seed creates five projects maintained by
 
 | Project | Repository path | Seed contents |
 | --- | --- | --- |
-| `SUSE:SLFO:1.2` | None | VM-free SLFO `_config` and pinned SLFO build-root RPMs, including the kernel and early-tool dependencies but not a stock `kernel-obs-build`. Build and publish are disabled; no signing key is seeded. |
-| `openSUSE:Backports:SLE-16.0` | `SUSE:SLFO:1.2/standard` | Upstream `_config` and the pinned Backports `hello` binary, an example alongside Leap's `hello` source build. Build and publish are disabled; no signing key is seeded. |
-| `UBS:Bootstrap` | `SUSE:SLFO:1.2/standard` | Builds and publishes `kernel-obs-build` from the local recipe in a container, without selecting `kernel-obs-build` or a VM in its own build root. |
-| `openSUSE:Leap:16.0` | `UBS:Bootstrap/standard`, then `openSUSE:Backports:SLE-16.0/standard`, then `SUSE:SLFO:1.2/standard` | Upstream `_config` selects the bootstrap RPM in `VMinstall`. Builds and publishes five source packages: `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and `hello`. Only the explicitly authorized pesign procedure initializes the project signing key. |
+| `SUSE:SLFO:1.2` | None | VM-free SLFO `_config` and pinned SLFO build-root RPMs, including the kernel and early-tool dependencies, but neither boot RPM (`kernel-obs-build` or `kernel-ubs`). Build and publish are disabled; no signing key is seeded. |
+| `openSUSE:Backports:SLE-16.0` | `SUSE:SLFO:1.2/standard` | Upstream `_config` without boot RPM selections and the pinned Backports `hello` binary, an example alongside Leap's `hello` source build. Build and publish are disabled; no signing key is seeded. |
+| `UBS:Bootstrap` | `SUSE:SLFO:1.2/standard` | Builds and publishes `kernel-ubs` from the local recipe in a container, without selecting a boot RPM or a VM in its own build root. |
+| `openSUSE:Leap:16.0` | `UBS:Bootstrap/standard`, then `openSUSE:Backports:SLE-16.0/standard`, then `SUSE:SLFO:1.2/standard` | The adapted `_config` selects `kernel-ubs` from Bootstrap in `VMinstall`. Builds and publishes five source packages: `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and `hello`. Only the explicitly authorized pesign procedure initializes the project signing key. |
 | `home:admin` | `openSUSE:Leap:16.0/standard` | Its own signing key; empty for personal test packages. |
 
 The seed only fills missing data. It preserves existing metadata, config
 history (including a saved deletion), signing keys, same-name RPMs (even
 at different versions), and packages with source history. On older
-installations, a different repository path or an imported stock
-`kernel-obs-build` in a base repository is a conflict, not permission to
+installations, a different repository path, an old `VMinstall` selection,
+or a boot RPM in a base repository is a conflict, not permission to
 overwrite metadata or delete artifacts. Stop, back up the affected data,
 and arrange a separately authorized migration: review the saved
-`_meta` and `_config`, correct the path and VM-free base configuration,
-remove the conflicting stock artifact from the build path, and verify
-the effective config before retrying. The seed does not delete an old
+`_meta` and `_config`, correct the path, keep SLFO and Bootstrap VM-free,
+select `kernel-ubs` for Leap, remove conflicting boot RPMs from the base
+repositories, and verify the effective config before retrying.
+The seed does not delete an old
 synthetic `openSUSE:Leap:16.0:Base` project. Use an approved clean Job
 only when a full wipe is intended, not to recover a seed timeout.
 Nightly does not upgrade seeded RPMs.
@@ -1268,7 +1269,7 @@ Nightly does not upgrade seeded RPMs.
 Have the platform owner approve an independent, certified RPM-capable
 user-namespace container pool for `UBS:Bootstrap`, separate from the
 native KVM pool `staging-primary` used by Leap. A bootstrap worker must
-not require an existing `kernel-obs-build` to run its container builds.
+not require an existing boot RPM to run its container builds.
 Use the [native Pod pool guide](../helm/ubs/docs/k3s-pod-worker.md) for
 runtime certification, resource grants and registration, and the
 [Worker systemd guide](../worker/README.md) for native KVM. The seed
@@ -1325,9 +1326,10 @@ For each project, use the browser session against the same origin:
 
 After the isolation check, the seed uploads the three local recipe
 sources, not a binary. It waits for a `succeeded` bootstrap build in a
-`published` repository and a nonempty source-built `x86_64` RPM.
+`published` repository and exactly one nonempty source-built `kernel-ubs`
+RPM for `x86_64`.
 It then submits a nonpersistent `_buildinfo` solve for the Leap
-repository and requires exactly one `kernel-obs-build` VM-install
+repository and requires exactly one `kernel-ubs` VM-install
 dependency from `UBS:Bootstrap/standard/x86_64` before uploading any
 of the five Leap sources. The solve does not create a package or enqueue
 a job. It checks selection, not the initrd contents or a VM boot.
@@ -1356,7 +1358,7 @@ seed credential mounted at `/etc/ubs-seed-oidc/client-secret` (or set
 bash deploy/staging/seed/seed.sh
 ```
 
-The recipe default is `../../worker/kernel-obs-build/rpm` relative to
+The recipe default is `../../worker/kernel-ubs/rpm` relative to
 `seed.sh`, independent of `UBS_SEED_DATA_DIR`. For a runner with a
 different layout, set `UBS_SEED_RECIPE_DIR` to the directory holding the
 same three source files from that revision. A complete retry reports
@@ -1370,14 +1372,20 @@ creates a Leap key.
 
 To refresh the upstream project configs and both lock files together, run
 `bash deploy/staging/seed/refresh-lock.sh` from the repository root with
-Perl and Docker (or set `CONTAINER_ENGINE=podman`). It derives `slfo.prjconf`
+`curl`, Perl and Docker (or set `CONTAINER_ENGINE=podman`). The engine must be
+able to run the pinned Leap image for `linux/amd64`. The host needs access to
+the public OBS API; the container also needs the openSUSE download CDN and
+the checked-in OBS key files. The refresh derives `slfo.prjconf`
 from the upstream [`SLFO _config`](https://api.opensuse.org/public/source/SUSE:SLFO:1.2/_config)
 without the VM-install and VM filesystem directives. It snapshots
 [`Backports _config`](https://api.opensuse.org/public/source/openSUSE:Backports:SLE-16.0/_config)
 as `backports.prjconf` and derives `prjconf` from the upstream
 [`Leap _config`](https://api.opensuse.org/public/source/openSUSE:Leap:16.0/_config)
-and the local RPM consumer directives. Leap retains its
-`VMinstall: kernel-obs-build` selection.
+and the local RPM consumer directives. It removes both boot RPM names
+from upstream `VMinstall` directives in Leap and Backports, including
+negated and duplicate entries, without changing the remaining VM inputs
+or upstream export filters. It then adds one `VMinstall: kernel-ubs`
+selection to Leap only.
 
 The helper reads binary metadata from the two upstream OBS build
 repositories and resolves the VM-free bootstrap recipe, the five Leap
@@ -1390,7 +1398,7 @@ dependency-checked `rpm --test` in an empty root with no scriptlets.
 Only the not-yet-built boot RPM is omitted from the offline Leap solve.
 `base.lock`
 records each RPM's owning project, download path and SHA-256; it must
-not contain the stock `kernel-obs-build` from either upstream layer.
+not contain `kernel-obs-build` or `kernel-ubs` from either upstream layer.
 The source lock still uses signed Leap OSS metadata and RPMs. The
 bootstrap source is local and is not an upstream source lock entry.
 Review both lock diffs and configs before committing. A clean Job uses
@@ -1408,7 +1416,7 @@ its `100m` CPU and `512Mi` memory limits. Imports use the existing
    with its rows in `base.lock`, and all four configured projects'
    `/source/<project>/_config` responses with the checked-in configs.
    Confirm the bootstrap effective `_buildconfig` and `_buildinfo`
-   don't select `kernel-obs-build`, and that its build log and worker
+   don't select a boot RPM and that its build log and worker
    record show a container build in the approved pool. Verify the Leap
    path order and inherited Backports and SLFO layers. With `UBSC` and
    `OSCRC` set as in the [CLI sign-in procedure](#verify-cli-sign-in-after-a-clean-deployment),
@@ -1422,8 +1430,8 @@ its `100m` CPU and `512Mi` memory limits. Imports use the existing
    Check `_pubkey` on `home:admin`. If initializing the Leap key was
    requested, use the [pesign read-only report](#staging-pesign);
    `_pubkey` alone cannot prove ownership or certificate readiness.
-2. Download the published `kernel-obs-build` RPM produced by
-   `/build/UBS:Bootstrap/standard/x86_64/kernel-obs-build`, not an RPM
+2. Download the published `kernel-ubs` RPM produced by
+   `/build/UBS:Bootstrap/standard/x86_64/kernel-ubs`, not an RPM
    from an upstream base. With `rpm` set to its absolute path, inspect
    the archive in a disposable empty directory:
 
@@ -1439,11 +1447,11 @@ its `100m` CPU and `512Mi` memory limits. Imports use the existing
    sha256sum "$rpm" .build.kernel.kvm .build.initrd.kvm
    ```
 
-   Require `kernel-obs-build x86_64`, a matching kernel and initrd module
+   Require `kernel-ubs x86_64`, a matching kernel and initrd module
    tree, `virtio_pci`, `virtio_blk`, `vmw_vsock_virtio_transport` and
    `ext4` (built in or loadable), and `modprobe` and `mkfs.ext4` with
    their loader, libraries and configuration. Follow the
-   [recipe inspection guide](../worker/kernel-obs-build/README.md#native-build-and-inspection)
+   [recipe inspection guide](../worker/kernel-ubs/README.md#native-build-and-inspection)
    for details. Record the RPM, kernel and raw initrd SHA-256 values.
 3. Inspect `_buildinfo` for **each** Leap package:
 
@@ -1454,7 +1462,7 @@ its `100m` CPU and `512Mi` memory limits. Imports use the existing
    "$UBSC" --config "$OSCRC" results openSUSE:Leap:16.0 -r standard -a x86_64
    ```
 
-   Require one `kernel-obs-build` entry with `vminstall="1"` and
+   Require one `kernel-ubs` entry with `vminstall="1"` and
    `project="UBS:Bootstrap"`, `repository="standard"` and `arch="x86_64"`
    in every solve. Require no `unresolvable` results and verify each
    package builds successfully on the native KVM pool. Correlate each
@@ -1479,7 +1487,7 @@ as its protected secret file. Create a separate service account client
 with the same audience and role for each additional pool; do not share a
 client with production. Confirm that each instance drains independently
 and that an RPM build publishes downloadable artifacts. Provide compatible
-`kernel-obs-build` and early boot tools through each build project's frozen
+`kernel-ubs` and early boot tools through each build project's frozen
 `VMinstall` inputs; the worker does not use boot files from the host.
 
 For Debian, Arch, or Alpine coverage, configure a separate certified

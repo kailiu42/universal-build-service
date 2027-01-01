@@ -95,7 +95,7 @@ fn arch(payload: &[u8]) -> (Vec<u8>, u64) {
         b".PKGINFO",
         EntryType::Regular,
         b"",
-        b"pkgname = kernel-obs-build\npkgver = 2:1.3-7.1\narch = x86_64\n",
+        b"pkgname = kernel-ubs\npkgver = 2:1.3-7.1\narch = x86_64\n",
     );
     metadata.extend(payload);
     (zstd(&metadata), metadata.len() as u64)
@@ -120,7 +120,7 @@ fn apk(payload: &[u8], signed: bool, valid_hash: bool) -> (Vec<u8>, u64) {
     };
     let mut metadata = Vec::new();
     let contents = format!(
-        "pkgname = kernel-obs-build\npkgver = 1.3-r7\narch = x86_64\norigin = linux-lts\n\
+        "pkgname = kernel-ubs\npkgver = 1.3-r7\narch = x86_64\norigin = linux-lts\n\
          size = 1024\ndatahash = {}\n",
         hex::encode(digest),
     );
@@ -146,7 +146,7 @@ fn fixture(format: RecipeFormat, mut payload: Vec<u8>) -> (Vec<u8>, u64, Nevra) 
     let (archive, expanded) = match format {
         RecipeFormat::Debian => deb(
             &payload,
-            b"Package: kernel-obs-build\nVersion: 2:1.3-rc1-7+deb12u1\nArchitecture: amd64\n",
+            b"Package: kernel-ubs\nVersion: 2:1.3-rc1-7+deb12u1\nArchitecture: amd64\n",
         ),
         RecipeFormat::Arch => arch(&payload),
         RecipeFormat::Alpine => apk(&payload, true, true),
@@ -159,7 +159,7 @@ fn fixture(format: RecipeFormat, mut payload: Vec<u8>) -> (Vec<u8>, u64, Nevra) 
         _ => panic!("not a tar package format"),
     };
     let pin = Nevra {
-        name: "kernel-obs-build".into(),
+        name: "kernel-ubs".into(),
         epoch: epoch.map(str::to_owned),
         version: Some(version.into()),
         release: Some(release.into()),
@@ -440,7 +440,7 @@ fn rejects_multiple_arch_declarations_and_debian_control_identities() {
         b"./.PKGINFO",
         EntryType::Regular,
         b"",
-        b"pkgname = kernel-obs-build\npkgver = 2:1.3-7.1\narch = x86_64\n",
+        b"pkgname = kernel-ubs\npkgver = 2:1.3-7.1\narch = x86_64\n",
     );
     let (archive, _, pin) = fixture(RecipeFormat::Arch, payload);
     assert!(read_package(RecipeFormat::Arch, &archive, LIMIT, &pin).is_err());
@@ -448,7 +448,7 @@ fn rejects_multiple_arch_declarations_and_debian_control_identities() {
     let (_, _, pin) = fixture(RecipeFormat::Debian, Vec::new());
     let (archive, _) = deb(
         &[0; 1024],
-        b"Package: other\nPackage: kernel-obs-build\nVersion: 2:1.3-rc1-7+deb12u1\n\
+        b"Package: other\nPackage: kernel-ubs\nVersion: 2:1.3-rc1-7+deb12u1\n\
           Architecture: amd64\n",
     );
     assert!(read_package(RecipeFormat::Debian, &archive, LIMIT, &pin).is_err());

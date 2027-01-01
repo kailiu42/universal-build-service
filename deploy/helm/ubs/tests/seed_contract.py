@@ -19,11 +19,12 @@ import yaml
 
 
 SEED = Path(__file__).resolve().parents[3] / "staging" / "seed"
-RECIPE = SEED.parents[1] / "worker" / "kernel-obs-build" / "rpm"
+RECIPE = SEED.parents[1] / "worker" / "kernel-ubs" / "rpm"
 SLFO_NAME = "SUSE:SLFO:1.2"
 BACKPORTS_NAME = "openSUSE:Backports:SLE-16.0"
 BOOTSTRAP_NAME = "UBS:Bootstrap"
-BOOT_PACKAGE = "kernel-obs-build"
+BOOT_PACKAGE = "kernel-ubs"
+UPSTREAM_BOOT_PACKAGE = "kernel-obs-build"
 LEAP_NAME = "openSUSE:Leap:16.0"
 VERIFY_NAME = "openSUSE:Leap:16.0:Verify"
 HOME_NAME = "home:admin"
@@ -74,6 +75,10 @@ BOOT_RESULT = f"/build/{BOOTSTRAP_NAME}/_result"
 BOOT_BINARIES = f"/build/{BOOTSTRAP_NAME}/standard/x86_64/{BOOT_PACKAGE}"
 BOOT_RPM = f"{BOOT_PACKAGE}-1-0.x86_64.rpm"
 BOOT_BUILDINFO = f"/build/{LEAP_NAME}/standard/x86_64/_repository/_buildinfo"
+BOOT_DEPENDENCY = {
+    "name": BOOT_PACKAGE, "project": BOOTSTRAP_NAME, "repository": "standard",
+    "arch": "x86_64", "vminstall": "1",
+}
 INITIAL_WRITES = [
     ("PUT", SLFO + "/_meta"),
     ("PUT", SLFO + "/_config"),
@@ -180,8 +185,7 @@ class State:
         self.boot_result = ("published", "succeeded")
         self.boot_results = []
         self.boot_binaries = {BOOT_RPM: 42}
-        self.boot_origin = BOOTSTRAP_NAME
-        self.boot_vm_install = "1"
+        self.boot_dependencies = [BOOT_DEPENDENCY]
         self.boot_solver_error = None
         self.begin_run()
         self.downloads = []
@@ -373,11 +377,9 @@ class State:
         root = ET.Element("buildinfo")
         if self.boot_solver_error:
             ET.SubElement(root, "error").text = self.boot_solver_error
-        ET.SubElement(root, "bdep", name=BOOT_PACKAGE, project=self.boot_origin,
-                      repository="standard", arch="x86_64", vminstall=self.boot_vm_install)
-        self.boot_resolved = (
-            self.boot_origin == BOOTSTRAP_NAME and self.boot_vm_install == "1" and not self.boot_solver_error
-        )
+        for dep in self.boot_dependencies:
+            ET.SubElement(root, "bdep", dep)
+        self.boot_resolved = self.boot_dependencies == [BOOT_DEPENDENCY] and not self.boot_solver_error
         return 200, ET.tostring(root)
 
     @staticmethod
@@ -549,6 +551,15 @@ class SeedLockContract(unittest.TestCase):
             if line.strip() and not line.lstrip().startswith("#"):
                 yield line.split()
 
+    @staticmethod
+    def vm_install(config):
+        return [
+            name for line in config.decode().splitlines()
+            for directive, _, names in [line.partition("#")[0].partition(":")]
+            if directive.strip().lower() == "vminstall"
+            for name in names.split()
+        ]
+
     def test_binary_lock_pins_the_exact_obs_alias_for_each_owner(self):
         owners = set()
         seen = set()
@@ -575,20 +586,48 @@ class SeedLockContract(unittest.TestCase):
         for lock in ("base.lock", "sources.lock"):
             for row in self.rows(lock):
                 self.assertNotIn(BOOT_PACKAGE, " ".join(row))
+                self.assertNotIn(UPSTREAM_BOOT_PACKAGE, " ".join(row))
 
     def test_only_leap_config_installs_the_project_boot_rpm_in_its_vm(self):
         for project, config in PROJECT_CONFIGS.items():
             with self.subTest(project=project):
-                vm_install = [
-                    name for line in config.decode().splitlines()
-                    for directive, _, names in [line.partition(":")]
-                    if directive.strip().lower() == "vminstall"
-                    for name in names.split()
-                ]
+                vm_install = self.vm_install(config)
                 if project == LEAP:
                     self.assertEqual(vm_install.count(BOOT_PACKAGE), 1)
+                    self.assertFalse(
+                        {f"!{BOOT_PACKAGE}", UPSTREAM_BOOT_PACKAGE, f"!{UPSTREAM_BOOT_PACKAGE}"} & set(vm_install)
+                    )
                 else:
                     self.assertEqual(vm_install, [])
+
+    def test_refresh_removes_only_boot_tokens_from_vminstall(self):
+        def strip(config):
+            return subprocess.run(
+                ["perl", "-p", str(SEED / "strip-boot-vminstall.pl")],
+                input=config, check=True, capture_output=True,
+            ).stdout
+
+        raw = (
+            b" \tvMinstall :kernel-obs-build\t!kernel-ubs util-linux !hostname kernel-ubs # keep this\n"
+            b"VMinstall: kernel-obs-build !kernel-obs-build kernel-ubs !kernel-ubs\n"
+            b"VMinstall: !kernel-obs-build kernel-ubs-tools\n"
+            b"VMinstall: libmount1\n"
+            b"ExportFilter: ^kernel-obs-build.*\\.x86_64.rpm$ . i586\n"
+            b"VMinstall: !kernel-ubs"
+        )
+        expected = (
+            b" \tvMinstall : util-linux !hostname # keep this\n"
+            b"VMinstall: kernel-ubs-tools\n"
+            b"VMinstall: libmount1\n"
+            b"ExportFilter: ^kernel-obs-build.*\\.x86_64.rpm$ . i586\n"
+        )
+        stripped = strip(raw)
+        self.assertEqual(stripped, expected)
+        consumer = (RECIPE / "consumer.prjconf").read_bytes()
+        configured = stripped + b"\n" + consumer
+        self.assertEqual(self.vm_install(strip(configured)), self.vm_install(expected))
+        self.assertEqual(self.vm_install(strip(configured) + b"\n" + consumer),
+                         self.vm_install(expected) + [BOOT_PACKAGE])
 
 
 class SeedContract(unittest.TestCase):
@@ -902,24 +941,36 @@ curl() {
                 self.assertEqual(self.state.committed, bootstrap_sources)
 
         self.state.boot_result = ("published", "succeeded")
-        for binaries in ({}, {BOOT_RPM: 0}, {BOOT_RPM.replace("x86_64", "noarch"): 42}):
+        for binaries in (
+            {},
+            {BOOT_RPM: 0},
+            {BOOT_RPM.replace("x86_64", "aarch64"): 42},
+            {BOOT_RPM.replace(BOOT_PACKAGE, UPSTREAM_BOOT_PACKAGE): 42},
+            {BOOT_RPM.replace(BOOT_PACKAGE, f"{BOOT_PACKAGE}-tools"): 42},
+            {BOOT_RPM: 42, f"{BOOT_PACKAGE}-2-0.x86_64.rpm": 42},
+        ):
             with self.subTest(binaries=binaries):
                 self.state.boot_binaries = binaries
-                self.seed("has no source-built x86_64 RPM")
+                self.seed("must publish exactly one nonempty source-built x86_64 RPM")
                 self.assertEqual(self.state.gate_probes, [*POLICIES, BOOT_RESULT, BOOT_BINARIES])
                 self.assertEqual(self.state.writes, [])
                 self.assertEqual(self.state.downloads, [])
                 self.assertEqual(self.state.committed, bootstrap_sources)
 
         self.state.boot_binaries = {BOOT_RPM: 42}
-        for origin, vm_install, solver_error in (
-            (SLFO_NAME, "1", None),
-            (BOOTSTRAP_NAME, "0", None),
-            (BOOTSTRAP_NAME, "1", "nothing provides fixtures"),
+        for deps, solver_error in (
+            ([], None),
+            ([BOOT_DEPENDENCY, BOOT_DEPENDENCY], None),
+            ([BOOT_DEPENDENCY | {"project": SLFO_NAME}], None),
+            ([BOOT_DEPENDENCY | {"repository": "other"}], None),
+            ([BOOT_DEPENDENCY | {"arch": "aarch64"}], None),
+            ([BOOT_DEPENDENCY | {"vminstall": "0"}], None),
+            ([BOOT_DEPENDENCY | {"name": UPSTREAM_BOOT_PACKAGE}], None),
+            ([BOOT_DEPENDENCY, BOOT_DEPENDENCY | {"name": UPSTREAM_BOOT_PACKAGE}], None),
+            ([BOOT_DEPENDENCY], "nothing provides fixtures"),
         ):
-            with self.subTest(origin=origin, vm_install=vm_install, solver_error=solver_error):
-                self.state.boot_origin = origin
-                self.state.boot_vm_install = vm_install
+            with self.subTest(deps=deps, solver_error=solver_error):
+                self.state.boot_dependencies = deps
                 self.state.boot_solver_error = solver_error
                 self.seed("_buildinfo has not selected the published")
                 self.assertEqual(self.state.gate_probes, [*POLICIES, BOOT_RESULT, BOOT_BINARIES, BOOT_BUILDINFO])
@@ -927,6 +978,7 @@ curl() {
                 self.assertEqual(self.state.downloads, [])
                 self.assertEqual(self.state.committed, bootstrap_sources)
 
+        self.state.boot_dependencies = [BOOT_DEPENDENCY]
         self.state.boot_solver_error = None
         self.seed()
         self.assertEqual([route for method, route in self.state.writes if method == "POST"],
@@ -1298,6 +1350,12 @@ curl() {
                 self.assertEqual(self.state.repos, {prior: self.state.expected_rpms[prior] for prior in imported})
                 self.assertEqual(self.state.downloads, RPM_ROUTES[:RPM_ROUTES.index(route) + 1])
 
+    def test_reject_mismatched_source_checksum_before_upload(self):
+        self.state.upstream["/cdn/src/glibc.src.rpm"] = b"wrong bytes"
+        self.seed("sha256 mismatch for src/glibc.src.rpm")
+        self.assertEqual(self.state.downloads, [*RPM_ROUTES, "/cdn/src/glibc.src.rpm"])
+        self.assertEqual(self.state.writes, INITIAL_WRITES + PACKAGE_WRITES + BOOT_WRITES)
+
     def test_retry_after_obs_download_failure(self):
         self.state.fail["GET", rpm_route(BACKPORTS_NAME, "libgcc-compat")] = 503
         self.seed("HTTP 503")
@@ -1338,18 +1396,29 @@ curl() {
                 self.assertEqual(self.state.writes, [])
                 self.assertEqual(self.state.downloads, [])
 
+    def test_reject_duplicate_binary_lock_for_same_owner_before_seed_writes(self):
+        lock = self.root / "base.lock"
+        first_entry = lock.read_text().splitlines()[2]
+        with lock.open("a") as out:
+            out.write(first_entry + "\n")
+        self.seed(f"duplicate base.lock entry: {SLFO_NAME}/gcc")
+        self.assertEqual(self.state.tokens, 0)
+        self.assertEqual(self.state.writes, [])
+        self.assertEqual(self.state.downloads, [])
+
     def test_reject_external_boot_rpm_before_source_seeding(self):
-        for alias in (f"{BOOT_PACKAGE}.rpm", BOOT_RPM):
+        for alias in (f"{BOOT_PACKAGE}.rpm", BOOT_RPM, f"{UPSTREAM_BOOT_PACKAGE}.rpm",
+                      BOOT_RPM.replace(BOOT_PACKAGE, UPSTREAM_BOOT_PACKAGE)):
             with self.subTest(alias=alias):
                 with (self.root / "base.lock").open("a") as lock:
                     lock.write(f"{SLFO_NAME} {alias.removesuffix('.rpm')} public{REPOS[SLFO_NAME]}/{alias} {'0' * 64}\n")
-                self.seed(f"{BOOT_PACKAGE} must be built from source")
+                self.seed("is a boot RPM and must not be imported from base.lock")
                 self.assertEqual(self.state.writes, [])
                 self.assertEqual(self.state.downloads, [])
                 self.reset_state()
 
                 self.state.repos[SLFO_NAME] = {alias: b"legacy external RPM"}
-                self.seed(f"already contains an external {BOOT_PACKAGE} RPM")
+                self.seed("already contains an external boot RPM")
                 self.assertEqual(self.state.repos, {SLFO_NAME: {alias: b"legacy external RPM"}})
                 self.assertEqual(self.state.downloads, [])
                 self.assertEqual(self.state.committed, {})

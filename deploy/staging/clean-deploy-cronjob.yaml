@@ -128,7 +128,7 @@ data:
     staging=deploy/staging
     seed=$staging/seed/seed.sh
     seed_data=${UBS_SEED_DATA_DIR:-$staging/seed}
-    seed_recipe=${UBS_SEED_RECIPE_DIR:-${seed%/*}/../../worker/kernel-obs-build/rpm}
+    seed_recipe=${UBS_SEED_RECIPE_DIR:-${seed%/*}/../../worker/kernel-ubs/rpm}
     seed_secret=${UBS_SEED_SECRET_FILE:-/etc/ubs-seed-oidc/client-secret}
     for tool in awk bash cpio curl gzip helm jq kubectl md5sum mkdir mktemp mv od rm rmdir sha256sum sleep tail tr wc; do
       command -v "$tool" > /dev/null || fail "Required command is unavailable: $tool."
@@ -139,7 +139,7 @@ data:
         "$seed_data/slfo.xml" "$seed_data/backports.xml" "$seed_data/bootstrap.xml" \
         "$seed_data/leap.xml" "$seed_data/home.xml" "$seed_data/slfo.prjconf" \
         "$seed_data/backports.prjconf" "$seed_data/bootstrap.prjconf" "$seed_data/prjconf" \
-        "$seed_recipe/kernel-obs-build.spec" "$seed_recipe/build-images.sh" "$seed_recipe/dracut.conf"; do
+        "$seed_recipe/kernel-ubs.spec" "$seed_recipe/build-images.sh" "$seed_recipe/dracut.conf"; do
       [[ -f "$file" && -r "$file" && -s "$file" ]] || fail "Required file is missing, empty or unreadable: $file."
     done
     [[ -r "$seed_secret" && -s "$seed_secret" ]] || fail "Seed OIDC client Secret file is missing, empty or unreadable."

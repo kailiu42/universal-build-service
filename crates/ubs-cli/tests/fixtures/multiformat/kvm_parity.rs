@@ -50,7 +50,7 @@ pub fn run() -> Result<()> {
 }
 
 // Infer the wire Start type from the builder's validator, without importing the
-// protocol crate into osc.
+// protocol crate into ubsc.
 fn with_default<T: Default, R>(run: impl FnOnce(&T) -> R, init: impl FnOnce(&mut T)) -> R {
     let mut value = T::default();
     init(&mut value);
@@ -58,10 +58,9 @@ fn with_default<T: Default, R>(run: impl FnOnce(&T) -> R, init: impl FnOnce(&mut
 }
 
 // The worker-*.hex files contain complete server-identity BuildSpecs, not
-// osc's dependency-only install records. To reproduce them, check out
-// 7c0b295d and emit hex::encode(&spec) after worker_plan's encode_to_vec(),
-// once per format, with `cargo test -p ubs-cli --test local_kvm_parity`.
-// The corresponding object disk is recipe, config, kernel, agent, then zero
+// ubsc's dependency-only install records. The worker BootPlan below validates
+// each blob's length, SHA-256, and offset against the corresponding object disk:
+// recipe, config, kernel, agent, then zero
 // padding to a 512-byte boundary.
 fn worker_plan(spec: &str, recipe: &str, objects: [&[u8]; 4]) -> Result<BootPlan> {
     const RUN_ID: &str = "parity-worker";

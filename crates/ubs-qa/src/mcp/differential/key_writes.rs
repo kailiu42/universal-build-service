@@ -358,7 +358,7 @@ async fn exercise_osc(
         }
         .await;
         observe_rust_osc(evidence, TOOL, action.name(), result.is_ok());
-        before = result.with_context(|| format!("Rust osc {}", action.name()))?;
+        before = result.with_context(|| format!("ubsc {}", action.name()))?;
     }
     Ok(())
 }

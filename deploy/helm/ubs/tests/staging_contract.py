@@ -37,7 +37,7 @@ REALM_SESSION_TIMEOUTS = {
     "offlineSessionIdleTimeout": 2592000,
 }
 WEB_SESSION_LIMITS = {"idle_timeout": "7d", "max_lifetime": "30d"}
-OSC_CLIENT = "ubs-cli"
+UBSC_CLIENT = "ubs-cli"
 DEVICE_GRANT = "oauth2.device.authorization.grant.enabled"
 CIBA_GRANT = "oidc.ciba.grant.enabled"
 INTROSPECTION_CLIENT = "ubs-staging-introspection"
@@ -517,7 +517,7 @@ def check_realm(realm):
             "Keycloak realm: offlineSessionMaxLifespanEnabled must be false")
     entries = realm.get("clients", [])
     clients = {client["clientId"]: client for client in entries}
-    require(len(entries) == len(clients) and clients.keys() == {OSC_CLIENT, *CLIENT_SECRET_ENVS, *MCP_CLIENTS},
+    require(len(entries) == len(clients) and clients.keys() == {UBSC_CLIENT, *CLIENT_SECRET_ENVS, *MCP_CLIENTS},
             "Keycloak realm: expected the existing clients and two public MCP clients")
     for client_id, secret_env in CLIENT_SECRET_ENVS.items():
         client = clients[client_id]
@@ -538,18 +538,18 @@ def check_realm(realm):
     require(clients[WEB_CLIENT].get("optionalClientScopes") == ["offline_access"],
             f"Keycloak realm: {WEB_CLIENT} must offer offline_access as its only optional scope")
 
-    osc = clients[OSC_CLIENT]
-    attributes = osc.get("attributes", {})
-    require(osc.get("protocol") == "openid-connect" and osc.get("enabled") is True and
-            osc.get("publicClient") is True and not osc.get("bearerOnly"),
-            f"Keycloak realm: {OSC_CLIENT} must be an enabled public OIDC client")
+    ubsc = clients[UBSC_CLIENT]
+    attributes = ubsc.get("attributes", {})
+    require(ubsc.get("protocol") == "openid-connect" and ubsc.get("enabled") is True and
+            ubsc.get("publicClient") is True and not ubsc.get("bearerOnly"),
+            f"Keycloak realm: {UBSC_CLIENT} must be an enabled public OIDC client")
     require(attributes.get(DEVICE_GRANT) == "true" and attributes.get(CIBA_GRANT, "false") == "false" and
-            all(osc.get(flow) is False for flow in (
+            all(ubsc.get(flow) is False for flow in (
                 "standardFlowEnabled", "implicitFlowEnabled", "directAccessGrantsEnabled", "serviceAccountsEnabled")),
-            f"Keycloak realm: {OSC_CLIENT} must enable only Device Grant")
-    require(osc.get("defaultClientScopes") == ["basic", "profile", "email", "ubs-token"] and
-            osc.get("optionalClientScopes") == ["offline_access"],
-            f"Keycloak realm: {OSC_CLIENT} has unexpected client scopes")
+            f"Keycloak realm: {UBSC_CLIENT} must enable only Device Grant")
+    require(ubsc.get("defaultClientScopes") == ["basic", "profile", "email", "ubs-token"] and
+            ubsc.get("optionalClientScopes") == ["offline_access"],
+            f"Keycloak realm: {UBSC_CLIENT} has unexpected client scopes")
 
     entries = realm.get("users", [])
     users = {user["username"]: user for user in entries}
@@ -642,7 +642,7 @@ def check_realm(realm):
                     yield config
 
     for client_id, expected in ((WEB_CLIENT, {"ubs-api", INTROSPECTION_CLIENT}),
-                                (OSC_CLIENT, {"ubs-api", INTROSPECTION_CLIENT}),
+                                (UBSC_CLIENT, {"ubs-api", INTROSPECTION_CLIENT}),
                                 (SEED_CLIENT, {"ubs-api", INTROSPECTION_CLIENT}),
                                 (WORKER_CLIENT, {"ubs-dispatcher"})):
         audiences = {mapper[field] for mapper in access_mappers(client_id, "oidc-audience-mapper")
@@ -1286,21 +1286,21 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer, p
     realm_case(lambda realm: next(client for client in realm["clients"] if client["clientId"] == WEB_CLIENT)
                .update(optionalClientScopes=[]), f"{WEB_CLIENT} must offer offline_access")
 
-    def osc_client(realm):
-        return next(client for client in realm["clients"] if client["clientId"] == OSC_CLIENT)
+    def ubsc_client(realm):
+        return next(client for client in realm["clients"] if client["clientId"] == UBSC_CLIENT)
 
     client_set_error = "expected the existing clients and two public MCP clients"
-    realm_case(lambda realm: realm["clients"].remove(osc_client(realm)), client_set_error)
-    realm_case(lambda realm: realm["clients"].append(deepcopy(osc_client(realm))), client_set_error)
-    realm_case(lambda realm: inline_client_secret(realm, OSC_CLIENT), "unexpected credential in realm import")
-    flow_error = f"{OSC_CLIENT} must enable only Device Grant"
+    realm_case(lambda realm: realm["clients"].remove(ubsc_client(realm)), client_set_error)
+    realm_case(lambda realm: realm["clients"].append(deepcopy(ubsc_client(realm))), client_set_error)
+    realm_case(lambda realm: inline_client_secret(realm, UBSC_CLIENT), "unexpected credential in realm import")
+    flow_error = f"{UBSC_CLIENT} must enable only Device Grant"
     for flow in ("standardFlowEnabled", "implicitFlowEnabled", "directAccessGrantsEnabled",
                  "serviceAccountsEnabled"):
-        realm_case(lambda realm: osc_client(realm).update({flow: True}), flow_error)
-    realm_case(lambda realm: osc_client(realm)["attributes"].update({CIBA_GRANT: "true"}), flow_error)
-    realm_case(lambda realm: osc_client(realm)["attributes"].pop(DEVICE_GRANT), flow_error)
-    realm_case(lambda realm: osc_client(realm).update(optionalClientScopes=[]),
-               f"{OSC_CLIENT} has unexpected client scopes")
+        realm_case(lambda realm: ubsc_client(realm).update({flow: True}), flow_error)
+    realm_case(lambda realm: ubsc_client(realm)["attributes"].update({CIBA_GRANT: "true"}), flow_error)
+    realm_case(lambda realm: ubsc_client(realm)["attributes"].pop(DEVICE_GRANT), flow_error)
+    realm_case(lambda realm: ubsc_client(realm).update(optionalClientScopes=[]),
+               f"{UBSC_CLIENT} has unexpected client scopes")
 
     readonly = "ubs-mcp-agent-readonly"
     realm_case(lambda realm: next(client for client in realm["clients"] if client["clientId"] == readonly)

@@ -97,10 +97,7 @@ fn local_kvm_requires_a_frozen_project_kernel() -> Result<()> {
     )
     .expect_err("missing project boot input must fail before launch");
     assert!(error.is::<kvm::SelectionError>(), "{error:#}");
-    assert!(
-        format!("{error:#}").contains("kernel-obs-build"),
-        "{error:#}"
-    );
+    assert!(format!("{error:#}").contains("kernel-ubs"), "{error:#}");
     assert!(fs::read_dir(staging.path())?.next().is_none());
     Ok(())
 }

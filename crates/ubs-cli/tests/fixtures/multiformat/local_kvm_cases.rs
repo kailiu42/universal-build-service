@@ -18,10 +18,10 @@ async fn rejects_ineligible_or_invalid_project_boot_inputs() -> Result<()> {
         panic!("unexpected Debian fixture contents");
     };
     for (packages, expected) in [
-        (vec![(kernel, false)], "VMinstall: kernel-obs-build"),
+        (vec![(kernel, false)], "VMinstall: kernel-ubs"),
         (
             vec![(kernel, true), (missing_initrd, true)],
-            "duplicate native dependency kernel-obs-build",
+            "duplicate native dependency kernel-ubs",
         ),
         (vec![(missing_initrd, true)], "matching initrd"),
         (

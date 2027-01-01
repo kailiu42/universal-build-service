@@ -1,3 +1,0 @@
-# Use an RPM binary base whose inherited configuration does not select
-# kernel-obs-build. Keep the base's distribution macros and build root setup.
-Type: spec

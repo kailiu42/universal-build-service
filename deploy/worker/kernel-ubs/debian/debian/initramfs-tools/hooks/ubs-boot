@@ -23,7 +23,7 @@ while read -r module; do
     dependencies=$(/sbin/modprobe -C /dev/null --set-version "$kernel_release" \
         --ignore-install --show-depends "$module")
     if [ -z "$dependencies" ]; then
-        printf 'kernel-obs-build: unavailable driver %s for %s\n' "$module" "$kernel_release" >&2
+        printf 'kernel-ubs: unavailable driver %s for %s\n' "$module" "$kernel_release" >&2
         exit 1
     fi
     while read -r action path _; do
@@ -31,7 +31,7 @@ while read -r module; do
             builtin) ;;
             insmod)
                 if [ ! -s "$DESTDIR$path" ]; then
-                    printf 'kernel-obs-build: missing module %s in initramfs\n' "$path" >&2
+                    printf 'kernel-ubs: missing module %s in initramfs\n' "$path" >&2
                     exit 1
                 fi
                 ;;

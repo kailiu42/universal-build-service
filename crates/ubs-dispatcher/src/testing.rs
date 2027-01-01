@@ -852,8 +852,8 @@ impl JobFixture {
     ) -> anyhow::Result<JobId> {
         let maxjobs = NonZeroU32::new(maxjobs).context("test recipe maxjobs must be positive")?;
         const BOOT_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const BOOT_PACKAGE: &str = "kernel-obs-build";
-        const BOOT_FILE: &str = "kernel-obs-build-1-1.x86_64.rpm";
+        const BOOT_PACKAGE: &str = "kernel-ubs";
+        const BOOT_FILE: &str = "kernel-ubs-1-1.x86_64.rpm";
         let mut tx = self.db.pool().begin().await?;
         PgBinaries
             .replace_package_results(

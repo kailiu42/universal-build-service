@@ -6,14 +6,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, RequestBuilder, StatusCode};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use super::exec::{Commands, read_admin_token};
 use super::{BaseArchiveArgs, Run, SeedBaseArgs, obs};
+use crate::checksum::lowercase_hex;
 use crate::{cpio, http};
 
 const REPOSITORY: &str = "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/";
 const BUILD_PATH: &str = "/build/ubs-e2e:base/standard/x86_64/_repository";
+const BOOT_PACKAGE: &str = "kernel-ubs";
 
 struct Package {
     path: String,
@@ -71,6 +74,11 @@ fn read_lock(root: &Path) -> Result<Vec<Package>> {
             .filter(|(name, version)| !name.is_empty() && !version.is_empty())
             .map(|(name, _)| name)
             .with_context(|| format!("invalid NEVRA: {nevra}"))?;
+        // Neither the historical Leap RPM nor a repository-provided UBS RPM
+        // may seed the build root. KVM runs supply their own pinned input.
+        if matches!(name, "kernel-obs-build" | BOOT_PACKAGE) {
+            continue;
+        }
         ensure!(names.insert(name), "duplicate package {name}");
         packages.push(Package {
             path: path.into(),
@@ -82,7 +90,7 @@ fn read_lock(root: &Path) -> Result<Vec<Package>> {
     Ok(packages)
 }
 
-fn build_packages(root: &Path, include_stock_kernel: bool) -> Result<Vec<Package>> {
+fn build_packages(root: &Path) -> Result<Vec<Package>> {
     let mut packages = read_lock(root)?;
     let boot = std::env::var_os("UBS_E2E_KVM_BOOT_RPM");
     let sha = std::env::var("UBS_E2E_KVM_BOOT_SHA256").ok();
@@ -95,12 +103,14 @@ fn build_packages(root: &Path, include_stock_kernel: bool) -> Result<Vec<Package
                 .context("invalid QA boot RPM basename")?;
             ensure!(
                 path.is_absolute()
-                    && filename.starts_with("kernel-obs-build-")
+                    && filename
+                        .strip_prefix(BOOT_PACKAGE)
+                        .is_some_and(|suffix| suffix.starts_with('-'))
                     && filename.ends_with(".x86_64.rpm")
                     && filename
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"._+-~".contains(&b)),
-                "UBS_E2E_KVM_BOOT_RPM must be an absolute x86_64 kernel-obs-build RPM path"
+                "UBS_E2E_KVM_BOOT_RPM must be an absolute x86_64 {BOOT_PACKAGE} RPM path"
             );
             ensure!(
                 sha256.len() == 64
@@ -109,7 +119,6 @@ fn build_packages(root: &Path, include_stock_kernel: bool) -> Result<Vec<Package
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                 "UBS_E2E_KVM_BOOT_SHA256 must be a lowercase SHA-256 digest"
             );
-            packages.retain(|package| !package.filename().starts_with("kernel-obs-build-"));
             packages.push(Package {
                 path: format!("x86_64/{filename}"),
                 sha256,
@@ -118,11 +127,6 @@ fn build_packages(root: &Path, include_stock_kernel: bool) -> Result<Vec<Package
                         .context("locating the locked QA boot RPM")?,
                 ),
             });
-        }
-        (None, None) if !include_stock_kernel => {
-            // The standalone archive also serves callers which supply their
-            // own project boot RPM (e.g. Kind quickstart). Do not seed both.
-            packages.retain(|package| !package.filename().starts_with("kernel-obs-build-"));
         }
         (None, None) => {}
         _ => bail!("set both UBS_E2E_KVM_BOOT_RPM and UBS_E2E_KVM_BOOT_SHA256"),
@@ -149,13 +153,13 @@ async fn verify_rpm(
                     .args([
                         "-qp",
                         "--queryformat",
-                        "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm",
+                        "%{NAME}\t%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm",
                     ])
                     .arg(path),
             )
             .await?;
         ensure!(
-            header.trim() == package.filename(),
+            header.trim().split_once('\t') == Some((BOOT_PACKAGE, package.filename())),
             "QA boot RPM header does not match {}",
             package.filename()
         );
@@ -275,10 +279,14 @@ async fn upload_archive(
     mut archive: fs::File,
     path: &str,
     packages: &[Package],
+    prebuilt: bool,
     put: impl Fn(&str) -> RequestBuilder,
 ) -> Result<()> {
     let mut bytes = Vec::new();
     archive.read_to_end(&mut bytes)?;
+    if prebuilt {
+        verify_archive(&bytes, packages)?;
+    }
     let response = put(&format!("{path}/base.cpio")).body(bytes).send().await?;
     if !matches!(
         response.status(),
@@ -323,6 +331,29 @@ async fn upload_archive(
     Ok(())
 }
 
+fn verify_archive(bytes: &[u8], packages: &[Package]) -> Result<()> {
+    let mut expected: HashMap<_, _> = packages
+        .iter()
+        .map(|package| (package.filename(), package.sha256.as_str()))
+        .collect();
+    cpio::for_each_member(bytes, |name, data| {
+        let sha256 = expected
+            .remove(name)
+            .with_context(|| format!("unexpected or duplicate base archive member {name}"))?;
+        ensure!(
+            lowercase_hex(&Sha256::digest(data)) == sha256,
+            "base archive sha256 mismatch for {name}"
+        );
+        Ok(())
+    })?;
+    ensure!(
+        expected.is_empty(),
+        "base archive missing {} locked RPMs",
+        expected.len()
+    );
+    Ok(())
+}
+
 async fn wait_until_ready(
     packages: &[Package],
     path: &str,
@@ -358,7 +389,7 @@ pub(super) async fn base_archive(args: BaseArchiveArgs, root: &Path) -> Result<(
     let root = root.canonicalize()?;
     let cache = path::absolute(args.cache)?;
     let out = path::absolute(args.out)?;
-    let packages = build_packages(&root, false)?;
+    let packages = build_packages(&root)?;
     let work = tempfile::tempdir()?;
     let private = work.path().canonicalize()?;
     build_archive(
@@ -410,11 +441,24 @@ pub(super) async fn seed_base(args: SeedBaseArgs, root: &Path) -> Result<()> {
     let api = api.as_str().trim_end_matches('/');
     let download_url = http::credential_url(&args.download_url)?;
     let client = obs::client(args.ca.as_deref())?;
-    let packages = build_packages(root, false)?;
+    let packages = build_packages(root)?;
     let meta = project_meta(root, project)?;
     let config = fs::read(root.join("e2e/fixtures/base/prjconf"))?;
     let archive = fs::File::open(&args.archive)
         .with_context(|| format!("opening base archive {}", args.archive.display()))?;
+    if let Some((package, source)) = packages
+        .iter()
+        .find_map(|package| Some((package, package.local.as_deref()?)))
+    {
+        let work = tempfile::tempdir()?;
+        verify_rpm(
+            &Commands::Standalone(work.path()),
+            package,
+            source,
+            work.path(),
+        )
+        .await?;
+    }
     let request = |method, path: &str| {
         client
             .request(method, format!("{api}{path}"))
@@ -434,7 +478,10 @@ pub(super) async fn seed_base(args: SeedBaseArgs, root: &Path) -> Result<()> {
         .await?
         .error_for_status()?;
     let path = format!("/build/{project}/standard/x86_64/_repository");
-    upload_archive(archive, &path, &packages, |path| request(Method::PUT, path)).await?;
+    upload_archive(archive, &path, &packages, true, |path| {
+        request(Method::PUT, path)
+    })
+    .await?;
     wait_until_ready(
         &packages,
         &path,
@@ -446,7 +493,7 @@ pub(super) async fn seed_base(args: SeedBaseArgs, root: &Path) -> Result<()> {
 
 impl Run {
     pub(super) async fn base_upload(&mut self) -> Result<()> {
-        let packages = build_packages(&self.root, true)?;
+        let packages = build_packages(&self.root)?;
         let archive = self.private.join("base.cpio");
         build_archive(
             &self.root,
@@ -458,14 +505,18 @@ impl Run {
         .await?;
         // A cold cache can take longer than the initial login's lifetime.
         self.login_admin().await?;
-        upload_archive(fs::File::open(archive)?, BUILD_PATH, &packages, |path| {
-            self.admin_request(Method::PUT, path)
-        })
+        upload_archive(
+            fs::File::open(archive)?,
+            BUILD_PATH,
+            &packages,
+            false,
+            |path| self.admin_request(Method::PUT, path),
+        )
         .await
     }
 
     pub(super) async fn base_ready(&mut self) -> Result<()> {
-        let packages = build_packages(&self.root, true)?;
+        let packages = build_packages(&self.root)?;
         wait_until_ready(&packages, BUILD_PATH, self.poll, async |path| {
             self.refresh().await?;
             self.get(path).await
@@ -497,6 +548,28 @@ mod tests {
         }
         fs::write(dir.join("rpms.lock"), valid)?;
         assert_eq!(read_lock(root.path())?[0].filename(), "pkg-1-1.x86_64.rpm");
+        Ok(())
+    }
+
+    #[test]
+    fn boot_rpms_in_the_repository_lock_do_not_enter_the_base() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("e2e/fixtures/base");
+        fs::create_dir_all(&dir)?;
+        let hash = "a".repeat(64);
+        fs::write(
+            dir.join("rpms.lock"),
+            format!(
+                "kernel-obs-build-1-1.x86_64\tx86_64/kernel-obs-build-1-1.x86_64.rpm\t{hash}\n\
+                 kernel-ubs-1-1.x86_64\tx86_64/kernel-ubs-1-1.x86_64.rpm\t{hash}\n\
+                 kernel-ubs-tools-1-1.noarch\tnoarch/kernel-ubs-tools-1-1.noarch.rpm\t{hash}\n"
+            ),
+        )?;
+        let packages = read_lock(root.path())?;
+        assert_eq!(
+            packages.iter().map(Package::filename).collect::<Vec<_>>(),
+            ["kernel-ubs-tools-1-1.noarch.rpm"]
+        );
         Ok(())
     }
 }

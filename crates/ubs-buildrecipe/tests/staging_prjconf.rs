@@ -22,7 +22,7 @@ const REPOSITORY: &str = "standard";
 const SLFO: &str = "SUSE:SLFO:1.2";
 const BACKPORTS: &str = "openSUSE:Backports:SLE-16.0";
 const BOOTSTRAP: &str = "UBS:Bootstrap";
-const BOOT_RPM: &[u8] = b"kernel-obs-build";
+const BOOT_RPM: &[u8] = b"kernel-ubs";
 const LEAP: &str = "openSUSE:Leap:16.0";
 const HOME: &str = "home:admin";
 const LEAP_PATH: &[&str] = &[BOOTSTRAP, BACKPORTS, SLFO];
@@ -216,6 +216,7 @@ fn assert_staging_config(label: &str, config: &BuildConfig, locked: &BTreeMap<&[
 fn raw_staging_layers_keep_the_bootstrap_and_project_precedence() {
     let locked = locked_owners();
     assert!(!locked.contains_key(BOOT_RPM));
+    assert!(!locked.contains_key(b"kernel-obs-build".as_slice()));
     for (project, expected, spec_release, backports_macro) in [
         (SLFO, &[SLFO][..], "spec:160000.<CI_CNT>.<B_CNT>", ""),
         (

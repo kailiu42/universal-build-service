@@ -14,7 +14,7 @@ PostgreSQL is the only supported database backend.
 ## Linux releases
 
 Official GitHub Releases (see the repository URL in [`Cargo.toml`](Cargo.toml)) publish
-`ubs-worker` and `osc` archives for Linux `x86_64` and `aarch64`, with
+`ubs-worker` and `ubs-cli` archives for Linux `x86_64` and `aarch64`, with
 one `SHA256SUMS` covering all four archives. Follow the
 [release guide](deploy/release/README.md) to verify checksums and
 provenance, check the host glibc floor, and install or roll back the
@@ -57,9 +57,9 @@ with reflinks.
 The project controls the entire KVM guest, including its kernel and early
 userspace. Run KVM builds and reenter their roots only for projects you trust
 to boot guest code. The kernel and initrd come from the verified project
-`VMinstall` inputs (for example, `VMinstall: kernel-obs-build`). A guest agent
+`VMinstall` inputs (for example, `VMinstall: kernel-ubs`). A guest agent
 declared by the project or inherited from its configuration takes precedence;
-`osc` uses its embedded agent only if no agent is declared. A missing or
+`ubsc` uses its embedded agent only if no agent is declared. A missing or
 invalid required boot input fails the build; KVM failures do not fall back to
 Podman.
 
@@ -114,7 +114,7 @@ Exceptions:
   GPL-2.0-only OR GPL-3.0-only (see its `LICENSE`).
 - [`images/yocto-executor`](images/yocto-executor) remains under
   GPL-2.0-only (standalone BitBake subprocess runner).
-- [`deploy/worker/kernel-obs-build`](deploy/worker/kernel-obs-build) packaging
+- [`deploy/worker/kernel-ubs`](deploy/worker/kernel-ubs) packaging
   recipe scripts are Apache-2.0, while their binary package metadata retains
   `GPL-2.0-or-later` / `GPL-2+` for the packaged Linux kernel and initramfs
   payloads.

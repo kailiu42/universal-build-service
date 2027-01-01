@@ -2,7 +2,7 @@
 //! Real native QEMU/vsock acceptance on Linux x86_64; no emulation fallback.
 //!
 //! Set `UBS_TEST_BOOT_RPM` to a test project RPM built as
-//! `kernel-obs-build-1-1.x86_64.rpm`, and `UBS_TEST_BOOT_SHA256` to the
+//! `kernel-ubs-1-1.x86_64.rpm`, and `UBS_TEST_BOOT_SHA256` to the
 //! verified SHA-256 of that artifact. Its `/boot` kernel and matching initrd
 //! must boot with virtio-vsock and provide usable `modprobe` and `mkfs.ext4`.
 //! Every attempt packs this RPM into frozen VMinstall; the worker reads no
@@ -88,8 +88,8 @@ const VM: VmBudget = VmBudget {
     root_bytes: DISK + 256 * 1024 * 1024,
     jobs: 2,
 };
-const BOOT_NAME: &str = "kernel-obs-build";
-const BOOT_FILENAME: &str = "kernel-obs-build-1-1.x86_64.rpm";
+const BOOT_NAME: &str = "kernel-ubs";
+const BOOT_FILENAME: &str = "kernel-ubs-1-1.x86_64.rpm";
 const BOOT_GRANT: u64 = 512 * 1024 * 1024;
 const AGENT: &[u8] = include_bytes!(env!("UBS_EMBEDDED_AGENT"));
 const STOP_MARKER: &str = "ubs-native-kvm-ready-to-stop";

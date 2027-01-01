@@ -456,7 +456,7 @@ async fn claims_real_leap_buildtime_rpms() -> Result<()> {
     // As in refresh-lock.sh, omit only the boot RPM that Bootstrap would build.
     let leap_config = concat!(
         include_str!("../../../deploy/staging/seed/prjconf"),
-        "\nVMinstall: !kernel-obs-build\n",
+        "\nVMinstall: !kernel-ubs\n",
     );
     let (leap_name, mut leap) = staging_project(
         include_str!("../../../deploy/staging/seed/leap.xml"),
@@ -529,7 +529,7 @@ async fn claims_real_leap_buildtime_rpms() -> Result<()> {
     assert!(
         info.build_dependencies
             .iter()
-            .all(|dep| dep.name.as_deref() != Some("kernel-obs-build")),
+            .all(|dep| dep.name.as_deref() != Some("kernel-ubs")),
         "the offline assignment must not select a boot RPM",
     );
     for pin in pins {

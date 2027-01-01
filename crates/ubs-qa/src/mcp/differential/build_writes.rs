@@ -319,7 +319,7 @@ async fn evaluate(
         }
         .await;
         if let Err(error) = comparison {
-            errors.push(format!("Rust osc evaluated buildinfo: {error:#}"));
+            errors.push(format!("ubsc evaluated buildinfo: {error:#}"));
         }
     }
     actual
@@ -781,10 +781,10 @@ async fn saved_buildinfo(
     let passed = entry.passed(true);
     let rust_osc = entry.rust_osc;
     evidence.insert(super::key(read.tool, read.action), entry);
-    osc_result.context("saved buildinfo Rust osc comparison")?;
+    osc_result.context("saved buildinfo ubsc comparison")?;
     ensure!(
         passed,
-        "saved buildinfo: {comparison} ({:?}), Rust osc: {rust_osc:?}",
+        "saved buildinfo: {comparison} ({:?}), ubsc: {rust_osc:?}",
         detail.reason
     );
     Ok(())
@@ -831,7 +831,7 @@ async fn exercise(
         if let Some(osc) = osc
             && let Err(error) = rebuild_osc(api, osc, targets, evidence).await
         {
-            errors.push(format!("Rust osc rebuild: {error:#}"));
+            errors.push(format!("ubsc rebuild: {error:#}"));
         }
         let names = [rpm(api, mcp).await?, rpm(api, direct).await?];
         let [left_path, right_path] = [

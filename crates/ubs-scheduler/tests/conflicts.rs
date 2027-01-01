@@ -875,14 +875,14 @@ projects:
 
 #[tokio::test]
 async fn startup_rpm_that_solves_but_has_no_indexed_object_is_unresolvable() -> Result<()> {
-    const KERNEL: &str = "kernel-obs-build";
+    const KERNEL: &str = "kernel-ubs";
     let mut f = Fixture::start_inline(
         r#"
 projects:
   Inputs:
     config: "Type: spec"
   Starter:
-    config: "VMinstall: kernel-obs-build"
+    config: "VMinstall: kernel-ubs"
     paths: [Inputs]
     packages:
       app:
@@ -906,7 +906,7 @@ projects:
     assert_eq!(status.code, PackageCode::Unresolvable);
     assert_eq!(
         status.details.as_deref(),
-        Some("pre/vminstall RPMs have no indexed object: kernel-obs-build")
+        Some("pre/vminstall RPMs have no indexed object: kernel-ubs")
     );
     assert_eq!(f.job_count(STARTER).await?, 0);
     f.close().await;
@@ -916,7 +916,7 @@ projects:
 #[tokio::test]
 async fn startup_rpm_replacement_retries_and_refreshes_even_with_the_same_header() -> Result<()> {
     const INPUTS: &str = "Inputs";
-    const KERNEL: &str = "kernel-obs-build";
+    const KERNEL: &str = "kernel-ubs";
     const FIRST_SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const NEXT_SHA: &str = "2222222222222222222222222222222222222222222222222222222222222222";
     let mut f = Fixture::start_inline(
@@ -925,9 +925,9 @@ projects:
   Inputs:
     config: "Type: spec"
     binaries:
-      kernel-obs-build: {}
+      kernel-ubs: {}
   Starter:
-    config: "VMinstall: kernel-obs-build"
+    config: "VMinstall: kernel-ubs"
     paths: [Inputs]
     packages:
       app:

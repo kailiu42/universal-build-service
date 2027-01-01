@@ -5,7 +5,7 @@
 %global __os_install_post %{nil}
 %global debug_package %{nil}
 
-Name:           kernel-obs-build
+Name:           kernel-ubs
 Version:        1
 Release:        0
 Summary:        Project boot images for UBS KVM builds

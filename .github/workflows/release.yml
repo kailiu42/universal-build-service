@@ -96,8 +96,8 @@ jobs:
           run=(docker run --rm -i --network none --platform "$PLATFORM"
                --mount "type=bind,src=$path/unpacked,dst=/packages,readonly")
           worker="/packages/ubs-worker-$version-$ARCH/bin/ubs-worker"
-          osc="/packages/ubs-cli-$version-$ARCH/bin/ubsc"
-          "${run[@]}" --entrypoint /bin/sh ubs-release-smoke -es -- "$worker" "$osc" <<'SMOKE'
+          ubsc="/packages/ubs-cli-$version-$ARCH/bin/ubsc"
+          "${run[@]}" --entrypoint /bin/sh ubs-release-smoke -es -- "$worker" "$ubsc" <<'SMOKE'
           test ! -e /boot/kernel.obs.guest
           test ! -e /boot/initrd.obs.guest
           test ! -e /usr/lib/ubs/native-runner.cpio

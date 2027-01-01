@@ -6,7 +6,7 @@ Usage: python3 workflow.py SETTINGS.json PRIVATE_WORK OUTPUT.json
 SETTINGS contains composition, repository, arch, layer, leaf, image,
 recipe_path, changed_path (tracked leaf file edited in place), replacement
 (absolute path to new file bytes), checkout (private checked-out Git layer),
-remote (Git remote name), ref (private refs/heads/...), osc (ubs-cli executable),
+remote (Git remote name), ref (private refs/heads/...), osc (ubsc executable),
 osc_config (private authenticated client config), api_url, web_url, storage_state
 (Playwright storage from a real login), dependency and expanded_dependency
 (the leaf -> dependency -> expanded dependency fixture graph path),
@@ -314,9 +314,9 @@ class Collector:
         )
         self.check_installed("after-why", plan, converged=False)
         require(why.tag == "why" and why.findtext("root") == self.leaf and why.findall("direct"),
-                "osc why did not attribute the change to the fixture leaf")
+                "ubsc why did not attribute the change to the fixture leaf")
         require(diff.tag == "sigdiff" and diff.text and diff.text.strip(),
-                "osc why --task returned no signature difference")
+                "ubsc why --task returned no signature difference")
         return {
             "why_plan_id": plan["plan_id"],
             "root": why.findtext("root"),

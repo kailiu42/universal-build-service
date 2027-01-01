@@ -8,7 +8,8 @@ export LC_ALL=C
 slfo=SUSE:SLFO:1.2
 backports=openSUSE:Backports:SLE-16.0
 bootstrap=UBS:Bootstrap
-boot_package=kernel-obs-build
+boot_package=kernel-ubs
+upstream_boot_package=kernel-obs-build
 leap=openSUSE:Leap:16.0
 home=home:admin
 packages=(glibc kernel zlib gawk hello)
@@ -20,7 +21,7 @@ obs_upstream=${UBS_SEED_OBS_UPSTREAM:-https://api.opensuse.org}
 secret_file=${UBS_SEED_SECRET_FILE:-/etc/ubs-seed-oidc/client-secret}
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 data=${UBS_SEED_DATA_DIR:-$script_dir}
-recipe=${UBS_SEED_RECIPE_DIR:-$script_dir/../../worker/kernel-obs-build/rpm}
+recipe=${UBS_SEED_RECIPE_DIR:-$script_dir/../../worker/kernel-ubs/rpm}
 policy_wait=${UBS_SEED_POLICY_WAIT_SECONDS:-300}
 publish_wait=${UBS_SEED_PUBLISH_WAIT_SECONDS:-900}
 
@@ -290,8 +291,16 @@ download() {
         die "sha256 mismatch for $path"
 }
 
+is_boot_rpm() {
+    case "$1" in
+        "$boot_package"|"$boot_package"-*|"$upstream_boot_package"|"$upstream_boot_package"-*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 prepare_binary_locks() {
     local owner name path sha extra
+    local -A seen=()
     while read -r owner name path sha extra || [[ -n $owner ]]; do
         [[ -n $owner && $owner != \#* ]] || continue
         case "$owner" in
@@ -300,10 +309,13 @@ prepare_binary_locks() {
         esac
         [[ $name =~ ^[a-zA-Z0-9._+-]+$ && $sha =~ ^[a-f0-9]{64}$ && -z $extra ]] ||
             die 'invalid base.lock entry'
-        [[ $name != "$boot_package" && $name != "$boot_package"-* ]] ||
-            die "$boot_package must be built from source, not imported from base.lock"
+        if is_boot_rpm "$name"; then
+            die "$name is a boot RPM and must not be imported from base.lock"
+        fi
         [[ $path == "public/build/$owner/standard/x86_64/_repository/$name.rpm" ]] ||
             die 'invalid base.lock OBS path'
+        [[ ! ${seen[$owner/$name]+yes} ]] || die "duplicate base.lock entry: $owner/$name"
+        seen[$owner/$name]=1
         printf '%s %s\n' "$name" "$sha" >> "$work/$owner.lock"
     done < "$data/base.lock"
 }
@@ -328,9 +340,12 @@ seed_binaries() {
             }
             END { if (!root) exit 1 }
         ' "$response" > "$work/present" || die "invalid repository listing for $project"
-        while IFS= read -r name; do present[$name]=1; done < "$work/present"
-        [[ ! ${present[$boot_package]+yes} ]] ||
-            die "$project already contains an external $boot_package RPM; reconcile its repository before rerunning seed.sh"
+        while IFS= read -r name; do
+            if is_boot_rpm "$name"; then
+                die "$project already contains an external boot RPM ($name); reconcile its repository before rerunning seed.sh"
+            fi
+            present[$name]=1
+        done < "$work/present"
     fi
     while read -r name sha; do
         [[ ! ${present[$name]+yes} ]] || continue
@@ -524,11 +539,14 @@ boot_ready() {
     endpoint=/build/$bootstrap/standard/x86_64/$boot_package
     api_request GET "$endpoint" --max-time 10
     require_success "GET $endpoint"
-    waiting="$bootstrap/$boot_package has no source-built x86_64 RPM"
-    awk -v RS='<' '
-        /^binary[[:space:]]/ && /[[:space:]]filename="kernel-obs-build-[^-"]+-[^-"]+\.x86_64\.rpm"/ &&
-            /[[:space:]]size="[1-9][0-9]*"/ { found = 1 }
-        END { exit !found }
+    waiting="$bootstrap/$boot_package must publish exactly one nonempty source-built x86_64 RPM"
+    awk -v RS='<' -v package="$boot_package" '
+        BEGIN { rpm = "[[:space:]]filename=\"" package "-[A-Za-z0-9._+~^]+-[A-Za-z0-9._+~^]+\\.x86_64\\.rpm\"" }
+        /^binary[[:space:]]/ && $0 ~ rpm {
+            ++count
+            if (/[[:space:]]size="[1-9][0-9]*"/) found = 1
+        }
+        END { exit (!found || count != 1) }
     ' "$response" || return 1
 
     # A repository _buildinfo POST solves without creating source revisions
@@ -549,8 +567,9 @@ SPEC
         429|503) return 1 ;;
         *) require_success "POST $endpoint" ;;
     esac
-    awk -v RS='<' -v project="$bootstrap" -v package="$boot_package" '
+    awk -v RS='<' -v project="$bootstrap" -v package="$boot_package" -v upstream="$upstream_boot_package" '
         /^error([[:space:]\/>])/ { error = 1 }
+        /^bdep[[:space:]]/ && index($0, " name=\"" upstream "\"") && /[[:space:]]vminstall="1"/ { error = 1 }
         /^bdep[[:space:]]/ && index($0, " name=\"" package "\"") {
             ++count
             if (index($0, " project=\"" project "\"") && /[[:space:]]repository="standard"/ &&

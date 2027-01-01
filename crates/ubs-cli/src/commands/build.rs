@@ -75,7 +75,7 @@ pub(crate) struct Args {
     /// Select the native backend (default: rootless Podman unless policy requires KVM).
     ///
     /// On x86_64 Linux, KVM supports RPM, Debian, Arch, and Alpine. It boots
-    /// the project's kernel-obs-build package; only use it with trusted projects.
+    /// the project's kernel-ubs package; only use it with trusted projects.
     #[arg(long, value_enum)]
     backend: Option<BackendChoice>,
     /// Clean the build root before initializing it.

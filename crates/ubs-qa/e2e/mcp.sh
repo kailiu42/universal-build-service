@@ -36,7 +36,7 @@ usage() {
     printf '         KIND_EXPERIMENTAL_PROVIDER. --skip-build reuses UBS images tagged smoke.\n'
     printf 'all/debian: UBS_MCP_NATIVE_ENV is a trusted env file for a separate disposable MCP/userns Pod deployment.\n'
     printf 'It exports UBS_MCP_{URL,API_URL,BFF_URL,ISSUER,DOWNLOAD_URL,CA,NATIVE_KUBECONFIG} and fixture admin/Alice passwords.\n'
-    printf 'Use local HTTPS endpoints resolvable by curl and osc; Native config is read-only except fixture projects.\n'
+    printf 'Use local HTTPS endpoints resolvable by curl and ubsc; Native config is read-only except fixture projects.\n'
 }
 
 case ${1:-} in
@@ -859,7 +859,7 @@ rust_osc_build() (
         shift
         OSC_ACCESS_TOKEN="$osc_token" timeout 45s "$UBS_MCP_OSC" --config "$dir/oscrc" "$@" || rc=$?
         if (( rc != 0 )); then
-            printf 'Rust osc %s: %s failed (exit %d)\n' "$format" "$operation" "$rc" >&2
+            printf 'ubsc %s: %s failed (exit %d)\n' "$format" "$operation" "$rc" >&2
         fi
         return "$rc"
     }
@@ -877,21 +877,21 @@ rust_osc_build() (
                 status=$(project_status) || status=
             fi
             if [[ $status == 404 ]]; then
-                printf 'Rust osc %s: cleanup confirmed (project metadata HTTP 404)\n' "$format"
+                printf 'ubsc %s: cleanup confirmed (project metadata HTTP 404)\n' "$format"
             else
-                printf 'Rust osc %s: cleanup could not confirm project removal\n' "$format" >&2
+                printf 'ubsc %s: cleanup could not confirm project removal\n' "$format" >&2
                 rc=1
             fi
         else
-            printf 'Rust osc %s: cleanup could not obtain a fresh token\n' "$format" >&2
+            printf 'ubsc %s: cleanup could not obtain a fresh token\n' "$format" >&2
             rc=1
         fi
         exit "$rc"
     }
 
-    printf '<project name="%s"><title>MCP osc comparison</title><description/><repository name="standard"><path project="%s" repository="standard"/><arch>x86_64</arch></repository></project>\n' \
+    printf '<project name="%s"><title>MCP ubsc comparison</title><description/><repository name="standard"><path project="%s" repository="standard"/><arch>x86_64</arch></repository></project>\n' \
         "$project" "$base" >"$dir/project.xml" || return
-    printf '<package name="%s" project="%s"><title>MCP osc comparison</title><description/></package>\n' \
+    printf '<package name="%s" project="%s"><title>MCP ubsc comparison</title><description/></package>\n' \
         "$package" "$project" >"$dir/package.xml" || return
     if [[ $format == rpm ]]; then
         printf '%s\n' '# MCP fixture uses the inherited RPM base configuration.' >"$conf" || return
@@ -912,7 +912,7 @@ rust_osc_build() (
     for file in "${files[@]}"; do cp -- "$source/$file" . || return; done
     osc_command add-sources add "${files[@]}" >/dev/null || return
     osc_command commit ci -m 'Submit the MCP lifecycle comparison fixture' >/dev/null || return
-    printf 'Rust osc %s: source commit succeeded\n' "$format"
+    printf 'ubsc %s: source commit succeeded\n' "$format"
     cd "$dir" || return
 
     code=
@@ -929,7 +929,7 @@ rust_osc_build() (
         case $code in
             succeeded|unchanged) break ;;
             failed|broken|excluded|disabled)
-                printf 'Rust osc %s: build ended with %s\n' "$format" "$code" >&2
+                printf 'ubsc %s: build ended with %s\n' "$format" "$code" >&2
                 return 1
                 ;;
         esac
@@ -937,19 +937,19 @@ rust_osc_build() (
     done
     case $code in
         succeeded|unchanged) ;;
-        *) printf 'Rust osc %s: build did not finish before the deadline\n' "$format" >&2; return 1 ;;
+        *) printf 'ubsc %s: build did not finish before the deadline\n' "$format" >&2; return 1 ;;
     esac
     osc_command list-build-binaries api "/build/$project/standard/x86_64/$package" >"$dir/binaries.xml" || return
     xmllint --xpath '/binarylist/binary/@filename' "$dir/binaries.xml" |
         grep -o 'filename="[^"]*"' | sed -e 's/^filename="//' -e 's/"$//' |
         LC_ALL=C sort -u >"$dir/binaries.txt" || return
     if [[ ! -s $UBS_MCP_ARTIFACT_DIR/$format-binaries.txt ]]; then
-        printf 'Rust osc %s: build succeeded, but MCP produced no binary list to compare\n' "$format" >&2
+        printf 'ubsc %s: build succeeded, but MCP produced no binary list to compare\n' "$format" >&2
         return 1
     fi
     LC_ALL=C sort -u "$UBS_MCP_ARTIFACT_DIR/$format-binaries.txt" >"$dir/mcp-binaries.txt" || return
     diff -u "$dir/mcp-binaries.txt" "$dir/binaries.txt" || return
-    printf 'Rust osc %s: build output matches MCP:\n' "$format"
+    printf 'ubsc %s: build output matches MCP:\n' "$format"
     cat "$dir/binaries.txt"
 )
 

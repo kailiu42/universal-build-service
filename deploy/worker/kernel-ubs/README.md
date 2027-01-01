@@ -1,4 +1,4 @@
-# Build a project `kernel-obs-build` package
+# Build a project `kernel-ubs` package
 
 Each directory is an independent RFC-0010 source recipe. Build it in an
 x86_64 container or chroot against the project's distribution repositories.
@@ -13,9 +13,9 @@ or put the UBS agent into the initrd.
    `bootstrap`) for `x86_64`. Add the matching distribution binary repositories
    as repository paths. For RPM use the full distribution configuration from a
    VM-free base, not just the format selector in `rpm/bootstrap.prjconf`.
-   Neither the base nor its inherited paths may select `kernel-obs-build` in
-   `VMinstall`. In particular, don't use the existing Leap/SLFO staging seed
-   configuration unmodified as this base.
+   Neither the base nor its inherited paths may select `kernel-ubs` or the
+   stock OBS `kernel-obs-build` in `VMinstall`. In particular, don't use a
+   Leap/SLFO consumer configuration unmodified as this base.
 2. Set the project's `worker_pool` to an approved independent container
    pool and its isolation policy to `any`. `any` does not pick a pool or
    authorize a worker. The pool needs its own authorized OIDC client and a
@@ -26,15 +26,15 @@ or put the UBS agent into the initrd.
    effective `VMinstall` must not select this package, directly or through
    dependency expansion. The same requirement applies to repositories
    building the kernel and initrd generation tools.
-3. Create the source package `kernel-obs-build` in the bootstrap project, then
-   check it out with `osc checkout PROJECT kernel-obs-build`. Copy the source
+3. Create the source package `kernel-ubs` in the bootstrap project, then
+   check it out with `osc checkout PROJECT kernel-ubs`. Copy the source
    files below into that working copy, then `osc add FILE...` and
-   `osc commit -m 'Import RFC-0010 kernel-obs-build recipe'`. Do not upload
+   `osc commit -m 'Import RFC-0010 kernel-ubs recipe'`. Do not upload
    `*.prjconf` as package sources or upload previously built binaries.
 
    | Format | Files to import |
    | --- | --- |
-   | RPM | `kernel-obs-build.spec`, `build-images.sh` and `dracut.conf` |
+   | RPM | `kernel-ubs.spec`, `build-images.sh` and `dracut.conf` |
    | Debian | The `.dsc` from `dpkg-buildpackage -us -uc -S` in the `debian/` recipe directory, plus **every** attachment in the `.dsc`; do not upload only the `debian/` packaging tree |
    | Arch | `PKGBUILD` and all its local `source` files |
    | Alpine | `APKBUILD` and all its local `source` files |
@@ -43,10 +43,11 @@ or put the UBS agent into the initrd.
    `<path project="PROJECT" repository="bootstrap"/>` to the consumer
    repository in `_meta` and add the corresponding `consumer.prjconf`
    directive to the consumer's `_config`. Inspect the effective build config
-   and buildinfo: the **actual** `kernel-obs-build` binary must be the one from
-   the bootstrap repository, in `VMinstall`. Move aside older candidates on the
-   consumer's path before switching. Do not add `VMinstall` to the bootstrap
-   project or mark actual kernel dependencies `notmeta`.
+   and buildinfo: the **actual** `kernel-ubs` binary must be the one from
+   the bootstrap repository, in `VMinstall`. Remove inherited selections
+   of the stock OBS package before switching workers; it is not a fallback.
+   Do not add `VMinstall` to the bootstrap project or mark actual kernel
+   dependencies `notmeta`.
 
 The bootstrap build does not enable any worker capabilities. Use only formats
 supported by the deployed worker when configuring native KVM consumers.
@@ -61,41 +62,107 @@ dependency installation and package-manager triggers when provisioning that
 build root. The target image and its matching module tree must be readable by
 the build user.
 
+For example, use a Leap 16.0, Debian, Arch Linux or Alpine x86_64 container
+or chroot for the corresponding recipe. After building, set `$artifact` to
+the absolute path of the resulting **binary** package and create an empty
+inspection directory with `work=$(mktemp -d)`. In each case, review the
+archive listing against the checks below before extracting.
+
 - **RPM:** copy the files declared by `Source` to the RPM build tree's
-  `SOURCES` directory, then run `rpmbuild -ba kernel-obs-build.spec`. Inspect
-  with `rpmlint "$rpm"` and `rpm -qp "$rpm"`. List the payload with
-  `rpm2cpio "$rpm" | cpio -itv`; once verified, extract the two boot files in
-  a disposable directory with `rpm2cpio` and `cpio`, run `lsinitrd` on the
-  raw initrd, and hash the RPM and both files with `sha256sum`.
+  `SOURCES` directory, then run `rpmbuild -ba kernel-ubs.spec`. Inspect with
+  `rpmlint "$artifact"` and run:
+
+  ```sh
+  test "$(rpm -qp --qf '%{NAME} %{ARCH}' "$artifact")" = 'kernel-ubs x86_64'
+  rpm2cpio "$artifact" | cpio -itv
+  ```
+
+  After reviewing the listing:
+
+  ```sh
+  rpm2cpio "$artifact" | (cd "$work" && cpio -id --no-absolute-filenames --no-preserve-owner)
+  lsinitrd "$work/.build.initrd.kvm"
+  ```
+
 - **Debian:** run `dpkg-buildpackage -us -uc -S` from the recipe directory.
-  Unpack the resulting source with `dpkg-source -x "$dsc" clean-tree`, then
-  run `dpkg-buildpackage -us -uc -b` in `clean-tree`. Inspect with
-  `lintian "$changes"`, `dpkg-deb -I "$deb"`, `dpkg-deb -c "$deb"` and
-  `lsinitramfs` on the extracted initrd.
-- **Arch:** run `makepkg --cleanbuild`; inspect the resulting `.pkg.tar.zst`
-  with `namcap PKGBUILD "$pkg"`, `bsdtar -tvf "$pkg"`, and
-  `lsinitcpio -a` on the extracted initrd. Makepkg 7.1 rejects root
-  dotfiles by default. The recipe allows only the two required boot files
-  in that check; unrelated dotfiles and other makepkg checks still fail
-  as usual. Namcap's no-ELF warning for the outer package is left visible
-  (the kernel is a bzImage).
+  Check the resulting source header with `grep -Fx 'Source: kernel-ubs' "$dsc"`.
+  Unpack it with `dpkg-source -x "$dsc" clean-tree`, then run
+  `dpkg-buildpackage -us -uc -b` in `clean-tree`. Inspect with
+  `lintian "$changes"` and run:
+
+  ```sh
+  test "$(dpkg-deb -f "$artifact" Package)" = kernel-ubs
+  test "$(dpkg-deb -f "$artifact" Architecture)" = amd64
+  dpkg-deb -c "$artifact"
+  ```
+
+  After reviewing the listing:
+
+  ```sh
+  dpkg-deb -x "$artifact" "$work"
+  lsinitramfs "$work/.build.initrd.kvm"
+  ```
+
+- **Arch:** run `makepkg --cleanbuild` and `namcap PKGBUILD "$artifact"`.
+  Makepkg 7.1 rejects root dotfiles by default. The recipe allows only the
+  two required boot files in that check; unrelated dotfiles and other
+  makepkg checks still fail as usual. Namcap's no-ELF warning for the outer
+  package is left visible (the kernel is a bzImage).
+
+  ```sh
+  bsdtar -xOf "$artifact" .PKGINFO | grep -Fx 'pkgname = kernel-ubs'
+  bsdtar -xOf "$artifact" .PKGINFO | grep -Fx 'arch = x86_64'
+  bsdtar -tvf "$artifact"
+  ```
+
+  After reviewing the listing:
+
+  ```sh
+  bsdtar -xf "$artifact" -C "$work"
+  lsinitcpio -a "$work/.build.initrd.kvm"
+  ```
+
 - **Alpine:** provision an `abuild` signing key in the isolated build root
   (`abuild-keygen -a`, then trust its public key in that root). Run
   `abuild validate` and `abuild -d`; `linux-firmware-none` satisfies the
-  kernel's firmware dependency for the virtual devices used here.
-  Verify the signature with `apk verify "$apk"` and check the payload with
-  `tar --ignore-zeros -tvzf "$apk"` (GNU tar reads all APK v2 streams).
-  APK v2 installation skips leading-dot entries, so `apk add` and
-  `apk manifest` do not expose these boot files. The KVM boot path reads them
-  directly from the frozen package archive rather than installing the package.
-  List the extracted initrd with `gzip -dc "$initrd" | cpio -itv`.
+  kernel's firmware dependency for the virtual devices used here. GNU tar
+  reads all APK v2 streams; `apk add` and `apk manifest` do not expose the
+  root dotfiles, which the worker reads directly from the archive.
+
+  ```sh
+  apk verify "$artifact"
+  tar --ignore-zeros -xOzf "$artifact" .PKGINFO | grep -Fx 'pkgname = kernel-ubs'
+  tar --ignore-zeros -xOzf "$artifact" .PKGINFO | grep -Fx 'arch = x86_64'
+  tar --ignore-zeros -tvzf "$artifact"
+  ```
+
+  After reviewing the listing:
+
+  ```sh
+  tar --ignore-zeros -xzf "$artifact" -C "$work"
+  gzip -dc "$work/.build.initrd.kvm" | cpio -itv
+  ```
+
+For every format, inspect and hash the extracted pair:
+
+```sh
+kernel="$work/.build.kernel.kvm"
+initrd="$work/.build.initrd.kvm"
+for image in "$kernel" "$initrd"; do
+    test -f "$image" && test ! -L "$image" && test -s "$image" || exit 1
+done
+test "$(wc -c < "$kernel")" -le 134217728 || exit 1
+test "$(wc -c < "$initrd")" -le 536870912 || exit 1
+file "$kernel" "$initrd"
+sha256sum "$artifact" "$kernel" "$initrd"
+```
 
 For every sample, record the source revision, effective project config,
 distribution repository baseline, resolved kernel package version, kernel
 release and SHA-256 of the package, kernel and initrd. Check all of the following
 before selecting the package for a consumer:
 
-- The native package header (or `.PKGINFO`) names `kernel-obs-build` and
+- The native package header (or `.PKGINFO`) names `kernel-ubs` and
   identifies the target architecture, not `all`, `any` or `noarch`.
 - Count members in the package listing **before** extracting: exactly one
   regular `./.build.kernel.kvm` and `./.build.initrd.kvm` at the package root
@@ -122,7 +189,7 @@ guest driver registration, the vsock handshake and the running kernel release.
 Staging builds the local RPM recipe in `UBS:Bootstrap/standard/x86_64`
 against the VM-free SLFO lock, not a stock `kernel-obs-build` imported
 from SLFO or Backports. The seed uses `UBS_SEED_RECIPE_DIR`, defaulting
-to `../../worker/kernel-obs-build/rpm` relative to `seed.sh`. Only the
+to `../../worker/kernel-ubs/rpm` relative to `seed.sh`. Only the
 three recipe sources are uploaded. The bootstrap project uses `any`
 and its own container pool; the Leap consumer puts the bootstrap path
 first and uses `kvm` and `staging-primary`. `home:admin` inherits the
@@ -130,18 +197,10 @@ Leap build path. See the [Staging operator and acceptance procedure](../../stagi
 for worker authorization, browser policy updates, and the checks that
 match the published RPM and raw boot payload digests to the resolved
 inputs and logs of all five Leap builds. The separate
-[stock Leap sample](../kernel-obs-build-initrd.md) lacks `mkfs.ext4`
+[stock Leap sample](../leap-16-stock-initrd.md) lacks `mkfs.ext4`
 and does not provide evidence of the required vsock driver.
 
-A local example built against openSUSE Leap 16.0 OSS
-(`kernel-default-6.12.0-160000.43.1.x86_64`)
-produced `kernel-obs-build-1-0.x86_64` for kernel release
-`6.12.0-160000.43-default`. Its RPM SHA-256 was
-`5713da5a63ad9d30e71cf17311098ac00a9c9cd1a15d8a9c5ac058abeaeecb22`.
-The archive contained the four required drivers (built in or loadable), and
-both early tools ran from the unpacked initrd. `rpmlint` reported `no-binary`
-and root-path/FHS diagnostics for the boot images; neither diagnostic was
-suppressed. This was a local package check, not a staging publication or VM
-boot. Publish a freshly verified package in your RPM bootstrap repository and
-verify its object digest on the consuming path before upgrading the worker:
-the worker no longer adds missing tools to the initrd.
+`rpmlint` can report `no-binary` and root-path/FHS diagnostics for these boot
+images. Publish a freshly verified package in your RPM bootstrap repository
+and verify its object digest on the consuming path before upgrading the
+worker: the worker does not add missing tools to the initrd.

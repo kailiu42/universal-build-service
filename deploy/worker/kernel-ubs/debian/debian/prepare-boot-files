@@ -4,7 +4,7 @@ export LC_ALL=C
 
 fail()
 {
-    printf 'kernel-obs-build: %s\n' "$*" >&2
+    printf 'kernel-ubs: %s\n' "$*" >&2
     exit 1
 }
 

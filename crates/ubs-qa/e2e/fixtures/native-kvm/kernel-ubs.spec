@@ -1,4 +1,4 @@
-Name: kernel-obs-build
+Name: kernel-ubs
 Version: 1
 Release: 1
 Summary: Project boot pair for isolated native KVM acceptance

@@ -4,7 +4,7 @@ set -euo pipefail
 seed=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 qa=$(cd -- "$seed/../../../crates/ubs-qa/e2e" && pwd)
 oracle=$seed/../../../crates/ubs-buildrecipe/oracle/concatconfigs.pl
-recipe=$(cd -- "$seed/../../worker/kernel-obs-build/rpm" && pwd)
+recipe=$(cd -- "$seed/../../worker/kernel-ubs/rpm" && pwd)
 image=$(sed -n 's/^leap = "\(.*\)"$/\1/p' "$qa/images.toml")
 engine=${CONTAINER_ENGINE:-docker}
 out=$(mktemp -d "$seed/.refresh-lock.XXXXXXXX")
@@ -43,14 +43,9 @@ CONFIG
 
 # Leap's config already has the non-boot VM packages and VM filesystem
 # settings. Keep those in Leap rather than inheriting them in Bootstrap.
-sed -i -E '/^[[:blank:]]*VMinstall:/Id; /^[[:blank:]]*BuildFlags:[[:blank:]]+vmfs(type|options):/Id' \
+sed -i -E '/^[[:blank:]]*VMinstall[[:blank:]]*:/Id; /^[[:blank:]]*BuildFlags[[:blank:]]*:[[:blank:]]*vmfs(type|options):/Id' \
     "$out/config/$slfo.conf"
-perl -i -pe '
-    if (/^\h*VMinstall:/i) {
-        s/\h+!?kernel-obs-build(?=\s|$)//g;
-        $_ = "" if /^\h*VMinstall:\s*$/i;
-    }
-' "$out/config/$leap.conf"
+perl -pi "$seed/strip-boot-vminstall.pl" "$out/config/$backports.conf" "$out/config/$leap.conf"
 printf '\n' >> "$out/config/$leap.conf"
 cat "$recipe/consumer.prjconf" >> "$out/config/$leap.conf"
 cp -- "$recipe/bootstrap.prjconf" "$out/config/$bootstrap.conf"
@@ -76,8 +71,7 @@ effective_config leap "$leap" "$bootstrap" "$backports" "$slfo"
 # During refresh there is no locally produced boot RPM yet. Remove only this
 # VMinstall entry for offline expansion; leave the generated Leap config intact.
 mv -- "$out/config/$leap.conf" "$out/leap-config.prjconf"
-cp -- "$out/leap-config.prjconf" "$out/config/$leap.conf"
-printf '\nVMinstall: !kernel-obs-build\n' >> "$out/config/$leap.conf"
+perl -p "$seed/strip-boot-vminstall.pl" "$out/leap-config.prjconf" > "$out/config/$leap.conf"
 effective_config leap-offline "$leap" "$bootstrap" "$backports" "$slfo"
 
 # Expand the setup script in the container, not in the caller's shell.
@@ -94,7 +88,7 @@ effective_config leap-offline "$leap" "$bootstrap" "$backports" "$slfo"
         "${zypp[@]}" install --no-recommends \
             build cpio libsolv-tools perl-IO-Compress perl-JSON-XS perl-libwww-perl perl-XML-Parser zstd
         rpm -q build libsolv-tools >&2
-        exec perl -I /usr/lib/build /seed/refresh-lock.pl /out /recipe/kernel-obs-build.spec
+        exec perl -I /usr/lib/build /seed/refresh-lock.pl /out /recipe/kernel-ubs.spec
     '
 
 mv -- "$out/config/$slfo.conf" "$seed/slfo.prjconf"

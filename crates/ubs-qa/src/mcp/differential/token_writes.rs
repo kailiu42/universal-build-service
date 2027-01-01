@@ -575,7 +575,7 @@ async fn compare_osc(
         }
         .await;
         observe_rust_osc(evidence, TOOL, CREATE, created.is_ok());
-        created.context("Rust osc token creation")?;
+        created.context("ubsc token creation")?;
 
         let path = token.path()?;
         api.body(Method::PUT, &path, Some((XML, EDIT_BODY))).await?;
@@ -586,10 +586,10 @@ async fn compare_osc(
         }
         .await;
         observe_rust_osc(evidence, TOOL, REVOKE, revoked.is_ok());
-        revoked.context("Rust osc token revocation")
+        revoked.context("ubsc token revocation")
     }
     .await;
-    outcome.and(token.cleanup(api).await.context("Rust osc token cleanup"))
+    outcome.and(token.cleanup(api).await.context("ubsc token cleanup"))
 }
 
 pub(super) async fn run(

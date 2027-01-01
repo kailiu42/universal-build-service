@@ -1,5 +1,5 @@
-# Use an RPM binary base whose inherited configuration does not select
-# kernel-obs-build. Keep the base's distribution macros and build root setup.
+# Use an RPM binary base with neither kernel-ubs nor the upstream
+# kernel-obs-build in VMinstall. Keep the base's macros and build root setup.
 Type: spec
 
 # The worker validates the complete RPM transaction. SLFO's mini providers

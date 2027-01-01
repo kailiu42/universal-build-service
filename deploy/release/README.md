@@ -9,7 +9,7 @@ release with a different inventory, use the guide from that tag.
 | Asset | Contents |
 | --- | --- |
 | `ubs-worker-<version>-<arch>.tar.gz` (one per architecture) | Worker, systemd units, example configuration, licenses |
-| `ubs-cli-<version>-<arch>.tar.gz` (one per architecture) | `osc` CLI and licenses |
+| `ubs-cli-<version>-<arch>.tar.gz` (one per architecture) | `ubsc` CLI and licenses |
 | `SHA256SUMS` | SHA-256 digests for all four archives |
 
 Each archive has one top-level directory named after the asset without
@@ -183,7 +183,7 @@ and `/dev/vhost-vsock`. Native workers also need delegated cgroup v2
 storage. Pure native KVM does not require a separate runner cpio, host
 obs-build, or host-installed guest boot files. The guest kernel and initrd
 come from the project's verified, architecture-matched `VMinstall` inputs,
-for example a `kernel-obs-build` guest RPM. A guest agent supplied by the
+for example a `kernel-ubs` guest RPM. A guest agent supplied by the
 project takes precedence over the agent embedded in the binaries. Use KVM
 only for projects you trust to boot guest code. Follow the
 [native worker configuration guide](../worker/README.md#native-kvm-boot-policy)
@@ -191,7 +191,7 @@ or [local KVM guide](../../README.md#local-kvm-builds). Legacy obs-build
 workers and mixed rollout workers still need their legacy executor's host
 dependencies.
 
-Use same-directory renames so neither the worker nor local `osc` can open a
+Use same-directory renames so neither the worker nor local `ubsc` can open a
 partially copied file. From a root Bash shell, create missing directories
 such as `/etc/ubs` as `root:root` mode `0755`. For each file in the table,
 use the following procedure with the verified source and final destination:
@@ -219,7 +219,7 @@ atomic_install "ubs-worker-$version-$arch/bin/ubs-worker" \
    available. Verify the target release before taking workers offline.
 2. Stop the affected worker units with `systemctl stop` and let them drain
    before replacing files. Drain **all** instances sharing the worker
-   binary. Quiesce local builds before replacing `osc`.
+   binary. Quiesce local builds before replacing `ubsc`.
 3. Install the selected version's files using same-directory renames while
    consumers are stopped. A rename is atomic for one file, not a whole
    group: keep consumers stopped until the matching binaries and service

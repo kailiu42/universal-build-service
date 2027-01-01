@@ -1407,7 +1407,7 @@ mod tests {
         let render = |object: Option<&str>| {
             generate_meta(
                 &Generation {
-                    package: "kernel-obs-build".parse()?,
+                    package: "kernel-ubs".parse()?,
                     source: A.parse()?,
                     subpackages: Vec::new(),
                     dependencies: vec![BuildInput {

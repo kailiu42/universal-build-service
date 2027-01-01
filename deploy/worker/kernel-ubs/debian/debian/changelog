@@ -1,4 +1,4 @@
-kernel-obs-build (1.0) unstable; urgency=medium
+kernel-ubs (1.0) unstable; urgency=medium
 
   * Package the Debian kernel and matching initramfs for UBS KVM workers.
 

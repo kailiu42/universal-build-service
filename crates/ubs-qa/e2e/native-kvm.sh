@@ -14,6 +14,7 @@ usage() {
 native-kvm.sh protocol [REPORT_ROOT]
 native-kvm.sh release WORK DIR TAG COMMIT
 native-kvm.sh initrd-inventory WORK RPM SOURCE_URL
+native-kvm.sh kernel-inventory WORK RPM SOURCE_URL SHA256
 native-kvm.sh recipe PACKAGE {normal|hold|tracked}
 native-kvm.sh kernel-rpm OUT KERNEL {INITRD|-}
 native-kvm.sh pool rotate WORK ORIGIN A_TARGET B_TARGET RPM_A RPM_B
@@ -26,6 +27,8 @@ native-kvm.sh project-boot capture WORK LABEL TARGET
 native-kvm.sh project-boot verify WORK
 
 ORIGIN = project/repository; TARGET = project/repository/package.
+initrd-inventory inspects original upstream Leap kernel-obs-build samples;
+kernel-inventory verifies and inspects a pinned UBS kernel-ubs RPM.
 Release verification checks both architectures. Use a separate native WORK
 per architecture for pool acceptance (x86_64 or aarch64).
 Budget cases use budget_{input,memory,disk,output,files}_{within,over}.
@@ -92,17 +95,29 @@ verify_release() {
 }
 
 initrd_inventory() (
-    (( $# == 3 )) || die 'initrd-inventory requires WORK RPM SOURCE_URL'
+    local package=$1
+    shift
+    if [[ $package == kernel-ubs ]]; then
+        (( $# == 4 )) || die 'kernel-inventory requires WORK RPM SOURCE_URL SHA256'
+        [[ $4 =~ ^[a-f0-9]{64}$ ]] || die 'SHA256 must be a lowercase SHA-256 digest'
+    else
+        (( $# == 3 )) || die 'initrd-inventory requires WORK RPM SOURCE_URL'
+    fi
     (( EUID != 0 )) || die 'inspect project boot inputs as an unprivileged user'
     export LC_ALL=C
-    local work rpm source=$3 nevra arch scratch member entry digest
+    local work rpm source=$3 header nevra arch scratch member entry digest
     work=$(cd -- "$1" && pwd)
     rpm=$(realpath -- "$2")
-    [[ $source =~ ^https://[^[:space:]]+$ ]] || die 'use a public HTTPS sample URL'
-    nevra=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "$rpm")
+    [[ $source =~ ^https://[^[:space:]]+$ ]] || die 'use an HTTPS RPM source URL'
+    digest=$(sha256sum <"$rpm")
+    if [[ $package == kernel-ubs && ${digest%% *} != "$4" ]]; then
+        die 'kernel-ubs RPM SHA-256 differs from the expected digest'
+    fi
+    header=$(rpm -qp --qf '%{NAME} %{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "$rpm")
+    nevra=${header#* }
     arch=${nevra##*.}
-    [[ $nevra == kernel-obs-build-* && ($arch == x86_64 || $arch == aarch64) ]] ||
-        die "not a native kernel-obs-build RPM: $nevra"
+    [[ ${header%% *} == "$package" && ($arch == x86_64 || $arch == aarch64) ]] ||
+        die "not a native $package RPM: $nevra"
     scratch=$(mktemp -d -- "$work/.initrd.XXXXXXXX")
     trap 'rm -rf -- "$scratch"' EXIT
     rpm2cpio "$rpm" | cpio --quiet -it >"$scratch/rpm-members.txt"
@@ -121,7 +136,6 @@ initrd_inventory() (
     fi
     file -b -- "$scratch/.build.kernel.kvm" >"$scratch/kernel-format.txt"
     printf 'source=%s\nnevra=%s\narch=%s\n' "$source" "$nevra" "$arch" >"$scratch/identity.txt"
-    digest=$(sha256sum <"$rpm")
     printf '%s  %s\n' "${digest%% *}" "${rpm##*/}" >"$scratch/SHA256SUMS"
     (cd -- "$scratch" && sha256sum .build.kernel.kvm .build.initrd.kvm >>SHA256SUMS)
     local output="$work/initrd-inventory"
@@ -136,7 +150,7 @@ recipe() {
     case $2 in
         normal) ;;
         hold) hold=180 ;;
-        tracked) tracked='BuildRequires: kernel-obs-build' ;;
+        tracked) tracked='BuildRequires: kernel-ubs' ;;
         *) die "unknown recipe kind: $2" ;;
     esac
     sed -e "s/@NAME@/$1/" -e "s/@TRACKED@/$tracked/" -e "s/@HOLD@/$hold/" \
@@ -160,8 +174,8 @@ kernel_rpm() (
     else
         cp -- "$initrd" "$top/SOURCES/initrd"
     fi
-    rpmbuild -bb --target "$arch" --define "_topdir $top" "${args[@]}" "$fixtures/kernel-obs-build.spec"
-    local file="$top/RPMS/$arch/kernel-obs-build-1-1.$arch.rpm"
+    rpmbuild -bb --target "$arch" --define "_topdir $top" "${args[@]}" "$fixtures/kernel-ubs.spec"
+    local file="$top/RPMS/$arch/kernel-ubs-1-1.$arch.rpm"
     [[ ! -e "$out/${file##*/}" ]] || die 'refusing to replace an existing locked RPM'
     mv -- "$file" "$out/"
 )
@@ -176,7 +190,7 @@ check_target() {
     [[ ${1##*/} =~ ^qa-kvm-[a-z0-9-]+$ ]] || die "invalid dedicated package: $1"
 }
 
-api() { timeout 300 "$osc" -A "$UBS_QA_KVM_API" api "$@"; }
+api() { timeout 300 "$ubsc" -A "$UBS_QA_KVM_API" api "$@"; }
 
 build_path() { printf '/build/%s/%s/%s' "${1%/*}" "$arch" "${1##*/}"; }
 
@@ -254,7 +268,7 @@ snapshot() {
 upload_locked() {
     local origin=$1 rpm=$2 label=$3 sha actual filename descriptor locked
     filename=${rpm##*/}
-    [[ $filename =~ ^kernel-obs-build-[a-zA-Z0-9_.+~^-]+\.$arch\.rpm$ ]] ||
+    [[ $filename =~ ^kernel-ubs-[a-zA-Z0-9_.+~^]+-[a-zA-Z0-9_.+~^]+\.$arch\.rpm$ ]] ||
         die "invalid kernel fixture filename: $filename"
     locked=$(jq -er --arg label "$label" '
         (.[$label] // .failures[$label]).rpm
@@ -282,8 +296,9 @@ rotate() {
         die 'rotation requires different packages and the same RPM filename'
     header_a=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "$rpm_a")
     header_b=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "$rpm_b")
-    [[ $header_a == "$header_b" && $header_a == kernel-obs-build-*."$arch" ]] ||
-        die 'rotation inputs must be the same kernel-obs-build NEVRA on this architecture'
+    local kernel_nevra="^kernel-ubs-[0-9]+:[a-zA-Z0-9_.+~^]+-[a-zA-Z0-9_.+~^]+\\.$arch$"
+    [[ $header_a == "$header_b" && $header_a =~ $kernel_nevra ]] ||
+        die 'rotation inputs must be the same kernel-ubs NEVRA on this architecture'
     jq -e --arg nevra "$header_a" '
         .project_a.rpm.nevra == $nevra and .project_b.rpm.nevra == $nevra
         and .project_a.rpm.sha256 != .project_b.rpm.sha256
@@ -483,8 +498,8 @@ pool() {
     fi
     [[ ${UBS_QA_KVM_ISOLATED:-} == 1 && ${UBS_QA_KVM_API:-} == https://* ]] ||
         die 'run only on an explicitly authorized disposable pool with an HTTPS UBS_QA_KVM_API'
-    local osc=${UBS_QA_KVM_OSC:-}
-    [[ $osc == /* && -f $osc && -x $osc ]] ||
+    local ubsc=${UBS_QA_KVM_OSC:-}
+    [[ $ubsc == /* && -f $ubsc && -x $ubsc ]] ||
         die 'set UBS_QA_KVM_OSC to the absolute path of the verified release bin/ubsc'
     arch=$(uname -m)
     [[ $arch == x86_64 || $arch == aarch64 ]] || die "unsupported native architecture: $arch"
@@ -492,13 +507,13 @@ pool() {
     [[ $wait_seconds =~ ^[1-9][0-9]{0,4}$ ]] || die 'invalid UBS_QA_KVM_WAIT_SECONDS'
     jq -e --arg arch "$arch" '.version == 3 and .arch == $arch' "$work/expected.json" >/dev/null ||
         die 'WORK/expected.json must be a v3 lock for this architecture'
-    local osc_digest release_osc
-    osc_digest=$(sha256sum <"$osc")
-    release_osc=$(jq -er --arg arch "$arch" '
+    local ubsc_digest release_ubsc
+    ubsc_digest=$(sha256sum <"$ubsc")
+    release_ubsc=$(jq -er --arg arch "$arch" '
         .packages["ubs-cli-\(.version)-\($arch).tar.gz"].files["bin/ubsc"]
         | select(test("^[a-f0-9]{64}$"))
     ' "$work/release.json")
-    [[ ${osc_digest%% *} == "$release_osc" ]] ||
+    [[ ${ubsc_digest%% *} == "$release_ubsc" ]] ||
         die 'UBS_QA_KVM_OSC does not match the verified release for this architecture'
     mkdir -p "$work/http"
     case $phase in
@@ -511,12 +526,12 @@ pool() {
 }
 
 project_boot_capture() (
-    local work=$1 label=$2 target=$3 arch=x86_64 osc=${UBS_QA_KVM_OSC:-}
+    local work=$1 label=$2 target=$3 arch=x86_64 ubsc=${UBS_QA_KVM_OSC:-}
     local base capture code file
     [[ ${UBS_QA_KVM_ISOLATED:-} == 1 && ${UBS_QA_KVM_API:-} == https://* ]] ||
         die 'capture requires an authorized isolated staging slice and HTTPS UBS_QA_KVM_API'
-    [[ $osc == /* && -f $osc && -x $osc ]] ||
-        die 'set UBS_QA_KVM_OSC to the absolute path of Rust osc for the deployed revision'
+    [[ $ubsc == /* && -f $ubsc && -x $ubsc ]] ||
+        die 'set UBS_QA_KVM_OSC to the absolute path of ubsc for the deployed revision'
     [[ $label =~ ^[a-z][a-z0-9_-]*$ ]] || die "invalid project boot capture label: $label"
     check_origin "${target%/*}"
     [[ ${target##*/} =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$ ]] ||
@@ -605,7 +620,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
         protocol) shift; (( $# <= 1 )) || die 'protocol takes at most REPORT_ROOT'
             bash "$fixtures/protocol.sh" "${1:-$repo/target/compat/e2e/report/native-kvm}" ;;
         release) shift; verify_release "$@" ;;
-        initrd-inventory) shift; initrd_inventory "$@" ;;
+        initrd-inventory) shift; initrd_inventory kernel-obs-build "$@" ;;
+        kernel-inventory) shift; initrd_inventory kernel-ubs "$@" ;;
         recipe) shift; recipe "$@" ;;
         kernel-rpm) shift; kernel_rpm "$@" ;;
         project-boot) shift; project_boot "$@" ;;

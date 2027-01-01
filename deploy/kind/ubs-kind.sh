@@ -480,17 +480,12 @@ quickstart_seed() (
         --cacert "$state/ca.crt" --header "@$scratch/authorization" --request PUT)
     "${put[@]}" --header 'Content-Type: application/octet-stream' --upload-file "$boot_rpm" \
         "$api/build/$project/standard/x86_64/_repository/$boot_name" >/dev/null
-    {
-        cat "$repo/crates/ubs-qa/e2e/fixtures/base/prjconf"
-        printf '\nVMinstall: kernel-obs-build\n'
-    } | "${put[@]}" --header 'Content-Type: text/plain' --data-binary @- \
-        "$api/source/$project/_config" >/dev/null
 )
 
 quickstart() (
     # Do not trace or export the credentials sourced by the deployment and login.
     set +avx
-    local skip_build=false boot_rpm boot_name
+    local skip_build=false boot_rpm boot_name boot_metadata
     if [[ ${1:-} == --skip-build ]]; then
         skip_build=true
         shift
@@ -500,14 +495,15 @@ quickstart() (
     [[ $(uname -m) == x86_64 && -c /dev/kvm && -c /dev/vhost-vsock ]] ||
         die 'quickstart needs Linux x86_64 with /dev/kvm and /dev/vhost-vsock'
     boot_rpm=$(realpath -e -- "$1") && [[ -f $boot_rpm && -r $boot_rpm ]] ||
-        die 'provide a readable, trusted kernel-obs-build RPM'
-    boot_name=$(rpm -qp --queryformat '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$boot_rpm") &&
-        [[ $boot_name =~ ^kernel-obs-build-[A-Za-z0-9._+~-]+\.x86_64\.rpm$ ]] ||
-        die 'BOOT_RPM must be an x86_64 kernel-obs-build RPM'
+        die 'provide a readable, trusted kernel-ubs RPM'
+    boot_metadata=$(rpm -qp --queryformat '%{NAME} %{VERSION} %{RELEASE} %{ARCH}' "$boot_rpm") &&
+        [[ $boot_metadata =~ ^kernel-ubs\ ([A-Za-z0-9._+~^]+)\ ([A-Za-z0-9._+~^]+)\ x86_64$ ]] ||
+        die 'BOOT_RPM must be an x86_64 kernel-ubs RPM'
+    boot_name=kernel-ubs-${BASH_REMATCH[1]}-${BASH_REMATCH[2]}.x86_64.rpm
     quickstart_hosts
 
     cd -- "$repo"
-    local tag=quickstart registry='' target component image id oscrc
+    local tag=quickstart registry='' target component image id ubsc_config
     local api=https://api.$domain:8443 download_url=https://download.$domain:8443/repositories
     local work=$PWD/target/quickstart
     local -a images=() app_values=()
@@ -557,11 +553,11 @@ quickstart() (
     timed_stage 'Seed ubs-quickstart:base and project boot inputs' \
         quickstart_seed "$api" "$download_url" "$work/base.cpio" "$boot_rpm" "$boot_name"
 
-    oscrc=$(mktemp "$state/oscrc.XXXXXXXX")
-    printf '[general]\napiurl=%s\n\n[%s]\ncafile=%s\n' "$api" "$api" "$state/ca.crt" >"$oscrc"
-    mv -- "$oscrc" "$state/oscrc"
-    printf '\nAPI: %s\nWeb UI: https://build.%s:8443/\nMCP: https://mcp.%s:8443/\nDownloads: %s\nCA: %s\nosc config: %s\n' \
-        "$api" "$domain" "$domain" "$download_url" "$state/ca.crt" "$state/oscrc"
+    ubsc_config=$(mktemp "$state/ubsc.conf.XXXXXXXX")
+    printf '[general]\napiurl=%s\n\n[%s]\ncafile=%s\n' "$api" "$api" "$state/ca.crt" >"$ubsc_config"
+    mv -- "$ubsc_config" "$state/ubsc.conf"
+    printf '\nAPI: %s\nWeb UI: https://build.%s:8443/\nMCP: https://mcp.%s:8443/\nDownloads: %s\nCA: %s\nubsc config: %s\n' \
+        "$api" "$domain" "$domain" "$download_url" "$state/ca.crt" "$state/ubsc.conf"
     printf 'View generated credentials in a private terminal: %q creds\nNext steps: docs/quickstart.md\n' "$0"
 )
 

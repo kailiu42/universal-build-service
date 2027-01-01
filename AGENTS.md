@@ -38,7 +38,7 @@ complete ownership and dependency rules; coordinate changes across domains.
   for upstream Python `osc` or write adapters for it.
 - **Yocto follows native BitBake behavior.** Do not add UBS-specific
   behavior where BitBake already defines the result.
-- **Native KVM uses the `kernel-obs-build` contract (RFC-0010).** Build the
+- **Native KVM uses the `kernel-ubs` contract (RFC-0010).** Build the
   boot package within the project using the distribution's native tooling.
   Do not implement an initramfs generator, kernel module dependency solver,
   or host-kernel fallback in the worker or builder.

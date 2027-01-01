@@ -1,0 +1,3 @@
+# Use an RPM binary base with neither kernel-ubs nor the upstream
+# kernel-obs-build in VMinstall. Keep the base's macros and build root setup.
+Type: spec

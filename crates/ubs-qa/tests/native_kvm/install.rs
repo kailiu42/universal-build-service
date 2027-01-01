@@ -42,9 +42,9 @@ pub struct ReleaseLock {
     pub repo: String,
     pub arch: Arch,
     pub worker_archive_sha256: String,
-    pub osc_archive_sha256: String,
+    pub ubsc_archive_sha256: String,
     pub worker_binary_sha256: String,
-    pub osc_binary_sha256: String,
+    pub ubsc_binary_sha256: String,
 }
 
 impl ReleaseLock {
@@ -64,9 +64,9 @@ impl ReleaseLock {
             ),
             (
                 "ubs-cli",
-                &self.osc_archive_sha256,
+                &self.ubsc_archive_sha256,
                 "bin/ubsc",
-                &self.osc_binary_sha256,
+                &self.ubsc_binary_sha256,
             ),
         ] {
             sha256(archive_sha256)?;
@@ -145,7 +145,7 @@ pub struct DefaultBudgets {
 #[serde(deny_unknown_fields)]
 pub struct Install {
     pub worker_binary: InstalledFile,
-    pub osc_binary: InstalledFile,
+    pub ubsc_binary: InstalledFile,
     pub worker_pool: String,
     pub native_kvm_keys: Vec<String>,
     pub obs_build_config_present: bool,
@@ -211,8 +211,8 @@ pub fn validate_install(
         .worker_binary
         .validate("/usr/bin/ubs-worker", &release.worker_binary_sha256)?;
     install
-        .osc_binary
-        .validate("/usr/local/bin/ubsc", &release.osc_binary_sha256)?;
+        .ubsc_binary
+        .validate("/usr/local/bin/ubsc", &release.ubsc_binary_sha256)?;
     ensure!(
         !install.worker_pool.trim().is_empty(),
         "install.worker_pool must identify the test pool"

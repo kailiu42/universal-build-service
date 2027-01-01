@@ -21,18 +21,18 @@ import tempfile
 
 ARCHES = ("x86_64", "aarch64")
 NAMES = ("ubs-worker", "ubs-cli")
-WORKER, OSC = NAMES
+WORKER, CLI = NAMES
 PAYLOAD = {
     WORKER: ("bin/ubs-worker", "systemd/ubs-worker.service",
              "systemd/ubs-worker@.service", "worker.example.yaml", "package.example.yaml"),
-    OSC: ("bin/ubsc",),
+    CLI: ("bin/ubsc",),
 }
 BINARY_LICENSES = {
     WORKER: tuple(f"licenses/{name}" for name in (
         "Apache-2.0.txt", "NOTICE", "GPL-2.0.txt", "GPL-3.0.txt",
         "THIRD-PARTY-LICENSES.html", "libsolv-LICENSE.BSD",
     )),
-    OSC: tuple(f"licenses/{name}" for name in (
+    CLI: tuple(f"licenses/{name}" for name in (
         "Apache-2.0.txt", "NOTICE", "THIRD-PARTY-LICENSES.html",
     )),
 }
@@ -80,7 +80,7 @@ def archive_names(version, arch):
 
 
 def file_mode(name):
-    return 0o755 if name in (PAYLOAD[WORKER][0], PAYLOAD[OSC][0]) else 0o644
+    return 0o755 if name in (PAYLOAD[WORKER][0], PAYLOAD[CLI][0]) else 0o644
 
 
 def safe_path(path):

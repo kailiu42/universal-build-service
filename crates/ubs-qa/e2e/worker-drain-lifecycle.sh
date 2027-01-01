@@ -180,7 +180,7 @@ bootstrap() {
         # The synthetic Kata participant does not need a project KVM boot
         # object. Do not declare an unavailable kernel in the wire-only base.
         login
-        sed 's/^VMinstall: kernel-obs-build /VMinstall: /' "$fixture_dir/fixtures/base/prjconf" |
+        sed 's/^VMinstall: kernel-ubs /VMinstall: /' "$fixture_dir/fixtures/base/prjconf" |
             api_curl --fail --request PUT --header 'Content-Type: text/plain' --data-binary @- \
                 "$UBS_DRAIN_API/source/$base/_config" >/dev/null
     fi

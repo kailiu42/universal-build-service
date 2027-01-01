@@ -150,7 +150,7 @@ projects:
     config: |
       Type: spec
       Preinstall: project-tool
-      VMinstall: kernel-obs-build ubs-guest-agent
+      VMinstall: kernel-ubs ubs-guest-agent
     packages:
       app:
         files:
@@ -417,7 +417,7 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
         assert!(dep(&info, name).annotation.is_none(), "{name}");
     }
     assert!(dep(&job, "dep").annotation.is_none());
-    for undeclared in ["kernel-obs-build", "ubs-guest-agent", "project-tool"] {
+    for undeclared in ["kernel-ubs", "ubs-guest-agent", "project-tool"] {
         assert!(
             job.build_dependencies
                 .iter()
@@ -1359,7 +1359,7 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
         ("BadRecipe", "spec parsing resource limit exceeded"),
         (
             "MissingInstalls",
-            "missing pre/vminstalls: kernel-obs-build, project-tool, ubs-guest-agent",
+            "missing pre/vminstalls: kernel-ubs, project-tool, ubs-guest-agent",
         ),
     ] {
         let info = f.checker.buildinfo(get(project, APP)).await?;

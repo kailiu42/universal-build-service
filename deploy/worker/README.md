@@ -78,7 +78,7 @@ policy admits its runtime. See [worker pool routing](../helm/ubs/README.md#build
 If no worker matches the effective policy, jobs stay `scheduled` with a
 `details` message rather than falling back to weaker isolation.
 
-See [building the project kernel package](kernel-obs-build/README.md) for
+See [building the project kernel package](kernel-ubs/README.md) for
 the RFC-0010 source recipes. Bootstrap them in container/chroot builds
 before configuring KVM consumers; importing a recipe does not enable
 additional worker formats.
@@ -192,7 +192,7 @@ Alpine requires `Type: apk`, `Binarytype: apk`, and `Repotype: apk`. The
 Worker and dispatcher both require revision 4. PESIGN and project
 certificate/key recipe directives remain RPM-only on the native KVM route.
 
-For each attempt, the worker selects `kernel-obs-build` from the project's
+For each attempt, the worker selects `kernel-ubs` from the project's
 frozen `VMinstall` inputs. The published package must match the recipe
 format and native architecture and contain the kernel and raw initrd as
 root-level regular `.build.kernel.kvm` and `.build.initrd.kvm` files. The
@@ -210,7 +210,7 @@ cannot supply usable boot material, the attempt fails as `ProjectBoot`;
 storage or host faults and cancellation are handled separately. Before
 upgrading a pool, verify the complete replacement boot package through
 the consumer repository's path. The
-[Leap 16 initrd inspection](kernel-obs-build-initrd.md) documents why the
+[Leap 16 initrd inspection](leap-16-stock-initrd.md) documents why the
 inspected stock RPM is not sufficient. The
 [native KVM acceptance fixture](../../crates/ubs-worker/tests/native_kvm.rs)
 validates a project boot RPM on a disposable host.
@@ -343,11 +343,11 @@ Each `bdep` needs `name`, `project`, `repository`, `repoarch`, `package`
 and `binary` (the RPM basename). The test sets the recipe filenames,
 release `1` and source checksums.
 
-For **each** stage, supply one x86-64 `kernel-obs-build` RPM tagged
+For **each** stage, supply one x86-64 `kernel-ubs` RPM tagged
 `vminstall="1"` in that stage's buildinfo, with matching NEVRA and header
 digest. It must contain a kernel and matching initrd that boot via
 virtio-vsock. Do not assume the
-[inspected stock Leap RPM](kernel-obs-build-initrd.md) is sufficient.
+[inspected stock Leap RPM](leap-16-stock-initrd.md) is sufficient.
 Supply native `modprobe` and `mkfs.ext4` in each initrd with their loader,
 libraries, and configuration.
 Do not tag an `ubs-guest-agent` RPM for VM install in this fixture:

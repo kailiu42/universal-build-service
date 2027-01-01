@@ -18,7 +18,7 @@ import tempfile
 import zlib
 
 from package import (
-    ARCHES, BINARY_LICENSES, GLIBC, MANIFEST, OSC, PAYLOAD, SHA256, WORKER, archive_names,
+    ARCHES, BINARY_LICENSES, CLI, GLIBC, MANIFEST, PAYLOAD, SHA256, WORKER, archive_names,
     elf_loads, file_mode, identity_flags, mapped_elf, package_root, parent_dirs,
     require_regular, safe_path, sha256, validate_identity,
 )
@@ -382,10 +382,10 @@ def verify(args):
                 metadata[name] = verify_package(paths[filename], args, name, arch)
             except (OSError, ValueError, EOFError, RecursionError, tarfile.TarError, zlib.error) as error:
                 raise ValueError(f"{filename}: {error}") from error
-        if metadata[WORKER][0] != metadata[OSC][0]:
-            raise ValueError(f"worker and osc builder glibc versions differ for {arch}")
-        if metadata[WORKER][1] != metadata[OSC][1]:
-            raise ValueError(f"worker and osc embedded agent digests differ for {arch}")
+        if metadata[WORKER][0] != metadata[CLI][0]:
+            raise ValueError(f"worker and ubsc builder glibc versions differ for {arch}")
+        if metadata[WORKER][1] != metadata[CLI][1]:
+            raise ValueError(f"worker and ubsc embedded agent digests differ for {arch}")
 
 
 def main():
