@@ -12,8 +12,8 @@ use ubs_db::sign::{PgSigningKeys, PublicSigningKey, SigningKeyRepository};
 use ubs_db::testing::TestDb;
 use ubs_dispatcher::liveness::RedisLiveness;
 use ubs_dispatcher::testing::{
-    FakeWorker, JobFixture, Loopback, OTHER_WORKER_BEARER, WORKER_BEARER, gateway, hello,
-    rpc_request, settings,
+    FakeWorker, JobFixture, Loopback, OTHER_WORKER_BEARER, WORKER_BEARER, free_resources, gateway,
+    hello, rpc_request, settings,
 };
 use ubs_dispatcher::{Clock, ManualClock};
 use ubs_proto::WORKER_PROTOCOL_REVISION;
@@ -165,7 +165,7 @@ async fn assign(dispatcher: &Loopback) -> Result<(FakeWorker, AssignJob)> {
     worker
         .send(WorkerMessage::Ready(Ready {
             free_slots: 1,
-            free: None,
+            free: Some(free_resources(1)),
         }))
         .await?;
     let Some(Reply::AssignJob(job)) = worker.recv().await? else {
