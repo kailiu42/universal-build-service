@@ -117,8 +117,7 @@ Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
   certified `linux/amd64` image in
   this account's rootless image store using the service's home and runtime
   environment; the worker must not pull or substitute an image on demand.
-- Require SELinux **Enforcing**, with the host's supported container
-  policy, and a unified cgroup v2 hierarchy with `cpu`, `memory` and `pids`
+- Require a unified cgroup v2 hierarchy with `cpu`, `memory` and `pids`
   controllers delegated to the worker (`Delegate=yes`). The supplied
   unit uses `DelegateSubgroup=supervisor` (systemd 254 or later) to keep
   the daemon separate from the job cgroups under the delegated service.
@@ -132,28 +131,16 @@ Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
   with access to the probe containers' `/proc/<pid>/uid_map`, `gid_map`
   and `cgroup` files. Do not add `ProcSubset=pid` or restrictive
   `ProtectProc` settings to the outer unit.
-- Put `provider.podman.quota_root` on local XFS with `prjquota` enabled
-  and enforced. The administrator precreates `quota_root/<slot>/` for
-  each slot numbered from `0` to `worker.slots - 1`, with four initially
-  empty leaves named `root`, `input`, `output` and `tmp`. Give **each**
-  leaf a distinct nonzero XFS project ID, project inheritance (`+P`),
-  and hard byte and inode caps matching its configuration. Set both
-  soft limits to zero. Do not reuse project IDs elsewhere on that
-  filesystem. Drain and stop the worker before changing the layout or
-  quotas, then re-probe before admitting any builds. Reserve actual
-  space and inodes for all slots and host overhead: ceilings do not
-  reserve space.
-- Make the quota root, slots and leaves owned by the service account.
-  The quota root and slot parents are private (`0700`); so are `input`,
-  `output` and `tmp`. Set each `root` leaf to `0777`: the automatic user
-  namespace excludes the worker's host UID, so the mapped root needs
-  access there. Keep the private slot parent in place; never widen its
-  permissions. Builds use the leaf, not the slot parent.
-- Keep `build.root_dir`, the Podman image store and `cache.dir` (downloaded
-  binaries) private and outside `quota_root`. Per-attempt root, input,
-  output and temporary data go in their respective slot projects.
-  Do not expose writable shared caches, service credentials, or the
-  Podman runtime/socket to builds.
+- Use a local ext4, XFS or btrfs filesystem for `build.root_dir`. Keep it
+  private and writable by the service account. The worker manages private
+  `build.root_dir/podman/<slot>` workspaces. Worker-owned results and
+  control files are outside the directories mounted into the container.
+  Do not mount another filesystem inside the slot
+  workspace tree. Keep the Podman image store and `cache.dir` (downloaded
+  binaries) private and outside that tree.
+- Builds use automatic user namespaces, `--network=none`, a seccomp
+  profile and read-only input mounts. Do not expose writable shared
+  caches, service credentials, or the Podman runtime/socket to builds.
 
 ### Configure and enroll
 
@@ -171,36 +158,17 @@ storage origins. Do not put credentials in the configuration or shell
 environment.
 
 Set `provider.kind: podman` and `workloads.package.formats: [rpm]`.
-Under `provider.podman`, set the absolute `quota_root`, the numeric
-`userns_size`, and all four of `root`, `input`, `output` and `tmp`.
-Each quota entry has `bytes` (a positive [size string](#size-settings-and-migration)
-aligned to `1MiB`) and `inodes` (a positive integer). Match the actual
-XFS hard limits, including enough `output` quota for the maximum build log
-and result staging. These settings do not configure quotas on the host.
-
-The rootless daemon cannot query raw XFS hard and soft limits. Install
-[`ubs-podman-quota-proof`](ubs-podman-quota-proof) at
-`/usr/libexec/ubs-podman-quota-proof` as `root:root`, mode `0755`,
-with the host's `xfs_quota` from xfsprogs. Put the actual XFS mount point
-(not `quota_root`, unless it is the mount point) on the first line of
-`/etc/ubs/podman-quota-<account>.conf`. Put exactly the numeric project
-IDs for all four leaves of all slots, separated by spaces, on the second
-line. Keep the file `root:root` and mode `0600`, with no symlinks or
-worker-writable ancestors. The root-only unit hook reads these approved
-IDs and dumps their live quota limits; it neither changes quotas nor
-reads worker configuration. It writes an invocation-specific,
-root-owned proof under `/run/ubs-podman`. The nonroot daemon checks it
-against the live mount, projects and configured limits before offering
-work. Do not create or reuse proofs by hand.
+The only setting under `provider.podman` is the numeric `userns_size`.
+Set the build path with `build.root_dir`, and see
+[Disk budget and pressure](#disk-budget-and-pressure) for capacity settings.
 
 Install [`ubs-worker-podman@.service`](ubs-worker-podman@.service) and use
 `ubs-worker-podman@<account>.service` with
-`/etc/ubs/worker-<account>.yaml`. The unit validates the file and runs
-the quota hook before starting the daemon. Configuration validation is
-not host qualification. Start the instance for qualification before
-routing builds. SELinux Permissive,
-XFS mounted with `noquota`, a failed `--userns=auto` allocation, or any
-other failed host or image check means **keep the pool out of service**.
+`/etc/ubs/worker-<account>.yaml`. The unit validates the file before
+starting the daemon. Configuration validation is not host qualification.
+Start the instance for qualification before routing builds. A failed
+`--userns=auto` allocation or any other failed host or image check means
+**keep the pool out of service**.
 Do not enroll it, change the isolation policy, or fall back to another
 runtime to make it pass.
 
@@ -219,6 +187,50 @@ Do not enable this unit by default or repoint existing VM workloads.
 For an end-to-end check, see the
 [Staging bootstrap and KVM boot procedure](../staging/README.md#bootstrap-staging-with-rootless-podman).
 
+### Disk budget and pressure
+
+The worker advertises a single `Fixed` disk class of
+`floor(certified disk budget in bytes / worker.slots)` per slot. Set
+`capacity.disk` to pin the total certified budget. When omitted, the
+worker infers it from nominal build filesystem capacity, leaving
+headroom for the high watermark and accounting for the Yocto disk
+reserve on Yocto workers. A filesystem resize or change to the high
+watermark can change the inferred offer fingerprint; fluctuating free
+space affects live capacity, not the certified disk class.
+
+The worker monitors its build filesystem. It pauses new builds when
+space or inode usage reaches `provider.disk_high_percent` (default 85),
+or when disk sampling fails. Admission resumes only when all monitored
+usage is at or below `provider.disk_low_percent` (default 75). Inode
+watermarks apply to filesystems reporting an inode pool. Set both
+thresholds so `0 < disk_low_percent < disk_high_percent < 100`.
+Watch `ubs_worker_disk_available_bytes`, `ubs_worker_disk_pressure_paused`
+and `ubs_worker_disk_sample_errors_total` on `/metrics`.
+
+There are no per-job disk limits. The disk grant is scheduling accounting,
+not a reservation or write limit. Watermarks do not stop existing
+writers: one build or another host process can fill the shared filesystem.
+Budget space and inodes for concurrent builds and other users of the
+filesystem, including image storage or caches on the same filesystem.
+
+### Upgrade an existing Podman worker
+
+Stop new dispatch, drain or fence outstanding attempts, stop the old
+unit and confirm the old worker is unregistered. Remove its old offer
+fingerprints from enrollment. Rebuild and publish the Package or Yocto
+executor images from the upgraded release, preload them in the service
+account's rootless store, and update the profile to pin their exact
+digests. Do not run an upgraded worker with old executor images.
+
+Replace the binary and unit, remove every old `provider.podman` key
+except `userns_size`, and remove the old privileged unit hooks
+(including any local drop-ins). Use a clean `build.root_dir` workspace.
+Reload systemd and validate the updated YAML before starting
+qualification. The image or disk class change can change the offer
+fingerprint; do not assume existing enrollment still matches. Requalify
+the images, host and offers, enroll the new fingerprints, and verify
+registration and `/readyz` before resuming dispatch.
+
 ### Qualify additional package formats
 
 Keep a separate evidence record for each image digest, format and slot
@@ -234,13 +246,16 @@ Package profile only for the formats this pool is intended to serve:
 
 Use frozen dependencies and verify real offline builds and installs in
 disposable roots. Record the runner, image and offer digests, package
-metadata, file ownership, xattrs and Arch file capabilities. With two
-slots active, exhaust bytes and inodes separately in one slot; require
-quota failures without stopping the other build or granting either task
-access to the other's files. Also verify rejection of `vm`, `kvm`,
-PESIGN, and a mismatched disk grant. Verify that cancelling or fencing a
-job removes its processes and mounts without publishing. Keep formats
-without matching evidence disabled, even if another format qualifies.
+metadata, file ownership, xattrs and Arch file capabilities. On a
+disposable build filesystem, drive space usage, then inode usage where
+supported, to the high watermark while another build runs. Confirm that
+new work pauses without interrupting the running build, and that it
+stays paused until usage falls to or below the low watermark. With two
+slots active, verify neither can access the other's files. Also verify
+rejection of `vm`, `kvm`, PESIGN and a mismatched disk grant. Verify that
+cancelling or fencing a job removes its processes and mounts without
+publishing, and that its slot can be reused. Keep formats without
+matching evidence disabled, even if another format qualifies.
 
 To retire the pool, stop new dispatch to it, drain or fence outstanding
 attempts, and remove its enrollment before reassigning the host. Restore
@@ -322,15 +337,17 @@ the disposable ext4 job disk and staging on the host. Guests have no NIC.
 ### Rootless Podman Yocto workers
 
 Requalify existing Podman Yocto pools before reopening them. Use the
-[same profile E host qualification](#qualify-the-host), [quota proof and
-systemd unit](#configure-and-enroll) as the RPM pool, but a different
-service account, worker ID, OIDC client, pool and slot layout. Set
-`provider.kind: podman` and retain the `provider.podman` quota settings.
+[same profile E host qualification](#qualify-the-host) and
+[systemd unit](#configure-and-enroll) as the RPM pool, but a different
+service account, worker ID, OIDC client, pool and `build.root_dir`. Set
+`provider.kind: podman` and set `provider.podman.userns_size` for this
+worker. Follow the [upgrade procedure](#upgrade-an-existing-podman-worker)
+and [disk budget guidance](#disk-budget-and-pressure).
 Configure only `workloads.yocto` (with its `profile`, `workspace_dir` and
 `cache_dir`), not `workloads.package`. Keep the worker-owned Yocto
-workspace and cache separate from each other, `build.root_dir`, and the
-quota root. Writable build data belongs in the attempt's quota-backed
-directories; do not mount host caches writable.
+workspace and cache separate from each other and from `build.root_dir`.
+Writable container build data belongs under the worker's private Podman
+slot workspace; do not mount host caches writable.
 
 In the versioned Yocto profile, keep `disk_reserve`, `trusted_origins`
 and `cachestore_url`. For each intended release, use the approved local

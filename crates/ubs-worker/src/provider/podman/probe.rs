@@ -26,7 +26,6 @@ pub(super) struct Engine {
 
 impl Engine {
     pub(super) fn open() -> Result<Self> {
-        selinux()?;
         let cgroup = delegated_cgroup()?;
         let uid = rustix::process::geteuid().as_raw();
         ensure!(uid != 0, "Podman worker cannot run as host root");
@@ -62,7 +61,6 @@ impl Engine {
     }
 
     pub(super) fn check(&self) -> Result<()> {
-        selinux()?;
         ensure!(
             delegated_cgroup()? == self.cgroup,
             "Podman cgroup delegation changed"
@@ -168,17 +166,6 @@ impl Engine {
         let [image]: [Image; 1] = serde_json::from_slice(&result.stdout)?;
         image.validate(expected)
     }
-}
-
-pub(super) fn selinux() -> Result<()> {
-    ensure!(
-        fs::read_to_string("/sys/fs/selinux/enforce")
-            .context("read host SELinux enforcement")?
-            .trim()
-            == "1",
-        "Podman requires SELinux enforcing on the host",
-    );
-    Ok(())
 }
 
 fn delegated_cgroup() -> Result<String> {
@@ -363,7 +350,6 @@ struct Host {
 struct Security {
     rootless: bool,
     seccomp_enabled: bool,
-    selinux_enabled: bool,
 }
 
 impl Info {
@@ -375,9 +361,8 @@ impl Info {
                 && host.cgroup_manager == "cgroupfs"
                 && !host.service_is_remote
                 && security.rootless
-                && security.seccomp_enabled
-                && security.selinux_enabled,
-            "Podman must be local and rootless with cgroup v2, seccomp and SELinux enabled"
+                && security.seccomp_enabled,
+            "Podman must be local and rootless with cgroup v2 and seccomp enabled"
         );
         Ok(())
     }
@@ -426,9 +411,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_remote_and_unconfined_engines() -> Result<()> {
+    fn checks_rootless_engine_without_host_labeling_info() -> Result<()> {
         let json = r#"{"host":{"cgroupVersion":"v2","cgroupManager":"cgroupfs","serviceIsRemote":false,
-            "security":{"rootless":true,"seccompEnabled":true,"selinuxEnabled":true}}}"#;
+            "security":{"rootless":true,"seccompEnabled":true}}}"#;
         let read = |source: &str| serde_json::from_str::<Info>(source);
         read(json)?.check()?;
         assert!(
@@ -438,6 +423,11 @@ mod tests {
         );
         assert!(
             read(&json.replace("\"seccompEnabled\":true", "\"seccompEnabled\":false"))?
+                .check()
+                .is_err()
+        );
+        assert!(
+            read(&json.replace("\"rootless\":true", "\"rootless\":false"))?
                 .check()
                 .is_err()
         );

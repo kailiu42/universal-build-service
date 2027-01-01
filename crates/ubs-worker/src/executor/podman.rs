@@ -38,14 +38,12 @@ use crate::{
     config::WorkerConfig,
     inputs::{self, PreparedInputs},
     provider::PackageProvider,
-    resources::MIB,
+    resources::{MIB, disk},
     slot::DrainCause,
 };
 
 const BLOCK: u64 = 4096;
 const STAGING_RESERVE: u64 = 2 * MIB;
-const INPUT_CONTROL_INODES: u64 = 6;
-const OUTPUT_CONTROL_INODES: u64 = 10;
 const PROFILE: &str = "ubs-rootless-podman";
 const BOOTSTRAP: &str = "ubs-rootless-podman-bootstrap-v1";
 const GENERATED: &str = "_generated_buildreqs";
@@ -93,28 +91,23 @@ pub(super) fn validate<'a>(
     Ok(plan)
 }
 
-pub(crate) fn validate_quotas(config: &WorkerConfig) -> Result<()> {
-    let settings = config
-        .podman()
-        .context("missing rootless Podman settings")?;
-    input_pool(settings.input.bytes, settings.input.inodes)?;
-    output_budget(
-        settings.output.bytes,
-        settings.output.inodes,
-        config.build.logsizelimit,
-    )?;
+pub(crate) fn validate_disk_budget(slot_bytes: u64, max_log_bytes: u64) -> Result<()> {
+    input_pool(slot_bytes)?;
+    output_budget(slot_bytes, max_log_bytes)?;
     Ok(())
 }
 
-fn input_pool(bytes: u64, inodes: u64) -> Result<u64> {
-    ensure!(
-        inodes >= INPUT_CONTROL_INODES,
-        "rootless Podman input quota cannot hold the staging tree and objects"
-    );
-    bytes
+// Staged inputs, the frozen object file, results and the writable root can
+// coexist. These are software limits, not limits on filesystem writes.
+fn staging_share(slot_bytes: u64) -> u64 {
+    slot_bytes / 4
+}
+
+fn input_pool(slot_bytes: u64) -> Result<u64> {
+    staging_share(slot_bytes)
         .checked_sub(STAGING_RESERVE)
         .filter(|&bytes| bytes >= 2 * BLOCK)
-        .context("rootless Podman input quota cannot hold staged inputs and frozen objects")
+        .context("Podman disk budget cannot hold staged inputs and frozen objects")
 }
 
 #[derive(Clone)]
@@ -125,13 +118,10 @@ pub(crate) struct SlotInput {
 }
 
 impl SlotInput {
-    pub(crate) fn new(config: &WorkerConfig, slot: u32) -> Result<Self> {
-        let settings = config
-            .podman()
-            .context("missing rootless Podman settings")?;
-        let object_pool = input_pool(settings.input.bytes, settings.input.inodes)?;
+    pub(crate) fn new(workspace: &Path, slot_bytes: u64) -> Result<Self> {
+        let object_pool = input_pool(slot_bytes)?;
         Ok(Self {
-            path: settings.slot_root(slot).join("input/job"),
+            path: workspace.join("input/job"),
             // Downloads and the frozen object table coexist during packing.
             stage_cap: object_pool / 2,
             object_pool,
@@ -200,8 +190,8 @@ pub(crate) async fn execute(
             } else if error.is::<HostFailure>() {
                 ("podman_host", JobOutcome::Badhost)
             } else if let Some(error) = error.downcast_ref::<io::Error>() {
-                if quota_exhausted(error) {
-                    ("podman_quota", JobOutcome::Failed)
+                if disk::exhausted(error) {
+                    ("podman_disk_full", JobOutcome::Failed)
                 } else {
                     ("podman_host", JobOutcome::Badhost)
                 }
@@ -250,10 +240,6 @@ fn stop_reason(mode: CancelMode) -> Option<StopReason> {
         CancelMode::Discard => Some(StopReason::LeaseExpired),
         CancelMode::Kill | CancelMode::Badhost => Some(StopReason::Canceled),
     }
-}
-
-pub(crate) fn quota_exhausted(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(rustix::io::Errno::DQUOT.raw_os_error())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -317,7 +303,12 @@ fn build(attempt: &Attempt, cancellation: &Cancellation) -> Result<(BuildResult,
     let image = config
         .podman_package_image(plan.package_format())
         .context(HostFailure("missing qualified Podman tooling image"))?;
-    let limits = limits(config, &attempt.info, attempt.grant)
+    let slot_bytes = attempt
+        .runtime
+        .resources
+        .podman_slot_disk()
+        .context(HostFailure("missing Podman fixed disk class"))?;
+    let limits = limits(config, &attempt.info, attempt.grant, slot_bytes)
         .context(HostFailure("invalid Podman runner limits"))?;
     let profile = TrustedProfile {
         id: PROFILE.to_owned(),
@@ -447,15 +438,13 @@ fn limits(
     config: &WorkerConfig,
     info: &BuildInfo,
     grant: Option<ResourceGrant>,
+    slot_bytes: u64,
 ) -> Result<wire::BuildLimits> {
-    let settings = config
-        .podman()
-        .context("missing rootless Podman settings")?;
     let grant = grant.context("rootless Podman requires an admitted resource grant")?;
     let charged = grant.charged.context("missing Podman resource charge")?;
     ensure!(
-        charged.disk_bytes == settings.total_bytes()?,
-        "Podman grant does not match full slot quota geometry"
+        charged.disk_bytes == slot_bytes,
+        "Podman grant does not match the fixed disk class"
     );
     let build = &config.build;
     let max_log_bytes = info
@@ -468,15 +457,13 @@ fn limits(
         .map_or(build.logidlelimit, |seconds| {
             Duration::from_secs(seconds).min(build.logidlelimit)
         });
-    let (max_output_bytes, max_output_files) =
-        output_budget(settings.output.bytes, settings.output.inodes, max_log_bytes)?;
+    let (max_output_bytes, max_output_files) = output_budget(slot_bytes, max_log_bytes)?;
     Ok(wire::BuildLimits {
         budget: Some(wire::build_limits::Budget::Grant(wire::ResourceGrant {
             charged: Some(wire::ResourceVector {
                 cpu_millis: charged.cpu_millis,
                 memory_bytes: charged.memory_bytes,
-                // Only the exclusive writable buildroot is inside the runner.
-                disk_bytes: settings.root.bytes,
+                disk_bytes: slot_bytes - 2 * staging_share(slot_bytes),
             }),
             jobs: grant.jobs,
             cpu_limit_millis: grant.cpu_limit_millis,
@@ -491,21 +478,18 @@ fn limits(
     })
 }
 
-fn output_budget(bytes: u64, inodes: u64, max_log_bytes: u64) -> Result<(u64, u32)> {
-    let available = bytes
+fn output_budget(slot_bytes: u64, max_log_bytes: u64) -> Result<(u64, u32)> {
+    let available = staging_share(slot_bytes)
         .checked_sub(max_log_bytes)
         .and_then(|bytes| bytes.checked_sub(STAGING_RESERVE))
-        .context("Podman output quota cannot cover the log and result staging")?;
+        .context("Podman disk budget cannot cover the log and result staging")?;
     // Reserve one block of rounding slack per artifact and four upload
     // entries for the worker-owned log, meta, environment, and statistics.
-    let files = inodes
-        .saturating_sub(OUTPUT_CONTROL_INODES)
-        .min((MAX_RESULT_FILES - 4) as u64)
-        .min(available / (2 * BLOCK));
+    let files = ((MAX_RESULT_FILES - 4) as u64).min(available / (2 * BLOCK));
     let content = available - files * BLOCK;
     ensure!(
         files != 0 && content >= GENERATED_MAX_BYTES as u64,
-        "Podman output quota cannot hold package results"
+        "Podman disk budget cannot hold package results"
     );
     Ok((content, u32::try_from(files)?))
 }

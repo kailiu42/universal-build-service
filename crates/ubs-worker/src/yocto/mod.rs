@@ -65,7 +65,7 @@ const INPUT_COPY_CHUNK: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct Settings {
-    /// Dedicated local ext4/xfs directory on NVMe for disposable workspaces.
+    /// Dedicated local ext4/xfs directory for disposable KVM workspaces.
     pub(crate) workspace_dir: PathBuf,
     /// Trusted daemon-only cache directory, on the workspace filesystem.
     cache_dir: PathBuf,
@@ -318,7 +318,7 @@ pub(crate) struct Host {
     cache_dir: PathBuf,
     disk_reserve_bytes: u64,
     min_free_inodes: u64,
-    podman_quota_root: Option<PathBuf>,
+    podman_build_root: Option<PathBuf>,
     _workspace_lock: File,
     _cache_lock: File,
     _gc: tokio_util::task::AbortOnDropHandle<()>,
@@ -348,15 +348,19 @@ impl Host {
         let (trust, plane, cache, probe) = settings.clients(config)?;
         let workspace_lock = private_dir(&settings.workspace_dir)?;
         let cache_lock = private_dir(&settings.cache_dir)?;
+        let workspaces = settings.workspace_dir.canonicalize()?;
+        let cache_dir = settings.cache_dir.canonicalize()?;
+        let build_root = config.build.root_dir.canonicalize()?;
         ensure!(
-            !settings.workspace_dir.starts_with(&config.build.root_dir)
-                && !config.build.root_dir.starts_with(&settings.workspace_dir)
-                && !settings.cache_dir.starts_with(&config.build.root_dir)
-                && !config.build.root_dir.starts_with(&settings.cache_dir),
+            !paths_overlap(&workspaces, &build_root) && !paths_overlap(&cache_dir, &build_root),
             "yocto directories must not overlap build.root_dir"
         );
+        ensure!(
+            !paths_overlap(&workspaces, &cache_dir),
+            "yocto workspace and cache must be disjoint"
+        );
         let mut executors = BTreeMap::new();
-        let podman_quota_root = match config.vm_type() {
+        let podman_build_root = match config.vm_type() {
             VmType::Kvm => {
                 ensure!(
                     workspace_lock.metadata()?.dev() == cache_lock.metadata()?.dev(),
@@ -380,15 +384,6 @@ impl Host {
             }
             VmType::Podman => {
                 let podman = podman.context("missing qualified Yocto Podman runtime")?;
-                let geometry = config.podman().context("missing Podman quota settings")?;
-                let quota_root = geometry.quota_root.canonicalize()?;
-                for path in [&settings.workspace_dir, &settings.cache_dir] {
-                    let path = path.canonicalize()?;
-                    ensure!(
-                        !path.starts_with(&quota_root) && !quota_root.starts_with(path),
-                        "Yocto daemon storage must not overlap the Podman quota root"
-                    );
-                }
                 for (&release, image) in &profile.executors {
                     if !image.podman_certified {
                         continue;
@@ -399,7 +394,6 @@ impl Host {
                         .context("missing Podman Yocto image")?;
                     let executor = PodmanYocto::qualify(
                         podman,
-                        geometry,
                         release.name(),
                         reference,
                         &image.digest,
@@ -413,7 +407,7 @@ impl Host {
                     !executors.is_empty(),
                     "no deployment-certified Podman Yocto releases"
                 );
-                let mirrors = settings.cache_dir.join("podman-mirrors");
+                let mirrors = cache_dir.join("podman-mirrors");
                 match fs::remove_dir_all(&mirrors) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -422,7 +416,7 @@ impl Host {
                     }
                 }
                 fs::DirBuilder::new().mode(0o700).create(&mirrors)?;
-                Some(quota_root)
+                Some(build_root)
             }
             VmType::Kube => anyhow::bail!("Kubernetes is not a Yocto executor backend"),
         };
@@ -436,11 +430,11 @@ impl Host {
             !response.status().is_server_error(),
             "Yocto cachestore is unavailable"
         );
-        let layers = LayerCache::open(settings.cache_dir.join("layers")).await?;
+        let layers = LayerCache::open(cache_dir.join("layers")).await?;
         let collector = layers.clone();
         let age = Duration::from_secs(profile.cache_retention_seconds);
         let limit = profile.cache_max_bytes;
-        let gc_dir = settings.cache_dir.clone();
+        let gc_dir = cache_dir.clone();
         let gc = tokio::spawn(async move {
             let mut ticks = time::interval(GC_PERIOD);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -460,11 +454,11 @@ impl Host {
             cache,
             layers,
             executors,
-            workspaces: settings.workspace_dir.clone(),
-            cache_dir: settings.cache_dir.clone(),
+            workspaces,
+            cache_dir,
             disk_reserve_bytes: settings.disk_reserve,
             min_free_inodes: profile.min_free_inodes,
-            podman_quota_root,
+            podman_build_root,
             _workspace_lock: workspace_lock,
             _cache_lock: cache_lock,
             _gc: tokio_util::task::AbortOnDropHandle::new(gc),
@@ -472,7 +466,7 @@ impl Host {
     }
 
     pub(crate) fn cleanup_workspaces(&self) -> Result<()> {
-        if self.podman_quota_root.is_none() {
+        if self.podman_build_root.is_none() {
             for entry in fs::read_dir(&self.workspaces)? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -484,17 +478,26 @@ impl Host {
             }
         }
         ensure!(
-            workspace::check(
-                self.podman_quota_root
-                    .as_deref()
-                    .unwrap_or(&self.workspaces),
-                0,
-                self.disk_reserve_bytes,
-                self.min_free_inodes
-            )?,
+            self.workspace_available(0)?,
             "yocto workspace has insufficient disk space or inodes"
         );
         Ok(())
+    }
+
+    fn workspace_available(&self, charged_disk: u64) -> Result<bool> {
+        if let Some(root) = &self.podman_build_root {
+            let Some(required) = charged_disk.checked_add(self.disk_reserve_bytes) else {
+                return Ok(false);
+            };
+            workspace::reserve_available(root, required, self.min_free_inodes)
+        } else {
+            workspace::check(
+                &self.workspaces,
+                charged_disk,
+                self.disk_reserve_bytes,
+                self.min_free_inodes,
+            )
+        }
     }
 
     pub(crate) fn admit(
@@ -513,18 +516,13 @@ impl Host {
             Backend::Kvm(_) => {
                 Budget::from_grant(grant).map_err(|_| invalid)?;
             }
-            Backend::Podman(executor) => {
-                executor.budget(grant).map_err(|_| invalid)?;
+            Backend::Podman(_) => {
+                // Resources validated the class and adds no extra disk charge
+                // to a Podman grant.
+                PodmanYocto::budget(grant, charged_disk).map_err(|_| invalid)?;
             }
         }
-        match workspace::check(
-            self.podman_quota_root
-                .as_deref()
-                .unwrap_or(&self.workspaces),
-            charged_disk,
-            self.disk_reserve_bytes,
-            self.min_free_inodes,
-        ) {
+        match self.workspace_available(charged_disk) {
             Ok(true) => Ok(()),
             Ok(false) | Err(_) => Err(RejectReason::InsufficientResources),
         }
@@ -603,6 +601,10 @@ async fn collect_cache(cache: &LayerCache, root: &Path, age: Duration, limit: u6
     .await??;
     cache.gc(cutoff).await?;
     Ok(())
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 fn private_dir(path: &Path) -> Result<File> {
@@ -793,6 +795,15 @@ impl Completion {
             quarantined: true,
             ..Self::failure(JobOutcome::Badhost)
         }
+    }
+
+    fn podman_disk_exhausted(mut self, error: anyhow::Error) -> Self {
+        self.outcome = JobOutcome::Badhost;
+        self.telemetry
+            .get_or_insert_with(ResourceTelemetry::default)
+            .disk_evictions = Some(1);
+        self.drain = Some(DrainCause::with_error("yocto_host_reserve", error));
+        self
     }
 }
 
@@ -1074,41 +1085,60 @@ async fn execute_podman(
     let runtime = &job.runtime;
     let config = &runtime.config;
     let podman = runtime.podman.as_ref().ok_or("missing Podman runtime")?;
-    let geometry = config.podman().ok_or("missing Podman quota geometry")?;
-    let budget = backend
-        .budget(job.grant.as_ref().ok_or("missing Podman Yocto grant")?)
-        .map_err(|error| {
-            ExecuteFailure::with_error("yocto_grant", "invalid Podman Yocto grant", error)
-        })?;
+    let expected_disk = runtime
+        .resources
+        .podman_slot_disk()
+        .ok_or("missing Podman disk class")?;
+    let budget = PodmanYocto::budget(
+        job.grant.as_ref().ok_or("missing Podman Yocto grant")?,
+        expected_disk,
+    )
+    .map_err(|error| {
+        ExecuteFailure::with_error("yocto_grant", "invalid Podman Yocto grant", error)
+    })?;
     if podman_yocto::cancellation(&job.cancel).is_some() {
         return Ok(Completion::failure(JobOutcome::Failed));
     }
-    let paths = podman_yocto::Paths::create(&geometry.slot_root(job.slot)).map_err(|error| {
+    let workspace_error = |error| {
         ExecuteFailure::with_error(
             "yocto_workspace",
             "could not create Podman Yocto workspace",
             error,
         )
-    })?;
-    let layers = match prepare_podman(host, job, task, context, &paths, backend.input_bytes).await {
-        Ok(layers) => layers,
-        Err(failure) => {
-            let (completion, reason) = failure.settlement();
-            let _ = executor::note(&job.root, reason).await;
-            return Ok(completion);
-        }
     };
+    let slot = podman.slot_root(job.slot).map_err(workspace_error)?;
+    let paths = podman_yocto::Paths::create(slot).map_err(workspace_error)?;
+    // Leave headroom for publication even when staging needs its full limit.
+    let available = budget
+        .disk_bytes
+        .saturating_sub(results::MAX_LOG_INDEX_BYTES);
+    let (layers, staged_bytes) =
+        match prepare_podman(host, job, task, context, &paths, available / 2).await {
+            Ok(prepared) => prepared,
+            Err(PreparationFailure::Host(error)) if podman_yocto::space_exhausted(&error) => {
+                return Ok(Completion::failure(JobOutcome::Badhost).podman_disk_exhausted(error));
+            }
+            Err(failure) => {
+                let (completion, reason) = failure.settlement();
+                let _ = executor::note(&job.root, reason).await;
+                return Ok(completion);
+            }
+        };
     if podman_yocto::cancellation(&job.cancel).is_some() {
         return Ok(Completion::failure(JobOutcome::Failed));
     }
-    let max_object_bytes = profile.cache_object_bytes.min(backend.tmp_bytes);
+    let limits = PodmanDiskLimits::new(
+        available - staged_bytes,
+        profile.cache_object_bytes,
+        config.build.logsizelimit,
+    );
     let mut relays = cache::relays(
         host.cache.clone(),
         job.cap.clone(),
         task,
         &paths.sockets,
         &paths.spool,
-        max_object_bytes,
+        limits.object_bytes,
     )
     .map_err(|error| {
         ExecuteFailure::with_error("yocto_setup", "could not open Yocto cache relays", error)
@@ -1152,9 +1182,9 @@ async fn execute_podman(
             budget,
             stop: job.cancel.clone(),
             build_timeout: config.build.timeout,
-            log_limit: config.build.logsizelimit,
+            log_limit: limits.log_bytes,
             reserve: podman_yocto::Reserve {
-                root: &geometry.quota_root,
+                root: slot,
                 bytes: profile.disk_reserve,
                 inodes: profile.min_free_inodes,
             },
@@ -1174,7 +1204,7 @@ async fn execute_podman(
                     &paths.work,
                     &paths.spool,
                     &mut sent,
-                    max_object_bytes,
+                    limits.object_bytes,
                 )
                 .await;
             }
@@ -1222,7 +1252,7 @@ async fn execute_podman(
         }
         _ = time::timeout(
             interval,
-            writeback(host, job, task, &paths.work, &paths.spool, &mut sent, max_object_bytes),
+            writeback(host, job, task, &paths.work, &paths.spool, &mut sent, limits.object_bytes),
         ) => {}
     }
     if !finish.stdout.is_empty() {
@@ -1232,32 +1262,65 @@ async fn execute_podman(
             &job.root,
             &finish.stdout,
             profile.unit_log_bytes,
-            config.build.logsizelimit,
-            backend.output_bytes.min(budget.disk_bytes),
+            limits.log_bytes,
+            limits.artifact_bytes,
         )
         .await;
         if podman_yocto::cancellation(&job.cancel).is_some() {
             completion.outcome = JobOutcome::Failed;
             return Ok(completion);
         }
-        if let Ok(report) = report {
-            completion.outcome = report.outcome;
-            completion.files = report.files;
-            completion.output = Some(report.output);
-            return Ok(completion);
+        match report {
+            Ok(report) => {
+                completion.outcome = report.outcome;
+                completion.files = report.files;
+                completion.output = Some(report.output);
+                return Ok(completion);
+            }
+            Err(error) if podman_yocto::space_exhausted(&error) => {
+                return Ok(completion.podman_disk_exhausted(error));
+            }
+            Err(_) => {}
         }
         let _ = executor::note(&job.root, "invalid Yocto result report").await;
     }
     completion.outcome = JobOutcome::Failed;
-    let _ = results::logs(
+    let logs = results::logs(
         task,
         &paths.work,
         &job.root,
         profile.unit_log_bytes,
-        config.build.logsizelimit,
+        limits.log_bytes,
     )
     .await;
+    if let Err(error) = logs
+        && podman_yocto::space_exhausted(&error)
+    {
+        completion = completion.podman_disk_exhausted(error);
+    }
     Ok(completion)
+}
+
+struct PodmanDiskLimits {
+    object_bytes: u64,
+    log_bytes: u64,
+    artifact_bytes: u64,
+}
+
+impl PodmanDiskLimits {
+    fn new(remaining: u64, max_object: u64, max_log: u64) -> Self {
+        // Every active sstate request can hold one spool file. Writeback also
+        // holds one, and cancelled relay tasks may still be dropping theirs.
+        let spools = cache::SSTATE_CONNECTIONS as u64 + 1;
+        let object_bytes = max_object.min(remaining / 2 / spools);
+        let result_bytes = remaining - spools * object_bytes;
+        let log_bytes = max_log.min(result_bytes);
+        Self {
+            object_bytes,
+            log_bytes,
+            artifact_bytes: result_bytes - log_bytes,
+        }
+    }
 }
 
 async fn prepare_podman(
@@ -1267,12 +1330,13 @@ async fn prepare_podman(
     context: &YoctoExecution,
     paths: &podman_yocto::Paths,
     input_bytes: u64,
-) -> Result<Vec<String>, PreparationFailure> {
+) -> Result<(Vec<String>, u64), PreparationFailure> {
     let bitbake = context.bitbake.as_ref().ok_or(PreparationFailure::Input)?;
-    fs::write(paths.bitbake.join("commit"), &bitbake.commit)
-        .map_err(PreparationFailure::podman_copy)?;
-    // Use the daemon's verified cache without putting its inodes (or the
-    // cache itself) into a slot project or relabeling them for a container.
+    let mut remaining = input_bytes;
+    charge_input(&mut remaining, bitbake.commit.len() as u64)?;
+    fs::write(paths.bitbake.join("commit"), &bitbake.commit)?;
+    // Copy verified cache contents into the slot without sharing the daemon's
+    // inodes with the container.
     let mirror = tempfile::tempdir_in(host.cache_dir.join("podman-mirrors"))
         .map_err(|error| PreparationFailure::Host(error.into()))?;
     let mut stop = job.cancel.clone();
@@ -1303,7 +1367,7 @@ async fn prepare_podman(
             task,
             &host.cache_dir,
             mirror.path(),
-            input_bytes,
+            remaining,
         )
         .await
         .map_err(PreparationFailure::download)?;
@@ -1324,22 +1388,25 @@ async fn prepare_podman(
         .iter()
         .map(|name| paths.layer(name))
         .collect::<Vec<_>>();
-    tokio::task::spawn_blocking(move || {
-        let mut remaining = input_bytes;
+    let remaining = tokio::task::spawn_blocking(move || {
         copy_input(mirror.path(), &paths.downloads, &mut remaining, &stop)?;
         copy_input(bitbake.path(), &paths.bitbake_source, &mut remaining, &stop)?;
         for (tree, destination) in trees.iter().zip(destinations) {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&destination)
-                .map_err(PreparationFailure::podman_copy)?;
+            fs::DirBuilder::new().mode(0o700).create(&destination)?;
             copy_input(tree.path(), &destination, &mut remaining, &stop)?;
         }
-        Ok::<_, PreparationFailure>(())
+        Ok::<_, PreparationFailure>(remaining)
     })
     .await
     .map_err(|error| PreparationFailure::Host(error.into()))??;
-    Ok(layers)
+    Ok((layers, input_bytes - remaining))
+}
+
+fn charge_input(remaining: &mut u64, bytes: u64) -> Result<(), PreparationFailure> {
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or(PreparationFailure::Input)?;
+    Ok(())
 }
 
 fn copy_input(
@@ -1348,47 +1415,39 @@ fn copy_input(
     remaining: &mut u64,
     stop: &tokio::sync::watch::Receiver<CancelMode>,
 ) -> Result<(), PreparationFailure> {
-    for entry in fs::read_dir(source).map_err(PreparationFailure::podman_copy)? {
+    for entry in fs::read_dir(source)? {
         if podman_yocto::cancellation(stop).is_some() {
             return Err(PreparationFailure::Cancelled);
         }
-        let entry = entry.map_err(PreparationFailure::podman_copy)?;
+        let entry = entry?;
         let path = entry.path();
         let dest = target.join(entry.file_name());
-        let metadata = path
-            .symlink_metadata()
-            .map_err(PreparationFailure::podman_copy)?;
+        let metadata = path.symlink_metadata()?;
         if metadata.is_symlink() {
-            let link = fs::read_link(path).map_err(PreparationFailure::podman_copy)?;
-            std::os::unix::fs::symlink(link, dest).map_err(PreparationFailure::podman_copy)?;
+            let link = fs::read_link(path)?;
+            charge_input(remaining, link.as_os_str().len() as u64)?;
+            std::os::unix::fs::symlink(link, dest)?;
         } else if metadata.is_dir() {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dest)
-                .map_err(PreparationFailure::podman_copy)?;
+            fs::DirBuilder::new().mode(0o700).create(&dest)?;
             copy_input(&path, &dest, remaining, stop)?;
         } else if metadata.is_file() {
-            *remaining = remaining
-                .checked_sub(metadata.len())
-                .ok_or(PreparationFailure::Input)?;
-            // Do not copy the source inode's ownership, labels, or xattrs.
-            let mut src = File::open(path).map_err(PreparationFailure::podman_copy)?;
-            let mut dst = File::create_new(dest).map_err(PreparationFailure::podman_copy)?;
+            charge_input(remaining, metadata.len())?;
+            // Do not copy the source inode's ownership or xattrs.
+            let mut src = File::open(path)?;
+            let mut dst = File::create_new(dest)?;
             for chunk in (0..metadata.len()).step_by(INPUT_COPY_CHUNK as usize) {
                 if podman_yocto::cancellation(stop).is_some() {
                     return Err(PreparationFailure::Cancelled);
                 }
                 let count = (metadata.len() - chunk).min(INPUT_COPY_CHUNK);
-                let written = io::copy(&mut (&mut src).take(count), &mut dst)
-                    .map_err(PreparationFailure::podman_copy)?;
+                let written = io::copy(&mut (&mut src).take(count), &mut dst)?;
                 if written != count {
                     return Err(PreparationFailure::Host(anyhow::anyhow!(
                         "cached Yocto input changed size"
                     )));
                 }
             }
-            dst.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o555))
-                .map_err(PreparationFailure::podman_copy)?;
+            dst.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o555))?;
         } else {
             return Err(PreparationFailure::Host(anyhow::anyhow!(
                 "unsupported cached Yocto input inode"
@@ -1408,6 +1467,12 @@ enum PreparationFailure {
     Host(anyhow::Error),
     Input,
     Cancelled,
+}
+
+impl From<io::Error> for PreparationFailure {
+    fn from(error: io::Error) -> Self {
+        Self::Host(error.into())
+    }
 }
 
 impl PreparationFailure {
@@ -1452,14 +1517,6 @@ impl PreparationFailure {
             Self::Host(error)
         } else {
             Self::Input
-        }
-    }
-
-    fn podman_copy(error: io::Error) -> Self {
-        if error.raw_os_error() == Some(rustix::io::Errno::DQUOT.raw_os_error()) {
-            Self::Input
-        } else {
-            Self::Host(error.into())
         }
     }
 }
@@ -1869,7 +1926,7 @@ mod tests {
         fs::set_permissions(source.join("file"), fs::Permissions::from_mode(0o555))?;
         std::os::unix::fs::symlink("file", source.join("link"))?;
         let (_stop, stop) = tokio::sync::watch::channel(CancelMode::Unspecified);
-        let mut remaining = 5;
+        let mut remaining = 9;
         copy_input(&source, &target, &mut remaining, &stop)
             .map_err(|error| anyhow::anyhow!("copying fixture: {error:?}"))?;
         assert_eq!(remaining, 0);
@@ -1880,6 +1937,41 @@ mod tests {
         assert_eq!(fs::read(source.join("file"))?, b"cache");
         assert_eq!(fs::metadata(source.join("file"))?.mode() & 0o777, 0o555);
         Ok(())
+    }
+
+    #[test]
+    fn podman_input_rejects_a_symlink_that_exceeds_remaining_staging_bytes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::create_dir(&source)?;
+        fs::create_dir(&target)?;
+        std::os::unix::fs::symlink("target", source.join("link"))?;
+        let (_keepalive, stop) = tokio::sync::watch::channel(CancelMode::Unspecified);
+        let mut remaining = 5;
+        assert!(matches!(
+            copy_input(&source, &target, &mut remaining, &stop),
+            Err(PreparationFailure::Input)
+        ));
+        assert_eq!(
+            target.join("link").symlink_metadata().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn podman_disk_limits_cover_concurrent_spools_and_publication() {
+        let spools = cache::SSTATE_CONNECTIONS as u64 + 1;
+        let remaining = spools * 200 + 1;
+        let limits = PodmanDiskLimits::new(remaining, u64::MAX, 50);
+        assert_eq!(limits.object_bytes, 100);
+        assert_eq!(limits.log_bytes, 50);
+        assert_eq!(limits.artifact_bytes, remaining - spools * 100 - 50);
+
+        let limits = PodmanDiskLimits::new(remaining, 1, 50);
+        assert_eq!(limits.object_bytes, 1);
+        assert_eq!(limits.artifact_bytes, remaining - spools - 50);
     }
 
     #[tokio::test]
@@ -1977,7 +2069,7 @@ mod tests {
             cache_dir,
             disk_reserve_bytes: disk_reserve(),
             min_free_inodes: free_inodes(),
-            podman_quota_root: None,
+            podman_build_root: None,
             _workspace_lock: workspace_lock,
             _cache_lock: cache_lock,
             _gc: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(std::future::pending())),

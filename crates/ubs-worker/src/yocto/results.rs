@@ -26,7 +26,7 @@ use ubs_storage_client::v1::MAX_RESULT_FILES;
 
 // The commit also carries a manifest with every artifact path, digest and size.
 pub(crate) const MAX_REPORT_BYTES: usize = ubs_proto::MAX_MESSAGE_BYTES / 2;
-const MAX_LOG_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_LOG_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 const CONFINED: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS);
 const DIR_FLAGS: OFlags = OFlags::PATH
     .union(OFlags::DIRECTORY)
@@ -313,6 +313,28 @@ struct LogRange<'a> {
     size: u64,
 }
 
+struct LogIndexWriter<W> {
+    writer: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for LogIndexWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::Error::other(
+                "Yocto build log index exceeds the size limit",
+            ));
+        }
+        let written = self.writer.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 fn append_logs(
     units: &[String],
     work: &Path,
@@ -369,14 +391,13 @@ fn append_logs(
         }
         let mut meta = NamedTempFile::new_in(root).context("creating Yocto build log index")?;
         {
-            let mut writer = BufWriter::new(meta.as_file_mut());
+            let mut writer = BufWriter::new(LogIndexWriter {
+                writer: meta.as_file_mut(),
+                remaining: MAX_LOG_INDEX_BYTES,
+            });
             serde_json::to_writer(&mut writer, &index).context("writing Yocto build log index")?;
             writer.flush()?;
         }
-        ensure!(
-            meta.as_file().metadata()?.len() <= MAX_LOG_INDEX_BYTES,
-            "Yocto build log index exceeds the size limit"
-        );
         meta.persist(root.join(".build.meta"))
             .context("publishing Yocto build log index")?;
         Ok(())

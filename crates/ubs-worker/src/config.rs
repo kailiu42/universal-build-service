@@ -355,8 +355,8 @@ impl WorkerConfig {
     }
 
     pub(crate) fn disk_pressure_path(&self) -> &Path {
-        if let Some(podman) = self.podman() {
-            return &podman.quota_root;
+        if self.podman().is_some() {
+            return &self.build.root_dir;
         }
         self.yocto()
             .map_or(&self.build.root_dir, |yocto| &yocto.workspace_dir)
@@ -533,28 +533,11 @@ impl WorkerConfig {
         }
         self.provider.validate()?;
         self.workloads.validate(self.vm_type())?;
-        if let Some(podman) = self.podman() {
+        if self.podman().is_some() {
             ensure!(
                 self.worker.hostarch == "x86_64",
                 "rootless Podman certification is limited to x86_64"
             );
-            for (field, path) in [
-                ("build.root_dir", &self.build.root_dir),
-                ("cache.dir", &self.cache.dir),
-            ] {
-                ensure!(
-                    !path.starts_with(&podman.quota_root) && !podman.quota_root.starts_with(path),
-                    "provider.podman.quota_root overlaps {field}"
-                );
-            }
-            if self.package().is_some() {
-                crate::executor::podman::validate_quotas(self)?;
-            } else {
-                ensure!(
-                    podman.output.bytes > self.build.logsizelimit,
-                    "provider.podman.output must cover the build log and result staging"
-                );
-            }
         }
         if let Some(capacity) = &self.capacity {
             ensure!(
@@ -1094,12 +1077,6 @@ mod duration_text {
 
 #[cfg(test)]
 mod tests {
-    macro_rules! podman_settings {
-        () => {
-            "quota_root: /quota, userns_size: 65536, root: {bytes: 8GiB, inodes: 100000}, input: {bytes: 4GiB, inodes: 100000}, output: {bytes: 2GiB, inodes: 100000}, tmp: {bytes: 1GiB, inodes: 100000}"
-        };
-    }
-
     use super::*;
 
     const YAML: &str = r#"
@@ -1372,11 +1349,7 @@ cache: {dir: /var/cache/ubs-worker}
         for invalid in [
             "provider: {kind: kvm}",
             "provider: {kind: podman, kvm: {vm: {}, budget: {}}}",
-            concat!(
-                "provider: {kind: kvm, kvm: {vm: {}, budget: {}}, podman: {",
-                podman_settings!(),
-                "}}"
-            ),
+            "provider: {kind: kvm, kvm: {vm: {}, budget: {}}, podman: {userns_size: 65536}}",
         ] {
             let config = WorkerConfig::parse(&YAML.replace(KVM_PROVIDER, invalid))?;
             assert!(
@@ -1398,11 +1371,22 @@ cache: {dir: /var/cache/ubs-worker}
     }
 
     const KVM_PROVIDER: &str = "provider: {kind: kvm, kvm: {vm: {}, budget: {}}}";
-    const PODMAN_PROVIDER: &str = concat!(
-        "provider: {kind: podman, podman: {",
-        podman_settings!(),
-        "}}"
-    );
+    const PODMAN_PROVIDER: &str = "provider: {kind: podman, podman: {userns_size: 65536}}";
+
+    #[test]
+    fn podman_uses_build_root_and_rejects_legacy_volume_settings() -> Result<()> {
+        let yaml = YAML.replace(KVM_PROVIDER, PODMAN_PROVIDER);
+        let config = WorkerConfig::parse(&yaml)?;
+        assert_eq!(config.disk_pressure_path(), config.build.root_dir);
+        for volume in ["root", "input", "output", "tmp"] {
+            let old = yaml.replace(
+                "userns_size: 65536",
+                &format!("userns_size: 65536, {volume}: {{bytes: 1GiB, inodes: 1000}}"),
+            );
+            assert!(WorkerConfig::parse(&old).is_err(), "{volume} was accepted");
+        }
+        Ok(())
+    }
     const KUBE_PROVIDER: &str = r#"provider:
   kind: kubernetes
   kubernetes:
@@ -1485,8 +1469,7 @@ cache: {dir: /var/cache/ubs-worker}
             assert!(config.package_profile_digest().is_none());
             assert!(config.native_kvm().is_none());
             if let Some(podman) = config.podman() {
-                assert_eq!(podman.root.bytes, 8 << 30);
-                assert_eq!(podman.total_bytes()?, 15 << 30);
+                assert_eq!(podman.userns_size, 65_536);
             }
         }
         Ok(())

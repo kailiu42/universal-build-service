@@ -31,7 +31,7 @@ use ubs_storage_client::{
 mod relay;
 mod writeback;
 
-pub(super) use relay::relays;
+pub(super) use relay::{SSTATE_CONNECTIONS, relays};
 pub(super) use writeback::writeback;
 
 const CHUNK_BYTES: usize = 64 * 1024;

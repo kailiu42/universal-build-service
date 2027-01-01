@@ -25,9 +25,10 @@ use super::{
     kvm::RunResult,
     podman::{Podman, YoctoAttached, YoctoMount},
 };
-use crate::{config::PodmanSettings, slot::DrainCause, yocto::workspace};
+use crate::{slot::DrainCause, yocto::workspace};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_DISK_BYTES: u64 = 16 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 // This runs through the same isolation and mount setup as a build. Neither
@@ -39,7 +40,7 @@ import socket
 import sys
 from pathlib import Path
 sys.path.insert(0, '/opt/ubs/runner')
-from session import mount_type, relay_address
+from session import check_workspace, relay_address
 assert os.getuid() == os.getgid() == 1000
 assert Path('/opt/ubs/release').read_text().strip() == sys.stdin.read()
 assert Path('/opt/ubs/runner/main.py').is_file()
@@ -47,7 +48,7 @@ assert shutil.which('socat')
 assert {name for _, name in socket.if_nameindex()} == {'lo'}
 with socket.socket() as loopback:
     loopback.bind(('127.0.0.1', 0))
-assert mount_type(Path('/ubs/work')) == 'xfs'
+check_workspace(Path('/ubs/work'), podman=True)
 for path in ('/', '/ubs/bitbake', '/ubs/bitbake/source', '/ubs/layers/probe',
              '/ubs/downloads', '/ubs/sockets'):
     assert os.statvfs(path).f_flag & os.ST_RDONLY, path
@@ -69,17 +70,11 @@ print('ubs-yocto-ready')
 pub(crate) struct PodmanYocto {
     digest: String,
     image_id: String,
-    total_bytes: u64,
-    root_bytes: u64,
-    pub(crate) input_bytes: u64,
-    pub(crate) output_bytes: u64,
-    pub(crate) tmp_bytes: u64,
 }
 
 impl PodmanYocto {
     pub(crate) async fn qualify(
         podman: &Podman,
-        geometry: &PodmanSettings,
         release: &str,
         reference: &str,
         digest: &str,
@@ -89,14 +84,25 @@ impl PodmanYocto {
         let backend = Self {
             digest: digest.to_owned(),
             image_id,
-            total_bytes: geometry.total_bytes()?,
-            root_bytes: geometry.root.bytes,
-            input_bytes: geometry.input.bytes,
-            output_bytes: geometry.output.bytes,
-            tmp_bytes: geometry.tmp.bytes,
         };
-        // Podman's startup has already recovered and reserved slot zero.
-        let paths = Paths::create(&geometry.slot_root(0))?;
+        let result = match backend.probe(podman, release, bind_socket).await {
+            Err(error) if error.is::<ReapError>() => return Err(error),
+            result => result,
+        };
+        // Podman only clears files after confirming container removal.
+        podman.cleanup_slot(0)?;
+        result?;
+        Ok(backend)
+    }
+
+    async fn probe(
+        &self,
+        podman: &Podman,
+        release: &str,
+        bind_socket: impl FnOnce(&Path, &str) -> io::Result<tokio::net::UnixListener>,
+    ) -> Result<()> {
+        // Podman's startup has already recovered slot zero.
+        let paths = Paths::create(podman.slot_root(0)?)?;
         let layer = paths.layer("probe");
         private_dir(&layer)?;
         let listener = bind_socket(&paths.sockets, "sstate.sock")?;
@@ -111,11 +117,11 @@ impl PodmanYocto {
         });
         let attached = podman.probe_yocto(
             0,
-            &backend.image_id,
+            &self.image_id,
             Budget {
                 cpu_limit_millis: 1_000,
                 memory_bytes: 256 * 1024 * 1024,
-                disk_bytes: backend.root_bytes,
+                disk_bytes: PROBE_DISK_BYTES,
                 jobs: 1,
             },
             &mounts,
@@ -153,51 +159,43 @@ impl PodmanYocto {
             }
         };
         reap(attached, clean).await?;
+        let End::Exited(status, Some(stdout)) = result? else {
+            anyhow::bail!("Podman Yocto runtime probe did not produce a report");
+        };
+        ensure!(
+            status.success() && stdout == b"ubs-yocto-ready\n",
+            "Podman Yocto runtime probe failed"
+        );
         let uid = rustix::process::geteuid().as_raw();
-        let verify_before_restore = || -> Result<()> {
-            let End::Exited(status, Some(stdout)) = result? else {
-                anyhow::bail!("Podman Yocto runtime probe did not produce a report");
-            };
-            ensure!(
-                status.success() && stdout == b"ubs-yocto-ready\n",
-                "Podman Yocto runtime probe failed"
-            );
-            ensure!(
-                paths.work.symlink_metadata()?.uid() != uid,
-                "Podman Yocto workspace still belongs to the worker before restoration"
-            );
-            Ok(())
-        }();
+        ensure!(
+            paths.work.symlink_metadata()?.uid() != uid,
+            "Podman Yocto workspace still belongs to the worker before restoration"
+        );
         podman.restore_yocto_output(0)?;
-        let verify_after_restore = || -> Result<()> {
-            let path = paths.work.join("probe");
-            let metadata = path.symlink_metadata()?;
-            ensure!(
-                metadata.is_file()
-                    && metadata.uid() == uid
-                    && metadata.permissions().mode() & 0o077 == 0
-                    && fs::read(path)? == b"ubs",
-                "Podman did not restore a private Yocto workspace file to the worker"
-            );
-            Ok(())
-        }();
-        podman.cleanup_slot(0)?;
-        verify_before_restore?;
-        verify_after_restore?;
-        Ok(backend)
+        let path = paths.work.join("probe");
+        let metadata = path.symlink_metadata()?;
+        ensure!(
+            metadata.is_file()
+                && metadata.uid() == uid
+                && metadata.permissions().mode() & 0o077 == 0
+                && fs::read(path)? == b"ubs",
+            "Podman did not restore a private Yocto workspace file to the worker"
+        );
+        Ok(())
     }
 
     pub(crate) fn digest(&self) -> &str {
         &self.digest
     }
 
-    pub(crate) fn budget(&self, grant: &ResourceGrant) -> Result<Budget> {
+    pub(crate) fn budget(grant: &ResourceGrant, expected_disk_bytes: u64) -> Result<Budget> {
         let charged = grant
             .charged
             .as_ref()
             .context("missing Podman Yocto resource charge")?;
         ensure!(
-            charged.disk_bytes == self.total_bytes
+            charged.disk_bytes == expected_disk_bytes
+                && expected_disk_bytes > 0
                 && charged.cpu_millis > 0
                 && charged.cpu_millis <= grant.cpu_limit_millis
                 && charged.memory_bytes > 0
@@ -207,7 +205,7 @@ impl PodmanYocto {
         Ok(Budget {
             cpu_limit_millis: grant.cpu_limit_millis,
             memory_bytes: charged.memory_bytes,
-            disk_bytes: self.root_bytes,
+            disk_bytes: expected_disk_bytes,
             jobs: grant.jobs,
         })
     }
@@ -218,7 +216,11 @@ impl PodmanYocto {
             return Ok(finish(End::Cancelled(mode), Instant::now()));
         }
         let started = Instant::now();
-        let log = open_log(spec.root, spec.log_limit)?;
+        let log = match open_log(spec.root, spec.log_limit) {
+            Ok(log) => log,
+            Err(error) if space_exhausted(&error) => return Ok(finish(End::HostReserve, started)),
+            Err(error) => return Err(error),
+        };
         let image = self.image_id.clone();
         let paths = spec.paths.clone();
         let layers = spec.layers.to_vec();
@@ -226,7 +228,7 @@ impl PodmanYocto {
         let launcher = podman.clone();
         let slot = spec.slot;
         let budget = spec.budget;
-        let mut attached = tokio::task::spawn_blocking(move || {
+        let launch = tokio::task::spawn_blocking(move || {
             let layer_paths = layers
                 .iter()
                 .map(|name| paths.layer(name))
@@ -238,7 +240,13 @@ impl PodmanYocto {
             launcher.launch_yocto(slot, &image, budget, &mounts)
         })
         .await
-        .map_err(|error| ReapError::new(error.into()))??;
+        .map_err(|error| ReapError::new(error.into()))?;
+        let mut attached = match launch {
+            Err(error) if !error.is::<ReapError>() && space_exhausted(&error) => {
+                return Ok(finish(End::HostReserve, started));
+            }
+            result => result?,
+        };
         let (result, clean) = drive(
             &mut attached,
             spec.request,
@@ -249,20 +257,39 @@ impl PodmanYocto {
         )
         .await;
         reap(attached, clean).await?;
-        // The private auto namespace owns its files while the container can
-        // access them. Restore host ownership only after confirmed isolation teardown.
-        tokio::task::spawn_blocking(move || podman.restore_yocto_output(slot))
-            .await
-            .map_err(|error| ReapError::new(error.into()))??;
         let end = match cancellation(&stop) {
             Some(mode) => End::Cancelled(mode),
-            None => result?,
+            None => match result {
+                Err(error) if space_exhausted(&error) => End::HostReserve,
+                result => result?,
+            },
         };
         if matches!(&end, End::Exited(status, _) if matches!(status.code(), Some(125..=127))) {
             anyhow::bail!("Podman could not run the Yocto executor");
         }
-        Ok(finish(end, started))
+        if matches!(&end, End::Exited(..) | End::Timeout) {
+            // Restore after confirmed teardown, only when the worker will
+            // consume output. Cleanup doesn't need to take ownership first.
+            tokio::task::spawn_blocking(move || podman.restore_yocto_output(slot))
+                .await
+                .map_err(|error| ReapError::new(error.into()))??;
+        }
+        Ok(finish(
+            cancellation(&stop).map_or(end, End::Cancelled),
+            started,
+        ))
     }
+}
+
+pub(crate) fn space_exhausted(error: &anyhow::Error) -> bool {
+    use rustix::io::Errno;
+
+    error.chain().any(|cause| {
+        cause.downcast_ref::<Errno>() == Some(&Errno::NOSPC)
+            || cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(crate::resources::disk::exhausted)
+    })
 }
 
 #[derive(Clone)]
@@ -534,16 +561,7 @@ mod tests {
     use ubs_proto::worker::v1::ResourceVector;
 
     #[test]
-    fn fixed_disk_charge_does_not_become_the_writable_root_budget() -> Result<()> {
-        let executor = PodmanYocto {
-            digest: String::new(),
-            image_id: String::new(),
-            total_bytes: 100,
-            root_bytes: 70,
-            input_bytes: 10,
-            output_bytes: 10,
-            tmp_bytes: 10,
-        };
+    fn budget_requires_the_exact_shared_disk_class() -> Result<()> {
         let mut grant = ResourceGrant {
             charged: Some(ResourceVector {
                 disk_bytes: 100,
@@ -553,14 +571,27 @@ mod tests {
             cpu_limit_millis: 1000,
             jobs: 1,
         };
-        assert_eq!(executor.budget(&grant)?.disk_bytes, 70);
-        for disk_bytes in [70, 101] {
+        assert_eq!(PodmanYocto::budget(&grant, 100)?.disk_bytes, 100);
+        for disk_bytes in [99, 101] {
             if let Some(charged) = &mut grant.charged {
                 charged.disk_bytes = disk_bytes;
             }
-            assert!(executor.budget(&grant).is_err());
+            assert!(PodmanYocto::budget(&grant, 100).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn disk_exhaustion_is_detected_through_io_context() {
+        use rustix::io::Errno;
+
+        let error = |errno: Errno| {
+            anyhow::Error::from(io::Error::from_raw_os_error(errno.raw_os_error()))
+                .context("copying Yocto data")
+        };
+        assert!(space_exhausted(&error(Errno::NOSPC)));
+        assert!(space_exhausted(&Errno::NOSPC.into()));
+        assert!(!space_exhausted(&error(Errno::ACCESS)));
     }
 
     #[tokio::test]

@@ -21,7 +21,10 @@ static INCARNATION: LazyLock<io::Result<String>> = LazyLock::new(|| {
 });
 
 /// Probe the host and assemble the initial worker advertisement. The session adds resume entries.
-pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
+pub(crate) fn hello(
+    config: &WorkerConfig,
+    resources: &crate::resources::Resources,
+) -> Result<Hello> {
     let worker = &config.worker;
     let cpuinfo = fs::read_to_string("/proc/cpuinfo").context("reading /proc/cpuinfo")?;
     let cpu = parse_cpuinfo(&worker.hostarch, &cpuinfo);
@@ -36,16 +39,7 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
         ),
         VmType::Podman => {
             let (memory, _) = physical_memory()?;
-            let slot = config
-                .podman()
-                .context("missing Podman settings")?
-                .total_bytes()?;
-            (
-                memory,
-                0,
-                slot.checked_mul(u64::from(worker.slots))
-                    .context("Podman disk capacity overflows")?,
-            )
+            (memory, 0, resources.certified_disk_budget())
         }
         VmType::Kube => {
             let capacity = config

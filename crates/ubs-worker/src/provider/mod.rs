@@ -301,13 +301,9 @@ fn qualified_profile(config: &WorkerConfig, profile: [u8; 32]) -> [u8; 32] {
         return profile;
     };
     let mut hash = Hasher::new();
-    hash.update(b"ubs-worker/podman-geometry/v1\0");
+    hash.update(b"ubs-worker/podman-workspace/v1\0");
     hash.update(profile);
     hash.update(settings.userns_size.to_le_bytes());
-    for (_, quota) in settings.volumes() {
-        hash.update(quota.bytes.to_le_bytes());
-        hash.update(quota.inodes.to_le_bytes());
-    }
     hash.finalize().into()
 }
 

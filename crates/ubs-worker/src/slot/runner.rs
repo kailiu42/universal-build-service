@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context as _;
 use tokio::{
     fs,
     sync::{mpsc, watch},
@@ -194,20 +195,8 @@ impl Job {
         stop: watch::Sender<CancelMode>,
         events: mpsc::UnboundedSender<super::Event>,
     ) -> Disposition {
-        let input = match self.runtime.package_provider() {
-            Ok(PackageProvider::Kvm) => None,
-            Ok(PackageProvider::Podman(_)) => {
-                match podman::SlotInput::new(&self.runtime.config, self.slot) {
-                    Ok(input) => Some(input),
-                    Err(error) => {
-                        self.drain_host(
-                            &events,
-                            DrainCause::with_error("podman_input_quota", error),
-                        );
-                        return Disposition::InvalidGrant;
-                    }
-                }
-            }
+        match self.runtime.package_provider() {
+            Ok(PackageProvider::Kvm | PackageProvider::Podman(_)) => {}
             Ok(PackageProvider::Kubernetes(controller)) => {
                 return self.run_package_pod(controller, &xml, &stop, &events).await;
             }
@@ -215,11 +204,25 @@ impl Job {
                 tracing::warn!(job_id = self.id, %error, "Package assignment has no admitted provider");
                 return Disposition::InvalidGrant;
             }
-        };
-        if let Err(error) = self.initialize().await {
-            self.drain_host(&events, DrainCause::with_error("job_directory", error));
-            return Disposition::Quarantined;
         }
+        let input = match self.initialize().await.and_then(|workspace| {
+            workspace
+                .map(|workspace| {
+                    let bytes = self
+                        .runtime
+                        .resources
+                        .podman_slot_disk()
+                        .context("missing Podman fixed disk class")?;
+                    podman::SlotInput::new(workspace, bytes)
+                })
+                .transpose()
+        }) {
+            Ok(input) => input,
+            Err(error) => {
+                self.drain_host(&events, DrainCause::with_error("job_directory", error));
+                return Disposition::Quarantined;
+            }
+        };
         if let Some(input) = &input
             && let Err(error) = fs::DirBuilder::new().mode(0o700).create(&input.path).await
         {
@@ -254,7 +257,7 @@ impl Job {
             Err(Superseded) => Err(Superseded),
         };
         // KVM also has an execution directory to retire before publication.
-        // Podman has reaped its container and retains quota-backed staging
+        // Podman has reaped its container and retains private staging
         // until publication has finished with those files.
         if input.is_none()
             && !self
@@ -435,12 +438,24 @@ impl Job {
         }
     }
 
-    async fn initialize(&self) -> std::io::Result<()> {
+    async fn initialize(&self) -> anyhow::Result<Option<&Path>> {
+        let workspace = self
+            .runtime
+            .podman
+            .as_ref()
+            .map(|podman| podman.slot_root(self.slot))
+            .transpose()?;
+        if let Some(slot) = workspace {
+            anyhow::ensure!(
+                self.root.parent().and_then(Path::parent) == Some(slot),
+                "Podman job output is not in the verified slot workspace"
+            );
+        }
         fs::DirBuilder::new().mode(0o700).create(&self.root).await?;
         for name in [super::OWNER, ".build.log", ".build.meta"] {
             fs::File::create_new(self.root.join(name)).await?;
         }
-        Ok(())
+        Ok(workspace)
     }
 
     async fn failed(&self, outcome: JobOutcome, reason: &str) -> BuildResult {
@@ -666,11 +681,11 @@ impl Job {
                         && let inputs::InputError::Storage(
                             ubs_storage_client::worker::DataPlaneError::Io(cause),
                         ) = &error
-                        && podman::quota_exhausted(cause)
+                        && crate::resources::disk::exhausted(cause)
                     {
                         return Err(PrepareError::new(
                             "input_staging",
-                            "build inputs exceeded the Podman slot quota",
+                            "Podman build filesystem is out of space or inodes",
                             Some(JobOutcome::Failed),
                         ));
                     }

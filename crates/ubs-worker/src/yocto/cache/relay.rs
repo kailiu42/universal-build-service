@@ -41,7 +41,7 @@ use ubs_storage_client::{
 
 use super::{CHUNK_BYTES, LimitedFile, SOCKET_NAMES, bind, domains, private_dir};
 
-const SSTATE_CONNECTIONS: usize = 32;
+pub(in crate::yocto) const SSTATE_CONNECTIONS: usize = 32;
 const BBSERV_CONNECTIONS: usize = 8;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const SSTATE_TIMEOUT: Duration = Duration::from_secs(600);

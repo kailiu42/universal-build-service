@@ -1490,6 +1490,21 @@ worker ID and enrollment for the native KVM pool `staging-primary`.
 Record the current routing, configs, and known-good boot inputs before
 changing anything. If host or offer qualification fails, stop here.
 
+For an existing Podman instance, follow the
+[worker upgrade procedure](../worker/README.md#upgrade-an-existing-podman-worker):
+drain and unregister the old instance before qualifying and enrolling
+the new offer fingerprint. Confirm the slot's `Fixed` disk class matches
+the certified budget divided by slots (rounded down), and record the
+space and inode watermark results for the host filesystem. These
+watermarks pause admission; they do not limit an individual build's writes.
+
+Keep this bootstrap pool RPM-only unless each added format has separate
+[package qualification evidence](../worker/README.md#qualify-additional-package-formats).
+For four-format coverage, record the image and offer digests, offline
+builds with frozen dependencies, downloadable outputs and successful
+installs in disposable roots for RPM, Debian, Arch and Alpine. This is
+separate from the real KVM kernel boot check below.
+
 ### Seed over HTTPS
 
 Arrange an exclusive seed window with the deployment owner: suspend and

@@ -1,11 +1,11 @@
-use std::{collections::BTreeMap, net::IpAddr, path::PathBuf};
+use std::{collections::BTreeMap, net::IpAddr};
 
 use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use ubs_scratch::admission::{KATA_RUNTIME, USERNS_RUNTIME};
 
-use super::{NativeKvm, Vm, VmType, absolute_path, optional_section, size_text};
+use super::{NativeKvm, Vm, VmType, optional_section, size_text};
 use crate::kube::{Kubernetes, NativeVolume};
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -52,47 +52,8 @@ struct KvmSettings {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PodmanSettings {
-    pub(crate) quota_root: PathBuf,
     #[schemars(range(min = 65536))]
     pub(crate) userns_size: u32,
-    pub(crate) root: Quota,
-    pub(crate) input: Quota,
-    pub(crate) output: Quota,
-    pub(crate) tmp: Quota,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Quota {
-    #[serde(deserialize_with = "size_text::deserialize_aligned_bytes")]
-    #[schemars(schema_with = "size_text::mib_u64_schema")]
-    pub(crate) bytes: u64,
-    #[schemars(range(min = 2))]
-    pub(crate) inodes: u64,
-}
-
-impl PodmanSettings {
-    pub(crate) fn volumes(&self) -> [(&'static str, Quota); 4] {
-        [
-            ("root", self.root),
-            ("input", self.input),
-            ("output", self.output),
-            ("tmp", self.tmp),
-        ]
-    }
-
-    pub(crate) fn total_bytes(&self) -> Result<u64> {
-        self.volumes()
-            .into_iter()
-            .try_fold(0_u64, |sum, (_, quota)| {
-                sum.checked_add(quota.bytes)
-                    .ok_or_else(|| anyhow::anyhow!("provider.podman quota byte total overflows"))
-            })
-    }
-
-    pub(crate) fn slot_root(&self, slot: u32) -> PathBuf {
-        self.quota_root.join(slot.to_string())
-    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -141,20 +102,9 @@ impl Provider {
             "provider requires 0 < disk_low_percent < disk_high_percent < 100"
         );
         if let Some(settings) = &self.podman {
-            absolute_path("provider.podman.quota_root", &settings.quota_root)?;
             ensure!(
                 settings.userns_size >= 65_536,
                 "provider.podman.userns_size must cover the standard OCI system IDs"
-            );
-            for (name, quota) in settings.volumes() {
-                ensure!(
-                    quota.inodes >= 2,
-                    "provider.podman.{name}.inodes must cover the directory and its contents"
-                );
-            }
-            ensure!(
-                settings.total_bytes()? <= i64::MAX as u64,
-                "provider.podman quota total exceeds the signed disk budget"
             );
         }
         if let Some(settings) = &self.kubernetes {

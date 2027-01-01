@@ -39,33 +39,42 @@ pub(crate) fn check(path: &Path, charged_bytes: u64, reserve: u64, inodes: u64) 
         "Yocto workspace {} must be on local XFS or ext4",
         path.display()
     );
-    free_space(&dir, charged_bytes, reserve, inodes)
+    free_space(path, &dir, charged_bytes, reserve, inodes)
 }
 
 /// Check the reserve of a workspace whose filesystem has already been admitted.
 pub(crate) fn reserve_available(path: &Path, reserve: u64, inodes: u64) -> Result<bool> {
-    free_space(&open_root(path)?, 0, reserve, inodes)
+    free_space(path, &open_root(path)?, 0, reserve, inodes)
 }
 
-fn free_space(dir: &OwnedFd, charged_bytes: u64, reserve: u64, inodes: u64) -> Result<bool> {
+fn free_space(
+    path: &Path,
+    dir: &OwnedFd,
+    charged_bytes: u64,
+    reserve: u64,
+    inodes: u64,
+) -> Result<bool> {
     let stats = fstatvfs(dir)?;
     ensure!(
         !stats.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY),
         "Yocto workspace is on a read-only mount"
     );
+    let available_inodes =
+        crate::resources::disk::inode_counts(path, stats.f_files, stats.f_favail)?
+            .map(|(_, available)| available);
     Ok(fits(
         stats.f_bavail.saturating_mul(stats.f_frsize),
-        stats.f_favail,
+        available_inodes,
         charged_bytes,
         reserve,
         inodes,
     ))
 }
 
-fn fits(available: u64, free_inodes: u64, charged: u64, reserve: u64, inodes: u64) -> bool {
-    charged
-        .checked_add(reserve)
-        .is_some_and(|required| available >= required && free_inodes >= inodes)
+fn fits(available: u64, free_inodes: Option<u64>, charged: u64, reserve: u64, inodes: u64) -> bool {
+    charged.checked_add(reserve).is_some_and(|required| {
+        available >= required && free_inodes.is_none_or(|free| free >= inodes)
+    })
 }
 
 fn open_root(path: &Path) -> rustix::io::Result<OwnedFd> {
@@ -289,10 +298,12 @@ mod tests {
 
     #[test]
     fn space_and_inodes_must_both_cover_reserves() {
-        assert!(fits(20, 4, 15, 5, 4));
-        assert!(!fits(19, 4, 15, 5, 4));
-        assert!(!fits(20, 3, 15, 5, 4));
-        assert!(!fits(u64::MAX, 4, u64::MAX, 1, 4));
+        assert!(fits(20, Some(4), 15, 5, 4));
+        assert!(!fits(19, Some(4), 15, 5, 4));
+        assert!(!fits(20, Some(3), 15, 5, 4));
+        assert!(!fits(u64::MAX, Some(4), u64::MAX, 1, 4));
+        assert!(fits(20, None, 15, 5, 4));
+        assert!(!fits(19, None, 15, 5, 4));
     }
 
     #[test]

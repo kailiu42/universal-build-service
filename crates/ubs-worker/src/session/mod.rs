@@ -497,10 +497,12 @@ impl Supervisor {
             None => Ok(None),
         };
         let path = self.runtime.config.disk_pressure_path();
-        self.slots
-            .disk
-            .as_mut()
-            .is_some_and(|disk| disk.sample(path, pool))
+        self.slots.disk.as_mut().is_some_and(|disk| {
+            let resources = &self.runtime.resources;
+            let previous = resources.podman_disk_capacity(disk.available_bytes());
+            let changed = disk.sample(path, pool);
+            changed || previous != resources.podman_disk_capacity(disk.available_bytes())
+        })
     }
 
     async fn recover(&mut self, capabilities: &ExecutionCapabilities) -> Result<()> {
@@ -1071,7 +1073,10 @@ impl Slots {
     }
 
     fn remaining(&self, resources: &Resources) -> ResourceVector {
-        resources.remaining(self.entries.iter().flatten().map(|slot| slot.charge))
+        resources.remaining_with_disk_sample(
+            self.entries.iter().flatten().map(|slot| slot.charge),
+            self.disk.as_ref().map(DiskPressure::available_bytes),
+        )
     }
 
     fn update_metrics(&self, resources: &Resources) {
@@ -1435,7 +1440,10 @@ impl Slots {
                     if cooled {
                         ResourceVector::default()
                     } else {
-                        resources.advertised(resources.remaining(started().map(|slot| slot.charge)))
+                        resources.advertised(resources.remaining_with_disk_sample(
+                            started().map(|slot| slot.charge),
+                            self.disk.as_ref().map(DiskPressure::available_bytes),
+                        ))
                     }
                 }),
             }),
@@ -2278,9 +2286,7 @@ provider:
       geometry: {}
 "
             }
-            VmType::Podman => {
-                "provider: {kind: podman, podman: {quota_root: /unused/quota, userns_size: 65536, root: {bytes: 8GiB, inodes: 100000}, input: {bytes: 4GiB, inodes: 100000}, output: {bytes: 2GiB, inodes: 100000}, tmp: {bytes: 1GiB, inodes: 100000}}}\n"
-            }
+            VmType::Podman => "provider: {kind: podman, podman: {userns_size: 65536}}\n",
         };
         let yaml = r#"
 worker: {id: worker, pool: test, hostarch: x86_64}
@@ -2297,7 +2303,7 @@ workloads:
 
     #[test]
     fn initial_and_reconnect_native_hello_advertise_only_the_host_architecture() -> Result<()> {
-        let base = crate::hostinfo::hello(&config_fixture(VmType::Kvm))?;
+        let base = crate::hostinfo::hello(&config_fixture(VmType::Kvm), &resource_fixture())?;
         let (mut slots, _observed) = fixture()?;
         let mut assignment = slots.entries[0].take();
         for reconnect in [false, true] {

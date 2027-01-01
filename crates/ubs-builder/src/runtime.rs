@@ -123,8 +123,9 @@ pub fn fuzz_apk_pkginfo(input: &[u8]) -> Result<()> {
 ///
 /// The launcher must supply a Container profile, private namespaces, a
 /// read-only tooling image and `/objects` bind, and a fresh, exclusively
-/// writable, capacity-capped filesystem at `/buildroot`. It must destroy the
-/// whole container if runtime cleanup cannot be confirmed.
+/// writable directory at `/buildroot` on a filesystem with enough free
+/// space for the build budget. It must destroy the whole container if runtime
+/// cleanup cannot be confirmed.
 ///
 /// # Errors
 /// Returns an error if Start is invalid, the transport breaks or cleanup fails.

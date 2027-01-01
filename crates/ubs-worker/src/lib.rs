@@ -102,7 +102,7 @@ pub async fn run(path: &Path) -> Result<()> {
             provider.cgroups.is_some() || provider.podman.is_some(),
         )?;
         provider.qualify(&mut resources).await?;
-        let mut hello = hostinfo::hello(&config)?;
+        let mut hello = hostinfo::hello(&config, &resources)?;
         let capabilities = provider.describe(&config, &resources, &mut hello)?;
         let provider::Probed {
             native_kvm,
