@@ -1,30 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+mod mtree;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read as _, Seek as _};
 
 use super::stream::{Codec, decode};
 use super::tar::{self, Format, Kind, Route};
-use super::{Budget, Identity, Reason, Result, View, io};
+use super::{Budget, Identity, Parser, Reason, Result, View, io};
 use crate::core::arch::{package_name, parse_pkginfo, version_parts};
 
 const MAX_DECLARATION: u64 = 1024 * 1024;
+const MAX_MTREE_BYTES: u64 = 32 * 1024 * 1024;
 
-pub(super) fn archive_name(name: &[u8]) -> bool {
+pub(super) fn parser(name: &[u8]) -> Option<Parser> {
     let stem = [b".gz".as_slice(), b".xz", b".zst", b".bz2"]
         .into_iter()
         .find_map(|suffix| name.strip_suffix(suffix))
         .unwrap_or(name);
-    [b".pkg.tar".as_slice(), b".src.tar"]
-        .into_iter()
-        .any(|suffix| {
-            stem.strip_suffix(suffix)
-                .is_some_and(|base| !base.is_empty())
-        })
+    if stem
+        .strip_suffix(b".pkg.tar")
+        .is_some_and(|base| !base.is_empty())
+    {
+        Some(binary)
+    } else if stem
+        .strip_suffix(b".src.tar")
+        .is_some_and(|base| !base.is_empty())
+    {
+        Some(source)
+    } else {
+        None
+    }
 }
 
-pub(super) fn parse(file: &mut File, size: u64, budget: &mut Budget<'_>) -> Result<View> {
+fn read_package(
+    file: &mut File,
+    size: u64,
+    budget: &mut Budget<'_>,
+    scan: impl FnOnce(&mut dyn std::io::Read, &mut Budget<'_>) -> Result<tar::Digests>,
+) -> Result<(tar::Digests, Vec<u64>)> {
     file.rewind().map_err(io)?;
     let mut magic = [0; 6];
     file.read_exact(&mut magic).map_err(io)?;
@@ -39,36 +54,29 @@ pub(super) fn parse(file: &mut File, size: u64, budget: &mut Budget<'_>) -> Resu
     } else {
         (Codec::Raw, false)
     };
-    let mut binary = None;
-    let mut source = None;
-    let mut archive = SourceArchive::default();
-    let (digests, consumed) = decode(file, 0, size, codec, budget, |reader, budget| {
-        tar::walk(reader, budget, Format::Standard, |entry, body| {
-            let mut parts = entry.name.splitn(3, |&b| b == b'/');
-            let root = parts.next().ok_or(Reason::Malformed)?;
-            let leaf = parts.next();
-            let direct = parts.next().is_none();
-            archive.observe(root, leaf, direct, entry.kind, entry.size);
-            if direct && leaf == Some(b".SRCINFO") {
-                if source.is_some() {
-                    return Err(Reason::DuplicateKey);
-                }
-                source = Some(source_identity(
-                    &entry.declaration(body, MAX_DECLARATION)?,
-                    root,
-                )?);
-                return Ok(Route::Metadata);
-            }
-            if leaf.is_some() {
-                return Ok(Route::Tree);
-            }
-            match root {
+    let (digests, consumed) = decode(file, 0, size, codec, budget, scan)?;
+    if consumed != size {
+        return Err(Reason::TrailingData);
+    }
+    Ok((digests, if gzip { vec![4] } else { Vec::new() }))
+}
+
+fn binary(file: &mut File, size: u64, budget: &mut Budget<'_>) -> Result<View> {
+    let mut identity = None;
+    let mut mtree = None;
+    let mut facts = BTreeMap::new();
+    let (digests, gzip_mtimes) = read_package(file, size, budget, |reader, budget| {
+        tar::walk_members(
+            reader,
+            budget,
+            Format::Standard,
+            |entry, body| match entry.name {
                 b".PKGINFO" => {
                     let contents = entry.declaration(body, MAX_DECLARATION)?;
                     let text =
                         std::str::from_utf8(&contents).map_err(|_| Reason::InvalidIdentity)?;
                     let info = parse_pkginfo(text).map_err(|_| Reason::InvalidIdentity)?;
-                    binary = Some(Identity {
+                    identity = Some(Identity {
                         name: info.name.into_bytes(),
                         version: info.version.into_bytes(),
                         arch: info.arch.into_bytes(),
@@ -76,33 +84,84 @@ pub(super) fn parse(file: &mut File, size: u64, budget: &mut Budget<'_>) -> Resu
                     });
                     Ok(Route::Metadata)
                 }
-                b".BUILDINFO" | b".MTREE" | b".INSTALL" | b".CHANGELOG"
-                    if entry.kind == Kind::File =>
-                {
+                b".MTREE" => {
+                    if entry.kind != Kind::File || entry.size == 0 {
+                        return Err(Reason::Malformed);
+                    }
+                    mtree = Some(entry.declaration(body, MAX_MTREE_BYTES)?);
                     Ok(Route::Metadata)
                 }
-                b".BUILDINFO" | b".MTREE" | b".INSTALL" | b".CHANGELOG" | b".SRCINFO" => {
-                    Err(Reason::Malformed)
+                b".BUILDINFO" | b".INSTALL" | b".CHANGELOG" if entry.kind == Kind::File => {
+                    Ok(Route::Metadata)
                 }
+                b".BUILDINFO" | b".INSTALL" | b".CHANGELOG" => Err(Reason::Malformed),
                 _ => Ok(Route::Tree),
+            },
+            Some(&mut |entry, member| {
+                if entry.name != b".MTREE" {
+                    facts.insert(
+                        entry.name.to_vec(),
+                        mtree::Fact {
+                            kind: entry.kind,
+                            mode: member.mode,
+                            uid: member.uid,
+                            gid: member.gid,
+                            mtime: member.mtime,
+                            size: entry.size,
+                            target: entry.target.map(<[u8]>::to_vec),
+                            sha256: member.sha256,
+                            md5: member.md5,
+                        },
+                    );
+                }
+                Ok(())
+            }),
+        )
+    })?;
+    let identity = identity.ok_or(Reason::InvalidIdentity)?;
+    if let Some(mtree) = mtree {
+        mtree::verify(&mtree, &facts, budget)?;
+    }
+    Ok(view(identity, digests, gzip_mtimes))
+}
+
+fn source(file: &mut File, size: u64, budget: &mut Budget<'_>) -> Result<View> {
+    let mut identity = None;
+    let mut archive = SourceArchive::default();
+    let (digests, gzip_mtimes) = read_package(file, size, budget, |reader, budget| {
+        tar::walk(reader, budget, Format::Standard, |entry, body| {
+            let mut parts = entry.name.splitn(3, |&b| b == b'/');
+            let root = parts.next().ok_or(Reason::Malformed)?;
+            let leaf = parts.next();
+            let direct = parts.next().is_none();
+            archive.observe(root, leaf, direct, entry.kind, entry.size);
+            if direct && leaf == Some(b".SRCINFO") {
+                if identity.is_some() {
+                    return Err(Reason::DuplicateKey);
+                }
+                identity = Some(source_identity(
+                    &entry.declaration(body, MAX_DECLARATION)?,
+                    root,
+                )?);
+                return Ok(Route::Metadata);
             }
+            Ok(Route::Tree)
         })
     })?;
-    if consumed != size {
-        return Err(Reason::TrailingData);
-    }
-    let identity = match (binary, source) {
-        (Some(identity), None) => identity,
-        (None, Some(identity)) if archive.valid(&identity.name) => identity,
-        _ => return Err(Reason::InvalidIdentity),
-    };
-    Ok(View {
+    let identity = identity
+        .filter(|id| archive.valid(&id.name))
+        .ok_or(Reason::InvalidIdentity)?;
+    Ok(view(identity, digests, gzip_mtimes))
+}
+
+fn view(identity: Identity, digests: tar::Digests, gzip_mtimes: Vec<u64>) -> View {
+    View {
         identity,
         metadata: digests.metadata,
         tree: digests.tree,
         signature: None,
-        gzip_mtimes: if gzip { vec![4] } else { Vec::new() },
-    })
+        gzip_mtimes,
+    }
 }
 
 #[derive(Default)]

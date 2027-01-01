@@ -53,13 +53,12 @@ pub(super) fn decode<T>(
     parse: impl FnOnce(&mut dyn Read, &mut Budget<'_>) -> Result<T>,
 ) -> Result<(T, u64)> {
     let len = end.checked_sub(offset).ok_or(Reason::Malformed)?;
-    let fixed_header = if codec == Codec::Gzip {
-        Some(gzip_header(file, offset, len)?)
-    } else {
-        None
-    };
-    if fixed_header.is_some_and(|flags| flags & 0xe0 != 0) {
-        return Err(Reason::Malformed);
+    if codec == Codec::Gzip {
+        file.seek(SeekFrom::Start(offset)).map_err(io)?;
+        let mut header = [0; GZIP_HEADER_LIMIT];
+        let n = len.min(header.len() as u64) as usize;
+        file.read_exact(&mut header[..n]).map_err(io)?;
+        gzip_header(&header[..n], len > n as u64)?;
     }
     file.seek(SeekFrom::Start(offset)).map_err(io)?;
     let mut input = BufReader::new(file.take(len));
@@ -128,20 +127,20 @@ fn consume<T>(
 
 // Validate optional fields before giving the stream to flate2: its header
 // reader collects zero-delimited strings, so do not expose an unbounded one.
-fn gzip_header(file: &mut File, offset: u64, len: u64) -> Result<u8> {
-    file.seek(SeekFrom::Start(offset)).map_err(io)?;
-    let mut header = [0; 4096];
-    let n = len.min(header.len() as u64) as usize;
-    file.read_exact(&mut header[..n]).map_err(io)?;
-    let header = &header[..n];
-    if n < 10 {
+const GZIP_HEADER_LIMIT: usize = 4096;
+
+fn gzip_header(header: &[u8], more: bool) -> Result<()> {
+    if header.len() < 10 {
         return Err(Reason::Truncated);
     }
     if header[..3] != [0x1f, 0x8b, 8] {
         return Err(Reason::Malformed);
     }
     let flags = header[3];
-    let overrun = if len > n as u64 {
+    if flags & 0xe0 != 0 {
+        return Err(Reason::Malformed);
+    }
+    let overrun = if more {
         Reason::Unsupported
     } else {
         Reason::Truncated
@@ -164,5 +163,21 @@ fn gzip_header(file: &mut File, offset: u64, len: u64) -> Result<u8> {
     if flags & 2 != 0 && rest.len() < 2 {
         return Err(overrun);
     }
-    Ok(flags)
+    Ok(())
+}
+
+// Run after the enclosing stream has settled its byte charge. A nested
+// decoder must not start against an uncharged outer stream's budget snapshot.
+pub(super) fn gzip_bytes<T>(
+    mut encoded: &[u8],
+    budget: &mut Budget<'_>,
+    parse: impl FnOnce(&mut dyn Read, &mut Budget<'_>) -> Result<T>,
+) -> Result<T> {
+    let n = encoded.len().min(GZIP_HEADER_LIMIT);
+    gzip_header(&encoded[..n], n != encoded.len())?;
+    let value = consume(flate2::bufread::GzDecoder::new(&mut encoded), budget, parse)?;
+    if !encoded.is_empty() {
+        return Err(Reason::TrailingData);
+    }
+    Ok(value)
 }
