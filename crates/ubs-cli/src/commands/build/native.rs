@@ -7,13 +7,14 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use md5::Md5;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use ubs_builder::core::is_arch_binary;
 use ubs_builder::local::{
-    Dependency, InputObject, InstallFlags, PublicInputs, PublicOrigin, Source,
+    Dependency, InputObject, InstallFlags, LocalBuildPolicy, PublicInputs, PublicOrigin, Source,
 };
 use ubs_cli_core::auth::Authenticator;
 use ubs_cli_core::local_build::{deps, recipe};
@@ -106,6 +107,8 @@ struct Snapshot {
     policy: IsolationPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     check: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    buildtime: Option<u64>,
     profile_id: String,
     recipe: String,
     sources: Vec<SourcePin>,
@@ -200,7 +203,7 @@ impl BootLock {
 /// Resolve ordered, public build inputs without granting remote execution authority.
 pub(super) async fn inputs(
     request: InputRequest<'_>,
-) -> Result<(PublicInputs, BootLock, Option<bool>)> {
+) -> Result<(PublicInputs, BootLock, LocalBuildPolicy)> {
     let target = request.target;
     let kind = request.recipe.kind();
     let arch = architecture(kind, target.arch);
@@ -230,13 +233,15 @@ pub(super) async fn inputs(
 
     let kvm = request.profile_id == super::KVM_CACHE_PROFILE;
     let mut boot_lock = BootLock::default();
-    let (dependencies, runscripts, check) = if let Some(remote) = request.options.remote {
+    let (dependencies, runscripts, check, buildtime) = if let Some(remote) = request.options.remote
+    {
         let upload = recipe_upload(kind, target, &recipe_name, &sources)?;
         let info = remote.build_info(target, Some(upload)).await?;
         check_auth_scope(request.authenticator, request.auth_scope).await?;
         let resolved = deps::BuildDependencies::parse(&info)?;
         validate_buildinfo(resolved.info(), kind, arch)?;
         let check = resolved.info().check;
+        let buildtime = bound_buildtime(resolved.info(), target, config, &recipe_name, &sources)?;
         ensure!(
             resolved.info().build_dependencies.len() < MAX_INPUTS - sources.len(),
             "too many native input objects"
@@ -273,6 +278,7 @@ pub(super) async fn inputs(
                 config: config.to_owned(),
                 policy: request.policy,
                 check,
+                buildtime,
                 profile_id: request.profile_id.to_owned(),
                 recipe: recipe_name.clone(),
                 sources: sources.iter().map(SourcePin::from).collect(),
@@ -285,7 +291,7 @@ pub(super) async fn inputs(
                 save_lock(request.snapshot, &snapshot)?;
             }
         }
-        (dependencies, runscripts, check)
+        (dependencies, runscripts, check, buildtime)
     } else {
         let snapshot = load_lock(request.snapshot)?;
         ensure!(
@@ -323,7 +329,12 @@ pub(super) async fn inputs(
         }
         let (dependencies, runscripts) = open_cached_packages(&objects, snapshot.packages)?;
         check_auth_scope(request.authenticator, request.auth_scope).await?;
-        (dependencies, runscripts, snapshot.check)
+        (
+            dependencies,
+            runscripts,
+            snapshot.check,
+            validate_buildtime(snapshot.buildtime)?,
+        )
     };
 
     let inputs = PublicInputs {
@@ -339,7 +350,79 @@ pub(super) async fn inputs(
         dependencies,
         runscripts: Some(runscripts),
     };
-    Ok((inputs, boot_lock, check))
+    Ok((
+        inputs,
+        boot_lock,
+        LocalBuildPolicy {
+            buildtime,
+            snapshot_checks: check,
+            override_checks: None,
+        },
+    ))
+}
+
+fn validate_buildtime(buildtime: Option<u64>) -> Result<Option<u64>> {
+    ensure!(
+        buildtime.is_none_or(|time| time <= i64::MAX as u64),
+        "native buildtime exceeds the supported Unix seconds range"
+    );
+    Ok(buildtime.filter(|time| *time != 0))
+}
+
+fn bound_buildtime(
+    info: &BuildInfo,
+    target: LogTarget<'_>,
+    config: &str,
+    recipe: &str,
+    sources: &[Source],
+) -> Result<Option<u64>> {
+    if matches!(info.buildtime, None | Some(0))
+        || info.project.as_ref().map(|value| value.as_str()) != Some(target.project)
+        || info.repository.as_ref().map(|value| value.as_str()) != Some(target.repository)
+        || info.package.as_ref().map(|value| value.as_str()) != Some(target.package)
+        || info.arch.as_ref().map(|value| value.as_str()) != Some(target.arch)
+        || info.config.as_deref() != Some(config)
+        || info.file.as_deref() != Some(recipe)
+    {
+        return Ok(None);
+    }
+    let Some(expected) = info.verifymd5.as_ref().or(info.srcmd5.as_ref()) else {
+        return Ok(None);
+    };
+    if expected.as_str().len() != 32 {
+        return Ok(None);
+    }
+
+    // POST submits only the recipe inputs. Bind the epoch independently to
+    // the complete OBS source manifest (including the recipe), in filename order.
+    let mut manifest = Md5::new();
+    let mut encoded = [0u8; 32];
+    for source in sources {
+        let mut md5 = Md5::new();
+        let content = hash_file_with(
+            &source.object.file,
+            Some(source.object.size_bytes),
+            |bytes| {
+                md5.update(bytes);
+                Ok(())
+            },
+        )
+        .with_context(|| format!("recheck native source {:?}", source.name))?;
+        ensure!(
+            content == Content::from(&source.object),
+            "native source {:?} changed while resolving buildinfo",
+            source.name
+        );
+        hex::encode_to_slice(md5.finalize(), &mut encoded)?;
+        manifest.update(encoded);
+        manifest.update(b"  ");
+        manifest.update(source.name.as_bytes());
+        manifest.update(b"\n");
+    }
+    if manifest.finalize().as_slice() != decode_md5(expected.as_str())? {
+        return Ok(None);
+    }
+    validate_buildtime(info.buildtime)
 }
 
 async fn check_auth_scope(authenticator: &Authenticator, expected: &str) -> Result<()> {
@@ -766,7 +849,15 @@ fn open_regular(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn hash_file(mut file: &File, expected_size: Option<u64>, mut copy: impl Write) -> Result<Content> {
+fn hash_file(file: &File, expected_size: Option<u64>, mut copy: impl Write) -> Result<Content> {
+    hash_file_with(file, expected_size, |bytes| copy.write_all(bytes))
+}
+
+fn hash_file_with(
+    mut file: &File,
+    expected_size: Option<u64>,
+    mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Result<Content> {
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "input is not a regular file");
     let size = meta.len();
@@ -784,7 +875,7 @@ fn hash_file(mut file: &File, expected_size: Option<u64>, mut copy: impl Write) 
             break;
         }
         hash.update(&buffer[..read]);
-        copy.write_all(&buffer[..read])?;
+        consume(&buffer[..read])?;
     }
     ensure!(
         limit.limit() == 0 && limit.get_ref().metadata()?.len() == size,
@@ -930,10 +1021,26 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn recipe_checks_use_only_current_buildinfo_or_matching_offline_lock() -> Result<()> {
+    async fn native_policy_uses_only_current_buildinfo_or_matching_offline_lock() -> Result<()> {
         const SPEC: &[u8] = b"Name: pkg\n";
+        const CONFIG: &str = "Type: spec\n";
+        const EPOCH: u64 = 1_735_689_600;
         let arch = super::super::host_arch();
         let endpoint = format!("/build/P/standard/{arch}/pkg/_buildinfo");
+        let manifest = hex::encode(Md5::digest(format!(
+            "{}  pkg.spec\n{}  source.tar\n",
+            hex::encode(Md5::digest(SPEC)),
+            hex::encode(Md5::digest(b"original"))
+        )));
+        let bound = |epoch: u64| {
+            format!(
+                "<buildinfo project=\"P\" repository=\"standard\" package=\"pkg\"><arch>{arch}</arch>\
+             <file>pkg.spec</file><config>{CONFIG}</config><verifymd5>{manifest}</verifymd5>\
+             <buildtime>{epoch}</buildtime><check>0</check></buildinfo>"
+            )
+        };
+        let post =
+            |body: String| ScriptedStep::new("POST", &endpoint, 200, body).with_body(SPEC, false);
         let buildinfo = |check: &str| {
             ScriptedStep::new(
                 "POST",
@@ -950,6 +1057,14 @@ mod tests {
             buildinfo("<check>2</check>"),
             ScriptedStep::new("POST", &endpoint, 500, "buildinfo unavailable")
                 .with_body(SPEC, false),
+            post(bound(0)),
+            post(bound(EPOCH).replace("<config>Type: spec", "<config>Type: other")),
+            post(bound(EPOCH).replace("package=\"pkg\"", "package=\"other\"")),
+            post(bound(EPOCH).replace(&format!("<verifymd5>{manifest}</verifymd5>"), "")),
+            post(bound(EPOCH).replace("buildtime", "revtime")),
+            post(bound(i64::MAX as u64 + 1)),
+            post(bound(EPOCH)),
+            post(bound(EPOCH)),
         ])
         .await;
         let work = tempfile::tempdir()?;
@@ -957,6 +1072,8 @@ mod tests {
         fs::create_dir(&checkout)?;
         let spec = checkout.join("pkg.spec");
         fs::write(&spec, SPEC)?;
+        let archive = checkout.join("source.tar");
+        fs::write(&archive, "original")?;
         let recipe = recipe::Recipes::explicit(spec.clone())?
             .select("pkg", "standard", Some(recipe::Kind::Rpm))?
             .context("fixture recipe missing")?;
@@ -982,7 +1099,7 @@ mod tests {
             },
             checkout: &checkout,
             recipe: &recipe,
-            config: b"Type: spec\n",
+            config: CONFIG.as_bytes(),
             options: deps::DependencyOptions {
                 remote: online.then_some(&remote),
                 api_url: host.apiurl.as_str(),
@@ -1001,14 +1118,18 @@ mod tests {
         };
 
         for expected in [Some(false), Some(true), None] {
-            assert_eq!(inputs(request(true)).await?.2, expected);
-            assert_eq!(inputs(request(false)).await?.2, expected);
+            for online in [true, false] {
+                let policy = inputs(request(online)).await?.2;
+                assert_eq!(policy.snapshot_checks, expected);
+                assert_eq!(policy.buildtime, None);
+            }
         }
         // A snapshot with no check field has the original lock format.
         let original = fs::read(&snapshot)?;
         let data = &original[LOCK_MAGIC.len() + 32..];
         let json: serde_json::Value = serde_json::from_slice(data)?;
         assert!(json.get("check").is_none());
+        assert!(json.get("buildtime").is_none());
 
         for expected in ["invalid buildinfo", "500"] {
             let error = inputs(request(true))
@@ -1017,11 +1138,35 @@ mod tests {
             assert!(format!("{error:#}").contains(expected), "{error:#}");
             assert_eq!(fs::read(&snapshot)?, original);
         }
-        fs::write(spec, "Name: pkg\nVersion: 2\n")?;
+        for _ in 0..5 {
+            assert_eq!(inputs(request(true)).await?.2.buildtime, None);
+            assert_eq!(inputs(request(false)).await?.2.buildtime, None);
+        }
+        let error = inputs(request(true))
+            .await
+            .expect_err("bound epoch out of range");
+        assert!(error.to_string().contains("Unix seconds range"));
+        assert_eq!(inputs(request(true)).await?.2.buildtime, Some(EPOCH));
+        let mut lock = load_lock(&snapshot)?;
+        assert_eq!(inputs(request(false)).await?.2.buildtime, Some(EPOCH));
+        lock.buildtime = Some(0);
+        save_lock(&snapshot, &lock)?;
+        assert_eq!(inputs(request(false)).await?.2.buildtime, None);
+        lock.buildtime = Some(i64::MAX as u64 + 1);
+        save_lock(&snapshot, &lock)?;
+        let error = inputs(request(false))
+            .await
+            .expect_err("locked epoch out of range");
+        assert!(error.to_string().contains("Unix seconds range"));
+        lock.buildtime = Some(EPOCH);
+        save_lock(&snapshot, &lock)?;
+        fs::write(archive, "modified")?;
         let error = inputs(request(false))
             .await
             .expect_err("changed source bytes must invalidate the lock");
         assert!(error.to_string().contains("no longer matches"), "{error:#}");
+        assert_eq!(inputs(request(true)).await?.2.buildtime, None);
+        assert_eq!(inputs(request(false)).await?.2.buildtime, None);
         server.verify().expect("offline must not contact the API");
         Ok(())
     }
@@ -1046,6 +1191,7 @@ mod tests {
                         config: format!("Type: spec\n# {profile}"),
                         policy: IsolationPolicy::Any,
                         check: None,
+                        buildtime: None,
                         profile_id: profile.into(),
                         recipe: "pkg.spec".into(),
                         sources: Vec::new(),
@@ -1132,6 +1278,7 @@ mod tests {
             config: "BinaryType: rpm\n".into(),
             policy: IsolationPolicy::Any,
             check: None,
+            buildtime: None,
             profile_id: "test-profile".into(),
             recipe: "pkg.spec".into(),
             sources: Vec::new(),
@@ -1238,6 +1385,7 @@ mod tests {
             config: str::from_utf8(config)?.to_owned(),
             policy: IsolationPolicy::Vm,
             check: Some(false),
+            buildtime: None,
             profile_id: "test-profile".into(),
             recipe: name,
             sources: sources.iter().map(SourcePin::from).collect(),
@@ -1251,7 +1399,7 @@ mod tests {
         assert_eq!(metadata.profile_id, "test-profile");
         let (input, _, checks) = inputs(request()).await?;
         assert_eq!(input.recipe, "pkg.spec");
-        assert_eq!(checks, Some(false));
+        assert_eq!(checks.snapshot_checks, Some(false));
 
         let kvm_request = || InputRequest {
             profile_id: super::super::KVM_CACHE_PROFILE,
@@ -1278,7 +1426,7 @@ mod tests {
         .publish(&lock, kernel_object, &authenticator, &auth_scope)
         .await?;
         let (_, boot_lock, checks) = inputs(kvm_request()).await?;
-        assert_eq!(checks, Some(false));
+        assert_eq!(checks.snapshot_checks, Some(false));
         boot_lock.verify(kernel_object)?;
         let error = boot_lock
             .verify([43; 32])

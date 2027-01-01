@@ -34,6 +34,7 @@ url.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 hex.workspace = true
+md-5.workspace = true
 ubs-builder.workspace = true
 rustix = { workspace = true, features = ["termios"] }
 sha2.workspace = true

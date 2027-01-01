@@ -6491,6 +6491,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
+ "md-5",
  "qrcode",
  "quick-xml",
  "reqwest",
