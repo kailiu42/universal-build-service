@@ -18,7 +18,7 @@ use ubs_proto::builder::v1::{
     File as FileChunk, FileEntry, FileRole, Manifest, RecipeFormat, envelope::Body,
 };
 
-use super::{Context, IO_BUFFER, alpine, arch as arch_packages, debian, rpm};
+use super::{Context, GUEST_WORKDIR, IO_BUFFER, alpine, arch as arch_packages, debian, rpm};
 use crate::core::{
     PESIGN_RECIPE, PESIGN_REPACKAGE_FEATURE, PESIGN_REQUEST_SUFFIX, optional_empty_pesign_handoff,
     validate_manifest, validate_output_name,
@@ -127,7 +127,7 @@ pub(super) fn collect(
     let root = open(context.root, dir_flags(), Mode::empty())?;
     let top = openat(
         &root,
-        rpm::RPM_TOPDIR.trim_start_matches('/'),
+        GUEST_WORKDIR.trim_start_matches('/'),
         dir_flags(),
         Mode::empty(),
     )?;

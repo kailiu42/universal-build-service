@@ -658,23 +658,60 @@ exit $?
 
 #[test]
 #[ignore = "requires a capped reflink filesystem, rootless Podman and the pinned Arch which fixture"]
-fn builds_which_twice_on_fresh_roots_and_installs_offline() -> Result<()> {
-    use super::{ShellExit, TerminalAction, terminal};
+fn reproducibility_which_on_fresh_roots_and_installs_offline() -> Result<()> {
+    use super::{
+        REPLAY_SOURCE_MTIMES, ShellExit, TerminalAction, archive_metadata,
+        assert_native_build_date, assert_reproducibility, metadata_field, relocate_sources,
+        terminal, unix_seconds,
+    };
 
     let mut test = Setup::new()?;
-    let run = test.run("which", which_sources(&test.fixture, true)?, test.budget)?;
-    for attempt in 0..2 {
+    for mtime in REPLAY_SOURCE_MTIMES {
+        let attempt = tempdir()?;
+        let input = relocate_sources(
+            inputs(&test.fixture, "which", which_sources(&test.fixture, true)?)?,
+            attempt.path(),
+            mtime,
+        )?;
+        let run = LocalRun::new(input, test.profile.clone(), test.budget)?;
         let baseline = test.baseline()?;
-        let (installed, log) = test.observe(|session| run.install(baseline.fresh(), session));
+        let (installed, log) = test.harness.observe(attempt.path(), |session| {
+            run.install(baseline.fresh(), session)
+        });
         let identity = installed
-            .with_context(|| format!("install Arch root {attempt}:\n{}", log_tail(&log)))?
+            .with_context(|| format!("install Arch root for mtime {mtime}:\n{}", log_tail(&log)))?
             .identity();
         let pristine = test.snapshot(&baseline, "pristine")?;
         let working = test.snapshot(&pristine, "working")?;
-        let (outputs, log) = test.observe(|session| run.build(working.work(identity), session));
+        let started = unix_seconds()?;
+        let (outputs, log) = test.harness.observe(attempt.path(), |session| {
+            run.build(working.work(identity), session)
+        });
+        let finished = unix_seconds()?;
         let outputs = outputs
-            .with_context(|| format!("build GNU which on root {attempt}:\n{}", log_tail(&log)))?;
+            .with_context(|| format!("build GNU which for mtime {mtime}:\n{}", log_tail(&log)))?;
+        assert_reproducibility(&log, "arch", attempt.path())?;
         assert_outputs(&outputs, &[WHICH, WHICH_SRC])?;
+        let decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+            File::open(outputs.path().join(WHICH))?,
+            64 * 1024 * 1024,
+        )?;
+        let info = archive_metadata(decoder, ".BUILDINFO")?;
+        for (field, expected) in [
+            ("pkgname", "which"),
+            ("pkgver", "2.26-1"),
+            ("pkgarch", ARCH),
+            ("startdir", "/ubs-build/arch-recipe"),
+            ("builddir", "/ubs-build/arch-build"),
+        ] {
+            assert_eq!(metadata_field(&info, field)?, expected, "{field}");
+        }
+        assert_native_build_date(
+            WHICH,
+            metadata_field(&info, "builddate")?.parse()?,
+            started,
+            finished,
+        )?;
         let (exit, transcript) = terminal(
             &mut test.harness,
             working.work(identity),

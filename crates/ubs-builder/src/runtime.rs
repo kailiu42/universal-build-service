@@ -59,6 +59,7 @@ mod isolation;
 mod outputs;
 mod pod;
 mod pty;
+mod reproducibility;
 mod rpm;
 
 pub(crate) use alpine::visit_apk;
@@ -101,6 +102,9 @@ const BUILD_UID: u32 = 399;
 const BUILD_GID: u32 = 399;
 const IO_BUFFER: usize = 32 * 1024;
 const ROOT_STAMP: &str = ".ubs-installed-root";
+// The root backing device and host workspace are private to the run. Native
+// packaging tools see the same work prefix inside that root on every launch.
+const GUEST_WORKDIR: &str = "/ubs-build";
 const ALPINE_NOFILE: u64 = 1024;
 
 /// Exercise the APK v2 reader and bounded bootstrap extractor.
@@ -615,6 +619,14 @@ fn run_session_with_identity(
         }
         if mode == Some(LocalMode::Install) {
             return context.end_phase();
+        }
+        if !spec
+            .spec()
+            .required_features
+            .iter()
+            .any(|feature| feature == crate::core::PESIGN_REPACKAGE_FEATURE)
+        {
+            context.log(reproducibility::evidence(spec.spec(), profile).as_bytes())?;
         }
         let alpine_expected = match format {
             RecipeFormat::Rpm => {
@@ -1543,7 +1555,7 @@ impl Context<'_> {
     fn materialize_sources(&mut self, directories: &[&str]) -> Result<()> {
         let spec = self.spec;
         let inputs = spec.spec().inputs.as_ref().context("missing inputs")?;
-        let top = self.root.join(rpm::RPM_TOPDIR.trim_start_matches('/'));
+        let top = self.root.join(GUEST_WORKDIR.trim_start_matches('/'));
         let rpm = spec.spec().format() == RecipeFormat::Rpm;
         let uid = Some(Uid::from_raw(BUILD_UID));
         let gid = Some(Gid::from_raw(BUILD_GID));

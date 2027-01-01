@@ -9,6 +9,8 @@ use std::process::Command;
 use anyhow::{Context as _, Result, ensure};
 use ubs_proto::builder::v1::BuildSpec;
 
+use crate::runtime::{GUEST_WORKDIR, reproducibility};
+
 const MAX_SPEC_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -49,14 +51,13 @@ pub(super) fn rpmbuild_argv(
             }
             None => {}
         }
-        if let Some(buildtime) = options.buildtime {
-            command.env("SOURCE_DATE_EPOCH", buildtime.to_string());
-            define(command, "_source_date_epoch_from_changelog", "0");
-            define(command, "use_source_date_epoch_as_buildtime", "1");
-            define(command, "_buildhost", "ubs.invalid");
-        }
     }
-    define(command, "_topdir", super::RPM_TOPDIR);
+    if reproducibility::apply_epoch(command, spec) {
+        define(command, "_source_date_epoch_from_changelog", "0");
+        define(command, "use_source_date_epoch_as_buildtime", "1");
+        define(command, "_buildhost", "ubs.invalid");
+    }
+    define(command, "_topdir", GUEST_WORKDIR);
     define(command, "_sourcedir", "/ubs-build/SOURCES");
     define(command, "_rpmdir", "/ubs-build/RPMS");
     define(command, "_srcrpmdir", "/ubs-build/SRPMS");
@@ -345,6 +346,39 @@ mod tests {
             }
             assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
         }
+    }
+
+    #[test]
+    fn explicit_epoch_preserves_the_recipe_compiler_flags() {
+        let spec = BuildSpec {
+            target_arch: "x86_64".into(),
+            options: Some(BuildOptions {
+                buildtime: Some(1_735_689_600),
+                macros: vec![MacroDefinition {
+                    name: "optflags".into(),
+                    value: "-O1 -g -ffile-prefix-map=/ubs-build=/chosen".into(),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut command = Command::new("rpmbuild");
+        rpmbuild_argv(&mut command, &spec, 2, "flags.spec", BuildMode::Build);
+        let mut optflags = command
+            .get_args()
+            .filter(|arg| arg.to_str().is_some_and(|arg| arg.starts_with("optflags ")));
+        assert_eq!(
+            optflags.next(),
+            Some(OsStr::new(
+                "optflags -O1 -g -ffile-prefix-map=/ubs-build=/chosen"
+            ))
+        );
+        assert_eq!(optflags.next(), None);
+        assert!(
+            command
+                .get_args()
+                .any(|arg| arg == "use_source_date_epoch_as_buildtime 1")
+        );
     }
 
     #[test]

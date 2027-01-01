@@ -535,6 +535,32 @@ fn debian_inputs(root: &Path, package: &[u8]) -> Result<(BuildInfo, PreparedInpu
 }
 
 #[test]
+fn selects_only_the_explicit_build_epoch_in_every_format() -> Result<()> {
+    let config = ubs_buildrecipe::prjconf::read_config(b"x86_64", b"");
+    let mut info = BuildInfo::default();
+    info.revtime = Some(1_700_000_000);
+    for format in [
+        v1::RecipeFormat::Rpm,
+        v1::RecipeFormat::Debian,
+        v1::RecipeFormat::Arch,
+        v1::RecipeFormat::Alpine,
+    ] {
+        for (supplied, expected) in [
+            (None, None),
+            (Some(0), None),
+            (Some(1_735_689_600), Some(1_735_689_600)),
+        ] {
+            info.buildtime = supplied;
+            assert_eq!(
+                options(&info, &config, "x86_64", format)?.buildtime,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn packs_debian_pins_and_preserves_native_vm_bootstrap_selection() -> Result<()> {
     let root = tempfile::tempdir()?;
     // The disk packer checks archive type, while the isolated installer
@@ -569,6 +595,20 @@ fn packs_debian_pins_and_preserves_native_vm_bootstrap_selection() -> Result<()>
     assert_eq!(nevra.version.as_deref(), Some("1.0-rc1"));
     assert_eq!(nevra.release.as_deref(), Some("3+deb12u1"));
     assert_eq!(validated.bootstrap().vminstall, [dep.object_id]);
+    info.buildtime = Some(i64::MAX as u64 + 1);
+    let NativeInputs { start, objects } = pack(root.path(), &info, &prepared, 4096, 4096)?;
+    let Err(error) = validate(
+        &start,
+        "job-42-shadow",
+        &profile(),
+        objects.as_file().metadata()?.len(),
+    ) else {
+        anyhow::bail!("out-of-range buildtime passed native validation");
+    };
+    assert!(matches!(
+        error,
+        ubs_builder::core::ValidationError::Invalid("build time")
+    ));
     Ok(())
 }
 

@@ -635,6 +635,8 @@ fn options(
                 .context("invalid native maxjobs")
         })
         .transpose()?;
+    // Only the explicit frozen buildtime is authoritative. A revision time
+    // does not establish the provenance of the effective source snapshot.
     let mut options = v1::BuildOptions {
         release: info.release.clone(),
         buildtime: info.buildtime.filter(|&time| time != 0),
