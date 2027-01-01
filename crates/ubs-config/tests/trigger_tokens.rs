@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
 use base64::{
@@ -118,8 +118,15 @@ fn rotation_allows_previous_keys_to_remain_without_making_them_active() {
     let dir = tempdir().expect("temporary directory");
     let old_encoded = STANDARD.encode(OLD);
     let new_encoded = URL_SAFE_NO_PAD.encode(NEW);
-    let old = mount(dir.path(), "old", &format!("{old_encoded}\n"), 0o400);
-    let new = mount(dir.path(), "new", &new_encoded, 0o440);
+    let generation = dir.path().join("..generation");
+    fs::create_dir(&generation).expect("create projected data directory");
+    mount(&generation, "old", &format!("{old_encoded}\n"), 0o444);
+    mount(&generation, "new", &new_encoded, 0o644);
+    symlink("..generation", dir.path().join("..data")).expect("link projected data");
+    let old = dir.path().join("old");
+    let new = dir.path().join("new");
+    symlink("..data/old", &old).expect("link old projected key");
+    symlink("..data/new", &new).expect("link new projected key");
     let opts = options(dir.path(), &ring("new", &[("old", &old), ("new", &new)]));
     let config = load::<ApiConfig>(&opts).expect("read both keys during rotation");
     let debug = format!("{config:?}");
@@ -214,11 +221,6 @@ fn only_path_preflight_skips_reading_key_material() {
             0o400,
             "must contain exactly 32 bytes encoded as base64",
         ),
-        (
-            STANDARD.encode(OLD),
-            0o444,
-            "secret file must not grant permissions to other users",
-        ),
         ("\n".to_owned(), 0o400, "secret file is empty"),
     ];
     for (index, (contents, mode, reason)) in malformed.into_iter().enumerate() {
@@ -233,7 +235,7 @@ fn only_path_preflight_skips_reading_key_material() {
         );
 
         opts.secret_files = SecretFiles::PathOnly;
-        check(Component::Api, &opts).expect("skip contents and permissions only");
+        check(Component::Api, &opts).expect("skip opening secret files");
     }
 
     let mut opts = options(dir.path(), &ring("active", &[("active", Path::new(""))]));

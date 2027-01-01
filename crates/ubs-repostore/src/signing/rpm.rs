@@ -79,7 +79,6 @@ mod tests {
         RpmFormat, SignatureHeaderBuilder,
     };
     use ubs_storage_client::sign::proto::SignatureType as WireType;
-    use ubs_storage_client::sign::rpm::verifies;
     use ubs_storage_client::sign::testing::TestSigner;
 
     use super::*;
@@ -242,17 +241,11 @@ mod tests {
         let mut output = rpm.signed_prefix(signature)?;
         output.extend_from_slice(&rpm.headers.header);
         rpm.payload.read_to_end(&mut output)?;
-        let rebuilt = PackageMetadata::parse(&mut output.as_slice())?;
-        assert_eq!(rebuilt.header_bytes()?, rpm.headers.header);
+        let rebuilt = RpmHeaders::read(&mut output.as_slice(), output.len() as u64)?;
+        assert_eq!(rebuilt.header, rpm.headers.header);
         let (public, _) = SignedPublicKey::from_string(signer.public_key())?;
-        let signatures = rebuilt.raw_signatures()?;
-        assert_eq!(signatures.len(), 1);
-        assert!(verifies(
-            &signatures[0],
-            &public,
-            created,
-            &rpm.headers.header
-        ));
+        assert!(rebuilt.verifies_signature(&public, created));
+        assert!(!rebuilt.verifies_signature(&public, created + 1));
         Ok(())
     }
 

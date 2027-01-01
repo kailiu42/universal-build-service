@@ -2,29 +2,21 @@
 
 use std::io::{self, Read};
 
-use aws_lc_rs::hkdf::{HKDF_SHA256, Salt};
-use aws_lc_rs::rsa::KeyPairComponents;
-use aws_lc_rs::signature::{RsaKeyPair, RsaPublicKeyComponents};
-use bytes::BytesMut;
-use num_bigint_dig::BigUint;
 use pgp::armor::{BlockType, Dearmor};
 use pgp::composed::{PacketBodyReader, SignedPublicKey, SignedPublicKeyParser};
-use pgp::crypto::aead::AeadAlgorithm;
-use pgp::crypto::checksum;
-use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
-use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::errors::Error as PgpError;
 use pgp::packet::{Packet, PacketHeader, PublicKey, PublicSubkey, SubpacketData};
 use pgp::ser::Serialize;
 use pgp::types::{
-    KeyDetails, KeyVersion, PacketLength, PublicParams, RsaPublicParams, S2kUsage, StringToKey,
-    Tag, Timestamp,
+    KeyDetails, KeyVersion, PacketLength, Password, PlainSecretParams, PublicParams, S2kUsage,
+    SecretParams, Tag, Timestamp,
 };
 use rsa::traits::PublicKeyParts;
+use rsa::{BoxedUint, PrivateKey};
 use time::OffsetDateTime;
 use ubs_storage_client::sign::openpgp::{direct_certification, user_certification};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::backend::{CryptoError, KeyBackend};
 use crate::keys::{KeyMaterial, datetime, rsa_bits};
@@ -65,10 +57,10 @@ pub fn import(
         secret_key
     };
     let (cert, private) = parse_key(input)?;
-    let bits = rsa_bits(&cert.primary_key).map_err(|_| {
+    rsa_bits(&cert.primary_key).map_err(|_| {
         CryptoError::InvalidImport("requires a v4 RSA signing key of at least 2048 bits")
     })?;
-    let pair = unlock(&cert.primary_key, bits, private, passphrase)?;
+    let private = unlock(&cert.primary_key, private, passphrase)?;
     if !cert.details.revocation_signatures.is_empty() {
         return Err(CryptoError::InvalidImport("primary key is revoked"));
     }
@@ -113,7 +105,14 @@ pub fn import(
             "primary key was created in the future",
         ));
     }
-    KeyMaterial::seal(backend, &pair, &cert, user_id.to_owned(), now, expires_at)
+    KeyMaterial::seal(
+        backend,
+        &private,
+        &cert,
+        user_id.to_owned(),
+        now,
+        expires_at,
+    )
 }
 
 fn parse_key(input: &[u8]) -> Result<(SignedPublicKey, &[u8]), CryptoError> {
@@ -139,8 +138,7 @@ fn parse_key(input: &[u8]) -> Result<(SignedPublicKey, &[u8]), CryptoError> {
     ))
 }
 
-/// Supplies only public packets to rPGP's certificate parser. Its secret packet
-/// parser constructs a RustCrypto RSA private key even for unencrypted input.
+/// Projects the certificate without decoding private subkeys or requiring their passphrases.
 struct PublicPackets<'a> {
     input: &'a [u8],
     private: Option<&'a [u8]>,
@@ -294,225 +292,85 @@ fn read_octet(input: &mut &[u8]) -> io::Result<u8> {
 
 fn unlock(
     public: &PublicKey,
-    bits: usize,
-    mut private: &[u8],
+    private: &[u8],
     passphrase: Option<&str>,
-) -> Result<RsaKeyPair, CryptoError> {
-    let usage = S2kUsage::from(read_octet(&mut private).map_err(|_| INVALID_ENCODING)?);
-    let PublicParams::RSA(params) = public.public_params() else {
+) -> Result<PrivateKey, CryptoError> {
+    let PublicParams::RSA(public_rsa) = public.public_params() else {
         return Err(INVALID_RSA);
     };
-    let convert = |plaintext, malformed| {
-        let mpis = RsaMpis::parse(plaintext, bits).ok_or(malformed)?;
-        convert_rsa(params, mpis)
-    };
-    if usage == S2kUsage::Unprotected {
-        return convert(
-            simple_checksum(private).ok_or(INVALID_ENCODING)?,
-            INVALID_ENCODING,
-        );
-    }
-    let password = passphrase.ok_or(CryptoError::InvalidImport("passphrase required"))?;
-
-    // RFC 9580 §5.5.3: reuse rPGP's S2K and cipher primitives, but retain the
-    // cleartext as bytes rather than asking it to construct a private key.
-    if usage == S2kUsage::Aead {
-        let symmetric =
-            SymmetricKeyAlgorithm::from(read_octet(&mut private).map_err(|_| INVALID_ENCODING)?);
-        let aead = AeadAlgorithm::from(read_octet(&mut private).map_err(|_| INVALID_ENCODING)?);
-        let s2k = StringToKey::try_from_reader(&mut private).map_err(|_| INVALID_ENCODING)?;
-        let nonce = take(&mut private, aead.nonce_size().ok_or(INVALID_ENCODING)?)
-            .map_err(|_| INVALID_ENCODING)?;
-        let mut plaintext = BytesMut::from(private);
-        // Keep the error path here as well so the decrypt buffer is always wiped.
-        let result = decrypt_aead(
-            public,
-            password,
-            symmetric,
-            aead,
-            &s2k,
-            nonce,
-            &mut plaintext,
-        )
-        .and_then(|()| convert(&plaintext, CANNOT_UNLOCK));
-        plaintext.as_mut().zeroize();
-        return result;
-    }
-
-    let (symmetric, s2k) = if let S2kUsage::LegacyCfb(symmetric) = usage {
-        (
-            symmetric,
-            StringToKey::Simple {
-                hash_alg: HashAlgorithm::Md5,
-            },
-        )
+    let usage = S2kUsage::from(*private.first().ok_or(INVALID_ENCODING)?);
+    let password = if usage == S2kUsage::Unprotected {
+        Password::empty()
     } else {
-        let symmetric =
-            SymmetricKeyAlgorithm::from(read_octet(&mut private).map_err(|_| INVALID_ENCODING)?);
-        let s2k = StringToKey::try_from_reader(&mut private).map_err(|_| INVALID_ENCODING)?;
-        (symmetric, s2k)
+        Password::from(passphrase.ok_or(CryptoError::InvalidImport("passphrase required"))?)
     };
-    let iv = take(&mut private, symmetric.block_size()).map_err(|_| INVALID_ENCODING)?;
-    if symmetric.key_size() == 0 || matches!(s2k, StringToKey::Argon2 { .. }) {
-        return Err(CANNOT_UNLOCK);
-    }
-    let key = s2k
-        .derive_key(password.as_bytes(), symmetric.key_size())
-        .map_err(|_| CANNOT_UNLOCK)?;
-    let mut plaintext = Zeroizing::new(private.to_vec());
-    symmetric
-        .decrypt_with_iv_regular(key.as_ref(), iv, &mut plaintext)
-        .map_err(|_| CANNOT_UNLOCK)?;
-    let bytes = if usage == S2kUsage::Cfb {
-        let (bytes, expected) = plaintext.split_last_chunk::<20>().ok_or(CANNOT_UNLOCK)?;
-        if checksum::calculate_sha1([bytes]).map_err(|_| CANNOT_UNLOCK)? != *expected {
-            return Err(CANNOT_UNLOCK);
+    let params = SecretParams::from_slice(
+        private,
+        public.version(),
+        public.algorithm(),
+        public.public_params(),
+    )
+    .map_err(|error| match error {
+        PgpError::RSAError { .. } => INVALID_RSA,
+        _ => INVALID_ENCODING,
+    })?;
+    let plain;
+    let params = match &params {
+        SecretParams::Plain(params) => params,
+        SecretParams::Encrypted(params) => {
+            plain = params
+                .unlock(&password, public, Some(Tag::SecretKey))
+                .map_err(|_| CANNOT_UNLOCK)?;
+            &plain
         }
-        bytes
-    } else {
-        simple_checksum(&plaintext).ok_or(CANNOT_UNLOCK)?
     };
-    convert(bytes, CANNOT_UNLOCK)
-}
-
-fn decrypt_aead(
-    public: &PublicKey,
-    password: &str,
-    symmetric: SymmetricKeyAlgorithm,
-    aead: AeadAlgorithm,
-    s2k: &StringToKey,
-    nonce: &[u8],
-    plaintext: &mut BytesMut,
-) -> Result<(), CryptoError> {
-    let key_size = symmetric.key_size();
-    if key_size == 0
-        || !matches!(
-            s2k,
-            StringToKey::Argon2 { .. } | StringToKey::IteratedAndSalted { .. }
-        )
-        || plaintext.len() < aead.tag_size().ok_or(CANNOT_UNLOCK)?
-    {
-        return Err(CANNOT_UNLOCK);
-    }
-    let key = s2k
-        .derive_key(password.as_bytes(), key_size)
-        .map_err(|_| CANNOT_UNLOCK)?;
-    let tag = u8::from(Tag::SecretKey) | 0xc0;
-    let info = [tag, public.version().into(), symmetric.into(), aead.into()];
-    let prk = Salt::new(HKDF_SHA256, &[]).extract(key.as_ref());
-    let mut okm = Zeroizing::new([0u8; 32]);
-    prk.expand(&[&info], HKDF_SHA256)
-        .and_then(|output| output.fill(okm.as_mut()))
-        .map_err(|_| CANNOT_UNLOCK)?;
-    let mut associated_data = Vec::with_capacity(1 + public.write_len());
-    associated_data.push(tag);
-    public
-        .to_writer(&mut associated_data)
-        .map_err(|_| INVALID_ENCODING)?;
-    aead.decrypt_in_place(&symmetric, okm.as_ref(), nonce, &associated_data, plaintext)
-        .map_err(|_| CANNOT_UNLOCK)
-}
-
-fn simple_checksum(input: &[u8]) -> Option<&[u8]> {
-    let (bytes, expected) = input.split_last_chunk()?;
-    checksum::simple(*expected, bytes).ok()?;
-    Some(bytes)
-}
-
-fn mpi<'a>(input: &mut &'a [u8], modulus_bits: usize) -> Option<&'a [u8]> {
-    let bits = usize::from(u16::from_be_bytes(*take_array(input).ok()?));
-    if bits == 0 || bits > modulus_bits {
-        return None;
-    }
-    let bytes = take(input, bits.div_ceil(8)).ok()?;
-    let encoded_bits = bytes.len() * 8 - bytes[0].leading_zeros() as usize;
-    (bits == encoded_bits).then_some(bytes)
-}
-
-struct RsaMpis<'a> {
-    d: &'a [u8],
-    p: &'a [u8],
-    q: &'a [u8],
-    u: &'a [u8],
-}
-
-impl<'a> RsaMpis<'a> {
-    fn parse(mut private: &'a [u8], bits: usize) -> Option<Self> {
-        let d = mpi(&mut private, bits)?;
-        let p = mpi(&mut private, bits)?;
-        let q = mpi(&mut private, bits)?;
-        let u = mpi(&mut private, bits)?;
-        (private.is_empty() && p != [1] && q != [1]).then_some(Self { d, p, q, u })
-    }
-}
-
-fn convert_rsa(public: &RsaPublicParams, mpis: RsaMpis<'_>) -> Result<RsaKeyPair, CryptoError> {
-    let RsaMpis { d, p, q, u } = mpis;
-    // OpenPGP stores p^-1 mod q, while PKCS#1 requires q^-1 mod p. Swapping the
-    // factors lets us reuse that coefficient. The missing CRT exponents are
-    // derived only during offline format conversion; AWS-LC validates every
-    // component and performs all subsequent RSA signing.
-    let exponent = secret_integer(d);
-    let dp = crt_exponent(&exponent, q);
-    let dq = crt_exponent(&exponent, p);
-    let n = public.key.n().to_be_bytes_trimmed_vartime();
-    let e = public.key.e().to_be_bytes_trimmed_vartime();
-    RsaKeyPair::from_components(&KeyPairComponents {
-        public_key: RsaPublicKeyComponents { n, e },
-        d,
-        p: q,
-        q: p,
-        dP: dp.as_slice(),
-        dQ: dq.as_slice(),
-        qInv: u,
-    })
+    let PlainSecretParams::RSA(secret) = params else {
+        return Err(INVALID_RSA);
+    };
+    // rPGP exposes the decoded RSA components as bytes, not the underlying key.
+    // RustCrypto validates and derives the PKCS#1 parameters from d, p, and q.
+    let components = Zeroizing::new(secret.to_bytes().map_err(|_| INVALID_RSA)?);
+    let (d, p, q, _) = &*components;
+    let bits = public_rsa.key.n().as_ref().bits_precision();
+    let decode = |bytes: &[u8]| BoxedUint::from_be_slice(bytes, bits).map_err(|_| INVALID_RSA);
+    PrivateKey::from_components(
+        public_rsa.key.n().clone().get(),
+        public_rsa.key.e().clone(),
+        decode(d)?,
+        vec![decode(p)?, decode(q)?],
+    )
     .map_err(|_| INVALID_RSA)
-}
-
-fn crt_exponent(exponent: &BigUint, prime: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut modulus = secret_integer(prime);
-    *modulus -= 1u8;
-    let reduced = Zeroizing::new(exponent % &*modulus);
-    Zeroizing::new(reduced.to_bytes_be())
-}
-
-fn secret_integer(big_endian: &[u8]) -> Zeroizing<BigUint> {
-    // BigUint::from_bytes_be makes a reversed byte copy without wiping it.
-    let little_endian = Zeroizing::new(big_endian.iter().rev().copied().collect::<Vec<_>>());
-    Zeroizing::new(BigUint::from_bytes_le(&little_endian))
 }
 
 #[cfg(test)]
 mod tests {
-    use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
     use pgp::composed::{SignedKeyDetails, SignedSecretSubKey};
+    use pgp::crypto::{
+        aead::AeadAlgorithm, checksum, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm,
+    };
     use pgp::packet::{SignatureConfig, SignatureType, Subpacket, UserId};
     use pgp::types::{
-        Mpi, PacketHeaderVersion, Password, PlainSecretParams, S2kParams, SecretParams,
-        SignatureBytes, VerifyingKey,
+        Mpi, PacketHeaderVersion, S2kParams, SignatureBytes, StringToKey, VerifyingKey,
     };
+    use rand::{SeedableRng as _, rngs::StdRng};
 
     use super::*;
     use crate::envelope::EnvelopeBackend;
-    use crate::keys::{fingerprint, parse_public_key};
-    use crate::rsa_key::RsaSigningKey;
+    use crate::keys::{fingerprint, parse_public_key, rsa_public_packet};
 
     const USER: &str = "Importer <import@example.test>";
     const PASSWORD: &str = "import passphrase ";
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "constructs a transferable OpenPGP secret key only for import fixtures"
-    )]
     fn fixture() -> pgp::composed::SignedSecretKey {
         use pgp::composed::SignedSecretKey;
         use pgp::packet::{SecretKey, SecretSubkey};
-        use rsa::PrivateKey;
-        use rsa::pkcs8::DecodePrivateKey;
 
         let created = Timestamp::from_secs(1_700_000_000);
-        let signer = RsaSigningKey::generate(created).expect("generate AWS-LC key");
-        let public = signer.public();
+        let private = PrivateKey::new(&mut StdRng::seed_from_u64(21), 2048)
+            .expect("generate fixture RSA key");
+        let public = rsa_public_packet(&private, created).expect("build fixture public key");
+        let private = SecretParams::Plain(PlainSecretParams::RSA(private.into()));
+        let primary = SecretKey::new(public.clone(), private.clone()).expect("build fixture key");
         let user = UserId::from_str(PacketHeaderVersion::New, USER).expect("encode user ID");
         let mut config = SignatureConfig::v4(
             SignatureType::CertPositive,
@@ -524,15 +382,10 @@ mod tests {
                 .expect("encode certification creation time"),
         );
         let sig = config
-            .sign_certification(&signer, public, &Password::empty(), Tag::UserId, &user)
+            .sign_certification(&primary, &public, &Password::empty(), Tag::UserId, &user)
             .expect("certify imported user ID");
         let details = SignedKeyDetails::new(vec![], vec![], vec![user.into_signed(sig)], vec![]);
 
-        // This conversion is only used to produce a transferable fixture in memory.
-        let der: Pkcs8V1Der<'_> = signer.pair().as_der().expect("export AWS-LC key");
-        let rsa = PrivateKey::from_pkcs8_der(der.as_ref()).expect("decode fixture key");
-        let private = SecretParams::Plain(PlainSecretParams::RSA(rsa.into()));
-        let primary = SecretKey::new(public.clone(), private.clone()).expect("build fixture key");
         let subkey = PublicSubkey::new(
             KeyVersion::V4,
             PublicKeyAlgorithm::RSA,
@@ -546,8 +399,8 @@ mod tests {
             public.algorithm(),
             HashAlgorithm::Sha256,
         )
-        .sign_subkey_binding(&signer, public, &Password::empty(), &subkey)
-        .expect("bind subkey without RustCrypto signing");
+        .sign_subkey_binding(&primary, &public, &Password::empty(), &subkey)
+        .expect("bind subkey");
         let subkey = SecretSubkey::new(subkey, private).expect("build secret subkey");
         let subkey = SignedSecretSubKey::new(subkey, vec![binding]);
         SignedSecretKey::new(primary, details, vec![], vec![subkey])
@@ -703,10 +556,11 @@ mod tests {
         let sum = checksum::calculate_simple(&bad_factors[1..]).to_be_bytes();
         bad_factors.extend_from_slice(&sum);
         let bad = replace_primary_secret(fixture.primary_key.public_key(), &plain, &bad_factors);
-        assert!(matches!(
-            import(&backend, &bad, None),
-            Err(CryptoError::InvalidImport("invalid key encoding"))
-        ));
+        let error = import(&backend, &bad, None).expect_err("reject invalid RSA factors");
+        assert!(
+            matches!(error, CryptoError::InvalidImport("invalid RSA private key")),
+            "{error}"
+        );
         let mut multiple = Zeroizing::new(Vec::with_capacity(plain.len() * 2));
         multiple.extend_from_slice(&plain);
         multiple.extend_from_slice(&plain);

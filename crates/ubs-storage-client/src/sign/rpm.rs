@@ -4,10 +4,10 @@ use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use pgp::composed::{Deserializable as _, DetachedSignature, SignedPublicKey};
+use pgp::composed::SignedPublicKey;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
-use pgp::packet::{Packet, PacketParser, SignatureType, SignatureVersion};
+use pgp::packet::{Packet, PacketParser, Signature, SignatureType, SignatureVersion};
 use rpm::{
     Header, HeaderEntry, IndexData, IndexSignatureTag as Tag, IndexTag, LEAD_SIZE, PackageMetadata,
     RpmFormat, SignatureHeaderBuilder,
@@ -138,18 +138,14 @@ impl RpmHeaders {
     /// Returns invalid data for an invalid packet or original signature header,
     /// or an error if the replacement header cannot be encoded.
     pub fn signed_prefix(&mut self, signature: Vec<u8>) -> io::Result<Vec<u8>> {
-        validate_signature(&signature)?;
-        let format = format(&self.metadata);
-        let builder = SignatureHeaderBuilder::from_existing(&self.metadata.signature)
-            .map_err(|error| malformed(format!("cannot read old RPM signature header: {error}")))?;
-        let unsigned = builder
-            .format(format)
-            .clear_signatures()
-            .calculate_digests(&self.header)
-            .build()
-            .map_err(|error| io::Error::other(format!("building RPM signature header: {error}")))?;
-        self.metadata.signature =
-            signature_header(unsigned, &self.metadata.signature, format, signature)?;
+        parse_signature(&signature)
+            .ok_or_else(|| malformed("expected one v4 binary RSA/SHA-256 signature"))?;
+        self.metadata.signature = signature_header(
+            &self.metadata.signature,
+            &self.header,
+            format(&self.metadata),
+            signature,
+        )?;
         let prefix_len = self.metadata.get_package_segment_offsets().header as usize;
         let mut writer = PrefixWriter {
             bytes: Vec::with_capacity(prefix_len),
@@ -159,11 +155,15 @@ impl RpmHeaders {
             .write(&mut writer)
             .map_err(|error| io::Error::other(format!("encoding RPM signature header: {error}")))?;
         writer.bytes[..self.lead.len()].copy_from_slice(&self.lead);
+        let raw = &writer.bytes[self.lead.len()..];
+        let kind = HeaderKind::Signature;
+        HeaderLayout::read(&raw[..INDEX_HEADER_BYTES], raw.len() as u64, kind)?
+            .validate(raw, kind)?;
         Ok(writer.bytes)
     }
 }
 
-fn validate_signature(bytes: &[u8]) -> io::Result<()> {
+fn parse_signature(bytes: &[u8]) -> Option<Signature> {
     let mut packets = PacketParser::new(bytes);
     if let Some(Ok(Packet::Signature(sig))) = packets.next()
         && packets.into_inner().is_empty()
@@ -174,17 +174,26 @@ fn validate_signature(bytes: &[u8]) -> io::Result<()> {
             .config()
             .is_some_and(|config| config.pub_alg == PublicKeyAlgorithm::RSA)
     {
-        return Ok(());
+        return Some(sig);
     }
-    Err(malformed("expected one v4 binary RSA/SHA-256 signature"))
+    None
 }
 
 fn signature_header(
-    unsigned: Header<Tag>,
     original: &Header<Tag>,
+    main_header: &[u8],
     format: RpmFormat,
     signature: Vec<u8>,
 ) -> io::Result<Header<Tag>> {
+    let unsigned = SignatureHeaderBuilder::from_existing(original)
+        .map_err(|error| malformed(format!("cannot read old RPM signature header: {error}")))?
+        .format(format)
+        .clear_signatures()
+        .calculate_digests(main_header)
+        .build()
+        .map_err(|error| io::Error::other(format!("building RPM signature header: {error}")))?;
+    // rpm 0.30.2 gates add_openpgp_signature's output on a backend feature;
+    // its rPGP backend requires a second, incompatible version of rPGP.
     let openpgp = HeaderEntry::new(
         Tag::RPMSIGTAG_OPENPGP.into(),
         IndexData::StringArray(vec![STANDARD.encode(&signature)]),
@@ -214,24 +223,13 @@ fn signature_header(
     ))
 }
 
-/// Check a detached RPM signature packet against the exact main header bytes.
-#[must_use]
-pub fn verifies(bytes: &[u8], key: &SignedPublicKey, created: u32, data: &[u8]) -> bool {
-    let Ok(mut packets) = DetachedSignature::from_bytes_many(bytes) else {
-        return false;
-    };
-    let Some(Ok(detached)) = packets.next() else {
-        return false;
-    };
-    detached.signature.version() == SignatureVersion::V4
-        && detached.signature.typ() == Some(SignatureType::Binary)
-        && detached.signature.hash_alg() == Some(HashAlgorithm::Sha256)
-        && detached
-            .signature
+fn verifies(bytes: &[u8], key: &SignedPublicKey, created: u32, data: &[u8]) -> bool {
+    parse_signature(bytes).is_some_and(|signature| {
+        signature
             .created()
             .is_some_and(|time| time.as_secs() == created)
-        && packets.next().is_none()
-        && detached.verify(&key.primary_key, data).is_ok()
+            && signature.verify(&key.primary_key, data).is_ok()
+    })
 }
 
 // The RPM crate exposes the aligned signature header through PackageMetadata::write only.
@@ -304,6 +302,53 @@ enum HeaderKind {
     Main,
 }
 
+struct HeaderLayout {
+    indexes_end: usize,
+    store_end: usize,
+    len: usize,
+}
+
+impl HeaderLayout {
+    fn read(intro: &[u8], available: u64, kind: HeaderKind) -> io::Result<Self> {
+        if !intro.starts_with(&RPM_HEADER_MAGIC) {
+            return Err(malformed("invalid RPM header magic or version"));
+        }
+        let entries = word(intro, 8);
+        let store_len = u64::from(word(intro, 12));
+        let (max_entries, max_store, padding) = match kind {
+            HeaderKind::Signature => (
+                MAX_SIGNATURE_ENTRIES,
+                MAX_SIGNATURE_STORE_BYTES,
+                (8 - store_len % 8) % 8,
+            ),
+            HeaderKind::Main => (MAX_MAIN_HEADER_ENTRIES, MAX_MAIN_HEADER_STORE_BYTES, 0),
+        };
+        let indexes_end = INDEX_HEADER_BYTES as u64 + u64::from(entries) * INDEX_ENTRY_BYTES as u64;
+        let store_end = indexes_end + store_len;
+        let len = store_end + padding;
+        if entries > max_entries || store_len > max_store || len > available {
+            return Err(malformed(
+                "RPM header extends outside the file or its tag store",
+            ));
+        }
+        Ok(Self {
+            indexes_end: indexes_end as usize,
+            store_end: store_end as usize,
+            len: len as usize,
+        })
+    }
+
+    fn validate(&self, raw: &[u8], kind: HeaderKind) -> io::Result<()> {
+        validate_entries(
+            raw[INDEX_HEADER_BYTES..self.indexes_end]
+                .as_chunks::<INDEX_ENTRY_BYTES>()
+                .0,
+            &raw[self.indexes_end..self.store_end],
+            kind,
+        )
+    }
+}
+
 // Check the two on-disk structures before passing them to the RPM parser,
 // which allocates from the declared length and indexes into the store directly.
 fn read_header(
@@ -312,36 +357,13 @@ fn read_header(
     offset: u64,
     kind: HeaderKind,
 ) -> Result<Vec<u8>, io::Error> {
-    let invalid = || malformed("RPM header extends outside the file or its tag store");
     let mut intro = [0; INDEX_HEADER_BYTES];
     file.read_exact(&mut intro)?;
-    if !intro.starts_with(&RPM_HEADER_MAGIC) {
-        return Err(malformed("invalid RPM header magic or version"));
-    }
-    let entries = word(&intro, 8);
-    let entries_len = u64::from(entries) * INDEX_ENTRY_BYTES as u64;
-    let store_len = u64::from(word(&intro, 12));
-    let (max_entries, max_store, padding) = match kind {
-        HeaderKind::Signature => (
-            MAX_SIGNATURE_ENTRIES,
-            MAX_SIGNATURE_STORE_BYTES,
-            (8 - store_len % 8) % 8,
-        ),
-        HeaderKind::Main => (MAX_MAIN_HEADER_ENTRIES, MAX_MAIN_HEADER_STORE_BYTES, 0),
-    };
-    let length = INDEX_HEADER_BYTES as u64 + entries_len + store_len + padding;
-    if entries > max_entries || store_len > max_store || offset + length > file_len {
-        return Err(invalid());
-    }
-    let mut raw = vec![0; length as usize];
+    let layout = HeaderLayout::read(&intro, file_len.saturating_sub(offset), kind)?;
+    let mut raw = vec![0; layout.len];
     raw[..intro.len()].copy_from_slice(&intro);
     file.read_exact(&mut raw[intro.len()..])?;
-    let (entries, data) = raw[intro.len()..].split_at(entries_len as usize);
-    validate_entries(
-        entries.as_chunks::<INDEX_ENTRY_BYTES>().0,
-        &data[..store_len as usize],
-        kind,
-    )?;
+    layout.validate(&raw, kind)?;
     Ok(raw)
 }
 

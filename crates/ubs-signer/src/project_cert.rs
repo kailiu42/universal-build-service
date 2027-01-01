@@ -1,11 +1,14 @@
 //! Public X.509 certificates for OBS signing keys.
 
-use aws_lc_rs::rand::{self, SystemRandom};
-use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
+use aws_lc_rs::rand;
 use rcgen::{
     CertificateParams, DnType, IsCa, KeyUsagePurpose, PKCS_RSA_SHA256, PublicKeyData, SerialNumber,
     SignatureAlgorithm, SigningKey,
 };
+use rsa::PrivateKey;
+use rsa::pkcs1::EncodeRsaPublicKey as _;
+use rsa::pkcs8::Document;
+use rsa::sha2::Sha256;
 use time::{Duration, OffsetDateTime};
 
 use crate::backend::CryptoError;
@@ -15,7 +18,7 @@ const MAX_CERTIFICATE_PEM_BYTES: usize = 16 * 1024;
 const MAX_COMMON_NAME_CHARS: usize = 64;
 
 pub(super) fn issue(
-    pair: &RsaKeyPair,
+    private: &PrivateKey,
     user_id: &str,
     now: OffsetDateTime,
     key_expiry: Option<OffsetDateTime>,
@@ -46,8 +49,15 @@ pub(super) fn issue(
         .distinguished_name
         .push(DnType::CommonName, common_name);
 
+    let public_der = private
+        .as_public_key()
+        .to_pkcs1_der()
+        .map_err(|_| CryptoError::Crypto)?;
     let pem = params
-        .self_signed(&CertificateKey(pair))
+        .self_signed(&CertificateKey {
+            private,
+            public_der,
+        })
         .map_err(|_| CryptoError::Crypto)?
         .pem();
     if pem.len() > MAX_CERTIFICATE_PEM_BYTES {
@@ -58,13 +68,14 @@ pub(super) fn issue(
     Ok(pem)
 }
 
-// rcgen encodes the certificate and delegates signing to the existing AWS-LC key;
-// no private serialization or second key object is needed.
-struct CertificateKey<'a>(&'a RsaKeyPair);
+struct CertificateKey<'a> {
+    private: &'a PrivateKey,
+    public_der: Document,
+}
 
 impl PublicKeyData for CertificateKey<'_> {
     fn der_bytes(&self) -> &[u8] {
-        self.0.public_key().as_ref()
+        self.public_der.as_bytes()
     }
 
     fn algorithm(&self) -> &'static SignatureAlgorithm {
@@ -74,15 +85,8 @@ impl PublicKeyData for CertificateKey<'_> {
 
 impl SigningKey for CertificateKey<'_> {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        let mut signature = vec![0; self.0.public_modulus_len()];
-        self.0
-            .sign(
-                &RSA_PKCS1_SHA256,
-                &SystemRandom::new(),
-                message,
-                &mut signature,
-            )
-            .map_err(|_| rcgen::Error::RemoteKeyError)?;
-        Ok(signature)
+        self.private
+            .pkcs1v15_sign::<Sha256>(message)
+            .map_err(|_| rcgen::Error::RemoteKeyError)
     }
 }

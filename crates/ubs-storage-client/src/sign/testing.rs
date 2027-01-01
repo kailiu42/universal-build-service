@@ -163,10 +163,6 @@ impl Drop for TestSigner {
 }
 
 struct Fixture {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the loopback signer uses a test-only OpenPGP private key"
-    )]
     signer: pgp::composed::SignedSecretKey,
     params: PrepareSignatureResponse,
     signature_width: usize,

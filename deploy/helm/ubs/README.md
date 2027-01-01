@@ -683,13 +683,11 @@ openssl rand -base64 32 |
 
 Set `signer.kek.existingSecret: ubs-signer-kek`; set `signer.kek.key`
 only if the entry is named differently. Helm never receives the KEK value.
-Only signer pods and the optional bootstrap Job mount it. The requested
-mode is `0400`; Kubernetes may add group read (`0440`) for the pod's
-`fsGroup` of 10001. Keep the KEK in a protected backup separate from the
-database backup. All replicas must use the same KEK, including after a
-restore. Replacing the Secret with a different value does not rotate existing
-keys; it makes them unreadable. A KEK mismatch with the global key makes
-signer readiness fail.
+Only signer pods and the optional bootstrap Job mount it, read-only. Keep
+the KEK in a protected backup separate from the database backup. All replicas
+must use the same KEK, including after a restore. Replacing the Secret with a
+different value does not rotate existing keys; it makes them unreadable. A KEK
+mismatch with the global key makes signer readiness fail.
 
 The signer Service is internal h2c on TCP 9443 and has no external route.
 When both roles are enabled in the same release, repostore discovers that

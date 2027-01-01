@@ -159,8 +159,7 @@ fn default_audience() -> String {
 pub enum KeyBackend {
     /// Decrypt project signing keys with a local key encryption key.
     Envelope {
-        /// Path to the text-encoded key encryption key. The file must grant no
-        /// permissions to other users.
+        /// Path to a readable regular file containing the text-encoded key encryption key.
         #[schemars(rename = "kek_file")]
         kek: PrivateFileSecret,
     },

@@ -2,6 +2,7 @@ suite: privileged build worker
 templates:
   - templates/worker/configmap.yaml
   - templates/worker/daemonset.yaml
+  - templates/pod-worker/controller.yaml
 release:
   name: check
   namespace: ubs-workers
@@ -85,6 +86,22 @@ tests:
             configMap:
               name: check-worker-config
               defaultMode: 292
+
+  - it: keeps the signer's KEK Secret out of both worker workloads
+    templates: [templates/worker/daemonset.yaml, templates/pod-worker/controller.yaml]
+    values: [../../../kind/values-worker.yaml, ../ci/pod-worker-values.yaml, ../ci/signer-values.yaml]
+    set:
+      global.image.registry: registry.example.test/ubs
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes[?(@.secret.secretName == "ci-signer-kek")]
+        template: templates/worker/daemonset.yaml
+      - notExists:
+          path: spec.template.spec.volumes[?(@.secret.secretName == "ci-signer-kek")]
+        template: templates/pod-worker/controller.yaml
+        documentSelector:
+          path: kind
+          value: Deployment
 
   - it: allocates KVM devices through extended resources without a host volume
     values: [../../../kind/values-worker.yaml]

@@ -8,13 +8,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use anyhow::{Context, Result, bail};
 use pgp::composed::{Deserializable as _, DetachedSignature, SignedPublicKey};
-use rpm::{
-    Header, HeaderEntry, IndexData, IndexSignatureTag as Tag, PackageMetadata, RpmFormat,
-    SignatureHeaderBuilder,
-};
+use rpm::PackageMetadata;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -44,7 +40,7 @@ use ubs_filestore::{PublishArea, SnapshotEntry, Volume, VolumeIdentity, VolumeOp
 use ubs_model::types::{
     Attempt, JobId, MultibuildName, PackageCode, Producer, Prpa, RepoStateCode,
 };
-use ubs_storage_client::sign::{proto::SignatureType, testing::TestSigner};
+use ubs_storage_client::sign::{proto::SignatureType, rpm::RpmHeaders, testing::TestSigner};
 
 use super::Publisher;
 
@@ -420,49 +416,22 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
     pub async fn import_signed(&self, arch: &str, version: u8) -> Result<i64> {
         let (name, bytes) = rpm_fixture(version)?;
         let mut input = bytes;
-        let mut metadata = PackageMetadata::parse(&mut input)?;
-        let offsets = metadata.get_package_segment_offsets();
-        let header = &bytes[offsets.header as usize..offsets.payload as usize];
+        let mut rpm = RpmHeaders::read(&mut input, bytes.len() as u64)?;
         let client = self.signer.client();
         let packet = client
             .prepare(
                 PROJECT,
                 SignatureType::Binary,
-                Some(metadata.get_build_time()?.try_into()?),
+                Some(rpm.metadata.get_build_time()?.try_into()?),
             )
             .await?
-            .digest(header)?
+            .digest(&rpm.header)?
             .sign(&client)
             .await?
             .to_binary()?;
-        let unsigned = SignatureHeaderBuilder::from_existing(&metadata.signature)?
-            .format(RpmFormat::V4)
-            .clear_signatures()
-            .calculate_digests(header)
-            .build()?;
-        let signature_tags = [
-            HeaderEntry::new(
-                Tag::RPMSIGTAG_OPENPGP.into(),
-                IndexData::StringArray(vec![STANDARD.encode(&packet)]),
-            ),
-            HeaderEntry::new(Tag::RPMSIGTAG_RSA.into(), IndexData::Bin(packet)),
-        ];
-        metadata.signature = Header::from_entries(
-            unsigned
-                .get_all_entries()?
-                .into_iter()
-                .filter(|(tag, _)| *tag != u32::from(Tag::HEADER_SIGNATURES))
-                .map(|(tag, data)| HeaderEntry::new(tag, data))
-                .chain(signature_tags),
-            Tag::HEADER_SIGNATURES,
-        );
-        let offsets = metadata.get_package_segment_offsets();
-        let mut signed = Vec::with_capacity(offsets.payload as usize + input.len());
-        metadata.write(&mut signed)?;
-        ensure!(
-            &signed[offsets.header as usize..] == header,
-            "fixture signing changed the main header"
-        );
+        let mut signed = rpm.signed_prefix(packet)?;
+        signed.reserve(rpm.header.len() + input.len());
+        signed.extend_from_slice(&rpm.header);
         signed.extend_from_slice(input);
         self.replace(arch, version, &[(name, &signed)], RepoStateCode::Finished)
             .await

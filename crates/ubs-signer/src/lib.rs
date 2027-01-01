@@ -11,7 +11,6 @@ mod envelope;
 mod import;
 mod keys;
 mod project_cert;
-mod rsa_key;
 mod service;
 
 pub use auth::SignerAuthLayer;

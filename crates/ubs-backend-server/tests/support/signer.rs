@@ -91,12 +91,16 @@ impl SignerFixture {
         let dir = self.root.join(name);
         fs::create_dir(&dir).await?;
         let kek_file = dir.join("kek");
+        let projection = dir.join("..revision");
+        fs::create_dir(&projection).await?;
         let mut key = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
-            .open(&kek_file)?;
+            .mode(0o444)
+            .open(projection.join("kek"))?;
         write!(key, "{}", STANDARD.encode(kek))?;
+        fs::symlink("..revision", dir.join("..data")).await?;
+        fs::symlink("..data/kek", &kek_file).await?;
         let config_file = dir.join("signer.yaml");
         fs::write(
             &config_file,
