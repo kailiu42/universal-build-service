@@ -15,32 +15,19 @@ use uuid::Uuid;
 
 use super::report;
 
-const REQUIRED: [(&str, &[&str]); 2] = [
-    (
-        "faults-baseline",
-        &[
-            "ubs_diag_read.daemons",
-            "ubs_diag_read.dispatcher_queue",
-            "ubs_diag_read.failures",
-            "ubs_diag_read.metrics",
-            "ubs_diag_read.scheduler_explain",
-            "ubs_diag_read.scheduler_queues",
-            "ubs_diag_read.storage",
-            "ubs_diag_read.workers",
-        ],
-    ),
-    (
-        "dev-admin",
-        &[
-            "ubs_diag_dev_read.container_log",
-            "ubs_diag_dev_read.events",
-            "ubs_diag_dev_read.pg_activity",
-            "ubs_diag_dev_read.pg_backlog",
-            "ubs_diag_dev_read.pg_locks",
-            "ubs_diag_dev_read.pods",
-        ],
-    ),
-];
+const REQUIRED: [(&str, &[&str]); 1] = [(
+    "faults-baseline",
+    &[
+        "ubs_diag_read.daemons",
+        "ubs_diag_read.dispatcher_queue",
+        "ubs_diag_read.failures",
+        "ubs_diag_read.metrics",
+        "ubs_diag_read.scheduler_explain",
+        "ubs_diag_read.scheduler_queues",
+        "ubs_diag_read.storage",
+        "ubs_diag_read.workers",
+    ],
+)];
 
 pub(super) fn is_required(action: &str) -> bool {
     REQUIRED
@@ -394,8 +381,6 @@ mod tests {
             Proof::new("ubs_diag_read.metrics", id, false)?,
         ];
         assert!(check(&reused_trace, required).is_err());
-        let wrong_phase = [Proof::new("ubs_diag_dev_read.pods", id, false)?];
-        assert!(check(&wrong_phase, required).is_err());
         Ok(())
     }
 
@@ -412,10 +397,9 @@ mod tests {
             jsonl(&[request(id, "GET", PRINCIPAL), request(id, "GET", BUSINESS)]),
         )?;
         assert!(verify(directory, phase, &logs).is_err());
-        let [regular, dev] = summarize(directory);
+        let [regular] = summarize(directory);
         assert_eq!(regular.verified, [ACTION]);
         assert_eq!(regular.missing.len(), 7);
-        assert_eq!(dev.missing.len(), 6);
 
         fs::write(&logs, "not JSONL")?;
         assert!(verify(directory, phase, &logs).is_err());
@@ -424,12 +408,12 @@ mod tests {
     }
 
     #[test]
-    fn complete_verification_uses_both_native_classes_and_matches_fixture_traces() -> Result<()> {
+    fn complete_verification_matches_fixture_traces() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let directory = directory.path();
         let logs = directory.join("requests.jsonl");
         for (phase, actions) in REQUIRED {
-            let readonly = phase == "dev-admin";
+            let readonly = true;
             let mode = if readonly { "ro" } else { "rw" };
             let mut proofs = Vec::new();
             let mut events = Vec::new();
@@ -452,19 +436,17 @@ mod tests {
             fs::write(&logs, jsonl(&events))?;
             verify(directory, phase, &logs)?;
         }
-        let [regular, dev] = summarize(directory);
-        assert!(regular.missing.is_empty() && dev.missing.is_empty());
+        let [regular] = summarize(directory);
+        assert!(regular.missing.is_empty());
         assert_eq!(regular.verified.len(), 8);
-        assert_eq!(dev.verified.len(), 6);
 
         // A verification file from an earlier run cannot attest to new traces.
         let phase = "faults-baseline";
         let mut proofs: Vec<Proof> = report::read(directory, &manifest(phase))?;
         proofs[0].trace = Uuid::from_u128(100);
         report::write(directory, &manifest(phase), &proofs)?;
-        let [regular, dev] = summarize(directory);
+        let [regular] = summarize(directory);
         assert!(regular.verified.is_empty());
-        assert!(dev.missing.is_empty());
         Ok(())
     }
 }

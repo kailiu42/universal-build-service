@@ -9,7 +9,7 @@ check_environment() (
     : "${UBS_WEBUI_SECRET:?}" "${UBS_ADMIN_PASSWORD:?}" "${UBS_ALICE_PASSWORD:?}" "${UBS_BOB_PASSWORD:?}"
 
     local mode=${1:-full} namespace='' probe='' claim='' signer_probe='' forward_pid=''
-    local mcp_origin="https://mcp.$domain:8443" mcp_metadata='/.well-known/oauth-protected-resource'
+    local mcp_origin="https://api.$domain:8443" mcp_path=/mcp mcp_metadata='/.well-known/oauth-protected-resource/mcp'
     local mcp_version=2026-07-28 mcp_tool=ubs_instance_read mcp_api_host="$app_release-api-mcp.ubs.svc"
     local issuer_host=${issuer#https://}
     issuer_host=${issuer_host%%:*}
@@ -56,8 +56,7 @@ check_environment() (
             --connect-timeout 5 --max-time 15 --cacert "$state/ca.crt" \
             --connect-to "$issuer_host:8443:127.0.0.1:8443" \
             --connect-to "api.$domain:8443:127.0.0.1:8443" \
-            --connect-to "build.$domain:8443:127.0.0.1:8443" \
-            --connect-to "mcp.$domain:8443:127.0.0.1:8443" "$@"
+            --connect-to "build.$domain:8443:127.0.0.1:8443" "$@"
     }
 
     check_probe_curl() {
@@ -451,29 +450,27 @@ SH
             | "header = \"Authorization: Bearer \(.)\""' <<<"$1"
     }
 
-    mcp_expect_status() {
-        local expected=$1 path=$2 method=$3 expected_body=${4:-} status output=/dev/null
-        if [[ -n $expected_body ]]; then output=$tmp/mcp-status-body; fi
-        status=$(check_host_curl --no-fail -X "$method" -o "$output" -w '%{http_code}' "$mcp_origin$path") ||
-            check_fail "$method $path could not be reached"
-        [[ $status == "$expected" ]] || check_fail "$method $path returned $status, expected $expected"
-        if [[ -n $expected_body ]]; then
-            cmp -s "$output" <(printf '%s\n' "$expected_body") ||
-                check_fail "$method $path did not return the Traefik default response"
-        fi
-    }
-
     mcp_discovery() {
-        local resource=$mcp_origin$1 metadata=$mcp_origin$mcp_metadata$1 status
+        local resource=$mcp_origin$mcp_path metadata=$mcp_origin$mcp_metadata endpoint=$mcp_origin$mcp_path$1 status
         check_host_curl "$metadata" | jq -e --arg resource "$resource" --arg issuer "$issuer" '
             . == {resource: $resource, authorization_servers: [$issuer], bearer_methods_supported: ["header"]}
         ' >/dev/null || check_fail "unexpected protected-resource metadata for $resource"
-        status=$(check_host_curl --no-fail -X POST -D "$tmp/mcp-headers" -o /dev/null -w '%{http_code}' "$resource") ||
+        status=$(check_host_curl --no-fail -X POST -D "$tmp/mcp-headers" -o /dev/null -w '%{http_code}' "$endpoint") ||
             check_fail "anonymous POST failed for $resource"
         [[ $status == 401 ]] || check_fail "expected anonymous 401 for $resource, got $status"
         tr -d '\r' <"$tmp/mcp-headers" |
             grep -Fxi "www-authenticate: Bearer realm=\"ubs\", resource_metadata=\"$metadata\"" >/dev/null ||
             check_fail "missing anonymous 401 or Bearer challenge for $resource"
+    }
+
+    mcp_not_routed() {
+        local method=$1 path=$2
+        check_host_curl --no-fail -X "$method" -D "$tmp/mcp-headers" -o "$tmp/mcp-body" "$mcp_origin$path" ||
+            check_fail "$method $path could not be reached"
+        if grep -Fi "resource_metadata=\"$mcp_origin$mcp_metadata\"" "$tmp/mcp-headers" >/dev/null ||
+            jq -e --arg resource "$mcp_origin$mcp_path" '.resource == $resource' "$tmp/mcp-body" >/dev/null 2>&1; then
+            check_fail "$method $path unexpectedly reached MCP"
+        fi
     }
 
     mcp_rpc() {
@@ -517,38 +514,34 @@ SH
     }
 
     check_mcp_endpoints() {
-        local endpoints=$1 path method rw='' tokens status
+        local endpoints=$1 method path status
         mcp_discovery /readonly
-        mcp_ro_tokens=$(mcp_token ubs-mcp-agent-readonly "$mcp_origin/readonly") || exit 1
+        mcp_ro_tokens=$(mcp_token ubs-mcp-agent "$mcp_origin$mcp_path") || exit 1
         for method in server/discover tools/list tools/call; do
-            mcp_rpc /readonly "$mcp_ro_tokens" "$method" 200
+            mcp_rpc /mcp/readonly "$mcp_ro_tokens" "$method" 200
         done
-        if [[ $endpoints == readonly ]]; then
-            mcp_expect_status 404 / POST
-            mcp_expect_status 404 "$mcp_metadata" GET
-        else
+        if [[ $endpoints == both ]]; then
             mcp_discovery ''
-            rw=$(mcp_token ubs-mcp-agent "$mcp_origin") || exit 1
             for method in server/discover tools/list tools/call; do
-                mcp_rpc / "$rw" "$method" 200
+                mcp_rpc /mcp "$mcp_ro_tokens" "$method" 200
             done
+        else
+            mcp_not_routed POST "$mcp_path"
         fi
+        for path in "$mcp_path/readonly/" "$mcp_path/readonly/extra" "/internal/mcp/v1/ro/instance/about"; do
+            mcp_not_routed POST "$path"
+        done
+        for path in "$mcp_metadata/readonly" "$mcp_metadata/extra"; do
+            mcp_not_routed GET "$path"
+        done
         if [[ $mode == full ]]; then
-            for path in /internal/mcp/v1/ro/instance/about /x "$mcp_metadata/readonly/extra" "$mcp_metadata/extra"; do
-                mcp_expect_status 404 "$path" GET
-            done
-            mcp_rpc /readonly "$mcp_webui_tokens" server/discover 401
+            mcp_rpc /mcp/readonly "$mcp_webui_tokens" server/discover 401
             if [[ $endpoints == both ]]; then
-                mcp_rpc / "$mcp_webui_tokens" server/discover 401
-                mcp_rpc / "$mcp_ro_tokens" server/discover 401
-                mcp_rpc /readonly "$rw" server/discover 401
+                mcp_rpc /mcp "$mcp_webui_tokens" server/discover 401
             fi
-            for tokens in "$mcp_ro_tokens" "$rw"; do
-                [[ -n $tokens ]] || continue
-                status=$(mcp_bearer_config "$tokens" | check_host_curl --config - --no-fail -o /dev/null -w '%{http_code}' "$source_url") ||
-                    check_fail 'MCP token public /source request failed'
-                [[ $status == 401 ]] || check_fail "public /source did not reject MCP audience with 401 (HTTP $status)"
-            done
+            status=$(mcp_bearer_config "$mcp_ro_tokens" | check_host_curl --config - --no-fail -o /dev/null -w '%{http_code}' "$source_url") ||
+                check_fail 'MCP token public /source request failed'
+            [[ $status == 401 ]] || check_fail "public /source did not reject MCP audience with 401 (HTTP $status)"
         fi
     }
 
@@ -567,7 +560,7 @@ SH
         # Correlate our own audited calls, not traffic from someone else's check.
         : >"$tmp/mcp-traces"
         for attempt in {1..40}; do
-            mcp_rpc /readonly "$tokens" tools/call 200
+            mcp_rpc /mcp/readonly "$tokens" tools/call 200
             trace=$(sed -nE 's/^[Xx]-[Rr]equest-[Ii][Dd]: ([0-9a-f-]{36})\r?$/\1/p' "$tmp/mcp-headers")
             [[ -n $trace ]] || check_fail 'MCP response is missing an audit trace ID'
             printf '%s\n' "$trace" >>"$tmp/mcp-traces"
@@ -647,9 +640,7 @@ SH
             check_fail 'cannot read MCP endpoint mode'
         check_mcp_endpoints "$endpoints"
         : "${UBS_MCP_CI_SECRET:?run up to provision MCP credentials}"
-        : "${UBS_MCP_CI_READONLY_SECRET:?run up to provision MCP credentials}"
-        mcp_token ubs-mcp-ci "$mcp_origin" "$UBS_MCP_CI_SECRET" >/dev/null || exit 1
-        mcp_token ubs-mcp-ci-readonly "$mcp_origin/readonly" "$UBS_MCP_CI_READONLY_SECRET" >/dev/null || exit 1
+        mcp_token ubs-mcp-ci "$mcp_origin$mcp_path" "$UBS_MCP_CI_SECRET" >/dev/null || exit 1
         check_mcp_replicas "$mcp_ro_tokens"
         check_blocked ubs-deps "$probe" "https://$mcp_api_host:8443/" 8
         check_mcp_listener 'requires a client certificate'
@@ -657,14 +648,15 @@ SH
     }
 
     check_mcp_rollout_phase() {
-        local phase=$1 remaining path
+        local phase=$1 remaining
         if [[ $phase == disabled ]]; then
             remaining=$(k -n ubs get "deployment/$app_release-mcp" "service/$app_release-mcp" \
                 "service/$app_release-api-mcp" "httproute/$app_release-mcp" "serviceaccount/$app_release-mcp" \
                 --ignore-not-found -o name) || check_fail 'cannot inspect disabled MCP resources'
             [[ -z $remaining ]] || check_fail "MCP was disabled but retained resources: $remaining"
-            for path in / /readonly; do mcp_expect_status 404 "$path" POST; done
-            for path in "$mcp_metadata" "$mcp_metadata/readonly"; do mcp_expect_status 404 "$path" GET; done
+            mcp_not_routed POST "$mcp_path"
+            mcp_not_routed POST "$mcp_path/readonly"
+            mcp_not_routed GET "$mcp_metadata"
             check_mcp_listener closed
         else
             k -n ubs rollout status "deployment/$app_release-mcp" --timeout=180s || check_fail 'MCP is not ready'
@@ -803,35 +795,6 @@ YAML
     trap 'exit 130' INT
     trap 'exit 143' TERM
     tmp=$(mktemp -d "$state/check.XXXXXX")
-    if [[ $mode == ingress ]]; then
-        local path method since pods pod
-        local -a unmapped=(/unmapped /x /readonly/ /readonly/extra /internal/mcp/v1/ro/instance/about
-            "$mcp_metadata/extra" "$mcp_metadata/readonly/extra")
-        k -n ubs rollout status "deployment/$app_release-mcp" --timeout=180s || check_fail 'MCP is not ready'
-        # Register the user and verify the same issuer through the temporary Keycloak Ingress.
-        check_session alice "$UBS_ALICE_PASSWORD"
-        check_mcp_endpoints both
-        printf '  ok MCP Ingress discovery, Bearer challenges and tools on both endpoints\n'
-        since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
-        for path in "${unmapped[@]}"; do
-            for method in GET POST; do
-                mcp_expect_status 404 "$path" "$method" '404 page not found'
-                printf '  ok %s %s: Traefik 404\n' "$method" "$path"
-            done
-        done
-        pods=$(ready_pods mcp) || check_fail 'no ready MCP Pods'
-        while IFS= read -r pod; do
-            # Audits omit raw request paths. In this disposable environment no
-            # MCP request should be audited during the negative probes.
-            k -n ubs logs "$pod" -c mcp --since-time="$since" |
-                jq -eRn --arg since "$since" '
-                    all(inputs | fromjson? | select(.timestamp > $since);
-                        .target != "ubs_mcp::audit" or .fields.message != "MCP request")
-                ' \
-                >/dev/null || check_fail "cannot confirm the unmatched requests stayed at the edge ($pod)"
-        done <<<"$pods"
-        exit
-    fi
     if [[ $mode != full ]]; then
         deployed=deployment/$app_release-api
         k -n ubs rollout status "$deployed" --timeout=180s || check_fail 'API is not ready'
@@ -1068,8 +1031,7 @@ SH
     local -a policy_mcp_values=()
     local policy_http='mkdir /tmp/check; printf ready > /tmp/check/index.html; exec httpd -f -p 8080 -h /tmp/check'
     if [[ -n $mcp_deployed ]]; then
-        policy_mcp_values=(-f "$here/values-mcp.yaml" --set mcp.replicas=0
-            --set-string "routing.hosts.mcp=mcp-$namespace.$domain")
+        policy_mcp_values=(-f "$here/values-mcp.yaml" --set mcp.replicas=0)
         policy_http='mkdir /tmp/check; printf ready > /tmp/check/index.html; printf ready > /tmp/check/mtls-probe; httpd -p 8443 -h /tmp/check; exec httpd -f -p 8080 -h /tmp/check'
     fi
     k label namespace "$namespace" ubs.dev/gateway-access=true >/dev/null
@@ -1184,106 +1146,3 @@ mcp_rollout_check() (
     check_environment both
 )
 
-mcp_ingress_check() (
-    set +avx
-    local traefik=rke2-traefik tls_secret=ubs-dev-ingress-tls keycloak_ingress=ubs-keycloak-ingress-check
-    local app_revision traefik_revision app_changed=false traefik_changed=false
-    local app_tls=false keycloak_tls=false keycloak_route=false
-    h -n ubs get values "$app_release" --all -o json |
-        jq -e '.mcp.enabled and .mcp.endpoints == "both" and .routing.mode == "gateway"' >/dev/null ||
-        die 'start mcp-ingress-check from the Kind Gateway release with MCP in both mode'
-    h -n kube-system get values "$traefik" --all -o json |
-        jq -e '.providers.kubernetesGateway.enabled and (.providers.kubernetesIngress.enabled | not)
-               and .updateStrategy.rollingUpdate == {maxUnavailable: 1, maxSurge: 0}' >/dev/null ||
-        die 'run up first to configure the Kind Gateway-only Traefik and its hostPort rollout strategy'
-    app_revision=$(h -n ubs history "$app_release" -o json |
-        jq -er '[.[] | select(.status == "deployed")] | select(length == 1) | .[0].revision') ||
-        die 'cannot determine the original UBS Helm revision'
-    traefik_revision=$(h -n kube-system history "$traefik" -o json |
-        jq -er '[.[] | select(.status == "deployed")] | select(length == 1) | .[0].revision') ||
-        die 'cannot determine the original Traefik Helm revision'
-
-    # shellcheck disable=SC2317,SC2329
-    restore_ingress_on_exit() {
-        local status=$? restored=true
-        trap - EXIT
-        trap '' INT TERM
-        stage 'Restore the Kind Gateway configuration'
-        if [[ $traefik_changed == true ]]; then
-            h -n kube-system rollback "$traefik" "$traefik_revision" --wait --timeout 5m || restored=false
-            k -n kube-system rollout status "daemonset/$traefik" --timeout=120s || restored=false
-        fi
-        if [[ $app_changed == true ]]; then
-            h -n ubs rollback "$app_release" "$app_revision" --wait --timeout 5m || restored=false
-        fi
-        if [[ $keycloak_route == true ]]; then
-            k -n ubs-deps delete "ingress/$keycloak_ingress" --ignore-not-found --timeout=30s || restored=false
-        fi
-        if [[ $keycloak_tls == true ]]; then
-            k -n ubs-deps delete "secret/$tls_secret" --ignore-not-found --timeout=30s || restored=false
-        fi
-        if [[ $app_tls == true ]]; then
-            k -n ubs delete "secret/$tls_secret" --ignore-not-found --timeout=30s || restored=false
-        fi
-        if [[ $traefik_changed == true ]]; then
-            k -n kube-system wait --for=condition=Programmed gateway/ubs --timeout=120s || restored=false
-            if [[ $restored == true ]] && ! check_environment both; then restored=false; fi
-        fi
-        if [[ $restored == false ]]; then
-            printf 'Gateway restoration or verification failed. Inspect with KUBECONFIG=%q:\n' "$KUBECONFIG" >&2
-            printf '  helm -n kube-system rollback %q %q --wait --timeout 5m\n' "$traefik" "$traefik_revision" >&2
-            printf '  helm -n ubs rollback %q %q --wait --timeout 5m\n' "$app_release" "$app_revision" >&2
-            printf '  kubectl -n ubs-deps delete ingress/%s secret/%s --ignore-not-found\n' "$keycloak_ingress" "$tls_secret" >&2
-            printf '  kubectl -n ubs delete secret/%s --ignore-not-found\n' "$tls_secret" >&2
-            printf '  %q check\n' "$here/ubs-kind.sh" >&2
-            if [[ $status == 0 ]]; then status=1; fi
-        fi
-        exit "$status"
-    }
-
-    create_ingress_tls() {
-        k -n kube-system get secret ubs-dev-tls -o json |
-            jq --arg name "$tls_secret" --arg ns "$1" \
-                '{apiVersion, kind, type, data, metadata: {name: $name, namespace: $ns}}' |
-            k -n "$1" create -f -
-    }
-
-    trap restore_ingress_on_exit EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    create_ingress_tls ubs
-    app_tls=true
-    create_ingress_tls ubs-deps
-    keycloak_tls=true
-    # Keycloak normally has only an HTTPRoute. Preserve its issuer and the
-    # two public path prefixes while the Gateway provider is unavailable.
-    k -n ubs-deps create ingress "$keycloak_ingress" --class=ubs \
-        --rule="id.$domain/realms/ubs*=ubs-keycloak:8080,tls=$tls_secret" \
-        --rule="id.$domain/resources*=ubs-keycloak:8080,tls=$tls_secret"
-    keycloak_route=true
-
-    stage 'Switch Traefik to Ingress-only'
-    traefik_changed=true
-    h -n kube-system upgrade "$traefik" "$state/traefik.tgz" --reuse-values --wait --timeout 5m \
-        --set providers.kubernetesGateway.enabled=false --set providers.kubernetesIngress.enabled=true \
-        --set ingressClass.enabled=true --set ingressClass.isDefaultClass=false --set-string ingressClass.name=ubs
-    k -n kube-system rollout status "daemonset/$traefik" --timeout=120s
-
-    stage 'Switch UBS to Ingress and verify the four MCP Exact paths'
-    app_changed=true
-    h -n ubs upgrade "$app_release" "$here/../helm/ubs" --reuse-values --wait --timeout 5m \
-        --set routing.mode=ingress --set routing.ingress.preset=traefik \
-        --set-string routing.ingress.className=ubs --set-string "routing.ingress.tlsSecret=$tls_secret"
-    k get httproutes -A -o json | jq -e --arg host "mcp.$domain" '
-        all(.items[].spec.hostnames[]?; . != $host)
-    ' >/dev/null || die 'an HTTPRoute still claims the MCP host'
-    k get ingress -A -o json | jq -e --arg host "mcp.$domain" --arg service "$app_release-mcp" '
-        [.items[].spec.rules[]? | select(.host == $host)] as $rules
-        | ($rules | length) == 1
-        and ($rules[0].http.paths | sort_by(.path) |
-            map(select(.pathType == "Exact" and .backend.service.name == $service) | .path))
-            == ["/", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/readonly", "/readonly"]
-        and ($rules[0].http.paths | length) == 4
-    ' >/dev/null || die 'expected four Exact Ingress paths with only the MCP Service as backend'
-    check_environment ingress
-)

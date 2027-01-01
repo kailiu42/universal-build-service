@@ -1,25 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use ipnet::IpNet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
-use ubs_model::types::{Arch, Login};
+use ubs_model::types::Arch;
 use url::{Host, Url};
 
 use super::storage::RepostorePlanCacheConfig;
 use crate::{
-    Component, ComponentConfig, PrivateFileSecret, SecretFiles, Validate, ValidationIssues,
+    Component, ComponentConfig, SecretFiles, Validate, ValidationIssues,
     sections::{
         ApiOidcConfig, DatabaseConfig, LogConfig, ProbesConfig, PublicConfig, RedisConfig,
-        TriggerTokenMaterials, TriggerTokensConfig,
-        key_ring::{KEY_LEN, KeyRing, KeyRingError, decode_ring, session_key_materials},
-        names::{DNS_LABEL_PATTERN, is_dns_label},
-        validate_http_endpoint,
+        TriggerTokensConfig, key_ring::session_key_materials, validate_http_endpoint,
     },
 };
 
@@ -87,9 +83,9 @@ impl Validate for ApiConfig {
                 .oidc
                 .audiences
                 .iter()
-                .any(|audience| audience == mcp.rw_audience() || audience == mcp.ro_audience())
+                .any(|audience| audience == mcp.resource())
             {
-                issues.add("oidc.audiences", "must not include either MCP audience");
+                issues.add("oidc.audiences", "must not include the MCP audience");
             }
         }
         self.validate_key_separation(issues);
@@ -107,22 +103,11 @@ impl Validate for ApiConfig {
 
 impl ApiConfig {
     fn validate_key_separation(&self, issues: &mut ValidationIssues) {
-        let mut trigger_keys = self
-            .trigger_tokens
-            .as_ref()
-            .map(|tokens| tokens.validate(issues));
-        if issues.secret_files != SecretFiles::Read {
+        let Some(tokens) = &self.trigger_tokens else {
             return;
-        }
-        let mut cursor_keys = self
-            .mcp
-            .as_ref()
-            .and_then(|mcp| mcp.validate_cursor_keys(trigger_keys.as_ref(), issues));
-        if cursor_keys.is_none()
-            && trigger_keys
-                .as_ref()
-                .is_none_or(TriggerTokenMaterials::is_empty)
-        {
+        };
+        let mut trigger_keys = tokens.validate(issues);
+        if issues.secret_files != SecretFiles::Read || trigger_keys.is_empty() {
             return;
         }
         let Some(session_keys) = self
@@ -134,16 +119,7 @@ impl ApiConfig {
             return;
         };
         for session_key in session_key_materials(session_keys) {
-            if let Some(trigger_keys) = &mut trigger_keys {
-                trigger_keys.validate_session_key(&session_key, issues);
-            }
-            if cursor_keys.is_some_and(|keys| keys.all().contains(session_key.bytes())) {
-                issues.add(
-                    CURSOR_KEYS_PATH,
-                    "key material must not be reused from web session keys",
-                );
-                cursor_keys = None;
-            }
+            trigger_keys.validate_session_key(&session_key, issues);
         }
     }
 }
@@ -258,172 +234,20 @@ pub struct McpConfig {
     /// PEM CA bundle dedicated to authenticating workload client certificates.
     #[schemars(length(min = 1))]
     pub client_ca_file: PathBuf,
-    /// HTTPS origin for MCP audiences, with an optional port and root slash.
-    #[serde(rename = "resource", deserialize_with = "deserialize_mcp_audience")]
-    #[schemars(with = "Url", regex(pattern = HTTPS_ORIGIN_PATTERN))]
-    read_only_audience: String,
-    /// Private key ring file shared by API replicas for MCP cursors and download handles.
-    /// Must not reuse Web UI session or operation token keys.
-    #[serde(rename = "cursor_keys_file", alias = "cursor_keys")]
-    #[schemars(with = "Option<PrivateFileSecret>")]
-    cursor_keys: Option<CursorKeyFile>,
-    /// Read-only diagnostics for explicitly opted-in development and test deployments.
-    pub dev_debug: Option<McpDevDebugConfig>,
+    /// Public HTTPS resource shared by both MCP routes. An optional path prefixes the routes.
+    #[serde(deserialize_with = "deserialize_mcp_resource")]
+    #[schemars(with = "Url", regex(pattern = HTTPS_RESOURCE_PATTERN))]
+    resource: String,
 }
 
-/// Sources and grants for development diagnostics.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct McpDevDebugConfig {
-    /// OBS logins eligible for diagnostics when they also have native Admin privileges.
-    #[schemars(
-        with = "Vec<String>",
-        length(min = 1),
-        extend(
-            "uniqueItems" = true,
-            "items" = {
-                "type": "string",
-                "minLength": 2,
-                "maxLength": 100,
-                "pattern": r#"^[A-Za-z0-9_ $^.#*+&'"-]+$"#,
-                "not": {"pattern": "^ +$"}
-            }
-        )
-    )]
-    pub grants: Vec<Login>,
-    /// Scope and projected credentials for Kubernetes reads.
-    pub kubernetes: McpDevKubernetesConfig,
-    /// Credentials for the dedicated diagnostic PostgreSQL role.
-    pub database: McpDevDatabaseConfig,
-}
-
-/// Kubernetes settings for development diagnostics.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct McpDevKubernetesConfig {
-    /// Namespaces in which diagnostic reads are allowed.
-    #[schemars(
-        length(min = 1),
-        extend(
-            "uniqueItems" = true,
-            "items" = {"type": "string", "pattern": DNS_LABEL_PATTERN}
-        )
-    )]
-    pub namespaces: Vec<String>,
-    /// Release label identifying source-service Jobs.
-    #[schemars(regex(pattern = KUBE_LABEL_VALUE_PATTERN))]
-    pub release: String,
-    /// Owner label identifying build Jobs. Omit when build diagnostics are not needed.
-    #[schemars(regex(pattern = DNS_LABEL_PATTERN))]
-    pub build_owner: Option<String>,
-    /// File containing the projected Kubernetes API token.
-    #[schemars(length(min = 1))]
-    pub token_file: PathBuf,
-    /// File containing the projected Kubernetes API CA.
-    #[schemars(length(min = 1))]
-    pub ca_file: PathBuf,
-    /// HTTPS Kubernetes API origin override for testing.
-    #[schemars(regex(pattern = HTTPS_ORIGIN_PATTERN))]
-    pub api_url: Option<Url>,
-}
-
-/// Credentials for an isolated PostgreSQL role limited to diagnostic views.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct McpDevDatabaseConfig {
-    /// Database role name; must differ from the main API role.
-    #[schemars(length(min = 1))]
-    pub username: String,
-    /// File containing the diagnostic role's password.
-    #[schemars(length(min = 1))]
-    pub password_file: PathBuf,
-}
-
-const READ_ONLY_PATH: &str = "/readonly";
-const CURSOR_KEYS_PATH: &str = "mcp.cursor_keys_file";
-const HTTPS_ORIGIN_PATTERN: &str = r"^[Hh][Tt][Tt][Pp][Ss]://[^/?#@\\%\s]+/?$";
-const KUBE_LABEL_VALUE_PATTERN: &str = "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$";
-
-/// Loaded MCP cursor keys, in file order. Treat the key bytes as confidential.
-/// The decoded keys are cleared when the last owner drops them.
-pub struct CursorKeys(Arc<KeyRing>);
-
-impl CursorKeys {
-    /// Key used to issue new cursors and download handles.
-    #[must_use]
-    pub fn issuing(&self) -> &[u8; KEY_LEN] {
-        &self.all()[0]
-    }
-
-    /// Keys used to open cursors and download handles, with the issuing key first.
-    #[must_use]
-    pub fn all(&self) -> &[[u8; KEY_LEN]] {
-        self.0.all()
-    }
-}
-
-impl fmt::Debug for CursorKeys {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CursorKeys(***)")
-    }
-}
-
-#[derive(Debug)]
-struct CursorKeyFile(Result<CursorKeys, KeyRingError>);
-
-impl<'de> Deserialize<'de> for CursorKeyFile {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let file = PrivateFileSecret::deserialize(deserializer)?;
-        // Keep only the decoded keys. Report format errors in semantic validation
-        // so path-only checks don't look at the loader's empty file placeholder.
-        Ok(Self(
-            decode_ring(file.expose()).map(|keys| CursorKeys(Arc::new(keys))),
-        ))
-    }
-}
+const HTTPS_RESOURCE_PATTERN: &str =
+    r"^[Hh][Tt][Tt][Pp][Ss]://[^/?#@\\%\s]+(?:/(?!(?:\.{1,2})(?:/|$))[A-Za-z0-9._~-]+)*/?$";
 
 impl McpConfig {
-    /// JWT audience for read-write access: the canonical origin without a trailing slash.
+    /// Canonical HTTPS resource identifier and expected JWT audience.
     #[must_use]
-    pub fn rw_audience(&self) -> &str {
-        &self.read_only_audience[..self.read_only_audience.len() - READ_ONLY_PATH.len()]
-    }
-
-    /// JWT audience for read-only access: the canonical origin followed by `/readonly`.
-    #[must_use]
-    pub fn ro_audience(&self) -> &str {
-        &self.read_only_audience
-    }
-
-    /// Returns the loaded cursor keys, or `None` if no key file was configured.
-    #[must_use]
-    pub fn cursor_keys(&self) -> Option<CursorKeys> {
-        let keys = self.cursor_keys.as_ref()?.0.as_ref().ok()?;
-        Some(CursorKeys(Arc::clone(&keys.0)))
-    }
-
-    fn validate_cursor_keys(
-        &self,
-        trigger_keys: Option<&TriggerTokenMaterials>,
-        issues: &mut ValidationIssues,
-    ) -> Option<&CursorKeys> {
-        let keys = match &self.cursor_keys.as_ref()?.0 {
-            Ok(keys) => keys,
-            Err(error) => {
-                issues.add(CURSOR_KEYS_PATH, error.reason());
-                return None;
-            }
-        };
-        if trigger_keys.is_some_and(|trigger| keys.all().iter().any(|key| trigger.contains(key))) {
-            issues.add(
-                CURSOR_KEYS_PATH,
-                "key material must not be reused from operation token keys",
-            );
-        }
-        Some(keys)
+    pub fn resource(&self) -> &str {
+        &self.resource
     }
 }
 
@@ -442,111 +266,10 @@ impl Validate for McpConfig {
                 issues.add(path, "must not be blank");
             }
         }
-        if let Some(dev_debug) = &self.dev_debug {
-            dev_debug.validate(issues);
-        }
     }
 }
 
-impl Validate for McpDevDebugConfig {
-    fn validate(&self, issues: &mut ValidationIssues) {
-        if self.grants.is_empty() {
-            issues.add("mcp.dev_debug.grants", "must contain at least one login");
-        } else {
-            let mut seen = BTreeSet::new();
-            if self.grants.iter().any(|grant| !seen.insert(grant)) {
-                issues.add("mcp.dev_debug.grants", "must not contain duplicate logins");
-            }
-        }
-
-        let kube = &self.kubernetes;
-        if kube.namespaces.is_empty() {
-            issues.add(
-                "mcp.dev_debug.kubernetes.namespaces",
-                "must contain at least one namespace",
-            );
-        } else {
-            let mut seen = BTreeSet::new();
-            for namespace in &kube.namespaces {
-                if !is_dns_label(namespace) {
-                    issues.add(
-                        "mcp.dev_debug.kubernetes.namespaces",
-                        "namespaces must be DNS-1123 labels",
-                    );
-                    break;
-                }
-                if !seen.insert(namespace) {
-                    issues.add(
-                        "mcp.dev_debug.kubernetes.namespaces",
-                        "must not contain duplicate namespaces",
-                    );
-                    break;
-                }
-            }
-        }
-        let release = kube.release.as_bytes();
-        if !(1..=63).contains(&release.len())
-            || !release[0].is_ascii_alphanumeric()
-            || !release[release.len() - 1].is_ascii_alphanumeric()
-            || !release
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
-        {
-            issues.add(
-                "mcp.dev_debug.kubernetes.release",
-                "must be a nonempty Kubernetes label value",
-            );
-        }
-        if kube
-            .build_owner
-            .as_deref()
-            .is_some_and(|owner| !is_dns_label(owner))
-        {
-            issues.add(
-                "mcp.dev_debug.kubernetes.build_owner",
-                "must be a DNS-1123 label",
-            );
-        }
-        if kube.api_url.as_ref().is_some_and(|url| {
-            url.scheme() != "https"
-                || url.host().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.path() != "/"
-                || url.query().is_some()
-                || url.fragment().is_some()
-        }) {
-            issues.add(
-                "mcp.dev_debug.kubernetes.api_url",
-                "must be an HTTPS origin without credentials",
-            );
-        }
-        let database = &self.database;
-        if database.username.trim().is_empty() || database.username.contains('\0') {
-            issues.add(
-                "mcp.dev_debug.database.username",
-                "must not be blank or contain a null byte",
-            );
-        }
-        let files = [
-            ("mcp.dev_debug.kubernetes.token_file", &kube.token_file),
-            ("mcp.dev_debug.kubernetes.ca_file", &kube.ca_file),
-            (
-                "mcp.dev_debug.database.password_file",
-                &database.password_file,
-            ),
-        ];
-        for (index, &(path, file)) in files.iter().enumerate() {
-            if file.as_os_str().as_encoded_bytes().trim_ascii().is_empty() {
-                issues.add(path, "must not be blank");
-            } else if files[..index].iter().any(|&(_, prior)| prior == file) {
-                issues.add(path, "must use a separate diagnostic credential file");
-            }
-        }
-    }
-}
-
-fn deserialize_mcp_audience<'de, D: Deserializer<'de>>(
+fn deserialize_mcp_resource<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     struct ResourceVisitor;
@@ -555,24 +278,21 @@ fn deserialize_mcp_audience<'de, D: Deserializer<'de>>(
         type Value = String;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an HTTPS origin")
+            formatter.write_str("an HTTPS resource URL")
         }
 
         fn visit_str<E: de::Error>(self, value: &str) -> Result<String, E> {
-            let mut origin =
-                parse_mcp_origin(value).ok_or_else(|| E::custom("invalid HTTPS origin"))?;
-            origin.set_path(READ_ONLY_PATH);
-            Ok(origin.into())
+            parse_mcp_resource(value).ok_or_else(|| E::custom("invalid HTTPS resource URL"))
         }
     }
 
     deserializer.deserialize_str(ResourceVisitor)
 }
 
-fn parse_mcp_origin(value: &str) -> Option<Url> {
-    let (scheme, authority) = value.strip_suffix('/').unwrap_or(value).split_once("://")?;
-    // Check the raw authority before URL parsing can remove credentials, recover
-    // malformed syntax, or resolve path segments back to the root.
+fn parse_mcp_resource(value: &str) -> Option<String> {
+    let (scheme, rest) = value.split_once("://")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    // Reject credentials and malformed paths before URL normalization.
     if !scheme.eq_ignore_ascii_case("https")
         || authority.is_empty()
         || authority.ends_with(':')
@@ -583,12 +303,24 @@ fn parse_mcp_origin(value: &str) -> Option<Url> {
                 ch.is_control() || ch.is_whitespace()
             }
         })
+        || path.starts_with('/')
+        || !path.is_empty()
+            && path
+                .strip_suffix('/')
+                .unwrap_or(path)
+                .split('/')
+                .any(|part| {
+                    part.is_empty()
+                        || matches!(part, "." | "..")
+                        || !part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"._~-".contains(&byte))
+                })
     {
         return None;
     }
-    let origin = Url::parse(value).ok()?;
-    if let Host::Ipv4(ip) = origin.host()? {
-        // A special-scheme URL parser also accepts legacy octal, hex and shortened IPv4.
+    let url = Url::parse(value).ok()?;
+    if let Host::Ipv4(ip) = url.host()? {
         let host = authority
             .split_once(':')
             .map_or(authority, |(host, _)| host);
@@ -596,7 +328,11 @@ fn parse_mcp_origin(value: &str) -> Option<Url> {
             return None;
         }
     }
-    Some(origin)
+    let mut resource: String = url.into();
+    if resource.ends_with('/') {
+        resource.pop();
+    }
+    Some(resource)
 }
 
 /// Scheduler RPC destinations. The API uses the projected token at
@@ -750,73 +486,6 @@ impl Default for OwnerSearchLimits {
             max_fact_rows: NonZeroU32::new(50_000).expect("fact row limit is nonzero"),
             max_projects: NonZeroU32::new(1_000).expect("project limit is nonzero"),
             max_package_lookups: NonZeroU32::new(2_000).expect("package lookup limit is nonzero"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::{Value, json};
-
-    use super::*;
-
-    fn dev_debug() -> Value {
-        json!({
-            "grants": ["Developers Admin", "test-admin"],
-            "kubernetes": {
-                "namespaces": ["builds", "source-jobs"],
-                "release": "test.release",
-                "build_owner": "test-worker",
-                "token_file": "/projected/kube/token",
-                "ca_file": "/projected/kube/ca.crt",
-                "api_url": "https://kube.test:8443",
-            },
-            "database": {
-                "username": "ubs_dev_diagnostics",
-                "password_file": "/projected/database/password",
-            }
-        })
-    }
-
-    #[test]
-    fn dev_debug_validates_without_reading_projected_credentials() {
-        let config: McpDevDebugConfig = serde_json::from_value(dev_debug()).expect("dev config");
-        let mut issues = ValidationIssues::default();
-        config.validate(&mut issues);
-        assert!(issues.entries.is_empty(), "{issues:?}");
-
-        let mut invalid = dev_debug();
-        invalid["grants"] = json!(["not/a/login"]);
-        assert!(serde_json::from_value::<McpDevDebugConfig>(invalid).is_err());
-    }
-
-    #[test]
-    fn dev_debug_rejects_invalid_scope_and_credential_paths() {
-        for (pointer, replacement) in [
-            ("/grants", json!([])),
-            ("/grants", json!(["test-admin", "test-admin"])),
-            ("/kubernetes/namespaces", json!([])),
-            ("/kubernetes/namespaces", json!(["builds", "builds"])),
-            ("/kubernetes/namespaces", json!(["kube.system"])),
-            ("/kubernetes/release", json!("release/other")),
-            ("/kubernetes/build_owner", json!("")),
-            ("/kubernetes/token_file", json!(" ")),
-            ("/kubernetes/ca_file", json!("/projected/kube/token")),
-            ("/kubernetes/api_url", json!("http://kube.test")),
-            ("/kubernetes/api_url", json!("https://user@kube.test")),
-            ("/database/username", json!(" ")),
-            ("/database/password_file", json!("/projected/kube/token")),
-        ] {
-            let mut value = dev_debug();
-            *value.pointer_mut(pointer).expect("fixture field") = replacement;
-            let config: McpDevDebugConfig = serde_json::from_value(value).expect("shape is valid");
-            let mut issues = ValidationIssues::default();
-            config.validate(&mut issues);
-            let expected = format!("mcp.dev_debug{}", pointer.replace('/', "."));
-            assert!(
-                matches!(&issues.entries[..], [(path, _)] if *path == expected),
-                "{pointer}: {issues:?}"
-            );
         }
     }
 }

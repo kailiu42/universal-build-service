@@ -49,11 +49,11 @@ Start with no `ubs-dev` cluster or `deploy/kind/.state/` directory. The
 compatibility harness uses the same cluster name and state directory as this
 quickstart; don't run them at the same time.
 
-The seven gateway names must resolve to IPv4 loopback (`127.0.0.1`) on the host.
+The six gateway names must resolve to IPv4 loopback (`127.0.0.1`) on the host.
 Check them before starting:
 
 ```bash
-for host in api build id worker storage download mcp; do
+for host in api build id worker storage download; do
   getent ahostsv4 "$host.ubs.localhost"
 done
 ```
@@ -62,11 +62,11 @@ If your resolver doesn't handle these `.localhost` subdomains, add this line
 to `/etc/hosts`:
 
 ```text
-127.0.0.1 api.ubs.localhost build.ubs.localhost id.ubs.localhost worker.ubs.localhost storage.ubs.localhost download.ubs.localhost mcp.ubs.localhost
+127.0.0.1 api.ubs.localhost build.ubs.localhost id.ubs.localhost worker.ubs.localhost storage.ubs.localhost download.ubs.localhost
 ```
 
 Alternatively, set `export UBS_DEV_DOMAIN=ubs.test` for a new environment
-and add the same seven names under `ubs.test` to `/etc/hosts`. Use your domain
+and add the same six names under `ubs.test` to `/etc/hosts`. Use your domain
 in place of `ubs.localhost` in the browser links below. Changing the domain
 of an existing cluster requires `down --purge`, which deletes its data and
 local keys.

@@ -4,13 +4,12 @@ templates:
   - templates/mcp/service.yaml
   - templates/mcp/serviceaccount.yaml
   - templates/mcp/networkpolicy.yaml
-  - templates/mcp/dev-debug-rbac.yaml
 release:
   name: check
   namespace: ubs
 tests:
   - it: renders no MCP workload or permissions when disabled
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
     set:
       mcp.enabled: false
     asserts:
@@ -36,13 +35,12 @@ tests:
           value:
             - --listen=0.0.0.0:8080
             - --admin-listen=0.0.0.0:9464
-            - --public-origin=https://mcp.ci.example.test:8443
+            - --resource=https://api.ci.example.test:8443/mcp
             - --issuer=https://id.override.example.test/realms/ubs
             - --api-origin=https://check-api-mcp.ubs.svc:8443
             - --api-ca-file=/etc/ubs/secrets/mcp-api/ca.crt
             - --api-cert-file=/etc/ubs/secrets/mcp-api/tls.crt
             - --api-key-file=/etc/ubs/secrets/mcp-api/tls.key
-            - --read-only
         template: templates/mcp/deployment.yaml
       - equal:
           path: spec.template.spec.containers[0].livenessProbe.httpGet
@@ -84,70 +82,22 @@ tests:
           path: spec.ports
           value: [{name: http, port: 8080, targetPort: http, protocol: TCP}]
         template: templates/mcp/service.yaml
-      - hasDocuments:
-          count: 0
-        template: templates/mcp/dev-debug-rbac.yaml
 
   - it: advertises an externally managed origin without adding a default HTTPS port
     values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-single-values.yaml]
     set:
       routing.mode: none
       routing.publicPort: 443
+      mcp.path: /
       mcp.endpoints: both
     templates: [templates/mcp/deployment.yaml]
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --public-origin=https://agents.ci.example.test
-      - notContains:
+          content: --resource=https://agents.ci.example.test
+      - contains:
           path: spec.template.spec.containers[0].args
-          content: --read-only
-
-  - it: grants only the API account scoped read access in each debug namespace
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
-    asserts:
-      - equal:
-          path: spec.template.spec.containers[0].env
-          value:
-            - {name: UBS_DEPLOY_ENVIRONMENT, value: test}
-            - {name: UBS_MCP_DEV_DEBUG, value: "true"}
-        template: templates/mcp/deployment.yaml
-      - hasDocuments:
-          count: 4
-        template: templates/mcp/dev-debug-rbac.yaml
-      - equal:
-          path: rules
-          value: &debugRules
-            - {apiGroups: [""], resources: [pods, events], verbs: [get, list]}
-            - {apiGroups: [""], resources: [pods/log], verbs: [get]}
-        template: templates/mcp/dev-debug-rbac.yaml
-        documentIndex: 0
-      - equal:
-          path: rules
-          value: *debugRules
-        template: templates/mcp/dev-debug-rbac.yaml
-        documentIndex: 2
-      - equal:
-          path: metadata.namespace
-          value: ci-builds
-        template: templates/mcp/dev-debug-rbac.yaml
-        documentIndex: 1
-      - equal:
-          path: metadata.namespace
-          value: ci-builds-extra
-        template: templates/mcp/dev-debug-rbac.yaml
-        documentIndex: 3
-      - equal:
-          path: subjects
-          value: &debugSubjects
-            - {kind: ServiceAccount, name: check-api, namespace: ubs}
-        template: templates/mcp/dev-debug-rbac.yaml
-        documentIndex: 1
-      - equal:
-          path: subjects
-          value: *debugSubjects
-        template: templates/mcp/dev-debug-rbac.yaml
-        documentIndex: 3
+          content: --enable-write
 
   - it: requires the API component
     templates: [templates/mcp/deployment.yaml]
@@ -176,15 +126,6 @@ tests:
       - failedTemplate:
           errorPattern: mcp.listenerTls.existingSecret is required
 
-  - it: requires a shared API cursor key Secret
-    templates: [templates/mcp/deployment.yaml]
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
-    set:
-      mcp.cursorKeys.existingSecret: ""
-    asserts:
-      - failedTemplate:
-          errorPattern: mcp.cursorKeys.existingSecret is required
-
   - it: rejects permissive API allowlists for the private listener
     templates: [templates/mcp/deployment.yaml]
     values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
@@ -198,10 +139,10 @@ tests:
     templates: [templates/mcp/deployment.yaml]
     values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
     set:
-      api.config.oidc.audiences: [ubs-api, "https://mcp.ci.example.test:8443/readonly"]
+      api.config.oidc.audiences: [ubs-api, "https://api.ci.example.test:8443/mcp"]
     asserts:
       - failedTemplate:
-          errorPattern: API oidc.audiences must not contain either MCP audience
+          errorPattern: API oidc.audiences must not contain the MCP resource
 
   - it: keeps MCP egress restricted when the global egress policy is off
     templates: [templates/mcp/networkpolicy.yaml]
@@ -262,67 +203,3 @@ tests:
           value:
             to: [{ipBlock: {cidr: 192.0.2.53/32}}]
             ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
-
-  - it: refuses development diagnostics outside dev or test
-    templates: [templates/mcp/dev-debug-rbac.yaml]
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
-    set:
-      global.environment: production
-    asserts:
-      - failedTemplate:
-          errorPattern: mcp.devDebug.enabled requires global.environment to be dev or test
-
-  - it: requires an explicit debug namespace allowlist
-    templates: [templates/mcp/dev-debug-rbac.yaml]
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
-    set:
-      mcp.devDebug.namespaces: []
-    asserts:
-      - failedTemplate:
-          errorPattern: mcp.devDebug.namespaces must name at least one build namespace
-
-  - it: refuses diagnostics in the release namespace
-    templates: [templates/mcp/dev-debug-rbac.yaml]
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
-    set:
-      mcp.devDebug.namespaces: [ubs]
-    asserts:
-      - failedTemplate:
-          errorPattern: mcp.devDebug.namespaces must not include ubs
-
-  - it: refuses diagnostics in kube-system
-    templates: [templates/mcp/dev-debug-rbac.yaml]
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
-    set:
-      mcp.devDebug.namespaces: [ci-builds, kube-system]
-    asserts:
-      - failedTemplate:
-          errorPattern: mcp.devDebug.namespaces must not include kube-system
-
-  - it: requires a diagnostic database Secret when enabling diagnostics
-    templates: [templates/mcp/dev-debug-rbac.yaml]
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
-    set:
-      mcp.devDebug.database.existingSecret: ""
-    asserts:
-      - failedTemplate:
-          errorPattern: mcp.devDebug.database.existingSecret is required
-
-  - it: requires an explicit diagnostic grant list even in test deployments
-    templates: [templates/mcp/dev-debug-rbac.yaml]
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
-    set:
-      mcp.devDebug.grants: []
-    asserts:
-      - failedTemplate:
-          errorPattern: mcp.devDebug.grants must list at least one OBS login
-
-  - it: rejects reusing the main database password Secret key for diagnostics
-    templates: [templates/mcp/dev-debug-rbac.yaml]
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-dev-debug-values.yaml]
-    set:
-      mcp.devDebug.database.existingSecret: ci-database
-      mcp.devDebug.database.passwordKey: pg-password
-    asserts:
-      - failedTemplate:
-          errorPattern: mcp.devDebug.database must not reuse the main database Secret key

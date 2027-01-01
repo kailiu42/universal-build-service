@@ -16,19 +16,15 @@ use super::{
     client::{Client, Reply, VERSION},
 };
 
-const PHASES: [&str; 4] = ["both", "readonly", "dev-alice", "dev-admin"];
-const METADATA: &str = "/.well-known/oauth-protected-resource";
+const PHASES: [&str; 2] = ["both", "readonly"];
 const BASE_TOOL: &str = "ubs_instance_read";
 const DIAG_TOOL: &str = "ubs_diag_read";
-const DEV_TOOL: &str = "ubs_diag_dev_read";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Credential {
     Anonymous,
     ApiAudience,
-    RwOnRo,
-    RoOnRw,
     IdToken,
     RefreshToken,
     Cookie,
@@ -43,11 +39,9 @@ enum Credential {
 }
 
 impl Credential {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 12] = [
         Self::Anonymous,
         Self::ApiAudience,
-        Self::RwOnRo,
-        Self::RoOnRw,
         Self::IdToken,
         Self::RefreshToken,
         Self::Cookie,
@@ -77,13 +71,6 @@ impl Endpoint {
             Self::Ro => "/readonly",
         }
     }
-
-    fn audience(self) -> Audience {
-        match self {
-            Self::Rw => Audience::ReadWrite,
-            Self::Ro => Audience::ReadOnly,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -93,7 +80,6 @@ enum Operation {
     About,
     Principal,
     Diagnostic,
-    DevDiagnostic,
     ProjectRead,
     ProjectWrite,
     ProjectCursor,
@@ -113,7 +99,6 @@ impl Operation {
             Self::About => (BASE_TOOL, "about"),
             Self::Principal => (BASE_TOOL, "current_principal"),
             Self::Diagnostic => (DIAG_TOOL, "workers"),
-            Self::DevDiagnostic => (DEV_TOOL, "pg_activity"),
             Self::ProjectRead | Self::ProjectWrite | Self::ProjectCursor => {
                 unreachable!("fixture operations take project-specific arguments")
             }
@@ -125,7 +110,6 @@ impl Operation {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 enum Access {
-    Skip,
     Anonymous,
     InvalidToken,
     BadRequest,
@@ -146,8 +130,6 @@ struct Phase {
     endpoints: [Exposure; 2],
     #[serde(default)]
     expiry: bool,
-    #[serde(default)]
-    admin_dev: bool,
 }
 
 #[derive(Deserialize)]
@@ -232,11 +214,8 @@ enum Outcome {
     MemberWriteCatalog,
     AdminReadCatalog,
     AdminWriteCatalog,
-    DevReadCatalog,
-    DevWriteCatalog,
     MemberPrincipal,
     AdminPrincipal,
-    DevPrincipal,
     HiddenTool,
     ObjectDenied,
     Success,
@@ -287,21 +266,16 @@ impl Matrix {
             .with_context(|| format!("unknown authorization matrix phase {phase}"))?;
         let mut cells = BTreeMap::new();
         for (endpoint, exposure) in Endpoint::ALL.into_iter().zip(deployment.endpoints) {
+            if exposure == Exposure::Absent {
+                continue;
+            }
             for (identity, access) in &self.credentials {
                 if matches!(identity, Credential::Fresh | Credential::Expired) && !deployment.expiry
                 {
                     continue;
                 }
                 let access = access[usize::from(endpoint == Endpoint::Ro)];
-                if access == Access::Skip {
-                    continue;
-                }
                 let mut add = |operation, outcome| {
-                    let outcome = if exposure == Exposure::Absent {
-                        Outcome::NotFound
-                    } else {
-                        outcome
-                    };
                     cells.insert(
                         Key {
                             phase: phase.to_owned(),
@@ -317,15 +291,9 @@ impl Matrix {
                         Endpoint::Rw => (Outcome::MemberWriteCatalog, Outcome::MemberPrincipal),
                         Endpoint::Ro => (Outcome::MemberReadCatalog, Outcome::MemberPrincipal),
                     },
-                    Access::Admin => match (endpoint, deployment.admin_dev) {
-                        (Endpoint::Rw, false) => {
-                            (Outcome::AdminWriteCatalog, Outcome::AdminPrincipal)
-                        }
-                        (Endpoint::Ro, false) => {
-                            (Outcome::AdminReadCatalog, Outcome::AdminPrincipal)
-                        }
-                        (Endpoint::Rw, true) => (Outcome::DevWriteCatalog, Outcome::DevPrincipal),
-                        (Endpoint::Ro, true) => (Outcome::DevReadCatalog, Outcome::DevPrincipal),
+                    Access::Admin => match endpoint {
+                        Endpoint::Rw => (Outcome::AdminWriteCatalog, Outcome::AdminPrincipal),
+                        Endpoint::Ro => (Outcome::AdminReadCatalog, Outcome::AdminPrincipal),
                     },
                     Access::Anonymous | Access::InvalidToken | Access::BadRequest => {
                         let outcome = match access {
@@ -337,7 +305,6 @@ impl Matrix {
                         add(Operation::About, outcome);
                         continue;
                     }
-                    Access::Skip => unreachable!("skip entries were filtered above"),
                 };
                 add(Operation::List, catalog);
                 add(Operation::About, Outcome::Success);
@@ -347,14 +314,6 @@ impl Matrix {
                     add(
                         Operation::Diagnostic,
                         if access == Access::Admin {
-                            Outcome::Success
-                        } else {
-                            Outcome::HiddenTool
-                        },
-                    );
-                    add(
-                        Operation::DevDiagnostic,
-                        if access == Access::Admin && deployment.admin_dev {
                             Outcome::Success
                         } else {
                             Outcome::HiddenTool
@@ -371,10 +330,10 @@ struct Credentials {
     api: Identity,
     id_token: Identity,
     refresh_token: Identity,
-    endpoints: [EndpointCredentials; 2],
+    resource: ResourceCredentials,
 }
 
-struct EndpointCredentials {
+struct ResourceCredentials {
     machine: Identity,
     bob: Identity,
     alice: Identity,
@@ -390,27 +349,22 @@ impl Credentials {
             auth.bff(Role::Alice),
             auth.bff(Role::Admin)
         )?;
-        let (api, (id_token, refresh_token), rw, ro) = tokio::try_join!(
+        let (api, (id_token, refresh_token), resource) = tokio::try_join!(
             auth.human(Role::Alice, Audience::Api),
-            auth.non_access(Role::Alice, Audience::ReadWrite),
-            EndpointCredentials::new(auth, Audience::ReadWrite),
-            EndpointCredentials::new(auth, Audience::ReadOnly),
+            auth.non_access(Role::Alice, Audience::Mcp),
+            ResourceCredentials::new(auth),
         )?;
         Ok(Self {
             api,
             id_token,
             refresh_token,
-            endpoints: [rw, ro],
+            resource,
         })
     }
 
-    fn endpoint(&self, endpoint: Endpoint) -> &EndpointCredentials {
-        &self.endpoints[usize::from(endpoint == Endpoint::Ro)]
-    }
-
     fn identity(&self, key: &Key) -> Result<Option<&Identity>> {
-        let audience = key.endpoint.audience();
-        let endpoint = self.endpoint(key.endpoint);
+        let audience = Audience::Mcp;
+        let endpoint = &self.resource;
         let (identity, class) = match key.identity {
             Credential::ApiAudience => (
                 &self.api,
@@ -418,14 +372,6 @@ impl Credentials {
             ),
             Credential::IdToken => (&self.id_token, CredentialClass::IdToken),
             Credential::RefreshToken => (&self.refresh_token, CredentialClass::RefreshToken),
-            Credential::RwOnRo => (
-                &self.endpoints[0].alice,
-                CredentialClass::Human(Role::Alice, Audience::ReadWrite),
-            ),
-            Credential::RoOnRw => (
-                &self.endpoints[1].alice,
-                CredentialClass::Human(Role::Alice, Audience::ReadOnly),
-            ),
             Credential::Machine => (&endpoint.machine, CredentialClass::Machine(audience)),
             Credential::Bob => (&endpoint.bob, CredentialClass::Human(Role::Bob, audience)),
             Credential::Alice
@@ -449,8 +395,9 @@ impl Credentials {
     }
 }
 
-impl EndpointCredentials {
-    async fn new(auth: &Authority, audience: Audience) -> Result<Self> {
+impl ResourceCredentials {
+    async fn new(auth: &Authority) -> Result<Self> {
+        let audience = Audience::Mcp;
         let (machine, bob, alice, admin) = tokio::try_join!(
             auth.machine(audience),
             auth.human(Role::Bob, audience),
@@ -483,10 +430,7 @@ pub(super) async fn run(client: &Client, auth: &Authority, phase: &str) -> Resul
         },
         async {
             if !expired.is_empty() {
-                tokio::try_join!(
-                    credentials.endpoints[0].alice.wait_expired(),
-                    credentials.endpoints[1].alice.wait_expired(),
-                )?;
+                credentials.resource.alice.wait_expired().await?;
             }
             observe_all(client, &credentials, expired).await
         },
@@ -532,14 +476,8 @@ async fn observe(
         .and_then(Value::as_u64);
     let actual = match reply.status {
         StatusCode::UNAUTHORIZED => {
-            let origin = client.url(path)?.origin().ascii_serialization();
-            let suffix = if key.endpoint == Endpoint::Ro {
-                path
-            } else {
-                ""
-            };
-            let challenge =
-                format!(r#"Bearer realm="ubs", resource_metadata="{origin}{METADATA}{suffix}""#);
+            let metadata = client.metadata_url()?;
+            let challenge = format!(r#"Bearer realm="ubs", resource_metadata="{metadata}""#);
             let invalid = format!(r#"{challenge}, error="invalid_token""#);
             let mut challenges = reply.headers.get_all(header::WWW_AUTHENTICATE).iter();
             match (
@@ -596,18 +534,15 @@ fn call_result(key: &Key, body: &Value, trace: Option<Uuid>) -> Option<Outcome> 
         }
         Operation::About => None,
         Operation::Principal if data["subject_id"].as_u64()? > 0 => {
-            match (data["admin"].as_bool()?, data["dev_allowed"].as_bool()?) {
-                (false, false) => Some(Outcome::MemberPrincipal),
-                (true, false) => Some(Outcome::AdminPrincipal),
-                (true, true) => Some(Outcome::DevPrincipal),
-                _ => None,
-            }
+            Some(if data["admin"].as_bool()? {
+                Outcome::AdminPrincipal
+            } else {
+                Outcome::MemberPrincipal
+            })
         }
         Operation::Principal => None,
-        Operation::Diagnostic | Operation::DevDiagnostic if data.is_object() => {
-            Some(Outcome::Success)
-        }
-        Operation::Diagnostic | Operation::DevDiagnostic => None,
+        Operation::Diagnostic if data.is_object() => Some(Outcome::Success),
+        Operation::Diagnostic => None,
         Operation::ProjectRead | Operation::ProjectWrite | Operation::ProjectCursor => {
             if data.is_null() {
                 None
@@ -630,7 +565,6 @@ async fn catalog(
     let mut last = None;
     let mut base = false;
     let mut admin = false;
-    let mut dev = false;
     let mut writes = false;
     for _ in 0..32 {
         if page.status != StatusCode::OK
@@ -655,7 +589,6 @@ async fn catalog(
             last.get_or_insert_with(String::new).replace_range(.., name);
             base |= name == BASE_TOOL;
             admin |= name == DIAG_TOOL;
-            dev |= name == DEV_TOOL;
             // Build evaluation is read-only as a tool annotation, but its
             // request is still restricted to the rw transport.
             let is_write = name.ends_with("_write");
@@ -673,13 +606,11 @@ async fn catalog(
             .pointer("/result/nextCursor")
             .and_then(Value::as_str)
         else {
-            return Ok(match (base, admin, dev, writes) {
-                (true, false, false, false) => Some(Outcome::MemberReadCatalog),
-                (true, false, false, true) => Some(Outcome::MemberWriteCatalog),
-                (true, true, false, false) => Some(Outcome::AdminReadCatalog),
-                (true, true, false, true) => Some(Outcome::AdminWriteCatalog),
-                (true, true, true, false) => Some(Outcome::DevReadCatalog),
-                (true, true, true, true) => Some(Outcome::DevWriteCatalog),
+            return Ok(match (base, admin, writes) {
+                (true, false, false) => Some(Outcome::MemberReadCatalog),
+                (true, false, true) => Some(Outcome::MemberWriteCatalog),
+                (true, true, false) => Some(Outcome::AdminReadCatalog),
+                (true, true, true) => Some(Outcome::AdminWriteCatalog),
                 _ => None,
             });
         };

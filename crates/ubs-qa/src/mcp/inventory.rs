@@ -19,6 +19,9 @@ const COVERAGE: &str = "crates/ubs-qa/mcp/coverage.toml";
 struct Manifest {
     version: u32,
     rfc: String,
+    resource: String,
+    #[serde(deserialize_with = "unique_map")]
+    endpoints: BTreeMap<String, String>,
     #[serde(deserialize_with = "unique_map")]
     api: BTreeMap<String, Operation>,
     #[serde(deserialize_with = "unique_map")]
@@ -81,7 +84,7 @@ struct Operation {
     tool: Option<String>,
     action: Option<String>,
     effect: Option<Effect>,
-    audiences: Option<Vec<String>>,
+    endpoints: Option<Vec<String>>,
     permission: Option<String>,
     adapter_method: Option<String>,
 }
@@ -95,7 +98,7 @@ enum Effect {
 }
 
 impl Effect {
-    fn audiences(self) -> &'static [&'static str] {
+    fn endpoints(self) -> &'static [&'static str] {
         match self {
             Self::Read => &["ro", "rw"],
             Self::Write | Self::Evaluate => &["rw"],
@@ -107,7 +110,6 @@ impl Effect {
 enum Gate {
     Authenticated,
     Admin,
-    DevAdmin,
 }
 
 #[derive(Deserialize)]
@@ -175,7 +177,6 @@ pub(super) fn expected_actions(
     root: &Path,
     read_only: bool,
     admin: bool,
-    dev: bool,
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let inventory = load(root)?;
     ensure!(
@@ -183,10 +184,10 @@ pub(super) fn expected_actions(
         "MCP inventory differs: {}",
         inventory.diff.join("; ")
     );
-    let gate = match (admin, dev) {
-        (false, _) => Gate::Authenticated,
-        (true, false) => Gate::Admin,
-        (true, true) => Gate::DevAdmin,
+    let gate = if admin {
+        Gate::Admin
+    } else {
+        Gate::Authenticated
     };
     let mut expected = BTreeMap::new();
     for (tool, actions) in inventory.tools {
@@ -236,6 +237,19 @@ fn reconcile(
         manifest.version,
         manifest.rfc,
     );
+    ensure!(
+        manifest.resource == "{configured_resource}"
+            && manifest.endpoints.len() == 2
+            && manifest
+                .endpoints
+                .get("rw")
+                .is_some_and(|path| path == "{resource}")
+            && manifest
+                .endpoints
+                .get("ro")
+                .is_some_and(|path| path == "{resource}/readonly"),
+        "MCP contract must use one resource for both endpoints"
+    );
     let mut excluded = BTreeMap::new();
     for (section, rows) in [
         ("api", &manifest.api),
@@ -252,7 +266,7 @@ fn reconcile(
                     || row.tool.is_some()
                     || row.action.is_some()
                     || row.effect.is_some()
-                    || row.audiences.is_some()
+                    || row.endpoints.is_some()
                     || row.permission.is_some()
                 {
                     inventory
@@ -409,11 +423,11 @@ fn collect_action(inventory: &mut Inventory, row: &Operation, route: &str) -> Re
         "tool {tool} conflicts with {effect:?} effect"
     );
     ensure!(
-        row.audiences
+        row.endpoints
             .as_deref()
-            .is_some_and(|audiences| audiences == effect.audiences()),
-        "audiences {:?} disagree with {effect:?} effect",
-        row.audiences
+            .is_some_and(|endpoints| endpoints == effect.endpoints()),
+        "endpoints {:?} disagree with {effect:?} effect",
+        row.endpoints
     );
     let (method, _) = route.split_once(' ').context("missing route method")?;
     if effect == Effect::Read {
@@ -429,7 +443,6 @@ fn collect_action(inventory: &mut Inventory, row: &Operation, route: &str) -> Re
         ensure!(method == "POST", "evaluate operation requires POST");
     }
     let gate = match permission {
-        "instance_admin_dev_grant_and_source_readiness" => Gate::DevAdmin,
         "instance_admin" => Gate::Admin,
         _ => Gate::Authenticated,
     };
@@ -543,9 +556,9 @@ fn check_dispatch<'a>(
                     Some(kind),
                     Some(_),
                     Some(_),
-                    Some(_),
                     Some(target),
                     Some(_),
+                    None,
                 ],
             ) if !target.is_empty() && fields.next().is_none() => match kind {
                 "create" | "replace" | "delete" | "command" | "upload" => {
@@ -618,10 +631,12 @@ mod tests {
         json!({
             "version": 1,
             "rfc": "RFC-0007 v2",
+            "resource": "{configured_resource}",
+            "endpoints": {"rw": "{resource}", "ro": "{resource}/readonly"},
             "api": {
                 "GET /about": {
                     "availability": "exposed", "tool": "ubs_instance_read",
-                    "action": "about", "effect": "read", "audiences": ["ro", "rw"],
+                    "action": "about", "effect": "read", "endpoints": ["ro", "rw"],
                     "permission": "authenticated_principal"
                 }
             },
@@ -739,11 +754,11 @@ mod tests {
     }
 
     #[test]
-    fn inventory_checks_audiences_and_cross_checks_dispatch_effect() -> Result<()> {
+    fn inventory_checks_endpoints_and_cross_checks_dispatch_effect() -> Result<()> {
         let mut input = contract();
         input["openapi"]["GET /ui-api/v1/about"] = input["api"]["GET /about"].clone();
-        input["openapi"]["GET /ui-api/v1/about"]["audiences"] = json!(["rw"]);
-        let wrong_table = "ubs_instance_read\tabout\treplace\tnone\tnone\tjson\t/about\t-\n";
+        input["openapi"]["GET /ui-api/v1/about"]["endpoints"] = json!(["rw"]);
+        let wrong_table = "ubs_instance_read\tabout\treplace\tnone\tjson\t/about\t-\n";
         let inventory = reconcile(
             &serde_json::from_value(input)?,
             &toml::from_str(COVERAGE_DATA)?,
@@ -754,7 +769,7 @@ mod tests {
             inventory
                 .diff
                 .iter()
-                .any(|line| line.contains("audiences Some([\"rw\"]) disagree with Read effect"))
+                .any(|line| line.contains("endpoints Some([\"rw\"]) disagree with Read effect"))
         );
         assert!(
             inventory

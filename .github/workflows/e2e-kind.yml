@@ -29,7 +29,7 @@ jobs:
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
           bash "$COMPAT_ROOT/e2e/env.sh" tools
           echo "$GITHUB_WORKSPACE/target/compat/e2e/bin" >> "$GITHUB_PATH"
-          echo '127.0.0.1 api.ubs.localhost build.ubs.localhost id.ubs.localhost mcp.ubs.localhost storage.ubs.localhost download.ubs.localhost worker.ubs.localhost' | sudo tee -a /etc/hosts
+          echo '127.0.0.1 api.ubs.localhost build.ubs.localhost id.ubs.localhost storage.ubs.localhost download.ubs.localhost worker.ubs.localhost' | sudo tee -a /etc/hosts
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:

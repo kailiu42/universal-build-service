@@ -1,6 +1,6 @@
 """Exercise both extracted deployment entrypoints against a local Git repo."""
 
-from base64 import b64decode, b64encode, urlsafe_b64encode
+from base64 import b64encode
 from contextlib import contextmanager
 import json
 import os
@@ -64,13 +64,12 @@ PVC_NAMES = [
     "data-ubs-srcstore-main-0", "data-ubs-repostore-main-0",
 ]
 MCP_HOST = "ubs-api-mcp.ubs-staging.svc"
-MCP_LISTENER, MCP_CLIENT, MCP_CURSOR = MCP_SECRETS = (
-    "ubs-api-mcp-listener", "ubs-mcp-api-client", "ubs-mcp-cursor-keys",
+MCP_LISTENER, MCP_CLIENT = MCP_SECRETS = (
+    "ubs-api-mcp-listener", "ubs-mcp-api-client",
 )
 MCP_REFS = (
     ("mcp-listener", MCP_LISTENER, {"client-ca.crt": "client-ca.crt", "tls.crt": "tls.crt", "tls.key": "tls.key"}),
     ("mcp-api", MCP_CLIENT, {"ca.crt": "ca.crt", "tls.crt": "tls.crt", "tls.key": "tls.key"}),
-    ("mcp-cursor", MCP_CURSOR, {"keys": "cursor_keys"}),
 )
 
 
@@ -1169,11 +1168,7 @@ class DeployerContract(unittest.TestCase):
             name: set(paths.values()) for _, name, paths in MCP_REFS
         })
         self.assertEqual(self.secrets[MCP_LISTENER]["client-ca.crt"], self.secrets[MCP_CLIENT]["ca.crt"])
-        cursor, = b64decode(self.secrets[MCP_CURSOR]["cursor_keys"]).splitlines()
-        self.assertEqual(len(b64decode(cursor, validate=True)), 32)
-        original = self.secrets | {MCP_CURSOR: {"cursor_keys": encoded(
-            cursor + b"\n" + urlsafe_b64encode(bytes(range(224, 256))).rstrip(b"=") + b"\n"
-        )}}
+        original = self.secrets
         for clean in (False, True):
             with self.subTest(clean=clean):
                 self.deploy_mcp(clean=clean, current=self.previous, secrets=original)
@@ -1235,12 +1230,12 @@ class DeployerContract(unittest.TestCase):
         self.assertFalse(set(MCP_SECRETS) & {args[2] for args in self.kube_calls("get", "secret")})
 
         self.deploy_mcp(clean=True, extra_resources=mcp_resources(refs), tracked_secrets=own)
-        self.assert_mcp_failure("Site MCP cursor Secret")
+        self.assert_mcp_failure("Restore the matching pair")
         self.assertFalse(self.kube_calls("create", "secret"))
 
         # One site-managed certificate cannot be paired with newly generated
         # material, even when its peer still has the standard managed name.
-        mixed = (refs[0], MCP_REFS[1], MCP_REFS[2])
+        mixed = (refs[0], MCP_REFS[1])
         self.deploy_mcp(clean=True, extra_resources=mcp_resources(mixed),
                         secrets={refs[0][1]: own[refs[0][1]]})
         self.assert_mcp_failure("Restore the matching pair")
@@ -1250,16 +1245,10 @@ class DeployerContract(unittest.TestCase):
         self.deploy_mcp()
         self.assert_deployed(self.head)
         winner = self.secrets
-        for name, initial, conflicts in (
-            (MCP_LISTENER, {}, {key: winner[key] for key in (MCP_LISTENER, MCP_CLIENT)}),
-            (MCP_CURSOR, {key: winner[key] for key in (MCP_LISTENER, MCP_CLIENT)},
-             {MCP_CURSOR: winner[MCP_CURSOR]}),
-        ):
-            with self.subTest(name=name):
-                self.deploy_mcp(secrets=initial, conflict_secret=name, conflicting_secrets=conflicts)
-                self.assert_deployed(self.head)
-                self.assertEqual({key: self.secrets[key] for key in conflicts}, conflicts)
-                self.assertFalse(any(args[3] == MCP_CLIENT for args in self.kube_calls("create", "secret")))
+        self.deploy_mcp(conflict_secret=MCP_LISTENER, conflicting_secrets=winner)
+        self.assert_deployed(self.head)
+        self.assertEqual(self.secrets, winner)
+        self.assertFalse(any(args[3] == MCP_CLIENT for args in self.kube_calls("create", "secret")))
         self.deploy_mcp(clean=True, conflict_secret=MCP_LISTENER,
                         conflicting_secrets={MCP_LISTENER: winner[MCP_LISTENER]})
         self.assert_mcp_failure("Restore the matching pair")
@@ -1275,27 +1264,12 @@ class DeployerContract(unittest.TestCase):
                 self.deploy_mcp(clean=True, secret_error=sensitive, **args)
                 self.assert_mcp_failure(diagnostic, sensitive=(sensitive,))
                 self.assert_restored_and_unlocked()
-                self.assertNotIn(MCP_CURSOR, self.secrets)
         half_pair = self.secrets
         self.assertEqual(set(half_pair), {MCP_LISTENER})
         self.deploy_mcp(secrets=half_pair)
         self.assert_mcp_failure("Restore the matching pair")
         self.assertEqual(self.secrets, half_pair)
         self.assertFalse(self.kube_calls("create", "secret"))
-
-    def test_mcp_rejects_invalid_cursor_keys_without_rotating_them(self):
-        first = bytes(range(224, 256))
-        keys = [b64encode(bytes([n]) * 32) for n in range(5)]
-        for invalid in (b"sensitive-invalid-key", b64encode(bytes(31)), b" ".join(keys),
-                        b64encode(first) + b"\n" + urlsafe_b64encode(first).rstrip(b"="),
-                        b"A" * 42 + b"B="):
-            with self.subTest(invalid=invalid):
-                originals = {MCP_CURSOR: {"cursor_keys": encoded(invalid)}}
-                self.deploy_mcp(clean=True, secrets=originals)
-                self.assert_mcp_failure(f"MCP cursor Secret {MCP_CURSOR} is missing or invalid",
-                                        sensitive=(invalid.decode(), encoded(invalid)))
-                self.assertEqual(self.secrets, originals)
-                self.assertFalse(self.kube_calls("create", "secret"))
 
     def test_mcp_rejects_invalid_san_eku_expiry_trust_or_private_key(self):
         self.deploy_mcp()

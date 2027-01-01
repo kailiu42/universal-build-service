@@ -10,20 +10,17 @@
   {{- fail (printf "routing.routes.%s requires h2c; remove the route when enabling dispatcher.tls" $name) -}}
 {{- end -}}
 {{- $mcp := eq $route.component "mcp" -}}
-{{- $hostname := "" -}}
+{{- $hostname := include "ubs.routeHostname" (dict "root" $root "host" $route.host "name" $name) -}}
 {{- if $mcp -}}
   {{- include "ubs.mcp.validateRoute" $route -}}
   {{- $hostname = include "ubs.mcp.hostname" $root -}}
-  {{- include "ubs.routeHostnameExclusive" (dict "root" $root "name" $name "hostname" $hostname) -}}
-{{- else -}}
-  {{- $hostname = include "ubs.routeHostname" (dict "root" $root "host" $route.host "name" $name) -}}
-  {{- range $otherHost, $otherKind := $hostKinds -}}
-    {{- if and (ne $route.kind $otherKind) (include "ubs.routeHostnamesOverlap" (list $hostname $otherHost)) -}}
-      {{- fail (printf "HTTP and gRPC routes must use distinct hostnames: routing.routes.%s hostname %q overlaps %q" $name $hostname $otherHost) -}}
-    {{- end -}}
-  {{- end -}}
-  {{- $_ := set $hostKinds $hostname $route.kind -}}
 {{- end -}}
+{{- range $otherHost, $otherKind := $hostKinds -}}
+  {{- if and (ne $route.kind $otherKind) (include "ubs.routeHostnamesOverlap" (list $hostname $otherHost)) -}}
+    {{- fail (printf "HTTP and gRPC routes must use distinct hostnames: routing.routes.%s hostname %q overlaps %q" $name $hostname $otherHost) -}}
+  {{- end -}}
+{{- end -}}
+{{- $_ := set $hostKinds $hostname $route.kind -}}
 {{- $grpc := eq $route.kind "grpc" -}}
 {{- $component := dict "root" $root "component" $route.component -}}
 {{- $service := include "ubs.componentFullname" $component -}}
@@ -47,9 +44,10 @@
   {{- end -}}
   {{- $paths = list $prefix -}}
 {{- else if $mcp -}}
-  {{- $paths = list "/readonly" "/.well-known/oauth-protected-resource/readonly" -}}
+  {{- $suffix := include "ubs.mcp.pathSuffix" $root -}}
+  {{- $paths = list (printf "%s/readonly" $suffix) (printf "/.well-known/oauth-protected-resource%s" $suffix) -}}
   {{- if eq $owner.endpoints "both" -}}
-    {{- $paths = concat (list "/" "/.well-known/oauth-protected-resource") $paths -}}
+    {{- $paths = prepend $paths $owner.path -}}
   {{- end -}}
 {{- else if not $grpc -}}
   {{- $paths = default $paths $route.paths -}}

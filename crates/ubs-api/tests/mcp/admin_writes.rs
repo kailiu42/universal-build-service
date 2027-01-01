@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use ubs_db::auth::users::{OidcIdentity, PgUsers, UserProfile, UserRepository};
 use ubs_model::types::GlobalRole;
 
-use super::{Fixture, RO_AUDIENCE, RW_AUDIENCE, sign};
+use super::{Fixture, MCP_AUDIENCE, sign};
 
 const INSTANCE: &str = "ubs_instance_write";
 const SCM: &str = "ubs_scm_write";
@@ -28,7 +28,7 @@ impl<'a> Session<'a> {
         Self {
             fixture,
             client: fixture.tls.client(Some(fixture.tls.identity())),
-            token: fixture.token(json!(RW_AUDIENCE)),
+            token: fixture.token(json!(MCP_AUDIENCE)),
         }
     }
 
@@ -46,6 +46,10 @@ impl<'a> Session<'a> {
             .await
             .expect("internal write");
         let status = response.status();
+        if status == StatusCode::FORBIDDEN && matches!(tool, INSTANCE | SCM_ADMIN) {
+            assert_eq!(response.headers()["x-ubs-mcp-tool-hidden"], "1");
+            return (status, Value::Null);
+        }
         let bytes = response.bytes().await.expect("write result");
         let envelope = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
             panic!(
@@ -74,7 +78,7 @@ impl<'a> Session<'a> {
             .read(
                 &self.client,
                 &format!("/internal/mcp/v1/ro/read/{path}"),
-                &self.fixture.token(json!(RO_AUDIENCE)),
+                &self.fixture.token(json!(MCP_AUDIENCE)),
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
@@ -139,7 +143,7 @@ async fn regular_users_and_maintainers_cannot_use_management_tools() {
         .await
         .expect("seed ordinary user");
     tx.commit().await.expect("commit identity fixture");
-    let mut claims = fixture.claims(json!(RW_AUDIENCE));
+    let mut claims = fixture.claims(json!(MCP_AUDIENCE));
     claims["sub"] = json!("bob-subject");
     claims["preferred_username"] = json!("bob");
     let ordinary = Session {
@@ -399,7 +403,7 @@ async fn project_and_package_scmsync_conditionally_replace_only_the_direct_url()
 }
 
 #[tokio::test]
-async fn credential_delete_confirmation_tracks_grant_targets_not_just_the_count() {
+async fn credential_deletion_removes_metadata_and_grants_together() {
     let fixture = Fixture::start_with_source_store(true).await;
     setup_targets(&fixture).await;
     fixture.set_roles(&[GlobalRole::Admin]).await;
@@ -436,64 +440,12 @@ async fn credential_delete_confirmation_tracks_grant_targets_not_just_the_count(
             StatusCode::OK,
         )
         .await;
-    admin
-        .expect_write(
-            SCM_ADMIN,
-            "revoke_domain_scm_credential",
-            domain_grant_args(),
-            StatusCode::OK,
-        )
-        .await;
-    let confirm = |id: &Value| json!({"name": CREDENTIAL, "confirmation_id": id});
-    let preview = admin
-        .expect_write(
-            SCM_ADMIN,
-            "delete_scm_credential",
-            json!({"name": CREDENTIAL}),
-            StatusCode::OK,
-        )
-        .await;
-    let confirmation = &preview["data"]["confirmation"];
-    assert_eq!(preview["data"]["outcome"], "confirmation_required");
-    assert_eq!(
-        confirmation["targets"],
-        json!([{"name": CREDENTIAL, "grant_count": 1}])
-    );
-
-    admin
-        .expect_write(
-            SCM_ADMIN,
-            "revoke_project_scm_credential",
-            project_grant_args(),
-            StatusCode::OK,
-        )
-        .await;
-    admin
-        .expect_write(
-            SCM_ADMIN,
-            "grant_domain_scm_credential",
-            domain_grant_args(),
-            StatusCode::OK,
-        )
-        .await;
-    let stale = admin
-        .expect_write(
-            SCM_ADMIN,
-            "delete_scm_credential",
-            confirm(&confirmation["id"]),
-            StatusCode::PRECONDITION_FAILED,
-        )
-        .await;
-    let replacement = &stale["data"]["confirmation"];
-    assert_eq!(stale["data"]["code"], "confirmation_stale");
-    assert_eq!(replacement["targets"], confirmation["targets"]);
-    assert_eq!(
-        admin.read("ubs_scm_read/list_scm_credentials").await["data"][0]["domain_grants"],
-        json!([DOMAIN]),
-    );
-
-    let args = confirm(&replacement["id"]);
-    let committed = admin
+    let list = "ubs_scm_read/list_scm_credentials";
+    let before = admin.read(list).await;
+    assert_eq!(before["data"][0]["project_grants"], json!([PROJECT]));
+    assert_eq!(before["data"][0]["domain_grants"], json!([DOMAIN]));
+    let args = json!({"name": CREDENTIAL});
+    let deleted = admin
         .expect_write(
             SCM_ADMIN,
             "delete_scm_credential",
@@ -501,20 +453,16 @@ async fn credential_delete_confirmation_tracks_grant_targets_not_just_the_count(
             StatusCode::OK,
         )
         .await;
-    assert_eq!(committed["data"]["outcome"], "committed");
-    let replay = admin
+    assert_eq!(deleted["data"]["outcome"], "committed");
+    assert_eq!(admin.read(list).await["data"], json!([]));
+    admin
         .expect_write(
             SCM_ADMIN,
             "delete_scm_credential",
             args,
-            StatusCode::CONFLICT,
+            StatusCode::NOT_FOUND,
         )
         .await;
-    assert_eq!(replay["data"]["code"], "confirmation_invalid");
-    assert_eq!(
-        admin.read("ubs_scm_read/list_scm_credentials").await["data"],
-        json!([])
-    );
 }
 
 #[tokio::test]

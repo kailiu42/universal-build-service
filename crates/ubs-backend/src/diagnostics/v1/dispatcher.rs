@@ -218,7 +218,8 @@ impl Diagnostics<'_> {
         ))
     }
 
-    /// Reads a worker ID-ordered page and at most one page of Valkey heartbeat evidence.
+    /// Reads a worker ID-ordered page at a zero-based position and at most one
+    /// page of Valkey heartbeat evidence.
     ///
     /// An architecture filter matches any advertised build architecture. With a job filter,
     /// only a current assignment contributes a worker; the worker's capacity is still based
@@ -231,13 +232,10 @@ impl Diagnostics<'_> {
     pub async fn workers(
         &self,
         filter: DispatcherFilter<'_>,
-        after: Option<&str>,
+        position: usize,
         limit: u32,
-    ) -> Result<Snapshot<Vec<DispatcherWorker>, String>, DiagnosticError> {
+    ) -> Result<Snapshot<Vec<DispatcherWorker>, usize>, DiagnosticError> {
         filter.validate(limit)?;
-        if after.is_some_and(|id| id.is_empty() || id.len() > 128 || id.contains('\0')) {
-            return Err(DiagnosticError::InvalidInput);
-        }
         let mut sources = Vec::new();
         let assigned = if filter.job_id.is_some() {
             let page = PgBuildJobQueue::new(&self.backend.db)
@@ -250,6 +248,9 @@ impl Diagnostics<'_> {
                 SourceState::Fresh,
             ));
             let Some(worker_id) = page.jobs.into_iter().next().and_then(|job| job.worker_id) else {
+                if position > 0 {
+                    return Err(DiagnosticError::InvalidInput);
+                }
                 return Ok(self.snapshot(Vec::new(), sources, None));
             };
             Some(worker_id)
@@ -285,19 +286,20 @@ impl Diagnostics<'_> {
                 .await
                 .map_err(|_| DiagnosticError::Unavailable)?
         };
-        workers.retain(|worker| matches_worker(worker, filter, after));
+        workers.retain(|worker| matches_worker(worker, filter));
         // The registry orders worker IDs using PostgreSQL's "C" collation, the
-        // same byte order as the exclusive cursor.
-        let has_more = workers.len() > limit as usize;
-        workers.truncate(limit as usize);
+        // same byte order used below to locate a worker's evidence.
+        if position > workers.len() {
+            return Err(DiagnosticError::InvalidInput);
+        }
+        let end = position + (limit as usize).min(workers.len() - position);
+        let next_cursor = (end < workers.len()).then_some(end);
+        workers.truncate(end);
+        drop(workers.drain(..position));
         if workers.is_empty() {
             tx.commit().await.map_err(unavailable)?;
             return Ok(self.snapshot(Vec::new(), sources, None));
         }
-        let next_cursor = workers
-            .last()
-            .filter(|_| has_more)
-            .map(|worker| worker.hello.worker_id.clone());
 
         let mut grants: HashMap<_, _> = PgBuildJobs
             .active_grants(&mut tx)
@@ -376,12 +378,11 @@ impl Diagnostics<'_> {
     }
 }
 
-fn matches_worker(worker: &Worker, filter: DispatcherFilter<'_>, after: Option<&str>) -> bool {
+fn matches_worker(worker: &Worker, filter: DispatcherFilter<'_>) -> bool {
     let hello = &worker.hello;
-    after.is_none_or(|id| hello.worker_id.as_str() > id)
-        && filter
-            .arch
-            .is_none_or(|arch| hello.build_arches.contains(arch))
+    filter
+        .arch
+        .is_none_or(|arch| hello.build_arches.contains(arch))
         && filter.pool.is_none_or(|pool| hello.pool == pool)
 }
 
@@ -687,7 +688,7 @@ mod tests {
             job_id: None,
         };
         let diagnostics = Diagnostics::new(&online_backend, None, "trace");
-        let first = diagnostics.workers(filter, None, 1).await?;
+        let first = diagnostics.workers(filter, 0, 1).await?;
         let [worker] = first.data.as_slice() else {
             panic!("expected the first worker page");
         };
@@ -699,7 +700,7 @@ mod tests {
         assert_eq!(worker.available_capacity, None);
         assert!(!first.partial);
         let next = diagnostics
-            .workers(filter, first.next_cursor.as_deref(), 1)
+            .workers(filter, first.next_cursor.expect("next worker position"), 1)
             .await?;
         let [worker] = next.data.as_slice() else {
             panic!("expected the second worker page");
@@ -722,7 +723,7 @@ mod tests {
             },
         )?);
         let unknown_view = Diagnostics::new(&failing_backend, None, "trace")
-            .workers(job, None, 100)
+            .workers(job, 0, 100)
             .await?;
         let [worker] = unknown_view.data.as_slice() else {
             panic!("expected only the assigned worker");

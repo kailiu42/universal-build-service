@@ -1,4 +1,4 @@
-use super::{Fixture, RW_AUDIENCE, writes::assert_stale_revision};
+use super::{Fixture, MCP_AUDIENCE, writes::assert_stale_revision};
 use axum::http::StatusCode;
 use reqwest::Response;
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ async fn write(fixture: &Fixture, action: &str, args: Value) -> Response {
             "{}/internal/mcp/v1/rw/write/{tool}/{action}",
             fixture.url,
         ))
-        .bearer_auth(fixture.token(json!(RW_AUDIENCE)))
+        .bearer_auth(fixture.token(json!(MCP_AUDIENCE)))
         .json(&args)
         .send()
         .await
@@ -47,7 +47,7 @@ async fn copy_checks_absence_at_the_destination_not_the_origin() {
         "if_match": "0",
     });
     let reply = write(&fixture, "copy", args.clone()).await;
-    assert_stale_revision(reply, "stale_revision", "\"0\"").await;
+    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
 
     args["if_match"] = json!("\"0\"");
     assert_eq!(
@@ -82,7 +82,7 @@ async fn checked_file_deletion_rejects_stale_revisions_and_preserves_pending_upl
         "project": PROJECT,
         "package": "demo",
         "file": "note",
-        "if_match": "0",
+        "if_match": "\"0\"",
     });
     let reply = write(&fixture, "delete_file", args.clone()).await;
     assert_stale_revision(reply, "stale_revision", "\"1\"").await;
@@ -93,7 +93,7 @@ async fn checked_file_deletion_rejects_stale_revisions_and_preserves_pending_upl
             "pending\n",
         )
         .await;
-    args["if_match"] = json!("1");
+    args["if_match"] = json!("\"1\"");
     let reply = write(&fixture, "delete_file", args.clone()).await;
     assert_eq!(reply.status(), StatusCode::CONFLICT);
     let body: Value = reply.json().await.expect("conflict envelope");
@@ -114,7 +114,7 @@ async fn checked_file_deletion_rejects_stale_revisions_and_preserves_pending_upl
                 "action": "delete_upload_revision",
                 "project": PROJECT,
                 "package": "demo",
-                "if_match": "1",
+                "if_match": "\"1\"",
             }),
         )
         .await
@@ -132,7 +132,7 @@ async fn checked_file_deletion_rejects_stale_revisions_and_preserves_pending_upl
             "<project><lock><enable/></lock></project>",
         )
         .await;
-    args["if_match"] = json!("2");
+    args["if_match"] = json!("\"2\"");
     let reply = write(&fixture, "delete_file", args).await;
     assert_eq!(reply.status(), StatusCode::FORBIDDEN);
     let body: Value = reply.json().await.expect("locked envelope");
@@ -168,7 +168,7 @@ async fn service_run_is_accepted_and_merge_rejects_a_stale_mark_at_the_right_hea
             "action": "merge_source_services",
             "project": PROJECT,
             "package": "demo",
-            "if_match": "2",
+            "if_match": "\"2\"",
             "expected_mark": "00000000000000000000000000000000",
         }),
     )

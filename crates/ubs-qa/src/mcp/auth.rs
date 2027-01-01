@@ -46,8 +46,7 @@ impl Role {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Audience {
     Api,
-    ReadWrite,
-    ReadOnly,
+    Mcp,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -232,8 +231,7 @@ impl Authority {
     pub(super) async fn machine(&self, audience: Audience) -> Result<Identity> {
         let (client_id, var) = match audience {
             Audience::Api => ("ubs-ci", "UBS_CI_SECRET"),
-            Audience::ReadWrite => ("ubs-mcp-ci", "UBS_MCP_CI_SECRET"),
-            Audience::ReadOnly => ("ubs-mcp-ci-readonly", "UBS_MCP_CI_READONLY_SECRET"),
+            Audience::Mcp => ("ubs-mcp-ci", "UBS_MCP_CI_SECRET"),
         };
         let secret = secret(var)?;
         let http = self.http()?;
@@ -376,12 +374,7 @@ impl Authority {
                 self.bff.join(BFF_CALLBACK)?,
                 "openid profile email",
             ),
-            Audience::ReadWrite => ("ubs-mcp-agent", Url::parse(MCP_CALLBACK)?, "openid"),
-            Audience::ReadOnly => (
-                "ubs-mcp-agent-readonly",
-                Url::parse(MCP_CALLBACK)?,
-                "openid",
-            ),
+            Audience::Mcp => ("ubs-mcp-agent", Url::parse(MCP_CALLBACK)?, "openid"),
         };
         let http = self.http()?;
         let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -508,17 +501,16 @@ impl Authority {
                 anyhow::bail!("expected access credential class")
             }
         };
-        let resource = self.mcp.origin().ascii_serialization();
+        let resource = self.mcp.as_str().trim_end_matches('/');
         let expected = match audience {
-            Audience::Api => "ubs-api".to_owned(),
-            Audience::ReadWrite => resource,
-            Audience::ReadOnly => format!("{resource}/readonly"),
+            Audience::Api => "ubs-api",
+            Audience::Mcp => resource,
         };
         let aud = &claims["aud"];
-        let audience_matches = aud.as_str() == Some(&expected)
+        let audience_matches = aud.as_str() == Some(expected)
             || aud.as_array().is_some_and(|items| {
                 (audience == Audience::Api || items.len() == 1)
-                    && items.iter().any(|value| value.as_str() == Some(&expected))
+                    && items.iter().any(|value| value.as_str() == Some(expected))
             });
         ensure!(
             audience_matches,
@@ -592,7 +584,7 @@ fn env_url(name: &str, has_path: bool) -> Result<Url> {
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none()
-            && (url.path() != "/") == has_path,
+            && (name == "UBS_MCP_URL" || (url.path() != "/") == has_path),
         "{name} is not a fixture origin or issuer URL"
     );
     Ok(url)

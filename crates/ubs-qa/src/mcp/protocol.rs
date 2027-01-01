@@ -11,96 +11,72 @@ use super::{
     client::{Client, Events, Reply, VERSION},
 };
 
-const DISCOVERY: &str = "/.well-known/oauth-protected-resource";
-const DISCOVERY_RO: &str = "/.well-known/oauth-protected-resource/readonly";
 const PROGRESS: &str = "compat-qa-progress";
 pub(super) const INSTANCE: &str = "ubs_instance_read";
 pub(super) const PAGE_SIZE: usize = 12;
 
-pub(super) async fn run(client: &Client, write_token: &str, read_token: &str) -> Result<()> {
-    routes(client, Some(write_token), Some(read_token)).await?;
+pub(super) async fn run(client: &Client, token: &str, wrong_audience: &str) -> Result<()> {
+    routes(client, true, Some(token), Some(wrong_audience)).await?;
     gateway_host(client).await?;
-    for (path, token, other_path, other_token) in [
-        ("/", write_token, "/readonly", read_token),
-        ("/readonly", read_token, "/", write_token),
-    ] {
+    for path in ["/", "/readonly"] {
         validation(client, path, token).await?;
         stream(client, path, token).await?;
-        let cursor = first_cursor(client, path, token).await?;
-        reject_cursor(client, other_path, other_token, &cursor)
+        check_pagination(client, path, token).await?;
+        reject_cursor(client, path, token, "invalid-position")
             .await
-            .context("tools/list accepted a cursor from the other endpoint")?;
-        let mut invalid_cursor = cursor;
-        let replacement = if invalid_cursor.starts_with('0') {
-            "1"
-        } else {
-            "0"
-        };
-        let first = invalid_cursor
-            .chars()
-            .next()
-            .context("empty tools/list cursor")?;
-        invalid_cursor.replace_range(..first.len_utf8(), replacement);
-        reject_cursor(client, path, token, &invalid_cursor)
-            .await
-            .context("tools/list accepted a modified cursor")?;
+            .context("tools/list accepted a malformed cursor")?;
     }
     Ok(())
 }
 
 pub(super) async fn routes(
     client: &Client,
-    write_token: Option<&str>,
-    read_token: Option<&str>,
+    write_enabled: bool,
+    token: Option<&str>,
+    wrong_audience: Option<&str>,
 ) -> Result<()> {
-    let issuer = (write_token.is_some() || read_token.is_some())
-        .then(|| std::env::var("UBS_MCP_ISSUER"))
-        .transpose()
-        .context("UBS_MCP_ISSUER is required for discovery checks")?;
-    for (path, metadata, token) in [
-        ("/", DISCOVERY, write_token),
-        ("/readonly", DISCOVERY_RO, read_token),
-    ] {
-        let discovery_url = client.url(metadata)?;
-        let response = client.http().get(discovery_url.clone()).send().await?;
-        let Some(token) = token else {
-            status(&response, StatusCode::NOT_FOUND, metadata)?;
+    let metadata = client.metadata_url()?;
+    let response = client.http().get(metadata.clone()).send().await?;
+    let Some(token) = token else {
+        not_routed(client, response, metadata.as_str(), &metadata).await?;
+        for path in ["/", "/readonly"] {
             let response = client.http().post(client.url(path)?).send().await?;
-            status(&response, StatusCode::NOT_FOUND, path)?;
-            continue;
-        };
-
-        status(&response, StatusCode::OK, metadata)?;
-        mime(response.headers(), "application/json", metadata)?;
-        let origin = discovery_url.origin().ascii_serialization();
-        let resource = if path == "/" {
-            origin
-        } else {
-            format!("{origin}{path}")
-        };
-        ensure!(
-            response.json::<Value>().await?
-                == json!({
-                    "resource": resource,
-                    "authorization_servers": [issuer.as_deref().context("missing MCP issuer")?],
-                    "bearer_methods_supported": ["header"],
-                }),
-            "{metadata}: unexpected protected-resource metadata"
-        );
-
+            not_routed(client, response, path, &metadata).await?;
+        }
+        return Ok(());
+    };
+    let issuer = std::env::var("UBS_MCP_ISSUER").context("missing MCP issuer")?;
+    status(&response, StatusCode::OK, metadata.as_str())?;
+    mime(response.headers(), "application/json", metadata.as_str())?;
+    ensure!(
+        response.json::<Value>().await?
+            == json!({
+                "resource": client.resource(),
+                "authorization_servers": [issuer],
+                "bearer_methods_supported": ["header"],
+            }),
+        "unexpected protected-resource metadata"
+    );
+    let challenge = format!(r#"Bearer realm="ubs", resource_metadata="{metadata}""#);
+    for path in ["/", "/readonly"] {
         let response = client.http().post(client.url(path)?).send().await?;
-        let challenge = format!(r#"Bearer realm="ubs", resource_metadata="{discovery_url}""#);
+        if path == "/" && !write_enabled {
+            not_routed(client, response, path, &metadata).await?;
+            continue;
+        }
         check_challenge(&response, &challenge, path)?;
-        let response = request(client, path, "server/discover", VERSION)?
-            .bearer_auth("invalid-compat-qa-credential")
-            .json(&envelope("server/discover", VERSION, json!({})))
-            .send()
-            .await?;
-        check_challenge(
-            &response,
-            &format!(r#"{challenge}, error="invalid_token""#),
-            path,
-        )?;
+        let invalid = format!(r#"{challenge}, error="invalid_token""#);
+        for credential in [Some("invalid-compat-qa-credential"), wrong_audience]
+            .into_iter()
+            .flatten()
+        {
+            let response = request(client, path, "server/discover", VERSION)?
+                .bearer_auth(credential)
+                .json(&envelope("server/discover", VERSION, json!({})))
+                .send()
+                .await?;
+            check_challenge(&response, &invalid, path)?;
+        }
 
         let discover = client
             .rpc(path, Some(token), "server/discover", json!({}))
@@ -141,54 +117,57 @@ pub(super) async fn routes(
         }
     }
 
-    for path in [
-        "/unmapped",
-        "/readonly/",
-        "/readonly/extra",
-        "/.well-known/oauth-protected-resource/extra",
-        "/.well-known/oauth-protected-resource/readonly/extra",
+    let readonly = client.url("/readonly")?;
+    for url in [
+        format!("{readonly}/"),
+        format!("{readonly}/extra"),
+        format!("{metadata}/readonly"),
     ] {
         for method in [Method::GET, Method::POST] {
-            let response = client
-                .http()
-                .request(method, client.url(path)?)
-                .send()
-                .await?;
-            status(&response, StatusCode::NOT_FOUND, path)?;
+            let response = client.http().request(method, url.as_str()).send().await?;
+            not_routed(client, response, &url, &metadata).await?;
         }
     }
+    let internal = client.url("/internal/mcp/v1/ro/instance/about")?;
+    let response = client
+        .http()
+        .get(internal)
+        .bearer_auth(token)
+        .send()
+        .await?;
+    ensure!(
+        !response.status().is_success(),
+        "the private MCP API listener is reachable through the public route"
+    );
     Ok(())
 }
 
-pub(super) async fn cross_subject(
+async fn not_routed(
     client: &Client,
-    read_token: &str,
-    other_token: &str,
+    response: Response,
+    path: &str,
+    metadata: &reqwest::Url,
 ) -> Result<()> {
-    async fn subject(client: &Client, token: &str) -> Result<i64> {
-        let reply = client
-            .rpc(
-                "/readonly",
-                Some(token),
-                "tools/call",
-                json!({
-                    "name": INSTANCE, "arguments": {"action": "current_principal"}
-                }),
-            )
-            .await?;
-        result(&reply, "current_principal")?["structuredContent"]["data"]["subject_id"]
-            .as_i64()
-            .context("current_principal omitted the subject ID")
-    }
-
     ensure!(
-        subject(client, read_token).await? != subject(client, other_token).await?,
-        "cross-subject cursor check requires different authenticated subjects"
+        !response
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .any(|h| {
+                h.to_str()
+                    .is_ok_and(|value| value.contains(metadata.as_str()))
+            }),
+        "{path}: unexpected MCP challenge on an unpublished route"
     );
-    let cursor = first_cursor(client, "/readonly", read_token).await?;
-    reject_cursor(client, "/readonly", other_token, &cursor)
-        .await
-        .context("tools/list accepted another subject's cursor")
+    if response.status().is_success() {
+        let bytes = response.bytes().await?;
+        let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        ensure!(
+            body["resource"].as_str() != Some(client.resource()) && body.get("jsonrpc").is_none(),
+            "{path}: unexpected MCP response on an unpublished route"
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn diagnostic_quota(client: &Client, admin_read_token: &str) -> Result<()> {
@@ -623,13 +602,17 @@ fn next_cursor(page: &Value) -> Result<Option<&str>> {
         .transpose()
 }
 
-async fn first_cursor(client: &Client, path: &str, token: &str) -> Result<String> {
+async fn check_pagination(client: &Client, path: &str, token: &str) -> Result<()> {
     let reply = list(client, path, token, None).await?;
     let page = result(&reply, "tools/list")?;
     let cursor = next_cursor(page)?.context("tools/list did not return a second-page cursor")?;
+    ensure!(
+        cursor.parse::<usize>()? == PAGE_SIZE,
+        "tools/list cursor must be the filtered page position"
+    );
     let continuation = list(client, path, token, Some(cursor)).await?;
     result(&continuation, "tools/list with original cursor")?;
-    Ok(cursor.to_owned())
+    Ok(())
 }
 
 async fn reject_cursor(client: &Client, path: &str, token: &str, cursor: &str) -> Result<()> {
@@ -637,7 +620,7 @@ async fn reject_cursor(client: &Client, path: &str, token: &str, cursor: &str) -
         &list(client, path, token, Some(cursor)).await?,
         StatusCode::OK,
         -32602,
-        "cursor scope",
+        "malformed list position",
     )
 }
 
@@ -787,12 +770,12 @@ mod tests {
             }
         });
         let router = Router::new()
-            .route("/", check_host.clone())
-            .route("/readonly", check_host)
+            .route("/mcp", check_host.clone())
+            .route("/mcp/readonly", check_host)
             .fallback(|| async { StatusCode::UNAUTHORIZED });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let origin = format!("http://{}", listener.local_addr()?);
-        let client = Client::new(&origin, None)?;
+        let resource = format!("http://{}/mcp", listener.local_addr()?);
+        let client = Client::new(&resource, None)?;
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
         let result = gateway_host(&client).await;
         server.abort();

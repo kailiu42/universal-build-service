@@ -37,58 +37,6 @@ impl Drop for DecodedKey {
     }
 }
 
-pub(crate) struct KeyRing(Vec<[u8; KEY_LEN]>);
-
-impl KeyRing {
-    pub(crate) fn all(&self) -> &[[u8; KEY_LEN]] {
-        &self.0
-    }
-}
-
-impl Drop for KeyRing {
-    fn drop(&mut self) {
-        clear_bytes(self.0.as_flattened_mut());
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum KeyRingError {
-    Count,
-    Encoding,
-    Duplicate,
-}
-
-impl KeyRingError {
-    pub(crate) fn reason(&self) -> &'static str {
-        match self {
-            Self::Count => "must contain between one and four keys",
-            Self::Encoding => "each key must contain exactly 32 bytes encoded as base64",
-            Self::Duplicate => "key material must be unique",
-        }
-    }
-}
-
-pub(crate) fn decode_ring(text: &str) -> Result<KeyRing, KeyRingError> {
-    let values = text.split_whitespace();
-    let count = values.clone().take(MAX_KEYS + 1).count();
-    if !(1..=MAX_KEYS).contains(&count) {
-        return Err(KeyRingError::Count);
-    }
-
-    let mut keys = KeyRing(Vec::with_capacity(count));
-    for (index, value) in values.enumerate() {
-        keys.0.push([0; KEY_LEN]);
-        let (previous, last) = keys.0.split_at_mut(index);
-        if !decode_into(value, &mut last[0]) {
-            return Err(KeyRingError::Encoding);
-        }
-        if previous.contains(&last[0]) {
-            return Err(KeyRingError::Duplicate);
-        }
-    }
-    Ok(keys)
-}
-
 pub(crate) fn session_key_materials(secret: &Secret) -> impl Iterator<Item = DecodedKey> + '_ {
     // Keep accepting the same session settings; only valid material can overlap.
     secret.expose().split_whitespace().filter_map(decode_key)

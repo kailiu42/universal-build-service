@@ -77,8 +77,8 @@ impl Fixture {
         Config {
             listen: ([127, 0, 0, 1], 0).into(),
             admin_listen: ([127, 0, 0, 1], 0).into(),
-            read_only: false,
-            public_origin: "https://mcp.example.test".into(),
+            enable_write: true,
+            resource: "https://mcp.example.test".into(),
             issuer: "https://issuer.example.test".into(),
             api_origin: format!("https://{}", self.address),
             api_ca_file: self.dir.path().join("ca.pem"),
@@ -221,8 +221,7 @@ async fn only_fixed_gets_and_never_follows_redirects() {
             let (parts, _) = request.into_parts();
             let response = match parts.uri.path() {
                 "/internal/mcp/v1/rw/principal" | "/internal/mcp/v1/ro/principal" => {
-                    Json(json!({"subject_id": 1, "admin": false, "dev_allowed": false}))
-                        .into_response()
+                    Json(json!({"subject_id": 1, "admin": false})).into_response()
                 }
                 "/internal/mcp/v1/rw/instance/about" => Json(json!({
                     "title": "test", "description": "test", "revision": "1"

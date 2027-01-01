@@ -14,12 +14,12 @@ NAMESPACE = "ubs-staging"
 RELEASE = "ubs"
 API_SERVICE_ACCOUNT = f"system:serviceaccount:{NAMESPACE}:{RELEASE}-api"
 DOMAIN = "ubs-stag.jcsmt.com"
-MCP_HOST = f"mcp.{DOMAIN}"
-MCP_DISCOVERY = "/.well-known/oauth-protected-resource"
-MCP_PATHS = ("/", "/readonly", MCP_DISCOVERY, f"{MCP_DISCOVERY}/readonly")
+MCP_HOST = f"api.{DOMAIN}"
+MCP_RESOURCE = f"https://{MCP_HOST}/mcp"
+MCP_DISCOVERY = "/.well-known/oauth-protected-resource/mcp"
+MCP_PATHS = ("/mcp/readonly", MCP_DISCOVERY)
 MCP_CLIENTS = {
-    "ubs-mcp-agent": ("ubs-mcp", f"https://{MCP_HOST}"),
-    "ubs-mcp-agent-readonly": ("ubs-mcp-readonly", f"https://{MCP_HOST}/readonly"),
+    "ubs-mcp-agent": ("ubs-mcp", MCP_RESOURCE),
 }
 STORAGE_CLASS = "longhorn-1r-del"
 COMPONENT = "app.kubernetes.io/component"
@@ -377,12 +377,12 @@ def check_routes(documents, services, workloads):
         for rule in spec["rules"]:
             matches = rule.get("matches", [])
             if doc["kind"] == "HTTPRoute":
-                match_type = "Exact" if host == MCP_HOST else "PathPrefix"
-                max_matches = len(MCP_PATHS) if host == MCP_HOST else max_rules
+                match_type = "Exact" if route == f"{RELEASE}-mcp" else "PathPrefix"
+                max_matches = len(MCP_PATHS) if route == f"{RELEASE}-mcp" else max_rules
                 require(1 <= len(matches) <= max_matches and all(
                     match.keys() == {"path"} and match["path"].get("type") == match_type
                     for match in matches), f"{route}: expected explicit {match_type} matches")
-                if host == MCP_HOST:
+                if route == f"{RELEASE}-mcp":
                     require(rule.get("timeouts") == {"request": "60s"},
                             f"{route}: expected the MCP streaming request timeout")
                 paths = [match["path"]["value"] for match in matches]
@@ -422,30 +422,24 @@ def check_mcp(chart, services, workloads):
     issuer = f"https://{SSO}/realms/{NAMESPACE}"
     config_map = find_object(chart, "ConfigMap", f"{RELEASE}-api-config")
     config = yaml.safe_load(config_map["data"]["api.yaml"])["mcp"]
-    require(config.get("listen") == "0.0.0.0:8443" and "dev_debug" not in config,
-            "API MCP: expected internal listener and no debug configuration")
+    require(config.get("listen") == "0.0.0.0:8443" and config.get("resource") == MCP_RESOURCE and
+            set(config) == {"listen", "resource", "cert_file", "key_file", "client_ca_file"},
+            "API MCP: expected only the internal TLS listener and shared resource")
     service = services[f"{RELEASE}-api-mcp"]["spec"]
     require([port["port"] for port in service["ports"]] == [8443] and
             service_selects(service, api["metadata"]["labels"]),
             "API MCP: expected a cluster-internal port targeting the API")
-    for component, template, refs in (
-        ("api", api, {"mcp-listener": "ubs-api-mcp-listener", "mcp-cursor": "ubs-mcp-cursor-keys"}),
-        ("mcp", mcp, {"mcp-api": "ubs-mcp-api-client"}),
+    for component, template, volume, secret in (
+        ("api", api, "mcp-listener", "ubs-api-mcp-listener"),
+        ("mcp", mcp, "mcp-api", "ubs-mcp-api-client"),
     ):
-        pod = template["spec"]
-        container, = [item for item in pod["containers"] if item["name"] == component]
-        env = {item["name"]: item.get("value") for item in container.get("env", [])}
-        require(env.get("UBS_DEPLOY_ENVIRONMENT") == "staging" and
-                not {"UBS_API_DEV_DEBUG", "UBS_MCP_DEV_DEBUG"}.intersection(env),
-                f"{component}: expected Staging deployment environment with debug disabled")
-        secrets = {volume["name"]: volume.get("secret", {}).get("secretName")
-                   for volume in pod.get("volumes", [])}
-        require(all(secrets.get(volume) == secret for volume, secret in refs.items()),
-                f"{component}: unexpected MCP Secret references")
+        secrets = {item["name"]: item.get("secret", {}).get("secretName")
+                   for item in template["spec"].get("volumes", [])}
+        require(secrets.get(volume) == secret, f"{component}: unexpected MCP TLS Secret")
     args = next(item["args"] for item in mcp["spec"]["containers"] if item["name"] == "mcp")
-    require(f"--public-origin=https://{MCP_HOST}" in args and f"--issuer={issuer}" in args and
+    require(f"--resource={MCP_RESOURCE}" in args and f"--issuer={issuer}" in args and
             f"--api-origin=https://{RELEASE}-api-mcp.{NAMESPACE}.svc:8443" in args and
-            "--read-only" not in args, "MCP: expected both public endpoints and internal API upstream")
+            "--enable-write" not in args, "MCP: expected a read-only public endpoint and internal API upstream")
 
 
 def check_component_status(documents, services, workloads):
@@ -518,7 +512,7 @@ def check_realm(realm):
     entries = realm.get("clients", [])
     clients = {client["clientId"]: client for client in entries}
     require(len(entries) == len(clients) and clients.keys() == {UBSC_CLIENT, *CLIENT_SECRET_ENVS, *MCP_CLIENTS},
-            "Keycloak realm: expected the existing clients and two public MCP clients")
+            "Keycloak realm: expected the existing clients and one public MCP client")
     for client_id, secret_env in CLIENT_SECRET_ENVS.items():
         client = clients[client_id]
         placeholder = "${" + secret_env + "}"
@@ -1177,15 +1171,22 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer, p
     expect_rejection((incomplete, *bundle[1:]), "missing routes:")
 
     changed = deepcopy(chart)
-    mcp_route, = [doc for doc in changed if doc["kind"] == "HTTPRoute" and
-                  doc["spec"]["hostnames"] == [MCP_HOST]]
+    mcp_route = find_object(changed, "HTTPRoute", f"{RELEASE}-mcp")
     mcp_rule, = mcp_route["spec"]["rules"]
-    root = next(match["path"] for match in mcp_rule["matches"] if match["path"]["value"] == "/")
+    root = next(match["path"] for match in mcp_rule["matches"] if match["path"]["value"] == "/mcp/readonly")
     root["type"] = "PathPrefix"
     expect_rejection((changed, *bundle[1:]), "expected explicit Exact matches")
     root["type"] = "Exact"
     mcp_rule["backendRefs"] = [{"name": f"{RELEASE}-api-mcp", "port": 8443}]
     expect_rejection((changed, *bundle[1:]), "expected a local Service backend on port 8080")
+
+    changed = deepcopy(chart)
+    deployment = find_object(changed, "Deployment", f"{RELEASE}-mcp")
+    container = next(item for item in pod_template(deployment)["spec"]["containers"]
+                     if item["name"] == "mcp")
+    args = container["args"]
+    args[args.index(f"--resource={MCP_RESOURCE}")] = f"--resource={MCP_RESOURCE}/readonly"
+    expect_rejection((changed, *bundle[1:]), "expected a read-only public endpoint")
 
     status_service = find_object(chart, "Service", f"{RELEASE}-status-srcstore-main")
     incomplete = [doc for doc in chart if doc is not status_service]
@@ -1294,7 +1295,7 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer, p
     def ubsc_client(realm):
         return next(client for client in realm["clients"] if client["clientId"] == UBSC_CLIENT)
 
-    client_set_error = "expected the existing clients and two public MCP clients"
+    client_set_error = "expected the existing clients and one public MCP client"
     realm_case(lambda realm: realm["clients"].remove(ubsc_client(realm)), client_set_error)
     realm_case(lambda realm: realm["clients"].append(deepcopy(ubsc_client(realm))), client_set_error)
     realm_case(lambda realm: inline_client_secret(realm, UBSC_CLIENT), "unexpected credential in realm import")
@@ -1307,12 +1308,12 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer, p
     realm_case(lambda realm: ubsc_client(realm).update(optionalClientScopes=[]),
                f"{UBSC_CLIENT} has unexpected client scopes")
 
-    readonly = "ubs-mcp-agent-readonly"
-    realm_case(lambda realm: next(client for client in realm["clients"] if client["clientId"] == readonly)
-               .update(defaultClientScopes=["basic", "ubs-mcp"]), f"{readonly} has unexpected scopes")
-    realm_case(lambda realm: next(scope for scope in realm["clientScopes"] if scope["name"] == "ubs-mcp-readonly")
+    mcp_client = "ubs-mcp-agent"
+    realm_case(lambda realm: next(client for client in realm["clients"] if client["clientId"] == mcp_client)
+               .update(defaultClientScopes=["basic", "ubs-token"]), f"{mcp_client} has unexpected scopes")
+    realm_case(lambda realm: next(scope for scope in realm["clientScopes"] if scope["name"] == "ubs-mcp")
                ["protocolMappers"][0]["config"].update({"included.custom.audience": f"https://{MCP_HOST}"}),
-               f"{readonly} must have exactly the access-token audience")
+               f"{mcp_client} must have exactly the access-token audience")
 
     def realm_user(realm, username):
         return next(user for user in realm["users"] if user["username"] == username)

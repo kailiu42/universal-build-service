@@ -9,8 +9,6 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use wire::*;
 
-pub(crate) mod dev;
-
 const PAGE: usize = 100;
 const IDENTIFIER_BYTES: usize = 200;
 

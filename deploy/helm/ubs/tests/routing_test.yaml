@@ -238,7 +238,7 @@ tests:
       - failedTemplate:
           errorPattern: has no matching srcstore shard
 
-  - it: adds only the four exact MCP paths on an exclusive Gateway host
+  - it: adds only three exact MCP paths on the existing API Gateway host
     values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
     set:
       mcp.endpoints: both
@@ -248,16 +248,15 @@ tests:
     asserts:
       - equal:
           path: spec.hostnames
-          value: [mcp.ci.example.test]
+          value: [api.ci.example.test]
       - equal:
           path: spec.rules
           value:
             - backendRefs: [{name: check-mcp, port: 8080}]
               matches:
-                - {path: {type: Exact, value: /}}
-                - {path: {type: Exact, value: /.well-known/oauth-protected-resource}}
-                - {path: {type: Exact, value: /readonly}}
-                - {path: {type: Exact, value: /.well-known/oauth-protected-resource/readonly}}
+                - {path: {type: Exact, value: /mcp}}
+                - {path: {type: Exact, value: /mcp/readonly}}
+                - {path: {type: Exact, value: /.well-known/oauth-protected-resource/mcp}}
               timeouts: {request: 60s}
 
   - it: limits the Gateway to the exact read-only paths during rollback
@@ -269,10 +268,10 @@ tests:
       - equal:
           path: spec.rules[0].matches
           value:
-            - {path: {type: Exact, value: /readonly}}
-            - {path: {type: Exact, value: /.well-known/oauth-protected-resource/readonly}}
+            - {path: {type: Exact, value: /mcp/readonly}}
+            - {path: {type: Exact, value: /.well-known/oauth-protected-resource/mcp}}
 
-  - it: uses four exact paths in generic Ingress
+  - it: uses three exact paths in generic Ingress
     values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/ingress-generic-values.yaml]
     set:
       mcp.endpoints: both
@@ -283,16 +282,13 @@ tests:
       - equal:
           path: spec.rules[0].http.paths
           value:
-            - path: /
+            - path: /mcp
               pathType: Exact
               backend: &mcpBackend {service: {name: check-mcp, port: {number: 8080}}}
-            - path: /.well-known/oauth-protected-resource
+            - path: /mcp/readonly
               pathType: Exact
               backend: *mcpBackend
-            - path: /readonly
-              pathType: Exact
-              backend: *mcpBackend
-            - path: /.well-known/oauth-protected-resource/readonly
+            - path: /.well-known/oauth-protected-resource/mcp
               pathType: Exact
               backend: *mcpBackend
 
@@ -305,10 +301,10 @@ tests:
       - equal:
           path: spec.rules[0].http.paths
           value:
-            - path: /readonly
+            - path: /mcp/readonly
               pathType: Exact
               backend: *mcpBackend
-            - path: /.well-known/oauth-protected-resource/readonly
+            - path: /.well-known/oauth-protected-resource/mcp
               pathType: Exact
               backend: *mcpBackend
 
@@ -320,36 +316,11 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: detects an overlapping wildcard owned by another route
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
-    set:
-      routing.hosts.build: "*.ci.example.test"
-      api.config.public.ui_url: https://build.ci.example.test
-    asserts:
-      - failedTemplate:
-          errorPattern: routing.routes.mcp requires an exclusive hostname
-
-  - it: detects a same-host conflict in split layout
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
-    set:
-      routing.hosts.mcp: build.ci.example.test
-    asserts:
-      - failedTemplate:
-          errorPattern: routing.routes.mcp requires an exclusive hostname
-
-  - it: resolves build hosts before checking MCP exclusivity in single layout
-    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-single-values.yaml]
-    set:
-      routing.hosts.api: agents.ci.example.test
-      routing.routes.api.host: download
-    asserts:
-      - failedTemplate:
-          errorPattern: routing.routes.mcp requires an exclusive hostname.*overlaps routing.routes.ui
-
   - it: rejects a wildcard MCP hostname
     values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
     set:
-      routing.hosts.mcp: "*.mcp.ci.example.test"
+      routing.hosts.api: "*.ci.example.test"
+      api.config.public.api_url: https://api.ci.example.test
     asserts:
       - failedTemplate:
           errorPattern: the MCP hostname must not be a wildcard

@@ -32,12 +32,23 @@ entries = [
 ]
 
 [[exclusions]]
-reason = "Trusted-client secret handoff; this endpoint is not available through MCP."
-ref = "api:GET /ubs/v1/handoffs/{id}"
+reason = "Operation credential creation returns a secret and is available only through the direct API."
+ref = "api:POST /person/{login}/token"
 entries = [
-    "api:GET /ubs/v1/handoffs/{id}",
-    "api:POST /ubs/v1/handoffs/{id}/credential",
-    "api:POST /ubs/v1/handoffs/{id}/token",
+    "api:POST /person/{login}/token",
+    "variants:POST /person/{login}/token cmd=create",
+]
+
+[[exclusions]]
+reason = "Operation credential invocation is available only through the direct API."
+ref = "api:POST /trigger"
+entries = [
+    "api:POST /trigger",
+    "api:POST /trigger/rebuild",
+    "api:POST /trigger/release",
+    "api:POST /trigger/runservice",
+    "api:POST /trigger/scmsync",
+    "api:POST /trigger/webhook",
 ]
 
 [[exclusions]]
@@ -397,12 +408,6 @@ entries = [
 "ubs_build_write.send_sysrq" = { positive = "ubs_build_write.send_sysrq.write-equivalence", negative = "ubs_build_write.send_sysrq.unauthorized" }
 "ubs_build_write.unpublish" = { positive = "ubs_build_write.unpublish.write-equivalence", negative = "ubs_build_write.unpublish.unauthorized" }
 "ubs_build_write.wipe" = { positive = "ubs_build_write.wipe.write-equivalence", negative = "ubs_build_write.wipe.unauthorized" }
-"ubs_diag_dev_read.container_log" = { positive = "ubs_diag_dev_read.container_log.read-equivalence", negative = "ubs_diag_dev_read.container_log.invalid-parameters" }
-"ubs_diag_dev_read.events" = { positive = "ubs_diag_dev_read.events.read-equivalence", negative = "ubs_diag_dev_read.events.invalid-parameters" }
-"ubs_diag_dev_read.pg_activity" = { positive = "ubs_diag_dev_read.pg_activity.read-equivalence", negative = "ubs_diag_dev_read.pg_activity.invalid-parameters" }
-"ubs_diag_dev_read.pg_backlog" = { positive = "ubs_diag_dev_read.pg_backlog.read-equivalence", negative = "ubs_diag_dev_read.pg_backlog.invalid-parameters" }
-"ubs_diag_dev_read.pg_locks" = { positive = "ubs_diag_dev_read.pg_locks.read-equivalence", negative = "ubs_diag_dev_read.pg_locks.invalid-parameters" }
-"ubs_diag_dev_read.pods" = { positive = "ubs_diag_dev_read.pods.read-equivalence", negative = "ubs_diag_dev_read.pods.invalid-parameters" }
 "ubs_diag_read.daemons" = { positive = "ubs_diag_read.daemons.read-equivalence", negative = "ubs_diag_read.daemons.invalid-parameters" }
 "ubs_diag_read.dispatcher_queue" = { positive = "ubs_diag_read.dispatcher_queue.read-equivalence", negative = "ubs_diag_read.dispatcher_queue.invalid-parameters" }
 "ubs_diag_read.failures" = { positive = "ubs_diag_read.failures.read-equivalence", negative = "ubs_diag_read.failures.invalid-parameters" }
@@ -567,10 +572,8 @@ entries = [
 "ubs_source_write.put_file" = { positive = "ubs_source_write.put_file.write-equivalence", negative = "ubs_source_write.put_file.unauthorized" }
 "ubs_source_write.upload_source_blob" = { positive = "ubs_source_write.upload_source_blob.write-equivalence", negative = "ubs_source_write.upload_source_blob.unauthorized" }
 "ubs_token_read.list_token" = { positive = "ubs_token_read.list_token.read-equivalence", negative = "ubs_token_read.list_token.invalid-parameters" }
-"ubs_token_write.create_token" = { positive = "ubs_token_write.create_token.write-equivalence", negative = "ubs_token_write.create_token.unauthorized" }
 "ubs_token_write.edit_token" = { positive = "ubs_token_write.edit_token.write-equivalence", negative = "ubs_token_write.edit_token.unauthorized" }
 "ubs_token_write.revoke_token" = { positive = "ubs_token_write.revoke_token.write-equivalence", negative = "ubs_token_write.revoke_token.unauthorized" }
-"ubs_token_write.trigger" = { positive = "ubs_token_write.trigger.write-equivalence", negative = "ubs_token_write.trigger.unauthorized" }
 "ubs_yocto_read.config_history" = { positive = "ubs_yocto_read.config_history.read-equivalence", negative = "ubs_yocto_read.config_history.invalid-parameters" }
 "ubs_yocto_read.get_config" = { positive = "ubs_yocto_read.get_config.read-equivalence", negative = "ubs_yocto_read.get_config.invalid-parameters" }
 "ubs_yocto_read.get_layer_diff" = { positive = "ubs_yocto_read.get_layer_diff.read-equivalence", negative = "ubs_yocto_read.get_layer_diff.invalid-parameters" }

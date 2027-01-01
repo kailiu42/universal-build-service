@@ -242,22 +242,6 @@ pub(crate) async fn create_in(
     Ok((secret, id))
 }
 
-pub(crate) async fn preview_create(
-    state: &AppState,
-    conn: &mut PgConnection,
-    actor: &Subject,
-    login: &Login,
-    query: &CreateQuery,
-) -> Result<TriggerOperation, ApiError> {
-    owner(conn, actor, login).await?;
-    state
-        .trigger_keys
-        .as_ref()
-        .ok_or_else(trigger::unavailable)?;
-    let (operation, _) = create_target(conn, actor, query).await?;
-    Ok(operation)
-}
-
 async fn create_target(
     conn: &mut PgConnection,
     actor: &Subject,

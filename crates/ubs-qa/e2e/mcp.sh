@@ -17,9 +17,8 @@ work=$repo/target/compat/mcp
 report=${UBS_MCP_REPORT_DIR:-$work/report}
 tag=smoke
 image_targets=(admin backend api webui mcp publisher worker)
-metadata=/.well-known/oauth-protected-resource
-namespace=ubs-mcp-fixtures
-debug_secret=ubs-mcp-e2e-diagnostics
+resource_path=/mcp
+metadata=/.well-known/oauth-protected-resource/mcp
 
 die() { printf 'mcp e2e: %s\n' "$*" >&2; exit 1; }
 stage() { printf '\n==> %s\n' "$*"; }
@@ -28,9 +27,9 @@ h() { helm --kube-context kind-ubs-dev "$@"; }
 qa() { cargo run -p ubs-qa --locked -- --report-dir "$report" "$@"; }
 
 usage() {
-    printf 'Usage: %s {all|debian|routes|keycloak|diagnostics|dev|compare|controls|request-lifecycle} [--skip-build]\n' "$0"
+    printf 'Usage: %s {all|debian|routes|keycloak|diagnostics|compare|controls|request-lifecycle} [--skip-build]\n' "$0"
     printf 'Requires an unused ubs-dev cluster name and checkout Kind state.\n'
-    printf 'On the host, map api/build/id/mcp/storage/download/worker.%s to 127.0.0.1.\n' "$domain"
+    printf 'On the host, map api/build/id/storage/download/worker.%s to 127.0.0.1.\n' "$domain"
     printf 'Install kind, kubectl and Helm as described in deploy/kind/README.md.\n'
     printf 'Options: UBS_DEV_DOMAIN, UBS_MCP_REPORT_DIR, UBS_MCP_OSC,\n'
     printf '         KIND_EXPERIMENTAL_PROVIDER. --skip-build reuses UBS images tagged smoke.\n'
@@ -40,7 +39,7 @@ usage() {
 }
 
 case ${1:-} in
-    all|debian|routes|keycloak|diagnostics|dev|compare|controls|request-lifecycle)
+    all|debian|routes|keycloak|diagnostics|compare|controls|request-lifecycle)
         [[ $# == 1 || ( $# == 2 && $2 == --skip-build ) ]] || die 'only --skip-build is supported' ;;
     -h|--help) usage; exit ;;
     *) usage >&2; exit 2 ;;
@@ -72,7 +71,7 @@ done
 if [[ $engine == podman ]]; then registry=localhost; else registry=; fi
 mkdir -p -- "$work"
 if [[ $mode != debian ]]; then
-    for prefix in api build id mcp storage download worker; do
+    for prefix in api build id storage download worker; do
         getent ahostsv4 "$prefix.$domain" | awk '$1 != "127.0.0.1" { exit 1 }' ||
             die "$prefix.$domain must resolve only to 127.0.0.1 on the host"
     done
@@ -101,7 +100,7 @@ private=$(mktemp -d "$work/run.XXXXXXXX")
 # Reuse the compatibility harness's ownership check and down/purge handling.
 export UBS_E2E_WORK=$private
 export KUBECONFIG=$state/kubeconfig
-export UBS_MCP_URL=https://mcp.$domain:8443
+export UBS_MCP_URL=https://api.$domain:8443/mcp
 export UBS_MCP_API_URL=https://api.$domain:8443
 export UBS_MCP_BFF_URL=https://build.$domain:8443
 export UBS_MCP_ISSUER=https://id.$domain:8443/realms/ubs
@@ -114,7 +113,7 @@ export UBS_MCP_DEB_SOURCES=$private/debian
 export UBS_MCP_ARTIFACT_DIR=$private/artifacts
 UBS_MCP_PROJECT=ubs-mcp-$(openssl rand -hex 8)
 export UBS_MCP_PROJECT
-unset UBS_MCP_DEV_GRANT UBS_MCP_FAULT UBS_MCP_DIAG_STAGE UBS_MCP_BOTH_STAGE
+unset UBS_MCP_FAULT UBS_MCP_DIAG_STAGE
 unset UBS_MCP_SYSRQ_DISPATCH
 unset UBS_MCP_CANCELLATION_FIXTURE
 unset UBS_MCP_WRITE_DEADLINE_KIND
@@ -150,21 +149,28 @@ enroll_api_user() {
 }
 
 edge_ready() {
-    local mode=$1 deadline=$((SECONDS + 120)) root=401 ro=401 path expected actual ready
-    [[ $mode == both ]] || root=404
-    [[ $mode != disabled ]] || ro=404
+    local mode=$1 deadline=$((SECONDS + 120)) path method expected actual ready
     while (( SECONDS < deadline )); do
         ready=true
-        for path in / /readonly "$metadata" "$metadata/readonly"; do
+        for path in "$resource_path" "$resource_path/readonly" "$metadata"; do
+            method=POST
+            expected=false
             case $path in
-                /) expected=$root ;;
-                /readonly) expected=$ro ;;
-                "$metadata") expected=$((root == 401 ? 200 : 404)) ;;
-                *) expected=$((ro == 401 ? 200 : 404)) ;;
+                "$resource_path") [[ $mode != both ]] || expected=true ;;
+                "$resource_path/readonly") [[ $mode == disabled ]] || expected=true ;;
+                "$metadata")
+                    method=GET
+                    [[ $mode == disabled ]] || expected=true ;;
             esac
-            local method=GET
-            [[ $path == "$metadata"* ]] || method=POST
-            actual=$(edge_curl -X "$method" -o /dev/null -w '%{http_code}' "$UBS_MCP_URL$path") || actual=000
+            actual=false
+            if [[ $method == GET ]]; then
+                if edge_curl "$UBS_MCP_API_URL$path" | jq -e --arg resource "$UBS_MCP_URL" '.resource == $resource' >/dev/null 2>&1; then
+                    actual=true
+                fi
+            elif edge_curl -X POST -D - -o /dev/null "$UBS_MCP_API_URL$path" |
+                tr -d '\r' | grep -Fi "resource_metadata=\"$UBS_MCP_API_URL$metadata\"" >/dev/null; then
+                actual=true
+            fi
             if [[ $actual != "$expected" ]]; then
                 ready=false
                 break
@@ -173,7 +179,7 @@ edge_ready() {
         [[ $ready != true ]] || return 0
         sleep 2
     done
-    die "edge did not converge for $mode: $method $path returned $actual, expected $expected"
+    die "edge did not converge for $mode: $method $path routed to MCP=$actual, expected $expected"
 }
 
 scrub() {
@@ -181,8 +187,7 @@ scrub() {
     local -a patterns=(
         -e 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/[REDACTED]/g'
         -e 's/(Bearer )[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/gi'
-        -e 's/("(handoff_id|confirmation_id|upload_id|access_token|refresh_token|id_token|client_secret)"[[:space:]]*:[[:space:]]*")[^"]*/\1[REDACTED]/gi'
-        -e 's@(\/ubs\/v1\/handoffs\/)[A-Za-z0-9_-]+@\1[REDACTED]@g'
+        -e 's/("(access_token|refresh_token|id_token|client_secret)"[[:space:]]*:[[:space:]]*")[^"]*/\1[REDACTED]/gi'
         -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----.*-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED]'
         -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED]'
     )
@@ -242,7 +247,7 @@ collect() {
         jq '{
             environment: .global.environment,
             routing: (.routing | {mode, layout, publicPort}),
-            mcp: (.mcp | {enabled, endpoints, replicas, devDebug: (.devDebug | {enabled, namespaces, grants})})
+            mcp: (.mcp | {enabled, endpoints, replicas})
         }' >"$out/helm.json" || return
     k -n ubs get pods -o json |
         jq '[.items[] | {pod: .metadata.name, containers: [.status.containerStatuses[]? | {name, image, imageID}]}]' \
@@ -281,7 +286,7 @@ run_phase() {
     fi
     if ! collect "$key"; then failed=1; fi
     case $key in
-        faults-baseline|dev-admin)
+        faults-baseline)
             if ! UBS_MCP_EGRESS_LOG="$report/logs/$key/audit.jsonl" \
                 capture "$report/logs/$key-native-egress.log" qa mcp native-egress --phase "$key"; then
                 failed=1
@@ -383,8 +388,8 @@ request_lifecycle() {
 machine_identities() {
     local pg_primary client login subject
     pg_primary=$(primary)
-    # MCP audiences cannot log in at the API. Link the two non-admin fixture
-    # identities from the local realm before exercising the public MCP edge.
+    # The MCP audience cannot log in at the public API. Link the non-admin
+    # fixture from the local realm before exercising the MCP edge.
     while read -r client login; do
         subject=$(jq -er --arg client "$client" '
             [.users[] | select(.serviceAccountClientId == $client) | .id] |
@@ -397,7 +402,6 @@ SELECT :'issuer', :'subject', id FROM machine;
 SQL
     done <<EOF
 ubs-mcp-ci ubs-mcp-machine
-ubs-mcp-ci-readonly ubs-mcp-machine-ro
 EOF
 }
 
@@ -411,267 +415,6 @@ trigger_key() {
     values+=(--set-string api.config.trigger_tokens.active_kid=e2e
         --set-string 'api.config.trigger_tokens.keys[0].kid=e2e'
         --set-string 'api.config.trigger_tokens.keys[0].key_file=/etc/ubs/secrets/e2e-trigger/key')
-}
-
-dev_database() {
-    local password pg_primary
-    pg_primary=$(primary)
-    k create namespace "$namespace"
-    password=$(openssl rand -hex 32)
-    # No password on the kubectl or psql command line. The generated value is hex.
-    {
-        printf "CREATE ROLE ubs_dev_diagnostics LOGIN PASSWORD '%s';\n" "$password"
-        cat <<'SQL'
-ALTER ROLE ubs_dev_diagnostics SET default_transaction_read_only = on;
-GRANT CONNECT ON DATABASE ubs TO ubs_dev_diagnostics;
-GRANT USAGE ON SCHEMA ubs_dev_diagnostics TO ubs_dev_diagnostics;
-GRANT SELECT ON ubs_dev_diagnostics.activity, ubs_dev_diagnostics.locks,
-    ubs_dev_diagnostics.backlog TO ubs_dev_diagnostics;
-SET ROLE ubs_dev_diagnostics;
-SELECT count(*) IS NOT NULL AS can_read_view FROM ubs_dev_diagnostics.backlog;
-DO $$
-BEGIN
-  IF has_table_privilege('public.build_jobs', 'SELECT') OR
-     has_table_privilege('public.events', 'SELECT') OR
-     has_table_privilege('public.event_consumers', 'SELECT') THEN
-    RAISE EXCEPTION 'diagnostics role can read an application table';
-  END IF;
-  BEGIN
-    PERFORM 1 FROM public.build_jobs LIMIT 1;
-    RAISE EXCEPTION 'diagnostics role selected an application table';
-  EXCEPTION WHEN insufficient_privilege THEN
-    RAISE NOTICE 'diagnostics role denied application-table read';
-  END;
-END
-$$;
-SQL
-    } | pg "$pg_primary" >"$private/dev-db.log" 2>&1 ||
-        die 'could not provision PostgreSQL diagnostics or prove its privileges'
-    # PostgreSQL could echo a failed CREATE ROLE statement. Never publish it.
-    if ! grep -Fq 'diagnostics role denied application-table read' "$private/dev-db.log"; then
-        die 'did not observe PostgreSQL denying the diagnostics role access to base tables'
-    fi
-    printf '%s\n' 'Diagnostic view query succeeded; application-table read was denied.' >"$report/logs/dev-db.txt"
-    printf '%s' "$password" | k -n ubs create secret generic "$debug_secret" --from-file=password=/dev/stdin
-}
-
-dev_pg_fixture() {
-    if ! pg "$1" -q >"$private/dev-pg-fixture.log" 2>&1 <<'SQL'
-BEGIN;
-SET LOCAL statement_timeout = '10s';
-CREATE SCHEMA ubs_mcp_pg_fixture;
-CREATE TABLE ubs_mcp_pg_fixture.lock_a (id integer);
-CREATE TABLE ubs_mcp_pg_fixture.lock_b (id integer);
-WITH project AS (
-    INSERT INTO public.projects (name, src_shard_id, repo_shard_id)
-    VALUES ('ubs-mcp-pg-fixture',
-        (SELECT id FROM public.storage_shards WHERE kind = 'src' ORDER BY id LIMIT 1),
-        (SELECT id FROM public.storage_shards WHERE kind = 'repo' ORDER BY id LIMIT 1))
-    RETURNING id, repo_shard_id
-), repo AS (
-    INSERT INTO public.repositories (project_id, name)
-    SELECT id, 'fixture' FROM project
-    RETURNING id, project_id
-)
-INSERT INTO public.build_jobs (repository_id, arch, package_name, repo_shard_id,
-    job_name, srcmd5, versrel, bcnt, buildinfo, epoch, state)
-SELECT repo.id, 'x86_64', 'fixture-' || n, project.repo_shard_id,
-    'fixture-' || n, repeat('0', 32), '1-1', 1, '<buildinfo/>', 1, 'cancelled'
-FROM repo JOIN project ON project.id = repo.project_id CROSS JOIN generate_series(1, 3) AS n;
-
--- A cursor past all real events stays at zero pending while other groups move.
-INSERT INTO public.event_consumers (name, last_tx_id, last_id)
-SELECT 'ubs-mcp-pg-fixture-' || n, '18446744073709551615', 0
-FROM generate_series(1, 5) AS n;
-COMMIT;
-SQL
-    then
-        die 'could not seed the PostgreSQL diagnostic fixture'
-    fi
-}
-
-dev_pg_evidence() {
-    if ! pg "$1" -qAt >"$UBS_MCP_ARTIFACT_DIR/dev-pg.json" 2>"$private/dev-pg-evidence.log" <<'SQL'
-SET statement_timeout = '10s';
-SELECT count(*) AS cancelled_jobs
-FROM public.build_jobs AS j
-JOIN public.repositories AS r ON j.repository_id = r.id
-JOIN public.projects AS p ON r.project_id = p.id
-WHERE p.name = 'ubs-mcp-pg-fixture' AND j.state = 'cancelled'
-\gset
-SELECT count(*) AS drained_consumers
-FROM public.event_consumers AS c
-WHERE c.name IN (SELECT 'ubs-mcp-pg-fixture-' || n FROM generate_series(1, 5) AS n)
-    AND NOT EXISTS (SELECT FROM public.events AS e WHERE (e.tx_id, e.id) > (c.last_tx_id, c.last_id))
-\gset
-SELECT count(*) AS active_recent
-FROM pg_catalog.pg_stat_activity
-WHERE pid = pg_backend_pid() AND state = 'active' AND wait_event_type IS NULL
-    AND state_change > statement_timestamp() - interval '1 second'
-\gset
-SET ROLE ubs_dev_diagnostics;
-WITH held AS (
-    SELECT l.pid
-    FROM pg_catalog.pg_locks AS l
-    JOIN pg_catalog.pg_class AS c ON c.oid = l.relation
-    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'ubs_mcp_pg_fixture' AND c.relname IN ('lock_a', 'lock_b')
-        AND l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
-        AND l.mode = 'ShareRowExclusiveLock' AND l.granted
-)
-SELECT json_build_object(
-    'activity_hidden', (SELECT count(DISTINCT a.pid) FROM held JOIN pg_catalog.pg_stat_activity AS a
-        USING (pid) WHERE a.state IS NULL AND a.wait_event_type IS NULL AND a.state_change IS NULL),
-    'activity_active_recent', :'active_recent'::integer,
-    'locks_held', (SELECT count(*) FROM held),
-    'backlog_cancelled_jobs', :'cancelled_jobs'::integer,
-    'backlog_drained_consumers', :'drained_consumers'::integer
-);
-SQL
-    then
-        die 'could not capture independent PostgreSQL diagnostic evidence'
-    fi
-}
-
-dev_pg_cleanup() {
-    if ! pg "$1" -q >"$private/dev-pg-cleanup.log" 2>&1 <<'SQL'
-BEGIN;
-SET LOCAL statement_timeout = '10s';
-DELETE FROM public.event_consumers
-WHERE name IN (SELECT 'ubs-mcp-pg-fixture-' || n FROM generate_series(1, 5) AS n);
-DELETE FROM public.projects WHERE name = 'ubs-mcp-pg-fixture';
-DROP TABLE ubs_mcp_pg_fixture.lock_a, ubs_mcp_pg_fixture.lock_b;
-DROP SCHEMA ubs_mcp_pg_fixture;
-COMMIT;
-SQL
-    then
-        die 'could not remove the PostgreSQL diagnostic fixture'
-    fi
-}
-
-dev_kube_fixture() (
-    # shellcheck source=/dev/null
-    source "$kind_dir/versions.env"
-    local job=ubs-mcp-dev-probe job_uid pod pod_name pod_uid events deadline
-    local public='UBS dev fixture ready' canary_line='token=ubs-mcp-canary-token-33d6eeaf6c01776beb36'
-    k -n "$namespace" create -f - <<EOF
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: $job
-spec:
-  backoffLimit: 0
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: ubs-source-service-job
-        app.kubernetes.io/instance: ubs
-    spec:
-      automountServiceAccountToken: false
-      restartPolicy: Never
-      containers:
-        - name: service
-          image: $CHECK_FS_IMAGE
-          command: [/bin/sh, -c]
-          args:
-            - printf '%s\n' '$public' '$canary_line'
-EOF
-    k -n "$namespace" wait --for=condition=Complete "job/$job" --timeout=120s
-    job_uid=$(k -n "$namespace" get "job/$job" -o json |
-        jq -er '.metadata.uid | strings | select(length > 0)')
-    pod=$(k -n "$namespace" get pods -l "batch.kubernetes.io/job-name=$job" -o json |
-        jq -ce --arg job "$job" --arg uid "$job_uid" '
-            [.items[] | select(.status.phase == "Succeeded") |
-                select(any(.metadata.ownerReferences[];
-                    .controller == true and .kind == "Job" and .name == $job and .uid == $uid))] |
-            select(length == 1) | .[0].metadata |
-            select(.uid | strings | length > 0) |
-            {namespace, name, uid, owner_job: {name: $job, uid: $uid}}')
-    pod_name=$(jq -er '.name' <<<"$pod")
-    pod_uid=$(jq -er '.uid' <<<"$pod")
-
-    # The canary must actually reach the underlying log. Do not publish that log.
-    k -n "$namespace" logs "pod/$pod_name" -c service >"$private/dev-kube.log"
-    if ! grep -Fxq -- "$public" "$private/dev-kube.log" ||
-        ! grep -Fxq -- "$canary_line" "$private/dev-kube.log"; then
-        die 'kubectl logs did not contain both fixture lines'
-    fi
-
-    # Events are written asynchronously. Keep only safe projections and
-    # require real events tied to both Job and Pod UIDs before proceeding.
-    deadline=$((SECONDS + 30))
-    while :; do
-        events=$(k get --raw "/api/v1/namespaces/$namespace/events" --request-timeout=5s |
-            jq -c --arg pod "$pod_name" --arg pod_uid "$pod_uid" \
-                --arg job "$job" --arg job_uid "$job_uid" '
-                [.items[] | select(.type == "Normal") |
-                    select((.reason == "Started" and .involvedObject.kind == "Pod"
-                            and .involvedObject.name == $pod and .involvedObject.uid == $pod_uid)
-                        or (.reason == "SuccessfulCreate" and .involvedObject.kind == "Job"
-                            and .involvedObject.name == $job and .involvedObject.uid == $job_uid)) |
-                    {type, reason, involved: (.involvedObject | {kind, name, uid})}]')
-        if jq -e 'any(.[]; .reason == "Started") and any(.[]; .reason == "SuccessfulCreate")' \
-            >/dev/null <<<"$events"; then
-            break
-        fi
-        (( SECONDS < deadline )) || die 'kubectl did not observe both fixture events'
-        sleep 1
-    done
-    jq -n --argjson pod "$pod" --argjson events "$events" '{pod: $pod, events: $events}' \
-        >"$UBS_MCP_ARTIFACT_DIR/dev-kube.json"
-)
-
-dev_permissions() {
-    local check_ns verb resource want actual rc
-    while read -r check_ns verb resource want; do
-        rc=0
-        actual=$(k -n "$check_ns" auth can-i "$verb" "$resource" \
-            --as=system:serviceaccount:ubs:ubs-api \
-            --as-group=system:serviceaccounts --as-group=system:serviceaccounts:ubs \
-            --as-group=system:authenticated) || rc=$?
-        if [[ $actual != "$want" || ( $want == yes && $rc != 0 ) || ( $want == no && $rc != 1 ) ]]; then
-            die "development diagnostics permission $check_ns $verb $resource: expected $want, got $actual"
-        fi
-        printf '%s %s %s: %s\n' "$check_ns" "$verb" "$resource" "$actual"
-    done <<EOF
-$namespace list pods yes
-$namespace list events yes
-$namespace get secrets no
-$namespace list secrets no
-$namespace list configmaps no
-ubs-deps list pods no
-$namespace create pods no
-$namespace delete pods no
-EOF
-}
-
-dev_checks() {
-    local grant pg_primary holder_in holder_out holder_pid ready
-    dev_database
-    pg_primary=$(primary)
-    dev_pg_fixture "$pg_primary"
-    for grant in alice admin; do
-        deploy_phase both --set-string global.environment=dev --set mcp.devDebug.enabled=true \
-            --set-string "mcp.devDebug.grants[0]=$grant"
-        dev_permissions >"$report/logs/dev-$grant-rbac.txt"
-        if [[ $grant == admin ]]; then
-            dev_kube_fixture
-            # Hold only synthetic relations while the independently sampled
-            # expectations are checked. EOF also rolls back this transaction.
-            coproc DEV_PG_HOLDER { pg "$pg_primary" -qAt 2>"$private/dev-pg-holder.log"; }
-            holder_in=${DEV_PG_HOLDER[1]} holder_out=${DEV_PG_HOLDER[0]} holder_pid=$DEV_PG_HOLDER_PID
-            printf '%s\n' 'BEGIN;' "SET LOCAL lock_timeout = '5s';" \
-                'LOCK TABLE ubs_mcp_pg_fixture.lock_a, ubs_mcp_pg_fixture.lock_b IN SHARE ROW EXCLUSIVE MODE;' \
-                '\echo ready' >&"$holder_in"
-            read -r -t 10 -u "$holder_out" ready && [[ $ready == ready ]] ||
-                die 'PostgreSQL diagnostic lock fixture did not become ready'
-            dev_pg_evidence "$pg_primary"
-        fi
-        UBS_MCP_DEV_GRANT=$grant run_phase dev "dev-$grant"
-    done
-    printf 'ROLLBACK;\n\\q\n' >&"$holder_in"
-    wait "$holder_pid" || die 'PostgreSQL diagnostic lock fixture did not exit cleanly'
-    dev_pg_cleanup "$pg_primary"
 }
 
 fault() (
@@ -722,46 +465,6 @@ keycloak_fault() {
         "$UBS_MCP_ISSUER/.well-known/openid-configuration" |
         jq -e --arg issuer "$UBS_MCP_ISSUER" '.issuer == $issuer' >/dev/null
     UBS_MCP_FAULT=keycloak-recovered run_phase faults faults-keycloak-recovered
-}
-
-ingress_routes() {
-    local ns
-    stage 'Switch Traefik to Ingress-only'
-    for ns in ubs ubs-deps; do
-        k -n kube-system get secret ubs-dev-tls -o json | jq --arg ns "$ns" '{
-            apiVersion, kind, type, data,
-            metadata: {name: .metadata.name, namespace: $ns}
-        }' | k apply --server-side -f -
-    done
-    # Keycloak normally has only an HTTPRoute. Keep the same issuer when
-    # removing the Gateway provider so that both API and client can validate it.
-    k -n ubs-deps create ingress ubs-mcp-e2e-keycloak --class=ubs \
-        --rule="id.$domain/realms/ubs*=ubs-keycloak:8080,tls=ubs-dev-tls" \
-        --rule="id.$domain/resources*=ubs-keycloak:8080,tls=ubs-dev-tls"
-    h -n kube-system upgrade rke2-traefik "$state/traefik.tgz" --reuse-values \
-        --set providers.kubernetesGateway.enabled=false --set providers.kubernetesIngress.enabled=true \
-        --set ingressClass.enabled=true --set ingressClass.isDefaultClass=false --set-string ingressClass.name=ubs \
-        --wait --timeout 5m
-    k -n kube-system rollout status daemonset -l app.kubernetes.io/name=rke2-traefik --timeout=180s
-    deploy_phase both --set routing.mode=ingress --set routing.ingress.preset=traefik \
-        --set-string routing.ingress.className=ubs --set-string routing.ingress.tlsSecret=ubs-dev-tls
-    k -n ubs get ingress ubs-mcp -o json |
-        jq -e '[.spec.rules[].http.paths[] | select(.pathType == "Exact") | .path] | sort == [
-            "/", "/.well-known/oauth-protected-resource",
-            "/.well-known/oauth-protected-resource/readonly", "/readonly"
-        ]' >/dev/null
-}
-
-ingress_and_disabled() {
-    local original_revision
-    original_revision=$(h -n kube-system history rke2-traefik -o json |
-        jq -er '[.[] | select(.status == "deployed")] | select(length == 1) | .[0].revision')
-    ingress_routes
-    run_phase ingress
-    h -n kube-system rollback rke2-traefik "$original_revision" --wait --timeout 5m
-    k -n kube-system wait --for=condition=Programmed gateway/ubs --timeout=120s
-    deploy_phase disabled --set mcp.enabled=false
-    run_phase disabled
 }
 
 verify_artifacts() {
@@ -1014,13 +717,13 @@ UBS_E2E_EXPECT_KVM=$expect_kvm bash "$here/env.sh" up
 # shellcheck source=/dev/null
 source "$state/credentials.env"
 export UBS_ADMIN_PASSWORD UBS_ALICE_PASSWORD UBS_BOB_PASSWORD
-export UBS_MCP_CI_SECRET UBS_MCP_CI_READONLY_SECRET UBS_CI_SECRET UBS_WEBUI_SECRET
+export UBS_MCP_CI_SECRET UBS_CI_SECRET UBS_WEBUI_SECRET
 while IFS='=' read -r _ secret; do
     [[ $secret =~ ^[0-9a-f]+$ ]] && leak+="|$secret"
 done <"$state/credentials.env"
 
 case $mode in
-    routes|keycloak|dev|compare|request-lifecycle) image_targets=(admin backend api webui mcp publisher) ;;
+    routes|keycloak|compare|request-lifecycle) image_targets=(admin backend api webui mcp publisher) ;;
 esac
 if [[ $# == 1 ]]; then
     stage 'Build local images'
@@ -1055,15 +758,18 @@ if [[ $mode == request-lifecycle ]]; then
 fi
 bash "$here/env.sh" writer-login "$UBS_MCP_API_URL" | enroll_api_user alice
 if [[ $mode == routes ]]; then
+    bash "$here/env.sh" admin-login "$UBS_MCP_API_URL" | enroll_api_user admin
     capture "$report/logs/gateway-host.log" qa mcp gateway-host || failed=1
-    ingress_and_disabled
+    run_phase routes
+    deploy_phase readonly --set mcp.endpoints=readonly
+    run_phase routes-readonly
+    deploy_phase disabled --set mcp.enabled=false
+    run_phase disabled
     printf 'MCP route evidence: %s\n' "$report"
     exit "$failed"
 fi
-if [[ $mode != dev ]]; then
-    trigger_key
-    deploy_phase both
-fi
+trigger_key
+deploy_phase both
 if [[ $mode == compare ]]; then
     bash "$here/env.sh" admin-login "$UBS_MCP_API_URL" | enroll_api_user admin
     principal_evidence
@@ -1079,12 +785,6 @@ if [[ $mode == compare ]]; then
 fi
 machine_identities
 bash "$here/env.sh" reader-login "$UBS_MCP_API_URL" | enroll_api_user bob
-if [[ $mode == dev ]]; then
-    bash "$here/env.sh" admin-login "$UBS_MCP_API_URL" | enroll_api_user admin
-    dev_checks
-    printf 'MCP developer diagnostic evidence: %s\n' "$report"
-    exit "$failed"
-fi
 printf '%s' "$UBS_CI_SECRET" |
     edge_curl --fail --data grant_type=client_credentials --data client_id=ubs-ci \
         --data-urlencode 'client_secret@-' "$UBS_MCP_ISSUER/protocol/openid-connect/token" |
@@ -1127,11 +827,6 @@ if [[ $mode == controls ]]; then
     printf 'MCP build control and Gateway Host evidence: %s\n' "$report"
     exit "$failed"
 fi
-UBS_MCP_BOTH_STAGE=prepare run_phase both both-prepare
-expiry_deadline=
-# Both expiry handles must be older than the longest configured lifetime
-# (30 minutes); mint the verification access tokens only after that deadline.
-if [[ $phase_ok == true ]]; then expiry_deadline=$((SECONDS + 1801)); fi
 run_phase both
 verify_egress both
 rpm_install=false
@@ -1155,8 +850,6 @@ deploy_phase readonly --set mcp.endpoints=readonly
 run_phase readonly
 verify_egress readonly
 
-dev_checks
-
 deploy_phase both
 UBS_MCP_FAULT=prepare UBS_MCP_DIAG_STAGE=prepare run_phase faults faults-prepare
 UBS_MCP_FAULT=baseline UBS_MCP_DIAG_STAGE=normal run_phase faults faults-baseline
@@ -1176,16 +869,9 @@ for key in valkey keycloak api; do
 done
 UBS_MCP_FAULT=cleanup UBS_MCP_DIAG_STAGE=cleanup run_phase faults faults-cleanup
 
-if [[ -n $expiry_deadline ]]; then
-    remaining=$((expiry_deadline - SECONDS))
-    if (( remaining > 0 )); then
-        stage "Wait for the real upload and handoff expiry windows"
-        sleep "$remaining"
-    fi
-    UBS_MCP_BOTH_STAGE=verify-expiration run_phase both both-verify-expiration
-fi
-
-ingress_and_disabled
+run_phase routes
+deploy_phase disabled --set mcp.enabled=false
+run_phase disabled
 
 if ! capture "$report/logs/summarize.log" qa mcp summarize; then failed=1; fi
 printf 'MCP evidence: %s\n' "$report"

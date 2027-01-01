@@ -320,7 +320,7 @@ impl<'a, 'b> Fixture<'a, 'b> {
             "package": self.package
         });
         if let Some(run) = run {
-            args["if_match"] = json!("3");
+            args["if_match"] = json!("\"3\"");
             args["expected_mark"] = json!(run.mark);
         }
         let reply = tools.call(TOOL, args).await?;

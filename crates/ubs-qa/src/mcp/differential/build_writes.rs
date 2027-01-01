@@ -377,11 +377,6 @@ impl Command {
                     args["package"] = json!([package]);
                 }
             }
-            let preview = tools.call(WRITE, args.clone()).await?;
-            args["confirmation_id"] = json!(lifecycle::string(
-                &preview,
-                "/structuredContent/data/confirmation/id"
-            )?);
             let receipt = tools.call(WRITE, args).await?;
             let data = &receipt["structuredContent"]["data"];
             let outcome = match self {
@@ -821,7 +816,7 @@ async fn exercise(
         if let Err(error) = resource_writes::run_profile(api, tools, targets, evidence).await {
             errors.push(format!("{error:#}"));
         }
-        if let Err(error) = token_writes::run_trigger(api, tools, targets, osc, evidence).await {
+        if let Err(error) = token_writes::run_trigger(api, direct, osc).await {
             errors.push(format!("{error:#}"));
         }
         for command in [Command::Rebuild, Command::RebuildPackages] {

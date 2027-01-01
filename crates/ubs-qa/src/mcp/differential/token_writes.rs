@@ -3,27 +3,23 @@ use std::{collections::BTreeMap, env, process::Stdio, str, time::Duration};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use reqwest::{Method, StatusCode, header};
 use roxmltree::Document;
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
     process::Command,
     time::timeout,
 };
-use uuid::Uuid;
 
 use super::{
-    ARCH, Api, Evidence, Osc, PACKAGE, REPO, Tools,
+    ARCH, Api, Evidence, Osc, PACKAGE, REPO, ReadDetail, Tools, Trace,
     build_writes::{Target, rebuilt},
-    observe_rust_osc, observe_write,
+    mcp_representation, observe_rust_osc, observe_write, reads, same,
 };
 use crate::token::ERROR_CODE;
 
 const TOOL: &str = "ubs_token_write";
-const CREATE: &str = "create_token";
 const EDIT: &str = "edit_token";
 const REVOKE: &str = "revoke_token";
-const TRIGGER: &str = "trigger";
 const OWNER: &str = "admin";
 const TOKENS: &str = "/person/admin/token";
 const OPERATION: &str = "rebuild";
@@ -45,7 +41,7 @@ fn require_private(response: &reqwest::Response, status: StatusCode) -> Result<(
                 .headers()
                 .get(header::CACHE_CONTROL)
                 .is_some_and(|value| value == "no-store"),
-        "token handoff or issuance returned an unexpected status or cache policy"
+        "token issuance returned an unexpected status or cache policy"
     );
     Ok(())
 }
@@ -57,30 +53,6 @@ fn check_secret(secret: &str) -> Result<()> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')),
         "invalid operation token credential"
-    );
-    Ok(())
-}
-
-fn handoff(preview: &Value, purpose: &str) -> Result<Uuid> {
-    let data = &preview["structuredContent"]["data"];
-    let handoff = &data["handoff"];
-    let id = handoff["id"]
-        .as_str()
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .context("missing or invalid token handoff ID")?;
-    ensure!(
-        data["outcome"] == "pending_authorization"
-            && handoff["purpose"] == purpose
-            && handoff["client_path"] == format!("/ubs/v1/handoffs/{id}"),
-        "MCP did not return the expected token handoff"
-    );
-    Ok(id)
-}
-
-fn no_credential(value: &Value, secret: &str) -> Result<()> {
-    ensure!(
-        !value.to_string().contains(secret),
-        "token handoff exposed the operation credential outside trusted issuance"
     );
     Ok(())
 }
@@ -157,64 +129,6 @@ impl<'a> FixtureToken<'a> {
         Ok(credential(secret))
     }
 
-    async fn create_mcp(&mut self, api: &Api<'_>, tools: &Tools<'_>) -> Result<String> {
-        let mut args = json!({
-            "action": CREATE, "login": OWNER, "operation": OPERATION,
-            "description": INITIAL, "project": self.project, "package": self.package,
-        });
-        let preview = tools.call(TOOL, args.clone()).await?;
-        let id = handoff(&preview, "token_create")?;
-        let path = format!("/ubs/v1/handoffs/{id}");
-        let response = api.request(Method::GET, &path, None).await?;
-        require_private(&response, StatusCode::OK)?;
-        let view: Value = response
-            .json()
-            .await
-            .map_err(|_| anyhow!("invalid trusted token handoff preview"))?;
-        let summary = &view["summary"];
-        ensure!(
-            view["id"] == id.to_string()
-                && view["purpose"] == "token_create"
-                && summary["login"] == OWNER
-                && summary["operation"] == OPERATION
-                && summary["parameters"]["project"] == self.project
-                && summary["parameters"]["package"] == self.package
-                && summary["parameters"]["description"] == INITIAL,
-            "trusted token handoff does not identify the requested fixture"
-        );
-        let response = api
-            .request(Method::POST, &format!("{path}/token"), None)
-            .await?;
-        let private = require_private(&response, StatusCode::OK);
-        let mut issued: Value = response
-            .json()
-            .await
-            .map_err(|_| anyhow!("invalid trusted token issuance receipt"))?;
-        let token_id = self.remember_id(issued["id"].as_i64())?;
-        private?;
-        let Value::String(secret) = issued["token"].take() else {
-            return Err(anyhow!("trusted issuance omitted the operation credential"));
-        };
-        check_secret(&secret)?;
-
-        args["handoff_id"] = json!(id.to_string());
-        let receipt = tools.call(TOOL, args).await?;
-        let data = &receipt["structuredContent"]["data"];
-        ensure!(
-            data["outcome"] == "committed"
-                && data["id"] == token_id
-                && data["login"] == OWNER
-                && data["operation"] == OPERATION
-                && data["description"] == INITIAL
-                && data["enabled"] == true,
-            "MCP creation receipt differs from trusted token issuance"
-        );
-        for value in [&preview, &view, &receipt] {
-            no_credential(value, &secret)?;
-        }
-        Ok(secret)
-    }
-
     async fn create_direct<T>(
         &mut self,
         api: &Api<'_>,
@@ -281,54 +195,6 @@ impl<'a> FixtureToken<'a> {
             "authoritative token metadata differs from requested fixture state"
         );
         Ok(())
-    }
-
-    async fn authorize_trigger(
-        &self,
-        api: &Api<'_>,
-        tools: &Tools<'_>,
-        secret: &str,
-    ) -> Result<Value> {
-        let mut args = json!({
-            "action": TRIGGER, "id": self.id()?.to_string(), "project": self.project,
-            "package": self.package, "repository": REPO, "arch": ARCH,
-        });
-        let preview = tools.call(TOOL, args.clone()).await?;
-        no_credential(&preview, secret)?;
-        let id = handoff(&preview, TRIGGER)?;
-        let path = format!("/ubs/v1/handoffs/{id}");
-        let response = api.request(Method::GET, &path, None).await?;
-        require_private(&response, StatusCode::OK)?;
-        let view: Value = response
-            .json()
-            .await
-            .map_err(|_| anyhow!("invalid trusted trigger handoff preview"))?;
-        no_credential(&view, secret)?;
-        let summary = &view["summary"];
-        ensure!(
-            view["id"] == id.to_string()
-                && view["purpose"] == TRIGGER
-                && summary["operation"] == OPERATION
-                && summary["target"]["project"] == self.project
-                && summary["target"]["package"] == self.package
-                && summary["parameters"]["repository"] == REPO
-                && summary["parameters"]["arch"] == ARCH,
-            "trusted trigger handoff does not identify the requested build target"
-        );
-        #[derive(Serialize)]
-        struct Credential<'a> {
-            token: &'a str,
-        }
-        let response = api
-            .builder(Method::POST, &format!("{path}/credential"), None)
-            .await?
-            .json(&Credential { token: secret })
-            .send()
-            .await
-            .map_err(|_| anyhow!("trusted trigger authorization request failed"))?;
-        require_private(&response, StatusCode::NO_CONTENT)?;
-        args["handoff_id"] = json!(id.to_string());
-        Ok(args)
     }
 
     async fn trigger_direct(&self, api: &Api<'_>, secret: &str) -> Result<()> {
@@ -485,11 +351,11 @@ async fn check_osc_output(mut stream: impl AsyncRead + Unpin, secret: &str) -> R
     ))
 }
 
-fn record<T>(
+fn record(
     evidence: &mut BTreeMap<String, Evidence>,
     action: &str,
-    outcome: Result<T>,
-) -> Result<T> {
+    outcome: Result<()>,
+) -> Result<()> {
     observe_write(
         evidence,
         TOOL,
@@ -502,25 +368,53 @@ fn record<T>(
     outcome.with_context(|| format!("{TOOL}.{action}"))
 }
 
+async fn same_metadata(
+    api: &Api<'_>,
+    readonly: &Tools<'_>,
+    secrets: [&str; 2],
+    traces: &mut Vec<Trace>,
+) -> Result<()> {
+    let operation = reads()
+        .find(|op| op.tool == "ubs_token_read" && op.action == "list_token")
+        .context("missing operation-token read contract")?;
+    let direct = api.get(TOKENS).await?;
+    let mcp = mcp_representation(
+        readonly,
+        operation,
+        json!({"action": "list_token", "login": OWNER}),
+        &direct.mime,
+        traces,
+        &mut ReadDetail::default(),
+    )
+    .await?;
+    ensure!(
+        secrets.iter().all(|secret| !mcp
+            .bytes
+            .windows(secret.len())
+            .any(|window| window == secret.as_bytes())),
+        "MCP token directory exposed an operation credential"
+    );
+    same(&direct, &mcp)
+}
+
 async fn compare_twins(
     api: &Api<'_>,
-    tools: &Tools<'_>,
+    (tools, readonly): (&Tools<'_>, &Tools<'_>),
     mcp: &mut FixtureToken<'_>,
     direct: &mut FixtureToken<'_>,
     evidence: &mut BTreeMap<String, Evidence>,
+    traces: &mut Vec<Trace>,
 ) -> Result<()> {
-    let created = async {
-        mcp.create_mcp(api, tools).await?;
-        direct.create_direct(api, |_| ()).await?;
-        ensure!(
-            mcp.id()? != direct.id()?,
-            "fixture tokens are not independent"
-        );
-        mcp.readback(api, Some(TokenState::Fresh)).await?;
-        direct.readback(api, Some(TokenState::Fresh)).await
-    }
-    .await;
-    record(evidence, CREATE, created)?;
+    let mcp_secret = mcp.create_direct(api, str::to_owned).await?;
+    let direct_secret = direct.create_direct(api, str::to_owned).await?;
+    let secrets = [mcp_secret.as_str(), direct_secret.as_str()];
+    ensure!(
+        mcp.id()? != direct.id()?,
+        "fixture tokens are not independent"
+    );
+    mcp.readback(api, Some(TokenState::Fresh)).await?;
+    direct.readback(api, Some(TokenState::Fresh)).await?;
+    same_metadata(api, readonly, secrets, traces).await?;
 
     let updated = async {
         tools
@@ -535,7 +429,8 @@ async fn compare_twins(
         direct.readback(api, Some(TokenState::Fresh)).await?;
         api.body(Method::PUT, &direct.path()?, Some((XML, EDIT_BODY)))
             .await?;
-        direct.readback(api, Some(TokenState::Edited)).await
+        direct.readback(api, Some(TokenState::Edited)).await?;
+        same_metadata(api, readonly, secrets, traces).await
     }
     .await;
     record(evidence, EDIT, updated)?;
@@ -550,7 +445,8 @@ async fn compare_twins(
         mcp.revoked(api).await?;
         direct.readback(api, Some(TokenState::Edited)).await?;
         direct.revoke_direct(api).await?;
-        direct.revoked(api).await
+        direct.revoked(api).await?;
+        same_metadata(api, readonly, secrets, traces).await
     }
     .await;
     record(evidence, REVOKE, revoked)
@@ -568,14 +464,9 @@ async fn compare_osc(
         // Match the direct creation query; the issuance response stays in
         // captured memory and never enters CLI arguments or diagnostics.
         let path = token.create_path(api)?;
-        let created = async {
-            let body = osc.command(cwd, &["api", "-X", "POST", &path]).await?;
-            token.read_created_xml(&body, |_| ())?;
-            token.readback(api, Some(TokenState::Fresh)).await
-        }
-        .await;
-        observe_rust_osc(evidence, TOOL, CREATE, created.is_ok());
-        created.context("ubsc token creation")?;
+        let body = osc.command(cwd, &["api", "-X", "POST", &path]).await?;
+        token.read_created_xml(&body, |_| ())?;
+        token.readback(api, Some(TokenState::Fresh)).await?;
 
         let path = token.path()?;
         api.body(Method::PUT, &path, Some((XML, EDIT_BODY))).await?;
@@ -594,13 +485,14 @@ async fn compare_osc(
 
 pub(super) async fn run(
     api: &Api<'_>,
-    tools: &Tools<'_>,
+    endpoints: (&Tools<'_>, &Tools<'_>),
     projects: [&str; 2],
     osc: Option<&Osc<'_>>,
     evidence: &mut BTreeMap<String, Evidence>,
+    traces: &mut Vec<Trace>,
 ) -> Result<()> {
     let [mut mcp, mut direct] = projects.map(|project| FixtureToken::new(project, PACKAGE));
-    let outcome = compare_twins(api, tools, &mut mcp, &mut direct, evidence).await;
+    let outcome = compare_twins(api, endpoints, &mut mcp, &mut direct, evidence, traces).await;
     let mcp_cleanup = mcp.cleanup(api).await;
     let direct_cleanup = direct.cleanup(api).await;
     outcome.and(mcp_cleanup).and(direct_cleanup)?;
@@ -609,8 +501,6 @@ pub(super) async fn run(
     }
     Ok(())
 }
-
-type JobHistory = Vec<(String, String)>;
 
 async fn expect_history(
     api: &Api<'_>,
@@ -624,141 +514,52 @@ async fn expect_history(
     Ok(())
 }
 
-async fn trigger_history(
-    api: &Api<'_>,
-    target: Target<'_>,
-    mut before: JobHistory,
-) -> Result<JobHistory> {
-    let outcome = rebuilt(api, target, &before).await?;
-    let (_, digest) = before.last().context("missing rebuild baseline")?;
-    before.push((outcome, digest.clone()));
-    Ok(before)
-}
-
-async fn compare_triggers(
-    api: &Api<'_>,
-    tools: &Tools<'_>,
-    [mcp, direct]: [Target<'_>; 2],
-    [mcp_token, direct_token]: [&mut FixtureToken<'_>; 2],
-) -> Result<[JobHistory; 2]> {
-    let mcp_secret = mcp_token.create_mcp(api, tools).await?;
-    let direct_secret = direct_token.create_direct(api, str::to_owned).await?;
-    ensure!(
-        mcp_token.id()? != direct_token.id()?,
-        "trigger tokens are not independent"
-    );
-    let (mcp_before, direct_before) = tokio::try_join!(mcp.jobs(api), direct.jobs(api))?;
-    ensure!(
-        matches!(
-            (mcp_before.last(), direct_before.last()),
-            (Some((_, left)), Some((_, right))) if left == right
-        ),
-        "trigger requires completed builds for twin source versions"
-    );
-    tokio::try_join!(
-        expect_history(api, mcp, &mcp_before),
-        expect_history(api, direct, &direct_before),
-    )?;
-
-    let args = mcp_token.authorize_trigger(api, tools, &mcp_secret).await?;
-    mcp_token.readback(api, Some(TokenState::Fresh)).await?;
-    expect_history(api, mcp, &mcp_before)
-        .await
-        .context("authorizing the handoff altered the build before MCP committed it")?;
-    let receipt = tools
-        .call(TOOL, args)
-        .await
-        .map_err(|_| anyhow!("MCP token trigger did not return a successful receipt"))?;
-    no_credential(&receipt, &mcp_secret)?;
-    ensure!(
-        receipt["structuredContent"]["data"]["outcome"] == "committed",
-        "MCP token trigger did not commit"
-    );
-    mcp_token.readback(api, Some(TokenState::Triggered)).await?;
-    let mcp_after = trigger_history(api, mcp, mcp_before).await?;
-
-    direct_token.readback(api, Some(TokenState::Fresh)).await?;
-    expect_history(api, direct, &direct_before)
-        .await
-        .context("MCP token trigger altered the public API build twin")?;
-    direct_token.trigger_direct(api, &direct_secret).await?;
-    direct_token
-        .readback(api, Some(TokenState::Triggered))
-        .await?;
-    let direct_after = trigger_history(api, direct, direct_before).await?;
-    ensure!(
-        mcp_after.last() == direct_after.last(),
-        "public API and MCP token trigger outcomes differ"
-    );
-    expect_history(api, mcp, &mcp_after)
-        .await
-        .context("public API token trigger altered the MCP build twin")?;
-    Ok([mcp_after, direct_after])
-}
-
 pub(super) async fn run_trigger(
     api: &Api<'_>,
-    tools: &Tools<'_>,
-    targets: [Target<'_>; 2],
+    target: Target<'_>,
     osc: Option<&Osc<'_>>,
-    evidence: &mut BTreeMap<String, Evidence>,
 ) -> Result<()> {
-    let [mut mcp_token, mut direct_token] =
-        targets.map(|target| FixtureToken::new(target.project, target.package));
-    let outcome = compare_triggers(api, tools, targets, [&mut mcp_token, &mut direct_token]).await;
-    let left = mcp_token
-        .cleanup(api)
-        .await
-        .context("MCP trigger token cleanup");
-    let right = direct_token
+    let mut history = target.jobs(api).await?;
+    let outcome = trigger_once(api, target, None, &history).await?;
+    if let Some(osc) = osc {
+        let digest = history
+            .last()
+            .context("missing rebuild baseline")?
+            .1
+            .clone();
+        history.push((outcome, digest));
+        let native = trigger_once(api, target, Some(osc), &history).await?;
+        ensure!(
+            native == history.last().context("missing direct trigger result")?.0,
+            "native osc and direct API token trigger outcomes differ"
+        );
+    }
+    Ok(())
+}
+
+async fn trigger_once(
+    api: &Api<'_>,
+    target: Target<'_>,
+    osc: Option<&Osc<'_>>,
+    history: &[(String, String)],
+) -> Result<String> {
+    let mut token = FixtureToken::new(target.project, target.package);
+    let outcome = async {
+        let secret = token.create_direct(api, str::to_owned).await?;
+        expect_history(api, target, history).await?;
+        token.readback(api, Some(TokenState::Fresh)).await?;
+        if let Some(osc) = osc {
+            token.trigger_osc(osc, &secret).await?;
+        } else {
+            token.trigger_direct(api, &secret).await?;
+        }
+        token.readback(api, Some(TokenState::Triggered)).await?;
+        rebuilt(api, target, history).await
+    }
+    .await;
+    let cleanup = token
         .cleanup(api)
         .await
         .context("direct trigger token cleanup");
-    let [mcp_history, direct_history] = record(
-        evidence,
-        TRIGGER,
-        outcome.and_then(|history| left.and(right).map(|()| history)),
-    )?;
-
-    if let Some(osc) = osc {
-        let [mcp, direct] = targets;
-        // The public rebuild must complete before osc reuses that target.
-        // Its exact post-API history is the osc baseline, not a fresh snapshot
-        // that could absorb an unexpected extra job from an earlier trigger.
-        let mut token = FixtureToken::new(direct.project, direct.package);
-        let mut attempted = false;
-        let outcome = async {
-            let secret = token.create_direct(api, str::to_owned).await?;
-            ensure!(
-                token.id()? != mcp_token.id()? && token.id()? != direct_token.id()?,
-                "native osc did not receive an independent trigger token"
-            );
-            token.readback(api, Some(TokenState::Fresh)).await?;
-            expect_history(api, direct, &direct_history).await?;
-            attempted = true;
-            token.trigger_osc(osc, &secret).await?;
-            token.readback(api, Some(TokenState::Triggered)).await?;
-            let osc_history = trigger_history(api, direct, direct_history).await?;
-            ensure!(
-                osc_history.last() == mcp_history.last(),
-                "native osc and MCP token trigger outcomes differ"
-            );
-            tokio::try_join!(
-                expect_history(api, mcp, &mcp_history),
-                expect_history(api, direct, &osc_history),
-            )?;
-            Ok(())
-        }
-        .await;
-        let cleanup = token
-            .cleanup(api)
-            .await
-            .context("native osc trigger token cleanup");
-        let outcome = outcome.and(cleanup);
-        if attempted {
-            observe_rust_osc(evidence, TOOL, TRIGGER, outcome.is_ok());
-        }
-        outcome.context("native osc token trigger comparison")?;
-    }
-    Ok(())
+    outcome.and_then(|result| cleanup.map(|()| result))
 }

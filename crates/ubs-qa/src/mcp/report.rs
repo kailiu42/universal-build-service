@@ -17,11 +17,7 @@ const PHASES: &[&str] = &[
     "cancel-stream",
     "conditional-race",
     "write-deadline",
-    "both-prepare",
-    "both-verify-expiration",
     "readonly",
-    "dev-alice",
-    "dev-admin",
     "faults-prepare",
     "faults-baseline",
     "faults-valkey",
@@ -31,7 +27,7 @@ const PHASES: &[&str] = &[
     "faults-keycloak-cold",
     "faults-keycloak-recovered",
     "faults-cleanup",
-    "ingress",
+    "routes",
     "disabled",
 ];
 
@@ -232,7 +228,7 @@ pub(super) fn summarize(report: &Path) -> Result<()> {
         )?;
     }
     let mut matrix = Vec::<super::matrix::Evidence>::new();
-    for phase in ["both", "readonly", "dev-alice", "dev-admin"] {
+    for phase in ["both", "readonly"] {
         if let Ok(mut rows) = read(report, &format!("matrix-{phase}.json")) {
             matrix.append(&mut rows);
         }

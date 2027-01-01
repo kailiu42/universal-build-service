@@ -45,7 +45,7 @@ use crate::{
     },
     components::Probes,
     error::ApiError,
-    mcp::{Mcp, McpListener, dev},
+    mcp::{Mcp, McpListener},
     middleware as api_middleware, routes, scc_capabilities,
     signing::ProjectKeys,
     trigger::Keys,
@@ -160,16 +160,6 @@ impl fmt::Debug for Api {
 }
 
 impl Api {
-    /// Checks that developer MCP diagnostics match the deployment environment.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on an invalid flag, a configuration mismatch, or an
-    /// opt-in outside a development or test deployment.
-    pub fn check_mcp_environment(config: &ApiConfig) -> anyhow::Result<()> {
-        dev::configured(config.mcp.as_ref()).map(|_| ())
-    }
-
     /// Creates the application without contacting the identity provider.
     ///
     /// # Errors
@@ -181,7 +171,6 @@ impl Api {
         cache: Option<Redis>,
         sources: Arc<dyn SourceService>,
     ) -> anyhow::Result<Self> {
-        let dev_diagnostics = dev::configure(config.mcp.as_ref(), &pool)?;
         let resource = config.public.api_url.clone();
         let metadata_url = well_known::metadata_url(&resource);
         anyhow::ensure!(
@@ -199,15 +188,7 @@ impl Api {
         let mcp = config
             .mcp
             .as_ref()
-            .map(|settings| {
-                Mcp::new(
-                    settings,
-                    &config.oidc,
-                    pool.clone(),
-                    authz.clone(),
-                    dev_diagnostics,
-                )
-            })
+            .map(|settings| Mcp::new(settings, &config.oidc))
             .transpose()?;
         let ui = ui::Bff::new(config, &bearer)?;
         let meta_locks = meta_lock_pool(&pool);
@@ -468,8 +449,7 @@ impl Api {
         router
             .fallback(|| async { ApiError::missing() })
             .method_not_allowed_fallback(routes::method_not_allowed)
-            .layer(access.clone())
-            .merge(crate::handoffs::router().route_layer(access))
+            .layer(access)
             .merge(routes::trigger::router(state))
             .merge(ui::router(state))
             .layer(DefaultBodyLimit::disable())

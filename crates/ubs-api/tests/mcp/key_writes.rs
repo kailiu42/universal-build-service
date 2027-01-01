@@ -44,7 +44,7 @@ async fn write(fixture: &Fixture, client: &Client, action: &str, args: Value) ->
             "{}/internal/mcp/v1/rw/write/ubs_key_write/{action}",
             fixture.url
         ))
-        .bearer_auth(fixture.token(json!(RW_AUDIENCE)))
+        .bearer_auth(fixture.token(json!(MCP_AUDIENCE)))
         .json(&args)
         .send()
         .await
@@ -57,7 +57,7 @@ async fn data(reply: Response, status: StatusCode) -> Value {
 }
 
 #[tokio::test]
-async fn key_confirmation_is_stale_after_xml_rotation_and_single_use_after_refresh() {
+async fn direct_key_retirement_uses_the_project_key_after_xml_rotation() {
     let (fixture, keys, client) = fixture().await;
     fixture
         .put_project_as_admin(
@@ -70,57 +70,18 @@ async fn key_confirmation_is_stale_after_xml_rotation_and_single_use_after_refre
         .await;
     keys.insert(key("Keys:Child", "AA11", EXPIRY));
 
-    let action = "delete_project_key";
-    let mut args = json!({"project":"Keys:Child"});
-    let preview = data(
-        write(&fixture, &client, action, args.clone()).await,
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(preview["outcome"], "confirmation_required");
-    let confirmation = &preview["confirmation"];
-    assert_eq!(confirmation["targets"], json!([{"project":"Keys:Child"}]));
-    assert_eq!(confirmation["version"]["fingerprint"], "aa11");
-    assert_eq!(confirmation["version"]["expires_at"], EXPIRY);
-    assert_eq!(confirmation["version"]["source_project"], "Keys:Child");
-    assert_eq!(
-        confirmation["effect"],
-        "Retire the project's own signing key"
-    );
-    assert!(!preview.to_string().contains(ARMOR));
-
     let rotated = fixture
         .public_source(Method::POST, "/source/Keys:Child?cmd=createkey", "")
         .await;
     assert_eq!(rotated.status(), StatusCode::OK);
-
-    args["confirmation_id"] = confirmation["id"].clone();
-    let stale = data(
-        write(&fixture, &client, action, args.clone()).await,
-        StatusCode::PRECONDITION_FAILED,
+    let retired = write(
+        &fixture,
+        &client,
+        "delete_project_key",
+        json!({"project":"Keys:Child"}),
     )
     .await;
-    assert_eq!(stale["code"], "confirmation_stale");
-    assert_eq!(stale["confirmation"]["version"]["fingerprint"], "bb22");
-
-    args["confirmation_id"] = stale["confirmation"]["id"].clone();
-    let (first, second) = tokio::join!(
-        write(&fixture, &client, action, args.clone()),
-        write(&fixture, &client, action, args),
-    );
-    let (committed, replay) = if first.status() == StatusCode::OK {
-        (first, second)
-    } else {
-        (second, first)
-    };
-    assert_eq!(
-        data(committed, StatusCode::OK).await["outcome"],
-        "committed"
-    );
-    assert_eq!(
-        data(replay, StatusCode::CONFLICT).await["code"],
-        "confirmation_invalid"
-    );
+    assert_eq!(data(retired, StatusCode::OK).await["outcome"], "committed");
     let writes: Vec<_> = keys
         .take_calls()
         .into_iter()
@@ -134,7 +95,7 @@ async fn key_confirmation_is_stale_after_xml_rotation_and_single_use_after_refre
 }
 
 #[tokio::test]
-async fn key_confirmation_rechecks_inherited_expiration_after_waiting_for_the_lock() {
+async fn key_creation_holds_the_ancestor_lock_and_ui_extension_uses_the_child_key() {
     let (fixture, keys, client) = fixture().await;
     fixture
         .put_project_as_admin(
@@ -146,18 +107,7 @@ async fn key_confirmation_rechecks_inherited_expiration_after_waiting_for_the_lo
         .put_project_as_admin("/source/Keys:Child/_meta", "<project/>")
         .await;
     keys.insert(key("Keys", "AA11", EXPIRY));
-    let mut args = json!({"project":"Keys:Child"});
-    let preview = data(
-        write(&fixture, &client, "create_key", args.clone()).await,
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(preview["confirmation"]["version"]["source_project"], "Keys");
-    assert_eq!(preview["confirmation"]["version"]["fingerprint"], "aa11");
-    assert_eq!(preview["confirmation"]["version"]["expires_at"], EXPIRY);
-
-    // Hold the ancestor lock to simulate a writer changing the effective key while the
-    // confirmation is in flight. Its fingerprint stays the same across an extension.
+    let args = json!({"project":"Keys:Child"});
     let pool = fixture.db.db().pool();
     let mut gate = pool.begin().await.expect("begin ancestor metadata gate");
     ubs_db::advisory::xact_lock(&mut gate, "source-meta", "Keys")
@@ -167,7 +117,6 @@ async fn key_confirmation_rechecks_inherited_expiration_after_waiting_for_the_lo
         .fetch_one(&mut *gate)
         .await
         .expect("get gate backend PID");
-    args["confirmation_id"] = preview["confirmation"]["id"].clone();
     let mut pending = std::pin::pin!(write(&fixture, &client, "create_key", args.clone()));
     let blocked = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -186,38 +135,14 @@ async fn key_confirmation_rechecks_inherited_expiration_after_waiting_for_the_lo
         }
     });
     tokio::select! {
-        result = blocked => result.expect("key confirmation reached the ancestor lock"),
-        reply = &mut pending => panic!("confirmed without waiting for the ancestor lock: {reply:?}"),
+        result = blocked => result.expect("key creation reached the ancestor lock"),
+        reply = &mut pending => panic!("created without waiting for the ancestor lock: {reply:?}"),
     }
     keys.insert(key("Keys", "AA11", EXPIRY + 7200));
     gate.commit().await.expect("release ancestor metadata lock");
-    let stale = data(pending.await, StatusCode::PRECONDITION_FAILED).await;
-    assert_eq!(stale["code"], "confirmation_stale");
     assert_eq!(
-        stale["confirmation"]["version"]["expires_at"],
-        EXPIRY + 7200
-    );
-    args["confirmation_id"] = stale["confirmation"]["id"].clone();
-    assert_eq!(
-        data(
-            write(&fixture, &client, "create_key", args).await,
-            StatusCode::OK
-        )
-        .await["outcome"],
+        data(pending.await, StatusCode::OK).await["outcome"],
         "committed"
-    );
-
-    let mut args = json!({"project":"Keys:Child","body":r#"{"action":"extend","days":7}"#});
-    let action = "change_project_key";
-    let preview = data(
-        write(&fixture, &client, action, args.clone()).await,
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(preview["outcome"], "confirmation_required");
-    assert_eq!(
-        preview["confirmation"]["version"]["source_project"],
-        "Keys:Child"
     );
     let child = "Keys:Child".parse().expect("child project");
     assert_eq!(
@@ -227,7 +152,8 @@ async fn key_confirmation_rechecks_inherited_expiration_after_waiting_for_the_lo
             .collect::<Vec<_>>(),
         [Call::CreateKey(child, None)]
     );
-    args["confirmation_id"] = preview["confirmation"]["id"].clone();
+    let args = json!({"project":"Keys:Child","body":r#"{"action":"extend","days":7}"#});
+    let action = "change_project_key";
     assert_eq!(
         data(write(&fixture, &client, action, args).await, StatusCode::OK).await["outcome"],
         "committed"
@@ -287,12 +213,7 @@ async fn key_actions_preserve_project_and_ancestor_permissions() {
                 "{action} as the target maintainer"
             );
         } else {
-            let expected = if *action == "extend_key" {
-                "committed"
-            } else {
-                "confirmation_required"
-            };
-            assert_eq!(data(reply, StatusCode::OK).await["outcome"], expected);
+            assert_eq!(data(reply, StatusCode::OK).await["outcome"], "committed");
         }
     }
 
@@ -300,22 +221,7 @@ async fn key_actions_preserve_project_and_ancestor_permissions() {
     for (action, mut args) in actions {
         args["project"] = json!("Keys");
         let reply = write(&fixture, &client, action, args).await;
-        let expected = if action == "extend_key" {
-            "committed"
-        } else {
-            "confirmation_required"
-        };
         let result = data(reply, StatusCode::OK).await;
-        assert_eq!(result["outcome"], expected, "{action} as admin");
-        if action == "delete_pubkey" {
-            let args = json!({"project":"Keys","confirmation_id":result["confirmation"]["id"]});
-            fixture.set_roles(&[]).await;
-            assert_eq!(
-                write(&fixture, &client, action, args).await.status(),
-                StatusCode::FORBIDDEN,
-                "confirmation cannot outlive delete permission"
-            );
-            fixture.set_roles(&[GlobalRole::Admin]).await;
-        }
+        assert_eq!(result["outcome"], "committed", "{action} as admin");
     }
 }

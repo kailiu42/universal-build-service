@@ -45,7 +45,7 @@ use wiremock::{
     matchers::{body_string_contains, method, path},
 };
 
-use super::{Fixture, PUBLIC_AUDIENCE, RO_AUDIENCE, RO_PRINCIPAL, RW_AUDIENCE, RW_PRINCIPAL};
+use super::{Fixture, MCP_AUDIENCE, PUBLIC_AUDIENCE, RO_PRINCIPAL, RW_PRINCIPAL};
 
 pub(super) const TOOL: &str = "ubs_diag_read";
 const ARCH: &str = "x86_64";
@@ -82,7 +82,7 @@ impl<'a> Reads<'a> {
         fixture.set_roles(&[GlobalRole::Admin]).await;
         Self {
             client: fixture.tls.client(Some(fixture.tls.identity())),
-            token: fixture.token(json!(RO_AUDIENCE)),
+            token: fixture.token(json!(MCP_AUDIENCE)),
             fixture,
         }
     }
@@ -130,20 +130,17 @@ fn assert_redacted(text: &str, markers: &[&str]) {
 async fn jwt_mtls_admin_gate_precedes_cursor_and_observes_downgrade() -> Result<()> {
     let fixture = Fixture::start_with_diagnostics().await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    let ro = fixture.token(json!(RO_AUDIENCE));
-    let rw = fixture.token(json!(RW_AUDIENCE));
-    let credentials = [
-        ("ro", RO_PRINCIPAL, &ro, &rw),
-        ("rw", RW_PRINCIPAL, &rw, &ro),
-    ];
+    let token = fixture.token(json!(MCP_AUDIENCE));
+    let public = fixture.token(json!(PUBLIC_AUDIENCE));
+    let routes = [("ro", RO_PRINCIPAL), ("rw", RW_PRINCIPAL)];
     let action = "dispatcher_queue";
     let malformed = "dispatcher_queue?cursor=invalid!";
 
-    for (mode, _, token, _) in credentials {
+    for (mode, _) in routes {
         for query in [action, malformed] {
             assert_eq!(
                 fixture
-                    .read(&client, &route(mode, query), token)
+                    .read(&client, &route(mode, query), &token)
                     .await
                     .status(),
                 StatusCode::FORBIDDEN,
@@ -151,17 +148,18 @@ async fn jwt_mtls_admin_gate_precedes_cursor_and_observes_downgrade() -> Result<
         }
     }
     fixture.set_roles(&[GlobalRole::Admin]).await;
-    for (mode, _, token, wrong_token) in credentials {
+    for (mode, _) in routes {
         let path = route(mode, action);
-        let wire = diagnostic_body(fixture.read(&client, &path, token).await, StatusCode::OK).await;
+        let wire =
+            diagnostic_body(fixture.read(&client, &path, &token).await, StatusCode::OK).await;
         assert_eq!(wire["data"]["result"]["waiting"], 0);
         assert_eq!(
-            fixture.read(&client, &path, wrong_token).await.status(),
+            fixture.read(&client, &path, &public).await.status(),
             StatusCode::UNAUTHORIZED,
         );
         assert_eq!(
             fixture
-                .read(&client, &route(mode, malformed), token)
+                .read(&client, &route(mode, malformed), &token)
                 .await
                 .status(),
             StatusCode::BAD_REQUEST,
@@ -171,12 +169,11 @@ async fn jwt_mtls_admin_gate_precedes_cursor_and_observes_downgrade() -> Result<
         .tls
         .client(None)
         .get(format!("{}{}", fixture.url, route("ro", action)))
-        .bearer_auth(&ro)
+        .bearer_auth(&token)
         .send()
         .await;
     assert!(unauthenticated_tls.is_err(), "no client certificate");
 
-    let public = fixture.token(json!(PUBLIC_AUDIENCE));
     for path in [
         "/admin/debug/v1/scheduler/queues",
         "/admin/debug/v1/scheduler/explain",
@@ -202,15 +199,19 @@ async fn jwt_mtls_admin_gate_precedes_cursor_and_observes_downgrade() -> Result<
     }
 
     fixture.set_roles(&[]).await;
-    for (mode, principal, token, _) in credentials {
+    for (mode, principal) in routes {
         assert_eq!(
             fixture
-                .read(&client, &route(mode, action), token)
+                .read(&client, &route(mode, action), &token)
                 .await
                 .status(),
             StatusCode::FORBIDDEN,
         );
-        let principal: Value = fixture.read(&client, principal, token).await.json().await?;
+        let principal: Value = fixture
+            .read(&client, principal, &token)
+            .await
+            .json()
+            .await?;
         assert_eq!(principal["admin"], false);
     }
     Ok(())
@@ -543,6 +544,7 @@ async fn scheduler_drill_distinguishes_current_decision_from_stale_evidence() ->
 
 #[tokio::test]
 async fn dispatcher_drill_keeps_queue_evidence_when_heartbeat_and_probes_fail() -> Result<()> {
+    const OTHER_WORKER: &str = "zz.example.test/private-listener";
     let audit = audit_capture();
     let db = TestDb::start().await;
     let repo = TestRepoShard::start(db.db()).await;
@@ -556,9 +558,12 @@ async fn dispatcher_drill_keeps_queue_evidence_when_heartbeat_and_probes_fail() 
              worker_id, auth_subject, pool, host_arch, build_arches, sandbox, host_labels,
              worker_version, protocol_revision, slots
          ) VALUES ($1, 'worker-subject', 'standard', 'aarch64', ARRAY['x86_64'],
+                   'kvm', '{}', '1.0.0', 1, 2),
+                  ($2, 'other-worker-subject', 'standard', 'aarch64', ARRAY['x86_64'],
                    'kvm', '{}', '1.0.0', 1, 2)",
     )
     .bind(PRIVATE_WORKER)
+    .bind(OTHER_WORKER)
     .execute(&mut *tx)
     .await?;
     next_component_registration(&mut tx, PRIVATE_WORKER).await?;
@@ -579,7 +584,7 @@ async fn dispatcher_drill_keeps_queue_evidence_when_heartbeat_and_probes_fail() 
     assert_eq!(claims[0].item.lease.job.id, JobId::new(assigned));
     let oldest = seed_job(&pool, repository, shard, ARCH, "app", 120.0).await?;
     let newer = seed_job(&pool, repository, shard, ARCH, "base", 60.0).await?;
-    seed_job(&pool, repository, shard, "aarch64", "app", 600.0).await?;
+    let other_arch = seed_job(&pool, repository, shard, "aarch64", "app", 600.0).await?;
     sqlx::query("UPDATE build_jobs SET wait_reason = 'capacity' WHERE id = $1")
         .bind(oldest)
         .execute(&pool)
@@ -622,6 +627,7 @@ async fn dispatcher_drill_keeps_queue_evidence_when_heartbeat_and_probes_fail() 
         &[PRIVATE_WORKER, "diagnostic-test-session"],
     );
     let cursor = page["next_cursor"].as_str().context("dispatcher cursor")?;
+    assert_eq!(cursor, assigned.to_string());
     let page = read
         .get(
             &format!("dispatcher_queue?arch=x86_64&page_limit=1&cursor={cursor}"),
@@ -642,23 +648,20 @@ async fn dispatcher_drill_keeps_queue_evidence_when_heartbeat_and_probes_fail() 
         .await;
     assert_eq!(tail["data"]["result"]["jobs"][0]["job"]["id"], newer);
     assert!(tail["next_cursor"].is_null());
+    let filtered = read
+        .get(
+            &format!("dispatcher_queue?arch=aarch64&page_limit=1&cursor={cursor}"),
+            StatusCode::OK,
+        )
+        .await;
     assert_eq!(
-        fixture
-            .read(
-                &read.client,
-                &route(
-                    "ro",
-                    &format!("dispatcher_queue?arch=aarch64&page_limit=1&cursor={cursor}")
-                ),
-                &read.token
-            )
-            .await
-            .status(),
-        StatusCode::BAD_REQUEST,
-        "a cursor from one architecture must not open another query",
+        filtered["data"]["result"]["jobs"][0]["job"]["id"],
+        other_arch
     );
 
-    let workers = read.get("workers?arch=x86_64", StatusCode::OK).await;
+    let workers = read
+        .get("workers?arch=x86_64&page_limit=1", StatusCode::OK)
+        .await;
     assert_source(&workers, "worker_registry", "fresh");
     assert_source(&workers, "worker_heartbeats", "unavailable");
     assert_eq!(workers["data"]["partial"], true);
@@ -667,6 +670,21 @@ async fn dispatcher_drill_keeps_queue_evidence_when_heartbeat_and_probes_fail() 
     assert!(workers["data"]["result"][0]["available_capacity"].is_null());
     assert_redacted(&workers.to_string(), &[PRIVATE_WORKER]);
     audit.assert_safe(&workers, &[PRIVATE_WORKER]);
+    let cursor = workers["next_cursor"].as_str().context("worker position")?;
+    assert_eq!(cursor, "1");
+    let tail = read
+        .get(
+            &format!("workers?arch=x86_64&page_limit=1&cursor={cursor}"),
+            StatusCode::OK,
+        )
+        .await;
+    let tail_worker = tail["data"]["result"][0]["worker_id"]
+        .as_str()
+        .context("second worker alias")?;
+    assert!(tail_worker.starts_with("worker-"));
+    assert_ne!(tail_worker, alias);
+    assert!(tail["next_cursor"].is_null());
+    assert_redacted(&tail.to_string(), &[PRIVATE_WORKER, OTHER_WORKER]);
 
     for (action, source) in [
         ("daemons?role=dispatcher", "daemon_heartbeat"),
@@ -871,10 +889,6 @@ pub(super) fn audit_capture() -> &'static AuditCapture {
 }
 
 impl AuditCapture {
-    pub(super) fn request_records(&self, request_id: &str) -> Vec<String> {
-        self.records_matching(|line| line.contains(request_id))
-    }
-
     pub(super) fn write_records(&self, trace: &str) -> Vec<String> {
         self.records_matching(|line| line.contains(trace) && line.contains("MCP internal write"))
     }

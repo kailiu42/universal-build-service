@@ -196,14 +196,6 @@ key names without changing the in-container paths or the runtime mappings.
     {{- with $values.mcp.listenerTls -}}
       {{- $_ := set $refs "mcp-listener" (dict "name" .existingSecret "items" (dict "tls.crt" .certKey "tls.key" .keyKey "client-ca.crt" .clientCaKey)) -}}
     {{- end -}}
-    {{- with $values.mcp.cursorKeys -}}
-      {{- $_ := set $refs "mcp-cursor" (dict "name" .existingSecret "items" (dict "keys" .key)) -}}
-    {{- end -}}
-    {{- if $values.mcp.devDebug.enabled -}}
-      {{- with $values.mcp.devDebug.database -}}
-        {{- $_ := set $refs "dev-debug-database" (dict "name" .existingSecret "items" (dict "password" .passwordKey)) -}}
-      {{- end -}}
-    {{- end -}}
   {{- end -}}
 {{- else if eq .component "mcp" -}}
   {{- with $values.mcp.apiTls -}}

@@ -497,13 +497,8 @@ impl Read {
             {
                 missing("attribute_catalog_and_history")
             }
-            _ => match self.target {
-                "@buildinfo_get" => no_oracle("saved_build_attempt_projection"),
-                target if target.starts_with("@dev_") || target.starts_with("@diag_") => {
-                    Some(("native_evidence_required", "independent_diagnostic_fixture"))
-                }
-                _ => None,
-            },
+            _ if self.target == "@buildinfo_get" => no_oracle("saved_build_attempt_projection"),
+            _ => None,
         }
     }
 
@@ -776,6 +771,11 @@ async fn mcp_representation(
             "MCP response exceeded comparison page limit"
         );
         args["cursor"] = json!(cursor);
+        args["revision"] = json!(
+            envelope["revision"]
+                .as_str()
+                .context("MCP continuation lacks its snapshot revision")?
+        );
         reply = rpc_read(tools, operation, &args, traces, detail).await?;
     }
     bail!("MCP response exceeded comparison page limit")
@@ -1021,8 +1021,7 @@ impl<'a> Osc<'a> {
 
 fn osc_actions() -> Result<BTreeSet<String>> {
     let manifest: Value = serde_json::from_str(OPERATIONS)?;
-    // Trigger uses the Rust CLI's dedicated secret-input flow.
-    let mut result = BTreeSet::from([key("ubs_token_write", "trigger")]);
+    let mut result = BTreeSet::new();
     for operation in manifest["osc"]
         .as_object()
         .context("missing osc inventory")?
@@ -1303,24 +1302,19 @@ async fn mcp_commit(
     base_rev: u64,
     source: &str,
 ) -> Result<Value> {
-    let digest = crate::checksum::lowercase_hex(&Sha256::digest(source.as_bytes()));
-    let mut args = json!({"action": "upload_source_blob", "project": project, "package": PACKAGE, "file": FILE,
-        "upload": {"size": source.len(), "sha256": digest}});
-    let started = tools.call("ubs_source_write", args.clone()).await?;
-    let id = started
-        .pointer("/structuredContent/data/upload_id")
-        .and_then(Value::as_str)
-        .context("no upload handle")?;
-    args["upload"] = json!({"id": id, "offset": 0, "data": BASE64_STANDARD.encode(source), "chunk_sha256": digest});
-    tools.call("ubs_source_write", args.clone()).await?;
-    args["upload"] = json!({"id": id, "complete": true});
-    let blob = tools.call("ubs_source_write", args).await?;
+    let blob = tools
+        .call(
+            "ubs_source_write",
+            json!({"action": "upload_source_blob", "project": project, "package": PACKAGE,
+                "file": FILE, "body": source}),
+        )
+        .await?;
     let response = tools
         .call(
             "ubs_source_write",
             json!({
                 "action": "commit_sources", "project": project, "package": PACKAGE,
-                "if_match": base_rev.to_string(), "body": commit_body(source, base_rev).to_string()
+                "if_match": format!("\"{base_rev}\""), "body": commit_body(source, base_rev).to_string()
             }),
         )
         .await?;
@@ -1414,17 +1408,6 @@ fn observe_rust_osc(
     }
 }
 
-async fn confirmed(tools: &Tools<'_>, tool: &str, mut args: Value) -> Result<()> {
-    let preview = tools.call(tool, args.clone()).await?;
-    let id = preview
-        .pointer("/structuredContent/data/confirmation/id")
-        .and_then(Value::as_str)
-        .context("MCP preview did not return a confirmation ID")?;
-    args["confirmation_id"] = json!(id);
-    tools.call(tool, args).await?;
-    Ok(())
-}
-
 async fn mcp_revision(
     tools: &Tools<'_>,
     project: &str,
@@ -1496,6 +1479,9 @@ fn race_outcome(reply: &Reply) -> Result<RaceOutcome> {
         Some(flag)
             if flag == true
                 && data["code"] == STALE_CODE
+                && data["current_revision"]
+                    .as_str()
+                    .is_some_and(|revision| !revision.is_empty())
                 && data.get("outcome").is_none()
                 && structured
                     .get("upstream_status")
@@ -1561,6 +1547,25 @@ async fn race_project_meta(
     project: &str,
 ) -> Result<ConditionalRace> {
     let revision = mcp_revision(first, project, false, "get_project_meta").await?;
+    let missing_condition = first
+        .reply(
+            META_TOOL,
+            json!({"action": PROJECT_META_PUT, "project": project,
+                "body": project_meta(project, "Unexpected unconditional replacement")}),
+        )
+        .await?;
+    let result = &missing_condition.body["result"];
+    ensure!(
+        missing_condition.status == StatusCode::OK
+            && result["isError"] == true
+            && result["structuredContent"]["data"]["code"] == "precondition_required",
+        "metadata write without If-Match did not return a typed precondition error"
+    );
+    let unchanged = mcp_revision(first, project, false, "get_project_meta").await?;
+    ensure!(
+        unchanged == revision,
+        "metadata write without If-Match changed the current revision"
+    );
     let [left, right] = RACE_TITLES.map(|title| {
         json!({"action": PROJECT_META_PUT, "project": project, "if_match": revision,
             "body": project_meta(project, title)})
@@ -1579,6 +1584,13 @@ async fn race_project_meta(
     );
     let current = api.get(&format!("/source/{project}/_meta")).await?;
     let readback_title = race_readback(&current.bytes, project, RACE_TITLES[winner])?;
+    let current_revision = mcp_revision(first, project, false, "get_project_meta").await?;
+    ensure!(
+        current_revision != revision
+            && replies[1 - winner].body["result"]["structuredContent"]["data"]["current_revision"]
+                == current_revision,
+        "conditional write rejection did not return the winner's current revision"
+    );
     Ok(ConditionalRace {
         winner_trace,
         rejected_trace,
@@ -1854,7 +1866,7 @@ async fn delete_twins(
     if package {
         args["package"] = json!(PACKAGE);
     }
-    confirmed(tools, "ubs_project_write", args).await?;
+    tools.call("ubs_project_write", args).await?;
     let path = format!("/ui-api/v1/projects/{b}{suffix}");
     api.conditional(Method::DELETE, &path, &format!("{path}/meta"), None)
         .await?;
@@ -2094,7 +2106,7 @@ async fn write_twins(
         ),
         (
             "token",
-            token_writes::run(api, tools, projects, osc, evidence).await,
+            token_writes::run(api, endpoints, projects, osc, evidence, traces).await,
         ),
         (
             "yocto",
@@ -2209,7 +2221,7 @@ pub(super) async fn run(
     let direct_name = format!("{project}-diff-{phase}");
     let mcp_name = format!("{direct_name}-mcp");
     let api_token = authority.human(Role::Admin, Audience::Api).await?;
-    let read_token = authority.human(Role::Admin, Audience::ReadOnly).await?;
+    let mcp_token = authority.human(Role::Admin, Audience::Mcp).await?;
     let api_origin = authority.api_url("/")?;
     let ca = env::var_os("UBS_MCP_CA").map(std::path::PathBuf::from);
     let api = Api {
@@ -2218,7 +2230,7 @@ pub(super) async fn run(
         token: Mutex::new(api_token),
         bff: authority.bff(Role::Admin).await?,
     };
-    let ro = Tools::new(client, read_token.token(), "/readonly");
+    let ro = Tools::new(client, mcp_token.token(), "/readonly");
     let actions = osc_actions()?;
     let osc = Osc::new(&api).ok();
     let mut evidence = BTreeMap::new();
@@ -2291,9 +2303,8 @@ pub(super) async fn run(
         }
         Some(
             async {
-                let rw_token = authority.human(Role::Admin, Audience::ReadWrite).await?;
-                let rw = Tools::new(client, rw_token.token(), "/");
-                let race_peer = Tools::new(client, rw_token.token(), "/");
+                let rw = Tools::new(client, mcp_token.token(), "/");
+                let race_peer = Tools::new(client, mcp_token.token(), "/");
                 create_direct(&api, &twin_name).await?;
                 write_twins(
                     &api,
@@ -2372,16 +2383,11 @@ pub(super) async fn run(
     let missing = evidence
         .iter()
         .filter(|(action, entry)| {
-            !super::native::is_required(action)
-                && !is_deferred(action)
+            !is_deferred(action)
                 && !is_artifact_matrix_action(action)
                 && !entry.passed(actions.contains(*action))
         })
         .map(|(action, _)| action.as_str())
-        .collect::<Vec<_>>();
-    let native = evidence
-        .keys()
-        .filter(|action| super::native::is_required(action))
         .collect::<Vec<_>>();
     report::write(
         report,
@@ -2410,7 +2416,6 @@ pub(super) async fn run(
             "deferred": deferred,
             "artifact_reads_requiring_fixture_evidence": evidence.keys()
                 .filter(|action| is_artifact_matrix_action(action)).collect::<Vec<_>>(),
-            "native_diagnostics_requiring_fixture_evidence": native,
             "conditional_race": conditional_race,
             "operations": evidence,
             "read_details": read_details,
@@ -2450,47 +2455,6 @@ pub(super) async fn run(
 mod tests {
     use super::*;
 
-    #[test]
-    fn operation_acceptance_requires_the_mapped_consumer_and_a_base_match() -> Result<()> {
-        let actions = osc_actions()?;
-        let tool = "ubs_token_write";
-        let trigger = key(tool, "trigger");
-        let required = actions.contains(&trigger);
-        assert!(required, "Rust CLI trigger has a dedicated comparator");
-        let mut rows = BTreeMap::from([(
-            trigger.clone(),
-            Evidence {
-                effect: "write",
-                comparison: "matched",
-                rust_osc: RustOsc::expected(required),
-                sysrq_dispatch: None,
-            },
-        )]);
-        assert!(!rows[&trigger].passed(required));
-        assert_eq!(
-            serde_json::to_value(&rows[&trigger])?["rust_osc"],
-            "missing"
-        );
-
-        observe_rust_osc(&mut rows, tool, "trigger", false);
-        assert!(!rows[&trigger].passed(required));
-        assert_eq!(serde_json::to_value(&rows[&trigger])?["rust_osc"], "failed");
-
-        observe_rust_osc(&mut rows, tool, "trigger", true);
-        assert!(rows[&trigger].passed(required));
-        assert_eq!(serde_json::to_value(&rows[&trigger])?["rust_osc"], "passed");
-
-        let row = rows.get_mut(&trigger).context("missing trigger row")?;
-        row.comparison = "different";
-        assert!(!row.passed(required));
-        row.comparison = "matched";
-        row.rust_osc = RustOsc::NotApplicable;
-        assert!(!row.passed(required));
-        assert!(row.passed(false));
-        assert_eq!(serde_json::to_value(row)?["rust_osc"], "not_applicable");
-        Ok(())
-    }
-
     fn race_reply(status: StatusCode, result: Value) -> Reply {
         Reply {
             status,
@@ -2507,7 +2471,10 @@ mod tests {
         );
         let stale_result = json!({
             "isError": true,
-            "structuredContent": {"data": {"code": STALE_CODE}, "truncated": false},
+            "structuredContent": {
+                "data": {"code": STALE_CODE, "current_revision": "\"winner\""},
+                "truncated": false,
+            },
         });
         let stale = race_reply(StatusCode::OK, stale_result.clone());
         assert_eq!(race_winner([&success, &stale])?, 0);
@@ -2524,6 +2491,7 @@ mod tests {
         for (pointer, value) in [
             ("/isError", json!(false)),
             ("/structuredContent/data/code", json!("timeout")),
+            ("/structuredContent/data/current_revision", Value::Null),
             ("/structuredContent/truncated", json!(true)),
         ] {
             let mut untyped = stale_result.clone();

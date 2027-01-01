@@ -695,7 +695,7 @@ pub(in crate::mcp) async fn run(
         kind,
     };
     let api_token = authority.human(Role::Admin, Audience::Api).await?;
-    let read_token = authority.human(Role::Admin, Audience::ReadOnly).await?;
+    let read_token = authority.human(Role::Admin, Audience::Mcp).await?;
     let origin = authority.api_url("/")?;
     let ca = env::var_os("UBS_MCP_CA").map(std::path::PathBuf::from);
     let api = Api {

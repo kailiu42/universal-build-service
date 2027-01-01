@@ -126,7 +126,7 @@ the same origin; `ubs-webui` only serves static content.
   from `/usr/share/ubs/webui`.
   `ubs-mcp` is configured with CLI flags; run `ubs-mcp --help` for the
   required API connection, TLS files, and public endpoint settings.
-  Set `--public-origin` to the same HTTPS origin as the API's `mcp.resource`,
+  Set `--resource` to the same external HTTPS resource URL as the API's `mcp.resource`,
   and `--issuer` to the API's `oidc.issuer`. `--api-origin` must point to the
   API's dedicated TLS listener, not its public or probes listener. Issue
   the MCP client certificate from the workload CA configured in

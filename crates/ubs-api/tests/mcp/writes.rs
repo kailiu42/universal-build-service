@@ -24,7 +24,7 @@ async fn write(
             "{}/internal/mcp/v1/rw/write/{tool}/{action}",
             fixture.url
         ))
-        .bearer_auth(fixture.token(json!(RW_AUDIENCE)))
+        .bearer_auth(fixture.token(json!(MCP_AUDIENCE)))
         .json(&args)
         .send()
         .await
@@ -34,11 +34,11 @@ async fn write(
 }
 
 #[tokio::test]
-async fn readonly_rejects_every_write_before_dispatch_and_rw_rejects_ro_tokens() {
+async fn readonly_rejects_every_write_before_dispatch_and_rw_rejects_other_audiences() {
     let fixture = Fixture::start().await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    let ro = fixture.token(json!(RO_AUDIENCE));
-    let rw = fixture.token(json!(RW_AUDIENCE));
+    let wrong_audience = fixture.token(json!(PUBLIC_AUDIENCE));
+    let rw = fixture.token(json!(MCP_AUDIENCE));
     for line in include_str!("../../../ubs-mcp/contracts/v1/writes.tsv")
         .lines()
         .filter(|line| !line.starts_with('#'))
@@ -46,7 +46,7 @@ async fn readonly_rejects_every_write_before_dispatch_and_rw_rejects_ro_tokens()
         let mut fields = line.split('\t');
         let tool = fields.next().expect("tool");
         let action = fields.next().expect("action");
-        for token in [&ro, &rw] {
+        for token in [&rw, &wrong_audience] {
             let reply = client
                 .post(format!(
                     "{}/internal/mcp/v1/ro/write/{tool}/{action}",
@@ -65,7 +65,7 @@ async fn readonly_rejects_every_write_before_dispatch_and_rw_rejects_ro_tokens()
             "{}/internal/mcp/v1/rw/write/ubs_project_write/create_project",
             fixture.url
         ))
-        .bearer_auth(ro)
+        .bearer_auth(wrong_audience)
         .json(&json!({}))
         .send()
         .await
@@ -74,7 +74,36 @@ async fn readonly_rejects_every_write_before_dispatch_and_rw_rejects_ro_tokens()
 }
 
 #[tokio::test]
-async fn conditional_project_write_and_archive_confirmation_preserve_the_previewed_target() {
+async fn mcp_token_writes_only_manage_existing_owned_metadata() {
+    let fixture = Fixture::start().await;
+    fixture.set_roles(&[GlobalRole::Admin]).await;
+    let client = fixture.tls.client(Some(fixture.tls.identity()));
+    for action in ["create_token", "trigger"] {
+        let reply = write(
+            &fixture,
+            &client,
+            "ubs_token_write",
+            action,
+            json!({"login":"alice"}),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND, "{action}");
+    }
+    for (action, args) in [
+        (
+            "edit_token",
+            json!({"login":"builder","id":"1","body":"<token enabled=\"false\"/>"}),
+        ),
+        ("revoke_token", json!({"login":"builder","id":"1"})),
+    ] {
+        let reply = write(&fixture, &client, "ubs_token_write", action, args).await;
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{action}");
+        assert!(!reply.headers().contains_key("x-ubs-mcp-tool-hidden"));
+    }
+}
+
+#[tokio::test]
+async fn conditional_project_replace_and_archive_require_the_current_revision() {
     let fixture = Fixture::start_with_source_store(true).await;
     fixture.set_roles(&[GlobalRole::Admin]).await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
@@ -109,22 +138,6 @@ async fn conditional_project_write_and_archive_confirmation_preserve_the_preview
     let mut change = change;
     change["if_match"] = json!(first);
     let archive = json!({"project":project,"if_match":first});
-    let before = write(
-        &fixture,
-        &client,
-        "ubs_project_write",
-        "delete_project",
-        archive.clone(),
-    )
-    .await;
-    assert_eq!(before.status(), StatusCode::OK);
-    let before = before.json::<Value>().await.expect("archive preview");
-    assert_eq!(before["data"]["outcome"], "confirmation_required");
-    assert_eq!(
-        before["data"]["confirmation"]["targets"][0]["package_count"],
-        0
-    );
-
     let (a, b) = tokio::join!(
         write(
             &fixture,
@@ -159,20 +172,7 @@ async fn conditional_project_write_and_archive_confirmation_preserve_the_preview
     )
     .await;
     assert_stale_revision(reply, "precondition_failed", revision).await;
-    let mut stale = archive;
-    stale["confirmation_id"] = before["data"]["confirmation"]["id"].clone();
-    let reply = write(
-        &fixture,
-        &client,
-        "ubs_project_write",
-        "delete_project",
-        stale,
-    )
-    .await;
-    let refreshed = assert_stale_revision(reply, "confirmation_stale", revision).await;
-    let preview = &refreshed["data"]["confirmation"];
-    assert_eq!(preview["version"]["etag"], current);
-    let archive = json!({"project":project,"if_match":current,"confirmation_id":preview["id"]});
+    let archive = json!({"project":project,"if_match":current});
     let reply = write(
         &fixture,
         &client,
@@ -186,24 +186,11 @@ async fn conditional_project_write_and_archive_confirmation_preserve_the_preview
         reply.json::<Value>().await.expect("archive receipt")["data"]["outcome"],
         "committed"
     );
-    let replay = write(
-        &fixture,
-        &client,
-        "ubs_project_write",
-        "delete_project",
-        archive,
-    )
-    .await;
-    assert_eq!(replay.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        replay.json::<Value>().await.expect("replay envelope")["data"]["code"],
-        "confirmation_invalid"
-    );
     let read = fixture
         .read(
             &client,
             &format!("/internal/mcp/v1/rw/read/ubs_project_read/get_project?project={project}"),
-            &fixture.token(json!(RW_AUDIENCE)),
+            &fixture.token(json!(MCP_AUDIENCE)),
         )
         .await;
     assert_eq!(read.status(), StatusCode::NOT_FOUND);
@@ -218,24 +205,13 @@ async fn disconnected_archive_records_the_committed_result_exactly_once() {
         .put_source("/source/home:alice:detached/_meta", "<project/>")
         .await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    let token = fixture.token(json!(RW_AUDIENCE));
+    let token = fixture.token(json!(MCP_AUDIENCE));
     let metadata =
         format!("/internal/mcp/v1/rw/read/ubs_meta_read/get_project_meta?project={project}");
     let response = fixture.read(&client, &metadata, &token).await;
     assert_eq!(response.status(), StatusCode::OK);
     let metadata: Value = response.json().await.expect("metadata envelope");
-    let mut args = json!({"project":project,"if_match":metadata["revision"]});
-    let preview = write(
-        &fixture,
-        &client,
-        "ubs_project_write",
-        "delete_project",
-        args.clone(),
-    )
-    .await;
-    assert_eq!(preview.status(), StatusCode::OK);
-    let preview: Value = preview.json().await.expect("archive preview");
-    args["confirmation_id"] = preview["data"]["confirmation"]["id"].clone();
+    let args = json!({"project":project,"if_match":metadata["revision"]});
 
     let pool = fixture.db.db().pool();
     let mut gate = pool.begin().await.expect("begin metadata gate");
@@ -353,37 +329,24 @@ async fn project_source_build_and_cleanup_use_the_same_authorized_write_flow() {
     let reply = fixture.read(
         &client,
         "/internal/mcp/v1/rw/read/ubs_meta_read/get_package_meta?project=McpLifecycle&package=demo",
-        &fixture.token(json!(RW_AUDIENCE)),
+        &fixture.token(json!(MCP_AUDIENCE)),
     ).await;
     assert_eq!(reply.status(), StatusCode::OK);
     let package_tag = reply.json::<Value>().await.expect("package metadata")["revision"].clone();
     assert!(package_tag.is_string());
     let content = b"lifecycle\n";
-    let digest = super::uploads::digest(content);
-    let send_upload = |upload| {
-        source_write(
-            "upload_source_blob",
-            json!({"project":project,"package":package,"file":"note","upload":upload}),
-        )
-    };
-    let start = send_upload(json!({"size":content.len(),"sha256":digest})).await;
-    assert!(start.status().is_success());
-    let started = start.json::<Value>().await.expect("upload session");
-    let id = &started["data"]["upload_id"];
-    assert!(id.is_string());
-    let chunk = send_upload(
-        json!({"id":id,"offset":0,"data":BASE64_STANDARD.encode(content),"chunk_sha256":digest}),
+    let reply = source_write(
+        "upload_source_blob",
+        json!({"project":project,"package":package,"file":"note","body_base64":BASE64_STANDARD.encode(content)}),
     )
     .await;
-    assert!(chunk.status().is_success());
-    let done = send_upload(json!({"id":id,"complete":true})).await;
-    assert!(done.status().is_success());
-    let done = done.json::<Value>().await.expect("upload receipt");
+    assert_eq!(reply.status(), StatusCode::OK);
+    let done = reply.json::<Value>().await.expect("blob receipt");
     let md5 = done["data"]["md5"].as_str().expect("uploaded blob md5");
     let edits = json!({"upsert":[{"name":"note","md5":md5}],"delete":[]});
     let reply = source_write(
         "commit_sources",
-        json!({"project":project,"package":package,"if_match":"0","body":edits.to_string()}),
+        json!({"project":project,"package":package,"if_match":"\"0\"","body":edits.to_string()}),
     )
     .await;
     assert_eq!(reply.status(), StatusCode::OK);
@@ -395,19 +358,8 @@ async fn project_source_build_and_cleanup_use_the_same_authorized_write_flow() {
         content
     );
 
-    let mut rebuild =
+    let rebuild =
         json!({"project":project,"package":[package],"repository":["standard"],"arch":["x86_64"]});
-    let reply = write(
-        &fixture,
-        &client,
-        "ubs_build_write",
-        "rebuild",
-        rebuild.clone(),
-    )
-    .await;
-    assert_eq!(reply.status(), StatusCode::OK);
-    rebuild["confirmation_id"] =
-        reply.json::<Value>().await.expect("rebuild preview")["data"]["confirmation"]["id"].clone();
     let reply = write(&fixture, &client, "ubs_build_write", "rebuild", rebuild).await;
     assert_eq!(reply.status(), StatusCode::OK);
     let event = sqlx::query_scalar::<_, Value>("SELECT payload FROM events WHERE kind = $1")
@@ -417,7 +369,16 @@ async fn project_source_build_and_cleanup_use_the_same_authorized_write_flow() {
         .expect("rebuild event");
     assert_eq!(event["package"], package);
 
-    for (action, mut args) in [
+    let nonempty = project_write(
+        "delete_empty_project",
+        json!({"project":project,"if_match":project_tag}),
+    )
+    .await;
+    assert_eq!(nonempty.status(), StatusCode::CONFLICT);
+    let error: Value = nonempty.json().await.expect("not empty conflict");
+    assert_eq!(error["data"]["code"], "project_not_empty");
+
+    for (action, args) in [
         (
             "delete_package",
             json!({"project":project,"package":package,"if_match":package_tag}),
@@ -427,11 +388,6 @@ async fn project_source_build_and_cleanup_use_the_same_authorized_write_flow() {
             json!({"project":project,"if_match":project_tag}),
         ),
     ] {
-        let reply = project_write(action, args.clone()).await;
-        assert_eq!(reply.status(), StatusCode::OK);
-        args["confirmation_id"] =
-            reply.json::<Value>().await.expect("archive preview")["data"]["confirmation"]["id"]
-                .clone();
         assert_eq!(project_write(action, args).await.status(), StatusCode::OK);
     }
 }

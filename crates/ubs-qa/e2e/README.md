@@ -395,7 +395,7 @@ cluster name, and no existing `deploy/kind/.state` directory. Install the
 and put `kind`, `kubectl`, and `helm` on `PATH`. Install Rust, `cpio`,
 `binutils`, `rpm` (including `rpmkeys`), `dpkg-dev`, GnuPG, `xz`, and
 `xmllint`. Map
-`api`, `build`, `id`, `mcp`, `storage`, `download`, and `worker` under
+`api`, `build`, `id`, `storage`, `download`, and `worker` under
 `ubs.localhost` to `127.0.0.1` for the duration of the run.
 
 For `all`, prepare ordinary KVM for RPM and a separate disposable native
@@ -409,19 +409,18 @@ bash crates/ubs-qa/e2e/mcp.sh all
 ```
 
 The runner creates and tears down its own cluster. It uses real Keycloak
-sessions, runs the Gateway and Ingress paths, and includes live expiry checks
-(the upload session lifetime is 30 minutes). `all --skip-build` reuses the
+sessions and exercises shared OAuth discovery and exact paths on the API
+Gateway host. `all --skip-build` reuses the
 local `smoke` images; use it only when they were built from the tested
 revision. It builds `ubsc` by default; set `UBS_MCP_OSC` to use an existing
 `ubsc` executable.
 
-Use `mcp.sh routes` to verify the switch to Ingress and the subsequent
-MCP-disabled Gateway deployment without provisioning build roots. This is
-route evidence, not full MCP acceptance.
+Use `mcp.sh routes` to verify the shared audience, wrong-audience rejection,
+read-only tool restrictions and withdrawal of MCP routes without build roots.
 
 Use `mcp.sh keycloak` to verify IdP fault handling without build roots. While
 Keycloak is down, both endpoints must accept a valid, correctly scoped token
-with a known public key and reject the other endpoint's token. A cold API
+with a known public key and reject tokens for the public API. A cold API
 verifier without public keys must return `503`. The harness then restores
 Keycloak and verifies both endpoints with fresh tokens.
 

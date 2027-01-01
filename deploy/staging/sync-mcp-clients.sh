@@ -13,7 +13,7 @@ realm=ubs-staging
 
 kc() {
     local -a stdin=()
-    if [[ $1 == create ]]; then stdin=(-i); fi
+    if [[ $1 == create || $1 == update ]]; then stdin=(-i); fi
     kubectl -n ubs-staging exec "${stdin[@]}" "$pod" -c keycloak -- \
         /opt/keycloak/bin/kcadm.sh "$@" --config "$config" -r "$realm"
 }
@@ -26,23 +26,19 @@ desired=$(
     def one($name; $objects): $objects | if length == 1 then .[0] else error("expected one " + $name) end;
     if .realm != $realm then error("unexpected import realm") else . end
     | . as $import
-    | ["", "-readonly"] | map(
-        ("ubs-mcp" + .) as $scope
-        | ("ubs-mcp-agent" + .) as $client
-        | {
-            scope: one($scope; [$import.clientScopes[] | select(.name == $scope)]),
-            client: one($client; [$import.clients[] | select(.clientId == $client)])
-        }
-    )
-') || fail "could not load both MCP pairs; apply the updated keycloak.yaml and wait for the Pod mount"
+    | [{
+        scope: one("ubs-mcp"; [$import.clientScopes[] | select(.name == "ubs-mcp")]),
+        client: one("ubs-mcp-agent"; [$import.clients[] | select(.clientId == "ubs-mcp-agent")])
+    }]
+') || fail "could not load the MCP client and scope; apply the updated keycloak.yaml and wait for the Pod mount"
 
 inspect() {
     local scopes clients realm_defaults realm_optional fields
-    fields=clientId,protocol,enabled,publicClient,standardFlowEnabled,implicitFlowEnabled
+    fields=id,clientId,protocol,enabled,publicClient,standardFlowEnabled,implicitFlowEnabled
     fields+=,directAccessGrantsEnabled,serviceAccountsEnabled,fullScopeAllowed,redirectUris,webOrigins
     fields+=,defaultClientScopes,optionalClientScopes,bearerOnly,authorizationServicesEnabled
     fields+=',attributes(*),protocolMappers(id),authenticationFlowBindingOverrides(*)'
-    scopes=$(kc get client-scopes --fields 'name,protocol,protocolMappers(name,protocol,protocolMapper,config(*)),attributes(*)') ||
+    scopes=$(kc get client-scopes --fields 'id,name,protocol,protocolMappers(id,name,protocol,protocolMapper,config(*)),attributes(*)') ||
         fail "could not read client scopes with the supplied Keycloak session"
     clients=$(kc get clients --fields "$fields") ||
         fail "could not read clients with the supplied Keycloak session"
@@ -55,6 +51,9 @@ inspect() {
         . as [$desired, $scopes, $clients, $realm_defaults, $realm_optional]
         |
         def mappers: (.protocolMappers // []) | map(del(.id));
+        def previous_mapper:
+            .name = "MCP read/write audience"
+            | .config["included.custom.audience"] = "https://mcp.ubs-stag.jcsmt.com";
         def conflict($name): error("drift in " + $name + "; no existing object will be modified");
         def same_client($expected):
             . as $actual
@@ -95,7 +94,8 @@ inspect() {
               then conflict($name + " bindings") else . end
             | if ($matching_scopes | length) > 1 or any($matching_scopes[];
                   .protocol != $pair.scope.protocol
-                  or mappers != ($pair.scope | mappers)
+                  or (mappers != ($pair.scope | mappers)
+                       and mappers != ($pair.scope | mappers | map(previous_mapper)))
                   or .attributes["is.dynamic.scope"] == "true")
               then conflict($name) else . end
             | if ($matching_clients | length) > 1
@@ -103,15 +103,27 @@ inspect() {
               then conflict($client_id) else . end
             | {
                 scope: (if $matching_scopes == [] then $pair.scope else null end),
-                client: (if $matching_clients == [] then $pair.client else null end)
+                client: (if $matching_clients == [] then $pair.client else null end),
+                update: ([$matching_scopes[]
+                     | select(mappers == ($pair.scope | mappers | map(previous_mapper)))
+                     | {path: ("client-scopes/" + .id + "/protocol-mappers/models/" + .protocolMappers[0].id),
+                        mapper: $pair.scope.protocolMappers[0]}][0]),
+                old_client: ([$clients[] | select(.clientId == "ubs-mcp-agent-readonly") | .id][0]),
+                old_scope: ([$scopes[] | select(.name == "ubs-mcp-readonly") | .id][0])
             }
         )
     '
 }
 
-# Preflight both pairs before writing either one. Creation is not atomic:
-# if interrupted, a rerun checks existing objects and only creates those missing.
+# Apply the known prior mapper migration before removing the obsolete client
+# and scope. An interrupted run can be repeated without recreating the realm.
 missing=$(inspect) || fail "preflight failed"
+update=$(jq -rc '.[0].update // empty' <<<"$missing")
+if [[ -n $update ]]; then
+    path=$(jq -er '.path' <<<"$update")
+    mapper=$(jq -ce '.mapper' <<<"$update")
+    kc update "$path" -f - <<<"$mapper" || fail "could not update the MCP audience"
+fi
 if jq -e 'any(.[]; .scope != null or .client != null)' <<<"$missing" >/dev/null; then
     for kind in scope client; do
         if [[ $kind == scope ]]; then resource=client-scopes; else resource=clients; fi
@@ -123,9 +135,18 @@ if jq -e 'any(.[]; .scope != null or .client != null)' <<<"$missing" >/dev/null;
                 fail "could not create $name; resolve any reported conflict before retrying"
         done <<<"$objects"
     done
-    missing=$(inspect) || fail "post-create verification failed"
-    jq -e 'all(.[]; .scope == null and .client == null)' <<<"$missing" >/dev/null ||
-        fail "some MCP objects are still missing after creation"
 fi
 
-printf 'sync-mcp-clients: both Staging MCP clients and audience scopes match the realm manifest\n'
+old_client=$(jq -r '.[0].old_client // empty' <<<"$missing")
+old_scope=$(jq -r '.[0].old_scope // empty' <<<"$missing")
+if [[ -n $old_client ]]; then
+    kc delete "clients/$old_client" || fail "could not retire the old readonly client"
+fi
+if [[ -n $old_scope ]]; then
+    kc delete "client-scopes/$old_scope" || fail "could not retire the old readonly scope"
+fi
+missing=$(inspect) || fail "post-cutover verification failed"
+jq -e '.[0] | all(.[]; . == null)' <<<"$missing" >/dev/null ||
+    fail "the MCP client and resource scope do not match the realm manifest"
+
+printf 'sync-mcp-clients: the Staging MCP client and resource scope match the realm manifest\n'

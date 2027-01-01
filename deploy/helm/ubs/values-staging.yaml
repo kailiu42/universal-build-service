@@ -53,7 +53,6 @@ routing:
   hosts:
     build: ubs-stag.jcsmt.com
     worker: grpc.ubs-stag.jcsmt.com
-    mcp: mcp.ubs-stag.jcsmt.com
   gateway:
     parentRefs:
       - name: infra-ubs-staging-gateway
@@ -73,15 +72,11 @@ routing:
 
 mcp:
   enabled: true
-  endpoints: both
+  endpoints: readonly
   listenerTls:
     existingSecret: ubs-api-mcp-listener
   apiTls:
     existingSecret: ubs-mcp-api-client
-  cursorKeys:
-    existingSecret: ubs-mcp-cursor-keys
-  devDebug:
-    enabled: false
   resources:
     limits:
       cpu: 75m

@@ -17,48 +17,6 @@ class RulesTest(unittest.TestCase):
     def test_shipped_contract_and_fixtures(self):
         rules.verify(self.contract, DIRECTORY)
 
-    def test_confirmation_can_neither_lose_marker_nor_profile(self):
-        route = self.contract["variants"]["POST /build/{project} cmd=wipe"]
-        marker = route.pop("confirmation")
-        with self.assertRaisesRegex(ValueError, "missing confirmation marker for alias"):
-            rules.validate(self.contract, self.data)
-        route["confirmation"] = marker
-        del self.data["high_risk"]["ubs_build_write"]["wipe"]
-        with self.assertRaisesRegex(ValueError, "confirmation coverage"):
-            rules.validate(self.contract, self.data)
-
-    def test_alias_cannot_drop_confirmation(self):
-        del self.contract["variants"]["POST /build/{project} cmd=killbuild"]["confirmation"]
-        with self.assertRaisesRegex(ValueError, "missing confirmation marker for alias"):
-            rules.validate(self.contract, self.data)
-
-    def test_build_key_and_delete_paths_cannot_drop_confirmation(self):
-        for section, key in (
-            ("openapi", "POST /ui-api/v1/projects/{project}/rebuild"),
-            ("openapi", "POST /ui-api/v1/projects/{project}/packages/{package}/abortbuild"),
-            ("openapi", "POST /ui-api/v1/projects/{project}/packages/{package}/restartbuild"),
-            ("openapi", "POST /ui-api/v1/projects/{project}/packages/{package}/wipebinaries"),
-            ("openapi", "POST /ui-api/v1/projects/{project}/key"),
-            ("api", "DELETE /source/{project}"),
-            ("api", "DELETE /source/{project}/_pubkey"),
-            ("api", "DELETE /source/{project}/{package}"),
-            ("openapi", "DELETE /ui-api/v1/projects/{project}"),
-            ("openapi", "DELETE /ui-api/v1/projects/{project}/key"),
-            ("openapi", "DELETE /ui-api/v1/projects/{project}/packages/{package}"),
-            ("openapi", "DELETE /ui-api/v1/scm/credentials/{name}"),
-            ("variants", "POST /source/{project} cmd=deleteifempty"),
-            ("variants", "POST /source/{project} cmd=deletepac"),
-            ("variants", "POST /source/{project}/{package} cmd=deletepac"),
-        ):
-            with self.subTest(route=key):
-                row = self.contract[section][key]
-                marker = row.pop("confirmation")
-                try:
-                    with self.assertRaisesRegex(ValueError, "confirmation"):
-                        rules.validate(self.contract, self.data)
-                finally:
-                    row["confirmation"] = marker
-
     def test_unknown_action_cannot_inherit_generic_output(self):
         self.contract["api"]["GET /unclassified"] = {
             "tool": "ubs_instance_read", "action": "unclassified", "effect": "read",
@@ -76,8 +34,8 @@ class RulesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicting result profiles"):
             rules.validate(self.contract, self.data)
 
-    def test_page_profile_cannot_omit_cursor_rules(self):
-        self.data["profiles"]["page"].remove("cursor")
+    def test_page_profile_cannot_omit_page_rules(self):
+        self.data["profiles"]["page"].remove("page")
         with self.assertRaisesRegex(ValueError, "page: missing or conflicting rule references"):
             rules.validate(self.contract, self.data)
 
@@ -94,14 +52,15 @@ class RulesTest(unittest.TestCase):
             ("ubs_search_read", "page", {"project", "package"}),
             ("ubs_source_read", "text_or_download", {"get_file", "get_source_file"}),
             ("ubs_yocto_read", "text_or_download", {"get_layer_file"}),
-            ("ubs_source_write", "upload", {"put_file", "upload_source_blob"}),
+            ("ubs_source_write", "bounded_file", {"put_file", "upload_source_blob"}),
+            ("ubs_artifact_write", "bounded_file", {"repository_put"}),
         ):
             with self.subTest(tool=tool, profile=profile):
                 self.assertLessEqual(actions, set(self.data["actions"][tool][profile]))
 
-    def test_schema_cannot_admit_confirmation_flag(self):
-        self.data["$defs"]["confirmation"]["additionalProperties"] = True
-        with self.assertRaisesRegex(ValueError, "negative fixture accepted.*confirmation.confirm"):
+    def test_failure_schema_cannot_expose_upstream_response_details(self):
+        self.data["$defs"]["failure"]["additionalProperties"] = True
+        with self.assertRaisesRegex(ValueError, "negative fixture accepted.*failure.body"):
             rules.validate(self.contract, self.data)
 
     def test_schema_cannot_drop_structure_requirement(self):
@@ -109,11 +68,27 @@ class RulesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "negative fixture accepted.*trace_id"):
             rules.validate(self.contract, self.data)
 
-    def test_cursor_fixture_with_changed_snapshot_is_not_accepted_as_positive(self):
-        accepted = self.data["fixtures"]["cursor"]["accept"]["resume"]
-        accepted["current"]["snapshot"] = "different"
-        with self.assertRaisesRegex(ValueError, "positive fixture rejected: cursor.snapshot"):
+    def test_resuming_with_wrong_revision_is_not_accepted_as_positive(self):
+        accepted = self.data["fixtures"]["page"]["accept"]["resume"]
+        accepted["current_revision"] = "different"
+        with self.assertRaisesRegex(ValueError, "positive fixture rejected: page.snapshot_changed"):
             rules.validate(self.contract, self.data)
+
+    def test_direct_write_limits_apply_to_text_bytes_and_encoded_base64(self):
+        fixtures = self.data["fixtures"]["bounded_file"]["accept"]
+        text = fixtures["text"]
+        text["arguments"]["body"] = "é" * 32768
+        rules.run_case(self.data, "bounded_file", text)
+        text["arguments"]["body"] += "x"
+        with self.assertRaisesRegex(ValueError, "bounded_file.body_bytes"):
+            rules.run_case(self.data, "bounded_file", text)
+
+        blob = fixtures["blob"]
+        blob["arguments"]["body_base64"] = base64.b64encode(b"x" * 49152).decode("ascii")
+        rules.run_case(self.data, "bounded_file", blob)
+        blob["arguments"]["body_base64"] = base64.b64encode(b"x" * 49153).decode("ascii")
+        with self.assertRaisesRegex(ValueError, "bounded_file.body_bytes"):
+            rules.run_case(self.data, "bounded_file", blob)
 
     def test_limits_do_not_drift(self):
         for name, limit in self.data["limits"].items():

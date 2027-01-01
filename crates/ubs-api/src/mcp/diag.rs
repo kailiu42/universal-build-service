@@ -33,13 +33,13 @@ const INVALID: StatusCode = StatusCode::BAD_REQUEST;
 const MISSING: StatusCode = StatusCode::NOT_FOUND;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
-type Response = (StatusCode, Value, Option<String>);
+type Response = super::pages::NativePage;
 
 enum Read<'a> {
     SchedulerQueues(Arch),
     Explain(Prpa, MultibuildName, Rev),
     DispatcherQueue(Dispatch<'a>, Option<JobId>),
-    Workers(Dispatch<'a>, Option<&'a str>),
+    Workers(Dispatch<'a>, usize),
     Daemons(Option<DaemonRole>),
     Storage(StorageFilter, Option<i64>),
     Failures(JobAttempt, u64, Option<&'a str>),
@@ -101,12 +101,10 @@ impl<'a> Read<'a> {
                 Dispatch::parse(params)?,
                 optional_positive(boundary)?.map(JobId::new),
             )),
-            Workers => {
-                if boundary.is_some_and(|id| id.is_empty() || id.len() > 128 || id.contains('\0')) {
-                    return Err(INVALID);
-                }
-                Ok(Self::Workers(Dispatch::parse(params)?, boundary))
-            }
+            Workers => Ok(Self::Workers(
+                Dispatch::parse(params)?,
+                boundary.map(decimal).transpose()?.unwrap_or(0),
+            )),
             Daemons if boundary.is_none() => Ok(Self::Daemons(wire_enum(param("role"))?)),
             Storage => Ok(Self::Storage(
                 StorageFilter {
@@ -121,9 +119,12 @@ impl<'a> Read<'a> {
                     attempt: positive_attempt(param("attempt").ok_or(INVALID)?)?,
                 };
                 let offset = param("offset").map(decimal).transpose()?.unwrap_or(0);
-                let offset = boundary.map(decimal).transpose()?.unwrap_or(offset);
+                let continuation = boundary.map(decimal).transpose()?.unwrap_or(offset);
+                if continuation < offset {
+                    return Err(INVALID);
+                }
                 let search = param("q").map(marker_label).transpose()?;
-                Ok(Self::Failures(job, offset, search))
+                Ok(Self::Failures(job, continuation, search))
             }
             Metrics if boundary.is_none() => Ok(Self::Metrics(
                 wire_enum(param("component"))?.ok_or(INVALID)?,
@@ -243,7 +244,7 @@ async fn execute(
             let next = snapshot.next_cursor.map(|id| id.to_string());
             respond(snapshot, true, next)
         }
-        Read::Workers(filter, after) => {
+        Read::Workers(filter, position) => {
             if let Some(job_id) = filter.job_id {
                 // The worker projection does not include the assignment's
                 // project. Resolve it using the same filters as the backend.
@@ -264,7 +265,7 @@ async fn execute(
                 }
             }
             let mut snapshot = diag
-                .workers(filter.filter(), after, limit)
+                .workers(filter.filter(), position, limit)
                 .await
                 .map_err(status)?;
             for row in &mut snapshot.data {
@@ -277,7 +278,7 @@ async fn execute(
                     safe_identifier(arch, "arch")?;
                 }
             }
-            let next = snapshot.next_cursor.take();
+            let next = snapshot.next_cursor.map(|position| position.to_string());
             respond(snapshot, true, next)
         }
         Read::Daemons(role) => {
@@ -646,6 +647,10 @@ mod tests {
         assert!(matches!(
             Read::parse(DiagnosticAdapter::Failures, &params, Some("30")),
             Ok(Read::Failures(job, 30, Some("%build"))) if job.id.get() == 12 && job.attempt.get() == 2
+        ));
+        assert!(matches!(
+            Read::parse(DiagnosticAdapter::Failures, &params, Some("9")),
+            Err(INVALID)
         ));
         for value in ["signed-url-secret", "failed", "%b", "OOM", ""] {
             params.insert("q".into(), value.into());

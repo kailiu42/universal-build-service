@@ -262,6 +262,8 @@ impl Source<'_> {
     ) -> Result<Response, StatusCode> {
         let range = read_range(fetch.range.as_deref())?;
         if let Some(encoded) = fetch.pin {
+            // The authorized lookup in this request supplied the pin. Replay
+            // that immutable source view, not the moving selector in `rev`.
             let pin = FilePin::decode(&encoded)?;
             self.require_root(pin.root).await?;
             let tag = etag(&pin.md5)?;
@@ -606,6 +608,7 @@ fn list_json(directory: Directory) -> Result<Response, StatusCode> {
             _ => {}
         }
     }
+    files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(Json(FileList {
         rev: directory.rev,
         vrev: directory.vrev.map(Into::into),

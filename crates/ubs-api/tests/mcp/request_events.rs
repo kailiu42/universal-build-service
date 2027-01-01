@@ -6,7 +6,7 @@ use std::{
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use super::{Fixture, RO_ABOUT, RO_AUDIENCE, RO_PRINCIPAL};
+use super::{Fixture, MCP_AUDIENCE, PUBLIC_AUDIENCE, RO_ABOUT, RO_PRINCIPAL};
 
 struct LogWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -41,7 +41,7 @@ async fn listener_logs_one_redacted_request_event_per_response() {
     let _guard = tracing::subscriber::set_default(subscriber);
     let fixture = Fixture::start().await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    let token = fixture.token(json!(RO_AUDIENCE));
+    let token = fixture.token(json!(MCP_AUDIENCE));
     let url = |path| format!("{}{path}", fixture.url);
     let get = |path| client.get(url(path)).bearer_auth(&token);
 
@@ -95,7 +95,10 @@ async fn listener_logs_one_redacted_request_event_per_response() {
             StatusCode::BAD_REQUEST,
         ),
         (
-            client.post(url(WRITE)).bearer_auth(&token).json(&json!({})),
+            client
+                .post(url(WRITE))
+                .bearer_auth(fixture.token(json!(PUBLIC_AUDIENCE)))
+                .json(&json!({})),
             Some(REQUEST_ID),
             "POST",
             WRITE,

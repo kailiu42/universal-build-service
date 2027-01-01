@@ -395,12 +395,10 @@ data:
           | .spec.template.spec] as $pods
         | [$pods | volumes("api"; "mcp-listener")] as $listener
         | [$pods | volumes("mcp"; "mcp-api")] as $client
-        | [$pods | volumes("api"; "mcp-cursor")] as $cursor
-        | if $listener == [] and $client == [] and $cursor == [] then null
+        | if $listener == [] and $client == [] then null
           else {
             listener: ($listener | secret_ref(["client-ca.crt", "tls.crt", "tls.key"])),
             client: ($client | secret_ref(["ca.crt", "tls.crt", "tls.key"])),
-            cursor: ($cursor | secret_ref(["keys"])),
             host: ([$pods[] | .containers[]? | select(.name == "mcp") | .args[]?
               | capture("^--api-origin=https://(?<host>[a-z0-9-]+\\." + $ns + "\\.svc):8443$").host]
               | if length == 1 then .[0] else error("expected one MCP API origin") end)
@@ -485,7 +483,7 @@ data:
     }
 
     prepare_mcp_secrets() {
-      local refs listener_ref client_ref cursor_ref listener_name client_name cursor_name host work listener client cursor
+      local refs listener_ref client_ref listener_name client_name host work listener client
       local default_host="ubs-api-mcp.$namespace.svc"
       refs=$(rendered_mcp_refs) && [[ -n "$refs" ]] ||
         fail "Could not determine the MCP Secret references in the selected Staging chart."
@@ -493,23 +491,15 @@ data:
       command -v openssl > /dev/null || fail "The Staging deployer image requires openssl for MCP."
       listener_ref=$(jq -c '.listener' <<< "$refs")
       client_ref=$(jq -c '.client' <<< "$refs")
-      cursor_ref=$(jq -c '.cursor' <<< "$refs")
       listener_name=$(jq -r '.listener.name' <<< "$refs")
       client_name=$(jq -r '.client.name' <<< "$refs")
-      cursor_name=$(jq -r '.cursor.name' <<< "$refs")
       host=$(jq -r '.host' <<< "$refs")
       work=$(mktemp -d "$scratch/mcp.XXXXXX") || fail "Could not create private MCP scratch space."
-      listener=$work/listener client=$work/client cursor=$work/cursor
-      mkdir -- "$listener" "$client" "$cursor"
+      listener=$work/listener client=$work/client
+      mkdir -- "$listener" "$client"
 
       read_mcp_secret "$listener_name" "$listener/secret.json"
       read_mcp_secret "$client_name" "$client/secret.json"
-      read_mcp_secret "$cursor_name" "$cursor/secret.json"
-      if [[ -s "$cursor/secret.json" ]]; then
-        validate_mcp_cursor_secret "$cursor_name" "$cursor_ref" "$cursor"
-      elif [[ "$cursor_ref" != '{"name":"ubs-mcp-cursor-keys","keys":["cursor_keys"]}' ]]; then
-        fail "Site MCP cursor Secret $cursor_name is missing; restore it with the rendered key."
-      fi
       if [[ ! -s "$listener/secret.json" && ! -s "$client/secret.json" &&
         "$listener_ref" == '{"name":"ubs-api-mcp-listener","keys":["client-ca.crt","tls.crt","tls.key"]}' &&
         "$client_ref" == '{"name":"ubs-mcp-api-client","keys":["ca.crt","tls.crt","tls.key"]}' ]]; then
@@ -537,32 +527,7 @@ data:
         mcp_tls_problem "$listener_name" "$client_name"
       fi
 
-      if [[ ! -s "$cursor/secret.json" ]]; then
-        openssl rand -base64 32 > "$cursor/cursor_keys" 2>/dev/null ||
-          fail "Could not generate the Staging MCP cursor key."
-        create_mcp_secret "$cursor_name" "$cursor" cursor_keys || :
-        read_mcp_secret "$cursor_name" "$cursor/secret.json"
-        validate_mcp_cursor_secret "$cursor_name" "$cursor_ref" "$cursor"
-      fi
       rm -rf -- "$work"
-    }
-
-    validate_mcp_cursor_secret() {
-      local name=$1 ref=$2 dir=$3
-      if ! {
-        decode_mcp_keys "$ref" "$dir" cursor_keys &&
-          jq -ne --rawfile ring "$dir/cursor_keys" '
-            # Exactly 32 bytes in either base64 alphabet, with optional
-            # padding and canonical trailing bits. Compare normalized keys.
-            ($ring | gsub("[\\s\\p{Z}\u0085]+"; " ") | split(" ") | map(select(length > 0))) as $keys
-            | ($keys | length) >= 1 and ($keys | length) <= 4
-            and all($keys[]; test("\\A([A-Za-z0-9+/]{42}|[A-Za-z0-9_-]{42})[AEIMQUYcgkosw048]=?\\z"))
-            and ($keys | length) ==
-              ($keys | map(gsub("-"; "+") | gsub("_"; "/") | sub("=$"; "")) | unique | length)
-          '
-      } > /dev/null 2>&1; then
-        fail "MCP cursor Secret $name is missing or invalid. Restore the existing cursor key ring; see deploy/staging/README.md."
-      fi
     }
 
     install_ubs() {

@@ -2,7 +2,7 @@ use reqwest::{Client, Response, StatusCode};
 use serde_json::{Value, json};
 use ubs_model::types::GlobalRole;
 
-use super::{Fixture, RO_AUDIENCE, RW_AUDIENCE, writes::assert_stale_revision};
+use super::{Fixture, MCP_AUDIENCE, writes::assert_stale_revision};
 
 async fn write(
     fixture: &Fixture,
@@ -59,9 +59,8 @@ async fn concurrent_attribute_replacements_do_not_both_use_the_same_revision() {
         .await;
     fixture.set_roles(&[GlobalRole::Admin]).await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    let rw = fixture.token(json!(RW_AUDIENCE));
-    let ro = fixture.token(json!(RO_AUDIENCE));
-    let mutate = |action, args| write(&fixture, &client, &rw, "ubs_meta_write", action, args);
+    let token = fixture.token(json!(MCP_AUDIENCE));
+    let mutate = |action, args| write(&fixture, &client, &token, "ubs_meta_write", action, args);
     assert_eq!(
         mutate(
             "put_namespace",
@@ -78,7 +77,7 @@ async fn concurrent_attribute_replacements_do_not_both_use_the_same_revision() {
         write_request(
             &fixture,
             &client,
-            &rw,
+            &token,
             "ubs_meta_write",
             "put_definition",
             args,
@@ -94,7 +93,7 @@ async fn concurrent_attribute_replacements_do_not_both_use_the_same_revision() {
     let definition_read = read(
         &fixture,
         &client,
-        &ro,
+        &token,
         "ubs_meta_read/show_definition?namespace=Race&name=Value",
     )
     .await;
@@ -108,13 +107,13 @@ async fn concurrent_attribute_replacements_do_not_both_use_the_same_revision() {
     .await;
 
     let path = "ubs_meta_read/show_project_attributes?project=home:alice:conditional";
-    let initial = read(&fixture, &client, &ro, path).await;
+    let initial = read(&fixture, &client, &token, path).await;
     let revision = initial["revision"].as_str().expect("attribute revision");
     let replace = |value| {
         write_request(
             &fixture,
             &client,
-            &rw,
+            &token,
             "ubs_meta_write",
             "replace_project_attributes",
             json!({
@@ -129,7 +128,7 @@ async fn concurrent_attribute_replacements_do_not_both_use_the_same_revision() {
         (StatusCode::PRECONDITION_FAILED, StatusCode::OK) => ("second", first),
         statuses => panic!("expected one writer and one stale request, got {statuses:?}"),
     };
-    let final_value = read(&fixture, &client, &ro, path).await;
+    let final_value = read(&fixture, &client, &token, path).await;
     assert_stale_revision(
         stale,
         "precondition_failed",
@@ -172,13 +171,12 @@ async fn capability_updates_match_the_requested_label_not_the_registry() {
     let fixture = Fixture::start().await;
     fixture.set_roles(&[GlobalRole::Admin]).await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    let rw = fixture.token(json!(RW_AUDIENCE));
-    let ro = fixture.token(json!(RO_AUDIENCE));
+    let token = fixture.token(json!(MCP_AUDIENCE));
     let mutate = |action, name, condition| {
         write(
             &fixture,
             &client,
-            &rw,
+            &token,
             "ubs_resource_write",
             action,
             json!({"name": name, "if_match": condition}),
@@ -191,7 +189,7 @@ async fn capability_updates_match_the_requested_label_not_the_registry() {
     let options = read(
         &fixture,
         &client,
-        &ro,
+        &token,
         "ubs_resource_read/get_resource_options",
     )
     .await;
@@ -220,11 +218,10 @@ async fn yocto_domain_and_role_validators_track_only_editable_state() {
         .await;
     fixture.set_roles(&[GlobalRole::Admin]).await;
     let client = fixture.tls.client(Some(fixture.tls.identity()));
-    let rw = fixture.token(json!(RW_AUDIENCE));
-    let ro = fixture.token(json!(RO_AUDIENCE));
-    let mutate = |action, args| write(&fixture, &client, &rw, "ubs_yocto_write", action, args);
+    let token = fixture.token(json!(MCP_AUDIENCE));
+    let mutate = |action, args| write(&fixture, &client, &token, "ubs_yocto_write", action, args);
     let role_path = "ubs_yocto_read/get_yocto_role?project=home:alice:yocto";
-    let absent = read(&fixture, &client, &ro, role_path).await;
+    let absent = read(&fixture, &client, &token, role_path).await;
     assert_eq!(
         mutate(
             "set_role",
@@ -241,14 +238,20 @@ async fn yocto_domain_and_role_validators_track_only_editable_state() {
         .await,
         StatusCode::CREATED,
     );
-    let registry = read(&fixture, &client, &ro, "ubs_yocto_read/list_yocto_domains").await;
+    let registry = read(
+        &fixture,
+        &client,
+        &token,
+        "ubs_yocto_read/list_yocto_domains",
+    )
+    .await;
     let domain = registry["data"]
         .as_array()
         .expect("domain listing")
         .iter()
         .find(|entry| entry["name"] == "mcp-trust")
         .expect("registered domain");
-    let role = read(&fixture, &client, &ro, role_path).await;
+    let role = read(&fixture, &client, &token, role_path).await;
     let assign = |body| {
         mutate(
             "put_yocto_project_domain",

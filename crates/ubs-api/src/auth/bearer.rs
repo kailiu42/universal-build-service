@@ -13,7 +13,7 @@ pub(crate) struct Bearer {
     pub(crate) verifier: Arc<Verifier>,
     pub(crate) identity: Identity,
     challenge: HeaderValue,
-    mcp_audiences: Option<[String; 2]>,
+    mcp_audience: Option<String>,
 }
 
 impl Bearer {
@@ -24,12 +24,12 @@ impl Bearer {
         metadata_url: &url::Url,
         mcp: Option<&McpConfig>,
     ) -> anyhow::Result<Self> {
-        let mcp_audiences = mcp.map(|mcp| [mcp.rw_audience().into(), mcp.ro_audience().into()]);
+        let mcp_audience = mcp.map(|mcp| mcp.resource().to_owned());
         anyhow::ensure!(
-            !mcp_audiences.as_ref().is_some_and(|reserved| {
-                config.audiences.iter().any(|aud| reserved.contains(aud))
-            }),
-            "public OIDC audiences must not overlap MCP audiences"
+            !mcp_audience
+                .as_ref()
+                .is_some_and(|reserved| config.audiences.contains(reserved)),
+            "public OIDC audiences must not include the MCP audience"
         );
         let challenge = HeaderValue::from_str(&format!(
             "Bearer realm=\"ubs\", resource_metadata=\"{metadata_url}\""
@@ -54,16 +54,16 @@ impl Bearer {
             verifier: Arc::new(verifier),
             identity: Identity::new(pool, config, authz.clone()),
             challenge,
-            mcp_audiences,
+            mcp_audience,
         })
     }
 
     pub(crate) async fn verify(&self, token: &str) -> Result<VerifiedToken, VerifyError> {
         let verified = self.verifier.verify(token).await?;
         if self
-            .mcp_audiences
+            .mcp_audience
             .as_ref()
-            .is_some_and(|reserved| verified.audiences.iter().any(|aud| reserved.contains(aud)))
+            .is_some_and(|reserved| verified.audiences.contains(reserved))
         {
             return Err(VerifyError::InvalidAudience);
         }

@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    Api, Evidence, Osc, Tools, assert_absent, confirmed, observe_rust_osc, observe_write,
-    remove_project, web_json,
+    Api, Evidence, Osc, Tools, assert_absent, observe_rust_osc, observe_write, remove_project,
+    web_json,
 };
 
 const TOOL: &str = "ubs_key_write";
@@ -140,12 +140,8 @@ impl Action {
         if let Some(body) = self.web_body() {
             args["body"] = json!(body.to_string());
         }
-        if matches!(self, Self::Extend) {
-            tools.call(TOOL, args).await?;
-            Ok(())
-        } else {
-            confirmed(tools, TOOL, args).await
-        }
+        tools.call(TOOL, args).await?;
+        Ok(())
     }
 
     async fn direct(self, api: &Api<'_>, project: &str) -> Result<()> {

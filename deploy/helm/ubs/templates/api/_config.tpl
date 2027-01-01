@@ -105,10 +105,10 @@ https://{{ $host }}
 
 {{- define "ubs.api.setMcp" -}}
 {{- if .root.Values.mcp.enabled -}}
-  {{- $origin := include "ubs.mcp.publicOrigin" .root -}}
+  {{- $resource := include "ubs.mcp.resource" .root -}}
   {{- range .config.oidc.audiences -}}
-    {{- if or (eq . $origin) (eq . (printf "%s/readonly" $origin)) -}}
-      {{- fail "API oidc.audiences must not contain either MCP audience" -}}
+    {{- if eq . $resource -}}
+      {{- fail "API oidc.audiences must not contain the MCP resource" -}}
     {{- end -}}
   {{- end -}}
   {{- $mcp := dict
@@ -116,48 +116,8 @@ https://{{ $host }}
     "cert_file" "/etc/ubs/secrets/mcp-listener/tls.crt"
     "key_file" "/etc/ubs/secrets/mcp-listener/tls.key"
     "client_ca_file" "/etc/ubs/secrets/mcp-listener/client-ca.crt"
-    "cursor_keys_file" "/etc/ubs/secrets/mcp-cursor/keys"
-    "resource" $origin -}}
-  {{- $debug := .root.Values.mcp.devDebug -}}
-  {{- if $debug.enabled -}}
-    {{- include "ubs.mcp.devDebug.validate" .root -}}
-    {{- $kubernetes := dict
-      "namespaces" $debug.namespaces
-      "release" .root.Release.Name
-      "token_file" "/var/run/secrets/ubs/dev-debug-kube/token"
-      "ca_file" "/var/run/secrets/ubs/dev-debug-kube/ca.crt" -}}
-    {{- if .root.Values.podWorker.enabled -}}
-      {{- $_ := set $kubernetes "build_owner" .root.Values.podWorker.config.kubernetes.owner -}}
-    {{- end -}}
-    {{- $_ := set $mcp "dev_debug" (dict
-      "grants" $debug.grants
-      "kubernetes" $kubernetes
-      "database" (dict
-        "username" $debug.database.username
-        "password_file" "/etc/ubs/secrets/dev-debug-database/password")) -}}
-  {{- end -}}
+    "resource" $resource -}}
   {{- $_ := set .config "mcp" $mcp -}}
 {{- end -}}
 {{- end -}}
 
-{{- define "ubs.api.devDebugTokenVolume" -}}
-- name: dev-debug-kube
-  projected:
-    defaultMode: 288 # 0440
-    sources:
-      # Omit audience to request a token for the Kubernetes API.
-      - serviceAccountToken:
-          path: token
-          expirationSeconds: 3600
-      - configMap:
-          name: kube-root-ca.crt
-          items:
-            - key: ca.crt
-              path: ca.crt
-{{- end -}}
-
-{{- define "ubs.api.devDebugTokenMount" -}}
-- name: dev-debug-kube
-  mountPath: /var/run/secrets/ubs/dev-debug-kube
-  readOnly: true
-{{- end -}}

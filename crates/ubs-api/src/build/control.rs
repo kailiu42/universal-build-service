@@ -155,10 +155,6 @@ impl ControlPreview {
         }
     }
 
-    pub(crate) fn project_id(&self) -> i64 {
-        self.project_id
-    }
-
     pub(crate) fn plans(&self) -> &[BuildControlPlan] {
         &self.plans
     }
@@ -200,10 +196,7 @@ impl ControlPreview {
         Ok(())
     }
 
-    pub(crate) async fn execute(
-        &self,
-        commands: &dyn BuildCommands,
-    ) -> Result<Vec<Vec<ItemOutcome>>, ApiError> {
+    pub(crate) async fn execute(&self, commands: &dyn BuildCommands) -> Vec<Vec<ItemOutcome>> {
         let mut outcomes = Vec::new();
         for plan in &self.plans {
             let fallback = match commands.execute(plan).await {
@@ -211,11 +204,10 @@ impl ControlPreview {
                     outcomes.extend(reports.into_iter().map(|report| report.items));
                     continue;
                 }
-                Ok(ControlExecution::Stale) if outcomes.is_empty() => return Err(stale()),
                 Ok(ControlExecution::Stale) => ItemOutcome::Stale,
                 Ok(_) => ItemOutcome::Failed(BackendErrorKind::Internal),
                 Err(error) => {
-                    tracing::warn!(%error, "confirmed build command failed");
+                    tracing::warn!("planned build command failed");
                     ItemOutcome::Failed(error.kind())
                 }
             };
@@ -227,14 +219,14 @@ impl ControlPreview {
                 vec![fallback; count]
             }));
         }
-        Ok(outcomes)
+        outcomes
     }
 }
 
 fn stale() -> ApiError {
     ApiError::new(
-        StatusCode::PRECONDITION_FAILED,
-        "confirmation_stale",
+        StatusCode::CONFLICT,
+        "build_target_changed",
         "The authorized build project changed",
     )
 }
