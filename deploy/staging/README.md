@@ -636,9 +636,9 @@ done
 The OpenSSL-enabled deployer image ships `kubectl` v1.38; use the Jobs
 with a Kubernetes API server within one minor version of that client.
 
-Wait for `.github/workflows/images.yml` to publish every image required
-by `deploy/staging/deployer-contract.json` for a `main` commit that
-includes the contract and matching Staging manifests and seed. On an
+Wait for the [nightly or manual Images run](#5-run-nightly-and-on-demand-releases)
+to publish every image required by `deploy/staging/deployer-contract.json`
+for a `main` commit with matching Staging manifests and seed. On an
 existing installation, follow the [one-time bootstrap rollout](#roll-out-the-contract-aware-bootstrap)
 instead of the commands below. Manage the existing `ubs-staging-site`
 ConfigMap through the site configuration workflow. Preserve both keys:
@@ -835,10 +835,22 @@ access under the cluster NetworkPolicies.
 
 ## 5. Run nightly and on-demand releases
 
+**Images** and **Release packages** start nightly builds for `main` at
+01:17 Beijing time (17:17 UTC the previous day). Ordinary pushes to `main`
+do not publish images. To publish a ready candidate on demand, run
+**Actions → Images → Run workflow** on `main`. Leave `commit` blank for
+the branch head or supply a full first-parent commit SHA from `main`.
+Physical-host workers and developers can download and verify the
+[nightly binary packages](../release/README.md#nightly-builds);
+the deployer does not wait for those packages.
+
 `ubs-staging-deployer` is enabled by default and runs at 04:00 Beijing
-time (`Asia/Shanghai`). It upgrades an existing release without wiping
-data or running the seed. Helm can install the chart if the release is
-absent, but nightly does not provision data services or initialize the
+time (`Asia/Shanghai`), 2 hours 43 minutes after the scheduled build
+start. This is a build window, not a guarantee; deployment uses only a
+complete image set. The clean CronJob remains suspended. The nightly
+Job upgrades an existing release without wiping data or running the
+seed. Helm can install the chart if the release is absent, but nightly
+does not provision data services or initialize the
 examples. A first installation validates the configured allowlist without
 checking live project keys; upgrades of an existing release still probe
 the keys and certificates required by any enabled list. Use the approved
@@ -875,10 +887,12 @@ bootstrap's image list or go below the floor. For candidates with a
 contract, only confirmed missing images let the search continue to an
 older candidate. An invalid contract, registry error, or invalid or
 incomplete checker report stops the run. If the search finds no
-eligible revision, the release is unchanged. If the installed SHA
-cannot be verified on `main`'s first-parent history, check for a history
-rewrite or a manual deployment before resuming. Do not edit the recorded
-SHA to bypass the guard.
+eligible revision, the release is unchanged. If image publication missed
+the window, wait for the in-progress image run or manually build current
+`main`, then retry deployment once all required tags are ready. If the
+installed SHA cannot be verified on `main`'s first-parent history, check
+for a history rewrite or a manual deployment before resuming. Do not
+edit the recorded SHA to bypass the guard.
 
 ### Staging pesign
 

@@ -2,14 +2,21 @@ name: Images
 
 on:
   workflow_dispatch:
+    inputs:
+      commit:
+        description: Optional full lowercase SHA from main's first-parent history (main dispatch only)
+        type: string
+        required: false
+  schedule:
+    - cron: '17 17 * * *'
   push:
-    branches: [main]
     tags: ['v*.*.*']
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   DOCKER_BUILD_SUMMARY: 'false'
@@ -29,9 +36,65 @@ env:
     end
 
 jobs:
+  resolve:
+    name: Resolve image build commit
+    if: >-
+      (github.event_name != 'push' || !github.event.deleted) &&
+      (github.event_name != 'schedule' || (!github.event.repository.fork && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      channel: ${{ steps.ref.outputs.channel }}
+      commit: ${{ steps.ref.outputs.commit }}
+      sha_tag: ${{ steps.ref.outputs.sha_tag }}
+      namespace: ${{ steps.ref.outputs.namespace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.commit != ''
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve build commit
+        id: ref
+        shell: bash
+        env:
+          REQUESTED_COMMIT: ${{ inputs.commit }}
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            push:refs/tags/*) channel=release ;;
+            schedule:refs/heads/main|workflow_dispatch:refs/heads/main) channel=main ;;
+            workflow_dispatch:*) channel=smoke ;;
+            *)
+              echo '::error::Unexpected image build ref.'
+              exit 1
+              ;;
+          esac
+
+          commit=$GITHUB_SHA
+          if [[ -n "$REQUESTED_COMMIT" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$channel" != main ]]; then
+              echo '::error::The commit input is only allowed when dispatching from refs/heads/main.'
+              exit 1
+            fi
+            if [[ ! "$REQUESTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+              echo '::error::The commit input must be a full 40-character lowercase hexadecimal SHA.'
+              exit 1
+            fi
+            # Use the main tip captured by this dispatch, not a moving branch.
+            if ! git rev-list --first-parent "$GITHUB_SHA" | grep -Fx "$REQUESTED_COMMIT" > /dev/null; then
+              echo '::error::The requested commit is not on the first-parent history of this main dispatch.'
+              exit 1
+            fi
+            commit=$REQUESTED_COMMIT
+          fi
+          printf 'channel=%s\ncommit=%s\nsha_tag=sha-%s\nnamespace=%s\n' \
+            "$channel" "$commit" "$commit" "${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
   smoke:
     name: Smoke test (${{ matrix.target }}, amd64)
-    if: github.event_name == 'workflow_dispatch'
+    needs: resolve
+    if: needs.resolve.outputs.channel == 'smoke'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -40,48 +103,43 @@ jobs:
       matrix:
         target: &image-targets [admin, backend, publisher, api, mcp, webui, service-runner, source-services]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
+      - &checkout-build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: &checkout-build-inputs
+          ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
       - uses: ./.github/actions/build-image
         with:
           target: ${{ matrix.target }}
           arch: amd64
-          version: sha-${{ github.sha }}
+          version: ${{ needs.resolve.outputs.sha_tag }}
 
   publish-worker-candidate:
     name: Publish worker candidate (amd64)
+    needs: resolve
     if: >-
       !github.event.repository.fork && (
-        github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/main')
+        needs.resolve.outputs.channel == 'main' || needs.resolve.outputs.channel == 'smoke'
       )
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Determine candidate image tag
-        id: ref
-        shell: bash
-        run: |
-          printf 'namespace=%s\ntag=sha-%s\n' "${GITHUB_REPOSITORY_OWNER,,}" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - *checkout-build
       - uses: ./.github/actions/build-image
         id: image
         with:
           target: worker
           arch: amd64
-          version: ${{ steps.ref.outputs.tag }}
-          registry-image: ghcr.io/${{ steps.ref.outputs.namespace }}/ubs-worker
+          version: ${{ needs.resolve.outputs.sha_tag }}
+          registry-image: ghcr.io/${{ needs.resolve.outputs.namespace }}/ubs-worker
           registry-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Tag candidate OCI index and record digests
         shell: bash
         env:
-          NAMESPACE: ${{ steps.ref.outputs.namespace }}
-          TAG: ${{ steps.ref.outputs.tag }}
+          NAMESPACE: ${{ needs.resolve.outputs.namespace }}
+          TAG: ${{ needs.resolve.outputs.sha_tag }}
           PLATFORM_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           if [[ ! "$PLATFORM_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
@@ -127,40 +185,35 @@ jobs:
 
   prepare:
     name: Validate publication ref
-    if: github.event_name == 'push' && !github.event.deleted
+    needs: resolve
+    if: >-
+      needs.resolve.outputs.channel == 'release' ||
+      (needs.resolve.outputs.channel == 'main' && !github.event.repository.fork)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
-      namespace: ${{ steps.ref.outputs.namespace }}
       tag: ${{ steps.ref.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.ref_type == 'tag'
-        with:
-          persist-credentials: false
+        if: needs.resolve.outputs.channel == 'release'
+        with: *checkout-build-inputs
       - name: Determine image tag
         id: ref
         shell: bash
+        env:
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+          TAG: ${{ needs.resolve.outputs.sha_tag }}
         run: |
-          case "$GITHUB_REF" in
-            refs/heads/main)
-              tag="sha-$GITHUB_SHA"
-              ;;
-            refs/tags/*)
-              tag=$(bash deploy/release/check-ref.sh)
-              ;;
-            *)
-              echo '::error::Unexpected publication ref.'
-              exit 1
-              ;;
-          esac
-          printf 'namespace=%s\ntag=%s\n' "${GITHUB_REPOSITORY_OWNER,,}" "$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$CHANNEL" == release ]]; then
+            TAG=$(bash deploy/release/check-ref.sh)
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
       - name: Require all release tags to be unused
         if: github.ref_type == 'tag'
         shell: bash
         env:
-          NAMESPACE: ${{ steps.ref.outputs.namespace }}
+          NAMESPACE: ${{ needs.resolve.outputs.namespace }}
           TAG: ${{ steps.ref.outputs.tag }}
         run: |
           existing=$(bash deploy/container/check-image-tags.sh "$NAMESPACE" "$TAG")
@@ -171,7 +224,7 @@ jobs:
 
   publish:
     name: Publish by digest (${{ matrix.target }}, amd64)
-    needs: prepare
+    needs: [resolve, prepare]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -181,16 +234,14 @@ jobs:
       matrix:
         target: *image-targets
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout-build
       - uses: ./.github/actions/build-image
         id: image
         with:
           target: ${{ matrix.target }}
           arch: amd64
           version: ${{ needs.prepare.outputs.tag }}
-          registry-image: ghcr.io/${{ needs.prepare.outputs.namespace }}/ubs-${{ matrix.target }}
+          registry-image: ghcr.io/${{ needs.resolve.outputs.namespace }}/ubs-${{ matrix.target }}
           registry-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Save platform index digest
         shell: bash
@@ -211,18 +262,16 @@ jobs:
 
   merge:
     name: Publish linux/amd64 OCI indexes
-    needs: [prepare, publish]
+    needs: [resolve, prepare, publish]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
     env:
-      NAMESPACE: ${{ needs.prepare.outputs.namespace }}
+      NAMESPACE: ${{ needs.resolve.outputs.namespace }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout-build
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: image-digest-*

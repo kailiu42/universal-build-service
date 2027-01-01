@@ -162,7 +162,8 @@ class ReleaseTest(unittest.TestCase):
         self.temp = Path(temp.name)
         self.assets = self.temp / "assets"
         self.args = SimpleNamespace(arch=ARCH, mode="package", directory=self.assets, bundle=None,
-                                    version=VERSION, commit=COMMIT, repo=REPO, tag=TAG)
+                                    version=VERSION, commit=COMMIT, repo=REPO, tag=TAG,
+                                    nightly=False)
 
     @staticmethod
     def write(root, relative, contents):
@@ -353,6 +354,65 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual((self.assets / name).read_bytes(), payload)
             expected.append(f"{hashlib.sha256(payload).hexdigest()}  {name}\n".encode())
         self.assertEqual((self.assets / "SHA256SUMS").read_bytes(), b"".join(expected))
+
+    def test_nightly_cli_builds_and_reverifies_the_four_collected_archives(self):
+        identity = ["--nightly", "--version", VERSION, "--repo", REPO,
+                    "--tag", "nightly", "--commit", COMMIT]
+        verifier = [sys.executable, "-B", RELEASE / "verify.py"]
+        root = self.temp / "incoming"
+        names = set()
+        for arch in (ARCH, ARM):
+            out = root / f"release-{arch}"
+            inputs = self.inputs(arch, out=out)
+            subprocess.run([sys.executable, "-B", RELEASE / "package.py",
+                            *identity, "--arch", arch, "--mtime", str(MTIME),
+                            "--binaries", inputs.binaries, "--agent", inputs.agent,
+                            "--out", out], check=True)
+            subprocess.run([*verifier, "package", *identity, "--arch", arch, out], check=True)
+            names.update(asset_name(name, arch) for name in ("ubs-worker", "ubs-cli"))
+        subprocess.run([*verifier, "collect", *identity, root, "--out", self.assets], check=True)
+        subprocess.run([*verifier, "release", *identity, self.assets], check=True)
+        self.assertEqual({path.name for path in self.assets.iterdir()}, names | {"SHA256SUMS"})
+
+        for flags, diagnostic in (
+            (identity[1:], "corresponding tag vX.Y.Z"),
+            ([*identity, "--tag", TAG], "tag nightly in nightly mode"),
+            ([*identity, "--bundle", self.temp / "anything.json"], "--bundle is only"),
+            ([*identity, "--commit", OTHER_COMMIT], "MANIFEST.json identity"),
+        ):
+            with self.subTest(flags=flags):
+                result = subprocess.run([*verifier, "release", *flags, self.assets],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+
+        worker = self.assets / asset_name("ubs-worker", ARM)
+        original = worker.read_bytes()
+        worker.unlink()
+        result = subprocess.run([*verifier, "release", *identity, self.assets],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"missing: ['{worker.name}']", result.stderr)
+        worker.write_bytes(original + b"tampered")
+        result = subprocess.run([*verifier, "release", *identity, self.assets],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"SHA256SUMS digest mismatch: {worker.name}", result.stderr)
+
+    def test_nightly_rejects_invalid_source_identity_at_packaging(self):
+        args = self.inputs()
+        args.nightly = True
+        args.tag = "nightly"
+        for field, bad, diagnostic in (
+            ("tag", TAG, "tag nightly in nightly mode"),
+            ("version", "1.2.3-nightly", "expected version X.Y.Z"),
+            ("commit", "0" * 40, "full lowercase git commit SHA"),
+            ("commit", COMMIT[:12], "full lowercase git commit SHA"),
+        ):
+            with self.subTest(field=field, bad=bad):
+                wrong = SimpleNamespace(**{**vars(args), field: bad})
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    package.make_packages(wrong)
 
     def test_collect_rejects_mixed_artifact_inventories_symlinks_and_collisions(self):
         root = self.incoming()

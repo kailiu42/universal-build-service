@@ -128,9 +128,14 @@ without path filtering. CI runs all three conditional jobs on pushes to
 runs in both **CI** and **Base images**.
 
 **Images**, **Release packages**, **Verify**, and **Solver compatibility**
-do not run automatically on PRs. Image publication runs on `main` pushes
-and version tags. **Release packages** can be run manually on a branch to
-verify `x86_64` archives without publishing. **Verify** runs Loom for
+do not run automatically on PRs. **Images** and **Release packages** run
+on version tags and nightly at 01:17 Beijing time (17:17 UTC the previous
+day), not on ordinary pushes to `main`. Choose `main` in **Run workflow**
+to publish [commit-tagged images](deploy/container/README.md#ghcr-publication)
+or update the [nightly binary prerelease](deploy/release/README.md#nightly-builds).
+On another branch, **Images** smoke-tests service images and publishes
+only a worker QA candidate, and **Release packages** verifies unsigned
+archives for both architectures without publishing. **Verify** runs Loom for
 relevant changes on `main` or on demand. **Solver compatibility**
 runs its differential check and long reader fuzz test nightly; run it
 manually for the sanitizer and short fuzz jobs.

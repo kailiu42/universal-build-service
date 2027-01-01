@@ -214,25 +214,31 @@ decision.
 
 ## GHCR publication
 
-PRs do not publish images. For on-demand service image validation, select
-**Actions → Images → Run workflow** and choose the branch to test.
-The run builds and smoke-tests all nine service targets on Linux amd64
-without publishing those images.
+PRs and ordinary pushes to `main` do not publish images. The nightly
+workflow builds `main` at 01:17 Beijing time (17:17 UTC the previous day)
+and publishes service images as `<registry>/ubs-<name>:sha-<40-character-commit>`.
+To publish on demand, select **Actions → Images → Run workflow**, choose
+`main`, and leave `commit` blank to build the selected branch head. To
+rebuild a particular revision, enter its full 40-character SHA from
+`main`'s first-parent history. Nightly and manual `main` runs use the
+same queue; a running build is not canceled by a new request.
 
-Pushes to `main` publish the service images as
-`<registry>/ubs-<name>:sha-<40-character-commit>` (using the registry configured in `.github/workflows/images.yml` and `deploy/helm/ubs/values.yaml`). A `vX.Y.Z` Git tag
-publishes `:X.Y.Z` when the Cargo and chart application versions agree and
-none of the version tags already exists. There is no `latest`. Each service
-image is published as an OCI index containing one runnable Linux amd64
-manifest, an SBOM, and build provenance. The workflow summary records the
-index digest for deployment with the
-[chart's image settings](../helm/ubs/README.md).
+A `vX.Y.Z` Git tag publishes `:X.Y.Z` when the Cargo and chart
+application versions agree and none of the version tags already exists.
+There is no `latest`. Each service image is published as an OCI index
+containing one runnable Linux amd64 manifest, an SBOM, and build
+provenance. The workflow summary records the index digest for deployment
+with the [chart's image settings](../helm/ubs/README.md).
 
-Pushes to `main` and manual runs also publish the Linux amd64 `worker`
-candidate as `<registry>/ubs-worker:sha-<40-character-commit>` and
-record both its OCI index digest and Linux amd64 manifest digest for
-fixed-digest QA pulls. There are no new PR-number tags. The architecture
-of published images does not change ARM support for OBS build workloads.
+Nightly and manual `main` runs also publish the Linux amd64 `worker`
+candidate as `<registry>/ubs-worker:sha-<40-character-commit>`, with
+both its OCI index digest and Linux amd64 manifest digest recorded for
+fixed-digest QA pulls. Choose another branch in **Run workflow** to
+smoke-test all nine service targets without publishing them and to
+publish a worker QA candidate. Only the upstream repository publishes
+these development images. There are no new PR-number tags. The
+architecture of published images does not change ARM support for OBS
+build workloads.
 
 After the first `main` publish, the repository owner must make the GHCR
 packages public if they were created private. This enables anonymous pulls and
