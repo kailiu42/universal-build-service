@@ -21,6 +21,16 @@ the already-locked RPMs whose file dependencies build expansion can miss:
 `FileProvides` maps Valgrind's `/usr/bin/perl` requirement to the locked
 `perl` RPM without adding it to every build root.
 
+`prjconf` mirrors `%valgrind_arches` and `%generic_arches` from
+`openEuler-rpm-config-30-68.oe2403sp5.noarch` (`/usr/lib/rpm/openEuler/macros`),
+and their `%ix86`, `%arm32`, and `%arm` inputs from
+`rpm-4.18.2-47.oe2403sp5.x86_64` (`/usr/lib/rpm/macros`).
+The unchanged diffutils and jq specs require Valgrind under
+`%ifarch %{valgrind_arches}`. These definitions let the scheduler select
+the locked Valgrind RPM on x86_64, as native RPM expects, without adding
+Valgrind to the other build roots. The other seven locked specs have no
+distro-macro-dependent `BuildRequires`.
+
 libpng selects the corpus-built zlib development package; jq selects the
 corpus-built oniguruma development package. The clean openEuler client
 installs runtime and tool splits without using the distribution's package

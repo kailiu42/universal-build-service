@@ -12,3 +12,12 @@ Required: chkconfig chrpath digest-list-tools man-db
 # Pull in the interpreter only for packages that need it, such as Valgrind.
 FileProvides: /usr/bin/perl perl
 Prefer: rpm-build openEuler-rpm-config
+
+# Match the native openEuler RPM dependency checks in diffutils and jq.
+Macros:
+%ix86 i386 i486 i586 i686 pentium3 pentium4 athlon geode
+%arm32 armv3l armv4b armv4l armv4tl armv5tl armv5tel armv5tejl armv6l armv6hl armv7l armv7hl armv7hnl armv8l armv8hl armv8hnl armv8hcnl
+%arm %{arm32}
+%generic_arches %{ix86} x86_64 %{arm} aarch64 loongarch64 powerpc64le ppc64le sw_64
+%valgrind_arches %{generic_arches}
+:Macros
