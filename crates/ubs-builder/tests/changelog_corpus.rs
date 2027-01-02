@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use ubs_builder::runtime::rpm_changelog::{convert, select};
+use ubs_builder::runtime::rpm_changelog::{convert, convert_for_spec, select};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/changelogs");
 
@@ -68,10 +68,26 @@ fn check_cases(paths: &[PathBuf], check: impl Fn(&Path) -> Result<()>) -> Result
     Ok(())
 }
 
-fn check_conversion(path: &Path, allow_rejected: bool) -> Result<()> {
+fn heading_dates(changelog: &[u8]) -> Result<Vec<&str>> {
+    // Only headings start with "* " at column zero; body bullets are indented.
+    // The date occupies the next 15 bytes ("Wed Jan  1 2025").
+    let mut dates = changelog
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"* "))
+        .map(|heading| {
+            let date = heading.get(..15).context("truncated RPM heading date")?;
+            Ok(std::str::from_utf8(date)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // RPM may reorder entries by day. Compare the dates with multiplicity.
+    dates.sort_unstable();
+    Ok(dates)
+}
+
+fn check_dataset_conversion(path: &Path) -> Result<()> {
     let bytes = read(path)?;
     let actual = convert(&bytes);
-    if allow_rejected && path.with_extension("rejected").try_exists()? {
+    if path.with_extension("rejected").try_exists()? {
         ensure!(
             !path.with_extension("expected").try_exists()?,
             "both accepted and rejected oracle results exist"
@@ -90,7 +106,27 @@ fn check_conversion(path: &Path, allow_rejected: bool) -> Result<()> {
 fn convert_golden() -> Result<()> {
     let paths = inputs(&Path::new(FIXTURES).join("convert"), "changes")?;
     ensure!(paths.len() >= 24, "incomplete OBS changelog corpus");
-    check_cases(&paths, |path| check_conversion(path, false))
+    check_cases(&paths, |path| {
+        let input = read(path)?;
+        let expected = read(&path.with_extension("expected"))?;
+        let spec = convert_for_spec(&input).context("convert for RPM spec")?;
+        let spec_dates = heading_dates(spec.as_deref().unwrap_or_default())?;
+        let expected_dates = heading_dates(&expected)?;
+        ensure!(
+            spec_dates.len() == expected_dates.len(),
+            "RPM spec: expected {} headings, got {}",
+            expected_dates.len(),
+            spec_dates.len()
+        );
+        for (expected, actual) in expected_dates.into_iter().zip(spec_dates) {
+            ensure!(
+                expected == actual,
+                "RPM spec heading date: expected {expected:?}, got {actual:?}"
+            );
+        }
+        let obs = convert(&input).context("convert for OBS")?;
+        compare(&expected, obs.as_deref().unwrap_or_default()).context("OBS conversion")
+    })
 }
 
 #[test]
@@ -126,5 +162,5 @@ fn full_dataset() -> Result<()> {
     let dir = std::env::var_os("UBS_CHANGELOG_DATASET").context("set UBS_CHANGELOG_DATASET")?;
     let paths = inputs(Path::new(&dir), "changes")?;
     ensure!(!paths.is_empty(), "no OBS changelogs in the dataset");
-    check_cases(&paths, |path| check_conversion(path, true))
+    check_cases(&paths, check_dataset_conversion)
 }
