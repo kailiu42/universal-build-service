@@ -231,16 +231,6 @@ export function HistoryView({
             className="tw:flex tw:flex-wrap tw:gap-2"
           >
             <Button
-              variant={search.mode !== "jobs" ? "default" : "outline"}
-              type="button"
-              aria-pressed={search.mode !== "jobs"}
-              onClick={() =>
-                onSearch({ ...search, mode: undefined, cursor: undefined })
-              }
-            >
-              Builds
-            </Button>
-            <Button
               variant={search.mode === "jobs" ? "default" : "outline"}
               type="button"
               aria-pressed={search.mode === "jobs"}
@@ -249,6 +239,16 @@ export function HistoryView({
               }
             >
               All jobs
+            </Button>
+            <Button
+              variant={search.mode !== "jobs" ? "default" : "outline"}
+              type="button"
+              aria-pressed={search.mode !== "jobs"}
+              onClick={() =>
+                onSearch({ ...search, mode: undefined, cursor: undefined })
+              }
+            >
+              Builds
             </Button>
           </div>
         )}

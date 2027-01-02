@@ -9,7 +9,7 @@ const unrecognized: BuildStatus = {
   description: "Unrecognized build status.",
 };
 
-// Keep OBS build-result order for the Monitor filter.
+// Keep OBS build-result order for the Project Monitor status key.
 export const buildStatuses = {
   succeeded: {
     tone: "success",

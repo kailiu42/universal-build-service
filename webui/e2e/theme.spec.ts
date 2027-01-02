@@ -263,6 +263,7 @@ test("supports keyboard focus and disables theme menu transitions for reduced mo
   await trigger.press("ArrowDown");
   const menu = page.getByRole("menu");
   const options = menu.getByRole("menuitemradio");
+  await expect(options).toHaveText(["System", "Dark", "Light"]);
   await expect(options.first()).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(options.nth(1)).toBeFocused();

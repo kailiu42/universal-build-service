@@ -11,6 +11,7 @@ import {
 import { yoctoRoleOptions } from "../../api/queries/yocto";
 import { useSessionExpired } from "../../auth";
 import { Button } from "../../components/ui/button";
+import { compareOptionLabels } from "../../lib/compareOptionLabels";
 import {
   Feedback,
   formLayout,
@@ -76,6 +77,9 @@ function ProjectDomainForm({
 
   const current = role.data.domain ?? "";
   const chosen = draft ?? current;
+  const domainNames = domains.data.map(({ name }) => name);
+  if (current && !domainNames.includes(current)) domainNames.push(current);
+  domainNames.sort(compareOptionLabels);
 
   return (
     <form
@@ -110,10 +114,7 @@ function ProjectDomainForm({
         }}
       >
         <option value="">No trust domain</option>
-        {current && !domains.data.some(({ name }) => name === current) && (
-          <option value={current}>{current}</option>
-        )}
-        {domains.data.map(({ name }) => (
+        {domainNames.map((name) => (
           <option key={name} value={name}>
             {name}
           </option>

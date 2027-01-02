@@ -242,11 +242,11 @@ function FlagTables({
               }}
             >
               <option value="inherit">{labels.inherit}</option>
-              {(!removalOnly || value.direct === "enable") && (
-                <option value="enable">Enabled</option>
-              )}
               {(!removalOnly || value.direct === "disable") && (
                 <option value="disable">Disabled</option>
+              )}
+              {(!removalOnly || value.direct === "enable") && (
+                <option value="enable">Enabled</option>
               )}
             </select>
           )}
@@ -345,8 +345,8 @@ function FlagTables({
                             }}
                           >
                             <option value="inherit">{inheritLabel}</option>
-                            <option value="enable">Enabled</option>
                             <option value="disable">Disabled</option>
+                            <option value="enable">Enabled</option>
                           </select>
                         ) : (
                           <span

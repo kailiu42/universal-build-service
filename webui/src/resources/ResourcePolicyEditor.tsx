@@ -11,6 +11,7 @@ import { useSession } from "../auth";
 import { AssignmentEditor } from "../components/AssignmentEditor";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
+import { compareOptionLabels } from "../lib/compareOptionLabels";
 import { noData } from "./format";
 import {
   formatResourceLimit,
@@ -30,10 +31,10 @@ type Update = (
 
 const isolationLabels: Record<Isolation, string> = {
   any: "Any",
-  vm: "VM",
   kvm: "KVM",
+  vm: "VM",
 };
-const isolationChoices = [null, "any", "vm", "kvm"] as const;
+const isolationChoices = [null, "any", "kvm", "vm"] as const;
 const noOverride = "No override";
 const adminOnly = "Only site administrators can change this";
 const isolationRestricted = "Relaxing isolation requires a site administrator";
@@ -145,6 +146,15 @@ function PolicyFields({
     permissions.admin_fields && changes?.worker_pool !== undefined
       ? changes.worker_pool
       : policy?.worker_pool;
+  const workerPools = editing
+    ? [
+        ...new Set([
+          ...(pool ? [pool] : []),
+          ...(policy?.worker_pool ? [policy.worker_pool] : []),
+          ...(permissions.admin_fields ? (poolOptions ?? []) : []),
+        ]),
+      ].sort(compareOptionLabels)
+    : [];
   const isolation =
     changes?.isolation_policy === undefined
       ? policy?.isolation_policy
@@ -313,18 +323,11 @@ function PolicyFields({
                 }
               >
                 <option value="">Inherit</option>
-                {Array.from(
-                  new Set([
-                    ...(pool ? [pool] : []),
-                    ...(policy?.worker_pool ? [policy.worker_pool] : []),
-                    ...(permissions.admin_fields ? (poolOptions ?? []) : []),
-                  ]),
-                  (name) => (
-                    <option key={name} value={name}>
-                      {name}
-                    </option>
-                  ),
-                )}
+                {workerPools.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
               </select>
             )
           }
@@ -350,34 +353,36 @@ function PolicyFields({
                 disabled={!options.data}
               >
                 <legend className="tw:sr-only">Required capabilities</legend>
-                {Array.from(capabilityOptions, (name) => (
-                  <label
-                    key={name}
-                    className="tw:flex tw:min-w-0 tw:items-start tw:gap-2"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selectedCapabilities.includes(name)}
-                      onChange={(event) => {
-                        const checked = event.currentTarget.checked;
-                        update((body) => {
-                          const selected =
-                            body.changes?.capabilities ?? capabilities;
-                          return {
-                            ...body,
-                            changes: {
-                              ...body.changes,
-                              capabilities: checked
-                                ? [...selected, name]
-                                : selected.filter((item) => item !== name),
-                            },
-                          };
-                        });
-                      }}
-                    />
-                    <span className="tw:wrap-anywhere">{name}</span>
-                  </label>
-                ))}
+                {[...capabilityOptions]
+                  .sort(compareOptionLabels)
+                  .map((name) => (
+                    <label
+                      key={name}
+                      className="tw:flex tw:min-w-0 tw:items-start tw:gap-2"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selectedCapabilities.includes(name)}
+                        onChange={(event) => {
+                          const checked = event.currentTarget.checked;
+                          update((body) => {
+                            const selected =
+                              body.changes?.capabilities ?? capabilities;
+                            return {
+                              ...body,
+                              changes: {
+                                ...body.changes,
+                                capabilities: checked
+                                  ? [...selected, name]
+                                  : selected.filter((item) => item !== name),
+                              },
+                            };
+                          });
+                        }}
+                      />
+                      <span className="tw:wrap-anywhere">{name}</span>
+                    </label>
+                  ))}
               </fieldset>
             )
           }

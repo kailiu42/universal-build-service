@@ -613,6 +613,67 @@ test("virtualizes 5,000 packages and patches one build without fetching another 
   await checkA11y(page);
 });
 
+test("sorts Project Monitor filter options including values missing from the snapshot", async ({
+  page,
+}) => {
+  await page.route("**/results?*", (route) =>
+    route.fulfill({
+      json: {
+        ...matrix,
+        targets: [...matrix.targets.slice(2), ...matrix.targets.slice(0, 2)],
+        rows: [
+          {
+            package: "hello",
+            codes: ["failed", "succeeded", "building", "succeeded"],
+            details: {},
+          },
+        ],
+      } satisfies Schema["ResultMatrix"],
+    }),
+  );
+  await page.goto(
+    `${monitor}?status=pending&repository=supplemental&arch=riscv64`,
+  );
+
+  const status = page.getByLabel("Status", { exact: true });
+  const repository = page.getByLabel("Repository", { exact: true });
+  const architecture = page.getByLabel("Architecture", { exact: true });
+  await expect(status.getByRole("option")).toHaveText([
+    "All",
+    "blocked",
+    "broken",
+    "building",
+    "deleting",
+    "disabled",
+    "dispatching",
+    "excluded",
+    "failed",
+    "finished",
+    "locked",
+    "pending",
+    "scheduled",
+    "signing",
+    "succeeded",
+    "unknown",
+    "unresolvable",
+  ]);
+  await expect(repository.getByRole("option")).toHaveText([
+    "All",
+    "standard",
+    "supplemental",
+    "testing",
+  ]);
+  await expect(architecture.getByRole("option")).toHaveText([
+    "All",
+    "aarch64",
+    "riscv64",
+    "x86_64",
+  ]);
+  await expect(status).toHaveValue("pending");
+  await expect(repository).toHaveValue("supplemental");
+  await expect(architecture).toHaveValue("riscv64");
+});
+
 test("filters on visible target columns and restores all filters from the URL", async ({
   page,
 }) => {

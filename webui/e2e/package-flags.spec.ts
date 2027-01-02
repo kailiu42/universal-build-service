@@ -242,7 +242,7 @@ test("persists Check disable, enable, and inherit without changing other package
     },
   ] satisfies Schema["BuildRule"][];
   await edit.press("Enter");
-  await all.press("End");
+  await all.press("ArrowDown");
   await expect(all).toHaveValue("disable");
   await repository.selectOption("disable");
   await architecture.selectOption("enable");

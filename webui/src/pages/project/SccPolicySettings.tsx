@@ -9,6 +9,7 @@ import {
 } from "../../api/queries/sccPolicy";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
+import { compareOptionLabels } from "../../lib/compareOptionLabels";
 
 type Props = {
   project: string;
@@ -130,6 +131,15 @@ function RequiredLocalProducers({
         const error = validate
           ? rowError(row, index, rows, targets)
           : undefined;
+        const unavailable =
+          row.target && !targets.includes(row.target) ? row.target : undefined;
+        const targetLabel = (target: string) =>
+          target === unavailable ? `${target} (unavailable)` : target;
+        const choices = unavailable
+          ? [...targets, unavailable].sort((a, b) =>
+              compareOptionLabels(targetLabel(a), targetLabel(b)),
+            )
+          : targets;
         const errorId = `${id}-${index}-error`;
         const update = (field: keyof Seed, value: string) =>
           change(
@@ -156,13 +166,14 @@ function RequiredLocalProducers({
                   onChange={(event) => update("target", event.target.value)}
                 >
                   <option value="">Select a target</option>
-                  {row.target && !targets.includes(row.target) && (
-                    <option value={row.target} disabled>
-                      {row.target} (unavailable)
+                  {choices.map((target) => (
+                    <option
+                      key={target}
+                      value={target}
+                      disabled={target === unavailable}
+                    >
+                      {targetLabel(target)}
                     </option>
-                  )}
-                  {targets.map((target) => (
-                    <option key={target}>{target}</option>
                   ))}
                 </select>
               </div>
@@ -326,9 +337,11 @@ function PolicyEditor({
   const editable = Boolean(
     login && canEdit && doc.etag && !blocked && !query.isError,
   );
-  const targets = repositories.flatMap(({ name, archs }) =>
-    archs.map((arch) => `${project}/${name}/${arch}`),
-  );
+  const targets = repositories
+    .flatMap(({ name, archs }) =>
+      archs.map((arch) => `${project}/${name}/${arch}`),
+    )
+    .sort(compareOptionLabels);
   const seeds =
     values.required_local_producers ?? fallback("required_local_producers");
   const wave =
@@ -441,7 +454,7 @@ function PolicyEditor({
       <fieldset className="tw:space-y-4" disabled={save.isPending}>
         <legend className="tw:sr-only">Policy settings</legend>
         <div className="tw:grid tw:gap-4 tw:sm:grid-cols-2">
-          {renderScalar("mode", "Mode", ["legacy", "observe", "bounded"])}
+          {renderScalar("mode", "Mode", ["bounded", "legacy", "observe"])}
           <div className="tw:space-y-1">
             <label className="tw:grid tw:gap-1 tw:text-sm">
               Maximum waves
@@ -488,7 +501,7 @@ function PolicyEditor({
               </Button>
             )}
           </div>
-          {renderScalar("on_limit", "On limit", ["held", "discard"])}
+          {renderScalar("on_limit", "On limit", ["discard", "held"])}
         </div>
         <p className={muted}>
           At the wave limit, held keeps candidates for diagnosis and discard

@@ -23,6 +23,7 @@ import { Pagination } from "../../components/Pagination";
 import { VirtualTable } from "../../components/VirtualTable";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
+import { compareOptionLabels } from "../../lib/compareOptionLabels";
 import { useClientPagination } from "../../pagination/usePagination";
 
 const from = "/project/monitor/$project";
@@ -77,10 +78,15 @@ function Filter({
 }: {
   label: string;
   value?: string;
-  options: string[];
+  options: ReadonlySet<string>;
   onChange: (value: string) => void;
 }) {
   const id = useId();
+  const sortedOptions = useMemo(() => {
+    const labels = [...options];
+    if (value && !options.has(value)) labels.push(value);
+    return labels.sort(compareOptionLabels);
+  }, [options, value]);
   return (
     <div className="build-filter-field">
       <label htmlFor={id}>{label}</label>
@@ -90,10 +96,7 @@ function Filter({
         onChange={(event) => onChange(event.currentTarget.value)}
       >
         <option value="">All</option>
-        {value && !options.includes(value) && (
-          <option value={value}>{value}</option>
-        )}
-        {options.map((option) => (
+        {sortedOptions.map((option) => (
           <option key={option} value={option}>
             {option}
           </option>
@@ -206,8 +209,17 @@ export function ProjectMonitorPage() {
         if (code !== null) options.add(code);
       }
     }
-    return [...options];
+    return options;
   }, [rows]);
+  const { repositories, architectures } = useMemo(() => {
+    const repositories = new Set<string>();
+    const architectures = new Set<string>();
+    for (const target of targets) {
+      repositories.add(target.repository);
+      architectures.add(target.arch);
+    }
+    return { repositories, architectures };
+  }, [targets]);
   const scope = JSON.stringify([project, repository, arch, pkg, status]);
   const { items, pagination } = useClientPagination(filtered, scope);
 
@@ -239,13 +251,13 @@ export function ProjectMonitorPage() {
         <Filter
           label="Repository"
           value={repository}
-          options={[...new Set(targets.map((target) => target.repository))]}
+          options={repositories}
           onChange={(v) => filter("repository", v)}
         />
         <Filter
           label="Architecture"
           value={arch}
-          options={[...new Set(targets.map((target) => target.arch))]}
+          options={architectures}
           onChange={(v) => filter("arch", v)}
         />
         <Button

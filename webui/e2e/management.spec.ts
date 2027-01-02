@@ -242,14 +242,14 @@ test("edits a project Check rule from the keyboard on a narrow viewport", async 
     name: "Check for standard / x86_64",
   });
   for (const [index, choice, key, explicit, final] of [
-    [1, "disable", "End", "Disabled", "Disabled (Project · standard / x86_64)"],
     [
-      2,
-      "enable",
-      "ArrowUp",
-      "Enabled",
-      "Enabled (Project · standard / x86_64)",
+      1,
+      "disable",
+      "ArrowDown",
+      "Disabled",
+      "Disabled (Project · standard / x86_64)",
     ],
+    [2, "enable", "End", "Enabled", "Enabled (Project · standard / x86_64)"],
     [3, "inherit", "Home", "None", "Enabled (Default)"],
   ] as const) {
     await edit.press("Enter");

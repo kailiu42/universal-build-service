@@ -86,15 +86,15 @@ test("accepts an empty 202 for a package-only rebuild and refreshes its results"
   expect(await screen.findByText("Build status: scheduled")).toBeVisible();
 });
 
-test("submits project scope with filters valid for the selected repository", async () => {
+test("sorts rebuild filters and submits valid choices for the selected repository", async () => {
   let body: unknown;
   server.use(
     http.get(projectPath, () =>
       HttpResponse.json({
         ...project,
         repositories: [
+          { name: "testing", archs: ["x86_64", "ppc64le"], paths: [] },
           ...project.repositories,
-          { name: "testing", archs: ["ppc64le"], paths: [] },
         ],
       }),
     ),
@@ -105,11 +105,31 @@ test("submits project scope with filters valid for the selected repository", asy
   );
 
   const { user, dialog } = await openRebuild();
+  const repository = dialog.getByLabelText("Repository");
   const arch = dialog.getByLabelText("Architecture");
+  const optionLabels = (select: HTMLElement) =>
+    within(select)
+      .getAllByRole("option")
+      .map((option) => option.textContent);
+  expect(optionLabels(repository)).toEqual([
+    "All repositories",
+    "standard",
+    "testing",
+  ]);
+  expect(optionLabels(arch)).toEqual([
+    "All architectures",
+    "aarch64",
+    "ppc64le",
+    "x86_64",
+  ]);
   await user.selectOptions(arch, "aarch64");
-  await user.selectOptions(dialog.getByLabelText("Repository"), "testing");
+  await user.selectOptions(repository, "testing");
   expect(arch).toHaveValue("");
-  expect(within(arch).queryByRole("option", { name: "aarch64" })).toBeNull();
+  expect(optionLabels(arch)).toEqual([
+    "All architectures",
+    "ppc64le",
+    "x86_64",
+  ]);
   await user.selectOptions(arch, "ppc64le");
   await user.click(dialog.getByRole("button", { name: rebuildName }));
 
