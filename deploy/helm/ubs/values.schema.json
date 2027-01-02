@@ -700,7 +700,9 @@
               "additionalProperties": false,
               "properties": {
                 "cpu_millis": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                "cpu_overcommit_ratio": { "type": "number", "minimum": 1, "maximum": 4 },
                 "memory": { "$ref": "#/$defs/workerSize" },
+                "memory_overcommit_ratio": { "type": "number", "minimum": 1, "maximum": 2 },
                 "disk": { "$ref": "#/$defs/workerSize" }
               }
             }

@@ -116,12 +116,15 @@ tests:
           value:
             devices.example.net/kvm: 1
 
-  - it: generates CPU and memory limits without replacing requests or device limits
+  - it: renders overcommit ratios without scaling container limits or replacing requests or device limits
+    templates: [templates/worker/configmap.yaml, templates/worker/daemonset.yaml]
     values: [../../../kind/values-worker.yaml]
     set:
       worker.config.capacity:
         cpu_millis: 3500
+        cpu_overcommit_ratio: 2.5
         memory: "8192MiB"
+        memory_overcommit_ratio: 1.5
         disk: "64G"
       worker.resources:
         requests:
@@ -130,8 +133,15 @@ tests:
         limits:
           devices.example.net/kvm: 1
           ephemeral-storage: 80Gi
-    template: templates/worker/daemonset.yaml
     asserts:
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^  cpu_overcommit_ratio: 2\.5$'
+        template: templates/worker/configmap.yaml
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^  memory_overcommit_ratio: 1\.5$'
+        template: templates/worker/configmap.yaml
       - equal:
           path: spec.template.spec.containers[0].resources
           value:
@@ -143,6 +153,7 @@ tests:
               memory: 9216Mi
               devices.example.net/kvm: 1
               ephemeral-storage: 80Gi
+        template: templates/worker/daemonset.yaml
 
   - it: allows a manual memory limit when only CPU capacity is set
     values: [../../../kind/values-worker.yaml]

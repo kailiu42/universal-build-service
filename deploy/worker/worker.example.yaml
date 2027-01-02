@@ -11,6 +11,8 @@ worker:
 #   cpu_millis: 4000
 #   memory: 8GiB  # Includes per-build KVM overhead
 #   disk: 64GiB  # Pins the certified ceiling; admission may have less free space.
+#   cpu_overcommit_ratio: 1.5  # Optional aggregate-only multiplier, 1–4; defaults to 1.0.
+#   memory_overcommit_ratio: 1.25  # Optional aggregate-only multiplier, 1–2; defaults to 1.0.
 
 gateway:
   url: https://worker.example.net

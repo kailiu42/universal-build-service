@@ -699,6 +699,50 @@ Native KVM requires writable cgroup v2
 delegation for CPU and memory and worker protocol revision 5; it does not
 fall back to a less restrictive setup.
 
+### Local CPU and memory overcommit
+
+Native KVM and rootless Podman workers can overcommit CPU and memory for
+package and Yocto builds. Set `capacity.cpu_overcommit_ratio` (1 to 4) and
+`capacity.memory_overcommit_ratio` (1 to 2) independently. Both accept
+fractional numbers and default to `1.0`, which keeps the original budget.
+The Kubernetes Pod worker provider does not support overcommit.
+
+Each build's full grant must still fit the unscaled budget, including
+applicable provider overhead. The base budget is still bounded by host CPU
+affinity, physical RAM and worker cgroup limits. The ratios only raise the
+aggregate ceiling for concurrent builds. For a ratio above `1.0`, apply it
+to the base CPU budget in millicores or the base memory budget in whole MiB
+and round the result down to a whole millicore or MiB. Full charges
+for active builds must fit under those aggregate ceilings. Disk and
+`worker.slots` still limit concurrency.
+
+For example, on a 96-CPU, 125 GiB host with grants of 10 vCPU and 8 GiB each,
+ratios of `2.5` for CPU and `1.5` for memory give a theoretical ceiling of
+about 23 concurrent builds (CPU alone allows 24). This ignores host
+headroom, supervisor and per-build overhead, disk, and slot limits; size
+for the effective budget after accounting for all of them.
+
+Overcommit does not add physical resources, raise cgroup limits, or remove
+the need for supervisor headroom. Reserve that headroom separately from
+per-build overhead such as QEMU memory. For the Helm KVM worker, configure
+the same ratios under `worker.config.capacity`; the chart still derives
+the container CPU limit from base `cpu_millis` and the memory limit from
+base `memory` plus 1 GiB for the supervisor when those base values are
+explicitly set.
+
+Start conservatively, especially with memory. When builds peak together,
+CPU contention can slow builds and memory pressure can trigger OOM kills
+of builds or the worker. Monitor worker cgroup `cpu.stat` for throttling,
+`memory.current` and `memory.peak` for usage, and `memory.events` for OOM
+events and kills. On `/metrics`, compare `ubs_worker_resource_capacity`
+with `ubs_worker_resource_occupied` for aggregate accounting and watch
+`ubs_worker_builds_total` by outcome. Native KVM also reports
+`ubs_worker_native_qemu_memory_peak_bytes`.
+
+To roll back, drain the worker, remove the ratio keys (or set both to
+`1.0`), validate the updated configuration with `ubs-worker config validate`,
+then restart the worker.
+
 ### Native KVM sparse root disks
 
 Native KVM creates sparse root images. The guest still sees its full

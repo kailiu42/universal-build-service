@@ -143,6 +143,8 @@ expect_schema_error /worker/config/build worker.config.build.vm_type=kvm
 expect_schema_error_args /worker/config/provider/kvm/vm --set worker.config.provider.kvm.vm.swap=128
 expect_schema_error_args /worker/config --set worker.config.rollout.state_dir=/tmp/rollout
 expect_schema_error /worker/config/capacity/cpu_millis worker.config.capacity.cpu_millis=500m
+expect_schema_error_args /worker/config/capacity/cpu_overcommit_ratio \
+  --set-json 'worker.config.capacity.cpu_overcommit_ratio=0.5'
 expect_schema_error_args /worker/config/capacity/memory --set worker.config.capacity.memory=8192
 expect_schema_error /worker/config/provider/kvm/vm/disk worker.config.provider.kvm.vm.disk=640
 expect_schema_error /worker/config/cache/size worker.config.cache.size=20GB
@@ -215,6 +217,10 @@ pod_worker_values=(--values "$fixtures/pod-worker-values.yaml")
 pod_worker_yocto_values=("${pod_worker_values[@]}" --values "$fixtures/pod-worker-yocto-values.yaml")
 expect_schema_error_args /podWorker/image --set podWorker.enabled=true
 expect_schema_error_args /podWorker/config/capacity "${pod_worker_values[@]}" --set podWorker.config.capacity.disk=null
+expect_schema_error_args /podWorker/config/capacity "${pod_worker_values[@]}" \
+  --set-json 'podWorker.config.capacity.cpu_overcommit_ratio=2.5'
+expect_schema_error_args /podWorker/config/capacity "${pod_worker_values[@]}" \
+  --set-json 'podWorker.config.capacity.memory_overcommit_ratio=1.5'
 expect_schema_error_args /podWorker/config/kubernetes/apparmor_profile "${pod_worker_values[@]}" \
   --set-string podWorker.config.kubernetes.apparmor_profile=unreviewed
 expect_schema_error_args /podWorker/config/kubernetes "${pod_worker_values[@]}" \
@@ -748,7 +754,7 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" dev-worker --values "$chart_dir/../../kind/values-worker.yaml"
   render_case "$version" "$render_dir" dev-worker-capacity \
     --values "$chart_dir/../../kind/values-worker.yaml" \
-    --set-json 'worker.config.capacity={"cpu_millis":3500,"memory":"8GiB","disk":"64GiB"}' \
+    --set-json 'worker.config.capacity={"cpu_millis":3500,"memory":"8GiB","disk":"64GiB","cpu_overcommit_ratio":2.5,"memory_overcommit_ratio":1.5}' \
     --set-json 'worker.resources.limits={"devices.example.net/kvm":1}'
   if [[ "$version" == 1.37.0 ]]; then
     render_case "$version" "$render_dir" pod-worker-userns "${pod_worker_values[@]}"

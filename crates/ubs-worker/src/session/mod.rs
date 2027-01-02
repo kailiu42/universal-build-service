@@ -2638,6 +2638,8 @@ workloads:
             cpu_millis: None,
             memory: None,
             disk: Some(20 * 1024),
+            cpu_overcommit_ratio: 1.0,
+            memory_overcommit_ratio: 1.0,
         });
         let resources = Resources::local_disk_fixture(&config, vector(2), 32 * GIB, 20 * GIB)?;
         let charge = ResourceVector {
