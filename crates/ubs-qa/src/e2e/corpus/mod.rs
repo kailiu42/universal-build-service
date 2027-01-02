@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use reqwest::Method;
 use roxmltree::Document;
 use tokio::{
@@ -296,6 +296,7 @@ impl Run {
     }
 
     async fn wait_corpus_build(&mut self, package: &str, digest: &str) -> Result<()> {
+        let mut previous = String::new();
         loop {
             self.refresh().await?;
             let status = self.get(RESULT).await?;
@@ -304,37 +305,36 @@ impl Run {
                 .descendants()
                 .find(|n| n.has_tag_name("status") && n.attribute("package") == Some(package))
                 .and_then(|n| n.attribute("code"));
-            match state {
-                Some("succeeded" | "failed") => {
-                    let history = self
-                        .get(&format!("{TARGET}/_jobhistory?package={package}&limit=1"))
-                        .await?;
-                    let history_doc = Document::parse(&history)?;
-                    if history_doc.root_element().children().any(|n| {
-                        n.has_tag_name("jobhist")
-                            && n.attribute("package") == Some(package)
-                            && n.attribute("srcmd5") == Some(digest)
-                            && n.attribute("code") == state
-                    }) {
-                        fs::write(
-                            self.artifacts.join(format!("{package}-jobs.xml")),
-                            self.scrub(&history),
-                        )?;
-                        ensure!(
-                            state == Some("succeeded"),
-                            "{package} build failed at {digest}"
-                        );
-                        return Ok(());
-                    }
-                }
-                Some(code @ ("broken" | "excluded" | "disabled")) => {
+            // The package's empty revision can still report "no recipe file"
+            // after commit. Only a job fenced to this revision is terminal.
+            if matches!(state, Some("succeeded" | "failed")) {
+                let history = self
+                    .get(&format!("{TARGET}/_jobhistory?package={package}&limit=1"))
+                    .await?;
+                let history_doc = Document::parse(&history)?;
+                if history_doc.root_element().children().any(|n| {
+                    n.has_tag_name("jobhist")
+                        && n.attribute("package") == Some(package)
+                        && n.attribute("srcmd5") == Some(digest)
+                        && n.attribute("code") == state
+                }) {
                     fs::write(
-                        self.artifacts.join(format!("{package}-result.xml")),
-                        self.scrub(&status),
+                        self.artifacts.join(format!("{package}-jobs.xml")),
+                        self.scrub(&history),
                     )?;
-                    bail!("{package} did not schedule: {code}");
+                    ensure!(
+                        state == Some("succeeded"),
+                        "{package} build failed at {digest}"
+                    );
+                    return Ok(());
                 }
-                _ => {}
+            }
+            if status != previous {
+                fs::write(
+                    self.artifacts.join(format!("{package}-result.xml")),
+                    self.scrub(&status),
+                )?;
+                previous = status;
             }
             sleep(self.poll).await;
         }
