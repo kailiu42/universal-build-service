@@ -72,61 +72,15 @@ Build and push the [pod-worker image](../../../container/README.md); use
 the registry's digest for the published image or multi-platform index.
 Set up the [worker gateway](../README.md#worker-gateway) and use an OIDC
 client with the worker audience and role, separate from API credentials.
-Create its credential Secret `build-controller-oidc` in the release namespace with the
+Create its credential Secret in the release namespace with the
 `client-secret` key. A private CA can be configured with
 `global.trustedCA`; it must be a ConfigMap with a public `ca.crt` bundle,
 not a key.
 
-Use these values for a worker-only release, replacing the example hostnames,
-IP and digest before installing. These values use the default Package
-workload; see [Build-only Yocto](#build-only-yocto) for the Yocto overlay.
-
-```yaml
-global:
-  image:
-    registry: registry.example.net/ubs
-migrations:
-  enabled: false
-routing:
-  mode: none
-podWorker:
-  enabled: true
-  image:
-    digest: "sha256:<published-64-digit-digest>"
-  nodeSelector:
-    ops.example.net/pool: trusted-services
-  oidc:
-    existingSecret: build-controller-oidc
-  workspace:
-    size: 32Gi
-  config:
-    worker:
-      pool: k3s-pilot
-      slots: 2
-    gateway:
-      url: https://worker.example.net
-    oidc:
-      issuer: https://id.example.net/realms/ubs
-      client_id: ubs-worker
-    storage:
-      trusted_origins: [https://storage-build.example.net]
-    capacity:
-      cpu_millis: 4000
-      memory: "8GiB"
-      disk: "64GiB"
-    kubernetes:
-      namespace: ubs-builds
-      owner: k3s-pilot-controller
-      mode: userns
-      apparmor_profile: ubs-pod-build
-      storage_ip: 192.0.2.17
-      storage_hostname: storage-build.example.net
-      node_selector:
-        ubs.io.node-restriction.kubernetes.io/build: userns
-      input_budget: "1GiB"
-      output_budget: "1GiB"
-      disk_overhead: "4GiB"
-```
+Follow the [standalone install steps](../../../worker/README.md#standalone-kubernetes-pod-worker)
+using the [Pod worker values example](../values-pod-worker.example.yaml).
+The example uses the default Package workload; see
+[Build-only Yocto](#build-only-yocto) for the Yocto overlay.
 
 For Kata, set `mode: kata` and `runtime_class` to the installed RuntimeClass
 name (a nonempty DNS label), omit `apparmor_profile`, and select the Kata
@@ -196,13 +150,6 @@ under disk pressure; these volumes do not reserve space or inodes.
 | `build` init | `/work`, `/output` | `/input` | None |
 | `transfer` | — | `/output` | `/job`, download and upload tickets |
 
-```sh
-kubectl create namespace ubs-builds
-kubectl label namespace ubs-builds pod-security.kubernetes.io/enforce=privileged
-helm upgrade --install pilot deploy/helm/ubs --namespace ubs \
-  --values ./pod-worker-values.yaml --wait --timeout 5m
-```
-
 ### Build-only Yocto
 
 Use a separate release, stable controller ID, and dedicated build namespace
@@ -227,18 +174,19 @@ podWorker:
       yocto:
         workspace_dir: /var/lib/ubs-worker/yocto-workspace
         cache_dir: /var/lib/ubs-worker/yocto-cache
-        trusted_origins: [https://storage-build.example.net]
-        cachestore_url: https://storage-build.example.net
+        trusted_origins: [https://storage-build.example.invalid]
+        cachestore_url: https://storage-build.example.invalid
         executors:
           scarthgap:
             image: "registry.example.net/ubs/yocto-executor@sha256:<published-64-digit-digest>"
 ```
 
 After preparing the runtime and namespace as described above, install with
-both values files:
+both values files. Replace the overlay's example image and storage endpoints;
+use the same storage hostname as in the controller values.
 
 ```sh
-helm upgrade --install yocto-pilot deploy/helm/ubs --namespace ubs \
+helm upgrade --install yocto-pilot deploy/helm/ubs --namespace ubs-worker \
   --values ./pod-worker-values.yaml --values ./yocto-workload-values.yaml \
   --wait --timeout 5m
 ```
@@ -314,7 +262,7 @@ dispatcher:
     dispatcher:
       sizing:
         pools:
-          k3s-pilot:
+          example-pod-builds:
             default_disk_bytes: 21474836480
             fixed_package_resources:
               cpu_request_millis: 1000
@@ -355,8 +303,8 @@ for kind in job pod input ticket access; do
   kubectl get validatingadmissionpolicy "ubs-build-ubs-builds-$kind" -o json |
     jq -e '.status.typeChecking and ((.status.typeChecking.expressionWarnings // []) | length == 0)'
 done
-kubectl -n ubs rollout status deployment/pilot-pod-worker --timeout=90s
-kubectl -n ubs-builds get jobs,pods -l ubs.build/owner=k3s-pilot-controller
+kubectl -n ubs-worker rollout status deployment/ubs-pod-pod-worker --timeout=90s
+kubectl -n ubs-builds get jobs,pods -l ubs.build/owner=example-pod-worker-controller
 ```
 
 If startup or an attempt fails, look at the controller logs and any Job

@@ -1,4 +1,47 @@
-# Run an UBS worker with systemd
+# Deploy a UBS worker
+
+For a dedicated Kubernetes cluster, use the [standalone Pod worker](#standalone-kubernetes-pod-worker).
+For a dedicated Linux host, use the systemd deployments below.
+
+## Standalone Kubernetes Pod worker
+
+The [Pod worker values example](../helm/ubs/values-pod-worker.example.yaml)
+installs only the worker; connect it to an existing UBS control plane.
+Run the following from the repository root against the target cluster:
+
+1. Copy the values. Replace the example registry and digest, gateway and OIDC
+   settings, storage IP and hostname, and pool and node settings. Use the
+   [runtime and networking prerequisites](../helm/ubs/docs/k3s-pod-worker.md#prerequisites)
+   to prepare Kubernetes 1.36+ for userns or Kata before routing builds to it.
+
+   ```sh
+   cp deploy/helm/ubs/values-pod-worker.example.yaml ./pod-worker-values.yaml
+   ```
+
+2. Prepare the separate namespaces and create the referenced OIDC Secret in
+   `ubs-worker` from a local credential file. If required, provision the
+   gateway mTLS Secret and the private CA ConfigMap there too, using the keys
+   documented in the values. Keep credential data out of Helm values. Adjust
+   these commands if you changed the namespace or Secret names. Apply the
+   build namespace label when Pod Security Admission is enabled.
+
+   ```sh
+   kubectl create namespace ubs-worker
+   kubectl create namespace ubs-builds
+   kubectl label namespace ubs-builds pod-security.kubernetes.io/enforce=privileged
+   kubectl -n ubs-worker create secret generic example-pod-worker-oidc \
+     --from-file=client-secret=/path/to/worker-client-secret
+   ```
+
+3. Install the worker using only the copied values. Before dispatching builds,
+   [configure the dispatcher pool and verify the cluster](../helm/ubs/docs/k3s-pod-worker.md#route-builds-to-the-pool).
+
+   ```sh
+   helm upgrade --install ubs-pod deploy/helm/ubs --namespace ubs-worker \
+     --values ./pod-worker-values.yaml --wait --timeout 5m
+   ```
+
+## Systemd workers
 
 Use a dedicated Linux build host. The package KVM systemd examples run as root;
 the [rootless Podman worker](#rootless-podman-rpm-worker) uses a dedicated

@@ -757,6 +757,14 @@ for version in 1.34.0 1.37.0; do
     --set-json 'worker.config.capacity={"cpu_millis":3500,"memory":"8GiB","disk":"64GiB","cpu_overcommit_ratio":2.5,"memory_overcommit_ratio":1.5}' \
     --set-json 'worker.resources.limits={"devices.example.net/kvm":1}'
   if [[ "$version" == 1.37.0 ]]; then
+    pod_worker_example=(--values "$chart_dir/values-pod-worker.example.yaml"
+      --set-string "podWorker.image.digest=$image_digest")
+    render_case "$version" "$render_dir" pod-worker-example-userns "${pod_worker_example[@]}"
+    render_case "$version" "$render_dir" pod-worker-example-kata "${pod_worker_example[@]}" \
+      --set-string podWorker.config.kubernetes.mode=kata \
+      --set-string podWorker.config.kubernetes.runtime_class=kata \
+      --set-string podWorker.config.kubernetes.apparmor_profile= \
+      --set-string 'podWorker.config.kubernetes.node_selector.ubs\.io\.node-restriction\.kubernetes\.io/build=kata'
     render_case "$version" "$render_dir" pod-worker-userns "${pod_worker_values[@]}"
     render_case "$version" "$render_dir" pod-worker-kata "${pod_worker_values[@]}" \
       --set-string podWorker.config.kubernetes.mode=kata \
@@ -780,7 +788,8 @@ for version in 1.34.0 1.37.0; do
       --set-string podWorker.config.workloads.yocto.cachestore_ca_file=/etc/ubs/ca/ca.crt
     python3 "$chart_dir/tests/pod_worker_contract.py" "$render_dir/default.yaml" \
       "$render_dir/pod-worker-userns.yaml" "$render_dir/pod-worker-kata.yaml" \
-      "$render_dir/pod-worker-yocto-userns.yaml" "$render_dir/pod-worker-yocto-kata.yaml"
+      "$render_dir/pod-worker-yocto-userns.yaml" "$render_dir/pod-worker-yocto-kata.yaml" \
+      "$render_dir/pod-worker-example-userns.yaml" "$render_dir/pod-worker-example-kata.yaml"
   fi
   validate_signer_policy_selector "$render_dir/dev.yaml" "$signer_policy"
   cp "$signer_policy" "$render_dir/"
