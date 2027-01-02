@@ -267,7 +267,7 @@ pub(in crate::ui) async fn get_components(
     let (control_plane, (inventory, workers, snapshot)) = tokio::join!(
         async {
             match probes {
-                Some(probes) => probes.collect(deadline).await,
+                Some(probes) => probes.collect().await,
                 None => Vec::new(),
             }
         },
