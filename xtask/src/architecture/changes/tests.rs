@@ -24,6 +24,7 @@ fn fixture() -> (Workspace, Plan) {
         ("ubs-solv-sys", &[("helper", "build"), ("unrelated", "dev")]),
         ("ubs-source", &[("config", "normal"), ("recipe", "dev")]),
         ("ubs-storage-client", &[]),
+        ("ubs-worker", &[]),
         ("config", &[("model", "normal"), ("unrelated", "dev")]),
         ("recipe", &[("model", "normal"), ("helper", "dev")]),
         ("helper", &[("config", "normal")]),
@@ -64,8 +65,10 @@ fn fixture() -> (Workspace, Plan) {
 #[test]
 fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
-    let all_ci =
-        "helm seed proto fuzz loom miri asan_solv source_corpus builder_corpus binary_corpus";
+    let all_ci = concat!(
+        "helm seed proto fuzz loom miri asan_solv source_corpus builder_corpus ",
+        "binary_corpus podman_smoke",
+    );
     for (path, jobs) in [
         ("README.md", ""),
         ("crates/unrelated/lib.rs", ""),
@@ -107,10 +110,73 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("crates/ubs-proto/x.proto", "proto builder_corpus"),
         ("crates/unrelated/Cargo.toml", ""),
         ("build/component.rs", ""),
-        ("deploy/container/Containerfile", ""),
+        ("crates/ubs-worker/src/provider/podman.rs", "podman_smoke"),
+        (
+            "crates/ubs-worker/src/provider/podman/probe.rs",
+            "podman_smoke",
+        ),
+        ("crates/ubs-worker/src/provider/kvm.rs", ""),
+        ("crates/ubs-worker/src/executor/podman.rs", "podman_smoke"),
+        (
+            "crates/ubs-builder/src/runtime/isolation/preflight.rs",
+            "builder_corpus podman_smoke",
+        ),
+        ("crates/ubs-builder/src/runtime.rs", "builder_corpus"),
+        (
+            "crates/ubs-builder/src/bin/ubs-builder-runner.rs",
+            "builder_corpus podman_smoke",
+        ),
+        ("deploy/container/Containerfile", "podman_smoke"),
+        ("deploy/container/smoke.sh", "helm podman_smoke"),
         ("deploy/container/check.sh", "helm"),
         ("deploy/container/source-services/rpms.tsv", ""),
         ("deploy/container/source-services/smoke.sh", ""),
+        (".github/scripts/worker-podman-smoke.sh", "podman_smoke"),
+        ("crates/ubs-worker/tests/rootless_podman.rs", "podman_smoke"),
+        (
+            "crates/ubs-worker/tests/fixtures/podman-smoke.spec",
+            "podman_smoke",
+        ),
+        (
+            "crates/ubs-worker/tests/fixtures/project-public-key.asc",
+            "podman_smoke",
+        ),
+        ("crates/ubs-worker/tests/support/gateway.rs", "podman_smoke"),
+        ("crates/ubs-worker/tests/support/idp.rs", "podman_smoke"),
+        (
+            "crates/ubs-worker/tests/support/leap_rpm.rs",
+            "podman_smoke",
+        ),
+        ("crates/ubs-worker/tests/support/mod.rs", "podman_smoke"),
+        ("crates/ubs-worker/tests/support/replay.rs", "podman_smoke"),
+        ("crates/ubs-worker/tests/support/storage.rs", "podman_smoke"),
+        ("crates/ubs-worker/tests/support/tls.rs", "podman_smoke"),
+        ("crates/ubs-worker/tests/support/worker.rs", "podman_smoke"),
+        ("crates/ubs-worker/tests/support/native_kvm.rs", ""),
+        (
+            "crates/ubs-builder/tests/fixtures/leap_patch/file-attributes.spec",
+            "builder_corpus podman_smoke",
+        ),
+        (
+            "crates/ubs-builder/tests/fixtures/leap_patch/inspection-rpms.lock",
+            "builder_corpus podman_smoke",
+        ),
+        (
+            "crates/ubs-builder/tests/fixtures/leap_patch/prepare.sh",
+            "builder_corpus podman_smoke",
+        ),
+        (
+            "crates/ubs-builder/tests/fixtures/leap_patch/rpms.lock",
+            "builder_corpus podman_smoke",
+        ),
+        (
+            "crates/ubs-builder/tests/fixtures/leap_patch/support.rs",
+            "builder_corpus podman_smoke",
+        ),
+        (
+            "crates/ubs-builder/tests/fixtures/leap_patch/hello.txt",
+            "builder_corpus",
+        ),
         ("deploy/kind/run.sh", "helm"),
         ("deploy/helm/chart.yaml", "helm"),
         ("deploy/helm/ubs/tests/seed_contract.py", "helm seed"),
@@ -156,6 +222,7 @@ fn selects_only_affected_jobs() -> Result<()> {
             ("source_corpus", result.source_corpus),
             ("builder_corpus", result.builder_corpus),
             ("binary_corpus", result.binary_corpus),
+            ("podman_smoke", result.podman_smoke),
         ]
         .into_iter()
         .filter_map(|(name, run)| run.then_some(name))
@@ -206,13 +273,19 @@ fn preserves_first_reason_across_nul_delimited_paths() -> Result<()> {
     let fixture_path = "crates/ubs-source/tests/fixtures/source-corpus/index.json";
     let seed_path = "webui/openapi/ui-api-v1.json";
     let paths = format!(
-        "deploy/helm/a\nb\0crates/ubs-proto/x.proto\0deploy/helm/c\0{fixture_path}\0{seed_path}\0deploy/staging/seed/seed.sh\0Cargo.lock\0"
+        "deploy/helm/a\nb\0crates/ubs-proto/x.proto\0deploy/helm/c\0\
+         deploy/container/Containerfile\0deploy/container/smoke.sh\0\
+         {fixture_path}\0{seed_path}\0deploy/staging/seed/seed.sh\0Cargo.lock\0"
     );
     let result = select(&workspace, &plan, &paths)?;
     assert_eq!(result.reasons["helm"], "deploy/helm/a\nb");
     assert_eq!(result.reasons["proto"], "crates/ubs-proto/x.proto");
     assert_eq!(result.reasons["seed"], seed_path);
     assert_eq!(result.reasons["source_corpus"], fixture_path);
+    assert_eq!(
+        result.reasons["podman_smoke"],
+        "deploy/container/Containerfile"
+    );
     Ok(())
 }
 

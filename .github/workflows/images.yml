@@ -114,9 +114,37 @@ jobs:
           arch: amd64
           version: ${{ needs.resolve.outputs.sha_tag }}
 
+  smoke-worker:
+    name: Smoke test (worker, amd64)
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      SQLX_OFFLINE: 'true'
+    permissions:
+      contents: read
+    steps:
+      - *checkout-build
+      - uses: ./.github/actions/build-image
+        with:
+          target: worker
+          arch: amd64
+          version: ${{ needs.resolve.outputs.sha_tag }}
+      - run: rustup toolchain install
+      - run: bash .github/scripts/apt-install.sh podman crun uidmap cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ubs-leap-patch-fixture
+          key: leap-patch-rpms-${{ hashFiles('crates/ubs-builder/tests/fixtures/leap_patch/*.lock') }}
+      - name: Build RPM under rootless Podman
+        run: bash .github/scripts/worker-podman-smoke.sh ubs-worker:smoke
+
   publish-worker-candidate:
     name: Publish worker candidate (amd64)
-    needs: resolve
+    needs: [resolve, smoke-worker]
     if: >-
       !github.event.repository.fork && (
         needs.resolve.outputs.channel == 'main' || needs.resolve.outputs.channel == 'smoke'

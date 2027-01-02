@@ -61,7 +61,11 @@ impl Session {
         .await;
     }
 
-    pub(crate) fn select_rpm(&self, require_pesign: bool) -> anyhow::Result<Selection> {
+    pub(crate) fn select_rpm(
+        &self,
+        isolation: IsolationPolicy,
+        require_pesign: bool,
+    ) -> anyhow::Result<Selection> {
         let capabilities = decode_capabilities(&self.hello)?;
         let offer = capabilities
             .offers()
@@ -87,7 +91,7 @@ impl Session {
             execution_class: capabilities.execution_class(),
             offer: offer.clone(),
             required_features,
-            isolation: IsolationPolicy::Kvm,
+            isolation,
             pool: self.hello.pool.clone(),
         })
     }
@@ -465,6 +469,16 @@ impl GatewayServer {
             .get(&job)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub(super) fn live_log_tail(&self, job: u64) -> String {
+        // A publication assertion may panic while holding the journal lock.
+        let journal = self
+            .journal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let log = journal.logs.get(&job).map_or(&[][..], Vec::as_slice);
+        String::from_utf8_lossy(&log[log.len().saturating_sub(8192)..]).into_owned()
     }
 
     pub(crate) fn starts(&self, job: u64) -> usize {
