@@ -703,12 +703,9 @@ KVM or Kubernetes build-worker test.
 
 Each lane runs independently: `opensuse` and `openeuler` use `rpm`,
 `debian` uses `deb`, `arch` uses `arch`, and `alpine` uses `apk`. To run only
-some lanes, use **Run workflow** with a comma-separated list of distinct lane
-names and no spaces (for example, `debian,alpine`). Leave the input empty for
-all five. Before GitHub can dispatch the workflow from `main`, a push to the
-same-repository delivery branch `ubs-834-nightly-native-install` runs all
-five lanes for the delivery PR. Fork pushes and arbitrary PRs do not trigger
-it.
+some lanes, use **Run workflow** on `main` with a comma-separated list of
+distinct lane names and no spaces (for example, `debian,alpine`). Leave the
+input empty for all five.
 
 To reproduce a lane locally, use a disposable Linux x86_64 host with cgroup
 v2, Docker, rootless Podman with `crun` and subordinate UID/GID ranges,
