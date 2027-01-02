@@ -1628,62 +1628,43 @@ and `ubs-worker-podman@staging-podman.service` (pool `staging-podman`,
 port `9466`). The KVM unit is a site-local copy of `ubs-worker@.service`.
 Both units read `/etc/ubs/worker-<instance>.yaml`.
 
-1. Record the previous verified release and image references for rollback
-   (see [release upgrades](../release/README.md#upgrade-or-roll-back)).
-   In a root shell, set `commit` to the target release commit and extract
-   the binary from its pinned image, not `latest`. Proceed only if each
-   step succeeds.
+On each Leap 16.0 host, run [upgrade-worker.sh](upgrade-worker.sh) from
+the repository checkout. Record the previous verified binary and save
+the Podman config for [rollback](../release/README.md#upgrade-or-roll-back).
+Set `commit` to the target 40-character commit SHA or pass the verified
+tagged image or digest directly (not `latest`).
 
-   ```sh
-   image=ghcr.io/kailiu42/ubs-worker:sha-${commit:?set the release commit}
-   tmp=$(mktemp) &&
-     cid=$(podman create "$image") &&
-     podman cp "$cid:/usr/bin/ubs-worker" "$tmp" &&
-     podman rm "$cid"
-   ```
+```sh
+deploy/staging/upgrade-worker.sh --dry-run "${commit:?set the release commit}"
+sudo deploy/staging/upgrade-worker.sh "$commit"
+```
 
-   If extraction fails, clean up the temporary file and container and
-   do not stop the workers.
-2. Stop both instances with `systemctl stop` and wait for them to drain
-   before replacing the shared binary:
+Dry run prints the plan without pulling an image, reading host configs,
+or changing the host. The upgrade retries the pull before taking either
+unit offline. It then stops and drains both units, installs the new
+binary with `install -m 0755`, and uses `restorecon` if available
+(required on SELinux Enforcing hosts). Never `mv` the binary from `/tmp`
+or `podman cp` it directly into `/usr/bin`: a leftover
+`container_var_run_t` label can cause systemd `203/EXEC Permission denied`.
 
-   ```sh
-   systemctl stop ubs-worker-kvm@staging-kvm.service \
-     ubs-worker-podman@staging-podman.service
-   ```
+The script replaces `ghcr.io/kailiu42/ubs-worker:sha-…` image values under
+the block-style `workloads.package.images` map in the Podman config.
+If you use a different tag or registry, retain the saved config with
+the standard image pins for a later upgrade to a different release. See
+[Podman worker upgrades](../worker/README.md#upgrade-an-existing-podman-worker).
+It validates the KVM config as root and the Podman config as
+`staging-podman` before starting either service. Continue to the next
+host only when both local `/readyz` endpoints return HTTP `200`.
 
-3. Install the temporary binary as root and restore its SELinux context:
+If an upgrade fails after draining the units, do not continue to the
+next host. To roll back, stop and drain both units on the affected host,
+restore the previous verified binary with `install` and `restorecon`,
+restore the saved Podman config, and repeat config validation, startup,
+and readiness checks.
 
-   ```sh
-   install -o root -g root -m 0755 "$tmp" /usr/bin/ubs-worker &&
-     restorecon -v /usr/bin/ubs-worker &&
-     rm -f "$tmp"
-   ```
+Check script changes from the repository root:
 
-   Never `mv` a binary from `/tmp` or `podman cp` directly to
-   `/usr/bin/ubs-worker`. On SELinux Enforcing hosts, this can leave a
-   `container_var_run_t` label and cause systemd `203/EXEC` with
-   `Permission denied`.
-4. In `/etc/ubs/worker-staging-podman.yaml`, update the executor image tags
-   under `workloads.package.images` to the same `sha-<commit>`. See
-   [Podman worker upgrades](../worker/README.md#upgrade-an-existing-podman-worker).
-   Validate both configurations before starting either unit:
-
-   ```sh
-   /usr/bin/ubs-worker config validate --config /etc/ubs/worker-staging-kvm.yaml &&
-     /usr/bin/ubs-worker config validate --config /etc/ubs/worker-staging-podman.yaml
-   ```
-
-5. Start both units and check readiness locally:
-
-   ```sh
-   systemctl start ubs-worker-kvm@staging-kvm.service \
-     ubs-worker-podman@staging-podman.service
-   curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9464/readyz
-   curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9466/readyz
-   ```
-
-   Both endpoints must return HTTP `200` before upgrading the next host.
-   To roll back, stop and drain both units on the affected host again,
-   restore the previous verified binary with `install` and `restorecon`,
-   revert the executor image tags, and repeat validation and readiness.
+```sh
+bash -n deploy/staging/upgrade-worker.sh
+shellcheck deploy/staging/upgrade-worker.sh
+```
