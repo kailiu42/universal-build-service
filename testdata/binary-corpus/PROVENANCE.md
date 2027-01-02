@@ -70,11 +70,35 @@ release and version are separate, and module identity comes from ELF
 `.modinfo` with the owning kernel RPM name as source. Payload values are the
 RPM compressor tag or the archive compression suffix.
 
-`UBS_BINARY_CORPUS_DIR=/path/to/output bash refresh.sh --full` adds the 300
+`UBS_BINARY_CORPUS_DIR=/path/to/output bash refresh.sh --full` adds the 330
 packages in [`full.lock`](full.lock) to a copy of the curated corpus. The lock
-pins 90 openSUSE Leap 16.0, 90 openEuler 24.03 LTS, and 120 Arch packages from
-the 2026-11-15 snapshot. Hashes were verified against the distribution indexes
-(openSUSE's published SHA-512 was verified before computing the locked
-SHA-256). The expanded binaries are not checked in. Cached bytes are checked
-against the lock each time before use. Use the same directory as
-`UBS_BINARY_CORPUS_DIR` when running the publisher corpus tests.
+pins 90 openSUSE Leap 16.0 packages, 90 openEuler 24.03 LTS packages, 120 Arch
+packages from the 2026-11-15 snapshot, and 30 Alpine v3.22 packages. Hashes were
+verified against the distribution indexes (openSUSE's published SHA-512 was
+verified before computing the locked SHA-256). The expanded binaries are not
+checked in. Cached bytes are checked against the lock each time before use.
+Use the same directory as `UBS_BINARY_CORPUS_DIR` when running the publisher
+corpus tests.
+
+### Expanded Alpine fixtures
+
+All 30 APKs are unmodified downloads from Alpine's official v3.22
+`main/x86_64` CDN. The
+[`APKINDEX.tar.gz`](https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/APKINDEX.tar.gz)
+and each package's control segment were verified against
+[Alpine's `6165ee59` RSA key](https://alpinelinux.org/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub).
+Each control checksum and package size matched the signed index, and each
+compressed payload matched the `datahash` in its signed `.PKGINFO`. The lock
+records SHA-256 of the full APK and the license from the signed metadata.
+The Alpine CDN serves current package versions; if a pinned URL returns
+HTTP 404 on a cold cache, verify the replacement against the signed index
+and refresh its version, URL, and SHA-256 together.
+
+| Boundary | Observed in the downloaded APKs |
+| --- | --- |
+| Install and upgrade scripts | `nginx` contains `.pre-install`, `.post-install`, and `.post-upgrade`; `dhcpcd` contains `.pre-install` and `.post-upgrade`. |
+| Trigger | `fontconfig` contains `.trigger` and declares `/usr/share/fonts/*` in `.PKGINFO`. |
+| Per-file PAX metadata | `fping` stores a binary `SCHILY.xattr.security.capability` attribute and an `APK-TOOLS.checksum.SHA1` record on `usr/sbin/fping`. |
+| Payload links | `tzdata` hardlinks `usr/share/zoneinfo/Africa/Accra` to `usr/share/zoneinfo/Africa/Abidjan`. `fontconfig` has relative config symlinks, while `nginx` has an absolute symlink from `var/lib/nginx/logs` to `/var/log/nginx`. |
+| Noarch and splits | `curl`, `libcurl`, `curl-dev`, and `curl-doc` share origin `curl`; `.PKGINFO` marks `curl-doc` as `noarch`. `cups-openrc`, `icu-data-en`, and `tzdata` are also `noarch`. |
+| Package scale | `dhcpcd-openrc` is under 2 KiB compressed with three payload entries; `python3` is about 7.7 MiB compressed with 779 payload entries. |

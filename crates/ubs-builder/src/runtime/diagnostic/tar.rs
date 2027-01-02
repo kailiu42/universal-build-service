@@ -157,7 +157,7 @@ pub(super) fn walk_members(
         if effective != raw_name {
             member_path(raw_name, kind)?;
         }
-        if format == Format::ApkSegment && (name != effective || extensions.present()) {
+        if format == Format::ApkSegment && name != effective {
             return Err(Reason::Unsupported);
         }
         let size = extensions.size.unwrap_or(header.size);
@@ -542,7 +542,7 @@ impl Extensions {
         if self.local {
             return Err(Reason::DuplicateKey);
         }
-        if body.is_empty() || format == Format::ApkSegment {
+        if body.is_empty() {
             return Err(Reason::Unsupported);
         }
         self.local = true;
@@ -572,7 +572,8 @@ impl Extensions {
                 return Err(Reason::DuplicateKey);
             }
             match key {
-                b"path" | b"linkpath" => {
+                // The APK signature and control segments use wire names.
+                b"path" | b"linkpath" if format != Format::ApkSegment => {
                     if value.len() > MAX_PATH {
                         return Err(Reason::LimitPath);
                     }

@@ -83,6 +83,22 @@ fn selects_only_affected_jobs() -> Result<()> {
             "builder_corpus",
         ),
         (
+            "crates/ubs-builder/src/runtime/diagnostic/tar.rs",
+            "builder_corpus binary_corpus podman_smoke",
+        ),
+        (
+            "crates/ubs-builder/tests/package_diff.rs",
+            "builder_corpus binary_corpus",
+        ),
+        (
+            "crates/ubs-builder/tests/package_diff/corpus.rs",
+            "builder_corpus binary_corpus",
+        ),
+        (
+            "crates/ubs-builder/src/core/alpine.rs",
+            "builder_corpus binary_corpus",
+        ),
+        (
             "crates/ubs-publisher/tests/publish_round.rs",
             "binary_corpus",
         ),
