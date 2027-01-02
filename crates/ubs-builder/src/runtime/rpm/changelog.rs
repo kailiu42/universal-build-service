@@ -19,13 +19,19 @@ pub(super) fn select<'a>(
         .into_iter()
         .filter_map(|source| {
             let name = service_basename(source);
-            let candidate = name.strip_suffix(".changes")?;
-            // Of all exact and ancestor matches, the longest is the closest.
-            let matched = !candidate.is_empty()
-                && stem
-                    .strip_prefix(candidate)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.']));
-            Some((source, name, matched.then_some(candidate.len())))
+            name.strip_suffix(".changes")?;
+            // OBS looks for `<stem>.changes` anywhere in the normalized name,
+            // trying successively shorter variants before using the fallback.
+            let matched = std::iter::successors(Some(stem), |stem| {
+                stem.rsplit_once(['-', '.']).map(|(prefix, _)| prefix)
+            })
+            .take_while(|stem| !stem.is_empty())
+            .find(|&stem| {
+                name.match_indices(".changes")
+                    .any(|(index, _)| name[..index].ends_with(stem))
+            })
+            .map(str::len);
+            Some((source, name, matched))
         })
         .min_by(|(a, an, am), (b, bn, bm)| {
             bm.cmp(am)
@@ -291,6 +297,44 @@ mod tests {
             select("demo.spec", ["shared.changes"]),
             Some("shared.changes")
         );
+    }
+
+    #[test]
+    fn selects_obs_substring_match_before_a_general_fallback() {
+        let sources = ["a.changes", "cross-glibc.changes", "longer-glibc.changes"];
+        assert_eq!(select("glibc.spec", sources), Some("cross-glibc.changes"));
+        assert_eq!(
+            select("glibc-utils.flavor.spec", sources),
+            Some("cross-glibc.changes")
+        );
+        assert_eq!(
+            select("glibc.spec", ["cross-glibc.changes", "glibc.changes"]),
+            Some("glibc.changes")
+        );
+    }
+
+    #[test]
+    fn retains_date_like_prose_and_quoted_changelog_in_the_body() -> anyhow::Result<()> {
+        let input = b"Wed Mar 12 10:00:00 UTC 2025 - Real Author <real@example.com>\n\
+            - Update to version 2.0 (upstream release notes cover changes\n\
+            \x20\x20from Jan 12 2024 until today)\n\
+            - Imported spec changelog from Fedora:\n\
+            \x20\x20* Thu Jan 01 2015 John Doe <john@example.org> - 1.2-1\n\
+            \x20\x20- initial\n\
+            - Next bullet\n\
+            Tue Mar 11 10:00:00 UTC 2025 - Older <o@example.com>\n\
+            - old\n";
+        let expected = b"* Wed Mar 12 2025 Real Author <real@example.com>\n\
+            - Update to version 2.0 (upstream release notes cover changes\n\
+            \x20\x20from Jan 12 2024 until today)\n\
+            - Imported spec changelog from Fedora:\n\
+            \x20\x20* Thu Jan 01 2015 John Doe <john@example.org> - 1.2-1\n\
+            \x20\x20- initial\n\
+            - Next bullet\n\
+            * Tue Mar 11 2025 Older <o@example.com>\n\
+            - old\n";
+        assert_eq!(convert(input)?.as_deref(), Some(expected.as_slice()));
+        Ok(())
     }
 
     #[test]
