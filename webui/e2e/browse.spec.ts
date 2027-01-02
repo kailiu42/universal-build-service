@@ -571,7 +571,9 @@ test("shares the page size between Packages, Projects and Monitor across reloads
     .getByRole("region", { name: "Recent", exact: true });
   await expect(recent.getByRole("link")).toHaveText(["Factory", "Other"]);
   await recent.getByRole("link", { name: "Factory" }).click();
-  await expect(table.getByRole("link", { name: "hello" })).toBeVisible();
+  await expect(
+    table.getByRole("link", { name: "hello", exact: true }),
+  ).toBeVisible();
   await expect(recent.getByRole("link")).toHaveText(["Factory", "Other"]);
 });
 
