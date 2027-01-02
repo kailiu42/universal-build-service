@@ -71,6 +71,15 @@ complete ownership and dependency rules; coordinate changes across domains.
   the full `preflight()` function, `/proc/self/mountinfo`, or `native_inputs`
   validation as applicable. Fix related defects together and add regression
   tests rather than handling one failed check per patch.
+- **Distro build-tool boundary.** When a command, tool, or script is
+  missing from the buildroot, first determine whether it belongs to the
+  external build engine (e.g. host-side `obs-build`'s `changelog2spec`)
+  or comes from a standard distro buildroot package (e.g.
+  `build-mkbaselibs`, `rpm-build`, or `post-build-checks`). For distro
+  packages, fix `prjconf` (`Required:`, `Preinstall:`, or `Support:`) or
+  the bootstrap seed. Follow the worker scope above: do not skip the
+  step, add a fallback, or recreate the tool in `ubs-worker` or
+  `ubs-builder`.
 - **No dual runs against the old build engine.** Use real builds in the
   staging Verify project as the acceptance evidence for build behavior;
   see the [Staging runbook](deploy/staging/README.md).
