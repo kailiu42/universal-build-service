@@ -86,8 +86,16 @@ pub(super) fn select<'a>(
     let helm = closure(workspace, ["ubs-admin"])?;
     let fuzz = closure(workspace, plan.fuzz.iter().map(|f| f.package.as_str()))?;
     let loom = closure(workspace, plan.loom.iter().map(String::as_str))?;
-    let miri = closure(workspace, ["ubs-solv-sys"])?;
-    let asan_solv = closure(workspace, ["ubs-solv-sys", "ubs-solv"])?;
+    let miri = closure(workspace, ["ubs-solv-sys", "ubs-libsolv-sys"])?;
+    let asan_solv = closure(
+        workspace,
+        [
+            "ubs-solv-sys",
+            "ubs-solv",
+            "ubs-libsolv-sys",
+            "ubs-resolver",
+        ],
+    )?;
     let source_corpus = closure(workspace, ["ubs-source"])?;
     let builder_corpus = closure(workspace, ["ubs-builder"])?;
     let binary_corpus = closure(workspace, ["ubs-publisher", "ubs-repostore", "ubs-signer"])?;
@@ -180,6 +188,8 @@ pub(super) fn select<'a>(
         }
         if path.starts_with("crates/ubs-solv/")
             || path.starts_with("crates/ubs-solv-sys/")
+            || path.starts_with("crates/ubs-libsolv-sys/")
+            || path.starts_with("crates/ubs-resolver/")
             || path.starts_with("crates/ubs-scheduler/")
             || path.starts_with("testdata/solver/")
             || vendored_libsolv

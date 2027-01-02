@@ -16,9 +16,10 @@ mod reexports;
 mod verification;
 
 const LICENSE: &str = "Apache-2.0";
-const UNSAFE_EXCEPTION: &str = "ubs-solv-sys";
+const UNSAFE_EXCEPTIONS: &[&str] = &["ubs-libsolv-sys", "ubs-solv-sys"];
 /// Crates whose distribution license differs from the workspace default.
 const LICENSE_EXCEPTIONS: &[(&str, &str)] = &[
+    ("ubs-libsolv-sys", "Apache-2.0 AND BSD-3-Clause"),
     ("ubs-solv", "GPL-2.0-or-later"),
     ("ubs-solv-sys", "GPL-2.0-or-later AND BSD-3-Clause"),
     ("ubs-buildrecipe", "GPL-2.0-only OR GPL-3.0-only"),
@@ -304,10 +305,16 @@ fn validate(architecture: &Architecture, workspace: &Workspace) -> Vec<String> {
                 "{name} is listed in architecture.toml but missing from the workspace"
             ));
         }
-        if rule.allow_unsafe != (name == UNSAFE_EXCEPTION) {
-            violations.push(format!(
-                "{name} has invalid allow-unsafe policy: only {UNSAFE_EXCEPTION} must set allow-unsafe = true"
-            ));
+        match (
+            UNSAFE_EXCEPTIONS.contains(&name.as_str()),
+            rule.allow_unsafe,
+        ) {
+            (true, false) => violations.push(format!("{name} must set allow-unsafe = true")),
+            (false, true) => violations.push(format!(
+                "{name} must not set allow-unsafe = true: only {} may do so",
+                UNSAFE_EXCEPTIONS.join(", ")
+            )),
+            _ => {}
         }
         for dependency in rule
             .allowed_dependencies
@@ -341,8 +348,8 @@ fn validate(architecture: &Architecture, workspace: &Workspace) -> Vec<String> {
         if !krate.publish_disabled {
             violations.push(format!("{name} must have publish = false"));
         }
-        if name == UNSAFE_EXCEPTION {
-            validate_unsafe_lints(&krate.lints, &mut violations);
+        if UNSAFE_EXCEPTIONS.contains(&name.as_str()) {
+            validate_unsafe_lints(name, &krate.lints, &mut violations);
         } else if !krate.lints.workspace {
             violations.push(format!(
                 "{name} must inherit workspace lints with [lints] workspace = true"
@@ -461,10 +468,10 @@ fn validate_reexports_policy(
     }
 }
 
-fn validate_unsafe_lints(lints: &Lints, violations: &mut Vec<String>) {
+fn validate_unsafe_lints(name: &str, lints: &Lints, violations: &mut Vec<String>) {
     if lints.workspace || lints.rust.contains_key("unsafe_code") {
         violations.push(format!(
-            "{UNSAFE_EXCEPTION} must use local lints without setting unsafe_code"
+            "{name} must use local lints without setting unsafe_code"
         ));
     }
     let required = [
@@ -501,7 +508,7 @@ fn validate_unsafe_lints(lints: &Lints, violations: &mut Vec<String>) {
     for (tool, settings, lint, level, label) in required {
         if settings.get(lint).map(LintSetting::level) != Some(level) {
             violations.push(format!(
-                "{UNSAFE_EXCEPTION} must set [lints.{tool}] {lint} = \"{label}\""
+                "{name} must set [lints.{tool}] {lint} = \"{label}\""
             ));
         }
     }

@@ -6680,6 +6680,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ubs-libsolv-sys"
+version = "0.1.0"
+dependencies = [
+ "bindgen",
+ "cc",
+ "cmake",
+ "thiserror",
+]
+
+[[package]]
 name = "ubs-mcp"
 version = "0.1.0"
 dependencies = [
@@ -6880,6 +6890,16 @@ dependencies = [
  "ubs-yocto",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "ubs-resolver"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "ubs-libsolv-sys",
 ]
 
 [[package]]

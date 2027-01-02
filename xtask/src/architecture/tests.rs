@@ -1,6 +1,17 @@
 use super::*;
 
-const SOLV_SYS_MANIFEST: &str = include_str!("../../../crates/ubs-solv-sys/Cargo.toml");
+const STRICT_LOCAL_LINTS: &str = r#"
+    [rust]
+    rust_2018_idioms = "warn"
+    unsafe_op_in_unsafe_fn = "deny"
+
+    [clippy]
+    dbg_macro = "warn"
+    todo = "warn"
+    unwrap_used = "warn"
+    undocumented_unsafe_blocks = "deny"
+    multiple_unsafe_ops_per_block = "deny"
+"#;
 
 fn fixture() -> Result<(Architecture, Workspace)> {
     let architecture: Architecture = toml::from_str(include_str!("../../../architecture.toml"))?;
@@ -9,8 +20,8 @@ fn fixture() -> Result<(Architecture, Workspace)> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../crates")
             .join(name);
-        let lints = if name == UNSAFE_EXCEPTION {
-            toml::from_str::<Manifest>(SOLV_SYS_MANIFEST)?.lints
+        let lints = if UNSAFE_EXCEPTIONS.contains(&name.as_str()) {
+            toml::from_str(STRICT_LOCAL_LINTS)?
         } else {
             Lints {
                 workspace: true,
@@ -179,15 +190,35 @@ fn missing_lint_inheritance_is_rejected() -> Result<()> {
 #[test]
 fn unsafe_exception_requires_local_guard() -> Result<()> {
     let (architecture, mut workspace) = fixture()?;
-    krate(&mut workspace, UNSAFE_EXCEPTION)?
-        .lints
-        .clippy
-        .remove("undocumented_unsafe_blocks");
+    for name in ["ubs-libsolv-sys", "ubs-solv-sys"] {
+        krate(&mut workspace, name)?
+            .lints
+            .clippy
+            .remove("undocumented_unsafe_blocks");
+    }
 
-    assert_diagnostic(
-        &validate(&architecture, &workspace),
-        r#"ubs-solv-sys must set [lints.clippy] undocumented_unsafe_blocks = "deny""#,
-    );
+    let violations = validate(&architecture, &workspace);
+    for name in ["ubs-libsolv-sys", "ubs-solv-sys"] {
+        assert_diagnostic(
+            &violations,
+            &format!(r#"{name} must set [lints.clippy] undocumented_unsafe_blocks = "deny""#),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unsafe_opt_in_is_required_for_both_bindings_and_forbidden_elsewhere() -> Result<()> {
+    let (mut architecture, workspace) = fixture()?;
+    rule(&mut architecture, "ubs-libsolv-sys")?.allow_unsafe = false;
+    rule(&mut architecture, "ubs-solv-sys")?.allow_unsafe = false;
+    rule(&mut architecture, "ubs-resolver")?.allow_unsafe = true;
+
+    let violations = validate(&architecture, &workspace);
+    for name in ["ubs-libsolv-sys", "ubs-solv-sys"] {
+        assert_diagnostic(&violations, &format!("{name} must set allow-unsafe = true"));
+    }
+    assert_diagnostic(&violations, "ubs-resolver must not set allow-unsafe = true");
     Ok(())
 }
 
@@ -214,11 +245,16 @@ fn license_exception_matches_exactly() -> Result<()> {
     );
 
     krate(&mut workspace, "ubs-solv-sys")?.license = Some(LICENSE.into());
+    krate(&mut workspace, "ubs-libsolv-sys")?.license = Some(LICENSE.into());
     krate(&mut workspace, "ubs-model")?.license = Some("GPL-2.0-or-later AND BSD-3-Clause".into());
     let violations = validate(&architecture, &workspace);
     assert_diagnostic(
         &violations,
         r#"ubs-solv-sys must have license = "GPL-2.0-or-later AND BSD-3-Clause""#,
+    );
+    assert_diagnostic(
+        &violations,
+        r#"ubs-libsolv-sys must have license = "Apache-2.0 AND BSD-3-Clause""#,
     );
     assert_diagnostic(&violations, r#"ubs-model must have license = "Apache-2.0""#);
 

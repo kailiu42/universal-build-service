@@ -13,4 +13,6 @@ minimal patches in patches/ applied by update-libsolv.sh:
 - 0002-arch-package-source-name.patch: preserve `.PKGINFO` pkgbase as
   SOLVABLE_SOURCENAME in repo_add_arch_pkg. Drop this patch when the pinned
   upstream release includes equivalent package archive support.
+- 0003-zstdread-truncated-eof.patch: return -1 instead of spinning forever in
+  zstdread() when a truncated zstd stream reaches EOF with an incomplete frame.
 The crate builds it offline; the updater is only for intentional refreshes.

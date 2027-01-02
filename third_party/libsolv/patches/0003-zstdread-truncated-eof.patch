@@ -1,0 +1,35 @@
+From: ubs-libsolv-sys vendor patch
+Subject: [PATCH] solv_xfopen: stop zstdread() from spinning on truncated streams
+
+When a zstd stream reaches EOF mid-frame, ZSTD_decompressStream() returns a
+non-zero hint without consuming input or producing output, causing zstdread()
+to loop forever. Return -1 on EOF with no forward progress.
+
+diff --git a/ext/solv_xfopen.c b/ext/solv_xfopen.c
+index eecbd3b2..c41b02d0 100644
+--- a/ext/solv_xfopen.c
++++ b/ext/solv_xfopen.c
+@@ -466,14 +466,20 @@ static ssize_t zstdread(void *cookie, char *buf, size_t len)
+ 	    eof = 1;
+ 	}
+       if (ret || !eof)
+-        ret = ZSTD_decompressStream(zstdfile->dstream, &zstdfile->out, &zstdfile->in);
++	{
++	  size_t old_in = zstdfile->in.pos;
++	  size_t old_out = zstdfile->out.pos;
++	  ret = ZSTD_decompressStream(zstdfile->dstream, &zstdfile->out, &zstdfile->in);
++	  if (ZSTD_isError(ret))
++	    return -1;
++	  if (eof && ret != 0 && zstdfile->in.pos == old_in && zstdfile->out.pos == old_out)
++	    return -1;
++	}
+       if (ret == 0 && eof)
+ 	{
+ 	  zstdfile->eof = 1;
+ 	  return zstdfile->out.pos;
+ 	}
+-      if (ZSTD_isError(ret))
+-	return -1;
+       if (zstdfile->out.pos == len)
+ 	return len;
+     }

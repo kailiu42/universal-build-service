@@ -6,6 +6,10 @@ and assets in this repository are licensed under the Apache License,
 Version 2.0 (see LICENSE).
 
 Exceptions (components and fixtures with other licenses):
+- crates/ubs-libsolv-sys (Apache-2.0 Rust code, statically linked with
+  BSD-3-Clause libsolv; see crates/ubs-libsolv-sys/LICENSE)
+- crates/ubs-libsolv-sys/tests/fixtures (upstream zlib packages; see
+  crates/ubs-libsolv-sys/tests/fixtures/PROVENANCE.md)
 - crates/ubs-solv (GPL-2.0-or-later; see crates/ubs-solv/LICENSE)
 - crates/ubs-solv-sys (GPL-2.0-or-later Rust and native shim, statically linked
   with BSD-3-Clause libsolv; see crates/ubs-solv-sys/LICENSE)
@@ -30,7 +34,10 @@ third-party GPL-2.0 and MIT source service packages (see
 deploy/container/source-services/rpms.tsv) and is distributed under
 Apache-2.0 AND GPL-2.0-only AND MIT.
 
-All other workspace binaries and runtime OCI images built from
+Binaries that statically link ubs-libsolv-sys and no GPL-licensed crates
+are distributed under Apache-2.0 AND BSD-3-Clause.
+
+All remaining workspace binaries and runtime OCI images built from
 deploy/container/Containerfile (ubsc, ubs-webui, ubs-mcp,
 ubs-builder-runner, ubs-guest-agent, ubs-admin,
 ubs-service-runner, etc.) do not link those GPL-licensed crates and are
