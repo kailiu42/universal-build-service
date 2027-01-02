@@ -8,10 +8,15 @@
 //!   cargo test -p ubs-builder --test leap_patch -- --ignored --test-threads=1 --skip buildtime
 //! ```
 //! The lock records `sha256 name epoch version release arch`. The source row
-//! is the signed Leap 16 GNU patch SRPM. The remaining rows are the clean
+//! is the signed Leap 16 GNU patch SRPM. The build dependencies come from a
 //! Leap 16 OSS zypper transaction for rpm-build, gcc, make, ed, patch, tar,
 //! gzip, xz, diffutils, coreutils, findutils, grep, sed, gawk, and glibc-devel
-//! (`--no-recommends --download-only`). Replay does not run a resolver.
+//! (`--no-recommends --download-only`), plus the Leap RPMs
+//! `postgresql18-devel-mini` and `libxml2-devel`. They model an install plan
+//! frozen after prjconf `Ignore` rules excluded `this-is-only-for-build-envs`
+//! and `readline-devel`, respectively. The normal patch replay uses this
+//! shared lock for both clean builds, exercising transaction preflight and
+//! actual installation without running a resolver.
 //! The separate inspection lock supplies `getcap` for offline installation
 //! verification; it is not part of the build transaction.
 //!
@@ -50,7 +55,7 @@ mod fixture;
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{BufReader, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -63,13 +68,15 @@ use fixture::{
 };
 use md5::Md5;
 use prost::Message;
+use rpm::{BuildConfig, CompressionType, FileOptions, PackageBuilder};
 use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir};
 use ubs_proto::builder::{
     PROTOCOL_MAJOR, PROTOCOL_MINOR, decode_frame, encode_frame, frame_body_len,
     v1::{
-        BuildLane, BuildReport, Cancel, CheckOutcome, Envelope, ExecutionProfile, FileEntry,
-        FileRole, IsolationClass, Manifest, Outcome, Phase, ServerIdentity, Start, StopReason,
+        Blob, BuildLane, BuildReport, BuildSpec, Cancel, CheckOutcome, Dependency, DependencyFlags,
+        Envelope, ExecutionProfile, FileEntry, FileRole, InputOrigin, InputOriginKind,
+        IsolationClass, Manifest, Nevra, Outcome, Phase, ServerIdentity, Start, StopReason,
         VerifiedAck, WindowAck,
         build_limits::Budget,
         build_spec::Identity,
@@ -87,11 +94,14 @@ const DYNAMIC_REQUIREMENT: &str = "ubs-fixture-no-such-package";
 const TESTSUITE_RECIPE: &str = include_str!("fixtures/leap_patch/testsuite-only.spec");
 const TESTSUITE_PACKAGE: &str = "ubs-testsuite-only";
 const TESTSUITE_MARKER: &str = "ubs-fixture-testsuite-ran";
+const CONFLICT_PACKAGE: &str = "ubs-fixture-file-conflict";
+const CONFLICT_PATH: &str = "/usr/bin/patch";
 
 #[derive(Copy, Clone)]
 enum Variant {
     Official,
     Capacity,
+    FileConflict,
     FileAttributes,
     InvalidFileOwner,
     TestsuiteOnly,
@@ -106,7 +116,11 @@ enum Variant {
 impl Variant {
     fn recipe(self, input: &str) -> Cow<'_, str> {
         let variant = match self {
-            Self::Official | Self::Capacity | Self::FileAttributes | Self::Buildtime(..) => {
+            Self::Official
+            | Self::Capacity
+            | Self::FileConflict
+            | Self::FileAttributes
+            | Self::Buildtime(..) => {
                 return Cow::Borrowed(input);
             }
             Self::InvalidFileOwner => {
@@ -242,7 +256,63 @@ struct Run {
     report: BuildReport,
     output: TempDir,
     log: Vec<u8>,
+    phases: Vec<Phase>,
     stopped: Option<StopReason>,
+}
+
+fn append_conflicting_rpm(fixture: &Fixture, spec: &mut BuildSpec) -> Result<()> {
+    let mut builder =
+        PackageBuilder::new(CONFLICT_PACKAGE, "1", "MIT", ARCH, "File conflict fixture");
+    builder.using_config(
+        BuildConfig::v4()
+            .source_date(1_700_000_000)
+            .compression(CompressionType::None),
+    );
+    let package = builder
+        .with_file_contents(
+            "not the Leap patch executable\n",
+            FileOptions::new(CONFLICT_PATH),
+        )?
+        .build()?;
+    let mut bytes = Vec::new();
+    package.write(&mut bytes)?;
+
+    let inputs = spec.inputs.as_mut().context("fixture inputs")?;
+    let last = inputs.objects.last().context("fixture recipe object")?;
+    let object_id = last.id + 1;
+    OpenOptions::new()
+        .append(true)
+        .open(fixture.work.path().join("objects"))?
+        .write_all(&bytes)?;
+    inputs.objects.push(Blob {
+        id: object_id,
+        disk_offset: last.disk_offset + last.size_bytes,
+        size_bytes: bytes.len() as u64,
+        sha256: Sha256::digest(&bytes).to_vec(),
+    });
+    inputs
+        .dependencies
+        .as_mut()
+        .context("fixture dependencies")?
+        .entries
+        .push(Dependency {
+            object_id,
+            nevra: Some(Nevra {
+                name: CONFLICT_PACKAGE.into(),
+                epoch: None,
+                version: Some("1".into()),
+                release: Some("1".into()),
+                arch: Some(ARCH.into()),
+            }),
+            binary: Some(format!("{CONFLICT_PACKAGE}-1-1.{ARCH}.rpm")),
+            origin: Some(InputOrigin {
+                kind: InputOriginKind::Local.into(),
+                ..Default::default()
+            }),
+            flags: Some(DependencyFlags::default()),
+            ..Default::default()
+        });
+    Ok(())
 }
 
 fn run(fixture: &mut Fixture, variant: Variant) -> Result<Run> {
@@ -262,7 +332,7 @@ fn run(fixture: &mut Fixture, variant: Variant) -> Result<Run> {
         _ => fixture.spec(
             &run_id,
             profile,
-            matches!(variant, Variant::Official),
+            matches!(variant, Variant::Official | Variant::FileConflict),
             |recipe| variant.recipe(recipe),
         )?,
     };
@@ -284,6 +354,9 @@ fn run(fixture: &mut Fixture, variant: Variant) -> Result<Run> {
             })
             .context("fixture recipe source")?;
         recipe.name = spec.recipe.clone();
+    }
+    if matches!(variant, Variant::FileConflict) {
+        append_conflicting_rpm(fixture, &mut spec)?;
     }
     spec.identity = Some(Identity::Server(ServerIdentity {
         job_id: 1,
@@ -410,6 +483,7 @@ fn run(fixture: &mut Fixture, variant: Variant) -> Result<Run> {
     }
     let mut host_seq = 3;
     let mut log = Vec::new();
+    let mut phases = Vec::new();
     let mut manifest: Option<(u64, Manifest)> = None;
     let mut files = BTreeMap::new();
     let mut frame = Vec::new();
@@ -500,7 +574,11 @@ fn run(fixture: &mut Fixture, variant: Variant) -> Result<Run> {
             }
             Body::Stopping(value) => stopped = Some(StopReason::try_from(value.reason)?),
             Body::Finished(value) => break value.report.context("missing final report")?,
-            Body::PhaseStarted(value) => eprintln!("{run_id}: {:?}", value.phase()),
+            Body::PhaseStarted(value) => {
+                let phase = value.phase();
+                eprintln!("{run_id}: {phase:?}");
+                phases.push(phase);
+            }
             Body::PhaseEnded(_) | Body::Sample(_) | Body::Heartbeat(_) => {}
             other => return Err(anyhow!("unexpected runner event {other:?}")),
         }
@@ -545,6 +623,7 @@ fn run(fixture: &mut Fixture, variant: Variant) -> Result<Run> {
         report,
         output,
         log,
+        phases,
         stopped,
     })
 }
@@ -770,6 +849,36 @@ fn leap_patch_offline_replay() -> Result<()> {
             &source,
         )?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicit Leap RPM fixture setup, Docker, and cgroup v2"]
+fn leap_patch_offline_file_conflict_fails_preflight() -> Result<()> {
+    let mut fixture = Fixture::prepare(false)?;
+    let failed = run(&mut fixture, Variant::FileConflict)?;
+    expect_outcome(&failed, Outcome::InfrastructureFailure)?;
+    let log = String::from_utf8_lossy(&failed.log);
+    ensure!(
+        failed.report.failure_stage == Some(Phase::Bootstrap.into())
+            && log.contains("check offline RPM transaction")
+            && log.lines().any(|line| {
+                line.contains(CONFLICT_PATH)
+                    && line.contains("conflicts between attempted installs")
+                    && line.contains(CONFLICT_PACKAGE)
+                    && line.contains("patch-")
+            }),
+        "expected RPM file conflict during transaction preflight:\n{}",
+        log_tail(&failed.log)
+    );
+    ensure!(
+        !failed.phases.contains(&Phase::Install)
+            && !failed.phases.contains(&Phase::Build)
+            && !log.contains("command=\"rpmbuild\""),
+        "file conflict reached installation or rpmbuild: {:?}\n{}",
+        failed.phases,
+        log_tail(&failed.log)
+    );
     Ok(())
 }
 
