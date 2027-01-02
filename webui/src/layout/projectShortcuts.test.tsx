@@ -23,20 +23,32 @@ afterEach(() => {
   window.localStorage.removeItem(recentKey);
 });
 
-test("validates stored lists independently and keeps five distinct recent visits in MRU order", () => {
+test("validates stored lists independently and restores the last eight distinct projects in order", () => {
   window.localStorage.setItem(favoritesKey, "{invalid");
   window.localStorage.setItem(
     recentKey,
-    JSON.stringify(["A", 4, "Bad/name", "A", "B", "home:ada", "C", "D", "E"]),
+    JSON.stringify([
+      "A",
+      4,
+      "Bad/name",
+      "B",
+      "home:ada",
+      "C",
+      "D",
+      "E",
+      "F",
+      "G",
+      "H",
+      "A",
+    ]),
   );
   const { result, unmount } = renderHook(useProjectShortcuts, {
     wrapper: forAda,
   });
   expect(result.current.favorites).toEqual([]);
-  expect(result.current.recent).toEqual(["A", "B", "home:ada", "C", "D"]);
+  const recent = ["B", "home:ada", "C", "D", "E", "F", "G", "H"];
+  expect(result.current.recent).toEqual(recent);
   act(() => {
-    result.current.recordVisit("C");
-    result.current.recordVisit("New");
     result.current.toggleFavorite("C");
     result.current.toggleFavorite("New");
     result.current.toggleFavorite("C");
@@ -45,13 +57,33 @@ test("validates stored lists independently and keeps five distinct recent visits
 
   const restored = renderHook(useProjectShortcuts, { wrapper: forAda });
   expect(restored.result.current.favorites).toEqual(["New"]);
-  expect(restored.result.current.recent).toEqual([
-    "New",
-    "C",
-    "A",
-    "B",
-    "home:ada",
-  ]);
+  expect(restored.result.current.recent).toEqual(recent);
+});
+
+test("appends first visits and evicts only the earliest addition even after it is revisited", () => {
+  const projects = ["A", "B", "C", "D", "E", "F", "G", "H"];
+  const { result, unmount } = renderHook(useProjectShortcuts, {
+    wrapper: forAda,
+  });
+  for (const [index, project] of projects.entries()) {
+    act(() => result.current.recordVisit(project));
+    expect(result.current.recent).toEqual(projects.slice(0, index + 1));
+  }
+
+  const writes = vi.spyOn(Storage.prototype, "setItem");
+  act(() => {
+    result.current.recordVisit("C");
+    result.current.recordVisit("A");
+  });
+  expect(result.current.recent).toEqual(projects);
+  expect(writes).not.toHaveBeenCalled();
+
+  act(() => result.current.recordVisit("I"));
+  const retained = ["B", "C", "D", "E", "F", "G", "H", "I"];
+  expect(result.current.recent).toEqual(retained);
+  unmount();
+  const restored = renderHook(useProjectShortcuts, { wrapper: forAda });
+  expect(restored.result.current.recent).toEqual(retained);
 });
 
 test("keeps in-memory changes isolated by identity while storage writes fail", () => {
@@ -85,7 +117,7 @@ test("keeps in-memory changes isolated by identity while storage writes fail", (
   identity = "user:ada";
   rerender();
   expect(result.current.favorites).toEqual(["Private"]);
-  expect(result.current.recent).toEqual(["Second", "Private"]);
+  expect(result.current.recent).toEqual(["Private", "Second"]);
   identity = undefined;
   rerender();
   expect(result.current.favorites).toEqual([]);
