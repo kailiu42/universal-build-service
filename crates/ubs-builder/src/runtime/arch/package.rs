@@ -270,6 +270,7 @@ pub(super) struct SourceInfo {
     pub arches: Vec<String>,
     pub packages: Vec<DeclaredPackage>,
     pub sources: BTreeSet<String>,
+    pub(super) pgp_keys: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -312,7 +313,7 @@ pub(super) fn parse_srcinfo(contents: &str) -> Result<SourceInfo> {
         ensure!(
             !key.is_empty()
                 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                && value.bytes().all(|b| !b.is_ascii_control()),
+                && (key == "validpgpkeys" || value.bytes().all(|b| !b.is_ascii_control())),
             "invalid .SRCINFO field"
         );
         ensure!(
@@ -342,6 +343,17 @@ pub(super) fn parse_srcinfo(contents: &str) -> Result<SourceInfo> {
                     info.packages.is_empty() && version_fields.insert(key, value).is_none(),
                     "misplaced or repeated .SRCINFO {key}"
                 );
+            }
+            "validpgpkeys" => {
+                // Only exact pkgbase fingerprints are eligible for import; makepkg lints the recipe.
+                if info.packages.is_empty()
+                    && matches!(value.len(), 40 | 64)
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+                {
+                    info.pgp_keys.insert(value.to_owned());
+                }
             }
             "arch" => {
                 let arches = info
@@ -654,6 +666,8 @@ fn member_path(path: &[u8], kind: EntryType) -> Result<&Path> {
 
 #[cfg(test)]
 mod tests {
+    use sha2::Sha256;
+
     use super::*;
 
     const SRCINFO: &[u8] = b"\
@@ -724,6 +738,68 @@ pkgname = two
                 "accepted misplaced or invalid field {field}"
             );
         }
+    }
+
+    #[test]
+    fn arch_srcinfo_corpus_pgp_keys() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/arch-srcinfo");
+        let manifest = std::fs::read_to_string(fixtures.join("manifest.txt"))?;
+        for line in manifest.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let name = fields.next().context("missing fixture pkgbase")?;
+            let revision = fields.next().context("missing Arch revision")?;
+            let sha256 = fields.next().context("missing fixture SHA-256")?;
+            let expected: BTreeSet<_> = fields
+                .filter(|&fingerprint| fingerprint != "-")
+                .map(str::to_owned)
+                .collect();
+            let path = fixtures.join(format!("{name}.SRCINFO"));
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            assert_eq!(
+                hex::encode(Sha256::digest(contents.as_bytes())),
+                sha256,
+                "{name} at {revision}: fixture SHA-256"
+            );
+            let info = parse_srcinfo(&contents)
+                .with_context(|| format!("parsing {name} at {revision}"))?;
+            assert_eq!(info.base, name);
+            assert_eq!(info.pgp_keys, expected, "{name}: validpgpkeys");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pgp_keys_require_full_uppercase_pkgbase_fingerprints() -> Result<()> {
+        let srcinfo = "\
+            pkgbase = family\n\
+            pkgver = 1\n\
+            pkgrel = 1\n\
+            arch = any\n\
+            validpgpkeys = 0123456789ABCDEF0123456789ABCDEF01234567\n\
+            validpgpkeys = 0123456789ABCDEF0123456789ABCDEF01234567\n\
+            validpgpkeys = 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n\
+            validpgpkeys = 0123456789abcdef0123456789abcdef01234567\n\
+            validpgpkeys = 0123456789ABCDEF0123456789ABCDEF0123456G\n\
+            validpgpkeys = 0123456789ABCDEF0123456789ABCDEF0123\x00567\n\
+            validpgpkeys = 0123456789ABCDEF0123456789ABCDEF0123456\n\
+            validpgpkeys = 0123456789ABCDEF0123456789ABCDEF012345678\n\
+            validpgpkeys = 89ABCDEF01234567\n\
+            validpgpkeys =\n\
+            validpgpkeys_x86_64 = 1123456789ABCDEF0123456789ABCDEF01234567\n\
+            pkgname = one\n\
+            validpgpkeys = 2123456789ABCDEF0123456789ABCDEF01234567\n\
+            pkgname = two\n";
+        let keys = parse_srcinfo(srcinfo)?.pgp_keys;
+        let expected = [
+            "0123456789ABCDEF0123456789ABCDEF01234567",
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+        ];
+        assert!(
+            keys.iter().map(String::as_str).eq(expected),
+            "unexpected key set: {keys:?}"
+        );
+        Ok(())
     }
 
     #[test]

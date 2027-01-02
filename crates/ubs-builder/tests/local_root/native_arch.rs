@@ -1,28 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Offline GNU which 2.26-1 (the UBS-430 legacy replay inputs) and split-package
-//! acceptance. Run as a rootless Podman user with the capped reflink mounts
-//! described in `local_root.rs`. Set `UBS_ARCH_FIXTURE` to a cache directory.
-//! A populated QA `arch-2026-12-01` cache can be used directly. To populate a
-//! fresh cache, run from the repository root, with `UBS_ARCH_FIXTURE` set:
+//! Offline native Arch acceptance for GNU which 2.26-1, split packages and
+//! signed zlib 1:1.4-1. Run as a rootless Podman user with the capped reflink
+//! mounts described in `local_root.rs`. To prepare the cache, run from the
+//! repository root with `UBS_ARCH_FIXTURE` set to a cache directory:
 //!
 //! ```sh
 //! set -eu
-//! mkdir -p "$UBS_ARCH_FIXTURE"
-//! lock=crates/ubs-qa/e2e/fixtures/arch/lock.tsv
-//! awk -F '\t' '!/^#/ && $1 !~ /\/which-2[.]25-1-/ {print $1, $3}' "$lock" |
-//! while read -r location digest; do
-//!     file="$UBS_ARCH_FIXTURE/${location##*/}"
-//!     curl -fsSL "https://archive.archlinux.org/repos/2026/12/01/$location" -o "$file"
-//!     printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
-//! done
+//! bash crates/ubs-builder/tests/fixtures/arch_signed/prepare.sh "$UBS_ARCH_FIXTURE"
 //! curl -fsSL https://gitlab.archlinux.org/archlinux/packaging/packages/which/-/raw/2.26-1/PKGBUILD \
 //!   -o "$UBS_ARCH_FIXTURE/PKGBUILD"
 //! curl -fsSL https://ftp.gnu.org/gnu/which/which-2.26.tar.gz \
 //!   -o "$UBS_ARCH_FIXTURE/which-2.26.tar.gz"
-//! image=$(awk -F '"' '/^arch = / {print $2}' crates/ubs-qa/e2e/images.toml)
-//! podman pull --platform linux/amd64 "$image"
 //! cargo test -p ubs-builder --test local_root native_arch:: -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! The `native_arch::builds_signed_zlib_offline` filter only needs the setup
+//! script, not the separate GNU which downloads.
 //!
 //! To use another already loaded x86_64 Linux tooling image with `mount`,
 //! `setpriv`, and `chroot`, set `UBS_ARCH_TOOL_IMAGE` to its immutable image
@@ -34,12 +27,13 @@
 use super::{
     ARCH, Command, Dependency, File, Harness, ID_MAP, InputObject, InstallFlags, LocalBudget,
     LocalProfile, LocalRun, Podman, PublicInputs, PublicOrigin, Root, Session, Source, bind,
-    budget, checked, log_tail, podman_unshare, required_path,
+    budget, checked, log_tail, podman_unshare, required_path, source_bytes,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
 use std::{
     env, fs,
+    io::Read as _,
     path::{Path, PathBuf},
 };
 use tempfile::{TempDir, tempdir};
@@ -52,6 +46,12 @@ const BOOTSTRAP_FLAGS: &str =
 const QA_IMAGES: &str = include_str!("../../../ubs-qa/e2e/images.toml");
 const WHICH: &str = "which-2.26-1-x86_64.pkg.tar.zst";
 const WHICH_SRC: &str = "which-2.26-1.src.tar.gz";
+const SIGNED_LOCK: &str = include_str!("../fixtures/arch_signed/inputs.tsv");
+const ZLIB_FINGERPRINT: &str = "5ED46A6721D365587791E2AA783FCD8E58BCAFBA";
+const ZLIB_SOURCE: &str = "zlib-1.4.tar.xz";
+const ZLIB_SIGNATURE: &str = "zlib-1.4.tar.xz.asc";
+const ZLIB_SRC: &str = "zlib-1:1.4-1.src.tar.gz";
+const OTHER_KEY: &str = "3690C240CE51B4670D30AD1C38EE757D69184620.asc";
 const WHICH_FILES: [(&str, u64, &str); 2] = [
     (
         "PKGBUILD",
@@ -221,6 +221,95 @@ fn which_sources(fixture: &Path, include_tarball: bool) -> Result<Vec<Source>> {
         })
         .map(|&(name, size, hash)| Ok(source(name, object(&fixture.join(name), size, hash)?)))
         .collect()
+}
+
+struct SignedFixture<'a> {
+    kind: &'a str,
+    name: &'a str,
+    size: u64,
+    digest: &'a str,
+}
+
+impl<'a> SignedFixture<'a> {
+    fn entries() -> impl Iterator<Item = Result<Self>> {
+        SIGNED_LOCK
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let mut fields = line.split('\t');
+                Ok(Self {
+                    kind: fields.next().context("missing signed fixture kind")?,
+                    name: fields.next().context("missing signed fixture filename")?,
+                    size: fields
+                        .next()
+                        .context("missing signed fixture size")?
+                        .parse()?,
+                    digest: fields.next().context("missing signed fixture SHA-256")?,
+                })
+            })
+    }
+
+    fn object(&self, fixture: &Path) -> Result<InputObject> {
+        object(&fixture.join(self.name), self.size, self.digest)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ZlibCase {
+    Signed,
+    NoKey,
+    BadSignature,
+    WrongKey,
+    ExtraPrimaryKey,
+}
+
+fn signed_zlib_run(test: &Setup, case: ZlibCase) -> Result<LocalRun> {
+    let key_name = format!("{ZLIB_FINGERPRINT}.asc");
+    let mut sources = Vec::new();
+    let mut extra = Vec::new();
+    for entry in SignedFixture::entries() {
+        let entry = entry?;
+        match (entry.kind, entry.name) {
+            ("package", name) => extra.push(dependency(
+                name,
+                entry.object(&test.fixture)?,
+                InstallFlags::default(),
+            )?),
+            ("extract", "zlib-PKGBUILD") => {
+                sources.push(source("PKGBUILD", entry.object(&test.fixture)?));
+            }
+            ("download", ZLIB_SOURCE) => {
+                sources.push(source(ZLIB_SOURCE, entry.object(&test.fixture)?));
+            }
+            ("download", ZLIB_SIGNATURE) if !matches!(case, ZlibCase::BadSignature) => {
+                sources.push(source(ZLIB_SIGNATURE, entry.object(&test.fixture)?));
+            }
+            // A real detached signature by the same signer, but for a different
+            // release, keeps source checksums and key import out of this failure.
+            ("download", "zlib-1.3.2.tar.xz.asc") if matches!(case, ZlibCase::BadSignature) => {
+                sources.push(source(ZLIB_SIGNATURE, entry.object(&test.fixture)?));
+            }
+            ("extract", name)
+                if name == key_name.as_str()
+                    && matches!(case, ZlibCase::Signed | ZlibCase::BadSignature) =>
+            {
+                sources.push(source(&key_name, entry.object(&test.fixture)?));
+            }
+            ("download", OTHER_KEY) if matches!(case, ZlibCase::WrongKey) => {
+                sources.push(source(&key_name, entry.object(&test.fixture)?));
+            }
+            _ => {}
+        }
+    }
+    if matches!(case, ZlibCase::ExtraPrimaryKey) {
+        let mut keys = fs::read(test.fixture.join(&key_name))?;
+        keys.push(b'\n');
+        File::open(test.fixture.join(OTHER_KEY))?.read_to_end(&mut keys)?;
+        sources.push(source_bytes(&key_name, &keys)?);
+    }
+    let mut inputs = inputs(&test.fixture, "zlib", sources)?;
+    inputs.dependencies.extend(extra);
+    LocalRun::new(inputs, test.profile.clone(), test.budget)
 }
 
 fn split_sources() -> Result<Vec<Source>> {
@@ -440,6 +529,128 @@ const INSTALL_WHICH: &str = r#"
     /usr/bin/which --version | grep -F 'GNU which v2.26'
     test "$(PATH=/usr/bin /usr/bin/which bash)" = /usr/bin/bash
 "#;
+
+fn assert_zlib_outputs(test: &Setup, outputs: &VerifiedOutputs) -> Result<()> {
+    // LocalRun has already verified the manifest's main, split, debug, and
+    // source roles. Check the version and payload of each declared binary too.
+    let mut command = offline_client();
+    bind(&mut command, outputs.path(), "/artifacts", "ro,private,Z")?;
+    checked(command.args([test.install_image.as_str(), "-ec", INSPECT_ZLIB]))?;
+
+    let key_name = format!("{ZLIB_FINGERPRINT}.asc");
+    let key_path = Path::new("zlib").join("keys/pgp").join(&key_name);
+    let source_archive = File::open(outputs.path().join(ZLIB_SRC))?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(source_archive));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path()?.as_ref() == key_path.as_path() {
+            ensure!(
+                entry.header().entry_type().is_file(),
+                "archived PGP key must be a file"
+            );
+            let mut actual = Vec::new();
+            entry.read_to_end(&mut actual)?;
+            ensure!(
+                actual == fs::read(test.fixture.join(key_name))?,
+                "source archive did not preserve the supplied public key"
+            );
+            return Ok(());
+        }
+    }
+    bail!("source archive missing {}", key_path.display())
+}
+
+const INSPECT_ZLIB: &str = r#"
+    set -o pipefail
+    for name in zlib zlib-static minizip zlib-debug; do
+        package="/artifacts/$name-1:1.4-1-x86_64.pkg.tar.zst"
+        info=$(bsdtar -xOf "$package" .PKGINFO)
+        grep -Fx "pkgname = $name" <<< "$info"
+        grep -Fx "pkgver = 1:1.4-1" <<< "$info"
+        grep -Fx "arch = x86_64" <<< "$info"
+    done
+    bsdtar -tf /artifacts/zlib-1:1.4-1-x86_64.pkg.tar.zst | grep -Fx usr/lib/libz.so
+    bsdtar -tf /artifacts/zlib-static-1:1.4-1-x86_64.pkg.tar.zst | grep -Fx usr/lib/libz.a
+    bsdtar -tf /artifacts/minizip-1:1.4-1-x86_64.pkg.tar.zst | grep -Fx usr/lib/libminizip.so
+"#;
+
+#[test]
+#[ignore = "requires rootless Podman, the pinned Arch roots and the signed zlib fixture"]
+fn builds_signed_zlib_offline_and_rejects_invalid_trust() -> Result<()> {
+    let mut test = Setup::new()?;
+    let signed = signed_zlib_run(&test, ZlibCase::Signed)?;
+    let baseline = test.baseline()?;
+    let (installed, log) = test.observe(|session| signed.install(baseline.fresh(), session));
+    let identity = installed
+        .with_context(|| format!("install signed zlib build root:\n{}", log_tail(&log)))?
+        .identity();
+    let imported = format!("pgp_keys=imported fingerprints={ZLIB_FINGERPRINT}");
+    let wrong_key = format!(
+        "Arch PGP key file {ZLIB_FINGERPRINT}.asc does not contain exactly key {ZLIB_FINGERPRINT}"
+    );
+    for (case, diagnostic, import_log) in [
+        (ZlibCase::Signed, None, Some(imported.as_str())),
+        (
+            ZlibCase::NoKey,
+            Some("FAILED (unknown public key 783FCD8E58BCAFBA)"),
+            Some("pgp_keys=none"),
+        ),
+        (
+            ZlibCase::BadSignature,
+            Some("FAILED (bad signature from public key 783FCD8E58BCAFBA)"),
+            Some(imported.as_str()),
+        ),
+        (ZlibCase::WrongKey, Some(wrong_key.as_str()), None),
+        (ZlibCase::ExtraPrimaryKey, Some(wrong_key.as_str()), None),
+    ] {
+        let variant;
+        let run = if matches!(case, ZlibCase::Signed) {
+            &signed
+        } else {
+            variant = signed_zlib_run(&test, case)?;
+            &variant
+        };
+        let working = test.snapshot(&baseline, "working")?;
+        let (result, log) = test.observe(|session| run.build(working.work(identity), session));
+        let log_text = String::from_utf8_lossy(&log);
+        if let Some(marker) = import_log {
+            ensure!(
+                log_text.lines().any(|line| line == marker),
+                "{case:?} missing {marker}:\n{}",
+                log_tail(&log)
+            );
+            eprintln!("{case:?}: {marker}");
+        }
+        if let Some(diagnostic) = diagnostic {
+            let error = result.expect_err("an invalid signed fixture must not publish artifacts");
+            ensure!(
+                format!("{error:#}").contains("OUTCOME_RECIPE_FAILURE")
+                    && log_text.contains(diagnostic),
+                "{case:?}: expected RecipeFailure and {diagnostic}, got {error:#}:\n{}",
+                log_tail(&log)
+            );
+            eprintln!("{case:?}: {diagnostic}");
+        } else {
+            let outputs =
+                result.with_context(|| format!("build signed zlib:\n{}", log_tail(&log)))?;
+            // makepkg writes the signature result in pieces to stderr, which
+            // can be interleaved with stdout announcing source packaging.
+            ensure!(
+                log_text
+                    .rsplit_once("Verifying source file signatures with gpg...")
+                    .is_some_and(
+                        |(_, summary)| summary.contains(ZLIB_SOURCE) && summary.contains("Passed")
+                    ),
+                "makepkg did not report a good signature:\n{}",
+                log_tail(&log)
+            );
+            eprintln!("{case:?}: makepkg verified {ZLIB_SOURCE} (Passed)");
+            assert_zlib_outputs(&test, &outputs)?;
+        }
+        test.assert_staging_empty()?;
+    }
+    Ok(())
+}
 
 const ARCH_TERMINAL: &[u8] = br#"test "$(id -u):$(id -g)" = 399:399 && test -t 0 && test -t 1 && test "$(stty size)" = '31 93' && test -f /ubs-build/arch-recipe/PKGBUILD && test ! -e /objects && test ! -e /ubs-builder-runner && test "$(getcap /usr/bin/newgidmap)" = '/usr/bin/newgidmap cap_setgid=ep' && awk '/^Cap(Prm|Eff):/ { if ($2 !~ /^0+$/) exit 1; count++ } END { if (count != 2) exit 1 }' /proc/self/status && awk -F: 'NR > 2 && $1 !~ /^[[:space:]]*lo$/ {exit 1}' /proc/net/dev
 exit $?
