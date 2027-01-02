@@ -1323,7 +1323,7 @@ impl PackageSelection {
             );
             Ok(Some((key, fingerprint)))
         };
-        self.manifest.reconcile_source_rpms(|group| {
+        self.manifest.reconcile_rpm_duplicates(|group| {
             let path = group.primary.path(format, &group.arch)?;
             let file = if group.from_build {
                 build_reader(area, id, group)?.open_artifact(&path)?
@@ -1331,10 +1331,10 @@ impl PackageSelection {
                 previous()?.open_artifact(&path)?
             };
             // Check even the groups that will not be linked, including their
-            // transfer receipts and the digest of the pinned source bytes.
+            // transfer receipts and the digest of the pinned bytes.
             group
                 .primary
-                .verify_source_rpm(file, &mut buffer, signing(group)?)
+                .verify_rpm_candidate(file, &mut buffer, signing(group)?)
         })?;
         let mut pending = destinations(&self.manifest.groups)?;
         for groups in self

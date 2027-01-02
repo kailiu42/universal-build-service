@@ -187,10 +187,53 @@ async fn different_content_at_the_same_target_keeps_the_served_snapshot() -> Res
 
 #[tokio::test]
 async fn multibuild_source_rpms_publish_main_then_fall_back_on_withdrawal() -> Result<()> {
+    publish_multibuild_rpms(
+        "src",
+        "ubs-repostore-fixture-1-1.src.rpm",
+        include_bytes!("data/main.src.rpm"),
+        include_bytes!("data/contrib.src.rpm"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn multibuild_debugsource_rpms_publish_main_then_fall_back_on_withdrawal() -> Result<()> {
+    const PACKAGE_NAME: &str = "openldap2_6-debugsource";
+    let build_rpm = |payload: &str| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        rpm::PackageBuilder::new(PACKAGE_NAME, "1", "MIT", X86, "Debug source fixture")
+            .using_config(
+                rpm::BuildConfig::v4()
+                    .source_date(1_700_000_000)
+                    .compression(rpm::CompressionType::None),
+            )
+            .with_file_contents(
+                payload,
+                rpm::FileOptions::new("/usr/src/debug/openldap2_6/source.c"),
+            )?
+            .build()?
+            .write(&mut bytes)?;
+        Ok(bytes)
+    };
+    let main = build_rpm("/* main */\n")?;
+    let contrib = build_rpm("/* contrib */\n")?;
+    publish_multibuild_rpms(
+        X86,
+        "openldap2_6-debugsource-1-1.x86_64.rpm",
+        &main,
+        &contrib,
+    )
+    .await
+}
+
+async fn publish_multibuild_rpms(
+    directory: &str,
+    name: &str,
+    main: &[u8],
+    contrib: &[u8],
+) -> Result<()> {
     const FLAVOR: &str = "ubs-repostore-fixture:contrib";
-    const NAME: &str = "ubs-repostore-fixture-1-1.src.rpm";
-    const MAIN: &[u8] = include_bytes!("data/main.src.rpm");
-    const CONTRIB: &[u8] = include_bytes!("data/contrib.src.rpm");
+    assert_ne!(main, contrib, "build units must produce different bytes");
     match std::process::Command::new("createrepo_c")
         .arg("--version")
         .output()
@@ -211,8 +254,9 @@ async fn multibuild_source_rpms_publish_main_then_fall_back_on_withdrawal() -> R
     let f = Fixture::start().await?;
     let publisher = f.with_tool("createrepo_c");
     let packages: &[common::PackageResults<'_>] =
-        &[(FLAVOR, &[(NAME, CONTRIB)]), (PACKAGE, &[(NAME, MAIN)])];
-    let assert_source = |producer: &str, expected: &[u8]| -> Result<()> {
+        &[(FLAVOR, &[(name, contrib)]), (PACKAGE, &[(name, main)])];
+    let path = format!("{directory}/{name}");
+    let assert_winner = |producer: &str, expected: &[u8]| -> Result<()> {
         use flate2::read::GzDecoder;
         use roxmltree::Document;
         use sha2::{Digest, Sha256};
@@ -223,10 +267,9 @@ async fn multibuild_source_rpms_publish_main_then_fall_back_on_withdrawal() -> R
             serde_json::from_slice(&fs::read(snapshot.join("manifest.json"))?)?;
         let groups = manifest["groups"].as_array().context("sealed groups")?;
         assert_eq!(groups.len(), 1);
-        let path = format!("src/{NAME}");
         let digest = hex::encode(Sha256::digest(expected));
         assert_eq!(groups[0]["package"], producer);
-        assert_eq!(groups[0]["primary"]["target"], path);
+        assert_eq!(groups[0]["primary"]["target"], path.as_str());
         assert_eq!(groups[0]["primary"]["sha256"], digest);
         let tree = snapshot.join("tree");
         assert_eq!(fs::read(tree.join(&path))?, expected);
@@ -244,10 +287,10 @@ async fn multibuild_source_rpms_publish_main_then_fall_back_on_withdrawal() -> R
         GzDecoder::new(fs::File::open(tree.join(href))?).read_to_string(&mut primary)?;
         let primary = Document::parse(&primary)?;
         let mut entries = primary.descendants().filter(|n| n.has_tag_name("package"));
-        let rpm = entries.next().context("indexed source RPM")?;
+        let rpm = entries.next().context("indexed winning RPM")?;
         assert!(
             entries.next().is_none(),
-            "source RPM was indexed more than once"
+            "primary metadata must index only the winning RPM"
         );
         let href = rpm
             .children()
@@ -266,7 +309,7 @@ async fn multibuild_source_rpms_publish_main_then_fall_back_on_withdrawal() -> R
             .await?;
         publisher.publish(f.id, None).await?;
         assert_eq!(f.status().await?.state, PublishState::Published);
-        assert_source(PACKAGE, MAIN)?;
+        assert_winner(PACKAGE, main)?;
     }
 
     let before = f.status().await?;
@@ -280,7 +323,7 @@ async fn multibuild_source_rpms_publish_main_then_fall_back_on_withdrawal() -> R
     let after = f.status().await?;
     assert_eq!(after.state, PublishState::Published);
     assert_eq!(after.inputs, before.inputs);
-    assert_source(FLAVOR, CONTRIB)?;
+    assert_winner(FLAVOR, contrib)?;
     f.close().await;
     Ok(())
 }

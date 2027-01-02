@@ -58,9 +58,11 @@ fn group(
 }
 
 const SOURCE_RPM: &str = "ubs-repostore-fixture-1-1.src.rpm";
+const DEBUG_RPM: &str = "openldap2_6-debugsource-2.6.13+157-lp160.1.1.x86_64.rpm";
+const DEBUGINFO_RPM: &str = "openldap2_6-debuginfo-2.6.13+157-lp160.1.1.x86_64.rpm";
 
 #[test]
-fn source_rpm_selection_is_stable_and_keeps_shared_winning_origins() -> Result<()> {
+fn rpm_selection_is_stable_and_keeps_shared_winning_origins() -> Result<()> {
     for (producers, expected) in [
         (vec![("hello", "a"), ("hello:contrib", "b")], vec!["hello"]),
         (vec![("hello:contrib", "b"), ("hello", "a")], vec!["hello"]),
@@ -73,39 +75,52 @@ fn source_rpm_selection_is_stable_and_keeps_shared_winning_origins() -> Result<(
             vec!["hello", "hello:contrib"],
         ),
     ] {
-        let mut manifest = Manifest::new(RepoFormat::RpmMd, None, "standard".parse()?);
-        for (producer, digest) in producers {
-            manifest.groups.push(group(
-                PublishedFormat::RpmMd,
-                "x86_64",
-                producer,
-                SOURCE_RPM,
-                digest,
-            )?);
+        for filename in [SOURCE_RPM, DEBUG_RPM, DEBUGINFO_RPM] {
+            let mut manifest = Manifest::new(RepoFormat::RpmMd, None, "standard".parse()?);
+            for &(producer, digest) in &producers {
+                manifest.groups.push(group(
+                    PublishedFormat::RpmMd,
+                    "x86_64",
+                    producer,
+                    filename,
+                    digest,
+                )?);
+            }
+            manifest.reconcile_rpm_duplicates(|_| Ok(0))?;
+            assert_eq!(destinations(&manifest.groups)?.len(), 1);
+            assert_eq!(
+                manifest
+                    .groups
+                    .iter()
+                    .map(|group| group.package.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
-        manifest.reconcile_source_rpms(|_| Ok(0))?;
-        assert_eq!(destinations(&manifest.groups)?.len(), 1);
-        assert_eq!(
-            manifest
-                .groups
-                .iter()
-                .map(|group| group.package.as_str())
-                .collect::<Vec<_>>(),
-            expected
-        );
     }
     Ok(())
 }
 
 #[test]
-fn source_rpm_selection_cannot_mask_other_destination_conflicts() -> Result<()> {
+fn rpm_selection_cannot_mask_other_destination_conflicts() -> Result<()> {
     for (filename, arch, package, origin) in [
         (SOURCE_RPM, "x86_64", "other:flavor", Some(1)),
         (SOURCE_RPM, "x86_64", "hello:other", Some(2)),
         (SOURCE_RPM, "x86_64", "hello:other", None),
         (SOURCE_RPM, "x86_64", "hello:contrib", Some(1)),
         (SOURCE_RPM, "aarch64", "hello:other", Some(1)),
+        (DEBUG_RPM, "x86_64", "hello:other", Some(2)),
+        (DEBUG_RPM, "x86_64", "other:flavor", Some(1)),
+        (DEBUG_RPM, "x86_64", "hello:other", None),
+        (DEBUG_RPM, "x86_64", "hello:contrib", Some(1)),
+        (DEBUG_RPM, "aarch64", "hello:other", Some(1)),
         ("hello-1-1.nosrc.rpm", "x86_64", "hello:other", Some(1)),
+        (
+            "hello-debuginfo-tools-1-1.noarch.rpm",
+            "x86_64",
+            "hello:other",
+            Some(1),
+        ),
         (RPM, "x86_64", "hello:other", Some(1)),
     ] {
         let format = PublishedFormat::RpmMd;
@@ -115,19 +130,13 @@ fn source_rpm_selection_cannot_mask_other_destination_conflicts() -> Result<()> 
             package_id,
             path_repository_id: None,
         });
-        // Do not rely solely on pairwise comparisons with the first flavor.
+        // A third producer must not be masked by a qualifying pair.
         manifest.groups = vec![
             group(format, "x86_64", "hello", filename, "a")?,
-            group(
-                format,
-                "x86_64",
-                "hello:contrib",
-                filename,
-                if arch == "aarch64" { "a" } else { "b" },
-            )?,
+            group(format, "x86_64", "hello:contrib", filename, "b")?,
             outsider,
         ];
-        manifest.reconcile_source_rpms(|_| panic!("unrelated conflict must not open an RPM"))?;
+        manifest.reconcile_rpm_duplicates(|_| panic!("unrelated conflict must not open an RPM"))?;
         let error = destinations(&manifest.groups).expect_err("genuine path conflict");
         assert!(
             error
@@ -140,56 +149,101 @@ fn source_rpm_selection_cannot_mask_other_destination_conflicts() -> Result<()> 
 
 #[test]
 fn source_rpm_selection_checks_header_identity_epoch_and_content() -> Result<()> {
-    use sha2::{Digest, Sha256 as Hasher};
-
     const MAIN: &[u8] = include_bytes!("../../tests/data/main.src.rpm");
     const CONTRIB: &[u8] = include_bytes!("../../tests/data/contrib.src.rpm");
     const OTHER_EPOCH: &[u8] = include_bytes!("../../tests/data/epoch.src.rpm");
     const BINARY: &[u8] = include_bytes!("../../../ubs-repostore/tests/data/fixture-1.rpm");
     for (other, filename, mismatch, expected) in [
-        (
-            OTHER_EPOCH,
-            SOURCE_RPM,
-            false,
-            "different source RPM epochs",
-        ),
-        (BINARY, SOURCE_RPM, false, "invalid source RPM identity"),
-        (&MAIN[..32], SOURCE_RPM, false, "invalid source RPM headers"),
-        (
-            CONTRIB,
-            "wrong-1-1.src.rpm",
-            false,
-            "invalid source RPM identity",
-        ),
+        (OTHER_EPOCH, SOURCE_RPM, false, "different RPM epochs"),
+        (BINARY, SOURCE_RPM, false, "invalid RPM identity"),
+        (&MAIN[..32], SOURCE_RPM, false, "invalid RPM headers"),
+        (CONTRIB, "wrong-1-1.src.rpm", false, "invalid RPM identity"),
         (CONTRIB, SOURCE_RPM, true, "content mismatch"),
     ] {
-        let mut manifest = Manifest::new(RepoFormat::RpmMd, None, "standard".parse()?);
-        for (package, bytes) in [("hello", MAIN), ("hello:contrib", other)] {
-            let mut group = group(PublishedFormat::RpmMd, "x86_64", package, filename, "a")?;
-            group.primary.size = bytes.len() as u64;
-            group.primary.sha256 = if mismatch && package == "hello:contrib" {
-                "b".repeat(64).parse()?
-            } else {
-                hex::encode(Hasher::digest(bytes)).parse()?
-            };
-            manifest.groups.push(group);
-        }
-        let error = manifest
-            .reconcile_source_rpms(|group| {
-                let bytes = if group.package.as_str() == "hello" {
-                    MAIN
-                } else {
-                    other
-                };
-                let mut file = tempfile::tempfile()?;
-                file.write_all(bytes)?;
-                std::io::Seek::rewind(&mut file)?;
-                group.primary.verify_source_rpm(file, &mut [0; 4096], None)
-            })
+        let error = reconcile_rpm_pair(filename, MAIN, other, mismatch)
             .expect_err("unverified source RPM candidates must fail publication");
         assert!(error.to_string().contains(expected), "{error:#}");
     }
     Ok(())
+}
+
+#[test]
+fn debug_rpm_selection_checks_the_losing_candidates_header_and_content() -> Result<()> {
+    const NAME: &str = "openldap2_6-debugsource";
+    let build = |name, arch, epoch, contents| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        rpm::PackageBuilder::new(name, "2.6.13+157", "OLDAP-2.8", arch, "Debug RPM")
+            .using_config(rpm::BuildConfig::v4().source_date(1_700_000_000))
+            .release("lp160.1.1")
+            .epoch(epoch)
+            .with_file_contents(contents, rpm::FileOptions::new("/usr/src/debug/fixture.c"))?
+            .build()?
+            .write(&mut bytes)?;
+        Ok(bytes)
+    };
+    let main = build(NAME, "x86_64", 0, "base")?;
+    let contrib = build(NAME, "x86_64", 0, "flavor")?;
+    let manifest = reconcile_rpm_pair(DEBUG_RPM, &main, &contrib, false)?;
+    assert_eq!(manifest.groups.len(), 1);
+    assert_eq!(manifest.groups[0].package.as_str(), "hello");
+    for (candidate, mismatch, expected) in [
+        (
+            build(NAME, "x86_64", 1, "flavor")?,
+            false,
+            "different RPM epochs",
+        ),
+        (
+            build(NAME, "aarch64", 0, "flavor")?,
+            false,
+            "invalid RPM identity",
+        ),
+        (
+            build("other-debugsource", "x86_64", 0, "flavor")?,
+            false,
+            "invalid RPM identity",
+        ),
+        (contrib, true, "content mismatch"),
+    ] {
+        let error = reconcile_rpm_pair(DEBUG_RPM, &main, &candidate, mismatch)
+            .expect_err("a bad losing debug RPM must fail publication");
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
+    Ok(())
+}
+
+fn reconcile_rpm_pair(
+    filename: &str,
+    main: &[u8],
+    contrib: &[u8],
+    bad_contrib_digest: bool,
+) -> Result<Manifest> {
+    use sha2::{Digest, Sha256 as Hasher};
+
+    let mut manifest = Manifest::new(RepoFormat::RpmMd, None, "standard".parse()?);
+    for (package, bytes) in [("hello", main), ("hello:contrib", contrib)] {
+        let mut group = group(PublishedFormat::RpmMd, "x86_64", package, filename, "a")?;
+        group.primary.size = bytes.len() as u64;
+        group.primary.sha256 = if bad_contrib_digest && package == "hello:contrib" {
+            "b".repeat(64).parse()?
+        } else {
+            hex::encode(Hasher::digest(bytes)).parse()?
+        };
+        manifest.groups.push(group);
+    }
+    manifest.reconcile_rpm_duplicates(|group| {
+        let bytes = if group.package.as_str() == "hello" {
+            main
+        } else {
+            contrib
+        };
+        let mut file = tempfile::tempfile()?;
+        file.write_all(bytes)?;
+        std::io::Seek::rewind(&mut file)?;
+        group
+            .primary
+            .verify_rpm_candidate(file, &mut [0; 4096], None)
+    })?;
+    Ok(manifest)
 }
 
 #[test]
