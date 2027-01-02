@@ -1,4 +1,5 @@
 #!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-or-later
 use strict;
 use warnings;
 use BSSolv;
@@ -67,8 +68,31 @@ sub expand {
         # can add file providers; do not accumulate them across requests.
         $pool->createwhatprovides($case->{pool}{unordered} // 0);
         my $xp = BSSolv::expander->new($pool, \%conf);
-        my ($ok, @items) = $xp->expand(@$request);
-        push @answers, $ok ? { packages => [sort @items] } : { errors => \@items };
+        my (@args, @native);
+        my $extract;
+        for my $arg (@$request) {
+            if ($arg eq '--extractnative--') {
+                push @args, $arg, \@native;
+                $extract = 1;
+            } else {
+                push @args, $arg;
+            }
+        }
+        my ($ok, @items) = $xp->expand(@args);
+        my $answer = $ok ? { packages => [sort @items] } : { errors => \@items };
+        if ($ok && $extract) {
+            my (@direct, @indirect);
+            my $part = \@direct;
+            for my $name (@native) {
+                if ($name eq '--directdepsend--') {
+                    $part = \@indirect;
+                } else {
+                    push @$part, $name;
+                }
+            }
+            $answer->{native} = { direct => [sort @direct], indirect => [sort @indirect] };
+        }
+        push @answers, $answer;
     }
     return \@answers;
 }
@@ -76,18 +100,14 @@ sub expand {
 sub evaluate {
     my ($case) = @_;
     my $kind = $case->{kind};
-    if ($kind eq 'load_solv') {
-        my $pool = BSSolv::pool->new;
-        my $repo = eval { $pool->repofromstr('damaged', $case->{bytes}) };
-        return $repo ? JSON::PP::true : JSON::PP::false;
-    }
-    if ($kind eq 'depsort' || $kind eq 'depsort2') {
+    if ($kind eq 'sort') {
         my @cycles;
         my @args = ($case->{dependencies}, $case->{map});
-        push @args, $case->{sources} if $kind eq 'depsort2';
+        my $source_sort = exists $case->{sources};
+        push @args, $case->{sources} if $source_sort;
         push @args, \@cycles, @{$case->{packages}};
         BSSolv::setdepsortsccs($sort_modes{$case->{mode} // 'cycles'});
-        my @order = $kind eq 'depsort' ? BSSolv::depsort(@args) : BSSolv::depsort2(@args);
+        my @order = $source_sort ? BSSolv::depsort2(@args) : BSSolv::depsort(@args);
         return { order => \@order, cycles => \@cycles };
     }
     if ($kind eq 'gen_meta') {
@@ -101,12 +121,12 @@ sub evaluate {
         BSSolv::add_meta(@args);
         return \@lines;
     }
-    if ($kind eq 'diffdepth') {
+    if ($kind eq 'depth_of_difference') {
         return BSSolv::diffdepth_meta($case->{left}, $case->{right});
     }
-    my ($pool, $repos) = load_pool($case->{pool});
+    my ($pool) = load_pool($case->{pool});
     return expand($pool, $case) if $kind eq 'expand';
-    if ($kind eq 'whatprovides') {
+    if ($kind eq 'providers') {
         my @results;
         for my $query (@{$case->{queries}}) {
             my @entries = map { identity($pool, $_) } grep { $_ > 1 } $pool->whatprovides($query);
@@ -114,7 +134,7 @@ sub evaluate {
         }
         return \@results;
     }
-    if ($kind eq 'prepare_hashes') {
+    if ($kind eq 'scheduling_maps') {
         my %notready = map {
             $_ => { map { $_ => 1 } @{$case->{notready}{$_}} }
         } sort keys %{$case->{notready} // {}};
@@ -125,13 +145,21 @@ sub evaluate {
         return { dep2pkg => \%packages, dep2src => $src, depislocal => [sort keys %$local],
                  notready => [sort keys %$blocked], subpacks => \%subs };
     }
-    if ($kind eq 'pkg2data') {
-        if (exists $case->{oracle_write}) {
-            $repos->[0]->tofile($case->{oracle_write});
-        }
+    if ($kind eq 'record') {
         return [map { $pool->pkg2data($_) } $pool->allpackages];
     }
     die "unknown case kind: $kind\n";
+}
+
+sub expansion_config {
+    my ($config) = @_;
+    my %result = map { $_ => $config->{$_} // [] } qw(prefer conflict);
+    $result{ignore} = [sort keys %{$config->{ignoreh} // {}}];
+    $result{fileprovides} = $config->{fileprovides} // {};
+    for my $flag (@flags) {
+        $result{$flag} = $config->{"expandflags:$flag"} ? JSON::PP::true : JSON::PP::false;
+    }
+    return \%result;
 }
 
 sub read_config {
@@ -141,12 +169,7 @@ sub read_config {
     my $config = Build::read_config_dist($spec->{prjconf}, $spec->{arch}, $dir);
     die "$spec->{prjconf}: expected $spec->{dist}, read $config->{binarytype}\n"
         unless $config->{binarytype} eq $spec->{dist};
-    my %result = map { $_ => $config->{$_} } qw(prefer ignore conflict);
-    $result{fileprovides} = $config->{fileprovides} // {};
-    for my $flag (@flags) {
-        $result{$flag} = $config->{"expandflags:$flag"} ? JSON::PP::true : JSON::PP::false;
-    }
-    return \%result;
+    return expansion_config($config);
 }
 
 sub prepare {
@@ -207,20 +230,19 @@ sub prepare {
         push @cases,
             { name => "$name/expand", kind => 'expand', pool => $pool_input,
               config => read_config($spec), requests => \@requests },
-            { name => "$name/whatprovides", kind => 'whatprovides', pool => $pool_input,
+            { name => "$name/whatprovides", kind => 'providers', pool => $pool_input,
               queries => \@queries },
-            { name => "$name/prepare_hashes", kind => 'prepare_hashes', pool => $pool_input,
+            { name => "$name/prepare_hashes", kind => 'scheduling_maps', pool => $pool_input,
               local => $name },
-            { name => "$name/depsort", kind => 'depsort', dependencies => \%graph,
+            { name => "$name/depsort", kind => 'sort', dependencies => \%graph,
               packages => \@names, mode => 'cycles' },
-            { name => "$name/depsort2", kind => 'depsort2', dependencies => \%source_graph,
+            { name => "$name/depsort2", kind => 'sort', dependencies => \%source_graph,
               packages => \@names, sources => \%sources, mode => 'sccs' },
             { name => "$name/gen_meta", kind => 'gen_meta', subpackages => [], algo => 'cycle_aware',
               lines => [@base_meta, @edge_meta] },
-            { name => "$name/diffdepth", kind => 'diffdepth', left => \@base_meta,
+            { name => "$name/diffdepth", kind => 'depth_of_difference', left => \@base_meta,
               right => join("\n", @base_meta, @edge_meta, '') },
-            { name => "$name/pkg2data", kind => 'pkg2data', pool => $pool_input,
-              oracle_write => "$name.oracle.solv" };
+            { name => "$name/pkg2data", kind => 'record', pool => $pool_input };
     }
     return \@cases;
 }
@@ -295,7 +317,7 @@ sub config_roots {
 }
 
 sub build_graph {
-    my ($input) = @_;
+    my ($input, $case_name) = @_;
     my ($config, $arch) = graph_config($input);
     require Build::Deb if $input->{dist} eq 'deb';
     my ($pool) = load_pool($input);
@@ -318,13 +340,18 @@ sub build_graph {
         $subpacks = {};
         push @{$subpacks->{$source->{$_}}}, $_ for sort keys %$source;
     }
-    my (%answers, %dependencies, %pkg2src);
+    my (%answers, %dependencies, %pkg2src, @case_packages);
     my $expander = BSSolv::expander->new($pool, $config);
     {
         no warnings qw(redefine once);
         # Exercise obs-build's BuildRequires/config pipeline with the same
         # expander used by OBS, not Build::Expand's pure Perl implementation.
-        local *Build::expand = sub { shift; return $expander->expand(@_); };
+        my $arguments;
+        local *Build::expand = sub {
+            shift;
+            $arguments = [@_] if defined $case_name;
+            return $expander->expand(@_);
+        };
         for my $package (@packages) {
             my $name = $package->{name};
             die "duplicate source: $name\n" if exists $pkg2src{$name};
@@ -339,15 +366,38 @@ sub build_graph {
                 $src = $dsc->{name};
                 $deps = $dsc->{deps};
                 $pkg2src{$name} = $src;
-                next if exists $dsc->{exclarch} && !grep { $_ eq $arch } @{$dsc->{exclarch}};
+                if (exists $dsc->{exclarch} && !grep { $_ eq $arch } @{$dsc->{exclarch}}) {
+                    push @case_packages, { name => $name, source => $src,
+                        subpacks => $subpacks->{$src} // [] } if defined $case_name;
+                    next;
+                }
             }
             die "$name: missing build dependencies\n" unless ref($deps) eq 'ARRAY';
             $pkg2src{$name} = $src;
-            my ($ok, @answer) = Build::get_deps($config, $subpacks->{$src} // [], @$deps);
+            my $outputs = $subpacks->{$src} // [];
+            $arguments = undef;
+            my ($ok, @answer) = Build::get_deps($config, $outputs, @$deps);
+            if (defined $case_name) {
+                die "$name: no expansion request was produced\n" unless defined $arguments;
+                # Only preinstall/support names that were not explicitly
+                # requested are filtered from the installed graph result.
+                my %requested = map { $_ => 1 } @$arguments;
+                my %excluded = map { $_ => 1 } grep { !$requested{$_} }
+                    (@{$config->{preinstall}}, @{$config->{support}});
+                push @case_packages, { name => $name, source => $src, subpacks => $outputs,
+                    args => $arguments, fallback => $deps, exclude => [sort keys %excluded] };
+                next;
+            }
             $answers{$name} = $ok ? { deps => \@answer } : { errors => \@answer };
             my $used = $ok ? \@answer : $deps;
             $dependencies{$name} = [grep { exists $source->{$_} || !exists $bin->{$_} } @$used];
         }
+    }
+    if (defined $case_name) {
+        return { name => $case_name, kind => 'build_graph',
+            pool => { dist => $input->{dist}, repositories => $input->{repositories} },
+            config => expansion_config($config), packages => \@case_packages,
+            binary_to_source => $source, known_binaries => [sort keys %$bin] };
     }
     my @groups;
     BSSolv::setdepsortsccs($sort_modes{both});
@@ -380,6 +430,9 @@ if ($mode eq 'prepare') {
         $pool->allpackages];
 } elsif ($mode eq 'build_graph') {
     $output = build_graph($input);
+} elsif ($mode eq 'graph-case') {
+    my $name = shift @ARGV // die "graph-case requires a case name\n";
+    $output = build_graph($input, $name);
 } elsif ($mode eq 'config_roots') {
     $output = config_roots($input);
 } elsif ($mode eq 'run') {
@@ -392,6 +445,6 @@ if ($mode eq 'prepare') {
     }
     $output = \%answers;
 } else {
-    die "usage: bssolv-oracle.pl [run|prepare|prepare_index|dump|build_graph|config_roots] < input.json\n";
+    die "usage: bssolv-oracle.pl [run|prepare|prepare_index|dump|build_graph|graph-case NAME|config_roots] < input.json\n";
 }
 print $json->pretty->encode($output);

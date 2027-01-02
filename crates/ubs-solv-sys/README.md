@@ -4,12 +4,18 @@ Static build of the vendored libsolv and the only `unsafe` code in the
 workspace. `ubs-solv` builds the Build Service (BSSolv) semantics on top of
 it in safe Rust.
 
+The native shim follows the Build Service conventions from Perl-BSSolv
+(https://github.com/openSUSE/perl-BSSolv, commit
+9c0a99d71b50760f4375f6d6a3066b9e13089895), which is a reference for
+repository cookies, package import flags, filtering and selection only.
+No Perl source or runtime is part of the production build.
+
 ## Building
 
-`build.rs` compiles `vendor/libsolv` (0.7.42 plus minimal patches in
-`vendor/patches/`; see [`vendor/PROVENANCE`](vendor/PROVENANCE)) with the same options as
-perl-BSSolv's bundled build, plus libsolv's own `qsort_r`. bindgen generates the
-bindings at build time.
+`build.rs` compiles [`third_party/libsolv/libsolv`](../../third_party/libsolv/libsolv)
+(0.7.42 plus the patches listed in [PROVENANCE](../../third_party/libsolv/PROVENANCE))
+with the same options as perl-BSSolv's bundled build, plus libsolv's own
+`qsort_r`. bindgen generates the bindings at build time.
 
 | Needed for | Debian/Ubuntu | openSUSE |
 | --- | --- | --- |
@@ -72,7 +78,8 @@ package path:
 - `repo_add_rpm` (`ext/repo_rpmdb.c`) leaked `state.rpmhead` on early-return
   error paths after `headfromfp` allocated it (both `headfromfp` failure paths
   and main-header short-read/magic/bounds failures after a valid signature
-  header). This is fixed by `vendor/patches/0001-rpm-header-cleanup.patch`.
+  header). This is fixed by
+  [`0001-rpm-header-cleanup.patch`](../../third_party/libsolv/patches/0001-rpm-header-cleanup.patch).
 
 Treat `.solv` bytes as a trusted cache that UBS wrote itself. Fuzzing
 libsolv's `repo_add_solv` found these defects on malformed input. The status is

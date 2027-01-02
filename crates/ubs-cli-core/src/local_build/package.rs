@@ -973,7 +973,7 @@ mod tests {
     use super::*;
 
     const APK: &[u8] =
-        include_bytes!("../../../ubs-solv/difftest/corpus/busybox-binsh-1.37.0-r24.apk");
+        include_bytes!("../../../../testdata/solver/corpus/busybox-binsh-1.37.0-r24.apk");
 
     #[test]
     fn alpine_reads_signed_and_unsigned_v2_with_the_backend_header_checksum() {

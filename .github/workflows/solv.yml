@@ -97,10 +97,10 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/solv-difftest/real-full/downloads
-          key: solver-indexes-${{ hashFiles('crates/ubs-solv/difftest/real/manifest.toml') }}
-      - run: bash crates/ubs-solv/difftest/nightly.sh --compare
+          key: solver-indexes-${{ hashFiles('testdata/solver/real/manifest.toml') }}
+      - run: bash testdata/solver/tools/nightly.sh --compare
       - if: ${{ !cancelled() }}
-        run: bash crates/ubs-solv/difftest/nightly.sh --full
+        run: bash testdata/solver/tools/nightly.sh --full
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -114,6 +114,7 @@ jobs:
           name: scheduler-full-input
           path: |
             target/solv-difftest/real-full/*.graph.json
+            target/solv-difftest/real-full/*.graph-case.json
             target/solv-difftest/real-full/*.graph-golden.json
             target/solv-difftest/real-full/*.prjconf
             target/solv-difftest/real-full/*.solv

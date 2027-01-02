@@ -118,6 +118,10 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("crates/recipe/fuzz/Cargo.toml", "fuzz"),
         ("crates/ubs-solv/src/lib.rs", "asan_solv"),
         ("crates/ubs-solv-sys/build.rs", "miri asan_solv"),
+        ("third_party/libsolv/libsolv/src/pool.c", "miri asan_solv"),
+        ("third_party/libsolv-other/src/pool.c", ""),
+        ("testdata/solver/real/manifest.toml", ""),
+        ("tools/solver-oracle/run.sh", ""),
         (".github/actions/verify-solv/action.yml", "miri asan_solv"),
         ("crates/ubs-source/src/lib.rs", "source_corpus"),
         (
@@ -308,7 +312,10 @@ fn selects_only_affected_jobs() -> Result<()> {
 fn selects_solver_corpus_only_for_its_own_inputs() -> Result<()> {
     let (workspace, plan) = fixture();
     for (path, expected) in [
-        ("crates/ubs-solv/difftest/real/manifest.toml", true),
+        ("testdata/solver/real/manifest.toml", true),
+        ("testdata/solver/tools/run-golden.sh", true),
+        ("third_party/libsolv/libsolv/src/pool.c", true),
+        ("tools/solver-oracle/run.sh", true),
         ("crates/ubs-solv-sys/build.rs", true),
         ("crates/ubs-scheduler/tests/real_graph.rs", true),
         ("deploy/staging/seed/slfo.prjconf", true),
@@ -321,6 +328,9 @@ fn selects_solver_corpus_only_for_its_own_inputs() -> Result<()> {
         ("crates/ubs-source/src/lib.rs", false),
         ("crates/helper/src/lib.rs", false),
         ("crates/ubs-solv-other/src/lib.rs", false),
+        ("testdata/solver-other/real/manifest.toml", false),
+        ("third_party/libsolv-other/src/pool.c", false),
+        ("tools/solver-oracle-other/run.sh", false),
         ("deploy/staging/seed/other.prjconf", false),
         ("docs/overview.md", false),
         ("Cargo.lock", false),

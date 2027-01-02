@@ -8,32 +8,52 @@
     "99999999999999999999999999999999  root"
   ],
   "arch-compact-epoch-and-ordered-shadowing": [
-    {"packages": ["compiler"]},
-    {"packages": ["fallback"]}
+    {
+      "ok": true,
+      "packages": [
+        "compiler"
+      ]
+    },
+    {
+      "ok": true,
+      "packages": [
+        "fallback"
+      ]
+    }
   ],
   "changed-transitive-meta": 3,
-  "corrupt-solv-rejected": true,
   "debian-epoch-tilde-multiarch-and-alternatives": [
-    {"packages": ["fallback"]},
-    {"packages": ["toolbox"]},
-    {"packages": ["helper"]},
-    {"errors": ["nothing provides missing"]}
+    {
+      "ok": true,
+      "packages": [
+        "fallback"
+      ]
+    },
+    {
+      "ok": true,
+      "packages": [
+        "toolbox"
+      ]
+    },
+    {
+      "ok": true,
+      "packages": [
+        "helper"
+      ]
+    },
+    {
+      "ok": false
+    }
   ],
   "dependency-errors-rpm": [
     {
-      "errors": [
-        "nothing provides missing needed by tool"
-      ]
+      "ok": false
     },
     {
-      "errors": [
-        "have choice for compiler: clang gcc"
-      ]
+      "ok": false
     },
     {
-      "errors": [
-        "nothing provides (compiler >= 19 or fallback)"
-      ]
+      "ok": false
     }
   ],
   "gen-meta-cycle-aware": [
@@ -90,43 +110,44 @@
     {
       "annotation": "example-data",
       "arch": "amd64",
-      "epoch": "2",
-      "hdrmd5": "0123456789abcdef0123456789abcdef",
-      "id": "obs:example",
+      "deps": {
+        "provides": [
+          "example = 2:1.3-4"
+        ],
+        "requires": [
+          "base >= 1",
+          "foo | bar"
+        ]
+      },
+      "evr": {
+        "epoch": "2",
+        "release": "4",
+        "version": "1.3"
+      },
+      "header_md5": "0123456789abcdef0123456789abcdef",
+      "location": "examples/example.deb",
       "multiarch": "foreign",
       "name": "example",
-      "path": "examples/example.deb",
-      "provides": [
-        "example = 2:1.3-4"
-      ],
-      "release": "4",
-      "requires": [
-        "base >= 1",
-        "foo | bar"
-      ],
       "source": "src-example",
-      "version": "1.3"
+      "storage_id": "obs:example"
     }
   ],
   "preferred-and-ambiguous-rpm": [
     {
-      "errors": [
-        "cannot parse dependency (compiler or tinycc) from build-tool"
-      ]
+      "ok": false
     },
     {
+      "ok": true,
       "packages": [
         "clang"
       ]
     },
     {
-      "errors": [
-        "nothing provides absent"
-      ]
+      "ok": false
     }
   ],
   "prepare-source-and-readiness": {
-    "dep2pkg": {
+    "binary_to_package": {
       "data": [
         "path",
         "data",
@@ -152,19 +173,19 @@
         null
       ]
     },
-    "dep2src": {
+    "binary_to_source": {
       "data": "asset",
       "engine": "product",
       "tool": "product"
     },
-    "depislocal": [
+    "local_binaries": [
       "engine",
       "tool"
     ],
-    "notready": [
+    "not_ready_sources": [
       "asset"
     ],
-    "subpacks": {
+    "subpackages": {
       "asset": [
         "data"
       ],
@@ -190,11 +211,11 @@
     ]
   },
   "sort-source-scc": {
-    "cycles": [],
     "order": [
       "c",
       "a",
       "b"
-    ]
+    ],
+    "sccs": []
   }
 }

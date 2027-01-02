@@ -1,0 +1,10 @@
+# An exception covers only this case and this exact pair of normalized values.
+# Unused/stale entries are failures, not permission to ignore future changes.
+
+# Registration format:
+# [[difference]]
+# case = "case-name"
+# oracle = '<normalized oracle result as JSON>'
+# rust = '<normalized legacy Rust result as JSON>'
+# reason = "Why the legacy result diverges from the independently verified oracle."
+difference = []

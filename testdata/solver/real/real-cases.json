@@ -1,0 +1,759 @@
+[
+  {
+    "kind": "expand",
+    "name": "opensuse/rich-if",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "oss",
+          "solv": "opensuse-oss.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "aaa_base"
+      ],
+      [
+        "--directdepsend--",
+        "(glibc >= 2.30 if glibc)"
+      ]
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "opensuse/rich-or",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "oss",
+          "solv": "opensuse-oss.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "--directdepsend--",
+        "(systemd or systemd-mini)"
+      ]
+    ]
+  },
+  {
+    "config": {
+      "dorecommends": false,
+      "dosupplements": false
+    },
+    "kind": "expand",
+    "name": "opensuse/weak-off",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "oss",
+          "solv": "opensuse-oss.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "aaa_base"
+      ]
+    ]
+  },
+  {
+    "config": {
+      "dorecommends": true,
+      "dosupplements": true
+    },
+    "kind": "expand",
+    "name": "opensuse/weak-on",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "oss",
+          "solv": "opensuse-oss.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "aaa_base"
+      ]
+    ]
+  },
+  {
+    "config": {
+      "fileprovides": {
+        "/bin/sh": [
+          "bash-legacybin",
+          "bash-sh",
+          "busybox-sh",
+          "dash-sh",
+          "zsh-sh"
+        ],
+        "/usr/bin/perl": [
+          "perl-base"
+        ]
+      },
+      "keepfilerequires": true,
+      "prefer": [
+        "bash-sh"
+      ]
+    },
+    "kind": "expand",
+    "name": "opensuse/file-requires",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "oss",
+          "solv": "opensuse-oss.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "/bin/sh"
+      ],
+      [
+        "/usr/bin/perl"
+      ]
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "opensuse/baselibs",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "oss",
+          "solv": "opensuse-oss.solv"
+        }
+      ]
+    },
+    "queries": [
+      "glibc-32bit",
+      "libc.so.6(GLIBC_2.34)"
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "opensuse/systemd-bootstrap-conflict",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "oss",
+          "solv": "opensuse-oss.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "systemd",
+        "systemd-mini"
+      ]
+    ]
+  },
+  {
+    "config": {
+      "conflict": [
+        "gcc-PIE"
+      ]
+    },
+    "kind": "expand",
+    "name": "opensuse/staged-slfo-gcc-conflict",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "oss",
+          "solv": "opensuse-oss.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "gcc-PIE"
+      ]
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "openeuler/rich-or",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "OS",
+          "solv": "openeuler-OS.solv"
+        },
+        {
+          "name": "everything",
+          "solv": "openeuler-everything.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "beakerlib"
+      ],
+      [
+        "--directdepsend--",
+        "(wget or curl)"
+      ]
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "openeuler/perl-provider-choice",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "OS",
+          "solv": "openeuler-OS.solv"
+        },
+        {
+          "name": "everything",
+          "solv": "openeuler-everything.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "perl(MY)"
+      ]
+    ]
+  },
+  {
+    "config": {
+      "prefer": [
+        "perl-ExtUtils-MakeMaker"
+      ]
+    },
+    "kind": "expand",
+    "name": "openeuler/prefer-perl-module",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "OS",
+          "solv": "openeuler-OS.solv"
+        },
+        {
+          "name": "everything",
+          "solv": "openeuler-everything.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "perl(MY)"
+      ]
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "openeuler/openssl-epoch",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "OS",
+          "solv": "openeuler-OS.solv"
+        },
+        {
+          "name": "everything",
+          "solv": "openeuler-everything.solv"
+        }
+      ]
+    },
+    "queries": [
+      "openssl >= 1:3.5",
+      "openssl < 1:3.5"
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "openeuler/repository-order",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "OS",
+          "solv": "openeuler-OS.solv"
+        },
+        {
+          "name": "everything",
+          "solv": "openeuler-everything.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "openssl"
+      ],
+      [
+        "bash"
+      ]
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "openeuler/overlapping-repos",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "OS",
+          "solv": "openeuler-OS.solv"
+        },
+        {
+          "name": "everything",
+          "solv": "openeuler-everything.solv"
+        }
+      ]
+    },
+    "queries": [
+      "openssl",
+      "bash"
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "openeuler/overlapping-repos-reversed",
+    "pool": {
+      "dist": "rpm",
+      "repositories": [
+        {
+          "name": "everything",
+          "solv": "openeuler-everything.solv"
+        },
+        {
+          "name": "OS",
+          "solv": "openeuler-OS.solv"
+        }
+      ]
+    },
+    "queries": [
+      "openssl",
+      "bash"
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "debian/mail-alternative",
+    "pool": {
+      "dist": "deb",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "debian-main.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "--directdepsend--",
+        "default-mta | mail-transport-agent"
+      ]
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "debian/virtual-mail-agent",
+    "pool": {
+      "dist": "deb",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "debian-main.solv"
+        }
+      ]
+    },
+    "queries": [
+      "mail-transport-agent",
+      "default-mta"
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "debian/versioned-provides",
+    "pool": {
+      "dist": "deb",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "debian-main.solv"
+        }
+      ]
+    },
+    "queries": [
+      "debhelper-compat = 13",
+      "debhelper-compat = 14"
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "debian/multiarch",
+    "pool": {
+      "dist": "deb",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "debian-main.solv"
+        }
+      ]
+    },
+    "queries": [
+      "libc6",
+      "libc6:any",
+      "libc6:native"
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "debian/epoch-tilde",
+    "pool": {
+      "dist": "deb",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "debian-main.solv"
+        }
+      ]
+    },
+    "queries": [
+      "debhelper >= 13.10~",
+      "vim >= 2:9.1~",
+      "vim < 2:9.1~"
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "debian/python-bootstrap",
+    "pool": {
+      "dist": "deb",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "debian-main.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "python3-build"
+      ],
+      [
+        "python3-poetry-core"
+      ]
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "arch/soname-version",
+    "pool": {
+      "dist": "arch",
+      "repositories": [
+        {
+          "name": "core",
+          "solv": "arch-core.solv"
+        },
+        {
+          "name": "extra",
+          "solv": "arch-extra.solv"
+        }
+      ]
+    },
+    "queries": [
+      "libssl.so = 3-64",
+      "libssl.so = 1.1-64"
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "arch/virtual-sh",
+    "pool": {
+      "dist": "arch",
+      "repositories": [
+        {
+          "name": "core",
+          "solv": "arch-core.solv"
+        },
+        {
+          "name": "extra",
+          "solv": "arch-extra.solv"
+        }
+      ]
+    },
+    "queries": [
+      "sh"
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "arch/epoch",
+    "pool": {
+      "dist": "arch",
+      "repositories": [
+        {
+          "name": "core",
+          "solv": "arch-core.solv"
+        },
+        {
+          "name": "extra",
+          "solv": "arch-extra.solv"
+        }
+      ]
+    },
+    "queries": [
+      "dialog >= 1:1.3",
+      "dialog < 1:1.3"
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "arch/python-bootstrap",
+    "pool": {
+      "dist": "arch",
+      "repositories": [
+        {
+          "name": "core",
+          "solv": "arch-core.solv"
+        },
+        {
+          "name": "extra",
+          "solv": "arch-extra.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "python-flit-core"
+      ],
+      [
+        "python-build"
+      ],
+      [
+        "python-wheel"
+      ]
+    ]
+  },
+  {
+    "config": {
+      "prefer": [
+        "zlib"
+      ]
+    },
+    "kind": "expand",
+    "name": "arch/prefer-zlib-in-python-bootstrap",
+    "pool": {
+      "dist": "arch",
+      "repositories": [
+        {
+          "name": "core",
+          "solv": "arch-core.solv"
+        },
+        {
+          "name": "extra",
+          "solv": "arch-extra.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "python-flit-core"
+      ],
+      [
+        "python-build"
+      ],
+      [
+        "python-wheel"
+      ]
+    ]
+  },
+  {
+    "kind": "providers",
+    "name": "alpine/versioned-provides",
+    "pool": {
+      "dist": "apk",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "alpine-main.solv"
+        },
+        {
+          "name": "community",
+          "solv": "alpine-community.solv"
+        }
+      ]
+    },
+    "queries": [
+      "so:libssl.so.3 = 3",
+      "cmd:bash",
+      "pc:openssl"
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "alpine/fuzzy-version",
+    "pool": {
+      "dist": "apk",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "alpine-main.solv"
+        },
+        {
+          "name": "community",
+          "solv": "alpine-community.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "busybox=~1.37"
+      ],
+      [
+        "busybox=~1.36"
+      ]
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "alpine/file-and-provider-priority",
+    "pool": {
+      "dist": "apk",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "alpine-main.solv"
+        },
+        {
+          "name": "community",
+          "solv": "alpine-community.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "/bin/sh"
+      ],
+      [
+        "cmd:sh"
+      ]
+    ]
+  },
+  {
+    "config": {
+      "dosupplements": false,
+      "prefer": [
+        "mandoc"
+      ]
+    },
+    "kind": "expand",
+    "name": "alpine/install-if-off",
+    "pool": {
+      "dist": "apk",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "alpine-main.solv"
+        },
+        {
+          "name": "community",
+          "solv": "alpine-community.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "busybox",
+        "docs"
+      ]
+    ]
+  },
+  {
+    "config": {
+      "dosupplements": true,
+      "prefer": [
+        "mandoc"
+      ]
+    },
+    "kind": "expand",
+    "name": "alpine/install-if-on",
+    "pool": {
+      "dist": "apk",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "alpine-main.solv"
+        },
+        {
+          "name": "community",
+          "solv": "alpine-community.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "busybox",
+        "docs"
+      ]
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "alpine/origin-split",
+    "pool": {
+      "dist": "apk",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "alpine-main.solv"
+        },
+        {
+          "name": "community",
+          "solv": "alpine-community.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "libssl3"
+      ],
+      [
+        "openssl-dev"
+      ]
+    ]
+  },
+  {
+    "kind": "expand",
+    "name": "alpine/debug-conflicts",
+    "pool": {
+      "dist": "apk",
+      "repositories": [
+        {
+          "name": "main",
+          "solv": "alpine-main.solv"
+        },
+        {
+          "name": "community",
+          "solv": "alpine-community.solv"
+        }
+      ]
+    },
+    "requests": [
+      [
+        "alpine",
+        "alpine-dbg"
+      ]
+    ]
+  }
+]

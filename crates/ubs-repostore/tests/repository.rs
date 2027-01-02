@@ -19,9 +19,9 @@ const ARCHIVE: &str = "batch.cpio";
 const UPLOADS_URL: &str = "/v1/repo/Test:Core/standard/x86_64/_repository-uploads";
 const NEWC_REGULAR_MODE: usize = 0o100644;
 const ALPINE_BINSH: &[u8] =
-    include_bytes!("../../ubs-solv/difftest/corpus/busybox-binsh-1.37.0-r24.apk");
+    include_bytes!("../../../testdata/solver/corpus/busybox-binsh-1.37.0-r24.apk");
 const ALPINE_BUSYBOX: &[u8] =
-    include_bytes!("../../ubs-solv/difftest/corpus/busybox-1.37.0-r24.apk");
+    include_bytes!("../../../testdata/solver/corpus/busybox-1.37.0-r24.apk");
 
 #[tokio::test]
 async fn put_rpm_selects_publishes_and_requests_a_scan() -> anyhow::Result<()> {

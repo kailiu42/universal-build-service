@@ -58,7 +58,7 @@ seeded separately. RPM indexes are filtered to the x86 family and `noarch`;
 filelists are joined by package checksum and the curated subset retains paths
 needed by selected packages and the explicit file-provider cases. The same
 pinned libsolv converter in the BSSolv image reads the filtered and full
-inputs. The curating script does not use the Rust port to compute expectations.
+inputs. Expected results are recorded independently of the runner under test.
 
 The RPM graph uses source RPM BuildRequires and binary RPM source names;
 it selects the latest build timestamp per source name when the index lists
