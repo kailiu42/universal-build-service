@@ -25,6 +25,8 @@ MAX_CASES = 128
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
 CHUNK = 64 * 1024
+OPENEULER_CDN = "https://dl-cdn.openeuler.openatom.cn/"
+OPENEULER_MIRRORS = ("https://de-repo.openeuler.org/", "https://repo.openeuler.org/", OPENEULER_CDN)
 
 
 def artifact(entry):
@@ -85,8 +87,7 @@ def selection(lock, tier):
     return files
 
 
-def download(key, target):
-    url, length, expected = key
+def download_attempt(url, length, expected, target):
     sha = hashlib.sha256()
     total = 0
     with subprocess.Popen(
@@ -106,13 +107,27 @@ def download(key, target):
                         raise ValueError(f"{url}: download exceeds pinned size")
                     sha.update(chunk)
                     out.write(chunk)
-            if process.wait():
-                raise ValueError(f"{url}: curl download failed")
+            status = process.wait()
         finally:
             if process.returncode is None:
                 process.kill()
-    if total != length or sha.hexdigest() != expected:
+    if status == 0 and (total != length or sha.hexdigest() != expected):
         raise ValueError(f"{url}: download does not match pinned size/SHA-256")
+    return status
+
+
+def download(key, target):
+    url, length, expected = key
+    path = url.removeprefix(OPENEULER_CDN)
+    urls = (url,) if path == url else tuple(mirror + path for mirror in OPENEULER_MIRRORS)
+    failures = []
+    for candidate in urls:
+        status = download_attempt(candidate, length, expected, target)
+        if status == 0:
+            return
+        failures.append(f"{candidate} (curl exit {status})")
+        target.unlink()
+    raise ValueError(f"{url}: curl download failed: {', '.join(failures)}")
 
 
 def main(lock, tier, dest):
