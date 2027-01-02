@@ -49,15 +49,19 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
         transaction: order,
         payloads: bootstrap_order,
     } = context.with_heartbeat(|control| bootstrap(spec, root, work, control))?;
+    ensure!(
+        present(root, "usr/bin/rpm")?,
+        "project Preinstall must provide {RPM}"
+    );
     let scripts: BTreeSet<_> = spec.bootstrap().runscripts.iter().copied().collect();
-    let mut rpmdb = transaction_rpm(context);
+    let mut rpmdb = transaction_rpm(root);
     rpmdb.arg("--initdb");
     checked(context, &mut rpmdb, "initialize RPM database")?;
     if !order.is_empty() {
         // Validate the exact closed dependency set before executing any scriptlet.
-        let mut transaction = transaction_rpm(context);
+        let mut transaction = transaction_rpm(root);
         transaction.args(["--test", "--noscripts", "--notriggers"]);
-        install_args(context, &mut transaction, &packages, order.iter().copied())?;
+        install_args(root, &mut transaction, &packages, order.iter().copied())?;
         checked(context, &mut transaction, "check offline RPM transaction")?;
     }
 
@@ -66,11 +70,11 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
         .filter(|&index| scripts.contains(&packages[index].id))
         .collect();
     if !early.is_empty() {
-        let mut transaction = transaction_rpm(context);
+        let mut transaction = transaction_rpm(root);
         // The complete transaction was validated above; the temporary
         // bootstrap subset may have prerequisites installed only later.
         transaction.arg("--nodeps");
-        install_args(context, &mut transaction, &packages, early.iter().copied())?;
+        install_args(root, &mut transaction, &packages, early.iter().copied())?;
         checked_install(context, &mut transaction, "run bootstrap RPM scriptlets")?;
     }
     let early: BTreeSet<_> = early.into_iter().collect();
@@ -80,8 +84,8 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
         .filter(|index| !early.contains(index))
         .collect();
     if !rest.is_empty() {
-        let mut transaction = transaction_rpm(context);
-        install_args(context, &mut transaction, &packages, rest)?;
+        let mut transaction = transaction_rpm(root);
+        install_args(root, &mut transaction, &packages, rest)?;
         checked_install(
             context,
             &mut transaction,
@@ -357,22 +361,11 @@ impl<R: Read> Read for Interruptible<'_, '_, R> {
     }
 }
 
-fn transaction_rpm(context: &Context<'_>) -> Command {
-    let root = context.root;
-    let mut command = if context.launcher.is_guest() {
-        // The project bootstrap payloads supply RPM and its dependencies.
-        // Run them inside the same root as the staged packages and RPM database.
-        let mut command = chroot(root, RPM, false);
-        command.arg("--noplugins");
-        command
-    } else {
-        let mut command = Command::new(RPM);
-        command.args(["--noplugins", "--root"]).arg(root);
-        command
-    };
-    command.envs([
+fn transaction_rpm(root: &Path) -> Command {
+    // Use the distribution's RPM database path and backend, just like rpmbuild.
+    let mut command = chroot(root, RPM, false);
+    command.arg("--noplugins").envs([
         ("HOME", "/"),
-        ("LC_ALL", "C"),
         ("SYSTEMD_OFFLINE", "1"),
         ("YAST_IS_RUNNING", "instsys"),
     ]);
@@ -380,7 +373,7 @@ fn transaction_rpm(context: &Context<'_>) -> Command {
 }
 
 fn install_args(
-    context: &Context<'_>,
+    root: &Path,
     command: &mut Command,
     packages: &[Package],
     indices: impl IntoIterator<Item = usize>,
@@ -388,13 +381,9 @@ fn install_args(
     // Bytes and package identities were pinned independently before RPM sees
     // them. Leave digest and dependency checking on; no keyring or fetching.
     command.args(["--install", "--nosignature", "--"]);
-    if context.launcher.is_guest() {
-        for index in indices {
-            let relative = packages[index].path.strip_prefix(context.root)?;
-            command.arg(Path::new("/").join(relative));
-        }
-    } else {
-        command.args(indices.into_iter().map(|index| &packages[index].path));
+    for index in indices {
+        let relative = packages[index].path.strip_prefix(root)?;
+        command.arg(Path::new("/").join(relative));
     }
     Ok(())
 }
@@ -1004,6 +993,20 @@ mod tests {
             heartbeat_interval: Duration::from_secs(1),
         };
         test(&mut context, &cancellation)
+    }
+
+    #[test]
+    fn rpm_install_reports_missing_preinstall_rpm() -> Result<()> {
+        let spec = validate(&start(spec().encode_to_vec()), RUN, &profile(), 2)?;
+        let root = tempfile::tempdir()?;
+        with_test_context(&spec, root.path(), |context, _| {
+            let error = super::install(context).expect_err("missing bootstrap RPM");
+            assert_eq!(
+                error.to_string(),
+                "project Preinstall must provide /usr/bin/rpm"
+            );
+            Ok(())
+        })
     }
 
     fn with_baselibs_context(test: impl FnOnce(&mut Context<'_>) -> Result<()>) -> Result<()> {

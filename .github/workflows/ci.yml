@@ -444,19 +444,29 @@ jobs:
           arch: amd64
           version: sha-${{ github.sha }}
       - *test-toolchain
-      - run: bash .github/scripts/apt-install.sh podman crun uidmap cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
+      - run: bash .github/scripts/apt-install.sh podman crun uidmap rpm rpm2cpio cpio cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - *test-cache
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ubs-leap-patch-fixture
           key: leap-patch-rpms-${{ hashFiles('crates/ubs-builder/tests/fixtures/leap_patch/*.lock') }}
-      - name: Build RPM under rootless Podman
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ubs-openeuler-zlib-fixture
+          key: openeuler-zlib-rpms-${{ hashFiles('crates/ubs-builder/tests/fixtures/openeuler_zlib/rpms.lock') }}
+      - name: Build Leap and openEuler RPMs under rootless Podman
         run: bash .github/scripts/worker-podman-smoke.sh ubs-worker:smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: rootless-podman-smoke-log
+          path: ${{ runner.temp }}/ubs-worker-podman-smoke.log
+          if-no-files-found: ignore
 
   test:
     name: test
     if: ${{ always() }}
-    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, solver-corpus, source-corpus, builder-corpus, binary-corpus, xml-corpus]
+    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, solver-corpus, source-corpus, builder-corpus, binary-corpus, xml-corpus, podman-smoke]
     runs-on: *test-runner
     steps:
       - *test-checkout

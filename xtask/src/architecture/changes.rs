@@ -185,6 +185,7 @@ pub(super) fn select<'a>(
         if ci
             || path.starts_with("crates/ubs-worker/src/provider/podman")
             || path.starts_with("crates/ubs-builder/src/runtime/")
+            || path.starts_with("crates/ubs-builder/tests/fixtures/openeuler_zlib/")
             || matches!(
                 path,
                 "crates/ubs-worker/src/executor/podman.rs"
@@ -199,7 +200,9 @@ pub(super) fn select<'a>(
                     | "crates/ubs-worker/tests/support/idp.rs"
                     | "crates/ubs-worker/tests/support/leap_rpm.rs"
                     | "crates/ubs-worker/tests/support/mod.rs"
+                    | "crates/ubs-worker/tests/support/openeuler_rpm.rs"
                     | "crates/ubs-worker/tests/support/replay.rs"
+                    | "crates/ubs-worker/tests/support/rpm.rs"
                     | "crates/ubs-worker/tests/support/storage.rs"
                     | "crates/ubs-worker/tests/support/tls.rs"
                     | "crates/ubs-worker/tests/support/worker.rs"

@@ -31,6 +31,40 @@ pub(super) const BOOTSTRAP: &str = "leap16-rpm-v1";
 pub(super) const MEMORY: u64 = 3 * 1024 * 1024 * 1024;
 pub(super) const DISK: u64 = 1024 * 1024 * 1024;
 
+pub(super) fn bootstrap_payload(name: &str) -> bool {
+    // The RPM runtime subset of Leap's OBS Preinstall (see tests/corpus/refresh.sh).
+    // OBS selects libz1, which can load before ldconfig runs. The lock also
+    // supplies libgmp10 for coreutils and rpm-config-SUSE for RPM.
+    matches!(
+        name,
+        "bash"
+            | "bash-sh"
+            | "coreutils"
+            | "filesystem"
+            | "fillup"
+            | "glibc"
+            | "libacl1"
+            | "libattr1"
+            | "libbz2-1"
+            | "libcap2"
+            | "libgcrypt20"
+            | "libgmp10"
+            | "libgpg-error0"
+            | "libjitterentropy3"
+            | "liblua5_4-5"
+            | "liblzma5"
+            | "libncurses6"
+            | "libpcre2-8-0"
+            | "libpopt0"
+            | "libreadline8"
+            | "libselinux1"
+            | "libz1"
+            | "libzstd1"
+            | "rpm"
+            | "rpm-config-SUSE"
+    )
+}
+
 struct LockedRpm<'a> {
     sha256: &'a str,
     name: &'a str,
@@ -94,19 +128,10 @@ impl Fixture {
         let mut store = File::create(work.path().join("objects"))?;
         let mut inputs = BuildInputs {
             source_origin: Some(public_origin()),
-            install: Some(InstallPlan {
-                order_basis: InstallOrderBasis::PackageMetadata.into(),
-                bootstrap_profile: Some(BootstrapProfile {
-                    profile_id: BOOTSTRAP.into(),
-                    sha256: Sha256::digest(LOCK).to_vec(),
-                }),
-                preinstall: Some(BootstrapList::default()),
-                vminstall: Some(BootstrapList::default()),
-                runscripts: Some(BootstrapList::default()),
-            }),
             ..Default::default()
         };
         let mut deps = Vec::new();
+        let mut preinstall = BootstrapList::default();
         let mut source = None;
         for row in LOCK.lines() {
             let rpm = LockedRpm::parse(row)?;
@@ -134,6 +159,9 @@ impl Fixture {
                 hex::encode(&blob.sha256) == rpm.sha256,
                 "bad digest for {filename}"
             );
+            if bootstrap_payload(rpm.name) {
+                preinstall.object_ids.push(blob.id);
+            }
             deps.push(Dependency {
                 object_id: blob.id,
                 nevra: Some(Nevra {
@@ -151,6 +179,16 @@ impl Fixture {
             inputs.objects.push(blob);
         }
         inputs.dependencies = Some(DependencyList { entries: deps });
+        inputs.install = Some(InstallPlan {
+            order_basis: InstallOrderBasis::PackageMetadata.into(),
+            bootstrap_profile: Some(BootstrapProfile {
+                profile_id: BOOTSTRAP.into(),
+                sha256: Sha256::digest(LOCK).to_vec(),
+            }),
+            preinstall: Some(preinstall),
+            vminstall: Some(BootstrapList::default()),
+            runscripts: Some(BootstrapList::default()),
+        });
         if attributes {
             inputs.sources = Some(SourceList::default());
             return Ok(Self {
@@ -213,7 +251,7 @@ impl Fixture {
         &mut self,
         run_id: &str,
         profile: ExecutionProfile,
-        bootstrap_filesystem: bool,
+        run_filesystem_scripts: bool,
         edit_recipe: impl FnOnce(&str) -> Cow<'_, str>,
     ) -> Result<BuildSpec> {
         let mut inputs = self.inputs.clone();
@@ -222,9 +260,9 @@ impl Fixture {
         } else {
             ("patch", "patch.spec")
         };
-        if bootstrap_filesystem {
-            // Leap's filesystem RPM exercises native payload bootstrap,
-            // including merged-/usr links, and an early Lua scriptlet.
+        if run_filesystem_scripts {
+            // The filesystem payload always provides merged-/usr links for RPM.
+            // The replay scenarios that exercise Runscripts also run its early Lua scriptlets.
             let filesystem = inputs
                 .dependencies
                 .as_ref()
@@ -238,9 +276,6 @@ impl Fixture {
                 .context("Leap filesystem bootstrap package is missing")?
                 .object_id;
             let install = inputs.install.as_mut().context("missing install plan")?;
-            install.preinstall = Some(BootstrapList {
-                object_ids: vec![filesystem],
-            });
             install.runscripts = Some(BootstrapList {
                 object_ids: vec![filesystem],
             });
@@ -365,7 +400,7 @@ fn public_origin() -> InputOrigin {
     }
 }
 
-fn extract_srpm(rpm: &Path, destination: &Path) -> Result<()> {
+pub(super) fn extract_srpm(rpm: &Path, destination: &Path) -> Result<()> {
     let mut extract = Command::new("rpm2cpio")
         .arg(rpm)
         .stdout(Stdio::piped())

@@ -351,7 +351,7 @@ impl StageFixture {
         info.followupfile = followup.then_some(FOLLOWUP_SPEC.parse()?);
         info.followupsteps = followup.then_some(1);
         let mut worker = Worker::start(
-            ReplayInputs { sources, binaries },
+            ReplayInputs::from_static(sources, binaries),
             ProjectServices {
                 certificate: true,
                 public_key: false,

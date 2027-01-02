@@ -172,11 +172,15 @@ resource limits before routing production builds. If these checks fail,
 keep the pool out of service; do not weaken isolation or fall back to
 another runtime.
 
-CI runs a real RPM build through the worker's rootless Podman provider.
-On a qualified x86-64 host with the image loaded in Docker, reproduce it
-from the checkout used to build the image:
+RPM projects must include the distribution's `rpm` and its runtime
+libraries in `Preinstall`. Dependency installation and `rpmbuild`
+then use the distribution's RPM database in the buildroot.
+
+CI runs Leap and openEuler SP5 builds through the worker's rootless
+Podman provider. On a qualified x86-64 host with the image loaded in Docker,
+reproduce them from the checkout used to build the image:
 `bash .github/scripts/worker-podman-smoke.sh ubs-worker:smoke`.
-This smoke test does not replace qualification of the deployment host.
+These smoke tests do not replace qualification of the deployment host.
 
 Have the platform administrator follow
 the [revision-4 cutover procedure](../helm/ubs/README.md#cut-over-workergateway-to-revision-4)

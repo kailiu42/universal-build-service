@@ -65,7 +65,8 @@ fi
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 temp_root=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
-fixture=${UBS_LEAP_PATCH_FIXTURE:-$temp_root/ubs-leap-patch-fixture}
+leap_fixture=${UBS_LEAP_PATCH_FIXTURE:-$temp_root/ubs-leap-patch-fixture}
+euler_fixture=${UBS_OPENEULER_ZLIB_FIXTURE:-$temp_root/ubs-openeuler-zlib-fixture}
 smoke_image=${UBS_PODMAN_SMOKE_IMAGE:-localhost/ubs-worker:smoke}
 temp_root=$(realpath -- "$temp_root")
 work=$(mktemp -d -- "$temp_root/ubs-worker-podman-smoke.XXXXXXXX")
@@ -87,6 +88,7 @@ cleanup() {
             tail -n 160 -- "$run_log" | tail -c 65536
             printf '\n```\n'
         } >> "$GITHUB_STEP_SUMMARY"
+        cp -- "$run_log" "$temp_root/ubs-worker-podman-smoke.log" || failed=1
     fi
     if (( unit_started )); then
         # --collect may already have unloaded the service.
@@ -121,8 +123,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 docker image save --output "$work/image.tar" -- "$1"
-bash crates/ubs-builder/tests/fixtures/leap_patch/prepare.sh "$fixture"
-fixture=$(realpath -- "$fixture")
+bash crates/ubs-builder/tests/fixtures/leap_patch/prepare.sh "$leap_fixture"
+bash crates/ubs-builder/tests/fixtures/openeuler_zlib/prepare.sh "$euler_fixture"
+leap_fixture=$(realpath -- "$leap_fixture")
+euler_fixture=$(realpath -- "$euler_fixture")
 
 if ! cargo test --locked -p ubs-worker --test rootless_podman --no-run \
     --message-format=json > "$work/cargo.json"; then
@@ -160,7 +164,8 @@ unit_started=1
 "${run_unit[@]}" --unit="$unit" "${identity[@]}" --wait --pipe --collect \
     --expand-environment=no -p Type=exec -p Delegate=yes -p DelegateSubgroup=supervisor \
     "${state[@]}" -p RuntimeDirectory="$name" -p RuntimeDirectoryMode=0700 -p LimitCORE=0 \
-    -E UBS_PODMAN_SMOKE_IMAGE="$smoke_image" -E UBS_LEAP_PATCH_FIXTURE="$fixture" \
+    -E UBS_PODMAN_SMOKE_IMAGE="$smoke_image" -E UBS_LEAP_PATCH_FIXTURE="$leap_fixture" \
+    -E UBS_OPENEULER_ZLIB_FIXTURE="$euler_fixture" \
     /bin/bash -euc '
         IFS= read -r membership < /proc/self/cgroup
         if [[ $membership != 0::/*/supervisor ]]; then
@@ -216,9 +221,10 @@ unit_started=1
             exit 1
         fi
         "${podman[@]}" tag -- "$image_id" "$UBS_PODMAN_SMOKE_IMAGE"
-        if [[ -z $3 ]]; then
-            exec "$2" --ignored --exact rootless_podman_rpm_smoke --nocapture
-        fi
-        "$2" --ignored --exact rootless_podman_rpm_smoke --nocapture
+        status=0
+        for test in rootless_podman_rpm_smoke rootless_podman_openeuler_rpm_smoke; do
+            "$2" --ignored --exact "$test" --nocapture || status=$?
+        done
+        exit "$status"
     ' worker-podman-smoke "$work/image.tar" "$test_bin" "$local_home" \
     </dev/null 2>&1 | tee "$run_log"
