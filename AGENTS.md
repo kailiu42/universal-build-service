@@ -34,6 +34,15 @@ complete ownership and dependency rules; coordinate changes across domains.
   `ubs-worker` and `ubs-builder` for multiple targets. Implement and release
   non-`x86_64` executors as needed when corresponding hardware nodes are
   onboarded. Release `ubs-cli` for the platforms developers need.
+- **Worker scope: no allowlist-based preflight rejections.** `ubs-worker`
+  only fetches jobs, runs builds in isolation, and reports results. Do not
+  reject upstream `prjconf` or `.spec` inputs (including `BuildFlags`,
+  `Order`, and `Macros`) just because a directive is not recognized. Pass
+  valid directives through unchanged to native build tools or defer to the
+  component that owns the upstream semantics. Preserve three security
+  boundaries: signing key isolation; no downgrade of build isolation or
+  fallback to a different worker pool or architecture; and path traversal,
+  symlink, authorization, and lease fencing protections.
 - **Rust `osc` only.** Maintain `ubs-cli`; do not add online compatibility
   for upstream Python `osc` or write adapters for it.
 - **Yocto follows native BitBake behavior.** Do not add UBS-specific
@@ -56,6 +65,12 @@ complete ownership and dependency rules; coordinate changes across domains.
   or differential checks where available. Verify core E2E pipelines
   periodically on full distribution datasets. See
   [Real-world corpus and full-dataset E2E](CONTRIBUTING.md#real-world-corpus-and-full-dataset-e2e).
+- **Audit all checks in the failing stage at once.** For runtime,
+  container, KVM, or preflight failures, review every check in the same
+  stage and function before filing a fix issue or writing a patch. Inspect
+  the full `preflight()` function, `/proc/self/mountinfo`, or `native_inputs`
+  validation as applicable. Fix related defects together and add regression
+  tests rather than handling one failed check per patch.
 - **No dual runs against the old build engine.** Use real builds in the
   staging Verify project as the acceptance evidence for build behavior;
   see the [Staging runbook](deploy/staging/README.md).
