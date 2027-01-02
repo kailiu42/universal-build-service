@@ -1,0 +1,41 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: Apache-2.0
+name := ubs-denoise-probe
+stage := debian/$(name)
+arch := $(shell dpkg-architecture -qDEB_HOST_ARCH)
+version := $(shell dpkg-parsechangelog -SVersion)
+jobs := $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
+
+.PHONY: clean build build-arch build-indep binary binary-arch binary-indep
+clean:
+	$(MAKE) clean
+	rm -rf $(stage) $(stage)-extra $(stage)-debug debian/files debian/substvars
+
+build: build-arch build-indep
+build-arch:
+	$(MAKE) $(if $(jobs),-j$(jobs)) CFLAGS='$(shell dpkg-buildflags --get CFLAGS) -g'
+build-indep:
+
+binary: binary-arch binary-indep
+binary-indep:
+binary-arch: build-arch
+	sh ./install-probe $(stage) @MODE@ @LINK@
+	strip --strip-debug $(stage)/usr/bin/$(name)
+	mkdir -p $(stage)/DEBIAN
+ifeq (@SCRIPT@,1)
+	install -m755 debian/postinst $(stage)/DEBIAN/postinst
+endif
+	dpkg-gencontrol -p$(name) -P$(stage)
+	dpkg-deb --root-owner-group --build $(stage) ../$(name)_$(version)_$(arch).deb
+ifeq (@SPLIT@,1)
+	install -Dm644 probe.txt $(stage)-extra/usr/share/$(name)/extra.txt
+	mkdir -p $(stage)-extra/DEBIAN
+	dpkg-gencontrol -p$(name)-extra -P$(stage)-extra
+	dpkg-deb --root-owner-group --build $(stage)-extra ../$(name)-extra_$(version)_$(arch).deb
+endif
+ifeq (@DEBUG@,1)
+	mkdir -p $(stage)-debug/DEBIAN $(stage)-debug/usr/share/$(name)
+	objcopy --only-keep-debug $(name) $(stage)-debug/usr/share/$(name)/$(name).debug
+	dpkg-gencontrol -p$(name)-debug -P$(stage)-debug
+	dpkg-deb --root-owner-group --build $(stage)-debug ../$(name)-debug_$(version)_$(arch).deb
+endif

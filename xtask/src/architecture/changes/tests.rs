@@ -572,6 +572,71 @@ fn recipe_corpus_keeps_its_own_first_reason_in_mixed_diffs() -> Result<()> {
 }
 
 #[test]
+fn package_diff_selects_its_inputs_and_ci_controls() -> Result<()> {
+    let (workspace, plan) = fixture();
+    for (path, run) in [
+        ("crates/ubs-builder/src/runtime/diagnostic/mod.rs", true),
+        (
+            "crates/ubs-builder/src/runtime/diagnostic/format/rpm.rs",
+            true,
+        ),
+        ("crates/ubs-builder/src/bin/ubs-package-diff.rs", true),
+        ("crates/ubs-qa/src/denoise/classify.rs", true),
+        ("crates/ubs-qa/tests/denoise.rs", true),
+        ("crates/ubs-qa/tests/denoise_classify.rs", true),
+        ("crates/ubs-qa/e2e/denoise/recipes/rpm/probe.spec", true),
+        ("crates/ubs-qa/e2e/denoise/upstream.lock", true),
+        ("crates/ubs-qa/e2e/images.toml", true),
+        (".github/actions/ci-changes/action.yml", true),
+        (".github/workflows/ci.yml", true),
+        (".github/workflows/package-oracle.yml", true),
+        (".github/scripts/pull-test-images.sh", true),
+        (".github/scripts/test-gate.jq", true),
+        (".github/scripts/test-gate-test.sh", true),
+        ("xtask/src/ci_changes.rs", true),
+        ("xtask/src/architecture/changes.rs", true),
+        ("xtask/src/architecture/changes/tests.rs", true),
+        (
+            "crates/ubs-builder/src/runtime/diagnostic-old/mod.rs",
+            false,
+        ),
+        ("crates/ubs-builder/src/bin/ubs-package-diff.rs.bak", false),
+        ("crates/ubs-qa/src/denoise-old/mod.rs", false),
+        ("crates/ubs-qa/tests/support/denoise.rs", false),
+        ("crates/ubs-qa/e2e/denoise-old/upstream.lock", false),
+        ("crates/ubs-qa/e2e/images.toml.bak", false),
+        (".github/actions/ci-changes-old/action.yml", false),
+        (".github/workflows/package-oracle.yml.bak", false),
+        ("crates/ubs-qa/tests/builder.rs", false),
+        ("docs/overview.md", false),
+    ] {
+        let result = select(&workspace, &plan, path)?;
+        assert_eq!(result.package_diff, run, "{path}");
+        assert_eq!(
+            result.reasons.get("package_diff").copied(),
+            run.then_some(path),
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn package_diff_keeps_the_first_input_when_files_move() -> Result<()> {
+    let (workspace, plan) = fixture();
+    // A --no-renames diff includes the old path after a move out of the subtree.
+    let input = "crates/ubs-qa/e2e/other/renamed.lock\0crates/ubs-qa/e2e/denoise/upstream.lock\0\
+                 crates/ubs-qa/tests/denoise_classify.rs\0";
+    let result = select(&workspace, &plan, input)?;
+    assert!(result.package_diff);
+    assert_eq!(
+        result.reasons["package_diff"],
+        "crates/ubs-qa/e2e/denoise/upstream.lock"
+    );
+    Ok(())
+}
+
+#[test]
 fn rejects_invalid_paths_even_after_a_full_run_trigger() {
     let (workspace, plan) = fixture();
     for input in [

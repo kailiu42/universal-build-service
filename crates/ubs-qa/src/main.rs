@@ -3,6 +3,7 @@
 mod builder;
 mod checksum;
 mod cpio;
+mod denoise;
 mod e2e;
 mod http;
 mod mcp;
@@ -39,6 +40,8 @@ enum Action {
     /// Capture and compare independent build execution evidence.
     #[command(subcommand)]
     Builder(builder::Command),
+    /// Verify package reproducibility and report observed downstream rebuilds.
+    Denoise(denoise::Args),
     /// Exercise package lifecycles on a disposable kind cluster.
     #[command(subcommand)]
     E2e(e2e::Command),
@@ -71,6 +74,10 @@ enum Action {
 async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Action::Builder(command) => builder::execute(command, &cli.report_dir),
+        Action::Denoise(command) => {
+            denoise::execute(command).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Action::E2e(command) => e2e::execute(command, cli.root, cli.report_dir).await,
         Action::Mcp(command) => {
             mcp::execute(command, &cli.root, &cli.report_dir).await?;

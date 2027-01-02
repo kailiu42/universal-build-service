@@ -71,6 +71,9 @@ configured by the repository. To reproduce locally, use
 For native RPM/DEB installation, repository metadata, signature and
 publishing checks, use the [kind end-to-end runbook](e2e/README.md).
 
+For offline package diagnostics, reproducibility evidence and observed
+downstream rebuild counts, use the [`denoise` runbook](e2e/denoise/README.md).
+
 ## MCP operation inventory
 
 ```sh

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+pkgbase=ubs-denoise-probe
+pkgname=(ubs-denoise-probe @SPLIT_NAME@)
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='UBS native package comparison probe'
+arch=('x86_64' 'aarch64')
+url='https://example.invalid/ubs'
+license=('Apache-2.0')
+depends=('glibc')
+makedepends=('gcc' 'make')
+options=('strip' '@ARCH_DEBUG@' '!lto')
+source=('Makefile' 'probe.c' 'message.c' 'install-probe' 'probe.txt')
+@ARCH_SCRIPT@
+
+build() {
+    cd "$srcdir"
+    make
+}
+
+package_ubs-denoise-probe() {
+    cd "$srcdir"
+    sh ./install-probe "$pkgdir" @MODE@ @LINK@
+}
+
+package_ubs-denoise-probe-extra() {
+    install -Dm644 "$srcdir/probe.txt" "$pkgdir/usr/share/ubs-denoise-probe/extra.txt"
+}

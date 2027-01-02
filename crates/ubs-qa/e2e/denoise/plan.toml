@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Run from the repository root, using an empty evidence directory:
+#   ubs-qa denoise run --plan crates/ubs-qa/e2e/denoise/plan.toml \
+#     --out /tmp/denoise-evidence --ubsc target/debug/ubsc \
+#     --diff-bin target/debug/ubs-package-diff
+#
+# The unconfigured plan is read-only and records every unconfigured target as
+# not_covered. Copy this plan elsewhere, configure your disposable targets, and
+# supply --materialize crates/ubs-qa/e2e/denoise/materialize.sh when using a copy.
+# --format can select one row group for staging.
+perturbations = ["clock", "path", "locale", "order", "parallel"]
+
+# Configure [local.rpm], [local.deb], [local.arch], [local.apk] with:
+#   project = "Your:Disposable:BuildProject"
+#   repository = "standard"
+#   arch = "x86_64"
+#   profile = "<actual diagnostic profile>"
+#   apiurl = "https://your-staging-host.example" # optional; uses ubsc config otherwise
+#   expected_epoch = 1767225600                  # example only; independently verify buildinfo
+#   backend = "podman"                           # optional; also accepts "kvm"
+#   offline = false                             # optional; requires lock per checkout/target
+#
+# Each clean root needs a real native ubsc build environment and a repository
+# that can resolve the fixture's distribution-specific dependencies. The Debian
+# checkout also needs host dpkg-source. Only authoritative builder epoch/source
+# output equal to expected_epoch qualifies. UBS-781 is required for ubsc to
+# propagate a matching explicit buildinfo or verified offline lock epoch.
+# A host SOURCE_DATE_EPOCH override is not evidence. The harness still saves
+# everything it can collect when epoch propagation is unavailable.
+#
+# Host perturbations use a POSIX UTC+09 zone after at least two seconds,
+# baseline C versus C.UTF-8, reversed source creation at the same checkout path,
+# an alternate root and checkout path, and taskset with the first permitted CPU
+# versus the unmodified host CPU mask. If isolation prevents clock/locale/CPU
+# changes from reaching the recipe, the row is not_covered and retains the logs.
+#
+# Native probes need working Podman (preferred) or Docker and the four images
+# pre-pulled exactly as pinned in ../images.toml. Install checks run offline in
+# fresh containers, so the pinned image's libc must match the build target ABI.
+# materialize.sh build and build-many install native build dependencies and
+# need access to the distro package mirrors; image bases are digest-pinned.
+#
+# Optional server repeat: install the base fixture into a *disposable* target
+# under the package name ubs-denoise-probe and finish one successful native
+# build. The pod-worker.sh userns --scenario ... deployment can supply workers.
+# Configure [server.rpm], [server.deb], [server.arch], [server.apk] using the
+# same target fields as local (but no backend or offline), optionally
+# wait_seconds = 300. The harness submits a real rebuild only with --server.
+# Use an isolated target with no concurrent commits/rebuilds. ubsc must be able
+# to read both OBS job history and the UBS UI job identity endpoint and download
+# the build log and original binaries. Missing correlation remains not_covered.

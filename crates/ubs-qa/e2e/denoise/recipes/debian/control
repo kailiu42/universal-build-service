@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+Source: ubs-denoise-probe
+Section: devel
+Priority: optional
+Maintainer: UBS QA <ubs@example.invalid>
+Build-Depends: gcc, make
+Standards-Version: 4.6.2
+
+Package: ubs-denoise-probe
+Architecture: any
+Description: UBS native package comparison probe
+ Standalone UBS QA probe.
