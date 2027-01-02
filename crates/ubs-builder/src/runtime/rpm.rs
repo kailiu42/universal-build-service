@@ -58,7 +58,8 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
     rpmdb.arg("--initdb");
     checked(context, &mut rpmdb, "initialize RPM database")?;
     if !order.is_empty() {
-        // Validate the exact closed dependency set before executing any scriptlet.
+        // Check the whole transaction for invalid package headers and file
+        // conflicts before any scriptlet runs.
         let mut transaction = transaction_rpm(root);
         transaction.args(["--test", "--noscripts", "--notriggers"]);
         install_args(root, &mut transaction, &packages, order.iter().copied())?;
@@ -71,9 +72,6 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
         .collect();
     if !early.is_empty() {
         let mut transaction = transaction_rpm(root);
-        // The complete transaction was validated above; the temporary
-        // bootstrap subset may have prerequisites installed only later.
-        transaction.arg("--nodeps");
         install_args(root, &mut transaction, &packages, early.iter().copied())?;
         checked_install(context, &mut transaction, "run bootstrap RPM scriptlets")?;
     }
@@ -378,9 +376,10 @@ fn install_args(
     packages: &[Package],
     indices: impl IntoIterator<Item = usize>,
 ) -> Result<()> {
-    // Bytes and package identities were pinned independently before RPM sees
-    // them. Leave digest and dependency checking on; no keyring or fetching.
-    command.args(["--install", "--nosignature", "--"]);
+    // The scheduler freezes the closure after applying prjconf Ignore rules.
+    // Trust that selection; keep digest and file conflict checks enabled.
+    // The package bytes and identity were pinned independently of RPM.
+    command.args(["--install", "--nodeps", "--nosignature", "--"]);
     for index in indices {
         let relative = packages[index].path.strip_prefix(root)?;
         command.arg(Path::new("/").join(relative));

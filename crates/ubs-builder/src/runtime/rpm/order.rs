@@ -79,8 +79,8 @@ pub(super) fn prerequisites(
         let mut prerequisites = BTreeSet::new();
         for requirement in &package.requirements {
             check_running()?;
-            // Leave rich expressions and rpmlib capabilities to the native
-            // transaction. This graph only orders the already selected set.
+            // Rich expressions and rpmlib capabilities do not add edges to
+            // this graph; it only orders the scheduler's selected packages.
             if requirement.name.starts_with('(') || requirement.flags.contains(Sense::RPMLIB) {
                 continue;
             }
@@ -150,7 +150,43 @@ fn evr(input: &str) -> (&str, &str, &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dependency, matches};
+    use super::{Dependency, Package, matches, prerequisites};
+
+    #[test]
+    fn ordering_keeps_selected_providers_and_skips_omitted_requirements() -> anyhow::Result<()> {
+        let consumer = Package {
+            id: 1,
+            install: true,
+            provides_usrmerge_links: false,
+            path: Default::default(),
+            requirements: vec![
+                Dependency::any("libxml2"),
+                Dependency::any("readline-devel"),
+                Dependency::any("this-is-only-for-build-envs"),
+            ],
+            provides: Vec::new(),
+        };
+        let provider = Package {
+            id: 2,
+            install: true,
+            provides_usrmerge_links: false,
+            path: Default::default(),
+            requirements: Vec::new(),
+            provides: vec![Dependency::any("libxml2")],
+        };
+        let omitted = Package {
+            id: 3,
+            install: false,
+            provides_usrmerge_links: false,
+            path: Default::default(),
+            requirements: Vec::new(),
+            provides: vec![Dependency::any("readline-devel")],
+        };
+        let packages = [consumer, provider, omitted];
+        let graph = prerequisites(&packages, &[true, true, false], &|| Ok(()))?;
+        assert_eq!(graph, [vec![1], Vec::new(), Vec::new()]);
+        Ok(())
+    }
 
     #[test]
     fn versioned_requires_respect_epoch_and_missing_release() {
