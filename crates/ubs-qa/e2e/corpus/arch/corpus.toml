@@ -112,7 +112,25 @@ sha256 = "c642ae9b75fee120b2d96c712538bd2cf283228d2337df2cf2988e3c02678ef4"
 name = "libyaml"
 
 [[package]]
+name = "lzo"
+
+[[package.source]]
+kind = "recipe-archive"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/lzo/-/archive/2.10-5/lzo-2.10-5.tar.gz"
+sha256 = "b1b3eb5735e9807af4d36511fde1362816aa56632dc46af8667be59880546974"
+
+[[package.source]]
+kind = "file"
+name = "lzo-2.10.tar.gz"
+url = "https://www.oberhumer.com/opensource/lzo/download/lzo-2.10.tar.gz"
+sha256 = "c0f892943208266f9b6543b3ae308fab6284c5c90e627931446fb49b4221a072"
+
+[[package.install]]
+name = "lzo"
+
+[[package]]
 name = "lzop"
+after = ["lzo"]
 
 [[package.source]]
 kind = "recipe-archive"
