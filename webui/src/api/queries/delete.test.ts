@@ -59,15 +59,23 @@ test.each([
       keys.packages(project),
       resultsOptions(project).queryKey,
       resultsOptions(project, undefined, "matrix").queryKey,
+      keys.repositoryBinaries(project, "standard", "x86_64"),
+      keys.repositoryBinaries(project, "testing", "aarch64"),
     ];
     const listKeys = [keys.projects("", false), keys.projects("Factory", true)];
     const otherProjectKey = keys.project(`${project}:Staging`);
+    const otherRepositoryKey = keys.repositoryBinaries(
+      `${project}:Staging`,
+      "standard",
+      "x86_64",
+    );
     for (const key of [
       ...packageKeys,
       ...projectOnlyKeys,
       ...projectSummaryKeys,
       ...listKeys,
       otherProjectKey,
+      otherRepositoryKey,
     ]) {
       queryClient.setQueryData(key, "cached");
     }
@@ -122,10 +130,12 @@ test.each([
     }
 
     for (const key of projectDeletion ? listKeys : projectSummaryKeys) {
+      expect(queryClient.getQueryData(key)).toBe("cached");
       expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
     }
     for (const key of [
       otherProjectKey,
+      otherRepositoryKey,
       ...(projectDeletion ? [] : [...projectOnlyKeys, ...listKeys]),
     ]) {
       expect(queryClient.getQueryData(key)).toBe("cached");

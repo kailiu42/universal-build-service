@@ -49,7 +49,7 @@ test("opens a build target from the package overview and saves the original RPM"
     table.getByRole("rowheader", { name: rpm.filename }),
   ).toBeVisible();
   await expect(
-    table.getByRole("cell", { name: `${rpm.size}`, exact: true }),
+    table.getByRole("cell", { name: "7 B", exact: true }),
   ).toBeVisible();
   await expect(table.locator("time")).toHaveAttribute(
     "datetime",

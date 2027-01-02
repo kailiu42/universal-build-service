@@ -56,6 +56,11 @@ administrators. For a build flavor such as `app:debug`, use that row in the
 project **Monitor**. Its binaries, logs, and resource history belong to the
 flavor, while **Overview** and the other package tabs open the source package
 `app`.
+
+To browse repository binaries even when a project has no source packages,
+open **Repositories & Flags** and select an architecture in the repository
+row. Use **Filter files** on either binaries page to search by filename; the
+URL retains the filter when shared.
 Permission to view the list does not guarantee download access.
 
 On the latest package **Overview**, **Source Services** shows the current

@@ -220,7 +220,14 @@ test("searches public projects, browses packages and reopens a historical revisi
   await expect(
     repositories.getByRole("link", { name: "Base/standard" }),
   ).toHaveAttribute("href", "/repositories/Base");
-  await expect(repositories.getByText("x86_64, aarch64")).toBeVisible();
+  for (const arch of ["x86_64", "aarch64"]) {
+    await expect(
+      repositories.getByRole("link", { name: `Binaries: standard ${arch}` }),
+    ).toHaveAttribute(
+      "href",
+      `/repositories/Factory/standard/${arch}/binaries`,
+    );
+  }
   await checkA11y(page);
   await page.getByRole("link", { name: "Overview" }).click();
   const filter = page.getByRole("searchbox", { name: "Filter packages" });

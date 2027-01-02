@@ -23,7 +23,10 @@ import {
 } from "./api/queries/projects";
 import { packageOptions, filesOptions } from "./api/queries/packages";
 import { resultsOptions } from "./api/queries/results";
-import { binariesOptions } from "./api/queries/binaries";
+import {
+  binariesOptions,
+  repositoryBinariesOptions,
+} from "./api/queries/binaries";
 import { rolesOptions } from "./api/queries/assignments";
 import { logOptions } from "./api/queries/logs";
 import { historySearch } from "./api/queries/history";
@@ -288,6 +291,7 @@ const routes = [
   createRoute({
     getParentRoute,
     path: "/package/binaries/$project/$package/$repository/$arch",
+    validateSearch: (s): { q?: string } => ({ q: text(s.q) }),
     component: withTabs(
       lazyRouteComponent(
         () => import("./pages/package/BinariesPage"),
@@ -432,6 +436,20 @@ const routes = [
     component: withTabs(ProjectRepositoriesPage),
     loader: async ({ params: { project } }) => {
       await queryClient.ensureQueryData(projectOptions(project));
+    },
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/repositories/$project/$repository/$arch/binaries",
+    validateSearch: (s): { q?: string } => ({ q: text(s.q) }),
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/project/RepositoryBinariesPage"),
+        "RepositoryBinariesPage",
+      ),
+    ),
+    loader: async ({ params }) => {
+      await queryClient.ensureQueryData(repositoryBinariesOptions(params));
     },
   }),
   createRoute({

@@ -272,7 +272,20 @@ function ProjectRepositories({ project }: { project: string }) {
                     </TableCell>
                     <TableCell className="tw:px-3">
                       {archs.length ? (
-                        <span className="tw:font-mono">{archs.join(", ")}</span>
+                        <ul className="tw:m-0 tw:flex tw:list-none tw:flex-wrap tw:gap-x-3 tw:gap-y-1 tw:p-0 tw:font-mono">
+                          {archs.map((arch) => (
+                            <li key={arch}>
+                              <Link
+                                to="/repositories/$project/$repository/$arch/binaries"
+                                params={{ project, repository: name, arch }}
+                                aria-label={`Binaries: ${name} ${arch}`}
+                                className="body-link"
+                              >
+                                {arch}
+                              </Link>
+                            </li>
+                          ))}
+                        </ul>
                       ) : (
                         <span className="tw:text-muted-foreground">None</span>
                       )}
