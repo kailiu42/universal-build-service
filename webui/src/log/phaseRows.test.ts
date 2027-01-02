@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
-import { restartLog } from "./logBuffer";
-import type { LogPhase } from "./logPhase";
+import { appendChunk, restartLog } from "./logBuffer";
+import { PHASE_BANNER, type LogPhase } from "./logPhase";
 import { phaseRows } from "./phaseRows";
 
 function stage(line: number, fields: Partial<LogPhase> = {}): LogPhase {
@@ -20,21 +20,25 @@ function rows(mapping: ReturnType<typeof phaseRows>) {
 }
 
 test("maps expanded and collapsed stages without sacrificing preamble or gaps", () => {
-  const first = stage(2, { status: "ok", endLine: 6, bannerLines: [1, 3] });
+  const first = stage(2, { status: "ok", endLine: 6 });
   const second = stage(9, {
     status: "failed",
     endLine: 12,
-    bannerLines: [8, 10],
   });
-  const buffer = { ...restartLog(1), count: 14, phases: [first, second] };
+  const buffer = {
+    ...restartLog(1),
+    count: 14,
+    phases: [first, second],
+    hiddenLines: [1, 2, 3, 6, 8, 9, 10, 12],
+  };
   const expanded = phaseRows(buffer, () => true);
   expect(rows(expanded)).toEqual([
     { kind: "line", line: 0 },
-    { kind: "header", phase: first },
+    { kind: "header", phase: first, hasContent: true },
     { kind: "line", line: 4, phase: first },
     { kind: "line", line: 5, phase: first },
     { kind: "line", line: 7 },
-    { kind: "header", phase: second },
+    { kind: "header", phase: second, hasContent: true },
     { kind: "line", line: 11, phase: second },
     { kind: "line", line: 13 },
   ]);
@@ -50,9 +54,9 @@ test("maps expanded and collapsed stages without sacrificing preamble or gaps", 
   const collapsed = phaseRows(buffer, (phase) => phase === second);
   expect(rows(collapsed)).toEqual([
     { kind: "line", line: 0 },
-    { kind: "header", phase: first },
+    { kind: "header", phase: first, hasContent: true },
     { kind: "line", line: 7 },
-    { kind: "header", phase: second },
+    { kind: "header", phase: second, hasContent: true },
     { kind: "line", line: 11, phase: second },
     { kind: "line", line: 13 },
   ]);
@@ -63,48 +67,42 @@ test("maps expanded and collapsed stages without sacrificing preamble or gaps", 
   expect(collapsed.phaseAtLine(4)).toBe(first);
   expect(collapsed.phaseAtLine(11)).toBe(second);
   expect(collapsed.phaseAtLine(7)).toBeUndefined();
+  expect(collapsed.hasContent(first.line)).toBe(true);
+  expect(collapsed.hasContent(7)).toBe(false);
 });
 
-test("anchors a truncated header at the first retained row and extends a running stage to the tail", () => {
-  const first = stage(3, { status: "ok", endLine: 22, bannerLines: [2, 4] });
-  const running = stage(24, { bannerLines: [25] });
+test("extends a running stage as more output arrives", () => {
+  const running = stage(1);
   const buffer = {
     ...restartLog(1),
-    truncated: true,
-    firstLine: 20,
-    count: 8,
-    phases: [first, running],
+    count: 4,
+    phases: [running],
+    hiddenLines: [1, 2],
   };
   const mapping = phaseRows(buffer, () => true);
   expect(rows(mapping)).toEqual([
-    { kind: "header", phase: first },
-    { kind: "line", line: 20, phase: first },
-    { kind: "line", line: 21, phase: first },
-    { kind: "line", line: 23 },
-    { kind: "header", phase: running },
-    { kind: "line", line: 26, phase: running },
-    { kind: "line", line: 27, phase: running },
+    { kind: "line", line: 0 },
+    { kind: "header", phase: running, hasContent: true },
+    { kind: "line", line: 3, phase: running },
   ]);
-  expect(mapping.indexOfPhase(3)).toBe(0);
-  expect(mapping.keyAt(0)).toBe("h:3");
-  expect(mapping.keyAt(1)).toBe(20);
-  expect(mapping.indexOfLine(19)).toBe(-1);
-  expect(mapping.indexOfLine(20)).toBe(1);
-  expect(mapping.indexOfLine(27)).toBe(6);
-  expect(mapping.phaseAtLine(27)).toBe(running);
-  expect(mapping.phaseAtLine(28)).toBeUndefined();
-  const appended = phaseRows({ ...buffer, count: 9 }, () => true);
-  expect(appended.rowAt(7)).toEqual({ kind: "line", line: 28, phase: running });
+  expect(mapping.phaseAtLine(4)).toBeUndefined();
+  const appended = phaseRows({ ...buffer, count: 5 }, () => true);
+  expect(appended.rowAt(3)).toEqual({ kind: "line", line: 4, phase: running });
 });
 
 test("caps overlapping stages but hides a late end record outside its stage", () => {
   const first = stage(0, { status: "ok", endLine: 6 });
   const second = stage(2, { status: "ok", endLine: 4 });
-  const buffer = { ...restartLog(1), count: 8, phases: [first, second] };
+  const buffer = {
+    ...restartLog(1),
+    count: 8,
+    phases: [first, second],
+    hiddenLines: [0, 2, 4, 6],
+  };
   const mapping = phaseRows(buffer, (phase) => phase === second);
   expect(rows(mapping)).toEqual([
-    { kind: "header", phase: first },
-    { kind: "header", phase: second },
+    { kind: "header", phase: first, hasContent: true },
+    { kind: "header", phase: second, hasContent: true },
     { kind: "line", line: 3, phase: second },
     { kind: "line", line: 5 },
     { kind: "line", line: 7 },
@@ -112,4 +110,34 @@ test("caps overlapping stages but hides a late end record outside its stage", ()
   expect(mapping.indexOfLine(6)).toBe(-1);
   expect(mapping.phaseAtLine(3)).toBe(second);
   expect(mapping.phaseAtLine(5)).toBeUndefined();
+});
+
+test("does not count protocol rows as output for an empty phase", () => {
+  const text = [
+    "[ubs-phase] event=end phase=orphan source=builder status=ok",
+    "preamble",
+    PHASE_BANNER,
+    "[ubs-phase] event=start phase=empty source=builder",
+    PHASE_BANNER,
+    "[ubs-phase] broken",
+    "[ubs-phase] event=end phase=empty source=builder status=ok",
+    "epilogue",
+    "[ubs-ph",
+  ].join("\n");
+  const buffer = appendChunk(
+    restartLog(1),
+    { attempt: 1, offset: 0, text },
+    text.length,
+  );
+  const phase = buffer.phases[0];
+  const expanded = phaseRows(buffer, () => true);
+  const collapsed = phaseRows(buffer, () => false);
+  expect(rows(expanded)).toEqual([
+    { kind: "line", line: 1 },
+    { kind: "header", phase, hasContent: false },
+    { kind: "line", line: 7 },
+  ]);
+  expect(rows(collapsed)).toEqual(rows(expanded));
+  expect(expanded.hasContent(3)).toBe(false);
+  expect(expanded.indexOfLine(8)).toBe(-1);
 });

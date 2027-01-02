@@ -1,4 +1,5 @@
-const phasePrefix = "[ubs-phase] ";
+const phaseMarker = "[ubs-phase]";
+const phasePrefix = `${phaseMarker} `;
 export const PHASE_BANNER = "=".repeat(72);
 
 type PhaseLabel = {
@@ -26,8 +27,19 @@ export type LogPhase = PhaseLabel &
     line: number;
     status: "running" | PhaseOutcome["status"];
     endLine?: number;
-    bannerLines?: readonly number[];
   };
+
+// Reserve the marker namespace even when a record is malformed. An open
+// prefix may still turn into ordinary output when the next chunk arrives.
+export function isPhaseMarker(line: string, complete: boolean) {
+  return (
+    line.startsWith(phaseMarker) ||
+    (!complete &&
+      line.length <= phaseMarker.length &&
+      line.startsWith("[") &&
+      phaseMarker.startsWith(line.replace(/\r$/, "")))
+  );
+}
 
 export function parsePhaseRecord(line: string): PhaseRecord | null {
   if (!line.startsWith(phasePrefix)) return null;

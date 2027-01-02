@@ -1,11 +1,15 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
-import { sessionOptions } from "../../api/client";
+import { useState } from "react";
+import { sessionOptions, type Schema } from "../../api/client";
 import { ProblemError } from "../../api/problem";
 import { attemptLogOptions, type LogTarget } from "../../api/queries/logs";
 import { Button } from "../../components/ui/button";
-import { appendSnapshot, restartLog } from "../../log/logBuffer";
+import {
+  appendSnapshot,
+  restartLog,
+  type LogBuffer,
+} from "../../log/logBuffer";
 import { LogViewer } from "../../log/LogViewer";
 
 export function ArchivedBuildLog({
@@ -74,73 +78,52 @@ function ArchiveOutput({
   attempt: number;
   login: string | undefined;
 }) {
-  const [offsets, setOffsets] = useState([0]);
-  const offset = offsets.at(-1)!;
-  const page = useQuery(
-    attemptLogOptions(target, jobId, attempt, offset, login),
-  );
-  const output = page.isFetching || page.isError ? undefined : page.data;
-  const buffer = useMemo(
-    () => output && appendSnapshot(restartLog(attempt), output),
-    [output, attempt],
-  );
+  const [archive, setArchive] = useState<{
+    buffer: LogBuffer;
+    job?: Schema["LogStatus"];
+    complete: boolean;
+  }>(() => ({ buffer: restartLog(attempt), complete: false }));
+  const { buffer, job, complete } = archive;
+  const page = useQuery({
+    ...attemptLogOptions(target, jobId, attempt, buffer.offset, login),
+    enabled: !complete,
+  });
+  // Do not advance using cached data while a fresh request is pending.
+  if (!complete && page.isSuccess && !page.isFetching) {
+    const output = page.data;
+    setArchive(
+      output.end_offset === buffer.offset
+        ? { ...archive, complete: true }
+        : { buffer: appendSnapshot(buffer, output), job: output.job, complete },
+    );
+  }
 
   return (
     <>
-      <div
-        className="core-toolbar"
-        role="group"
-        aria-label="Archived log pages"
-      >
-        <Button
-          type="button"
-          variant="outline"
-          disabled={offset === 0}
-          focusableWhenDisabled
-          onClick={() => setOffsets(offsets.slice(0, -1))}
-        >
-          Previous page
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          disabled={!output || output.end_offset === offset}
-          focusableWhenDisabled
-          onClick={() => {
-            if (output) setOffsets([...offsets, output.end_offset]);
-          }}
-        >
-          Next page
-        </Button>
-        <span role="status">
-          {page.isError
-            ? archiveError(page.error)
-            : !output
-              ? "Loading archived log…"
-              : output.end_offset === offset
-                ? offset === 0
-                  ? "This archived log is empty."
-                  : "End of archived log."
-                : `Page ${offsets.length}`}
-        </span>
-        {page.isError && (
+      {job && (
+        <LogViewer
+          target={target}
+          log={{ buffer, job, mode: "archived" }}
+          exactArchive
+        />
+      )}
+      {complete ? (
+        !job && <p role="status">This archived log is empty.</p>
+      ) : page.isError && !page.isFetching ? (
+        <div className="core-toolbar">
+          <p role="alert">{archiveError(page.error)}</p>
           <Button
             type="button"
             variant="outline"
-            disabled={page.isFetching}
             onClick={() => void page.refetch()}
           >
             Retry
           </Button>
-        )}
-      </div>
-      {output && buffer && output.end_offset > offset && (
-        <LogViewer
-          key={offset}
-          target={target}
-          log={{ buffer, job: output.job, mode: "archived" }}
-          exactArchive
-        />
+        </div>
+      ) : (
+        <p className="core-muted" role="status">
+          {job ? "Loading more archived output…" : "Loading archived log…"}
+        </p>
       )}
     </>
   );

@@ -88,6 +88,6 @@ test.each([
   "[ubs-phase] event=end phase=package_build source=bitbake status=failed duration_ms=Infinity",
   "[ubs-phase] event=end phase=package_build source=bitbake status=failed exit_code=1.5",
   "[ubs-phase] event=end phase=package_build source=bitbake status=failed signal=1e1",
-])("leaves invalid input as an ordinary line: %s", (line) => {
+])("does not interpret invalid input as a phase record: %s", (line) => {
   expect(parsePhaseRecord(line)).toBeNull();
 });

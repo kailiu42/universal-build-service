@@ -328,7 +328,7 @@
   overflow: visible;
 }
 
-.core-live-log :is(.log-viewport, .log-highlight-toggle input):focus-visible {
+.core-live-log :is(.log-viewport, .log-display-toggle input):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
@@ -408,22 +408,22 @@
   color: var(--muted-text);
 }
 
-.core-live-log :is(.log-error-actions, .log-highlight-toggle, .log-file-link) {
+.core-live-log :is(.log-error-actions, .log-display-toggle, .log-file-link) {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.375rem;
 }
 
-.core-live-log :is(.log-highlight-toggle, .log-file-link) {
+.core-live-log :is(.log-display-toggle, .log-file-link) {
   min-block-size: var(--target-size);
 }
 
-.core-live-log .log-highlight-toggle {
+.core-live-log .log-display-toggle {
   cursor: pointer;
 }
 
-.core-live-log .log-highlight-toggle input {
+.core-live-log .log-display-toggle input {
   margin: 0;
 }
 
@@ -453,9 +453,8 @@
   border-radius: var(--radius);
   background: var(--background);
   color: var(--foreground);
-  font-family: var(--font-mono);
+  font-family: monospace;
   font-size: 0.875rem;
-  white-space: pre;
   --log-phase-text: light-dark(oklch(0.41 0.145 305), oklch(0.85 0.12 305));
   --log-processing-text: light-dark(
     oklch(0.39 0.075 185),
@@ -470,27 +469,55 @@
 .core-live-log .log-line {
   position: absolute;
   inset: 0 auto auto 0;
+  box-sizing: border-box;
   padding-inline: 0.75rem;
   inline-size: max-content;
+  min-block-size: 22px;
+  line-height: 22px;
+  white-space: pre;
+}
+
+.core-live-log .log-line[data-phase-body] {
+  min-inline-size: 100%;
+  border-inline-start: 3px solid var(--border);
+  padding-inline-start: calc(1.75rem - 3px);
+}
+
+.core-live-log .log-viewport[data-wrap] .log-line {
+  inline-size: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .core-live-log .log-phase-header {
   position: absolute;
   inset: 0 auto auto 0;
-  display: flex;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: 1rem 1.125rem minmax(0, 1fr) auto 3.5rem;
   align-items: center;
-  gap: 0.5rem;
+  gap: clamp(0.375rem, 1vw, 0.875rem);
   inline-size: 100%;
   padding-inline: 0.75rem;
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+  text-align: start;
   white-space: nowrap;
-  overflow: hidden;
   background: var(--muted);
+  border: 0;
   border-block-end: 1px solid var(--border);
+}
+
+.core-live-log button.log-phase-header {
   cursor: pointer;
 }
 
-.core-live-log .log-phase-header:hover {
-  border-block-end-color: currentColor;
+.core-live-log button.log-phase-header:hover {
+  background: color-mix(in oklab, var(--muted) 94%, var(--foreground));
+}
+
+.core-live-log .log-phase-header[aria-expanded="true"] {
+  border-block-end-color: var(--muted-foreground);
 }
 
 .core-live-log .log-phase-header:focus-visible {
@@ -500,27 +527,56 @@
 }
 
 .core-live-log .log-phase-header svg {
+  display: block;
   flex: none;
-  inline-size: 0.875rem;
-  block-size: 0.875rem;
+  inline-size: 1rem;
+  block-size: 1rem;
+}
+
+.core-live-log .log-phase-disclosure {
+  color: var(--muted-text);
+}
+
+.core-live-log .log-phase-icon {
+  display: grid;
+  place-items: center;
+}
+
+.core-live-log .log-phase-label {
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+  gap: 0.5rem;
 }
 
 .core-live-log .log-phase-source {
-  padding-inline: 0.25rem;
+  flex: 0 1 auto;
+  padding: 0.125rem 0.375rem;
   border: 1px solid var(--border);
-  border-radius: 0.25rem;
+  border-radius: 999px;
+  background: var(--background);
+  color: var(--muted-text);
   font-size: 0.75rem;
-  line-height: 1rem;
+  line-height: 1.125;
+}
+
+.core-live-log .log-phase-duration {
+  color: var(--muted-text);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
 }
 
 .core-live-log .log-phase-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
+  justify-self: end;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.core-live-log :is(.log-phase-icon, .log-phase-status) {
   color: var(--status-active-text);
 }
 
-.core-live-log [data-status="ok"] > .log-phase-status {
+.core-live-log [data-status="ok"] > :is(.log-phase-icon, .log-phase-status) {
   color: var(--status-success-text);
 }
 
@@ -528,28 +584,35 @@
   background: var(--status-failure);
 }
 
-.core-live-log [data-status="failed"] > .log-phase-status {
+.core-live-log button.log-phase-header[data-status="failed"]:hover {
+  background: color-mix(in oklab, var(--status-failure) 92%, currentColor);
+}
+
+.core-live-log
+  [data-status="failed"]
+  > :is(.log-phase-icon, .log-phase-status) {
   color: var(--status-failure-text);
 }
 
 .core-live-log .log-phase-meta {
+  flex: 1 3 auto;
+  min-inline-size: 0;
   color: var(--muted-text);
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.core-live-log .log-phase-header > :is(strong, .log-phase-source) {
+.core-live-log .log-phase-label > :is(strong, .log-phase-source) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .core-live-log
-  :is(
-    .log-phase-header[data-status="failed"],
-    .log-line[data-phase-failed],
-    .log-line[data-error-selected]
-  ) {
+  :is(.log-line[data-phase-failed], .log-line[data-error-selected]) {
   border-inline-start: 3px solid var(--status-failure-text);
+}
+
+.core-live-log .log-line[data-error-selected]:not([data-phase-body]) {
   padding-inline-start: calc(0.75rem - 3px);
 }
 

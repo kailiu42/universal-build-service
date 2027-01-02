@@ -1,9 +1,9 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { queryClient, sessionOptions, type Schema } from "../../api/client";
 import { createAppRouter } from "../../router";
 import { anonymous } from "../../test/fixtures";
@@ -13,6 +13,29 @@ const route = "/package/live_build_log/Factory/hello%3Adebug/standard/x86_64";
 const target =
   "/ui-api/v1/projects/Factory/packages/:package/repositories/standard/x86_64";
 const archive = `${target}/jobs/42/attempts/0/log`;
+
+beforeEach(() => {
+  for (const [property, size] of [
+    ["clientWidth", 640],
+    ["clientHeight", 240],
+  ] as const) {
+    const original = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      property,
+    )!.get!;
+    vi.spyOn(Element.prototype, property, "get").mockImplementation(function (
+      this: Element,
+    ) {
+      return this.classList.contains("log-viewport")
+        ? size
+        : original.call(this);
+    });
+  }
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 function openArchive() {
   queryClient.setQueryData(sessionOptions.queryKey, anonymous);
@@ -24,7 +47,7 @@ function openArchive() {
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  return userEvent.setup();
+  return { router, user: userEvent.setup() };
 }
 
 function archivedPage(
@@ -43,7 +66,7 @@ function archivedPage(
   };
 }
 
-test("pages through the exact flavored attempt by byte cursor, not text length", async () => {
+test("automatically loads the exact flavored attempt by byte cursor, not text length", async () => {
   const offsets: string[] = [];
   const currentRequests: string[] = [];
   server.use(
@@ -55,9 +78,9 @@ test("pages through the exact flavored attempt by byte cursor, not text length",
         case "0":
           return HttpResponse.json(archivedPage(0, 3, "界"));
         case "3":
-          return HttpResponse.json(archivedPage(3, 4, "\n"));
-        case "4":
-          return HttpResponse.json(archivedPage(4, 4, ""));
+          return HttpResponse.json(archivedPage(3, 9, " tail\n"));
+        case "9":
+          return HttpResponse.json(archivedPage(9, 9, ""));
         default:
           return new HttpResponse(null, { status: 416 });
       }
@@ -71,9 +94,13 @@ test("pages through the exact flavored attempt by byte cursor, not text length",
       return new HttpResponse(null, { status: 500 });
     }),
   );
-  const user = openArchive();
-  await screen.findByText("Page 1");
-  expect(screen.getByRole("log", { name: "Build output" })).toBeVisible();
+  openArchive();
+  const log = await screen.findByRole("log", { name: "Build output" });
+  expect(await within(log).findByText("界 tail")).toBeVisible();
+  await waitFor(() =>
+    expect(screen.queryByText(/Loading .*archived/)).not.toBeInTheDocument(),
+  );
+  expect(offsets).toEqual(["0", "3", "9"]);
   const currentLink = screen.getByRole("link", {
     name: "Open current build log",
   });
@@ -81,14 +108,20 @@ test("pages through the exact flavored attempt by byte cursor, not text length",
     decodeURIComponent(route),
   );
   expect(screen.queryByRole("link", { name: /raw log|download/i })).toBeNull();
-  await user.click(screen.getByRole("button", { name: "Next page" }));
-  await screen.findByText("Page 2");
-  await user.click(screen.getByRole("button", { name: "Next page" }));
-  await screen.findByText("End of archived log.");
-  expect(offsets).toEqual(["0", "3", "4"]);
-  await user.click(screen.getByRole("button", { name: "Previous page" }));
-  await screen.findByText("Page 2");
+  expect(
+    screen.queryByRole("button", { name: /(?:next|previous) page/i }),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByText("End of archived log.")).not.toBeInTheDocument();
   expect(currentRequests).toEqual([]);
+});
+
+test("shows an empty archive when the first page is EOF", async () => {
+  server.use(
+    http.get(archive, () => HttpResponse.json(archivedPage(0, 0, ""))),
+  );
+  openArchive();
+  expect(await screen.findByText("This archived log is empty.")).toBeVisible();
+  expect(screen.queryByRole("log")).not.toBeInTheDocument();
 });
 
 test.each([
@@ -104,15 +137,99 @@ test.each([
   server.use(
     http.get(archive, ({ request }) => {
       offsets.push(new URL(request.url).searchParams.get("offset"));
-      return offsets.length === 1
-        ? new HttpResponse(null, { status })
-        : HttpResponse.json(archivedPage(0, 5, "test\n"));
+      if (offsets.length === 1) return new HttpResponse(null, { status });
+      return HttpResponse.json(
+        offsets.at(-1) === "0"
+          ? archivedPage(0, 5, "test\n")
+          : archivedPage(5, 5, ""),
+      );
     }),
   );
-  const user = openArchive();
+  const { user } = openArchive();
   await screen.findByText(message);
   expect(screen.queryByRole("log")).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Retry" }));
   await screen.findByRole("log", { name: "Build output" });
-  expect(offsets).toEqual(["0", "0"]);
+  await waitFor(() => expect(offsets).toEqual(["0", "0", "5"]));
+});
+
+test("keeps the viewer and retries a rejected continuation at its original offset", async () => {
+  const offsets: string[] = [];
+  server.use(
+    http.get(archive, ({ request }) => {
+      const offset = new URL(request.url).searchParams.get("offset")!;
+      offsets.push(offset);
+      const page =
+        offset === "0"
+          ? archivedPage(0, 6, "first\n")
+          : offsets.length === 2
+            ? archivedPage(0, 6, "stale\n")
+            : offset === "6"
+              ? archivedPage(6, 13, "second\n")
+              : archivedPage(13, 13, "");
+      return HttpResponse.json(page);
+    }),
+  );
+  const { user } = openArchive();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Couldn’t load the archived log.",
+  );
+  const log = screen.getByRole("log");
+  expect(within(log).getByText("first")).toBeVisible();
+  expect(within(log).queryByText("stale")).not.toBeInTheDocument();
+  const highlight = screen.getByRole("checkbox", { name: "Highlight log" });
+  await user.click(highlight);
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await within(log).findByText("second")).toBeVisible();
+  expect(within(log).getByText("first")).toBeVisible();
+  expect(highlight).not.toBeChecked();
+  await waitFor(() => expect(offsets).toEqual(["0", "6", "6", "13"]));
+});
+
+test("aborts an obsolete continuation when switching archived jobs", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let continuation: AbortSignal | undefined;
+  server.use(
+    http.get(
+      `${target}/jobs/:job/attempts/0/log`,
+      async ({ params, request }) => {
+        const offset = new URL(request.url).searchParams.get("offset");
+        if (params.job === "43") {
+          return HttpResponse.json(
+            offset === "0"
+              ? archivedPage(0, 8, "new job\n")
+              : archivedPage(8, 8, ""),
+          );
+        }
+        if (offset === "0")
+          return HttpResponse.json(archivedPage(0, 8, "old job\n"));
+        continuation = request.signal;
+        await held;
+        return HttpResponse.json(archivedPage(8, 20, "late output\n"));
+      },
+    ),
+  );
+  const { router } = openArchive();
+  try {
+    await screen.findByText("old job");
+    await waitFor(() => expect(continuation).toBeDefined());
+    await act(() =>
+      router.navigate({
+        to: "/package/live_build_log/$project/$package/$repository/$arch",
+        params: {
+          project: "Factory",
+          package: "hello:debug",
+          repository: "standard",
+          arch: "x86_64",
+        },
+        search: { jobId: 43, attempt: 0 },
+      }),
+    );
+    expect(await screen.findByText("new job")).toBeVisible();
+    expect(screen.queryByText("old job")).not.toBeInTheDocument();
+    expect(continuation?.aborted).toBe(true);
+  } finally {
+    release();
+  }
 });

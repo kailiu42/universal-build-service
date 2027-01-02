@@ -104,34 +104,45 @@ test("opens the exact source revision and archive, never the current log implici
       }),
   );
   const archivedText = "Output from the first attempt only\n";
+  const head =
+    archivedText +
+    "[ubs-phase] event=start phase=package_build source=rpmbuild\n" +
+    "Building the archived package\n" +
+    "[ubs-phase] event=end phase=package_";
+  const tail =
+    "build source=rpmbuild status=failed duration_ms=42\n" +
+    "Post-build output\n".repeat(80);
   const current = /\/hello\/repositories\/standard\/x86_64\/log(?:[/?]|$)/;
   const exact = /\/jobs\/41\/attempts\/0\/log(?:\?|$)/;
   const currentRequests: string[] = [];
+  const offsets: number[] = [];
   page.on("request", (request) => {
     if (current.test(request.url())) currentRequests.push(request.url());
   });
   let expired = false;
-  await page.route(exact, (route) =>
-    expired
-      ? route.fulfill({ status: 404 })
-      : route.fulfill({
-          json: {
-            ...liveLog,
-            attempt: 0,
-            state: "archived",
-            text: archivedText,
-            start_offset: 0,
-            end_offset: archivedText.length,
-            truncated_before: false,
-            job: {
-              code: null,
-              details: null,
-              worker: null,
-              started_at: null,
-            },
-          },
-        }),
-  );
+  let releaseTail!: () => void;
+  const tailReady = new Promise<void>((resolve) => (releaseTail = resolve));
+  await page.route(exact, async (route) => {
+    if (expired) return route.fulfill({ status: 404 });
+    const offset = Number(
+      new URL(route.request().url()).searchParams.get("offset"),
+    );
+    offsets.push(offset);
+    if (offset === head.length) await tailReady;
+    const text = offset === 0 ? head : offset === head.length ? tail : "";
+    return route.fulfill({
+      json: {
+        ...liveLog,
+        attempt: 0,
+        state: "archived",
+        text,
+        start_offset: offset,
+        end_offset: offset + text.length,
+        truncated_before: offset !== 0,
+        job: { code: null, details: null, worker: null, started_at: null },
+      } satisfies Schema["BuildLog"],
+    });
+  });
   await page.goto("/package/build_history/Factory/hello");
   const table = page.getByRole("table");
   await Promise.all([
@@ -152,9 +163,31 @@ test("opens the exact source revision and archive, never the current log implici
   await page.goBack();
   const archive = table.getByRole("link", { name: "View archived log" });
   await archive.click();
+  const log = page.getByRole("log", { name: "Build output" });
+  const firstLine = log.getByText(archivedText.trim(), { exact: true });
+  const phase = log.getByRole("button", { name: /package_build/ });
+  const wrap = page.getByRole("checkbox", { name: "Wrap lines" });
+  try {
+    await expect(firstLine).toBeInViewport();
+    await expect(page.getByText("Loading more archived output…")).toBeVisible();
+    await expect(phase).toHaveAttribute("aria-expanded", "true");
+    await phase.click();
+    await wrap.check();
+  } finally {
+    releaseTail();
+  }
+  await expect
+    .poll(() => offsets)
+    .toEqual([0, head.length, head.length + tail.length]);
+  await expect(page.getByText("Loading more archived output…")).toHaveCount(0);
+  await expect(phase).toContainText("42 ms");
+  await expect(phase).toHaveAttribute("aria-expanded", "false");
+  await expect(wrap).toBeChecked();
+  await expect(firstLine).toBeInViewport();
   await expect(
-    page.getByText(archivedText.trim(), { exact: true }),
-  ).toBeVisible();
+    page.getByRole("button", { name: /(?:next|previous) page/i }),
+  ).toHaveCount(0);
+  await expect(page.getByText("End of archived log.")).toHaveCount(0);
   expect(currentRequests).toEqual([]);
 
   expired = true;

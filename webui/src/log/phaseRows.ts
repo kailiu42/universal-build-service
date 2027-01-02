@@ -8,6 +8,7 @@ type Header = {
   index: number;
   from: number;
   to: number;
+  hasContent: boolean;
 };
 type Span =
   | Header
@@ -19,7 +20,7 @@ type Span =
       to: number;
     };
 type Row =
-  | { kind: "header"; phase: LogPhase }
+  | { kind: "header"; phase: LogPhase; hasContent: boolean }
   | { kind: "line"; line: number; phase?: LogPhase };
 
 const spanIndex = (span: Span) => span.index;
@@ -41,39 +42,16 @@ function atOrBefore<T>(
 
 export function phaseRows(
   {
-    firstLine,
-    count: lineCount,
+    count: end,
     phases,
-  }: Pick<LogBuffer, "firstLine" | "count" | "phases">,
+    hiddenLines,
+  }: Pick<LogBuffer, "count" | "phases" | "hiddenLines">,
   expanded: (phase: LogPhase) => boolean,
 ) {
-  const end = firstLine + lineCount;
   const spans: Span[] = [];
   const headers: Header[] = [];
-  const hidden: number[] = [];
-  let outOfOrder = false;
   let count = 0;
   let nextHidden = 0;
-
-  function hide(line: number) {
-    if (line < firstLine || line >= end) return;
-    if (line < (hidden.at(-1) ?? firstLine)) outOfOrder = true;
-    hidden.push(line);
-  }
-
-  for (const phase of phases) {
-    for (const line of phase.bannerLines ?? []) {
-      if (line < phase.line) hide(line);
-    }
-    hide(phase.line);
-    for (const line of phase.bannerLines ?? []) {
-      if (line >= phase.line) hide(line);
-    }
-    if (phase.endLine !== undefined) hide(phase.endLine);
-  }
-  // Real stages are sequential. Overlapping records still hide their markers,
-  // even when the marker falls in a different stage or in an ungrouped gap.
-  if (outOfOrder) hidden.sort((a, b) => a - b);
 
   function addLines(from: number, to: number, phase?: LogPhase) {
     if (from >= to) return;
@@ -81,31 +59,37 @@ export function phaseRows(
     count += to - from;
   }
 
-  function addVisibleLines(from: number, to: number, phase?: LogPhase) {
-    while (nextHidden < hidden.length && hidden[nextHidden]! < to) {
-      const line = hidden[nextHidden++]!;
+  function addVisibleLines(
+    from: number,
+    to: number,
+    phase?: LogPhase,
+    show = true,
+  ) {
+    let hasContent = false;
+    while (nextHidden < hiddenLines.length && hiddenLines[nextHidden]! < to) {
+      const line = hiddenLines[nextHidden++]!;
       if (line < from) continue;
-      addLines(from, line, phase);
+      if (line > from) {
+        hasContent = true;
+        if (show) addLines(from, line, phase);
+      }
       from = line + 1;
     }
-    addLines(from, to, phase);
+    if (from < to) {
+      hasContent = true;
+      if (show) addLines(from, to, phase);
+    }
+    return hasContent;
   }
 
-  let cursor = firstLine;
+  let cursor = 0;
   for (let i = 0; i < phases.length; i++) {
     const phase = phases[i]!;
-    const from = Math.max(firstLine, phase.line);
-    if (from >= end) break;
-    if (phase.endLine !== undefined && phase.endLine < firstLine) continue;
-    // Keep the header when its start was truncated, even if a later stage
-    // already superseded its body at the beginning of the retained window.
-    const to = Math.max(
-      from,
-      Math.min(
-        end,
-        phase.endLine === undefined ? end : phase.endLine + 1,
-        phases[i + 1]?.line ?? end,
-      ),
+    const from = phase.line;
+    const to = Math.min(
+      end,
+      phase.endLine === undefined ? end : phase.endLine + 1,
+      phases[i + 1]?.line ?? end,
     );
     addVisibleLines(cursor, from);
     const header: Header = {
@@ -115,10 +99,11 @@ export function phaseRows(
       from,
       to,
       phase,
+      hasContent: false,
     };
     spans.push(header);
     headers.push(header);
-    if (expanded(phase)) addVisibleLines(from, to, phase);
+    header.hasContent = addVisibleLines(from, to, phase, expanded(phase));
     cursor = to;
   }
   addVisibleLines(cursor, end);
@@ -128,12 +113,25 @@ export function phaseRows(
     return atOrBefore(spans, index, spanIndex);
   }
 
+  function headerAt(startLine: number) {
+    const header = atOrBefore(headers, startLine, (entry) => entry.phase.line);
+    if (header?.phase.line === startLine) return header;
+  }
+
   return {
     count,
+    isPhaseHeader(index: number): boolean {
+      return spanAt(index)?.kind === "header";
+    },
     rowAt(index: number): Row | undefined {
       const span = spanAt(index);
       if (!span) return;
-      if (span.kind === "header") return { kind: "header", phase: span.phase };
+      if (span.kind === "header")
+        return {
+          kind: "header",
+          phase: span.phase,
+          hasContent: span.hasContent,
+        };
       const line = span.from + index - span.index;
       return span.phase
         ? { kind: "line", line, phase: span.phase }
@@ -151,12 +149,10 @@ export function phaseRows(
         : -1;
     },
     indexOfPhase(startLine: number): number {
-      const header = atOrBefore(
-        headers,
-        startLine,
-        (entry) => entry.phase.line,
-      );
-      return header?.phase.line === startLine ? header.index : -1;
+      return headerAt(startLine)?.index ?? -1;
+    },
+    hasContent(startLine: number): boolean {
+      return headerAt(startLine)?.hasContent ?? false;
     },
     phaseAtLine(line: number): LogPhase | undefined {
       const header = atOrBefore(headers, line, (entry) => entry.from);

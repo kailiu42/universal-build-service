@@ -41,6 +41,13 @@ const snapshot = {
   text,
   truncated_before: false,
 };
+const archived: Schema["BuildLog"] = { ...snapshot, state: "archived" };
+const archiveEnd = {
+  ...archived,
+  start_offset: archived.end_offset,
+  text: "",
+  truncated_before: true,
+};
 
 let hidden: boolean;
 let viewportHeight: number;
@@ -251,6 +258,22 @@ test("jumping to a phase opens it and scrolls away from the followed tail", asyn
   expect(screen.getByText("Waiting for the builder")).toBeVisible();
 });
 
+test("empty phases are static even when expanding all", () => {
+  viewportHeight = 40 * rowHeight;
+  const viewport = mountPhasedLog(
+    phasedLog.text.replace("Collecting build results\n", ""),
+  );
+  const artifacts = screen.getByText("artifacts_collect", { exact: true });
+  expect(artifacts.closest("button")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
+  expect(screen.getByRole("button", { name: "Expand all" })).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+  expect(artifacts.closest("button")).toBeNull();
+  expect(viewport).not.toHaveTextContent("[ubs-phase]");
+});
+
 test("jumping to an error opens its collapsed phase before scrolling", () => {
   const viewport = mountPhasedLog(
     phasedLog.text + "Output after the build\n".repeat(40),
@@ -302,8 +325,12 @@ test.each([false, true])(
     );
     const requestedPackages: string[] = [];
     server.use(
-      http.get(logApi, () =>
-        HttpResponse.json({ ...snapshot, state: "archived" }),
+      http.get(logApi, ({ request }) =>
+        HttpResponse.json(
+          new URL(request.url).searchParams.get("offset") === "0"
+            ? archived
+            : archiveEnd,
+        ),
       ),
       http.get(`${packagesApi}/:name`, ({ params }) => {
         requestedPackages.push(String(params.name));
@@ -336,7 +363,14 @@ test("tracks live job status and retains accepted feedback across the archived s
   let events: ReadableStreamDefaultController<Uint8Array> | undefined;
   const requests: unknown[] = [];
   server.use(
-    http.get(logApi, () => HttpResponse.json(current)),
+    http.get(logApi, ({ request }) =>
+      HttpResponse.json(
+        current.state === "archived" &&
+          new URL(request.url).searchParams.get("offset") !== "0"
+          ? archiveEnd
+          : current,
+      ),
+    ),
     http.get(
       `${logApi}/events`,
       () =>
@@ -352,7 +386,7 @@ test("tracks live job status and retains accepted feedback across the archived s
     http.post(`${flavoredApi}/restartbuild`, async ({ request }) => {
       requests.push(await request.json());
       // An archived log can keep the last job code ("building").
-      current = { ...snapshot, state: "archived" };
+      current = archived;
       return new HttpResponse(null, { status: 202 });
     }),
   );

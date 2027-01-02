@@ -313,12 +313,14 @@ logDownloadTest(
     const archivePage = "Archive page\n".padEnd(64 * 1024 - 2, ".");
     const archiveTail = "雪\nArchive complete\n";
     const head = "First build line\n".padEnd(256 * 1024, ".") + "\n";
+    const current = head + liveLog.text;
     const snapshot = {
       ...liveLog,
-      start_offset: bytes(head),
-      end_offset: bytes(head) + bytes(liveLog.text),
+      text: current,
+      start_offset: 0,
+      end_offset: bytes(current),
+      truncated_before: false,
     };
-    const current = head + snapshot.text;
     const last =
       current +
       "Test passed\n".repeat(100) +
@@ -335,7 +337,8 @@ logDownloadTest(
       (url) => url.pathname === logPath,
       (route) => {
         const query = new URL(route.request().url()).searchParams;
-        if (query.has("tail_bytes")) return route.fulfill({ json: snapshot });
+        if (query.get("offset") === "0")
+          return route.fulfill({ json: snapshot });
         const start = Number(query.get("offset"));
         const nextPage = offset + bytes(archivePage);
         const end = nextPage + bytes(archiveTail);
@@ -502,8 +505,16 @@ logDownloadTest(
       (url) => url.pathname === logPath,
       async (route) => {
         const query = new URL(route.request().url()).searchParams;
-        if (query.has("tail_bytes")) return route.fulfill({ json: liveLog });
         const start = Number(query.get("offset"));
+        if (start === 0 && offsets.length === 0)
+          return route.fulfill({
+            json: {
+              ...liveLog,
+              text: " ".repeat(liveLog.start_offset - 1) + "\n" + liveLog.text,
+              start_offset: 0,
+              truncated_before: false,
+            },
+          });
         offsets.push(start);
         const active = start < newText.length;
         if (!active) await archiveReady;
@@ -553,14 +564,14 @@ logDownloadTest(
   },
 );
 
-test("highlights virtual rows and jumps among retained errors without following new output", async ({
+test("wraps and highlights virtual rows and keeps early errors in long logs", async ({
   page,
 }) => {
   const previous = "[    2s] fatal error: earlier retained diagnostic\n";
   const latest = "[   90s] \x1b[31merror: <em>later diagnostic</em>\x1b[0m\n";
   const oversized = "[   91s] + Long command " + "é".repeat(2_049) + "\n";
   const text =
-    "error: outside retained scrollback\n" +
+    "error: first build diagnostic\n" +
     "Early output\n".repeat(63) +
     previous +
     "Compiling source\n".repeat(99_931) +
@@ -576,24 +587,25 @@ test("highlights virtual rows and jumps among retained errors without following 
     (route) => {
       const query = new URL(route.request().url()).searchParams;
       return route.fulfill({
-        json: query.has("tail_bytes")
-          ? {
-              ...liveLog,
-              start_offset: 0,
-              end_offset: initialEnd,
-              text,
-              truncated_before: false,
-            }
-          : {
-              ...liveLog,
-              attempt: null,
-              state: "archived",
-              job: succeeded,
-              start_offset: offset,
-              end_offset: offset,
-              text: "",
-              truncated_before: true,
-            },
+        json:
+          query.get("offset") === "0"
+            ? {
+                ...liveLog,
+                start_offset: 0,
+                end_offset: initialEnd,
+                text,
+                truncated_before: false,
+              }
+            : {
+                ...liveLog,
+                attempt: null,
+                state: "archived",
+                job: succeeded,
+                start_offset: offset,
+                end_offset: offset,
+                text: "",
+                truncated_before: true,
+              },
       });
     },
   );
@@ -653,10 +665,38 @@ test("highlights virtual rows and jumps among retained errors without following 
   expect(await rows.count()).toBeLessThanOrEqual(rowLimit);
 
   await send(chunk("First streamed update\n"));
-  await expect(log).toContainText("First streamed update");
+  const streamed = log.getByText("First streamed update");
+  await expect(streamed).toBeVisible();
+  const wrap = page.getByRole("checkbox", { name: "Wrap lines" });
+  const horizontalOverflow = () =>
+    log.evaluate((element) => element.scrollWidth - element.clientWidth);
+  await expect(wrap).not.toBeChecked();
+  await expect(longRow).toHaveCSS("white-space", "pre");
+  await expect(longRow).toHaveCSS("font-family", "monospace");
+  await expect.poll(horizontalOverflow).toBeGreaterThan(0);
+  await wrap.check();
+  await expect(longRow).toHaveCSS("white-space", "pre-wrap");
+  await expect(longRow).toHaveCSS("overflow-wrap", "anywhere");
+  await expect.poll(horizontalOverflow).toBe(0);
+  await expect
+    .poll(() => longRow.evaluate((row) => row.getBoundingClientRect().height))
+    .toBeGreaterThan(22);
+  await log.scrollIntoViewIfNeeded();
+  await expect(streamed).toBeInViewport();
+  await expect
+    .poll(async () => {
+      const [line, next] = await Promise.all([
+        longRow.boundingBox(),
+        streamed.boundingBox(),
+      ]);
+      return !!line && !!next && Math.abs(line.y + line.height - next.y) < 1;
+    })
+    .toBe(true);
+  await wrap.uncheck();
+  await expect(longRow).toHaveCSS("white-space", "pre");
   await expect(
-    page.getByText("Earlier output is hidden", { exact: false }),
-  ).toBeVisible();
+    page.getByText("The server returned a partial log", { exact: false }),
+  ).toHaveCount(0);
   await highlight.uncheck();
   await expect(log.locator(".log-token-ansi-red")).toHaveCount(0);
   await previousError.click();
@@ -664,24 +704,29 @@ test("highlights virtual rows and jumps among retained errors without following 
   await expect(
     page.getByRole("button", { name: "Follow", exact: true }),
   ).toBeVisible();
-  await expect(page.getByText("Error 2 of 2", { exact: true })).toBeVisible();
+  await expect(page.getByText("Error 3 of 3", { exact: true })).toBeVisible();
   await expect(nextError).toBeDisabled();
 
   await previousError.click();
   await expect(selected).toContainText("earlier retained diagnostic");
+  await expect.poll(distanceFromCenter).toBeLessThan(2);
+  await previousError.click();
+  await expect(selected).toContainText("first build diagnostic");
   await expect(previousError).toBeDisabled();
   await expect(previousError).toBeFocused();
-  await expect.poll(distanceFromCenter).toBeLessThan(2);
   expect(await rows.count()).toBeLessThanOrEqual(rowLimit);
 
   await send(
     chunk("Additional output\n".repeat(7) + "error: newly streamed\n"),
   );
-  await expect(page.getByText("Error 1 of 3", { exact: true })).toBeVisible();
+  await expect(page.getByText("Error 1 of 4", { exact: true })).toBeVisible();
+  await expect(selected).toContainText("first build diagnostic");
+  await nextError.click();
+  await expect(selected).toContainText("earlier retained diagnostic");
   await expect.poll(distanceFromCenter).toBeLessThan(2);
   await nextError.click();
   await expect(selected).toContainText("later diagnostic");
-  await expect(page.getByText("Error 2 of 3", { exact: true })).toBeVisible();
+  await expect(page.getByText("Error 3 of 4", { exact: true })).toBeVisible();
 
   await send(sse("end", { attempt: liveLog.attempt, offset }, id()));
   await expect(page.getByText("Build succeeded")).toBeVisible();
@@ -731,7 +776,7 @@ test("groups streamed phases and jumps to the failed package build", async ({
   await expect(build).toHaveAttribute("data-status", "failed");
 
   await send(phasedLog.text.slice(start, cut));
-  await expect(log).toContainText(marker);
+  await expect(log).not.toContainText("[ubs-phase]");
   await expect(artifacts).toHaveCount(0);
   const end = phasedLog.text.indexOf(
     "[ubs-phase] event=end phase=artifacts_collect",
@@ -760,6 +805,7 @@ test("groups streamed phases and jumps to the failed package build", async ({
   });
   await expect(failedPhase).toBeVisible();
   await failedPhase.click();
+  await log.scrollIntoViewIfNeeded();
   await expect(build).toBeInViewport();
   await expect(build).toHaveAttribute("aria-expanded", "true");
   await expect(
@@ -779,10 +825,26 @@ test("groups phases on an exact archived attempt", async ({ page }) => {
   const archivePath = logPath.replace(/\/log$/, "/jobs/42/attempts/1/log");
   await page.route(
     (url) => url.pathname === archivePath,
-    (route) =>
-      route.fulfill({
-        json: { ...phasedLog, state: "archived", job: failed },
-      }),
+    (route) => {
+      const offset = Number(
+        new URL(route.request().url()).searchParams.get("offset"),
+      );
+      return route.fulfill({
+        json: {
+          ...phasedLog,
+          state: "archived",
+          job: failed,
+          ...(offset === 0
+            ? {}
+            : {
+                start_offset: offset,
+                end_offset: offset,
+                truncated_before: true,
+                text: "",
+              }),
+        },
+      });
+    },
   );
   await page.goto(`${logPage}?jobId=42&attempt=1`);
   await expect(
@@ -796,6 +858,92 @@ test("groups phases on an exact archived attempt", async ({ page }) => {
   ).toHaveAttribute("aria-expanded", "true");
   await artifacts.click();
   await expect(log.getByText("Collecting build results")).toBeVisible();
+});
+
+test("loads every phase in a long paginated archive and leaves empty steps static", async ({
+  page,
+}, testInfo) => {
+  const head = phasedLog.text
+    .replace(
+      "error: RPM build failed",
+      "First package diagnostic\n" +
+        "Compiling source\n".repeat(100_001) +
+        "error: RPM build failed",
+    )
+    .replace("Collecting build results\n", "");
+  const split = head.indexOf("Compiling source");
+  const pages = [
+    head.slice(0, split),
+    head.slice(split) +
+      "[ubs-phase] event=end phase=orphan source=worker status=ok\n[ubs-phase] broken record\n",
+  ];
+  const end = pages.reduce((offset, text) => offset + bytes(text), 0);
+  const offsets: number[] = [];
+  await page.route(
+    (url) => url.pathname === logPath,
+    (route) => {
+      const offset = Number(
+        new URL(route.request().url()).searchParams.get("offset"),
+      );
+      offsets.push(offset);
+      const text = pages[offsets.length - 1] ?? "";
+      return route.fulfill({
+        json: {
+          ...phasedLog,
+          state: "archived",
+          attempt: null,
+          job: failed,
+          start_offset: offset,
+          end_offset: offset + bytes(text),
+          truncated_before: offset !== 0,
+          text,
+        } satisfies Schema["BuildLog"],
+      });
+    },
+  );
+  await page.goto(logPage);
+  const log = page.getByRole("log");
+  await log.scrollIntoViewIfNeeded();
+  const empty = log
+    .locator(".log-phase-header")
+    .filter({ hasText: "artifacts_collect" });
+  await expect(empty).toBeInViewport();
+  await expect(empty).toContainText("18 ms");
+  await expect(empty).toContainText("Passed");
+  await expect(empty.locator(".log-phase-disclosure svg")).toHaveCount(0);
+  await expect(
+    log.getByRole("button", { name: /artifacts_collect/ }),
+  ).toHaveCount(0);
+  await expect(log).not.toContainText("[ubs-phase]");
+  await expect.poll(() => offsets).toEqual([0, bytes(pages[0]!), end]);
+
+  const jump = page.getByRole("combobox", { name: "Jump to phase" });
+  await jump.click();
+  const options = page.getByRole("option");
+  await expect(options).toHaveText([
+    "1. inputs_fetch (ubs-worker) — ok",
+    "2. provider_prepare (ubs-worker) — ok",
+    "3. buildroot_init (ubs-builder) — ok",
+    "4. package_build (rpmbuild) — failed",
+    "5. artifacts_collect (ubs-worker) — ok",
+  ]);
+  await options.first().click();
+  await log.scrollIntoViewIfNeeded();
+  await expect(log.getByText("Fetching hello.spec")).toBeInViewport();
+  await expect(log.getByText("First package diagnostic")).toBeInViewport();
+  expect(await log.locator(".log-line").count()).toBeLessThan(50);
+
+  await page.getByRole("button", { name: "Collapse all" }).click();
+  await log.getByRole("button", { name: /provider_prepare/ }).press("Space");
+  await expect(log.getByText("Waiting for the builder")).toBeInViewport();
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    await checkA11y(page);
+    if (process.env.UBS_LOG_SCREENSHOTS)
+      await log.screenshot({
+        path: testInfo.outputPath(`phases-${colorScheme}.png`),
+      });
+  }
 });
 
 test("discards output on an SSE restart even when the new job reuses the attempt number", async ({
@@ -871,7 +1019,7 @@ test("discards output on an SSE restart even when the new job reuses the attempt
   await expect(log).not.toContainText("Old job output");
   await expect(log.locator("[data-error-selected]")).toHaveCount(0);
   await expect(
-    page.getByText("Earlier output is hidden", { exact: false }),
+    page.getByText("The server returned a partial log", { exact: false }),
   ).toHaveCount(0);
   await expect.poll(() => requests.length).toBe(3);
   expect(await requests[2]!.request().headerValue("last-event-id")).toBe(newId);
@@ -916,7 +1064,15 @@ test("catches up from an end without an active attempt and retries a temporary a
     (url) => url.pathname === logPath,
     (route) => {
       const query = new URL(route.request().url()).searchParams;
-      if (query.has("tail_bytes")) return route.fulfill({ json: liveLog });
+      if (query.get("offset") === "0")
+        return route.fulfill({
+          json: {
+            ...liveLog,
+            text: " ".repeat(liveLog.start_offset - 1) + "\n" + liveLog.text,
+            start_offset: 0,
+            truncated_before: false,
+          },
+        });
       const offset = Number(query.get("offset"));
       if (archiveReads++ === 0) {
         expect(offset).toBe(liveLog.end_offset);

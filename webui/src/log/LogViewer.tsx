@@ -12,7 +12,14 @@ import {
   Play,
   X,
 } from "lucide-react";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { logUrl, type LogTarget } from "../api/queries/logs";
 import { getBuildStatus } from "../build/status";
 import { Button } from "../components/ui/button";
@@ -31,6 +38,7 @@ import type { LiveLog } from "./useLiveLog";
 import "../build/build-workflow.css";
 
 const lineHeight = 22;
+const phaseHeight = 44;
 const scrollEndThreshold = 2;
 type ErrorSelection = { generation: LogBuffer["generation"]; line: number };
 type PhaseOverrides = {
@@ -42,15 +50,13 @@ type LogJump = { kind: "phase" | "error"; line: number };
 function PhaseHeader({
   phase,
   expanded,
-  clipped,
   top,
   toggle,
 }: {
   phase: LogPhase;
   expanded: boolean;
-  clipped: boolean;
   top: number;
-  toggle: () => void;
+  toggle?: () => void;
 }) {
   const Disclosure = expanded ? ChevronDown : ChevronRight;
   const Status =
@@ -59,40 +65,53 @@ function PhaseHeader({
       : phase.status === "failed"
         ? X
         : LoaderCircle;
-  const message = phase.message?.slice(0, 200);
+  const detail = [phase.provider, phase.format, phase.message?.slice(0, 200)]
+    .filter(Boolean)
+    .join(" · ");
   const duration =
     phase.durationMs === undefined
       ? undefined
       : `${phase.durationMs.toLocaleString()} ms`;
-  return (
-    <button
-      type="button"
-      className="log-phase-header"
-      aria-expanded={expanded}
-      data-status={phase.status}
-      style={{ transform: `translateY(${top}px)`, height: lineHeight }}
-      onClick={toggle}
-    >
-      <Disclosure aria-hidden="true" />
-      <strong>{phase.phase}</strong>{" "}
-      <span className="log-phase-source">{phase.source}</span>{" "}
-      <span className="log-phase-status">
+  const props = {
+    className: "log-phase-header",
+    "data-status": phase.status,
+    style: { transform: `translateY(${top}px)`, height: phaseHeight },
+  };
+  const content = (
+    <>
+      <span className="log-phase-disclosure">
+        {toggle && <Disclosure aria-hidden="true" />}
+      </span>
+      <span className="log-phase-icon">
         <Status aria-hidden="true" />
-        {phase.status}
-      </span>{" "}
-      {duration && <span>{duration}</span>}{" "}
-      {clipped && <span className="log-phase-meta">Start truncated</span>}{" "}
-      {(phase.provider || phase.format) && (
-        <span className="log-phase-meta">
-          {[phase.provider, phase.format].filter(Boolean).join(" / ")}
-        </span>
-      )}{" "}
-      {message && (
-        <span className="log-phase-meta" title={message}>
-          {message}
-        </span>
-      )}
+      </span>
+      <span className="log-phase-label">
+        <strong title={phase.phase}>{phase.phase}</strong>{" "}
+        <span className="log-phase-source" title={phase.source}>
+          {phase.source}
+        </span>{" "}
+        {detail && (
+          <span className="log-phase-meta" title={detail}>
+            {detail}
+          </span>
+        )}
+      </span>
+      <span className="log-phase-duration">{duration}</span>
+      <span className="log-phase-status">
+        {phase.status === "ok"
+          ? "Passed"
+          : phase.status === "failed"
+            ? "Failed"
+            : "Running"}
+      </span>
+    </>
+  );
+  return toggle ? (
+    <button {...props} type="button" aria-expanded={expanded} onClick={toggle}>
+      {content}
     </button>
+  ) : (
+    <div {...props}>{content}</div>
   );
 }
 
@@ -124,8 +143,11 @@ export function LogViewer({
 }) {
   const updating =
     mode === "live" || mode === "polling" || mode === "catching-up";
+  const hasLog = mode !== "none";
   const [following, setFollowing] = useState(!exactArchive);
   const [highlight, setHighlight] = useState(true);
+  const [wrap, setWrap] = useState(false);
+  const optionsId = useId();
   const [selection, setSelection] = useState<ErrorSelection | null>(null);
   const [overrides, setOverrides] = useState<PhaseOverrides | null>(null);
   const [jump, setJump] = useState<LogJump | null>(null);
@@ -136,11 +158,11 @@ export function LogViewer({
   const {
     count,
     offset,
-    firstLine,
     generation,
     errorLines,
     tailError,
     phases,
+    hiddenLines,
   } = buffer;
   const values = overrides?.generation === generation ? overrides.values : null;
   const isExpanded = useCallback(
@@ -150,24 +172,19 @@ export function LogViewer({
     [values],
   );
   const mapping = useMemo(
-    () => phaseRows({ count, firstLine, phases }, isExpanded),
-    [count, firstLine, phases, isExpanded],
+    () => phaseRows({ count, phases, hiddenLines }, isExpanded),
+    [count, phases, hiddenLines, isExpanded],
   );
+  const expandable = phases.filter(({ line }) => mapping.hasContent(line));
   const setPhaseExpanded = (phase: LogPhase, expanded: boolean) => {
-    // Only copy overrides for retained phases so repeated live updates cannot
-    // keep overrides for discarded phases indefinitely.
-    const next = new Map<number, boolean>();
-    for (const item of phases) {
-      const value =
-        item.line === phase.line ? expanded : values?.get(item.line);
-      if (value !== undefined) next.set(item.line, value);
-    }
+    const next = new Map(values);
+    next.set(phase.line, expanded);
     setOverrides({ generation, values: next });
   };
   const setAllExpanded = (expanded: boolean) => {
     setOverrides({
       generation,
-      values: new Map(phases.map(({ line }) => [line, expanded])),
+      values: new Map(expandable.map(({ line }) => [line, expanded])),
     });
   };
   const errors = useMemo(
@@ -200,7 +217,8 @@ export function LogViewer({
   const rows = useVirtualizer({
     count: mapping.count,
     getScrollElement: () => viewport.current,
-    estimateSize: () => lineHeight,
+    estimateSize: (index) =>
+      mapping.isPhaseHeader(index) ? phaseHeight : lineHeight,
     getItemKey: mapping.keyAt,
     anchorTo: "end",
     followOnAppend: following,
@@ -233,6 +251,34 @@ export function LogViewer({
       }
     },
   });
+
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!hasLog || !element) return;
+    // Cached heights for offscreen rows depend on both wrapping and width.
+    const remeasure = () => {
+      rows.measure();
+      if (wrap) {
+        for (const line of element.querySelectorAll<HTMLDivElement>(
+          ".log-line",
+        )) {
+          rows.measureElement(line);
+        }
+      }
+      if (rows.options.followOnAppend && !document.hidden) rows.scrollToEnd();
+    };
+
+    remeasure();
+    if (!wrap) return;
+    let width = element.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === element.clientWidth) return;
+      width = element.clientWidth;
+      remeasure();
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [rows, wrap, hasLog]);
 
   useLayoutEffect(() => {
     if (following && !document.hidden) rows.scrollToEnd();
@@ -304,7 +350,8 @@ export function LogViewer({
     const phase = phases.find((entry) => entry.line === line);
     if (!phase) return;
     pauseFollowing();
-    if (!isExpanded(phase)) setPhaseExpanded(phase, true);
+    if (mapping.hasContent(line) && !isExpanded(phase))
+      setPhaseExpanded(phase, true);
     setJump({ kind: "phase", line });
   }
 
@@ -360,13 +407,26 @@ export function LogViewer({
               {following ? "Pause" : "Follow"}
             </Button>
           )}
-          <label className="log-highlight-toggle">
+          <label
+            className="log-display-toggle"
+            htmlFor={`${optionsId}-highlight`}
+          >
             <input
+              id={`${optionsId}-highlight`}
               type="checkbox"
               checked={highlight}
               onChange={(event) => setHighlight(event.currentTarget.checked)}
             />
             Highlight log
+          </label>
+          <label className="log-display-toggle" htmlFor={`${optionsId}-wrap`}>
+            <input
+              id={`${optionsId}-wrap`}
+              type="checkbox"
+              checked={wrap}
+              onChange={(event) => setWrap(event.currentTarget.checked)}
+            />
+            Wrap lines
           </label>
           <div
             className="log-error-actions"
@@ -422,7 +482,7 @@ export function LogViewer({
           <Button
             type="button"
             variant="outline"
-            disabled={phases.every(isExpanded)}
+            disabled={expandable.every(isExpanded)}
             focusableWhenDisabled
             onClick={() => setAllExpanded(true)}
           >
@@ -431,7 +491,7 @@ export function LogViewer({
           <Button
             type="button"
             variant="outline"
-            disabled={!phases.some(isExpanded)}
+            disabled={!expandable.some(isExpanded)}
             focusableWhenDisabled
             onClick={() => setAllExpanded(false)}
           >
@@ -465,7 +525,8 @@ export function LogViewer({
       )}
       {buffer.truncated && !exactArchive && (
         <p className="core-muted">
-          Earlier output is hidden. Download the full log to see it.
+          The server returned a partial log. Download the raw log to check for
+          earlier output.
         </p>
       )}
       <div
@@ -491,6 +552,7 @@ export function LogViewer({
       ) : (
         <div
           className="log-viewport"
+          data-wrap={wrap || undefined}
           role="log"
           aria-label="Build output"
           aria-live="off"
@@ -502,16 +564,19 @@ export function LogViewer({
               const item = mapping.rowAt(row.index);
               if (!item) return null;
               if (item.kind === "header") {
-                const { phase } = item;
+                const { phase, hasContent } = item;
                 const expanded = isExpanded(phase);
                 return (
                   <PhaseHeader
                     key={row.key}
                     phase={phase}
                     expanded={expanded}
-                    clipped={phase.line < firstLine}
                     top={row.start}
-                    toggle={() => setPhaseExpanded(phase, !expanded)}
+                    toggle={
+                      hasContent
+                        ? () => setPhaseExpanded(phase, !expanded)
+                        : undefined
+                    }
                   />
                 );
               }
@@ -519,19 +584,18 @@ export function LogViewer({
                 <div
                   key={row.key}
                   className="log-line"
+                  ref={wrap ? rows.measureElement : undefined}
+                  data-index={row.index}
+                  data-phase-body={!!item.phase || undefined}
                   data-phase-failed={
                     item.phase?.status === "failed" || undefined
                   }
                   data-error-selected={item.line === selectedLine || undefined}
                   style={{
                     transform: `translateY(${row.start}px)`,
-                    lineHeight: `${row.size}px`,
                   }}
                 >
-                  {renderLine(
-                    logLine(buffer, item.line - firstLine),
-                    highlight,
-                  )}
+                  {renderLine(logLine(buffer, item.line), highlight)}
                 </div>
               );
             })}
