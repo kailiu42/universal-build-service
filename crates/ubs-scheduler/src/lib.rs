@@ -28,7 +28,7 @@ pub mod status;
 mod yocto;
 
 pub use aggregate::check_aggregate_conditions;
-pub use ondemand::BuildInfoServer;
+pub use ondemand::{BuildConfigRenderer, BuildInfoServer};
 pub use runtime::Scheduler;
 pub use yocto::{ExecutorImage, ExecutorImages, YoctoOptions};
 

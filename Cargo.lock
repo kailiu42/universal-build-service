@@ -6914,7 +6914,6 @@ dependencies = [
  "ubs-model",
  "ubs-proto",
  "ubs-solv",
- "ubs-source",
  "ubs-storage-client",
  "ubs-yocto",
  "wiremock",

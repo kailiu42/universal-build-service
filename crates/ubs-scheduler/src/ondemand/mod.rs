@@ -4,10 +4,11 @@
 mod service;
 pub(crate) mod upload;
 
-use sqlx::PgPool;
+use futures_util::future::BoxFuture;
+use sqlx::{PgPool, PgTransaction};
 use tonic::Status;
 use ubs_model::{
-    types::{MultibuildName, Prpa},
+    types::{MultibuildName, ProjectName, Prpa, RepoName},
     xml::BuildInfo,
 };
 use ubs_storage_client::buildinfo::{
@@ -25,6 +26,13 @@ use crate::{
 
 pub use service::BuildInfoServer;
 
+/// Renders the canonical public build configuration using the request's snapshot.
+pub type BuildConfigRenderer = for<'a, 'tx> fn(
+    &'a mut PgTransaction<'tx>,
+    &'a ProjectName,
+    &'a RepoName,
+) -> BoxFuture<'a, anyhow::Result<Option<String>>>;
+
 fn unavailable(error: impl std::fmt::Display) -> Status {
     tracing::warn!(%error, "could not compute build information");
     Status::unavailable("build information is unavailable")
@@ -33,6 +41,7 @@ fn unavailable(error: impl std::fmt::Display) -> Status {
 pub(crate) async fn compute(
     pool: &PgPool,
     sources: &Sources,
+    render_config: BuildConfigRenderer,
     request: GetBuildInfoRequest,
 ) -> Result<BuildInfo, Status> {
     let invalid = |_: ubs_model::types::NameError| Status::invalid_argument("invalid build target");
@@ -96,6 +105,7 @@ pub(crate) async fn compute(
                     pool,
                     tx,
                     &path,
+                    render_config,
                     UploadRequest {
                         package: name.clone(),
                         body,
@@ -107,7 +117,7 @@ pub(crate) async fn compute(
         }
         None => {
             sources
-                .prepare_one(pool, tx, &path, &name, !request.internal)
+                .prepare_one(pool, tx, &path, &name, render_config, !request.internal)
                 .await
         }
     };

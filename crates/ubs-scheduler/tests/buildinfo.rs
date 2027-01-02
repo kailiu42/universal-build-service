@@ -396,7 +396,7 @@ async fn epoch_reaches_public_get_named_post_and_queued_xml_for_native_formats()
             .await?;
         }
         for (project, file, upload_file, recipe, upload_dep) in formats {
-            let live = f.checker.buildinfo(get(project, APP)).await?;
+            let live = f.buildinfo(get(project, APP)).await?;
             let live = assert_epoch(&xml::to_string(&live)?, epoch)?;
             assert_eq!(live.file.as_deref(), Some(file), "{project}");
             assert_eq!(live.srcmd5.as_ref(), Some(&stock), "{project}");
@@ -409,7 +409,7 @@ async fn epoch_reaches_public_get_named_post_and_queued_xml_for_native_formats()
                     newc(&[(upload_file, recipe.as_bytes())]),
                 )
             };
-            let uploaded = f.checker.buildinfo(request).await?;
+            let uploaded = f.buildinfo(request).await?;
             let uploaded = assert_epoch(&xml::to_string(&uploaded)?, epoch)?;
             assert_eq!(
                 uploaded.package.as_ref().map(MultibuildName::as_str),
@@ -531,12 +531,11 @@ Macros:
                 ..get.clone()
             },
         ] {
-            let public = f.checker.buildinfo(request).await?;
+            let public = f.buildinfo(request).await?;
             let public = assert_epoch(&xml::to_string(&public)?, Some(epoch))?;
             assert_eq!(public.config.as_deref(), Some(expected.as_str()), "{arch}");
         }
         let internal = f
-            .checker
             .buildinfo(GetBuildInfoRequest {
                 internal: true,
                 ..get
@@ -585,7 +584,7 @@ async fn invalid_epochs_return_buildinfo_errors_without_queuing() -> Result<()> 
                 b"Name: app\nVersion: 2\nRelease: 1\n".to_vec(),
             ),
         ] {
-            let info = f.checker.buildinfo(request).await?;
+            let info = f.buildinfo(request).await?;
             let document = xml::to_string(&info)?;
             let error = info
                 .error
@@ -655,12 +654,9 @@ projects:
         .mount(&f.server)
         .await;
 
-    let live = f.checker.buildinfo(get(ROOT, APP)).await?;
+    let live = f.buildinfo(get(ROOT, APP)).await?;
     let upload = |subject| post(subject, newc(&[("submitted.spec", SPEC.as_bytes())]));
-    let uploaded = f
-        .checker
-        .buildinfo(upload(Subject::Package(APP.into())))
-        .await?;
+    let uploaded = f.buildinfo(upload(Subject::Package(APP.into()))).await?;
     let uploaded = assert_epoch(&xml::to_string(&uploaded)?, Some(BUILD_EPOCH))?;
     assert_eq!(uploaded.config, live.config);
     assert_eq!(uploaded.project.as_ref().map(|p| p.as_str()), Some(ROOT));
@@ -682,7 +678,6 @@ projects:
 
     for package in ["missing", "unuploaded", "broken"] {
         let info = f
-            .checker
             .buildinfo(upload(Subject::Package(package.into())))
             .await?;
         let info = assert_epoch(&xml::to_string(&info)?, Some(BUILD_EPOCH))?;
@@ -690,7 +685,6 @@ projects:
         assert_no_post_source(&info);
     }
     let anonymous = f
-        .checker
         .buildinfo(upload(Subject::RepositoryFlavor(String::new())))
         .await?;
     let anonymous = assert_epoch(&xml::to_string(&anonymous)?, Some(BUILD_EPOCH))?;
@@ -728,7 +722,7 @@ projects:
     )
     .await?;
 
-    let info = f.checker.buildinfo(get(ROOT, "pkg:extra")).await?;
+    let info = f.buildinfo(get(ROOT, "pkg:extra")).await?;
     assert_eq!(info.error, None);
     assert_eq!(
         info.package.as_ref().map(MultibuildName::as_str),
@@ -744,12 +738,12 @@ projects:
         "the flavor recipe must expand both context markers in its dependency"
     );
     assert_status(
-        f.checker.buildinfo(get(ROOT, "pkg:undeclared")).await,
+        f.buildinfo(get(ROOT, "pkg:undeclared")).await,
         Code::InvalidArgument,
         "no such package",
     );
     assert_status(
-        f.checker.buildinfo(get(ROOT, "pkg")).await,
+        f.buildinfo(get(ROOT, "pkg")).await,
         Code::InvalidArgument,
         "excluded",
     );
@@ -773,7 +767,7 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
     .execute(f.pool())
     .await?;
 
-    let info = f.checker.buildinfo(get(ROOT, APP)).await?;
+    let info = f.buildinfo(get(ROOT, APP)).await?;
     assert_eq!(info.error, None);
     assert_eq!(info.versrel.as_deref(), Some("3-1"));
     assert_eq!(info.bcnt, Some(7), "ignore counters from other versions");
@@ -845,7 +839,6 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
     assert_eq!(info.rev, job.rev);
 
     let internal = f
-        .checker
         .buildinfo(GetBuildInfoRequest {
             internal: true,
             ..get(ROOT, APP)
@@ -899,7 +892,6 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
     }
 
     let with_add = f
-        .checker
         .buildinfo(GetBuildInfoRequest {
             add: vec!["extra".into()],
             debug: true,
@@ -919,7 +911,6 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
 
     for (internal, specfile) in [(false, Some("app.spec")), (true, None)] {
         let unresolved = f
-            .checker
             .buildinfo(GetBuildInfoRequest {
                 internal,
                 add: vec!["absent-extra".into()],
@@ -948,7 +939,7 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
         );
     }
 
-    assert_eq!(f.checker.buildinfo(get(ROOT, APP)).await?, info);
+    assert_eq!(f.buildinfo(get(ROOT, APP)).await?, info);
     assert_eq!(f.job_count(ROOT).await?, 1);
     let stored_xml: String =
         sqlx::query_scalar("SELECT buildinfo FROM build_jobs WHERE repository_id = $1")
@@ -981,7 +972,7 @@ async fn get_ignores_build_filters_linkedbuild_and_blocking() -> Result<()> {
         ("LinkOff", "linkedconsumer"),
         ("Blocked", "remote"),
     ] {
-        let info = f.checker.buildinfo(get(project, package)).await?;
+        let info = f.buildinfo(get(project, package)).await?;
         assert_eq!(info.error, None, "{project}/{package}");
         assert_eq!(
             info.package.as_ref().map(MultibuildName::as_str),
@@ -1013,7 +1004,7 @@ async fn get_ignores_build_filters_linkedbuild_and_blocking() -> Result<()> {
     .bind("Type: spec\nBuildFlags: onlybuild:foreign\n")
     .execute(f.pool())
     .await?;
-    let info = f.checker.buildinfo(get("Flags", "blacklisted")).await?;
+    let info = f.buildinfo(get("Flags", "blacklisted")).await?;
     assert_eq!(info.error, None, "onlybuild must not filter GET");
     assert_eq!(info.file.as_deref(), Some("blacklisted.spec"));
     f.close().await;
@@ -1045,7 +1036,7 @@ projects:
             .expect(calls)
     };
     let old = expansion(OLD_SOURCE, 1).mount_as_scoped(&f.server).await;
-    let first = f.checker.buildinfo(get("Links", APP)).await?;
+    let first = f.buildinfo(get("Links", APP)).await?;
     assert_eq!(first.srcmd5, Some(OLD_SOURCE.parse()?));
     drop(old);
 
@@ -1068,7 +1059,7 @@ projects:
     drop(new);
 
     let changed = expansion(OLD_SOURCE, 1).mount_as_scoped(&f.server).await;
-    let current = f.checker.buildinfo(get("Links", APP)).await?;
+    let current = f.buildinfo(get("Links", APP)).await?;
     assert_eq!(current.srcmd5, Some(OLD_SOURCE.parse()?));
     drop(changed);
     Mock::given(path(route))
@@ -1077,7 +1068,7 @@ projects:
         .mount(&f.server)
         .await;
     assert_status(
-        f.checker.buildinfo(get("Links", APP)).await,
+        f.buildinfo(get("Links", APP)).await,
         Code::Unavailable,
         "build information is unavailable",
     );
@@ -1136,12 +1127,12 @@ projects:
         assert_eq!(status.details.as_deref(), details, "{name}");
     }
     assert_status(
-        f.checker.buildinfo(get(PROJECT, "initial")).await,
+        f.buildinfo(get(PROJECT, "initial")).await,
         Code::InvalidArgument,
         "source service in progress",
     );
     assert_status(
-        f.checker.buildinfo(get(PROJECT, "unavailable")).await,
+        f.buildinfo(get(PROJECT, "unavailable")).await,
         Code::InvalidArgument,
         "source service failed",
     );
@@ -1157,7 +1148,7 @@ projects:
         statuses[&APP.parse::<MultibuildName>()?].code,
         PackageCode::Scheduled
     );
-    let info = f.checker.buildinfo(get(PROJECT, APP)).await?;
+    let info = f.buildinfo(get(PROJECT, APP)).await?;
     assert_eq!(info.srcmd5, Some(OLD_SOURCE.parse()?));
     assert_eq!(f.job_count(PROJECT).await?, 1);
     f.close().await;
@@ -1344,7 +1335,7 @@ projects:
     );
     assert!(!checked.state.packstatus.packages.contains_key(&fresh));
     assert_status(
-        f.checker.buildinfo(get(PROJECT, GENERATED)).await,
+        f.buildinfo(get(PROJECT, GENERATED)).await,
         Code::InvalidArgument,
         "source service in progress",
     );
@@ -1365,7 +1356,7 @@ projects:
     assert_eq!(status.code, PackageCode::Broken);
     assert_eq!(status.details.as_deref(), Some("source update failed"));
     assert_status(
-        f.checker.buildinfo(get(PROJECT, GENERATED)).await,
+        f.buildinfo(get(PROJECT, GENERATED)).await,
         Code::InvalidArgument,
         "source service failed",
     );
@@ -1393,7 +1384,7 @@ projects:
         checked.state.packstatus.packages[&fresh].code,
         PackageCode::Scheduled
     );
-    let live = f.checker.buildinfo(get(PROJECT, GENERATED)).await?;
+    let live = f.buildinfo(get(PROJECT, GENERATED)).await?;
     let job: String =
         sqlx::query_scalar("SELECT buildinfo FROM build_jobs WHERE package_name = $1")
             .bind(GENERATED)
@@ -1620,19 +1611,18 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
         ("link", "source update failed"),
     ] {
         assert_status(
-            f.checker.buildinfo(get("Failures", package)).await,
+            f.buildinfo(get("Failures", package)).await,
             Code::InvalidArgument,
             message,
         );
     }
 
     assert_status(
-        f.checker
-            .buildinfo(GetBuildInfoRequest {
-                subject: None,
-                ..get("Failures", APP)
-            })
-            .await,
+        f.buildinfo(GetBuildInfoRequest {
+            subject: None,
+            ..get("Failures", APP)
+        })
+        .await,
         Code::InvalidArgument,
         "missing package",
     );
@@ -1643,18 +1633,17 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
             ..get("Failures", APP)
         },
     ] {
-        let result = f.checker.buildinfo(request).await;
+        let result = f.buildinfo(request).await;
         assert_eq!(result.expect_err("unknown target").code(), Code::NotFound);
     }
 
-    let selected = f.checker.buildinfo(get("Selective", APP)).await?;
+    let selected = f.buildinfo(get("Selective", APP)).await?;
     assert_eq!(
         selected.error, None,
         "ignore failures in unrequested packages"
     );
     assert_eq!(selected.file.as_deref(), Some("app.spec"));
     let status = f
-        .checker
         .buildinfo(get("Selective", "unavailable"))
         .await
         .expect_err("the requested source tree is unavailable");
@@ -1674,7 +1663,7 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
         PackageCode::Broken
     );
 
-    let info = f.checker.buildinfo(get("Failures", "nameless")).await?;
+    let info = f.buildinfo(get("Failures", "nameless")).await?;
     let error = "can not parse name from nameless.spec";
     assert_eq!(info.error.as_deref(), Some(error));
     assert_eq!(info.file.as_deref(), Some("nameless.spec"));
@@ -1684,10 +1673,10 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
     assert_eq!(status.details.as_deref(), Some(error));
 
     for package in ["no-spec", "foreign", "excluded"] {
-        let info = f.checker.buildinfo(get("Failures", package)).await?;
+        let info = f.buildinfo(get("Failures", package)).await?;
         assert_eq!(info.error.as_deref(), Some("excluded"), "{package}");
     }
-    let unresolved = f.checker.buildinfo(get("Failures", "unresolved")).await?;
+    let unresolved = f.buildinfo(get("Failures", "unresolved")).await?;
     let reasons = unresolved.error.as_deref().context("unresolvable error")?;
     assert_eq!(
         reasons
@@ -1727,8 +1716,7 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
 
     let aggregate: MultibuildName = "aggregate".parse()?;
     assert_eq!(
-        f.checker
-            .buildinfo(get("Failures", "aggregate"))
+        f.buildinfo(get("Failures", "aggregate"))
             .await?
             .error
             .as_deref(),
@@ -1741,8 +1729,7 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
     let patch: MultibuildName = "patch".parse()?;
     let patchinfo_error = Some("package type patchinfo is not supported yet");
     assert_eq!(
-        f.checker
-            .buildinfo(get("Failures", "patch"))
+        f.buildinfo(get("Failures", "patch"))
             .await?
             .error
             .as_deref(),
@@ -1762,7 +1749,7 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
             "missing pre/vminstalls: kernel-ubs, project-tool, ubs-guest-agent",
         ),
     ] {
-        let info = f.checker.buildinfo(get(project, APP)).await?;
+        let info = f.buildinfo(get(project, APP)).await?;
         let checked = f.check(project).await?;
         let app: MultibuildName = APP.parse()?;
         let details = checked.state.packstatus.packages[&app].details.as_deref();
@@ -1786,7 +1773,7 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
         ("NoType", "no build type (NoType)"),
         ("Cross", "cross builds are not supported yet"),
     ] {
-        let info = f.checker.buildinfo(get(project, APP)).await?;
+        let info = f.buildinfo(get(project, APP)).await?;
         assert_eq!(info.error.as_deref(), Some(error), "{project}");
         assert_eq!(
             info.error,
@@ -1796,15 +1783,14 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
     }
 
     assert_status(
-        f.checker
-            .buildinfo(GetBuildInfoRequest {
-                project: "Dsc".into(),
-                ..post(
-                    Subject::RepositoryFlavor(String::new()),
-                    b"Name: app\nVersion: 1\n".to_vec(),
-                )
-            })
-            .await,
+        f.buildinfo(GetBuildInfoRequest {
+            project: "Dsc".into(),
+            ..post(
+                Subject::RepositoryFlavor(String::new()),
+                b"Name: app\nVersion: 1\n".to_vec(),
+            )
+        })
+        .await,
         Code::InvalidArgument,
         "could not parse name in build description (dsc)",
     );
@@ -1812,7 +1798,6 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
     for bytes in [Some(b"not a solv snapshot".as_slice()), None] {
         f.override_solv("Failures", bytes);
         let status = f
-            .checker
             .buildinfo(get("Failures", "unresolved"))
             .await
             .expect_err("repository cannot be read");
@@ -1825,7 +1810,7 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
         .execute(f.pool())
         .await?;
     assert_status(
-        f.checker.buildinfo(get("BrokenPath", APP)).await,
+        f.buildinfo(get("BrokenPath", APP)).await,
         Code::InvalidArgument,
         "repository Failures/standard does not exist",
     );
@@ -1850,7 +1835,7 @@ async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()
     .execute(f.pool())
     .await?;
 
-    let info = f.checker.buildinfo(get(project, APP)).await?;
+    let info = f.buildinfo(get(project, APP)).await?;
     assert_golden(
         &info,
         &format!(
@@ -1866,7 +1851,7 @@ async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()
         ),
     )?;
 
-    let versioned = f.checker.buildinfo(get(project, "versioned")).await?;
+    let versioned = f.buildinfo(get(project, "versioned")).await?;
     assert_eq!(versioned.error, None);
     assert_eq!(versioned.file.as_deref(), Some("versioned.dsc"));
     assert_eq!(versioned.versrel.as_deref(), Some("2:4.0~pre-1"));
@@ -1885,7 +1870,6 @@ async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()
         newc(&[("_service", b"<services/>"), ("app.dsc", dsc)]),
     ] {
         let info = f
-            .checker
             .buildinfo(GetBuildInfoRequest {
                 upload: Some(upload),
                 ..get(project, APP)
@@ -1894,7 +1878,6 @@ async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()
         assert_golden(&info, &expected)?;
     }
     let unresolved = f
-        .checker
         .buildinfo(GetBuildInfoRequest {
             upload: Some(b"Source: app\nBuild-Depends: missing-foreign\n".to_vec()),
             ..get(project, APP)
@@ -1989,7 +1972,6 @@ projects:
         let archive = newc(&[("uploaded.dsc", dsc.as_bytes())]);
         for body in [dsc.into_bytes(), archive] {
             let info = f
-                .checker
                 .buildinfo(post(Subject::RepositoryFlavor(String::new()), body))
                 .await?;
             assert_golden(&info, golden)?;
@@ -2024,7 +2006,6 @@ projects:
     let pkgbuild = b"pkgname=helper\npkgver=2\narch=('any')\n";
     for body in [pkgbuild.to_vec(), newc(&[("PKGBUILD", pkgbuild)])] {
         let info = f
-            .checker
             .buildinfo(post(Subject::RepositoryFlavor(String::new()), body.clone()))
             .await?;
         assert_eq!(info.error, None);
@@ -2033,7 +2014,6 @@ projects:
         assert_eq!(dep(&info, "helper").notmeta, None);
 
         let named = f
-            .checker
             .buildinfo(post(Subject::Package("repository".into()), body))
             .await?;
         assert_eq!(named.error, None);
@@ -2053,7 +2033,7 @@ async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> 
     let project = "ArchRoot";
     seed_signing_key(&f, project, "1111111111111111111111111111111111111111").await?;
 
-    let info = f.checker.buildinfo(get(project, APP)).await?;
+    let info = f.buildinfo(get(project, APP)).await?;
     assert_golden(
         &info,
         &format!(
@@ -2067,7 +2047,7 @@ async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> 
 </buildinfo>"#,
         ),
     )?;
-    let excluded = f.checker.buildinfo(get(project, "foreign")).await?;
+    let excluded = f.buildinfo(get(project, "foreign")).await?;
     assert_eq!(excluded.error.as_deref(), Some("excluded"));
 
     let pkgbuild = b"pkgname=('app' 'app-tools')\npkgver=9.0\narch=('any')\ndepends=('helper')\n";
@@ -2082,7 +2062,6 @@ async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> 
         newc(&[("PKGBUILD", pkgbuild), ("other.dsc", b"Source: other\n")]),
     ] {
         let info = f
-            .checker
             .buildinfo(GetBuildInfoRequest {
                 project: project.into(),
                 ..post(Subject::RepositoryFlavor(String::new()), upload)
@@ -2125,7 +2104,6 @@ async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> 
         }
         for upload in [pkgbuild.to_vec(), newc(&[("PKGBUILD", pkgbuild)])] {
             let info = f
-                .checker
                 .buildinfo(GetBuildInfoRequest {
                     project: project.into(),
                     ..post(Subject::RepositoryFlavor(String::new()), upload)
@@ -2195,7 +2173,6 @@ async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<(
     let flavored = b"Name: uploaded\nVersion: 99\nRelease: 1\n\
                      BuildRequires: @OBS_PACKAGE@-@BUILD_FLAVOR@\n";
     let info = f
-        .checker
         .buildinfo(post(
             Subject::Package("app:debug".into()),
             flavored.to_vec(),
@@ -2215,7 +2192,6 @@ async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<(
     let flavored = b"Name: repository-upload\nVersion: 99\nBuildRequires: @BUILD_FLAVOR@\n\
                      %description\nrepository recipe\n%package -n @OBS_PACKAGE@\n";
     let info = f
-        .checker
         .buildinfo(post(
             Subject::RepositoryFlavor("dep".into()),
             flavored.to_vec(),
@@ -2243,7 +2219,7 @@ async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<(
         ]),
     );
     request.add = vec!["extra".into()];
-    let info = f.checker.buildinfo(request.clone()).await?;
+    let info = f.buildinfo(request.clone()).await?;
     assert_eq!(info.error, None);
     assert_post_recipe_fields(&info, &["app"]);
     assert_eq!(info.package, None);
@@ -2262,7 +2238,6 @@ async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<(
     assert_eq!(remote.notmeta, Some(true));
 
     let internal = f
-        .checker
         .buildinfo(GetBuildInfoRequest {
             internal: true,
             ..request
@@ -2273,7 +2248,7 @@ async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<(
 
     let mut request = post(Subject::RepositoryFlavor(String::new()), spec.to_vec());
     request.add = vec!["absent-extra".into()];
-    let info = f.checker.buildinfo(request).await?;
+    let info = f.buildinfo(request).await?;
     assert_eq!(
         info.error.as_deref(),
         Some("unresolvable: nothing provides absent-extra"),
@@ -2291,12 +2266,11 @@ async fn post_rejects_archives_without_a_supported_recipe_or_with_unsupported_me
     let f = Fixture::start_inline(RPM_TARGET).await?;
     let spec = b"Name: uploaded\nVersion: 99\nRelease: 1\n";
     assert_status(
-        f.checker
-            .buildinfo(post(
-                Subject::RepositoryFlavor(String::new()),
-                vec![0; MAX_UPLOAD_BYTES + 1],
-            ))
-            .await,
+        f.buildinfo(post(
+            Subject::RepositoryFlavor(String::new()),
+            vec![0; MAX_UPLOAD_BYTES + 1],
+        ))
+        .await,
         Code::ResourceExhausted,
         "build recipe too large",
     );
@@ -2330,8 +2304,7 @@ async fn post_rejects_archives_without_a_supported_recipe_or_with_unsupported_me
         ),
     ] {
         assert_status(
-            f.checker
-                .buildinfo(post(Subject::RepositoryFlavor(String::new()), upload))
+            f.buildinfo(post(Subject::RepositoryFlavor(String::new()), upload))
                 .await,
             Code::InvalidArgument,
             message,

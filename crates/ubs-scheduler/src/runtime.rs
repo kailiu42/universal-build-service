@@ -105,12 +105,14 @@ impl Scheduler {
     pub fn buildinfo_server(
         &self,
         max_concurrency: std::num::NonZeroU32,
+        render_config: crate::BuildConfigRenderer,
     ) -> crate::BuildInfoServer {
         crate::BuildInfoServer::new(
             self.db.pool().clone(),
             self.sources.clone(),
             self.arch.clone(),
             max_concurrency,
+            render_config,
         )
     }
 
