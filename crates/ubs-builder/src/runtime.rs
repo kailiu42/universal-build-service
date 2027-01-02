@@ -25,7 +25,10 @@ use anyhow::{Context as _, Result, ensure};
 use capctl::{Cap, CapState};
 use md5::Md5;
 use rustix::{
-    fs::{Gid, Mode, OFlags, Uid, chown, fcntl_getfl, fcntl_setfl, open, openat, statfs, syncfs},
+    fs::{
+        Gid, Mode, OFlags, Uid, chown, fchown, fcntl_getfl, fcntl_setfl, open, openat, statfs,
+        syncfs,
+    },
     io::fcntl_dupfd_cloexec,
     process::{DumpableBehavior, Resource, getrlimit, set_dumpable_behavior},
 };
@@ -1533,13 +1536,14 @@ impl Context<'_> {
                         .join("objects")
                         .join(format!("{}.{extension}", dep.object_id)),
                     None,
+                    None,
                 )?;
             }
             seen.insert(dep.object_id);
         }
         if let Some(id) = inputs.expanded_config_object_id {
             if mode != Some(LocalMode::Build) {
-                self.copy_object(by_id[&id], &self.work.join("expanded-config"), None)?;
+                self.copy_object(by_id[&id], &self.work.join("expanded-config"), None, None)?;
             }
             seen.insert(id);
         }
@@ -1560,17 +1564,17 @@ impl Context<'_> {
         let inputs = spec.spec().inputs.as_ref().context("missing inputs")?;
         let top = self.root.join(GUEST_WORKDIR.trim_start_matches('/'));
         let rpm = spec.spec().format() == RecipeFormat::Rpm;
-        let uid = Some(Uid::from_raw(BUILD_UID));
-        let gid = Some(Gid::from_raw(BUILD_GID));
+        let uid = Uid::from_raw(BUILD_UID);
+        let gid = Gid::from_raw(BUILD_GID);
         fs::create_dir(&top)?;
         if rpm {
-            chown(&top, uid, gid)?;
+            chown(&top, Some(uid), Some(gid))?;
         }
         for &directory in directories {
             let path = top.join(directory);
             fs::create_dir(&path)?;
             if rpm || directory == "DEBS" {
-                chown(&path, uid, gid)?;
+                chown(&path, Some(uid), Some(gid))?;
             }
         }
         let by_id: HashMap<_, _> = inputs
@@ -1579,11 +1583,14 @@ impl Context<'_> {
             .map(|object| (object.id, object))
             .collect();
         let source_dir = top.join("SOURCES");
+        // RPM %prep scripts may chmod their staged sources.
+        let owner = rpm.then_some((uid, gid));
         for source in spec.sources() {
             self.copy_object(
                 by_id[&source.object_id],
                 &source_dir.join(&source.name),
                 source.md5,
+                owner,
             )?;
         }
         Ok(())
@@ -1646,12 +1653,17 @@ impl Context<'_> {
         blob: &ubs_proto::builder::v1::Blob,
         target: &Path,
         expected_md5: Option<[u8; 16]>,
+        owner: Option<(Uid, Gid)>,
     ) -> Result<()> {
         let mut output = OpenOptions::new()
             .mode(0o644)
             .write(true)
             .create_new(true)
             .open(target)?;
+        if let Some((uid, gid)) = owner {
+            fchown(&output, Some(uid), Some(gid))
+                .with_context(|| format!("set owner of {}", target.display()))?;
+        }
         let mut sha = Sha256::new();
         let mut md5 = expected_md5.map(|_| Md5::new());
         let mut buffer = [0; IO_BUFFER];

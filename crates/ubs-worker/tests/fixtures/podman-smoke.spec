@@ -5,11 +5,19 @@ Release:        1
 Summary:        UBS rootless Podman RPM smoke fixture
 License:        Apache-2.0
 BuildArch:      noarch
+Source1:        podman-smoke-helper
 
 %description
 Exercises process descriptors in the rootless Podman RPM build root.
 
+%prep
+test "$(id -u):$(id -g)" = 399:399
+test "$(stat -c %u:%g "%{SOURCE1}")" = 399:399
+chmod a+rx "%{SOURCE1}"
+test -x "%{SOURCE1}"
+
 %build
+"%{SOURCE1}"
 test "$(readlink /dev/fd)" = /proc/self/fd
 test -L /dev/stdin
 test -L /dev/stdout
