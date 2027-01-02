@@ -1,0 +1,7 @@
+<directory name="python-requests" rev="94" vrev="1" srcmd5="3249bb0822fc5084b77235f3a0fda291">
+  <entry name="_multibuild" md5="3a37f976357c8ee22db5139dfdf69afe" size="53" mtime="1531727708"/>
+  <entry name="fix-chardet-RequestsDependencyWarning.patch" md5="b8eaaf393c716f94b60f009f011b86f7" size="629" mtime="1779223741"/>
+  <entry name="python-requests.changes" md5="80ee13439076fa408c545a2937911b77" size="75382" mtime="1779223742"/>
+  <entry name="python-requests.spec" md5="8cf3c3ab6e946ad423bb77277e03e377" size="4260" mtime="1779223742"/>
+  <entry name="requests-2.34.2.tar.gz" md5="611e438d0803e962500225f9807a475e" size="142856" mtime="1779223742"/>
+</directory>

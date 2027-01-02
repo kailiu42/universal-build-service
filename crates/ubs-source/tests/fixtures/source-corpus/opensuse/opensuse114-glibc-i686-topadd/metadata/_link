@@ -1,0 +1,9 @@
+<link package="glibc.613" cicount="copy">
+  <patches>
+    <topadd>
+ExclusiveArch:  i586 i686
+BuildArch:      i686
+%{expand:%%global optflags %(echo "%optflags"|sed -e s/i586/i686/)}
+</topadd>
+  </patches>
+</link>

@@ -1,0 +1,20 @@
+--- a/src/requests/__init__.py
++++ b/src/requests/__init__.py
+@@ -44,6 +44,8 @@
+ 
+ import urllib3
+ 
++import re
++
+ from .exceptions import RequestsDependencyWarning
+ 
+ try:
+@@ -80,7 +82,7 @@
+     # Check charset_normalizer for compatibility.
+     if chardet_version:
+         major, minor, patch = chardet_version.split(".")[:3]
+-        major, minor, patch = int(major), int(minor), int(patch)
++        major, minor, patch = int(major), int(minor), int(re.sub(r'[^\d]+', '', patch))
+         # chardet_version >= 3.0.2, < 8.0.0
+         assert (3, 0, 2) <= (major, minor, patch) < (8, 0, 0)
+     elif charset_normalizer_version:

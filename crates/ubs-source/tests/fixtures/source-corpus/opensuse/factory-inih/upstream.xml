@@ -1,0 +1,7 @@
+<directory name="inih" rev="13" vrev="2" srcmd5="e70e653e3687131274ca5fee40266327">
+  <entry name="_service" md5="e4a5519591c543e9c8bf15b7540abe6b" size="73" mtime="1743930174"/>
+  <entry name="inih-r63.tar.gz" md5="03672dfc28d5f8a5e030d6a2d2ef415b" size="23021" mtime="1793708972"/>
+  <entry name="inih-tests-run.sh" md5="166b5476737d9eda6d9edd4fcac2fe74" size="1197" mtime="1797051785"/>
+  <entry name="inih.changes" md5="50d8af775273c1c9c078f711a3b2a57b" size="5207" mtime="1797052105"/>
+  <entry name="inih.spec" md5="7d168e67541117e6a41057ed3a6109c2" size="5213" mtime="1797051786"/>
+</directory>

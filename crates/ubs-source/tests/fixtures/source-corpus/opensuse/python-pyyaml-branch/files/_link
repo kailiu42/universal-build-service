@@ -1,0 +1,5 @@
+<link project="openSUSE:Factory" package="python-PyYAML" baserev="c27fd1ffa27649a7e0399b948149ab49">
+  <patches>
+    <branch/>
+  </patches>
+</link>

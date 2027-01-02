@@ -1,0 +1,8 @@
+<directory name="git-lfs" rev="23" vrev="1" srcmd5="9354721b77a03c742c7d22e591c1b2db">
+  <entry name="_service" md5="94e466443de66fbde3a047fc73d2c639" size="764" mtime="1792705756"/>
+  <entry name="git-lfs-3.8.1.obscpio" md5="de150fcc9da66516bb1101b7cdb4327c" size="3499020" mtime="1792705756"/>
+  <entry name="git-lfs.changes" md5="198e1e219c5374f48f00eaf2180ff7ee" size="53834" mtime="1792705756"/>
+  <entry name="git-lfs.obsinfo" md5="971eb1b3d747dc5f60ac09ea9105b57b" size="96" mtime="1792705756"/>
+  <entry name="git-lfs.spec" md5="f4a384758c8f03ecc687da6a2fbdca42" size="2750" mtime="1792705756"/>
+  <entry name="vendor.tar.xz" md5="7977e61970d58d381a2ed88a7da029c2" size="1303944" mtime="1792705757"/>
+</directory>

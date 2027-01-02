@@ -1,0 +1,11 @@
+<directory name="2048-cli" rev="1" vrev="1" srcmd5="df6033e8190c9ae252b83c71e1b1c111">
+  <entry name="2048-cli-0.9.1+git.20181118.tar.xz" md5="fc83599e3bee1ca6e801c0345972e0db" size="11264" mtime="1547497445"/>
+  <entry name="2048-cli-link-against-correct-curses-lib.patch" md5="0e55db8b846331b0419de91b9b4adeed" size="599" mtime="1547497445"/>
+  <entry name="2048-cli-use-proper-gettext-header.patch" md5="f5163dd8a1eeba70ab548a94abe5c2e8" size="295" mtime="1547497445"/>
+  <entry name="2048-cli.changes" md5="78eac158a4a56097e7d44d62910e82ae" size="574" mtime="1709884032"/>
+  <entry name="2048-cli.spec" md5="a7b848d83d329ca3d1d73dcfef354838" size="1933" mtime="1709884033"/>
+  <entry name="_scmsync.obsinfo" md5="a72326d5ecae88c2e029bd4c623a2ef0" size="297" mtime="1755158526"/>
+  <entry name="_service" md5="19fd04edbcba9d5dd847987cb6a252f9" size="576" mtime="1547497446"/>
+  <entry name="_servicedata" md5="17e4e2499ed0511542a3f1119f0e7f73" size="237" mtime="1547497446"/>
+  <entry name="build.specials.obscpio" md5="0d534c863bef5666e9adecd1b9c342ce" size="256" mtime="1755161302"/>
+</directory>

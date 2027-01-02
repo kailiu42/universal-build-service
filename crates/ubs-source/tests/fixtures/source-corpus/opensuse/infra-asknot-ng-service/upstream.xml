@@ -1,0 +1,8 @@
+<directory name="asknot-ng" rev="3" vrev="1" srcmd5="1ee110a57f14fe83f5c59f9be82cffd8">
+  <serviceinfo code="succeeded" xsrcmd5="8c065b755a9c20e9117fb4161dedca50"/>
+  <entry name="_service" md5="840eed7e670be0e2ead3f9689271170c" size="412" mtime="1660407093"/>
+  <entry name="asknot-ng-20220902.37b45c2.tar.gz" md5="a0e4bf4546bfe379e6e9aaa4603bf29e" size="397503" mtime="1662118402"/>
+  <entry name="asknot-ng-support-older-python.patch" md5="dfc789b04162980e0de8ccc4a71d7ef1" size="575" mtime="1660508928"/>
+  <entry name="asknot-ng.changes" md5="c13ea54b1cd539b1649aa2f89225d645" size="536" mtime="1662118402"/>
+  <entry name="asknot-ng.spec" md5="3b112551a8adfe38362273de84ed4046" size="2703" mtime="1662118382"/>
+</directory>

@@ -1,0 +1,4 @@
+<directory name="0openSUSE" rev="b9875d0c3b96276fd17c87da20f430f4" vrev="11" srcmd5="b9875d0c3b96276fd17c87da20f430f4">
+  <linkinfo project="openSUSE:Factory" package="0openSUSE" srcmd5="0a11aecdcd77364d4a32ccc8239f4928" baserev="0a11aecdcd77364d4a32ccc8239f4928" lsrcmd5="1d2c90fbcd0cd23de89ce457ac8ec854"/>
+  <entry name="openSUSE.productcompose" md5="8c098f6f729448ae0ce3678fd9e005df" size="2183" mtime="1790755756"/>
+</directory>

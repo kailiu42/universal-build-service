@@ -1,0 +1,5 @@
+<link project="openSUSE:Factory" package="0openSUSE" baserev="0a11aecdcd77364d4a32ccc8239f4928">
+  <patches>
+    <apply name="project.diff"/>
+  </patches>
+</link>

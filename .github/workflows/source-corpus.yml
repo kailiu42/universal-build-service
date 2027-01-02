@@ -1,0 +1,81 @@
+name: Rolling source corpus
+
+on:
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rolling-source-corpus
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  SQLX_OFFLINE: 'true'
+  UBS_SOURCE_CORPUS_DIR: ${{ github.workspace }}/target/source-corpus
+
+jobs:
+  manifest-parity:
+    name: Manifest parity (${{ matrix.distro }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: openSUSE
+            postgres: ''
+          - distro: openEuler
+            postgres: postgres:17
+    services:
+      postgres:
+        image: ${{ matrix.postgres }}
+        env:
+          POSTGRES_DB: ubs
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ubs"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Capture current upstream manifests
+        id: capture
+        env:
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          recorder=crates/ubs-source/tests/fixtures/source-corpus/record.sh
+          case "$DISTRO" in
+            openSUSE) "$recorder" --full SUSE:SLFO:Main "$UBS_SOURCE_CORPUS_DIR" ;;
+            openEuler) "$recorder" --full-openeuler "$UBS_SOURCE_CORPUS_DIR" ;;
+          esac
+      - name: Check manifest parity
+        if: ${{ !cancelled() && steps.capture.outcome != 'skipped' }}
+        run: cargo test --locked -p ubs-source --test source_corpus -- --ignored full_dataset
+      - name: Compare openEuler version and vrev with upstream Perl
+        if: ${{ !cancelled() && matrix.distro == 'openEuler' && steps.capture.outcome != 'skipped' }}
+        env:
+          UBS_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/ubs?sslmode=disable
+        run: cargo test --locked -p ubs-source --test source_corpus_pg --features testing full_dataset -- --ignored --exact
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: source-corpus-${{ matrix.distro }}
+          path: |
+            target/source-corpus/capture.json
+            target/source-corpus/*/upstream.xml
+            target/source-corpus/*/expanded.xml
+            target/source-corpus/*/revision.txt
+            target/source-corpus/*/expect.json
+          if-no-files-found: ignore
+          retention-days: 7

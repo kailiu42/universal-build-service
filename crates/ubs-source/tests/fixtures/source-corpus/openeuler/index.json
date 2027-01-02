@@ -1,0 +1,208 @@
+[
+  {
+    "id": "bash",
+    "source": "https://gitee.com/src-openeuler/bash.git",
+    "rev": "8f6e8e347de58016645a743271e964a70735d004",
+    "license": "GPL-3.0-only",
+    "version": "5.2.15",
+    "covers": [
+      "manifest-only",
+      "spec-changelog",
+      "multiple-patches",
+      "large-tarball",
+      "tar-gz"
+    ],
+    "sha256": {
+      "upstream.xml": "d1e15a1f4a7d1a7f435ef25d19f0e0ceaeed1abc003e5d90005908a52527f4de"
+    }
+  },
+  {
+    "id": "brotli",
+    "source": "https://gitee.com/src-openeuler/brotli.git",
+    "rev": "5e71842ae13e7f21bdeaa801b5b97fe2eb0e840a",
+    "license": "MIT",
+    "version": "1.1.0",
+    "covers": [
+      "byte-complete",
+      "spec-changelog",
+      "multiple-patches",
+      "tar-gz",
+      "commitinfo"
+    ],
+    "sha256": {
+      "upstream.xml": "dc16f77b64417bd8dcbf2750ae0b748c8e4ff72ad79d920ac6701510da155f62",
+      "expect.json": "a95de9f662e04cd0319ca746726cf005bf7f8890c4e9a20bf847afc835ad4850",
+      "files/add-max_length-to-Python-streaming-decompression.patch": "b262189589d10acb902134e8b72ac5867ad18e4fa1a532b38e2068841bc5b31c",
+      "files/add-size-limit-to-buffer.patch": "5b579f0c44faa321a4e7cdb466bd16181266b0cd8c5d505ce28043148735b80e",
+      "files/brotli.spec": "f138ba4be8de0980a04cf6e3f03d0b11834551f9c50e4eddfa36b598eea5434d",
+      "files/brotli.yaml": "d09b88f191195045149539395a4526edb142e9ea7fd56fbb4f7c4055c2b4f1e0",
+      "files/v1.1.0.tar.gz": "e720a6ca29428b803f4ad165371771f5398faba397edf6778837a18599ea13ff"
+    }
+  },
+  {
+    "id": "gcc",
+    "source": "https://gitee.com/src-openeuler/gcc.git",
+    "rev": "5fac59489c6affe5c0dd6ca593923b3913afd1db",
+    "license": "GPLv3+ and GPLv3+ with exceptions and GPLv2+ with exceptions and LGPLv2+ and BSD",
+    "version": "12.3.1",
+    "covers": [
+      "manifest-only",
+      "spec-changelog",
+      "multiple-patches",
+      "large-manifest",
+      "large-tarball",
+      "tar-xz",
+      "recipe-version-macro"
+    ],
+    "sha256": {
+      "upstream.xml": "693df4afd5da12dfe7220c6dae3328b4cfe2db368fb13da408b816d1aa0c1b83"
+    }
+  },
+  {
+    "id": "hiredis",
+    "source": "https://gitee.com/src-openeuler/hiredis.git",
+    "rev": "dd35581665892d82c15afd7fb3caff8d55aaf00b",
+    "license": "BSD-3-Clause",
+    "version": "1.2.0",
+    "covers": [
+      "byte-complete",
+      "spec-changelog",
+      "multiple-patches",
+      "tar-gz",
+      "commitinfo"
+    ],
+    "sha256": {
+      "upstream.xml": "31e422f6e5934a3a2f8f9f24863fc2bc4142760f144d753ad6dd86fae4e9a1ad",
+      "expect.json": "0a34ba7febdc04fd2ee6af17398685d1c7b0e07b9a6c4b9b8e26fd3fc792ef92",
+      "files/Document-poll-2-logic-changes.patch": "753b1c5fb4f1d1357738bf990228e8417b174b858298a835eeda6d9bf765a287",
+      "files/Fix-memory-leak.patch": "e2d56156276ca28c601a9b9c5715a28907b247ea8140c46e63f9e04d5e0a3fc2",
+      "files/Retry-poll-2-if-we-are-intterupted.patch": "cc31377649b0002027e7c5f3b65177e55fadc1020cf0b84e538df6e24cc10540",
+      "files/fix-memory-uninitialized-in-fuzz-testcase.patch": "39976da3acbacacb1c90652cea137c175b3fb19935c065dc7e17eba8cbb08b1a",
+      "files/hiredis-1.2.0.tar.gz": "82ad632d31ee05da13b537c124f819eb88e18851d9cb0c30ae0552084811588c",
+      "files/hiredis.spec": "026ab08d21b97cf4a06f93679017a4f33724443ee33c26993b12e41cf9da90bc",
+      "files/hiredis.yaml": "777905c461025e21052b08edab6143c84450c81d10ee1a258399d57d363c64c5"
+    }
+  },
+  {
+    "id": "inih",
+    "source": "https://gitee.com/src-openeuler/inih.git",
+    "rev": "863dbc6f3a008709e42f1e540f50e426a852bbc3",
+    "license": "BSD-3-Clause",
+    "version": "56",
+    "covers": [
+      "byte-complete",
+      "spec-changelog",
+      "tar-gz",
+      "commitinfo"
+    ],
+    "sha256": {
+      "upstream.xml": "f64d51fb0df32dc6129d3f9f24fab21d7bc0fdcf8882afbb6f852438fa55f061",
+      "expect.json": "3950a50ce7266bcc9ac77727461b602b82cf4b04ea74cf7a0fe26fea150bd2c1",
+      "files/inih.spec": "9b52b1b948dced48177e846aff8f5dcb9814eb5a64d9f4715b64747aaebe6234",
+      "files/inih.yaml": "dafde3f88aa792fd1882d16798da2f0685e1ee353c700cd46a8c948e29560e36",
+      "files/r56.tar.gz": "4f2ba6bd122d30281a8c7a4d5723b7af90b56aa828c0e88256d7fceda03a491a"
+    }
+  },
+  {
+    "id": "kernel",
+    "source": "https://gitee.com/src-openeuler/kernel.git",
+    "rev": "454aab60963753fafda7177eee3c882a82346149",
+    "license": "GPL-2.0-only",
+    "version": "6.6.0",
+    "covers": [
+      "manifest-only",
+      "spec-changelog",
+      "multiple-patches",
+      "large-manifest",
+      "multi-spec",
+      "recipe-version-macro"
+    ],
+    "sha256": {
+      "upstream.xml": "0f476c89066337fec92cf45da23d596f6577598b77b47046677ddeaaf06b49d5"
+    }
+  },
+  {
+    "id": "libuv",
+    "source": "https://gitee.com/src-openeuler/libuv.git",
+    "rev": "d73ec168ed651ca0943846b9ce9e5d7e20d20166",
+    "license": "MIT AND CC-BY-4.0",
+    "version": "1.47.0",
+    "covers": [
+      "manifest-only",
+      "spec-changelog",
+      "multiple-patches",
+      "large-tarball",
+      "tar-gz",
+      "rpm-epoch"
+    ],
+    "sha256": {
+      "upstream.xml": "d3ed7e3c71c11d6752eedc36b117de08c65a170971c46a2cf5d41b211d1864f0"
+    }
+  },
+  {
+    "id": "openssl",
+    "source": "https://gitee.com/src-openeuler/openssl.git",
+    "rev": "fbe1d04447ca87d8db953eda01dfe502f5599c79",
+    "license": "Apache-2.0",
+    "version": "3.0.12",
+    "covers": [
+      "manifest-only",
+      "spec-changelog",
+      "multiple-patches",
+      "large-manifest",
+      "large-tarball",
+      "tar-gz",
+      "rpm-epoch"
+    ],
+    "sha256": {
+      "upstream.xml": "64ab8c4265a57e49d2c53f62f1f61ec0e4d86fe7262f253e7b907c48dad8586e"
+    }
+  },
+  {
+    "id": "xxhash",
+    "source": "https://gitee.com/src-openeuler/xxhash.git",
+    "rev": "d4e1fe322c05c7549e8066f96813202abb8e1f38",
+    "license": "BSD-2-Clause AND GPL-2.0-or-later",
+    "version": "0.8.2",
+    "covers": [
+      "manifest-only",
+      "spec-changelog",
+      "large-tarball",
+      "tar-gz"
+    ],
+    "sha256": {
+      "upstream.xml": "b4208d6396da2e66bc7dc7c96faa7e8d4de18131cca4789de6eee5ebed4c39c6"
+    }
+  },
+  {
+    "id": "yajl",
+    "source": "https://gitee.com/src-openeuler/yajl.git",
+    "rev": "4bba36238b64556f76223182a573031512ec9c14",
+    "license": "ISC",
+    "version": "2.1.0",
+    "covers": [
+      "byte-complete",
+      "spec-changelog",
+      "multiple-patches",
+      "tar-gz",
+      "commitinfo"
+    ],
+    "sha256": {
+      "upstream.xml": "aaaa8ea56214760ba3332d24dc056805189386e932cca269e1387b9e3061bb2f",
+      "expect.json": "c3eac3f924e38a25830473d3f4f1ee0ac686eaaf023d23879cfeb14bbdd3c46d",
+      "files/0001-yajl-2.1.0-pkgconfig-location.patch": "c6368dd5b50b800c06648322cd64c4cb3ead7f5861c78d85e87910a9ef063f2d",
+      "files/0002-yajl-2.1.0-pkgconfig-includedir.patch": "a43cf3414f18764bec281c87b579b7366b55ce6f8e1cac544b7d92fb3159bf1e",
+      "files/0003-yajl-2.1.0-test-location.patch": "6a3bad6e9dc8888281db50f268734b00fd379c788964380e72fbd2b2fced61e3",
+      "files/0004-yajl-2.1.0-dynlink-binaries.patch": "1b3f16b20548c85a5da6a3004a4e18603b2ebe8c3de55b3720dea415437888f4",
+      "files/0005-yajl-2.1.0-fix-memory-leak.patch": "bc02efd908e714a3264a2891f9d5e4a79b11f5d524eec3740a05f4cd256edbff",
+      "files/0006-fix-memory-leak-of-ctx-root.patch": "0dcc865de489dbab38f85166a4ad6d04a45bb842a958a70350b816931bc510a6",
+      "files/0007-add-cmake-option-for-test-and-binary.patch": "aa151417baa74a2b15a4db3b47460a71662742218207a98b1e655fa81780ba15",
+      "files/2.1.0.tar.gz": "3fb73364a5a30efe615046d07e6db9d09fd2b41c763c5f7d3bfb121cd5c5ac5a",
+      "files/backport-CVE-2022-24795.patch": "ac87c20346bf6a4ef944b7fac6006cd6954fdbab17896a39906fb1de319a8fbf",
+      "files/backport-Fix-for-CVE-2017-16516.patch": "b5eb60178071e2df0088856939fabbd45864d836259b611260fc498a34154614",
+      "files/yajl-assert-error-when-memory-allocation-failed.patch": "59834b1f5cd3c0f73486f55c195c33c3683c7fc08e79b0d9c7b9ec2fc7d9d653",
+      "files/yajl.spec": "dbafeb07c11bfb493b59b78564a72b6f92d6e184db1463aeaea44ec5d86b3a0f",
+      "files/yajl.yaml": "f1834777a7978ef46e39aa53e5d583ce7be9f1ee316f1199ab1f680925b89626"
+    }
+  }
+]

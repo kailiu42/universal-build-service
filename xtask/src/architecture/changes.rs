@@ -67,6 +67,7 @@ pub(super) fn select<'a>(
     let loom = closure(workspace, plan.loom.iter().map(String::as_str))?;
     let miri = closure(workspace, ["ubs-solv-sys"])?;
     let asan_solv = closure(workspace, ["ubs-solv-sys", "ubs-solv"])?;
+    let source_corpus = closure(workspace, ["ubs-source"])?;
     let mut reasons = BTreeMap::new();
     for path in input.split_terminator('\0') {
         ensure!(
@@ -125,6 +126,9 @@ pub(super) fn select<'a>(
         if verify_solv || affected(&asan_solv) {
             reasons.entry("asan_solv").or_insert(path);
         }
+        if ci || affected(&source_corpus) {
+            reasons.entry("source_corpus").or_insert(path);
+        }
     }
 
     Ok(ChangePlan {
@@ -135,6 +139,7 @@ pub(super) fn select<'a>(
         loom: reasons.contains_key("loom"),
         miri: reasons.contains_key("miri"),
         asan_solv: reasons.contains_key("asan_solv"),
+        source_corpus: reasons.contains_key("source_corpus"),
         rust_tests: reasons.contains_key("rust_tests"),
         recipe_corpus: reasons.contains_key("recipe_corpus"),
         reasons,

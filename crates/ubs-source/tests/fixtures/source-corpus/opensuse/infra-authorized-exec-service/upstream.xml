@@ -1,0 +1,7 @@
+<directory name="authorized-exec" rev="2" vrev="2" srcmd5="d87abc396347c1c6ce8ed203bac01532">
+  <serviceinfo code="succeeded" xsrcmd5="65316cca0c18de048fafddea5dbe5fe7"/>
+  <entry name="_service" md5="8143681ff80b6083a46009fd0ebca937" size="751" mtime="1729433136"/>
+  <entry name="authorized-exec-1.2.1.obscpio" md5="b2f67b959bc42aba44b8fc81a448ee0f" size="22026" mtime="1729454915"/>
+  <entry name="authorized-exec.changes" md5="8351dba7b4a239932ed1c499676eafc3" size="842" mtime="1729454916"/>
+  <entry name="authorized-exec.obsinfo" md5="9b0e95a14dcb47f2b5e2ef9d3306a88f" size="104" mtime="1729454916"/>
+</directory>

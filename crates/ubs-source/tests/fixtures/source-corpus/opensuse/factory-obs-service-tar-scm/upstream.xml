@@ -1,0 +1,13 @@
+<directory name="obs-service-tar_scm" rev="92" vrev="1" srcmd5="ef90aa9258467222d12a696d95ac1fa7">
+  <entry name="0001-Debianization-disable-running-mercurial-tests.patch" md5="18a5face9b9523746daf4cd18cb958a8" size="969" mtime="1472643714"/>
+  <entry name="PKGBUILD" md5="9e95a8260fbe96d6d084132fe08a4465" size="748" mtime="1782918123"/>
+  <entry name="_maintainers" md5="c8ec18bb8059fc6566ecdd8ffd76a348" size="38925" mtime="1760349223"/>
+  <entry name="_multibuild" md5="b863f6ed8947725e1509a08316965ec6" size="51" mtime="1588844125"/>
+  <entry name="_service" md5="22d7109208df1a57e983cf5716822c49" size="750" mtime="1748351037"/>
+  <entry name="_servicedata" md5="343c8da9d7dc8c2a158890c3c625855d" size="855" mtime="1782918123"/>
+  <entry name="debian.dsc" md5="13c54d3cfe419a48ffb9bbe3afffaab7" size="760" mtime="1782918124"/>
+  <entry name="debian.series" md5="d4a6a0caae5cf661512c92724aa7144e" size="61" mtime="1434980048"/>
+  <entry name="obs-service-tar_scm-0.12.4.tar.gz" md5="4991399e29383610e8bcbe37cd5f0c91" size="158538" mtime="1782918124"/>
+  <entry name="obs-service-tar_scm.changes" md5="65d2ce36d4191121f3a39cec804b81f0" size="68197" mtime="1782918125"/>
+  <entry name="obs-service-tar_scm.spec" md5="785306989caafe87e7c8b473c7bc6586" size="9863" mtime="1782918125"/>
+</directory>

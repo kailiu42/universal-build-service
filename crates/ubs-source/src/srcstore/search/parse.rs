@@ -293,3 +293,45 @@ fn xml_space(byte: u8) -> bool {
 fn xml_character(ch: char) -> bool {
     matches!(ch, '\t' | '\n' | '\r') || (ch >= ' ' && !matches!(ch, '\u{fffe}' | '\u{ffff}'))
 }
+
+#[cfg(test)]
+#[test]
+fn corpus_tests_patchinfo_extracts_upstream_issues() {
+    #[derive(serde::Deserialize)]
+    struct PatchInfo {
+        issue: Vec<IssueAttributes>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct IssueAttributes {
+        #[serde(rename = "@tracker")]
+        tracker: String,
+        #[serde(rename = "@id")]
+        id: String,
+    }
+
+    let fixtures = crate::corpus_tests::files(|name| name == "_patchinfo");
+    assert!(
+        fixtures.len() >= 2,
+        "expected two upstream patchinfo documents"
+    );
+    for (path, _, bytes) in fixtures {
+        let document: PatchInfo = quick_xml::de::from_reader(bytes.as_slice()).unwrap();
+        let expected: BTreeSet<_> = document
+            .issue
+            .into_iter()
+            .map(|issue| {
+                (
+                    canonical_tracker(issue.tracker.trim()).to_owned(),
+                    issue.id.trim().to_owned(),
+                )
+            })
+            .collect();
+        assert!(!expected.is_empty(), "{path}: no issue references");
+        assert_eq!(
+            patchinfo(&bytes).unwrap_or_else(|error| panic!("{path}: {error}")),
+            expected,
+            "{path}"
+        );
+    }
+}

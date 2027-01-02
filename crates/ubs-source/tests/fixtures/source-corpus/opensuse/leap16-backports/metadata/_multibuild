@@ -1,0 +1,6 @@
+<multibuild>
+ <flavor>backports_aarch64</flavor>
+ <flavor>backports_ppc64le</flavor>
+ <flavor>backports_s390x</flavor>
+ <flavor>backports_x86_64</flavor>
+</multibuild>

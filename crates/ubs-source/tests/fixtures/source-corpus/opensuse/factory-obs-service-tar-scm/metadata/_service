@@ -1,0 +1,19 @@
+<services>
+  <service name="tar_scm" mode="manual">
+    <param name="url">https://github.com/openSUSE/obs-service-tar_scm.git</param>
+    <param name="scm">git</param>
+    <param name="exclude">.git</param>
+    <param name="changesgenerate">enable</param>
+    <param name="versionformat">@PARENT_TAG@</param>
+    <param name="extract">dist/obs-service-tar_scm.spec</param>
+    <param name="latest-signed-tag">true</param>
+    <param name="maintainers-asc">_maintainers</param>
+  </service>
+  <service name="set_version" mode="manual">
+    <param name="basename">obs-service-tar_scm</param>
+  </service>
+  <service name="recompress" mode="manual">
+    <param name="file">*.tar</param>
+    <param name="compression">gz</param>
+  </service>
+</services>

@@ -1,0 +1,16 @@
+<services>
+  <service name="download_url">
+    <param name="protocol">https</param>
+    <param name="host">raw.githubusercontent.com</param>
+    <param name="path">/os-autoinst/os-autoinst/master/container/isotovideo/Dockerfile.qemu-kvm</param>
+    <param name="filename">Dockerfile</param>
+  </service>
+  <service mode="buildtime" name="kiwi_metainfo_helper"/>
+  <service mode="buildtime" name="docker_label_helper"/>
+  <service mode="buildtime" name="replace_using_package_version">
+    <param name="file">Dockerfile</param>
+    <param name="regex">%PKG_VERSION%</param>
+    <param name="parse-version">patch</param>
+    <param name="package">os-autoinst-qemu-kvm</param>
+  </service>
+</services>

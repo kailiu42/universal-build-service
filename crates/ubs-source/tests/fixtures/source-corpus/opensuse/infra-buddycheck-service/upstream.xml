@@ -1,0 +1,7 @@
+<directory name="buddycheck" rev="1" vrev="1" srcmd5="8439d1eb04c7291baa2d408318f7ddd4">
+  <serviceinfo code="succeeded" xsrcmd5="631685b75d10bd02df172011735042a2"/>
+  <entry name="_service" md5="61c733ffbd8f03a6837f85198a7fe485" size="709" mtime="1724898732"/>
+  <entry name="buddycheck-1.2.obscpio" md5="161d425c0becedfc27cadecae0e94e90" size="22026" mtime="1724936668"/>
+  <entry name="buddycheck.changes" md5="e8cb1897ce115546a46216eaefacb5dc" size="431" mtime="1724936668"/>
+  <entry name="buddycheck.obsinfo" md5="a18e81e19fba372c59fa3704e09a0bff" size="97" mtime="1724936668"/>
+</directory>

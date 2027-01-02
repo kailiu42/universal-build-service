@@ -1,0 +1,16 @@
+<directory name="lua54" rev="1" vrev="1" srcmd5="ad769f728f48ee1da3851b2c7367a1be">
+  <entry name="_multibuild" md5="3a37f976357c8ee22db5139dfdf69afe" size="53" mtime="1611315809"/>
+  <entry name="_scmsync.obsinfo" md5="11ff23071f14ad9f85d52602890936dc" size="288" mtime="1761743482"/>
+  <entry name="attrib_test.patch" md5="2303bd2a3afa2b842979bc10e539be7f" size="543" mtime="1683235268"/>
+  <entry name="baselibs.conf" md5="907c80183c7a7c17fa46eafeae3c511e" size="12" mtime="1592227468"/>
+  <entry name="build.specials.obscpio" md5="c6d0cdc1fb1e3619eb42d434483b6a26" size="256" mtime="1761743483"/>
+  <entry name="execresult.patch" md5="ab793f01097f4a898ba18d0f642ef61f" size="539" mtime="1701961476"/>
+  <entry name="files_test.patch" md5="9316241b9bc99a6f5b7e9d3c4da9bd53" size="1862" mtime="1682892356"/>
+  <entry name="lua-5.4.7-tests.tar.gz" md5="5fcf34336004f83de447c79958ea678e" size="136602" mtime="1721819671"/>
+  <entry name="lua-5.4.7.tar.gz" md5="fc3f3291353bbe6ee6dec85ee61331e8" size="374097" mtime="1721819671"/>
+  <entry name="lua-build-system.patch" md5="d52e9cc9e894b7128dffb9f2241c01d1" size="5244" mtime="1683637063"/>
+  <entry name="lua54.changes" md5="12cc1d2a2d8a00132bf8d5a455f6083f" size="27506" mtime="1745395323"/>
+  <entry name="lua54.spec" md5="04b4f1341d3207fb16608d4af84f3eee" size="10172" mtime="1745395323"/>
+  <entry name="main_test.patch" md5="a1f870245fd1efbdfd6778af63fccd2f" size="664" mtime="1682892357"/>
+  <entry name="shared_link.patch" md5="84d1c4638b839fbfcbe2a519e4e7bb47" size="1538" mtime="1682892358"/>
+</directory>

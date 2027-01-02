@@ -1,0 +1,7 @@
+<directory name="utf8proc" rev="1" vrev="1" srcmd5="f93af7b9f839e66f9097774f0d8d62b9">
+  <entry name="_scmsync.obsinfo" md5="301f5787d5757426171e9cdf10de1c89" size="291" mtime="1761758660"/>
+  <entry name="build.specials.obscpio" md5="87d40e30b38efebca42721c8e68bc794" size="256" mtime="1761758661"/>
+  <entry name="utf8proc-2.10.0.tar.gz" md5="faa0bbe8f5763da45f2dfb5f863f0400" size="199045" mtime="1735733573"/>
+  <entry name="utf8proc.changes" md5="a2ef649b3258151dd6111af683b7da84" size="5054" mtime="1735733573"/>
+  <entry name="utf8proc.spec" md5="e6b4b0b4f658cb601f2c91e05b73f6eb" size="3461" mtime="1735733573"/>
+</directory>

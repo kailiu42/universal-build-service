@@ -1,0 +1,9 @@
+<directory name="hiredis" srcmd5="fa94e3ba64302d8d8f260658db2ad628">
+  <entry name="Document-poll-2-logic-changes.patch" md5="040068bf9337aa66d024cc0beca92756" size="1196"/>
+  <entry name="Fix-memory-leak.patch" md5="5854e4ace712f8a7022f6e11c6ee48b3" size="746"/>
+  <entry name="Retry-poll-2-if-we-are-intterupted.patch" md5="9c0f8264f7ee78cbeee0e9c2925d988e" size="2962"/>
+  <entry name="fix-memory-uninitialized-in-fuzz-testcase.patch" md5="f135879281fffb2acec302915dca7512" size="627"/>
+  <entry name="hiredis-1.2.0.tar.gz" md5="119767d178cfa79718a80c83e0d0e849" size="126216"/>
+  <entry name="hiredis.spec" md5="d37234aafffb093c4976bca1d436afb9" size="2887"/>
+  <entry name="hiredis.yaml" md5="e29915c0a4473c4c385a76349cdab931" size="79"/>
+</directory>

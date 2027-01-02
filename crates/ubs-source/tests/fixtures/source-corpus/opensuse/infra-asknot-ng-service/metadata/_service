@@ -1,0 +1,13 @@
+<services>
+  <service name="tar_scm">
+    <param name="url">https://github.com/openSUSE/asknot-ng.git</param>
+    <param name="scm">git</param>
+    <param name="revision">develop</param>
+    <param name="versionformat">%cd.%h</param>
+  </service>
+  <service name="recompress">
+    <param name="file">*.tar</param>
+    <param name="compression">gz</param>
+  </service>
+  <service name="set_version"/>
+</services>

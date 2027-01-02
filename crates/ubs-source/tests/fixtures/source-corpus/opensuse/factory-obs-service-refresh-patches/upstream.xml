@@ -1,0 +1,8 @@
+<directory name="obs-service-refresh_patches" rev="13" vrev="2" srcmd5="0bb9241fc361e5e12b51898fb3110176">
+  <serviceinfo code="succeeded" xsrcmd5="c6cc39906f614a534fd4a2af066bac99"/>
+  <entry name="_service" md5="62a82437b8234bbff4de9ef0a2982580" size="704" mtime="1386595383"/>
+  <entry name="_servicedata" md5="a53d798b3c88d789d84b568e312c06a3" size="241" mtime="1625243031"/>
+  <entry name="obs-service-refresh_patches-0.3.9+git.1625238904.d59f20e.tar.gz" md5="71d997b16c84d260a57dade4b62d3200" size="7868" mtime="1625243031"/>
+  <entry name="obs-service-refresh_patches.changes" md5="6e8d29fb1e59db67a3f7e3ec3a50d3ce" size="4623" mtime="1630256859"/>
+  <entry name="obs-service-refresh_patches.spec" md5="c81857e48756d34811c4aee17d8dae08" size="2213" mtime="1630256716"/>
+</directory>

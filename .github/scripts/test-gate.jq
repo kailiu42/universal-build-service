@@ -4,7 +4,7 @@ def pr_skip($output):
   and .changes.outputs[$output] == "false";
 
 ["test-api", "test-backend", "test-db", "test-rest", "test-storage"] as $shards
-| {"loom": "loom", "miri": "miri", "asan-solv": "asan_solv"} as $pr_checks
+| {"loom": "loom", "miri": "miri", "asan-solv": "asan_solv", "source-corpus": "source_corpus"} as $pr_checks
 | . as $jobs
 | keys == (["changes", "test-ui-contracts", "recipe-corpus"] + $shards + ($pr_checks | keys) | sort)
   and (

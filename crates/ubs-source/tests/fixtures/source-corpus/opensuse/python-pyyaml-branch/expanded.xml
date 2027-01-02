@@ -1,0 +1,6 @@
+<directory name="python-PyYAML" rev="98f29ab142279b7bbb0aef0c4dba31e2" vrev="90" srcmd5="98f29ab142279b7bbb0aef0c4dba31e2">
+  <linkinfo project="openSUSE:Factory" package="python-PyYAML" srcmd5="c27fd1ffa27649a7e0399b948149ab49" baserev="c27fd1ffa27649a7e0399b948149ab49" lsrcmd5="5b12eac9d213b83cfc0073841a76031b"/>
+  <entry name="python-PyYAML.changes" md5="3214fd30773e7d5de672fa062e7b39f3" size="9080" mtime="1796049728"/>
+  <entry name="python-PyYAML.spec" md5="71d07c93dd71c0d7d18948f567e9b0db" size="2547" mtime="1796049728"/>
+  <entry name="pyyaml-6.0.4.tar.gz" md5="30499a11f683b3045f6d115c07a4125c" size="136336" mtime="1795850093"/>
+</directory>
