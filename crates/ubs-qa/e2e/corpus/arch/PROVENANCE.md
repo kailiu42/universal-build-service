@@ -1,0 +1,30 @@
+# Arch Linux nightly corpus
+
+`corpus.toml` pins the original Arch Linux packaging tag archives and every
+external file uploaded for each build by HTTPS URL and SHA-256. PKGBUILDs and
+auxiliary files (for example, `bzip2.pc`) are used as published. Source keys
+from each packaging tag's `keys/pgp/` directory are pinned separately and
+uploaded under the flat `<FINGERPRINT>.asc` names that the offline Arch
+builder expects. zlib and bzip2 retain the detached signatures declared by
+their recipes.
+
+| Source | Arch tag | Coverage |
+| --- | --- | --- |
+| zlib | `1-1.4-1` | Signed source; epoch `1`; split `zlib`, `zlib-static`, and `minizip` |
+| libpng | `1.6.43-1` | Builds after zlib with the official tarball-based recipe; newer tags fetch via `git+https` |
+| bzip2 | `1.0.8-6` | Signed source plus Arch-local `bzip2.pc`; compression round trip |
+| libyaml | `0.2.5-3` | Builds from the PyYAML project release tarball |
+| lzop | `1.04-4` | Links against the pinned base `lzo` package; compression round trip |
+| oniguruma | `6.9.10-1` | Source basename differs from package name |
+| uthash | `2.3.0-1` | Architecture-independent headers; source renamed by PKGBUILD |
+| which | `2.25-1` | GNU release tarball and executable version probe |
+
+`lock.tsv` adds base dependencies from the same
+[2026-12-01 Arch Linux Archive snapshot](https://archive.archlinux.org/repos/2026/12/01/)
+as [`fixtures/arch/lock.tsv`](../../fixtures/arch/lock.tsv). The original
+base remains unchanged. The `prjconf` overlay adds `autoconf`, `automake`,
+`diffutils`, `libtool`, and `m4`, tools the zlib recipe assumes from Arch's
+`base-devel`. `lzo` is an explicit dependency of lzop. Each package and detached signature
+was matched to the snapshot index and verified with the existing
+[`seed-keyring.asc`](../../fixtures/arch/seed-keyring.asc). No additional
+Arch release keys are needed.

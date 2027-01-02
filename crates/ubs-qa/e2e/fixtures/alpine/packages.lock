@@ -2,13 +2,15 @@
 # Alpine 3.22.8, main index v3.22.8-172-g61a2af76338; x86_64 build root.
 # Initially copied from the Worker multiformat replay; this lock is owned by QA.
 # Verify original packages with the release keys in the pinned Alpine client image.
+# apk-tools and libapk2 use 2.14.15-r0 from v3.22.8-179-g99a107dd682;
+# the v3.22 mirror removed both 2.14.14-r0 files.
 # URL path	name	version	APK architecture	bytes	SHA-256
 main/x86_64/abuild-3.15.0-r1.apk	abuild	3.15.0-r1	x86_64	80759	81d8cfa06cbcc431487cb57da3a5a1d8d0221ecebbb2c3062b0137d105b6fd9f
 main/x86_64/abuild-sudo-3.15.0-r1.apk	abuild-sudo	3.15.0-r1	x86_64	4496	5e726ae4d90386e88271ccd2f9caf21d6d3972d4e1306b32ab8fe5bd6206aec8
 main/x86_64/acl-libs-2.3.2-r1.apk	acl-libs	2.3.2-r1	x86_64	14379	83c35935dcc0d592f65bc4626cec243b2c5f1a0a3d3e1361f10c4bb221a941f1
 main/x86_64/alpine-baselayout-3.7.0-r0.apk	alpine-baselayout	3.7.0-r0	noarch	8237	610c9c4627c27d2ee8def1847f0c29bbbb770ab264ff8bb0f875ccfba53cc33c
 main/x86_64/alpine-baselayout-data-3.7.0-r0.apk	alpine-baselayout-data	3.7.0-r0	noarch	10788	49a9c9b4ff386c3022a52c999f3becdce680ae3b1ee716b041c499d75e07c68c
-main/x86_64/apk-tools-2.14.14-r0.apk	apk-tools	2.14.14-r0	x86_64	34570	b68cd0a6e8dd9f0ba7f59ca4759052faf632a3225c90f663a664f37818c4e54f
+main/x86_64/apk-tools-2.14.15-r0.apk	apk-tools	2.14.15-r0	x86_64	34576	b7aa43fcb9d33b8d7eed94f6e6400711bfbe28993dbc0c36720cd7354646a1c1
 main/x86_64/bash-5.2.37-r0.apk	bash	5.2.37-r0	x86_64	447041	8218982214f1b51f520d282b0c81d654846e974ce009e758acc6187bd64fe228
 main/x86_64/binutils-2.44-r3.apk	binutils	2.44-r3	x86_64	3213160	d12005fc43aa4e818ce240dcdd5ae90a42a5a4b3ea6937800c7b0a5b877190aa
 main/x86_64/build-base-0.5-r3.apk	build-base	0.5-r3	noarch	1306	2788ae90dc82999b26d121536ec2bd1c053e46b470c0202229bd4b4d2347d1b4
@@ -28,7 +30,7 @@ main/x86_64/gmp-6.3.0-r3.apk	gmp	6.3.0-r3	x86_64	221515	d3f987ae3836ac7774324bff
 main/x86_64/grep-3.12-r0.apk	grep	3.12-r0	x86_64	89193	3cb58b2989b73c69265d01e692b64b4de031d7d73303a2c19068fc932723d135
 main/x86_64/isl26-0.26-r1.apk	isl26	0.26-r1	x86_64	885961	ecd11e4446097ff62b49e6ab8f552b438a304634a8f8e2db713fcbbe62f04c61
 main/x86_64/jansson-2.14.1-r0.apk	jansson	2.14.1-r0	x86_64	48760	7fde81421482507163410715a7ef7d7df6a091870edab855c24e8f6fc84e3e2d
-main/x86_64/libapk2-2.14.14-r0.apk	libapk2	2.14.14-r0	x86_64	89534	75bde930be8afbf39a70ca48ccdf36a081e2bbf2d347903df5e0d53ad7039854
+main/x86_64/libapk2-2.14.15-r0.apk	libapk2	2.14.15-r0	x86_64	89563	0ca94e9026cbde7af1e935e6a9b3d4b4d1d3bd4ccd48c631f46eacfe05bc5d8a
 main/x86_64/libatomic-14.2.0-r6.apk	libatomic	14.2.0-r6	x86_64	10198	e9a884f8a63f614b722dd5191ede154a6b6b81d99457af610bc6f544a6d2d7bc
 main/x86_64/libattr-2.5.2-r2.apk	libattr	2.5.2-r2	x86_64	7987	1e2331a0e828bd5c61dd45b321ae2b88b9eceae5732100fd95270fe9981bff21
 main/x86_64/libbz2-1.0.8-r6.apk	libbz2	1.0.8-r6	x86_64	32847	0c98810f9332bf1bb1b0acc64eaac4b101036689bffba9ea621416b4b3c190cd

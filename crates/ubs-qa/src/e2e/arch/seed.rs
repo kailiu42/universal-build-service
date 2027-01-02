@@ -11,6 +11,7 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 use super::PROJECT;
+use crate::e2e::base::{CORPUS_BUILD_PATH, read_seed_lock};
 use crate::e2e::{Run, exec};
 
 const FIXTURE: &str = "e2e/fixtures/arch";
@@ -279,7 +280,7 @@ struct SeedCache {
 }
 
 impl SeedCache {
-    async fn open(run: &Run, fixture: &Path) -> Result<Self> {
+    async fn open(run: &Run, fixture: &Path, corpus: Option<&Path>) -> Result<Self> {
         let cache = run.cache.join("arch-2026-12-01");
         fs::create_dir_all(&cache)?;
         let home = tempfile::tempdir()?;
@@ -289,6 +290,13 @@ impl SeedCache {
                 .arg(fixture.join("seed-keyring.asc")),
         )
         .await?;
+        if let Some(corpus) = corpus {
+            let keyring = corpus.join("seed-keyring.asc");
+            if keyring.try_exists()? {
+                run.exec(gpg(home.path()).arg("--import").arg(keyring))
+                    .await?;
+            }
+        }
         let mirrors = Client::builder()
             .redirect(redirect::Policy::none())
             .timeout(Duration::from_secs(120))
@@ -310,10 +318,25 @@ impl SeedCache {
 impl Run {
     /// Seed the build base from the signed Arch snapshot.
     pub(in crate::e2e) async fn arch_seed(&mut self) -> Result<()> {
+        self.seed_arch_repository(BUILD_PATH, None).await?;
+        self.pin_project_key(PROJECT, "pacman").await
+    }
+
+    pub(in crate::e2e) async fn corpus_arch_seed(&mut self, corpus: &Path) -> Result<()> {
+        self.seed_arch_repository(CORPUS_BUILD_PATH, Some(corpus))
+            .await
+    }
+
+    async fn seed_arch_repository(
+        &mut self,
+        repository: &str,
+        corpus: Option<&Path>,
+    ) -> Result<()> {
         let fixture = self.root.join(FIXTURE);
-        let lock = fs::read_to_string(fixture.join("lock.tsv"))?;
+        let additive = corpus.map(|corpus| corpus.join("lock.tsv"));
+        let lock = read_seed_lock(&fixture.join("lock.tsv"), additive.as_deref())?;
         let packages = parse_lock(&lock)?;
-        let cache = SeedCache::open(self, &fixture).await?;
+        let cache = SeedCache::open(self, &fixture, corpus).await?;
         let mut verified = Vec::with_capacity(packages.len());
         for entry in &packages {
             verified.push(cache.verified(self, entry).await?);
@@ -322,7 +345,7 @@ impl Run {
         self.login_admin().await?;
         for (index, (entry, file)) in packages.iter().zip(&verified).enumerate() {
             let suffix = if index == 0 { "?wipe=1" } else { "" };
-            let path = format!("{BUILD_PATH}/{}{suffix}", entry.filename);
+            let path = format!("{repository}/{}{suffix}", entry.filename);
             self.admin_request(Method::PUT, &path)
                 .header("Content-Type", "application/octet-stream")
                 .body(fs::read(file)?)
@@ -334,7 +357,7 @@ impl Run {
         let listing = timeout(Duration::from_secs(300), async {
             loop {
                 self.refresh().await?;
-                let listing = self.get(BUILD_PATH).await?;
+                let listing = self.get(repository).await?;
                 if seed_visible(&listing, &packages)? {
                     return Ok::<_, anyhow::Error>(listing);
                 }
@@ -348,7 +371,7 @@ impl Run {
             self.scrub(&listing),
         )?;
         fs::write(self.artifacts.join("arch-seed.tsv"), lock)?;
-        self.pin_project_key(PROJECT, "pacman").await
+        Ok(())
     }
 }
 

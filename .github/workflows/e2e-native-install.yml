@@ -1,0 +1,253 @@
+name: Nightly native package install
+
+on:
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+    inputs:
+      lanes:
+        description: 'Comma-separated subset of opensuse,openeuler,debian,arch,alpine (empty runs all)'
+        type: string
+        required: false
+  # Bootstrap the formal same-repository delivery branch before dispatch is available on main.
+  push:
+    branches: [ubs-834-nightly-native-install]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-native-install-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    if: github.event_name != 'push' || (github.repository == 'kailiu42/universal-build-service' && !github.event.deleted)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      lanes: ${{ steps.lanes.outputs.matrix }}
+    steps:
+      - name: Validate and expand lanes
+        id: lanes
+        env:
+          REQUESTED_LANES: ${{ inputs.lanes }}
+        run: |
+          matrix=$(jq -cne --arg requested "$REQUESTED_LANES" '
+            {
+              opensuse: "rpm", openeuler: "rpm", debian: "deb",
+              arch: "arch", alpine: "apk"
+            } as $families
+            | (if $requested == "" then ($families | keys_unsorted)
+               else ($requested | split(",")) end) as $lanes
+            | if ($lanes | unique | length) != ($lanes | length)
+                 or any($lanes[]; . as $lane | $families | has($lane) | not)
+              then error("Use a comma-separated list of distinct lanes: opensuse,openeuler,debian,arch,alpine")
+              else $lanes | map({lane: ., family: $families[.]})
+              end
+          ')
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  native-install:
+    name: Native install (${{ matrix.lane }})
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.lanes) }}
+    env:
+      QA_E2E: crates/ubs-qa/e2e
+      UBS_E2E_WORKER: podman
+      KIND_EXPERIMENTAL_PROVIDER: docker
+      UBS_E2E_WORK: ${{ github.workspace }}/target/compat/e2e-native-install
+      REPORT_DIR: ${{ github.workspace }}/target/compat/e2e-native-install/report
+      NATIVE_LANE: ${{ matrix.lane }}
+      PACKAGE_FAMILY: ${{ matrix.family }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      SQLX_OFFLINE: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+
+      - name: Free disk and prepare the host
+        id: host
+        timeout-minutes: 15
+        run: |
+          df -h . "$HOME"
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+          docker image prune --all --force
+          bash .github/scripts/apt-install.sh \
+            podman crun uidmap fuse-overlayfs passt \
+            rpm rpm2cpio cpio libarchive-tools gnupg \
+            cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
+          test -f /sys/fs/cgroup/cgroup.controllers
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          echo '127.0.0.1 api.ubs.localhost build.ubs.localhost id.ubs.localhost storage.ubs.localhost download.ubs.localhost worker.ubs.localhost' | sudo tee -a /etc/hosts
+          bash "$QA_E2E/env.sh" tools
+          echo "$UBS_E2E_WORK/bin" >> "$GITHUB_PATH"
+          df -h . "$HOME"
+
+      - name: Build the QA harness and ubsc
+        id: cli
+        timeout-minutes: 35
+        run: |
+          rustup toolchain install
+          cargo build --locked -p ubs-qa -p ubs-cli
+
+      - name: Build fixture images
+        id: images
+        timeout-minutes: 45
+        run: bash "$QA_E2E/env.sh" images
+
+      - name: Restore locked build inputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.UBS_E2E_WORK }}/cache
+          key: native-corpus-${{ matrix.lane }}-${{ hashFiles('crates/ubs-qa/e2e/corpus/**', 'crates/ubs-qa/e2e/fixtures/**/*.lock', 'crates/ubs-qa/e2e/fixtures/**/lock.tsv') }}
+
+      - name: Start the disposable instance and rootless worker
+        id: fixture
+        timeout-minutes: 25
+        run: |
+          bash "$QA_E2E/env.sh" up
+          bash "$QA_E2E/env.sh" deploy
+          bash "$QA_E2E/podman-worker.sh" up "$PACKAGE_FAMILY"
+
+      - name: Build, publish and install the native corpus
+        id: harness
+        timeout-minutes: 100
+        run: |
+          target/debug/ubs-qa --report-dir "$REPORT_DIR" e2e run \
+            --scenario corpus --lane "$NATIVE_LANE" --engine podman \
+            --api https://api.ubs.localhost:8443 \
+            --download-url https://download.ubs.localhost:8443/repositories \
+            --token-url https://id.ubs.localhost:8443/realms/ubs/protocol/openid-connect/token \
+            --ca deploy/kind/.state/ca.crt --secret-file "$UBS_E2E_WORK/private/client-secret" \
+            --cache "$UBS_E2E_WORK/cache" --osc "$PWD/target/debug/ubsc"
+
+      - name: Collect redacted fixture diagnostics
+        if: ${{ always() && steps.fixture.outcome != '' && steps.fixture.outcome != 'skipped' }}
+        timeout-minutes: 4
+        run: |
+          # Never upload a partial collection that did not finish redaction.
+          mkdir -p "$UBS_E2E_WORK/private" "$REPORT_DIR"
+          staging=$(mktemp -d "$UBS_E2E_WORK/private/diagnostics.XXXXXXXX")
+          trap 'rm -rf -- "$staging"' EXIT
+          if timeout -k 5s 90s bash "$QA_E2E/env.sh" collect "$staging/cluster"; then
+            mv -- "$staging/cluster" "$REPORT_DIR/cluster"
+          else
+            echo '::warning::Cluster diagnostics did not finish'
+          fi
+          if timeout -k 5s 90s bash "$QA_E2E/podman-worker.sh" collect "$staging/worker"; then
+            if [[ -d "$staging/worker" ]]; then
+              mv -- "$staging/worker" "$REPORT_DIR/worker"
+            fi
+          else
+            echo '::warning::Worker diagnostics did not finish'
+          fi
+
+      - name: Remove the disposable fixture
+        id: cleanup
+        if: ${{ always() && steps.fixture.outcome != '' && steps.fixture.outcome != 'skipped' }}
+        timeout-minutes: 4
+        run: bash "$QA_E2E/env.sh" down
+
+      - name: Summarize lane outcomes
+        if: always()
+        timeout-minutes: 2
+        env:
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          HOST: ${{ steps.host.outcome }}
+          CLI: ${{ steps.cli.outcome }}
+          IMAGES: ${{ steps.images.outcome }}
+          FIXTURE: ${{ steps.fixture.outcome }}
+          HARNESS: ${{ steps.harness.outcome }}
+          CLEANUP: ${{ steps.cleanup.outcome }}
+        run: |
+          mkdir -p "$REPORT_DIR"
+          state=fail
+          if [[ $HARNESS == success && $CLEANUP == success ]] && jq -e --arg lane "$NATIVE_LANE" '
+            .lane == $lane and .platform == "host-podman" and
+            (.steps | length > 0 and all(.[]; .status == "pass"))
+          ' "$REPORT_DIR/report.json" >/dev/null; then
+            state=pass
+          fi
+          jq -cn --arg lane "$NATIVE_LANE" --arg state "$state" \
+            '{lane: $lane, state: $state}' > "$REPORT_DIR/lane.json"
+          {
+            printf '## Native install: %s\n\n' "$NATIVE_LANE"
+            printf '| Phase | Outcome |\n| --- | --- |\n'
+            printf '| %s | %s |\n' \
+              Checkout "${CHECKOUT:-not_run}" 'Host preparation' "${HOST:-not_run}" \
+              'CLI build' "${CLI:-not_run}" 'Image build' "${IMAGES:-not_run}" \
+              'Fixture startup' "${FIXTURE:-not_run}" 'QA harness' "${HARNESS:-not_run}" \
+              Cleanup "${CLEANUP:-not_run}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ ! -f "$REPORT_DIR/report.json" ]]; then
+            printf '\nNo QA harness report was written.\n' >> "$GITHUB_STEP_SUMMARY"
+            test "$HARNESS" != success
+          elif rows=$(jq -er --arg lane "$NATIVE_LANE" '
+            ["pass", "fail", "skipped", "not_run"] as $statuses
+            | select(.lane == $lane and .platform == "host-podman")
+            | .steps
+            | select(type == "array" and length > 0 and
+                     all(.[]; .status as $status | $statuses | index($status) != null))
+            | group_by(.status) | map({key: .[0].status, value: length}) | from_entries
+            | . as $counts | $statuses[] | "| \(.) | \($counts[.] // 0) |"
+          ' "$REPORT_DIR/report.json"); then
+            printf '\n| QA step status | Count |\n| --- | ---: |\n%s\n' "$rows" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '\nThe QA harness report is invalid for this lane.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Upload only the lane report
+        if: always()
+        timeout-minutes: 3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-native-install-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ env.REPORT_DIR }}/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  summary:
+    if: ${{ always() && needs.plan.result == 'success' }}
+    needs: [plan, native-install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: e2e-native-install-*-${{ github.run_attempt }}
+          path: reports
+      - name: Summarize all requested clients
+        if: always()
+        env:
+          LANES: ${{ needs.plan.outputs.lanes }}
+        run: |
+          printf '| Distribution | Format | Native client | Result |\n| --- | --- | --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
+          for row in 'opensuse rpm zypper' 'openeuler rpm dnf' 'debian deb apt' 'arch arch pacman' 'alpine apk apk'; do
+            read -r lane format client <<< "$row"
+            state=not_run
+            if jq -e --arg lane "$lane" 'any(.[]; .lane == $lane)' <<< "$LANES" >/dev/null; then
+              state=fail
+              file="reports/e2e-native-install-$lane-$GITHUB_RUN_ATTEMPT/lane.json"
+              if [[ -f $file ]] && jq -e --arg lane "$lane" '.lane == $lane and .state == "pass"' "$file" >/dev/null; then
+                state=pass
+              fi
+            fi
+            printf '| %s | %s | %s | %s |\n' "$lane" "$format" "$client" "$state" >> "$GITHUB_STEP_SUMMARY"
+          done

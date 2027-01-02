@@ -118,7 +118,7 @@ impl Workload {
             .send()
             .await?
             .error_for_status()?;
-        run.require_pod_policy(&[&self.project]).await
+        run.require_worker_policy(&[&self.project]).await
     }
 
     async fn submit(&self, run: &Run, fixture: &str) -> Result<()> {

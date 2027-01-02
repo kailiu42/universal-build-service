@@ -1,9 +1,10 @@
-//! Black-box package lifecycle checks against a disposable kind deployment.
+//! Black-box package lifecycle checks against disposable deployments.
 
 mod alpine;
 mod arch;
 mod base;
 mod check;
+mod corpus;
 mod debian;
 mod exec;
 mod obs;
@@ -103,6 +104,8 @@ enum Scenario {
     Arch,
     Debian,
     Alpine,
+    /// Build, publish and install real distribution packages with a host Podman worker.
+    Corpus,
     /// Verify real RPM and Debian grants and resource failure handling on disposable Pods.
     Sizing,
     PodWorker,
@@ -135,6 +138,9 @@ impl Scenario {
 pub(crate) struct Args {
     #[arg(long, value_enum, default_value = "rpm")]
     scenario: Scenario,
+    /// Distribution lane for the corpus scenario.
+    #[arg(long, value_enum, required_if_eq("scenario", "corpus"))]
+    lane: Option<corpus::Lane>,
     /// Run the source-service, CLI, BFF and release acceptance suite on disposable kind.
     #[arg(long)]
     p2_source: bool,
@@ -166,6 +172,12 @@ pub(crate) struct Args {
     osc: PathBuf,
 }
 
+enum Placement {
+    Kind,
+    Pod(Box<pod_worker::Config>),
+    HostPodman,
+}
+
 struct Run {
     root: PathBuf,
     private: PathBuf,
@@ -178,7 +190,7 @@ struct Run {
     engine: String,
     osc: PathBuf,
     p2_source_url: Option<Url>,
-    pod_worker: Option<pod_worker::Config>,
+    placement: Placement,
     client: Client,
     token: String,
     admin_token: String,
@@ -244,6 +256,14 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
     } else {
         args.scenario
     };
+    if matches!(scenario, Scenario::Corpus) {
+        ensure!(
+            args.engine == "podman",
+            "--scenario corpus requires --engine podman"
+        );
+    } else {
+        ensure!(args.lane.is_none(), "--lane requires --scenario corpus");
+    }
     if !matches!(scenario, Scenario::Rpm) {
         ensure!(args.ca.is_some(), "{scenario:?} requires --ca");
     }
@@ -259,7 +279,9 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
             scenario
         );
     }
-    let pod_worker = if scenario.uses_pod_worker() {
+    let placement = if matches!(scenario, Scenario::Corpus) {
+        Placement::HostPodman
+    } else if scenario.uses_pod_worker() {
         let work = std::env::var_os("UBS_QA_POD_WORK")
             .context("native Pod scenario requires a disposable runner workspace")?;
         let config = pod_worker::Config::load(std::path::Path::new(&work))?;
@@ -276,9 +298,9 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
             ),
             _ => {}
         }
-        Some(config)
+        Placement::Pod(Box::new(config))
     } else {
-        None
+        Placement::Kind
     };
     let p2_source_url = source_archive(args.p2_source, args.p2_source_url.as_deref())?;
     let ca = args.ca.map(fs::canonicalize).transpose()?;
@@ -306,7 +328,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         engine: args.engine,
         osc: program(args.osc)?,
         p2_source_url,
-        pod_worker,
+        placement,
         client,
         token: String::new(),
         admin_token: String::new(),
@@ -317,7 +339,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         build_timeout: Duration::from_secs(args.build_timeout_secs),
         cache: std::path::absolute(args.cache)?,
     };
-    run.execute(scenario).await
+    run.execute(scenario, args.lane).await
 }
 
 #[cfg(test)]
@@ -340,7 +362,7 @@ mod tests {
             engine: String::new(),
             osc: PathBuf::new(),
             p2_source_url: None,
-            pod_worker: None,
+            placement: Placement::Kind,
             client: Client::new(),
             token: "token-value".into(),
             admin_token: "admin-token-value".into(),

@@ -123,15 +123,19 @@ impl Run {
         let work = self.private.join("apk");
         fs::create_dir(&work)?;
         fs::copy(self.ca.as_ref().context("missing CA")?, work.join("ca.crt"))?;
-        self.request(Method::POST, &format!("/source/{PROJECT}?cmd=createkey"))
+        self.apk_project_key(PROJECT, &work).await
+    }
+
+    pub(super) async fn apk_project_key(&self, project: &str, work: &Path) -> Result<()> {
+        self.request(Method::POST, &format!("/source/{project}?cmd=createkey"))
             .send()
             .await?
             .error_for_status()?;
-        let key_info = self.get(&format!("/source/{PROJECT}/_keyinfo")).await?;
+        let key_info = self.get(&format!("/source/{project}/_keyinfo")).await?;
         let key_path = work.join("project.asc");
         fs::write(
             &key_path,
-            self.get(&format!("/source/{PROJECT}/_pubkey")).await?,
+            self.get(&format!("/source/{project}/_pubkey")).await?,
         )?;
 
         let home = tempfile::tempdir_in(&self.private)?;
@@ -144,7 +148,7 @@ impl Run {
         let listing = self
             .exec(gpg().args(["--with-colons", "--show-keys"]).arg(&key_path))
             .await?;
-        let fingerprint = trust::project_fingerprint(PROJECT, &key_info, &listing)?;
+        let fingerprint = trust::project_fingerprint(project, &key_info, &listing)?;
         let name = apk_key_filename(&listing)?;
         self.exec(gpg().arg("--import").arg(&key_path)).await?;
         let ssh = self

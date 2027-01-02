@@ -10,8 +10,15 @@ state=$repo/deploy/kind/.state
 work=${UBS_E2E_WORK:-$repo/target/compat/e2e}
 engine=${KIND_EXPERIMENTAL_PROVIDER:-docker}
 domain=${UBS_DEV_DOMAIN:-ubs.localhost}
+worker=${UBS_E2E_WORKER:-kvm}
+case $worker in
+    kvm|podman) ;;
+    *) printf 'Unknown UBS_E2E_WORKER: %s\n' "$worker" >&2; exit 2 ;;
+esac
 # shellcheck source=../scripts/kind-native-kvm.sh
 source "$here/../scripts/kind-native-kvm.sh"
+
+podman_worker() { bash "$here/podman-worker.sh" "$@"; }
 
 fetch() {
     local url=$1 hash=$2 out=$3
@@ -21,6 +28,9 @@ fetch() {
 
 tools() (
     local bin=$work/bin tmp
+    if [[ $worker == podman ]]; then
+        podman_worker host-check
+    fi
     mkdir -p "$bin"
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
@@ -36,15 +46,24 @@ tools() (
 )
 
 images() {
-    "$kind_script" build-images smoke admin backend api publisher worker
+    local -a targets=(admin backend api publisher)
+    if [[ $worker == kvm ]]; then
+        targets+=(worker)
+    fi
     if [[ -n ${UBS_E2E_P2_RUNNER_VALUES:-} ]]; then
-        "$kind_script" build-images smoke webui
+        targets+=(webui)
+    fi
+    "$kind_script" build-images smoke "${targets[@]}"
+    if [[ $worker == podman ]]; then
+        podman_worker image
     fi
 }
 
 up() {
     local clusters result=0 id
-    if [[ ${UBS_E2E_EXPECT_KVM:-1} == 1 ]]; then
+    if [[ $worker == podman ]]; then
+        podman_worker host-check
+    elif [[ ${UBS_E2E_EXPECT_KVM:-1} == 1 ]]; then
         kind_kvm_host
     fi
     clusters=$(kind get clusters)
@@ -127,21 +146,31 @@ p2_trigger_key() {
 deploy() {
     owned_cluster || { printf '%s\n' 'Not an e2e-owned cluster.' >&2; return 1; }
     export KUBECONFIG=$state/kubeconfig
-    local nodes
-    nodes=$(kubectl get nodes -l ubs.dev/worker=true \
-        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
-    local -a worker_nodes=(ubs-dev-control-plane)
-    while IFS= read -r node; do
-        if [[ -n $node && $node != ubs-dev-control-plane ]]; then
-            worker_nodes+=("$node")
-        fi
-    done <<<"$nodes"
-    kind_kvm_nodes "$engine" "${worker_nodes[@]}"
+    local -a worker_args=() sizing_args=()
+    if [[ $worker == kvm ]]; then
+        local nodes node
+        nodes=$(kubectl get nodes -l ubs.dev/worker=true \
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+        local -a worker_nodes=(ubs-dev-control-plane)
+        while IFS= read -r node; do
+            if [[ -n $node && $node != ubs-dev-control-plane ]]; then
+                worker_nodes+=("$node")
+            fi
+        done <<<"$nodes"
+        kind_kvm_nodes "$engine" "${worker_nodes[@]}"
+        worker_args=(
+            --set-string "worker.config.worker.pool=${UBS_E2E_KVM_POOL:-qa-kvm}"
+            --set "worker.config.worker.slots=${UBS_E2E_KVM_SLOTS:-1}"
+        )
+    else
+        local sizing=dispatcher.config.dispatcher.sizing.pools.qa-podman
+        sizing_args=(
+            --set "$sizing.max_jobs=2"
+            --set "$sizing.default_memory_bytes=2147483648"
+            --set "$sizing.default_disk_bytes=4294967296"
+        )
+    fi
     local -a p2_args=()
-    local -a worker_args=(
-        --set-string "worker.config.worker.pool=${UBS_E2E_KVM_POOL:-qa-kvm}"
-        --set "worker.config.worker.slots=${UBS_E2E_KVM_SLOTS:-1}"
-    )
     local -a local_images=(ubs-admin:smoke ubs-backend:smoke ubs-api:smoke ubs-publisher:smoke)
     local p2_url registry='' image
     if [[ -n ${UBS_E2E_P2_RUNNER_VALUES:-} ]]; then
@@ -173,10 +202,13 @@ deploy() {
             local_images[image]=$registry/${local_images[image]}
         done
     fi
-    "$kind_script" load-image "${local_images[@]}" ubs-worker:smoke
+    if [[ $worker == kvm ]]; then
+        local_images+=(ubs-worker:smoke)
+    fi
+    "$kind_script" load-image "${local_images[@]}"
     "$kind_script" deploy -f "$repo/deploy/kind/values-storage.yaml" \
         -f "$repo/deploy/kind/values-build.yaml" -f "$here/values-e2e.yaml" \
-        "${p2_args[@]}" \
+        "${p2_args[@]}" "${sizing_args[@]}" \
         --set-string "global.image.registry=$registry" \
         --set-string migrations.image.tag=smoke --set-string api.image.tag=smoke \
         --set-string dispatcher.image.tag=smoke --set-string scheduler.image.tag=smoke \
@@ -190,43 +222,71 @@ deploy() {
         kubectl -n ubs patch deployment ubs-api --type strategic --patch \
             '{"spec":{"template":{"spec":{"containers":[{"name":"api","volumeMounts":[{"name":"e2e-trigger","mountPath":"/etc/ubs/secrets/e2e-trigger","readOnly":true}]}],"volumes":[{"name":"e2e-trigger","secret":{"secretName":"ubs-e2e-trigger-key","defaultMode":288}}]}}}}' >/dev/null
     fi
-    "$kind_script" deploy-worker --set-string global.image.registry= --set-string worker.image.tag=smoke \
-        "${worker_args[@]}"
+    if [[ $worker == kvm ]]; then
+        "$kind_script" deploy-worker --set-string global.image.registry= --set-string worker.image.tag=smoke \
+            "${worker_args[@]}"
+    fi
     kubectl -n ubs rollout status statefulset --timeout=300s
     kubectl -n ubs rollout status deployment --timeout=300s
-    kubectl -n ubs-workers rollout status daemonset/ubs-worker --timeout=300s
+    if [[ $worker == kvm ]]; then
+        kubectl -n ubs-workers rollout status daemonset/ubs-worker --timeout=300s
+    else
+        # The lane starts its own host worker after the control plane is ready.
+        kubectl -n ubs wait \
+            --for='jsonpath={.status.parents[0].conditions[?(@.type=="Accepted")].status}=True' \
+            grpcroute --all --timeout=120s
+    fi
+}
+
+redact() {
+    local -a secrets=()
+    [[ ! -f $state/credentials.env ]] || secrets+=("$state/credentials.env")
+    # Stream through the filter before writing to the report. In particular,
+    # the worker's storage grants are not JWTs.
+    awk '
+        FILENAME != "-" {
+            sub(/^[^=]+=/, "")
+            if ($0 ~ /^[[:xdigit:]]+$/) {
+                secrets[++n] = $0
+            }
+            next
+        }
+        { for (i = 1; i <= n; ++i) gsub(secrets[i], "[REDACTED]"); print }
+    ' "${secrets[@]}" - |
+        sed -E \
+            -e 's/eyJ[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+/[REDACTED]/g' \
+            -e 's/ubscap[.][A-Za-z0-9._-]+/[REDACTED]/g' \
+            -e 's/(Bearer |Basic )[A-Za-z0-9._+\/=-]+/\1[REDACTED]/gi'
 }
 
 collect() {
-    local out=${1:-$work/report/cluster} ns pod secret
+    local out=${1:-$work/report/cluster} ns pod
     mkdir -p "$out"
     owned_cluster || return 0
     export KUBECONFIG=$state/kubeconfig
     [[ -s $KUBECONFIG ]] || return 0
     for ns in ubs ubs-workers ubs-deps kube-system cnpg-system; do
-        kubectl -n "$ns" get pods -o wide >"$out/$ns-pods.txt" 2>&1 || true
-        kubectl -n "$ns" get events --sort-by=.lastTimestamp >"$out/$ns-events.txt" 2>&1 || true
-        kubectl -n "$ns" describe pods >"$out/$ns-describe.txt" 2>&1 || true
+        { kubectl -n "$ns" get pods -o wide 2>&1 || true; } | redact >"$out/$ns-pods.txt"
+        { kubectl -n "$ns" get events --sort-by=.lastTimestamp 2>&1 || true; } | redact >"$out/$ns-events.txt"
+        { kubectl -n "$ns" describe pods 2>&1 || true; } | redact >"$out/$ns-describe.txt"
         while IFS= read -r pod; do
             [[ -n $pod ]] || continue
-            kubectl -n "$ns" logs "$pod" --all-containers --prefix --tail=2000 \
-                >"$out/$ns-${pod#pod/}.log" 2>&1 || true
+            { kubectl -n "$ns" logs "$pod" --all-containers --prefix --tail=2000 2>&1 || true; } |
+                redact >"$out/$ns-${pod#pod/}.log"
         done < <(kubectl -n "$ns" get pods -o name 2>/dev/null || true)
     done
-    if [[ -f $state/credentials.env ]]; then
-        while IFS='=' read -r _ secret; do
-            [[ -z $secret ]] || sed -i "s/$secret/[REDACTED]/g" "$out"/*
-        done <"$state/credentials.env"
-    fi
-    sed -i -E 's/eyJ[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+/[REDACTED]/g' "$out"/*
 }
 
 case ${1:-} in
     admin-login|writer-login|reader-login) kind_login "$2" "$1" ;;
     tools|images|up|deploy) "$1" ;;
     p2-source-url) p2_source_url ;;
+    redact) redact ;; # Internal filter for podman-worker.sh.
     collect) shift; collect "$@" ;;
     down)
+        if [[ $worker == podman ]]; then
+            podman_worker down
+        fi
         if owned_cluster; then
             "$kind_script" down --purge
             rm -f "$work/private/cluster-owner" "$work/private/client-secret"

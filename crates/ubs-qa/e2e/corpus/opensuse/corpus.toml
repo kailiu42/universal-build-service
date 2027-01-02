@@ -1,0 +1,123 @@
+# Official openSUSE Leap 16.0 source repository. SHA-256 and RPM signatures
+# verified against the same openSUSE signing keys as the locked base RPMs.
+
+[[package]]
+name = "zlib"
+
+[[package.source]]
+kind = "srpm"
+url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/zlib-1.2.13-160000.2.2.src.rpm"
+sha256 = "e6a17954bfa2df51f246d3a8b0b45c155ba653c4469ea9643a2099414a5db0e2"
+
+[[package.install]]
+name = "libminizip1"
+
+[[package]]
+name = "libpng16"
+after = ["zlib"]
+
+[[package.source]]
+kind = "srpm"
+url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/libpng16-1.6.44-160000.2.2.src.rpm"
+sha256 = "777b554a221be650927bdd206c57de3add3c1f161f1cefd1555e4f5bfa957b2f"
+
+[[package.install]]
+name = "libpng16-16"
+
+[[package.install]]
+name = "libpng16-tools"
+probe = 'status=0; pngfix --help 2>&1 || status=$?; test "$status" -eq 255'
+contains = "Usage: pngfix"
+
+[[package]]
+name = "diffutils"
+
+[[package.source]]
+kind = "srpm"
+url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/diffutils-3.12-160000.2.2.src.rpm"
+sha256 = "de454e11b00b54b4ef37c856440d96c5aee1dc40d11514f51b92d11466d2878b"
+
+[[package.install]]
+name = "diffutils"
+probe = "diff --version"
+contains = "diff (GNU diffutils) 3.12"
+
+[[package]]
+name = "dos2unix"
+
+[[package.source]]
+kind = "srpm"
+url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/dos2unix-7.5.2-160000.2.2.src.rpm"
+sha256 = "52b331d0a4659743bc18562b65ce1a4313049026981922201bbd9484dc35ad63"
+
+[[package.install]]
+name = "dos2unix"
+probe = "dos2unix --version"
+contains = "dos2unix 7.5.2"
+
+[[package]]
+name = "ed"
+
+[[package.source]]
+kind = "srpm"
+url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/ed-1.21.1-160000.2.2.src.rpm"
+sha256 = "4315b17f0ee2c2d6c96db53ef0a472a35a6f2cfa0b55357c39559d7e1853193c"
+
+[[package.install]]
+name = "ed"
+probe = "ed --version"
+contains = "GNU ed 1.21.1"
+
+[[package]]
+name = "oniguruma"
+
+[[package.source]]
+kind = "srpm"
+url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/oniguruma-6.9.8-160000.2.2.src.rpm"
+sha256 = "073f284aba349b9534d5999661a504f3a840676f0dea8ad6970d109d41c2f32b"
+
+[[package.install]]
+name = "libonig5"
+
+[[package]]
+name = "jq"
+after = ["oniguruma"]
+
+[[package.source]]
+kind = "srpm"
+url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/jq-1.7.1-160000.2.2.src.rpm"
+sha256 = "7a539f5dcc8f4f5a72dfbd7497322e232c00e628051996a2eb151be76102e648"
+
+[[package.install]]
+name = "jq"
+probe = "jq --version"
+contains = "jq-1.7.1"
+
+[[package.install]]
+name = "libjq1"
+
+[[package]]
+name = "tree"
+
+[[package.source]]
+kind = "srpm"
+url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/tree-2.2.1-160000.2.2.src.rpm"
+sha256 = "05342729ae4d4271e443523e18ad44bca9ec66dd8f6f2ea6d1c4692b4814e578"
+
+[[package.install]]
+name = "tree"
+probe = "tree --version"
+contains = "tree v2.2.1"
+
+[[package]]
+name = "which"
+
+[[package.source]]
+kind = "srpm"
+url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/which-2.23-160000.2.2.src.rpm"
+sha256 = "298313c78efef9da54bdaa66482f3ba78062edd98621425b0e6125f39f974591"
+
+[[package.install]]
+name = "which"
+probe = "which --version"
+contains = "GNU which v2.23"

@@ -1,0 +1,14 @@
+# openEuler 24.03 LTS SP5 nightly sources
+
+[`corpus.toml`](corpus.toml) records version, official SP5 source repository
+URL, and SHA-256 for each unmodified SRPM: zlib, libpng, diffutils, dos2unix,
+ed, oniguruma, jq, tree, and which. [`base.lock`](base.lock) pins the binary
+build root from the official SP5 `everything/x86_64` repository. The RPMs
+were verified against the [SP5 release key](keys/RPM-GPG-KEY-openEuler.asc),
+fingerprint `8AA16BF9F2CA5244010DCA963B477C60B675600B`.
+
+The build-root selection includes the distribution `filesystem` bootstrap
+RPM and the openEuler RPM macro packages. libpng selects the corpus-built
+zlib development package; jq selects the corpus-built oniguruma development
+package. The clean openEuler client installs runtime and tool splits without
+using the distribution's package repositories.

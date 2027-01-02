@@ -1,0 +1,75 @@
+# Bookworm 12.14: https://snapshot.debian.org/archive/debian/20260601T000000Z/
+# Verified Release.gpg -> Release SHA256 -> main/binary-amd64/Packages.xz.
+# Additive to fixtures/debian/lock.tsv. debhelper, gcc-multilib, mawk and
+# python3 plus Depends/Pre-Depends (no Recommends); attr also uses the
+# autotools and gettext pulled in by debhelper. ed and zlib1g-dev come
+# from the rebuilt corpus, not the binary seed.
+# Pool path	Package	Version (including epoch)	Architecture	Size	SHA256
+pool/main/a/autoconf/autoconf_2.71-3_all.deb	autoconf	2.71-3	all	332120	7d798ed8c21fc7387127de1dfdb4640003d8ba033ae5a1ff29559610cbd0c323
+pool/main/a/automake-1.16/automake_1.16.5-1.3_all.deb	automake	1:1.16.5-1.3	all	822960	f9a5758d87b5389bf2dbb00cc9c48e0cf59bb0ac842c5ce25d41e4bfa3f2f962
+pool/main/a/autotools-dev/autotools-dev_20220109.1_all.deb	autotools-dev	20220109.1	all	51604	4d66dcb9c312566f1ca8d46ef0fb06fa4d4786c20b072c81f9d313b64ef981d0
+pool/main/d/debhelper/debhelper_13.11.4_all.deb	debhelper	13.11.4	all	941736	bd764e98a9204a4b6b2d9e7b461c50fdae579314309804baff93d21e0498b64b
+pool/main/d/debhelper/libdebhelper-perl_13.11.4_all.deb	libdebhelper-perl	13.11.4	all	81164	105b26fc95776db8928fe1442cc2485a969a29ea395a7639c19199a1442ef50f
+pool/main/d/dh-autoreconf/dh-autoreconf_20_all.deb	dh-autoreconf	20	all	17108	9527d06ee13195c48718a2580d7262883344a5ecc7a77b48c3b7aa70086a0125
+pool/main/d/dwz/dwz_0.15-1_amd64.deb	dwz	0.15-1	amd64	109164	f0195c15a88006df2b64e027a33a9b63b51d4c0d19b59a557d5694ab4f7f0cd7
+pool/main/e/elfutils/libelf1_0.188-2.1_amd64.deb	libelf1	0.188-2.1	amd64	173796	619add379c606b3ac6c1a175853b918e6939598a83d8ebadf3bdfd50d10b3c8c
+pool/main/e/expat/libexpat1_2.5.0-1+deb12u2_amd64.deb	libexpat1	2.5.0-1+deb12u2	amd64	99888	2255e62fc22a86d2c544b8a3f516da9aee19383ad5742722ab4ce7f66a30dbc8
+pool/main/f/file/file_5.44-3_amd64.deb	file	1:5.44-3	amd64	42472	2c57221bf8cc0ff5d2295ececb9215cc1b9ff9040dacb152c385bba3087ab1df
+pool/main/f/file/libmagic-mgc_5.44-3_amd64.deb	libmagic-mgc	1:5.44-3	amd64	304888	bad01673ba5dfb9b5db4f3ae6a71f18d492cb6801eab45ad3c7d483c0a1f6ad2
+pool/main/f/file/libmagic1_5.44-3_amd64.deb	libmagic1	1:5.44-3	amd64	103752	a241c2adc7438a7e217f32544028489981768a349d3e48673392703255c7b88e
+pool/main/g/gcc-12/gcc-12-multilib_12.2.0-14+deb12u1_amd64.deb	gcc-12-multilib	12.2.0-14+deb12u1	amd64	1032	a8ca3eebaa05b6c82413599a46dc1320afb0646cf024fe291beb02a6d7755932
+pool/main/g/gcc-12/lib32asan8_12.2.0-14+deb12u1_amd64.deb	lib32asan8	12.2.0-14+deb12u1	amd64	2080676	71cf5e5c95f8773b5e1b2254a7c5397c6c0693625efd5c8172368405fd868aba
+pool/main/g/gcc-12/lib32atomic1_12.2.0-14+deb12u1_amd64.deb	lib32atomic1	12.2.0-14+deb12u1	amd64	7732	7de7b79a4ae8891a0c0dc2a116d27be878bbb7e3048c1ded5134f8e2c3eda57b
+pool/main/g/gcc-12/lib32gcc-12-dev_12.2.0-14+deb12u1_amd64.deb	lib32gcc-12-dev	12.2.0-14+deb12u1	amd64	2269428	d0676d8c516226ce533d1ef721a13ecd9a57a97f58264bdb6c843a546d5c9f33
+pool/main/g/gcc-12/lib32gcc-s1_12.2.0-14+deb12u1_amd64.deb	lib32gcc-s1	12.2.0-14+deb12u1	amd64	59728	444f5cfe376116b029bcdb768290b8f7b934970f17c4a3ec85a46073413b2588
+pool/main/g/gcc-12/lib32gomp1_12.2.0-14+deb12u1_amd64.deb	lib32gomp1	12.2.0-14+deb12u1	amd64	120632	58fd80ec5ab2f0bac0dbf6d720926c5663f1bf13fb0da3da92da712c7c9c6ee9
+pool/main/g/gcc-12/lib32itm1_12.2.0-14+deb12u1_amd64.deb	lib32itm1	12.2.0-14+deb12u1	amd64	27740	40d39d3832aa052517a986926d2de51341cc213985eb7a8a5fcd8f85ff9843e1
+pool/main/g/gcc-12/lib32quadmath0_12.2.0-14+deb12u1_amd64.deb	lib32quadmath0	12.2.0-14+deb12u1	amd64	226572	bbb234ed2085e43f9504f3dc214b523423691348c49104b91da8cd5cc71f9e64
+pool/main/g/gcc-12/lib32stdc++6_12.2.0-14+deb12u1_amd64.deb	lib32stdc++6	12.2.0-14+deb12u1	amd64	643184	166e95ede55760377aeff52aece71d18bd1fc319df1642d6746c5b55ad89dfaa
+pool/main/g/gcc-12/lib32ubsan1_12.2.0-14+deb12u1_amd64.deb	lib32ubsan1	12.2.0-14+deb12u1	amd64	869744	4164b3c6e2108e9ce1bed0dbbdbf73fef9dbab21815d4fdd1a5d275720c44ded
+pool/main/g/gcc-12/libx32asan8_12.2.0-14+deb12u1_amd64.deb	libx32asan8	12.2.0-14+deb12u1	amd64	2063116	ab331e4dcb6e86c6b3480ce3061ce48c56940eec2569a29e90f14fea09fb2639
+pool/main/g/gcc-12/libx32atomic1_12.2.0-14+deb12u1_amd64.deb	libx32atomic1	12.2.0-14+deb12u1	amd64	9288	a34b1f6a7ecee695e4855786e72d30ae02639464ac6d0dc814c9ee2f0b50fe46
+pool/main/g/gcc-12/libx32gcc-12-dev_12.2.0-14+deb12u1_amd64.deb	libx32gcc-12-dev	12.2.0-14+deb12u1	amd64	2042380	2c94438e612ec21d174ce28382322c740b0eec6ed42e4c3179a4a5ed341fe168
+pool/main/g/gcc-12/libx32gcc-s1_12.2.0-14+deb12u1_amd64.deb	libx32gcc-s1	12.2.0-14+deb12u1	amd64	50116	029b032bffcd914c4060ba69eae9af5f3b95df4d7c9dd0a1b94616fa383433ea
+pool/main/g/gcc-12/libx32gomp1_12.2.0-14+deb12u1_amd64.deb	libx32gomp1	12.2.0-14+deb12u1	amd64	116020	527ad2755cb1e2bd181d0b5f994f58d1f29e9ae41743af46edf4bb02d96de4c7
+pool/main/g/gcc-12/libx32itm1_12.2.0-14+deb12u1_amd64.deb	libx32itm1	12.2.0-14+deb12u1	amd64	26444	367375114ff30be6ff2ed9475bae57b19dbdfedee54ceca41527afae1618953a
+pool/main/g/gcc-12/libx32quadmath0_12.2.0-14+deb12u1_amd64.deb	libx32quadmath0	12.2.0-14+deb12u1	amd64	146688	2d2b982a0024a42ca6c0a14cb6b40ee20ded04ea9b22791e15a2c1b18320cb29
+pool/main/g/gcc-12/libx32stdc++6_12.2.0-14+deb12u1_amd64.deb	libx32stdc++6	12.2.0-14+deb12u1	amd64	598712	7d15dfc3ce8d8bf04fa92b5de2a2fb8845ed0db06308b1c115190af98ae57628
+pool/main/g/gcc-12/libx32ubsan1_12.2.0-14+deb12u1_amd64.deb	libx32ubsan1	12.2.0-14+deb12u1	amd64	874400	b3994ff85c127b75176e7a5a3326a63ef099cb150823748687ac100a7583754f
+pool/main/g/gcc-defaults/gcc-multilib_12.2.0-3_amd64.deb	gcc-multilib	4:12.2.0-3	amd64	1520	0ff6ba1836413ca21e4a6a7865e2a16bfd014446c0abd514b2361c8418b562e9
+pool/main/g/gettext/autopoint_0.21-12_all.deb	autopoint	0.21-12	all	495488	9864777e777f1f641858e27396bf7dd53c9b38197b7ac47388995ec60bb9789f
+pool/main/g/gettext/gettext_0.21-12_amd64.deb	gettext	0.21-12	amd64	1300056	8c1f9d43575373ce311f51d00a13afbb4888d63aa559a93a3472f5d77513b60c
+pool/main/g/gettext/gettext-base_0.21-12_amd64.deb	gettext-base	0.21-12	amd64	160164	5cb39c7acc7125e677ec98d0426a987daf0ce062f749f2a9421b2511f6dd5ab7
+pool/main/g/glibc/libc6-dev-i386_2.36-9+deb12u14_amd64.deb	libc6-dev-i386	2.36-9+deb12u14	amd64	1354596	4850a442d15f4683daa529ab773a429cafcec749782ea6d56ef0d35290380180
+pool/main/g/glibc/libc6-dev-x32_2.36-9+deb12u14_amd64.deb	libc6-dev-x32	2.36-9+deb12u14	amd64	1521392	042894bfdd06e00d6391a31a43734b66dc84347ecbccddac7c3d29d428cf23d0
+pool/main/g/glibc/libc6-i386_2.36-9+deb12u14_amd64.deb	libc6-i386	2.36-9+deb12u14	amd64	2458148	2af9a760c2b3dce0a432d78076ca98d3ba8f8070cadb3e5898aa0368ba1fceef
+pool/main/g/glibc/libc6-x32_2.36-9+deb12u14_amd64.deb	libc6-x32	2.36-9+deb12u14	amd64	2588160	81e46e6ec3ca971bad24ef7049838de1ae695b1c4c942995a909594af75a048f
+pool/main/g/groff/groff-base_1.22.4-10_amd64.deb	groff-base	1.22.4-10	amd64	915864	3de38b55bcccbdaf56c030d5011c6afc76bf6fdc8986ae4f1b2087eef0ddcad0
+pool/main/i/icu/libicu72_72.1-3+deb12u1_amd64.deb	libicu72	72.1-3+deb12u1	amd64	9376124	f7f6f99c6d7b025914df2447fc93e11d22c44c0c8bdd8b6f36691c9e7ddcef88
+pool/main/i/intltool-debian/intltool-debian_0.35.0+20060710.6_all.deb	intltool-debian	0.35.0+20060710.6	all	22884	058900c66cbc0d8b60139bdecc9a06cb9c3b479a03117354a78e5fa72aecd90c
+pool/main/liba/libarchive-zip-perl/libarchive-zip-perl_1.68-1_all.deb	libarchive-zip-perl	1.68-1	all	103940	d1006344c2b897e2ffd1a60c5423f60e9d5c15f701e72c3d60b08b684608cff8
+pool/main/libf/libffi/libffi8_3.4.4-1_amd64.deb	libffi8	3.4.4-1	amd64	22856	6d9f6c25c30efccce6d4bceaa48ea86c329a3432abb360a141f76ac223a4c34a
+pool/main/libp/libpipeline/libpipeline1_1.5.7-1_amd64.deb	libpipeline1	1.5.7-1	amd64	38540	e09c46ef83dddc7906ee2bcbd526f3a0af92622dca724ec433409b131c3ed41c
+pool/main/libs/libseccomp/libseccomp2_2.5.4-1+deb12u1_amd64.deb	libseccomp2	2.5.4-1+deb12u1	amd64	46808	108fe67957ca7cf9ba51d801118a1b37d404bea7b6e365025cd00779e9eca38d
+pool/main/libs/libsub-override-perl/libsub-override-perl_0.09-4_all.deb	libsub-override-perl	0.09-4	all	9304	4692e253973ec660f55047814f68415af192941f5e42c9fc528e768831552882
+pool/main/libt/libtool/libtool_2.4.7-7~deb12u1_all.deb	libtool	2.4.7-7~deb12u1	all	517256	1c2e74f06b1d5d9a2c75e04ce87a99a8633058684439504ae8d715a4a088926c
+pool/main/libu/libunistring/libunistring2_1.0-2_amd64.deb	libunistring2	1.0-2	amd64	436708	d466bbfe011d764d793c1d9d777cad9c7cf65b938e11598f27408171ad95a951
+pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3~deb12u5_amd64.deb	libxml2	2.9.14+dfsg-1.3~deb12u5	amd64	687804	261ad120adf02d9bdef3f47c486e016bfd410cdb1ada9730a8f9a6add0857bd6
+pool/main/m/m4/m4_1.4.19-3_amd64.deb	m4	1.4.19-3	amd64	286836	b2dd7bfca426712416e651bb5ff6dabe7d05e4caebbac61d714dbe261b31e4c3
+pool/main/m/man-db/man-db_2.11.2-2_amd64.deb	man-db	2.11.2-2	amd64	1385848	4134d16ea0233ebe78b2d1d271194fcf49a69eb2850421b0f3d76055e221fcea
+pool/main/m/mawk/mawk_1.3.4.20200120-3.1_amd64.deb	mawk	1.3.4.20200120-3.1	amd64	119144	bcbc83f391854ea9d50ce2a4101aacf330de3b8b71d81a798faadba14a157f78
+pool/main/m/media-types/media-types_10.0.0_all.deb	media-types	10.0.0	all	26136	aaa46dcb3b39948ae2e0fdb72cfcb2f48c0b59f19785a3da8045c05eb19955dd
+pool/main/p/po-debconf/po-debconf_1.0.21+nmu1_all.deb	po-debconf	1.0.21+nmu1	all	247668	613e31942c17b582e8c76db1077240f177f2f67bad22e5f4f8e5bee523d6f54b
+pool/main/p/python3-defaults/libpython3-stdlib_3.11.2-1+b1_amd64.deb	libpython3-stdlib	3.11.2-1+b1	amd64	9312	4e58891d5c951a1e360ed9eaa814413cb5e84deadce3f08e801ac680434c786e
+pool/main/p/python3-defaults/python3_3.11.2-1+b1_amd64.deb	python3	3.11.2-1+b1	amd64	26300	33f6dafbd1a6902d9063172ec7dbd4b2225e12009e0d7ec5c933a72c2f5f3b74
+pool/main/p/python3-defaults/python3-minimal_3.11.2-1+b1_amd64.deb	python3-minimal	3.11.2-1+b1	amd64	26312	30f9618670e686d781afbfc713eb0830c29d2819e9cb2a0488800dad6bb99faa
+pool/main/p/python3.11/libpython3.11-minimal_3.11.2-6+deb12u7_amd64.deb	libpython3.11-minimal	3.11.2-6+deb12u7	amd64	817548	099a8e81d82653de6162273bdd79bde668d1dd40594309e71e682a80f175a364
+pool/main/p/python3.11/libpython3.11-stdlib_3.11.2-6+deb12u7_amd64.deb	libpython3.11-stdlib	3.11.2-6+deb12u7	amd64	1797364	0ac258df74db760dc2ed408491c57880872b8a699625f6a136d15f1fb5b9f7a5
+pool/main/p/python3.11/python3.11_3.11.2-6+deb12u7_amd64.deb	python3.11	3.11.2-6+deb12u7	amd64	573816	9ce9c86ec6c7f11326c3da491d9199d9ed59ef8bee6db30ed0236bcffedcda94
+pool/main/p/python3.11/python3.11-minimal_3.11.2-6+deb12u7_amd64.deb	python3.11-minimal	3.11.2-6+deb12u7	amd64	2065644	86c922ce552dadd6d0dc55b3f440aca61a9667e632f91827173f7574a6bfdc01
+pool/main/s/sensible-utils/sensible-utils_0.0.17+nmu1_all.deb	sensible-utils	0.0.17+nmu1	all	19020	e0e66f783996ec4670ed5041c446160ec671c723d4be47d3bc27af93c2958a76
+pool/main/s/sqlite3/libsqlite3-0_3.40.1-2+deb12u2_amd64.deb	libsqlite3-0	3.40.1-2+deb12u2	amd64	838808	a8d78b40e9b4e422224aeebfe0e4dfc243f6acf3532490b0c05480d4283d41e2
+pool/main/s/strip-nondeterminism/dh-strip-nondeterminism_1.13.1-1_all.deb	dh-strip-nondeterminism	1.13.1-1	all	8620	2ad85a7460bd4238acc50569d8e55cfb30ffa9f28925ae5352728e6a54cd5d84
+pool/main/s/strip-nondeterminism/libfile-stripnondeterminism-perl_1.13.1-1_all.deb	libfile-stripnondeterminism-perl	1.13.1-1	all	19420	485fc277f55c10efd5759918b09e8599066cbfb4b47043840c477d6a73ad819a
+pool/main/u/uchardet/libuchardet0_0.0.7-1_amd64.deb	libuchardet0	0.0.7-1	amd64	67816	591583ce7cf452ff81b05a9b94e663cca390a02376f6fc2a072a4e9524c35a8c
+pool/main/u/util-linux/bsdextrautils_2.38.1-5+deb12u3_amd64.deb	bsdextrautils	2.38.1-5+deb12u3	amd64	86968	c949c638bc238b51030bd4758ae310feab9a535c06328934e2f643b0e6e5ac82

@@ -16,7 +16,7 @@ use reqwest::Url;
 use serde_json::Value;
 use tokio::{process::Command, time::timeout};
 
-use super::Run;
+use super::{Placement, Run};
 use evidence::{Budgets, Scenario};
 use watch::Observation;
 
@@ -329,9 +329,10 @@ impl Config {
 }
 
 fn config(run: &Run) -> Result<&Config> {
-    run.pod_worker
-        .as_ref()
-        .context("Pod worker deployment configuration absent")
+    let Placement::Pod(config) = &run.placement else {
+        bail!("Pod worker deployment configuration absent");
+    };
+    Ok(config)
 }
 
 pub(super) async fn step(run: &mut Run, id: &str) -> Result<()> {

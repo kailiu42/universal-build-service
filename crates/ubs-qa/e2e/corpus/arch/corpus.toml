@@ -1,0 +1,186 @@
+[[package]]
+name = "zlib"
+
+[[package.source]]
+kind = "recipe-archive"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/zlib/-/archive/1-1.4-1/zlib-1-1.4-1.tar.gz"
+sha256 = "340a43ff5b7848f54c4b71c9b53d869a48998f2f873bf793bbc20f2904d31794"
+
+[[package.source]]
+kind = "file"
+name = "zlib-1.4.tar.xz"
+url = "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz"
+sha256 = "4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c"
+
+[[package.source]]
+kind = "file"
+name = "zlib-1.4.tar.xz.asc"
+url = "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz.asc"
+sha256 = "d9e83b6fb915d0bbe81e6b54e3321367caa9df5f1d18e55fa1a0feeb9397ac59"
+
+[[package.source]]
+kind = "file"
+name = "5ED46A6721D365587791E2AA783FCD8E58BCAFBA.asc"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/zlib/-/raw/1-1.4-1/keys/pgp/5ED46A6721D365587791E2AA783FCD8E58BCAFBA.asc"
+sha256 = "2bf3acfc0e77cdfe27ef2cc41daaf97a5d960d48f375858e9d456f12677a428f"
+
+[[package.install]]
+name = "zlib"
+probe = "grep '^#define ZLIB_VERSION ' /usr/include/zlib.h"
+contains = '"1.4"'
+
+[[package.install]]
+name = "zlib-static"
+probe = "test -s /usr/lib/libz.a && printf '%s\\n' libz.a"
+contains = "libz.a"
+
+[[package.install]]
+name = "minizip"
+
+[[package]]
+name = "libpng"
+after = ["zlib"]
+
+[[package.source]]
+kind = "recipe-archive"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/libpng/-/archive/1.6.43-1/libpng-1.6.43-1.tar.gz"
+sha256 = "fcb2bab6235f89a8544df0aee135cce626566981e2a67f2a610f4e53ca53bd72"
+
+[[package.source]]
+kind = "file"
+name = "libpng-1.6.43.tar.xz"
+url = "https://downloads.sourceforge.net/sourceforge/libpng/libpng-1.6.43.tar.xz"
+sha256 = "6a5ca0652392a2d7c9db2ae5b40210843c0bbc081cbd410825ab00cc59f14a6c"
+
+[[package.source]]
+kind = "file"
+name = "8048643BA2C840F4F92A195FF54984BFA16C640F.asc"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/libpng/-/raw/1.6.43-1/keys/pgp/8048643BA2C840F4F92A195FF54984BFA16C640F.asc"
+sha256 = "c407a4a5733e845abf31cb120dcfbaa14a71543ec230bac1ae402ba201f8b6ba"
+
+[[package.install]]
+name = "libpng"
+probe = "libpng16-config --version"
+contains = "1.6.43"
+
+[[package]]
+name = "bzip2"
+
+[[package.source]]
+kind = "recipe-archive"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/bzip2/-/archive/1.0.8-6/bzip2-1.0.8-6.tar.gz"
+sha256 = "ffb20d4ca0e101dc1d4bd42b1eaafa07fb9c4d01f3bf8b9be69a33b5de21e8d2"
+
+[[package.source]]
+kind = "file"
+name = "bzip2-1.0.8.tar.gz"
+url = "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz"
+sha256 = "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269"
+
+[[package.source]]
+kind = "file"
+name = "bzip2-1.0.8.tar.gz.sig"
+url = "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz.sig"
+sha256 = "c667e2db9a3cd17bde492584263cb7c30d8050538678ece3078ae58230e6e5e1"
+
+[[package.source]]
+kind = "file"
+name = "EC3CFE88F6CA0788774F5C1D1AA44BE649DE760A.asc"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/bzip2/-/raw/1.0.8-6/keys/pgp/EC3CFE88F6CA0788774F5C1D1AA44BE649DE760A.asc"
+sha256 = "80a4b06c1ed6a2dc7fe2c5e7c96286819bfb7730c1d5f35b10305501f36b1878"
+
+[[package.install]]
+name = "bzip2"
+probe = "printf %s arch-corpus-bzip2 | bzip2 | bunzip2"
+contains = "arch-corpus-bzip2"
+
+[[package]]
+name = "libyaml"
+
+[[package.source]]
+kind = "recipe-archive"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/libyaml/-/archive/0.2.5-3/libyaml-0.2.5-3.tar.gz"
+sha256 = "a8f799219978ed80b743a226618edafc12de7db77224f2834b3bc902854ad857"
+
+[[package.source]]
+kind = "file"
+name = "yaml-0.2.5.tar.gz"
+url = "https://pyyaml.org/download/libyaml/yaml-0.2.5.tar.gz"
+sha256 = "c642ae9b75fee120b2d96c712538bd2cf283228d2337df2cf2988e3c02678ef4"
+
+[[package.install]]
+name = "libyaml"
+
+[[package]]
+name = "lzop"
+
+[[package.source]]
+kind = "recipe-archive"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/lzop/-/archive/1.04-4/lzop-1.04-4.tar.gz"
+sha256 = "ef723464de85448a2bda13465c1c4777a8a371f6fa79dc9d7afea99510999f02"
+
+[[package.source]]
+kind = "file"
+name = "lzop-1.04.tar.gz"
+url = "https://www.lzop.org/download/lzop-1.04.tar.gz"
+sha256 = "7e72b62a8a60aff5200a047eea0773a8fb205caf7acbe1774d95147f305a2f41"
+
+[[package.install]]
+name = "lzop"
+probe = "printf %s arch-corpus-lzop | lzop -c | lzop -dc"
+contains = "arch-corpus-lzop"
+
+[[package]]
+name = "oniguruma"
+
+[[package.source]]
+kind = "recipe-archive"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/oniguruma/-/archive/6.9.10-1/oniguruma-6.9.10-1.tar.gz"
+sha256 = "8945c0a5922c300cfc8087ab6afee081917fa596833c0b0a967bab4531b4290c"
+
+[[package.source]]
+kind = "file"
+name = "onig-6.9.10.tar.gz"
+url = "https://github.com/kkos/oniguruma/releases/download/v6.9.10/onig-6.9.10.tar.gz"
+sha256 = "2a5cfc5ae259e4e97f86b68dfffc152cdaffe94e2060b770cb827238d769fc05"
+
+[[package.install]]
+name = "oniguruma"
+
+[[package]]
+name = "uthash"
+
+[[package.source]]
+kind = "recipe-archive"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/uthash/-/archive/2.3.0-1/uthash-2.3.0-1.tar.gz"
+sha256 = "c372a6a00a8b58d77c24d12799048a20b4697d653ae5591b804a3efe38c69185"
+
+[[package.source]]
+kind = "file"
+name = "uthash-2.3.0.tar.gz"
+url = "https://github.com/troydhanson/uthash/archive/v2.3.0.tar.gz"
+sha256 = "e10382ab75518bad8319eb922ad04f907cb20cccb451a3aa980c9d005e661acc"
+
+[[package.install]]
+name = "uthash"
+probe = "grep '^#define UTHASH_VERSION ' /usr/include/uthash.h"
+contains = "2.3.0"
+
+[[package]]
+name = "which"
+
+[[package.source]]
+kind = "recipe-archive"
+url = "https://gitlab.archlinux.org/archlinux/packaging/packages/which/-/archive/2.25-1/which-2.25-1.tar.gz"
+sha256 = "5647cfa8f134f86751cb23c43e06b67630c969014320b53d2441eff2906bacfd"
+
+[[package.source]]
+kind = "file"
+name = "which-2.25.tar.gz"
+url = "https://ftp.gnu.org/gnu/which/which-2.25.tar.gz"
+sha256 = "1cb83e4f702e60b8211ab5ec4c2afbab1b1dec80209456a7d2faf7584ed225ea"
+
+[[package.install]]
+name = "which"
+probe = "which --version 2>&1"
+contains = "GNU which v2.25"

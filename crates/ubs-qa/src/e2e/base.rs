@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read as _, Seek as _, Write as _};
@@ -15,7 +16,11 @@ use crate::checksum::lowercase_hex;
 use crate::{cpio, http};
 
 const REPOSITORY: &str = "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/";
+const OPENEULER_REPOSITORY: &str =
+    "https://repo.openeuler.org/openEuler-24.03-LTS-SP5/everything/x86_64/";
+const FIXTURE: &str = "e2e/fixtures/base";
 const BUILD_PATH: &str = "/build/ubs-e2e:base/standard/x86_64/_repository";
+pub(super) const CORPUS_BUILD_PATH: &str = "/build/ubs-e2e:corpusbase/standard/x86_64/_repository";
 const BOOT_PACKAGE: &str = "kernel-ubs";
 
 struct Package {
@@ -33,8 +38,28 @@ impl Package {
     }
 }
 
+pub(super) fn read_seed_lock(base: &Path, additive: Option<&Path>) -> Result<String> {
+    let read = |path: &Path| {
+        fs::read_to_string(path).with_context(|| format!("reading seed lock {}", path.display()))
+    };
+    let mut text = read(base)?;
+    if let Some(additive) = additive {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        fs::File::open(additive)
+            .and_then(|mut file| file.read_to_string(&mut text))
+            .with_context(|| format!("reading seed lock {}", additive.display()))?;
+    }
+    Ok(text)
+}
+
 fn read_lock(root: &Path) -> Result<Vec<Package>> {
-    let text = fs::read_to_string(root.join("e2e/fixtures/base/rpms.lock"))?;
+    let text = read_seed_lock(&root.join(FIXTURE).join("rpms.lock"), None)?;
+    parse_lock(&text, false)
+}
+
+fn parse_lock(text: &str, allow_packages_dir: bool) -> Result<Vec<Package>> {
     let mut packages = Vec::new();
     let mut names = HashSet::new();
     for (index, line) in text.lines().enumerate() {
@@ -44,15 +69,18 @@ fn read_lock(root: &Path) -> Result<Vec<Package>> {
         let fields: Vec<_> = line.split('\t').collect();
         ensure!(fields.len() == 3, "invalid lock line {}", index + 1);
         let (nevra, path, sha256) = (fields[0], fields[1], fields[2]);
-        let Some((arch, file)) = path.split_once('/') else {
+        let Some((directory, file)) = path.split_once('/') else {
             bail!("invalid package path {path}");
         };
+        let (_, arch) = nevra
+            .rsplit_once('.')
+            .with_context(|| format!("invalid NEVRA: {nevra}"))?;
         ensure!(
             matches!(arch, "x86_64" | "noarch")
+                && (directory == arch || (allow_packages_dir && directory == "Packages"))
                 && file.ends_with(".rpm")
                 && !file.contains('/')
                 && file == format!("{nevra}.rpm")
-                && nevra.ends_with(&format!(".{arch}"))
                 && file
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._+-~".contains(&b)),
@@ -183,7 +211,8 @@ async fn verify_rpm(
 }
 
 async fn build_archive(
-    root: &Path,
+    keys: &Path,
+    repository: &str,
     cache: &Path,
     out: &Path,
     packages: &[Package],
@@ -195,9 +224,8 @@ async fn build_archive(
     fs::create_dir_all(parent)?;
     let archive = tempfile::NamedTempFile::new_in(parent)?;
     fs::create_dir_all(cache)?;
-    let rpmdb = commands.private().join("rpmdb");
-    fs::create_dir_all(&rpmdb)?;
-    let keys = root.join("e2e/fixtures/base/keys");
+    let rpmdb = tempfile::tempdir_in(commands.private())?;
+    let rpmdb_path = rpmdb.path();
     let mut key_count = 0;
     for entry in fs::read_dir(keys)? {
         let path = entry?.path();
@@ -206,7 +234,7 @@ async fn build_archive(
                 .exec(
                     Command::new("rpmkeys")
                         .arg("--dbpath")
-                        .arg(&rpmdb)
+                        .arg(rpmdb_path)
                         .arg("--import")
                         .arg(path),
                 )
@@ -219,12 +247,10 @@ async fn build_archive(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()?;
-    let repository =
-        std::env::var("UBS_E2E_BASE_REPOSITORY").unwrap_or_else(|_| REPOSITORY.to_owned());
     for package in packages {
         let cached = cache.join(package.filename());
         if cached.exists() {
-            if verify_rpm(&commands, package, &cached, &rpmdb)
+            if verify_rpm(&commands, package, &cached, rpmdb_path)
                 .await
                 .is_ok()
             {
@@ -243,6 +269,9 @@ async fn build_archive(
                 .await
                 .context("downloading base RPM")?;
             if response.status() == StatusCode::NOT_FOUND {
+                if repository == OPENEULER_REPOSITORY {
+                    bail!("locked base RPM not found at {} (HTTP 404)", response.url());
+                }
                 bail!(
                     "locked base RPM not found at {} (HTTP 404); check the openSUSE CDN at {REPOSITORY} and run e2e/scripts/refresh-base-lock.sh only if the RPM has been removed there",
                     response.url()
@@ -251,7 +280,7 @@ async fn build_archive(
             let bytes = response.error_for_status()?.bytes().await?;
             fs::write(tmp.path(), bytes)?;
         }
-        verify_rpm(&commands, package, tmp.path(), &rpmdb).await?;
+        verify_rpm(&commands, package, tmp.path(), rpmdb_path).await?;
         tmp.persist(&cached)?;
     }
     let names = commands.private().join("base-files");
@@ -393,13 +422,18 @@ pub(super) async fn base_archive(args: BaseArchiveArgs, root: &Path) -> Result<(
     let work = tempfile::tempdir()?;
     let private = work.path().canonicalize()?;
     build_archive(
-        &root,
+        &root.join(FIXTURE).join("keys"),
+        &opensuse_repository(),
         &cache,
         &out,
         &packages,
         Commands::Standalone(&private),
     )
     .await
+}
+
+fn opensuse_repository() -> Cow<'static, str> {
+    std::env::var("UBS_E2E_BASE_REPOSITORY").map_or(Cow::Borrowed(REPOSITORY), Cow::Owned)
 }
 
 fn project_meta(root: &Path, project: &str) -> Result<String> {
@@ -496,28 +530,75 @@ impl Run {
         let packages = build_packages(&self.root)?;
         let archive = self.private.join("base.cpio");
         build_archive(
-            &self.root,
+            &self.root.join(FIXTURE).join("keys"),
+            &opensuse_repository(),
             &self.cache,
             &archive,
             &packages,
             Commands::Nightly(self),
         )
         .await?;
+        self.upload_rpm_base(&archive, BUILD_PATH, &packages).await
+    }
+
+    pub(in crate::e2e) async fn corpus_rpm_seed(
+        &mut self,
+        corpus: &Path,
+        openeuler: bool,
+    ) -> Result<()> {
+        let archive = self.private.join("corpus-base.cpio");
+        let fixture = self.root.join(FIXTURE);
+        let (lock, keys, repository) = if openeuler {
+            (
+                read_seed_lock(&corpus.join("base.lock"), None)?,
+                corpus.join("keys"),
+                Cow::Borrowed(OPENEULER_REPOSITORY),
+            )
+        } else {
+            (
+                read_seed_lock(&fixture.join("rpms.lock"), Some(&corpus.join("rpms.lock")))?,
+                fixture.join("keys"),
+                opensuse_repository(),
+            )
+        };
+        let openeuler_cache = openeuler.then(|| self.cache.join("openeuler-24.03-LTS-SP5"));
+        // Corpus builds use pods; the optional KVM boot RPM is not part of either lock.
+        let packages = parse_lock(&lock, openeuler)?;
+        build_archive(
+            &keys,
+            &repository,
+            openeuler_cache.as_deref().unwrap_or(&self.cache),
+            &archive,
+            &packages,
+            Commands::Nightly(self),
+        )
+        .await?;
+        self.upload_rpm_base(&archive, CORPUS_BUILD_PATH, &packages)
+            .await?;
+        self.wait_rpm_base(CORPUS_BUILD_PATH, &packages).await
+    }
+
+    async fn upload_rpm_base(
+        &mut self,
+        archive: &Path,
+        path: &str,
+        packages: &[Package],
+    ) -> Result<()> {
         // A cold cache can take longer than the initial login's lifetime.
         self.login_admin().await?;
-        upload_archive(
-            fs::File::open(archive)?,
-            BUILD_PATH,
-            &packages,
-            false,
-            |path| self.admin_request(Method::PUT, path),
-        )
+        upload_archive(fs::File::open(archive)?, path, packages, false, |path| {
+            self.admin_request(Method::PUT, path)
+        })
         .await
     }
 
     pub(super) async fn base_ready(&mut self) -> Result<()> {
         let packages = build_packages(&self.root)?;
-        wait_until_ready(&packages, BUILD_PATH, self.poll, async |path| {
+        self.wait_rpm_base(BUILD_PATH, &packages).await
+    }
+
+    async fn wait_rpm_base(&mut self, path: &str, packages: &[Package]) -> Result<()> {
+        wait_until_ready(packages, path, self.poll, async |path| {
             self.refresh().await?;
             self.get(path).await
         })
@@ -569,6 +650,52 @@ mod tests {
         assert_eq!(
             packages.iter().map(Package::filename).collect::<Vec<_>>(),
             ["kernel-ubs-tools-1-1.noarch.rpm"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn openeuler_packages_directory_does_not_relax_arch_validation() -> Result<()> {
+        let hash = "a".repeat(64);
+        let valid = format!("pkg-1-1.noarch\tPackages/pkg-1-1.noarch.rpm\t{hash}");
+        assert_eq!(
+            parse_lock(&valid, true)?[0].filename(),
+            "pkg-1-1.noarch.rpm"
+        );
+        assert!(parse_lock(&valid, false).is_err());
+        assert!(parse_lock(&valid.replace(".noarch", ".aarch64"), true).is_err());
+        assert!(parse_lock(&valid.replace("Packages/", "Packages/../"), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn additive_seed_lock_checks_duplicates_across_files_without_trailing_newline() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("base.lock");
+        let extra = dir.path().join("extra.lock");
+        let hash = "a".repeat(64);
+        fs::write(
+            &base,
+            format!("pkg-1-1.x86_64\tx86_64/pkg-1-1.x86_64.rpm\t{hash}"),
+        )?;
+        fs::write(
+            &extra,
+            format!("extra-1-1.noarch\tnoarch/extra-1-1.noarch.rpm\t{hash}"),
+        )?;
+        let lock = read_seed_lock(&base, Some(&extra))?;
+        let packages = parse_lock(&lock, false)?;
+        assert_eq!(
+            packages.iter().map(Package::filename).collect::<Vec<_>>(),
+            ["pkg-1-1.x86_64.rpm", "extra-1-1.noarch.rpm"]
+        );
+        fs::write(
+            &extra,
+            format!("pkg-2-1.noarch\tnoarch/pkg-2-1.noarch.rpm\t{hash}"),
+        )?;
+        let error = parse_lock(&read_seed_lock(&base, Some(&extra))?, false).err();
+        assert_eq!(
+            error.as_ref().map(ToString::to_string).as_deref(),
+            Some("duplicate package pkg")
         );
         Ok(())
     }

@@ -10,6 +10,7 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 use super::{ARCH, BASE, PROJECT, REPO};
+use crate::e2e::base::{CORPUS_BUILD_PATH, read_seed_lock};
 use crate::e2e::{Run, exec};
 
 const FIXTURE: &str = "e2e/fixtures/alpine";
@@ -267,7 +268,7 @@ impl Run {
         self.project_meta("prjconf", BASE, "alpine/prjconf").await?;
         self.project_meta("prj", PROJECT, "alpine/project.xml")
             .await?;
-        self.require_pod_policy(&[PROJECT]).await
+        self.require_worker_policy(&[PROJECT]).await
     }
 
     async fn verify_alpine_seed(&self, staging: &Path, packages: &[Package<'_>]) -> Result<()> {
@@ -333,8 +334,19 @@ impl Run {
 
     /// Seeds the build repository with release-signed, locked Alpine packages.
     pub(in crate::e2e) async fn alpine_seed(&mut self) -> Result<()> {
-        let lock = fs::read_to_string(self.root.join(FIXTURE).join("packages.lock"))
-            .context("reading Alpine seed lock")?;
+        let path = format!("/build/{BASE}/{REPO}/{ARCH}/_repository");
+        self.seed_alpine_repository(&path, None).await
+    }
+
+    pub(in crate::e2e) async fn corpus_alpine_seed(&mut self, corpus: &Path) -> Result<()> {
+        self.seed_alpine_repository(CORPUS_BUILD_PATH, Some(corpus))
+            .await
+    }
+
+    async fn seed_alpine_repository(&mut self, path: &str, corpus: Option<&Path>) -> Result<()> {
+        let fixture = self.root.join(FIXTURE);
+        let additive = corpus.map(|corpus| corpus.join("packages.lock"));
+        let lock = read_seed_lock(&fixture.join("packages.lock"), additive.as_deref())?;
         let packages = parse_lock(&lock)?;
         let cache = self.cache.join(CACHE);
         fs::create_dir_all(&cache)?;
@@ -356,15 +368,14 @@ impl Run {
         // The same offline trust check runs whether the bytes came from a cache or a mirror.
         self.verify_alpine_seed(staging.path(), &packages).await?;
 
-        let path = format!("/build/{BASE}/{REPO}/{ARCH}/_repository");
         self.login_admin().await?;
-        self.upload_alpine_seed(&path, staging.path(), &packages)
+        self.upload_alpine_seed(path, staging.path(), &packages)
             .await?;
         let mut missing = packages.iter().map(|p| p.filename).collect::<Vec<_>>();
         timeout(READY_TIMEOUT, async {
             loop {
                 self.refresh().await?;
-                let listing = self.get(&path).await?;
+                let listing = self.get(path).await?;
                 missing = missing_binaries(&listing, &packages)?;
                 if missing.is_empty() {
                     fs::write(
