@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use corpus::{ARCH, Corpus};
 use serde_json::json;
-use ubs_buildrecipe::prjconf::RepositoryFormat;
+use ubs_model::types::RepositoryFormat;
 
 #[test]
 #[ignore = "prepares the full Alpine graph for the pinned BSSolv oracle"]

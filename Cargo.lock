@@ -6451,6 +6451,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "toml",
+ "ubs-model",
 ]
 
 [[package]]
@@ -6585,7 +6586,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "ubs-buildrecipe",
  "ubs-config",
  "ubs-model",
  "url",

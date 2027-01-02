@@ -5,11 +5,11 @@ use std::fmt::Display;
 
 use serde::Deserialize;
 use tonic::Status;
-use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
-use ubs_model::{types::FileName, xml};
+use ubs_model::{
+    types::{FileName, RecipeType, RepositoryFormat},
+    xml,
+};
 use ubs_storage_client::buildinfo::MAX_UPLOAD_BYTES;
-
-use crate::sources::recipe_format;
 
 const NEWC_MAGIC: &[u8; 6] = b"070701";
 const HEADER_BYTES: usize = 110;
@@ -81,7 +81,7 @@ impl<'input> Upload<'input> {
         }
         let name = recipe_name.ok_or_else(no_recipe)?;
         let format = RecipeType::from_recipe_name(name.as_bytes())
-            .and_then(recipe_format)
+            .and_then(RecipeType::repository_format)
             .ok_or_else(|| Status::invalid_argument("unsupported build recipe type"))?;
         if format != configured && [format, configured].contains(&RepositoryFormat::Apk) {
             return Err(Status::invalid_argument(format!(

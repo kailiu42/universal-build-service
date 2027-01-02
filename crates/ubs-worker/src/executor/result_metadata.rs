@@ -8,8 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use ubs_buildrecipe::recipe::RecipeType;
-use ubs_model::types::{Arch, MultibuildName, ProjectName, RepoName, RevSpec, SrcMd5};
+use ubs_model::types::{Arch, MultibuildName, ProjectName, RecipeType, RepoName, RevSpec, SrcMd5};
 use ubs_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
 use ubs_proto::worker::v1::{JobOutcome, ResourceTelemetry};
 

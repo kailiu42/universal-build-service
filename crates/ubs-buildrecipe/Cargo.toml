@@ -12,6 +12,7 @@ bstr = { workspace = true, features = ["serde"] }
 regex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+ubs-model.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true

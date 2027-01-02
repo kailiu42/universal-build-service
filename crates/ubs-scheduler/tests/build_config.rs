@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, HDR, OLD_SOURCE, REPO, binary};
-use ubs_buildrecipe::prjconf::{self, RepositoryFormat};
+use ubs_buildrecipe::prjconf;
 use ubs_db::{
     build::{
         SchedulerEpoch,
@@ -25,7 +25,7 @@ use ubs_db::{
     source::prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository},
 };
 use ubs_model::{
-    types::{Arch, JobId, MultibuildName, PackageCode},
+    types::{Arch, JobId, MultibuildName, PackageCode, RepositoryFormat},
     xml::{self, BuildInfo},
 };
 use ubs_storage_client::buildinfo::proto::{GetBuildInfoRequest, get_build_info_request::Subject};
@@ -92,7 +92,7 @@ projects:
     assert_eq!(config.parse_error, None);
     assert_eq!(
         prjconf::effective_format(&config),
-        Ok(prjconf::RepositoryFormat::Debian)
+        Ok(RepositoryFormat::Debian)
     );
     assert!(job.build_dependencies.is_empty());
     assert_eq!(job.file.as_deref(), Some("debian.control"));
@@ -130,7 +130,7 @@ projects:
     assert_eq!(config.parse_error, None);
     assert_eq!(
         prjconf::effective_format(&config),
-        Ok(prjconf::RepositoryFormat::Rpm)
+        Ok(RepositoryFormat::Rpm)
     );
     assert_eq!(job.file.as_deref(), Some("app.spec"));
     fixture.close().await;

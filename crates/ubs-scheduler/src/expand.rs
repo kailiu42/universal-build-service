@@ -14,8 +14,7 @@ use ubs_buildrecipe::{
         BuildEnv, DepExpander, ExpandError, ExpandRequest, ExpandResult, Expansion, MemRepo,
         RepoPackage,
     },
-    prjconf::{BuildConfig, RepositoryFormat, effective_format},
-    recipe::RecipeType,
+    prjconf::{BuildConfig, effective_format},
 };
 use ubs_db::build::binaries::BinaryKind;
 use ubs_db::build::diagnostics::SchedulerReason;
@@ -23,7 +22,7 @@ use ubs_db::build::scheduling::SchedulingTarget;
 use ubs_model::{
     types::{
         Arch, FileName, FlagKind, FlagState, LinkedBuildMode, Md5, MultibuildName, Producer, Prpa,
-        Sha256,
+        RecipeType, RepositoryFormat, Sha256,
     },
     xml::{BuildInfo, buildinfo::BuildDependency},
 };
@@ -46,7 +45,7 @@ use crate::{
     core::{LinkOrigin, check::REASON_PREFIX_LIMIT, flags},
     meta::REBUILD_OBJECT_PREFIX,
     solv::{CandidateFile, CandidateOverlay, pool_for},
-    sources::{Prepared, PreparedPackage, PreparedRecipe, base_name, recipe_format},
+    sources::{Prepared, PreparedPackage, PreparedRecipe, base_name},
 };
 
 type CandidateInputs = BTreeMap<MultibuildName, Vec<InputSelection>>;
@@ -1037,7 +1036,9 @@ fn solve_buildinfo(
     let engine = Expander::new(&mut pool, &config);
     let mut state = ExpansionState::default();
     // Newc selects the actual recipe independently of the repository Binarytype.
-    let recipe_type = recipe_format(recipe.kind)
+    let recipe_type = recipe
+        .kind
+        .repository_format()
         .expect("only supported formats prepare a recipe")
         .recipe()
         .as_bytes();

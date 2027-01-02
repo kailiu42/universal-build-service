@@ -16,12 +16,8 @@ use sqlx::{PgPool, PgTransaction};
 use tonic::Status;
 use ubs_buildrecipe::expand::{IntrepoOptions, MemRepo};
 use ubs_buildrecipe::findfile::find_recipe;
-use ubs_buildrecipe::prjconf::{
-    BuildConfig, RepositoryFormat, effective_format, merged_config, read_ubs_config,
-};
-use ubs_buildrecipe::recipe::{
-    PackageIncludes, RecipeContext, RecipeInfo, RecipeParser, RecipeType,
-};
+use ubs_buildrecipe::prjconf::{BuildConfig, effective_format, merged_config, read_ubs_config};
+use ubs_buildrecipe::recipe::{PackageIncludes, RecipeContext, RecipeInfo, RecipeParser};
 use ubs_buildrecipe::spec::MAX_INPUT_BYTES;
 use ubs_db::advisory;
 use ubs_db::build::scheduling::{
@@ -40,7 +36,7 @@ use ubs_db::source::revisions::{
 use ubs_model::service::MAX_SERVICE_BYTES;
 use ubs_model::types::{
     Arch, FileName, KNOWN_ARCHS, LinkedBuildMode, Md5, MultibuildName, PackageName, ProjectName,
-    Prp, Prpa, RebuildMode, RepoName, Rev, Sha256, SrcMd5, VRev,
+    Prp, Prpa, RebuildMode, RecipeType, RepoName, RepositoryFormat, Rev, Sha256, SrcMd5, VRev,
 };
 use ubs_model::xml::{self, Link};
 use ubs_storage_client::{
@@ -419,25 +415,6 @@ impl RecipeSource for ProductionRecipe {
         RecipeParser::new(kind, config)?
             .parse(input, context)
             .context("parse error")
-    }
-}
-
-pub(crate) fn recipe_format(kind: RecipeType) -> Option<RepositoryFormat> {
-    match kind {
-        RecipeType::Spec => Some(RepositoryFormat::Rpm),
-        RecipeType::Dsc => Some(RepositoryFormat::Debian),
-        RecipeType::Arch => Some(RepositoryFormat::Arch),
-        RecipeType::Apk => Some(RepositoryFormat::Apk),
-        _ => None,
-    }
-}
-
-fn recipe_type(format: RepositoryFormat) -> RecipeType {
-    match format {
-        RepositoryFormat::Rpm => RecipeType::Spec,
-        RepositoryFormat::Debian => RecipeType::Dsc,
-        RepositoryFormat::Arch => RecipeType::Arch,
-        RepositoryFormat::Apk => RecipeType::Apk,
     }
 }
 
@@ -883,7 +860,7 @@ impl Sources {
         let origin_project = target.project.clone();
         let (config, name, prepared, deps) = tokio::task::spawn_blocking(move || {
             let upload = Upload::parse(&body, format)?;
-            let kind = recipe_type(upload.format);
+            let kind = upload.format.recipe_type();
             let type_name = upload.format.recipe();
             let includes = PackageIncludes::new(
                 upload
@@ -1435,7 +1412,7 @@ impl Sources {
         let stem = recipe_context
             .build_flavor
             .unwrap_or(base.as_str().as_bytes());
-        let kind = recipe_type(context.format);
+        let kind = context.format.recipe_type();
         let Some(TreeEntry::File {
             name: file,
             md5,
@@ -1672,7 +1649,7 @@ impl Sources {
             .blob(&key.project, base, md5, sha256, &key.file)
             .await?;
         let cfg = Arc::clone(&context.config);
-        let kind = recipe_type(context.format);
+        let kind = context.format.recipe_type();
         let sources = self.clone();
         let project = key.project.clone();
         let package = base.clone();

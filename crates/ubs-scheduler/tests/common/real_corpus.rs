@@ -7,10 +7,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use ubs_buildrecipe::{
-    prjconf::{BuildConfig, RepositoryFormat, effective_format, read_ubs_config},
-    recipe::{RecipeContext, RecipeInfo, RecipeType, parse_typed},
+    prjconf::{BuildConfig, effective_format, read_ubs_config},
+    recipe::{RecipeContext, RecipeInfo, parse_typed},
 };
-use ubs_model::types::FileName;
+use ubs_model::types::{FileName, RecipeType, RepositoryFormat};
 
 pub(super) const ARCH: &str = "x86_64";
 const CURATED: &[&str] = &["opensuse", "openeuler", "debian", "arch"];

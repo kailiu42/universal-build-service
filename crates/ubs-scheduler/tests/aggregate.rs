@@ -6,13 +6,12 @@ mod common;
 
 use anyhow::{Context as _, Result};
 use common::{Fixture, HDR, binary};
-use ubs_buildrecipe::prjconf::RepositoryFormat;
 use ubs_db::build::{
     aggregate::{AggregateSelector, PgAggregateInputs},
     scheduling::list_target_jobs,
     transfers::{OutputFile, PgTransfers, Receipt, Selection},
 };
-use ubs_model::types::{MultibuildName, PackageCode, TransferKind};
+use ubs_model::types::{MultibuildName, PackageCode, RepositoryFormat, TransferKind};
 use ubs_scheduler::check_aggregate_conditions;
 use ubs_storage_client::v1::transfer::TransferView;
 use wiremock::{Mock, Request, ResponseTemplate};

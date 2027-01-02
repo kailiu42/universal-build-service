@@ -15,7 +15,6 @@ use std::{
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, HDR, NEW_SOURCE, OLD_SOURCE, REPO, binary};
 use serde_json::json;
-use ubs_buildrecipe::prjconf::RepositoryFormat;
 use ubs_db::{
     advisory,
     build::{
@@ -43,7 +42,7 @@ use ubs_db::{
 };
 use ubs_model::{
     scc::{ArtifactRef, OnLimit, PolicyMode, PolicyOptions, PolicyRevision, WaveLimit},
-    types::{BuildOutcome, JobId, MultibuildName, PackageCode, RepoStateCode},
+    types::{BuildOutcome, JobId, MultibuildName, PackageCode, RepoStateCode, RepositoryFormat},
     xml::{self, BuildInfo},
 };
 use ubs_scheduler::{conflict::ConflictCause, core::rebuild::RebuildReason};

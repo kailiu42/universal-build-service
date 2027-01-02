@@ -9,9 +9,8 @@ use std::{
 
 use md5::{Digest as _, Md5};
 use tokio::{io::AsyncReadExt as _, sync::watch};
-use ubs_buildrecipe::recipe::RecipeType;
 use ubs_model::{
-    types::{FileName, Producer},
+    types::{FileName, Producer, RecipeType},
     xml::buildinfo::BuildDependency,
 };
 use ubs_proto::{

@@ -4,12 +4,9 @@ use std::borrow::Cow;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use ubs_builder::core::recipe_format;
-use ubs_buildrecipe::{
-    prjconf::{self, BuildConfig, FlagValue},
-    recipe::RecipeType,
-};
+use ubs_buildrecipe::prjconf::{self, BuildConfig, FlagValue};
 use ubs_model::{
-    types::{FileName, PackageFormat},
+    types::{FileName, PackageFormat, RecipeType},
     xml::BuildInfo,
 };
 use ubs_proto::builder::v1::RecipeFormat;

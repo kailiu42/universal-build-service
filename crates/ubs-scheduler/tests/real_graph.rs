@@ -19,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use common::{Fixture, Package, Project, REPO, corpus_repo};
 use corpus::{ARCH, Corpus, Golden, Graph};
 use serde_json::json;
-use ubs_buildrecipe::prjconf::{BuildConfig, RepositoryFormat};
+use ubs_buildrecipe::prjconf::BuildConfig;
 use ubs_db::build::{
     jobs::{BuildJobRepository as _, BuildJobState, ImportKey, PgBuildJobs, PrivateImport},
     lock_repository_writer,
@@ -37,7 +37,7 @@ use ubs_model::{
         ArtifactRef, OnLimit, PolicyMode, PolicyOptions, PolicyRevision, RunState, ViewRevision,
         WaveLimit,
     },
-    types::{BuildOutcome, MultibuildName, PackageCode},
+    types::{BuildOutcome, MultibuildName, PackageCode, RepositoryFormat},
 };
 use ubs_scheduler::expand::Expanded;
 use ubs_solv::BinaryInfo;

@@ -6,13 +6,10 @@ use std::str;
 use anyhow::Result;
 use bstr::BString;
 use sqlx::PgConnection;
-use ubs_buildrecipe::{
-    prjconf::{BuildConfig, FlagValue},
-    recipe::RecipeType,
-};
+use ubs_buildrecipe::prjconf::{BuildConfig, FlagValue};
 use ubs_db::build::{Target, history::next_bcnt};
 use ubs_model::{
-    types::{FileName, MultibuildName, Prpa, VRev},
+    types::{FileName, MultibuildName, Prpa, RecipeType, VRev},
     xml::{
         BuildInfo,
         buildinfo::{BuildDependency, BuildPath},
@@ -20,7 +17,7 @@ use ubs_model::{
 };
 use ubs_solv::{Pool, PreparedHashes};
 
-use crate::sources::{Prepared, PreparedPackage, PreparedRecipe, recipe_format};
+use crate::sources::{Prepared, PreparedPackage, PreparedRecipe};
 
 // Repository snapshots use `project/repository`; the uploaded intrepo has no OBS location.
 pub(super) const LOCAL_DEPS_REPO: &str = "";
@@ -51,7 +48,8 @@ pub fn release(
     vrev: &str,
     bcnt: u64,
 ) -> Result<String, String> {
-    let template = recipe_format(kind)
+    let template = kind
+        .repository_format()
         .zip(config.release_templates.as_deref())
         .and_then(|(format, templates)| {
             templates.iter().skip(1).rev().find_map(|value| {

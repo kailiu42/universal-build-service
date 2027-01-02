@@ -1,7 +1,10 @@
 //! Admission validation for immutable job payloads.
 
-use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
-use ubs_model::{types::FileName, xml::BuildInfo, yocto::YoctoJobSpec};
+use ubs_model::{
+    types::{FileName, RecipeType, RepositoryFormat},
+    xml::BuildInfo,
+    yocto::YoctoJobSpec,
+};
 
 use super::yocto::{YoctoDispatchKind, YoctoDispatchSpec, YoctoPrepareSpec};
 
@@ -37,13 +40,7 @@ fn native_recipe_format(info: &BuildInfo) -> Option<RepositoryFormat> {
     {
         return None;
     }
-    match RecipeType::from_recipe_name(name.as_bytes())? {
-        RecipeType::Spec => Some(RepositoryFormat::Rpm),
-        RecipeType::Dsc => Some(RepositoryFormat::Debian),
-        RecipeType::Arch => Some(RepositoryFormat::Arch),
-        RecipeType::Apk => Some(RepositoryFormat::Apk),
-        _ => None,
-    }
+    RecipeType::from_recipe_name(name.as_bytes())?.repository_format()
 }
 
 /// Returns the valid execution snapshot and its fixed write domain.

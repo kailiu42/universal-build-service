@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use tonic::Status;
-use ubs_buildrecipe::prjconf::{self, RepositoryFormat};
+use ubs_buildrecipe::prjconf;
 use ubs_db::build::binaries::{BinaryKind, BinaryRepository, PgBinaries};
 use ubs_db::build::jobs::{
     BuildJobRepository, BuildJobState, DispatchInputs, JobLease, PgBuildJobs,
@@ -14,7 +14,9 @@ use ubs_db::source::packages::{PackageRepository, PgPackages};
 use ubs_db::source::projects::{PgProjects, ProjectRepository};
 use ubs_db::source::revisions::{PgSources, SourceRepository, TreeEntry};
 use ubs_db::storage::{PgStorageShards, ShardKind, StorageShard, StorageShardRepository};
-use ubs_model::types::{Arch, FileName, Md5, PackageName, Producer, Prp, Prpa, Sha256};
+use ubs_model::types::{
+    Arch, FileName, Md5, PackageName, Producer, Prp, Prpa, RepositoryFormat, Sha256,
+};
 use ubs_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
 use ubs_proto::worker::v1::{BinaryInput, PesignPhase, ResolveInputsResponse, SourceInput};
 use ubs_storage_client::ShardId;

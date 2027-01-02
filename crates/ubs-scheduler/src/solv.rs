@@ -14,12 +14,12 @@ use sha2::Sha256;
 use sqlx::PgPool;
 use tempfile::{NamedTempFile, TempDir};
 use tokio::io::AsyncWriteExt;
-use ubs_buildrecipe::prjconf::{RepositoryFormat, effective_format};
+use ubs_buildrecipe::prjconf::effective_format;
 use ubs_db::build::{
     binaries::{BinaryRepository, PgBinaries},
     scheduling::SchedulingTarget,
 };
-use ubs_model::types::{Arch, Md5 as HeaderMd5, Producer, Prpa};
+use ubs_model::types::{Arch, Md5 as HeaderMd5, Producer, Prpa, RepositoryFormat};
 use ubs_solv::{BinRef, DistType, Pool, PreparedHashes, RepoId};
 use ubs_storage_client::{
     StorageClient,

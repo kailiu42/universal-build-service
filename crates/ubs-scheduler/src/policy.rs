@@ -10,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
-use ubs_buildrecipe::prjconf::{BuildConfig, RepositoryFormat};
+use ubs_buildrecipe::prjconf::BuildConfig;
 use ubs_db::build::scheduling::{SchedulingTarget, load_package_publication_flags};
 use ubs_db::sign::{PgSigningKeys, PublicSigningKey, SigningKeyRepository};
 use ubs_db::source::{
@@ -18,7 +18,9 @@ use ubs_db::source::{
     prjconf::{PgProjectConfigs, ProjectConfigRepository},
     projects::{PgProjects, ProjectError, ProjectMetaSpec, ProjectRepository},
 };
-use ubs_model::types::{Arch, FlagKind, FlagState, PackageName, ProjectName, RepoName};
+use ubs_model::types::{
+    Arch, FlagKind, FlagState, PackageName, ProjectName, RepoName, RepositoryFormat,
+};
 
 use crate::{core::flags, sources::Prepared};
 

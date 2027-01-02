@@ -19,10 +19,10 @@ use tempfile::TempDir;
 use time::OffsetDateTime;
 use ubs_buildrecipe::{
     prjconf::{
-        BuildConfig, BuildConfigContext, ConfigLayer, RepositoryFormat, concat_configs_for_arches,
-        effective_format, read_config,
+        BuildConfig, BuildConfigContext, ConfigLayer, concat_configs_for_arches, effective_format,
+        read_config,
     },
-    recipe::{RecipeContext, RecipeInfo, RecipeType, parse_typed},
+    recipe::{RecipeContext, RecipeInfo, parse_typed},
 };
 use ubs_db::{
     build::{
@@ -52,7 +52,7 @@ use ubs_db::{
 use ubs_model::{
     types::{
         Arch, Attempt, BuildOutcome, FileName, JobId, Md5, MultibuildName, PackageName, Producer,
-        ProjectName, Prpa, RepoName, Sha256, SrcMd5,
+        ProjectName, Prpa, RecipeType, RepoName, RepositoryFormat, Sha256, SrcMd5,
     },
     xml::{self, BuildInfo, buildinfo::BuildDependency},
 };
