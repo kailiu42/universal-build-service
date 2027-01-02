@@ -43,11 +43,28 @@ declared side files and install-relevant differences. See
 ## Build perturbations
 
 Use a disposable local build host with the isolation setup required by
-`ubsc build`. Prepare a frozen source checkout and verified offline
-dependency locks for RPM, DEB, Arch and APK with the corresponding pinned
-profiles. Copy `plan.toml` and supply the per-format local targets from
-your frozen workspace. Keep each case's source and dependencies fixed
-while varying one environmental input at a time.
+`ubsc build`. Copy `plan.toml` and supply the per-format local targets
+and pinned build profiles for RPM, DEB, Arch and APK.
+
+For each target, add `BuildFlags: buildtime:<N>` to the trusted project's
+`_config` before any `Macros:` block, replacing `<N>` with the chosen
+positive Unix timestamp in decimal seconds. Set that same value as
+`expected_epoch` in the plan. Confirm that the named package's `_buildinfo`
+reports it as `<buildtime>`; `<revtime>` records source revision time and
+does not set the build epoch.
+
+Freeze the complete source checkout, including the recipe and all side
+files, at the exact contents of the stored package. Keep the server's
+expanded `_buildconfig` unchanged. An online `ubsc build` only accepts
+the explicit epoch when the named buildinfo response matches the target,
+recipe filename, complete source manifest and exact expanded config.
+A matching recipe upload alone is not enough. Run `ubsc build` online
+with normal dependency verification to create the trusted native input
+lock. For an offline run, use `ubsc build --offline` (or set `offline = true`
+for that plan target) with the same checkout, target and profile; `ubsc`
+verifies the lock against those inputs and the cached dependencies before
+using its epoch. Keep source, config and dependency bytes fixed while
+varying one environmental input at a time.
 
 ```sh
 target/debug/ubs-qa denoise run --plan PLAN --out EVIDENCE_DIR \

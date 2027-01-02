@@ -3,26 +3,31 @@
 use std::future::pending;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, ensure};
+use axum::body::{Body, to_bytes};
+use axum::http::{Request as HttpRequest, header};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::{fs, time};
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::Endpoint;
 use tonic::{Code, Request};
+use tower::ServiceExt as _;
 use ubs_config::components::BuildInfoAuthConfig;
+use ubs_db::build::transfers::{PreparedFile, PreparedTree};
 use ubs_db::pool::Db;
 use ubs_db::source::meta::{ProjectMetaChildren, RepositorySpec};
+use ubs_db::source::packages::{PackageRepository as _, PgPackages};
+use ubs_db::source::prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository as _};
 use ubs_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository as _};
-use ubs_db::storage::{
-    NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository as _,
-};
+use ubs_db::source::revisions::{NewRevision, PgSources, SourceRepository as _, TreeEntry};
+use ubs_db::storage::{ShardDefault, ShardKind};
 use ubs_db::testing::TestDb;
+use ubs_model::types::{Rev, SrcMd5};
 use ubs_model::xml::{self, BuildInfo};
 use ubs_scheduler::Scheduler;
-use ubs_source::placement::PgShardCatalog;
+use ubs_source::{buildconfig, srcstore};
 use ubs_storage_client::buildinfo::{
     MAX_REQUEST_BYTES,
     proto::{
@@ -30,30 +35,37 @@ use ubs_storage_client::buildinfo::{
         get_build_info_request::Subject,
     },
 };
-use ubs_storage_client::{ServiceToken, ShardRouter, StorageClient};
+use ubs_storage_client::{BlobInfo, StorageClient};
 
 #[path = "support/server.rs"]
 mod fixture_server;
+#[path = "support/storage.rs"]
+mod storage_fixture;
 #[path = "support/token_review.rs"]
 mod token_review;
 
 use fixture_server::{DEADLINE, Server};
+use storage_fixture::{
+    authenticator, bind_shard, open_repo, open_source, peer_storage, serve_http,
+};
 use token_review::{ADMIN_ACCOUNT, TokenReview};
 
 const AUDIENCE: &str = "ubs-buildinfo";
 const PROJECT: &str = "Test:BuildInfo";
 const REPO: &str = "standard";
 const ARCH: &str = "x86_64";
+const PACKAGE: &str = "test";
+const RECIPE: &str = "test.spec";
+const EPOCH: u64 = 1_767_225_600;
+const STORAGE_TOKEN: &str = "fixture-storage-token";
 const SPEC: &[u8] = b"Name: test\nVersion: 1\nRelease: 1\nSummary: Test\nLicense: MIT\n";
 
 #[tokio::test]
 async fn standby_rpc_authenticates_callers_and_limits_messages() -> Result<()> {
     let db = TestDb::start().await;
-    seed(db.db()).await?;
     let dir = tempfile::tempdir()?;
+    let (storage, source_server, repo_server, srcmd5) = seed(db.db(), dir.path()).await?;
     let review = TokenReview::start(dir.path(), AUDIENCE).await?;
-    let router = ShardRouter::new(Arc::new(PgShardCatalog::new(db.db().clone())));
-    let storage = StorageClient::new(router, ServiceToken::default())?;
     let scheduler = Scheduler::new(
         db.db().clone(),
         storage,
@@ -94,28 +106,53 @@ async fn standby_rpc_authenticates_callers_and_limits_messages() -> Result<()> {
     let allowed = bearer(&review.admin_token).await?;
     let denied = bearer(&review.signing_token).await?;
     let error = client
-        .get_build_info(upload(&denied, SPEC.to_vec()))
+        .get_build_info(named(&denied, Some(SPEC.to_vec())))
         .await
         .expect_err("an authenticated account outside the allowlist must not see buildinfo");
     assert_eq!(error.code(), Code::PermissionDenied, "{error}");
 
-    // No project config is seeded: this known target error is part of a
-    // successful RPC response and needs no repostore or scheduler leader.
-    let response = client
-        .get_build_info(upload(&allowed, SPEC.to_vec()))
+    let mut tx = db
+        .db()
+        .pool()
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    // This is the renderer used by the public `_buildconfig` endpoint.
+    let config = buildconfig::build_config(&mut tx, &PROJECT.parse()?, &REPO.parse()?, None)
         .await?
-        .into_inner();
-    let info: BuildInfo = xml::from_str(&response.buildinfo_xml)?;
-    assert_eq!(
-        info.project.as_ref().map(|name| name.as_str()),
-        Some(PROJECT)
-    );
-    let expected = format!("no config ({PROJECT})");
-    assert_eq!(info.error.as_deref(), Some(expected.as_str()));
+        .context("canonical build configuration")?;
+    tx.commit().await?;
+    // The plain POST contains only the recipe and supplies no filename;
+    // the manifest and recipe name must still refer to the stored source.
+    for (method, upload) in [("GET", None), ("POST", Some(SPEC.to_vec()))] {
+        let response = client
+            .get_build_info(named(&allowed, upload))
+            .await?
+            .into_inner();
+        let info: BuildInfo = xml::from_str(&response.buildinfo_xml)?;
+        assert_eq!(info.error, None, "{method}");
+        assert_eq!(
+            info.project.as_ref().map(|name| name.as_str()),
+            Some(PROJECT)
+        );
+        assert_eq!(
+            info.repository.as_ref().map(|name| name.as_str()),
+            Some(REPO)
+        );
+        assert_eq!(info.arch.as_ref().map(|name| name.as_str()), Some(ARCH));
+        assert_eq!(
+            info.package.as_ref().map(|name| name.as_str()),
+            Some(PACKAGE)
+        );
+        assert_eq!(info.buildtime, Some(EPOCH), "{method}");
+        assert_eq!(info.config.as_deref(), Some(config.as_str()), "{method}");
+        assert_eq!(info.srcmd5.as_ref(), Some(&srcmd5), "{method}");
+        assert_eq!(info.verifymd5.as_ref(), Some(&srcmd5), "{method}");
+        assert_eq!(info.file.as_deref(), Some(RECIPE), "{method}");
+    }
 
     // Protobuf adds fields around the upload, so this exceeds the wire limit.
     let error = client
-        .get_build_info(upload(&allowed, vec![0; MAX_REQUEST_BYTES]))
+        .get_build_info(named(&allowed, Some(vec![0; MAX_REQUEST_BYTES])))
         .await
         .expect_err("the server must reject an oversized protobuf message before decoding it");
     assert_eq!(error.code(), Code::OutOfRange, "{error}");
@@ -123,37 +160,18 @@ async fn standby_rpc_authenticates_callers_and_limits_messages() -> Result<()> {
     drop(client);
     server.stop().await?;
     review.server.stop().await?;
+    source_server.stop().await?;
+    repo_server.stop().await?;
     db.close().await;
     Ok(())
 }
 
-async fn seed(db: &Db) -> Result<()> {
+async fn seed(db: &Db, dir: &Path) -> Result<(StorageClient, Server, Server, SrcMd5)> {
     let mut tx = db.pool().begin().await?;
-    for (kind, internal_url, external_url) in [
-        (
-            ShardKind::Src,
-            "http://src.internal.test",
-            "https://src.external.test",
-        ),
-        (
-            ShardKind::Repo,
-            "http://repo.internal.test",
-            "https://repo.external.test",
-        ),
-    ] {
-        PgStorageShards
-            .register_shard(
-                &mut tx,
-                NewStorageShard {
-                    kind,
-                    name: "main",
-                    internal_url,
-                    external_url,
-                    default: ShardDefault::Promote,
-                },
-            )
-            .await?;
-    }
+    let (src_listener, src_endpoint) =
+        bind_shard(&mut tx, ShardKind::Src, "main", ShardDefault::Promote).await?;
+    let (repo_listener, repo_endpoint) =
+        bind_shard(&mut tx, ShardKind::Repo, "main", ShardDefault::Promote).await?;
     let project = PgProjects.create(&mut tx, &PROJECT.parse()?).await?;
     PgProjects
         .replace_meta(
@@ -175,8 +193,104 @@ async fn seed(db: &Db) -> Result<()> {
             },
         )
         .await?;
+    let package = PgPackages
+        .create(&mut tx, project.id, &PACKAGE.parse()?)
+        .await?;
+    let actor = "buildinfo-fixture".parse()?;
+    let config =
+        format!("Type: spec\n# Explicit epoch <fixture> & config\nBuildFlags: buildtime:{EPOCH}\n");
+    PgProjectConfigs
+        .commit(
+            &mut tx,
+            project.id,
+            NewProjectConfig {
+                content: &config,
+                user_login: &actor,
+                comment: None,
+                request_id: None,
+            },
+        )
+        .await?;
     tx.commit().await?;
-    Ok(())
+
+    let storage = peer_storage(db, &dir.join("storage.token"), STORAGE_TOKEN)?;
+    let auth = authenticator(STORAGE_TOKEN)?;
+    let source = open_source(
+        &dir.join("source"),
+        &src_endpoint,
+        db,
+        auth.clone(),
+        storage.clone(),
+    )
+    .await?;
+    let source = srcstore::router(source);
+    let sources = [
+        (RECIPE, SPEC),
+        ("README", b"Full source manifest\n" as &[u8]),
+    ];
+    let mut files = Vec::with_capacity(sources.len());
+    for (name, data) in sources {
+        let response = source
+            .clone()
+            .oneshot(
+                HttpRequest::put(format!("/v1/src/{PROJECT}/{PACKAGE}/{name}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {STORAGE_TOKEN}"))
+                    .body(Body::from(data))?,
+            )
+            .await?;
+        ensure!(
+            response.status().is_success(),
+            "upload {name}: {}",
+            response.status()
+        );
+        let blob: BlobInfo = serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
+        files.push(PreparedFile {
+            name: name.parse()?,
+            md5: blob.md5,
+            sha256: blob.sha256,
+            size: blob.size,
+        });
+    }
+    let srcmd5 = PreparedTree::content_digest(&files)?;
+    let tree: Vec<_> = files.iter().map(TreeEntry::from).collect();
+    let mut tx = db.pool().begin().await?;
+    PgSources
+        .put_tree(&mut tx, package.id, &srcmd5, &tree)
+        .await?;
+    PgSources
+        .insert_revision(
+            &mut tx,
+            package.id,
+            NewRevision {
+                rev: Rev::new(1),
+                vrev: None,
+                srcmd5: &srcmd5,
+                version: Some("1"),
+                user_login: &actor,
+                comment: None,
+                request_id: None,
+            },
+            None,
+        )
+        .await?;
+    tx.commit().await?;
+
+    // Repostore materializes the empty solver snapshot on demand; no job or
+    // scheduler leader is needed for either request.
+    let repo = open_repo(
+        &dir.join("repo"),
+        &repo_endpoint,
+        db,
+        auth,
+        Default::default(),
+    )
+    .await?;
+    Ok((
+        storage,
+        serve_http(src_listener, source),
+        serve_http(repo_listener, repo.router()),
+        srcmd5,
+    ))
 }
 
 fn auth(review: &TokenReview, token_file: &Path) -> Result<BuildInfoAuthConfig> {
@@ -196,13 +310,16 @@ async fn bearer(token_file: &Path) -> Result<MetadataValue<Ascii>> {
     Ok(format!("Bearer {}", token.trim()).parse()?)
 }
 
-fn upload(authorization: &MetadataValue<Ascii>, recipe: Vec<u8>) -> Request<GetBuildInfoRequest> {
+fn named(
+    authorization: &MetadataValue<Ascii>,
+    upload: Option<Vec<u8>>,
+) -> Request<GetBuildInfoRequest> {
     let mut request = Request::new(GetBuildInfoRequest {
         project: PROJECT.into(),
         repository: REPO.into(),
         arch: ARCH.into(),
-        subject: Some(Subject::RepositoryFlavor(String::new())),
-        upload: Some(recipe),
+        subject: Some(Subject::Package(PACKAGE.into())),
+        upload,
         ..Default::default()
     });
     request
