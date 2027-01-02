@@ -11,7 +11,9 @@ from [openEuler's documented Huawei Cloud mirror](https://www.openeuler.org/en/b
 The SHA-256 and release signature checks apply to either source.
 
 The build-root selection includes the distribution `filesystem` bootstrap
-RPM and the openEuler RPM macro packages. The required package list names
+RPM and the openEuler RPM macro packages. Preinstall includes `gmp` for
+`coreutils` and `tpm2-tss` for `ima-evm-utils-libs`, as in the native SP5
+RPM bootstrap smoke check. The required package list names
 the already-locked RPMs whose file dependencies build expansion can miss:
 `chkconfig` owns `/usr/sbin/alternatives` and `/usr/sbin/update-alternatives`,
 `chrpath` owns `/usr/bin/chrpath`, `digest-list-tools` owns
