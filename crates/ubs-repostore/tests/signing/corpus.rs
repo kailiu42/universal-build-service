@@ -257,11 +257,7 @@ fn assert_identity(
         ),
         "{filename}"
     );
-    // libsolv's native Arch importer does not currently read pkgbase. For Arch,
-    // check pkgbase independently against the native .PKGINFO in verify_arch.
-    if sample.format != "arch" || source.is_some() {
-        assert_eq!(source.unwrap_or_default(), sample.source, "{filename}");
-    }
+    assert_eq!(source.unwrap_or_default(), sample.source, "{filename}");
 }
 
 fn verify_rpms(artifacts: &[Artifact], key: &Detached<SigParams>) -> Result<()> {

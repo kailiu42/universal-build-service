@@ -10,6 +10,9 @@ minimal patches in vendor/patches/ applied by update-libsolv.sh:
 - 0001-rpm-header-cleanup.patch: free state.rpmhead on early-return error
   paths in repo_add_rpm (signature/main headfromfp failures and main header
   validation failures after reading the signature header).
+- 0002-arch-package-source-name.patch: preserve `.PKGINFO` pkgbase as
+  SOLVABLE_SOURCENAME in repo_add_arch_pkg. Drop this patch when the pinned
+  upstream release includes equivalent package archive support.
 The crate builds it offline; the updater is only for intentional refreshes.
 
 The native shim follows the Build Service conventions from Perl-BSSolv

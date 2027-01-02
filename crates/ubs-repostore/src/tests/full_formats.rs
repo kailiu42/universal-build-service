@@ -86,6 +86,48 @@ async fn deb_import_preserves_the_header_source_and_multiarch_for_expansion() ->
 }
 
 #[tokio::test]
+async fn arch_import_preserves_optional_pkgbase() -> anyhow::Result<()> {
+    const SPLIT: &str = "minizip-1:1.3.1-2-x86_64.pkg.tar.zst";
+    const SPLIT_BYTES: &[u8] = include_bytes!(
+        "../../../../testdata/binary-corpus/arch/minizip-1:1.3.1-2-x86_64.pkg.tar.zst"
+    );
+    const NO_BASE: &str = "no-base-1-1-x86_64.pkg.tar.gz";
+    const NO_BASE_BYTES: &[u8] = include_bytes!("../../tests/data/no-base-1-1-x86_64.pkg.tar.gz");
+
+    let fixture = Fixture::start().await?;
+    let signer = TestSigner::new().await?;
+    import_arch(
+        &fixture,
+        &signer,
+        &[(SPLIT, SPLIT_BYTES), (NO_BASE, NO_BASE_BYTES)],
+    )
+    .await?;
+    let mut conn = fixture.db().pool().acquire().await?;
+    let files = PgBinaries
+        .list_package(&mut conn, &fixture.target, &fixture.package.clone().into())
+        .await?;
+    drop(conn);
+
+    for (filename, name, source, requires) in [
+        (SPLIT, "minizip", Some("zlib"), &["glibc", "zlib"][..]),
+        (NO_BASE, "no-base", None, &[][..]),
+    ] {
+        let entry = files
+            .iter()
+            .find(|entry| entry.file.filename.as_str() == filename)
+            .with_context(|| format!("missing catalog entry for {filename}"))?;
+        let BinaryKind::Package(header) = &entry.file.kind else {
+            anyhow::bail!("{filename} has no indexed header");
+        };
+        assert_eq!(header.name, name);
+        assert_eq!(header.deps.source.as_deref(), source, "{filename}");
+        assert_eq!(header.deps.requires, requires, "{filename}");
+    }
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn arch_split_owners_and_winner_changes_survive_incremental_and_cold_solv()
 -> anyhow::Result<()> {
     let mut fixture = Fixture::start().await?;
@@ -149,7 +191,7 @@ async fn arch_split_owners_and_winner_changes_survive_incremental_and_cold_solv(
         let BinaryKind::Package(header) = &entry.binary.file.kind else {
             panic!("Arch archive should be indexed as a binary");
         };
-        assert_eq!(header.deps.source, None);
+        assert_eq!(header.deps.source.as_deref(), Some("arch-header-base"));
         assert_eq!(header.hdrmd5.as_str(), md5);
         let response = fixture
             .download(&format!("{REPO_URL}/_repository/{alias}"))
@@ -164,7 +206,7 @@ async fn arch_split_owners_and_winner_changes_survive_incremental_and_cold_solv(
         panic!("the incremental cache must have both split outputs: {incremental_packages:?}");
     };
     for ((package, owner), entry) in [(main_package, main), (split_package, split)] {
-        assert_eq!(package.source, None);
+        assert_eq!(package.source.as_deref(), Some("arch-header-base"));
         assert_eq!(
             package.id.as_deref().map(str::parse::<i64>).transpose()?,
             Some(entry.binary.id)
