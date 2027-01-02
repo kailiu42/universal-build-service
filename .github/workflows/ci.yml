@@ -33,6 +33,7 @@ jobs:
       loom: ${{ steps.plan.outputs.loom }}
       miri: ${{ steps.plan.outputs.miri }}
       asan_solv: ${{ steps.plan.outputs.asan_solv }}
+      recipe_corpus: ${{ steps.plan.outputs.recipe_corpus }}
     steps:
       - &merge-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -232,6 +233,32 @@ jobs:
       - run: cargo test --locked -p ubs-webui
         if: steps.contracts.outputs.headers == 'true'
 
+  recipe-corpus:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.recipe_corpus != 'false') }}
+    runs-on: *test-runner
+    env: *test-env
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-deps
+      - *test-cache
+      - name: Test the real recipe corpus
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_corpus() {
+            local log="$RUNNER_TEMP/recipe-corpus.log"
+            "$@" | tee "$log"
+            # The harness exits successfully even if a filter matches no tests.
+            if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$log"; then
+              printf '::error::No corpus tests passed: %s\n' "$*" >&2
+              return 1
+            fi
+          }
+          run_corpus cargo test --locked -p ubs-buildrecipe --test real_corpus -- --ignored
+          run_corpus cargo test --locked -p ubs-worker --lib executor::native_inputs::tests::real_corpus:: -- --ignored
+
   loom:
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.loom != 'false') }}
@@ -283,7 +310,7 @@ jobs:
   test:
     name: test
     if: ${{ always() }}
-    needs: [changes, test-api, test-backend, test-db, test-storage, test-rest, test-ui-contracts, loom, miri, asan-solv]
+    needs: [changes, test-api, test-backend, test-db, test-storage, test-rest, test-ui-contracts, recipe-corpus, loom, miri, asan-solv]
     runs-on: *test-runner
     steps:
       - *test-checkout
