@@ -150,7 +150,7 @@ impl Run {
         for package in &manifest.package {
             let name = &package.name;
             println!("{}: building {name}", lane.name());
-            self.corpus_build(&fetch, package)
+            self.corpus_build(lane, &fetch, package)
                 .await
                 .with_context(|| format!("building {name}"))?;
             let output = self.get(&format!("{TARGET}/{name}")).await?;
@@ -232,7 +232,7 @@ impl Run {
         self.require_worker_policy(&[PROJECT]).await
     }
 
-    async fn corpus_build(&mut self, fetch: &Fetch, package: &Package) -> Result<()> {
+    async fn corpus_build(&mut self, lane: Lane, fetch: &Fetch, package: &Package) -> Result<()> {
         let name = &package.name;
         self.refresh().await?;
         let source = format!("/source/{PROJECT}/{name}");
@@ -283,12 +283,14 @@ impl Run {
             "{name}: buildinfo does not refer to committed revision"
         );
         for wanted in &package.after {
+            let listing = self.get(&format!("{TARGET}/{wanted}")).await?;
+            let provider = Document::parse(&listing)?;
             ensure!(
-                root.children().any(|node| node.has_tag_name("bdep")
-                    && node.attribute("project") == Some(PROJECT)
-                    && node.attribute("repository") == Some("standard")
-                    && node.attribute("package") == Some(wanted)
-                    && node.attribute("noinstall") != Some("1")),
+                provider.root_element().has_tag_name("binarylist"),
+                "{wanted}: expected binarylist"
+            );
+            ensure!(
+                selected_provider(lane, root, wanted, provider.root_element()),
                 "{name}: did not select a dependency built by {wanted} in {PROJECT}"
             );
         }
@@ -347,7 +349,7 @@ impl Run {
         file: &str,
         binary: &str,
     ) -> Result<String> {
-        ensure!(filename(file), "unsafe binary filename");
+        ensure!(filename(file), "unsafe binary filename: {file:?}");
         let blob = self
             .request(Method::GET, &format!("{TARGET}/{source}/{file}"))
             .send()
@@ -523,9 +525,69 @@ fn select_binary<'a>(
     Ok(found)
 }
 
+fn selected_provider(
+    lane: Lane,
+    consumer: roxmltree::Node<'_, '_>,
+    source: &str,
+    provider: roxmltree::Node<'_, '_>,
+) -> bool {
+    consumer.children().any(|node| {
+        if !node.has_tag_name("bdep")
+            || node.attribute("project") != Some(PROJECT)
+            || node.attribute("repository") != Some("standard")
+            || node.attribute("noinstall") == Some("1")
+        {
+            return false;
+        }
+        // Catalogued dependencies can omit the source package in internal
+        // buildinfo. Independently match them against the producer's outputs.
+        if let Some(owner) = node.attribute("package") {
+            return owner == source;
+        }
+        let Some(name) = node.attribute("name") else {
+            return false;
+        };
+        select_binary(
+            lane,
+            provider
+                .children()
+                .filter(|entry| entry.has_tag_name("binary"))
+                .filter_map(|entry| entry.attribute("filename")),
+            name,
+        )
+        .is_ok()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalogued_provider_must_match_the_built_inventory_and_project() -> Result<()> {
+        let outputs = Document::parse(
+            r#"<binarylist><binary filename="zlib1g-dev_1.2.13.dfsg-1_amd64.deb"/></binarylist>"#,
+        )?;
+        let check = |edge: &str| -> Result<bool> {
+            let info = Document::parse(edge)?;
+            Ok(selected_provider(
+                Lane::Debian,
+                info.root_element(),
+                "zlib",
+                outputs.root_element(),
+            ))
+        };
+        assert!(check(
+            r#"<buildinfo><bdep name="zlib1g-dev" project="ubs-e2e:corpus" repository="standard"/></buildinfo>"#
+        )?);
+        assert!(!check(
+            r#"<buildinfo><bdep name="zlib1g-dev" project="ubs-e2e:corpusbase" repository="standard"/></buildinfo>"#
+        )?);
+        assert!(!check(
+            r#"<buildinfo><bdep name="zlib1g" project="ubs-e2e:corpus" repository="standard"/></buildinfo>"#
+        )?);
+        Ok(())
+    }
 
     #[test]
     fn every_lane_has_provenance_and_pinned_build_inputs() -> Result<()> {
@@ -557,6 +619,10 @@ mod tests {
 
     #[test]
     fn artifact_match_does_not_choose_sibling_or_source() -> Result<()> {
+        let arch = "zlib-1:1.4-1-x86_64.pkg.tar.zst";
+        assert!(filename(arch));
+        assert_eq!(select_binary(Lane::Arch, [arch].into_iter(), "zlib")?, arch);
+        assert!(!filename("../zlib-1:1.4-1-x86_64.pkg.tar.zst"));
         assert_eq!(
             select_binary(
                 Lane::Opensuse,

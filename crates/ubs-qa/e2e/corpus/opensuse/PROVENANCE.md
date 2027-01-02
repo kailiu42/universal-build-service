@@ -14,6 +14,17 @@ The seed keyring fingerprints are `1C59D66FCD52563A16933DBCFEC28EAF09D9EA69`,
 `FEAB502539D846DB2C0961CA70AF9E8139DB7C82`, and
 `7F009157B127B994D5CFBE76F74F09BC3FA1D6CE`.
 
+The [Leap OSS `build-mkbaselibs` RPM](https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/noarch/build-mkbaselibs-20260415-160000.1.1.noarch.rpm)
+provides `/usr/lib/build/mkbaselibs` and its global configuration. Its SHA-256
+is `24082e1cea95bf1295a703c47bb60c6e147f87c74e4ec96e162403b9422ae7ba`.
+`rpmkeys --checksig --verbose` verified its RSA/SHA512 signature against the
+SUSE 16 Package Signing Key (`09D9EA69`, the first fingerprint above).
+The existing seed supplies `perl-base` (the interpreter and `File::Temp`,
+`POSIX`, and `strict`), `filesystem`, and `rpm-build` with its `rpm` and `cpio`
+dependencies. No additional RPMs are needed to run the helper. Its global
+configuration has no baselibs target for plain `x86_64` RPMs; this lane does
+not expect 32-bit or hwcaps output.
+
 libpng16 builds against the corpus-built zlib development package and jq
 against the corpus-built oniguruma. zlib produces split packages rather than
 a binary named `zlib`. The corpus project config omits the KVM kernel input

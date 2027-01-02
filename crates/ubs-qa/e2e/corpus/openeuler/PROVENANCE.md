@@ -6,6 +6,9 @@ ed, oniguruma, jq, tree, and which. [`base.lock`](base.lock) pins the binary
 build root from the official SP5 `everything/x86_64` repository. The RPMs
 were verified against the [SP5 release key](keys/RPM-GPG-KEY-openEuler.asc),
 fingerprint `8AA16BF9F2CA5244010DCA963B477C60B675600B`.
+On an official CDN timeout, the harness can retry the same locked object
+from [openEuler's documented Huawei Cloud mirror](https://www.openeuler.org/en/blog/2024-10-15-boostYum/2024-10-15-boostYum).
+The SHA-256 and release signature checks apply to either source.
 
 The build-root selection includes the distribution `filesystem` bootstrap
 RPM and the openEuler RPM macro packages. libpng selects the corpus-built
