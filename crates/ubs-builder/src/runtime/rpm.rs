@@ -486,13 +486,18 @@ fn make_baselibs(context: &mut Context<'_>) -> Result<()> {
     if pkgs.is_empty() {
         return Ok(());
     }
-    // Internal baselibs generation is optional when the build root does not
-    // ship the tool. Never substitute a helper from outside the build root.
+    let has_global_config = present(context.root, "usr/lib/build/baselibs_global.conf")?;
+    // The global config requires baselibs generation. Never use a helper
+    // from outside the build root to satisfy it.
     if !present(context.root, "usr/lib/build/mkbaselibs")? {
+        ensure!(
+            !has_global_config,
+            "/usr/lib/build/baselibs_global.conf is present but /usr/lib/build/mkbaselibs is missing in the build root"
+        );
         return context.log(b"Warning: mkbaselibs missing in build root, skipping baselibs\n");
     }
     let mut command = chroot(context.root, "/usr/lib/build/mkbaselibs", true);
-    if present(context.root, "usr/lib/build/baselibs_global.conf")? {
+    if has_global_config {
         command.args(["-c", "/usr/lib/build/baselibs_global.conf"]);
     }
     if present(context.root, "ubs-build/SOURCES/baselibs.conf")? {
@@ -913,6 +918,89 @@ mod tests {
         driver::Cancellation,
     };
 
+    fn with_test_context(
+        spec: &crate::core::ValidatedSpec,
+        root: &Path,
+        test: impl FnOnce(&mut Context<'_>, &Cancellation) -> Result<()>,
+    ) -> Result<()> {
+        let mut control = io::sink();
+        let mut wire = Wire {
+            outputs: Outputs {
+                control: &mut control,
+                data: None,
+                control_seq: 0,
+            },
+            run_id: RUN,
+            minor: PROTOCOL_MINOR,
+            scratch: Vec::new(),
+            data_scratch: Vec::new(),
+            sequences: [0; 3],
+            digest: [0; 32],
+        };
+        let cancellation = Cancellation::default();
+        let now = Instant::now();
+        let mut context = Context {
+            spec,
+            root,
+            cgroup: None,
+            procfs: "/proc",
+            launcher: guest::ToolLauncher::Direct,
+            work: root,
+            objects: &tempfile::tempfile()?,
+            report: v1::BuildReport::default(),
+            wire: &mut wire,
+            cancellation: &cancellation,
+            credits: &Credits {
+                log_end: Default::default(),
+                files: Mutex::default(),
+                verified: Default::default(),
+                inbox: Mutex::new(Inbox::Open(0)),
+                log_limit: 0,
+                file_limit: 0,
+                byte_limit: 0,
+            },
+            started: now,
+            deadline: now + Duration::from_secs(1),
+            idle: Duration::from_secs(1),
+            log_limit: 0,
+            log_offset: 0,
+            data_failed: false,
+            current: None,
+            peak_disk: disk::DiskPeak::new(disk::DiskSource::SharedFilesystem),
+            last_heartbeat: now,
+            heartbeat_interval: Duration::from_secs(1),
+        };
+        test(&mut context, &cancellation)
+    }
+
+    fn with_baselibs_context(test: impl FnOnce(&mut Context<'_>) -> Result<()>) -> Result<()> {
+        let spec = validate(&start(spec().encode_to_vec()), RUN, &profile(), 2)?;
+        let root = tempfile::tempdir()?;
+        let rpms = root.path().join(super::RPM_RPMS);
+        fs::create_dir_all(&rpms)?;
+        File::create(rpms.join("demo-1-1.x86_64.rpm"))?;
+        fs::create_dir_all(root.path().join("usr/lib/build"))?;
+        with_test_context(&spec, root.path(), |context, _| test(context))
+    }
+
+    #[test]
+    fn baselibs_skips_when_helper_and_global_config_are_missing() -> Result<()> {
+        with_baselibs_context(super::make_baselibs)
+    }
+
+    #[test]
+    fn baselibs_fails_when_global_config_exists_without_helper() -> Result<()> {
+        with_baselibs_context(|context| {
+            File::create(context.root.join("usr/lib/build/baselibs_global.conf"))?;
+            let error = super::make_baselibs(context).expect_err("missing mkbaselibs");
+            assert_eq!(
+                error.to_string(),
+                "/usr/lib/build/baselibs_global.conf is present but /usr/lib/build/mkbaselibs is missing in the build root"
+            );
+            Ok(())
+        })
+    }
+
     #[test]
     fn changelog_prepares_rpm_spec_without_guest_converter() -> Result<()> {
         let mut spec = spec();
@@ -948,98 +1036,55 @@ mod tests {
               Wed Jan  1 12:34:56 UTC 2025 - Author Name <a@b.com>\n\n\
               - Mention %{name} literally.\n",
         )?;
-        let mut control = io::sink();
-        let mut wire = Wire {
-            outputs: Outputs {
-                control: &mut control,
-                data: None,
-                control_seq: 0,
-            },
-            run_id: RUN,
-            minor: PROTOCOL_MINOR,
-            scratch: Vec::new(),
-            data_scratch: Vec::new(),
-            sequences: [0; 3],
-            digest: [0; 32],
-        };
-        let cancellation = Cancellation::default();
-        let now = Instant::now();
-        let mut context = Context {
-            spec: &disabled,
-            root: root.path(),
-            cgroup: None,
-            procfs: "/proc",
-            launcher: guest::ToolLauncher::Direct,
-            work: root.path(),
-            objects: &tempfile::tempfile()?,
-            report: v1::BuildReport::default(),
-            wire: &mut wire,
-            cancellation: &cancellation,
-            credits: &Credits {
-                log_end: Default::default(),
-                files: Mutex::default(),
-                verified: Default::default(),
-                inbox: Mutex::new(Inbox::Open(0)),
-                log_limit: 0,
-                file_limit: 0,
-                byte_limit: 0,
-            },
-            started: now,
-            deadline: now + Duration::from_secs(1),
-            idle: Duration::from_secs(1),
-            log_limit: 0,
-            log_offset: 0,
-            data_failed: false,
-            current: None,
-            peak_disk: disk::DiskPeak::new(disk::DiskSource::SharedFilesystem),
-            last_heartbeat: now,
-            heartbeat_interval: Duration::from_secs(1),
-        };
-        assert_eq!(super::changelog(&mut context, inside_recipe)?, None);
-        context.spec = &spec;
-        let changelog = super::changelog(&mut context, inside_recipe)?;
-        super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
-        assert_eq!(
-            fs::read(&recipe)?,
-            b"Name: demo\n%files\n/usr/bin/demo\n\n%changelog\n\
-              * Wed Jan  1 2025 Author Name <a@b.com>\n\
-              - Mention %%{name} literally.\n"
-        );
+        with_test_context(&disabled, root.path(), |context, _| {
+            assert_eq!(super::changelog(context, inside_recipe)?, None);
+            Ok(())
+        })?;
+        with_test_context(&spec, root.path(), |context, cancellation| {
+            let changelog = super::changelog(context, inside_recipe)?;
+            super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
+            assert_eq!(
+                fs::read(&recipe)?,
+                b"Name: demo\n%files\n/usr/bin/demo\n\n%changelog\n\
+                  * Wed Jan  1 2025 Author Name <a@b.com>\n\
+                  - Mention %%{name} literally.\n"
+            );
 
-        fs::write(&recipe, original)?;
-        fs::remove_file(&changes)?;
-        assert_eq!(super::changelog(&mut context, inside_recipe)?, None);
-        File::create(&changes)?;
-        let changelog = super::changelog(&mut context, inside_recipe)?;
-        super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
-        assert_eq!(fs::read(&recipe)?, original);
+            fs::write(&recipe, original)?;
+            fs::remove_file(&changes)?;
+            assert_eq!(super::changelog(context, inside_recipe)?, None);
+            File::create(&changes)?;
+            let changelog = super::changelog(context, inside_recipe)?;
+            super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
+            assert_eq!(fs::read(&recipe)?, original);
 
-        File::create(&changes)?.set_len(super::changelog::MAX_CHANGELOG_BYTES as u64 + 1)?;
-        let error =
-            super::changelog(&mut context, inside_recipe).expect_err("oversized native changelog");
-        assert!(
-            format!("{error:#}")
-                .contains("/ubs-build/SOURCES/demo.changes: input exceeds size limit")
-        );
+            File::create(&changes)?.set_len(super::changelog::MAX_CHANGELOG_BYTES as u64 + 1)?;
+            let error =
+                super::changelog(context, inside_recipe).expect_err("oversized native changelog");
+            assert!(
+                format!("{error:#}")
+                    .contains("/ubs-build/SOURCES/demo.changes: input exceeds size limit")
+            );
 
-        fs::remove_file(&changes)?;
-        std::os::unix::fs::symlink(&recipe, &changes)?;
-        let error =
-            super::changelog(&mut context, inside_recipe).expect_err("symlinked native changelog");
-        assert!(
-            format!("{error:#}")
-                .contains("/ubs-build/SOURCES/demo.changes: symlink in RPM work path")
-        );
+            fs::remove_file(&changes)?;
+            std::os::unix::fs::symlink(&recipe, &changes)?;
+            let error =
+                super::changelog(context, inside_recipe).expect_err("symlinked native changelog");
+            assert!(
+                format!("{error:#}")
+                    .contains("/ubs-build/SOURCES/demo.changes: symlink in RPM work path")
+            );
 
-        // A present converter still takes the command path, even when the
-        // native path would reject the source. Stop before spawning chroot.
-        let converter = root.path().join("usr/lib/build");
-        fs::create_dir_all(&converter)?;
-        File::create(converter.join("changelog2spec"))?;
-        cancellation.stop(v1::StopReason::Canceled);
-        let error = super::changelog(&mut context, inside_recipe).expect_err("stopped guest tool");
-        assert_eq!(error.to_string(), "build was stopped");
-        Ok(())
+            // A present converter still takes the command path, even when the
+            // native path would reject the source. Stop before spawning chroot.
+            let converter = root.path().join("usr/lib/build");
+            fs::create_dir_all(&converter)?;
+            File::create(converter.join("changelog2spec"))?;
+            cancellation.stop(v1::StopReason::Canceled);
+            let error = super::changelog(context, inside_recipe).expect_err("stopped guest tool");
+            assert_eq!(error.to_string(), "build was stopped");
+            Ok(())
+        })
     }
 
     fn stage_rpm(staging: &Path, name: &str, role: FileRole) -> Result<FileEntry> {
