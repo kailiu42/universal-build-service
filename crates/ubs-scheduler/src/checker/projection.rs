@@ -159,16 +159,15 @@ impl Serialize for FlagInputs<'_> {
     }
 }
 
-pub(super) fn versions(
+pub(super) fn versions<'a>(
     path: &[SchedulingTarget],
     states: &States,
     prepared: &Prepared,
     expanded: &Expanded,
-    update: &PrpaStateUpdate,
+    packages: impl IntoIterator<Item = &'a MultibuildName>,
+    aggregate_transfers: Option<&Value>,
+    release_transfers: Option<&Value>,
 ) -> Result<BTreeMap<MultibuildName, DecisionInput>> {
-    if update.dirty {
-        return Ok(BTreeMap::new());
-    }
     let target = &path[0];
     let mut prefix = Fingerprint::default();
     prefix.bytes(b"ubs-scheduler-input-v1");
@@ -200,9 +199,8 @@ pub(super) fn versions(
             )?;
         }
     }
-    let lastcheck = update.lastcheck.as_ref().unwrap_or(&Value::Null);
     let mut inputs = BTreeMap::new();
-    for name in update.packstatus.packages.keys() {
+    for name in packages {
         let package = &prepared.packages[name];
         let Some(revision) = &package.revision else {
             continue; // No numbered revision can identify this evidence.
@@ -232,8 +230,8 @@ pub(super) fn versions(
         ))?;
         hash.json(&build_info(expanded, name).map(|info| &info.build_dependencies))?;
         hash.json(&(
-            lastcheck["aggregate_transfers"].get(name.as_str()),
-            lastcheck["release_transfers"].get(name.as_str()),
+            aggregate_transfers.and_then(|transfers| transfers.get(name.as_str())),
+            release_transfers.and_then(|transfers| transfers.get(name.as_str())),
         ))?;
         prefix.buffer = std::mem::take(&mut hash.buffer);
         inputs.insert(

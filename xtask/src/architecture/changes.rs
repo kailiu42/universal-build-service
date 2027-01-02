@@ -153,6 +153,22 @@ pub(super) fn select<'a>(
         if verify_solv || affected(&asan_solv) {
             reasons.entry("asan_solv").or_insert(path);
         }
+        if path.starts_with("crates/ubs-solv/")
+            || path.starts_with("crates/ubs-solv-sys/")
+            || path.starts_with("crates/ubs-scheduler/")
+            || path.starts_with(".github/actions/ci-changes/")
+            || matches!(
+                path,
+                "deploy/staging/seed/slfo.prjconf"
+                    | ".github/workflows/ci.yml"
+                    | ".github/workflows/solv.yml"
+                    | "xtask/src/ci_changes.rs"
+                    | "xtask/src/architecture/changes.rs"
+                    | "xtask/src/architecture/changes/tests.rs"
+            )
+        {
+            reasons.entry("solver_corpus").or_insert(path);
+        }
         if ci || affected(&source_corpus) {
             reasons.entry("source_corpus").or_insert(path);
         }
@@ -207,6 +223,7 @@ pub(super) fn select<'a>(
         loom: reasons.contains_key("loom"),
         miri: reasons.contains_key("miri"),
         asan_solv: reasons.contains_key("asan_solv"),
+        solver_corpus: reasons.contains_key("solver_corpus"),
         source_corpus: reasons.contains_key("source_corpus"),
         builder_corpus: reasons.contains_key("builder_corpus"),
         podman_smoke: reasons.contains_key("podman_smoke"),

@@ -1,3 +1,5 @@
+mod corpus_solv;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -23,8 +25,8 @@ use ubs_db::{
     build::{
         SchedulerEpoch, Target,
         binaries::{
-            BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository,
-            FullChange, FullEntry, PgBinaries,
+            Binary as IndexedBinary, BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin,
+            BinaryPackage, BinaryRepository, FullChange, FullEntry, PgBinaries,
         },
         jobs::{
             BuildAssignment, BuildJobRepository, BuildJobSelector, JobLease, MatchCursor,
@@ -51,13 +53,15 @@ use ubs_scheduler::{
     solv::{RepositorySolv, SolvProvider},
     sources::{RecipeSource, SourceProvider, Sources},
 };
-use ubs_solv::{BinRef, BinaryInfo, DistType, Pool};
+use ubs_solv::{BinRef, BinaryInfo, Pool, RepoOrder};
 use ubs_storage_client::{
     CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId, ShardKind,
     ShardRouter, StorageClient,
     v1::{ExpandResponse, transfer::TransferView},
 };
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+use corpus_solv::{new_pool, snapshot_bytes};
 
 pub(super) const ARCH: &str = "x86_64";
 pub(super) const REPO: &str = "standard";
@@ -71,9 +75,9 @@ struct Scenario {
     projects: BTreeMap<String, Project>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Project {
+pub(super) struct Project {
     config: Option<String>,
     block: Option<String>,
     rebuild: Option<String>,
@@ -88,16 +92,61 @@ struct Project {
     packages: BTreeMap<String, Package>,
     #[serde(default)]
     binaries: BTreeMap<String, Binary>,
+    #[serde(skip)]
+    upstream_binaries: Option<(BTreeMap<String, BinaryInfo>, RepositoryFormat)>,
+    #[serde(skip)]
+    seed_binaries: Option<(Vec<BinaryInfo>, RepositoryFormat)>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct Package {
+pub(super) struct Package {
     spec: Option<String>,
     files: Option<BTreeMap<String, String>>,
     no_revision: bool,
     unavailable_tree: bool,
     flags: BTreeMap<String, String>,
+    #[serde(skip)]
+    recipe: Option<(FileName, RecipeInfo)>,
+}
+
+impl Project {
+    pub(super) fn upstream(
+        binaries: BTreeMap<String, BinaryInfo>,
+        format: RepositoryFormat,
+        config: Option<String>,
+    ) -> Self {
+        Self {
+            config,
+            upstream_binaries: Some((binaries, format)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn corpus(
+        paths: Vec<String>,
+        packages: BTreeMap<String, Package>,
+        binaries: Vec<BinaryInfo>,
+        format: RepositoryFormat,
+    ) -> Self {
+        Self {
+            paths,
+            packages,
+            seed_binaries: Some((binaries, format)),
+            block: Some("all".into()),
+            rebuild: Some("local".into()),
+            ..Self::default()
+        }
+    }
+}
+
+impl Package {
+    pub(super) fn corpus(file: FileName, recipe: RecipeInfo) -> Self {
+        Self {
+            recipe: Some((file, recipe)),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -188,6 +237,7 @@ struct SourceFiles {
     manifests: BTreeMap<i64, BTreeMap<String, Vec<TreeEntry>>>,
     blobs: BTreeMap<Md5, Vec<u8>>,
     unavailable_trees: BTreeSet<i64>,
+    recipes: BTreeMap<Vec<u8>, RecipeInfo>,
 }
 
 impl SourceFiles {
@@ -270,7 +320,7 @@ impl SourceProvider for FixtureSources {
     }
 }
 
-struct FixtureRecipe;
+struct FixtureRecipe(Arc<RwLock<SourceFiles>>);
 
 impl RecipeSource for FixtureRecipe {
     fn parse(
@@ -280,6 +330,15 @@ impl RecipeSource for FixtureRecipe {
         input: &[u8],
         context: &RecipeContext<'_>,
     ) -> Result<RecipeInfo> {
+        if let Some(recipe) = self
+            .0
+            .read()
+            .expect("source fixture lock")
+            .recipes
+            .get(input)
+        {
+            return Ok(recipe.clone());
+        }
         Ok(parse_typed(kind, config, input, context)?)
     }
 }
@@ -399,6 +458,10 @@ impl Fixture {
         Self::start_seeded(None, scenario, BTreeMap::new()).await
     }
 
+    pub(super) async fn start_corpus(projects: BTreeMap<String, Project>) -> Result<Self> {
+        Self::start_seeded(None, Scenario { projects }, BTreeMap::new()).await
+    }
+
     async fn start_seeded(
         root: Option<&Path>,
         scenario: Scenario,
@@ -500,15 +563,49 @@ impl Fixture {
         Checker::with_sources(
             pool.clone(),
             storage.clone(),
-            Sources::with_providers(
-                FixtureSources {
-                    files: Arc::clone(files),
-                    storage: storage.clone(),
-                },
-                FixtureRecipe,
-                solv.clone(),
-            ),
+            Self::sources(storage, files, solv),
         )
+    }
+
+    fn sources(
+        storage: &StorageClient,
+        files: &Arc<RwLock<SourceFiles>>,
+        solv: &SolvFixtures,
+    ) -> Sources {
+        Sources::with_providers(
+            FixtureSources {
+                files: Arc::clone(files),
+                storage: storage.clone(),
+            },
+            FixtureRecipe(Arc::clone(files)),
+            solv.clone(),
+        )
+    }
+
+    pub(super) async fn corpus_build_inputs(
+        &self,
+        project: &str,
+        repositories: &[(String, Arc<[u8]>)],
+    ) -> Result<ubs_scheduler::expand::Expanded> {
+        let target = self.target(project);
+        let mut path = vec![target.clone()];
+        for (name, bytes) in repositories {
+            let target = self.target(name);
+            self.solv.store(
+                name,
+                SolvSnapshot {
+                    generation: 0,
+                    bytes: Arc::clone(bytes),
+                    after_read: None,
+                },
+            );
+            path.push(target.clone());
+        }
+        let prepared = Self::sources(&self.storage, &self.files, &self.solv)
+            .prepare(self.pool(), target, &path)
+            .await?
+            .context("corpus source snapshot unavailable")?;
+        ubs_scheduler::expand::expand(&prepared)
     }
 
     pub fn restart_checker(&mut self) {
@@ -1332,16 +1429,20 @@ async fn replace_results(
     let entries = PgBinaries
         .list_package(tx, target, producer)
         .await?
-        .into_iter()
-        .map(|row| match row.file.kind {
-            BinaryKind::Package(header) => Ok(FullEntry {
-                name: format!("{}{}", header.name, binary_extension(format)).parse()?,
-                binary_id: row.id,
-            }),
-            BinaryKind::Other => anyhow::bail!("non-binary result in fixture for {producer}"),
-        })
+        .iter()
+        .map(|row| full_entry(row, format))
         .collect::<Result<_>>()?;
     Ok((generation, entries))
+}
+
+fn full_entry(row: &IndexedBinary, format: RepositoryFormat) -> Result<FullEntry> {
+    let BinaryKind::Package(header) = &row.file.kind else {
+        anyhow::bail!("non-binary result in fixture for {}", row.package);
+    };
+    Ok(FullEntry {
+        name: format!("{}{}", header.name, binary_extension(format)).parse()?,
+        binary_id: row.id,
+    })
 }
 
 async fn set_binaries(
@@ -1389,30 +1490,56 @@ async fn read_solv(
     target: &Target,
     format: RepositoryFormat,
 ) -> Result<SolvSnapshot> {
-    let generation = PgBinaries.full_generation(conn, target).await?.try_into()?;
+    read_solv_with_headers(conn, project, target, format, &BTreeMap::new()).await
+}
+
+async fn read_solv_with_headers(
+    conn: &mut PgConnection,
+    project: &str,
+    target: &Target,
+    format: RepositoryFormat,
+    headers: &BTreeMap<String, BinaryInfo>,
+) -> Result<SolvSnapshot> {
+    let generation = PgBinaries.full_generation(conn, target).await?;
+    let entries = PgBinaries.list_full(conn, target).await?;
+    export_solv(
+        project,
+        format,
+        generation,
+        entries.into_iter().map(|entry| (entry.name, entry.binary)),
+        headers,
+    )
+}
+
+fn export_solv(
+    project: &str,
+    format: RepositoryFormat,
+    generation: i64,
+    entries: impl IntoIterator<Item = (FileName, IndexedBinary)>,
+    headers: &BTreeMap<String, BinaryInfo>,
+) -> Result<SolvSnapshot> {
     let mut owners = BTreeMap::new();
-    let binaries = PgBinaries
-        .list_full(conn, target)
-        .await?
+    let binaries = entries
         .into_iter()
-        .map(|entry| {
-            let BinaryKind::Package(header) = entry.binary.file.kind else {
+        .map(|(path, binary)| {
+            let BinaryKind::Package(header) = binary.file.kind else {
                 anyhow::bail!("non-binary :full entry in fixture for {project}");
             };
-            let id = entry.binary.id.to_string();
+            let id = binary.id.to_string();
             if matches!(format, RepositoryFormat::Arch | RepositoryFormat::Apk)
-                && let Producer::Package(owner) = entry.binary.package
+                && let Producer::Package(owner) = binary.package
             {
                 owners.insert(id.clone(), owner);
             }
+            let extra = headers.get(&header.name);
             Ok(BinaryInfo {
                 name: header.name,
                 arch: header.arch.to_string(),
                 version: header.version,
                 epoch: (header.epoch != 0).then(|| header.epoch.to_string()),
-                release: Some(header.release),
+                release: (!header.release.is_empty()).then_some(header.release),
                 source: header.deps.source,
-                path: Some(entry.name.to_string()),
+                path: Some(path.to_string()),
                 id: Some(id),
                 hdrmd5: Some(header.hdrmd5.to_string()),
                 provides: header.deps.provides,
@@ -1423,17 +1550,12 @@ async fn read_solv(
                 suggests: header.deps.suggests,
                 supplements: header.deps.supplements,
                 enhances: header.deps.enhances,
+                multiarch: extra.and_then(|entry| entry.multiarch.clone()),
                 ..BinaryInfo::default()
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut pool = Pool::new();
-    pool.set_disttype(match format {
-        RepositoryFormat::Rpm => DistType::Rpm,
-        RepositoryFormat::Debian => DistType::Deb,
-        RepositoryFormat::Arch => DistType::Arch,
-        RepositoryFormat::Apk => DistType::Apk,
-    });
+    let mut pool = new_pool(format);
     let repo = pool.repo_from_data(project, &binaries)?;
     if !owners.is_empty() {
         let producers: Vec<_> = pool
@@ -1446,10 +1568,134 @@ async fn read_solv(
         pool.set_repo_producers(repo, producers)?;
     }
     Ok(SolvSnapshot {
-        generation,
+        generation: generation.try_into()?,
         bytes: pool.solv_bytes(repo)?.into(),
         after_read: None,
     })
+}
+
+pub(super) struct CorpusRepo {
+    pub bytes: Arc<[u8]>,
+    pub headers: BTreeMap<String, BinaryInfo>,
+}
+
+pub(super) fn corpus_repo(path: &Path, format: RepositoryFormat) -> Result<CorpusRepo> {
+    let bytes = snapshot_bytes(path)?;
+    let mut pool = new_pool(format);
+    pool.repo_from_solv("upstream", &bytes)?;
+    pool.create_whatprovides(RepoOrder::Ordered)?;
+    let selected = pool.prepare_hashes("upstream", &Default::default()).dep2pkg;
+    let mut binaries: BTreeMap<_, _> = selected
+        .iter()
+        .map(|(name, &id)| {
+            let pkg = pool.pkg(id).expect("selected upstream package");
+            let mut binary = pkg.data();
+            binary
+                .source
+                .get_or_insert_with(|| pkg.source_name().to_owned());
+            binary.release.get_or_insert_with(String::new);
+            binary.hdrmd5.get_or_insert_with(|| {
+                meta_md5(&format!(
+                    "{}:{}:{}:{:?}:{:?}",
+                    name, binary.arch, binary.version, binary.epoch, binary.release
+                ))
+                .to_string()
+            });
+            (name.clone(), binary)
+        })
+        .collect();
+    // PkgRef::data omits libsolv's file-marker segment. Recover the
+    // actual providers of file dependencies from the original snapshot so
+    // the database export does not turn a valid build root into a missing one.
+    let files: BTreeSet<_> = binaries
+        .values()
+        .flat_map(|binary| {
+            [
+                &binary.requires,
+                &binary.recommends,
+                &binary.suggests,
+                &binary.conflicts,
+                &binary.obsoletes,
+                &binary.supplements,
+                &binary.enhances,
+            ]
+        })
+        .flatten()
+        .filter(|dep| dep.starts_with('/'))
+        .cloned()
+        .collect();
+    for file in files {
+        for id in pool.whatprovides(&file) {
+            let package = pool.pkg(id).expect("indexed upstream file provider");
+            let name = package.name();
+            if selected.get(name) == Some(&id)
+                && let Some(binary) = binaries.get_mut(name)
+                && !binary.provides.contains(&file)
+            {
+                binary.provides.push(file.clone());
+            }
+        }
+    }
+    anyhow::ensure!(
+        !binaries.is_empty(),
+        "empty upstream snapshot {}",
+        path.display()
+    );
+    // The repodata snapshots may not carry OBS's hdrmd5 field. Use the
+    // normalized headers (including that field) for the planning solve too.
+    let binaries = binaries.into_values().collect::<Vec<_>>();
+    let mut pool = new_pool(format);
+    let repo = pool.repo_from_data("upstream", &binaries)?;
+    let bytes = pool.solv_bytes(repo)?.into();
+    let headers = binaries
+        .into_iter()
+        .map(|header| (header.name.clone(), header))
+        .collect();
+    Ok(CorpusRepo { bytes, headers })
+}
+
+async fn seed_upstream(
+    tx: &mut Transaction<'_, Postgres>,
+    project: &str,
+    target: &Target,
+    headers: &BTreeMap<String, BinaryInfo>,
+    format: RepositoryFormat,
+) -> Result<SolvSnapshot> {
+    if headers.is_empty() {
+        return read_solv(tx, project, target, format).await;
+    }
+    let files = headers
+        .values()
+        .map(|header| binary_file(header.clone(), BinaryOrigin::Upload, format))
+        .collect::<Result<Vec<_>>>()?;
+    let generation = PgBinaries.full_generation(tx, target).await?;
+    let generation = PgBinaries
+        .replace_package_results(tx, target, &Producer::Volatile, &files, Some(generation))
+        .await
+        .context("replace upstream binary results")?;
+    let rows = PgBinaries
+        .list_package(tx, target, &Producer::Volatile)
+        .await
+        .context("read stored upstream binary results")?;
+    let entries = rows
+        .iter()
+        .map(|row| full_entry(row, format))
+        .collect::<Result<Vec<_>>>()?;
+    let generation = PgBinaries
+        .set_full_entries(tx, target, &entries, generation)
+        .await
+        .context("select upstream :full entries")?;
+    // Match list_full's C collation, but reuse the rows just read above.
+    let mut selected = entries.into_iter().zip(rows).collect::<Vec<_>>();
+    selected.sort_unstable_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+    export_solv(
+        project,
+        format,
+        generation,
+        selected.into_iter().map(|(entry, row)| (entry.name, row)),
+        headers,
+    )
+    .context("export upstream :full entries")
 }
 
 async fn seed(
@@ -1465,6 +1711,7 @@ async fn seed(
         manifests: BTreeMap::new(),
         blobs: BTreeMap::new(),
         unavailable_trees: BTreeSet::new(),
+        recipes: BTreeMap::new(),
     };
     for (project_name, project) in &scenario.projects {
         let id = sqlx::query_scalar(
@@ -1522,7 +1769,11 @@ async fn seed(
                 files.unavailable_trees.insert(package_id);
             }
             let mut tree = Vec::new();
-            if let Some(root) = root
+            if let Some((file, recipe)) = &package.recipe {
+                let key = format!("{project_name}/{name}").into_bytes();
+                files.recipes.insert(key.clone(), recipe.clone());
+                tree.push(files.file(file.as_str(), key)?);
+            } else if let Some(root) = root
                 && (package.spec.is_some() || package.files.is_none())
             {
                 let default = format!("{name}.spec");
@@ -1544,6 +1795,30 @@ async fn seed(
             repository_id: repo,
             arch: ARCH.parse()?,
         };
+        if let Some((headers, format)) = &project.upstream_binaries {
+            let snapshot = seed_upstream(tx, project_name, &target, headers, *format)
+                .await
+                .with_context(|| format!("seed {project_name} with {} binaries", headers.len()))?;
+            solv.store(project_name, snapshot);
+            continue;
+        }
+        if let Some((headers, format)) = &project.seed_binaries {
+            let indexed = headers
+                .iter()
+                .map(|binary| (binary.name.clone(), binary.clone()))
+                .collect();
+            set_binaries(
+                tx,
+                &target,
+                headers.iter().cloned().map(|binary| (binary, None)),
+                *format,
+            )
+            .await?;
+            let snapshot =
+                read_solv_with_headers(tx, project_name, &target, *format, &indexed).await?;
+            solv.store(project_name, snapshot);
+            continue;
+        }
         let format = if project.binaries.is_empty() {
             RepositoryFormat::Rpm
         } else {

@@ -42,12 +42,13 @@ pub(super) fn routes() -> Router<RepostoreHandle> {
     let small = Router::new()
         .route(SCC_SNAPSHOT_PATH, post(snapshot))
         .route(SCC_REBASE_PATH, post(rebase))
-        .route(SCC_PROMOTE_PATH, post(promote))
         .route(SCC_ROLLBACK_PATH, post(rollback))
         .route(SCC_RELEASE_PREPARE_PATH, post(release))
         .layer(DefaultBodyLimit::max(MAX_INPUT_OPERATION_BYTES));
     let large = Router::new()
         .route(SCC_PREPARE_PATH, post(prepare))
+        // The promotion fence carries the full effective project configs.
+        .route(SCC_PROMOTE_PATH, post(promote))
         .route(SCC_RECONCILE_PATH, post(super::topology::reconcile))
         .layer(DefaultBodyLimit::max(MAX_SCC_SCHEDULER_REQUEST_BYTES));
     small.merge(large)

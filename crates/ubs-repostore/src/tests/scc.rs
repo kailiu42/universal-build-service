@@ -559,7 +559,11 @@ async fn bounded_import_is_private_until_promoted_and_worker_input_stays_fixed()
                 "guard": {"run": {"id": first.id, "generation": first.generation, "revision": first.revision}, "stable": null},
                 "repositories": {(f.target.repository_id.to_string()): u64::MAX},
                 "source_heads": {},
-                "configs": {}
+                "configs": {
+                    "1": "# imported distro config\n".repeat(
+                        ubs_storage_client::scc::MAX_INPUT_OPERATION_BYTES / 20
+                    )
+                }
             }
         }))?,
     ).await;

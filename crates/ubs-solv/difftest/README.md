@@ -98,3 +98,45 @@ exceptions require an exact case name, both normalized results as JSON
 strings, and a reason. Do not bless Rust output or register unexplained
 regressions. `report.json` separates unregistered differences from the
 registered differences and upstream golden drift for review.
+
+## Distribution indexes and source graphs
+
+[`real/PROVENANCE.md`](real/PROVENANCE.md) identifies the distribution
+indexes behind the curated boundary cases. Their `.solv.b64` files contain
+gzip-compressed snapshots; the recorded checksums refer to the raw `.solv`.
+The path-filtered `solver-corpus`
+job compares the checked-in BSSolv results without using an oracle container
+or contacting mirrors. To run the same cases locally:
+
+```sh
+cargo test --locked -p ubs-solv --test real_corpus -- --ignored
+cargo test --locked -p ubs-scheduler --lib expand::real_corpus::curated_graph -- --ignored --exact
+cargo test --locked -p ubs-scheduler --test real_graph -- --ignored
+```
+
+`nightly.sh --compare` also checks the curated goldens against the live
+oracle. `nightly.sh --full` acquires the complete indexes, converts them to
+`.solv`, compares solver cases by distribution, and records the full source
+graphs for the scheduler job. The graph oracle runs obs-build's
+`Build::get_deps` with the pinned BSSolv expander and then `depsort2`; its
+results include per-source dependencies or errors, order, cycles and SCCs.
+For Alpine, both sides consume BuildRequires from the production APKBUILD
+parser; the comparison is not a comparison of shell parsers.
+The scheduler checks the same inputs through its production graph path and
+exercises SCC convergence with PostgreSQL:
+
+```sh
+bash crates/ubs-solv/difftest/nightly.sh --full
+export UBS_SCHED_FULL_GRAPH="$PWD/target/solv-difftest/real-full"
+cargo --config 'profile.test.package.ubs-solv.opt-level=2' \
+  --config 'profile.test.package.ubs-solv-sys.opt-level=2' \
+  test --locked -p ubs-scheduler --lib expand::real_corpus::full_graph:: -- --ignored
+cargo test --locked -p ubs-scheduler --test real_graph -- --ignored
+```
+
+Index conversion uses `prepare_index` (RPM primary/filelists, Debian
+Packages, Arch repository DB, or Alpine APKINDEX). `build_graph` reads one
+graph specification plus its named config and repositories from the oracle
+workdir. `nightly.sh --bless-real` records candidate goldens in the workdir;
+review those results before copying them into `real/`. A change in the
+Rust output alone is never a reason to update a golden.

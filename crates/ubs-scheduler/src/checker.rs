@@ -955,6 +955,24 @@ impl Checker {
                 }
             }
         }
+        // Fingerprinting all worker inputs can take longer than PostgreSQL's
+        // idle-in-transaction limit. The evidence writes remain fenced;
+        // these inputs already belong to the evaluated snapshot.
+        let aggregate_transfers = (!imports.committed.is_empty()).then(|| json!(imports.committed));
+        let release_transfers = (!released.is_empty()).then(|| json!(released));
+        let mut versions = if stale.is_empty() {
+            projection::versions(
+                &path,
+                states,
+                &prepared,
+                &expanded,
+                result.decisions.keys(),
+                aggregate_transfers.as_ref(),
+                release_transfers.as_ref(),
+            )?
+        } else {
+            BTreeMap::new()
+        };
         let mut tx = self.pool.begin().await?;
         epoch.fence(&mut tx).await?;
         if let Err(error) = job_sources.lock(&mut tx).await {
@@ -1390,8 +1408,11 @@ impl Checker {
         if !imports.projects.is_empty() {
             lastcheck["aggregate_projects"] = json!(imports.projects);
         }
-        if !imports.committed.is_empty() {
-            lastcheck["aggregate_transfers"] = json!(imports.committed);
+        let aggregate_ready = aggregate_transfers
+            .as_ref()
+            .is_some_and(|transfers| transfers != &previous["aggregate_transfers"]);
+        if let Some(transfers) = aggregate_transfers {
+            lastcheck["aggregate_transfers"] = transfers;
             let effective: BTreeMap<_, _> = imports
                 .committed
                 .keys()
@@ -1404,10 +1425,8 @@ impl Checker {
                 .collect();
             lastcheck["aggregate_sources"] = json!(effective);
         }
-        let aggregate_ready = !imports.committed.is_empty()
-            && lastcheck["aggregate_transfers"] != previous["aggregate_transfers"];
-        if !released.is_empty() {
-            lastcheck["release_transfers"] = json!(released);
+        if let Some(transfers) = release_transfers {
+            lastcheck["release_transfers"] = transfers;
         }
         if !release_rebuild.is_empty() {
             lastcheck["release_rebuild"] = json!(release_rebuild);
@@ -1436,8 +1455,9 @@ impl Checker {
             },
             lastcheck: Some(lastcheck),
         };
-        let versions = projection::versions(&path, states, &prepared, &expanded, &state)?;
-        if !state.dirty {
+        if state.dirty {
+            versions.clear();
+        } else {
             projection::set_checkpoint(
                 state
                     .lastcheck
