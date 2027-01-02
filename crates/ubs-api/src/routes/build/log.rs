@@ -32,6 +32,7 @@ use crate::{
     },
     error::ApiError,
     mcp::{PIN_HEADER, PureRead},
+    middleware::compression::NoCompression,
     source::{invalid, services::Access},
     xml,
 };
@@ -351,11 +352,16 @@ async fn archived(
             end: end - 1,
         })
     };
+    let partial = range.is_some();
     let log = archive
         .open(range)
         .await
         .map_err(|error| archive_error(package, error, false))?;
-    Ok(text(Body::from_stream(log.body), Some(log.len)))
+    let mut response = text(Body::from_stream(log.body), Some(log.len));
+    if partial {
+        response.extensions_mut().insert(NoCompression);
+    }
+    Ok(response)
 }
 
 fn archive_error(package: &MultibuildName, error: BuildReadError, entry: bool) -> ApiError {
@@ -400,6 +406,9 @@ fn text(body: Body, len: Option<u64>) -> Response {
     );
     if let Some(len) = len {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    } else {
+        // Codecs can withhold small chunks while waiting for more input.
+        response.extensions_mut().insert(NoCompression);
     }
     response
 }

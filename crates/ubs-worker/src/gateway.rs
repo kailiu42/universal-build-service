@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::{fs, io::AsyncReadExt as _, time::Instant};
 use tonic::{
     Request, Status,
+    codec::CompressionEncoding,
     metadata::MetadataValue,
     service::{Interceptor, interceptor::InterceptedService},
     transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity},
@@ -118,6 +119,8 @@ impl Gateway {
         let token = self.oidc.token().await?;
         let expires_at = token.expires_at;
         let client = WorkerGatewayClient::with_interceptor(self.channel.clone(), BearerAuth(token))
+            .send_compressed(CompressionEncoding::Zstd)
+            .accept_compressed(CompressionEncoding::Zstd)
             .max_encoding_message_size(MAX_MESSAGE_BYTES)
             .max_decoding_message_size(MAX_MESSAGE_BYTES);
         Ok((client, expires_at))

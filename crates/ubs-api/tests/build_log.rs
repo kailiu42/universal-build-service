@@ -1,15 +1,19 @@
 #[path = "support/build_reads.rs"]
 pub mod build_reads;
+#[path = "support/compression.rs"]
+mod compression;
 #[path = "support/source.rs"]
 pub mod support;
 
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    body::{Body, BodyDataStream},
+    body::{Body, BodyDataStream, to_bytes},
     http::{Method, Request, StatusCode, header},
+    response::Response,
 };
 use build_reads::FakeBuildReads;
+use compression::{CODINGS, assert_compressed, assert_varies_on_encoding};
 use futures_util::{StreamExt, poll};
 use support::{ADMIN, BOB, SourceApi, TestResponse};
 use tokio::time::{pause, resume, timeout};
@@ -109,6 +113,118 @@ async fn next_bytes(body: &mut BodyDataStream) -> Vec<u8> {
         .expect("log data")
         .expect("valid log body")
         .to_vec()
+}
+
+async fn request_encoding(source: &SourceApi, path: &str, accept: &str) -> Response {
+    source
+        .send_raw(
+            Request::get(path)
+                .header(header::AUTHORIZATION, format!("Bearer {BOB}"))
+                .header(header::ACCEPT_ENCODING, accept)
+                .body(Body::empty())
+                .expect("HTTP request"),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn response_compression_preserves_obs_metadata_and_raw_log_bytes() {
+    let fixture = Fixture::start().await;
+    let source = &fixture.source;
+    let meta = META.replace(
+        "<project>",
+        &format!(
+            "<project><description>{}</description>",
+            "Project builds the distribution. ".repeat(64)
+        ),
+    );
+    source
+        .call(Method::PUT, PROJECT, Some(ADMIN), meta)
+        .await
+        .assert_ok();
+    let plain = source.call(Method::GET, PROJECT, Some(BOB), "").await;
+    plain.assert_status(StatusCode::OK);
+    assert!(plain.body.len() > 1024);
+    let raw = b"Compiling \xe9\xff package and running checks\n".repeat(128);
+    fixture.reads.set_archive(LogSelect::Last, &raw);
+
+    for coding in CODINGS {
+        let response = request_encoding(source, PROJECT, coding).await;
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/xml");
+        assert_eq!(
+            response.headers()[header::ETAG],
+            plain.headers[header::ETAG]
+        );
+        assert_compressed(response, coding, &plain.body).await;
+
+        let response = request_encoding(source, LOG, coding).await;
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain");
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY],
+            "sandbox"
+        );
+        assert_compressed(response, coding, &raw).await;
+    }
+
+    let identity = request_encoding(source, PROJECT, "gzip;q=0, identity").await;
+    assert_eq!(identity.status(), StatusCode::OK);
+    assert!(!identity.headers().contains_key(header::CONTENT_ENCODING));
+    assert_varies_on_encoding(&identity);
+    assert_eq!(
+        to_bytes(identity.into_body(), plain.body.len())
+            .await
+            .expect("identity XML"),
+        plain.body
+    );
+
+    let short = [b'x'; 31];
+    for (path, archived, expected) in [
+        (LOG, &short[..], &short[..]),
+        (&format!("{LOG}?start=1&end=65"), &raw[..], &raw[1..65]),
+    ] {
+        fixture.reads.set_archive(LogSelect::Last, archived);
+        let response = request_encoding(source, path, "gzip, br, zstd").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            expected.len().to_string()
+        );
+        assert_eq!(
+            to_bytes(response.into_body(), expected.len())
+                .await
+                .expect("identity log"),
+            expected
+        );
+    }
+    let threshold = [b'x'; 32];
+    fixture.reads.set_archive(LogSelect::Last, &threshold);
+    assert_compressed(
+        request_encoding(source, LOG, "gzip").await,
+        "gzip",
+        &threshold,
+    )
+    .await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn response_compression_does_not_delay_live_obs_log_chunks() {
+    let fixture = Fixture::start().await;
+    let head = b"First build log line, still building.\n";
+    fixture.reads.set_live(1, 0, head);
+    let response = request_encoding(&fixture.source, LOG, "gzip, br, zstd").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+    assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+    let mut body = response.into_body().into_data_stream();
+    assert_eq!(next_bytes(&mut body).await, head);
+    drop(body);
+    fixture.close().await;
 }
 
 #[tokio::test]

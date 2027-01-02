@@ -1,5 +1,6 @@
 pub(crate) mod audit;
 pub(crate) mod body_limit;
+pub(crate) mod compression;
 mod rate_limit;
 pub(crate) mod trace;
 

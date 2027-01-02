@@ -53,6 +53,7 @@ async fn matrix_summary_filters_and_conditional_get() {
     let response = api.get(RESULTS).await;
     assert_eq!(response.status(), StatusCode::OK);
     let etag = response.headers()[header::ETAG].clone();
+    assert_eq!(response.headers()[header::VARY], "accept-encoding");
     let matrix = support::json(response).await;
     assert!(matrix["cursor"].as_str().is_some_and(|id| !id.is_empty()));
     assert_eq!(
@@ -69,9 +70,16 @@ async fn matrix_summary_filters_and_conditional_get() {
         ])
     );
     let unchanged = api
-        .send(Request::get(RESULTS).header(header::IF_NONE_MATCH, &etag))
+        .send(
+            Request::get(RESULTS)
+                .header(header::IF_NONE_MATCH, &etag)
+                .header(header::ACCEPT_ENCODING, "gzip"),
+        )
         .await;
     assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(unchanged.headers()[header::ETAG], etag);
+    assert_eq!(unchanged.headers()[header::VARY], "accept-encoding");
+    assert!(!unchanged.headers().contains_key(header::CONTENT_ENCODING));
     assert!(
         to_bytes(unchanged.into_body(), 0)
             .await

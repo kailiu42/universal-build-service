@@ -36,6 +36,7 @@ use tokio_stream::{
 };
 use tonic::{
     Request as RpcRequest, Response as RpcResponse, Status, Streaming,
+    codec::CompressionEncoding,
     transport::{Identity, Server, ServerTlsConfig},
 };
 use ubs_proto::{
@@ -1978,7 +1979,11 @@ impl Api {
         let mut server = Server::builder().tls_config(grpc_tls)?;
         let gateway_task = tokio::spawn(async move {
             server
-                .add_service(WorkerGatewayServer::new(ExecutionGateway))
+                .add_service(
+                    WorkerGatewayServer::new(ExecutionGateway)
+                        .send_compressed(CompressionEncoding::Zstd)
+                        .accept_compressed(CompressionEncoding::Zstd),
+                )
                 .serve_with_incoming(TcpListenerStream::new(grpc))
                 .await
                 .expect("serve fake worker gateway");

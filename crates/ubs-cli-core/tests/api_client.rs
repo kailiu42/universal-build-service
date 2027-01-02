@@ -1,9 +1,10 @@
+use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::Method;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use tempfile::TempDir;
 use tokio::net::TcpSocket;
 use ubs_cli_core::api::{ApiClient, ApiError, ApiUrl, QueryValue, RequestBody, RetryPolicy};
@@ -68,6 +69,49 @@ fn quotes_obs_paths_and_rails_query_pairs() {
         "/obs%20api/home:user"
     );
     assert!(base.resolve("https://user:secret@example.test/").is_err());
+}
+
+#[tokio::test]
+async fn negotiates_response_compression_and_decodes_the_body() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = client(&server.uri(), &dir, "allow_http=1");
+    let log = "Compiling build dependencies\n".repeat(128);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(log.as_bytes()).expect("encode log");
+    Mock::given(method("GET"))
+        .and(path("/build/log"))
+        .and(|request: &Request| {
+            request
+                .headers
+                .get(ACCEPT_ENCODING)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    ["gzip", "zstd"]
+                        .into_iter()
+                        .all(|coding| value.split(',').any(|item| item.trim() == coding))
+                })
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(encoder.finish().expect("finish log"), "text/plain")
+                .insert_header("content-encoding", "gzip"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let response = client
+        .send(
+            Method::GET,
+            Url::parse(&format!("{}/build/log", server.uri())).expect("log URL"),
+            &HeaderMap::new(),
+            &RequestBody::Empty,
+            None,
+        )
+        .await
+        .expect("download compressed log");
+    assert_eq!(response.bytes().await.expect("decoded log"), log.as_bytes());
 }
 
 #[tokio::test]

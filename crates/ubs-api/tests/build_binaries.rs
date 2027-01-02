@@ -332,6 +332,65 @@ fn assert_build_config(response: &TestResponse, config: &str) {
 }
 
 #[tokio::test]
+async fn response_compression_leaves_archives_and_range_capable_downloads_unencoded() {
+    const XML: &[u8] =
+        b"<statistics><description>Fixture build statistics for app:debug</description></statistics>";
+    let (api, fake) = fixture().await;
+    seed_catalog(
+        &api,
+        &fake,
+        TARGET,
+        &[(FLAVOR, &[Artifact::new("_statistics", XML)])],
+    )
+    .await;
+    let get = |path: &str| {
+        Request::get(path)
+            .header(header::AUTHORIZATION, format!("Bearer {BOB}"))
+            .header(header::ACCEPT_ENCODING, "gzip, br, zstd")
+    };
+
+    let archive = api
+        .send(
+            get(&format!("{PACKAGE}?view=cpio&binary=_statistics"))
+                .body(Body::empty())
+                .expect("archive request"),
+        )
+        .await;
+    assert!(!archive.headers.contains_key(header::CONTENT_ENCODING));
+    assert_cpio(&archive, &[("_statistics", XML)]);
+
+    let path = format!("{PACKAGE}/_statistics");
+    let whole = api
+        .send(get(&path).body(Body::empty()).expect("full download"))
+        .await;
+    whole.assert_status(StatusCode::OK);
+    assert_eq!(whole.headers[header::CONTENT_TYPE], "application/xml");
+    assert_eq!(whole.headers[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(whole.headers[header::CONTENT_LENGTH], XML.len().to_string());
+    assert!(!whole.headers.contains_key(header::CONTENT_ENCODING));
+    assert_eq!(whole.body.as_ref(), XML);
+
+    let partial = api
+        .send(
+            get(&path)
+                .header(header::RANGE, "bytes=0-63")
+                .body(Body::empty())
+                .expect("range request"),
+        )
+        .await;
+    partial.assert_status(StatusCode::PARTIAL_CONTENT);
+    assert!(!partial.headers.contains_key(header::CONTENT_ENCODING));
+    assert_eq!(partial.headers[header::CONTENT_LENGTH], "64");
+    assert_eq!(
+        partial.headers[header::CONTENT_RANGE],
+        format!("bytes 0-63/{}", XML.len())
+    );
+    assert_eq!(partial.headers[header::ETAG], whole.headers[header::ETAG]);
+    assert_eq!(partial.body.as_ref(), &XML[..64]);
+    api.close().await;
+}
+
+#[tokio::test]
 async fn lists_flavor_artifacts_and_repository_aliases_and_downloads_ranges() {
     let (api, fake) = fixture().await;
     seed(&api, &fake).await;

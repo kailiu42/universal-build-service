@@ -12,7 +12,8 @@ use tonic::{Code, Status};
 use ubs_db::redis::{LogChunk, MAX_LOG_END};
 use ubs_db::testing::TestRedis;
 use ubs_dispatcher::Clock;
-use ubs_dispatcher::testing::{WORKER_BEARER, rpc_request};
+use ubs_dispatcher::testing::{WORKER_BEARER, hello, rpc_request};
+use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::worker::v1::{AssignJob, StreamLogRequest};
 
 use common::{DEADLINE, Fixture, Replica, assign};
@@ -37,12 +38,16 @@ async fn send(
         Some(&assignment.capability_token),
     )
     .expect("valid worker RPC metadata");
-    Ok(replica
-        .rpc()
-        .stream_log(request)
-        .await?
-        .into_inner()
-        .received_offset)
+    let response = replica.rpc().stream_log(request).await?;
+    assert_eq!(
+        response
+            .metadata()
+            .get("grpc-encoding")
+            .and_then(|encoding| encoding.to_str().ok()),
+        Some("zstd"),
+        "the dispatcher should compress the log acknowledgement",
+    );
+    Ok(response.into_inner().received_offset)
 }
 
 #[tokio::test]
@@ -52,9 +57,13 @@ async fn overlapping_streams_on_two_replicas_store_only_one_copy() {
     let redis = valkey.redis();
     let first = fixture.replica(Some(redis.clone())).await;
     let second = fixture.replica(Some(redis.clone())).await;
-    fixture.enqueue("live-log").await;
-    let mut worker = first.worker("logging-worker", 1).await;
+    let id = fixture.enqueue("live-log").await;
+    let (mut worker, welcome) = first
+        .connect(WORKER_BEARER, hello("logging-worker", 1))
+        .await;
+    assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
     let job = assign(&mut worker).await;
+    assert_eq!(job.job_id, id.get().cast_unsigned());
 
     let end = send(
         &first,

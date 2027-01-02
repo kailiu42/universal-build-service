@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use rustls::crypto::{CryptoProvider, ring};
 use tokio::{net::TcpListener, time};
 use tokio_stream::wrappers::TcpListenerStream;
+use tonic::codec::CompressionEncoding;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use ubs_config::components::{DispatcherSettings, DispatcherTlsConfig};
 use ubs_proto::{
@@ -63,6 +64,8 @@ impl WorkerServer {
     pub async fn serve(mut self, gateway: Gateway, listener: TcpListener) -> Result<()> {
         let shutdown = gateway.0.shutdown.clone();
         let service = WorkerGatewayServer::new(gateway.clone())
+            .send_compressed(CompressionEncoding::Zstd)
+            .accept_compressed(CompressionEncoding::Zstd)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let certificates = ProjectCertificateServer::new(gateway.clone())
