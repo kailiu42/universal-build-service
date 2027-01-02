@@ -34,6 +34,7 @@ jobs:
       miri: ${{ steps.plan.outputs.miri }}
       asan_solv: ${{ steps.plan.outputs.asan_solv }}
       recipe_corpus: ${{ steps.plan.outputs.recipe_corpus }}
+      rpm_changelog: ${{ steps.plan.outputs.rpm_changelog }}
     steps:
       - &merge-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -307,10 +308,20 @@ jobs:
         with:
           mode: asan-solv
 
+  rpm-changelog:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rpm_changelog != 'false') }}
+    runs-on: *test-runner
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-cache
+      - run: cargo test --locked -p ubs-builder --test changelog_corpus
+
   test:
     name: test
     if: ${{ always() }}
-    needs: [changes, test-api, test-backend, test-db, test-storage, test-rest, test-ui-contracts, recipe-corpus, loom, miri, asan-solv]
+    needs: [changes, test-api, test-backend, test-db, test-storage, test-rest, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, rpm-changelog]
     runs-on: *test-runner
     steps:
       - *test-checkout

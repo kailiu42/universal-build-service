@@ -1,0 +1,11 @@
+* Fri Jul  5 2002 kukuk@suse.de
+- Use %%ix86 macro
+* Mon Mar 11 2002 rommel@suse.de
+- Update to 5.50
+- took over parts of pmladek's patch (see below)
+* Thu Jan 24 2002 grimmer@suse.de
+- added unzip-5.42-iso8859_2.patch to fix coding conversion
+  between Microsoft and Linux file names
+  (originally from http://www.axis.cz/linux/zip_unzip.php3,
+  enhanced to support both ISO8859-1 and ISO8859-2 by Petr Mladek
+  <pmladek@suse.cz>)

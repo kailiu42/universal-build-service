@@ -60,6 +60,9 @@ mod pod;
 mod pty;
 mod rpm;
 
+#[doc(hidden)]
+pub use rpm::changelog as rpm_changelog;
+
 pub(crate) use alpine::visit_apk;
 pub(crate) use arch::open_boot_archive;
 pub use buildtime::prepare_obs_build_services;

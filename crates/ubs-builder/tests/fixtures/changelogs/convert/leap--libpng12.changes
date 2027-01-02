@@ -1,0 +1,37 @@
+-------------------------------------------------------------------
+Tue Jan 25 16:59:36 CET 2000 - ro@suse.de
+
+- update to 1.0.5
+- manpages to /usr/share using macro
+
+-------------------------------------------------------------------
+Mon Sep 13 17:23:57 CEST 1999 - bs@suse.de
+
+- ran old prepare_spec on spec file to switch to new prepare_spec.
+
+-------------------------------------------------------------------
+Tue Jun 29 12:25:16 MEST 1999 - ro@suse.de
+
+- moved from /usr/X11R6 to /usr
+
+-------------------------------------------------------------------
+Mon Jun 28 16:09:53 MEST 1999 - ro@suse.de
+
+- update to 1.0.3
+
+-------------------------------------------------------------------
+Wed Feb 17 10:33:29 MET 1999 - ro@suse.de
+
+- added .so.2 link
+
+-------------------------------------------------------------------
+Fri Jan 22 20:08:44 MET 1999 - ro@suse.de
+
+- bump version to 2.1.0 (the version of the installed library)
+
+-------------------------------------------------------------------
+Fri Mar 20 14:32:55 MET 1998 - ro@suse.de
+
+- extracted package from libgr tree
+  update to version 1.0.1
+

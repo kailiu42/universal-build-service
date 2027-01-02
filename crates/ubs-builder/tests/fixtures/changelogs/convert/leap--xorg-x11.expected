@@ -1,0 +1,29 @@
+* Wed Nov  3 2010 werner@suse.de
+- Forward all options of the display manager to the window manager
+  (bnc#641045)
+* Tue Nov  2 2010 sndirsch@novell.com
+- xdbedizzy 1.1.0
+  * Previous versions included code interacting with the XPrint
+    extension as well, but as a double buffered spinning printer
+    spewing animated output is one of the clearest signs of demonic
+    possession ever seen, that code has been exorcised from this
+    release. Should anyone desire to dance with that demon, the
+    proper git incantations could be invoked to call forth a new
+    1.0.x branch from the depths of the repository.
+    Aside from that, this release also includes assorted other work
+    by the X.Org janitors to scrub the build configuration and
+    purify the code since the 1.0.2 release in 2006. So what's for
+    dessert?
+- xf86dga 1.0.3
+  * This release raises the dependency on libXxf86dga to require a
+    minimum of version 1.1.0 to get the new Xxf86dga.h header
+    instead of the now deprecated xf86dga.h.  However, it also
+    removes unused dependencies on libXaw, libXt, and libXmu that
+    were previously declared.
+    It also delivers the build configuration improvements and other
+    janitorial cleanups that have built up since the 1.0.2 release
+    in 2006.
+- appres 1.0.3
+  * This minor maintenance release provides the specified collection
+    of build configuration improvements and janitorial cleanup
+    instances.

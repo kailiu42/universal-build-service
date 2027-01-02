@@ -1,0 +1,11 @@
+-------------------------------------------------------------------
+Thu Jul 19 14:14:20 UTC 2012 - llunak@suse.com
+
+- make link time optimization plugin accessible to ar/nm/ranlib
+- build the plugin properly
+
+-------------------------------------------------------------------
+Thu Jul 14 17:30:58 UTC 2012 - adrian@suse.de
+
+- fix arm build
+

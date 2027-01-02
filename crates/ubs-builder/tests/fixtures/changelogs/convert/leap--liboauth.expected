@@ -1,0 +1,5 @@
+* Thu Apr 21 2022 Marcus Meissner <meissner@suse.com>
+- urls switched to https
+* Fri Aug 25 2017 jengelh@inai.de
+- RPM group fixes. Remove redundant %%clean section. Replace
+  %%__-type macro indirections.

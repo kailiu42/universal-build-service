@@ -20,6 +20,9 @@ outputs:
   asan_solv:
     description: Whether to run the solver sanitizer tests
     value: ${{ steps.plan.outputs.asan_solv }}
+  rpm_changelog:
+    description: Whether to run the RPM changelog corpus tests
+    value: ${{ steps.plan.outputs.rpm_changelog }}
   rust_tests:
     description: Whether to run the heavy Rust test partitions
     value: ${{ steps.plan.outputs.rust_tests }}
@@ -40,7 +43,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        gates='["helm","proto","fuzz","loom","miri","asan_solv","rust_tests","recipe_corpus"]'
+        gates='["helm","proto","fuzz","loom","miri","asan_solv","rpm_changelog","rust_tests","recipe_corpus"]'
         plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
           | jq -ces --argjson gates "$gates" '
               def valid:

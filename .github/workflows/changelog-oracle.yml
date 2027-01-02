@@ -1,0 +1,65 @@
+name: Changelog oracle
+
+on:
+  schedule:
+    - cron: '29 5 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: changelog-oracle
+  cancel-in-progress: false
+
+jobs:
+  changelog-dataset:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CONTAINER_RUNTIME: docker
+      UBS_CHANGELOG_DATASET: ${{ github.workspace }}/target/changelog-oracle/dataset
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore OBS changelog cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/changelog-cache
+          key: changelog-obs-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: changelog-obs-v1-
+      - name: Generate pinned OBS changelog results
+        run: |
+          set -o pipefail
+          mkdir -p target/changelog-oracle
+          {
+            ORACLE_IMAGE=$(crates/ubs-buildrecipe/oracle/run.sh --build) || exit $?
+            export ORACLE_IMAGE
+            python3 crates/ubs-builder/tests/changelog-dataset/fetch.py \
+              --out "$UBS_CHANGELOG_DATASET" --cache target/changelog-cache --jobs 4
+          } 2>&1 | tee target/changelog-oracle/prepare.log
+      - name: Save verified OBS changelogs
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' && hashFiles('target/changelog-cache/directories/*') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/changelog-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - run: rustup toolchain install
+      - name: Compare the changelog dataset
+        run: |
+          set -o pipefail
+          cargo test --locked -p ubs-builder --test changelog_corpus \
+            -- --ignored --exact full_dataset --nocapture \
+            2>&1 | tee target/changelog-oracle/differential.log
+      - name: Upload changelog differential report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: changelog-differential
+          path: |
+            target/changelog-oracle/prepare.log
+            target/changelog-oracle/differential.log
+            target/changelog-oracle/dataset/sources.jsonl
+          retention-days: 7

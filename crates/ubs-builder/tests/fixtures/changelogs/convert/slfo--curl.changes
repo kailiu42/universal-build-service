@@ -1,0 +1,17 @@
+-------------------------------------------------------------------
+Tue Nov 27 20:05:00 CET 2012 - sbrabec@suse.cz
+
+- Verify GPG signature.
+
+-------------------------------------------------------------------
+Tue Nov 20 23:43:24 UTC 2012 - crrodriguez@opensuse.org
+
+- Curl 7.28.1
+* FTP: prevent the multi interface from blocking Obsoletes
+  curl-ftp-prevent-the-multi-interface-from-blocking.patch
+* don't send '#' fragments when using proxy
+* OpenSSL: Disable SSL/TLS compression - avoid the "CRIME" attack
+* TFTP: handle resend
+* memory leak: CURLOPT_RESOLVE with multi interface
+* SSL: Several SSL-backend related fixes
+

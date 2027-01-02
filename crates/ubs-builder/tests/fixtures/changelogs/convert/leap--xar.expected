@@ -1,0 +1,7 @@
+* Sun Dec 30 2007 Pascal Bleser <guru@unixtech.be> 
+- made libxar comply with the openSUSE Shared Library Packaging Policy
+- update to 1.5.2
+* Mon Aug 13 2007 Pascal Bleser <guru@unixtech.be>
+- update to 1.5.1
+* Thu May 31 2007 Pascal Bleser <guru@unixtech.be> 
+- new package

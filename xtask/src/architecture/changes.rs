@@ -125,6 +125,20 @@ pub(super) fn select<'a>(
         if verify_solv || affected(&asan_solv) {
             reasons.entry("asan_solv").or_insert(path);
         }
+        if ci
+            || path
+                .strip_prefix("crates/ubs-builder/")
+                .is_some_and(|path| {
+                    matches!(
+                        path,
+                        "src/runtime/rpm/changelog.rs" | "tests/changelog_corpus.rs"
+                    ) || path.starts_with("src/runtime/rpm/changelog/")
+                        || path.starts_with("tests/fixtures/changelogs/")
+                        || path.starts_with("tests/changelog-dataset/")
+                })
+        {
+            reasons.entry("rpm_changelog").or_insert(path);
+        }
     }
 
     Ok(ChangePlan {
@@ -135,6 +149,7 @@ pub(super) fn select<'a>(
         loom: reasons.contains_key("loom"),
         miri: reasons.contains_key("miri"),
         asan_solv: reasons.contains_key("asan_solv"),
+        rpm_changelog: reasons.contains_key("rpm_changelog"),
         rust_tests: reasons.contains_key("rust_tests"),
         recipe_corpus: reasons.contains_key("recipe_corpus"),
         reasons,

@@ -1,0 +1,15 @@
+* Thu Dec 12 2002 ke@suse.de
+- Update to version 2.4.30; NEWS from http://xmlsoft.org/:
+  * Main changes are the addition of a new API set closely based on
+    the C#/ECMA-334 XmlTextReader interface, allowing to scan an XML
+    document in a forward only way but in (near) constant memory size.
+  * Fix for prev in python bindings.
+  * Fix for entities handling (Marcus Clarke), replacing patch from
+    2002-12-02.
+  * Refactor the XML and HTML dumps to a single code path, fix XHTML1
+    dump.
+  * Fix for URI parsing when handling URNs with fragment identifiers
+  * Fix for HTTP URL escaping problem.
+  * Adde an TextXmlReader (C#) like API (work in progress).
+  * Rewrote the API in XML generation script, includes a C parser and saves
+    more informations needed for C# bindings.

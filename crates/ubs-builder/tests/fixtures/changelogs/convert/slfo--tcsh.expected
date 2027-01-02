@@ -1,0 +1,25 @@
+* Wed Jun 16 1999 ro@suse.de
+- create localedirs before make install
+* Fri Jun 11 1999 werner@suse.de
+- New version
+  Fri Mar 12 14:21:46 MET 1999
+  - Fix SIGSEGV caused different sizes of FILSIZ and BUFSIZE
+  - New version
+  - Restore missed MAXNAMLEN
+  - Make it alpha compile
+* Thu Dec  3 1998 werner@suse.de
+- Fix SIGSEGV with SYSMALOC
+  * alloc n+1 not n chunks
+  * set freed pointer to (ptr_t)NULL
+* Wed Sep 16 1998 werner@suse.de
+- Stupid error fixed
+* Tue Sep 15 1998 werner@suse.de
+- Security fix
+  - Avoid I/O trouble, use POSIX
+* Wed Oct 22 1997 werner@suse.de
+- Updatet FAQ.tcsh
+  - Better installation: remove old files before linking
+* Thu Jan  2 1997 bs@suse.de
+  added FAQ.tcsh
+* Thu Jan  2 1997 werner@suse.de
+- Neue Version 6.07.02 mit einigen Fixes

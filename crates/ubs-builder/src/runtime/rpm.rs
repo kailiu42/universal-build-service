@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod buildtime;
-mod changelog;
+pub mod changelog;
 mod check_files;
 mod header;
 
@@ -476,7 +476,7 @@ fn read_changelog(root: &Path, relative: &Path) -> Result<Option<Vec<u8>>> {
         input.len() <= changelog::MAX_CHANGELOG_BYTES,
         "input exceeds size limit"
     );
-    changelog::convert(&input)
+    changelog::convert_for_spec(&input)
 }
 
 fn make_baselibs(context: &mut Context<'_>) -> Result<()> {

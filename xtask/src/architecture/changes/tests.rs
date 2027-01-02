@@ -11,6 +11,7 @@ fn fixture() -> (Workspace, Plan) {
     for (name, edges) in [
         ("ubs-admin", &[("config", "normal")][..]),
         ("ubs-api", &[]),
+        ("ubs-builder", &[]),
         ("ubs-proto", &[]),
         ("ubs-qa", &[]),
         ("ubs-solv", &[("ubs-solv-sys", "normal")]),
@@ -83,15 +84,52 @@ fn selects_only_affected_jobs() -> Result<()> {
         (".github/scripts/verify-plan.jq", "fuzz loom miri asan_solv"),
         (
             ".github/workflows/ci.yml",
-            "helm proto fuzz loom miri asan_solv",
+            "helm proto fuzz loom miri asan_solv rpm_changelog",
         ),
         (".github/workflows/images.yml", ""),
-        ("Cargo.lock", "helm proto fuzz loom miri asan_solv"),
+        (
+            "Cargo.lock",
+            "helm proto fuzz loom miri asan_solv rpm_changelog",
+        ),
         (
             "crates/model-old/src/lib.rs",
-            "helm proto fuzz loom miri asan_solv",
+            "helm proto fuzz loom miri asan_solv rpm_changelog",
         ),
-        ("xtask/src/main.rs", "helm proto fuzz loom miri asan_solv"),
+        (
+            "xtask/src/main.rs",
+            "helm proto fuzz loom miri asan_solv rpm_changelog",
+        ),
+        (
+            ".github/actions/ci-changes/action.yml",
+            "helm proto fuzz loom miri asan_solv rpm_changelog",
+        ),
+        (
+            "crates/ubs-builder/src/runtime/rpm/changelog.rs",
+            "rpm_changelog",
+        ),
+        (
+            "crates/ubs-builder/src/runtime/rpm/changelog/date.rs",
+            "rpm_changelog",
+        ),
+        ("crates/ubs-builder/src/runtime/rpm.rs", ""),
+        ("crates/ubs-builder/src/runtime/rpm/other.rs", ""),
+        (
+            "crates/ubs-builder/tests/changelog_corpus.rs",
+            "rpm_changelog",
+        ),
+        (
+            "crates/ubs-builder/tests/fixtures/changelogs/convert/zlib.changes",
+            "rpm_changelog",
+        ),
+        (
+            "crates/ubs-builder/tests/changelog-dataset/fetch.py",
+            "rpm_changelog",
+        ),
+        ("crates/ubs-builder/tests/fixtures/changelogs-old/a", ""),
+        (
+            "crates/ubs-builder/tests/changelog-dataset-old/fetch.py",
+            "",
+        ),
     ] {
         let result = select(&workspace, &plan, path)?;
         let selected = [
@@ -101,6 +139,7 @@ fn selects_only_affected_jobs() -> Result<()> {
             ("loom", result.loom),
             ("miri", result.miri),
             ("asan_solv", result.asan_solv),
+            ("rpm_changelog", result.rpm_changelog),
         ]
         .into_iter()
         .filter_map(|(name, run)| run.then_some(name))
@@ -146,10 +185,19 @@ fn preserves_first_reason_across_nul_delimited_paths() -> Result<()> {
     let result = select(
         &workspace,
         &plan,
-        "deploy/helm/a\nb\0crates/ubs-proto/x.proto\0deploy/helm/c\0",
+        concat!(
+            "deploy/helm/a\nb\0crates/ubs-proto/x.proto\0deploy/helm/c\0",
+            "crates/ubs-builder/src/runtime/rpm.rs\0",
+            "crates/ubs-builder/tests/changelog_corpus.rs\0",
+            "Cargo.lock\0",
+        ),
     )?;
     assert_eq!(result.reasons["helm"], "deploy/helm/a\nb");
     assert_eq!(result.reasons["proto"], "crates/ubs-proto/x.proto");
+    assert_eq!(
+        result.reasons["rpm_changelog"],
+        "crates/ubs-builder/tests/changelog_corpus.rs"
+    );
     Ok(())
 }
 
