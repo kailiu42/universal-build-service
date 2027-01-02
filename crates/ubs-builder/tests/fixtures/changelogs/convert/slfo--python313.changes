@@ -1,0 +1,11 @@
+-------------------------------------------------------------------
+Tue Feb 20 18:12:05 UTC 2024 - Matej Cepl <mcepl@cepl.eu>
+
+- Add gh115133-XMLPullParserTest-fail.patch to make
+  Python building with the current libexpat 2.6.0
+  (gh#python/cpython#115133).
+- Switch to %%autopatch. Let’s try it as an experiment, and if we
+  need conditional patch, we should put condition inside of it.
+- Remove double definition of /usr/bin/idle%%{version} in
+  %%files.
+

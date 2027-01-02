@@ -1,0 +1,14 @@
+* Thu Jan  2 1997 werner@suse.de
+- Anpassung von terminfo an das XTerm app-defaults
+  - Einige Fixes in der Intialisierung und Handling
+    von Escape-Sequenzen des xterms aus XFree86[tm]-3.2
+* Thu Jan  2 1997 florian@suse.de
+- update to version 961102
+* Thu Jan  2 1997 florian@suse.de
+- Update auf die neuste ncurses-Version.
+- 'xterm' ist fuer XFree86 3.1.2G.  Falls jemand noch ein altes XFree86
+  benutzen will, sollte man 'xterm-base' verwenden.
+- Falls es Probleme gibt, kann man anstatt /lib/libncurses.so.1.9.9g
+  auch /lib/libncurses.so.1.9.9e verwenden. (g-Version einfach umbenennen
+  und ldconfig starten.) Dann sollte man aber keine Programme mehr
+  kompilieren...

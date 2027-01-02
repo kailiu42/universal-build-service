@@ -1,0 +1,9 @@
+_service:set_version:ishiiruka-dolphin.spec
+_service
+_service:obs_scm:ishiiruka-dolphin-5.0.20220626+git.cba6d727.obscpio
+_service:obs_scm:ishiiruka-dolphin.obsinfo
+_service:set_version:ishiiruka-dolphin.spec
+dolphin-emu.appdata.xml
+dolphin-emu.png
+ishiiruka-dolphin.changes
+ishiiruka-dolphin.spec

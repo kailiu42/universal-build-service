@@ -1,0 +1,4 @@
+* Thu Apr  7 2022 Christoph Junghans <junghans@votca.org>
+- add hdf5-wrappers.patch from Fedora, so strip flags from
+  wrappers and prefer shared linking
+- add missing zlib-devel devel dep

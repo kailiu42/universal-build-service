@@ -1,0 +1,15 @@
+_service:set_version:python-tn3270.spec
+_service
+_service:recompress:tar_scm:python-tn3270-5.5.1+git20261030.tar.xz
+_service:set_version:debian.changelog
+_service:set_version:python-tn3270.dsc
+_service:set_version:python-tn3270.spec
+_service:tar_scm:_servicedata
+_service:tar_scm:python-tn3270.changes
+debian.changelog
+debian.compat
+debian.control
+debian.rules
+python-tn3270.changes
+python-tn3270.dsc
+python-tn3270.spec

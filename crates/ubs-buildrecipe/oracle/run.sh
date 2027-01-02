@@ -3,20 +3,23 @@ set -euo pipefail
 oracle=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 case ${1:-} in
-    --build|--batch|--spec-batch) expected=1 ;;
+    --build|--batch|--spec-batch|--changelog|--changelog-batch) expected=1 ;;
+    --changelog-select) expected=2 ;; # A spec stem and zero or more candidates.
     prjconf|macros|expand|spec|recipe|version|rich) expected=2 ;;
     *) expected=0 ;;
 esac
-if [[ $expected == 0 || $# != "$expected" ]]; then
-    echo "Usage: $0 --build | --batch | --spec-batch | KIND CASE_DIR" >&2
+if [[ $expected == 0 ]] ||
+   [[ $1 == --changelog-select && $# -lt 2 ]] ||
+   [[ $1 != --changelog-select && $# != "$expected" ]]; then
+    echo "Usage: $0 --build | --batch | --spec-batch | KIND CASE_DIR | --changelog | --changelog-batch | --changelog-select SPEC_STEM [CANDIDATES...]" >&2
     exit 2
 fi
 
 if [[ -n ${OBS_BUILD_CHECKOUT:-} ]]; then
     # Explicit local opt-in for golden generation without a container runtime.
     # Do not enable in CI or with corpus inputs: Perl executes on the host.
-    if [[ $1 == --spec-batch ]]; then
-        echo "The spec batch oracle requires a container" >&2
+    if [[ $1 == --spec-batch || $1 == --changelog* ]]; then
+        echo "The $1 oracle requires a container" >&2
         exit 2
     fi
     upstream=$(cd -- "$OBS_BUILD_CHECKOUT" && pwd)
@@ -61,6 +64,25 @@ image=${ORACLE_IMAGE:-$("$oracle/run.sh" --build)}
 sandbox=(--rm --pull=never -i --network=none --read-only --cap-drop=ALL
     --security-opt=no-new-privileges --pids-limit=32 --memory="${ORACLE_MEMORY:-512m}" --cpus=1
     --user 65534:65534)
+case $1 in
+    --changelog)
+        exec timeout --foreground -- "${ORACLE_TIMEOUT:-45s}" \
+            "$runtime" run "${sandbox[@]}" --entrypoint /usr/bin/perl "$image" \
+            /upstream/changelog2spec --target rpm
+        ;;
+    --changelog-select)
+        shift
+        exec timeout --foreground -- "${ORACLE_TIMEOUT:-45s}" \
+            "$runtime" run "${sandbox[@]}" --entrypoint /usr/bin/perl "$image" \
+            /upstream/changelog2spec --selftest "$@"
+        ;;
+    --changelog-batch)
+        exec timeout --foreground -- "${ORACLE_BATCH_TIMEOUT:-1h}" \
+            "$runtime" run "${sandbox[@]}" --sig-proxy=true \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 \
+            --entrypoint /usr/bin/perl "$image" /oracle/changelog-batch.pl
+        ;;
+esac
 if [[ $1 == --batch || $1 == --spec-batch ]]; then
     batch_timeout=1200s
     if [[ $1 == --spec-batch ]]; then

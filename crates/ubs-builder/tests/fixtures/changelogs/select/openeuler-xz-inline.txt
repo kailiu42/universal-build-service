@@ -1,0 +1,10 @@
+xz.spec
+0001-fix-CVE-2024-47611.patch
+add-sw_64-support.patch
+colorxzgrep.csh
+colorxzgrep.sh
+xz-5.4.7.tar.xz
+xz-5213-547-562-libtool.patch
+xz-cve-2025-31115.patch
+xz.spec
+xz.yaml

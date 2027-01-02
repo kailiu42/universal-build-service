@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::Render;
+
 const MONTHS: [&[u8; 3]; 12] = [
     b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
 ];
@@ -14,11 +16,16 @@ pub(super) struct Date {
     day: i32,
     seconds: i32,
     offset: i32,
+    reference_offset: Option<i32>,
 }
 
 impl Date {
     pub(super) fn offset(&self) -> i32 {
         self.offset
+    }
+
+    pub(super) fn reference_offset(&self) -> Option<i32> {
+        self.reference_offset
     }
 
     pub(super) fn rpm_day(&self, first_offset: i32) -> i32 {
@@ -44,6 +51,97 @@ impl Date {
         }
         text
     }
+}
+
+pub(super) fn parse_heading(line: &[u8], render: Render) -> Option<(Date, &[u8])> {
+    let mut line = line.strip_prefix(b"* ").unwrap_or(line);
+    if !line.first().is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let weekday = token(&mut line)?;
+    let month = token(&mut line)?;
+    if !weekday.iter().all(u8::is_ascii_alphabetic) || !month.iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let line = trim_start(line);
+    if !line.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+
+    // OBS headings have a year before the author/address separator. A minus
+    // in the timestamp isn't part of the heading grammar.
+    let address = line.iter().rposition(|&byte| byte == b'@')?;
+    let date_end = line[..address]
+        .iter()
+        .position(|&byte| byte == b'-')
+        .unwrap_or(address);
+    let year_at = 1 + line
+        .get(1..date_end)?
+        .windows(4)
+        .position(|word| word.iter().all(u8::is_ascii_digit))?;
+    let end = year_at + 4;
+    let numeric_zone = line[year_at - 1] == b'+';
+    // In this legacy heading grammar a positive HHMM offset can be the
+    // first four-digit field. Date::Parse then sees a date without a year,
+    // while the actual year remains in the author field.
+    let (year, fields) = if numeric_zone {
+        if render == Render::Spec {
+            return None; // Let the extended timestamp parser use the explicit year.
+        }
+        (current_utc_year()?, &line[..end])
+    } else {
+        (decimal(&line[year_at..end])?, &line[..year_at])
+    };
+    let mut author = trim_start(&line[end..]);
+    if let Some(rest) = author.strip_prefix(b"-") {
+        author = trim_start(rest);
+    }
+
+    let mut tokens = fields.split(is_space).filter(|field| !field.is_empty());
+    let day = tokens.next().and_then(decimal);
+    let mut time = tokens.next();
+    let mut zone = tokens.next();
+    if zone.is_none() && time.is_some_and(|word| !word.contains(&b':')) {
+        zone = time.take();
+    }
+    let modifier = tokens.next();
+    let offset = match (zone, modifier) {
+        (None, None) => Some(0),
+        (Some(zone), None) => zone_offset(zone),
+        (Some(zone), Some(dst)) if dst.eq_ignore_ascii_case(b"dst") => {
+            zone_offset(zone).map(|offset| offset + 3600)
+        }
+        _ => None,
+    };
+    let reference_offset = if modifier.is_none() {
+        zone.filter(|word| {
+            (3..=6).contains(&word.len()) && word.iter().all(u8::is_ascii_alphabetic)
+        })
+        .and_then(zone_offset)
+    } else {
+        None
+    };
+    let calendar = day.and_then(|day| {
+        let month = month_index(month.get(..3)?)?;
+        calendar_day(year, month, day)
+    });
+    let has_time = fields
+        .windows(3)
+        .any(|part| part[0].is_ascii_digit() && part[1] == b':' && part[2].is_ascii_digit());
+    let fallback = if has_time { 0 } else { NOON };
+    let (seconds, offset) = match (calendar, time.map_or(Some(NOON), clock), offset) {
+        (Some(_), Some(seconds), Some(offset)) => (seconds, offset),
+        _ => (fallback, 0),
+    };
+    Some((
+        Date {
+            day: calendar.unwrap_or_else(|| days_before_year(year)),
+            seconds,
+            offset,
+            reference_offset,
+        },
+        author,
+    ))
 }
 
 pub(super) fn parse(mut line: &[u8]) -> Option<(Date, &[u8])> {
@@ -81,14 +179,9 @@ pub(super) fn parse(mut line: &[u8]) -> Option<(Date, &[u8])> {
         return None;
     }
 
-    let year_start = days_before_year(year);
     let calendar = month
-        .filter(|&month| day_text.len() <= 2 && (1..=month_length(year, month)).contains(&day))
-        .map(|month| (month, day));
-    let day = calendar.map_or(year_start, |(month, day)| {
-        let preceding_days: i32 = (0..month).map(|index| month_length(year, index)).sum();
-        year_start + preceding_days + day - 1
-    });
+        .filter(|_| day_text.len() <= 2)
+        .and_then(|month| calendar_day(year, month, day));
     // If the full timestamp is invalid but the calendar fields are valid,
     // keep the calendar date rather than dropping directly to January 1.
     let (seconds, offset) = match (calendar, seconds) {
@@ -97,9 +190,10 @@ pub(super) fn parse(mut line: &[u8]) -> Option<(Date, &[u8])> {
     };
     Some((
         Date {
-            day,
+            day: calendar.unwrap_or_else(|| days_before_year(year)),
             seconds,
             offset,
+            reference_offset: None,
         },
         author,
     ))
@@ -139,12 +233,18 @@ fn year(text: &[u8]) -> Option<i32> {
 }
 
 fn clock(text: &[u8]) -> Option<i32> {
-    let [h1, h2, b':', m1, m2, b':', s1, s2] = *text else {
-        return None;
+    let mut words = text.split(|&byte| byte == b':');
+    let component = |word: &[u8]| {
+        (!word.is_empty() && word.len() <= 2)
+            .then(|| decimal(word))
+            .flatten()
     };
-    let hours = decimal(&[h1, h2])?;
-    let minutes = decimal(&[m1, m2])?;
-    let seconds = decimal(&[s1, s2])?;
+    let hours = component(words.next()?)?;
+    let minutes = component(words.next()?)?;
+    let seconds = words.next().map_or(Some(0), component)?;
+    if words.next().is_some() {
+        return None;
+    }
     (hours < 24 && minutes < 60 && seconds <= 60).then_some(hours * 3600 + minutes * 60 + seconds)
 }
 
@@ -257,6 +357,22 @@ fn month_length(year: i32, month: usize) -> i32 {
         3 | 5 | 8 | 10 => 30,
         _ => 31,
     }
+}
+
+fn calendar_day(year: i32, month: usize, day: i32) -> Option<i32> {
+    (1..=month_length(year, month)).contains(&day).then(|| {
+        let preceding_days: i32 = (0..month).map(|index| month_length(year, index)).sum();
+        days_before_year(year) + preceding_days + day - 1
+    })
+}
+
+fn current_utc_year() -> Option<i32> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let days = i32::try_from(seconds / SECONDS_PER_DAY as u64).ok()?;
+    Some(civil_date(days.checked_add(days_before_year(1970))?).0)
 }
 
 fn civil_date(days: i32) -> (i32, usize, i32) {

@@ -1,0 +1,16 @@
+* Tue Jan 25 2000 ro@suse.de
+- update to 1.0.5
+- manpages to /usr/share using macro
+* Mon Sep 13 1999 bs@suse.de
+- ran old prepare_spec on spec file to switch to new prepare_spec.
+* Tue Jun 29 1999 ro@suse.de
+- moved from /usr/X11R6 to /usr
+* Mon Jun 28 1999 ro@suse.de
+- update to 1.0.3
+* Wed Feb 17 1999 ro@suse.de
+- added .so.2 link
+* Fri Jan 22 1999 ro@suse.de
+- bump version to 2.1.0 (the version of the installed library)
+* Fri Mar 20 1998 ro@suse.de
+- extracted package from libgr tree
+  update to version 1.0.1

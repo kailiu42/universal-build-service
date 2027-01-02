@@ -1,0 +1,8 @@
+_service:set_version:tartube.spec
+_service
+_service:recompress:tar_scm:tartube-2.5.x+git.20260921T142946~823e873.tar.xz
+_service:set_version:tartube.spec
+_service:tar_scm:_servicedata
+_service:tar_scm:tartube.changes
+tartube.changes
+tartube.spec

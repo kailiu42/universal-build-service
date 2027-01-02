@@ -1,0 +1,5 @@
+* Thu Jul 19 2012 llunak@suse.com
+- make link time optimization plugin accessible to ar/nm/ranlib
+- build the plugin properly
+* Sat Jul 14 2012 adrian@suse.de
+- fix arm build
