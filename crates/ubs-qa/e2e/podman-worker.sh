@@ -169,7 +169,11 @@ up() {
         die "a systemd definition for $unit already exists"
     [[ -z $(ss -H -ltn 'sport = :9466') ]] || die 'worker telemetry port 9466 is in use'
 
-    root mkdir -p /etc/ubs
+    if ! root test -d /etc/ubs; then
+        # sudo inherits the fixture's private umask. The service account must
+        # be able to traverse this directory, not read the secrets within it.
+        root install -d -m 0755 /etc/ubs
+    fi
     root mkdir -m 0700 "$private"
     openssl rand -hex 32 >"$owner"
     root install -m 0600 "$owner" "$private/owner"
@@ -228,6 +232,10 @@ cache:
 telemetry:
   listen: 127.0.0.1:9466
 YAML
+    sudo -n -u "$account" test -r "$config" ||
+        die "service account cannot read $config (check /etc/ubs traversal)"
+    sudo -n -u "$account" test -r "$private/client-secret" ||
+        die 'service account cannot read its credential'
     install_binary
     load_image
     root install -o root -g root -m 0644 "$repo/deploy/worker/ubs-worker-podman@.service" "$template"
