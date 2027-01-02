@@ -2,12 +2,12 @@ use std::{fmt, time::Duration};
 
 use anyhow::{anyhow, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use reqwest::{Client, redirect, retry};
+use reqwest::{Client, StatusCode, redirect, retry};
 use serde::{Deserialize, Deserializer, de, de::DeserializeOwned};
 use time::OffsetDateTime;
 use tokio::{
     sync::Semaphore,
-    time::{Instant, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 use ubs_backend::diagnostics::v1::{
     DaemonRole, ProbeState, RoleProbe, SchedulerQueueAge, StorageVolume,
@@ -17,10 +17,21 @@ use url::Url;
 const STATUS_PATH: &str = "/internal/status";
 const PROBE_SLOTS: usize = 16;
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+// Leave room for a short retry and semaphore wait without extending worker reads.
+const COMPONENT_ROUND_TIMEOUT: Duration = Duration::from_secs(5);
+const COMPONENT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+const COMPONENT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const COMPONENT_RETRY_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_BODY: usize = 64 * 1024;
 const MAX_HEADER: usize = 1024;
 const SCHEDULER_QUEUE_AGE: &str = "ubs-scheduler-queue-age";
 const STORAGE_VOLUME: &str = "ubs-storage-volume";
+
+#[derive(Clone, Copy)]
+enum ProbePolicy {
+    Components,
+    Diagnostics,
+}
 
 /// A fixed set of management targets and the resources shared by their probes.
 pub(crate) struct Probes {
@@ -79,11 +90,13 @@ impl Probes {
     }
 
     /// Returns one slot per target in ID order, including any results already completed at the deadline.
-    pub(crate) async fn collect(
-        &self,
-        deadline: Instant,
-    ) -> Vec<(&Target, Result<Report, ProbeFailure>)> {
-        self.collect_matching(deadline, |_| true).await
+    pub(crate) async fn collect(&self) -> Vec<(&Target, Result<Report, ProbeFailure>)> {
+        self.collect_by(
+            Instant::now() + COMPONENT_ROUND_TIMEOUT,
+            ProbePolicy::Components,
+            |_| true,
+        )
+        .await
     }
 
     /// The predicate selects among configured targets, never caller-supplied origins.
@@ -92,18 +105,31 @@ impl Probes {
         deadline: Instant,
         matches: impl Fn(&Target) -> bool,
     ) -> Vec<(&Target, Result<Report, ProbeFailure>)> {
+        self.collect_by(deadline, ProbePolicy::Diagnostics, matches)
+            .await
+    }
+
+    async fn collect_by(
+        &self,
+        deadline: Instant,
+        policy: ProbePolicy,
+        matches: impl Fn(&Target) -> bool,
+    ) -> Vec<(&Target, Result<Report, ProbeFailure>)> {
         let mut results: Vec<_> = self
             .targets
             .iter()
             .filter(|target| matches(target))
             .map(|target| (target, Err(ProbeFailure::Timeout)))
             .collect();
-        let mut pending: FuturesUnordered<_> = results
-            .iter()
-            .map(|&(target, _)| target)
-            .enumerate()
-            .map(|(index, target)| async move { (index, self.probe_by(target, deadline).await) })
-            .collect();
+        let mut pending: FuturesUnordered<_> =
+            results
+                .iter()
+                .map(|&(target, _)| target)
+                .enumerate()
+                .map(|(index, target)| async move {
+                    (index, self.probe_by(target, deadline, policy).await)
+                })
+                .collect();
 
         // Store each result immediately; cancellation only discards unfinished probes.
         let _ = timeout_at(deadline, async {
@@ -115,37 +141,68 @@ impl Probes {
         results
     }
 
-    async fn probe_by(&self, target: &Target, deadline: Instant) -> Result<Report, ProbeFailure> {
+    async fn probe_by(
+        &self,
+        target: &Target,
+        deadline: Instant,
+        policy: ProbePolicy,
+    ) -> Result<Report, ProbeFailure> {
         let _permit = self
             .slots
             .acquire()
             .await
             .expect("probe slots are never closed");
-        let started = Instant::now();
-        if started >= deadline {
-            return Err(ProbeFailure::Timeout);
+        let attempt_timeout = match policy {
+            ProbePolicy::Components => COMPONENT_ATTEMPT_TIMEOUT,
+            ProbePolicy::Diagnostics => PROBE_TIMEOUT,
+        };
+        let first = self.attempt(target, deadline, attempt_timeout).await;
+        if let (ProbePolicy::Components, Err(AttemptFailure::Transient(_))) = (policy, &first) {
+            let retry_at = Instant::now() + COMPONENT_RETRY_DELAY;
+            if retry_at < deadline {
+                sleep_until(retry_at).await;
+                return self
+                    .attempt(target, deadline, COMPONENT_RETRY_TIMEOUT)
+                    .await
+                    .map_err(AttemptFailure::reason);
+            }
         }
-        let cutoff = deadline.min(started + PROBE_TIMEOUT);
+        first.map_err(AttemptFailure::reason)
+    }
+
+    async fn attempt(
+        &self,
+        target: &Target,
+        deadline: Instant,
+        budget: Duration,
+    ) -> Result<Report, AttemptFailure> {
+        let started = Instant::now();
+        let timed_out = AttemptFailure::Transient(ProbeFailure::Timeout);
+        if started >= deadline {
+            return Err(timed_out);
+        }
+        let cutoff = deadline.min(started + budget);
         let result = timeout_at(cutoff, self.probe(target)).await;
         match result {
             Ok(result) if Instant::now() < cutoff => result,
-            _ => Err(ProbeFailure::Timeout),
+            _ => Err(timed_out),
         }
     }
 
-    async fn probe(&self, target: &Target) -> Result<Report, ProbeFailure> {
+    async fn probe(&self, target: &Target) -> Result<Report, AttemptFailure> {
         let mut response = self
             .client
             .get(target.endpoint.clone())
             .send()
             .await
-            .map_err(ProbeFailure::transport)?;
-        if !response.status().is_success() {
-            return Err(ProbeFailure::Unavailable);
+            .map_err(AttemptFailure::transport)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AttemptFailure::http(status));
         }
         let length = response.content_length().unwrap_or_default();
         if length > MAX_BODY as u64 {
-            return Err(ProbeFailure::InvalidResponse);
+            return Err(AttemptFailure::INVALID_RESPONSE);
         }
         let headers = response.headers();
         let role = target.daemon_role();
@@ -159,14 +216,14 @@ impl Probes {
             None
         };
         let mut body = Vec::with_capacity(length as usize);
-        while let Some(chunk) = response.chunk().await.map_err(ProbeFailure::transport)? {
+        while let Some(chunk) = response.chunk().await.map_err(AttemptFailure::transport)? {
             if chunk.len() > MAX_BODY - body.len() {
-                return Err(ProbeFailure::InvalidResponse);
+                return Err(AttemptFailure::INVALID_RESPONSE);
             }
             body.extend_from_slice(&chunk);
         }
         let mut report: Report =
-            serde_json::from_slice(&body).map_err(|_| ProbeFailure::InvalidResponse)?;
+            serde_json::from_slice(&body).map_err(|_| AttemptFailure::INVALID_RESPONSE)?;
         if report.attributed_to(target) {
             report.diagnostic_observed_at = Some(OffsetDateTime::now_utc());
             report.scheduler_queue_age = queue_age;
@@ -376,12 +433,34 @@ pub(crate) enum ProbeFailure {
     InvalidResponse,
 }
 
-impl ProbeFailure {
+enum AttemptFailure {
+    Transient(ProbeFailure),
+    Permanent(ProbeFailure),
+}
+
+impl AttemptFailure {
+    const INVALID_RESPONSE: Self = Self::Permanent(ProbeFailure::InvalidResponse);
+
+    fn reason(self) -> ProbeFailure {
+        match self {
+            Self::Transient(reason) | Self::Permanent(reason) => reason,
+        }
+    }
+
+    fn http(status: StatusCode) -> Self {
+        match status {
+            StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT => Self::Transient(ProbeFailure::Unavailable),
+            _ => Self::Permanent(ProbeFailure::Unavailable),
+        }
+    }
+
     fn transport(error: reqwest::Error) -> Self {
         if error.is_timeout() {
-            Self::Timeout
+            Self::Transient(ProbeFailure::Timeout)
         } else {
-            Self::Unavailable
+            Self::Transient(ProbeFailure::Unavailable)
         }
     }
 }
@@ -477,6 +556,30 @@ mod tests {
                     .unwrap();
             assert_eq!(report.attributed_to(&probes.targets[0]), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn diagnostic_probes_do_not_retry_unavailable_targets() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path(STATUS_PATH))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = serde_json::json!([
+            {"id": "dispatcher-1", "role": "dispatcher", "origin": server.uri()}
+        ]);
+        let probes = Probes::new(&config.to_string()).unwrap();
+        let results = probes
+            .collect_matching(Instant::now() + PROBE_TIMEOUT, |_| true)
+            .await;
+        assert_eq!(
+            results[0].1.as_ref().unwrap_err(),
+            &ProbeFailure::Unavailable
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::{
     io::{self, Write as _},
+    net,
     num::NonZeroU32,
     path::PathBuf,
     sync::Arc,
@@ -25,7 +26,7 @@ use ubs_dispatcher::{Gateway, pesign_preflight, server::WorkerServer};
 use ubs_model::types::ProjectName;
 use ubs_source::placement::PgShardCatalog;
 use ubs_storage_client::{ServiceToken, ShardRouter, StorageClient};
-use ubs_telemetry::{Health, LogFormat, LogOptions, Readiness, init_logging};
+use ubs_telemetry::{Health, LogFormat, LogOptions, MetricsHandle, Readiness, init_logging};
 
 use super::{Component, heartbeat, serve_management};
 
@@ -82,9 +83,8 @@ pub async fn run(args: Args) -> Result<()> {
     let health = Health::new();
     let database_ready = health.component("database");
     let listener_ready = health.component("listener");
-    let admin = TcpListener::bind(config.probes.listen)
-        .await
-        .context("bind dispatcher admin listener")?;
+    let admin =
+        net::TcpListener::bind(config.probes.listen).context("bind dispatcher admin listener")?;
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -100,12 +100,8 @@ pub async fn run(args: Args) -> Result<()> {
     };
     let shutdown = CancellationToken::new();
     let admin_shutdown = CancellationToken::new();
-    let admin = serve_management(
-        admin,
-        Component::Dispatcher.status(health),
-        metrics,
-        &admin_shutdown,
-    );
+    let _admin_guard = admin_shutdown.clone().drop_guard();
+    let admin = spawn_management(admin, health, metrics, admin_shutdown.clone());
 
     // The connection is lazy; Valkey availability does not gate readiness.
     let interval = config.dispatcher.heartbeat_interval();
@@ -141,7 +137,10 @@ pub async fn run(args: Args) -> Result<()> {
             result
         },
         async {
-            let result = admin.await.context("serve dispatcher admin listener");
+            let result = admin
+                .await
+                .context("join dispatcher management runtime")
+                .and_then(|result| result);
             shutdown.cancel();
             result
         },
@@ -165,6 +164,33 @@ pub async fn run(args: Args) -> Result<()> {
         ),
     );
     data.and(admin).and(signal)
+}
+
+fn spawn_management(
+    admin: net::TcpListener,
+    health: Health,
+    metrics: MetricsHandle,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<Result<()>> {
+    // Worker RPCs can do synchronous work; keep their executor off the status path.
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("create dispatcher management runtime")?;
+        runtime.block_on(async {
+            admin.set_nonblocking(true)?;
+            let admin =
+                TcpListener::from_std(admin).context("register dispatcher admin listener")?;
+            serve_management(
+                admin,
+                Component::Dispatcher.status(health),
+                metrics,
+                &shutdown,
+            )
+            .await
+        })
+    })
 }
 
 async fn run_pesign_preflight(options: &LoadOptions, project: &ProjectName) -> Result<()> {
@@ -254,4 +280,47 @@ async fn monitor_database(db: &Db, ready: &Readiness, shutdown: &CancellationTok
         }
     }
     ready.set(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn status_responds_while_the_dispatcher_runtime_cannot_poll() -> Result<()> {
+        let admin = net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0))?;
+        let addr = admin.local_addr()?;
+        let health = Health::new();
+        health.component("database").set(true);
+        let shutdown = CancellationToken::new();
+        let _guard = shutdown.clone().drop_guard();
+        let management = spawn_management(
+            admin,
+            health,
+            ubs_telemetry::install_metrics()?,
+            shutdown.clone(),
+        );
+
+        // Blocking here prevents the dispatcher's entire test runtime from polling.
+        let mut socket = net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        socket.write_all(
+            b"GET /internal/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )?;
+        let mut response = String::new();
+        socket.read_to_string(&mut response)?;
+        let (headers, body) = response
+            .split_once("\r\n\r\n")
+            .context("read HTTP response")?;
+        assert!(headers.starts_with("HTTP/1.1 200 "));
+        let report: serde_json::Value = serde_json::from_str(body)?;
+        assert_eq!(report["name"], "dispatcher");
+        assert_eq!(report["status"], "healthy");
+
+        shutdown.cancel();
+        time::timeout(Duration::from_secs(2), management).await???;
+        Ok(())
+    }
 }

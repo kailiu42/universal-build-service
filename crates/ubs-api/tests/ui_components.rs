@@ -11,7 +11,10 @@ mod workers;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -336,6 +339,8 @@ async fn control_plane_probes_isolate_failures_and_publish_only_safe_metadata() 
         .await
         .expect("recorded probes");
     assert_eq!(received.len(), 1, "the redirect must not be followed");
+    assert_eq!(redirect.received_requests().await.unwrap().len(), 1);
+    assert_eq!(invalid.received_requests().await.unwrap().len(), 1);
     assert_eq!(received[0].url.path(), INTERNAL_STATUS);
     for header in ["authorization", "cookie"] {
         assert!(
@@ -364,11 +369,11 @@ async fn control_plane_probes_isolate_failures_and_publish_only_safe_metadata() 
         .expect("configure several waves of probes")
         .router();
     let result = timeout(
-        Duration::from_millis(3_500),
+        Duration::from_secs(6),
         inventory(&router, Request::get(COMPONENTS)),
     )
     .await
-    .expect("probe round must finish within the two-second budget plus scheduling slack");
+    .expect("probe round must finish within the five-second budget plus scheduling slack");
     let rows = result["components"].as_array().expect("component array");
     assert_eq!(rows[1]["id"], "publisher-1");
     assert_eq!(rows[1]["status"], "healthy", "retain completed probe");
@@ -382,6 +387,66 @@ async fn control_plane_probes_isolate_failures_and_publish_only_safe_metadata() 
         assert_eq!(row["status"], "unreachable", "{}", row["id"]);
         assert_eq!(row["reason"], "timeout", "{}", row["id"]);
     }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn control_plane_probes_recover_slow_and_transient_status_responses() {
+    let db = TestDb::start().await;
+    let healthy = ResponseTemplate::new(200).set_body_json(json!({"status": "healthy"}));
+    let slow = status_server(healthy.clone().set_delay(Duration::from_millis(1_400))).await;
+    let stalls = MockServer::start().await;
+    let unavailable = MockServer::start().await;
+    let down = status_server(ResponseTemplate::new(503)).await;
+    for (server, first) in [
+        (&stalls, healthy.clone().set_delay(Duration::from_secs(7))),
+        (&unavailable, ResponseTemplate::new(503)),
+    ] {
+        let first_request = AtomicBool::new(true);
+        let healthy = healthy.clone();
+        Mock::given(method("GET"))
+            .and(path(INTERNAL_STATUS))
+            .respond_with(move |_: &wiremock::Request| {
+                if first_request.swap(false, Ordering::Relaxed) {
+                    first.clone()
+                } else {
+                    healthy.clone()
+                }
+            })
+            .expect(2)
+            .mount(server)
+            .await;
+    }
+    let config = targets(&[
+        ("dispatcher-1", "dispatcher", &slow.uri()),
+        ("dispatcher-2", "dispatcher", &stalls.uri()),
+        ("dispatcher-3", "dispatcher", &unavailable.uri()),
+        ("dispatcher-4", "dispatcher", &down.uri()),
+    ]);
+    let router = api(&db)
+        .with_component_targets(Some(&config))
+        .expect("configure the probes")
+        .router();
+    let result = inventory(&router, Request::get(COMPONENTS)).await;
+    assert_eq!(
+        ids(&result),
+        [
+            "api",
+            "dispatcher-1",
+            "dispatcher-2",
+            "dispatcher-3",
+            "dispatcher-4"
+        ]
+    );
+    let rows = result["components"].as_array().unwrap();
+    for row in &rows[1..4] {
+        assert_eq!(row["status"], "healthy", "{}", row["id"]);
+        assert!(row["reason"].is_null(), "{}", row["id"]);
+    }
+    assert_eq!(rows[4]["status"], "unreachable");
+    assert_eq!(rows[4]["reason"], "unavailable");
+    assert_eq!(slow.received_requests().await.unwrap().len(), 1);
+    assert_eq!(down.received_requests().await.unwrap().len(), 2);
     db.close().await;
 }
 
