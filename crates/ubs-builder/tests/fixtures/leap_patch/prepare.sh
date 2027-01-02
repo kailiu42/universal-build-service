@@ -19,7 +19,7 @@ while read -r digest name _epoch version release arch; do
     base=$repo
     if [[ $arch == src ]]; then base=$source_repo; fi
     fixture_spawn "$cache/$filename" "$arch/$filename" "$digest" "$base"
-done < <(cat -- "$fixture_dir/rpms.lock" "$fixture_dir/inspection-rpms.lock")
+done < <(cat -- "$fixture_dir/rpms.lock" "$fixture_dir/inspection-rpms.lock" "$fixture_dir/filecaps-rpms.lock")
 fixture_wait_all
 
 if ! "$engine" image inspect "$image" >/dev/null 2>&1; then

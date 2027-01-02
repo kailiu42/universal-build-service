@@ -270,6 +270,11 @@ fn extract_distribution(distro: &str, fixtures: &[&Fixture<'_>], curated: bool) 
         assert!(fs::symlink_metadata(root.join("usr/lib64/libc.so.6"))?.is_file());
     }
     let anchor = if curated {
+        if distro == "euler" {
+            assert_filecaps_not_extracted(&root, &headers, "policycoreutils", "/usr/bin/newrole")?;
+        } else {
+            assert_filecaps_not_extracted(&root, &headers, "wireshark", "/usr/bin/dumpcap")?;
+        }
         assert_same_inode(
             &root,
             "usr/share/zoneinfo/Etc/UTC",
@@ -308,6 +313,31 @@ fn extract_distribution(distro: &str, fixtures: &[&Fixture<'_>], curated: bool) 
             path.display()
         );
     }
+    Ok(())
+}
+
+fn assert_filecaps_not_extracted(
+    root: &Path,
+    headers: &[PackageMetadata],
+    package: &str,
+    path: &str,
+) -> Result<()> {
+    let entries = headers[package_index(headers, package)?].get_file_entries()?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path() == Path::new(path))
+        .with_context(|| format!("{package} fixture is missing {path}"))?;
+    assert!(
+        entry.caps().is_some_and(|caps| !caps.is_empty()),
+        "{package} fixture is missing file capabilities for {path}"
+    );
+    let extracted = root.join(Path::new(path).strip_prefix("/")?);
+    assert!(fs::symlink_metadata(&extracted)?.is_file());
+    assert_eq!(
+        rustix::fs::lgetxattr_query(&extracted, "security.capability"),
+        Err(rustix::io::Errno::NODATA),
+        "only the native package transaction may install file capabilities on {path}"
+    );
     Ok(())
 }
 

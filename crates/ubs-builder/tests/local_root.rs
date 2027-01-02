@@ -80,6 +80,29 @@ const TERMINAL_WALL: Duration = Duration::from_secs(45);
 const REPLAY_SOURCE_MTIMES: [u64; 2] = [978_307_200, 1_009_843_200];
 const REPLAY_EPOCH: u64 = 1_735_689_600;
 
+// The upstream Wireshark RPM carries filecaps on dumpcap. Its preinstall
+// scriptlet needs shadow's groupadd and its runtime libraries; dumpcap itself
+// is only inspected, not executed. The inspection lock supplies getcap.
+const FILECAPS_RPMS: &str = concat!(
+    include_str!("fixtures/leap_patch/inspection-rpms.lock"),
+    include_str!("fixtures/leap_patch/filecaps-rpms.lock"),
+);
+const FILECAPS_BUILD_PROBE: &str = r#"
+caps=$(/usr/sbin/getcap /usr/bin/dumpcap)
+printf '%s\n' "$caps"
+test "$caps" = '/usr/bin/dumpcap cap_net_admin,cap_net_raw=ep' || exit 1
+# The build user alone is not enough: check the container runner (PID 1), too.
+for status in /proc/$$/status /proc/1/status; do
+    gawk '
+        /^Cap(Prm|Eff):/ {
+            print FILENAME, $0
+            if (!and(strtonum("0x" $2), lshift(1, 31))) clear++
+        }
+        END { exit (clear != 2) }
+    ' "$status" || exit 1
+done
+"#;
+
 #[derive(Clone, Copy, Debug)]
 enum CheckCase {
     Fails,
@@ -322,11 +345,11 @@ fn open_object(path: &Path, blob: &Blob) -> Result<InputObject> {
     })
 }
 
-fn inputs(fixture: &mut Fixture) -> Result<PublicInputs> {
+fn inputs(fixture: &mut Fixture, build_probe: &str) -> Result<PublicInputs> {
     let cache = required_path("UBS_LEAP_PATCH_FIXTURE")?;
     let source_dir = fixture.work.path().join("source");
     let recipe_path = source_dir.join("patch.spec");
-    let mut recipe = String::new();
+    let mut recipe = None;
     let spec = fixture.spec(
         LOCAL_ID,
         ExecutionProfile {
@@ -335,14 +358,15 @@ fn inputs(fixture: &mut Fixture) -> Result<PublicInputs> {
         },
         true,
         |original| {
-            recipe = original.replacen(
-                "\n%build\n",
-                "\n%build\nprintf '%s\\n' ubs-recipe-wrote-this > /ubs-build/local-root-marker\n",
-                1,
-            );
+            recipe = original.split_once("\n%build\n").map(|(before, build)| {
+                format!(
+                    "{before}\n%build\n{build_probe}printf '%s\\n' ubs-recipe-wrote-this > /ubs-build/local-root-marker\n{build}"
+                )
+            });
             Cow::Borrowed(original)
         },
     )?;
+    let recipe = recipe.context("pinned patch recipe has no build section")?;
     fs::write(&recipe_path, &recipe)?;
     let input = spec.inputs.context("missing fixture inputs")?;
     let object = |id| {
@@ -1109,7 +1133,7 @@ fn compare_native(
                 root: service_root.0.path(),
                 objects: Some(&object_path),
                 offline_config: Some(offline_config.path()),
-                setfcap: launch.setfcap,
+                setfcap: true,
                 cpu: launch.budget.cpu_limit_millis,
                 memory: launch.budget.memory_bytes,
                 run_id: launch.run_id,
@@ -1332,8 +1356,13 @@ fn replay(
     pristine: &Path,
 ) -> Result<()> {
     let staging = tempdir()?;
-    let mut fixture = Fixture::prepare(false)?;
-    let mut public_inputs = inputs(&mut fixture)?;
+    let (extra_rpms, build_probe) = if matches!(backend, ReplayBackend::Oci { .. }) {
+        (FILECAPS_RPMS, FILECAPS_BUILD_PROBE)
+    } else {
+        ("", "")
+    };
+    let mut fixture = Fixture::prepare_with_extra_rpms(false, extra_rpms)?;
+    let mut public_inputs = inputs(&mut fixture, build_probe)?;
     let plan;
     let (mut harness, profile, mut run, kvm_inputs) = match backend {
         ReplayBackend::Kvm { agent, rpms } => {
@@ -1383,7 +1412,7 @@ fn replay(
         const SPEC: &str = "ubs-recipe-check.spec";
         let recipe = include_str!("fixtures/recipe_checks/ubs-recipe-check.spec")
             .replace("@CHECK_STATUS@", case.status());
-        let mut input = inputs(&mut fixture)?;
+        let mut input = inputs(&mut fixture, "")?;
         input.package = PACKAGE.into();
         input.recipe = SPEC.into();
         input.sources = vec![source_bytes(SPEC, recipe.as_bytes())?];
@@ -1758,7 +1787,7 @@ fn reproducibility_rpm_patch_on_fresh_roots() -> Result<()> {
         (Some(REPLAY_EPOCH), REPLAY_SOURCE_MTIMES[1]),
     ] {
         let attempt = tempdir()?;
-        let mut input = inputs(&mut fixture)?;
+        let mut input = inputs(&mut fixture, "")?;
         let source = input
             .sources
             .iter_mut()
@@ -1892,7 +1921,7 @@ fn rpm_service_entry_matches_local() -> Result<()> {
         staging,
         mut harness,
     } = leap_patch_setup()?;
-    let mut fixture = Fixture::prepare(false)?;
+    let mut fixture = Fixture::prepare_with_extra_rpms(false, FILECAPS_RPMS)?;
     let comparison = compare_native(
         &mut harness,
         staging.path(),
@@ -1908,7 +1937,7 @@ fn rpm_service_entry_matches_local() -> Result<()> {
             },
         ),
         budget,
-        inputs(&mut fixture)?,
+        inputs(&mut fixture, FILECAPS_BUILD_PROBE)?,
     )?;
     for log in &comparison.logs {
         for marker in [

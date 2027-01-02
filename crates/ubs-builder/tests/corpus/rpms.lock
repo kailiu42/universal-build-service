@@ -11,6 +11,7 @@ f3f45423da2ed4926ec347da0f02722d668826c00928b174d42bbf2db5bce2a4 curated euler b
 991665ea8b245a2d973e8cc04af5605612c60f436615fa124314bd9c2d51492b curated euler bootstrap OS/x86_64/Packages/libxml2-devel-2.11.9-13.oe2403sp4.x86_64.rpm
 70f6173f2490dd97a3acf8dcd9905b9afed667fa7fbe578bd0ce1b3e82eff187 curated euler bootstrap OS/x86_64/Packages/ncurses-base-6.4-13.oe2403sp4.noarch.rpm
 92adfdbe523c3e2fc847ec784db003884c161ba8fb67ddc71022bc9f76a70ee2 curated euler bootstrap OS/x86_64/Packages/openEuler-rpm-config-30-65.oe2403sp4.x86_64.rpm
+0d1a4d8c845e3f04b77424b957e5bb282f2d9d362af8c6d7ce7f084a4f35e48a curated euler bootstrap everything/x86_64/Packages/policycoreutils-3.5-4.oe2403sp4.x86_64.rpm
 5c471edf960917d8b2620b4d408f450e139e1ff519ea089a43719f7df90d0973 curated euler bootstrap OS/x86_64/Packages/rpm-4.18.2-34.oe2403sp4.x86_64.rpm
 fcef73d09a09725072b147cd287ade90d945003195559b731c70a677fa25f400 curated euler bootstrap OS/x86_64/Packages/setup-2.14.5-3.oe2403sp4.noarch.rpm
 49ea9d38ddfc89bf9cf410144bc9d0acd7a6656b851e7cdcbc763c7fde81669f curated euler bootstrap OS/x86_64/Packages/shadow-4.14.3-8.oe2403sp4.x86_64.rpm
@@ -42,6 +43,7 @@ b732a3c9230a899d35dd7695642e4e2ec7b7d867dc0deccc4adccbef412a9c17 curated leap bo
 65cb1f945e53f74f7070d90b39c607017d8bb3e0d5ebabe2d47ccecb8ad3c6fb curated leap bootstrap x86_64/terminfo-base-6.5.20250531-160000.2.2.x86_64.rpm
 17c78cc2e952d63ecffd5bd82c0267cfe2be2076c2da6a52b11544f7f88696ab curated leap bootstrap x86_64/timezone-2025b-160000.2.2.x86_64.rpm
 9b4086cb99ffffcee3c44e42630f109db7f436ee92c53fa6816404a1b64e672f curated leap bootstrap x86_64/util-linux-2.41.1-160000.2.2.x86_64.rpm
+7404e37a5072e1615464a4f0bfb3c353afb05313e953f3a47e54db5757078416 curated leap bootstrap x86_64/wireshark-4.4.7-160000.2.2.x86_64.rpm
 f850c6a4cf988db039f744216c0618e276b1d814a8e46e38becf18f63bc168e5 curated leap bootstrap x86_64/zlib-devel-1.2.13-160000.2.2.x86_64.rpm
 ce59c331409ced3ed0965165f6c41dbc579dc0f1a14d46ce6a4dcdd9b2b06260 curated leap main x86_64/zstd-1.5.7-160000.2.2.x86_64.rpm
 15d362fc1d52df7123c411273e967d54745c20dd230728c7d8e8ed57602006ee curated leap package x86_64/libpcre2-8-0-10.45-160000.2.2.x86_64.rpm

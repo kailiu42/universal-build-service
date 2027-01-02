@@ -18,7 +18,7 @@ use rustix::{
 };
 use ubs_proto::builder::{
     encode_frame,
-    v1::{Envelope, IsolationClass, Outcome, RecipeFormat, build_spec::Identity, envelope::Body},
+    v1::{Envelope, IsolationClass, Outcome, build_spec::Identity, envelope::Body},
 };
 
 use crate::{
@@ -38,8 +38,6 @@ pub struct ContainerLaunch<'a> {
     pub budget: Budget,
     /// Validated identifier for the run, not a path or an argument to the runner.
     pub run_id: &'a str,
-    /// Grant `CAP_SETFCAP` for Arch installation only; never inherit or ambiently grant it.
-    pub setfcap: bool,
     /// Latest time to provision the boundary. The driver bounds the Start handshake separately.
     pub deadline: Instant,
 }
@@ -48,7 +46,10 @@ pub struct ContainerLaunch<'a> {
 ///
 /// `launch` uses a locally trusted tooling image, private stdio pipes, private
 /// PID/user/mount/network/cgroup namespaces, `no_new_privs`, and the capability
-/// allowlist checked by the runner. Mount the image and `/objects` read-only.
+/// allowlist checked by the runner. Include `CAP_SETFCAP` in the permitted,
+/// effective and bounding sets, never in the inheritable or ambient sets.
+/// The runner drops it from permitted and effective after dependency install.
+/// Mount the image and `/objects` read-only.
 /// Mount a fresh, exclusive, hard-capped `/buildroot` with `rw,exec,nosuid,nodev`,
 /// private proc and device mounts, and bounded runtime tmpfs mounts. Do not bind
 /// `/usr` separately, expose host credentials or mount host staging into the
@@ -97,7 +98,6 @@ pub fn execute_container(
                 objects,
                 budget: spec.budget(),
                 run_id: &spec_body.run_id,
-                setfcap: spec_body.format() == RecipeFormat::Arch,
                 deadline,
             })?;
             match connection

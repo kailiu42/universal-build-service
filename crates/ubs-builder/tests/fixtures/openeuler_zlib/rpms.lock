@@ -1,5 +1,5 @@
-# NEVRA	SP5-root-relative repository path	sha256
-# https://repo.openeuler.org/openEuler-24.03-LTS-SP5/
+# NEVRA	repository path (SP5-relative unless release-prefixed)	sha256
+# https://repo.openeuler.org/
 attr-2.5.1-7.oe2403sp5.x86_64	everything/x86_64/Packages/attr-2.5.1-7.oe2403sp5.x86_64.rpm	5e943c9cdc79a638c0a5a059ca05ef699111ec55444081c3543cff286713f339
 audit-libs-3.1.2-16.oe2403sp5.x86_64	everything/x86_64/Packages/audit-libs-3.1.2-16.oe2403sp5.x86_64.rpm	fe753fbc65e8ce3b8d812eaa9b6051e42e44bf95945b28d064c3bbbdc5ea0245
 autoconf-2.71-10.oe2403sp5.noarch	everything/x86_64/Packages/autoconf-2.71-10.oe2403sp5.noarch.rpm	6f16b28a7eb20c3001c775d73a8f0e87e48df1103893b6bc901a0e5046d0e31e
@@ -265,3 +265,5 @@ zip-3.0-33.oe2403sp5.x86_64	everything/x86_64/Packages/zip-3.0-33.oe2403sp5.x86_
 zlib-1.2.13-7.oe2403sp5.x86_64	everything/x86_64/Packages/zlib-1.2.13-7.oe2403sp5.x86_64.rpm	c0679c7506995b6ca79811084cb2f621b0fdd4aaaaba5414bbdd253720d844e5
 zstd-1.5.5-5.oe2403sp5.x86_64	everything/x86_64/Packages/zstd-1.5.5-5.oe2403sp5.x86_64.rpm	6b6097db14f3602f5301e8a06f831eb108ef12e8f0bc5976ff526b70417c9f20
 zlib-1.2.13-7.oe2403sp5.src	source/Packages/zlib-1.2.13-7.oe2403sp5.src.rpm	89eb2add71494045c8bfdd1c0d4001ae4e46e5e931dd4d9fa4918e87ecda8965
+# UBS-904: normal RPM transaction, not Preinstall.
+policycoreutils-3.5-4.oe2403sp4.x86_64	openEuler-24.03-LTS-SP4/everything/x86_64/Packages/policycoreutils-3.5-4.oe2403sp4.x86_64.rpm	0d1a4d8c845e3f04b77424b957e5bb282f2d9d362af8c6d7ce7f084a4f35e48a

@@ -21,7 +21,7 @@ pub struct ContainerLaunch<'a> {
     /// Bind read-only at `/objects` when present. Enter must not mount any objects.
     pub objects: Option<&'a Path>,
     /// Grant `CAP_SETFCAP` in permitted, effective and bounding sets iff true.
-    /// Only Arch install sets this. Never grant it in inheritable or ambient sets.
+    /// Only dependency install sets this. Never grant it in inheritable or ambient sets.
     pub setfcap: bool,
     /// Hard cgroup and root-disk ceilings.
     pub budget: LocalBudget,
@@ -43,7 +43,7 @@ pub trait ContainerLauncher {
     /// only `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `KILL`, `SETGID`, `SETUID` and
     /// `SYS_CHROOT`, plus `SETFCAP` as specified by [`ContainerLaunch::setfcap`].
     /// Leave inheritable and ambient sets empty. Runner preflight checks
-    /// capability bounds and the required grant for Arch install.
+    /// capability bounds and the required grant for dependency install.
     ///
     /// # Errors
     /// On failure, reclaim any partial launch or return a [`ReapError`] before
