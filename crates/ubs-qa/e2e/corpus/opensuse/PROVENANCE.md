@@ -2,7 +2,7 @@
 
 [`corpus.toml`](corpus.toml) records the version, official Leap OSS source
 repository URL, and SHA-256 of every unmodified SRPM: zlib, libpng16, diffutils,
-dos2unix, ed, oniguruma, jq, tree, and which. The SRPMs and the additive
+dos2unix, ed, bzip2, tree, and which. The SRPMs and the additive
 [`rpms.lock`](rpms.lock) build packages were checked against the official
 repository metadata and RPM signatures. The public keys are shared with the
 existing [Leap seed](../../fixtures/base/keys).
@@ -25,7 +25,12 @@ dependencies. No additional RPMs are needed to run the helper. Its global
 configuration has no baselibs target for plain `x86_64` RPMs; this lane does
 not expect 32-bit or hwcaps output.
 
-libpng16 builds against the corpus-built zlib development package and jq
-against the corpus-built oniguruma. zlib produces split packages rather than
-a binary named `zlib`. The corpus project config omits the KVM kernel input
-because rootless Podman does not boot a guest.
+libpng16 builds against the corpus-built zlib development package. zlib
+produces split packages rather than a binary named `zlib`. The corpus project
+config omits the KVM kernel input because rootless Podman does not boot a guest.
+
+bzip2 builds without another corpus package and installs both its CLI and
+`libbz2-1`. Its compression round trip was checked against the corresponding
+Leap OSS x86_64 RPMs. The source and both binary RPMs match the SHA-512 entries
+in the Leap OSS metadata signed by the openSUSE Project Signing Key
+(`29B700A4`); all three RPMs carry the SUSE 16 Package Signing Key (`09D9EA69`).

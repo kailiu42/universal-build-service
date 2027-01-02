@@ -49,7 +49,7 @@ sha256 = "fcb2bab6235f89a8544df0aee135cce626566981e2a67f2a610f4e53ca53bd72"
 [[package.source]]
 kind = "file"
 name = "libpng-1.6.43.tar.xz"
-url = "https://downloads.sourceforge.net/sourceforge/libpng/libpng-1.6.43.tar.xz"
+url = "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.43/libpng-1.6.43.tar.xz"
 sha256 = "6a5ca0652392a2d7c9db2ae5b40210843c0bbc081cbd410825ab00cc59f14a6c"
 
 [[package.source]]

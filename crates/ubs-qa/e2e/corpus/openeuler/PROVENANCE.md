@@ -11,7 +11,15 @@ from [openEuler's documented Huawei Cloud mirror](https://www.openeuler.org/en/b
 The SHA-256 and release signature checks apply to either source.
 
 The build-root selection includes the distribution `filesystem` bootstrap
-RPM and the openEuler RPM macro packages. libpng selects the corpus-built
-zlib development package; jq selects the corpus-built oniguruma development
-package. The clean openEuler client installs runtime and tool splits without
-using the distribution's package repositories.
+RPM and the openEuler RPM macro packages. The required package list names
+the already-locked RPMs whose file dependencies build expansion can miss:
+`chkconfig` owns `/usr/sbin/alternatives` and `/usr/sbin/update-alternatives`,
+`chrpath` owns `/usr/bin/chrpath`, `digest-list-tools` owns
+`/usr/bin/gen_digest_lists`, and `man-db` owns `/usr/bin/man`.
+`FileProvides` maps Valgrind's `/usr/bin/perl` requirement to the locked
+`perl` RPM without adding it to every build root.
+
+libpng selects the corpus-built zlib development package; jq selects the
+corpus-built oniguruma development package. The clean openEuler client
+installs runtime and tool splits without using the distribution's package
+repositories.
