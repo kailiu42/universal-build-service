@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod buildtime;
+mod changelog;
 mod check_files;
 mod header;
 
@@ -427,25 +428,45 @@ fn launcher_failure(status: ExitStatus) -> bool {
 
 fn changelog(context: &mut Context<'_>, recipe: &str) -> Result<Option<Vec<u8>>> {
     let spec = context.spec;
+    let sources = spec.sources().iter().map(|source| source.name.as_str());
     if spec
         .spec()
         .options
         .as_ref()
         .and_then(|options| options.changelog)
         != Some(true)
-        || !spec
-            .sources()
-            .iter()
-            .any(|source| source.name.ends_with(".changes"))
-        || !present(context.root, "usr/lib/build/changelog2spec")?
+        || !sources.clone().any(|name| name.ends_with(".changes"))
     {
         return Ok(None);
+    }
+    if !present(context.root, "usr/lib/build/changelog2spec")? {
+        let Some(name) = changelog::select(spec.recipe(), sources) else {
+            return Ok(None);
+        };
+        let relative = Path::new(RPM_SOURCES).join(name);
+        return read_changelog(context.root, &relative)
+            .with_context(|| format!("generate RPM changelog from /{}", relative.display()));
     }
     let mut converter = chroot(context.root, "/usr/lib/build/changelog2spec", true);
     converter.args(["--file", recipe]);
     let (status, output) = context.capture(&mut converter)?;
     ensure!(status.success(), "generate RPM changelog: {status}");
     Ok(Some(output))
+}
+
+fn read_changelog(root: &Path, relative: &Path) -> Result<Option<Vec<u8>>> {
+    let path = checked_path(root, relative)?;
+    let metadata = fs::symlink_metadata(&path)?;
+    ensure!(metadata.is_file(), "not a regular file");
+    let limit = changelog::MAX_CHANGELOG_BYTES as u64;
+    ensure!(metadata.len() <= limit, "input exceeds size limit");
+    let mut input = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut input)?;
+    ensure!(
+        input.len() <= changelog::MAX_CHANGELOG_BYTES,
+        "input exceeds size limit"
+    );
+    changelog::convert(&input)
 }
 
 fn make_baselibs(context: &mut Context<'_>) -> Result<()> {
@@ -876,9 +897,8 @@ mod tests {
     };
 
     #[test]
-    fn changelog_skips_missing_guest_converter() -> anyhow::Result<()> {
+    fn changelog_prepares_rpm_spec_without_guest_converter() -> Result<()> {
         let mut spec = spec();
-        spec.options.as_mut().context("missing options")?.changelog = Some(true);
         let inputs = spec.inputs.as_mut().context("missing inputs")?;
         let mut changes = inputs.objects[0].clone();
         changes.id = 2;
@@ -894,9 +914,23 @@ mod tests {
                 name: "demo.changes".into(),
                 ..Default::default()
             });
+        let disabled = validate(&start(spec.encode_to_vec()), RUN, &profile(), 2)?;
+        spec.options.as_mut().context("missing options")?.changelog = Some(true);
         let spec = validate(&start(spec.encode_to_vec()), RUN, &profile(), 2)?;
         let root = tempfile::tempdir()?;
-        fs::create_dir_all(root.path().join("usr/lib/build"))?;
+        let sources = root.path().join(super::RPM_SOURCES);
+        fs::create_dir_all(&sources)?;
+        let inside_recipe = "/ubs-build/SOURCES/demo.spec";
+        let recipe = sources.join("demo.spec");
+        let changes = sources.join("demo.changes");
+        let original = b"Name: demo\n%changelog\n\n%files\n/usr/bin/demo\n";
+        fs::write(&recipe, original)?;
+        fs::write(
+            &changes,
+            b"-------------------------------------------------------------------\n\
+              Wed Jan  1 12:34:56 UTC 2025 - Author Name <a@b.com>\n\n\
+              - Mention %{name} literally.\n",
+        )?;
         let mut control = io::sink();
         let mut wire = Wire {
             outputs: Outputs {
@@ -912,11 +946,9 @@ mod tests {
             digest: [0; 32],
         };
         let cancellation = Cancellation::default();
-        // Fail before spawning a process if changelog tries to run the converter.
-        cancellation.stop(v1::StopReason::Canceled);
         let now = Instant::now();
         let mut context = Context {
-            spec: &spec,
+            spec: &disabled,
             root: root.path(),
             cgroup: None,
             procfs: "/proc",
@@ -946,10 +978,48 @@ mod tests {
             last_heartbeat: now,
             heartbeat_interval: Duration::from_secs(1),
         };
+        assert_eq!(super::changelog(&mut context, inside_recipe)?, None);
+        context.spec = &spec;
+        let changelog = super::changelog(&mut context, inside_recipe)?;
+        super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
         assert_eq!(
-            super::changelog(&mut context, "/ubs-build/SOURCES/demo.spec")?,
-            None
+            fs::read(&recipe)?,
+            b"Name: demo\n%files\n/usr/bin/demo\n\n%changelog\n\
+              * Wed Jan 01 2025 Author Name <a@b.com>\n\
+              - Mention %%{name} literally.\n"
         );
+
+        fs::write(&recipe, original)?;
+        fs::write(&changes, b"-------\ninvalid header\n- orphaned note\n")?;
+        let changelog = super::changelog(&mut context, inside_recipe)?;
+        super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
+        assert_eq!(fs::read(&recipe)?, original);
+
+        File::create(&changes)?.set_len(super::changelog::MAX_CHANGELOG_BYTES as u64 + 1)?;
+        let error =
+            super::changelog(&mut context, inside_recipe).expect_err("oversized native changelog");
+        assert!(
+            format!("{error:#}")
+                .contains("/ubs-build/SOURCES/demo.changes: input exceeds size limit")
+        );
+
+        fs::remove_file(&changes)?;
+        std::os::unix::fs::symlink(&recipe, &changes)?;
+        let error =
+            super::changelog(&mut context, inside_recipe).expect_err("symlinked native changelog");
+        assert!(
+            format!("{error:#}")
+                .contains("/ubs-build/SOURCES/demo.changes: symlink in RPM work path")
+        );
+
+        // A present converter still takes the command path, even when the
+        // native path would reject the source. Stop before spawning chroot.
+        let converter = root.path().join("usr/lib/build");
+        fs::create_dir_all(&converter)?;
+        File::create(converter.join("changelog2spec"))?;
+        cancellation.stop(v1::StopReason::Canceled);
+        let error = super::changelog(&mut context, inside_recipe).expect_err("stopped guest tool");
+        assert_eq!(error.to_string(), "build was stopped");
         Ok(())
     }
 
