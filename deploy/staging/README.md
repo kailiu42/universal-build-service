@@ -1619,3 +1619,71 @@ For Debian, Arch, or Alpine coverage, configure a separate certified
 test projects to it, and verify that each publishes downloadable artifacts.
 Kata satisfies `vm` isolation, but not a strict `kvm` policy. Do not
 relax project isolation to move builds to that pool.
+
+### Upgrade the physical Staging workers
+
+Upgrade `ci-k3s-1` and `ci-k3s-2` one at a time. Each host runs
+`ubs-worker-kvm@staging-kvm.service` (pool `staging-kvm`, port `9464`)
+and `ubs-worker-podman@staging-podman.service` (pool `staging-podman`,
+port `9466`). The KVM unit is a site-local copy of `ubs-worker@.service`.
+Both units read `/etc/ubs/worker-<instance>.yaml`.
+
+1. Record the previous verified release and image references for rollback
+   (see [release upgrades](../release/README.md#upgrade-or-roll-back)).
+   In a root shell, set `commit` to the target release commit and extract
+   the binary from its pinned image, not `latest`. Proceed only if each
+   step succeeds.
+
+   ```sh
+   image=ghcr.io/kailiu42/ubs-worker:sha-${commit:?set the release commit}
+   tmp=$(mktemp) &&
+     cid=$(podman create "$image") &&
+     podman cp "$cid:/usr/bin/ubs-worker" "$tmp" &&
+     podman rm "$cid"
+   ```
+
+   If extraction fails, clean up the temporary file and container and
+   do not stop the workers.
+2. Stop both instances with `systemctl stop` and wait for them to drain
+   before replacing the shared binary:
+
+   ```sh
+   systemctl stop ubs-worker-kvm@staging-kvm.service \
+     ubs-worker-podman@staging-podman.service
+   ```
+
+3. Install the temporary binary as root and restore its SELinux context:
+
+   ```sh
+   install -o root -g root -m 0755 "$tmp" /usr/bin/ubs-worker &&
+     restorecon -v /usr/bin/ubs-worker &&
+     rm -f "$tmp"
+   ```
+
+   Never `mv` a binary from `/tmp` or `podman cp` directly to
+   `/usr/bin/ubs-worker`. On SELinux Enforcing hosts, this can leave a
+   `container_var_run_t` label and cause systemd `203/EXEC` with
+   `Permission denied`.
+4. In `/etc/ubs/worker-staging-podman.yaml`, update the executor image tags
+   under `workloads.package.images` to the same `sha-<commit>`. See
+   [Podman worker upgrades](../worker/README.md#upgrade-an-existing-podman-worker).
+   Validate both configurations before starting either unit:
+
+   ```sh
+   /usr/bin/ubs-worker config validate --config /etc/ubs/worker-staging-kvm.yaml &&
+     /usr/bin/ubs-worker config validate --config /etc/ubs/worker-staging-podman.yaml
+   ```
+
+5. Start both units and check readiness locally:
+
+   ```sh
+   systemctl start ubs-worker-kvm@staging-kvm.service \
+     ubs-worker-podman@staging-podman.service
+   curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9464/readyz
+   curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9466/readyz
+   ```
+
+   Both endpoints must return HTTP `200` before upgrading the next host.
+   To roll back, stop and drain both units on the affected host again,
+   restore the previous verified binary with `install` and `restorecon`,
+   revert the executor image tags, and repeat validation and readiness.
