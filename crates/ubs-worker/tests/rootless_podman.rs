@@ -46,8 +46,15 @@ mod support {
     const PACKAGE: &str = "podman-smoke";
     const SPEC: &str = "podman-smoke.spec";
     const MARKER: &str = "ubs-podman-smoke-ok";
+    const PREP_MARKER: &str = "ubs-podman-smoke-prep-ok";
     const LEAP_ARTIFACTS: &[&str] = &["podman-smoke-1-1.noarch.rpm", "podman-smoke-1-1.src.rpm"];
-    const SOURCES: &[(&str, &[u8])] = &[(SPEC, include_bytes!("fixtures/podman-smoke.spec"))];
+    const SOURCES: &[(&str, &[u8])] = &[
+        (SPEC, include_bytes!("fixtures/podman-smoke.spec")),
+        (
+            "podman-smoke-helper",
+            b"#!/bin/sh\necho ubs-podman-smoke-prep-ok\n",
+        ),
+    ];
     const MEMORY_MIB: u64 = 3072;
     const DISK_MIB: u64 = 4096;
 
@@ -67,11 +74,13 @@ mod support {
             buildinfo,
             LEAP_ARTIFACTS,
             |log| {
-                assert!(
-                    has_log_line(log, MARKER),
-                    "missing RPM build marker {MARKER}:\n{}",
-                    log_tail(log)
-                );
+                for marker in [MARKER, PREP_MARKER] {
+                    assert!(
+                        has_log_line(log, marker),
+                        "missing RPM build marker {marker}:\n{}",
+                        log_tail(log)
+                    );
+                }
             },
         )
         .await
