@@ -290,7 +290,8 @@ if [[ $role == control ]]; then
 tls-san: [127.0.0.1]
 write-kubeconfig-mode: "0600"
 node-label: [ubs.io/qa-node=control]
-disable: [traefik, servicelb, metrics-server]
+# The fixture installs Gateway API from the pin in deploy/kind/versions.env.
+disable: [traefik, servicelb, metrics-server, gateway-api-crd]
 EOF
 else
     cat >> /etc/rancher/k3s/config.yaml <<EOF
@@ -394,6 +395,13 @@ bring_up() (
         guest control sudo k3s kubectl -n kube-system rollout status \
             "deployment/$deployment" --timeout=120s
     done
+
+    local gateway_chart crds
+    gateway_chart=$(kube -n kube-system get helmchart gateway-api-crd --ignore-not-found -o name)
+    crds=$(kube get crd -o name)
+    if [[ -n $gateway_chart || $crds =~ \.gateway\.networking\.k8s\.io($|$'\n') ]]; then
+        die 'K3s packaged Gateway API addon is still present'
+    fi
 
     # Transfer the secure K3s join token over the authenticated SSH sessions;
     # it is never saved on the host or included in a process's arguments.
