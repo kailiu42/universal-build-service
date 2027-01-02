@@ -546,6 +546,9 @@ The runner owns two KVM guests on a private LAN. It deploys a single controller
 on the trusted node, and admits jobs only on the dedicated build node. Only
 fixture projects use the `qa-pod-worker` pool with its configured CPU and
 memory shape and per-attempt workspace budgets.
+The fixture disables the packaged K3s `traefik`, `servicelb`, `metrics-server`,
+and `gateway-api-crd` addons and installs Gateway API and Traefik using the pins
+in `deploy/kind/versions.env`.
 Each attempt gets a Job and three disk-backed `emptyDir` volumes: work,
 input, and output. The Job namespace is `ubs-builds`. Helm configures
 `podWorker.config.kubernetes.mode` (`userns` or `kata`), `runtime_class` (Kata

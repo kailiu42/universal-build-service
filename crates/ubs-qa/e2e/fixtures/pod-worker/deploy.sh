@@ -51,6 +51,9 @@ jq -e --arg control "$CONTROL_NODE" --arg build "$BUILD_NODE" '
 existing=$(k get ns ubs ubs-deps cnpg-system ubs-builds --ignore-not-found -o name)
 [[ -z $existing ]] ||
     die 'refusing to redeploy on an existing UBS stack'
+gateway_chart=$(k -n kube-system get helmchart gateway-api-crd --ignore-not-found -o name)
+[[ -z $gateway_chart ]] ||
+    die 'K3s packaged Gateway API addon is present; create fresh VMs with vm.sh up instead of reusing this cluster'
 control_cidr=$(jq -er --arg control "$CONTROL_NODE" '
     .items[] | select(.metadata.name == $control) | .spec.podCIDR | select(type == "string" and length > 0)
 ' <<<"$nodes")
@@ -206,8 +209,13 @@ k -n ubs create configmap ubs-dev-ca --from-file="ca.crt=$work/ca.crt"
 printf '%s\n' 'Installing Gateway API, Traefik and the storage-only listener' >&2
 download "$GATEWAY_API_MANIFEST_URL" "$GATEWAY_API_MANIFEST_SHA256" "$state/gateway-api.yaml"
 k apply --server-side -f "$state/gateway-api.yaml"
-k wait --for=condition=Established crd/gateways.gateway.networking.k8s.io \
-    crd/httproutes.gateway.networking.k8s.io crd/grpcroutes.gateway.networking.k8s.io --timeout=120s
+gateway_crds=(crd/{gateways,httproutes,grpcroutes}.gateway.networking.k8s.io)
+k wait --for=condition=Established "${gateway_crds[@]}" --timeout=120s
+for crd in "${gateway_crds[@]}"; do
+    bundle_version=$(k get "$crd" -o jsonpath='{.metadata.annotations.gateway\.networking\.k8s\.io/bundle-version}')
+    [[ $bundle_version == "$GATEWAY_API_VERSION" ]] ||
+        die "$crd has Gateway API bundle version '${bundle_version:-missing}'; expected $GATEWAY_API_VERSION"
+done
 download "$TRAEFIK_CHART_URL" "$TRAEFIK_CHART_SHA256" "$state/traefik.tgz"
 h install rke2-traefik "$state/traefik.tgz" --namespace kube-system --skip-crds \
     -f "$kind/manifests/traefik-values.yaml" \
