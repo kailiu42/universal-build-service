@@ -264,7 +264,7 @@ impl Manifest {
         });
     }
 
-    pub(super) fn reconcile_source_rpms(
+    pub(super) fn reconcile_rpm_duplicates(
         &mut self,
         mut verify: impl FnMut(&Group) -> Result<u32>,
     ) -> Result<()> {
@@ -274,8 +274,14 @@ impl Manifest {
         let mut candidates: HashMap<_, (_, Vec<_>)> = HashMap::new();
         for (index, group) in self.groups.iter().enumerate() {
             let target = group.primary.target.as_str();
-            if target.starts_with("src/") && target.ends_with(".src.rpm") {
-                match candidates.entry((&group.arch, target)) {
+            let filename = group.primary.filename.as_str();
+            if (target.starts_with("src/") && filename.ends_with(".src.rpm"))
+                || rpm_filename_parts(filename).is_some_and(|(name, _, _, arch)| {
+                    !matches!(arch, "src" | "nosrc")
+                        && PublishedFormat::RpmMd.is_debug_package(name)
+                })
+            {
+                match candidates.entry(target) {
                     Entry::Vacant(entry) => {
                         entry.insert((index, Vec::new()));
                     }
@@ -285,7 +291,7 @@ impl Manifest {
         }
 
         let mut discard = HashSet::new();
-        'destination: for ((_, target), (first_index, rest)) in candidates {
+        'destination: for (target, (first_index, rest)) in candidates {
             let first = &self.groups[first_index];
             let same_bytes = |a: &Group, b: &Group| {
                 a.primary.size == b.primary.size && a.primary.sha256 == b.primary.sha256
@@ -305,9 +311,10 @@ impl Manifest {
             let mut winner = first;
             for &i in &rest {
                 let group = &self.groups[i];
-                if group
-                    .provenance
-                    .is_none_or(|p| p.package_id != origin.package_id)
+                if group.arch != first.arch
+                    || group
+                        .provenance
+                        .is_none_or(|p| p.package_id != origin.package_id)
                     || base_package(&group.package) != base
                     || !packages.insert(&group.package)
                 {
@@ -322,7 +329,7 @@ impl Manifest {
             for &i in &rest {
                 ensure!(
                     verify(&self.groups[i])? == epoch,
-                    "conflicting repository destination {target}: different source RPM epochs"
+                    "conflicting repository destination {target}: different RPM epochs"
                 );
             }
             // Keep all independent origins of the winning bytes. The sealed
@@ -343,6 +350,13 @@ impl Manifest {
         }
         Ok(())
     }
+}
+
+fn rpm_filename_parts(filename: &str) -> Option<(&str, &str, &str, &str)> {
+    let (nvr, arch) = filename.strip_suffix(".rpm")?.rsplit_once('.')?;
+    let (nv, release) = nvr.rsplit_once('-')?;
+    let (name, version) = nv.rsplit_once('-')?;
+    Some((name, version, release, arch))
 }
 
 impl Group {
@@ -648,7 +662,7 @@ impl Artifact {
         self.verify_remaining(reader, buffer)
     }
 
-    pub(super) fn verify_source_rpm(
+    pub(super) fn verify_rpm_candidate(
         &self,
         file: File,
         buffer: &mut [u8],
@@ -657,14 +671,18 @@ impl Artifact {
         let mut reader = HashReader::new(file.take(self.size.saturating_add(1)));
         let epoch = {
             let headers = RpmHeaders::read(&mut reader, self.size)
-                .with_context(|| format!("invalid source RPM headers for {}", self.target))?;
+                .with_context(|| format!("invalid RPM headers for {}", self.target))?;
             let rpm = &headers.metadata;
-            let filename = self.filename.as_str().strip_suffix(".src.rpm");
-            let identity = [rpm.get_release()?, rpm.get_version()?, rpm.get_name()?];
+            let (name, version, release, arch) = rpm_filename_parts(self.filename.as_str())
+                .with_context(|| format!("invalid RPM filename for {}", self.target))?;
+            let source = arch == "src";
             ensure!(
-                headers.is_source_package()
-                    && filename.is_some_and(|name| name.rsplitn(3, '-').eq(identity)),
-                "invalid source RPM identity for {}",
+                headers.is_source_package() == source
+                    && rpm.get_name()? == name
+                    && rpm.get_version()? == version
+                    && rpm.get_release()? == release
+                    && (source || rpm.get_arch()? == arch),
+                "invalid RPM identity for {}",
                 self.target
             );
             if let Some((key, fingerprint)) = signing {
@@ -672,7 +690,7 @@ impl Artifact {
             }
             headers
                 .epoch()
-                .with_context(|| format!("invalid source RPM epoch for {}", self.target))?
+                .with_context(|| format!("invalid RPM epoch for {}", self.target))?
         };
         self.verify_remaining(reader, buffer)?;
         Ok(epoch)
