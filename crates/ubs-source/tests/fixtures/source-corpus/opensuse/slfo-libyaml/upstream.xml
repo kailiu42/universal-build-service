@@ -1,0 +1,8 @@
+<directory name="libyaml" rev="1" vrev="1" srcmd5="6c7eaafb2211ea7dca8433830d1b3550">
+  <entry name="_scmsync.obsinfo" md5="5d857cb00058097ddc9b5ae5cff18d22" size="290" mtime="1761742522"/>
+  <entry name="baselibs.conf" md5="c03a158411e28eaab97833d024cbcab9" size="12" mtime="1662454308"/>
+  <entry name="build.specials.obscpio" md5="f766721bd2529471d12a94814ac41b0e" size="256" mtime="1761742522"/>
+  <entry name="libyaml.changes" md5="33164b882f49c95efc46255c712bcec5" size="4713" mtime="1662454308"/>
+  <entry name="libyaml.spec" md5="f23b00ceb9ebc6c397ae3dcb486c26f6" size="2052" mtime="1662454308"/>
+  <entry name="yaml-0.2.5.tar.gz" md5="bb15429d8fb787e7d3f1c83ae129a999" size="609454" mtime="1597530595"/>
+</directory>

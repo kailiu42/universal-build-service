@@ -9,6 +9,8 @@ pub mod buildconfig;
 mod commitinfo;
 #[cfg(test)]
 mod commitinfo_pg;
+#[cfg(test)]
+mod corpus_tests;
 mod link;
 pub mod manifest;
 pub mod package_meta;

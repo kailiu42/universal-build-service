@@ -1,0 +1,8 @@
+<directory name="python-six" rev="97" vrev="114" srcmd5="eebcb61e7d62c6238a25e04e4b0c2394">
+  <linkinfo project="openSUSE:Factory" package="python-six" srcmd5="ebac35fb27998f509d753fa1b055e8f8" baserev="ebac35fb27998f509d753fa1b055e8f8" xsrcmd5="6104d0f190a02cfc0ec7e0133d47008b" lsrcmd5="eebcb61e7d62c6238a25e04e4b0c2394"/>
+  <entry name="_link" md5="efed71da9d4ccd67c9b89ce455cc9705" size="124" mtime="1786303965"/>
+  <entry name="_multibuild" md5="3a37f976357c8ee22db5139dfdf69afe" size="53" mtime="1544430167"/>
+  <entry name="python-six.changes" md5="8717ef70a98d7c4cc56040792ae6d186" size="15210" mtime="1786061937"/>
+  <entry name="python-six.spec" md5="763058e41bd487bce0fc439a517f6356" size="3711" mtime="1786061938"/>
+  <entry name="six-1.17.0.tar.gz" md5="a0387fe15662c71057b4fb2b7aa9056a" size="34031" mtime="1734044879"/>
+</directory>

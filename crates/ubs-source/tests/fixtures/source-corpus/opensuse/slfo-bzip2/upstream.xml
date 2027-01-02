@@ -1,0 +1,15 @@
+<directory name="bzip2" rev="2" vrev="2" srcmd5="2b4dd5f2e27ce903b6f2643e693f7609">
+  <entry name="CVE-2026-42250.patch" md5="b2acdd526ebefbd8bc54a9f6fc97aff8" size="1100" mtime="1787765924"/>
+  <entry name="_scmsync.obsinfo" md5="2ac29badec1b3feb90cffdf0b793c605" size="288" mtime="1787923573"/>
+  <entry name="baselibs.conf" md5="4518b4613ebfc149b882f41c3c0fa8bf" size="261" mtime="1311680644"/>
+  <entry name="build.specials.obscpio" md5="42c0c2c80b0850ad61974e6d376f31e3" size="256" mtime="1787848610"/>
+  <entry name="bzip2-1.0.6.2-autoconfiscated.patch" md5="841f01deb16e95b412828eafa58a4cc3" size="14032" mtime="1623065355"/>
+  <entry name="bzip2-1.0.8.tar.gz" md5="67e051268d0c475ea773822f7500d0e5" size="810029" mtime="1563795397"/>
+  <entry name="bzip2-ocloexec.patch" md5="fc92920dd6ab8f5b52a6a5cff089e3f4" size="664" mtime="1561670066"/>
+  <entry name="bzip2-point-to-doc-pkg.patch" md5="2a01e5caa810ee0a463ea39f95b2c78a" size="568" mtime="1561670066"/>
+  <entry name="bzip2-rpmlintrc" md5="8357b099aa04bfc43c515bc64556da90" size="46" mtime="1651467930"/>
+  <entry name="bzip2.changes" md5="142f2666e6ad3dd8715820a47f0048ed" size="18529" mtime="1787765925"/>
+  <entry name="bzip2.spec" md5="26fae0f19898a8ad2e4f6a1541b6f431" size="4555" mtime="1787765926"/>
+  <entry name="bznew.1.gz" md5="ee8ed4ae4aedb7dbbf5c6ddaada7c5b2" size="535" mtime="1197053547"/>
+  <entry name="bznew.gz" md5="00c81b226fb01fd2e6c578b18811f10a" size="1864" mtime="1414981052"/>
+</directory>

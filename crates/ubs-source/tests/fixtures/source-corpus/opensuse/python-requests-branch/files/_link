@@ -1,0 +1,5 @@
+<link project="openSUSE:Factory" package="python-requests" baserev="3249bb0822fc5084b77235f3a0fda291">
+  <patches>
+    <branch/>
+  </patches>
+</link>

@@ -1,0 +1,6 @@
+<link project="openSUSE:Leap:15.1" package="python-six" baserev="7f9c1437d566be1aee2858478edabf80">
+  <patches>
+    <delete name="six-1.11.0.tar.gz" />
+    <apply name="project.diff" />
+  </patches>
+</link>

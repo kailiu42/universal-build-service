@@ -149,6 +149,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corpus_tests_selects_upstream_multibuild_flavors() {
+        let fixtures = crate::corpus_tests::files(|name| name == FILE_NAME);
+        assert!(
+            fixtures.len() >= 4,
+            "expected four upstream multibuild definitions"
+        );
+        let base = "base".parse().unwrap();
+        for (path, _, bytes) in fixtures {
+            let expected: Manifest = quick_xml::de::from_reader(bytes.as_slice()).unwrap();
+            let mut actual = Vec::new();
+            let include_base = names(&base, &bytes, |name| actual.push(name))
+                .unwrap_or_else(|error| panic!("{path}: {:?}", error.into_parts()));
+            assert_eq!(
+                actual.iter().map(|name| name.as_str()).collect::<Vec<_>>(),
+                expected
+                    .flavor
+                    .iter()
+                    .chain(&expected.package)
+                    .map(|flavor| format!("{base}:{flavor}"))
+                    .collect::<Vec<_>>(),
+                "{path}",
+            );
+            assert_eq!(
+                include_base,
+                expected
+                    .build_empty
+                    .as_deref()
+                    .is_none_or(|value| matches!(value, "true" | "1")),
+                "{path}",
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_manifests_with_validation_failed() {
         let base = "pkg".parse().expect("valid package");
         for input in [

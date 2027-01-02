@@ -1,0 +1,5 @@
+<directory name="0openSUSE" rev="11" vrev="11" srcmd5="1d2c90fbcd0cd23de89ce457ac8ec854">
+  <linkinfo project="openSUSE:Factory" package="0openSUSE" srcmd5="0a11aecdcd77364d4a32ccc8239f4928" baserev="0a11aecdcd77364d4a32ccc8239f4928" xsrcmd5="b9875d0c3b96276fd17c87da20f430f4" lsrcmd5="1d2c90fbcd0cd23de89ce457ac8ec854"/>
+  <entry name="_link" md5="854f69cadbb628a268aff09664426ef8" size="163" mtime="1790755757"/>
+  <entry name="project.diff" md5="2d8cad6e38f8ea60e599612337c85e48" size="1045" mtime="1790755757"/>
+</directory>

@@ -15,6 +15,7 @@ fn fixture() -> (Workspace, Plan) {
         ("ubs-qa", &[]),
         ("ubs-solv", &[("ubs-solv-sys", "normal")]),
         ("ubs-solv-sys", &[("helper", "build"), ("unrelated", "dev")]),
+        ("ubs-source", &[("config", "normal"), ("recipe", "dev")]),
         ("config", &[("model", "normal"), ("unrelated", "dev")]),
         ("recipe", &[("model", "normal"), ("helper", "dev")]),
         ("helper", &[("config", "normal")]),
@@ -60,12 +61,24 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("crates/unrelated/lib.rs", ""),
         ("crates/ubs-api/src/lib.rs", ""),
         ("crates/ubs-qa/src/main.rs", ""),
-        ("crates/model/src/lib.rs", "helm fuzz miri asan_solv"),
+        (
+            "crates/config/src/lib.rs",
+            "helm miri asan_solv source_corpus",
+        ),
+        (
+            "crates/model/src/lib.rs",
+            "helm fuzz miri asan_solv source_corpus",
+        ),
         ("crates/helper/src/lib.rs", "miri asan_solv"),
         ("crates/recipe/fuzz/Cargo.toml", "fuzz"),
         ("crates/ubs-solv/src/lib.rs", "asan_solv"),
         ("crates/ubs-solv-sys/build.rs", "miri asan_solv"),
         (".github/actions/verify-solv/action.yml", "miri asan_solv"),
+        ("crates/ubs-source/src/lib.rs", "source_corpus"),
+        (
+            "crates/ubs-source/tests/fixtures/source-corpus/index.json",
+            "source_corpus",
+        ),
         ("crates/ubs-proto/x.proto", "proto"),
         ("crates/unrelated/Cargo.toml", ""),
         ("build/component.rs", ""),
@@ -83,15 +96,25 @@ fn selects_only_affected_jobs() -> Result<()> {
         (".github/scripts/verify-plan.jq", "fuzz loom miri asan_solv"),
         (
             ".github/workflows/ci.yml",
-            "helm proto fuzz loom miri asan_solv",
+            "helm proto fuzz loom miri asan_solv source_corpus",
+        ),
+        (
+            ".github/actions/ci-changes/action.yml",
+            "helm proto fuzz loom miri asan_solv source_corpus",
         ),
         (".github/workflows/images.yml", ""),
-        ("Cargo.lock", "helm proto fuzz loom miri asan_solv"),
+        (
+            "Cargo.lock",
+            "helm proto fuzz loom miri asan_solv source_corpus",
+        ),
         (
             "crates/model-old/src/lib.rs",
-            "helm proto fuzz loom miri asan_solv",
+            "helm proto fuzz loom miri asan_solv source_corpus",
         ),
-        ("xtask/src/main.rs", "helm proto fuzz loom miri asan_solv"),
+        (
+            "xtask/src/main.rs",
+            "helm proto fuzz loom miri asan_solv source_corpus",
+        ),
     ] {
         let result = select(&workspace, &plan, path)?;
         let selected = [
@@ -101,6 +124,7 @@ fn selects_only_affected_jobs() -> Result<()> {
             ("loom", result.loom),
             ("miri", result.miri),
             ("asan_solv", result.asan_solv),
+            ("source_corpus", result.source_corpus),
         ]
         .into_iter()
         .filter_map(|(name, run)| run.then_some(name))
@@ -143,13 +167,14 @@ fn solver_checks_keep_independent_first_reasons_for_renamed_files() -> Result<()
 #[test]
 fn preserves_first_reason_across_nul_delimited_paths() -> Result<()> {
     let (workspace, plan) = fixture();
-    let result = select(
-        &workspace,
-        &plan,
-        "deploy/helm/a\nb\0crates/ubs-proto/x.proto\0deploy/helm/c\0",
-    )?;
+    let fixture_path = "crates/ubs-source/tests/fixtures/source-corpus/index.json";
+    let paths = format!(
+        "deploy/helm/a\nb\0crates/ubs-proto/x.proto\0deploy/helm/c\0{fixture_path}\0Cargo.lock\0"
+    );
+    let result = select(&workspace, &plan, &paths)?;
     assert_eq!(result.reasons["helm"], "deploy/helm/a\nb");
     assert_eq!(result.reasons["proto"], "crates/ubs-proto/x.proto");
+    assert_eq!(result.reasons["source_corpus"], fixture_path);
     Ok(())
 }
 

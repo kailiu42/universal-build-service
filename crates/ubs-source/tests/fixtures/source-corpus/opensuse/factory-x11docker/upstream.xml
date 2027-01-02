@@ -1,0 +1,6 @@
+<directory name="x11docker" rev="1" vrev="1" srcmd5="0dcf3891fc8fa5f1fd42cb1f126b6603">
+  <entry name="_service" md5="e5467e02c43421c0437ab442b5637f6c" size="326" mtime="1782015723"/>
+  <entry name="x11docker-7.8.0.tar.gz" md5="3dc271b4a2b0423c3fb20f286dd79b8b" size="195342" mtime="1782015724"/>
+  <entry name="x11docker.changes" md5="797d2b84f3fc96b7716cac7e073a1cb6" size="473" mtime="1787037544"/>
+  <entry name="x11docker.spec" md5="84e49614a8280569d4a40bf39e3f9646" size="2699" mtime="1786924364"/>
+</directory>

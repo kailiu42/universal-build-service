@@ -1,0 +1,6 @@
+<directory name="0Backports" rev="42" vrev="42" srcmd5="754ca9b37d04b59aa0f109d730949ba2">
+  <entry name="Backports.changes" md5="a2e3d56b8ee689fb1e96d2866b5727b6" size="22576" mtime="1788707968"/>
+  <entry name="Backports.productcompose" md5="58f7c9fa3efcf27227248bcc82987ab0" size="193318" mtime="1797344985"/>
+  <entry name="_multibuild" md5="d8efb35e4c441a65bad2c29c7c9aa975" size="168" mtime="1754915819"/>
+  <entry name="_scmsync.obsinfo" md5="0d4ed4da1fe170d810d7929c55fadbba" size="180" mtime="1797354626"/>
+</directory>

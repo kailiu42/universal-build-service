@@ -1,0 +1,8 @@
+<directory name="python-six" rev="945cd4d60942fccc24caa2fa0c35518b" srcmd5="945cd4d60942fccc24caa2fa0c35518b">
+  <linkinfo project="openSUSE:Leap:15.1" package="python-six" srcmd5="7f9c1437d566be1aee2858478edabf80" baserev="7f9c1437d566be1aee2858478edabf80" lsrcmd5="b71751791c789415112b81b49ee9a307"/>
+  <entry name="python-six-doc.changes" md5="0d21199d54d33e93c694eef795a862e1" size="680" mtime="1444378727"/>
+  <entry name="python-six-doc.spec" md5="b8f4a53bc7788376ae796b0f2709babf" size="1804" mtime="1553869643"/>
+  <entry name="python-six.changes" md5="155074f979250c9c798d64d4b8354181" size="7726" mtime="1444378727"/>
+  <entry name="python-six.spec" md5="384fc848e04526238526f6aa6cbcc7c4" size="2702" mtime="1553869643"/>
+  <entry name="six-1.10.0.tar.gz" md5="34eed507548117b2ab523ab14b2f8b55" size="29630" mtime="1444378727"/>
+</directory>

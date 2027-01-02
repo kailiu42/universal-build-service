@@ -1,0 +1,9 @@
+<directory name="benchmark" rev="18" vrev="1" srcmd5="939d69d51a20b6ee7caa6791f63d9e89">
+  <serviceinfo code="succeeded" xsrcmd5="1a4c18a441626587c3fc2edffbb352b0"/>
+  <entry name="_service" md5="b3628d191736765aa69c95d89be53b19" size="662" mtime="1619592665"/>
+  <entry name="_servicedata" md5="54306111dbf8c2d21594028f1f744023" size="237" mtime="1631522679"/>
+  <entry name="benchmark-1.5.5.obscpio" md5="4d14e50dfc08c3514a8cc9ec2343ef47" size="776716" mtime="1631522679"/>
+  <entry name="benchmark.changes" md5="c329442cc77e34384895e239e54e9dc8" size="8408" mtime="1631522679"/>
+  <entry name="benchmark.obsinfo" md5="90c887e4d7f6ac19470e7409cc78a205" size="99" mtime="1631522679"/>
+  <entry name="benchmark.spec" md5="48c19a93e4ea79d68b0d17ae31861b84" size="2829" mtime="1631522679"/>
+</directory>

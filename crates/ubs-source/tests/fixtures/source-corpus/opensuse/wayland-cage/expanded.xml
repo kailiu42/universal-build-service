@@ -1,0 +1,9 @@
+<directory name="cage" rev="9f61b685dfd5297efa8bc4d75c92977e" vrev="31" srcmd5="9f61b685dfd5297efa8bc4d75c92977e">
+  <linkinfo project="openSUSE:Factory" package="cage" srcmd5="991f31698b244247ffb1fca88b90b210" baserev="991f31698b244247ffb1fca88b90b210" lsrcmd5="946b802140e9aeb090102e5f1b26832d"/>
+  <entry name="_service" md5="7ae916602f8d40c13dad25986fc75fd3" size="731" mtime="1783146146"/>
+  <entry name="_servicedata" md5="18e4171035fc915b903f6575cf668048" size="236" mtime="1783146146"/>
+  <entry name="cage-0.3.1.obscpio" md5="56a535ead2fc84c3ad7efadaf2168442" size="118283" mtime="1783146146"/>
+  <entry name="cage.changes" md5="de3102ca42c94186ce81ef29d3bc2bee" size="8437" mtime="1783146147"/>
+  <entry name="cage.obsinfo" md5="a8cd690e661389f6717b610de66b0b23" size="93" mtime="1783146147"/>
+  <entry name="cage.spec" md5="045914f1d132a58cb4fce826d3dca9b6" size="1439" mtime="1783146147"/>
+</directory>

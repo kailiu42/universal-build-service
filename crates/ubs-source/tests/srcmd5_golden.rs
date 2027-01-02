@@ -1,36 +1,12 @@
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use ubs_db::source::revisions::TreeEntry;
-use ubs_model::types::{Rev, Sha256, SrcMd5};
+use ubs_model::types::{Rev, SrcMd5};
 use ubs_source::manifest::{
     EMPTY_SRCMD5, link_digest, mark_service_tree, seal_service_tree, tree_digest, verify_digest,
 };
 
-type RecordedManifest = (SrcMd5, Vec<(String, String)>, String);
-type RecordedExpansion = (SrcMd5, SrcMd5, SrcMd5, String);
-
 const NO_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-
-#[test]
-fn cassette_manifests_match_upstream_hashes() {
-    let (manifests, expansions): (Vec<RecordedManifest>, Vec<RecordedExpansion>) = (vec![], vec![]);
-    let sha256: Sha256 = NO_SHA.parse().expect("fixed placeholder digest");
-    for (expected, entries, cassette) in manifests {
-        let entries: Vec<_> = entries
-            .into_iter()
-            .map(|(name, md5)| TreeEntry::File {
-                name: name.try_into().expect("upstream filename"),
-                md5: md5.try_into().expect("upstream file digest"),
-                sha256: sha256.clone(),
-                size: 0,
-            })
-            .collect();
-        assert_eq!(tree_digest(&entries), expected, "{cassette}");
-    }
-    for (target, local, expected, cassette) in expansions {
-        assert_eq!(link_digest(&target, &local), expected, "{cassette}");
-    }
-}
 
 #[test]
 fn empty_tree_digest_matches_empty_srcmd5() {

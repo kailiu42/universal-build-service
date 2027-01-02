@@ -1,0 +1,7 @@
+<directory name="python-six" rev="2" vrev="2" srcmd5="b71751791c789415112b81b49ee9a307">
+  <linkinfo project="openSUSE:Leap:15.1" package="python-six" srcmd5="7f9c1437d566be1aee2858478edabf80" baserev="7f9c1437d566be1aee2858478edabf80" xsrcmd5="945cd4d60942fccc24caa2fa0c35518b" lsrcmd5="b71751791c789415112b81b49ee9a307"/>
+  <serviceinfo code="succeeded" xsrcmd5="e1e281a327b13b6df937e904e371e5ba"/>
+  <entry name="_link" md5="79a2600dddae457248995c93c494349c" size="207" mtime="1553869643"/>
+  <entry name="project.diff" md5="1494af4b28d395240b9b55952684a484" size="10604" mtime="1553869643"/>
+  <entry name="six-1.10.0.tar.gz" md5="34eed507548117b2ab523ab14b2f8b55" size="29630" mtime="1444378727"/>
+</directory>

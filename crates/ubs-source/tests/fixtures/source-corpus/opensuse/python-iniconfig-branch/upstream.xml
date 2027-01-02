@@ -1,0 +1,9 @@
+<directory name="python-iniconfig" rev="28" vrev="31" srcmd5="e65c5c1b2d4217cfc1d89a5e907173ae">
+  <linkinfo project="openSUSE:Factory" package="python-iniconfig" srcmd5="67fd2053719a9b123bd8cdb6b9dcbbd4" baserev="67fd2053719a9b123bd8cdb6b9dcbbd4" xsrcmd5="3041a9a6c1f13d7f12c73d3e9064f371" lsrcmd5="e65c5c1b2d4217cfc1d89a5e907173ae"/>
+  <entry name="_link" md5="641e1f45349606df911f9971072f4356" size="124" mtime="1793121539"/>
+  <entry name="_multibuild" md5="3a37f976357c8ee22db5139dfdf69afe" size="53" mtime="1598277337"/>
+  <entry name="iniconfig-2.3.1-tests.tar.gz" md5="abfc01d419bf287cef9179f02c8e5039" size="18370" mtime="1793000691"/>
+  <entry name="iniconfig-2.3.1.tar.gz" md5="dbeb0b0ccd25144e7ed5ba66aed46bf8" size="21209" mtime="1793000691"/>
+  <entry name="python-iniconfig.changes" md5="ef7c21fc5a32650e267cc03817622b39" size="4803" mtime="1793000691"/>
+  <entry name="python-iniconfig.spec" md5="020984180374f77eea9540beab7109d8" size="2664" mtime="1793000692"/>
+</directory>

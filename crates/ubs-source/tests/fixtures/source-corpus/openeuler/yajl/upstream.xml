@@ -1,0 +1,15 @@
+<directory name="yajl" srcmd5="f749e5ae5a046ce9c168ee183e88661b">
+  <entry name="0001-yajl-2.1.0-pkgconfig-location.patch" md5="95693c0697129fb26e1eee42f594baed" size="1384"/>
+  <entry name="0002-yajl-2.1.0-pkgconfig-includedir.patch" md5="b6cb499a8fbd69c23891baf8f190574e" size="504"/>
+  <entry name="0003-yajl-2.1.0-test-location.patch" md5="210e634541d626a93f6fb763e83aed82" size="1472"/>
+  <entry name="0004-yajl-2.1.0-dynlink-binaries.patch" md5="82426e14f269137b98e99e0495e42400" size="1234"/>
+  <entry name="0005-yajl-2.1.0-fix-memory-leak.patch" md5="d8905a3a46acf2bb8532f05556db570c" size="931"/>
+  <entry name="0006-fix-memory-leak-of-ctx-root.patch" md5="31375575a812cf8f22f866b7d59619fd" size="753"/>
+  <entry name="0007-add-cmake-option-for-test-and-binary.patch" md5="a6d04fd12eb368465d63bf0456046cdb" size="1621"/>
+  <entry name="2.1.0.tar.gz" md5="6887e0ed7479d2549761a4d284d3ecb0" size="83997"/>
+  <entry name="backport-CVE-2022-24795.patch" md5="cfc8d3206d8460f21eb1662049255e0c" size="2147"/>
+  <entry name="backport-Fix-for-CVE-2017-16516.patch" md5="981aa89ade219debb0045a1c15735353" size="1748"/>
+  <entry name="yajl-assert-error-when-memory-allocation-failed.patch" md5="c5762cfe3201a30647f96f5a203d7b27" size="3808"/>
+  <entry name="yajl.spec" md5="754b7029216b1c25506d07333f13dda0" size="3203"/>
+  <entry name="yajl.yaml" md5="239e9af98d26d890ebc66f7a3c85676f" size="70"/>
+</directory>

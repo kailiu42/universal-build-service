@@ -1,0 +1,9 @@
+<directory name="swaylock" rev="52d0c1ad8dbde8a3dc2d71ac80ecfd8a" vrev="37" srcmd5="52d0c1ad8dbde8a3dc2d71ac80ecfd8a">
+  <linkinfo project="openSUSE:Factory" package="swaylock" srcmd5="7ba3717a7cea842f2b3ed2c1d53ce470" baserev="7ba3717a7cea842f2b3ed2c1d53ce470" lsrcmd5="b73af0c631603572749ddd6284875f9d"/>
+  <entry name="_service" md5="7ad259b28f777b1ae358f2f9656badca" size="605" mtime="1783658584"/>
+  <entry name="_servicedata" md5="62043a579744cf86a2d169d165a51561" size="236" mtime="1669748304"/>
+  <entry name="swaylock-1.8.6.obscpio" md5="90985d49066485e75fc50b98daf9d541" size="138763" mtime="1783658584"/>
+  <entry name="swaylock.changes" md5="bb4e9f3021e73052ff751f9772103534" size="8525" mtime="1783658584"/>
+  <entry name="swaylock.obsinfo" md5="575a73eb443c0bb7453873796d1439e7" size="97" mtime="1783658584"/>
+  <entry name="swaylock.spec" md5="90c816ca4120dffa0937fa0ae6aaf569" size="3374" mtime="1783658584"/>
+</directory>

@@ -1,0 +1,4 @@
+<directory name="glibc.i686.613" rev="1" vrev="1" srcmd5="8cd17f65776b015742ea15cb16c5b77a">
+  <linkinfo project="openSUSE:11.4:Update" package="glibc.613" srcmd5="79e6c91c0d749c706a5f47f81e2dd700" xsrcmd5="e4f14ba1fe4252ebf59b834cfd3a992b" lsrcmd5="8cd17f65776b015742ea15cb16c5b77a"/>
+  <entry name="_link" md5="cbd158f20dcb4199fd61e92082d2348d" size="212" mtime="1342426611"/>
+</directory>

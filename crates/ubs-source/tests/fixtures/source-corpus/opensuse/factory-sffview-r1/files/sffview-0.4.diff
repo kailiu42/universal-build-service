@@ -1,0 +1,24 @@
+--- sffview-0.4/Makefile.org	2006-10-30 17:41:52.000000000 +0100
++++ sffview-0.4/Makefile	2006-10-30 17:41:52.000000000 +0100
+@@ -19,10 +19,10 @@
+ OBJECTS = $(PROGRAM).o common.o codes.o decoder.o sfffile.o sffapp.o sffdoc.o
+ 
+ #WXCONFIG_CPP = `wxgtk2-2.5-config --cflags`
+-WXCONFIG_CPP = `wx-config --cflags`
++WXCONFIG_CPP = `wx-config --unicode=yes --cflags`
+ 
+ #WXCONFIG_LD = `wxgtk2-2.5-config --libs --static`
+-WXCONFIG_LD = `wx-config --libs`
++WXCONFIG_LD = `wx-config --unicode=yes --libs`
+ 
+ #		/usr/lib/libglib-2.0.a \
+ #		/usr/lib/libgobject-2.0.a \
+@@ -53,7 +53,7 @@
+ .SUFFIXES:	.o .cpp
+ 
+ .cpp.o :
+-	$(CC) -g -march=i686 -Os -c $(WXCONFIG_CPP) -o $@ $<
++	$(CC) -g $(RPM_OPT_FLAGS) -c $(WXCONFIG_CPP) -o $@ $<
+ 
+ all:    $(PROGRAM)
+ 

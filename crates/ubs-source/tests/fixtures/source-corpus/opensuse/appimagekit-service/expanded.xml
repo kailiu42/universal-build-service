@@ -1,0 +1,7 @@
+<directory name="AppImageKit" rev="aee6b1285a444e9c8937b7ef50ea3e9e" srcmd5="aee6b1285a444e9c8937b7ef50ea3e9e">
+  <serviceinfo lsrcmd5="5b24079eddc13d4fcf8c3f9ea10e9418"/>
+  <entry name="AppImageKit.spec" md5="e65713aa4b4a8b1be3eb547f437e2f14" size="6116" mtime="1487687336"/>
+  <entry name="_service" md5="768685e6785364c4bd8237c6cb920948" size="543" mtime="1487687337"/>
+  <entry name="_service:obs_scm:AppImageKit-7.1487525293.b18328a.obscpio" md5="94c522ba604c6edd287c6ae49c07eb4b" size="1248268" mtime="1487687357"/>
+  <entry name="_service:obs_scm:AppImageKit.obsinfo" md5="4ad138bd32d1a279e9283b03f536a54e" size="116" mtime="1487687357"/>
+</directory>

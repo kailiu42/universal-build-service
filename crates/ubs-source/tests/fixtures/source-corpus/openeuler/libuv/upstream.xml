@@ -1,0 +1,13 @@
+<directory name="libuv" srcmd5="0987186c16d33132dfdd712a082f5df5">
+  <entry name="0001-unix-ignore-ifaddrs-with-NULL-ifa_addr-4218.patch" md5="04f56a494c1d2f250f8884053bf95015" size="1039"/>
+  <entry name="0002-test-check-if-ipv6-link-local-traffic-is-routable.patch" md5="d663e4992c0be43ed339c964a3c53a5e" size="1779"/>
+  <entry name="0003-test_fs.c-Fix-issue-on-32-bit-systems-using-btrfs.patch" md5="80da6929f7ca81424c27e527675afaea" size="1155"/>
+  <entry name="backport-0001-CVE-2024-24806.patch" md5="f95f72707c5b7009f0c78c2f7702e732" size="1307"/>
+  <entry name="backport-0002-CVE-2024-24806.patch" md5="758123d7eae7fe547cbf4bbd11638b94" size="1042"/>
+  <entry name="backport-0003-CVE-2024-24806.patch" md5="c161edd491bb3acd97c3c2d9a8ade96f" size="841"/>
+  <entry name="libuv-v1.47.0.tar.gz" md5="968592dcd4e0f962720eb669a6352463" size="1304259"/>
+  <entry name="libuv.abignore" md5="13075490a050d48fbe79bddbde87265f" size="123"/>
+  <entry name="libuv.pc.in" md5="1cd76acfea6e7794443143eaa37eda96" size="254"/>
+  <entry name="libuv.spec" md5="090f22433035abf47c831908df4e59e4" size="3352"/>
+  <entry name="libuv.yaml" md5="925ba5a3e1bc51ac56d0b4f815196e44" size="77"/>
+</directory>

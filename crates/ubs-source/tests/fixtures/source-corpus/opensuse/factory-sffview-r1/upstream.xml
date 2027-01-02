@@ -1,0 +1,7 @@
+<directory name="sffview" rev="1" vrev="1" srcmd5="d235a2f316368d6962aa8f3aef7474e4">
+  <entry name="ready" md5="d41d8cd98f00b204e9800998ecf8427e" size="0" mtime="1168904210"/>
+  <entry name="sffview-0.4.diff" md5="a825b9bea78575faf096cf9c529ec76f" size="745" mtime="1168904210"/>
+  <entry name="sffview-0.4.tar.bz2" md5="f5bf69eff00d943d478aa3c46f7ffa10" size="58199" mtime="1168904210"/>
+  <entry name="sffview.changes" md5="7202a2d2016551fe592c7f3d98b45726" size="2703" mtime="1168904210"/>
+  <entry name="sffview.spec" md5="3e79ca84caa808431d79145aad50f511" size="2919" mtime="1168904210"/>
+</directory>

@@ -1,0 +1,7 @@
+<directory name="brotli" srcmd5="7a61d96326d380a2a5917b07ec7517d2">
+  <entry name="add-max_length-to-Python-streaming-decompression.patch" md5="0727514154294489deb0356258fbfe73" size="9068"/>
+  <entry name="add-size-limit-to-buffer.patch" md5="a25a7323bb7958a67e58d12100649f91" size="3571"/>
+  <entry name="brotli.spec" md5="f19bf052e4ee39413c8d9e2c98320ac4" size="3694"/>
+  <entry name="brotli.yaml" md5="3cd0f78a3d7d98439c3db55e58a52b98" size="127"/>
+  <entry name="v1.1.0.tar.gz" md5="3a6a3dba82a3604792d3cb0bd41bca60" size="511969"/>
+</directory>
