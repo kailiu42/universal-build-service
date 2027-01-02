@@ -466,14 +466,20 @@ static ssize_t zstdread(void *cookie, char *buf, size_t len)
 	    eof = 1;
 	}
       if (ret || !eof)
-        ret = ZSTD_decompressStream(zstdfile->dstream, &zstdfile->out, &zstdfile->in);
+	{
+	  size_t old_in = zstdfile->in.pos;
+	  size_t old_out = zstdfile->out.pos;
+	  ret = ZSTD_decompressStream(zstdfile->dstream, &zstdfile->out, &zstdfile->in);
+	  if (ZSTD_isError(ret))
+	    return -1;
+	  if (eof && ret != 0 && zstdfile->in.pos == old_in && zstdfile->out.pos == old_out)
+	    return -1;
+	}
       if (ret == 0 && eof)
 	{
 	  zstdfile->eof = 1;
 	  return zstdfile->out.pos;
 	}
-      if (ZSTD_isError(ret))
-	return -1;
       if (zstdfile->out.pos == len)
 	return len;
     }

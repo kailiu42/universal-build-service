@@ -65,7 +65,7 @@ jobs:
           df -h || true
           df -i || true
           du -sh target "${CARGO_HOME:-$HOME/.cargo}/registry" 2>/dev/null || true
-      # ubs-solv-sys builds the vendored libsolv and runs bindgen.
+      # The solver bindings build vendored libsolv and run bindgen.
       - run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils
       - name: Pull test images
         run: |

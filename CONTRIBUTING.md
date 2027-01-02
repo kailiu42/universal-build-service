@@ -34,9 +34,10 @@ and `clippy.toml`)
 require approval from Kai Liu (`kailiu42`).
 
 Use the pinned toolchain from `rust-toolchain.toml`. Upgrade it in its own PR
-with the accompanying lint fixes. `ubs-solv-sys` is the only crate allowed to
-contain `unsafe`; each unsafe block there must have a documented safety
-invariant.
+with the accompanying lint fixes. During the resolver transition,
+`ubs-libsolv-sys` and `ubs-solv-sys` are the only crates allowed to contain
+`unsafe`. Each unsafe block must have a documented safety invariant. A
+binary must not link both bindings because each statically links libsolv.
 
 Reimplement upstream behavior from its contracts and compatibility tests,
 rather than translating upstream code line by line. Review license terms when
@@ -123,12 +124,12 @@ dependencies through normal and build dependencies.
 | `proto` | `crates/ubs-proto/**` |
 | `fuzz-smoke` | Dependency closures of the packages in `verify-plan.fuzz`; changes under a crate's `fuzz/` count as changes to that crate |
 | `loom` | Dependency closures of the packages in `verify-plan.loom` |
-| `miri` | `ubs-solv-sys` dependency closure |
-| `asan-solv` | `ubs-solv-sys` and `ubs-solv` dependency closures |
+| `miri` | `ubs-libsolv-sys` and `ubs-solv-sys` dependency closures |
+| `asan-solv` | `ubs-libsolv-sys`, `ubs-resolver`, `ubs-solv-sys`, and `ubs-solv` dependency closures |
 | `miri` and `asan-solv` | `.github/actions/verify-solv/**` or `third_party/libsolv/**` |
 | `fuzz-smoke`, `loom`, `miri`, and `asan-solv` | `architecture.toml`, `.github/verify-tools.env`, or `.github/scripts/verify-plan.jq` |
 | `source-corpus` | `ubs-source` dependency closure, including `crates/ubs-source/tests/fixtures/source-corpus/**` |
-| `solver-corpus` | `crates/ubs-solv/**`, `crates/ubs-solv-sys/**`, `crates/ubs-scheduler/**`, `testdata/solver/**`, `third_party/libsolv/**`, `tools/solver-oracle/**`, `deploy/staging/seed/slfo.prjconf`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, `.github/workflows/solv.yml`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, or `xtask/src/architecture/changes/tests.rs` |
+| `solver-corpus` | `crates/ubs-libsolv-sys/**`, `crates/ubs-resolver/**`, `crates/ubs-solv/**`, `crates/ubs-solv-sys/**`, `crates/ubs-scheduler/**`, `testdata/solver/**`, `third_party/libsolv/**`, `tools/solver-oracle/**`, `deploy/staging/seed/slfo.prjconf`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, `.github/workflows/solv.yml`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, or `xtask/src/architecture/changes/tests.rs` |
 | `recipe-corpus` | `crates/ubs-buildrecipe/**`, `crates/ubs-worker/src/executor/native_inputs.rs`, `crates/ubs-worker/src/executor/native_inputs/**`, `deploy/staging/seed/slfo.prjconf`, `deploy/staging/seed/prjconf`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, `xtask/src/architecture/changes/tests.rs`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, `.github/scripts/test-gate.jq`, or `.github/scripts/test-gate-test.sh` |
 | `xml-corpus` | `crates/ubs-model/**`, `crates/ubs-source/**`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, `xtask/src/architecture/changes/tests.rs`, `.github/actions/ci-changes/**`, or `.github/workflows/ci.yml` |
 
@@ -162,8 +163,9 @@ or update the [nightly binary prerelease](deploy/release/README.md#nightly-build
 On another branch, **Images** smoke-tests service images and publishes
 only a worker QA candidate, and **Release packages** verifies unsigned
 archives for both architectures without publishing. **Solver compatibility**
-runs its differential check and long reader fuzz test nightly; run it
-manually for the sanitizer and short fuzz jobs.
+runs its differential check, the long `ubs-solv` reader fuzz test, and both
+`ubs-libsolv-sys` fuzz targets nightly. Run it manually for the sanitizer and
+short fuzz jobs.
 
 To preview the selection locally, pass NUL-separated paths from the
 repository root:
@@ -184,8 +186,9 @@ fuzz targets must match the crate's `fuzz/Cargo.toml` and have nonempty
 directories under `fuzz/regressions/`. If an existing workflow runs the
 crate's fuzz project separately, set `fuzz-runner = "dedicated"` instead of
 listing `fuzz-targets`. These targets are not included in `verify-plan`;
-[`solv.yml`](.github/workflows/solv.yml) runs the `ubs-solv` fuzz targets with
-their native sanitizer and toolchain settings.
+[`solv.yml`](.github/workflows/solv.yml) runs the `ubs-solv` and
+`ubs-libsolv-sys` fuzz targets with their native sanitizer and toolchain
+settings.
 
 Use `cfg(loom)`-specific dependencies for Loom. Run these from the repository
 root, substituting the crate name:
@@ -204,8 +207,9 @@ Avoid `ProptestConfig::with_cases(n)` in properties expected to honor
 `PROPTEST_CASES`: it overrides the nightly case count.
 
 `cargo xtask check-arch` enforces the `unsafe-lints = "strict"` policy on
-`ubs-solv-sys`: unsafe operations in unsafe functions still require explicit
-blocks, and each block may contain only one unsafe operation.
+`ubs-libsolv-sys` and `ubs-solv-sys`: unsafe operations in unsafe functions
+still require explicit blocks, and each block may contain only one unsafe
+operation.
 
 Miri checks the solver's Rust-side conversions; ASan runs the native solver
 tests as well. With the [solver build dependencies](crates/ubs-solv-sys/README.md)
@@ -215,12 +219,15 @@ and Clang's sanitizer runtime installed, run:
 source .github/verify-tools.env
 rustup toolchain install "$NIGHTLY_TOOLCHAIN" --profile minimal --component miri,rust-src
 cargo +"$NIGHTLY_TOOLCHAIN" miri setup
-cargo +"$NIGHTLY_TOOLCHAIN" miri test --locked -p ubs-solv-sys
+cargo +"$NIGHTLY_TOOLCHAIN" miri test --locked -p ubs-solv-sys -p ubs-libsolv-sys
 CC=clang UBS_SOLV_SANITIZE=address,undefined RUSTFLAGS=-Zsanitizer=address \
-  cargo +"$NIGHTLY_TOOLCHAIN" test --locked -p ubs-solv-sys -p ubs-solv --target x86_64-unknown-linux-gnu
+  cargo +"$NIGHTLY_TOOLCHAIN" test --locked \
+    -p ubs-solv-sys -p ubs-solv -p ubs-libsolv-sys -p ubs-resolver \
+    --target x86_64-unknown-linux-gnu
 ```
 
-Use the [solver corpus](testdata/solver) to compare against the committed
+Until the new resolver supports the full case protocol, use the existing
+runner to compare the [solver corpus](testdata/solver) against the committed
 golden results without running the oracle:
 
 ```sh

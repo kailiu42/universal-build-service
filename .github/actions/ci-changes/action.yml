@@ -18,13 +18,13 @@ outputs:
     description: Whether to run Loom verification
     value: ${{ steps.plan.outputs.loom }}
   miri:
-    description: Whether to run Miri on ubs-solv-sys
+    description: Whether to run Miri on ubs-libsolv-sys and ubs-solv-sys
     value: ${{ steps.plan.outputs.miri }}
   asan_solv:
-    description: Whether to run the solver sanitizer tests
+    description: Whether to run sanitizer tests for both solver implementations
     value: ${{ steps.plan.outputs.asan_solv }}
   solver_corpus:
-    description: Whether to run the solver and scheduler real-world corpus tests
+    description: Whether changes to either solver or other corpus inputs require the solver and scheduler corpus tests
     value: ${{ steps.plan.outputs.solver_corpus }}
   source_corpus:
     description: Whether to verify the source corpus

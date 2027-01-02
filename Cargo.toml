@@ -26,6 +26,7 @@ ubs-dispatcher = { path = "crates/ubs-dispatcher" }
 ubs-filestore = { path = "crates/ubs-filestore" }
 ubs-guest-agent = { path = "crates/ubs-guest-agent" }
 ubs-kube = { path = "crates/ubs-kube" }
+ubs-libsolv-sys = { path = "crates/ubs-libsolv-sys" }
 ubs-mcp = { path = "crates/ubs-mcp" }
 ubs-model = { path = "crates/ubs-model" }
 ubs-oidc = { path = "crates/ubs-oidc" }
@@ -34,6 +35,7 @@ ubs-cli-core = { path = "crates/ubs-cli-core" }
 ubs-proto = { path = "crates/ubs-proto" }
 ubs-publisher = { path = "crates/ubs-publisher" }
 ubs-repostore = { path = "crates/ubs-repostore" }
+ubs-resolver = { path = "crates/ubs-resolver" }
 ubs-scheduler = { path = "crates/ubs-scheduler" }
 ubs-service-runner = { path = "crates/ubs-service-runner" }
 ubs-signer = { path = "crates/ubs-signer" }

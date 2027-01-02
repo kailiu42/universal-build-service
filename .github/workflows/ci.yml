@@ -108,7 +108,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      # ubs-solv-sys builds the vendored libsolv and runs bindgen.
+      # The solver bindings build vendored libsolv and run bindgen.
       - run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --workspace --all-targets --locked --features "$CI_TEST_FEATURES" -- -D warnings
@@ -130,7 +130,7 @@ jobs:
           persist-credentials: false
       - &test-toolchain
         run: rustup toolchain install
-      # ubs-solv-sys builds the vendored libsolv and runs bindgen.
+      # The solver bindings build vendored libsolv and run bindgen.
       - &test-deps
         run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
       # rust-cache keys each shard separately by job ID.
@@ -832,7 +832,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      # ubs-solv-sys builds the vendored libsolv and runs bindgen.
+      # The solver bindings build vendored libsolv and run bindgen.
       - run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres,rustls

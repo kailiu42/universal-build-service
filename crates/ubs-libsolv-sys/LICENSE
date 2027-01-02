@@ -1,0 +1,5 @@
+The Rust code and build scripts are licensed under Apache-2.0.
+See ../../LICENSE for the full license text.
+
+The vendored libsolv statically linked by this crate is licensed under
+BSD-3-Clause. See ../../third_party/libsolv/libsolv/LICENSE.BSD.

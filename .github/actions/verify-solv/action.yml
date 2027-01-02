@@ -1,5 +1,5 @@
 name: Verify the solver
-description: Run the solver's Miri or sanitizer checks with the pinned nightly toolchain.
+description: Run Miri or sanitizer checks for both solver implementations with the pinned nightly toolchain.
 
 inputs:
   mode:
@@ -26,7 +26,7 @@ runs:
         bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
         rustup toolchain install "$NIGHTLY_TOOLCHAIN" --profile minimal --component miri,rust-src
         cargo +"$NIGHTLY_TOOLCHAIN" miri setup
-        cargo +"$NIGHTLY_TOOLCHAIN" miri test --locked -p ubs-solv-sys
+        cargo +"$NIGHTLY_TOOLCHAIN" miri test --locked -p ubs-solv-sys -p ubs-libsolv-sys
     - name: Install sanitizer tools
       if: inputs.mode == 'asan-solv'
       shell: bash
@@ -45,4 +45,5 @@ runs:
         seed=$(od -An -N8 -tu8 /dev/urandom | tr -d '[:space:]')
         printf 'PROPTEST_RNG_SEED=%s\n' "$seed"
         PROPTEST_RNG_SEED="$seed" cargo +"$NIGHTLY_TOOLCHAIN" test --locked \
-          -p ubs-solv-sys -p ubs-solv --target x86_64-unknown-linux-gnu
+          -p ubs-solv-sys -p ubs-solv -p ubs-libsolv-sys -p ubs-resolver \
+          --target x86_64-unknown-linux-gnu

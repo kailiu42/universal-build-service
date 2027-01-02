@@ -30,6 +30,19 @@ allowed-dependencies = ["ubs-model"]
 domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-model", "ubs-proto"]
 
+[crates.ubs-libsolv-sys]
+domain = "ubs-backend-core"
+allow-unsafe = true
+unsafe-lints = "strict"
+allowed-dependencies = []
+
+[crates.ubs-libsolv-sys.verification]
+fuzz-runner = "dedicated"
+
+[crates.ubs-resolver]
+domain = "ubs-backend-core"
+allowed-dependencies = ["ubs-libsolv-sys", "ubs-model"]
+
 [crates.ubs-solv-sys]
 domain = "ubs-backend-core"
 allow-unsafe = true
