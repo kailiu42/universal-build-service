@@ -149,7 +149,12 @@ fn selects_only_affected_jobs() -> Result<()> {
             "podman_smoke",
         ),
         ("crates/ubs-worker/tests/support/mod.rs", "podman_smoke"),
+        (
+            "crates/ubs-worker/tests/support/openeuler_rpm.rs",
+            "podman_smoke",
+        ),
         ("crates/ubs-worker/tests/support/replay.rs", "podman_smoke"),
+        ("crates/ubs-worker/tests/support/rpm.rs", "podman_smoke"),
         ("crates/ubs-worker/tests/support/storage.rs", "podman_smoke"),
         ("crates/ubs-worker/tests/support/tls.rs", "podman_smoke"),
         ("crates/ubs-worker/tests/support/worker.rs", "podman_smoke"),
@@ -177,6 +182,14 @@ fn selects_only_affected_jobs() -> Result<()> {
         (
             "crates/ubs-builder/tests/fixtures/leap_patch/hello.txt",
             "builder_corpus",
+        ),
+        (
+            "crates/ubs-builder/tests/fixtures/openeuler_zlib/rpms.lock",
+            "builder_corpus podman_smoke",
+        ),
+        (
+            "crates/ubs-builder/tests/fixtures/openeuler_zlib/prepare.sh",
+            "builder_corpus podman_smoke",
         ),
         ("deploy/kind/run.sh", "helm"),
         ("deploy/helm/chart.yaml", "helm"),

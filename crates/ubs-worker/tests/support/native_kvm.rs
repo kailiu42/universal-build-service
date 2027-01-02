@@ -4,6 +4,8 @@ include!("mod.rs");
 
 #[path = "leap_rpm.rs"]
 mod leap_rpm;
+#[path = "rpm.rs"]
+mod rpm;
 #[path = "worker.rs"]
 mod worker;
 
@@ -178,7 +180,7 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
         cpu_limit_millis: 1_000,
     };
     let mut worker = Worker::start(
-        ReplayInputs { sources, binaries },
+        ReplayInputs::from_static(sources, binaries),
         ProjectServices {
             certificate: certificate.is_some(),
             public_key: public_key.is_some(),

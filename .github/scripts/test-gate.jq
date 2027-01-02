@@ -9,7 +9,8 @@ def pr_skip($output):
     "miri": "miri",
     "asan-solv": "asan_solv",
     "source-corpus": "source_corpus",
-    "builder-corpus": "builder_corpus"
+    "builder-corpus": "builder_corpus",
+    "podman-smoke": "podman_smoke"
   } as $pr_checks
 | . as $jobs
 | keys == (["changes", "test-ui-contracts", "recipe-corpus", "binary-corpus", "solver-corpus", "xml-corpus"] + $shards + ($pr_checks | keys) | sort)

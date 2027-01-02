@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Submit a locked Leap RPM build to the production rootless Podman daemon.
+//! Submit locked distribution RPM builds to the production rootless Podman daemon.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 #[allow(
     dead_code,
-    reason = "only RPM inputs and log helpers are shared with this smoke"
+    reason = "only RPM input preparation and log helpers are used"
 )]
 #[path = "../../ubs-builder/tests/fixtures/leap_patch/support.rs"]
 mod fixture;
@@ -19,6 +19,10 @@ mod support {
 
     #[path = "leap_rpm.rs"]
     mod leap_rpm;
+    #[path = "openeuler_rpm.rs"]
+    mod openeuler_rpm;
+    #[path = "rpm.rs"]
+    mod rpm;
     #[path = "worker.rs"]
     mod worker;
 
@@ -41,12 +45,64 @@ mod support {
     const PACKAGE: &str = "podman-smoke";
     const SPEC: &str = "podman-smoke.spec";
     const MARKER: &str = "ubs-podman-smoke-ok";
-    const ARTIFACTS: &[&str] = &["podman-smoke-1-1.noarch.rpm", "podman-smoke-1-1.src.rpm"];
+    const LEAP_ARTIFACTS: &[&str] = &["podman-smoke-1-1.noarch.rpm", "podman-smoke-1-1.src.rpm"];
     const SOURCES: &[(&str, &[u8])] = &[(SPEC, include_bytes!("fixtures/podman-smoke.spec"))];
     const MEMORY_MIB: u64 = 3072;
     const DISK_MIB: u64 = 4096;
 
-    pub(super) async fn run() -> Result<()> {
+    pub(super) async fn run_leap() -> Result<()> {
+        let image = podman_image()?;
+        let (binaries, dependencies) = leap_rpm::locked_rpms(None)?;
+        let buildinfo = leap_rpm::buildinfo(
+            PACKAGE,
+            SPEC,
+            &source_revision(SOURCES),
+            &dependencies,
+            false,
+        );
+        run(
+            &image,
+            ReplayInputs::from_static(SOURCES, binaries),
+            buildinfo,
+            LEAP_ARTIFACTS,
+            |log| {
+                assert!(
+                    has_log_line(log, MARKER),
+                    "missing RPM build marker {MARKER}:\n{}",
+                    log_tail(log)
+                );
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn run_openeuler() -> Result<()> {
+        // The upstream spec uses Release: 7; the distribution repository adds
+        // .oe2403sp5 to its packages, but this build preserves the spec release.
+        const ARTIFACTS: &[&str] = &[
+            "minizip-1.2.13-7.x86_64.rpm",
+            "minizip-devel-1.2.13-7.x86_64.rpm",
+            "zlib-1.2.13-7.src.rpm",
+            "zlib-1.2.13-7.x86_64.rpm",
+            "zlib-debuginfo-1.2.13-7.x86_64.rpm",
+            "zlib-debugsource-1.2.13-7.x86_64.rpm",
+            "zlib-devel-1.2.13-7.x86_64.rpm",
+            "zlib-help-1.2.13-7.noarch.rpm",
+        ];
+        let image = podman_image()?;
+        let (inputs, buildinfo) = openeuler_rpm::build_inputs()?;
+        run(&image, inputs, buildinfo, ARTIFACTS, |log| {
+            let log = String::from_utf8_lossy(log);
+            assert!(
+                log.contains("Executing(%check)") && !log.contains("Failed build dependencies"),
+                "zlib must pass its original BuildRequires check and %check:\n{}",
+                log_tail(log.as_bytes())
+            );
+        })
+        .await
+    }
+
+    fn podman_image() -> Result<String> {
         let image = env::var("UBS_PODMAN_SMOKE_IMAGE").context("set UBS_PODMAN_SMOKE_IMAGE")?;
         ensure!(
             !image.is_empty(),
@@ -71,23 +127,22 @@ mod support {
             "run in a cgroup v2 supervisor subgroup with Delegate=yes: {cgroup:?}"
         );
 
-        let (binaries, dependencies) = leap_rpm::locked_rpms(None)?;
-        let buildinfo = leap_rpm::buildinfo(
-            PACKAGE,
-            SPEC,
-            &source_revision(SOURCES),
-            &dependencies,
-            false,
-        );
+        Ok(image)
+    }
+
+    async fn run(
+        image: &str,
+        inputs: ReplayInputs,
+        buildinfo: String,
+        artifacts: &[&str],
+        check_log: impl FnOnce(&[u8]),
+    ) -> Result<()> {
         let mut worker = Worker::start(
-            ReplayInputs {
-                sources: SOURCES,
-                binaries,
-            },
+            inputs,
             ProjectServices::default(),
             &Settings {
                 provider: ProviderSettings::Podman {
-                    image: &image,
+                    image,
                     memory_mib: MEMORY_MIB,
                     disk_mib: DISK_MIB,
                 },
@@ -133,21 +188,17 @@ mod support {
         );
         let active_lease = (JOB, 1, session.access_generation, LEASE);
         assert_eq!(worker.gateway.resolve_requests(), [active_lease]);
-        worker.check_package_publication(active_lease, ARTIFACTS, |commit, expected| {
-            for &name in expected {
+        worker.check_package_publication(active_lease, artifacts, |commit, expected| {
+            for &name in expected.iter().filter(|&&name| name != "logfile") {
                 let (bytes, _) = replay::verified_upload(&worker.storage, commit, name);
                 assert!(!bytes.is_empty(), "empty result {name}");
                 if name.ends_with(".rpm") {
                     assert!(bytes.starts_with(b"\xed\xab\xee\xdb"), "not an RPM: {name}");
                 }
-                if name == "logfile" {
-                    assert!(
-                        has_log_line(&bytes, MARKER),
-                        "missing RPM build marker {MARKER}:\n{}",
-                        log_tail(&bytes)
-                    );
-                }
             }
+            let (log, _) = replay::verified_upload(&worker.storage, commit, "logfile");
+            assert!(!log.is_empty(), "empty result logfile");
+            check_log(&log);
         });
         worker.stop(session).await
     }
@@ -156,5 +207,11 @@ mod support {
 #[tokio::test]
 #[ignore = "requires rootless Podman under a systemd delegated supervisor cgroup"]
 async fn rootless_podman_rpm_smoke() -> anyhow::Result<()> {
-    support::run().await
+    support::run_leap().await
+}
+
+#[tokio::test]
+#[ignore = "requires the locked openEuler zlib fixture and rootless Podman in a delegated supervisor cgroup"]
+async fn rootless_podman_openeuler_rpm_smoke() -> anyhow::Result<()> {
+    support::run_openeuler().await
 }

@@ -134,14 +134,24 @@ jobs:
           arch: amd64
           version: ${{ needs.resolve.outputs.sha_tag }}
       - run: rustup toolchain install
-      - run: bash .github/scripts/apt-install.sh podman crun uidmap cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
+      - run: bash .github/scripts/apt-install.sh podman crun uidmap rpm rpm2cpio cpio cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ubs-leap-patch-fixture
           key: leap-patch-rpms-${{ hashFiles('crates/ubs-builder/tests/fixtures/leap_patch/*.lock') }}
-      - name: Build RPM under rootless Podman
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ubs-openeuler-zlib-fixture
+          key: openeuler-zlib-rpms-${{ hashFiles('crates/ubs-builder/tests/fixtures/openeuler_zlib/rpms.lock') }}
+      - name: Build Leap and openEuler RPMs under rootless Podman
         run: bash .github/scripts/worker-podman-smoke.sh ubs-worker:smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: worker-image-rootless-podman-smoke-log
+          path: ${{ runner.temp }}/ubs-worker-podman-smoke.log
+          if-no-files-found: ignore
 
   publish-worker-candidate:
     name: Publish worker candidate (amd64)

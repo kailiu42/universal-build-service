@@ -33,7 +33,7 @@ outputs:
     description: Whether to run the curated builder RPM corpus tests
     value: ${{ steps.plan.outputs.builder_corpus }}
   podman_smoke:
-    description: Whether to run the rootless Podman RPM smoke test
+    description: Whether to run the Leap and openEuler rootless Podman RPM smoke tests
     value: ${{ steps.plan.outputs.podman_smoke }}
   rust_tests:
     description: Whether to run the heavy Rust test partitions

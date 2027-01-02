@@ -23,8 +23,23 @@ const FIXTURE_CHUNK: usize = 16;
 const REPLAY_CHUNK: usize = 256 * 1024;
 
 pub(crate) struct ReplayInputs {
-    pub(super) sources: &'static [(&'static str, &'static [u8])],
+    pub(super) sources: Vec<(String, Bytes)>,
     pub(super) binaries: Vec<LockedBinary>,
+}
+
+impl ReplayInputs {
+    pub(super) fn from_static(
+        sources: &[(&str, &'static [u8])],
+        binaries: Vec<LockedBinary>,
+    ) -> Self {
+        Self {
+            sources: sources
+                .iter()
+                .map(|&(name, bytes)| (name.into(), Bytes::from_static(bytes)))
+                .collect(),
+            binaries,
+        }
+    }
 }
 
 pub(super) struct LockedBinary {
@@ -34,7 +49,7 @@ pub(super) struct LockedBinary {
 }
 
 enum DownloadData {
-    Static(&'static [u8]),
+    Memory(Bytes),
     File(PathBuf),
 }
 
@@ -51,20 +66,21 @@ struct Downloads {
 }
 
 impl Downloads {
-    fn source(&mut self, origin: &str, name: &str, bytes: &'static [u8]) {
+    fn source(&mut self, origin: &str, name: String, bytes: Bytes) {
         let path = format!("/input/source/{}", self.manifest.sources.len());
+        let sha256 = Sha256::digest(&bytes).into();
         self.manifest.sources.push(SourceInput {
-            name: name.into(),
-            md5: hex_md5(bytes),
-            sha256: hex_sha256(bytes),
+            name,
+            md5: hex_md5(&bytes),
+            sha256: hex::encode(sha256),
             size: bytes.len() as u64,
             url: format!("{origin}{path}"),
         });
         self.by_path.insert(
             path,
             Arc::new(Download {
-                data: DownloadData::Static(bytes),
-                repr_digest: encode_repr_digest(&Sha256::digest(bytes).into()),
+                data: DownloadData::Memory(bytes),
+                repr_digest: encode_repr_digest(&sha256),
                 is_binary: false,
             }),
         );
@@ -157,7 +173,7 @@ impl StoreServer {
         let origin = format!("https://{address}");
         let mut downloads = Downloads::default();
         let chunk = if let Some(replay) = replay {
-            for &(name, bytes) in replay.sources {
+            for (name, bytes) in replay.sources {
                 downloads.source(&origin, name, bytes);
             }
             for binary in replay.binaries {
@@ -171,7 +187,7 @@ impl StoreServer {
             REPLAY_CHUNK
         } else {
             for &(name, bytes) in fixture_sources {
-                downloads.source(&origin, name, bytes);
+                downloads.source(&origin, name.into(), Bytes::from_static(bytes));
             }
             downloads.binary(
                 &origin,
@@ -187,7 +203,7 @@ impl StoreServer {
                     size: BINARY.len() as u64,
                     url: String::new(),
                 },
-                DownloadData::Static(BINARY),
+                DownloadData::Memory(Bytes::from_static(BINARY)),
                 &Sha256::digest(BINARY).into(),
             );
             FIXTURE_CHUNK
@@ -390,11 +406,11 @@ async fn download(State(store): State<Storage>, request: Request) -> Response {
         let _ = release.await;
     }
     let data = match &download.data {
-        DownloadData::Static(_) if corrupt => {
+        DownloadData::Memory(_) if corrupt => {
             const CORRUPT_BINARY: &[u8; BINARY.len()] = b"fixture BUILD dependency\n";
             Bytes::from_static(CORRUPT_BINARY)
         }
-        DownloadData::Static(bytes) => Bytes::from_static(bytes),
+        DownloadData::Memory(bytes) => bytes.clone(),
         DownloadData::File(path) => match tokio::fs::read(path).await {
             Ok(bytes) => Bytes::from(bytes),
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
