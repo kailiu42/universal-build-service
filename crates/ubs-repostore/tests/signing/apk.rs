@@ -13,9 +13,9 @@ const RESULT_NAME: &str = "APKS/alpine-keys-2.5-r0.apk";
 // Official Alpine v3.22 main/x86_64, MIT; verified by apk before pinning.
 // SHA-256: 1069fa68769607690e46b0d689f1ad9b5e346be2752ece313685b4f29ec70e25.
 pub(super) const APK: &[u8] = include_bytes!("../data/alpine-keys-2.5-r0.apk");
-const CONFIG: &str = "Type: apk\nBinarytype: apk\nRepotype: apk\n";
+pub(super) const CONFIG: &str = "Type: apk\nBinarytype: apk\nRepotype: apk\n";
 
-fn buildinfo(config: &str) -> Result<String> {
+pub(super) fn buildinfo(config: &str) -> Result<String> {
     let mut info = BuildInfo::default();
     info.config = Some(config.into());
     Ok(xml::to_string(&info)?)
@@ -142,93 +142,122 @@ async fn signing_race(native_verifiers: bool) -> Result<()> {
     if native_verifiers {
         let key = client.prepare(PROJECT, SignatureType::Binary, None).await?;
         let key = ApkPublicKey::from_armored(key.armored_public_key(), key.fingerprint())?;
-        cross_verify(&key, &expected, &signature_tar, control_and_data)?;
+        cross_verify(&key, APK_NAME, &expected, &signature_tar, control_and_data)?;
     }
     fixture.close().await;
     Ok(())
 }
 
-fn split(input: &[u8]) -> Result<(Vec<u8>, &[u8])> {
+pub(super) fn split(input: &[u8]) -> Result<(Vec<u8>, &[u8])> {
     let mut gzip = GzDecoder::new(input);
     let mut member = Vec::new();
     gzip.read_to_end(&mut member)?;
     Ok((member, gzip.into_inner()))
 }
 
-fn cross_verify(
+pub(super) fn cross_verify(
     key: &ApkPublicKey,
+    name: &str,
     signed: &[u8],
     signature_tar: &[u8],
     payload: &[u8],
 ) -> Result<()> {
     use std::{fs, process::Command};
 
+    use super::corpus::{check_command, run_command};
+
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     fs::create_dir(root.join("keys"))?;
+    fs::create_dir(root.join("wrong-keys"))?;
     let public_key = root.join("keys").join(key.key_name());
-    fs::write(&public_key, key.to_pem()?)?;
-    fs::write(root.join(APK_NAME), signed)?;
+    let pem = key.to_pem()?;
+    fs::write(&public_key, &pem)?;
+    fs::write(root.join("wrong-keys/unrelated.rsa.pub"), &pem)?;
+    fs::write(root.join(name), signed)?;
     let (_, data) = split(payload)?;
+    anyhow::ensure!(data.len() >= 8, "signed APK has no data gzip member");
     let control_size = payload.len() - data.len();
     fs::write(root.join("control.gz"), &payload[..control_size])?;
     // POSIX tar size field; read the actual on-disk RSA signature with no UBS decoder.
-    let size = std::str::from_utf8(&signature_tar[124..136])?.trim_matches([' ', '\0']);
+    let size = signature_tar
+        .get(124..136)
+        .context("truncated signature tar header")?;
+    let size = std::str::from_utf8(size)?.trim_matches([' ', '\0']);
     let size = usize::from_str_radix(size, 8)?;
-    fs::write(root.join("signature"), &signature_tar[512..512 + size])?;
-    assert!(
-        Command::new("openssl")
-            .current_dir(root)
-            .args(["dgst", "-sha256", "-verify"])
-            .arg(&public_key)
-            .args(["-signature", "signature", "control.gz"])
-            .status()?
-            .success()
-    );
-
-    let verify = |name: &str| -> Result<bool> {
-        Ok(Command::new("docker")
-            .args(["run", "--rm", "--network", "none", "-v"])
-            .arg(format!("{}:/fixture:ro", root.display()))
-            .args([
-                "alpine:3.22",
-                "apk",
-                "--repositories-file",
-                "/dev/null",
-                "--no-network",
-                "--no-cache",
-                "--keys-dir",
-                "/fixture/keys",
-                "verify",
-            ])
-            .arg(format!("/fixture/{name}"))
-            .status()?
-            .success())
+    let rsa = signature_tar
+        .get(512..512usize.saturating_add(size))
+        .filter(|rsa| !rsa.is_empty())
+        .context("missing RSA signature in the signature tar")?;
+    fs::write(root.join("signature"), rsa)?;
+    let verify_rsa = |signature: &str| {
+        run_command(
+            Command::new("openssl")
+                .current_dir(root)
+                .args(["dgst", "-sha256", "-verify"])
+                .arg(&public_key)
+                .args(["-signature", signature, "control.gz"]),
+        )
     };
-    assert!(verify(APK_NAME)?);
-    let mut wrong_rsa = signature_tar[512..512 + size].to_vec();
+    check_command(
+        verify_rsa("signature")?,
+        "OpenSSL rejected the APK signature",
+    )?;
+    let mut wrong_rsa = rsa.to_vec();
     wrong_rsa[0] ^= 1;
+    fs::write(root.join("wrong-rsa"), &wrong_rsa)?;
+    assert_eq!(
+        verify_rsa("wrong-rsa")?.status.code(),
+        Some(1),
+        "OpenSSL did not reject the corrupt APK signature"
+    );
     fs::write(
         root.join("wrong-rsa.apk"),
         [key.signature_member(&wrong_rsa)?.as_slice(), payload].concat(),
     )?;
-    assert!(
-        !verify("wrong-rsa.apk")?,
-        "apk accepted a bad RSA signature"
-    );
     let sig_size = signed.len() - payload.len();
+    let mut tampered = signed.to_vec();
     for (name, offset) in [
         ("tampered-signature.apk", sig_size - 8),
         ("tampered-control.apk", sig_size + control_size - 8),
         ("tampered-data.apk", signed.len() - 8),
     ] {
-        let mut tampered = signed.to_vec();
         tampered[offset] ^= 1;
-        fs::write(root.join(name), tampered)?;
-        assert!(!verify(name)?, "apk accepted {name}");
+        fs::write(root.join(name), &tampered)?;
+        tampered[offset] ^= 1;
     }
-    fs::remove_file(public_key)?;
-    fs::write(root.join("keys").join("unrelated.rsa.pub"), key.to_pem()?)?;
-    assert!(!verify(APK_NAME)?, "apk accepted a differently named key");
+    let verify = r#"
+verify() {
+    apk --repositories-file /dev/null --no-network --no-cache \
+        --keys-dir "/fixture/$1" verify "/fixture/$2"
+}
+reject() {
+    if verify "$@"; then
+        echo "apk accepted $2 with keys from $1" >&2
+        exit 1
+    fi
+}
+verify keys "$1"
+for file in wrong-rsa.apk tampered-signature.apk tampered-control.apk tampered-data.apk; do
+    reject keys "$file"
+done
+reject wrong-keys "$1"
+"#;
+    check_command(
+        run_command(
+            Command::new("docker")
+                .args(["run", "--rm", "--pull=never", "--network", "none", "-v"])
+                .arg(format!("{}:/fixture:ro", root.display()))
+                .args([
+                    binary_corpus::image("alpine"),
+                    "/bin/sh",
+                    "-ec",
+                    verify,
+                    "verify-apk",
+                    name,
+                ]),
+        )?,
+        "native APK signature verification",
+    )?;
     Ok(())
 }

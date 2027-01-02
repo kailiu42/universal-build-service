@@ -55,6 +55,9 @@ use ubs_storage_client::sign::proto::{
 use x509_parser::{parse_x509_certificate, pem::parse_x509_pem};
 use zeroize::Zeroizing;
 
+#[path = "service_pg/corpus_pesign.rs"]
+mod corpus_pesign;
+
 const PROJECT: &str = "Signing";
 const CHILD: &str = "Signing:Child";
 const UNKEYED: &str = "Unkeyed";

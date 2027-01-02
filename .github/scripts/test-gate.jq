@@ -12,7 +12,7 @@ def pr_skip($output):
     "builder-corpus": "builder_corpus"
   } as $pr_checks
 | . as $jobs
-| keys == (["changes", "test-ui-contracts", "recipe-corpus"] + $shards + ($pr_checks | keys) | sort)
+| keys == (["changes", "test-ui-contracts", "recipe-corpus", "binary-corpus"] + $shards + ($pr_checks | keys) | sort)
   and (
     if pr_skip("rust_tests") then
       .["test-ui-contracts"].result == "success"
@@ -23,6 +23,7 @@ def pr_skip($output):
     end
   )
   and .["recipe-corpus"].result == (if pr_skip("recipe_corpus") then "skipped" else "success" end)
+  and .["binary-corpus"].result == (if pr_skip("binary_corpus") then "skipped" else "success" end)
   and all($pr_checks | to_entries[];
     $jobs[.key].result == (
       if $event == "pull_request"

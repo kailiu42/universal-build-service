@@ -13,10 +13,17 @@ fn fixture() -> (Workspace, Plan) {
         ("ubs-api", &[]),
         ("ubs-builder", &[("ubs-proto", "normal")]),
         ("ubs-proto", &[("model", "normal")]),
+        ("ubs-publisher", &[]),
         ("ubs-qa", &[]),
+        (
+            "ubs-repostore",
+            &[("ubs-storage-client", "normal"), ("unrelated", "dev")],
+        ),
+        ("ubs-signer", &[]),
         ("ubs-solv", &[("ubs-solv-sys", "normal")]),
         ("ubs-solv-sys", &[("helper", "build"), ("unrelated", "dev")]),
         ("ubs-source", &[("config", "normal"), ("recipe", "dev")]),
+        ("ubs-storage-client", &[]),
         ("config", &[("model", "normal"), ("unrelated", "dev")]),
         ("recipe", &[("model", "normal"), ("helper", "dev")]),
         ("helper", &[("config", "normal")]),
@@ -57,7 +64,8 @@ fn fixture() -> (Workspace, Plan) {
 #[test]
 fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
-    let all_ci = "helm seed proto fuzz loom miri asan_solv source_corpus builder_corpus";
+    let all_ci =
+        "helm seed proto fuzz loom miri asan_solv source_corpus builder_corpus binary_corpus";
     for (path, jobs) in [
         ("README.md", ""),
         ("crates/unrelated/lib.rs", ""),
@@ -70,7 +78,14 @@ fn selects_only_affected_jobs() -> Result<()> {
             "crates/ubs-builder/tests/corpus/full.lock",
             "builder_corpus",
         ),
+        (
+            "crates/ubs-publisher/tests/publish_round.rs",
+            "binary_corpus",
+        ),
         ("crates/ubs-qa/src/main.rs", ""),
+        ("crates/ubs-repostore/tests/signing.rs", "binary_corpus"),
+        ("crates/ubs-signer/tests/service_pg.rs", "binary_corpus"),
+        ("crates/ubs-storage-client/src/lib.rs", "binary_corpus"),
         (
             "crates/config/src/lib.rs",
             "helm miri asan_solv source_corpus",
@@ -112,6 +127,10 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("webui/openapi/ui-api-v1.json", "seed"),
         ("webui/openapi/ui-api-v1.json.bak", ""),
         ("webui/security-headers.json", ""),
+        ("docs/overview.md", ""),
+        ("testdata/binary-corpus/manifest.tsv", "binary_corpus"),
+        ("testdata/binary-corpus-old/manifest.tsv", ""),
+        (".github/corpus-images.txt", "binary_corpus"),
         ("architecture.toml", "fuzz loom miri asan_solv"),
         (".github/verify-tools.env", "fuzz loom miri asan_solv"),
         (".github/scripts/verify-plan.jq", "fuzz loom miri asan_solv"),
@@ -136,6 +155,7 @@ fn selects_only_affected_jobs() -> Result<()> {
             ("asan_solv", result.asan_solv),
             ("source_corpus", result.source_corpus),
             ("builder_corpus", result.builder_corpus),
+            ("binary_corpus", result.binary_corpus),
         ]
         .into_iter()
         .filter_map(|(name, run)| run.then_some(name))

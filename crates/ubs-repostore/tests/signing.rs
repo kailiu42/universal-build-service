@@ -1,5 +1,9 @@
 #[path = "signing/apk.rs"]
 mod apk;
+#[path = "../../../testdata/binary-corpus/corpus.rs"]
+mod binary_corpus;
+#[path = "signing/corpus.rs"]
+mod corpus;
 #[path = "signing/import.rs"]
 pub(super) mod import;
 
@@ -75,7 +79,17 @@ async fn commit_with_buildinfo(
     let lease = fixture
         .schedule_job(&format!("{VERIFY}  {PACKAGE}\n"), true, buildinfo)
         .await?;
-    let mut files = fixture.stage(lease, artifacts).await;
+    let files = fixture.stage(lease, artifacts).await;
+    commit_job(fixture, lease, files).await?;
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
+    Ok(lease)
+}
+
+async fn commit_job(
+    fixture: &Fixture,
+    lease: JobLease,
+    mut files: Vec<ubs_storage_client::v1::CommitFile>,
+) -> Result<()> {
     files.extend(
         fixture
             .stage(
@@ -91,8 +105,7 @@ async fn commit_with_buildinfo(
         settlement(fixture.commit(lease, BuildOutcome::Succeeded, files).await).await,
         CommitResponse::Accepted
     );
-    assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
-    Ok(lease)
+    Ok(())
 }
 
 fn rpm_path(fixture: &Fixture, lease: JobLease) -> Result<PathBuf> {

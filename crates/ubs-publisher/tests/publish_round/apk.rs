@@ -52,14 +52,14 @@ fn one_member(path: &str, contents: &[u8], end_of_tar: bool) -> Result<Vec<u8>> 
     Ok(gzip.finish()?)
 }
 
-fn split_member(bytes: &[u8]) -> Result<(Vec<u8>, &[u8])> {
+pub(super) fn split_member(bytes: &[u8]) -> Result<(Vec<u8>, &[u8])> {
     let mut gzip = GzDecoder::new(bytes);
     let mut member = Vec::new();
     gzip.read_to_end(&mut member)?;
     Ok((member, gzip.into_inner()))
 }
 
-async fn apk_key(signer: &TestSigner) -> Result<ApkPublicKey> {
+pub(super) async fn apk_key(signer: &TestSigner) -> Result<ApkPublicKey> {
     let prepared = signer
         .client()
         .prepare(PROJECT, SignatureType::Binary, None)
@@ -70,7 +70,11 @@ async fn apk_key(signer: &TestSigner) -> Result<ApkPublicKey> {
     )?)
 }
 
-async fn signed_package(signer: &TestSigner, control: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+pub(super) async fn signed_package(
+    signer: &TestSigner,
+    control: &[u8],
+    data: &[u8],
+) -> Result<Vec<u8>> {
     let client = signer.client();
     let prepared = client.prepare(PROJECT, SignatureType::Binary, None).await?;
     let key = ApkPublicKey::from_armored(prepared.armored_public_key(), prepared.fingerprint())?;
@@ -144,7 +148,7 @@ fn signature_and_payload<'a>(
     Ok((signature, payload))
 }
 
-fn unpack_index(index: &[u8], trusted: &ApkPublicKey) -> Result<String> {
+pub(super) fn unpack_index(index: &[u8], trusted: &ApkPublicKey) -> Result<String> {
     let (signature, payload) = signature_and_payload(index, trusted)?;
     trusted.verify(&Sha256::digest(payload).into(), &signature)?;
     let (tar, trailing) = split_member(payload)?;
@@ -167,7 +171,7 @@ fn unpack_index(index: &[u8], trusted: &ApkPublicKey) -> Result<String> {
     index.context("APKINDEX tar entry")
 }
 
-async fn download(f: &Fixture, path: &str) -> Result<Vec<u8>> {
+pub(super) async fn download(f: &Fixture, path: &str) -> Result<Vec<u8>> {
     let PublishedEntry::File(file) = f
         .volume()
         .open_published(f.id, Some(&path.parse()?))
@@ -589,7 +593,7 @@ async fn apk_native_verifies_installs_and_rejects_corrupt_publications() -> Resu
         .args(["run", "--rm", "--network", "none", "-v"])
         .arg(format!("{}:/fixture:ro", parent.display()))
         .args([
-            "alpine:3.22",
+            crate::binary_corpus::image("alpine"),
             "sh",
             "-euc",
             r#"

@@ -37,6 +37,7 @@ jobs:
       recipe_corpus: ${{ steps.plan.outputs.recipe_corpus }}
       source_corpus: ${{ steps.plan.outputs.source_corpus }}
       builder_corpus: ${{ steps.plan.outputs.builder_corpus }}
+      binary_corpus: ${{ steps.plan.outputs.binary_corpus }}
     steps:
       - &merge-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -214,6 +215,42 @@ jobs:
       - run: cargo run --locked -p ubs-qa -- check-contracts
       - run: cargo run -p ubs-qa --locked -- mcp inventory
 
+  binary-corpus:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.binary_corpus != 'false') }}
+    runs-on: *test-runner
+    env: *test-env
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - name: Install native corpus test tools
+        run: >-
+          bash .github/scripts/apt-install.sh
+          cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
+          binutils curl rpm sbsigntool pesign libnss3-tools dpkg-dev gpgv openssl zstd xz-utils
+      - *test-cache
+      - name: Pull corpus test images
+        run: bash .github/scripts/pull-test-images.sh .github/corpus-images.txt
+      - name: Check the curated corpus
+        run: bash testdata/binary-corpus/refresh.sh --check
+      - name: Run the native corpus and APK tests
+        run: >-
+          cargo test --locked -p ubs-repostore -p ubs-publisher -p ubs-signer
+          --features ubs-publisher/testing --lib --test publish_round --test service_pg
+          -- --ignored corpus_ apk_native_verifies apk_and_openssl_verify
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: &run-expanded-corpus github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          path: ${{ runner.temp }}/ubs-binary-corpus
+          key: binary-corpus-v1-${{ hashFiles('testdata/binary-corpus/full.lock', 'testdata/binary-corpus/manifest.tsv') }}
+      - name: Verify and publish the expanded corpus
+        if: *run-expanded-corpus
+        env:
+          UBS_BINARY_CORPUS_DIR: ${{ runner.temp }}/ubs-binary-corpus
+        run: |
+          bash testdata/binary-corpus/refresh.sh --full
+          cargo test --locked -p ubs-publisher --features testing --test publish_round -- --ignored corpus_
+
   test-ui-contracts:
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.rust_tests == 'false' }}
@@ -363,7 +400,7 @@ jobs:
   test:
     name: test
     if: ${{ always() }}
-    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, source-corpus, builder-corpus]
+    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, source-corpus, builder-corpus, binary-corpus]
     runs-on: *test-runner
     steps:
       - *test-checkout
