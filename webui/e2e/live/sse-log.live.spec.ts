@@ -133,7 +133,9 @@ test("G6: a running build log resumes across an outage without changing bytes", 
     const [snapshotResponse] = await Promise.all([
       page.waitForResponse((response) => {
         const url = new URL(response.url());
-        return url.pathname === logPath && url.searchParams.has("tail_bytes");
+        return (
+          url.pathname === logPath && url.searchParams.get("offset") === "0"
+        );
       }),
       page.goto(`/package/live_build_log/${project}/${pkg}/${repo}/${arch}`),
     ]);
@@ -142,10 +144,7 @@ test("G6: a running build log resumes across an outage without changing bytes", 
     expect(snapshot.state, "Start the test while the build is running").toBe(
       "live",
     );
-    expect(
-      snapshot.start_offset,
-      "Start before the UI drops the log head",
-    ).toBe(0);
+    expect(snapshot.start_offset, "The UI reads the head of the log").toBe(0);
     const pause = page.getByRole("button", { name: "Pause", exact: true });
     await expect(pause).toBeVisible();
     await expect(page.getByRole("log", { name: "Build output" })).toBeVisible();

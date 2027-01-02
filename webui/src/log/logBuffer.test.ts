@@ -114,39 +114,35 @@ test("replaces scrollback when an archive read rewinds to the beginning", () => 
   expect(archived.tailError).toBeNull();
 });
 
-test("evicts the oldest lines across multiple page boundaries, preserving stable line numbers", () => {
+test("preserves the oldest lines and stable indices beyond 100,000 lines", () => {
   const full = append(
     restartLog(1),
     "error: first\n" + "middle\n".repeat(99_998) + "last",
   );
   const advanced = append(full, " line\n" + "next\n".repeat(301));
-  expect(advanced.count).toBe(100_000);
-  expect(advanced.firstLine).toBe(301);
-  expect(advanced.truncated).toBe(true);
-  expect(logLine(advanced, 0)).toBe("middle");
-  expect(logLine(advanced, 99_698)).toBe("last line");
-  expect(logLine(advanced, 99_999)).toBe("next");
-  expect(advanced.errorLines).toEqual([]);
-  expect(full.errorLines).toEqual([0]);
+  expect(advanced.count).toBe(100_301);
+  expect(advanced.truncated).toBe(false);
+  expect(logLine(advanced, 0)).toBe("error: first");
+  expect(logLine(advanced, 99_999)).toBe("last line");
+  expect(logLine(advanced, 100_300)).toBe("next");
+  expect(advanced.errorLines).toEqual([0]);
   expect(logLine(full, 0)).toBe("error: first");
   expect(full.truncated).toBe(false);
 });
 
-test("applies the 16 MiB limit to UTF-8 bytes rather than characters", () => {
+test("preserves output beyond 16 MiB of UTF-8 bytes", () => {
+  const largeLine = "é".repeat(32 * 1024);
   const full = append(
     restartLog(1),
-    "FAILED\nerror: " + "é".repeat(8 * 1024 * 1024 - 8),
+    "FAILED\n" + `${largeLine}\n`.repeat(256) + "error: ",
   );
-  expect(full.truncated).toBe(false);
-  expect(full.tailError).toBe(1);
-  const trimmed = append(full, "12345678\n");
-  expect(trimmed.truncated).toBe(true);
-  expect(trimmed.count).toBe(1);
-  expect(trimmed.bytes).toBe(16 * 1024 * 1024);
-  expect(trimmed.errorLines).toEqual([1]);
-  const next = append(trimmed, "next");
-  expect(lines(next)).toEqual(["next"]);
-  expect(next.errorLines).toEqual([]);
+  const next = append(full, "late failure\n");
+  expect(next.truncated).toBe(false);
+  expect(next.count).toBe(258);
+  expect(next.errorLines).toEqual([0, 257]);
+  expect(logLine(next, 0)).toBe("FAILED");
+  expect(logLine(next, 256)).toBe(largeLine);
+  expect(logLine(next, 257)).toBe("error: late failure");
 });
 
 test("reconciles errors across chunks, CRLF, SGR, replay and gaps", () => {
@@ -183,7 +179,7 @@ test("retains the last 500 complete errors even when a tentative error retracts"
   expect(next.errorLines).toEqual([...full.errorLines.slice(1), 502]);
 });
 
-test("classifies only the open tail and new lines when appending at capacity", () => {
+test("classifies only the open tail and new lines when appending to a large log", () => {
   const full = append(restartLog(1), "build output\n".repeat(99_999) + "fa");
   const classify = vi.spyOn(highlight, "isLogError");
   try {
@@ -208,17 +204,20 @@ test("indexes phase records and adjacent banners identically at every byte split
   expect(complete.phases).toMatchObject([
     {
       line: 1,
-      bannerLines: [0, 2],
       endLine: 4,
       status: "failed",
       durationMs: 9,
       exitCode: 7,
     },
   ]);
+  expect(complete.hiddenLines).toEqual([0, 1, 2, 4]);
   for (let split = 0; split <= text.length; split++) {
     const prefix = append(restartLog(1), text.slice(0, split));
     const next = append(prefix, text.slice(split));
     expect(next.phases, `split at byte ${split}`).toEqual(complete.phases);
+    expect(next.hiddenLines, `split at byte ${split}`).toEqual(
+      complete.hiddenLines,
+    );
     expect(lines(next)).toEqual(lines(complete));
   }
 });
@@ -237,6 +236,7 @@ test("a gap's synthetic newline cannot commit a start or end record", () => {
   expect(next.phases).toMatchObject([{ line: 2, status: "running" }]);
   const end = append(next, `${phaseEnd}\n`, next.offset + 3);
   expect(end.phases).toMatchObject([{ line: 2, endLine: 5, status: "failed" }]);
+  expect(end.hiddenLines).toEqual([0, 2, 3, 5]);
   expect(lines(end)).toEqual([
     phaseStart,
     "[… 3 bytes missing …]",
@@ -247,7 +247,7 @@ test("a gap's synthetic newline cannot commit a start or end record", () => {
   ]);
 });
 
-test("pairs ends to the most recent matching running phase and preserves unmatched or malformed records", () => {
+test("pairs the most recent matching start and hides unmatched or malformed markers without discarding bytes", () => {
   const unmatched = phaseEnd.replace("source=bitbake", "source=other");
   const malformed = phaseEnd.replace("status=failed", "status=unknown");
   const text = [
@@ -255,41 +255,68 @@ test("pairs ends to the most recent matching running phase and preserves unmatch
     phaseStart,
     unmatched,
     malformed,
+    "[ubs-phase]",
+    "[ubs-phase]\tbad syntax",
     phaseEnd,
     phaseEnd,
   ];
   const buffer = append(restartLog(1), text.join("\n") + "\n");
   expect(buffer.phases).toMatchObject([
-    { line: 0, endLine: 5 },
-    { line: 1, endLine: 4 },
+    { line: 0, endLine: 7 },
+    { line: 1, endLine: 6 },
   ]);
+  expect(buffer.hiddenLines).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
   expect(lines(buffer)).toEqual(text);
 });
 
-test("drops fully trimmed phases but retains absolute coordinates of a surviving phase", () => {
+test("reconciles a tentative marker prefix when it turns into ordinary output", () => {
+  const partial = append(restartLog(1), "before\n[ubs-");
+  expect(partial.hiddenLines).toEqual([1]);
+  const ordinary = append(partial, "worker] ready\n");
+  expect(ordinary.hiddenLines).toEqual([]);
+  expect(lines(ordinary)).toEqual(["before", "[ubs-worker] ready"]);
+  expect(partial.hiddenLines).toEqual([1]);
+
+  const marker = append(partial, "phase] event=start");
+  expect(marker.hiddenLines).toEqual([1]);
+  expect(marker.phases).toEqual([]);
+});
+
+test("retains finished and running phases beyond the old line limit", () => {
   const buffer = append(
     restartLog(1),
     `${phaseStart}\n${phaseEnd}\n${phaseStart}\n` + "output\n".repeat(100_000),
   );
-  expect(buffer.firstLine).toBe(3);
-  expect(buffer.phases).toMatchObject([{ line: 2, status: "running" }]);
+  expect(buffer.phases).toMatchObject([
+    { line: 0, endLine: 1, status: "failed" },
+    { line: 2, status: "running" },
+  ]);
   const end = append(buffer, `${phaseEnd}\n`);
   expect(end.phases).toMatchObject([
+    { line: 0, endLine: 1, status: "failed" },
     { line: 2, endLine: 100_003, status: "failed" },
   ]);
 });
 
-test("limits phase metadata without losing evicted marker lines, then resets on a new attempt", () => {
-  const buffer = append(restartLog(1), `${phaseStart}\n`.repeat(1001));
-  expect(buffer.phases.map(({ line }) => line)).toEqual(
-    Array.from({ length: 1000 }, (_, i) => i + 1),
+test("retains and can close the earliest phase after more than 1,000 starts", () => {
+  const otherStart = phaseStart.replace("source=bitbake", "source=other");
+  const many = append(
+    restartLog(1),
+    `${phaseStart}\n` + `${otherStart}\n`.repeat(1001),
   );
-  expect(logLine(buffer, 0)).toBe(phaseStart);
+  const end = append(many, `${phaseEnd}\n`);
+  expect(end.phases.map(({ line }) => line)).toEqual(
+    Array.from({ length: 1002 }, (_, i) => i),
+  );
+  expect(end.phases[0]).toMatchObject({ endLine: 1002, status: "failed" });
+  expect(end.hiddenLines).toHaveLength(1003);
+  expect(logLine(end, 0)).toBe(phaseStart);
   const restarted = appendChunk(
-    buffer,
+    end,
     { attempt: 2, offset: 0, text: "new\n" },
     4,
   );
   expect(restarted.phases).toEqual([]);
+  expect(restarted.hiddenLines).toEqual([]);
   expect(lines(restarted)).toEqual(["new"]);
 });

@@ -17,6 +17,11 @@ export type LiveLog = {
   error?: string;
 };
 
+function archiveHasMore(page: Schema["BuildLog"]) {
+  // The API does not report the archive length; an empty page marks EOF.
+  return page.state === "archived" && page.end_offset > page.start_offset;
+}
+
 export function useLiveLog(
   { project, package: pkg, repository, arch }: LogTarget,
   snapshot: Schema["BuildLog"],
@@ -25,7 +30,7 @@ export function useLiveLog(
     () => ({
       buffer: appendSnapshot(restartLog(snapshot.attempt), snapshot),
       job: snapshot.job,
-      mode: snapshot.state,
+      mode: archiveHasMore(snapshot) ? "catching-up" : snapshot.state,
     }),
     [snapshot],
   );
@@ -34,12 +39,12 @@ export function useLiveLog(
   if (stream.initial !== initial) setStream({ initial, log: initial });
 
   useEffect(() => {
-    if (initial.mode !== "live") return;
+    if (initial.mode !== "live" && initial.mode !== "catching-up") return;
     const target = { project, package: pkg, repository, arch };
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number | undefined;
-    let unsubscribe: () => void;
+    let unsubscribe: (() => void) | undefined;
     // Keep the latest cursor synchronously: multiple events and fallback can
     // arrive before React commits the next render.
     let current = initial;
@@ -77,8 +82,7 @@ export function useLiveLog(
             next,
             offset,
           );
-          const archiveHasMore =
-            next.state === "archived" && next.end_offset > next.start_offset;
+          const more = archiveHasMore(next);
           update({
             buffer,
             job: next.job,
@@ -87,7 +91,7 @@ export function useLiveLog(
                 ? catchingUp
                   ? "live"
                   : "polling"
-                : archiveHasMore
+                : more
                   ? "catching-up"
                   : next.state,
             error: undefined,
@@ -97,7 +101,7 @@ export function useLiveLog(
             else timer = window.setTimeout(poll, 2_000, buffer.offset);
             return;
           }
-          if (!archiveHasMore) return;
+          if (!more) return;
           offset = next.end_offset;
         }
       } catch (error) {
@@ -126,7 +130,7 @@ export function useLiveLog(
                 chunk.offset !== 0
               ) {
                 // An attempt can change between the snapshot and first stream.
-                unsubscribe();
+                unsubscribe?.();
                 update({ buffer: restartLog(chunk.attempt) });
                 follow();
                 break;
@@ -152,7 +156,7 @@ export function useLiveLog(
               break;
             case "end": {
               const { offset } = JSON.parse(data) as Schema["LogEnd"];
-              unsubscribe();
+              unsubscribe?.();
               update({ mode: "catching-up" });
               void poll(offset);
               break;
@@ -166,9 +170,10 @@ export function useLiveLog(
         onStop: stop,
       });
     }
-    follow();
+    if (initial.mode === "live") follow();
+    else void poll(initial.buffer.offset);
     return () => {
-      unsubscribe();
+      unsubscribe?.();
       controller.abort();
       window.clearTimeout(timer);
     };

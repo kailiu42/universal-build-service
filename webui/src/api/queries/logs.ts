@@ -59,7 +59,7 @@ export function logUrl(target: LogTarget) {
 
 export async function readLog(
   path: LogTarget,
-  query: { tail_bytes: number } | { offset: number },
+  query: { offset: number },
   signal: AbortSignal,
 ): Promise<Schema["BuildLog"]> {
   return unwrap(await api.GET(logPath, { params: { path, query }, signal }));
@@ -73,13 +73,12 @@ export function logOptions(target: LogTarget) {
       target.repository,
       target.arch,
     ),
-    queryFn: ({ signal }) =>
-      readLog(target, { tail_bytes: 256 * 1024 }, signal),
+    queryFn: ({ signal }) => readLog(target, { offset: 0 }, signal),
     // An explicit refresh starts a new stream from the fetched snapshot,
     // even if the build has not applied the accepted command yet.
     structuralSharing: false,
-    // The stream owns updates while mounted; a background tail fetch would
-    // replace the scrollback with just the last few KiB.
+    // The stream owns updates while mounted; a background refetch would
+    // replace the accumulated output with just the first page.
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     staleTime: 1_000,

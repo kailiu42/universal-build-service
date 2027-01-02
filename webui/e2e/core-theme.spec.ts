@@ -526,16 +526,21 @@ for (const visual of visualCases) {
     });
 
     test("build log", async ({ page }, info) => {
-      await page.route(`${buildLog}?*`, (route) =>
-        route.fulfill({
+      await page.route(`${buildLog}?*`, (route) => {
+        const offset = Number(
+          new URL(route.request().url()).searchParams.get("offset"),
+        );
+        return route.fulfill({
           json: {
             ...log,
+            start_offset: offset,
             end_offset: output.length,
-            text: output,
+            text: offset === 0 ? output : "",
+            truncated_before: offset !== 0,
             job: { ...log.job, code: "failed" },
           },
-        }),
-      );
+        });
+      });
       await page.goto(logPage);
       await expect(
         page.getByRole("log", { name: "Build output" }),

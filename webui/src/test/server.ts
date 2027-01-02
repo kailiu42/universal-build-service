@@ -102,8 +102,17 @@ export const server = setupServer(
         headers: { "Content-Type": "text/event-stream" },
       }),
   ),
-  http.get(`${packagePath}/repositories/:repo/:arch/log`, () =>
-    HttpResponse.json(log),
+  http.get(`${packagePath}/repositories/:repo/:arch/log`, ({ request }) =>
+    HttpResponse.json(
+      new URL(request.url).searchParams.get("offset") === String(log.end_offset)
+        ? {
+            ...log,
+            start_offset: log.end_offset,
+            text: "",
+            truncated_before: true,
+          }
+        : log,
+    ),
   ),
   ...[`${base}/meta`, `${base}/prjconf`, `${packagePath}/meta`].map((path) =>
     http.get(path, () =>
