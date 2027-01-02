@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       helm: ${{ steps.plan.outputs.helm }}
+      seed: ${{ steps.plan.outputs.seed }}
       proto: ${{ steps.plan.outputs.proto }}
       fuzz: ${{ steps.plan.outputs.fuzz }}
       rust_tests: ${{ steps.plan.outputs.rust_tests }}
@@ -69,6 +70,20 @@ jobs:
         env:
           UBS_ADMIN_BIN: target/debug/ubs-admin
           UBS_WORKER_BIN: target/debug/ubs-worker
+
+  seed:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.seed == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install seed check tools
+        run: bash .github/scripts/apt-install.sh cpio jq python3-yaml
+      - name: Verify staging seed contract
+        run: python3 deploy/helm/ubs/tests/seed_contract.py
 
   fmt:
     runs-on: ubuntu-24.04

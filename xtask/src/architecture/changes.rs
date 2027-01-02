@@ -110,6 +110,18 @@ pub(super) fn select<'a>(
         {
             reasons.entry("helm").or_insert(path);
         }
+        if ci
+            || path.starts_with("deploy/staging/seed/")
+            || path.starts_with("deploy/worker/kernel-ubs/rpm/")
+            || matches!(
+                path,
+                "deploy/helm/ubs/tests/seed_contract.py"
+                    | "deploy/staging/deployer-cronjob.yaml"
+                    | "webui/openapi/ui-api-v1.json"
+            )
+        {
+            reasons.entry("seed").or_insert(path);
+        }
         if ci || path.starts_with("crates/ubs-proto/") {
             reasons.entry("proto").or_insert(path);
         }
@@ -134,6 +146,7 @@ pub(super) fn select<'a>(
     Ok(ChangePlan {
         schema: 1,
         helm: reasons.contains_key("helm"),
+        seed: reasons.contains_key("seed"),
         proto: reasons.contains_key("proto"),
         fuzz: reasons.contains_key("fuzz"),
         loom: reasons.contains_key("loom"),

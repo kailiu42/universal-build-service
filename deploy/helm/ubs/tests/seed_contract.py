@@ -20,6 +20,7 @@ import yaml
 
 SEED = Path(__file__).resolve().parents[3] / "staging" / "seed"
 RECIPE = SEED.parents[1] / "worker" / "kernel-ubs" / "rpm"
+OPENAPI = SEED.parents[2] / "webui" / "openapi" / "ui-api-v1.json"
 SLFO_NAME = "SUSE:SLFO:1.2"
 BACKPORTS_NAME = "openSUSE:Backports:SLE-16.0"
 BOOTSTRAP_NAME = "UBS:Bootstrap"
@@ -77,7 +78,8 @@ PROJECT_POLICIES = {
     LEAP_POLICY: {"isolation_policy": "kvm", "worker_pool": LEAP_POOL},
 }
 POLICY_DEFAULTS = {
-    "capabilities": [], "max_jobs": None, "cap_cpu": None, "cap_memory": None, "cap_disk": None,
+    "isolation_policy": None, "worker_pool": None, "capabilities": [],
+    "max_jobs": None, "cap_cpu": None, "cap_memory": None, "cap_disk": None,
 }
 UNKNOWN_POOL = {"code": "invalid_resource_policy", "detail": "Select an existing worker_pool"}
 BOOT_FILES = (f"{BOOT_PACKAGE}.spec", "build-images.sh", "dracut.conf")
@@ -175,6 +177,29 @@ def rpm(files):
     return lead + signature + bytes(-len(signature) % 8) + header(b"fixture\0") + gzip.compress(cpio(files), mtime=0)
 
 
+def stored_policy(fields):
+    policy = POLICY_DEFAULTS | fields
+    policy["capabilities"] = sorted(set(policy["capabilities"]))
+    return policy
+
+
+def policy_document(policy, effective_override=None):
+    effective = dict(POLICY_DEFAULTS if policy is None else policy)
+    if effective["isolation_policy"] is None:
+        effective["isolation_policy"] = "vm"
+    effective.update(effective_override or {})
+    return {
+        "policy": policy,
+        "project_policy": None,
+        "effective": effective,
+        "updated_by": None if policy is None else "admin",
+        "updated_at": None if policy is None else "2026-01-01T00:00:00Z",
+        "permissions": {
+            "edit": True, "admin_fields": True, "allowed_isolation": [None, "any", "vm", "kvm"],
+        },
+    }
+
+
 class State:
     def __init__(self):
         self.objects = {}
@@ -194,7 +219,7 @@ class State:
         self.staged = {}
         self.writes = []
         self.policies = POLICIES.copy()
-        self.project_policies = {route: policy.copy() for route, policy in PROJECT_POLICIES.items()}
+        self.project_policies = {route: stored_policy(policy) for route, policy in PROJECT_POLICIES.items()}
         self.policy_etags = {route: f'"opaque:{i}=+_"' for i, route in enumerate(PROJECT_POLICIES)}
         self.effective_policies = {}
         self.pool_delays = {}
@@ -326,11 +351,10 @@ class State:
         if method == "GET":
             assert not body and "If-Match" not in headers
             self.policy_calls.append((method, route, etag))
-            document = self.policy_response_overrides.get(route, {
-                "policy": policy,
-                "effective": (policy or {"isolation_policy": "any", "worker_pool": None})
-                | self.effective_policies.get(route, {}),
-            })
+            if route in self.policy_response_overrides:
+                document = self.policy_response_overrides[route]
+            else:
+                document = policy_document(policy, self.effective_policies.get(route))
             return 200, json.dumps(document).encode(), {"eTaG": f"\t{etag} "}
         assert method == "PUT" and headers.get("Content-Type") == "application/json"
         submitted = json.loads(body)
@@ -345,14 +369,17 @@ class State:
         if self.pool_delays.get(pool, 0) > 0:
             self.pool_delays[pool] -= 1
             if self.conflicting_policy == route:
-                self.project_policies[route] = {"max_jobs": 7}
+                self.project_policies[route] = stored_policy({"max_jobs": 7})
                 self.policy_etags[route] = '"changed-by-admin"'
             return self.pool_status, json.dumps(self.pool_problem).encode()
-        self.project_policies[route] = POLICY_DEFAULTS | submitted | self.policy_changes_after_put.get(route, {})
-        self.policy_etags[route] = etag.removesuffix('"') + '-changed"'
+        accepted = stored_policy(submitted)
+        self.project_policies[route] = accepted
+        if route in self.policy_changes_after_put:
+            self.project_policies[route] = stored_policy(accepted | self.policy_changes_after_put[route])
+        new_etag = self.policy_etags[route] = etag.removesuffix('"') + '-changed"'
         self.writes.append((method, route))
-        # A successful PUT alone is not evidence of the stored/effective read-back.
-        return 200, b"{}"
+        # Report the accepted write separately from any subsequent read-back changes.
+        return 200, json.dumps(policy_document(accepted)).encode(), {"eTaG": f"\t{new_etag} "}
 
     def read(self, route, query):
         if route in POLICIES:
@@ -614,6 +641,73 @@ class ProxyHandler(Handler):
     do_CONNECT = Handler.do_GET
 
 
+class SeedPolicyContract(unittest.TestCase):
+    def assert_policy_schema(self, value, schema, schemas, path):
+        """Check the OpenAPI constructs used by the project policy response."""
+        if "$ref" in schema:
+            name = schema["$ref"].removeprefix("#/components/schemas/")
+            self.assert_policy_schema(value, schemas[name], schemas, path)
+            return
+        if "oneOf" in schema:
+            errors = []
+            for choice in schema["oneOf"]:
+                try:
+                    self.assert_policy_schema(value, choice, schemas, path)
+                except AssertionError as error:
+                    errors.append(str(error))
+            self.assertEqual(len(schema["oneOf"]) - len(errors), 1, (path, errors))
+            return
+        json_types = {"object": dict, "array": list, "string": str, "boolean": bool,
+                      "integer": int, "null": type(None)}
+        allowed = schema["type"]
+        if isinstance(allowed, str):
+            allowed = [allowed]
+        self.assertIn(type(value), [json_types[name] for name in allowed], path)
+        if "enum" in schema:
+            self.assertIn(value, schema["enum"], path)
+        if isinstance(value, dict):
+            properties = schema["properties"]
+            self.assertLessEqual(set(schema.get("required", [])), value.keys(), path)
+            # Stored policy fields are optional on input but all seven appear in a response.
+            self.assertEqual(value.keys(), properties.keys(), path)
+            for name, child in value.items():
+                self.assert_policy_schema(child, properties[name], schemas, f"{path}.{name}")
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                self.assert_policy_schema(item, schema["items"], schemas, f"{path}[{index}]")
+
+    def test_mock_resource_policy_documents_match_openapi(self):
+        openapi = json.loads(OPENAPI.read_text(encoding="utf-8"))
+        schemas = openapi["components"]["schemas"]
+        route = openapi["paths"]["/ui-api/v1/projects/{project}/resource-policy"]
+        inherited = stored_policy({"worker_pool": "prior-pool"})
+        custom = stored_policy({"isolation_policy": "any", "capabilities": ["z", "a", "z"],
+                                "max_jobs": 5, "cap_cpu": 2500, "cap_memory": 64000, "cap_disk": 128000})
+        for method, policies in (("get", (None, inherited, custom)), ("put", (inherited, custom))):
+            schema = route[method]["responses"]["200"]["content"]["application/json"]["schema"]
+            for policy in policies:
+                with self.subTest(method=method, policy=policy):
+                    document = policy_document(policy)
+                    self.assert_policy_schema(document, schema, schemas, "ResourcePolicyDocument")
+                    self.assertIsNone(document["project_policy"])
+                    self.assertEqual(document["effective"], {
+                        **(POLICY_DEFAULTS if policy is None else policy),
+                        "isolation_policy": "any" if policy is custom else "vm",
+                        "capabilities": ["a", "z"] if policy is custom else [],
+                    })
+                    if policy is None:
+                        self.assertIsNone(document["policy"])
+                        self.assertIsNone(document["updated_by"])
+                        self.assertIsNone(document["updated_at"])
+                    else:
+                        self.assertIsInstance(document["updated_by"], str)
+                        self.assertIsInstance(document["updated_at"], str)
+                        if policy is inherited:
+                            self.assertIsNone(document["policy"]["isolation_policy"])
+                        else:
+                            self.assertEqual(document["policy"]["capabilities"], ["a", "z"])
+
+
 class SeedLockContract(unittest.TestCase):
     @staticmethod
     def rows(lock):
@@ -808,7 +902,8 @@ fi
                                                 "BASH_ENV": str(self.root / "kubectl-fixture.sh")} | env,
                               text=True, capture_output=True, timeout=10, check=False)
 
-    def seed(self, expected=None, *, api=STAGING_API, ui_api=None, issuer="fixture", expected_token_url=None,
+    def seed(self, expected=None, *, forbidden_output=(), api=STAGING_API, ui_api=None, issuer="fixture",
+             expected_token_url=None,
              token_origin=None, proxy=None, default_obs=False, options=(), reports=None,
              publish_wait=0, pool=BOOTSTRAP_POOL):
         self.state.begin_run()
@@ -908,6 +1003,8 @@ curl() {
         else:
             self.assertNotEqual(run.returncode, 0, output)
             self.assertIn(expected, output)
+        for message in forbidden_output:
+            self.assertNotIn(message, output)
         return run.stdout
 
     def test_token_endpoint_defaults_and_override(self):
@@ -934,72 +1031,82 @@ curl() {
         self.assertEqual([route for route in self.state.downloads if route.startswith("/obs/")], RPM_ROUTES)
 
     def test_full_seed_sets_project_policies_and_does_not_rotate_on_rerun(self):
-        old_policies = {
-            BOOTSTRAP_POLICY: {"isolation_policy": "kvm", "worker_pool": "prior-pool",
-                               "capabilities": ['large-2026', 'literal "worker_pool": 42'],
-                               "max_jobs": 5, "cap_disk": 9223372036854775807},
-            LEAP_POLICY: {"worker_pool": "prior-kvm", "cap_cpu": 2, "cap_memory": 64000},
+        custom = {
+            BOOTSTRAP_POLICY: stored_policy({
+                "isolation_policy": "kvm", "worker_pool": "prior-pool",
+                "capabilities": ['literal "worker_pool": 42', "large-2026"],
+                "max_jobs": 5, "cap_disk": 9223372036854775807,
+            }),
+            LEAP_POLICY: stored_policy({"worker_pool": "prior-kvm", "cap_cpu": 2, "cap_memory": 64000}),
         }
-        self.state.project_policies = old_policies.copy()
-        self.state.effective_policies[LEAP_POLICY] = {"max_jobs": 10}
-        etags = self.state.policy_etags.copy()
-        output = self.seed(api="https://api.ubs-stag.jcsmt.com/", ui_api="https://ubs-stag.jcsmt.com/")
-        for project in (SLFO_NAME, BACKPORTS_NAME, BOOTSTRAP_NAME, LEAP_NAME, HOME_NAME):
-            self.assertIn(f"seed: created project {project}\n", output)
-        for project in (HOME_NAME, LEAP_NAME):
-            self.assertIn(f"seed: created signing key for {project}\n", output)
-        self.assertIn(f"fingerprint={FINGERPRINT} certificate_sha256={DIGEST}", output)
-        self.assertIn(f"seed: imported sources for {LEAP_NAME}/kernel", output)
-        self.assertNotIn(f"{HOME_NAME}/", output)
-        self.assertNotIn("no changes", output)
-        bootstrap = INITIAL_WRITES + PACKAGE_WRITES + [
-            ("PUT", BOOTSTRAP_POLICY), ("PUT", LEAP_POLICY),
-        ] + BOOT_WRITES
-        self.assertEqual(self.state.writes[:len(bootstrap)], bootstrap)
-        self.assertEqual(set(self.state.keys), {HOME, LEAP})
-        self.assertEqual(self.state.leap_create_attempts, 1)
-        self.assertEqual(self.state.keyinfo_reads, 2)
-        self.assertEqual(len(self.probe_objects()), 3)
-        self.assertEqual(self.state.project_policies, {
-            route: POLICY_DEFAULTS | old_policies[route] | policy for route, policy in PROJECT_POLICIES.items()
-        })
-        self.assertEqual(self.state.policy_calls, [
-            (method, route, etag) for route in PROJECT_POLICIES
-            for method, etag in (("GET", etags[route]), ("PUT", etags[route]), ("GET", self.state.policy_etags[route]))
-        ])
-        self.assertEqual(self.state.configs, PROJECT_CONFIGS)
-        self.assertEqual(self.state.repos, self.state.expected_rpms)
-        self.assertEqual(self.state.repo_probes, list(REPOS))
-        self.assertEqual(self.state.downloads[:len(RPM_ROUTES)], RPM_ROUTES)
-        self.assertEqual(self.state.committed, self.state.expected_sources)
-        self.assertEqual([route for method, route in self.state.writes[len(bootstrap):] if method == "POST"],
-                         [f"{LEAP}/{pkg}" for pkg in PACKAGES])
-        self.assertGreater(self.state.tokens, 1, "token is only obtained once")
-        self.state.writes.clear()
-        self.state.downloads.clear()
-        keys = self.state.keys.copy()
-        output = self.seed()
-        self.assertEqual(self.state.writes, [])
-        self.assertEqual(self.state.downloads, [])
-        self.assertEqual(self.state.keys, keys)
-        self.assertEqual(self.state.leap_create_attempts, 1)
-        self.assertEqual(self.state.keyinfo_reads, 2)
-        self.assertEqual(len(self.probe_objects()), 1)
-        self.assertEqual(self.state.policy_calls, [("GET", route, self.state.policy_etags[route])
-                                                   for route in PROJECT_POLICIES])
-        self.assertEqual(self.state.gate_probes, [*POLICIES, BOOT_RESULT, BOOT_BINARIES, BOOT_BUILDINFO])
-        self.assertIn("seed: no changes; all seed data already present", output)
+        target = {route: custom[route] | policy for route, policy in PROJECT_POLICIES.items()}
+        for scenario, old_policies, puts in (
+            ("cold", dict.fromkeys(PROJECT_POLICIES), 1),
+            ("full defaults", {route: stored_policy({}) for route in PROJECT_POLICIES}, 1),
+            ("custom quotas and capabilities", custom, 1),
+            ("already target", target, 0),
+        ):
+            with self.subTest(scenario=scenario):
+                self.reset_state()
+                self.state.project_policies = old_policies.copy()
+                if old_policies is custom:
+                    self.state.effective_policies[LEAP_POLICY] = {"max_jobs": 10}
+                etags = self.state.policy_etags.copy()
+                output = self.seed(api="https://api.ubs-stag.jcsmt.com/", ui_api="https://ubs-stag.jcsmt.com/")
+                for project in (SLFO_NAME, BACKPORTS_NAME, BOOTSTRAP_NAME, LEAP_NAME, HOME_NAME):
+                    self.assertIn(f"seed: created project {project}\n", output)
+                for project in (HOME_NAME, LEAP_NAME):
+                    self.assertIn(f"seed: created signing key for {project}\n", output)
+                policy_puts = [("PUT", route) for route in PROJECT_POLICIES if puts]
+                self.assertEqual(output.count("seed: set resource policy for "), puts * len(PROJECT_POLICIES))
+                self.assertIn(f"fingerprint={FINGERPRINT} certificate_sha256={DIGEST}", output)
+                self.assertIn(f"seed: imported sources for {LEAP_NAME}/kernel", output)
+                self.assertNotIn(f"{HOME_NAME}/", output)
+                self.assertNotIn("no changes", output)
+                bootstrap = INITIAL_WRITES + PACKAGE_WRITES + policy_puts + BOOT_WRITES
+                self.assertEqual(self.state.writes[:len(bootstrap)], bootstrap)
+                self.assertEqual(set(self.state.keys), {HOME, LEAP})
+                self.assertEqual(self.state.leap_create_attempts, 1)
+                self.assertEqual(self.state.keyinfo_reads, 2)
+                self.assertEqual(len(self.probe_objects()), 3)
+                expected_policies = {
+                    route: POLICY_DEFAULTS | (old_policies[route] or {}) | policy
+                    for route, policy in PROJECT_POLICIES.items()
+                }
+                self.assertEqual(self.state.project_policies, expected_policies)
+                expected_calls = []
+                for route, etag in etags.items():
+                    expected_calls.append(("GET", route, etag))
+                    if puts:
+                        expected_calls += [("PUT", route, etag), ("GET", route, self.state.policy_etags[route])]
+                self.assertEqual(self.state.policy_calls, expected_calls)
+                self.assertEqual(self.state.configs, PROJECT_CONFIGS)
+                self.assertEqual(self.state.repos, self.state.expected_rpms)
+                self.assertEqual(self.state.repo_probes, list(REPOS))
+                self.assertEqual(self.state.downloads[:len(RPM_ROUTES)], RPM_ROUTES)
+                self.assertEqual(self.state.committed, self.state.expected_sources)
+                self.assertEqual([route for method, route in self.state.writes[len(bootstrap):] if method == "POST"],
+                                 [f"{LEAP}/{pkg}" for pkg in PACKAGES])
+                self.assertGreater(self.state.tokens, 1, "token is only obtained once")
 
-    def test_first_policy_write_accepts_serialized_defaults(self):
-        for route in PROJECT_POLICIES:
-            self.state.project_policies[route] = None
-
-        self.seed()
-
-        self.assertEqual(self.state.committed, self.state.expected_sources)
-        self.state.writes.clear()
-        self.seed()
-        self.assertEqual(self.state.writes, [])
+                self.state.writes.clear()
+                self.state.downloads.clear()
+                keys = self.state.keys.copy()
+                etags = self.state.policy_etags.copy()
+                output = self.seed(forbidden_output=(
+                    "set resource policy", "resource policy disagrees", "stored resource policy changed after PUT",
+                ))
+                self.assertEqual(self.state.writes, [])
+                self.assertEqual(self.state.downloads, [])
+                self.assertEqual(self.state.keys, keys)
+                self.assertEqual(self.state.leap_create_attempts, 1)
+                self.assertEqual(self.state.keyinfo_reads, 2)
+                self.assertEqual(len(self.probe_objects()), 1)
+                self.assertEqual(self.state.policy_calls, [("GET", route, etag) for route, etag in etags.items()])
+                self.assertEqual(self.state.policy_etags, etags)
+                self.assertEqual(self.state.project_policies, expected_policies)
+                self.assertEqual(self.state.gate_probes, [*POLICIES, BOOT_RESULT, BOOT_BINARIES, BOOT_BUILDINFO])
+                self.assertIn("seed: no changes; all seed data already present", output)
 
     def test_missing_pool_and_arguments_fail_without_contacting_staging(self):
         for pool in (None, "", " \t", LEAP_POOL):
@@ -1056,7 +1163,7 @@ curl() {
         self.assertEqual(self.state.policy_calls, [
             ("GET", BOOTSTRAP_POLICY, etag), ("PUT", BOOTSTRAP_POLICY, etag), ("PUT", BOOTSTRAP_POLICY, etag),
         ])
-        self.assertEqual(self.state.project_policies[BOOTSTRAP_POLICY], {"max_jobs": 7})
+        self.assertEqual(self.state.project_policies[BOOTSTRAP_POLICY], POLICY_DEFAULTS | {"max_jobs": 7})
         self.assertEqual(self.state.writes, INITIAL_WRITES + PACKAGE_WRITES)
         self.assertEqual(self.state.committed, {})
 
@@ -1103,7 +1210,9 @@ curl() {
         for changes in ({"max_jobs": None}, {"max_jobs": 7}, {"cap_cpu": 1000}, {"capabilities": []}):
             with self.subTest(changes=changes):
                 self.reset_state()
-                self.state.project_policies[BOOTSTRAP_POLICY] = {"max_jobs": 5, "capabilities": ["large"]}
+                self.state.project_policies[BOOTSTRAP_POLICY] = stored_policy({
+                    "max_jobs": 5, "capabilities": ["large"],
+                })
                 self.state.policy_changes_after_put[BOOTSTRAP_POLICY] = changes
 
                 self.seed("stored resource policy changed after PUT")

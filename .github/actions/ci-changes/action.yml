@@ -5,6 +5,9 @@ outputs:
   helm:
     description: Whether to verify the Helm chart
     value: ${{ steps.plan.outputs.helm }}
+  seed:
+    description: Whether to verify staging seed reruns
+    value: ${{ steps.plan.outputs.seed }}
   proto:
     description: Whether to verify the protobuf contract
     value: ${{ steps.plan.outputs.proto }}
@@ -43,7 +46,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        gates='["helm","proto","fuzz","loom","miri","asan_solv","source_corpus","rust_tests","recipe_corpus"]'
+        gates='["helm","seed","proto","fuzz","loom","miri","asan_solv","source_corpus","rust_tests","recipe_corpus"]'
         plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
           | jq -ces --argjson gates "$gates" '
               def valid:

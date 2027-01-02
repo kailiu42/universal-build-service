@@ -56,6 +56,7 @@ fn fixture() -> (Workspace, Plan) {
 #[test]
 fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
+    let all_ci = "helm seed proto fuzz loom miri asan_solv source_corpus";
     for (path, jobs) in [
         ("README.md", ""),
         ("crates/unrelated/lib.rs", ""),
@@ -88,37 +89,37 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("deploy/container/source-services/smoke.sh", ""),
         ("deploy/kind/run.sh", "helm"),
         ("deploy/helm/chart.yaml", "helm"),
+        ("deploy/helm/ubs/tests/seed_contract.py", "helm seed"),
+        ("deploy/helm/ubs/tests/seed_contract.py.bak", "helm"),
         ("deploy/staging/postgresql.yaml", "helm"),
         ("deploy/staging/valkey.yaml", "helm"),
+        ("deploy/staging/deployer-cronjob.yaml", "helm seed"),
+        ("deploy/staging/deployer-cronjob.yaml.bak", "helm"),
+        ("deploy/staging/seed/seed.sh", "helm seed"),
+        ("deploy/staging/seed/base.lock", "helm seed"),
+        ("deploy/staging/seed-old/seed.sh", "helm"),
+        ("deploy/worker/kernel-ubs/rpm/kernel-ubs.spec", "seed"),
+        ("deploy/worker/kernel-ubs/rpm-old/kernel-ubs.spec", ""),
+        ("webui/openapi/ui-api-v1.json", "seed"),
+        ("webui/openapi/ui-api-v1.json.bak", ""),
         ("webui/security-headers.json", ""),
         ("architecture.toml", "fuzz loom miri asan_solv"),
         (".github/verify-tools.env", "fuzz loom miri asan_solv"),
         (".github/scripts/verify-plan.jq", "fuzz loom miri asan_solv"),
-        (
-            ".github/workflows/ci.yml",
-            "helm proto fuzz loom miri asan_solv source_corpus",
-        ),
-        (
-            ".github/actions/ci-changes/action.yml",
-            "helm proto fuzz loom miri asan_solv source_corpus",
-        ),
+        (".github/actions/ci-changes/action.yml", all_ci),
+        (".github/workflows/ci.yml", all_ci),
         (".github/workflows/images.yml", ""),
-        (
-            "Cargo.lock",
-            "helm proto fuzz loom miri asan_solv source_corpus",
-        ),
-        (
-            "crates/model-old/src/lib.rs",
-            "helm proto fuzz loom miri asan_solv source_corpus",
-        ),
-        (
-            "xtask/src/main.rs",
-            "helm proto fuzz loom miri asan_solv source_corpus",
-        ),
+        ("Cargo.toml", all_ci),
+        ("Cargo.lock", all_ci),
+        ("rust-toolchain.toml", all_ci),
+        (".cargo/config.toml", all_ci),
+        ("crates/model-old/src/lib.rs", all_ci),
+        ("xtask/src/main.rs", all_ci),
     ] {
         let result = select(&workspace, &plan, path)?;
         let selected = [
             ("helm", result.helm),
+            ("seed", result.seed),
             ("proto", result.proto),
             ("fuzz", result.fuzz),
             ("loom", result.loom),
@@ -130,6 +131,11 @@ fn selects_only_affected_jobs() -> Result<()> {
         .filter_map(|(name, run)| run.then_some(name))
         .collect::<Vec<_>>();
         assert_eq!(selected.join(" "), jobs, "{path}");
+        assert_eq!(
+            result.reasons.get("seed").copied(),
+            result.seed.then_some(path),
+            "{path}"
+        );
     }
     Ok(())
 }
@@ -168,12 +174,14 @@ fn solver_checks_keep_independent_first_reasons_for_renamed_files() -> Result<()
 fn preserves_first_reason_across_nul_delimited_paths() -> Result<()> {
     let (workspace, plan) = fixture();
     let fixture_path = "crates/ubs-source/tests/fixtures/source-corpus/index.json";
+    let seed_path = "webui/openapi/ui-api-v1.json";
     let paths = format!(
-        "deploy/helm/a\nb\0crates/ubs-proto/x.proto\0deploy/helm/c\0{fixture_path}\0Cargo.lock\0"
+        "deploy/helm/a\nb\0crates/ubs-proto/x.proto\0deploy/helm/c\0{fixture_path}\0{seed_path}\0deploy/staging/seed/seed.sh\0Cargo.lock\0"
     );
     let result = select(&workspace, &plan, &paths)?;
     assert_eq!(result.reasons["helm"], "deploy/helm/a\nb");
     assert_eq!(result.reasons["proto"], "crates/ubs-proto/x.proto");
+    assert_eq!(result.reasons["seed"], seed_path);
     assert_eq!(result.reasons["source_corpus"], fixture_path);
     Ok(())
 }
