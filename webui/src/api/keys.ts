@@ -26,6 +26,18 @@ export const keys = {
   packageBinaries,
   binaries: (project: string, pkg: string, repository: string, arch: string) =>
     [...packageBinaries(project, pkg), repository, arch] as const,
+  repositoryBinaries: (project: string, repository?: string, arch?: string) =>
+    repository === undefined
+      ? (["project", project, "repositoryBinaries"] as const)
+      : arch === undefined
+        ? (["project", project, "repositoryBinaries", repository] as const)
+        : ([
+            "project",
+            project,
+            "repositoryBinaries",
+            repository,
+            arch,
+          ] as const),
   architectures: () => ["architectures"] as const,
   fileContent: (
     project: string,

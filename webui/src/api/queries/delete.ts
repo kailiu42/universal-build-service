@@ -66,6 +66,7 @@ export function useDeleteResource(project: string, pkg?: string) {
               predicate: ({ queryKey: [, , scope, , resultPackage] }) =>
                 scope === "overview" ||
                 scope === "packages" ||
+                scope === "repositoryBinaries" ||
                 (scope === "results" && !belongsToPackage(resultPackage)),
             };
 

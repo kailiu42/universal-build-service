@@ -68,6 +68,13 @@ export function useBuildControl(project: string, packageName: string) {
               )
             : keys.packageBinaries(project, packageName),
         });
+        void ctx.client.invalidateQueries({
+          queryKey: keys.repositoryBinaries(
+            project,
+            target?.repository,
+            target?.arch,
+          ),
+        });
       } else {
         void ctx.client.invalidateQueries({
           queryKey: keys.log(

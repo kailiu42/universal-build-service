@@ -94,7 +94,7 @@ async function checkFiles(page: Page, files: readonly Artifact[]) {
       timeZone: "UTC",
     });
     await expect(row.getByRole("cell")).toHaveText([
-      String(size),
+      `${size} B`,
       modified,
       "Download",
     ]);

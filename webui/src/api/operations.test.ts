@@ -15,6 +15,7 @@ const packageScm = `${pkg}/scmsync`;
 const domains = "/ui-api/v1/yocto/domains";
 const credentials = "/ui-api/v1/scm/credentials";
 const origins = "/ui-api/v1/egress/origins";
+const repositoryBinaries = `${project}/repositories/{repository}/{arch}/binaries`;
 
 it.each([
   ["listArchitectures", "/ui-api/v1/architectures", "get"],
@@ -44,6 +45,8 @@ it.each([
   ["getBuildLog", log, "get"],
   ["streamBuildLog", `${log}/events`, "get"],
   ["downloadBuildLog", `${log}/download`, "get"],
+  ["listRepositoryBinaries", repositoryBinaries, "get"],
+  ["downloadRepositoryBinary", `${repositoryBinaries}/{filename}`, "get"],
   ["getBuildResources", resources, "get"],
   ["resetBuildResourceProfile", `${resources}/profile`, "delete"],
   ["getProjectResourcePolicy", `${project}/resource-policy`, "get"],

@@ -372,11 +372,18 @@ for (const visual of visualCases) {
 
     test("binaries", async ({ page }, info) => {
       await page.goto("/package/binaries/Factory/hello/standard/x86_64");
+      const table = page.getByRole("table", { name: "Build artifacts" });
       for (const { filename } of artifacts) {
         await expect(
-          page.getByRole("rowheader", { name: filename, exact: true }),
+          table.getByRole("rowheader", { name: filename, exact: true }),
         ).toBeVisible();
       }
+      await expect(
+        table.getByRole("cell", { name: "13.66 KiB", exact: true }),
+      ).toBeVisible();
+      await expect(
+        table.getByRole("cell", { name: "566 B", exact: true }),
+      ).toBeVisible();
       await auditVisual(page, info, visual, "binaries");
     });
 

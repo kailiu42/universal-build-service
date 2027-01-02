@@ -31,6 +31,7 @@ const sections: Record<string, string> = {
   "/package/new/$project": "Create Package",
   "/projects/$project/packages/$package/files/new": "Add File",
   "/repositories/$project": "Repositories",
+  "/repositories/$project/$repository/$arch/binaries": "Repository Binaries",
   "/project/monitor/$project": "Monitor",
   "/project/job_history/$project": "Job History",
   "/projects/$project/prjconf": "Project Config",
