@@ -438,6 +438,97 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - *test-checkout
+      - &rpm-fixture-keys
+        name: Resolve RPM fixture cache keys
+        id: rpm-fixture-keys
+        shell: bash
+        env:
+          LEAP_HASH: ${{ hashFiles('crates/ubs-builder/tests/fixtures/leap_patch/*.lock') }}
+          OPENEULER_HASH: ${{ hashFiles('crates/ubs-builder/tests/fixtures/openeuler_zlib/rpms.lock') }}
+        run: |
+          printf 'leap=leap-patch-rpms-%s\nopeneuler=openeuler-zlib-rpms-%s\n' \
+            "$LEAP_HASH" "$OPENEULER_HASH" >> "$GITHUB_OUTPUT"
+      - &lookup-leap-rpms
+        name: Check for complete Leap RPM fixtures
+        id: lookup-leap-rpms
+        if: github.event_name != 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &leap-rpm-path ${{ runner.temp }}/ubs-leap-patch-fixture
+          key: &leap-rpm-key ${{ steps.rpm-fixture-keys.outputs.leap }}
+          lookup-only: true
+      - &lookup-openeuler-rpms
+        name: Check for complete openEuler RPM fixtures
+        id: lookup-openeuler-rpms
+        if: github.event_name != 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &openeuler-rpm-path ${{ runner.temp }}/ubs-openeuler-zlib-fixture
+          key: &openeuler-rpm-key ${{ steps.rpm-fixture-keys.outputs.openeuler }}
+          lookup-only: true
+      - &restore-leap-rpms
+        name: Restore Leap RPM fixtures
+        id: restore-leap-rpms
+        if: steps.lookup-leap-rpms.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *leap-rpm-path
+          key: *leap-rpm-key
+          restore-keys: ${{ steps.rpm-fixture-keys.outputs.leap }}-partial-
+      - &restore-openeuler-rpms
+        name: Restore openEuler RPM fixtures
+        id: restore-openeuler-rpms
+        if: steps.lookup-openeuler-rpms.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *openeuler-rpm-path
+          key: *openeuler-rpm-key
+          restore-keys: ${{ steps.rpm-fixture-keys.outputs.openeuler }}-partial-
+      - &prepare-rpm-fixtures
+        name: Prepare RPM fixtures
+        id: prepare-rpm-fixtures
+        if: steps.lookup-leap-rpms.outputs.cache-hit != 'true' || steps.lookup-openeuler-rpms.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        shell: bash
+        env:
+          LEAP_HIT: ${{ steps.lookup-leap-rpms.outputs.cache-hit }}
+          OPENEULER_HIT: ${{ steps.lookup-openeuler-rpms.outputs.cache-hit }}
+          LEAP_PATH: *leap-rpm-path
+          OPENEULER_PATH: *openeuler-rpm-path
+        run: |
+          # Record each result before starting the next corpus, so a failure
+          # or a step timeout cannot hide a completed corpus.
+          status=0
+          prepare() {
+            local corpus=$1 script=$2 cache=$3
+            printf '%s-started=true\n' "$corpus" >> "$GITHUB_OUTPUT"
+            if bash "crates/ubs-builder/tests/fixtures/$script/prepare.sh" "$cache"; then
+              printf '%s-ready=true\n' "$corpus" >> "$GITHUB_OUTPUT"
+            else
+              status=1
+            fi
+          }
+          if [[ $LEAP_HIT != true ]]; then
+            prepare leap leap_patch "$LEAP_PATH"
+          fi
+          if [[ $OPENEULER_HIT != true ]]; then
+            prepare openeuler openeuler_zlib "$OPENEULER_PATH"
+          fi
+          exit "$status"
+      - &save-leap-rpms
+        name: Save Leap RPM fixtures
+        if: always() && steps.prepare-rpm-fixtures.outputs.leap-started == 'true' && steps.restore-leap-rpms.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *leap-rpm-path
+          key: ${{ steps.prepare-rpm-fixtures.outputs.leap-ready == 'true' && steps.rpm-fixture-keys.outputs.leap || format('{0}-partial-{1}-{2}', steps.rpm-fixture-keys.outputs.leap, github.run_id, github.run_attempt) }}
+      - &save-openeuler-rpms
+        name: Save openEuler RPM fixtures
+        if: always() && steps.prepare-rpm-fixtures.outputs.openeuler-started == 'true' && steps.restore-openeuler-rpms.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *openeuler-rpm-path
+          key: ${{ steps.prepare-rpm-fixtures.outputs.openeuler-ready == 'true' && steps.rpm-fixture-keys.outputs.openeuler || format('{0}-partial-{1}-{2}', steps.rpm-fixture-keys.outputs.openeuler, github.run_id, github.run_attempt) }}
       - uses: ./.github/actions/build-image
         with:
           target: worker
@@ -446,14 +537,6 @@ jobs:
       - *test-toolchain
       - run: bash .github/scripts/apt-install.sh podman crun uidmap rpm rpm2cpio cpio cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - *test-cache
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/ubs-leap-patch-fixture
-          key: leap-patch-rpms-${{ hashFiles('crates/ubs-builder/tests/fixtures/leap_patch/*.lock') }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/ubs-openeuler-zlib-fixture
-          key: openeuler-zlib-rpms-${{ hashFiles('crates/ubs-builder/tests/fixtures/openeuler_zlib/rpms.lock') }}
       - name: Build Leap and openEuler RPMs under rootless Podman
         run: bash .github/scripts/worker-podman-smoke.sh ubs-worker:smoke
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -462,6 +545,21 @@ jobs:
           name: rootless-podman-smoke-log
           path: ${{ runner.temp }}/ubs-worker-podman-smoke.log
           if-no-files-found: ignore
+
+  podman-fixtures:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *test-checkout
+      - *rpm-fixture-keys
+      - *lookup-leap-rpms
+      - *lookup-openeuler-rpms
+      - *restore-leap-rpms
+      - *restore-openeuler-rpms
+      - *prepare-rpm-fixtures
+      - *save-leap-rpms
+      - *save-openeuler-rpms
 
   test:
     name: test
