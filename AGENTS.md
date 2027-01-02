@@ -42,6 +42,20 @@ complete ownership and dependency rules; coordinate changes across domains.
   boot package within the project using the distribution's native tooling.
   Do not implement an initramfs generator, kernel module dependency solver,
   or host-kernel fallback in the worker or builder.
+- **Real-world corpus for external inputs.** Every change to an external
+  input parser, validator, solver, builder, or publisher requires curated
+  distribution boundary fixtures in path-filtered PR CI
+  (`.github/actions/ci-changes`), not toy synthetic tests alone. This covers
+  `prjconf`, `_meta`, `_multibuild`, `_link`, `_service`, `_constraints`,
+  `_buildinfo`, `.spec`, `.changes`, `dsc`, `PKGBUILD`, `APKBUILD`, RPM/CPIO
+  archives, repodata, and signing.
+  Record provenance in `PROVENANCE.md`: RPM corpora must cover both openSUSE
+  (Leap 16.0 / SLFO) and openEuler (24.03 LTS); Debian, Arch, Alpine, and
+  Yocto must use their own upstream fixtures. Use at least 15 representative
+  upstream samples per core parser (typically 15–30), with upstream golden
+  or differential checks where available. Verify core E2E pipelines
+  periodically on full distribution datasets. See
+  [Real-world corpus and full-dataset E2E](CONTRIBUTING.md#real-world-corpus-and-full-dataset-e2e).
 - **No dual runs against the old build engine.** Use real builds in the
   staging Verify project as the acceptance evidence for build behavior;
   see the [Staging runbook](deploy/staging/README.md).
