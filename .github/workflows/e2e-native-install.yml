@@ -9,9 +9,6 @@ on:
         description: 'Comma-separated subset of opensuse,openeuler,debian,arch,alpine (empty runs all)'
         type: string
         required: false
-  # Bootstrap the formal same-repository delivery branch before dispatch is available on main.
-  push:
-    branches: [ubs-834-nightly-native-install]
 
 permissions:
   contents: read
@@ -26,7 +23,6 @@ defaults:
 
 jobs:
   plan:
-    if: github.event_name != 'push' || (github.repository == 'kailiu42/universal-build-service' && !github.event.deleted)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
