@@ -19,7 +19,7 @@ use crate::{
     buildinfo::{self, JobInfo},
     checker::{PathError, search_path},
     expand::{BuildInfoOptions, expand_buildinfo},
-    sources::{SetupError, Sources},
+    sources::{Preview, SetupError, Sources, UploadRequest},
     state::load_targets,
 };
 
@@ -92,15 +92,32 @@ pub(crate) async fn compute(
     let inputs = match request.upload {
         Some(body) => {
             sources
-                .prepare_upload(tx, target, &path, name.clone(), body, repository_upload)
+                .prepare_upload(
+                    pool,
+                    tx,
+                    &path,
+                    UploadRequest {
+                        package: name.clone(),
+                        body,
+                        repository: repository_upload,
+                        public: !request.internal,
+                    },
+                )
                 .await
         }
-        None => sources
-            .prepare_one(pool, tx, target, &path, &name)
-            .await
-            .map(|prepared| (prepared, None)),
+        None => {
+            sources
+                .prepare_one(pool, tx, &path, &name, !request.internal)
+                .await
+        }
     };
-    let (prepared, local_deps) = match inputs {
+    let Preview {
+        prepared,
+        buildtime,
+        config,
+        local_deps,
+        stock,
+    } = match inputs {
         Ok(inputs) => inputs,
         Err(error) => match error.downcast::<Status>() {
             Ok(status) => return Err(status),
@@ -122,6 +139,7 @@ pub(crate) async fn compute(
             upload,
             repository_upload,
             internal: request.internal,
+            buildtime,
             add: &request.add,
             debug: request.debug,
             local_deps: local_deps.as_ref(),
@@ -132,6 +150,15 @@ pub(crate) async fn compute(
     .await
     .map_err(unavailable)?
     .map_err(unavailable)?;
+
+    // Attach the public binding after fixup. POST solves against the upload;
+    // these fields describe the stored sources against which the client checks.
+    info.config = config;
+    if let Some(stock) = stock {
+        info.srcmd5 = Some(stock.srcmd5);
+        info.verifymd5 = Some(stock.verifymd5);
+        info.file = Some(stock.file.to_string());
+    }
 
     if !upload && info.versrel.is_some() {
         // The source snapshot closes before repository I/O and solving. A build

@@ -6,7 +6,10 @@ use std::str;
 use anyhow::Result;
 use bstr::BString;
 use sqlx::PgConnection;
-use ubs_buildrecipe::{prjconf::BuildConfig, recipe::RecipeType};
+use ubs_buildrecipe::{
+    prjconf::{BuildConfig, FlagValue},
+    recipe::RecipeType,
+};
 use ubs_db::build::{Target, history::next_bcnt};
 use ubs_model::{
     types::{FileName, MultibuildName, Prpa, VRev},
@@ -21,6 +24,21 @@ use crate::sources::{Prepared, PreparedPackage, PreparedRecipe, recipe_format};
 
 // Repository snapshots use `project/repository`; the uploaded intrepo has no OBS location.
 pub(super) const LOCAL_DEPS_REPO: &str = "";
+
+pub(super) fn build_epoch(config: &BuildConfig) -> Result<Option<u64>, String> {
+    let Some(flag) = config.buildflag(b"buildtime") else {
+        return Ok(None);
+    };
+    let FlagValue::Value(value) = flag else {
+        return Err("invalid buildtime flag: expected an explicit Unix seconds value".into());
+    };
+    let text = String::from_utf8_lossy(value);
+    text.parse::<i64>()
+        .ok()
+        .filter(|&epoch| epoch > 0 && value.iter().all(u8::is_ascii_digit))
+        .map(|epoch| Some(epoch as u64))
+        .ok_or_else(|| format!("invalid buildtime flag {text:?}: expected 1..={}", i64::MAX))
+}
 
 /// Render the release using the last matching recipe template and build counter.
 ///
@@ -56,6 +74,7 @@ pub fn release(
 pub(super) struct JobInfo<'a> {
     prepared: &'a Prepared,
     paths: Vec<BuildPath>,
+    build_epoch: Result<Option<u64>, String>,
 }
 
 impl<'a> JobInfo<'a> {
@@ -63,6 +82,8 @@ impl<'a> JobInfo<'a> {
         Self {
             prepared,
             paths: Self::paths(prepared),
+            build_epoch: build_epoch(&prepared.config)
+                .map_err(|error| format!("project config: {error}")),
         }
     }
 
@@ -137,7 +158,9 @@ impl<'a> JobInfo<'a> {
         previous_subpacks: &[String],
         debuginfo: bool,
     ) -> Result<BuildInfo, String> {
+        let buildtime = self.build_epoch.clone()?;
         let mut info = Self::source_base(&self.prepared.target, Some(name), package);
+        info.buildtime = buildtime;
         Self::set_versrel(&mut info, package, recipe)?;
         Self::set_recipe_fields(&mut info, recipe, BuildInfoView::Scheduled)?;
         info.debuginfo = debuginfo.then_some(true);
@@ -486,6 +509,47 @@ mod tests {
     use ubs_solv::{BinaryInfo, RepoOrder};
 
     use super::*;
+
+    #[test]
+    fn build_epoch_requires_positive_explicit_unix_seconds() {
+        assert_eq!(
+            build_epoch(&read_config(b"x86_64", b"Type: spec")),
+            Ok(None)
+        );
+
+        for (value, expected) in [("1", 1), ("9223372036854775807", i64::MAX as u64)] {
+            let text = format!("Type: spec\nBuildFlags: buildtime:{value}\n");
+            assert_eq!(
+                build_epoch(&read_config(b"x86_64", text.as_bytes())),
+                Ok(Some(expected)),
+            );
+        }
+
+        for flag in [
+            "buildtime",
+            "buildtime:",
+            "buildtime:0",
+            "buildtime:-1",
+            "buildtime:+1",
+            "buildtime:now",
+            "buildtime:9223372036854775808",
+        ] {
+            let text = format!("Type: spec\nBuildFlags: {flag}\n");
+            let error = build_epoch(&read_config(b"x86_64", text.as_bytes())).unwrap_err();
+            assert!(
+                error.starts_with("invalid buildtime flag"),
+                "{flag}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_epoch_uses_last_flag_for_the_requested_architecture() {
+        let text = b"Type: spec\nBuildFlags: buildtime:13\n\
+            %ifarch aarch64\nBuildFlags: buildtime:17\nBuildFlags: buildtime:23\n%endif\n";
+        assert_eq!(build_epoch(&read_config(b"x86_64", text)), Ok(Some(13)));
+        assert_eq!(build_epoch(&read_config(b"aarch64", text)), Ok(Some(23)));
+    }
 
     #[test]
     fn release_uses_last_exact_recipe_override_and_retains_dotted_checkin_counter() {

@@ -900,6 +900,7 @@ pub(crate) struct BuildInfoOptions<'a> {
     pub add: &'a [String],
     pub debug: bool,
     pub internal: bool,
+    pub buildtime: Option<u64>,
     pub local_deps: Option<&'a MemRepo>,
 }
 
@@ -927,6 +928,7 @@ pub(crate) fn expand_buildinfo(
         (!options.repository_upload).then_some(options.name),
         package,
     );
+    info.buildtime = options.buildtime;
     if options.upload {
         // The upload filename identifies the parser, not a stored source file.
         info.file = None;

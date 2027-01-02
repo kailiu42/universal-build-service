@@ -49,6 +49,7 @@ use ubs_storage_client::{
 };
 
 use crate::aggregate::{Definition, MAX_BYTES};
+use crate::buildinfo::build_epoch;
 use crate::buildtime;
 use crate::conflict::{CheckConflict, ConflictCause};
 use crate::core::LinkOrigin;
@@ -489,6 +490,31 @@ struct TargetContext<'a> {
     leap_buildtime: bool,
 }
 
+impl<'a> TargetContext<'a> {
+    fn new(
+        pool: &'a PgPool,
+        target: &'a Prpa,
+        path: &[SchedulingTarget],
+        config: BuildConfig,
+        text: &str,
+        format: RepositoryFormat,
+    ) -> Self {
+        Self {
+            pool,
+            target,
+            config: Arc::new(config),
+            config_sha256: HashSha256::digest(text).into(),
+            format,
+            leap_buildtime: format == RepositoryFormat::Rpm
+                && target.arch().as_str() == "x86_64"
+                && path.iter().any(|repo| {
+                    repo.project.as_str() == "openSUSE:Leap:16.0"
+                        && repo.repository.as_str() == "standard"
+                }),
+        }
+    }
+}
+
 struct ProjectSource<'a> {
     id: i64,
     project: &'a ProjectName,
@@ -507,6 +533,27 @@ struct ResolvedSource {
     package: PreparedPackage,
     tree: Vec<TreeEntry>,
     flavors: Option<Flavors>,
+}
+
+pub(crate) struct Preview {
+    pub prepared: Prepared,
+    pub buildtime: Option<u64>,
+    pub config: Option<String>,
+    pub local_deps: Option<MemRepo>,
+    pub stock: Option<StockIdentity>,
+}
+
+pub(crate) struct StockIdentity {
+    pub srcmd5: SrcMd5,
+    pub verifymd5: SrcMd5,
+    pub file: FileName,
+}
+
+pub(crate) struct UploadRequest {
+    pub package: MultibuildName,
+    pub body: Vec<u8>,
+    pub repository: bool,
+    pub public: bool,
 }
 
 pub(crate) struct AggregateSource {
@@ -704,10 +751,11 @@ impl Sources {
         path: &[SchedulingTarget],
     ) -> Result<Option<Prepared>> {
         check_target(target)?;
-        let tx = pool
+        let mut tx = pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
-        let snapshot = ProjectSnapshot::load(tx, target, path, PackageSelection::All).await?;
+        let snapshot = ProjectSnapshot::load(&mut tx, target, path, PackageSelection::All).await?;
+        tx.commit().await?;
         // Decide from the same snapshot as package revisions and SCM state,
         // before any access to source trees or solver repositories.
         let project = snapshot.projects.get(&target.project_id);
@@ -722,7 +770,8 @@ impl Sources {
         {
             return Ok(None);
         }
-        self.prepare_stored(pool, target, path, snapshot, None)
+        let configs = repository_configs(target, path, &snapshot.configs)?;
+        self.prepare_stored(pool, target, path, snapshot, configs, None)
             .await
             .map(Some)
     }
@@ -733,15 +782,16 @@ impl Sources {
     pub(crate) async fn prepare_one(
         &self,
         pool: &PgPool,
-        tx: PgTransaction<'_>,
-        target: &SchedulingTarget,
+        mut tx: PgTransaction<'_>,
         path: &[SchedulingTarget],
         package: &MultibuildName,
-    ) -> Result<Prepared> {
+        public: bool,
+    ) -> Result<Preview> {
+        let target = &path[0];
         check_package_name(package)?;
         check_target(target)?;
         let snapshot =
-            ProjectSnapshot::load(tx, target, path, PackageSelection::base(package)?).await?;
+            ProjectSnapshot::load(&mut tx, target, path, PackageSelection::base(package)?).await?;
         if !snapshot
             .projects
             .values()
@@ -749,20 +799,36 @@ impl Sources {
         {
             return Err(Status::invalid_argument("no such package").into());
         }
-        self.prepare_stored(pool, target, path, snapshot, Some(package))
-            .await
+        let configs = repository_configs(target, path, &snapshot.configs)?;
+        let (buildtime, config) = preview_config(&mut tx, target, &configs.current, public).await?;
+        tx.commit().await?;
+        let prepared = self
+            .prepare_stored(pool, target, path, snapshot, configs, Some(package))
+            .await?;
+        Ok(Preview {
+            prepared,
+            buildtime,
+            config,
+            local_deps: None,
+            stock: None,
+        })
     }
 
     /// Prepares an uploaded recipe and its optional local dependency repository without caching them.
     pub(crate) async fn prepare_upload(
         &self,
-        tx: PgTransaction<'_>,
-        target: &SchedulingTarget,
+        pool: &PgPool,
+        mut tx: PgTransaction<'_>,
         path: &[SchedulingTarget],
-        package: MultibuildName,
-        upload: Vec<u8>,
-        repository_upload: bool,
-    ) -> Result<(Prepared, Option<MemRepo>)> {
+        request: UploadRequest,
+    ) -> Result<Preview> {
+        let UploadRequest {
+            package,
+            body,
+            repository: repository_upload,
+            public,
+        } = request;
+        let target = &path[0];
         check_package_name(&package)?;
         check_target(target)?;
         let selection = if repository_upload {
@@ -770,25 +836,40 @@ impl Sources {
         } else {
             PackageSelection::base(&package)?
         };
-        let mut snapshot = ProjectSnapshot::load(tx, target, path, selection).await?;
+        let mut snapshot = ProjectSnapshot::load(&mut tx, target, path, selection).await?;
         let prpa = to_prpa(target);
         let RepositoryConfigs {
             current: config,
             others: other_configs,
             format,
-            ..
+            text,
         } = repository_configs(target, path, &snapshot.configs)?;
+        let (buildtime, public_config) =
+            preview_config(&mut tx, target, &config, public && !repository_upload).await?;
+        tx.commit().await?;
+
         let project_flags = snapshot.take_project_flags(target.project_id)?;
-        let flags = snapshot
-            .projects
-            .into_values()
-            .find_map(|project| project.packages.into_iter().next().map(|pkg| pkg.flags))
+        let direct = &snapshot.direct;
+        let mut source = snapshot.order.last().and_then(|(id, modes)| {
+            let project = snapshot.projects.get_mut(id)?;
+            let package = project.packages.pop()?;
+            let origin = ProjectSource {
+                id: *id,
+                project: &project.project,
+                origin: link_origin(target, direct, *id),
+                modes,
+            };
+            Some((origin, package))
+        });
+        let flags = source
+            .as_mut()
+            .map(|(_, package)| std::mem::take(&mut package.flags))
             .unwrap_or_default();
 
         let sources = self.clone();
         let origin_project = target.project.clone();
         let (config, name, prepared, deps) = tokio::task::spawn_blocking(move || {
-            let upload = Upload::parse(&upload, format)?;
+            let upload = Upload::parse(&body, format)?;
             let kind = recipe_type(upload.format);
             let type_name = upload.format.recipe();
             let includes = PackageIncludes::new(
@@ -857,9 +938,20 @@ impl Sources {
             Ok((config, package, prepared, deps))
         })
         .await??;
+        let (config, stock) = if public_config.is_some()
+            && let Some((origin, package)) = source
+        {
+            let context = TargetContext::new(pool, &prpa, path, config, &text, format);
+            let stock = self
+                .stock_identity(&context, &origin, package, &name)
+                .await?;
+            (Arc::unwrap_or_clone(context.config), stock)
+        } else {
+            (config, None)
+        };
         let solv = self.load_solv(path).await?;
-        Ok((
-            Prepared {
+        Ok(Preview {
+            prepared: Prepared {
                 target: prpa,
                 config,
                 other_configs,
@@ -871,8 +963,52 @@ impl Sources {
                 packages: BTreeMap::from([(name, prepared)]),
                 solv,
             },
-            deps,
-        ))
+            buildtime,
+            config: public_config,
+            local_deps: deps,
+            stock,
+        })
+    }
+
+    async fn stock_identity(
+        &self,
+        context: &TargetContext<'_>,
+        origin: &ProjectSource<'_>,
+        package: PackageBuildInput,
+        name: &MultibuildName,
+    ) -> Result<Option<StockIdentity>> {
+        let ResolvedSource {
+            base,
+            package: mut source,
+            tree,
+            flavors,
+        } = self
+            .resolve_source(context.pool, origin, package, None)
+            .await?;
+        if source.source_error.is_some() || source.revision.is_none() {
+            return Ok(None);
+        }
+        let declared = if name.as_str() == base.as_str() {
+            flavors.is_none_or(|flavors| flavors.build_empty)
+        } else {
+            flavors.is_some_and(|flavors| flavors.names.contains(name))
+        };
+        if !declared {
+            return Ok(None);
+        }
+        self.select_recipe(context, &base, name, &Arc::new(tree), &mut source, false)
+            .await;
+        if source.recipe_excluded(context.target.arch(), &context.config) {
+            return Ok(None);
+        }
+        Ok(source
+            .srcmd5
+            .zip(source.recipe)
+            .map(|(srcmd5, recipe)| StockIdentity {
+                verifymd5: source.verifymd5.unwrap_or_else(|| srcmd5.clone()),
+                srcmd5,
+                file: recipe.file,
+            }))
     }
 
     async fn load_solv(&self, path: &[SchedulingTarget]) -> Result<Vec<RepositorySolv>> {
@@ -894,6 +1030,7 @@ impl Sources {
         target: &SchedulingTarget,
         path: &[SchedulingTarget],
         mut snapshot: ProjectSnapshot,
+        configs: RepositoryConfigs,
         requested: Option<&MultibuildName>,
     ) -> Result<Prepared> {
         let prpa = to_prpa(target);
@@ -902,7 +1039,7 @@ impl Sources {
             others: other_configs,
             format,
             text,
-        } = repository_configs(target, path, &snapshot.configs)?;
+        } = configs;
         // Preserve the scheduler's fail-fast behavior on missing solver data.
         // On demand, validate source errors before doing repository I/O.
         let solv = if requested.is_none() {
@@ -911,19 +1048,7 @@ impl Sources {
             None
         };
 
-        let context = TargetContext {
-            pool,
-            target: &prpa,
-            config: Arc::new(config),
-            config_sha256: HashSha256::digest(text).into(),
-            format,
-            leap_buildtime: format == RepositoryFormat::Rpm
-                && prpa.arch().as_str() == "x86_64"
-                && path.iter().any(|repo| {
-                    repo.project.as_str() == "openSUSE:Leap:16.0"
-                        && repo.repository.as_str() == "standard"
-                }),
-        };
+        let context = TargetContext::new(pool, &prpa, path, config, &text, format);
         let project_flags = snapshot.take_project_flags(target.project_id)?;
         let mut packages = BTreeMap::new();
         let mut links = BTreeSet::new();
@@ -932,13 +1057,7 @@ impl Sources {
                 .projects
                 .remove(&project_id)
                 .context("linked project missing from source snapshot")?;
-            let origin = if project_id == target.project_id {
-                LinkOrigin::Own
-            } else if snapshot.direct.contains(&project_id) {
-                LinkOrigin::Direct
-            } else {
-                LinkOrigin::Indirect
-            };
+            let origin = link_origin(target, &snapshot.direct, project_id);
             let origin = ProjectSource {
                 id: project_id,
                 project: &project.project,
@@ -1618,7 +1737,7 @@ struct ProjectSnapshot {
 
 impl ProjectSnapshot {
     async fn load(
-        mut tx: PgTransaction<'_>,
+        tx: &mut PgTransaction<'_>,
         target: &SchedulingTarget,
         path: &[SchedulingTarget],
         selection: PackageSelection<'_>,
@@ -1630,7 +1749,7 @@ impl ProjectSnapshot {
             if !seen.insert(id) {
                 continue;
             }
-            let Some(mut project) = load_project_build_inputs(&mut tx, id).await? else {
+            let Some(mut project) = load_project_build_inputs(tx, id).await? else {
                 if id == target.project_id {
                     return Err(SetupError::MissingRepository(Prp::new(
                         target.project.clone(),
@@ -1684,7 +1803,7 @@ impl ProjectSnapshot {
                 // A path-only project needs its config, not its package inventory.
                 let config = match snapshot.projects.get_mut(&repo.project_id) {
                     Some(project) => project.prjconf.take(),
-                    None => PgProjectConfigs.get(&mut tx, repo.project_id, None).await?,
+                    None => PgProjectConfigs.get(tx, repo.project_id, None).await?,
                 };
                 entry.insert(
                     config
@@ -1702,7 +1821,7 @@ impl ProjectSnapshot {
                 .and_then(|(id, _)| snapshot.projects.get_mut(id))
                 .and_then(|project| project.packages.first_mut());
             let rules = load_check_rules(
-                &mut tx,
+                tx,
                 target.project_id,
                 source.as_ref().map(|package| package.package_id),
             )
@@ -1717,7 +1836,6 @@ impl ProjectSnapshot {
                 .flags
                 .extend(rules.project);
         }
-        tx.commit().await?;
         Ok(snapshot)
     }
 
@@ -1728,6 +1846,37 @@ impl ProjectSnapshot {
             .context("target project missing from source snapshot")?;
         Ok(std::mem::take(&mut project.flags))
     }
+}
+
+fn link_origin(target: &SchedulingTarget, direct: &BTreeSet<i64>, project_id: i64) -> LinkOrigin {
+    if project_id == target.project_id {
+        LinkOrigin::Own
+    } else if direct.contains(&project_id) {
+        LinkOrigin::Direct
+    } else {
+        LinkOrigin::Indirect
+    }
+}
+
+async fn preview_config(
+    tx: &mut PgTransaction<'_>,
+    target: &SchedulingTarget,
+    config: &BuildConfig,
+    public: bool,
+) -> Result<(Option<u64>, Option<String>)> {
+    // Keep the epoch, public config bytes and original source revision on the
+    // same snapshot. Close it before source resolution can need another connection.
+    let buildtime = build_epoch(config).map_err(|error| SetupError::ProjectConfig(error.into()))?;
+    let config = if public && buildtime.is_some() {
+        Some(
+            ubs_source::buildconfig::build_config(tx, &target.project, &target.repository, None)
+                .await?
+                .context("target project missing from build config snapshot")?,
+        )
+    } else {
+        None
+    };
+    Ok((buildtime, config))
 }
 
 struct RepositoryConfigs {

@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO, newc};
+use md5::{Digest as _, Md5};
 use serde_json::json;
 use sqlx::PgTransaction;
 use tonic::{Code, Status};
@@ -42,6 +43,7 @@ const INPUTS: &str = "Inputs";
 const DEP_HDR: &str = "fedcba9876543210fedcba9876543210";
 const BOOTSTRAP_SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const VM_SHA: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const BUILD_EPOCH: u64 = 1_735_689_600;
 
 const RPM_TARGET: &str = r#"
 projects:
@@ -239,6 +241,24 @@ projects:
       app-tools: { source: app, arch: any }
 "#;
 
+const APK_TARGET: &str = r#"
+  AlpineRoot:
+    config: |
+      Type: apk
+      Repotype: apk
+    binaries:
+      helper: { arch: noarch, release: r0 }
+    packages:
+      app:
+        files:
+          APKBUILD: |
+            pkgname=app
+            pkgver=1
+            pkgrel=0
+            arch="noarch"
+            depends="helper"
+"#;
+
 // BSSched/BuildJob.pm emits the first occurrence in pre/vm/tracked/build/system
 // order. BSRepServer/BuildInfo.pm leaves the flags and EVR in the public view.
 const PUBLIC_DEBIAN_BDEPS: &str = r#"
@@ -300,6 +320,386 @@ fn dependency_inputs(info: &BuildInfo) -> BTreeSet<DependencyInput<'_>> {
             )
         })
         .collect()
+}
+
+fn assert_epoch(document: &str, epoch: Option<u64>) -> Result<BuildInfo> {
+    let info: BuildInfo = xml::from_str(document)?;
+    assert_eq!(info.error, None, "{document}");
+    assert_eq!(info.buildtime, epoch, "{document}");
+    if let Some(epoch) = epoch {
+        assert!(document.contains(&format!("<buildtime>{epoch}</buildtime>")));
+    } else {
+        assert!(!document.contains("<buildtime"), "{document}");
+    }
+    Ok(info)
+}
+
+fn assert_no_post_source(info: &BuildInfo) {
+    assert_eq!(info.srcmd5, None);
+    assert_eq!(info.verifymd5, None);
+    assert_eq!(info.file, None);
+    assert_eq!(info.rev, None);
+    assert_eq!(info.specfile, None);
+}
+
+#[tokio::test]
+async fn epoch_reaches_public_get_named_post_and_queued_xml_for_native_formats() -> Result<()> {
+    let formats = [
+        (
+            ROOT,
+            "app.spec",
+            "uploaded.spec",
+            "Name: app\nVersion: 99\nRelease: 1\nBuildRequires: extra\n",
+            "extra",
+        ),
+        (
+            "DebianRoot",
+            "_service:generated:debian.control",
+            "uploaded.dsc",
+            "Format: 3.0 (quilt)\nSource: app\nVersion: 9.0-1\nBuild-Depends: libalpha:any (>= 2:1.0~beta-1)\n",
+            "libalpha",
+        ),
+        (
+            "ArchRoot",
+            "PKGBUILD",
+            "PKGBUILD",
+            "pkgname=app\npkgver=9\npkgrel=1\narch=('any')\ndepends=('helper')\n",
+            "helper",
+        ),
+        (
+            "AlpineRoot",
+            "APKBUILD",
+            "APKBUILD",
+            "pkgname=app\npkgver=9\npkgrel=0\narch=\"noarch\"\ndepends=\"helper\"\n",
+            "helper",
+        ),
+    ];
+    let additional_targets = MULTIFORMAT_TARGETS
+        .strip_prefix("\nprojects:\n")
+        .context("multiformat fixture must start with the projects mapping")?;
+    let scenario = format!("{RPM_TARGET}{additional_targets}{APK_TARGET}");
+    let stock: SrcMd5 = OLD_SOURCE.parse()?;
+
+    for epoch in [None, Some(BUILD_EPOCH)] {
+        let mut f = Fixture::start_inline(&scenario).await?;
+        seed_signing_key(&f, "ArchRoot", "1111111111111111111111111111111111111111").await?;
+        seed_signing_key(&f, "AlpineRoot", "2222222222222222222222222222222222222222").await?;
+        if let Some(epoch) = epoch {
+            sqlx::query(
+                "UPDATE project_config_revisions
+                 SET content = $1 || content, md5 = md5($1 || content)
+                 WHERE project_id = ANY($2)",
+            )
+            .bind(format!("BuildFlags: buildtime:{epoch}\n"))
+            .bind(&formats.map(|(project, ..)| f.target(project).project_id)[..])
+            .execute(f.pool())
+            .await?;
+        }
+        for (project, file, upload_file, recipe, upload_dep) in formats {
+            let live = f.checker.buildinfo(get(project, APP)).await?;
+            let live = assert_epoch(&xml::to_string(&live)?, epoch)?;
+            assert_eq!(live.file.as_deref(), Some(file), "{project}");
+            assert_eq!(live.srcmd5.as_ref(), Some(&stock), "{project}");
+            assert_eq!(live.config.is_some(), epoch.is_some(), "{project}");
+
+            let request = GetBuildInfoRequest {
+                project: project.into(),
+                ..post(
+                    Subject::Package(APP.into()),
+                    newc(&[(upload_file, recipe.as_bytes())]),
+                )
+            };
+            let uploaded = f.checker.buildinfo(request).await?;
+            let uploaded = assert_epoch(&xml::to_string(&uploaded)?, epoch)?;
+            assert_eq!(
+                uploaded.package.as_ref().map(MultibuildName::as_str),
+                Some(APP),
+                "{project}"
+            );
+            assert!(
+                uploaded
+                    .build_dependencies
+                    .iter()
+                    .any(|dep| dep.name.as_deref() == Some(upload_dep)),
+                "{project}: POST did not resolve {upload_dep} from the upload"
+            );
+            assert_eq!(uploaded.config, live.config, "{project}");
+            if epoch.is_some() {
+                assert_eq!(
+                    uploaded.file.as_deref(),
+                    Some(file),
+                    "{project}: stock recipe"
+                );
+                assert_eq!(uploaded.srcmd5.as_ref(), Some(&stock), "{project}");
+                assert_eq!(uploaded.verifymd5.as_ref(), Some(&stock), "{project}");
+            } else {
+                assert_no_post_source(&uploaded);
+            }
+            assert_eq!(
+                f.job_count(project).await?,
+                0,
+                "{project} requests queued a job"
+            );
+
+            assert_eq!(f.check(project).await?.created, 1, "{project}");
+            let job_xml: String = sqlx::query_scalar(
+                "SELECT buildinfo FROM build_jobs WHERE repository_id = $1 AND state = 'scheduled'",
+            )
+            .bind(f.target(project).target.repository_id)
+            .fetch_one(f.pool())
+            .await?;
+            let job = assert_epoch(&job_xml, epoch)?;
+            assert_eq!(job.file, live.file, "{project}");
+            assert_eq!(job.srcmd5, live.srcmd5, "{project}");
+        }
+        f.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_epoch_config_uses_all_repository_architectures() -> Result<()> {
+    const ARM_EPOCH: u64 = i64::MAX as u64;
+    let config = format!(
+        "\
+Type: spec
+%ifarch x86_64
+BuildFlags: buildtime:{BUILD_EPOCH}
+%endif
+%ifarch aarch64
+%if 0%{{?_obs_feature_exclude_cpu_constraints}}
+BuildFlags: buildtime:{ARM_EPOCH}
+%endif
+%endif
+"
+    );
+    let config_yaml = config.trim_end().replace('\n', "\n      ");
+    let f = Fixture::start_inline(&format!(
+        "\
+projects:
+  BuildRoot:
+    config: |
+      {config_yaml}
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+            Release: 1
+"
+    ))
+    .await?;
+    sqlx::query(
+        "INSERT INTO repository_architectures (repository_id, arch, position)
+         VALUES ($1, 'aarch64', 1)",
+    )
+    .bind(f.target(ROOT).target.repository_id)
+    .execute(f.pool())
+    .await?;
+    let expected = format!(
+        "\
+%define _obs_feature_exclude_cpu_constraints 1
+%define _project BuildRoot
+
+### from BuildRoot
+%define _repository standard
+%define _is_this_project 1
+%define _is_in_project 1
+#!!line BuildRoot:0
+{config}
+Macros:
+%vendor obs://private/BuildRoot
+%_project BuildRoot
+
+%distribution BuildRoot
+%_project BuildRoot
+
+### from BuildRoot
+%_repository standard
+"
+    );
+    for (arch, epoch) in [(ARCH, BUILD_EPOCH), ("aarch64", ARM_EPOCH)] {
+        let get = GetBuildInfoRequest {
+            arch: arch.into(),
+            ..get(ROOT, APP)
+        };
+        for request in [
+            get.clone(),
+            GetBuildInfoRequest {
+                upload: Some(b"Name: app\nVersion: 2\nRelease: 1\n".to_vec()),
+                ..get.clone()
+            },
+        ] {
+            let public = f.checker.buildinfo(request).await?;
+            let public = assert_epoch(&xml::to_string(&public)?, Some(epoch))?;
+            assert_eq!(public.config.as_deref(), Some(expected.as_str()), "{arch}");
+        }
+        let internal = f
+            .checker
+            .buildinfo(GetBuildInfoRequest {
+                internal: true,
+                ..get
+            })
+            .await?;
+        let internal = assert_epoch(&xml::to_string(&internal)?, Some(epoch))?;
+        assert_eq!(
+            internal.config, None,
+            "{arch}: internal GET is not _buildconfig"
+        );
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_epochs_return_buildinfo_errors_without_queuing() -> Result<()> {
+    let mut f = Fixture::start_inline(RPM_TARGET).await?;
+    for (offset, flag) in [
+        "buildtime:0",
+        "buildtime:0x1234",
+        "buildtime:9223372036854775808",
+        "buildtime",
+        "buildtime:",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO project_config_revisions (project_id, rev, content, md5, user_login)
+             VALUES ($1, $2, $3, md5($3::text), 'scenario')",
+        )
+        .bind(f.target(ROOT).project_id)
+        .bind(i64::try_from(offset)? + 2)
+        .bind(format!("Type: spec\nBuildFlags: {flag}\n"))
+        .execute(f.pool())
+        .await?;
+        for request in [
+            get(ROOT, APP),
+            post(
+                Subject::Package(APP.into()),
+                b"Name: app\nVersion: 2\nRelease: 1\n".to_vec(),
+            ),
+            post(
+                Subject::RepositoryFlavor(String::new()),
+                b"Name: app\nVersion: 2\nRelease: 1\n".to_vec(),
+            ),
+        ] {
+            let info = f.checker.buildinfo(request).await?;
+            let document = xml::to_string(&info)?;
+            let error = info
+                .error
+                .as_deref()
+                .with_context(|| format!("{flag}: expected a buildinfo error"))?;
+            assert!(error.contains("buildtime"), "{flag}: {document}");
+            assert!(!document.contains("<buildtime"), "{flag}: {document}");
+        }
+        assert_eq!(f.check(ROOT).await?.created, 0, "{flag}");
+        assert_eq!(f.job_count(ROOT).await?, 0, "{flag}");
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn epoch_post_references_only_a_buildable_named_stock_manifest() -> Result<()> {
+    const SPEC: &str = "Name: app\nVersion: 1\nRelease: 1\n";
+    const README: &str = "inherited source file, not uploaded in the POST\n";
+    const LINK_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let f = Fixture::start_inline(&format!(
+        r#"
+projects:
+  BuildRoot:
+    config: |
+      Type: spec
+      BuildFlags: buildtime:{BUILD_EPOCH}
+    packages:
+      app: {{}}
+      unuploaded: {{ no_revision: true }}
+      broken: {{ files: {{ README: "no stored recipe" }} }}
+"#
+    ))
+    .await?;
+
+    // Install the expanded tree in the fixture, then make the linked revision
+    // HEAD. The source server returns both its expansion ID and the checksum
+    // of the real files, which the CLI verifies in filename order.
+    f.replace_source(
+        ROOT,
+        APP,
+        2,
+        NEW_SOURCE,
+        &[("README", README), ("app.spec", SPEC)],
+    )
+    .await?;
+    f.replace_source(
+        ROOT,
+        APP,
+        3,
+        LINK_HEAD,
+        &[("_link", "<link package=\"upstream\"/>")],
+    )
+    .await?;
+    let digest = |data: &str| format!("{:032x}", u128::from_be_bytes(Md5::digest(data).into()));
+    let verify = digest(&format!(
+        "{}  README\n{}  app.spec\n",
+        digest(README),
+        digest(SPEC)
+    ));
+    assert_ne!(verify, NEW_SOURCE);
+    Mock::given(path("/v1/package/BuildRoot/app/expand"))
+        .and(body_json(json!({"srcmd5": LINK_HEAD})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "xsrcmd5": NEW_SOURCE, "verifymd5": verify, "hops": []
+        })))
+        .mount(&f.server)
+        .await;
+
+    let live = f.checker.buildinfo(get(ROOT, APP)).await?;
+    let upload = |subject| post(subject, newc(&[("submitted.spec", SPEC.as_bytes())]));
+    let uploaded = f
+        .checker
+        .buildinfo(upload(Subject::Package(APP.into())))
+        .await?;
+    let uploaded = assert_epoch(&xml::to_string(&uploaded)?, Some(BUILD_EPOCH))?;
+    assert_eq!(uploaded.config, live.config);
+    assert_eq!(uploaded.project.as_ref().map(|p| p.as_str()), Some(ROOT));
+    assert_eq!(uploaded.repository.as_ref().map(|r| r.as_str()), Some(REPO));
+    assert_eq!(uploaded.arch.as_ref().map(|a| a.as_str()), Some(ARCH));
+    assert_eq!(
+        uploaded.package.as_ref().map(MultibuildName::as_str),
+        Some(APP)
+    );
+    assert_eq!(uploaded.file.as_deref(), Some("app.spec"));
+    assert_eq!(
+        uploaded.srcmd5.as_ref().map(|id| id.as_str()),
+        Some(NEW_SOURCE)
+    );
+    assert_eq!(
+        uploaded.verifymd5.as_ref().map(|id| id.as_str()),
+        Some(verify.as_str())
+    );
+
+    for package in ["missing", "unuploaded", "broken"] {
+        let info = f
+            .checker
+            .buildinfo(upload(Subject::Package(package.into())))
+            .await?;
+        let info = assert_epoch(&xml::to_string(&info)?, Some(BUILD_EPOCH))?;
+        assert_eq!(info.config, live.config, "{package}");
+        assert_no_post_source(&info);
+    }
+    let anonymous = f
+        .checker
+        .buildinfo(upload(Subject::RepositoryFlavor(String::new())))
+        .await?;
+    let anonymous = assert_epoch(&xml::to_string(&anonymous)?, Some(BUILD_EPOCH))?;
+    assert_eq!(anonymous.config, None);
+    assert_eq!(anonymous.package, None);
+    assert_no_post_source(&anonymous);
+    assert_eq!(f.job_count(ROOT).await?, 0);
+    f.close().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -1651,24 +2051,7 @@ projects:
 async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> {
     let mut f = Fixture::start_inline(MULTIFORMAT_TARGETS).await?;
     let project = "ArchRoot";
-    let mut tx = f.pool().begin().await?;
-    PgSigningKeys
-        .create_or_replace(
-            &mut tx,
-            Some(f.target(project).project_id),
-            &NewSigningKey {
-                fingerprint: "1111111111111111111111111111111111111111",
-                algorithm: "RSA",
-                key_size: 4096,
-                user_id: "fixture",
-                public_key: "fixture",
-                ssl_certificate: None,
-                expires_at: None,
-            },
-            &WrappedSecret::new("fixture".into(), vec![1]),
-        )
-        .await?;
-    tx.commit().await?;
+    seed_signing_key(&f, project, "1111111111111111111111111111111111111111").await?;
 
     let info = f.checker.buildinfo(get(project, APP)).await?;
     assert_golden(
@@ -1759,6 +2142,28 @@ async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> 
 fn assert_golden(info: &BuildInfo, golden: &str) -> Result<()> {
     let expected: BuildInfo = xml::from_str(golden)?;
     assert_eq!(xml::to_string(info)?, xml::to_string(&expected)?);
+    Ok(())
+}
+
+async fn seed_signing_key(f: &Fixture, project: &str, fingerprint: &str) -> Result<()> {
+    let mut tx = f.pool().begin().await?;
+    PgSigningKeys
+        .create_or_replace(
+            &mut tx,
+            Some(f.target(project).project_id),
+            &NewSigningKey {
+                fingerprint,
+                algorithm: "RSA",
+                key_size: 4096,
+                user_id: "fixture",
+                public_key: "fixture",
+                ssl_certificate: None,
+                expires_at: None,
+            },
+            &WrappedSecret::new("fixture".into(), vec![1]),
+        )
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
