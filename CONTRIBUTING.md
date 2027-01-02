@@ -211,6 +211,49 @@ If a verification tool found the defect your commit fixes, add
 `Found-by: <tool>` alongside `Issue:`, before `Signed-off-by`. Use one of
 `proptest`, `fuzz`, `loom`, `miri`, `asan`, or `diff`.
 
+### Real-world corpus and full-dataset E2E
+
+**Development-time boundary corpus (path-filtered PR CI).** Every change to an
+external input parser, validator, solver, builder, or publisher must include
+tests against curated upstream fixtures. Synthetic unit tests may supplement
+these fixtures but cannot replace them.
+
+- **Provenance.** RPM corpora must cover both openSUSE (Leap 16.0 / SLFO) and
+  openEuler (24.03 LTS). Use official upstream fixtures for Debian, Arch,
+  Alpine, and Yocto. Record the source URLs, distribution and package
+  versions, SHA256 checksums, and any trimming in `PROVENANCE.md`.
+- **Boundary coverage.** Use at least 15 representative upstream samples
+  per core parser, typically 15–30 and more where needed. Do not pad the set
+  with trivial `hello`-style packages. Cover boundaries relevant to the input:
+  non-UTF-8 or Latin-1 text; multi-subpackage specs with no main binary RPM;
+  complex `%if`, multiline `Macros:`, and `_multibuild`; pre-1997 changelog
+  dates, time zones, and out-of-order entries; usrmerge and `/run/*` mount
+  traversal; rich dependencies, conflicts, and strongly connected component
+  (SCC) cycles; epochs, debuginfo, and zstd payloads; large `_meta` files and
+  `_result` responses with 1,000 or more packages.
+- **Upstream parity.** Use upstream golden results or differential checks
+  where available. Fix UBS when it disagrees on valid upstream input; do not
+  change the fixture to match UBS behavior.
+- **CI selection.** Keep fixtures under the owning crate so edits to them
+  are included in that crate's path matching. Ensure the corpus tests run
+  when the fixtures or the code they exercise changes under
+  `cargo xtask ci-changes` (`.github/actions/ci-changes`). If you add a
+  dedicated job, wire it into path selection and update
+  [CI path conditions](#ci-path-conditions).
+
+**Periodic full-dataset E2E (nightly or weekly).** Verify core pipelines on
+complete distribution datasets in scheduled jobs that can also run on
+demand. These runs are not required PR checks. A one- to three-package
+mini-corpus does not substitute for any full-dataset run.
+
+- Run solver and scheduler checks against complete openSUSE and openEuler
+  repodata.
+- Build and publish real artifacts across supported formats, then install
+  them from the published repositories with native clients (`zypper`, `dnf`,
+  `apt`, `pacman`, and `apk`, as applicable).
+- Run KVM, Podman, and `pesign` smoke checks and exercise the staging Verify
+  projects described in the [Staging runbook](deploy/staging/README.md).
+
 ## Database development
 
 Integration tests start isolated PostgreSQL 17 and Valkey 8.1 containers via
