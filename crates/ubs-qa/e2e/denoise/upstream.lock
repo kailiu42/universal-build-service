@@ -1,0 +1,1545 @@
+# SPDX-License-Identifier: Apache-2.0
+# Original upstream artifacts, pinned by SHA-256 and exact compressed size.
+# See PROVENANCE.md for the independently inspected oracle and source indexes.
+
+# acl: Leap 16.0 and openEuler 24.03 LTS publish separate RPM editions with different filenames.
+[[case]]
+id = "rpm-acl-distribution"
+format = "rpm"
+profile = "leap16-openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/acl-2.3.2-160000.2.2.x86_64.rpm"
+sha256 = "4f4a4d71689b1453e8becb3835d5da710c8a40d366a9505e037b8556d7806654"
+size = 89178
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/acl-2.3.1-2.oe2403.x86_64.rpm"
+sha256 = "ac88ff65ce50788c109300cb6f1197671bbec2219adf05d76f9a1412f2989d3f"
+size = 54185
+
+# attr: Leap 16.0 and openEuler 24.03 LTS publish separate RPM editions with different filenames.
+[[case]]
+id = "rpm-attr-distribution"
+format = "rpm"
+profile = "leap16-openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/attr-2.5.2-160000.2.2.x86_64.rpm"
+sha256 = "6e380cef4f10ac04fbbb3ed4f60734ceee031bb17bf0283021acbdc8ef6c33d9"
+size = 66160
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/attr-2.5.1-4.oe2403.x86_64.rpm"
+sha256 = "3808889bc921af9d9edaffb0f6c9cb272c654558d26818623cb524ed889f256f"
+size = 54205
+
+# bzip2: Leap 16.0 and openEuler 24.03 LTS publish separate RPM editions with different filenames.
+[[case]]
+id = "rpm-bzip2-distribution"
+format = "rpm"
+profile = "leap16-openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/bzip2-1.0.8-160000.2.2.x86_64.rpm"
+sha256 = "2cba1ce6e11bf2764cf7b7d1daf331382fbb88fdb4c69ae4a9782d92ae53c57e"
+size = 50889
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/bzip2-1.0.8-7.oe2403.x86_64.rpm"
+sha256 = "91b735f1df3749c52604a6e87a32ddb036aad651d389e55e4772b58a04e03187"
+size = 66737
+
+# cpio: Leap 16.0 and openEuler 24.03 LTS publish separate RPM editions with different filenames.
+[[case]]
+id = "rpm-cpio-distribution"
+format = "rpm"
+profile = "leap16-openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/cpio-2.15-160000.2.2.x86_64.rpm"
+sha256 = "6a46c1f06b6ad16bd93505c483be85b84f89aa27d111ee13aba909622ec2d71c"
+size = 136794
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/cpio-2.14-3.oe2403.x86_64.rpm"
+sha256 = "8548987a0c7e467d660a5da888a7af229d16ec7d19608b4243afcaa31128f4e4"
+size = 264145
+
+# ed: Leap 16.0 and openEuler 24.03 LTS publish separate RPM editions with different filenames.
+[[case]]
+id = "rpm-ed-distribution"
+format = "rpm"
+profile = "leap16-openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/ed-1.21.1-160000.2.2.x86_64.rpm"
+sha256 = "812d8818eb2c86907bc0e932e2dfc11785936c91af91dd8c8dee34f305137d23"
+size = 87937
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/ed-1.19-2.oe2403.x86_64.rpm"
+sha256 = "01e1832d5f8df8298160bf701e7018bb10c479723b1e257d340c6cea857ef276"
+size = 37133
+
+# gzip: Leap 16.0 and openEuler 24.03 LTS publish separate RPM editions with different filenames.
+[[case]]
+id = "rpm-gzip-distribution"
+format = "rpm"
+profile = "leap16-openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/gzip-1.13-160000.2.2.x86_64.rpm"
+sha256 = "54eaadb18c9dd115360380c32c194d07b98176da1f85604a1e538e53b66495f5"
+size = 168350
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/gzip-1.12-4.oe2403.x86_64.rpm"
+sha256 = "eceb5309dd2b45860bb63e5265cb0ca131d4f6a32709f3ff5ed79e949a49889c"
+size = 111801
+
+# patch: Leap 16.0 and openEuler 24.03 LTS publish separate RPM editions with different filenames.
+[[case]]
+id = "rpm-patch-distribution"
+format = "rpm"
+profile = "leap16-openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/patch-2.7.6-160000.2.2.x86_64.rpm"
+sha256 = "7dd67dd68381b9602f6f88c7f32945440a8465cfcc691a1321f956cac4bced6b"
+size = 135651
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/patch-2.7.6-21.oe2403.x86_64.rpm"
+sha256 = "37677bae4b9524ffd388d3087672339c017f24eb449d79f8c6356e370fac3bc1"
+size = 124489
+
+# sed: Leap 16.0 and openEuler 24.03 LTS publish separate RPM editions with different filenames.
+[[case]]
+id = "rpm-sed-distribution"
+format = "rpm"
+profile = "leap16-openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/sed-4.9-160000.2.2.x86_64.rpm"
+sha256 = "03d96a02d642e0d9f18dac6ff7584ddc8cf960055a7ffb6c25d65ee57dbf6915"
+size = 162117
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/sed-4.9-4.oe2403.x86_64.rpm"
+sha256 = "e45a0d02d32b9b513f56799e41b92b5dc4cb85b0455f3b5df55f329f5caa482b"
+size = 177665
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "rpm-acl-exact"
+format = "rpm"
+profile = "leap16"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/acl-2.3.2-160000.2.2.x86_64.rpm"
+sha256 = "4f4a4d71689b1453e8becb3835d5da710c8a40d366a9505e037b8556d7806654"
+size = 89178
+[case.right]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/acl-2.3.2-160000.2.2.x86_64.rpm"
+sha256 = "4f4a4d71689b1453e8becb3835d5da710c8a40d366a9505e037b8556d7806654"
+size = 89178
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "rpm-libacl1-exact"
+format = "rpm"
+profile = "leap16"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/libacl1-2.3.2-160000.2.2.x86_64.rpm"
+sha256 = "b0547f31baf74597e71a7495faf41b844f963d6dc87de60ad12df6490bb70dc6"
+size = 44542
+[case.right]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/libacl1-2.3.2-160000.2.2.x86_64.rpm"
+sha256 = "b0547f31baf74597e71a7495faf41b844f963d6dc87de60ad12df6490bb70dc6"
+size = 44542
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "rpm-xz-exact"
+format = "rpm"
+profile = "leap16"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/xz-5.8.1-160000.2.2.x86_64.rpm"
+sha256 = "62ad8c56ecc9294cc08e297a64ea278d35b72527254142caeb8d64bf822991d4"
+size = 215682
+[case.right]
+url = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/xz-5.8.1-160000.2.2.x86_64.rpm"
+sha256 = "62ad8c56ecc9294cc08e297a64ea278d35b72527254142caeb8d64bf822991d4"
+size = 215682
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "rpm-attr-exact"
+format = "rpm"
+profile = "openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/attr-2.5.1-4.oe2403.x86_64.rpm"
+sha256 = "3808889bc921af9d9edaffb0f6c9cb272c654558d26818623cb524ed889f256f"
+size = 54205
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/attr-2.5.1-4.oe2403.x86_64.rpm"
+sha256 = "3808889bc921af9d9edaffb0f6c9cb272c654558d26818623cb524ed889f256f"
+size = 54205
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "rpm-libacl-exact"
+format = "rpm"
+profile = "openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/libacl-2.3.1-2.oe2403.x86_64.rpm"
+sha256 = "b07b83b07c1e500524622e777a2cba600df7d7dbab721261eea3a0cd658df358"
+size = 24257
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/libacl-2.3.1-2.oe2403.x86_64.rpm"
+sha256 = "b07b83b07c1e500524622e777a2cba600df7d7dbab721261eea3a0cd658df358"
+size = 24257
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "rpm-which-exact"
+format = "rpm"
+profile = "openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/which-2.21-16.oe2403.x86_64.rpm"
+sha256 = "2fcac29805ebf283e9f80c9657849cdc7fdb03c2732aa46945d67954a1684f2b"
+size = 28901
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/which-2.21-16.oe2403.x86_64.rpm"
+sha256 = "2fcac29805ebf283e9f80c9657849cdc7fdb03c2732aa46945d67954a1684f2b"
+size = 28901
+
+# Source RPM: the upstream spec and source/patch files are the payload, not installed binaries.
+[[case]]
+id = "rpm-acl-source-exact"
+format = "rpm"
+profile = "openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/source/Packages/acl-2.3.1-2.oe2403.src.rpm"
+sha256 = "ac9058f4d90540a2ca1fdea9cf6d632bd6db1bb1adf9d44441c81141f5d5db94"
+size = 558441
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/source/Packages/acl-2.3.1-2.oe2403.src.rpm"
+sha256 = "ac9058f4d90540a2ca1fdea9cf6d632bd6db1bb1adf9d44441c81141f5d5db94"
+size = 558441
+
+# The debug split RPM is a different named member from the acl command RPM.
+[[case]]
+id = "rpm-acl-debug-split"
+format = "rpm"
+profile = "openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/OS/x86_64/Packages/acl-2.3.1-2.oe2403.x86_64.rpm"
+sha256 = "ac88ff65ce50788c109300cb6f1197671bbec2219adf05d76f9a1412f2989d3f"
+size = 54185
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/debuginfo/x86_64/Packages/acl-debuginfo-2.3.1-2.oe2403.x86_64.rpm"
+sha256 = "75e2b67dbab7e5dc263db8db1dcbe8b75f53789131c24c6cd84c0e5411596dd8"
+size = 101237
+
+# Same upstream debuginfo RPM, containing split DWARF debug/ELF data.
+[[case]]
+id = "rpm-acl-debug-exact"
+format = "rpm"
+profile = "leap16"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://download.opensuse.org/debug/distribution/leap/16.0/repo/oss/x86_64/acl-debuginfo-2.3.2-160000.2.2.x86_64.rpm"
+sha256 = "a6fd1f3ea54d932fe58770ed019d013555063bb4e4dcc5582516800e33e3f7fb"
+size = 83181
+[case.right]
+url = "https://download.opensuse.org/debug/distribution/leap/16.0/repo/oss/x86_64/acl-debuginfo-2.3.2-160000.2.2.x86_64.rpm"
+sha256 = "a6fd1f3ea54d932fe58770ed019d013555063bb4e4dcc5582516800e33e3f7fb"
+size = 83181
+
+# Two genuine source RPMs with distinct source package identities and filenames.
+[[case]]
+id = "rpm-attr-source-split"
+format = "rpm"
+profile = "openeuler2403"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/source/Packages/attr-2.5.1-4.oe2403.src.rpm"
+sha256 = "cfdee317a1c9b643c75b9d5399a520caa54be30aecc82fe25ad7fad6c42bb1ab"
+size = 484166
+[case.right]
+url = "https://dl-cdn.openeuler.openatom.cn/openEuler-24.03-LTS/source/Packages/acl-2.3.1-2.oe2403.src.rpm"
+sha256 = "ac9058f4d90540a2ca1fdea9cf6d632bd6db1bb1adf9d44441c81141f5d5db94"
+size = 558441
+
+# Bookworm and bookworm-security ship different package editions for curl.
+[[case]]
+id = "deb-curl-security"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "pr"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/c/curl/curl_7.88.1-10+deb12u8_amd64.deb"
+sha256 = "9fa86b035d30ce28a43587658ac0799fa01ba256f09f05fa1c29bae055b544dc"
+size = 314836
+[case.right]
+url = "https://snapshot.debian.org/archive/debian-security/20250101T000000Z/pool/updates/main/c/curl/curl_7.88.1-10+deb12u5_amd64.deb"
+sha256 = "e3f80e7399b9ea2e78eaf68a96db7062ca1c22717f63437198464d2eee66d650"
+size = 314852
+
+# Bookworm and bookworm-security publish the same package artifact for libexpat1.
+[[case]]
+id = "deb-libexpat1-security"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "pr"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/e/expat/libexpat1_2.5.0-1+deb12u1_amd64.deb"
+sha256 = "c2bd305125bcece5816b2521f293a99499d674cd2dd744416caa4952158ad99d"
+size = 98936
+[case.right]
+url = "https://snapshot.debian.org/archive/debian-security/20250101T000000Z/pool/updates/main/e/expat/libexpat1_2.5.0-1+deb12u1_amd64.deb"
+sha256 = "c2bd305125bcece5816b2521f293a99499d674cd2dd744416caa4952158ad99d"
+size = 98936
+
+# Bookworm and bookworm-security ship different package editions for libssl3.
+[[case]]
+id = "deb-libssl3-security"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/o/openssl/libssl3_3.0.15-1~deb12u1_amd64.deb"
+sha256 = "d7897e6c55a8d9e229dcf16b0b1d472d7f7be741b2b3b2ac624908ff63215a93"
+size = 2025188
+[case.right]
+url = "https://snapshot.debian.org/archive/debian-security/20250101T000000Z/pool/updates/main/o/openssl/libssl3_3.0.14-1~deb12u2_amd64.deb"
+sha256 = "b308a8fd9889fd7e57b801511e3f42a203675b6b0087455a977d25b7633a1296"
+size = 2024288
+
+# Bookworm and bookworm-security publish the same package artifact for libkrb5-3.
+[[case]]
+id = "deb-libkrb5-3-security"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/k/krb5/libkrb5-3_1.20.1-2+deb12u2_amd64.deb"
+sha256 = "9ce3d67db89417e1539f33a62ce85959dc96e3865ecad77606e2af1e6680d6da"
+size = 331864
+[case.right]
+url = "https://snapshot.debian.org/archive/debian-security/20250101T000000Z/pool/updates/main/k/krb5/libkrb5-3_1.20.1-2+deb12u2_amd64.deb"
+sha256 = "9ce3d67db89417e1539f33a62ce85959dc96e3865ecad77606e2af1e6680d6da"
+size = 331864
+
+# Bookworm and bookworm-security ship different package editions for python3.11-minimal.
+[[case]]
+id = "deb-python3.11-minimal-security"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/p/python3.11/python3.11-minimal_3.11.2-6+deb12u4_amd64.deb"
+sha256 = "1c104e4804a7bc312b235ce7297a5f6aafac8a436cfd37f3ded8279bd2e837fe"
+size = 2065936
+[case.right]
+url = "https://snapshot.debian.org/archive/debian-security/20250101T000000Z/pool/updates/main/p/python3.11/python3.11-minimal_3.11.2-6+deb12u3_amd64.deb"
+sha256 = "17a3cb53cde3c5f29b397c8faea474b2b4d14d9936f503e74901c66c6be5fd66"
+size = 2067316
+
+# acl and libacl1 are separately named binary artifacts from the same source package.
+[[case]]
+id = "deb-acl-split"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "pr"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/a/acl/acl_2.3.1-3_amd64.deb"
+sha256 = "a6954f6eaebac71a758b5da0c9aea8e41fe300122c5a19e15d7ccc9f9c04a2f3"
+size = 61244
+[case.right]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/a/acl/libacl1_2.3.1-3_amd64.deb"
+sha256 = "8be9df5795114bfe90e2be3d208ef47a5edd3fc7b3e20d387a597486d444e5e2"
+size = 31488
+
+# attr and libattr1 are separately named binary artifacts from the same source package.
+[[case]]
+id = "deb-attr-split"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/a/attr/attr_2.5.1-4_amd64.deb"
+sha256 = "90d163ed49c60e0abe494377e40b5fb781925d66d3b924eca2539414cec11461"
+size = 41172
+[case.right]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/a/attr/libattr1_2.5.1-4_amd64.deb"
+sha256 = "c4945123d66d0503ba42e2fc0585abc76d0838978c6d277b9cc37a4da25d1a34"
+size = 22164
+
+# xz-utils and liblzma5 are separately named binary artifacts from the same source package.
+[[case]]
+id = "deb-xz-utils-split"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/x/xz-utils/xz-utils_5.4.1-0.2_amd64.deb"
+sha256 = "5ef7e6c1cd6b165455466bbfa6c22d8f5b61109d29aeab906bd3406322f34b15"
+size = 470868
+[case.right]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/x/xz-utils/liblzma5_5.4.1-0.2_amd64.deb"
+sha256 = "d4b7736e58512a2b047f9cb91b71db5a3cf9d3451192fc6da044c77bf51fe869"
+size = 205312
+
+# zstd and libzstd1 are separately named binary artifacts from the same source package.
+[[case]]
+id = "deb-zstd-split"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/libz/libzstd/zstd_1.5.4+dfsg2-5_amd64.deb"
+sha256 = "3f6f833ae2fd533a0c9238310aef1148f51a64aa5d5f1278451ddc793d4d6d15"
+size = 700656
+[case.right]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/libz/libzstd/libzstd1_1.5.4+dfsg2-5_amd64.deb"
+sha256 = "6315b5ac38b724a710fb96bf1042019398cb656718b1522279a5185ed39318fa"
+size = 290036
+
+# bzip2 and libbz2-1.0 are separately named binary artifacts from the same source package.
+[[case]]
+id = "deb-bzip2-split"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/b/bzip2/bzip2_1.0.8-5+b1_amd64.deb"
+sha256 = "438871b3f5c5c7a357a9840951dab9dab8db7eb1ff760a563226fafa111b99e5"
+size = 49804
+[case.right]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/b/bzip2/libbz2-1.0_1.0.8-5+b1_amd64.deb"
+sha256 = "54149da3f44b22d523b26b692033b84503d822cc5122fed606ea69cc83ca5aeb"
+size = 47348
+
+# ed and ed-dbgsym are separately named binary artifacts from the same source package.
+[[case]]
+id = "deb-ed-split"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/e/ed/ed_1.19-1_amd64.deb"
+sha256 = "eb009104f25267f6bddbf936afbfa2cb23b6c1685b2d4c60027c4513feb17745"
+size = 58056
+[case.right]
+url = "https://snapshot.debian.org/archive/debian-debug/20250101T000000Z/pool/main/e/ed/ed-dbgsym_1.19-1_amd64.deb"
+sha256 = "389f563ccadbd89f369062ed8b84b97fa526fbf8c79e174906a3b75a004d79f0"
+size = 65768
+
+# The archive debugger symbols are a distinct .deb from the acl command package.
+[[case]]
+id = "deb-acl-debug-split"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/a/acl/acl_2.3.1-3_amd64.deb"
+sha256 = "a6954f6eaebac71a758b5da0c9aea8e41fe300122c5a19e15d7ccc9f9c04a2f3"
+size = 61244
+[case.right]
+url = "https://snapshot.debian.org/archive/debian-debug/20250101T000000Z/pool/main/a/acl/acl-dbgsym_2.3.1-3_amd64.deb"
+sha256 = "f1af820545d4d26cf1eb7f5374a9ed0a19650ab77305a804d90a045f43b70a52"
+size = 59084
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "deb-debian-archive-keyring-exact"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/d/debian-archive-keyring/debian-archive-keyring_2023.3+deb12u1_all.deb"
+sha256 = "c1bac61abefa0d957394d33c02b7bfb2a3ab3ce5e6d90617c4019ddea4bdbf63"
+size = 160776
+[case.right]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/d/debian-archive-keyring/debian-archive-keyring_2023.3+deb12u1_all.deb"
+sha256 = "c1bac61abefa0d957394d33c02b7bfb2a3ab3ce5e6d90617c4019ddea4bdbf63"
+size = 160776
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "deb-dash-exact"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/d/dash/dash_0.5.12-2_amd64.deb"
+sha256 = "33ea40061da2f1a861ec46212b2b6a34f0776a049b1a3f0abce2fb8cb994258f"
+size = 91848
+[case.right]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/d/dash/dash_0.5.12-2_amd64.deb"
+sha256 = "33ea40061da2f1a861ec46212b2b6a34f0776a049b1a3f0abce2fb8cb994258f"
+size = 91848
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "deb-ed-exact"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "pr"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/e/ed/ed_1.19-1_amd64.deb"
+sha256 = "eb009104f25267f6bddbf936afbfa2cb23b6c1685b2d4c60027c4513feb17745"
+size = 58056
+[case.right]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/e/ed/ed_1.19-1_amd64.deb"
+sha256 = "eb009104f25267f6bddbf936afbfa2cb23b6c1685b2d4c60027c4513feb17745"
+size = 58056
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "deb-ed-dbgsym-exact"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian-debug/20250101T000000Z/pool/main/e/ed/ed-dbgsym_1.19-1_amd64.deb"
+sha256 = "389f563ccadbd89f369062ed8b84b97fa526fbf8c79e174906a3b75a004d79f0"
+size = 65768
+[case.right]
+url = "https://snapshot.debian.org/archive/debian-debug/20250101T000000Z/pool/main/e/ed/ed-dbgsym_1.19-1_amd64.deb"
+sha256 = "389f563ccadbd89f369062ed8b84b97fa526fbf8c79e174906a3b75a004d79f0"
+size = 65768
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "deb-libacl1-dbgsym-exact"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian-debug/20250101T000000Z/pool/main/a/acl/libacl1-dbgsym_2.3.1-3_amd64.deb"
+sha256 = "e04150a9e2548ffbee6ee94fce33c90e89478de2cde3218f346fdbce32f671f2"
+size = 38072
+[case.right]
+url = "https://snapshot.debian.org/archive/debian-debug/20250101T000000Z/pool/main/a/acl/libacl1-dbgsym_2.3.1-3_amd64.deb"
+sha256 = "e04150a9e2548ffbee6ee94fce33c90e89478de2cde3218f346fdbce32f671f2"
+size = 38072
+
+# Same upstream member inventory and bytes.
+[[case]]
+id = "deb-libbz2-1.0-dbgsym-exact"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian-debug/20250101T000000Z/pool/main/b/bzip2/libbz2-1.0-dbgsym_1.0.8-5+b1_amd64.deb"
+sha256 = "d9f09c1df93f4e66159df66f42f7857854c127bb8aebda29060434be812de1df"
+size = 64300
+[case.right]
+url = "https://snapshot.debian.org/archive/debian-debug/20250101T000000Z/pool/main/b/bzip2/libbz2-1.0-dbgsym_1.0.8-5+b1_amd64.deb"
+sha256 = "d9f09c1df93f4e66159df66f42f7857854c127bb8aebda29060434be812de1df"
+size = 64300
+
+# A regular Debian binary and the separately named installer udeb from the same source.
+[[case]]
+id = "deb-libacl1-installer"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/a/acl/libacl1_2.3.1-3_amd64.deb"
+sha256 = "8be9df5795114bfe90e2be3d208ef47a5edd3fc7b3e20d387a597486d444e5e2"
+size = 31488
+[case.right]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/a/acl/libacl1-udeb_2.3.1-3_amd64.udeb"
+sha256 = "98ed005c2506c30c5f90f0a725a43cddd1ecec979e39b5adf4589e4a6f5eeac8"
+size = 13744
+
+# Byte-identical Debian installer udeb with BusyBox.
+[[case]]
+id = "deb-busybox-installer-exact"
+format = "deb"
+profile = "bookworm-amd64"
+arch = "amd64"
+stage = "build"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/b/busybox/busybox-udeb_1.35.0-4+b3_amd64.udeb"
+sha256 = "5f23e6d12d01f54ff26ccbf64860e84d2349c73793955675c3025d52d11b94a9"
+size = 189512
+[case.right]
+url = "https://snapshot.debian.org/archive/debian/20250101T000000Z/pool/main/b/busybox/busybox-udeb_1.35.0-4+b3_amd64.udeb"
+sha256 = "5f23e6d12d01f54ff26ccbf64860e84d2349c73793955675c3025d52d11b94a9"
+size = 189512
+
+# Two archived acl editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-acl-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/a/acl/acl-2.2.53-2-x86_64.pkg.tar.xz"
+sha256 = "d56f0ea7a0040bf28792680f55effce66479569dc3314036b7184706d5476219"
+size = 135108
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/a/acl/acl-2.2.53-2-x86_64.pkg.tar.xz.sig"
+sha256 = "a2547b028056806c4eec12327de9b235f0160dc4c747deb885d9348a66172c50"
+size = 331
+[case.right]
+url = "https://archive.archlinux.org/packages/a/acl/acl-2.4.0-1-x86_64.pkg.tar.zst"
+sha256 = "dca9ec50cf51243b86a67367a55e78b1851d31240b1edaf9c011f8511765d999"
+size = 150821
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/a/acl/acl-2.4.0-1-x86_64.pkg.tar.zst.sig"
+sha256 = "da2da116693aa407ff94235d04670a3f255d6dab300458c073bec8cbdb25e549"
+size = 119
+
+# Identical zstd package and detached signature for attr.
+[[case]]
+id = "arch-attr-exact"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://archive.archlinux.org/packages/a/attr/attr-2.6.0-1-x86_64.pkg.tar.zst"
+sha256 = "0db32b421f67000950f7b55b531291ce8c13985c5444425b22dce94d485daed1"
+size = 74207
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/a/attr/attr-2.6.0-1-x86_64.pkg.tar.zst.sig"
+sha256 = "e696478b468b9f48ec2a40562300274f0e5311c984d573bcdf49c7e2e77bea69"
+size = 119
+[case.right]
+url = "https://archive.archlinux.org/packages/a/attr/attr-2.6.0-1-x86_64.pkg.tar.zst"
+sha256 = "0db32b421f67000950f7b55b531291ce8c13985c5444425b22dce94d485daed1"
+size = 74207
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/a/attr/attr-2.6.0-1-x86_64.pkg.tar.zst.sig"
+sha256 = "e696478b468b9f48ec2a40562300274f0e5311c984d573bcdf49c7e2e77bea69"
+size = 119
+
+# Identical zstd package and detached signature for bzip2.
+[[case]]
+id = "arch-bzip2-exact"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://archive.archlinux.org/packages/b/bzip2/bzip2-1.0.8-6-x86_64.pkg.tar.zst"
+sha256 = "8779003d659c441b952095c19907603a738c1366f25cc51be3fd139fa4e95748"
+size = 59786
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/b/bzip2/bzip2-1.0.8-6-x86_64.pkg.tar.zst.sig"
+sha256 = "ff3df6a767771006e974e4eced7c7330e6c37b954bafe9aa62934a241ba5eba6"
+size = 119
+[case.right]
+url = "https://archive.archlinux.org/packages/b/bzip2/bzip2-1.0.8-6-x86_64.pkg.tar.zst"
+sha256 = "8779003d659c441b952095c19907603a738c1366f25cc51be3fd139fa4e95748"
+size = 59786
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/b/bzip2/bzip2-1.0.8-6-x86_64.pkg.tar.zst.sig"
+sha256 = "ff3df6a767771006e974e4eced7c7330e6c37b954bafe9aa62934a241ba5eba6"
+size = 119
+
+# Two archived file editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-file-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/f/file/file-5.37-5-x86_64.pkg.tar.xz"
+sha256 = "0deff26a961c50ae74f3832a73d6d3ed164e418c06ba40b6491f1fd7fc02803a"
+size = 298912
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/f/file/file-5.37-5-x86_64.pkg.tar.xz.sig"
+sha256 = "5fe25647a7ee21f882f384b27d1eb307baa3d5902cc68e060761aca1f9a6e44a"
+size = 558
+[case.right]
+url = "https://archive.archlinux.org/packages/f/file/file-5.48-1-x86_64.pkg.tar.zst"
+sha256 = "b77fe84e1dda2f32fcd11a004347c0a0c6bb9806376533c78abd78b4ea779af2"
+size = 463924
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/f/file/file-5.48-1-x86_64.pkg.tar.zst.sig"
+sha256 = "713a2352d74f85bb5f5a412067750b4972929e23337659662377b77e73e408d4"
+size = 119
+
+# Two archived gzip editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-gzip-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/g/gzip/gzip-1.10-3-x86_64.pkg.tar.xz"
+sha256 = "a01f72e77deec43943629875014dcaa566958bd10b579e21fc0c8a2a45641541"
+size = 79692
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/g/gzip/gzip-1.10-3-x86_64.pkg.tar.xz.sig"
+sha256 = "d8f74d382b696b35e47592ef357803acbb1678ee5d6724d70781303e7b2837f5"
+size = 566
+[case.right]
+url = "https://archive.archlinux.org/packages/g/gzip/gzip-1.15-1-x86_64.pkg.tar.zst"
+sha256 = "4a2d1fd90458bf9751b9aca418f8e8ae6d570cb4a406bd7dc646ad7162a720fa"
+size = 95787
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/g/gzip/gzip-1.15-1-x86_64.pkg.tar.zst.sig"
+sha256 = "67a1f9dc686e9206e13243241c931d19cc50e48210abbc0ecdb5f420ad051404"
+size = 119
+
+# Identical zstd package and detached signature for libarchive.
+[[case]]
+id = "arch-libarchive-exact"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://archive.archlinux.org/packages/l/libarchive/libarchive-3.8.9-1-x86_64.pkg.tar.zst"
+sha256 = "07b7aaec008cc4892cb2da0c599a16438d2e70869a01b90c4e20bf153f58c3b3"
+size = 598632
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/l/libarchive/libarchive-3.8.9-1-x86_64.pkg.tar.zst.sig"
+sha256 = "961917aed3a74274caa64108ac35d63d7ea3629a6bbfaeb229a9880cdeb9175e"
+size = 119
+[case.right]
+url = "https://archive.archlinux.org/packages/l/libarchive/libarchive-3.8.9-1-x86_64.pkg.tar.zst"
+sha256 = "07b7aaec008cc4892cb2da0c599a16438d2e70869a01b90c4e20bf153f58c3b3"
+size = 598632
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/l/libarchive/libarchive-3.8.9-1-x86_64.pkg.tar.zst.sig"
+sha256 = "961917aed3a74274caa64108ac35d63d7ea3629a6bbfaeb229a9880cdeb9175e"
+size = 119
+
+# Identical zstd package and detached signature for lzo.
+[[case]]
+id = "arch-lzo-exact"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://archive.archlinux.org/packages/l/lzo/lzo-2.10-5-x86_64.pkg.tar.zst"
+sha256 = "dd5ec871aea5ddfd38d4a25539e966dc05e75d6969ebc31917c8d25b97ccd69e"
+size = 89912
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/l/lzo/lzo-2.10-5-x86_64.pkg.tar.zst.sig"
+sha256 = "437aabe1e1bd945dd980f4231cb12a6c64c1bc52352ee838daa07935a681562c"
+size = 566
+[case.right]
+url = "https://archive.archlinux.org/packages/l/lzo/lzo-2.10-5-x86_64.pkg.tar.zst"
+sha256 = "dd5ec871aea5ddfd38d4a25539e966dc05e75d6969ebc31917c8d25b97ccd69e"
+size = 89912
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/l/lzo/lzo-2.10-5-x86_64.pkg.tar.zst.sig"
+sha256 = "437aabe1e1bd945dd980f4231cb12a6c64c1bc52352ee838daa07935a681562c"
+size = 566
+
+# Two archived patch editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-patch-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/p/patch/patch-2.7.6-9-x86_64.pkg.tar.xz"
+sha256 = "7afeb2c46a743fed3902a2032ebd6eea2d7155c4a61c98ee4c3b046db9f31d0f"
+size = 94764
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/p/patch/patch-2.7.6-9-x86_64.pkg.tar.xz.sig"
+sha256 = "9195f10b6379e155cbf7a20614b80ad0d826b3b9ff5cdc6a04c40c5e0f76cbbb"
+size = 310
+[case.right]
+url = "https://archive.archlinux.org/packages/p/patch/patch-2.8.1-1-x86_64.pkg.tar.zst"
+sha256 = "b8588edee237a313229576bdc9270f371419aafe8efb88727b23c30a068f7b5e"
+size = 88043
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/p/patch/patch-2.8.1-1-x86_64.pkg.tar.zst.sig"
+sha256 = "3b31928055969270d9a887b7bb4e65c1a39cad8c864c59267033178fbf82f519"
+size = 119
+
+# Two archived which editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-which-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/w/which/which-2.21-5-x86_64.pkg.tar.xz"
+sha256 = "e5731b738cecb28ba8002d514b2956abb78ddcd1d3a627aa9921f5416da62f33"
+size = 16164
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/w/which/which-2.21-5-x86_64.pkg.tar.xz.sig"
+sha256 = "8b32741e1d018343a87a3f7d816139a0d61ec1aed960b14e0e99d06bfa38183f"
+size = 566
+[case.right]
+url = "https://archive.archlinux.org/packages/w/which/which-2.26-1-x86_64.pkg.tar.zst"
+sha256 = "cb0c9c2a9c63b5d30976d3353626d64c3721c7abf172aa8a60e4a238776ba9dc"
+size = 16727
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/w/which/which-2.26-1-x86_64.pkg.tar.zst.sig"
+sha256 = "9f8db3aa06860c318c95d874ef8ca4e93976b1138727367824409f3425f862b3"
+size = 310
+
+# Two archived xz editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-xz-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/x/xz/xz-5.2.4-3-x86_64.pkg.tar.xz"
+sha256 = "64c88461b14fc1a16fc03b641fc6d99c06ecf45fe2689b5bb5256bd64ff6cd45"
+size = 236848
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/x/xz/xz-5.2.4-3-x86_64.pkg.tar.xz.sig"
+sha256 = "1961d2a2794c8992994d1b675f62e6aeac8bc6ed653a3d5b6f4dc397cd7c5852"
+size = 310
+[case.right]
+url = "https://archive.archlinux.org/packages/x/xz/xz-5.8.5-1-x86_64.pkg.tar.zst"
+sha256 = "e2f16d6e1e8d9d72851f81b5a8a1e7c10a6340f6370227729384a6a569265228"
+size = 965169
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/x/xz/xz-5.8.5-1-x86_64.pkg.tar.zst.sig"
+sha256 = "9ef4d06764dd987ad2bdf5df7519cca1a0be7b3b6172e11f5665b1885fc19a4c"
+size = 119
+
+# Two archived zstd editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-zstd-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/z/zstd/zstd-1.4.4-1-x86_64.pkg.tar.xz"
+sha256 = "c853b17b39b54f4e3847faf4b052c42a9bf40cad7e73121943f266200a565ef6"
+size = 401316
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/z/zstd/zstd-1.4.4-1-x86_64.pkg.tar.xz.sig"
+sha256 = "1dd422637ec90831a2e697a40ee156bf412625b535915fc228ada63af4da9e14"
+size = 310
+[case.right]
+url = "https://archive.archlinux.org/packages/z/zstd/zstd-1.6.0-1-x86_64.pkg.tar.zst"
+sha256 = "db992d0d45957537d9839328060eea985cb30981622f3f9f71b70092ec203b7e"
+size = 469522
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/z/zstd/zstd-1.6.0-1-x86_64.pkg.tar.zst.sig"
+sha256 = "a0c21d51a2684d99ae4aa99cc056f9bb5a7daea1d6b1901c4982ca404c3d1dc3"
+size = 566
+
+# Two archived ipcalc editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-ipcalc-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/i/ipcalc/ipcalc-0.41-7-any.pkg.tar.zst"
+sha256 = "d4e487b5b51bd2ad68e6b127534f2415b212853c2cfc013d26022e819556f0ad"
+size = 10235
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/i/ipcalc/ipcalc-0.41-7-any.pkg.tar.zst.sig"
+sha256 = "084b840d6938f19b6487a37e38e1dc81f3fc240f45de71ae15e85248c2347a83"
+size = 566
+[case.right]
+url = "https://archive.archlinux.org/packages/i/ipcalc/ipcalc-0.51-2-any.pkg.tar.zst"
+sha256 = "fcd06881f5b80944b99a2bdbdc3ab3b3b74f326228d482469da1f979353dc7ef"
+size = 12983
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/i/ipcalc/ipcalc-0.51-2-any.pkg.tar.zst.sig"
+sha256 = "4e64e49141654e27970fae3d5f51c3b8f6b97b5b6fc1ca19b53eef1262c76406"
+size = 119
+
+# Identical zstd package and detached signature for archlinux-keyring.
+[[case]]
+id = "arch-archlinux-keyring-exact"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://archive.archlinux.org/packages/a/archlinux-keyring/archlinux-keyring-20261204-1-any.pkg.tar.zst"
+sha256 = "adddf1ca7b3f89731c9821b6dad9f69c438a407bc977ff43c16f7d0cfc1d3303"
+size = 1273506
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/a/archlinux-keyring/archlinux-keyring-20261204-1-any.pkg.tar.zst.sig"
+sha256 = "de0f8513282b6d6e451afd83ea5e8a7910c327cc572c6d47d6ed5d7680680da0"
+size = 119
+[case.right]
+url = "https://archive.archlinux.org/packages/a/archlinux-keyring/archlinux-keyring-20261204-1-any.pkg.tar.zst"
+sha256 = "adddf1ca7b3f89731c9821b6dad9f69c438a407bc977ff43c16f7d0cfc1d3303"
+size = 1273506
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/a/archlinux-keyring/archlinux-keyring-20261204-1-any.pkg.tar.zst.sig"
+sha256 = "de0f8513282b6d6e451afd83ea5e8a7910c327cc572c6d47d6ed5d7680680da0"
+size = 119
+
+# Identical zstd package and detached signature for tzdata.
+[[case]]
+id = "arch-tzdata-exact"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://archive.archlinux.org/packages/t/tzdata/tzdata-2026f-1-x86_64.pkg.tar.zst"
+sha256 = "01436856cacfbac7eb539a25a91570f6c6a806d3bd2bfb2bcdf79e8bc49af5f4"
+size = 312795
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/t/tzdata/tzdata-2026f-1-x86_64.pkg.tar.zst.sig"
+sha256 = "5c8d49b7878e7f51b9dc3147278b62fc4c6546cdab5775e765916e1605206f15"
+size = 310
+[case.right]
+url = "https://archive.archlinux.org/packages/t/tzdata/tzdata-2026f-1-x86_64.pkg.tar.zst"
+sha256 = "01436856cacfbac7eb539a25a91570f6c6a806d3bd2bfb2bcdf79e8bc49af5f4"
+size = 312795
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/t/tzdata/tzdata-2026f-1-x86_64.pkg.tar.zst.sig"
+sha256 = "5c8d49b7878e7f51b9dc3147278b62fc4c6546cdab5775e765916e1605206f15"
+size = 310
+
+# Two archived dosfstools editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-dosfstools-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/d/dosfstools/dosfstools-4.1-3-x86_64.pkg.tar.xz"
+sha256 = "36f00ab44a352ee17d5c0e877c29fdf00ca16015b6e34812a13cab921c879c1e"
+size = 58804
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/d/dosfstools/dosfstools-4.1-3-x86_64.pkg.tar.xz.sig"
+sha256 = "734733c8f7bc85d0bcae0a19373de2e9edb0a7643163a92347a87e6390793dad"
+size = 566
+[case.right]
+url = "https://archive.archlinux.org/packages/d/dosfstools/dosfstools-4.2-5-x86_64.pkg.tar.zst"
+sha256 = "03a7d8bd939a80418d9744afad00c22b91c4b411bdf9662744647c383a0ec503"
+size = 138775
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/d/dosfstools/dosfstools-4.2-5-x86_64.pkg.tar.zst.sig"
+sha256 = "2fd07bfe4424f016b9af1e39f05ed3b67c860cd84f1520f87dcb4a4a3981fa86"
+size = 310
+
+# Two archived expat editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-expat-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/e/expat/expat-2.2.9-3-x86_64.pkg.tar.xz"
+sha256 = "0abc0aaddaaa6ebaa5b5340a69d875d2a4ed4cfc866c125ab5a138641aba40df"
+size = 96832
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/e/expat/expat-2.2.9-3-x86_64.pkg.tar.xz.sig"
+sha256 = "dd0d6499ba2e79a9914aed4352ab1df50611a59dcaf9cdc468cc36b36fc4bada"
+size = 566
+[case.right]
+url = "https://archive.archlinux.org/packages/e/expat/expat-2.9.0-1-x86_64.pkg.tar.zst"
+sha256 = "20f81870a8d28c7bbdf10639dc0cac28ebe0425cc6526882c2cd97f972c38143"
+size = 136637
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/e/expat/expat-2.9.0-1-x86_64.pkg.tar.zst.sig"
+sha256 = "58d0adf6fa303b2f8b86414c7151441c3abd978270414e282012837947b32d89"
+size = 119
+
+# Two archived sed editions, with their corresponding detached upstream signature; member filenames differ.
+[[case]]
+id = "arch-sed-release"
+format = "arch"
+profile = "archlinux-archive"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://archive.archlinux.org/packages/s/sed/sed-4.7-3-x86_64.pkg.tar.xz"
+sha256 = "ac5705154fff529fcab97f9864aced7e49511911d023a4f33ca39cbc8ffb7890"
+size = 222488
+[case.left.signature]
+url = "https://archive.archlinux.org/packages/s/sed/sed-4.7-3-x86_64.pkg.tar.xz.sig"
+sha256 = "371c79f2732fe71ff54343f9df53780335e0cc6b3a067b8043abac7d579e7744"
+size = 566
+[case.right]
+url = "https://archive.archlinux.org/packages/s/sed/sed-4.9-3-x86_64.pkg.tar.zst"
+sha256 = "621d90717db72d5391df62be7dc70714eb0f07d324d030f3621907b6f2b31d58"
+size = 215588
+[case.right.signature]
+url = "https://archive.archlinux.org/packages/s/sed/sed-4.9-3-x86_64.pkg.tar.zst.sig"
+sha256 = "d3bb61e6ff4ca89c6c6e860c796aa3bb1f0f90ad45205ae4a53f8919f0986f70"
+size = 119
+
+# Alpine signs acl and acl-libs separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-acl-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/acl-2.3.2-r1.apk"
+sha256 = "523c3808810de95f9812abf12acab0949742691b3fbc6a1d46db6e99236e7363"
+size = 24510
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/acl-libs-2.3.2-r1.apk"
+sha256 = "83c35935dcc0d592f65bc4626cec243b2c5f1a0a3d3e1361f10c4bb221a941f1"
+size = 14379
+
+# Alpine signs attr and attr-doc separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-attr-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/attr-2.5.2-r2.apk"
+sha256 = "a4cb1739d052a6ee349b08a24904c3a4e67d62973cf0b8d41f31028816ab6e13"
+size = 15376
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/attr-doc-2.5.2-r2.apk"
+sha256 = "00235ecebd4591cbf3da671cfc292a3e8b427481e1c62a8f0d87d69e57921487"
+size = 38589
+
+# Alpine signs bzip2 and bzip2-dev separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-bzip2-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/bzip2-1.0.8-r6.apk"
+sha256 = "e04faf4d8ef51d87c8a8bf276bdef112050be1f9caf18700870f3ad4dbda310e"
+size = 136504
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/bzip2-dev-1.0.8-r6.apk"
+sha256 = "f94b9972da8688c72b16d00c194f2a26576dcea7b84f1120f6cdba6bbb93e81a"
+size = 3615
+
+# Alpine signs file and file-dev separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-file-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/file-5.46-r2.apk"
+sha256 = "94c99dfe7cde72e07aa2b289674e682e821518bfc59e31ce628990d939caed7c"
+size = 9729
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/file-dev-5.46-r2.apk"
+sha256 = "86f835d2396b13e0c6b379013fdfc3f8224d4fb3ab6b79b2eed4691d8b3ba846"
+size = 4180
+
+# Alpine signs gzip and gzip-doc separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-gzip-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/gzip-1.14-r2.apk"
+sha256 = "1995c0a2f637543c8efdedf4eeb46b0764d4a86df0103fd50952dc02bb5d6967"
+size = 66659
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/gzip-doc-1.14-r2.apk"
+sha256 = "51c2687da0420b83f87b074680f6e83ab6a7954700070d50b1e2359d1d338229"
+size = 31680
+
+# Alpine signs nano and nano-syntax separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-nano-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/nano-8.4-r0.apk"
+sha256 = "7744d61bd8d14d0e3503da711a75a9622a6b8377ea0be1809d936d113a789be6"
+size = 162228
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/nano-syntax-8.4-r0.apk"
+sha256 = "0e91400aa2bc8d8985619df9137380a21cdb3c26b780c6a23ca4844a47e2ffed"
+size = 26255
+
+# Alpine signs ncurses and ncurses-terminfo-base separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-ncurses-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/ncurses-6.5_p20250503-r0.apk"
+sha256 = "c6788ddcf2e5dbe54a1ae60efaadfb77cd9f509cc620f4cec694c1b3b92ac326"
+size = 83244
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/ncurses-terminfo-base-6.5_p20250503-r0.apk"
+sha256 = "0815a5f0403974bb9c34d456e71dc9c0222cb5455d393bc63c44b573da3d7fe0"
+size = 21767
+
+# Alpine signs patch and patch-doc separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-patch-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/patch-2.8-r0.apk"
+sha256 = "f34098dde672a06d7b601c12d2e585bbf473292dd08d7e0a81e9ad27962196a6"
+size = 70567
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/patch-doc-2.8-r0.apk"
+sha256 = "adc88994b95b9c827769e9efadd37e3393d159a9dc4851ec482a38db8b06892a"
+size = 13154
+
+# Alpine signs tar and tar-doc separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-tar-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/tar-1.35-r3.apk"
+sha256 = "ec5ec961e7f584397f29cbf5621e390a2431216e4f260a4773f9f037b3057073"
+size = 211859
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/tar-doc-1.35-r3.apk"
+sha256 = "fa429269896a21027aa9d543c1cf200b2c8542ae5816bb72dfa20b6a98c2fa99"
+size = 211927
+
+# Alpine signs xz and xz-libs separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-xz-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/xz-5.8.5-r0.apk"
+sha256 = "3814f95ae6538a007bde22a394ba7112c490755ac92e8b848b54117057810799"
+size = 64623
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/xz-libs-5.8.5-r0.apk"
+sha256 = "5d71e61b1c413f0395126e77ff78a4fac36751def17f6feb6aba6ac6f76d8d51"
+size = 120181
+
+# Alpine signs zstd and zstd-libs separately; the split changes the outer artifact inventory.
+[[case]]
+id = "apk-zstd-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/zstd-1.6.0-r1.apk"
+sha256 = "efd970d6bc3992b199bda2601928454dc333732cfaf77074aa7f3e87e8c8e93b"
+size = 132794
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/zstd-libs-1.6.0-r1.apk"
+sha256 = "104620bbdad7095d3849b79c6b3acdff656c4699b83a6fba79adbe26e1cc65b6"
+size = 347800
+
+# The independently signed Bash split debug package has a distinct filename.
+[[case]]
+id = "apk-bash-debug-split"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Changed"
+reason = "set_changed"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/bash-5.2.37-r0.apk"
+sha256 = "8218982214f1b51f520d282b0c81d654846e974ce009e758acc6187bd64fe228"
+size = 447041
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/bash-dbg-5.2.37-r0.apk"
+sha256 = "fea749333a2c25f662aa5120b9f3da3fc7d9c929feb36a1303d9e51652196db5"
+size = 1022200
+
+# Byte-identical APK including its embedded Alpine signature for alpine-baselayout.
+[[case]]
+id = "apk-alpine-baselayout-exact"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/alpine-baselayout-3.7.0-r0.apk"
+sha256 = "610c9c4627c27d2ee8def1847f0c29bbbb770ab264ff8bb0f875ccfba53cc33c"
+size = 8237
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/alpine-baselayout-3.7.0-r0.apk"
+sha256 = "610c9c4627c27d2ee8def1847f0c29bbbb770ab264ff8bb0f875ccfba53cc33c"
+size = 8237
+
+# Byte-identical APK including its embedded Alpine signature for alpine-baselayout-data.
+[[case]]
+id = "apk-alpine-baselayout-data-exact"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/alpine-baselayout-data-3.7.0-r0.apk"
+sha256 = "49a9c9b4ff386c3022a52c999f3becdce680ae3b1ee716b041c499d75e07c68c"
+size = 10788
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/alpine-baselayout-data-3.7.0-r0.apk"
+sha256 = "49a9c9b4ff386c3022a52c999f3becdce680ae3b1ee716b041c499d75e07c68c"
+size = 10788
+
+# Byte-identical APK including its embedded Alpine signature for ca-certificates-bundle.
+[[case]]
+id = "apk-ca-certificates-bundle-exact"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/ca-certificates-bundle-20261020-r0.apk"
+sha256 = "d35216a0a9adde79031df246759bad03f235cf201bf0aff8436b88bff59594eb"
+size = 107116
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/ca-certificates-bundle-20261020-r0.apk"
+sha256 = "d35216a0a9adde79031df246759bad03f235cf201bf0aff8436b88bff59594eb"
+size = 107116
+
+# Byte-identical APK including its embedded Alpine signature for tzdata.
+[[case]]
+id = "apk-tzdata-exact"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/tzdata-2026f-r0.apk"
+sha256 = "cf2a759aa58e439061227ff1be1e43bfd91c11367f2da5f0ae82463d83a1ed03"
+size = 190880
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/tzdata-2026f-r0.apk"
+sha256 = "cf2a759aa58e439061227ff1be1e43bfd91c11367f2da5f0ae82463d83a1ed03"
+size = 190880
+
+# Byte-identical APK including its embedded Alpine signature for which.
+[[case]]
+id = "apk-which-exact"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "pr"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/which-2.23-r0.apk"
+sha256 = "bc55ebd9b727b7d5f983b015fc8f24557ce44218db111df0ffe80780892b3626"
+size = 10419
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/which-2.23-r0.apk"
+sha256 = "bc55ebd9b727b7d5f983b015fc8f24557ce44218db111df0ffe80780892b3626"
+size = 10419
+
+# Byte-identical APK including its embedded Alpine signature for libgcc.
+[[case]]
+id = "apk-libgcc-exact"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libgcc-14.2.0-r6.apk"
+sha256 = "04f3467bc967e705221a843fe4d3de5850db826e571686e0c0ed453d38cb5c59"
+size = 81560
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libgcc-14.2.0-r6.apk"
+sha256 = "04f3467bc967e705221a843fe4d3de5850db826e571686e0c0ed453d38cb5c59"
+size = 81560
+
+# Byte-identical APK including its embedded Alpine signature for acl-libs.
+[[case]]
+id = "apk-acl-libs-exact"
+format = "apk"
+profile = "alpine322-main"
+arch = "x86_64"
+stage = "signed"
+tier = "full"
+class = "Exact"
+reason = "exact"
+[case.left]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/acl-libs-2.3.2-r1.apk"
+sha256 = "83c35935dcc0d592f65bc4626cec243b2c5f1a0a3d3e1361f10c4bb221a941f1"
+size = 14379
+[case.right]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/acl-libs-2.3.2-r1.apk"
+sha256 = "83c35935dcc0d592f65bc4626cec243b2c5f1a0a3d3e1361f10c4bb221a941f1"
+size = 14379

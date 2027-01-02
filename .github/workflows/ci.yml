@@ -42,6 +42,7 @@ jobs:
       podman_smoke: ${{ steps.plan.outputs.podman_smoke }}
       xml_corpus: ${{ steps.plan.outputs.xml_corpus }}
       rpm_changelog: ${{ steps.plan.outputs.rpm_changelog }}
+      package_diff: ${{ steps.plan.outputs.package_diff }}
     steps:
       - &merge-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -575,10 +576,17 @@ jobs:
       - *test-cache
       - run: cargo test --locked -p ubs-builder --test changelog_corpus
 
+  package-diff-qa:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.package_diff != 'false') }}
+    uses: ./.github/workflows/package-oracle.yml
+    with:
+      denoise_corpus: pr
+
   test:
     name: test
     if: ${{ always() }}
-    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, solver-corpus, source-corpus, builder-corpus, binary-corpus, xml-corpus, podman-smoke, rpm-changelog]
+    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, solver-corpus, source-corpus, builder-corpus, binary-corpus, xml-corpus, podman-smoke, rpm-changelog, package-diff-qa]
     runs-on: *test-runner
     steps:
       - *test-checkout

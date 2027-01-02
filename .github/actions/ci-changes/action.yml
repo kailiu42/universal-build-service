@@ -50,6 +50,9 @@ outputs:
   rpm_changelog:
     description: Whether to run the RPM changelog corpus tests
     value: ${{ steps.plan.outputs.rpm_changelog }}
+  package_diff:
+    description: Whether to run package-diff black-box verification
+    value: ${{ steps.plan.outputs.package_diff }}
 
 runs:
   using: composite
@@ -64,7 +67,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        gates='["helm","seed","proto","fuzz","loom","miri","asan_solv","solver_corpus","source_corpus","rust_tests","recipe_corpus","builder_corpus","binary_corpus","podman_smoke","xml_corpus","rpm_changelog"]'
+        gates='["helm","seed","proto","fuzz","loom","miri","asan_solv","solver_corpus","source_corpus","rust_tests","recipe_corpus","builder_corpus","binary_corpus","podman_smoke","xml_corpus","rpm_changelog","package_diff"]'
         plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
           | jq -ces --argjson gates "$gates" '
               def valid:

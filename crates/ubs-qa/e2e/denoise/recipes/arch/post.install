@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+post_install() {
+    printf '%s\n' 'ubs-denoise-probe configured'
+}

@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+pkgname=ubs-denoise-probe
+pkgver=@VERSION@
+pkgrel=0
+pkgdesc="UBS native package comparison probe"
+url="https://example.invalid/ubs"
+arch="all"
+license="Apache-2.0"
+makedepends="gcc musl-dev make"
+options="!check"
+source="Makefile probe.c message.c install-probe probe.txt"
+subpackages="@APK_SPLIT@ @APK_DEBUG@"
+install="@APK_SCRIPT@"
+builddir="$srcdir"
+
+build() {
+    make CFLAGS="$CFLAGS -g"
+}
+
+package() {
+    sh ./install-probe "$pkgdir" @MODE@ @LINK@
+    if [ "@SPLIT@" = 1 ]; then
+        install -Dm644 probe.txt "$pkgdir/usr/share/$pkgname/extra.txt"
+    fi
+}
+
+extra() {
+    pkgdesc="Extra UBS QA payload"
+    amove "usr/share/$pkgname/extra.txt"
+}

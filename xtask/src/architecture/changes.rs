@@ -52,6 +52,27 @@ fn affects_recipe_corpus(path: &str) -> bool {
         )
 }
 
+fn affects_package_diff(path: &str) -> bool {
+    path.starts_with("crates/ubs-builder/src/runtime/diagnostic/")
+        || path.starts_with("crates/ubs-qa/src/denoise/")
+        || path.starts_with("crates/ubs-qa/tests/denoise")
+        || path.starts_with("crates/ubs-qa/e2e/denoise/")
+        || path.starts_with(".github/actions/ci-changes/")
+        || matches!(
+            path,
+            "crates/ubs-builder/src/bin/ubs-package-diff.rs"
+                | "crates/ubs-qa/e2e/images.toml"
+                | "xtask/src/ci_changes.rs"
+                | "xtask/src/architecture/changes.rs"
+                | "xtask/src/architecture/changes/tests.rs"
+                | ".github/workflows/ci.yml"
+                | ".github/workflows/package-oracle.yml"
+                | ".github/scripts/pull-test-images.sh"
+                | ".github/scripts/test-gate.jq"
+                | ".github/scripts/test-gate-test.sh"
+        )
+}
+
 pub(super) fn select<'a>(
     workspace: &Workspace,
     plan: &Plan,
@@ -84,6 +105,9 @@ pub(super) fn select<'a>(
         }
         if affects_recipe_corpus(path) {
             reasons.entry("recipe_corpus").or_insert(path);
+        }
+        if affects_package_diff(path) {
+            reasons.entry("package_diff").or_insert(path);
         }
         if path.starts_with("crates/ubs-model/")
             || path.starts_with("crates/ubs-source/")
@@ -259,6 +283,7 @@ pub(super) fn select<'a>(
         binary_corpus: reasons.contains_key("binary_corpus"),
         xml_corpus: reasons.contains_key("xml_corpus"),
         rpm_changelog: reasons.contains_key("rpm_changelog"),
+        package_diff: reasons.contains_key("package_diff"),
         reasons,
     })
 }

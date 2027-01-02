@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+root=$1 mode=$2 link=$3
+install -Dm755 ubs-denoise-probe "$root/usr/bin/ubs-denoise-probe"
+install -Dm"$mode" probe.txt "$root/usr/share/ubs-denoise-probe/probe.txt"
+if [ "$link" = alternate ]; then
+    install -Dm644 probe.txt "$root/usr/share/ubs-denoise-probe/alternate.txt"
+    ln -s ../share/ubs-denoise-probe/alternate.txt "$root/usr/bin/ubs-denoise-alias"
+else
+    install -Dm644 probe.txt "$root/usr/share/ubs-denoise-probe/alternate.txt"
+    ln -s ../share/ubs-denoise-probe/probe.txt "$root/usr/bin/ubs-denoise-alias"
+fi

@@ -1,0 +1,6 @@
+ubs-denoise-probe (@VERSION@) unstable; urgency=medium
+
+  * SPDX-License-Identifier: Apache-2.0
+  * Initial QA fixture.
+
+ -- UBS QA <ubs@example.invalid>  Thu, 01 Jan 2026 00:00:00 +0000

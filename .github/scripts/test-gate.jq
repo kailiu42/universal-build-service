@@ -10,6 +10,7 @@ def pr_skip($output):
     "asan-solv": "asan_solv",
     "source-corpus": "source_corpus",
     "builder-corpus": "builder_corpus",
+    "package-diff-qa": "package_diff",
     "podman-smoke": "podman_smoke"
   } as $pr_checks
 | . as $jobs
