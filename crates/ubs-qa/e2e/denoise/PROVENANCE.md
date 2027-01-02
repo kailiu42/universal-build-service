@@ -60,7 +60,11 @@ empty. Each pair is laid out as `<case-id>/left/<upstream-basename>` and
 `<case-id>/right/<upstream-basename>`, including any adjacent `.sig`. HTTPS
 transfers have redirect, time and byte bounds. The script checks the size and
 SHA-256 of every package or signature before publishing the completed
-destination; it never substitutes a newer revision. Leap, openEuler and
+destination; it never substitutes a newer revision. For openEuler it tries
+the official European mirror, release repository and CDN in that order,
+using the same release path and pin on each. A successful transfer with a
+mismatching size or digest is rejected rather than retried elsewhere.
+Leap, openEuler and
 Alpine repository URLs are not timestamped snapshots. If an upstream package
 is retired, select and independently inspect a named replacement instead of
 loosening the hash check.
