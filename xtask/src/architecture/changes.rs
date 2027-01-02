@@ -69,6 +69,7 @@ pub(super) fn select<'a>(
     let asan_solv = closure(workspace, ["ubs-solv-sys", "ubs-solv"])?;
     let source_corpus = closure(workspace, ["ubs-source"])?;
     let builder_corpus = closure(workspace, ["ubs-builder"])?;
+    let binary_corpus = closure(workspace, ["ubs-publisher", "ubs-repostore", "ubs-signer"])?;
     let mut reasons = BTreeMap::new();
     for path in input.split_terminator('\0') {
         ensure!(
@@ -145,6 +146,13 @@ pub(super) fn select<'a>(
         if ci || affected(&builder_corpus) {
             reasons.entry("builder_corpus").or_insert(path);
         }
+        if ci
+            || affected(&binary_corpus)
+            || path.starts_with("testdata/binary-corpus/")
+            || path == ".github/corpus-images.txt"
+        {
+            reasons.entry("binary_corpus").or_insert(path);
+        }
     }
 
     Ok(ChangePlan {
@@ -160,6 +168,7 @@ pub(super) fn select<'a>(
         builder_corpus: reasons.contains_key("builder_corpus"),
         rust_tests: reasons.contains_key("rust_tests"),
         recipe_corpus: reasons.contains_key("recipe_corpus"),
+        binary_corpus: reasons.contains_key("binary_corpus"),
         reasons,
     })
 }

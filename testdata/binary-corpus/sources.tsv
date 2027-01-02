@@ -1,0 +1,29 @@
+file	url	upstream_sha256	member
+alpine/musl-1.2.5-r14.apk	https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/musl-1.2.5-r14.apk
+alpine/py3-six-1.17.0-r0.apk	https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/py3-six-1.17.0-r0.apk
+alpine/zstd-1.6.0-r1.apk	https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/zstd-1.6.0-r1.apk
+alpine/zstd-libs-1.6.0-r1.apk	https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/zstd-libs-1.6.0-r1.apk
+arch/minizip-1:1.3.1-2-x86_64.pkg.tar.zst	https://archive.archlinux.org/packages/m/minizip/minizip-1%3A1.3.1-2-x86_64.pkg.tar.zst
+arch/python-six-1.17.0-1-any.pkg.tar.zst	https://archive.archlinux.org/packages/p/python-six/python-six-1.17.0-1-any.pkg.tar.zst
+arch/zlib-1:1.3.1-2-x86_64.pkg.tar.zst	https://archive.archlinux.org/packages/z/zlib/zlib-1%3A1.3.1-2-x86_64.pkg.tar.zst
+arch/zstd-1.6.0-1-x86_64.pkg.tar.zst	https://archive.archlinux.org/packages/z/zstd/zstd-1.6.0-1-x86_64.pkg.tar.zst
+arch/zstd-1.6.0-1-x86_64.pkg.tar.zst.sig	https://archive.archlinux.org/packages/z/zstd/zstd-1.6.0-1-x86_64.pkg.tar.zst.sig	a0c21d51a2684d99ae4aa99cc056f9bb5a7daea1d6b1901c4982ca404c3d1dc3
+arch/zstd-debug-1.6.0-1-x86_64.pkg.tar.zst	https://geo.mirror.pkgbuild.com/core-debug/os/x86_64/zstd-debug-1.6.0-1-x86_64.pkg.tar.zst
+debian/libjpeg62-turbo_2.1.5-4_amd64.deb	https://snapshot.debian.org/archive/debian/20250503T205936Z/pool/main/libj/libjpeg-turbo/libjpeg62-turbo_2.1.5-4_amd64.deb
+debian/libzstd1-dbgsym_1.5.7+dfsg-1_amd64.deb	https://snapshot.debian.org/archive/debian-debug/20250314T033321Z/pool/main/libz/libzstd/libzstd1-dbgsym_1.5.7%2Bdfsg-1_amd64.deb
+debian/libzstd1_1.5.7+dfsg-1_amd64.deb	https://snapshot.debian.org/archive/debian/20250314T032421Z/pool/main/libz/libzstd/libzstd1_1.5.7%2Bdfsg-1_amd64.deb
+debian/libzstd1_1.5.7+dfsg-1_arm64.deb	https://snapshot.debian.org/archive/debian/20250314T090159Z/pool/main/libz/libzstd/libzstd1_1.5.7%2Bdfsg-1_arm64.deb
+debian/python3-six_1.17.0-1_all.deb	https://snapshot.debian.org/archive/debian/20241205T143941Z/pool/main/s/six/python3-six_1.17.0-1_all.deb
+debian/zstd_1.5.7+dfsg-1_amd64.deb	https://snapshot.debian.org/archive/debian/20250314T032421Z/pool/main/libz/libzstd/zstd_1.5.7%2Bdfsg-1_amd64.deb
+openeuler/libpng-1.6.40-1.oe2403.x86_64.rpm	https://repo.openeuler.org/openEuler-24.03-LTS/OS/x86_64/Packages/libpng-1.6.40-1.oe2403.x86_64.rpm
+openeuler/libpng-debuginfo-1.6.40-1.oe2403.x86_64.rpm	https://repo.openeuler.org/openEuler-24.03-LTS/debuginfo/x86_64/Packages/libpng-debuginfo-1.6.40-1.oe2403.x86_64.rpm
+openeuler/libpng-devel-1.6.40-1.oe2403.x86_64.rpm	https://repo.openeuler.org/openEuler-24.03-LTS/OS/x86_64/Packages/libpng-devel-1.6.40-1.oe2403.x86_64.rpm
+openeuler/python3-six-1.16.0-3.oe2403.noarch.rpm	https://repo.openeuler.org/openEuler-24.03-LTS/OS/x86_64/Packages/python3-six-1.16.0-3.oe2403.noarch.rpm
+openeuler/shim-15.7-13.oe2403.x86_64.rpm	https://repo.openeuler.org/openEuler-24.03-LTS/OS/x86_64/Packages/shim-15.7-13.oe2403.x86_64.rpm
+opensuse/libzstd1-1.5.7-160000.2.2.x86_64.rpm	https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/libzstd1-1.5.7-160000.2.2.x86_64.rpm
+opensuse/libzstd1-debuginfo-1.5.7-160000.2.2.x86_64.rpm	https://download.opensuse.org/debug/distribution/leap/16.0/repo/oss/x86_64/libzstd1-debuginfo-1.5.7-160000.2.2.x86_64.rpm
+opensuse/python313-six-1.17.0-160000.2.2.noarch.rpm	https://download.opensuse.org/distribution/leap/16.0/repo/oss/noarch/python313-six-1.17.0-160000.2.2.noarch.rpm
+opensuse/shim-15.8-160000.2.2.x86_64.rpm	https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/shim-15.8-160000.2.2.x86_64.rpm
+opensuse/zstd-1.5.7-160000.2.2.x86_64.rpm	https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/zstd-1.5.7-160000.2.2.x86_64.rpm
+pesign/openeuler/tcp_bbr.ko.xz	https://repo.openeuler.org/openEuler-24.03-LTS/OS/x86_64/Packages/kernel-6.6.0-28.0.0.34.oe2403.x86_64.rpm	7f82a3fc7b7656b05e8a5ea91bd5c07202e54d4eed666a4b9877278bcc2ef9cd	./lib/modules/6.6.0-28.0.0.34.oe2403.x86_64/kernel/net/ipv4/tcp_bbr.ko.xz
+pesign/opensuse/tcp_bbr.ko.zst	https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/kernel-default-6.12.0-160000.5.1.x86_64.rpm	059469f15d650fdeba52ec77dbe2b384bc05933b588da3bcc5c7db20c9c4a302	./usr/lib/modules/6.12.0-160000.5-default/kernel/net/ipv4/tcp_bbr.ko.zst
