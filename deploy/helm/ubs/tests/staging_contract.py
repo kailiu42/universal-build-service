@@ -17,7 +17,7 @@ DOMAIN = "ubs-stag.jcsmt.com"
 MCP_HOST = f"api.{DOMAIN}"
 MCP_RESOURCE = f"https://{MCP_HOST}/mcp"
 MCP_DISCOVERY = "/.well-known/oauth-protected-resource/mcp"
-MCP_PATHS = ("/mcp/readonly", MCP_DISCOVERY)
+MCP_PATHS = ("/mcp", "/mcp/readonly", MCP_DISCOVERY)
 MCP_CLIENTS = {
     "ubs-mcp-agent": ("ubs-mcp", MCP_RESOURCE),
 }
@@ -356,8 +356,26 @@ def find_object(documents, kind, expected_name=None):
     return objects[0]
 
 
+def resolve_http_backend(path, routes):
+    # Gateway API gives Exact matches priority, then prefers the longest matching
+    # PathPrefix. Prefixes match whole path segments and ignore trailing slashes.
+    exact = routes.get(path)
+    if exact is not None and exact[0] == "Exact":
+        return exact[1]
+
+    longest, backend = -1, None
+    for value, (match_type, target) in routes.items():
+        if match_type != "PathPrefix":
+            continue
+        prefix = value.rstrip("/")
+        if len(prefix) > longest and (path == prefix or path.startswith(prefix + "/")):
+            longest, backend = len(prefix), target
+    return backend
+
+
 def check_routes(documents, services, workloads):
     seen = set()
+    mcp_host_routes = {}
     for doc in documents:
         if doc["kind"] not in ("HTTPRoute", "GRPCRoute"):
             continue
@@ -413,6 +431,14 @@ def check_routes(documents, services, workloads):
                 require(any(item["port"] == port and (doc["kind"] != "GRPCRoute" or
                                                      item.get("appProtocol") == "kubernetes.io/h2c")
                             for item in service["ports"]), f"{route}: Service lacks required backend port/protocol")
+                if doc["kind"] == "HTTPRoute" and host == MCP_HOST:
+                    mcp_host_routes[path] = (match_type, f"{ref['name']}:{port}")
+    expected_backend = f"{RELEASE}-mcp:8080"
+    for path in MCP_PATHS:
+        backend = resolve_http_backend(path, mcp_host_routes)
+        require(backend == expected_backend,
+                f"Staging Gateway: {MCP_HOST}{path} resolves to {backend or 'no backend'}, "
+                f"expected {expected_backend}")
     require(seen == ROUTES.keys(), f"missing routes: {ROUTES.keys() - seen}")
 
 
@@ -439,7 +465,8 @@ def check_mcp(chart, services, workloads):
     args = next(item["args"] for item in mcp["spec"]["containers"] if item["name"] == "mcp")
     require(f"--resource={MCP_RESOURCE}" in args and f"--issuer={issuer}" in args and
             f"--api-origin=https://{RELEASE}-api-mcp.{NAMESPACE}.svc:8443" in args and
-            "--enable-write" not in args, "MCP: expected a read-only public endpoint and internal API upstream")
+            "--enable-write" in args,
+            "MCP: expected a read/write public endpoint (--enable-write) and internal API upstream")
 
 
 def check_component_status(documents, services, workloads):
@@ -1173,10 +1200,17 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer, p
     changed = deepcopy(chart)
     mcp_route = find_object(changed, "HTTPRoute", f"{RELEASE}-mcp")
     mcp_rule, = mcp_route["spec"]["rules"]
-    root = next(match["path"] for match in mcp_rule["matches"] if match["path"]["value"] == "/mcp/readonly")
-    root["type"] = "PathPrefix"
+    matches = mcp_rule["matches"]
+    root = next(match for match in matches if match["path"]["value"] == "/mcp")
+    root_index = matches.index(root)
+    matches.pop(root_index)
+    expect_rejection((changed, *bundle[1:]),
+                     f"Staging Gateway: {MCP_HOST}/mcp resolves to {RELEASE}-api:8080, "
+                     f"expected {RELEASE}-mcp:8080")
+    matches.insert(root_index, root)
+    root["path"]["type"] = "PathPrefix"
     expect_rejection((changed, *bundle[1:]), "expected explicit Exact matches")
-    root["type"] = "Exact"
+    root["path"]["type"] = "Exact"
     mcp_rule["backendRefs"] = [{"name": f"{RELEASE}-api-mcp", "port": 8443}]
     expect_rejection((changed, *bundle[1:]), "expected a local Service backend on port 8080")
 
@@ -1185,8 +1219,11 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer, p
     container = next(item for item in pod_template(deployment)["spec"]["containers"]
                      if item["name"] == "mcp")
     args = container["args"]
+    args.remove("--enable-write")
+    expect_rejection((changed, *bundle[1:]), "expected a read/write public endpoint (--enable-write)")
+    args.append("--enable-write")
     args[args.index(f"--resource={MCP_RESOURCE}")] = f"--resource={MCP_RESOURCE}/readonly"
-    expect_rejection((changed, *bundle[1:]), "expected a read-only public endpoint")
+    expect_rejection((changed, *bundle[1:]), "expected a read/write public endpoint")
 
     status_service = find_object(chart, "Service", f"{RELEASE}-status-srcstore-main")
     incomplete = [doc for doc in chart if doc is not status_service]
