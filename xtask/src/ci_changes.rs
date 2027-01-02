@@ -12,6 +12,7 @@ use crate::architecture;
 pub(crate) struct ChangePlan<'a> {
     pub(crate) schema: u8,
     pub(crate) helm: bool,
+    pub(crate) seed: bool,
     pub(crate) proto: bool,
     pub(crate) fuzz: bool,
     pub(crate) loom: bool,
