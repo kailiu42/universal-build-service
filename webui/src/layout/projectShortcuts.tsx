@@ -9,7 +9,7 @@ import {
 
 type List = "favorites" | "recent";
 type Lists = Record<List, readonly string[]>;
-const recentLimit = 5;
+const recentLimit = 8;
 const empty: Lists = { favorites: [], recent: [] };
 const projectName =
   /^(?!0$)[a-zA-Z0-9+-][a-zA-Z0-9_.+-]*(?::[a-zA-Z0-9+-][a-zA-Z0-9_.+-]*)*$/;
@@ -31,9 +31,11 @@ function parseList(raw: string | null, list: List): readonly string[] {
     const names = new Set<string>();
     for (const name of parsed) {
       if (isProjectName(name)) names.add(name);
-      if (list === "recent" && names.size === recentLimit) break;
     }
-    return [...names];
+    const ordered = [...names];
+    return list === "recent" && ordered.length > recentLimit
+      ? ordered.slice(-recentLimit)
+      : ordered;
   } catch {
     return empty[list];
   }
@@ -123,12 +125,11 @@ function createStore(identity: string | undefined) {
     },
     recordVisit(project: string) {
       update("recent", project, (names) =>
-        names[0] === project
+        names.includes(project)
           ? names
-          : [project, ...names.filter((name) => name !== project)].slice(
-              0,
-              recentLimit,
-            ),
+          : names.length === recentLimit
+            ? [...names.slice(1), project]
+            : [...names, project],
       );
     },
   };

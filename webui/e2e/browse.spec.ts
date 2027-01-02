@@ -566,6 +566,13 @@ test("shares the page size between Packages, Projects and Monitor across reloads
     limit: "25",
     cursor: "next+page",
   });
+  const recent = page
+    .getByRole("complementary")
+    .getByRole("region", { name: "Recent", exact: true });
+  await expect(recent.getByRole("link")).toHaveText(["Factory", "Other"]);
+  await recent.getByRole("link", { name: "Factory" }).click();
+  await expect(table.getByRole("link", { name: "hello" })).toBeVisible();
+  await expect(recent.getByRole("link")).toHaveText(["Factory", "Other"]);
 });
 
 test("remembers project visibility across pages and reloads, with temporary URL overrides", async ({
