@@ -186,7 +186,7 @@ pub(crate) fn legacy_registration<'a>(
     registry
         .pattern
         .iter()
-        .find(|r| r.matches(family, field))
+        .find(|r| r.matches(family, case, field))
         .map(|rule| Registration {
             id: &rule.id,
             reason: &rule.reason,
@@ -267,6 +267,7 @@ difference = []
 [[pattern]]
 id = "leap-value"
 family = "spec-leap"
+case = "pkg"
 field = "/*/default/name"
 status = "tracked"
 issue = "UBS-868"
@@ -292,6 +293,7 @@ recipe_json = '{"error":"ResourceLimit"}'
             rust_document: &doc,
         };
         assert!(legacy_registration(&registry, "spec-leap", "spec", "pkg", &field).is_some());
+        assert!(legacy_registration(&registry, "spec-leap", "spec", "other", &field).is_none());
         assert!(legacy_registration(&registry, "spec-factory", "spec", "pkg", &field).is_none());
         let changed = json!([1, 3]);
         let field = Field {

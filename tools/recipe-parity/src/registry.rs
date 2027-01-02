@@ -32,6 +32,7 @@ pub(crate) struct Registry {
 pub(crate) struct Pattern {
     pub(crate) id: String,
     family: String,
+    case: Option<String>,
     field: String,
     pub(crate) status: RuleStatus,
     pub(crate) issue: String,
@@ -43,8 +44,9 @@ pub(crate) struct Pattern {
 }
 
 impl Pattern {
-    pub(crate) fn matches(&self, family: &str, field: &Field<'_>) -> bool {
+    pub(crate) fn matches(&self, family: &str, case: &str, field: &Field<'_>) -> bool {
         self.family == family
+            && self.case.as_deref().is_none_or(|expected| expected == case)
             && pointer_matches(&self.field, field.pointer)
             && self.obs_json.as_ref() == field.perl
             && self.legacy_json.as_ref() == field.rust
@@ -268,6 +270,10 @@ impl Registry {
             ensure!(ids.insert(&rule.id), "duplicate rule {}", rule.id);
             ensure!(
                 !rule.family.trim().is_empty()
+                    && rule
+                        .case
+                        .as_ref()
+                        .is_none_or(|case| !case.trim().is_empty())
                     && !rule.reason.trim().is_empty()
                     && !rule.issue.trim().is_empty()
                     && (rule.field.is_empty() || rule.field.starts_with('/'))

@@ -64,7 +64,8 @@ baseline and cannot waive a new regression. Use `[[pattern]]` for a repeated
 legacy deviation in a dataset: `id`, `family`, `field` (JSON Pointer, `*`
 matches one segment), exact `obs_json`/`legacy_json` outcomes encoded as
 JSON text, `status` (`intended` or `tracked`), `issue`, and `reason`.
-An omitted outcome means the field must be absent.
+An optional `case` confines the rule to one full case ID. An omitted
+outcome means the field must be absent.
 
 `[[recipe]]` describes a new, intentional budget deviation only: `id`,
 `family`, full `case` ID, exact `field` pointer, exact
