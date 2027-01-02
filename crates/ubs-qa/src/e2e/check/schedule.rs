@@ -11,7 +11,7 @@ use serde::{
 };
 use serde_json::Value;
 
-use super::{BuildCell, Matrix, read_json};
+use super::{BuildCell, CheckPolicy, Matrix, read_json};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +73,14 @@ struct Target {
     package: String,
     dependency_project: String,
     consumer_layer: Option<String>,
+    consumer_recipe_path: Option<String>,
+    consumer_unit: Option<String>,
+}
+
+impl Target {
+    fn rebuild_package(&self) -> &str {
+        self.consumer_unit.as_deref().unwrap_or(&self.package)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -219,7 +227,7 @@ struct Assignment {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum AssignedPolicy {
     Ordinary { buildinfo: String },
-    Yocto { schema: u32, disabled: Vec<String> },
+    Yocto { check_policy: CheckPolicy },
 }
 
 #[derive(Deserialize, Eq, PartialEq)]
@@ -248,11 +256,18 @@ enum Frozen {
         buildinfo: String,
     },
     Yocto {
-        task_spec: Value,
-        schema: u32,
-        disabled: Vec<String>,
+        task_spec: TaskSpec,
         closure: Vec<String>,
     },
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+struct TaskSpec {
+    version: u32,
+    plan_id: u64,
+    check_policy: CheckPolicy,
+    #[serde(flatten)]
+    other_fields: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -307,13 +322,15 @@ struct Inputs {
     dependency_sha256: String,
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 enum Malformation {
     Budget,
     Unordered,
-    OutsideClosure,
-    UnknownSchema,
+    Duplicate,
+    InvalidOrigin,
+    MissingPolicy,
+    MissingProjectDefault,
 }
 
 #[derive(Deserialize)]
@@ -322,7 +339,6 @@ struct Malformed {
     case: Malformation,
     bad: WirePolicy,
     control: WirePolicy,
-    closure: Vec<String>,
     response: String,
     receipt: String,
     jobs_created: u64,
@@ -333,8 +349,7 @@ struct Malformed {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WirePolicy {
-    schema: u32,
-    disabled: Vec<String>,
+    check_policy: Value,
     task_bytes: usize,
 }
 
@@ -390,12 +405,22 @@ fn verify_cell(cell: &BuildCell, record: &Cell) -> Result<()> {
         .all(|s| !s.is_empty())
             && target.project != target.dependency_project
             && target.consumer_layer.is_some() == (cell.format == "yocto")
+            && target.consumer_recipe_path.is_some() == (cell.format == "yocto")
+            && target.consumer_unit.is_some() == (cell.format == "yocto")
             && target
                 .consumer_layer
                 .as_ref()
                 .is_none_or(|layer| !layer.is_empty()
                     && layer != &target.dependency_project
-                    && layer != &target.project),
+                    && layer != &target.project)
+            && target
+                .consumer_recipe_path
+                .as_deref()
+                .is_none_or(|path| path.ends_with(".bb"))
+            && target
+                .consumer_unit
+                .as_ref()
+                .is_none_or(|unit| !unit.is_empty() && unit != &target.package),
         "missing or overlapping consumer and dependency fixture identities"
     );
     let mut evidence = Evidence {
@@ -506,7 +531,7 @@ impl<'a> Evidence<'a> {
 
     fn write(&mut self, write: &'a Write) -> Result<()> {
         let yocto = self.cell.format == "yocto";
-        let global = |xml: &str| global_rule(xml, write.scope, yocto);
+        let global = |xml: &str| global_rule(xml, write.scope);
         ensure!(
             global(&write.rules_after)? == Some(write.enabled)
                 && global(&write.rules_before)?.unwrap_or(true) != write.enabled,
@@ -517,10 +542,9 @@ impl<'a> Evidence<'a> {
             "missing successful write/commit interval"
         );
         self.event(&write.event)?;
-        let (kind, package) = match (write.scope, yocto) {
-            (Scope::Project, _) => ("project.changed", None),
-            (Scope::Package, false) => ("source.changed", Some(self.target.package.as_str())),
-            (Scope::Package, true) => ("repo.scan", None),
+        let (kind, package) = match write.scope {
+            Scope::Project => ("project.changed", None),
+            Scope::Package => ("source.changed", Some(self.target.package.as_str())),
         };
         let event = &write.event;
         ensure!(
@@ -528,13 +552,8 @@ impl<'a> Evidence<'a> {
                 && event.observed >= write.committed
                 && event.payload["project"].as_str() == Some(&self.target.project)
                 && package.is_none_or(|name| event.payload["package"].as_str() == Some(name))
-                && if kind == "repo.scan" {
-                    self.target_event(event)
-                        && event.observed > write.committed
-                        && event.cursor.0 != write.write_tx_id
-                } else {
-                    event.payload["change"] == "meta" && event.cursor.0 == write.write_tx_id
-                },
+                && event.payload["change"] == "meta"
+                && event.cursor.0 == write.write_tx_id,
             "wrong outbox evidence for {kind} policy write"
         );
         let branches = if yocto {
@@ -575,48 +594,35 @@ impl<'a> Evidence<'a> {
             (Frozen::Ordinary { buildinfo }, "rpm" | "arch" | "alpine" | "debian") => {
                 self.buildinfo(buildinfo, enabled)?;
             }
-            (
-                Frozen::Yocto {
-                    task_spec,
-                    schema,
-                    disabled,
-                    closure,
-                },
-                "yocto",
-            ) => {
-                if let Some(persisted) = task_spec.get("check_disabled_units") {
-                    ensure!(
-                        persisted.as_array().is_some_and(|list| list
-                            .iter()
-                            .map(Value::as_str)
-                            .eq(disabled.iter().map(|name| Some(name.as_str())))),
-                        "wire Yocto exclusions differ from the durable task_spec"
-                    );
-                } else {
-                    ensure!(
-                        disabled.is_empty(),
-                        "absent task_spec policy cannot disable checks"
-                    );
-                }
+            (Frozen::Yocto { task_spec, closure }, "yocto") => {
                 ensure!(
-                    task_spec["version"] == 1
-                        && task_spec["plan_id"].as_u64().is_some_and(|id| id > 0)
+                    task_spec.version == 1
+                        && task_spec.plan_id > 0
                         && ordered(closure)
+                        && closure.len() > 1
                         && closure.iter().all(|name| !name.is_empty())
                         && closure
                             .iter()
-                            .any(|name| mother(name) == self.target.package)
-                        && closure
-                            .iter()
-                            .any(|name| mother(name) != self.target.package),
+                            .any(|name| name == self.target.rebuild_package()),
                     "missing Yocto task identity or execution closure"
                 );
-                let expected = closure.iter().filter(|unit| {
-                    !enabled && (scope == Scope::Project || mother(unit) == self.target.package)
-                });
+                let policy = &task_spec.check_policy;
+                let expected_overrides = match scope {
+                    Scope::Project => policy.overrides.is_empty(),
+                    Scope::Package => match policy.overrides.as_slice() {
+                        [rule] => {
+                            Some(rule.layer.as_str()) == self.target.consumer_layer.as_deref()
+                                && Some(rule.recipe_path.as_str())
+                                    == self.target.consumer_recipe_path.as_deref()
+                                && rule.enabled == enabled
+                        }
+                        _ => false,
+                    },
+                };
                 ensure!(
-                    *schema == if enabled { 1 } else { 2 } && disabled.iter().eq(expected),
-                    "Yocto job did not freeze the expected complete exclusions and wire schema"
+                    policy.project_enabled == (scope == Scope::Package || enabled)
+                        && expected_overrides,
+                    "Yocto job did not freeze the expected project default and recipe override"
                 );
             }
             _ => anyhow::bail!("wrong frozen payload for build format"),
@@ -640,17 +646,9 @@ impl<'a> Evidence<'a> {
                     (Frozen::Ordinary { .. }, AssignedPolicy::Ordinary { buildinfo }) => {
                         self.buildinfo(buildinfo, enabled)?;
                     }
-                    (
-                        Frozen::Yocto {
-                            schema, disabled, ..
-                        },
-                        AssignedPolicy::Yocto {
-                            schema: wire_schema,
-                            disabled: wire_disabled,
-                        },
-                    ) => {
+                    (Frozen::Yocto { task_spec, .. }, AssignedPolicy::Yocto { check_policy }) => {
                         ensure!(
-                            schema == wire_schema && disabled == wire_disabled,
+                            &task_spec.check_policy == check_policy,
                             "wire Yocto policy differs from the frozen policy"
                         );
                     }
@@ -699,21 +697,17 @@ fn single_child<'a, 'input>(
     Ok(first)
 }
 
-fn global_rule(xml: &str, scope: Scope, yocto: bool) -> Result<Option<bool>> {
+fn global_rule(xml: &str, scope: Scope) -> Result<Option<bool>> {
     let document = roxmltree::Document::parse(xml).context("check rules XML")?;
     let root = document.root_element();
-    let expected = match (scope, yocto) {
-        (Scope::Project, _) => "project",
-        (Scope::Package, false) => "package",
-        (Scope::Package, true) => "check",
+    let expected = match scope {
+        Scope::Project => "project",
+        Scope::Package => "package",
     };
     ensure!(root.has_tag_name(expected), "expected {expected} rules XML");
-    let check = if expected == "check" {
-        Some(root)
-    } else {
-        single_child(root, "check")?
+    let Some(check) = single_child(root, "check")? else {
+        return Ok(None);
     };
-    let Some(check) = check else { return Ok(None) };
     let mut flags = check.children().filter(roxmltree::Node::is_element);
     let Some(flag) = flags.next() else {
         return Ok(None);
@@ -735,10 +729,6 @@ fn global_rule(xml: &str, scope: Scope, yocto: bool) -> Result<Option<bool>> {
 
 fn ordered<T: Ord>(values: &[T]) -> bool {
     values.windows(2).all(|pair| pair[0] < pair[1])
-}
-
-fn mother(unit: &str) -> &str {
-    unit.split(':').next().unwrap_or_default()
 }
 
 fn sha256(value: &str) -> bool {
@@ -902,7 +892,8 @@ fn verify_trigger(evidence: &mut Evidence<'_>, case: &Triggered) -> Result<()> {
             "repo.rebuild" if !src && !dep && !seen_manual => {
                 ensure!(
                     evidence.target_event(event)
-                        && event.payload["package"].as_str() == Some(&evidence.target.package),
+                        && event.payload["package"].as_str()
+                            == Some(evidence.target.rebuild_package()),
                     "manual rebuild event identifies a different fixture"
                 );
                 seen_manual = true;
@@ -1042,63 +1033,65 @@ fn verify_malformed(cases: &[Malformed]) -> Result<()> {
             "malformed task lacks a real refusal and an accepted control"
         );
         let (bad, good) = (&entry.bad, &entry.control);
-        let within = |units: &[String]| {
-            units
-                .iter()
-                .all(|unit| entry.closure.binary_search(unit).is_ok())
-        };
+        let policy = CheckPolicy::deserialize(&good.check_policy)
+            .context("malformed-task positive control lacks a complete check policy")?;
         ensure!(
-            ordered(&entry.closure)
-                && ordered(&good.disabled)
-                && within(&good.disabled)
-                && good.schema == 2
-                && !good.disabled.is_empty()
+            policy.project_enabled
+                && policy.overrides.len() == 2
+                && policy.overrides[0].origin() < policy.overrides[1].origin()
+                && policy
+                    .overrides
+                    .iter()
+                    .all(|rule| { !rule.layer.is_empty() && rule.recipe_path.ends_with(".bb") })
                 && (1..=TASK_BUDGET).contains(&good.task_bytes)
                 && bad.task_bytes > 0,
-            "malformed-task positive control is not a valid schema-2 task"
+            "malformed-task positive control is not a valid task"
         );
-        let same_list = bad.disabled == good.disabled;
+        let mut expected_bad = good.check_policy.clone();
+        let overrides = good.check_policy["overrides"]
+            .as_array()
+            .context("missing positive-control overrides")?;
+        let worker_probe = bad.task_bytes <= TASK_BUDGET;
         let expected = match entry.case {
             Malformation::Budget
-                if bad.schema == good.schema && same_list && bad.task_bytes > TASK_BUDGET =>
+                if bad.check_policy == good.check_policy && bad.task_bytes > TASK_BUDGET =>
             {
                 "budget"
             }
-            Malformation::Unordered
-                if bad.schema == good.schema
-                    && !ordered(&bad.disabled)
-                    && within(&bad.disabled)
-                    && bad.disabled.len() == good.disabled.len()
-                    && bad.disabled.iter().collect::<BTreeSet<_>>()
-                        == good.disabled.iter().collect()
-                    && bad.task_bytes == good.task_bytes =>
-            {
+            Malformation::Unordered if bad.task_bytes == good.task_bytes => {
+                expected_bad["overrides"] = Value::Array(overrides.iter().rev().cloned().collect());
                 "order"
             }
-            Malformation::OutsideClosure
-                if bad.schema == good.schema
-                    && !within(&bad.disabled)
-                    && ordered(&bad.disabled)
-                    && bad.disabled.len() == good.disabled.len()
-                    && bad.task_bytes <= TASK_BUDGET =>
-            {
-                "closure"
+            Malformation::Duplicate if worker_probe => {
+                expected_bad["overrides"] = Value::Array(vec![overrides[0].clone(); 2]);
+                "order"
             }
-            Malformation::UnknownSchema
-                if bad.schema > 2 && same_list && bad.task_bytes <= TASK_BUDGET =>
-            {
-                "schema"
+            Malformation::InvalidOrigin if worker_probe => {
+                expected_bad["overrides"][0]["recipe_path"] = serde_json::json!("/absolute.bb");
+                "identity"
+            }
+            Malformation::MissingPolicy if worker_probe => {
+                expected_bad = Value::Null;
+                "policy"
+            }
+            Malformation::MissingProjectDefault if worker_probe => {
+                expected_bad = serde_json::json!({"overrides": overrides});
+                "policy"
             }
             _ => anyhow::bail!("negative probe does not send the declared malformed task"),
         };
+        ensure!(
+            bad.check_policy == expected_bad,
+            "negative probe does not send the declared malformed task"
+        );
         ensure!(
             entry.response == expected,
             "malformed task rejected for the wrong reason"
         );
     }
     ensure!(
-        seen.len() == 4,
-        "missing Yocto budget, order, closure or unknown-schema refusal"
+        seen.len() == 6,
+        "missing Yocto budget, order, duplicate, invalid-origin, missing-policy or missing-project-default refusal"
     );
     Ok(())
 }
@@ -1119,9 +1112,13 @@ mod tests {
             wave: if yocto { "batch" } else { "none" }.into(),
             cache: "none".into(),
         };
+        let package = if yocto { "bound-package" } else { "consumer" };
+        let recipe_path = "recipes-qa/consumer.bb";
         let target = json!({
-            "project": "QA:Consumer", "repository": "standard", "package": "consumer",
-            "dependency_project": "QA:Dependency", "consumer_layer": yocto.then_some("QA:Layer")
+            "project": "QA:Consumer", "repository": "standard", "package": package,
+            "dependency_project": "QA:Dependency", "consumer_layer": yocto.then_some("QA:Layer"),
+            "consumer_recipe_path": yocto.then_some(recipe_path),
+            "consumer_unit": yocto.then_some("consumer")
         });
         let hash = "a".repeat(64);
         let snapshot = |observed, job: Option<u64>| {
@@ -1146,11 +1143,7 @@ mod tests {
         };
         let rules = |scope, enabled| {
             let flag = if enabled { "enable" } else { "disable" };
-            if yocto && scope == "package" {
-                format!("<check><{flag}/></check>")
-            } else {
-                format!("<{scope}><title>Fixture</title><check><{flag}/></check></{scope}>")
-            }
+            format!("<{scope}><title>Fixture</title><check><{flag}/></check></{scope}>")
         };
         let event = |kind, tx: u64, observed: u64, payload: Value| {
             let group = if kind == "layer.synced" {
@@ -1165,23 +1158,17 @@ mod tests {
             })
         };
         let write = |scope, enabled: bool, base: u64| {
-            let (kind, payload) = match (scope, yocto) {
-                ("project", _) => (
+            let (kind, payload) = match scope {
+                "project" => (
                     "project.changed",
                     json!({
                         "project": "QA:Consumer", "change": "meta"
                     }),
                 ),
-                (_, false) => (
+                _ => (
                     "source.changed",
                     json!({
-                        "project": "QA:Consumer", "package": "consumer", "change": "meta"
-                    }),
-                ),
-                (_, true) => (
-                    "repo.scan",
-                    json!({
-                        "project": "QA:Consumer", "repository": "standard", "arch": "x86_64"
+                        "project": "QA:Consumer", "package": package, "change": "meta"
                     }),
                 ),
             };
@@ -1195,8 +1182,7 @@ mod tests {
                 "scope": scope, "enabled": enabled, "begin": base + 2,
                 "committed": base + 10, "write_tx_id": base + 10,
                 "rules_before": rules(scope, !enabled), "rules_after": rules(scope, enabled),
-                "event": event(kind, base + if kind == "repo.scan" { 11 } else { 10 },
-                               base + 11, payload),
+                "event": event(kind, base + 10, base + 11, payload),
                 "quick": pass(if yocto { "retained_plan" } else { "quick" }, base + 13),
                 "full": pass(if yocto { "full_reconcile" } else { "full" }, base + 15)
             })
@@ -1209,22 +1195,19 @@ mod tests {
                       lease: Option<u64>,
                       worker: Option<&str>| {
             let (frozen, policy) = if yocto {
-                let mut task_spec = json!({"version": 1, "plan_id": 13});
-                let disabled = if enabled {
-                    vec![]
-                } else if scope == "project" {
-                    vec!["consumer", "dependency"]
+                let overrides = if scope == "package" {
+                    json!([{"layer":"QA:Layer","recipe_path":recipe_path,"enabled":enabled}])
                 } else {
-                    vec!["consumer"]
+                    json!([])
                 };
-                let schema = if disabled.is_empty() { 1 } else { 2 };
-                if schema == 2 {
-                    task_spec["check_disabled_units"] = json!(disabled);
-                }
+                let policy = json!({
+                    "project_enabled": scope == "package" || enabled,
+                    "overrides": overrides,
+                });
+                let task_spec = json!({"version": 1, "plan_id": 13, "check_policy": policy});
                 (
-                    json!({"kind": "yocto", "schema": schema, "disabled": disabled,
-                        "task_spec": task_spec, "closure": ["consumer", "dependency"]}),
-                    json!({"kind": "yocto", "schema": schema, "disabled": disabled}),
+                    json!({"kind": "yocto", "task_spec": task_spec, "closure": ["consumer", "dependency"]}),
+                    json!({"kind": "yocto", "check_policy": policy}),
                 )
             } else {
                 let check = if enabled {
@@ -1469,6 +1452,8 @@ mod tests {
             package: "consumer".into(),
             dependency_project: "QA:Dependency".into(),
             consumer_layer: None,
+            consumer_recipe_path: None,
+            consumer_unit: None,
         };
         let hash = "a".repeat(64);
         let state = json!({
@@ -1604,21 +1589,23 @@ mod tests {
 
     #[test]
     fn refusal_label_is_not_enough_without_the_malformed_payload() {
-        let case = |kind, schema, disabled, size, response| Malformed {
+        let a = json!({"layer":"QA:Layer","recipe_path":"recipes/consumer.bb","enabled":false});
+        let b = json!({"layer":"QA:Layer","recipe_path":"recipes/dependency.bb","enabled":true});
+        let policy = |a: &Value, b: &Value| json!({"project_enabled":true,"overrides":[a,b]});
+        let mut invalid_origin = a.clone();
+        invalid_origin["recipe_path"] = json!("/absolute.bb");
+        let case = |kind, check_policy, size, response: &str| Malformed {
             case: kind,
             bad: WirePolicy {
-                schema,
-                disabled,
+                check_policy,
                 task_bytes: size,
             },
             control: WirePolicy {
-                schema: 2,
-                disabled: vec!["consumer".into(), "dependency".into()],
+                check_policy: policy(&a, &b),
                 task_bytes: 600,
             },
-            closure: vec!["consumer".into(), "dependency".into()],
-            receipt: format!("capture/{response}"),
-            response,
+            receipt: format!("capture/{kind:?}"),
+            response: response.to_owned(),
             jobs_created: 0,
             executor_starts: 0,
             accepted_control_starts: 1,
@@ -1626,37 +1613,30 @@ mod tests {
         let mut probes = [
             case(
                 Malformation::Budget,
-                2,
-                vec!["consumer".into(), "dependency".into()],
+                policy(&a, &b),
                 16 * 1024 * 1024,
-                "budget".to_owned(),
+                "budget",
             ),
+            case(Malformation::Unordered, policy(&b, &a), 600, "order"),
+            case(Malformation::Duplicate, policy(&a, &a), 600, "order"),
             case(
-                Malformation::Unordered,
-                2,
-                vec!["dependency".into(), "consumer".into()],
+                Malformation::InvalidOrigin,
+                policy(&invalid_origin, &b),
                 600,
-                "order".to_owned(),
+                "identity",
             ),
+            case(Malformation::MissingPolicy, Value::Null, 600, "policy"),
             case(
-                Malformation::OutsideClosure,
-                2,
-                vec!["consumer".into(), "unrelated".into()],
+                Malformation::MissingProjectDefault,
+                json!({"overrides":[a,b]}),
                 600,
-                "closure".to_owned(),
-            ),
-            case(
-                Malformation::UnknownSchema,
-                99,
-                vec!["consumer".into(), "dependency".into()],
-                600,
-                "schema".to_owned(),
+                "policy",
             ),
         ];
         verify_malformed(&probes).expect("actual malformed probes with valid controls");
-        probes[2].bad.disabled[1] = "dependency".into();
+        probes[2].bad.check_policy = policy(&a, &b);
         let error =
-            verify_malformed(&probes).expect_err("a valid task cannot prove closure rejection");
+            verify_malformed(&probes).expect_err("a valid task cannot prove duplicate rejection");
         assert!(
             error
                 .to_string()

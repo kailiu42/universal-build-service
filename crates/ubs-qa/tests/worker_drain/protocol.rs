@@ -35,9 +35,9 @@ mod provider;
 #[path = "upload.rs"]
 mod upload;
 
-// Worker protocol v1: Session and leases, Revision 4, and Authentication and fencing.
+// Worker protocol v1: session and leases, authentication and fencing.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
-const SESSION_REVISION: u32 = 4;
+const SESSION_REVISION: u32 = 5;
 const CAPABILITY_METADATA_KEY: &str = "ubs-capability";
 
 const WIRE_POOL: &str = "qa-drain-protocol";
@@ -318,7 +318,10 @@ impl Worker {
 
     async fn assign(&mut self, id: u64) -> Result<AssignJob> {
         let job = self.receive_assignment(id).await?;
-        let selection = job.selection.as_ref().context("missing rev4 selection")?;
+        let selection = job
+            .selection
+            .as_ref()
+            .context("missing assignment selection")?;
         ensure!(
             selection.provider == i32::from(ExecutionProvider::Kubernetes)
                 && selection.execution_class == i32::from(ExecutionClass::Kata)

@@ -58,6 +58,42 @@ fn parses_all_composition_fields_and_preserves_literal_conf() {
 }
 
 #[test]
+fn package_recipe_bindings_identify_the_layer_and_recipe_not_the_pn() {
+    let text = format!(
+        "{BASE}package_recipes:\n  kernel-policy: {{layer: Core, recipe_path: meta/linux.bb}}\n"
+    );
+    let config = YoctoConfig::parse(&text).expect("valid binding");
+    let layer = "Core".parse().unwrap();
+    let path = "meta/linux.bb".parse().unwrap();
+    assert_eq!(
+        config
+            .package_for_recipe(&layer, &path)
+            .map(|name| name.as_str()),
+        Some("kernel-policy")
+    );
+    assert!(
+        config
+            .package_for_recipe(&"Other".parse().unwrap(), &path)
+            .is_none()
+    );
+    assert!(
+        config
+            .package_for_recipe(&layer, &"other/linux.bb".parse().unwrap())
+            .is_none()
+    );
+    let duplicate =
+        format!("{text}  another-package: {{layer: Core, recipe_path: meta/linux.bb}}\n");
+    assert_eq!(
+        YoctoConfig::parse(&duplicate),
+        Err(YoctoConfigError::PackageRecipes)
+    );
+    assert_eq!(
+        YoctoConfig::parse(&text.replace(".bb}", ".bbappend}")),
+        Err(YoctoConfigError::PackageRecipes)
+    );
+}
+
+#[test]
 fn rejects_ambiguous_yaml_and_unknown_fields_without_echoing_input() {
     for (old, new) in [
         ("distro: poky", "distro: &secret poky"),
@@ -236,11 +272,11 @@ fn validates_layer_paths_and_yocto_kinds() {
     assert!("source".parse::<YoctoPackageKind>().is_err());
 }
 
-fn legacy_job_json() -> Value {
+fn job_json() -> Value {
     json!({
         "version": 1,
         "plan_id": 49,
-        "mode": "precise",
+        "mode": "batch",
         "execution": {
             "release": "scarthgap",
             "executor_image": format!("sha256:{}", "1".repeat(64)),
@@ -254,29 +290,35 @@ fn legacy_job_json() -> Value {
             "targets": ["core-image-minimal"],
             "revisions": {},
             "domain_chain": [4],
-        }
+        },
+        "check_policy": {"project_enabled": true, "overrides": []},
     })
 }
 
 #[test]
-fn yocto_job_check_exclusions_keep_v1_and_accept_non_root_units() {
-    let legacy = legacy_job_json();
-    let spec = serde_json::from_value::<YoctoJobSpec>(legacy.clone()).expect("legacy job");
-    assert!(spec.check_disabled_units.is_empty());
+fn yocto_job_requires_check_policy_and_preserves_recipe_overrides() {
+    let mut input = job_json();
+    let mut missing = input.clone();
+    missing.as_object_mut().unwrap().remove("check_policy");
+    assert!(serde_json::from_value::<YoctoJobSpec>(missing).is_err());
+
+    let spec = serde_json::from_value::<YoctoJobSpec>(input.clone()).expect("job");
+    assert_eq!(spec.check_policy, Default::default());
     assert!(
         !spec
             .execution
             .as_ref()
-            .expect("legacy execution")
+            .expect("frozen execution")
             .feed_enabled
     );
     assert_eq!(spec.validate(), Ok(()));
-    assert_eq!(serde_json::to_value(spec).unwrap(), legacy);
+    assert_eq!(serde_json::to_value(spec).unwrap(), input);
 
-    let mut input = legacy;
     input["execution"]["feed_enabled"] = json!(true);
-    input["check_disabled_units"] = json!(["dep", "shared:native"]);
-    let spec = serde_json::from_value::<YoctoJobSpec>(input.clone()).expect("job with exclusions");
+    let first = json!({"layer": "Base:Layer", "recipe_path": "recipes/dep.bb", "enabled": true});
+    let second = json!({"layer": "Other:Layer", "recipe_path": "recipes/dep.bb", "enabled": false});
+    input["check_policy"] = json!({"project_enabled": false, "overrides": [first, second]});
+    let spec = serde_json::from_value::<YoctoJobSpec>(input.clone()).expect("job with policy");
     assert!(
         spec.execution
             .as_ref()
@@ -286,18 +328,18 @@ fn yocto_job_check_exclusions_keep_v1_and_accept_non_root_units() {
     assert_eq!(spec.validate(), Ok(()));
     assert_eq!(serde_json::to_value(spec).unwrap(), input);
 
-    for names in [json!(["dep", "dep"]), json!(["shared:native", "dep"])] {
-        input["check_disabled_units"] = names;
-        let spec = serde_json::from_value::<YoctoJobSpec>(input.clone()).expect("valid unit names");
-        assert_eq!(spec.validate(), Err(YoctoJobSpecError::CheckDisabledUnits));
+    for overrides in [json!([first, first]), json!([second, first])] {
+        input["check_policy"]["overrides"] = overrides;
+        let spec = serde_json::from_value::<YoctoJobSpec>(input.clone()).expect("valid identities");
+        assert_eq!(spec.validate(), Err(YoctoJobSpecError::CheckOverrideOrder));
     }
-    for names in [
-        json!(["dep:"]),
-        json!(["dep/name"]),
-        json!([42]),
+    for policy in [
+        json!({"overrides": []}),
+        json!({"project_enabled": true}),
+        json!({"project_enabled": true, "overrides": [{"layer": "Base:Layer", "recipe_path": "../dep.bb", "enabled": true}]}),
         json!(null),
     ] {
-        input["check_disabled_units"] = names;
+        input["check_policy"] = policy;
         assert!(serde_json::from_value::<YoctoJobSpec>(input.clone()).is_err());
     }
 }

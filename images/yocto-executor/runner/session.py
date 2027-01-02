@@ -45,6 +45,29 @@ def layer_subdir(value):
     return value
 
 
+def _check_policy(value):
+    if (not isinstance(value, dict) or value.keys() != {"project_enabled", "overrides"}
+            or type(value["project_enabled"]) is not bool
+            or not isinstance(value["overrides"], list)):
+        raise ValueError("check_policy requires a boolean project_enabled and an overrides array")
+    overrides = {}
+    for override in value["overrides"]:
+        if (not isinstance(override, dict) or override.keys() != {"layer", "recipe_path", "enabled"}
+                or type(override["enabled"]) is not bool):
+            raise ValueError("check_policy override requires layer, recipe_path and boolean enabled")
+        layer = token(override["layer"], PROJECT, "check_policy override layer")
+        path = override["recipe_path"]
+        if (not isinstance(path, str) or path.startswith("-")
+                or any(c == "\\" or ord(c) < 32 or 127 <= ord(c) < 160 for c in path)
+                or any(part in ("", ".", "..") for part in path.split("/"))):
+            raise ValueError("invalid check_policy override recipe_path")
+        key = (layer, path)
+        if key in overrides:
+            raise ValueError(f"duplicate check_policy override: {layer}/{path}")
+        overrides[key] = override["enabled"]
+    return value["project_enabled"], overrides
+
+
 def mount_type(path):
     with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
         for entry in mounts:
@@ -143,21 +166,16 @@ class Session:
             raise ValueError(f"unsupported release: {release}")
         if not isinstance(request, dict) or type(request.get("schema_version")) is not int:
             raise ValueError("expected numeric schema_version")
-        version = request["schema_version"]
-        if version != 1 and not (version == 2 and mode == "build"):
+        if request["schema_version"] != 1:
             raise ValueError("unsupported request schema_version")
         allowed = {"schema_version", "core_project", "targets", "layers", "machine", "distro",
                    "local_conf", "jobs", "cache", "revisions", "bitbake_commit"}
-        allowed.update({"plan": {"previous"}, "build": {"units"}, "fetch": {"downloads"}}
-                       .get(mode, ()))
-        self.check_disabled_units = ()
-        if version == 2:
-            from adapters.check_policy import disabled_units
-
-            allowed.add("check_disabled_units")
-            self.check_disabled_units = disabled_units(request.get("check_disabled_units"))
+        allowed.update({"plan": {"previous"}, "build": {"units", "check_policy"},
+                        "fetch": {"downloads"}}.get(mode, ()))
         if extra := request.keys() - allowed:
             raise ValueError(f"unknown request field: {min(extra)}")
+        if mode == "build":
+            self.check_policy = _check_policy(request.get("check_policy"))
         self.mode = mode
         self.request = request
         self.top = OBS / "work"

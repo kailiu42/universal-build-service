@@ -217,14 +217,12 @@ class Session:
     def get(self, path):
         return self.lab.request(self.lab.web, "GET", path, {"Cookie": self.cookie})
 
-    def put(self, path, body, match=None, *, schema=None, csrf=True):
+    def put(self, path, body, match=None, *, csrf=True):
         headers = {"Cookie": self.cookie, "Origin": self.lab.web, "Content-Type": "application/json"}
         if csrf:
             headers["X-CSRF-Token"] = self.csrf
         if match is not None:
             headers["If-Match"] = match
-        if schema is not None:
-            headers["X-UBS-Flags-Schema"] = schema
         return self.lab.request(self.lab.web, "PUT", path, headers, json.dumps(body).encode())
 
 
@@ -285,7 +283,7 @@ def vectors(lab, actor):
             before_removal = lab.snapshot(actor, *args)
             _, package_web = lab.named(*args)
             ok(actor.put(package_web + "/flags", {"flags": []},
-                         before_removal["flags"]["etag"], schema="2"))
+                         before_removal["flags"]["etag"]))
         else:
             lab.scope_fixture(*args, rules(package_rules), actor.name)
         _, project_web = lab.named(project)
@@ -412,8 +410,8 @@ def edit(lab, actor, editor, reader, package):
     new_roles = {**old_roles, "users": [{"login": reader.name, "role": "reader"}, *old_roles["users"]]}
     roles_write = ok(editor.put(roles_path, new_roles, second_read["etag"]))
     roles_after = snapshot()
-    stale = rejected(actor.put(flags_path, selected, first_read["etag"], schema="2"))
-    flags_write = ok(actor.put(flags_path, selected, roles_after["flags"]["etag"], schema="2"))
+    stale = rejected(actor.put(flags_path, selected, first_read["etag"]))
+    flags_write = ok(actor.put(flags_path, selected, roles_after["flags"]["etag"]))
     current = snapshot()
     stale_roles = editor.put(roles_path, old_roles, roles_after["flags"]["etag"])
     roles_read = ok(reader.get(roles_path))
@@ -428,22 +426,21 @@ def edit(lab, actor, editor, reader, package):
 
     invalid_xml = duplicate(False)
     reverse_duplicate_xml = duplicate(True)
-    invalid_json = rejected(actor.put(flags_path, {"flags": rules("et,dt")}, tag, schema="2"))
-    unauthorized = rejected(reader.put(flags_path, without_check, tag, schema="2"))
-    csrf = rejected(actor.put(flags_path, without_check, tag, schema="2", csrf=False))
-    omitted_schema = rejected(actor.put(flags_path, without_check, tag))
-    unchanged_without_schema = ok(actor.put(flags_path, payload(current["flags"]), tag))
-    missing_match = rejected(actor.put(flags_path, without_check, schema="2"))
+    invalid_json = rejected(actor.put(flags_path, {"flags": rules("et,dt")}, tag))
+    unauthorized = rejected(reader.put(flags_path, without_check, tag))
+    csrf = rejected(actor.put(flags_path, without_check, tag, csrf=False))
+    unchanged = ok(actor.put(flags_path, payload(current["flags"]), tag))
+    missing_match = rejected(actor.put(flags_path, without_check))
     lock_path = source.removesuffix("/_meta")
     ok(lab.source("POST", lock_path + "?cmd=lock&comment=contract"))
     try:
         locked_before = snapshot()
         # The normal maintainer remains locked out, despite having the fresh ETag.
-        locked = rejected(actor.put(flags_path, without_check, locked_before["xml"]["etag"], schema="2"))
+        locked = rejected(actor.put(flags_path, without_check, locked_before["xml"]["etag"]))
     finally:
         ok(lab.source("POST", lock_path + "?cmd=unlock&comment=contract"))
     restored = snapshot()
-    ok(actor.put(flags_path, without_check, restored["xml"]["etag"], schema="2"))
+    ok(actor.put(flags_path, without_check, restored["xml"]["etag"]))
     cleared = snapshot()
     names = [part for part in args if part is not None]
     ubsc_args = ("flag", "check", *names, "--repo", "zeta", "--arch", "x86_64", "--set")
@@ -452,7 +449,7 @@ def edit(lab, actor, editor, reader, package):
     ubsc_after = snapshot()
     ubsc_unset = ubsc(*ubsc_args, "inherit")
     ubsc_cleared = snapshot()
-    ok(actor.put(flags_path, selected, ubsc_cleared["xml"]["etag"], schema="2"))
+    ok(actor.put(flags_path, selected, ubsc_cleared["xml"]["etag"]))
     before_unconditioned = snapshot()
     xml_doc = ET.fromstring(before_unconditioned["xml"]["body"])
     xml_doc.remove(xml_doc.find("check"))
@@ -462,7 +459,7 @@ def edit(lab, actor, editor, reader, package):
                 stale=stale, flags_write=flags_write, current=current, stale_roles=stale_roles,
                 roles_read=roles_read, invalid_xml=invalid_xml, reverse_duplicate_xml=reverse_duplicate_xml,
                 invalid_json=invalid_json, unauthorized=unauthorized, csrf=csrf,
-                omitted_schema=omitted_schema, unchanged_without_schema=unchanged_without_schema,
+                unchanged=unchanged,
                 missing_match=missing_match, locked_before=locked_before, locked=locked,
                 cleared=cleared, ubsc_set=ubsc_set, ubsc_meta=ubsc_meta, ubsc_after=ubsc_after,
                 ubsc_unset=ubsc_unset, ubsc_cleared=ubsc_cleared,
@@ -470,28 +467,13 @@ def edit(lab, actor, editor, reader, package):
 
 
 def composition(lab, actor):
-    one, two, package, layer, layer_package = requirements(
-        "COMPOSITION_A", "COMPOSITION_B", "LOGICAL_PACKAGE", "LAYER", "LAYER_PACKAGE")
+    one, two, recipe, layer, layer_package = requirements(
+        "COMPOSITION_A", "COMPOSITION_B", "PLAN_RECIPE", "LAYER", "LAYER_PACKAGE")
     layer_meta, _ = lab.named(layer, layer_package)
     layer_before = ok(lab.source("GET", layer_meta))
 
-    def paths(project):
-        return (f"/source/{encode(project)}/_yocto/check/{encode(package)}",
-                f"/ui-api/v1/projects/{encode(project)}/yocto/packages/{encode(package)}/flags")
-
-    def comp_snapshot(project):
-        source, web = paths(project)
-        pg = lab.pg("""
-SELECT coalesce(json_agg(json_build_object('position', f.position, 'rule',
-    json_build_object('kind','check','state',f.state,'repository',f.repository,'arch',f.arch))
-    ORDER BY f.position),'[]')
-FROM yocto_package_check_rules f JOIN projects p ON p.id=f.project_id
-WHERE p.name=:'project' AND p.deleted_at IS NULL AND f.package_name=:'package';
-""", project, package)
-        return dict(xml=ok(lab.source("GET", source)), flags=ok(actor.get(web)), pg=pg)
-
     def snapshots():
-        return [comp_snapshot(one), comp_snapshot(two)]
+        return [lab.snapshot(actor, project) for project in (one, two)]
 
     origins = []
     for project in (one, two):
@@ -510,15 +492,19 @@ FROM (
     WHERE p.name=:'project' AND p.deleted_at IS NULL AND split_part(unit.unit,':',1)=:'package'
       AND configured.project=unit.layer
 ) origin;
-""", project, package)
+""", project, recipe)
         if len(live_origins) != 1:
             raise ValueError("need one distinct origin in each composition's current plan")
         origins.append(live_origins[0])
-    first_source, first_web = paths(one)
-    _, second_web = paths(two)
+    first_source, first_web = lab.named(one)
+    _, second_web = lab.named(two)
+    first_web += "/flags"
+    second_web += "/flags"
     before = snapshots()
     stale_tag = before[0]["xml"]["etag"]
-    ok(lab.source("PUT", first_source, "<check><disable/></check>", stale_tag))
+    metadata = ET.fromstring(before[0]["xml"]["body"])
+    section(metadata, "check", rules("dg"))
+    ok(lab.source("PUT", first_source, xml(metadata), stale_tag))
     after_first = snapshots()
     ok(actor.put(second_web, {"flags": rules("eg")}, before[1]["xml"]["etag"]))
     after_second = snapshots()

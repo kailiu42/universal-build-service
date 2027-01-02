@@ -301,8 +301,8 @@ namespaces, or Podman.
 
 ### Route builds to the pool
 
-Use the revision-4 dispatcher and follow the
-[cutover procedure](../README.md#cut-over-workergateway-to-revision-4)
+Use the revision-5 dispatcher and follow the
+[rollout procedure](../README.md#yocto-check-policy-and-workergateway-revision-5)
 if replacing older workers. Native Kubernetes Package workers require an
 explicit `AssignJob.grant`. For each native Package pool, set
 `dispatcher.sizing.pools.<pool>.fixed_package_resources` in standalone

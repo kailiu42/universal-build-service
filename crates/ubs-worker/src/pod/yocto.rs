@@ -19,7 +19,7 @@ use ubs_proto::{
     capability::CapabilityToken,
     dataplane::validate_result_name,
     worker::v1::{JobOutcome, ResultFile, YoctoBuildOutput, YoctoTask},
-    yocto::validate_task_payload,
+    yocto::validate_task,
 };
 use ubs_storage_client::{
     layer_tree::{LayerCache, LayerCacheError},
@@ -131,7 +131,7 @@ impl YoctoPayload {
             "oversized Yocto task"
         );
         let task = YoctoTask::decode(self.task.as_slice())?;
-        validate_task_payload(&task)?;
+        validate_task(&task)?;
         for unit in &task.units {
             MultibuildName::try_from(unit.as_str())?;
         }

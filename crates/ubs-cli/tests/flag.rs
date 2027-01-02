@@ -7,7 +7,6 @@ use ubs_cli_core::testing::{ScriptedServer, ScriptedStep};
 
 const PROJECT: &str = "/source/P/_meta";
 const PACKAGE: &str = "/source/P/K/_meta";
-const LOGICAL: &str = "/source/P/_yocto/check/K";
 const TAG: &str = "\"current,opaque\"";
 
 fn osc(server: &ScriptedServer) -> (TempDir, Command) {
@@ -362,31 +361,39 @@ async fn flag_writes_do_not_follow_links_retry_conflicts_or_replace_duplicates()
 }
 
 #[tokio::test]
-async fn composition_rules_use_only_the_compositions_logical_resource() {
-    let missing = || ScriptedStep::new("GET", PACKAGE, 404, r#"<status code="unknown_package"/>"#);
-    let disabled = r#"<check><disable repository="R" arch="A"/></check>"#;
+async fn inherited_recipe_requires_an_explicit_composition_project() {
+    let missing = || {
+        ScriptedStep::new(
+            "GET",
+            PACKAGE,
+            404,
+            r#"<status code="unknown_package"><summary>Package not found</summary></status>"#,
+        )
+    };
+    let project = r#"<project name="P"><title>Composition</title></project>"#;
+    let disabled = r#"<project name="P"><title>Composition</title><check><disable repository="R" arch="A"/></check></project>"#;
     let server = ScriptedServer::start([
         missing(),
-        tagged(LOGICAL, "<check/>"),
-        put(LOGICAL, disabled, 200),
         missing(),
-        tagged(LOGICAL, disabled),
         missing(),
-        tagged(LOGICAL, disabled),
-        put(LOGICAL, "<check/>", 200),
-        missing(),
-        get(LOGICAL, disabled).with_response_header("ETag", "W/\"weak\""),
+        tagged(PROJECT, project),
+        put(PROJECT, disabled, 200),
+        tagged(PROJECT, disabled),
+        put(PROJECT, project, 200),
     ])
     .await;
-    let mut args = vec!["P", "K", "--repo", "R", "--arch", "A"];
-    args.extend(["--set", "disable"]);
-    success(run(&server, &args).await);
-    assert_eq!(
-        success(run(&server, &args[..6]).await),
-        "composition package: disable repo=R arch=A\neffective: disable (composition package, repo=R arch=A)\n"
-    );
-    args[7] = "inherit";
-    success(run(&server, &args).await);
-    failure(run(&server, &args).await, "strong ETag");
-    server.verify().expect("only composition-owned edits");
+    let missing_target = ["P", "K", "--repo", "R", "--arch", "A"];
+    failure(run(&server, &missing_target).await, "Package not found");
+    for set in ["disable", "inherit"] {
+        let mut args = missing_target.to_vec();
+        args.extend(["--set", set]);
+        failure(
+            run(&server, &args).await,
+            "explicitly target its composition project: ubsc flag check COMPOSITION",
+        );
+    }
+    for set in ["disable", "inherit"] {
+        success(run(&server, &["P", "--repo", "R", "--arch", "A", "--set", set]).await);
+    }
+    server.verify().expect("no fallback reads or writes");
 }

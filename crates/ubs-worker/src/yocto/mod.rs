@@ -30,10 +30,10 @@ use ubs_model::types::{ExecutionProvider, MultibuildName, ProjectName};
 use ubs_proto::{
     worker::v1::{
         AssignJob, CancelMode, JobOutcome, RejectReason, ResourceTelemetry, YoctoBuildOutput,
-        YoctoExecution, YoctoLayerSnapshot, YoctoPrepareStage, YoctoPrepareTask, YoctoRelease,
-        YoctoTask,
+        YoctoCheckOverride, YoctoExecution, YoctoLayerSnapshot, YoctoPrepareStage,
+        YoctoPrepareTask, YoctoRelease, YoctoTask,
     },
-    yocto::{validate_prepare, validate_task_payload},
+    yocto::{validate_prepare, validate_task},
 };
 use ubs_storage_client::{
     layer_tree::{LayerCache, LayerCacheError, LayerTree},
@@ -794,7 +794,7 @@ fn validate_context<'a>(
     task: &'a YoctoTask,
     trust: &HashSet<Origin>,
 ) -> Result<&'a YoctoExecution> {
-    validate_task_payload(task)?;
+    validate_task(task)?;
     for unit in &task.units {
         MultibuildName::try_from(unit.as_str())?;
     }
@@ -824,9 +824,34 @@ struct Request<'a> {
     layers: Vec<Layer<'a>>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     units: &'a [String],
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    check_disabled_units: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_policy: Option<CheckPolicy<'a>>,
     jobs: u32,
+}
+
+#[derive(Serialize)]
+struct CheckPolicy<'a> {
+    project_enabled: bool,
+    #[serde(serialize_with = "serialize_overrides")]
+    overrides: &'a [YoctoCheckOverride],
+}
+
+fn serialize_overrides<S: serde::Serializer>(
+    overrides: &[YoctoCheckOverride],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Override<'a> {
+        layer: &'a str,
+        recipe_path: &'a str,
+        enabled: bool,
+    }
+
+    serializer.collect_seq(overrides.iter().map(|entry| Override {
+        layer: &entry.layer,
+        recipe_path: &entry.recipe_path,
+        enabled: entry.enabled,
+    }))
 }
 
 #[derive(Serialize)]
@@ -884,9 +909,24 @@ fn request<'a>(task: Workload<'a>, context: &'a YoctoExecution, jobs: u32) -> Re
         .as_ref()
         .context("missing BitBake snapshot")?;
     tracing::debug!(jobs, "applying granted Yocto parallelism");
-    let (schema_version, check_disabled_units) = match task {
-        Workload::Build(task) => (task.schema_version, task.check_disabled_units.as_slice()),
-        Workload::Prepare(task) => (task.schema_version, &[][..]),
+    let (schema_version, check_policy) = match task {
+        Workload::Build(task) => {
+            let policy = task
+                .check_policy
+                .as_ref()
+                .context("missing Yocto check policy")?;
+            let project_enabled = policy
+                .project_enabled
+                .context("missing Yocto project check default")?;
+            (
+                1,
+                Some(CheckPolicy {
+                    project_enabled,
+                    overrides: &policy.overrides,
+                }),
+            )
+        }
+        Workload::Prepare(task) => (task.schema_version, None),
     };
     Ok(Request {
         schema_version,
@@ -912,7 +952,7 @@ fn request<'a>(task: Workload<'a>, context: &'a YoctoExecution, jobs: u32) -> Re
             })
             .collect(),
         units: task.units(),
-        check_disabled_units,
+        check_policy,
         jobs,
     })
 }
@@ -2374,10 +2414,13 @@ mod tests {
 
     pub(crate) fn task() -> YoctoTask {
         YoctoTask {
-            schema_version: 1,
             plan_id: 7,
             mode: YoctoMode::Batch.into(),
             units: vec!["hello".into()],
+            check_policy: Some(ubs_proto::worker::v1::YoctoCheckPolicy {
+                project_enabled: Some(true),
+                overrides: Vec::new(),
+            }),
             layers: vec![YoctoLayerSnapshot {
                 project: "Test:Layer".into(),
                 commit: "1".repeat(40),
@@ -2461,6 +2504,7 @@ mod tests {
                 "revisions": {},
                 "layers": [{"project":"Test:Layer", "commit":"1".repeat(40), "mount":"test", "subdir":"."}],
                 "units": ["hello"],
+                "check_policy": {"project_enabled": true, "overrides": []},
                 "jobs": 5
             })
         );
@@ -2472,28 +2516,41 @@ mod tests {
     }
 
     #[test]
-    fn disabled_checks_are_forwarded_without_changing_the_request() -> Result<()> {
+    fn frozen_recipe_check_policy_is_forwarded_only_for_builds() -> Result<()> {
         let mut task = task();
         let origins = HashSet::from([
             Url::parse("https://tools.example")?.origin(),
             Url::parse("https://layers.example")?.origin(),
         ]);
-        let v1 = validate_context(&task, &origins)?;
+        let execution = validate_context(&task, &origins)?;
         let mut expected: serde_json::Value =
-            serde_json::from_slice(&encode_request(&task, v1, 3)?)?;
-        task.schema_version = 2;
-        task.check_disabled_units = vec!["hello".into(), "lib:native".into()];
-        let v2 = validate_context(&task, &origins)?;
-        let actual: serde_json::Value = serde_json::from_slice(&encode_request(&task, v2, 3)?)?;
-        expected["schema_version"] = 2.into();
-        expected["check_disabled_units"] = serde_json::json!(["hello", "lib:native"]);
+            serde_json::from_slice(&encode_request(&task, execution, 3)?)?;
+        let policy = task
+            .check_policy
+            .as_mut()
+            .context("missing fixture check policy")?;
+        policy.project_enabled = Some(false);
+        policy.overrides.push(YoctoCheckOverride {
+            layer: "Test:Layer".into(),
+            recipe_path: "recipes/hello.bb".into(),
+            enabled: true,
+        });
+        let execution = validate_context(&task, &origins)?;
+        let actual: serde_json::Value =
+            serde_json::from_slice(&encode_request(&task, execution, 3)?)?;
+        expected["check_policy"] = serde_json::json!({
+            "project_enabled": false,
+            "overrides": [{"layer": "Test:Layer", "recipe_path": "recipes/hello.bb", "enabled": true}],
+        });
         assert_eq!(actual, expected);
 
-        task.check_disabled_units = vec!["lib:native".into(), "hello".into()];
-        assert_eq!(
-            validate_task_payload(&task),
-            Err(ubs_proto::yocto::YoctoTaskError::CheckDisabledUnitOrder)
-        );
+        let prepare = YoctoPrepareTask {
+            schema_version: ubs_proto::yocto::PREPARE_SCHEMA_V1,
+            stage: YoctoPrepareStage::Plan.into(),
+            ..Default::default()
+        };
+        let actual = serde_json::to_value(request(Workload::Prepare(&prepare), execution, 3)?)?;
+        assert!(actual.get("check_policy").is_none());
         Ok(())
     }
 
@@ -2502,8 +2559,10 @@ mod tests {
         let root = tempfile::tempdir()?;
         let host = test_host(root.path(), VmType::Kvm).await?;
         let mut task = task();
-        task.schema_version = 2;
-        task.check_disabled_units.push("hello".into());
+        task.check_policy
+            .as_mut()
+            .context("missing fixture check policy")?
+            .project_enabled = Some(false);
         host.validate(&task)?;
 
         let mut wrong_image = task.clone();

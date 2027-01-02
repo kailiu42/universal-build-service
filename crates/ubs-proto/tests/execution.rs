@@ -2,7 +2,6 @@ use prost::Message;
 use ubs_model::types::{
     DiskClass, ExecutionClass, ExecutionFeature, ExecutionOffer, ExecutionProvider,
     InvalidExecutionCapabilities, IsolationPolicy, OfferedWorkload, PackageFormat, YoctoExecutor,
-    YoctoTaskSchema,
 };
 use ubs_model::yocto::YoctoRelease;
 use ubs_proto::WORKER_PROTOCOL_REVISION;
@@ -43,7 +42,6 @@ fn yocto() -> Selection {
             release: YoctoRelease::Scarthgap,
             manifest_digest: "cd".repeat(32).parse().expect("manifest digest"),
         },
-        task_schemas: vec![YoctoTaskSchema::V2, YoctoTaskSchema::V1],
         prepare_schemas: Vec::new(),
     };
     selection.offer.features.clear();
@@ -160,7 +158,7 @@ fn capabilities_preserve_full_offers_and_reject_invalid_session_declarations() {
 #[test]
 fn selection_requires_a_valid_workload_and_self_consistent_policy() {
     use ExecutionWireError::{Capabilities, InvalidField, Isolation, RequiredFeatures};
-    use InvalidExecutionCapabilities::{DiskClasses, TaskSchemas};
+    use InvalidExecutionCapabilities::{DiskClasses, PrepareSchemas};
 
     let valid = package().to_wire();
     assert_eq!(Selection::from_wire(&valid), Ok(package()));
@@ -203,19 +201,13 @@ fn selection_requires_a_valid_workload_and_self_consistent_policy() {
     );
     let offer = candidate.offer.as_mut().expect("offer");
     offer.format = wire::PackageFormat::Unspecified.into();
-    offer.yocto.as_mut().expect("Yocto offer").task_schemas = vec![3];
+    offer.yocto.as_mut().expect("Yocto offer").prepare_schemas = vec![2];
     assert_eq!(
         Selection::from_wire(&candidate),
-        Err(InvalidField("yocto.task_schemas"))
+        Err(Capabilities(PrepareSchemas))
     );
     let offer = candidate.offer.as_mut().expect("offer");
-    offer.yocto.as_mut().expect("Yocto offer").task_schemas = vec![2, 2];
-    assert_eq!(
-        Selection::from_wire(&candidate),
-        Err(Capabilities(TaskSchemas))
-    );
-    let offer = candidate.offer.as_mut().expect("offer");
-    offer.yocto.as_mut().expect("Yocto offer").task_schemas = vec![1, 2];
+    offer.yocto.as_mut().expect("Yocto offer").prepare_schemas = vec![1];
     offer.disk_classes[0].fixed_bytes = 1;
     assert_eq!(
         Selection::from_wire(&candidate),

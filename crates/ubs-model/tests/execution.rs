@@ -7,7 +7,7 @@ use ubs_model::{
         Arch, DiskClass, EffectivePolicy, ExecutionCapabilities, ExecutionClass, ExecutionFeature,
         ExecutionOffer, ExecutionProvider, ExecutionRejection, ExecutionRequirement,
         ExecutionSession, FrozenWorkload, InvalidExecutionCapabilities, IsolationPolicy,
-        OfferedWorkload, PackageFormat, ResourceVector, Sha256, YoctoExecutor, YoctoTaskSchema,
+        OfferedWorkload, PackageFormat, ResourceVector, Sha256, YoctoExecutor,
     },
     yocto::YoctoRelease,
 };
@@ -58,7 +58,6 @@ fn yocto_offer() -> ExecutionOffer {
                 release: YoctoRelease::Scarthgap,
                 manifest_digest: digest(42),
             },
-            task_schemas: vec![YoctoTaskSchema::V1],
             prepare_schemas: vec![],
         },
         ..package(PackageFormat::Rpm)
@@ -100,10 +99,7 @@ fn requirement<'a>(
             format: *format,
             project_boot_verified: true,
         },
-        OfferedWorkload::Yocto { executor, .. } => FrozenWorkload::Yocto {
-            executor,
-            task_schema: YoctoTaskSchema::V1,
-        },
+        OfferedWorkload::Yocto { executor, .. } => FrozenWorkload::Yocto { executor },
     };
     ExecutionRequirement {
         arch: &offer.arch,
@@ -330,17 +326,9 @@ fn features_and_disk_classes_must_come_from_the_same_offer() {
 #[test]
 fn reordered_set_members_do_not_make_an_offer_distinct() {
     let mut offer = yocto_offer();
-    let OfferedWorkload::Yocto { task_schemas, .. } = &mut offer.workload else {
-        unreachable!("Yocto fixture")
-    };
-    task_schemas.push(YoctoTaskSchema::V2);
     offer.disk_classes.push(DiskClass::Fixed { bytes: 128 });
 
     let mut reordered = offer.clone();
-    let OfferedWorkload::Yocto { task_schemas, .. } = &mut reordered.workload else {
-        unreachable!("Yocto fixture")
-    };
-    task_schemas.reverse();
     reordered.disk_classes.reverse();
     assert!(offer.same_identity(&reordered));
     let mut different_disk = reordered.clone();
@@ -392,39 +380,23 @@ fn pesign_can_only_be_advertised_for_kvm_rpm() {
 }
 
 #[test]
-fn yocto_requires_the_exact_frozen_executor_and_task_schema() {
+fn yocto_requires_the_exact_frozen_executor() {
     let offer = yocto_offer();
     let caps = kvm(vec![offer.clone()]);
     let policy = EffectivePolicy::default();
     let labels = BTreeSet::new();
     let worker = session(&caps, &labels);
     let job = requirement(&offer, &policy);
-    let FrozenWorkload::Yocto { executor, .. } = job.workload else {
+    let FrozenWorkload::Yocto { executor } = job.workload else {
         unreachable!("Yocto fixture")
     };
     assert!(worker.select(&job).is_ok());
-    let schema_v2_job = ExecutionRequirement {
-        workload: FrozenWorkload::Yocto {
-            executor,
-            task_schema: YoctoTaskSchema::V2,
-        },
-        ..job
-    };
-    assert_eq!(
-        worker
-            .select(&schema_v2_job)
-            .expect_err("V2 is not offered"),
-        ExecutionRejection::NoMatchingOffer
-    );
     let changed = YoctoExecutor {
         manifest_digest: digest(2),
         ..executor.clone()
     };
     let changed_job = ExecutionRequirement {
-        workload: FrozenWorkload::Yocto {
-            executor: &changed,
-            task_schema: YoctoTaskSchema::V1,
-        },
+        workload: FrozenWorkload::Yocto { executor: &changed },
         ..job
     };
     assert_eq!(
@@ -570,7 +542,6 @@ fn wire_capabilities() -> Value {
                 "workload": {
                     "kind": "yocto",
                     "executor": {"release": "scarthgap", "manifest_digest": digest(42)},
-                    "task_schemas": [1],
                     "prepare_schemas": [1]
                 },
                 "features": [],
@@ -613,7 +584,6 @@ fn serde_rejects_missing_unknown_malformed_and_illegal_capabilities() {
         ("/offers/0", "features"),
         ("/offers/0", "disk_classes"),
         ("/offers/0/workload", "format"),
-        ("/offers/1/workload", "task_schemas"),
         ("/offers/1/workload/executor", "manifest_digest"),
     ] {
         let mut invalid = wire.clone();
@@ -669,9 +639,6 @@ fn serde_rejects_missing_unknown_malformed_and_illegal_capabilities() {
         ("/offers/0/disk_classes/1/min_bytes", json!(0)),
         ("/offers/0/disk_classes/1/step_bytes", json!(0)),
         ("/offers/0/disk_classes/1/max_bytes", json!(10)),
-        ("/offers/1/workload/task_schemas", json!([])),
-        ("/offers/1/workload/task_schemas", json!([1, 1])),
-        ("/offers/1/workload/task_schemas", json!([1, 3])),
     ] {
         let mut invalid = wire.clone();
         *invalid.pointer_mut(field).expect("fixture path") = value.clone();

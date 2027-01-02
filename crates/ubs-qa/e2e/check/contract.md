@@ -24,12 +24,11 @@ or writes PostgreSQL directly.
    assigned `reader` by the test). Configure `ubsc` and its `oscrc` for
    the same API, with a maintainer login and the lab's trusted CA.
 3. Prepare two different Yocto composition projects, both writable by
-   `ACTOR`, with **settled current plans** mapping the same logical package
-   to one recipe in the same configured Layer (not the implicit bundled
-   core). No initial composition-owned Check rules. Supply the real Layer
-   metadata package reference; read-only SQL traces each plan unit through
-   its recorded layer snapshot to the owning Layer. Keep these plans stable
-   during the contract capture.
+   `ACTOR`, with **settled current plans** containing the same recipe in the
+   same configured Layer (not the implicit bundled core). Start with empty
+   project flags in both compositions. Supply the real Layer metadata package
+   reference; read-only SQL traces each plan unit through its recorded layer
+   snapshot to the owning Layer. Keep these plans stable during capture.
 4. For `browser.mjs`, provision a separate project with a real repository
    target and two real packages. Start all three without explicit flags and
    with both packages writable through the deployed Web UI. Provide a
@@ -53,7 +52,7 @@ Environment variables all have prefix `UBS_QA_CONTRACT_`:
 | `MCP_RO_TOKEN`, `MCP_RW_TOKEN` | Valid lab tokens for their respective surfaces with matching identity privileges, so both see the same read inventory |
 | `ACTOR_COOKIE`, `EDITOR_COOKIE`, `READER_COOKIE` | Browser Cookie header values, not JSON; collector reads the active CSRF token via `/ui-api/v1/session` |
 | `UBSC`, `OSCRC` | Paths to the deployed-version `ubsc` and its private `oscrc` |
-| `COMPOSITION_A`, `COMPOSITION_B`, `LOGICAL_PACKAGE`, `LAYER`, `LAYER_PACKAGE` | Preprovisioned names from step 3 |
+| `COMPOSITION_A`, `COMPOSITION_B`, `PLAN_RECIPE`, `LAYER`, `LAYER_PACKAGE` | Preprovisioned names from step 3; `PLAN_RECIPE` is the base name of the recipe's unit IDs |
 
 `check live` runs the checked-in `contract-run.py` with the
 run directory. Supply settings from the table in the private lab environment.
@@ -89,19 +88,20 @@ pass replay.
   real `ubsc flag check` process result.
 - `edits`, ordered project then package: canonical roles and flags, stale
   and current validators, paired reply/after snapshots for each rejected
-  update, a rejected deletion and a no-op without the flags-schema header,
-  explicit schema-2 deletion and unconditional XML deletion, and
+  update, a conditional no-op and conditional Check deletion on the
+  standard `/flags` resource, unconditional XML deletion, and
   `ubsc flag ... --set` / `ubsc meta` output.
-- `combo`: distinct composition names, current plan origins, Layer
-  metadata before/after, both compositions' XML/JSON/PG snapshots at each
-  write boundary, and stale and missing-validator responses.
+- `combo`: distinct composition names, current plan origins, standard project
+  `_meta` and `/flags` writes, Layer metadata before/after, both compositions'
+  XML/JSON/PG snapshots at each write boundary, and stale and missing-validator
+  responses.
 - `browser`: deployed project/package projections, keyboard interaction,
   network requests and raw baseline/metadata reads. Browser confirms a
   changed inherited baseline before writing and verifies focus and draft
   behavior through conflict reload.
 - `openapi`, `mcp_ro`, and `mcp_rw`: current OpenAPI JSON and paginated MCP
   tool descriptors per audience. Replay checks the current flag operation
-  IDs, enum, schema header, conditional responses and baseline schema, plus
+  IDs, enum, conditional write header and responses, and baseline schema, plus
   MCP read-schema parity, read/write separation, and conditional flag-write
   schemas.
 

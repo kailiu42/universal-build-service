@@ -64,15 +64,14 @@ reconnections. Allow another operation while an HTTP request or guard is held.
 | Action | Input beyond `action` | Operation/result |
 | --- | --- | --- |
 | `deploy_current` | `revision`, `matrix_cell` | Initialize a fresh isolated cell with the pinned current services and clients; bind DB routing and enable the scheduler and trace controls. Leave consumer workers for the driver to connect. |
-| `install_fixture` | `materializer` | For ordinary formats, run `sh MATERIALIZER FORMAT pass NEW_DEST`. For Yocto, use `yocto/` beside the materializer and a logical package that is also a rebuildable unit in the installed plan. Install the sources with neutral check policy at both scopes, configure the actual provider edge and pinned runner, and return `project`, `repository`, `package`, `dependency_project`, `consumer_layer` (null for ordinary). Do not wait for the consumer to publish before its worker is connected. |
+| `install_fixture` | `materializer` | For ordinary formats, run `sh MATERIALIZER FORMAT pass NEW_DEST`. For Yocto, use `yocto/` beside the materializer and create a real composition-local metadata package explicitly bound to a selected recipe. Install the sources with neutral Check policy at both scopes, configure the actual provider edge and pinned runner, and return `project`, `repository`, `package`, `dependency_project`, `consumer_layer`, `consumer_recipe_path`, and `consumer_unit` (the last three are `null` for ordinary formats). Do not wait for the consumer to publish before its worker is connected. |
 | `block_dispatch`, `allow_dispatch` | — | Hold/release new leases for the consumer repository/arch only. Leave worker Ready traffic, the scheduler, in-flight builds, and dependency jobs able to progress. |
 | `connect_worker` | `identity`, `revision` | Start the worker at the pinned revision, configured for this target, and return the actual new `session`. A retry reconnects the same worker identity on a fresh session. |
 | `disconnect_worker` | `session` | Withdraw that session without rewriting the job, attempt or history. |
 | `expire_lease` | `job_id`, `lease_id` | Expire that lease through the real recovery path; the driver waits for durable requeue. |
-| `scan` | — | Issue a target non-rebuilding scan after the Yocto package write; return the committed outbox `cursor`. |
 | `wake_full_evaluation` | `cursor`, `epoch` | Wake the real full path after quick completion in the same epoch. |
 | `change_input` | `role` = `source` or `dependency` | Commit actual new input bytes and return the causal outbox `cursor`. |
-| `prepare_protocol_peer` | `revision`, `matrix_cell` | Start a separate isolated Yocto setup at the pinned revision for the malformed probes. Return `closure`, two valid `disabled` units in that closure, and an `outside_unit` not in it. |
+| `prepare_protocol_peer` | `revision`, `matrix_cell` | Start a separate isolated Yocto setup at the pinned revision for the malformed probes. Return `overrides`, an array of two distinct valid overrides with `layer`, `recipe_path`, and `enabled`. |
 | `close_cell` | — | Release guards and shut down the cell, retaining private evidence. |
 
 `access` returns `api`, a bare isolated `http` or `https` origin. HTTP
@@ -115,11 +114,11 @@ monotone observation sequence after the driver's synchronous reads.
 | `write_commit_or_lock` | `ticket`, `enqueue_gate` | `outcome` = `committed` or `blocked`. If blocked include `observed`, `blocked_write_tx_id`, `blocking_enqueue_tx_id`, `writer_pid`, `enqueue_pid`, `trace` for the real waiter. The driver also checks `pg_blocking_pids`. |
 | `input_installed` | `role`, `cursor` | Concrete input available to the target; no result fields. |
 | `job_state` | `job_id`, `state` | Current durable state reached; no result fields. The driver re-reads the row. |
-| `assignment` | `job_id`, `lease_id` | `job_id`, `attempt`, `lease_id`, `session`, and `buildinfo` or `schema`, `disabled` from the actual wire capture. |
+| `assignment` | `job_id`, `lease_id` | `job_id`, `attempt`, `lease_id`, `session`, and `buildinfo` or `check_policy` from the actual wire capture. |
 | `task_closure` | `job_id`, `plan_id` | `units` in the retained task's execution closure, not the current plan's root list. |
 | `published` | optional `job_id` | `status` from the successful target and completed publication. If given a job, wait for its own result, not a prior pointer. |
 | `cancellation_records` | — | `records`, stable chronological cancellation observations for this target since cell setup, including `job_id` for each. |
-| `worker_ready` | `session` | `worker`, negotiated protocol `revision`, `capabilities`, and positive `ready` stamp for actual worker readiness. Yocto requires revision >= 3 and the `yocto` capability. |
+| `worker_ready` | `session` | `worker`, negotiated protocol `revision` (5), `capabilities`, and positive `ready` stamp for actual worker readiness. Yocto also requires the `yocto` capability. |
 
 Correlate traces with real commits, build/plan identities and worker sessions,
 not request order. If a probe cannot observe an operation, fail the cell.
@@ -130,11 +129,14 @@ For each cell keep an ordinary **single, unflavored** consumer package and a
 separate dependency project feeding exactly that consumer, or a Yocto
 composition with two distinct source layers (consumer and dependency), pinned
 BitBake, and a graph with an actual build edge. Set `target` to the matching
-project, repository, package, `dependency_project`, and `consumer_layer`
-(null for ordinary builds). Only one fixture repository ID is used per cell.
-Yocto freezes policy for the exact execution closure, not just report roots;
-use a fixture with the logical package and a dependency in the selected
-closure, exercising the site's cache configuration. Keep
+project, repository, package, `dependency_project`, and Yocto fixture fields
+returned by `install_fixture`. In the composition's `_yocto` config, set
+`package_recipes: {policy-probe: {layer: "QA-Check-Layer", recipe_path: "recipes-qa/probes/ubs-check-a.bb"}}`
+for a real local `policy-probe` package (substitute the actual Layer name).
+The local package name must differ from the planned `consumer_unit`, which
+is the rebuild target. Only one fixture repository ID is used per cell.
+Use a fixture with that unit and a dependency in its execution closure,
+exercising the site's cache configuration. Keep
 other policy scopes neutral when toggling one scope. For a before/after pair in
 which raw DB rows are compared, avoid concurrent traffic or retention jobs.
 
@@ -151,25 +153,17 @@ alone as a substitute for scheduler/dispatcher completion.
 
 ### Write and evaluation barrier (`write`)
 
-1. Read `_meta` (project and ordinary package) or
-   `/source/PROJECT/_yocto/check/PACKAGE` (composition package), then use the
-   same supported conditional write protocol to change exactly one global
-   rule. Capture the successful commit's transaction ID and an independent
-   post-write GET with the explicit requested rule. The other scope must not
+1. Read project or package `_meta` and use its strong ETag to conditionally
+   change exactly one global rule. Capture the successful commit's transaction
+   ID and an independent post-write GET with the explicit requested rule. The other scope must not
    defeat the write in these fixtures. Use the exact before/after XML bodies.
 2. Record the target scheduler consumer's cursor before handling the event.
    Join the policy write to the committed `project.changed` / `source.changed`
    `change:"meta"` event in the **same transaction**; IDs alone aren't ordered
-   across transactions. For a logical Yocto package the current API does not
-   emit an outbox event. After that write commits, explicitly request a
-   target-scoped **non-rebuilding** `repo.scan` as a separate lab control and
-   record the real scan event and its own transaction. If the deployment has
-   no scan ingress, the isolated lab can append just the standard `repo.scan`
-   envelope (`project`, `repository`, `arch`, version 1) to its outbox. Never
-   synthesize `project.changed`, disguise the scan as part of the metadata
-   transaction, or forge a claimed cursor. Do not use `cmd=rebuild` or a Yocto
-   plan-generation request in place of a scan. Read raw events and the durable
-   consumer cursor (see `schedule.sql`). Capture `cursor_before < event <=
+   across transactions. Do not synthesize policy events or use `cmd=rebuild`
+   or a Yocto plan-generation request as a policy evaluation barrier.
+   Read raw events and the durable consumer cursor (see `schedule.sql`).
+   Capture `cursor_before < event <=
    cursor_after` as `(tx_id::text::bigint, id)` using the same consumer. Record
    the acknowledgement before releasing scheduler evaluation.
 3. Observe the target complete a warm **quick** check then a **full**
@@ -201,8 +195,8 @@ IDs, not just the currently active jobs. `cancellations` is the sorted unique
 list of canceled/requested job IDs; retain and audit the cancellation records
 alongside history even if the IDs repeat. Put the ordered cursor identities of
 all target output events (such as `build.cancelled`, `build.finished`, and
-`repo.finished`) in `output_events`. Do not include the input policy notification
-or its scan stimulus. Keep the event floor unchanged for the entire zero
+`repo.finished`) in `output_events`. Do not include the input policy notification.
+Keep the event floor unchanged for the entire zero
 sequence so a later attempt or publication pulse cannot be hidden by pruning
 rows or moving the collection window during the case.
 
@@ -282,38 +276,41 @@ the gap and fail collection.
 
 For ordinary jobs report the exact durable `buildinfo` policy and an
 independent capture of `AssignJob.buildinfo` on the wire. For Yocto report
-`task_spec` from the DB, the ordered list of exact execution `closure` unit IDs
-from the installed plan/target invocation, the associated task schema and its
-`disabled` list. Read actual schema/exclusions independently from `YoctoTask`
-for each assignment; do not copy the durable projection into `assignment`.
-Before an assignment exists, project the schema from list presence (empty = 1,
-nonempty = 2), but do not invent an assignment on a scheduled row. Job state,
-attempt and lease ID must come from durable observations.
+`task_spec` from the DB and the ordered list of exact execution `closure` unit
+IDs from the installed plan/target invocation. `task_spec.check_policy` is the
+project default (`project_enabled`) and the ordered `overrides` array keyed by
+(`layer`, `recipe_path`), each with `enabled`. Read that same policy independently
+from the actual `YoctoTask` for each assignment; do not copy the durable
+projection into `assignment` or invent an assignment on a scheduled row.
+Job state, attempt and lease ID must come from durable observations.
 
 ### Malformed Yocto tasks (`malformed`)
 
-Run four paired controls against the current build, following the documented
+Run six paired controls against the current build, following the documented
 v1 worker wire protocol, with otherwise authentic session/data and a worker
 that supports Yocto. Use independent encoding/decoding from the checked-in
 protobuf schema; the Rust replay does not invoke the production codec. Create
 over-budget input through the real scheduling boundary, comparing the normal
 accepted estimate and the rejected
 estimate with the documented encoded task budget (16 MiB minus 16 KiB). On a
-separate isolated protocol boundary, send a real schema-2 assignment with a
-permutation of two valid exclusions, one sorted exclusion outside the actual
-closure, and an unknown schema carrying the original valid exclusions. For
-these, a harness may act as the worker's protocol peer to deliver the invalid
+separate isolated protocol boundary, send assignments with reversed overrides,
+a repeated recipe origin, an absolute recipe path, a missing policy message,
+and a policy with its `project_enabled` bit absent. A harness may act as the
+worker's protocol peer to deliver the invalid
 input, but must observe the **real** decoder/executor's behavior; don't bypass
 validation with a mock receiver or patch the current build. Record the unmodified
 response in private scratch and normalize the verified refusal reason to
-`budget`, `order`, `closure`, or `schema`. A transport failure, timeout or
+`budget`, `order` (including a duplicate identity), `identity` (invalid
+recipe path), or `policy` (missing message or project default). A transport failure, timeout or
 worker that was never ready is not a correct rejection. Verify zero new
 scheduler jobs (budget), zero execution starts for the bad task and one real
 executor start for its corrected control; retain the matched decision logs.
 
 `probe` takes `boundary` (`scheduler` for budget, `worker` otherwise) and
-`envelope` (`schema`, `disabled`, plus `min_task_bytes` only for the
-over-budget stimulus). Return the observed `schema`, `disabled`, `task_bytes`,
+`envelope` (`check_policy`, plus `min_task_bytes` only for the over-budget
+stimulus). `null` means the policy message was omitted; an omitted JSON
+`project_enabled` key means the optional wire field was absent, not false.
+Return the observed `check_policy`, `task_bytes`,
 `refused`, `reason`, `receipt`, `jobs_created`, and `executor_starts`. Measure
 job creation and executor starts for that probe only, not the combined pair.
 

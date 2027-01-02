@@ -183,7 +183,7 @@ reproduce them from the checkout used to build the image:
 These smoke tests do not replace qualification of the deployment host.
 
 Have the platform administrator follow
-the [revision-4 cutover procedure](../helm/ubs/README.md#cut-over-workergateway-to-revision-4)
+the [revision-5 rollout procedure](../helm/ubs/README.md#yocto-check-policy-and-workergateway-revision-5)
 when replacing older workers. Verify that the worker advertises the
 intended distinct pool and `x86_64` Podman container offers, and confirm
 a matching resource grant, accepted registration and a live session
@@ -443,7 +443,7 @@ deployment-authorized policy labels, never workload routing.
 These are native builds, not cross builds. Every KVM package job needs a
 resource grant and a matching project recipe and repository configuration;
 Alpine requires `Type: apk`, `Binarytype: apk`, and `Repotype: apk`. The
-Worker and dispatcher both require revision 4. PESIGN and project
+Worker and dispatcher both require revision 5. PESIGN and project
 certificate/key recipe directives remain RPM-only on the native KVM route.
 
 For each attempt, the worker selects `kernel-ubs` from the project's
@@ -637,7 +637,9 @@ and compares the source and exempt RPMs byte for byte.
 
 ## Upgrade package workers
 
-Follow the [revision-4 cutover procedure](../helm/ubs/README.md#cut-over-workergateway-to-revision-4).
+Follow the [revision-5 rollout procedure](../helm/ubs/README.md#yocto-check-policy-and-workergateway-revision-5).
+If upgrading from before revision 4, also apply the
+[worker configuration and routing migration](../helm/ubs/README.md#cut-over-workergateway-to-revision-4).
 Drain the old workers before replacing their binaries. Remove `build.vm_type`.
 For KVM, move `build.vm` to `provider.kvm.vm` and native KVM budget settings
 to `provider.kvm.budget`. Move the low/high disk watermarks to `provider`.
@@ -694,7 +696,7 @@ administrator-approved policy labels.
 Install the systemd unit with `Delegate=yes`, run `systemctl daemon-reload`,
 and validate the configuration before restarting the drained worker.
 Native KVM requires writable cgroup v2
-delegation for CPU and memory and worker protocol revision 4; it does not
+delegation for CPU and memory and worker protocol revision 5; it does not
 fall back to a less restrictive setup.
 
 ### Native KVM sparse root disks

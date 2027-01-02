@@ -94,7 +94,6 @@ struct SpecEdit<'a, T> {
     comment: Option<&'a str>,
     precondition: Precondition<'a>,
     scmsync: ScmsyncEdit<'a>,
-    schema_v2: bool,
 }
 
 enum ScmsyncEdit<'a> {
@@ -103,13 +102,12 @@ enum ScmsyncEdit<'a> {
 }
 
 impl<'a> ConditionalEdit<'a> {
-    fn with_spec<T>(self, spec: T, schema_v2: bool) -> SpecEdit<'a, T> {
+    fn with_spec<T>(self, spec: T) -> SpecEdit<'a, T> {
         SpecEdit {
             spec,
             comment: self.comment,
             precondition: Precondition::IfMatch(self.expected),
             scmsync: ScmsyncEdit::Preserve,
-            schema_v2,
         }
     }
 }
@@ -299,7 +297,6 @@ pub(crate) async fn write_project_meta(
         comment: edit.comment,
         precondition: edit.precondition,
         scmsync: ScmsyncEdit::Replace(scm_url.as_deref()),
-        schema_v2: true,
     };
     let (_, xml) =
         write_project_spec(state, principal, login, project, edit, explicit_access).await?;
@@ -319,7 +316,6 @@ async fn write_project_spec(
         comment,
         precondition,
         scmsync,
-        schema_v2,
     } = edit;
 
     let mut tx = write_lock(state, project).await?;
@@ -346,11 +342,6 @@ async fn write_project_spec(
         }
         Err(denial) => return Err(denial.into()),
     };
-    check_flag_schema(
-        schema_v2,
-        previous.as_ref().map(|meta| meta.children.flags.as_slice()),
-        &spec.children.flags,
-    )?;
     validate_layer_repository(role, &spec.children.repositories)?;
     let previous_url = previous.as_mut().and_then(|meta| meta.scmsync.take());
     spec.scmsync = match scmsync {
@@ -655,7 +646,6 @@ pub(crate) async fn edit_project_spec(
     principal: &Principal,
     project: &ProjectName,
     edit: ConditionalEdit<'_>,
-    schema_v2: bool,
     amend: impl FnOnce(&mut ProjectMetaSpec),
 ) -> Result<(ProjectMetaSpec, String), ApiError> {
     let login = login(principal)?;
@@ -669,7 +659,7 @@ pub(crate) async fn edit_project_spec(
         principal,
         login,
         project,
-        edit.with_spec(spec, schema_v2),
+        edit.with_spec(spec),
         false,
     )
     .await
@@ -691,7 +681,6 @@ pub(crate) async fn replace_project_repositories(
             expected,
             comment: None,
         },
-        true,
         |spec| amend_repositories(&mut spec.children, repositories),
     )
     .await?;
@@ -780,7 +769,6 @@ pub(crate) async fn write_package_meta(
         comment: edit.comment,
         precondition: edit.precondition,
         scmsync: ScmsyncEdit::Replace(scm_url.as_deref()),
-        schema_v2: true,
     };
     let (_, xml) = write_package_spec(state, principal, login, project, package, edit).await?;
     Ok(xml)
@@ -799,7 +787,6 @@ async fn write_package_spec(
         comment,
         precondition,
         scmsync,
-        schema_v2,
     } = edit;
     let mut tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
@@ -828,11 +815,6 @@ async fn write_package_spec(
             }
             Err(denial) => return Err(denial.into()),
         };
-    check_flag_schema(
-        schema_v2,
-        previous.as_ref().map(|meta| meta.children.flags.as_slice()),
-        &spec.children.flags,
-    )?;
     let role = scm::project_role(&mut tx, project_id).await?;
     if role == Some(YoctoRole::Layer)
         && (explicit_visibility
@@ -935,7 +917,6 @@ pub(crate) async fn edit_package_spec(
     project: &ProjectName,
     package: &PackageName,
     edit: ConditionalEdit<'_>,
-    schema_v2: bool,
     amend: impl FnOnce(&mut PackageMetaSpec),
 ) -> Result<(PackageMetaSpec, String), ApiError> {
     let login = login(principal)?;
@@ -953,7 +934,7 @@ pub(crate) async fn edit_package_spec(
         login,
         project,
         package,
-        edit.with_spec((spec, false), schema_v2),
+        edit.with_spec((spec, false)),
     )
     .await
 }
@@ -1026,22 +1007,6 @@ pub(crate) async fn set_lock(
     finish_write(state, project, tx).await?;
     // source_project_command_controller.rb:48,58 and source_package_command_controller.rb:70.
     Ok(api_ok())
-}
-
-fn check_flag_schema(
-    schema_v2: bool,
-    previous: Option<&[FlagSpec]>,
-    proposed: &[FlagSpec],
-) -> Result<(), ApiError> {
-    let has_check = |flags: &[FlagSpec]| flags.iter().any(|flag| flag.kind == FlagKind::Check);
-    if !schema_v2 && previous.is_some_and(has_check) && !has_check(proposed) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "flag_schema_outdated",
-            "Refresh before saving build flags to avoid removing check rules",
-        ));
-    }
-    Ok(())
 }
 
 fn change_lock(flags: &mut Vec<FlagSpec>, action: LockAction) -> Result<(), ApiError> {

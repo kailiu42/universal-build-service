@@ -47,7 +47,6 @@ impl fmt::Display for CheckState {
 pub enum Layer {
     Project,
     Package,
-    Composition,
     Default,
 }
 
@@ -56,7 +55,6 @@ impl fmt::Display for Layer {
         f.write_str(match self {
             Self::Project => "project",
             Self::Package => "package",
-            Self::Composition => "composition package",
             Self::Default => "default",
         })
     }
@@ -87,15 +85,20 @@ pub enum CheckError {
 enum Target<'a> {
     Project(&'a str),
     Package(&'a str, &'a str),
-    Composition(&'a str, &'a str),
 }
 
-impl Target<'_> {
+impl<'a> Target<'a> {
+    fn meta(self) -> MetaTarget<'a> {
+        match self {
+            Self::Project(project) => MetaTarget::Project(project),
+            Self::Package(project, package) => MetaTarget::Package(project, package),
+        }
+    }
+
     fn layer(self) -> Layer {
         match self {
             Self::Project(_) => Layer::Project,
             Self::Package(..) => Layer::Package,
-            Self::Composition(..) => Layer::Composition,
         }
     }
 
@@ -103,7 +106,6 @@ impl Target<'_> {
         match self {
             Self::Project(_) => "project",
             Self::Package(..) => "package",
-            Self::Composition(..) => "check",
         }
     }
 
@@ -113,8 +115,6 @@ impl Target<'_> {
             Self::Package(project, package) => {
                 attrs.name.as_deref() == Some(package) && attrs.project.as_deref() == Some(project)
             }
-            // This resource is already bound to the logical target by the API path.
-            Self::Composition(..) => true,
         };
         if matches {
             Ok(())
@@ -128,7 +128,6 @@ fn target_url(remote: &Remote<'_>, target: Target<'_>) -> Result<url::Url, ApiEr
     let path: &[&str] = match target {
         Target::Project(project) => &["source", project, "_meta"],
         Target::Package(project, package) => &["source", project, package, "_meta"],
-        Target::Composition(project, package) => &["source", project, "_yocto", "check", package],
     };
     remote.base.join(path, &[])
 }
@@ -153,39 +152,11 @@ impl<'client> Remote<'client> {
         project: &'target str,
         package: Option<&'target str>,
     ) -> Result<CheckRules<'remote, 'target, 'client>, CheckError> {
-        let (target, response) = if let Some(package) = package {
-            match self
-                .meta_get(MetaTarget::Package(project, package), MetaRead::default())
-                .await
-            {
-                Ok(response) => (Target::Package(project, package), response),
-                // Ordinary metadata checks exact source-package ownership. Only its
-                // typed absence can lead to the composition's logical-package API,
-                // which independently checks ownership by current plans or saved rules.
-                Err(
-                    error @ ApiError::Http {
-                        code: StatusCode::NOT_FOUND,
-                        ..
-                    },
-                ) if error.error_code() == Some("unknown_package") => {
-                    let response = self
-                        .send(
-                            Method::GET,
-                            &["source", project, "_yocto", "check", package],
-                            &[],
-                            RequestBody::Empty,
-                        )
-                        .await?;
-                    (Target::Composition(project, package), response)
-                }
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            let response = self
-                .meta_get(MetaTarget::Project(project), MetaRead::default())
-                .await?;
-            (Target::Project(project), response)
+        let target = match package {
+            Some(package) => Target::Package(project, package),
+            None => Target::Project(project),
         };
+        let response = self.meta_get(target.meta(), MetaRead::default()).await?;
         if response.url() != &target_url(self, target)? {
             return Err(CheckError::Identity);
         }
@@ -222,7 +193,7 @@ impl CheckRules<'_, '_, '_> {
         if let Some(rule) = self.document.resolve(repo, arch) {
             return Ok((self.target.layer(), rule.state, rule.scope()));
         }
-        if let Target::Package(project, _) | Target::Composition(project, _) = self.target {
+        if let Target::Package(project, _) = self.target {
             if self.baseline.is_none() {
                 let response = self
                     .remote
@@ -412,14 +383,7 @@ impl Document {
                         }
                         target.verify(&attrs)?;
                         root = Some(Element::open(start, end, empty, attrs.any));
-                        if !empty && matches!(target, Target::Composition(..)) {
-                            check_depth = Some(1);
-                        }
-                    } else if depth == 1
-                        && !matches!(target, Target::Composition(..))
-                        && name == "check"
-                        && !attrs.namespaced
-                    {
+                    } else if depth == 1 && name == "check" && !attrs.namespaced {
                         if check.is_some() {
                             return Err(CheckError::Document);
                         }
@@ -519,7 +483,6 @@ impl Document {
         }
         let existing = self.rules.iter().find(|rule| rule.scope() == scope);
         let mut xml = self.xml;
-        let composition = matches!(target, Target::Composition(..));
         match (existing, state) {
             (Some(rule), Some(state)) if state != rule.state => {
                 let len = rule.state.tag().len();
@@ -530,17 +493,12 @@ impl Document {
                 xml.replace_range(name..name + len, state.tag());
             }
             (Some(rule), None) => {
-                let container = if composition {
-                    self.root
-                } else {
-                    self.check.ok_or(CheckError::Document)?
-                };
+                let container = self.check.ok_or(CheckError::Document)?;
                 if !container.attributes
                     && xml[container.content..rule.span.start].trim().is_empty()
                     && xml[rule.span.end..container.close].trim().is_empty()
                 {
-                    let replacement = if composition { "<check/>" } else { "" };
-                    xml.replace_range(container.start..container.end, replacement);
+                    xml.replace_range(container.start..container.end, "");
                 } else {
                     xml.replace_range(rule.span.clone(), "");
                 }
@@ -553,9 +511,7 @@ impl Document {
                     }
                 }
                 rule.push_str("/>");
-                if composition {
-                    self.root.insert(&mut xml, "check", &rule);
-                } else if let Some(check) = self.check {
+                if let Some(check) = self.check {
                     check.insert(&mut xml, "check", &rule);
                 } else {
                     self.root

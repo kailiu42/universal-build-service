@@ -9,6 +9,8 @@ import { useSession } from "../../auth";
 import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
 import { useClientPagination } from "../../pagination/usePagination";
+import { PackageFlags } from "../package/PackageFlagsPage";
+import { InheritedTargetCheck } from "../project/FlagMatrix";
 import { UnitGraph, UnitLink } from "./UnitGraph";
 
 const targetRoute = "/projects/$project/yocto-builds/$repository/$arch";
@@ -348,6 +350,24 @@ function InstalledUnit({
           <Pagination {...causes.pagination} label="Direct causes" />
         ) : null}
       </section>
+      {data.composition_package === null ? (
+        <InheritedTargetCheck
+          project={project}
+          repository={repository}
+          arch={arch}
+        />
+      ) : (
+        <section aria-labelledby="yocto-unit-package">
+          <h3 id="yocto-unit-package">
+            Composition package: {data.composition_package}
+          </h3>
+          <PackageFlags
+            key={data.composition_package}
+            project={project}
+            packageName={data.composition_package}
+          />
+        </section>
+      )}
       <section aria-labelledby="yocto-unit-appends">
         <h3 id="yocto-unit-appends">Effective appends</h3>
         {data.appends.length ? (

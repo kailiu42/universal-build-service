@@ -168,20 +168,24 @@ async fn wait_reason_pages_keep_package_and_yocto_jobs_separate() {
         .await
         .expect("simulate a legacy Yocto job with no frozen write domain");
     sqlx::query(
-        "UPDATE build_jobs SET task_spec = jsonb_set(task_spec, '{check_disabled_units}', $2)
+        "UPDATE build_jobs SET task_spec = jsonb_set(task_spec, '{check_policy}', $2)
          WHERE id = $1",
     )
     .bind(explicit.get())
-    .bind(serde_json::json!([]))
+    .bind(serde_json::json!({"project_enabled": false, "overrides": [
+        {"layer": "Layer", "recipe_path": "recipes/dep.bb", "enabled": true},
+    ]}))
     .execute(f.pool())
     .await
     .expect("store explicitly enabled checks");
     sqlx::query(
-        "UPDATE build_jobs SET task_spec = jsonb_set(task_spec, '{check_disabled_units}', $2)
+        "UPDATE build_jobs SET task_spec = jsonb_set(task_spec, '{check_policy}', $2)
          WHERE id = $1",
     )
     .bind(last.get())
-    .bind(serde_json::json!(["dep"]))
+    .bind(serde_json::json!({"project_enabled": true, "overrides": [
+        {"layer": "Layer", "recipe_path": "recipes/dep.bb", "enabled": false},
+    ]}))
     .execute(f.pool())
     .await
     .expect("store a frozen check exclusion");

@@ -172,7 +172,7 @@ impl Probe {
         let selection = job
             .selection
             .as_ref()
-            .context("missing revision-4 selection")?;
+            .context("missing assignment selection")?;
         ensure!(
             selection.provider == i32::from(self.control.provider)
                 && selection.execution_class == i32::from(self.control.class)

@@ -3,10 +3,11 @@ import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { expect, test } from "vitest";
+import { beforeEach, expect, test } from "vitest";
 import { queryClient, sessionOptions, type Schema } from "../../api/client";
 import { createAppRouter } from "../../router";
 import { anonymous, authenticated } from "../../test/fixtures";
+import { flagBaseline } from "../../test/fixtures/p1";
 import { problemResponse, server } from "../../test/server";
 
 const unit = "hello:target";
@@ -16,12 +17,14 @@ const plansPath = "/ui-api/v1/projects/Factory/yocto/plans";
 const unitPath = `${plansPath}/images/aarch64/units/:unit`;
 const graphPath = `${unitPath}/graph`;
 const diffPath = `${unitPath}/sigdiff/do_compile`;
+const baselinePath = "/ui-api/v1/projects/Factory/flag-baseline";
 
 const detail: Schema["YoctoUnitDetail"] = {
   unit,
   pn: "hello",
   layer: "recipes",
   recipe_path: "recipes-core/hello/hello.bb",
+  composition_package: null,
   commit: "recipe-commit",
   signature: "current-signature",
   last_success_signature: "previous-signature",
@@ -40,6 +43,29 @@ const graph: Schema["YoctoGraph"] = {
   edges: [{ from: unit, to: variant }],
   truncated: false,
 };
+
+beforeEach(() => {
+  server.use(
+    http.get(baselinePath, () =>
+      HttpResponse.json({
+        ...flagBaseline,
+        targets: flagBaseline.targets.map((target) => ({
+          ...target,
+          repository: "images",
+          check:
+            target.arch === "aarch64"
+              ? {
+                  state: "disable",
+                  source: "project",
+                  repository: "images",
+                  arch: null,
+                }
+              : target.check,
+        })),
+      } satisfies Schema["ProjectFlagBaseline"]),
+    ),
+  );
+});
 
 function targets(generation: number): Schema["YoctoTargetPlan"][] {
   return [
@@ -117,6 +143,14 @@ test("expands one direction with the keyboard and keeps cyclic edges and PN vari
   expect(requests).toEqual([[unit, "both", "1"]]);
   expect(screen.getByText("append-commit")).toBeVisible();
   expect(screen.getByText("previous-signature")).toBeVisible();
+  expect(
+    await screen.findByText(
+      "images / aarch64: Disabled (Project · Repository images)",
+    ),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Edit flags" }),
+  ).not.toBeInTheDocument();
   expect(screen.getByRole("link", { name: "image:target" })).toBeVisible();
   expect(diffRequests).toBe(0);
 

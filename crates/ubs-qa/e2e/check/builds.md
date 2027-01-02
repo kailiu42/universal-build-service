@@ -20,12 +20,12 @@ evidence bytes. Install the host package readers listed below.
 
 | Action | Additional request | Result and effect |
 |---|---|---|
-| `provision` | — | Allocate an isolated target; return `project`, `repository`, and measured `tool_version` (ordinary) or `bitbake_version` (Yocto). Pin arch, backend and scheduler mode. Ordinary Debian uses effective job budget 2 with no optional Debian tool fields. |
+| `provision` | — | Allocate an isolated target; return `project`, `repository`, and measured `tool_version` (ordinary) or `bitbake_version` and the fixture `layer_project` (Yocto). Pin arch, backend and scheduler mode. Ordinary Debian uses effective job budget 2 with no optional Debian tool fields. |
 | `release` | — | Tear down target resources without removing files in `scratch`. |
 | `install-dependency` | `source` | Build and publish that dependency fixture as a separate package ready for target dependency resolution. |
 | `set-postcheck` | `fatal` | Arm/disarm a QA-only injection of the fatal RPM `Postcheck` rule at the typed native `BuildSpec` launcher boundary, scoped to this target. Neither worker nor `ubsc` carries such a rule from project settings. The instrumented lab must support the tested isolation backend; do not bypass runtime validation or claim ordinary project configuration enables it. |
 | `stage-source` | `source`, `corrupt_source_digest` | Stage this source snapshot for the probe package and any local checkout. With corruption requested, fault the actual input manifest or transfer, not the recipe file. Local `ubsc` pins the checkout bytes itself; inject after pinning and before native input integrity verification, not by just changing the checkout. |
-| `set-check` | `enabled` (ordinary) or `disabled` (Yocto logical package names) | Write scoped policy. For Yocto replace the disabled set, letting normal policy processing expand variants; return the change `event` when a write occurs. |
+| `set-check` | `enabled` (ordinary) or `project_enabled` and `package_overrides` (Yocto) | Write scoped policy through ordinary `_meta` or `/flags` using the current strong ETag. For Yocto, set the composition's default and replace Check overrides on its real fixture packages; `package_overrides` maps package names to booleans, and packages omitted from it inherit. Return the change `event` when a write occurs. |
 | `submit` | Ordinary: none. Yocto: `workspace`, `targets`, `ignore_sstate` | Request one server job with the supplied target/force parameters; return `{"id": "<actual job ID>"}`. |
 | `collect-job` | `id` | Wait for terminal state and fetch the correlated observation described below. |
 | `prepare-local` | `id` | Return `ubsc` (pinned executable), `cwd` (checkout), optional `env` and `global_args` (e.g. config path). Set up observation without invalidating cached build metadata, changing policy, or contacting the disconnected API. The driver supplies `build --backend BACKEND --clean`, target, recipe and flags. |
@@ -33,7 +33,7 @@ evidence bytes. Install the host package readers listed below.
 | `local-settings` | — | Return `meta` and `local_settings` as absolute paths to actual remote `_meta` and local policy settings/checkout state captures. Do not include build output caches as policy settings. |
 | `set-local-api` | `available` | Disconnect/reconnect the checkout's endpoint without deleting its metadata or packages. Local process tracking and capture must still be available. |
 | `prepare-buildspec` | `source`, `id` (ordinary enabled-pass) | Return `seed`, the raw input directory for the separate [configured Debian trial](debian-configured.md). |
-| `stage-yocto` | `layer`, `fragment` (basename under `conf/`) | Publish the layer, activate its scenario config; do not enable native `[noexec]` controls. |
+| `stage-yocto` | `layer`, `fragment` (basename under `conf/`), `package_recipes` | Publish the layer, activate its scenario config, create the local metadata packages, and persist the requested `package_recipes` map in the composition `_yocto` document. Do not enable native `[noexec]` controls. |
 | `fresh-yocto-workspace` | `runtime` (`worker` or `native`), `layer`, `fragment` | Return a workspace handle (JSON object) selecting an empty private execution workspace/TMPDIR and a separate cache namespace. |
 | `clear-sstate` | `workspace` | Clear both local and reachable mirror execution sstate for this workspace. |
 | `restore-sstate-seed` | `workspace`, `runtime`, `layer`, `fragment`, `scenario`, `config` (native postread file path or `null`) | Populate the trial's cache namespace with real compatible sstate archives from a known-good seed. Do not restore a TMPDIR. Keep worker/native, failed QA, forced and successful trial caches separate. |
@@ -192,7 +192,11 @@ against the same target and settings without intervening policy writes.
 ## Yocto
 
 Install the supplied layer (`recipes/yocto`) in a real Scarthgap/BitBake 2.8
-environment. Use the provided config fragments
+environment. The driver gives each recipe that needs a policy override a
+real composition package with a distinct name (for example,
+`policy-ubs-check-a`). `_yocto` binds that package to the exact configured
+Layer and layer-relative recipe path, not to its PN; A's target and native
+variants built from the same recipe share that rule. Use the provided config fragments
 without changing the recipe graph; the unchanged physical layer and scenario
 config are part of the captured source snapshot even for a conflict target.
 Use each in-use architecture/backend and clear the execution cache for cold
@@ -201,14 +205,15 @@ the lab cache, start with an empty private workspace/TMPDIR, and preserve the
 actual cache key/response and runqueue setscene completion. Real cache reuse
 must not make it look as if a task was skipped by policy.
 
-`evidence.json` keys are `cell`, `bitbake_version` (actual `2.8[.N]`),
+`evidence.json` keys are `cell`, `bitbake_version` (actual `2.8[.N]`), `layer_project`,
 `attempts`, and `toggle`. Each Yocto observation contains:
 
 * `attempt`, as above; include the actual `qa-base.inc`, applicable case
   configuration fragment and the layer's `run-ptest` in `inputs`.
 * `frozen`, a descriptor for JSON with `mode`, actual dispatched `targets`
-  and `units`, and stored `check_disabled_units` and `ignore_sstate` arrays
-  (empty arrays may be omitted). Take these from the correlated stored job
+  and `units`, `check_policy` (`project_enabled` and an `overrides` array of
+  `layer`, `recipe_path`, `enabled` records), and `ignore_sstate` (may be
+  omitted when empty). Take these from the correlated stored job
   and assignment, not current policy. Capture the full configured target
   closure, including dependencies.
 * `receipt`, a descriptor for the unchanged runner report JSON (`schema_version`,
@@ -273,8 +278,11 @@ barriers, not a sleep. `toggle` contains `source_job`, `rebuild_job`,
 `change_event`, `consumed_event`, `quick_event`, `full_event`, `before`, and
 `after`. The job IDs identify the two correlated attempts. Watermarks are
 comparable event IDs, all three at or above the change event. `before` and
-`after` are descriptors under `toggle/` and contain JSON with `check_enabled`,
+`after` are descriptors under `toggle/` and contain JSON with the active
+`check_policy` (project default and the configured recipe overrides as read
+from live metadata),
 `jobs` (IDs), `plan_sha256`, `successful_signatures` (unit to actual
 signature), `artifacts` (name to SHA-256), and `publications` (IDs).
 Take the after snapshot **before** requesting the explicit rebuild. Only
-`check_enabled` may differ across that quiet window.
+A's disabled override may disappear across that quiet window; the default
+remains enabled.

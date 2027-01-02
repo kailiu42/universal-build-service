@@ -35,7 +35,6 @@ import {
   useClientPagination,
   useCursorPagination,
 } from "../../pagination/usePagination";
-import { CompositionCheckEditor } from "./CompositionCheckEditor";
 
 const targetsRoute = "/projects/$project/yocto-builds";
 const targetRoute = `${targetsRoute}/$repository/$arch` as const;
@@ -122,7 +121,7 @@ function usePlanRequests(project: string, sessionKey: string) {
   return { requests: [...requests.values()], mutation, submitting };
 }
 
-function useCompositionPermissions(project: string, sessionKey: string) {
+function useCanRequestBuild(project: string, sessionKey: string) {
   const session = useSession();
   const detail = useQuery({
     queryKey: [...keys.project(project), sessionKey],
@@ -145,16 +144,7 @@ function useCompositionPermissions(project: string, sessionKey: string) {
     !detail.data.locked
       ? detail.data.permissions
       : undefined;
-  return {
-    canWrite: !!permissions?.rebuild,
-    mayEdit: !!permissions?.edit_meta,
-    refreshPermissions: async () => {
-      const latest = await detail.refetch();
-      return latest.isSuccess
-        ? !latest.data.locked && latest.data.permissions.edit_meta
-        : undefined;
-    },
-  };
+  return !!permissions?.rebuild;
 }
 
 function TargetPhase({ target }: { target: TargetPlan }) {
@@ -205,10 +195,7 @@ function Targets({
   project: string;
   sessionKey: string;
 }) {
-  const { canWrite, mayEdit, refreshPermissions } = useCompositionPermissions(
-    project,
-    sessionKey,
-  );
+  const canWrite = useCanRequestBuild(project, sessionKey);
   const { requests, mutation, submitting } = usePlanRequests(
     project,
     sessionKey,
@@ -262,14 +249,7 @@ function Targets({
       ) : !query.isFetchedAfterMount || !query.data ? (
         <p role="status">Loading build targets…</p>
       ) : !query.data.length ? (
-        <>
-          <p>No Yocto build targets are configured.</p>
-          <CompositionCheckEditor
-            project={project}
-            mayEdit={mayEdit}
-            refreshPermissions={refreshPermissions}
-          />
-        </>
+        <p>No Yocto build targets are configured.</p>
       ) : (
         <>
           {canWrite && (
@@ -350,10 +330,7 @@ function BuildTarget({
 }) {
   const { project, repository, arch } = target;
   const client = useQueryClient();
-  const { canWrite, mayEdit, refreshPermissions } = useCompositionPermissions(
-    project,
-    sessionKey,
-  );
+  const canWrite = useCanRequestBuild(project, sessionKey);
   const { requests, mutation, submitting } = usePlanRequests(
     project,
     sessionKey,
@@ -443,11 +420,6 @@ function BuildTarget({
             <p role="alert">{problemMessage(mutation.error)}</p>
           )}
           {request && <RequestResult request={request} target={row} />}
-          <CompositionCheckEditor
-            project={project}
-            mayEdit={mayEdit}
-            refreshPermissions={refreshPermissions}
-          />
           {plan === undefined ? (
             <p>No plan has been installed for this target.</p>
           ) : (

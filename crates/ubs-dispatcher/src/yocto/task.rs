@@ -1,7 +1,7 @@
 use ubs_db::build::{BuildError, jobs::YoctoAssignmentView};
 use ubs_proto::{
     worker::v1 as wire,
-    yocto::{task, validate_task_payload},
+    yocto::{task, validate_task},
 };
 
 pub(crate) fn assemble(mut view: YoctoAssignmentView) -> Result<wire::YoctoTask, BuildError> {
@@ -11,6 +11,6 @@ pub(crate) fn assemble(mut view: YoctoAssignmentView) -> Result<wire::YoctoTask,
         |project| view.storage_urls.remove(project),
     )
     .map_err(|_| BuildError::InvalidInput)?;
-    validate_task_payload(&task).map_err(|_| BuildError::InvalidInput)?;
+    validate_task(&task).map_err(|_| BuildError::InvalidInput)?;
     Ok(task)
 }

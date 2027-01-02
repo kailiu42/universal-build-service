@@ -58,12 +58,8 @@ export function AssignmentEditor<T>({
   const reloadFocus = useRef<"edit" | "status" | "retry" | null>(null);
   const editing = draft !== null;
   const busy = save.isPending || reloading || checkingBaseline;
-  const problem = save.error instanceof ProblemError ? save.error : null;
-  const status = problem?.status;
-  const outdatedSchema =
-    title === "Flags" &&
-    status === 409 &&
-    problem?.code === "flag_schema_outdated";
+  const status =
+    save.error instanceof ProblemError ? save.error.status : undefined;
   const preconditionFailed = status === 412 || status === 428;
   const snapshot = source.data;
   const mayWrite =
@@ -88,11 +84,11 @@ export function AssignmentEditor<T>({
   }, [editing, onEditingChange]);
 
   useLayoutEffect(() => {
-    writeAllowed.current = canEdit && !needsReload && !outdatedSchema;
+    writeAllowed.current = canEdit && !needsReload;
     return () => {
       writeAllowed.current = false;
     };
-  }, [canEdit, needsReload, outdatedSchema]);
+  }, [canEdit, needsReload]);
 
   useEffect(() => {
     if (editing && !wasEditing.current) panel.current?.focus();
@@ -143,7 +139,7 @@ export function AssignmentEditor<T>({
   );
 
   async function submit() {
-    if (!draft || busy || !canEdit || needsReload || outdatedSchema) return;
+    if (!draft || busy || !canEdit || needsReload) return;
     if (refreshBaseline) {
       setCheckingBaseline(true);
       const latest = await refreshBaseline().finally(() =>
@@ -254,9 +250,7 @@ export function AssignmentEditor<T>({
           tabIndex={-1}
           ref={needsReload || reloading ? undefined : errorSummary}
         >
-          {outdatedSchema
-            ? "This page uses an older flags schema. Refresh the page before editing flags again; refreshing discards this draft."
-            : problemMessage(save.error)}
+          {problemMessage(save.error)}
         </div>
       )}
       <div className="core-toolbar">
@@ -349,7 +343,6 @@ export function AssignmentEditor<T>({
                   !canEdit ||
                   busy ||
                   needsReload ||
-                  outdatedSchema ||
                   Boolean(
                     refreshBaseline &&
                     (baselineChanged || baselineVersion === undefined),

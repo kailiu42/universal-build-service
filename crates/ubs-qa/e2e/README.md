@@ -376,8 +376,8 @@ worker container's previous state. A failed setup, port-forward, fixture
 import, or build is not evidence that a regression was reproduced. Do not
 share kubeconfig, credentials, tokens, raw Secret output, or unreviewed logs.
 
-Revision 4 is an atomic cutover; this launcher never mixes current and
-historical WorkerGateway artifacts. To reproduce a historical comparison, first
+This launcher uses WorkerGateway revision 5 and never mixes current and
+historical artifacts. To reproduce a historical comparison, first
 check out an explicitly pinned legacy revision that contains the original
 pre-cutover drain launcher and its matching wire client. Run the legacy
 commands **from that checkout**, not from this one; they require access to
@@ -395,7 +395,7 @@ look for idle after the ordered `Ready(0)`/renewal fence while the existing
 attempt is still building. For pre-disconnect, look for idle persisting after
 the stream has closed, before the last heartbeat expires. For pre-exit, look
 for a successful final report followed by the bounded wait expiring without a
-clean drain exit. The revision 4 run tests the fixed behavior, and the
+clean drain exit. The current run tests the fixed behavior, and the
 ordinary XML replay must catch a transient idle on a later heartbeat. Record the revision,
 exact command, first assertion failure, and corresponding current evidence.
 

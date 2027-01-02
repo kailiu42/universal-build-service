@@ -440,7 +440,8 @@ fn yocto(root: &Path, cell: &BuildCell) -> Result<Value> {
             &scope,
             "frozen.json",
             &json!({
-                "mode": "batch", "units": [ROOT, A, B, NATIVE], "check_disabled_units": disabled,
+                "mode": "batch", "units": [ROOT, A, B, NATIVE],
+                "check_policy": fixture_check_policy(disabled.first().copied()),
                 "targets": [conflict.map_or("ubs-check-root:ubs_report", |(target, _)| target)],
                 "ignore_sstate": if case == "manual-fail" { &[ROOT][..] } else { &[] },
             }),
@@ -513,15 +514,15 @@ fn yocto(root: &Path, cell: &BuildCell) -> Result<Value> {
     let toggle = dir.join("toggle");
     fs::create_dir(&toggle)?;
     let mut state = json!({
-        "check_enabled": false, "jobs": [source], "plan_sha256": digest("plan"),
+        "check_policy": fixture_check_policy(Some(A)), "jobs": [source], "plan_sha256": digest("plan"),
         "successful_signatures": {"ubs-check-root": signature},
         "artifacts": {"ubs-check-root.txt": artifact}, "publications": ["publish-1"],
     });
     let before = save(&toggle, "before.json", &state)?;
-    state["check_enabled"] = json!(true);
+    state["check_policy"] = fixture_check_policy(None);
     let after = save(&toggle, "after.json", &state)?;
     let evidence = json!({
-        "cell": cell.id(), "bitbake_version": "2.8.5", "attempts": attempts,
+        "cell": cell.id(), "bitbake_version": "2.8.5", "layer_project": "QA:Layer", "attempts": attempts,
         "toggle": {
             "source_job": source, "rebuild_job": format!("{}-manual-fail", cell.cache),
             "change_event": 30, "consumed_event": 30, "quick_event": 31, "full_event": 31,
@@ -530,6 +531,13 @@ fn yocto(root: &Path, cell: &BuildCell) -> Result<Value> {
     });
     save(&dir, "evidence.json", &evidence)?;
     Ok(evidence)
+}
+
+fn fixture_check_policy(recipe: Option<&str>) -> Value {
+    let overrides = recipe.map(|recipe| json!({
+        "layer": "QA:Layer", "recipe_path": format!("recipes-qa/probes/{recipe}.bb"), "enabled": false
+    }));
+    json!({"project_enabled": true, "overrides": overrides.into_iter().collect::<Vec<_>>()})
 }
 
 #[test]
@@ -738,5 +746,26 @@ fn yocto_replay_rejects_missing_artifacts_and_cache_in_place_of_policy_skip() ->
     let error = verify_yocto(&scope, &cell, &mut BTreeSet::new())
         .expect_err("a matching archive restore is not evidence of policy skip");
     assert!(format!("{error:#}").contains("unexpected disposition for ubs-check-a:do_check"));
+    Ok(())
+}
+
+#[test]
+fn yocto_replay_rejects_a_check_override_for_the_same_path_in_another_layer() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cell = cell("yocto", "scarthgap", "server", "batch", "cold");
+    let mut evidence = yocto(root.path(), &cell)?;
+    let scope = Scope {
+        root: root.path(),
+        dir: format!("builds/{}", cell.id()),
+    };
+    let path = root.path().join(&scope.dir);
+    let attempt = path.join("a-disabled");
+    let mut frozen: Value = serde_json::from_slice(&fs::read(attempt.join("frozen.json"))?)?;
+    frozen["check_policy"]["overrides"][0]["layer"] = json!("QA:OtherLayer");
+    evidence["attempts"][0]["frozen"] = save(&attempt, "frozen.json", &frozen)?;
+    save(&path, "evidence.json", &evidence)?;
+    let error = verify_yocto(&scope, &cell, &mut BTreeSet::new())
+        .expect_err("a matching path in another layer must not disable the selected recipe");
+    assert!(format!("{error:#}").contains("wrong frozen recipe policy"));
     Ok(())
 }

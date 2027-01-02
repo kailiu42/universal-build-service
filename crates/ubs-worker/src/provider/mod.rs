@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use ubs_model::{
     types::{
         Arch, ExecutionCapabilities, ExecutionClass, ExecutionFeature, ExecutionOffer,
-        ExecutionProvider, OfferedWorkload, PackageFormat, Sha256, YoctoExecutor, YoctoTaskSchema,
+        ExecutionProvider, OfferedWorkload, PackageFormat, Sha256, YoctoExecutor,
     },
     yocto::YoctoRelease,
 };
@@ -287,7 +287,6 @@ impl Probed {
                     arch: host.clone(),
                     workload: OfferedWorkload::Yocto {
                         executor,
-                        task_schemas: vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
                         prepare_schemas: if yocto.supports_preparation() {
                             vec![PREPARE_SCHEMA_V1]
                         } else {

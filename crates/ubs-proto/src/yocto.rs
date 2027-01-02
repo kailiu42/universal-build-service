@@ -4,17 +4,18 @@ use std::collections::{BTreeMap, HashSet};
 
 use prost::Message;
 use thiserror::Error;
-use ubs_model::types::{MultibuildName, ProjectName, YoctoTaskSchema};
+use ubs_model::types::{MultibuildName, ProjectName};
 use ubs_model::yocto::{
-    YoctoExecution as FrozenExecution, YoctoInputKind as ModelInputKind, YoctoJobMode, YoctoJobSpec,
+    LayerPath, YoctoExecution as FrozenExecution, YoctoInputKind as ModelInputKind, YoctoJobMode,
+    YoctoJobSpec,
 };
 
 use crate::capability::{IssueError, encoded_claims_len, valid_claims};
 use crate::execution::encode_release;
 use crate::worker::v1::{
-    AssignJob, CacheGrant, CapabilityClaims, LayerGrant, YoctoBitbakeSnapshot, YoctoExecution,
-    YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoPrepareStage,
-    YoctoPrepareTask, YoctoPreviousContext, YoctoRelease, YoctoTask,
+    AssignJob, CacheGrant, CapabilityClaims, LayerGrant, YoctoBitbakeSnapshot, YoctoCheckOverride,
+    YoctoCheckPolicy, YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode,
+    YoctoPrepareStage, YoctoPrepareTask, YoctoPreviousContext, YoctoRelease, YoctoTask,
 };
 use crate::{MAX_MESSAGE_BYTES, MAX_WORKER_ID_BYTES};
 
@@ -27,9 +28,7 @@ const MAX_TARGETS: usize = 256;
 const MAX_LAYERS: usize = 256;
 const MAX_REVISIONS: usize = 4096;
 const MAX_DOMAINS: usize = 16;
-const TASK_SCHEMA_V1: u32 = YoctoTaskSchema::V1 as u32;
-const TASK_SCHEMA_V2: u32 = YoctoTaskSchema::V2 as u32;
-/// First preparation schema, independent of the build task schemas.
+/// First preparation schema, independent of build assignments.
 pub const PREPARE_SCHEMA_V1: u32 = 1;
 
 // Allow for the capability token, job identity, selection, grant, and protobuf framing.
@@ -62,7 +61,7 @@ impl YoctoTaskTooLarge {
 /// # Errors
 ///
 /// Returns an error if the stored mode is retired, execution context or a
-/// snapshot's storage route is missing, or check exclusions are not strictly ordered.
+/// snapshot's storage route is missing, or check overrides are not strictly ordered.
 /// The caller must still validate the resulting task before sending it.
 pub fn task(
     spec: YoctoJobSpec,
@@ -72,18 +71,14 @@ pub fn task(
     if spec.mode != YoctoJobMode::Batch {
         return Err(YoctoTaskError::Mode);
     }
-    validate_check_order(&spec.check_disabled_units)?;
-    let schema_version = if spec.check_disabled_units.is_empty() {
-        TASK_SCHEMA_V1
-    } else {
-        TASK_SCHEMA_V2
-    };
+    if !spec.check_policy.overrides_are_ordered() {
+        return Err(YoctoTaskError::CheckOverrideOrder);
+    }
     let (execution, layers) = execution_payload(
         spec.execution.ok_or(YoctoTaskError::MissingExecution)?,
         storage_url,
     )?;
     Ok(YoctoTask {
-        schema_version,
         plan_id: spec.plan_id,
         mode: YoctoMode::Batch.into(),
         units: units.into_iter().collect(),
@@ -106,11 +101,19 @@ pub fn task(
             .collect(),
         execution: Some(execution),
         ignore_sstate: spec.ignore_sstate,
-        check_disabled_units: spec
-            .check_disabled_units
-            .into_iter()
-            .map(Into::into)
-            .collect(),
+        check_policy: Some(YoctoCheckPolicy {
+            project_enabled: Some(spec.check_policy.project_enabled),
+            overrides: spec
+                .check_policy
+                .overrides
+                .into_iter()
+                .map(|entry| YoctoCheckOverride {
+                    layer: entry.layer.into(),
+                    recipe_path: entry.recipe_path.to_string(),
+                    enabled: entry.enabled,
+                })
+                .collect(),
+        }),
     })
 }
 
@@ -173,24 +176,6 @@ pub fn execution_payload(
     ))
 }
 
-/// Checks that frozen check exclusions belong to the actual execution closure.
-///
-/// Call with the full closure, not just the units reported as job results.
-///
-/// # Errors
-///
-/// Returns an error if any excluded unit is outside the closure.
-pub fn validate_check_disabled_units_in_closure(
-    spec: &YoctoJobSpec,
-    contains: impl FnMut(&MultibuildName) -> bool,
-) -> Result<(), YoctoTaskError> {
-    if spec.check_disabled_units.iter().all(contains) {
-        Ok(())
-    } else {
-        Err(YoctoTaskError::CheckDisabledUnitOutsideClosure)
-    }
-}
-
 /// Checks the task size assuming the largest permitted storage URL for every snapshot.
 ///
 /// This estimates size only; the input spec is expected to be validated.
@@ -198,7 +183,7 @@ pub fn validate_check_disabled_units_in_closure(
 /// # Errors
 ///
 /// Returns an error if the mode is retired, the execution context is missing,
-/// check exclusions are not strictly ordered, or the estimate is too large.
+/// check overrides are not strictly ordered, or the estimate is too large.
 pub fn task_budget<'a>(
     spec: &YoctoJobSpec,
     units: impl IntoIterator<Item = &'a MultibuildName>,
@@ -305,8 +290,8 @@ pub fn grant_budget(execution: &FrozenExecution) -> Result<(), IssueError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum YoctoTaskError {
-    /// The task does not use schema version 1.
-    #[error("unsupported Yocto task schema version")]
+    /// The preparation task does not use schema version 1.
+    #[error("unsupported Yocto preparation schema version")]
     SchemaVersion,
     /// A preparation has no recognized stage or positive frozen context ID.
     #[error("invalid Yocto preparation stage or context")]
@@ -335,18 +320,15 @@ pub enum YoctoTaskError {
     /// An sstate exclusion was listed more than once.
     #[error("duplicate Yocto sstate exclusion")]
     DuplicateIgnoreSstate,
-    /// Check exclusions are present for v1 or absent for v2.
-    #[error("Yocto check exclusions do not match the task schema")]
-    CheckDisabledUnitsVersion,
-    /// A check exclusion is not a valid OBS build unit.
-    #[error("invalid Yocto check exclusion unit")]
-    CheckDisabledUnit,
-    /// Check exclusions are not strictly ascending.
-    #[error("Yocto check exclusions must be unique and sorted")]
-    CheckDisabledUnitOrder,
-    /// A check exclusion is not part of the actual execution closure.
-    #[error("Yocto check exclusion is outside the execution closure")]
-    CheckDisabledUnitOutsideClosure,
+    /// The frozen policy or its project default is missing.
+    #[error("missing Yocto check policy or project default")]
+    MissingCheckPolicy,
+    /// An override does not identify a valid layer and recipe path.
+    #[error("invalid Yocto check override layer or recipe path")]
+    CheckOverrideIdentity,
+    /// Overrides are repeated or not strictly ascending.
+    #[error("Yocto check overrides must be unique and sorted by (layer, recipe_path)")]
+    CheckOverrideOrder,
     /// The execution context is absent.
     #[error("missing Yocto execution context")]
     MissingExecution,
@@ -460,7 +442,7 @@ pub enum YoctoTaskError {
     TooLarge(#[from] YoctoTaskTooLarge),
 }
 
-/// Validates a decoded schema-1 Yocto task without changing its execution context.
+/// Validates a decoded Yocto build task without changing its frozen inputs.
 ///
 /// The absent `core_project` is interpreted as `ubs:oe-core` for layer conflict
 /// validation. The domain chain is checked for structure and input membership,
@@ -471,47 +453,12 @@ pub enum YoctoTaskError {
 ///
 /// # Errors
 ///
-/// Returns [`YoctoTaskError`] for an unsupported schema, missing required data,
-/// or a value that violates the task's syntax, bounds, or consistency rules.
+/// Returns [`YoctoTaskError`] for missing required data or a value that violates
+/// the task's syntax, bounds, or consistency rules.
 pub fn validate_task(task: &YoctoTask) -> Result<(), YoctoTaskError> {
-    if task.schema_version != TASK_SCHEMA_V1 {
-        return Err(YoctoTaskError::SchemaVersion);
-    }
-    validate_task_payload(task)
-}
-
-fn validate_check_order(units: &[impl Ord]) -> Result<(), YoctoTaskError> {
-    if units.windows(2).any(|pair| pair[0] >= pair[1]) {
-        Err(YoctoTaskError::CheckDisabledUnitOrder)
-    } else {
-        Ok(())
-    }
-}
-
-/// Validate a worker task of either supported wire schema.
-///
-/// This checks structure, not execution offer identity or membership in the
-/// actual execution closure.
-///
-/// # Errors
-///
-/// Rejects unknown task schemas, missing required data and contradictory or
-/// malformed payload values.
-pub fn validate_task_payload(task: &YoctoTask) -> Result<(), YoctoTaskError> {
     use YoctoTaskError as E;
 
-    let exclusions = &task.check_disabled_units;
-    match (task.schema_version, exclusions.is_empty()) {
-        (TASK_SCHEMA_V1, true) | (TASK_SCHEMA_V2, false) => {}
-        (TASK_SCHEMA_V1 | TASK_SCHEMA_V2, _) => return Err(E::CheckDisabledUnitsVersion),
-        _ => return Err(E::SchemaVersion),
-    }
-    // MultibuildName preserves wire spelling and orders by its inner string.
-    validate_check_order(exclusions)?;
-    for unit in exclusions {
-        unit.parse::<MultibuildName>()
-            .map_err(|_| E::CheckDisabledUnit)?;
-    }
+    validate_check_policy(task.check_policy.as_ref())?;
     if task.plan_id <= 0 {
         return Err(E::PlanId);
     }
@@ -553,6 +500,27 @@ pub fn validate_task_payload(task: &YoctoTask) -> Result<(), YoctoTaskError> {
         if !is_context_digest(&input.sha256) {
             return Err(E::InputDigest);
         }
+    }
+    Ok(())
+}
+
+fn validate_check_policy(policy: Option<&YoctoCheckPolicy>) -> Result<(), YoctoTaskError> {
+    use YoctoTaskError as E;
+
+    let policy = policy.ok_or(E::MissingCheckPolicy)?;
+    policy.project_enabled.ok_or(E::MissingCheckPolicy)?;
+    let mut previous = None;
+    for entry in &policy.overrides {
+        let key = (&entry.layer, &entry.recipe_path);
+        if entry.layer.parse::<ProjectName>().is_err()
+            || entry.recipe_path.parse::<LayerPath>().is_err()
+        {
+            return Err(E::CheckOverrideIdentity);
+        }
+        if previous.is_some_and(|previous| previous >= key) {
+            return Err(E::CheckOverrideOrder);
+        }
+        previous = Some(key);
     }
     Ok(())
 }
@@ -883,7 +851,8 @@ mod tests {
     use crate::worker::v1::{ResourceGrant, ResourceVector, SessionResponse, session_response};
     use YoctoTaskError as E;
     use ubs_model::yocto::{
-        YoctoInputRef as ModelInputRef, YoctoLayerRef, YoctoSchemaVersion, YoctoSnapshotRef,
+        YoctoCheckOverride as ModelCheckOverride, YoctoInputRef as ModelInputRef, YoctoLayerRef,
+        YoctoSchemaVersion, YoctoSnapshotRef,
     };
 
     fn layer(index: usize) -> YoctoLayerSnapshot {
@@ -899,7 +868,6 @@ mod tests {
 
     fn task() -> YoctoTask {
         YoctoTask {
-            schema_version: 1,
             plan_id: 49,
             mode: YoctoMode::Batch as i32,
             units: vec!["core-image-minimal:debug+qemu".into(), "sdk@variant".into()],
@@ -939,7 +907,10 @@ mod tests {
                 feed_enabled: false,
             }),
             ignore_sstate: vec!["linux-yocto".into()],
-            check_disabled_units: Vec::new(),
+            check_policy: Some(YoctoCheckPolicy {
+                project_enabled: Some(true),
+                overrides: Vec::new(),
+            }),
         }
     }
 
@@ -1081,9 +1052,8 @@ mod tests {
     }
 
     #[test]
-    fn task_keeps_v1_for_legacy_specs_and_freezes_v2_exclusions() {
+    fn task_preserves_frozen_recipe_check_policy() {
         let unit: MultibuildName = "sdk".parse().expect("unit");
-        let dep: MultibuildName = "lib:native".parse().expect("dependency unit");
         let mut spec = YoctoJobSpec {
             version: YoctoSchemaVersion::V1,
             plan_id: 49,
@@ -1092,15 +1062,13 @@ mod tests {
             execution: Some(frozen_execution()),
             inputs: Vec::new(),
             ignore_sstate: Vec::new(),
-            check_disabled_units: Vec::new(),
+            check_policy: Default::default(),
         };
         let convert = |spec| {
             super::task(spec, [unit.as_str().to_owned()], |_| {
                 Some("https://example.test".into())
             })
         };
-        let v1 = convert(spec.clone()).expect("legacy task");
-        assert_eq!(validate_task(&v1), Ok(()));
         assert_eq!(
             convert(YoctoJobSpec {
                 mode: YoctoJobMode::Precise,
@@ -1109,56 +1077,80 @@ mod tests {
             Err(E::Mode)
         );
 
-        spec.check_disabled_units = vec![dep.clone(), unit.clone()];
+        spec.check_policy.project_enabled = false;
+        spec.check_policy.overrides = [("recipes/lib.bb", true), ("recipes/sdk.bb", false)]
+            .into_iter()
+            .map(|(recipe_path, enabled)| ModelCheckOverride {
+                layer: "Base:Layer".parse().expect("layer"),
+                recipe_path: recipe_path.parse().expect("recipe path"),
+                enabled,
+            })
+            .collect();
+        let wire = convert(spec.clone()).expect("task with policy");
+        let decoded = YoctoTask::decode(wire.encode_to_vec().as_slice()).expect("decode task");
+        assert_eq!(validate_task(&decoded), Ok(()));
+        assert_eq!(decoded.units, ["sdk"]);
+        let policy = decoded.check_policy.expect("check policy");
+        assert_eq!(policy.project_enabled, Some(false));
         assert_eq!(
-            validate_check_disabled_units_in_closure(&spec, |name| name == &unit || name == &dep),
-            Ok(())
+            policy.overrides,
+            [
+                YoctoCheckOverride {
+                    layer: "Base:Layer".into(),
+                    recipe_path: "recipes/lib.bb".into(),
+                    enabled: true,
+                },
+                YoctoCheckOverride {
+                    layer: "Base:Layer".into(),
+                    recipe_path: "recipes/sdk.bb".into(),
+                    enabled: false,
+                },
+            ]
         );
-        assert_eq!(
-            validate_check_disabled_units_in_closure(&spec, |name| name == &unit),
-            Err(E::CheckDisabledUnitOutsideClosure)
-        );
-        let v2 = convert(spec.clone()).expect("task with exclusions");
-        assert_eq!(validate_task(&v2), Err(E::SchemaVersion));
-        assert_eq!(validate_task_payload(&v2), Ok(()));
-        assert_eq!(v2.units, ["sdk"]);
-        assert_eq!(v2.check_disabled_units, ["lib:native", "sdk"]);
-        let mut extended = v1.encode_to_vec();
-        assert_eq!(&extended[..2], b"\x08\x01");
-        extended[1] = 2;
-        extended.extend_from_slice(b"\x4a\x0alib:native\x4a\x03sdk");
-        assert_eq!(v2.encode_to_vec(), extended);
-        assert_eq!(YoctoTask::decode(extended.as_slice()).expect("v2 task"), v2);
 
-        spec.check_disabled_units.swap(0, 1);
-        assert_eq!(task_budget(&spec, [&unit]), Err(E::CheckDisabledUnitOrder));
-        assert_eq!(
-            convert(spec).expect_err("out-of-order exclusions"),
-            E::CheckDisabledUnitOrder
-        );
+        spec.check_policy.overrides.swap(0, 1);
+        assert_eq!(task_budget(&spec, [&unit]), Err(E::CheckOverrideOrder));
     }
 
     #[test]
-    fn task_validation_rejects_malformed_check_exclusions() {
-        for (version, names, expected) in [
-            (1, &["sdk"][..], E::CheckDisabledUnitsVersion),
-            (2, &[][..], E::CheckDisabledUnitsVersion),
-            (3, &["sdk"][..], E::SchemaVersion),
-            (2, &["bad/unit"][..], E::CheckDisabledUnit),
-            (2, &["lib", "lib"][..], E::CheckDisabledUnitOrder),
-            (2, &["sdk", "lib"][..], E::CheckDisabledUnitOrder),
+    fn task_validation_rejects_missing_and_malformed_check_policy() {
+        reject(E::MissingCheckPolicy, |task| task.check_policy = None);
+        reject(E::MissingCheckPolicy, |task| {
+            task.check_policy = Some(YoctoCheckPolicy::default());
+        });
+        for (entries, expected) in [
+            (
+                &[("bad/layer", "recipes/sdk.bb")][..],
+                E::CheckOverrideIdentity,
+            ),
+            (&[("Layer", "../sdk.bb")][..], E::CheckOverrideIdentity),
+            (
+                &[("Layer", "sdk.bb"), ("Layer", "sdk.bb")][..],
+                E::CheckOverrideOrder,
+            ),
+            (
+                &[("B", "sdk.bb"), ("A", "sdk.bb")][..],
+                E::CheckOverrideOrder,
+            ),
+            (
+                &[("Layer", "sdk.bb"), ("Layer", "lib.bb")][..],
+                E::CheckOverrideOrder,
+            ),
         ] {
-            let mut assignment = task();
-            assignment.schema_version = version;
-            assignment.check_disabled_units = names.iter().map(|name| (*name).into()).collect();
-            assert_eq!(validate_task_payload(&assignment), Err(expected));
+            reject(expected, |task| {
+                task.check_policy = Some(YoctoCheckPolicy {
+                    project_enabled: Some(false),
+                    overrides: entries
+                        .iter()
+                        .map(|&(layer, recipe_path)| YoctoCheckOverride {
+                            layer: layer.into(),
+                            recipe_path: recipe_path.into(),
+                            enabled: true,
+                        })
+                        .collect(),
+                });
+            });
         }
-        let mut assignment = task();
-        assignment.check_disabled_units.push("sdk".into());
-        assert_eq!(
-            validate_task(&assignment),
-            Err(E::CheckDisabledUnitsVersion)
-        );
     }
 
     #[test]
@@ -1186,7 +1178,14 @@ mod tests {
                 sha256: "a1".repeat(32).parse().expect("digest"),
             }],
             ignore_sstate: Vec::new(),
-            check_disabled_units: vec!["sdk".parse().expect("unit")],
+            check_policy: ubs_model::yocto::YoctoCheckPolicy {
+                project_enabled: true,
+                overrides: vec![ModelCheckOverride {
+                    layer: "Base:Layer".parse().expect("layer"),
+                    recipe_path: "recipes/sdk.bb".parse().expect("recipe path"),
+                    enabled: false,
+                }],
+            },
         };
         let under = super::task(spec.clone(), ["sdk".into()], |_| {
             Some("x".repeat(MAX_STORAGE_URL_BYTES))
@@ -1205,7 +1204,7 @@ mod tests {
                 limit: MAX_YOCTO_TASK_BYTES,
             }))
         );
-        spec.check_disabled_units.clear();
+        spec.check_policy.overrides.clear();
         assert_eq!(task_budget(&spec, &units), Ok(()));
     }
 
@@ -1250,7 +1249,6 @@ mod tests {
                     yocto: Some(crate::worker::v1::YoctoOffer {
                         release: YoctoRelease::Scarthgap.into(),
                         manifest_digest: "b2".repeat(32),
-                        task_schemas: vec![1, 2],
                         prepare_schemas: Vec::new(),
                     }),
                     ..Default::default()
@@ -1271,9 +1269,11 @@ mod tests {
         let mut reply = SessionResponse {
             message: Some(session_response::Message::AssignJob(AssignJob {
                 yocto_task: Some(YoctoTask {
-                    schema_version: TASK_SCHEMA_V2,
                     units: vec!["x".repeat(MAX_MESSAGE_BYTES - 32)],
-                    check_disabled_units: vec!["sdk".into()],
+                    check_policy: Some(YoctoCheckPolicy {
+                        project_enabled: Some(false),
+                        overrides: Vec::new(),
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1370,9 +1370,6 @@ mod tests {
 
     #[test]
     fn rejects_invalid_outer_task_fields() {
-        for version in [0, 2] {
-            reject(E::SchemaVersion, |task| task.schema_version = version);
-        }
         for id in [0, -49] {
             reject(E::PlanId, |task| task.plan_id = id);
         }

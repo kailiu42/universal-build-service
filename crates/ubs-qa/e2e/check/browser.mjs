@@ -47,7 +47,6 @@ async function save(page, editor, path, status) {
     path,
     status: response.status(),
     if_match: await request.headerValue("if-match"),
-    schema: await request.headerValue("x-ubs-flags-schema"),
     flags: request.postDataJSON().flags,
   };
 }

@@ -37,7 +37,7 @@ pub enum AssignmentPayloadError {
 
 /// Reads the frozen policy input without rewriting the assignment's XML.
 ///
-/// For a Yocto payload, also call [`crate::yocto::validate_task_payload`] and
+/// For a Yocto build payload, also call [`crate::yocto::validate_task`] and
 /// verify that it matches the selected execution offer.
 ///
 /// # Errors

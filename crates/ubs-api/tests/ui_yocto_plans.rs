@@ -35,6 +35,7 @@ use ubs_model::{
 
 const PLANS: &str = "/ui-api/v1/projects/Alpha/yocto/plans";
 const PLAN: &str = "/ui-api/v1/projects/Alpha/yocto/plans/standard/x86_64";
+const ALPHA_CONFIG: &str = "/source/Alpha/_yocto";
 const COMPOSITIONS: &str = "/ui-api/v1/projects/Recipes/packages/image/yocto/compositions";
 const MAINTAINER: &str = r#"<person userid="alice" role="maintainer"/>"#;
 const SOURCE_PROTECTED: &str = "<sourceaccess><disable/></sourceaccess>";
@@ -389,7 +390,7 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
         execution: Some(execution),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
-        check_disabled_units: Vec::new(),
+        check_policy: Default::default(),
     };
     let mut tx = pool.begin().await.expect("begin first wave");
     let first_job = results::enqueue_wave(
@@ -716,6 +717,21 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
     let path = format!("{PLAN}/units?cursor=other");
     let last = body(&get(&api, &path, None).await, StatusCode::OK);
     assert_eq!(last["units"], json!([]));
+    api.call(
+        Method::GET,
+        "/source/Alpha/_yocto/check/image",
+        Some(ADMIN),
+        "",
+    )
+    .await
+    .assert_error(StatusCode::NOT_FOUND, "not_found");
+    get(
+        &api,
+        "/ui-api/v1/projects/Alpha/yocto/packages/image/flags",
+        Some(&admin),
+    )
+    .await
+    .assert_status(StatusCode::NOT_FOUND);
     let unit_path = format!("{PLAN}/units/image");
     let detail = body(&get(&api, &unit_path, None).await, StatusCode::OK);
     assert_eq!(
@@ -787,6 +803,64 @@ async fn published_plan_reads_and_layer_pages_filter_frozen_references_before_di
             && node.attribute("path") == Some(APPEND)
             && node.attribute("commit") == Some(COMMIT)
     }));
+
+    for package in ["image", "policy-image"] {
+        api.call(
+            Method::PUT,
+            &format!("/source/Alpha/{package}/_meta"),
+            Some(ADMIN),
+            "<package/>",
+        )
+        .await
+        .assert_ok();
+    }
+    // This package exists in Recipes, but not in Alpha. The composition does
+    // not gain a package override just because the layer owns that name.
+    let config = |layer: &str| {
+        format!(
+            "\
+version: 1
+release: scarthgap
+bitbake: {{ project: Tool }}
+distro: poky
+repositories: {{ standard: {{ machine: qemux86 }} }}
+targets: [image]
+package_recipes:
+  policy-image: {{ layer: {layer}, recipe_path: {RECIPE} }}
+  other: {{ layer: Recipes, recipe_path: '{OTHER_RECIPE}' }}
+"
+        )
+    };
+    api.call(Method::PUT, ALPHA_CONFIG, Some(ADMIN), config("Core"))
+        .await
+        .assert_ok();
+    let unmapped = body(&get(&api, &unit_path, None).await, StatusCode::OK);
+    assert_eq!(unmapped.get("composition_package"), Some(&Value::Null));
+
+    // The existing plan uses config revision 1; the link uses the current revision instead.
+    api.call(Method::PUT, ALPHA_CONFIG, Some(ADMIN), config("Recipes"))
+        .await
+        .assert_ok();
+    let mapped = body(&get(&api, &unit_path, None).await, StatusCode::OK);
+    assert_eq!(mapped["composition_package"], "policy-image");
+    let other = body(
+        &get(&api, &format!("{PLAN}/units/other"), None).await,
+        StatusCode::OK,
+    );
+    assert_eq!(other.get("composition_package"), Some(&Value::Null));
+
+    api.call(
+        Method::PUT,
+        "/source/Alpha/policy-image/_meta",
+        Some(ADMIN),
+        format!("<package>{SOURCE_PROTECTED}</package>"),
+    )
+    .await
+    .assert_ok();
+    let denied = body(&get(&api, &unit_path, Some(&bob)).await, StatusCode::OK);
+    assert_eq!(denied.get("composition_package"), Some(&Value::Null));
+    let authorized = body(&get(&api, &unit_path, Some(&admin)).await, StatusCode::OK);
+    assert_eq!(authorized["composition_package"], "policy-image");
 
     // Composition-wide source protection and Layer package source protection are separate gates.
     meta(

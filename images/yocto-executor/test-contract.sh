@@ -4,12 +4,12 @@ set -eu
 
 case "${1:-}" in
     scarthgap) release=$1 ;;
-    *) echo "Usage: $0 scarthgap [--network=none [cache|pr|source|https]]" >&2; exit 2 ;;
+    *) echo "Usage: $0 scarthgap [--network=none [cache|check|pr|source|https]]" >&2; exit 2 ;;
 esac
 [ "${2:---network=none}" = --network=none ] || exit 2
 [ "$#" -le 3 ] || exit 2
 if [ "$#" -ge 2 ]; then shift 2; else shift; fi
-case "$#:${1:-}" in 0:|1:cache|1:pr|1:source|1:https) ;; *) exit 2 ;; esac
+case "$#:${1:-}" in 0:|1:cache|1:check|1:pr|1:source|1:https) ;; *) exit 2 ;; esac
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 : "${YOCTO_OUTPUT:=$here/out}"
 : "${YOCTO_TEST_MIRROR:?set to a seed mirror with the verified uninative archive for this release}"

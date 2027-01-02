@@ -2380,7 +2380,7 @@ async fn reference_job(tx: &mut PgTransaction<'_>, plan_id: i64) -> i64 {
         execution: Some(ubs_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
-        check_disabled_units: Vec::new(),
+        check_policy: Default::default(),
     }))
     .fetch_one(&mut **tx)
     .await

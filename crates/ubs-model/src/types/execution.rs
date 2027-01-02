@@ -52,34 +52,6 @@ pub struct YoctoExecutor {
     pub manifest_digest: Sha256,
 }
 
-/// Worker task schema, independent of the planner's JSON schema and session revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "u32", into = "u32")]
-#[repr(u32)]
-pub enum YoctoTaskSchema {
-    V1 = 1,
-    /// Includes the frozen check-disabled units.
-    V2 = 2,
-}
-
-impl TryFrom<u32> for YoctoTaskSchema {
-    type Error = &'static str;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::V1),
-            2 => Ok(Self::V2),
-            _ => Err("unsupported Yocto task schema"),
-        }
-    }
-}
-
-impl From<YoctoTaskSchema> for u32 {
-    fn from(value: YoctoTaskSchema) -> Self {
-        value as u32
-    }
-}
-
 /// A package format or a fixed Yocto executor; Yocto has no package format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -89,8 +61,7 @@ pub enum OfferedWorkload {
     },
     Yocto {
         executor: YoctoExecutor,
-        task_schemas: Vec<YoctoTaskSchema>,
-        /// Supported preparation report schemas, independent of build task schemas.
+        /// Supported preparation assignment schemas. Empty advertises build only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         prepare_schemas: Vec<u32>,
     },
@@ -112,17 +83,9 @@ impl OfferedWorkload {
                     format: required, ..
                 },
             ) => *format == required,
-            (
-                Self::Yocto {
-                    executor,
-                    task_schemas,
-                    ..
-                },
-                FrozenWorkload::Yocto {
-                    executor: required,
-                    task_schema,
-                },
-            ) => executor == required && task_schemas.contains(&task_schema),
+            (Self::Yocto { executor, .. }, FrozenWorkload::Yocto { executor: required }) => {
+                executor == required
+            }
             (
                 Self::Yocto {
                     executor,
@@ -198,11 +161,7 @@ pub struct ExecutionOffer {
 #[derive(PartialEq, Eq, Hash)]
 enum WorkloadIdentity<'a> {
     Package(PackageFormat),
-    Yocto(
-        &'a YoctoExecutor,
-        Cow<'a, [YoctoTaskSchema]>,
-        Cow<'a, [u32]>,
-    ),
+    Yocto(&'a YoctoExecutor, &'a [u32]),
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -225,7 +184,7 @@ fn sorted<T: Copy + Ord>(values: &[T]) -> Cow<'_, [T]> {
 
 impl ExecutionOffer {
     /// Compare offer identities without regard to the order of features, disk
-    /// classes, or supported Yocto task schemas.
+    /// classes.
     #[must_use]
     pub fn same_identity(&self, other: &Self) -> bool {
         self == other || self.identity() == other.identity()
@@ -246,9 +205,8 @@ impl ExecutionOffer {
             OfferedWorkload::Package { format } => WorkloadIdentity::Package(*format),
             OfferedWorkload::Yocto {
                 executor,
-                task_schemas,
                 prepare_schemas,
-            } => WorkloadIdentity::Yocto(executor, sorted(task_schemas), sorted(prepare_schemas)),
+            } => WorkloadIdentity::Yocto(executor, prepare_schemas),
         }
     }
 
@@ -314,17 +272,11 @@ impl ExecutionOffer {
             return Err(Invalid::Pesign);
         }
         if let OfferedWorkload::Yocto {
-            task_schemas,
-            prepare_schemas,
-            ..
+            prepare_schemas, ..
         } = &self.workload
+            && !matches!(prepare_schemas.as_slice(), [] | [1])
         {
-            if task_schemas.is_empty() || has_duplicates(task_schemas) {
-                return Err(Invalid::TaskSchemas);
-            }
-            if !matches!(prepare_schemas.as_slice(), [] | [1]) {
-                return Err(Invalid::PrepareSchemas);
-            }
+            return Err(Invalid::PrepareSchemas);
         }
         if self.disk_classes.is_empty()
             || !self
@@ -395,8 +347,6 @@ pub enum InvalidExecutionCapabilities {
     DuplicateFeature,
     #[error("PESIGN is only allowed on native KVM RPM offers")]
     Pesign,
-    #[error("Yocto offers need nonempty, unique task schemas")]
-    TaskSchemas,
     #[error("Yocto preparation schemas must be empty or contain only version 1")]
     PrepareSchemas,
     #[error("execution offer needs nonempty, unique disk classes valid for its provider")]
@@ -525,7 +475,6 @@ pub enum FrozenWorkload<'a> {
     },
     Yocto {
         executor: &'a YoctoExecutor,
-        task_schema: YoctoTaskSchema,
     },
     YoctoPrepare {
         executor: &'a YoctoExecutor,

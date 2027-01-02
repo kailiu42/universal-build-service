@@ -108,24 +108,11 @@ type Target = ProjectFlags["targets"][number];
 type BuildRule = Schema["BuildRule"];
 type UpdateFlags = (change: (body: ProjectFlags) => ProjectFlags) => void;
 
-type CheckProps = {
-  mode: "check";
-  columns: readonly Target[];
-  rules: readonly BuildRule[];
-  savedRules?: readonly BuildRule[];
-  inheritedTargets?: readonly Schema["ProjectFlagTarget"][];
-  level?: "project" | "package";
-  deletionOnly?: boolean;
-  onChange?: (rules: BuildRule[]) => void;
-};
-
 type StandardProps = {
-  mode?: never;
   repositories: Props["repositories"];
   settings: ProjectFlags;
   savedRules: readonly BuildRule[];
   showCheck: boolean;
-  checkReadOnly?: boolean;
   isPackage?: boolean;
   packageTargets?: readonly Schema["ProjectFlagTarget"][];
   update?: UpdateFlags;
@@ -134,76 +121,19 @@ type StandardProps = {
 const selectClass =
   "tw:h-9 tw:w-full tw:min-w-36 tw:rounded-md tw:border tw:border-input tw:bg-background tw:px-2 tw:text-sm tw:text-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-1 tw:focus-visible:outline-focus tw:disabled:opacity-50";
 
-export function FlagTables(props: StandardProps | CheckProps) {
-  if (props.mode !== "check") return <FlagTablesContent {...props} />;
-  const {
-    columns,
-    rules,
-    savedRules = rules,
-    inheritedTargets,
-    level = "project",
-    deletionOnly,
-    onChange,
-  } = props;
-  return (
-    <FlagTablesContent
-      repositories={[]}
-      settings={{ targets: columns, flags: rules, maintenanceRelease: false }}
-      savedRules={savedRules}
-      showCheck
-      checkOnly
-      deletionOnly={deletionOnly}
-      isPackage={level === "package"}
-      packageTargets={inheritedTargets}
-      onCheckChange={
-        onChange &&
-        ((repository, arch, choice) =>
-          onChange(
-            setFlagRule(
-              { flags: [...rules] },
-              "check",
-              repository,
-              arch,
-              choice,
-            ).flags,
-          ))
-      }
-    />
-  );
-}
-
-function FlagTablesContent({
+function FlagTables({
   repositories,
   settings,
   savedRules,
   showCheck,
-  checkReadOnly = false,
   isPackage = false,
   packageTargets = [],
   update,
-  checkOnly = false,
-  deletionOnly = false,
-  onCheckChange,
-}: Omit<StandardProps, "settings"> & {
-  settings: {
-    maintenanceRelease: boolean;
-    targets: readonly Target[];
-    flags: readonly BuildRule[];
-  };
-  checkOnly?: boolean;
-  deletionOnly?: boolean;
-  onCheckChange?: (
-    repository: string | null,
-    arch: string | null,
-    choice: FlagChoice,
-  ) => void;
-}) {
+}: StandardProps) {
   const helpId = useId();
-  const cell = checkOnly
-    ? undefined
-    : isPackage
-      ? packageFlagCells(settings.flags, packageTargets)
-      : flagCells(settings);
+  const cell = isPackage
+    ? packageFlagCells(settings.flags, packageTargets)
+    : flagCells(settings);
   const check = showCheck
     ? checkCells(
         settings.flags,
@@ -212,11 +142,7 @@ function FlagTablesContent({
         packageTargets,
       )
     : undefined;
-  const columns = checkOnly
-    ? [checkColumn]
-    : showCheck
-      ? allColumns
-      : standardColumns;
+  const columns = showCheck ? allColumns : standardColumns;
   const targetId = `${helpId}-targets`;
   const level = isPackage ? "Package" : "Project";
   // A refreshed baseline can remove a target while its override is in the
@@ -225,21 +151,15 @@ function FlagTablesContent({
     (isPackage || showCheck) && settings.flags !== savedRules
       ? [...savedRules, ...settings.flags]
       : savedRules
-  ).filter(({ kind }) =>
-    checkOnly ? kind === "check" : showCheck || kind !== "check",
-  );
+  ).filter(({ kind }) => showCheck || kind !== "check");
   const hasCheckRule = new Set(
     visibleRules.filter(({ kind }) => kind === "check").map(scopeKey),
   );
-  const wide = wideScopes(repositories, settings.targets, visibleRules).filter(
-    (scope) => !deletionOnly || hasCheckRule.has(scopeKey(scope)),
-  );
+  const wide = wideScopes(repositories, settings.targets, visibleRules);
   const targets = new Map(
     settings.targets.map((target) => [scopeKey(target), target]),
   );
-  const exact: Scope[] = [...targets.values()].filter(
-    (scope) => !deletionOnly || hasCheckRule.has(scopeKey(scope)),
-  );
+  const exact: Scope[] = [...targets.values()];
   const otherTargets = new Set<string>();
   for (const rule of visibleRules) {
     if (rule.repository == null || rule.arch == null) continue;
@@ -259,29 +179,13 @@ function FlagTablesContent({
     if (!check) return null;
     const value = check(scope);
     const { repository = null, arch = null } = scope;
-    const change =
-      onCheckChange ??
-      (update &&
-        ((repo, architecture, choice) =>
-          update((current) =>
-            setFlagRule(
-              current,
-              "check",
-              repo,
-              architecture,
-              choice,
-              isPackage,
-            ),
-          )));
     const hasTargets = value.effective !== null;
     const all = repository === null && arch === null;
     const declaredRepository =
       arch === null && repositories.some(({ name }) => name === repository);
-    const removalOnly =
-      deletionOnly || (!hasTargets && !all && !declaredRepository);
+    const removalOnly = !hasTargets && !all && !declaredRepository;
     const editable =
-      change &&
-      !checkReadOnly &&
+      update &&
       (!removalOnly ||
         value.direct !== "inherit" ||
         hasCheckRule.has(scopeKey(scope)));
@@ -300,7 +204,7 @@ function FlagTablesContent({
           {source === "varies"
             ? "(source varies by target)"
             : `(${sourceLabel(source)})`}
-          {varies && !deletionOnly && (
+          {varies && (
             <>
               {" — "}
               <a className="body-link" href={`#${targetId}`}>
@@ -323,9 +227,19 @@ function FlagTablesContent({
               aria-label={`Check for ${name}`}
               aria-describedby={effectiveId}
               value={value.direct}
-              onChange={(event) =>
-                change(repository, arch, event.target.value as FlagChoice)
-              }
+              onChange={(event) => {
+                const choice = event.target.value as FlagChoice;
+                update((current) =>
+                  setFlagRule(
+                    current,
+                    "check",
+                    repository,
+                    arch,
+                    choice,
+                    isPackage,
+                  ),
+                );
+              }}
             >
               <option value="inherit">{labels.inherit}</option>
               {(!removalOnly || value.direct === "enable") && (
@@ -400,7 +314,6 @@ function FlagTablesContent({
                     const effectiveId = `${helpId}-${byTarget}-${index}-${kind}`;
                     if (kind === "check")
                       return renderCheck(scope, name, effectiveId);
-                    if (!cell) return null;
                     const value = cell(kind, repository, arch);
                     const { direct, inherited, effective, source } = value;
                     const inheritLabel = configured
@@ -491,18 +404,10 @@ function FlagTablesContent({
             " Changing the first or last exact Build rule may add rules to keep other targets unchanged."}
       </p>
       {showCheck && (
-        <>
-          <p className="tw:m-0 tw:max-w-prose tw:text-sm tw:text-muted-foreground">
-            Changes to Check apply only to newly created jobs and do not trigger
-            automatic rebuilds. Rebuild manually to apply changes now.
-          </p>
-          {checkReadOnly && (
-            <p className="tw:m-0 tw:max-w-prose tw:text-sm tw:text-muted-foreground">
-              Check is read-only because the project baseline does not include
-              Check values for every target.
-            </p>
-          )}
-        </>
+        <p className="tw:m-0 tw:max-w-prose tw:text-sm tw:text-muted-foreground">
+          Changes to Check apply only to newly created jobs and do not trigger
+          automatic rebuilds. Rebuild manually to apply changes now.
+        </p>
       )}
       {exact.length > 0 && (
         <>
@@ -512,13 +417,7 @@ function FlagTablesContent({
       )}
       {targets.size === 0 && (
         <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
-          No build targets are configured.
-          {!deletionOnly && " You can still set rules by scope."}
-        </p>
-      )}
-      {deletionOnly && exact.length === 0 && wide.length === 0 && (
-        <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
-          No explicit Check rules to remove.
+          No build targets are configured. You can still set rules by scope.
         </p>
       )}
       {wide.length > 0 && (
@@ -560,6 +459,50 @@ export function FlagMatrix(props: Props) {
           {...props}
           packageName={packageName}
         />
+      )}
+    </section>
+  );
+}
+
+export function InheritedTargetCheck({
+  project,
+  repository,
+  arch,
+}: Target & { project: string }) {
+  const baseline = useQuery(flagBaselineOptions(project));
+  const check = baseline.isSuccess
+    ? baseline.data.targets.find(
+        (target) => target.repository === repository && target.arch === arch,
+      )?.check
+    : undefined;
+  return (
+    <section className="tw:space-y-2">
+      <h3>Inherited Check</h3>
+      <p>
+        No local package is bound to this recipe. This unit inherits Check from
+        the composition project.
+      </p>
+      {baseline.isPending ? (
+        <p role="status">Loading project flags…</p>
+      ) : baseline.isError ? (
+        <div className="core-toolbar">
+          <p role="alert">Could not load project flags.</p>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={baseline.isFetching}
+            onClick={() => void baseline.refetch()}
+          >
+            Retry project flags
+          </Button>
+        </div>
+      ) : (
+        <p>
+          {repository} / {arch}:{" "}
+          {check?.state != null
+            ? `${labels[check.state]} (${sourceLabel({ ...check, level: check.source })})`
+            : "Unknown (Unavailable)"}
+        </p>
       )}
     </section>
   );
@@ -656,9 +599,6 @@ function PackageFlagEditor({
               }}
               isPackage
               showCheck={showCheck}
-              checkReadOnly={fallback?.targets.some(
-                ({ check }) => check == null,
-              )}
               packageTargets={fallback?.targets}
               update={
                 update &&

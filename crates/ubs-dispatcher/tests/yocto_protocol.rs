@@ -33,11 +33,12 @@ use ubs_dispatcher::testing::{
 };
 use ubs_model::types::{
     ExecutionProvider, IsolationPolicy, JobId, OfferedWorkload, PackageFormat, ProjectName, Prpa,
-    RepoName, ResourcePolicy, YoctoExecutor, YoctoTaskSchema,
+    RepoName, ResourcePolicy, YoctoExecutor,
 };
 use ubs_model::yocto::{
-    YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef,
-    YoctoPackageKind, YoctoPlanUnit, YoctoRelease, YoctoRole, YoctoSchemaVersion,
+    YoctoCheckOverride, YoctoCheckPolicy, YoctoExecution, YoctoInputKind, YoctoInputRef,
+    YoctoJobMode, YoctoJobSpec, YoctoLayerRef, YoctoPackageKind, YoctoPlanUnit, YoctoRelease,
+    YoctoRole, YoctoSchemaVersion,
 };
 use ubs_proto::capability::{StorageAccess, VerifiedCapability};
 use ubs_proto::execution::encode_offer;
@@ -46,9 +47,10 @@ use ubs_proto::worker::v1::session_response::Message as Reply;
 use ubs_proto::worker::v1::{
     AssignJob, BeginUploadRequest, CancelMode, CommitResultRequest, CommitResultStatus,
     ExecutionClass, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress, JobStarted, Ready,
-    ResourceTelemetry, ResourceVector, YoctoBuildOutput, YoctoPrepareStage,
+    ResourceTelemetry, ResourceVector, YoctoBuildOutput, YoctoCheckOverride as WireCheckOverride,
+    YoctoCheckPolicy as WireCheckPolicy, YoctoPrepareStage,
 };
-use ubs_proto::yocto::{PREPARE_SCHEMA_V1, validate_prepare, validate_task_payload};
+use ubs_proto::yocto::{PREPARE_SCHEMA_V1, validate_prepare, validate_task};
 use ubs_proto::{MAX_MESSAGE_BYTES, WORKER_PROTOCOL_REVISION};
 
 const FREE: ResourceVector = ResourceVector {
@@ -286,10 +288,17 @@ impl Composition {
                 sha256: B.parse()?,
             }],
             ignore_sstate: vec!["recipe-0".into()],
-            check_disabled_units: if disable_checks {
-                vec![unit.unit.clone()]
-            } else {
-                Vec::new()
+            check_policy: YoctoCheckPolicy {
+                project_enabled: true,
+                overrides: if disable_checks {
+                    vec![YoctoCheckOverride {
+                        layer: unit.layer.clone(),
+                        recipe_path: unit.recipe_path.clone(),
+                        enabled: false,
+                    }]
+                } else {
+                    Vec::new()
+                },
             },
         };
         let jobs = enqueue_wave(
@@ -321,28 +330,32 @@ fn yocto_worker(id: &str, class: ExecutionClass) -> Hello {
         ExecutionProvider::Kubernetes
     };
     set_provider(&mut profile, provider, class);
-    profile.offers = vec![yocto_offer(
-        A,
-        vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
-    )];
+    profile.offers = vec![yocto_offer(A)];
     profile.capacity = Some(FREE);
     profile
 }
 
-fn yocto_offer(
-    digest: &str,
-    task_schemas: Vec<YoctoTaskSchema>,
-) -> ubs_proto::worker::v1::ExecutionOffer {
+fn yocto_offer(digest: &str) -> ubs_proto::worker::v1::ExecutionOffer {
     let mut offer = offer("x86_64", PackageFormat::Rpm, false);
     offer.workload = OfferedWorkload::Yocto {
         executor: YoctoExecutor {
             release: YoctoRelease::Scarthgap,
             manifest_digest: digest.parse().expect("fixture executor digest"),
         },
-        task_schemas,
         prepare_schemas: Vec::new(),
     };
     encode_offer(&offer)
+}
+
+fn disabled_recipe_policy() -> WireCheckPolicy {
+    WireCheckPolicy {
+        project_enabled: Some(true),
+        overrides: vec![WireCheckOverride {
+            layer: "ubs:layer".into(),
+            recipe_path: "recipes/recipe.bb".into(),
+            enabled: false,
+        }],
+    }
 }
 
 async fn ready(worker: &FakeWorker) -> anyhow::Result<()> {
@@ -459,10 +472,7 @@ async fn preparation_resumes_across_replicas_and_fences_the_previous_lease() -> 
     let replica = fixture.replica(None).await;
     profile.resume = vec![resume(&assignment)];
     let mut build_only = profile.clone();
-    build_only.offers = vec![yocto_offer(
-        A,
-        vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
-    )];
+    build_only.offers = vec![yocto_offer(A)];
     let (mut unsupported, _) = replica.connect(WORKER_BEARER, build_only).await;
     let Reply::CancelJob(cancelled) = reply(&mut unsupported).await else {
         panic!("build-only worker must not resume preparation");
@@ -568,10 +578,7 @@ async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Res
         (
             "executor",
             Hello {
-                offers: vec![yocto_offer(
-                    B,
-                    vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
-                )],
+                offers: vec![yocto_offer(B)],
                 ..yocto_worker("other-executor", ExecutionClass::Kvm)
             },
         ),
@@ -784,7 +791,7 @@ async fn frozen_assignment_grants_are_scoped_and_survive_renewal_and_resume() ->
         "the frozen grant carries the actual job disk quota"
     );
     let task = assignment.yocto_task.as_ref().expect("typed assignment");
-    validate_task_payload(task)?;
+    validate_task(task)?;
     assert_eq!(task.units, ["recipe:slot-0"]);
     assert_eq!(task.ignore_sstate, ["recipe-0"]);
     assert_eq!(task.layers[0].storage_url, "https://layers.test/sources");
@@ -1090,7 +1097,7 @@ fn scoped(fixture: &Fixture, composition: &Composition, job: &AssignJob) -> anyh
 }
 
 #[tokio::test]
-async fn baseline_yocto_worker_gets_the_frozen_check_policy_offer() -> anyhow::Result<()> {
+async fn same_yocto_offer_receives_builds_with_or_without_recipe_overrides() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create_pair(&fixture).await?;
     let jobs = composition
@@ -1100,33 +1107,43 @@ async fn baseline_yocto_worker_gets_the_frozen_check_policy_offer() -> anyhow::R
     let mut settings = settings();
     settings.yocto.domain_concurrency.default = NonZeroU32::new(2).expect("two test slots");
     let replica = fixture.replica_with(fixture.db().clone(), settings).await;
-    let mut v1_only = yocto_worker("schema-v1", ExecutionClass::Kvm);
-    v1_only.offers = vec![yocto_offer(A, vec![YoctoTaskSchema::V1])];
-    let (mut v1_only, _) = replica.connect(WORKER_BEARER, v1_only).await;
-    let first = assign(&mut v1_only).await;
-    assert_eq!(first.job_id, enabled.get().cast_unsigned());
-    let task = first.yocto_task.expect("typed assignment");
-    assert_eq!(task.schema_version, 1);
-    assert!(task.check_disabled_units.is_empty());
-    assert_eq!(yocto_job(&fixture, disabled).await?.job.attempt.get(), 0);
-
-    let (mut baseline, _) = replica
+    let (mut first, _) = replica
         .connect(WORKER_BEARER, yocto_worker("baseline", ExecutionClass::Kvm))
         .await;
-    let offer = assign(&mut baseline).await;
-    assert_eq!(offer.job_id, disabled.get().cast_unsigned());
-    assert_eq!(offer.attempt, 1);
-    let task = offer.yocto_task.expect("typed assignment");
-    assert_eq!(task.schema_version, 2);
-    assert_eq!(task.check_disabled_units, ["recipe:slot-0"]);
+    let first_assignment = assign(&mut first).await;
+    let (mut second, _) = replica
+        .connect(
+            WORKER_BEARER,
+            yocto_worker("same-offer", ExecutionClass::Kvm),
+        )
+        .await;
+    let second_assignment = assign(&mut second).await;
+    let mut received = [first_assignment, second_assignment];
+    received.sort_by_key(|assignment| assignment.job_id != disabled.get().cast_unsigned());
+    let [with_override, without_override] = received;
+    assert_eq!(with_override.job_id, disabled.get().cast_unsigned());
+    assert_eq!(without_override.job_id, enabled.get().cast_unsigned());
+    assert_eq!(
+        with_override.yocto_task.and_then(|task| task.check_policy),
+        Some(disabled_recipe_policy()),
+    );
+    assert_eq!(
+        without_override
+            .yocto_task
+            .and_then(|task| task.check_policy),
+        Some(WireCheckPolicy {
+            project_enabled: Some(true),
+            overrides: Vec::new(),
+        }),
+    );
 
-    drop((baseline, v1_only, replica));
+    drop((first, second, replica));
     fixture.close().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn another_replica_resumes_v2_only_with_a_compatible_yocto_offer() -> anyhow::Result<()> {
+async fn another_replica_resumes_build_only_with_a_compatible_yocto_offer() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
     let job = composition
@@ -1139,24 +1156,16 @@ async fn another_replica_resumes_v2_only_with_a_compatible_yocto_offer() -> anyh
     assert_eq!(assignment.job_id, job.get().cast_unsigned());
     assert!(assignment.buildinfo.is_empty());
     let task = assignment.yocto_task.as_ref().expect("typed assignment");
-    assert_eq!(task.schema_version, 2);
-    assert_eq!(task.check_disabled_units, ["recipe:slot-0"]);
+    assert_eq!(task.check_policy.as_ref(), Some(&disabled_recipe_policy()));
 
-    validate_task_payload(task)?;
+    validate_task(task)?;
     let original = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)?;
     drop((worker, replica));
 
     let replica = fixture.replica(None).await;
     for mut mismatched in [
         Hello {
-            offers: vec![yocto_offer(A, vec![YoctoTaskSchema::V1])],
-            ..baseline.clone()
-        },
-        Hello {
-            offers: vec![yocto_offer(
-                B,
-                vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
-            )],
+            offers: vec![yocto_offer(B)],
             ..baseline.clone()
         },
         yocto_worker("dedicated", ExecutionClass::Kata),
@@ -1431,8 +1440,7 @@ async fn domain_cap_applies_across_replicas_and_accepts_a_named_override() -> an
     let assignment = assign(&mut worker).await;
     assert_eq!(assignment.job_id, queued.get().cast_unsigned());
     let task = assignment.yocto_task.expect("typed assignment");
-    assert_eq!(task.schema_version, 2);
-    assert_eq!(task.check_disabled_units, task.units);
+    assert_eq!(task.check_policy, Some(disabled_recipe_policy()));
     assert_eq!(wait_reason().await?, None);
     let still_active = yocto_job(&fixture, active.job.id).await?;
     assert_eq!(still_active.state, BuildJobState::Dispatched);
@@ -1484,8 +1492,7 @@ async fn badhost_requeues_without_output_and_excludes_the_reporting_worker() -> 
         .await;
     let first = assign(&mut worker).await;
     let task = first.yocto_task.as_ref().expect("typed assignment");
-    assert_eq!(task.schema_version, 2);
-    assert_eq!(task.check_disabled_units, ["recipe:slot-0"]);
+    assert_eq!(task.check_policy.as_ref(), Some(&disabled_recipe_policy()));
     started(&worker, &first).await?;
     worker
         .send(Request::JobProgress(JobProgress {

@@ -1,7 +1,5 @@
 //! Authorization and persistence for project roles and versioned composition YAML.
 
-pub(crate) mod check;
-
 use std::collections::{BTreeSet, HashMap};
 
 use axum::http::{HeaderValue, StatusCode};
@@ -417,6 +415,17 @@ impl ReferenceMemo {
         if let Some(&allowed) = self.current.get(&id) {
             return Ok(allowed);
         }
+        let (allowed, _) = self.current_config(conn, actor, id).await?;
+        self.current.insert(id, allowed);
+        Ok(allowed)
+    }
+
+    pub(super) async fn current_config(
+        &mut self,
+        conn: &mut PgConnection,
+        actor: &Subject,
+        id: i64,
+    ) -> Result<(bool, Option<YoctoConfig>), ApiError> {
         let parsed = config::get(conn, id, None)
             .await
             .map_err(config_error)?
@@ -426,8 +435,7 @@ impl ReferenceMemo {
         let allowed = self
             .check(conn, actor, id, parsed.as_ref(), ReferenceCheck::Read)
             .await?;
-        self.current.insert(id, allowed);
-        Ok(allowed)
+        Ok((allowed, parsed))
     }
 
     pub(super) async fn frozen(

@@ -878,6 +878,26 @@ For Debian, convert legacy standalone `debian.control` recipes to `.dsc`
 with their declared sources. `debbuild` and other legacy recipe engines
 are not supported; no worker falls back to obs-build for them.
 
+### Yocto Check policy and WorkerGateway revision 5
+
+See the [unified Check rollout](../../staging/README.md) before upgrading.
+The composition project controls Check through its standard `_meta` or
+`/flags`. A package override is optional and belongs to a real metadata
+package in that composition. To bind it to a recipe, add the following to
+the composition's `_yocto` YAML alongside its layer configuration:
+
+```yaml
+package_recipes:
+  check-probe:
+    layer: Example:Layer
+    recipe_path: recipes-example/probe/probe.bb
+```
+
+Only the selected recipe at that exact layer and path takes the package's
+Check rule. An unbound recipe inherits the project setting; a package named
+like a recipe is not a binding. Changes apply to jobs queued after the edit,
+not to queued or running jobs.
+
 ### Cut over WorkerGateway to revision 4
 
 Do not mix revisions. Back up the deployed images, chart and release values,

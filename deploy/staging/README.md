@@ -4,6 +4,13 @@ Use Helm release `ubs` in the existing `ubs-staging` namespace. Use a
 short-lived, namespace-scoped kubeconfig for bootstrap and troubleshooting;
 normal releases run inside the cluster.
 
+For the unified Check rollout, drain queued and running Yocto build jobs before
+upgrading an existing staging environment. Deploy the API, scheduler,
+dispatcher, workers, executor, and Web UI together rather than mixing releases.
+The database upgrade drops the former Yocto-only Check rules; recreate any
+needed rules in standard project or package metadata. Old Yocto job snapshots
+are not converted or eligible for retry.
+
 ## Cluster prerequisites
 
 - Kubernetes 1.33+, Standard Gateway API CRDs (including v1 `GRPCRoute`),

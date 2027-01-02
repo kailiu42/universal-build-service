@@ -88,7 +88,7 @@ async fn stage_round_trips_native_sstate_between_build_leases() -> Result<()> {
         execution: Some(execution),
         inputs: vec![input],
         ignore_sstate: Vec::new(),
-        check_disabled_units: Vec::new(),
+        check_policy: Default::default(),
     };
     let first_cap = build_lease(
         pool,

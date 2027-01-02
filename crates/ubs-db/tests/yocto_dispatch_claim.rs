@@ -346,7 +346,7 @@ async fn batch_wave_preserves_its_frozen_payload_and_members_through_claim() {
             sha256: DIGEST.parse().unwrap(),
         }],
         ignore_sstate: vec!["recipe-variant".into()],
-        check_disabled_units: vec![],
+        check_policy: Default::default(),
     };
     let units: [MultibuildName; 2] = ["other", "recipe:variant"].map(|name| name.parse().unwrap());
     let wave = [YoctoWaveJob {
@@ -380,19 +380,28 @@ async fn batch_wave_preserves_its_frozen_payload_and_members_through_claim() {
 }
 
 #[tokio::test]
-async fn valid_snapshots_preserve_legacy_empty_and_disabled_check_payloads_on_retry() {
+async fn valid_snapshots_preserve_check_policies_on_retry() {
     let f = Fixture::new().await;
     let (leader, fence) = f.reaper().await;
     let selector = selector(ARCH);
     let cases = [
-        (f.primary, None),
-        (f.fallback, Some(json!([]))),
-        (f.fallback, Some(json!(["alpha:variant", "beta"]))),
+        (f.primary, json!({"project_enabled": true, "overrides": []})),
+        (
+            f.fallback,
+            json!({"project_enabled": false, "overrides": []}),
+        ),
+        (
+            f.fallback,
+            json!({"project_enabled": false, "overrides": [
+                {"layer": "Layer", "recipe_path": "recipes/alpha.bb", "enabled": false},
+                {"layer": "Layer", "recipe_path": "recipes/beta.bb", "enabled": true},
+            ]}),
+        ),
     ];
 
-    for (target_index, (domain, units)) in (1..).zip(cases) {
+    for (target_index, (domain, policy)) in (1..).zip(cases) {
         let id = f.schedule(ARCH, target_index, domain, 0, 0.0).await;
-        f.set_task_field(id, &["check_disabled_units"], units).await;
+        f.set_task_field(id, &["check_policy"], Some(policy)).await;
         let frozen: Json<Value> =
             sqlx::query_scalar("SELECT task_spec FROM build_jobs WHERE id = $1")
                 .bind(id.get())
@@ -456,13 +465,17 @@ async fn invalid_snapshots_and_removed_domains_are_diagnosable_but_never_priced(
     let f = Fixture::new().await;
     // Each target is valid on its own, but the execution limit is 256.
     let too_many_targets: Vec<_> = (0..257).map(|i| format!("target-{i}")).collect();
+    let alpha = json!({"layer": "Layer", "recipe_path": "recipes/alpha.bb", "enabled": false});
+    let beta = json!({"layer": "Layer", "recipe_path": "recipes/beta.bb", "enabled": true});
     let malformed = [
-        (&["check_disabled_units"][..], Some(json!("alpha"))),
-        (&["check_disabled_units"], Some(json!(null))),
-        (&["check_disabled_units"], Some(json!([3]))),
-        (&["check_disabled_units"], Some(json!(["bad/unit"]))),
-        (&["check_disabled_units"], Some(json!(["alpha", "alpha"]))),
-        (&["check_disabled_units"], Some(json!(["beta", "alpha"]))),
+        (&["check_policy"][..], None),
+        (&["check_policy"], Some(json!(null))),
+        (&["check_policy", "project_enabled"], None),
+        (&["check_policy", "project_enabled"], Some(json!("false"))),
+        (&["check_policy", "overrides"], Some(json!([3]))),
+        (&["check_policy", "overrides"], Some(json!([alpha, alpha]))),
+        (&["check_policy", "overrides"], Some(json!([beta, alpha]))),
+        (&["check_disabled_units"], Some(json!(["alpha"]))),
         (&["execution", "domain_chain"], Some(json!([]))),
         (&["execution", "domain_chain"], Some(json!([0]))),
         (&["execution", "domain_chain"], Some(json!(["not an ID"]))),
@@ -519,8 +532,12 @@ async fn invalid_snapshots_and_removed_domains_are_diagnosable_but_never_priced(
 async fn rejected_high_score_yocto_rows_do_not_charge_or_block_later_pages() {
     let f = Fixture::new().await;
     let invalid = f.schedule(ARCH, 1, f.primary, 0, 10.0).await;
-    f.set_task_field(invalid, &["check_disabled_units"], Some(json!([false])))
-        .await;
+    f.set_task_field(
+        invalid,
+        &["check_policy", "overrides"],
+        Some(json!([false])),
+    )
+    .await;
     // Fill a raw scan budget (4096), plus another whole rejected page (64).
     sqlx::query(
         "INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id, job_name,
@@ -1015,7 +1032,7 @@ impl Fixture {
             execution: Some(execution),
             inputs: vec![],
             ignore_sstate: vec![],
-            check_disabled_units: vec![],
+            check_policy: Default::default(),
         };
         let mut tx = self.pool().begin().await.expect("begin Yocto job creation");
         let mut target = self.target(arch);

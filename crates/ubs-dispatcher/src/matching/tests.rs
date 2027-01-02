@@ -7,7 +7,7 @@ use ubs_model::{
     types::{
         DiskClass, EffectivePolicy, ExecutionClass, ExecutionFeature, ExecutionOffer,
         ExecutionProvider, IsolationPolicy, OfferedWorkload, PackageFormat, ResourceVector,
-        WaitReason, YoctoExecutor, YoctoTaskSchema,
+        WaitReason, YoctoExecutor,
     },
     xml::BuildInfo,
     yocto::YoctoRelease,
@@ -45,14 +45,13 @@ fn package(arch: &str, format: PackageFormat, disk: u64) -> ExecutionOffer {
     }
 }
 
-fn yocto(arch: &str, schema: YoctoTaskSchema) -> ExecutionOffer {
+fn yocto(arch: &str) -> ExecutionOffer {
     let mut offer = package(arch, PackageFormat::Rpm, 128);
     offer.workload = OfferedWorkload::Yocto {
         executor: YoctoExecutor {
             release: YoctoRelease::Scarthgap,
             manifest_digest: "a".repeat(64).parse().expect("fixture digest"),
         },
-        task_schemas: vec![schema],
         prepare_schemas: Vec::new(),
     };
     offer
@@ -270,19 +269,15 @@ fn a_container_cannot_ignore_declared_unfrozen_boot_or_mismatched_recipe() {
 }
 
 #[test]
-fn mixed_worker_is_eligible_for_both_lanes_but_yocto_requires_exact_schema_and_executor() {
+fn mixed_worker_is_eligible_for_both_lanes_but_yocto_requires_exact_executor() {
     let target = "x86_64".parse().expect("fixture architecture");
-    let session = container(&[
-        package("x86_64", PackageFormat::Rpm, 128),
-        yocto("x86_64", YoctoTaskSchema::V2),
-    ]);
+    let session = container(&[package("x86_64", PackageFormat::Rpm, 128), yocto("x86_64")]);
     assert!(
         JobLane::ALL
             .into_iter()
             .all(|lane| lane.supports(&target, &session))
     );
     let mut task = wire::YoctoTask {
-        schema_version: 2,
         mode: wire::YoctoMode::Batch.into(),
         execution: Some(wire::YoctoExecution {
             release: wire::YoctoRelease::Scarthgap as i32,
@@ -302,12 +297,6 @@ fn mixed_worker_is_eligible_for_both_lanes_but_yocto_requires_exact_schema_and_e
         )
     };
     assert!(matches(&task).is_ok());
-    task.schema_version = 1;
-    assert_eq!(
-        matches(&task),
-        Err(RouteError::Policy(WaitReason::Capabilities))
-    );
-    task.schema_version = 2;
     task.execution
         .as_mut()
         .expect("fixture execution")
@@ -322,8 +311,7 @@ fn mixed_worker_is_eligible_for_both_lanes_but_yocto_requires_exact_schema_and_e
 fn preparation_matching_requires_the_independently_advertised_schema() {
     let target = "x86_64".parse().expect("fixture architecture");
     let execution = ubs_db::testing::yocto_execution();
-    // A worker supporting build schema 1 alone cannot receive preparation.
-    let mut offer = yocto("x86_64", YoctoTaskSchema::V1);
+    let mut offer = yocto("x86_64");
     let build_only = container(&[offer.clone()]);
     let policy = any_isolation();
     let admit = |session: &SessionProfile| {
@@ -335,15 +323,12 @@ fn preparation_matching_requires_the_independently_advertised_schema() {
     );
 
     let OfferedWorkload::Yocto {
-        prepare_schemas,
-        task_schemas,
-        ..
+        prepare_schemas, ..
     } = &mut offer.workload
     else {
         panic!("fixture Yocto offer")
     };
     prepare_schemas.push(PREPARE_SCHEMA_V1);
-    task_schemas[0] = YoctoTaskSchema::V2;
     let session = container(std::slice::from_ref(&offer));
     assert_eq!(
         admit(&session).expect("preparation-capable worker").offer,

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use futures_util::TryStreamExt as _;
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 use ubs_model::types::{
@@ -431,6 +432,73 @@ pub async fn load_check_rules(
             meta::decode_flag(row.kind, row.state, row.repository, row.arch).map_err(meta_error)?;
         if row.package {
             rules.package.push(flag);
+        } else {
+            rules.project.push(flag);
+        }
+    }
+    Ok(rules)
+}
+
+/// Explicit check rules for one Yocto project and its requested local packages.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct YoctoCheckRules {
+    /// Project-level rules in declaration order.
+    pub project: Vec<FlagSpec>,
+    /// Package-level rules in declaration order, omitting packages without rules.
+    pub packages: BTreeMap<PackageName, Vec<FlagSpec>>,
+}
+
+/// Reads both Yocto check rule layers from one PostgreSQL statement snapshot.
+///
+/// Only a live project and its own live package rows contribute rules. This
+/// does not resolve project links or look up packages in a Yocto plan.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored name or rule is invalid.
+pub async fn load_yocto_check_rules(
+    conn: &mut PgConnection,
+    project_id: i64,
+    packages: &[&str],
+) -> Result<YoctoCheckRules, BuildError> {
+    #[derive(sqlx::FromRow)]
+    struct Rule {
+        package_name: Option<String>,
+        kind: String,
+        state: String,
+        repository: Option<String>,
+        arch: Option<String>,
+    }
+
+    let mut rows = sqlx::query_as::<_, Rule>(
+        "WITH live_project AS (
+             SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL
+         )
+         SELECT NULL::text AS package_name, flag.kind, flag.state,
+                flag.repository, flag.arch, flag.position
+         FROM live_project project JOIN flags flag ON flag.project_id = project.id
+         WHERE flag.package_id IS NULL AND flag.kind = 'check'
+         UNION ALL
+         SELECT package.name, flag.kind, flag.state, flag.repository, flag.arch, flag.position
+         FROM live_project project
+         JOIN packages package ON package.project_id = project.id
+         JOIN flags flag ON flag.project_id = project.id AND flag.package_id = package.id
+         WHERE package.deleted_at IS NULL AND package.name = ANY($2::text[])
+           AND flag.kind = 'check'
+         ORDER BY package_name NULLS FIRST, position, repository NULLS FIRST, arch NULLS FIRST",
+    )
+    .bind(project_id)
+    .bind(packages)
+    .fetch(conn);
+
+    let mut rules = YoctoCheckRules::default();
+    while let Some(row) = rows.try_next().await? {
+        let flag =
+            meta::decode_flag(row.kind, row.state, row.repository, row.arch).map_err(meta_error)?;
+        if let Some(name) = row.package_name {
+            let package = name.try_into()?;
+            rules.packages.entry(package).or_default().push(flag);
         } else {
             rules.project.push(flag);
         }

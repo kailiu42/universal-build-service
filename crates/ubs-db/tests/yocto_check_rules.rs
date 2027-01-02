@@ -1,315 +1,277 @@
 #![cfg(feature = "testing")]
 
-use std::{slice, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
-use sqlx::{PgPool, PgTransaction};
-use tokio::time::timeout;
-use ubs_db::source::meta::{FlagSpec, MetaError};
-use ubs_db::testing::TestDb;
-use ubs_db::yocto::check_rules::{self, CheckRulesError};
-use ubs_model::types::{FlagKind, FlagState, PackageName};
+use sqlx::{PgPool, migrate::Migrator};
+use ubs_db::{
+    build::scheduling::{YoctoCheckRules, load_yocto_check_rules},
+    source::meta::FlagSpec,
+    testing::TestDb,
+};
+use ubs_model::types::{FlagKind, FlagState};
 
 #[tokio::test]
-async fn first_write_serializes_strong_comparison_and_replacement_is_transactional() {
-    let db = setup().await;
+async fn migration_drops_legacy_rules_without_copying_them_into_metadata() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    let db = TestDb::empty().await;
     let pool = db.db().pool();
-    let (project, _) = composition(pool, "Composition", "machine").await;
-    let package = "demo".parse().unwrap();
-    let first = [rule(FlagState::Disable, None, None)];
-    let second = [rule(FlagState::Enable, None, None)];
-    let mut reader = pool.begin().await.unwrap();
-    let mut initial = pool.begin().await.unwrap();
-    let initial_pid = backend_pid(&mut initial).await;
-    let locked = check_rules::lock_package(&mut initial, project, &package)
+    MIGRATOR.run_to(20270101041203, pool).await.unwrap();
+    seed_shards(pool).await;
+    let project = create_project(pool, "Composition").await;
+    sqlx::query("INSERT INTO yocto_projects (project_id, role) VALUES ($1, 'composition')")
+        .bind(project)
+        .execute(pool)
         .await
         .unwrap();
-    assert!(locked.rules().is_empty());
-    locked.replace(&first).await.unwrap();
-    set_project_rule(&mut initial, project, FlagState::Disable).await;
+    let package = create_package(pool, project, "recipe").await;
+    create_package(pool, project, "legacy-only").await;
+    sqlx::query(
+        "INSERT INTO yocto_package_check_rules (project_id, package_name, state, position)
+         VALUES ($1, 'recipe', 'disable', 0), ($1, 'legacy-only', 'disable', 0)",
+    )
+    .bind(project)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO flags (project_id, package_id, kind, state, position)
+         VALUES ($1, NULL, 'check', 'disable', 0), ($1, $2, 'check', 'enable', 0)",
+    )
+    .bind(project)
+    .bind(package)
+    .execute(pool)
+    .await
+    .unwrap();
 
-    let mut competing = pool.begin().await.unwrap();
-    let competing_pid = backend_pid(&mut competing).await;
-    let replacement = tokio::spawn({
-        let (package, first, second) = (package.clone(), first.clone(), second.clone());
-        async move {
-            let locked = check_rules::lock_package(&mut competing, project, &package)
-                .await
-                .unwrap();
-            assert_eq!(locked.rules(), first);
-            locked.replace(&second).await.unwrap();
-            set_project_rule(&mut competing, project, FlagState::Enable).await;
-            let own = check_rules::snapshot(&mut competing, project, slice::from_ref(&package))
-                .await
-                .unwrap();
-            assert_eq!(own.project, second);
-            assert_eq!(own.packages[&package], second);
-            competing.rollback().await.unwrap();
-        }
-    });
-
-    timeout(Duration::from_secs(5), async {
-        while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
-            .bind(initial_pid)
-            .bind(competing_pid)
+    MIGRATOR.run_to(20270101041204, pool).await.unwrap();
+    let table_gone: bool =
+        sqlx::query_scalar("SELECT to_regclass('yocto_package_check_rules') IS NULL")
             .fetch_one(pool)
             .await
-            .unwrap()
-        {}
-    })
-    .await
-    .expect("the second writer must wait on the first writer even with no committed rules");
-
-    let before = check_rules::snapshot(&mut reader, project, slice::from_ref(&package))
+            .unwrap();
+    assert!(table_gone);
+    let mut conn = pool.acquire().await.unwrap();
+    let rules = load_yocto_check_rules(&mut conn, project, &["recipe", "legacy-only"])
         .await
         .unwrap();
-    assert!(before.project.is_empty());
-    assert!(before.packages.is_empty());
-    initial.commit().await.unwrap();
-    replacement.await.unwrap();
-    let after = check_rules::snapshot(&mut reader, project, slice::from_ref(&package))
-        .await
-        .unwrap();
-    assert_eq!(after.project, first);
-    assert_eq!(after.packages[&package], first);
-    reader.commit().await.unwrap();
+    assert_eq!(rules.project, [rule(FlagState::Disable, None)]);
+    assert_eq!(
+        rules.packages,
+        BTreeMap::from([(
+            "recipe".parse().unwrap(),
+            vec![rule(FlagState::Enable, None)],
+        )])
+    );
+    drop(conn);
     db.close().await;
 }
 
 #[tokio::test]
-async fn invalid_replacements_leave_the_caller_transaction_and_existing_rules_intact() {
-    let db = setup().await;
+async fn check_rules_read_only_live_local_metadata_in_declaration_order() {
+    let db = TestDb::start().await;
     let pool = db.db().pool();
-    let (project, _) = composition(pool, "Composition", "machine").await;
-    composition(pool, "OtherComposition", "other").await;
-    let layer = create_project(pool, "Layer", Some("layer")).await;
-    let ordinary = create_project(pool, "Ordinary", None).await;
-    let package = "demo".parse().unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    let original = [
-        rule(FlagState::Enable, Some("machine"), Some("x86_64")),
-        rule(FlagState::Disable, None, None),
-        rule(FlagState::Enable, None, Some("aarch64")),
-        rule(FlagState::Disable, Some("machine"), None),
-    ];
-    replace(&mut tx, project, &package, &original)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-
-    let mut tx = pool.begin().await.unwrap();
-    for owner in [layer, ordinary] {
-        assert!(matches!(
-            check_rules::lock_package(&mut tx, owner, &package).await,
-            Err(CheckRulesError::NotComposition),
-        ));
-        assert!(matches!(
-            check_rules::snapshot(&mut tx, owner, slice::from_ref(&package)).await,
-            Err(CheckRulesError::NotComposition),
-        ));
-    }
-    let first = rule(FlagState::Enable, None, None);
-    for state in [FlagState::Enable, FlagState::Disable] {
-        let duplicate = [first.clone(), rule(state, None, None)];
-        assert!(matches!(
-            replace(&mut tx, project, &package, &duplicate).await,
-            Err(CheckRulesError::Metadata(MetaError::DuplicateFlag)),
-        ));
-    }
-    let bad_repo = [first.clone(), rule(FlagState::Enable, Some("other"), None)];
-    assert!(matches!(
-        replace(&mut tx, project, &package, &bad_repo).await,
-        Err(CheckRulesError::Metadata(MetaError::UnknownRepository(repo))) if repo.as_str() == "other"
-    ));
-    let bad_arch = [
-        first.clone(),
-        rule(FlagState::Enable, None, Some("unknown-arch")),
-    ];
-    assert!(matches!(
-        replace(&mut tx, project, &package, &bad_arch).await,
-        Err(CheckRulesError::Metadata(MetaError::UnknownArch(arch))) if arch.as_str() == "unknown-arch"
-    ));
-    let other_flag = FlagSpec {
-        kind: FlagKind::Build,
-        ..first
-    };
-    assert!(matches!(
-        replace(&mut tx, project, &package, &[other_flag]).await,
-        Err(CheckRulesError::InvalidKind),
-    ));
-    // The caller catches all the failures above and still commits unrelated work.
-    set_project_rule(&mut tx, project, FlagState::Enable).await;
-    tx.commit().await.unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    let snapshot = check_rules::snapshot(&mut tx, project, slice::from_ref(&package))
-        .await
-        .unwrap();
-    assert_eq!(snapshot.project, [rule(FlagState::Enable, None, None)]);
-    assert_eq!(snapshot.packages[&package], original);
-    tx.commit().await.unwrap();
-    db.close().await;
-}
-
-#[tokio::test]
-async fn explicit_rules_are_isolated_and_unmatched_rules_can_be_retained_or_deleted() {
-    let db = setup().await;
-    let pool = db.db().pool();
-    let (left, left_repo) = composition(pool, "Left", "machine").await;
-    let (right, _) = composition(pool, "Right", "machine").await;
-    let package = "demo".parse().unwrap();
-    let missing: PackageName = "missing".parse().unwrap();
-    let left_rules = [
-        rule(FlagState::Enable, Some("machine"), None),
-        rule(FlagState::Disable, None, Some("aarch64")),
-    ];
-    let right_rules = [rule(FlagState::Enable, None, None)];
-    let mut tx = pool.begin().await.unwrap();
-    replace(&mut tx, left, &package, &left_rules).await.unwrap();
-    replace(&mut tx, right, &package, &right_rules)
-        .await
-        .unwrap();
-    assert!(matches!(
-        replace(&mut tx, left, &missing, &right_rules).await,
-        Err(CheckRulesError::UnmatchedPackage(name)) if name == missing
-    ));
-    tx.commit().await.unwrap();
-
-    // A different provider in one flavor makes the mapping ambiguous. The
-    // previous plan remains retained but is no longer the current plan.
-    install_plan(
-        pool,
-        left_repo,
-        2,
-        &[
-            ("demo", "recipes/demo.bb"),
-            ("demo:native", "recipes/different.bb"),
-        ],
+    seed_shards(pool).await;
+    let project = create_project(pool, "Composition").await;
+    let linked = create_project(pool, "Linked").await;
+    sqlx::query(
+        "INSERT INTO project_links (project_id, linked_project_id, position) VALUES ($1, $2, 0)",
     )
-    .await;
-    let mut tx = pool.begin().await.unwrap();
-    let ambiguous = check_rules::snapshot(&mut tx, left, slice::from_ref(&package))
+    .bind(project)
+    .bind(linked)
+    .execute(pool)
+    .await
+    .unwrap();
+    let recipe = create_package(pool, project, "recipe").await;
+    let unrequested = create_package(pool, project, "unrequested").await;
+    let deleted = create_package(pool, project, "deleted").await;
+    create_package(pool, project, "no-rules").await;
+    let foreign_recipe = create_package(pool, linked, "recipe").await;
+    let foreign = create_package(pool, linked, "linked-only").await;
+    sqlx::query("UPDATE packages SET deleted_at = now() WHERE id = $1")
+        .bind(deleted)
+        .execute(pool)
         .await
         .unwrap();
-    assert!(ambiguous.packages.is_empty());
-    assert_eq!(ambiguous.unmatched[&package], left_rules);
-    assert!(matches!(
-        replace(&mut tx, left, &package, &right_rules).await,
-        Err(CheckRulesError::UnmatchedPackage(name)) if name == package
-    ));
-    tx.rollback().await.unwrap();
+    sqlx::query(
+        "INSERT INTO flags (project_id, package_id, kind, state, repository, position) VALUES
+         ($1, NULL, 'check', 'disable', 'standard', 2),
+         ($1, NULL, 'check', 'enable', NULL, 0),
+         ($1, NULL, 'build', 'disable', NULL, 1),
+         ($1, $2, 'check', 'enable', 'standard', 4),
+         ($1, $2, 'check', 'disable', NULL, 1),
+         ($1, $2, 'publish', 'disable', NULL, 0),
+         ($1, $3, 'check', 'disable', NULL, 0),
+         ($1, $4, 'check', 'disable', NULL, 0),
+         ($5, $6, 'check', 'enable', NULL, 0),
+         ($5, $7, 'check', 'enable', NULL, 0)",
+    )
+    .bind(project)
+    .bind(recipe)
+    .bind(unrequested)
+    .bind(deleted)
+    .bind(linked)
+    .bind(foreign_recipe)
+    .bind(foreign)
+    .execute(pool)
+    .await
+    .unwrap();
 
-    // Once all variants leave the closure, list the override even if it
-    // wasn't requested by the caller, and permit deletion without additions.
-    install_plan(pool, left_repo, 3, &[]).await;
-    let mut tx = pool.begin().await.unwrap();
-    let unrequested = check_rules::snapshot(&mut tx, left, &[]).await.unwrap();
-    assert!(unrequested.unmatched.is_empty());
-    let unmatched = check_rules::snapshot_with_unmatched(&mut tx, left, &[])
+    let mut conn = pool.acquire().await.unwrap();
+    let requested = [
+        "recipe",
+        "deleted",
+        "linked-only",
+        "no-rules",
+        "missing",
+        "recipe",
+    ];
+    let rules = load_yocto_check_rules(&mut conn, project, &requested)
         .await
         .unwrap();
-    assert_eq!(unmatched.unmatched[&package], left_rules);
-    let locked = check_rules::lock_package(&mut tx, left, &package)
+    assert_eq!(
+        rules.project,
+        [
+            rule(FlagState::Enable, None),
+            rule(FlagState::Disable, Some("standard")),
+        ]
+    );
+    assert_eq!(
+        rules.packages,
+        BTreeMap::from([(
+            "recipe".parse().unwrap(),
+            vec![
+                rule(FlagState::Disable, None),
+                rule(FlagState::Enable, Some("standard")),
+            ],
+        )])
+    );
+    let project_only = load_yocto_check_rules(&mut conn, project, &[])
         .await
         .unwrap();
-    assert_eq!(locked.rules(), left_rules);
-    locked.replace(&left_rules[1..]).await.unwrap();
-    let retained = check_rules::snapshot_with_unmatched(&mut tx, left, &[])
-        .await
-        .unwrap();
-    assert_eq!(retained.unmatched[&package], left_rules[1..]);
-    replace(&mut tx, left, &package, &[]).await.unwrap();
-    let cleared = check_rules::snapshot_with_unmatched(&mut tx, left, &[])
-        .await
-        .unwrap();
-    assert!(cleared.unmatched.is_empty());
-    let isolated = check_rules::snapshot(&mut tx, right, slice::from_ref(&package))
-        .await
-        .unwrap();
-    assert_eq!(isolated.packages[&package], right_rules);
-    assert!(isolated.unmatched.is_empty());
-    let unrequested = check_rules::snapshot(&mut tx, right, &[]).await.unwrap();
-    assert!(unrequested.packages.is_empty());
-    assert!(unrequested.unmatched.is_empty());
-    tx.commit().await.unwrap();
+    assert_eq!(project_only.project, rules.project);
+    assert!(project_only.packages.is_empty());
 
-    // The role has a restrictive FK. Remove it first so we can exercise the
-    // separate cascade from the project row with explicit rules still present.
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("DELETE FROM yocto_projects WHERE project_id = $1")
-        .bind(right)
-        .execute(&mut *tx)
+    sqlx::query("UPDATE projects SET deleted_at = now() WHERE id = $1")
+        .bind(project)
+        .execute(&mut *conn)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM projects WHERE id = $1")
-        .bind(right)
-        .execute(&mut *tx)
+    for owner in [project, -1] {
+        assert_eq!(
+            load_yocto_check_rules(&mut conn, owner, &requested)
+                .await
+                .unwrap(),
+            YoctoCheckRules::default()
+        );
+    }
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn project_and_package_flags_keep_one_snapshot_across_a_concurrent_commit() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    seed_shards(pool).await;
+    let project = create_project(pool, "Composition").await;
+    let package = create_package(pool, project, "recipe").await;
+    sqlx::query(
+        "INSERT INTO flags (project_id, package_id, kind, state, position)
+         VALUES ($1, NULL, 'check', 'enable', 0), ($1, $2, 'check', 'disable', 0)",
+    )
+    .bind(project)
+    .bind(package)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Pause the reader after its first statement has taken a snapshot, whichever
+    // flag scope it reads first. A second statement would see the writer's commit.
+    sqlx::raw_sql(
+        "ALTER TABLE flags RENAME TO fixture_flags;
+         CREATE FUNCTION wait_for_check_rules_writer() RETURNS boolean
+         LANGUAGE sql VOLATILE AS 'SELECT true FROM pg_advisory_xact_lock(947186)';
+         CREATE VIEW flags AS SELECT * FROM fixture_flags WHERE wait_for_check_rules_writer();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(947186)")
+        .execute(&mut *writer)
         .await
         .unwrap();
-    let rules: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM yocto_package_check_rules WHERE project_id = $1")
-            .bind(right)
-            .fetch_one(&mut *tx)
+    sqlx::query(
+        "UPDATE fixture_flags SET state = CASE WHEN package_id IS NULL THEN 'disable' ELSE 'enable' END
+         WHERE project_id = $1",
+    )
+    .bind(project)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let mut reader = pool.acquire().await.unwrap();
+    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    let pending =
+        tokio::spawn(
+            async move { load_yocto_check_rules(&mut reader, project, &["recipe"]).await },
+        );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' AND NOT granted)",
+            )
+            .bind(reader_pid)
+            .fetch_one(&mut *writer)
             .await
             .unwrap();
-    assert_eq!(rules, 0);
-    tx.commit().await.unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reader reached the flag snapshot gate");
+    writer.commit().await.unwrap();
+
+    let old = pending.await.unwrap().unwrap();
+    assert_eq!(old.project, [rule(FlagState::Enable, None)]);
+    assert_eq!(old.packages["recipe"], [rule(FlagState::Disable, None)]);
+    let mut conn = pool.acquire().await.unwrap();
+    let new = load_yocto_check_rules(&mut conn, project, &["recipe"])
+        .await
+        .unwrap();
+    assert_eq!(new.project, [rule(FlagState::Disable, None)]);
+    assert_eq!(new.packages["recipe"], [rule(FlagState::Enable, None)]);
+    drop(conn);
     db.close().await;
 }
 
-async fn replace(
-    tx: &mut PgTransaction<'_>,
-    project: i64,
-    package: &PackageName,
-    rules: &[FlagSpec],
-) -> Result<(), CheckRulesError> {
-    check_rules::lock_package(tx, project, package)
-        .await?
-        .replace(rules)
-        .await
-}
-
-fn rule(state: FlagState, repository: Option<&str>, arch: Option<&str>) -> FlagSpec {
+fn rule(state: FlagState, repository: Option<&str>) -> FlagSpec {
     FlagSpec {
         kind: FlagKind::Check,
         state,
-        repository: repository.map(|name| name.parse().expect("repository name syntax")),
-        arch: arch.map(|name| name.parse().expect("architecture name syntax")),
+        repository: repository.map(|name| name.parse().expect("valid fixture repository")),
+        arch: None,
     }
 }
 
-async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
-    sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut **tx)
-        .await
-        .expect("read fixture transaction backend PID")
-}
-
-async fn set_project_rule(tx: &mut PgTransaction<'_>, project: i64, state: FlagState) {
-    sqlx::query(
-        "INSERT INTO flags (project_id, kind, state, position) VALUES ($1, 'check', $2, 0)
-         ON CONFLICT ON CONSTRAINT flags_scope_key DO UPDATE SET state = excluded.state",
-    )
-    .bind(project)
-    .bind(state.as_str())
-    .execute(&mut **tx)
-    .await
-    .expect("set the project check rule");
-}
-
-async fn setup() -> TestDb {
-    let db = TestDb::start().await;
+async fn seed_shards(pool: &PgPool) {
     sqlx::query(
         "INSERT INTO storage_shards (kind, name, internal_url, external_url) VALUES
          ('src', 'source', 'https://src.invalid', 'https://src.invalid'),
          ('repo', 'repo', 'https://repo.invalid', 'https://repo.invalid')",
     )
-    .execute(db.db().pool())
+    .execute(pool)
     .await
-    .expect("seed fixture shards");
-    db
+    .expect("insert fixture storage shards");
 }
 
-async fn create_project(pool: &PgPool, name: &str, role: Option<&str>) -> i64 {
-    let project = sqlx::query_scalar(
+async fn create_project(pool: &PgPool, name: &str) -> i64 {
+    sqlx::query_scalar(
         "INSERT INTO projects (name, src_shard_id, repo_shard_id)
          VALUES ($1, (SELECT id FROM storage_shards WHERE kind = 'src'),
                  (SELECT id FROM storage_shards WHERE kind = 'repo')) RETURNING id",
@@ -317,100 +279,14 @@ async fn create_project(pool: &PgPool, name: &str, role: Option<&str>) -> i64 {
     .bind(name)
     .fetch_one(pool)
     .await
-    .expect("create fixture project");
-    if let Some(role) = role {
-        sqlx::query("INSERT INTO yocto_projects (project_id, role) VALUES ($1, $2)")
-            .bind(project)
-            .bind(role)
-            .execute(pool)
-            .await
-            .expect("assign fixture project role");
-    }
-    project
+    .expect("insert fixture project")
 }
 
-async fn composition(pool: &PgPool, name: &str, repository: &str) -> (i64, i64) {
-    let project = create_project(pool, name, Some("composition")).await;
-    let repo = sqlx::query_scalar(
-        "INSERT INTO repositories (project_id, name) VALUES ($1, $2) RETURNING id",
-    )
-    .bind(project)
-    .bind(repository)
-    .fetch_one(pool)
-    .await
-    .expect("create composition repository");
-    sqlx::query(
-        "INSERT INTO repository_architectures (repository_id, arch, position)
-         VALUES ($1, 'x86_64', 0), ($1, 'aarch64', 1)",
-    )
-    .bind(repo)
-    .execute(pool)
-    .await
-    .expect("configure composition repository architectures");
-    install_plan(
-        pool,
-        repo,
-        1,
-        &[
-            ("demo:native", "recipes/demo.bb"),
-            ("demo:lib32", "recipes/demo.bb"),
-        ],
-    )
-    .await;
-    (project, repo)
-}
-
-async fn install_plan(pool: &PgPool, repo: i64, generation: i64, units: &[(&str, &str)]) {
-    let mut tx = pool.begin().await.expect("begin plan installation");
-    sqlx::query(
-        "INSERT INTO yocto_targets (repository_id, arch, requested_generation)
-         VALUES ($1, 'x86_64', $2)
-         ON CONFLICT (repository_id, arch)
-         DO UPDATE SET requested_generation = excluded.requested_generation",
-    )
-    .bind(repo)
-    .bind(generation)
-    .execute(&mut *tx)
-    .await
-    .expect("set the target plan generation");
-    let plan: i64 = sqlx::query_scalar(
-        "WITH context AS (
-             INSERT INTO yocto_contexts (repository_id, arch, digest, inputs)
-             VALUES ($1, 'x86_64', lpad($2::bigint::text, 64, '0'), '{}')
-             RETURNING id, repository_id, arch
-         ), task AS (
-             INSERT INTO yocto_preparations
-                 (kind, context_id, repository_id, arch, state, attempt, generation, settled_at)
-             SELECT 'plan', id, repository_id, arch, 'succeeded', 1, $2, 0 FROM context
-             RETURNING context_id, repository_id, arch, id, generation
-         )
-         INSERT INTO yocto_plans
-             (context_id, repository_id, arch, epoch, generation, settled_at, task_id, blob_sha256)
-         SELECT context_id, repository_id, arch, 1, generation, 0, id, repeat('a', 64) FROM task
-         RETURNING id",
-    )
-    .bind(repo)
-    .bind(generation)
-    .fetch_one(&mut *tx)
-    .await
-    .expect("insert the fixture plan and its source context");
-    for (unit, recipe) in units {
-        sqlx::query(
-            "INSERT INTO yocto_plan_units (plan_id, unit, pn, layer, recipe_path, appends, signature)
-             VALUES ($1, $2, 'provider', 'Layer', $3, '[]', repeat('b', 64))",
-        )
-        .bind(plan)
-        .bind(unit)
-        .bind(recipe)
-        .execute(&mut *tx)
+async fn create_package(pool: &PgPool, project: i64, name: &str) -> i64 {
+    sqlx::query_scalar("INSERT INTO packages (project_id, name) VALUES ($1, $2) RETURNING id")
+        .bind(project)
+        .bind(name)
+        .fetch_one(pool)
         .await
-        .expect("insert a planned unit");
-    }
-    sqlx::query("UPDATE yocto_targets SET current_plan_id = $2 WHERE repository_id = $1 AND arch = 'x86_64'")
-        .bind(repo)
-        .bind(plan)
-        .execute(&mut *tx)
-        .await
-        .expect("publish the current plan");
-    tx.commit().await.expect("commit the current plan");
+        .expect("insert fixture package")
 }

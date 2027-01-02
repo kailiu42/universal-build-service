@@ -33,7 +33,7 @@ _LICENSE_TASKS = {"do_rootfs", "do_populate_lic_deploy"}
 _runqueue_receipt = None
 
 
-def _capture_runqueue(receipt, assigned, disabled):
+def _capture_runqueue(receipt, assigned, policy, layers):
     """Run inside the BitBake cooker; events only expose taskhash, not unihash."""
     from bb.runqueue import RunQueue, runQueueComplete, runQueueFailed
 
@@ -41,10 +41,12 @@ def _capture_runqueue(receipt, assigned, disabled):
     if _runqueue_receipt is None:
         if assigned:
             install_progress(frozenset(assigned))
-        if disabled:
+        project_enabled, overrides = policy
+        if not project_enabled or not all(overrides.values()):
             from adapters.check_policy import install
 
-            install(frozenset(disabled))
+            install(project_enabled, overrides,
+                    [(project, Path(root), Path(layer)) for project, root, layer in layers])
         execute = RunQueue._execute_runqueue
 
         def record(queue):
@@ -100,6 +102,7 @@ def _instrument(s, root, queue, assigned):
     licenses = root / "licenses"
     licenses.mkdir()
     runner = str(Path(__file__).resolve().parent)
+    layers = [(project, str(root), str(layer)) for project, root, layer in s.layers]
     config = _temporary_class(
         root, "ubs-build-receipts",
         'addhandler ubs_runqueue_receipt ubs_license_receipt ubs_full_git_mirrors\n'
@@ -111,7 +114,7 @@ def _instrument(s, root, queue, assigned):
         '    from pathlib import Path\n'
         f'    sys.path.insert(0, {runner!r})\n'
         '    from build import _capture_runqueue\n'
-        f'    _capture_runqueue(Path({str(queue)!r}), {assigned!r}, {s.check_disabled_units!r})\n'
+        f'    _capture_runqueue(Path({str(queue)!r}), {assigned!r}, {s.check_policy!r}, {layers!r})\n'
         '}\n'
         'python ubs_license_receipt() {\n'
         '    import sys\n'
@@ -234,7 +237,7 @@ def _identity_graph(s, handle, deps):
     tids, pns, owners = {}, {}, {}
     for fn, tasks in by_recipe.items():
         realfile, variant, mc = virtualfn2realfn(fn)
-        _source(s, realfile)
+        _source(s.layers, realfile)
         recipe = handle.parse_recipe_file(fn)
         s.validate(recipe, recipe=True)
         if "do_fetch" in tasks:
