@@ -40,9 +40,9 @@ use ubs_db::storage::{
 };
 use ubs_model::scc::ArtifactRef;
 use ubs_model::types::{
-    Arch, Attempt, DiskClass, ExecutionFeature, ExecutionOffer, ExecutionProvider, FileName,
-    IsolationPolicy, JobId, Md5, MultibuildName, OfferedWorkload, PackageFormat, ProjectName, Prpa,
-    RepoName, ResourcePolicy,
+    Arch, Attempt, DiskClass, ExecutionFeature, ExecutionOffer, ExecutionProvider, FileName, JobId,
+    Md5, MultibuildName, OfferedWorkload, PackageFormat, ProjectName, Prpa, RepoName,
+    ResourcePolicy,
 };
 use ubs_proto::capability::CAPABILITY_METADATA_KEY;
 use ubs_proto::worker::v1::project_certificate_client::ProjectCertificateClient;
@@ -745,21 +745,14 @@ impl JobFixture {
             .await?
             .context("fixture repository target must exist")?;
         tx.commit().await?;
-        let fixture = Self {
+        Ok(Self {
             db: db.clone(),
             _leader: leader,
             project_id: project.id,
             target,
             repo_shard_id: project.repo_shard_id,
             epoch,
-        };
-        fixture
-            .set_policy(&ResourcePolicy {
-                isolation_policy: Some(IsolationPolicy::Any),
-                ..ResourcePolicy::default()
-            })
-            .await?;
-        Ok(fixture)
+        })
     }
 
     /// Replaces the project resource policy under a fixture editor's identity.

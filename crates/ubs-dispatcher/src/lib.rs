@@ -185,7 +185,7 @@ mod tests {
     #[tokio::test]
     async fn live_policy_with_a_retired_constraint_blocks_cutover() -> anyhow::Result<()> {
         use ubs_db::testing::TestDb;
-        use ubs_model::types::{IsolationPolicy, ResourcePolicy};
+        use ubs_model::types::{ExecutionProviderPolicy, ResourcePolicy};
 
         let test = TestDb::start().await;
         let fixture = testing::JobFixture::seed(test.db()).await?;
@@ -196,7 +196,7 @@ mod tests {
 
         fixture
             .set_policy(&ResourcePolicy {
-                isolation_policy: Some(IsolationPolicy::Kvm),
+                execution_provider: Some(ExecutionProviderPolicy::Kvm),
                 capabilities: ["native-kvm-rpm-v1".into()].into(),
                 ..ResourcePolicy::default()
             })

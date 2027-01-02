@@ -116,15 +116,15 @@ For a template unit, use `/etc/ubs/worker-<instance>.yaml` instead. Fix any
 errors before restarting. Validation is local and does not check gateway
 connectivity or guarantee that the host can satisfy the configured budget.
 
-## Worker isolation
+## Execution provider policy
 
-Projects without an explicit isolation policy require a VM (`vm`).
-KVM workers satisfy the default. Route repositories intended for native KVM
-to a KVM worker pool. A separate Pod worker pool can serve projects whose
-policy admits its runtime; rootless Podman requires explicit `any` isolation
-and an approved pool. See [worker pool routing](../helm/ubs/README.md#build-workers).
+Set Resource Policy's `execution_provider` to `kvm`, `podman`,
+`k8s-userns`, or `k8s-kata` to require that provider. The package setting
+overrides the project setting; if neither is set, `auto` allows any
+otherwise eligible provider. Route workloads to approved pools even
+when using `auto`. See [worker pool routing](../helm/ubs/README.md#build-workers).
 If no worker matches the effective policy, jobs stay `scheduled` with a
-`details` message rather than falling back to weaker isolation.
+`details` message rather than falling back to a different provider.
 
 See [building the project kernel package](kernel-ubs/README.md) for
 the RFC-0010 source recipes. Bootstrap them in container/chroot builds
@@ -141,8 +141,9 @@ See the [worker protocol](../../crates/ubs-proto/proto/ubs/worker/v1/README.md#r
 
 RFC-0011 profile E is an opt-in container provider. This section uses a
 dedicated pool for native `x86_64` RPM builds, including VM-free
-bootstrap builds. It does not satisfy `vm` or `kvm` isolation. Leave
-existing KVM and Kubernetes deployments unchanged. For a separate
+bootstrap builds. It matches `podman` and `auto`, not `kvm` or either
+Kubernetes provider policy. Leave existing KVM and Kubernetes deployments
+unchanged. For a separate
 Yocto pool, see [Rootless Podman Yocto workers](#rootless-podman-yocto-workers).
 
 ### Qualify the host
@@ -226,13 +227,13 @@ reproduce them from the checkout used to build the image:
 These smoke tests do not replace qualification of the deployment host.
 
 Have the platform administrator follow
-the [revision-5 rollout procedure](../helm/ubs/README.md#yocto-check-policy-and-workergateway-revision-5)
+the [revision-6 rollout procedure](../helm/ubs/README.md#cut-over-execution-provider-policy-and-workergateway-to-revision-6)
 when replacing older workers. Verify that the worker advertises the
 intended distinct pool and `x86_64` Podman container offers, and confirm
 a matching resource grant, accepted registration and a live session
 (`/readyz`). Requalify changes to the host, image, or offer before
-returning the worker to service. Set `isolation_policy` to
-`any` **and** set `worker_pool` to that pool only for the intended
+returning the worker to service. Set `execution_provider` to
+`podman` **and** set `worker_pool` to that pool only for the intended
 bootstrap projects or packages. Check the effective package policy
 before submitting work.
 Do not enable this unit by default or repoint existing VM workloads.
@@ -310,8 +311,8 @@ supported, to the high watermark while another build runs. Confirm that
 new work pauses without interrupting the running build, and that it
 stays paused until usage falls to or below the low watermark. With two
 slots active, verify neither can access the other's files. Also verify
-rejection of `vm`, `kvm`, PESIGN and a mismatched disk grant. Verify that
-cancelling or fencing a job removes its processes and mounts without
+rejection of `kvm`, `k8s-userns`, `k8s-kata`, PESIGN and a mismatched disk
+grant. Verify that cancelling or fencing a job removes its processes and mounts without
 publishing, and that its slot can be reused. Keep formats without
 matching evidence disabled, even if another format qualifies.
 
@@ -324,13 +325,13 @@ worker fits their policy.
 ## Yocto workers: KVM or rootless Podman
 
 Use a dedicated Yocto pool. The provider must satisfy the build's effective
-isolation policy; moving a build between pools does not change that policy.
+execution provider policy; moving a build between pools does not change it.
 
 ### Yocto KVM workers
 
 Use a dedicated worker pool and an unprivileged service account. Delegate the
 cgroup v2 `cpu`, `memory`, and `pids` controllers (`Delegate=yes`). Select
-`provider.kind: kvm` for the default `vm` policy or explicit `kvm` isolation.
+`provider.kind: kvm` for builds routed to native KVM.
 Yocto KVM uses `/usr/bin/qemu-system-x86_64`, `mke2fs`, and `fallocate`.
 Give the service account access to `/dev/kvm` and `/dev/vhost-vsock` and
 enable unprivileged user namespaces for virtiofsd. Use a virtiofsd build that
@@ -414,8 +415,8 @@ digest. It accepts only tasks frozen to that advertised identity and launches
 the immutable local image ID resolved at startup. Enable only releases that
 pass live qualification and independent review. Confirm a matching grant and
 successful Yocto build on this separate pool before returning it to
-service. Route only jobs whose approved policy explicitly permits
-`any` isolation and selects this pool. If qualification fails, keep the
+service. Route only jobs whose approved policy admits `podman` and
+selects this pool. If qualification fails, keep the
 pool closed; do not weaken a policy or reuse the RPM pool.
 
 ### Restricted source networks
@@ -486,7 +487,7 @@ deployment-authorized policy labels, never workload routing.
 These are native builds, not cross builds. Every KVM package job needs a
 resource grant and a matching project recipe and repository configuration;
 Alpine requires `Type: apk`, `Binarytype: apk`, and `Repotype: apk`. The
-Worker and dispatcher both require revision 5. PESIGN and project
+Worker and dispatcher both require revision 6. PESIGN and project
 certificate/key recipe directives remain RPM-only on the native KVM route.
 
 For each attempt, the worker selects `kernel-ubs` from the project's
@@ -680,7 +681,7 @@ and compares the source and exempt RPMs byte for byte.
 
 ## Upgrade package workers
 
-Follow the [revision-5 rollout procedure](../helm/ubs/README.md#yocto-check-policy-and-workergateway-revision-5).
+Follow the [revision-6 rollout procedure](../helm/ubs/README.md#cut-over-execution-provider-policy-and-workergateway-to-revision-6).
 If upgrading from before revision 4, also apply the
 [worker configuration and routing migration](../helm/ubs/README.md#cut-over-workergateway-to-revision-4).
 Drain the old workers before replacing their binaries. Remove `build.vm_type`.
@@ -693,7 +694,7 @@ swap/filesystem knobs, `worker.threads`, `rollout`, and any runner, fallback
 boot, or signed-bundle settings. For an opt-in Podman pool, use the
 [RPM](#rootless-podman-rpm-worker) or [Yocto](#rootless-podman-yocto-workers)
 procedure to qualify the new host and offers before restoring service.
-Do not weaken project isolation to use another pool.
+Do not broaden the project's execution provider policy to use another pool.
 
 Migrate [size settings](#size-settings-and-migration) and validate each
 updated configuration with the new binary before restarting. Check
@@ -739,7 +740,7 @@ administrator-approved policy labels.
 Install the systemd unit with `Delegate=yes`, run `systemctl daemon-reload`,
 and validate the configuration before restarting the drained worker.
 Native KVM requires writable cgroup v2
-delegation for CPU and memory and worker protocol revision 5; it does not
+delegation for CPU and memory and worker protocol revision 6; it does not
 fall back to a less restrictive setup.
 
 ### Local CPU and memory overcommit

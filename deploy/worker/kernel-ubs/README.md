@@ -17,8 +17,8 @@ or put the UBS agent into the initrd.
    stock OBS `kernel-obs-build` in `VMinstall`. In particular, don't use a
    Leap/SLFO consumer configuration unmodified as this base.
 2. Set the project's `worker_pool` to an approved independent container
-   pool and its isolation policy to `any`. `any` does not pick a pool or
-   authorize a worker. The pool needs a certified compatible worker
+   pool and set `execution_provider` to `podman` or `k8s-userns` to match
+   that pool. The pool needs a certified compatible worker
    registered under a distinct ID using worker-role OIDC credentials.
    Do this only for the bootstrap project,
    not for consumers. Save the format's `bootstrap.prjconf`
@@ -191,8 +191,8 @@ Staging builds the local RPM recipe in `UBS:Bootstrap/standard/x86_64`
 against the VM-free SLFO lock, not a stock `kernel-obs-build` imported
 from SLFO or Backports. The seed uses `UBS_SEED_RECIPE_DIR`, defaulting
 to `../../worker/kernel-ubs/rpm` relative to `seed.sh`. Only the
-three recipe sources are uploaded. The bootstrap project uses `any`
-and its own container pool; the Leap consumer puts the bootstrap path
+three recipe sources are uploaded. The bootstrap project uses `podman`
+and its own worker pool; the Leap consumer puts the bootstrap path
 first and uses `kvm` and `staging-kvm`. `home:admin` inherits the
 Leap build path. See the [Staging operator and acceptance procedure](../../staging/README.md#verify-and-maintain-the-staging-examples)
 for worker authorization, browser policy updates, and the checks that

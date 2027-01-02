@@ -1253,7 +1253,7 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                isolation: crate::worker::v1::IsolationPolicy::Vm.into(),
+                execution_provider: crate::worker::v1::ExecutionProviderPolicy::Kvm.into(),
                 pool: "yocto".into(),
                 ..Default::default()
             }),

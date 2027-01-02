@@ -2,6 +2,9 @@ import type { Schema } from "../api/client";
 
 type Policy = Schema["ResourcePolicyFields"];
 
+export const executionProviderRestriction =
+  "Switching from a specific execution provider to another provider or to Automatic requires a site administrator.";
+
 export const numericLimits = {
   max_jobs: { label: "Maximum jobs (-j)", scale: 1n, digits: 0 },
   cap_cpu: { label: "CPU cap (cores)", scale: 1_000n, digits: 3 },
@@ -13,7 +16,7 @@ export type NumericLimit = keyof typeof numericLimits;
 
 type Changes = Partial<
   Record<NumericLimit, string> &
-    Pick<Policy, "worker_pool" | "capabilities" | "isolation_policy">
+    Pick<Policy, "worker_pool" | "capabilities" | "execution_provider">
 >;
 
 export type ResourcePolicyDraft = Schema["ResourcePolicyDocument"] & {
@@ -111,14 +114,14 @@ export function serializeResourcePolicy(
     replacement.worker_pool = changes.worker_pool;
   if (changes.capabilities !== undefined)
     replacement.capabilities = changes.capabilities;
-  const isolation = changes.isolation_policy;
+  const provider = changes.execution_provider;
   if (
-    isolation !== undefined &&
-    isolation !== (policy?.isolation_policy ?? null)
+    provider !== undefined &&
+    provider !== (policy?.execution_provider ?? null)
   ) {
-    if (!permissions.allowed_isolation.includes(isolation))
-      throw new Error("Relaxing isolation requires a site administrator.");
-    replacement.isolation_policy = isolation;
+    if (!permissions.allowed_execution_providers.includes(provider))
+      throw new Error(executionProviderRestriction);
+    replacement.execution_provider = provider;
   }
   return replacement;
 }

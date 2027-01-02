@@ -118,7 +118,7 @@ monotone observation sequence after the driver's synchronous reads.
 | `task_closure` | `job_id`, `plan_id` | `units` in the retained task's execution closure, not the current plan's root list. |
 | `published` | optional `job_id` | `status` from the successful target and completed publication. If given a job, wait for its own result, not a prior pointer. |
 | `cancellation_records` | — | `records`, stable chronological cancellation observations for this target since cell setup, including `job_id` for each. |
-| `worker_ready` | `session` | `worker`, negotiated protocol `revision` (5), `capabilities`, and positive `ready` stamp for actual worker readiness. Yocto also requires the `yocto` capability. |
+| `worker_ready` | `session` | `worker`, negotiated protocol `revision` (6), `capabilities`, and positive `ready` stamp for actual worker readiness. Yocto also requires the `yocto` capability. |
 
 Correlate traces with real commits, build/plan identities and worker sessions,
 not request order. If a probe cannot observe an operation, fail the cell.

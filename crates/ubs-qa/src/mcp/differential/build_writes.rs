@@ -207,7 +207,7 @@ async fn seed(api: &Api<'_>, project: &str, base: &str) -> Result<()> {
         &policy,
         Some((
             "application/json",
-            r#"{"isolation_policy":"kvm","worker_pool":"qa-kvm"}"#,
+            r#"{"execution_provider":"kvm","worker_pool":"qa-kvm"}"#,
         )),
     )
     .await?;

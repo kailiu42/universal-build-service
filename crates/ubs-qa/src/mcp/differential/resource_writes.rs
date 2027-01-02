@@ -485,11 +485,11 @@ pub(super) async fn run(
 ) -> Result<()> {
     let mut errors = Vec::new();
     let project = json!({
-        "isolation_policy": "vm", "worker_pool": null, "capabilities": [],
+        "execution_provider": "k8s-kata", "worker_pool": null, "capabilities": [],
         "max_jobs": 4, "cap_cpu": 2000, "cap_memory": null, "cap_disk": null,
     });
     let package = json!({
-        "isolation_policy": "kvm", "worker_pool": null, "capabilities": [],
+        "execution_provider": "kvm", "worker_pool": null, "capabilities": [],
         "max_jobs": 2, "cap_cpu": null, "cap_memory": 1073741824_u64, "cap_disk": null,
     });
     let mut effective = package.clone();

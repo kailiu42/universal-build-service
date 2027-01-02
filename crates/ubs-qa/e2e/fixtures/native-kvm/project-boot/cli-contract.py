@@ -73,7 +73,7 @@ def responses(kind, format_info, packages, *, download=True, data=None):
     steps = [
         ("GET", "/build/QA/standard/_buildconfig", b"", config.encode()),
         ("GET", "/ubs/v1/projects/QA/packages/pkg/build-isolation", b"",
-         b'{"isolation_policy":"vm"}'),
+         b'{"execution_provider":"kvm"}'),
         ("POST", "/build/QA/standard/x86_64/pkg/_buildinfo", recipe, XML.tostring(info)),
     ]
     if download:

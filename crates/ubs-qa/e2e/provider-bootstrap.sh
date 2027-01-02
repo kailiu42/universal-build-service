@@ -82,7 +82,7 @@ SELECT jsonb_build_object(
     'active', (SELECT count(*) FROM build_jobs WHERE lease_id IS NOT NULL
                AND worker_id IN (:'podman_worker', :'kvm_worker')),
     'policy', (SELECT jsonb_build_object(
-         'isolation_policy', coalesce(pkg.isolation_policy, prj.isolation_policy),
+         'execution_provider', coalesce(pkg.execution_provider, prj.execution_provider, 'auto'),
          'worker_pool', coalesce(pkg.worker_pool, prj.worker_pool))
         FROM projects p JOIN packages k ON k.project_id = p.id
         LEFT JOIN resource_policies prj ON (prj.project_id = p.id AND prj.package_id IS NULL)
@@ -186,14 +186,12 @@ provider_boot_snapshot() {
     jq -e --arg worker "$worker" \
         '.worker_id == $worker and .attempt > 0 and .committed_lease_id > 0' <<<"$job" >/dev/null ||
         provider_boot_die "$project/$package settled on the wrong worker or without a committed lease"
-    local isolation=$backend
-    if [[ $backend == podman ]]; then isolation=any; fi
-    jq -e --arg worker "$worker" --arg backend "$backend" --arg pool "$pool" --arg isolation "$isolation" '
-        .policy == {isolation_policy: $isolation, worker_pool: $pool} and
+    jq -e --arg worker "$worker" --arg backend "$backend" --arg pool "$pool" '
+        .policy == {execution_provider: $backend, worker_pool: $pool} and
         ([.workers[] | select(.pool == $pool)] | length == 1 and any(
             .worker_id == $worker and .sandbox == $backend and .host_arch == "x86_64" and .slots == 1))
     ' "$dir/db.json" >/dev/null ||
-        provider_boot_die "$project/$package lacks the required isolation and dedicated single-slot pool"
+        provider_boot_die "$project/$package lacks the required provider and dedicated single-slot pool"
     jq -S . <<<"$job" >"$dir/job.json"
     jq -er .buildinfo <<<"$job" >"$dir/frozen.xml"
     provider_boot_api "/build/$project/standard/x86_64/_jobhistory?package=$package" >"$dir/history.xml"
@@ -661,11 +659,11 @@ provider_local() (
     provider_boot_api '/build/openSUSE:Leap:16.0/standard/x86_64/hello/_buildinfo' >"$dir/buildinfo.xml"
     provider_boot_pin "$dir/buildinfo.xml" '' "$boot_name"
     provider_boot_api "/ubs/v1/projects/$container_project/packages/hello/build-isolation" >"$work/container-policy.json"
-    jq -e '.isolation_policy == "any"' "$work/container-policy.json" >/dev/null ||
-        provider_boot_die 'default CLI case needs effective isolation any'
+    jq -e '.execution_provider == "auto" or .execution_provider == "podman"' "$work/container-policy.json" >/dev/null ||
+        provider_boot_die 'default CLI case needs execution provider auto or podman'
     provider_boot_api "/ubs/v1/projects/$leap_project/packages/hello/build-isolation" >"$work/kvm-policy.json"
-    jq -e '.isolation_policy == "kvm"' "$work/kvm-policy.json" >/dev/null ||
-        provider_boot_die 'explicit CLI KVM case needs effective isolation kvm'
+    jq -e '.execution_provider == "kvm"' "$work/kvm-policy.json" >/dev/null ||
+        provider_boot_die 'explicit CLI KVM case needs execution provider kvm'
     podroot=$(mktemp -d -- "$(realpath "$UBS_LOCAL_PODMAN_ROOTS")/provider-qa.XXXXXXXX")
     kvmroot=$(mktemp -d -- "$work/kvm-root.XXXXXXXX")
     trap provider_boot_cleanup EXIT

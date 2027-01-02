@@ -18,8 +18,8 @@ class ScheduleRunTest(unittest.TestCase):
         cell = Cell(lab, None, fixture, "current")
 
         for revision, capabilities, message in (
-            (4, ["yocto"], "did not negotiate revision 5"),
-            (5, [], "not eligible for Yocto"),
+            (5, ["yocto"], "did not negotiate revision 6"),
+            (6, [], "not eligible for Yocto"),
         ):
             with self.subTest(revision=revision, capabilities=capabilities):
                 lab.call.side_effect = [

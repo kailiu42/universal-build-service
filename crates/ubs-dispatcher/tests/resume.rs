@@ -8,7 +8,7 @@ use tonic::{Code, Status};
 use ubs_db::build::jobs::{BuildJobRepository, PgBuildJobs};
 use ubs_db::testing::expire_build_job_lease;
 use ubs_dispatcher::testing::{FakeWorker, OTHER_WORKER_BEARER, WORKER_BEARER, hello, offer};
-use ubs_model::types::{IsolationPolicy, JobId, PackageFormat, ResourcePolicy};
+use ubs_model::types::{ExecutionProviderPolicy, JobId, PackageFormat, ResourcePolicy};
 use ubs_proto::execution::encode_offer;
 use ubs_proto::worker::v1::session_request::Message as Request;
 use ubs_proto::worker::v1::session_response::Message;
@@ -303,11 +303,11 @@ async fn a_replica_rejects_an_incompatible_offer_or_current_policy() {
     fixture
         .jobs
         .set_policy(&ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Vm),
+            execution_provider: Some(ExecutionProviderPolicy::K8sKata),
             ..ResourcePolicy::default()
         })
         .await
-        .expect("require VM isolation after assignment");
+        .expect("require Kata after assignment");
     let (mut rejected, _) = replica.connect(WORKER_BEARER, returning).await;
     expect_discard(&mut rejected, &original).await;
     assert_lease_unchanged(&fixture, id, &original).await;

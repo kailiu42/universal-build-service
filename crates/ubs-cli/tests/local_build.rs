@@ -215,12 +215,13 @@ async fn explicit_kvm_rejects_each_legacy_override_even_when_empty() -> Result<(
 #[tokio::test]
 async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Result<()> {
     for (options, policy, backend) in [
-        (&[][..], "any", "podman"),
-        (&["--engine", "auto", "--check"][..], "any", "podman"),
-        (&["--engine", "native", "--nocheck"][..], "any", "podman"),
-        (&["--backend", "podman"][..], "any", "podman"),
-        (&[][..], "vm", "kvm"),
-        (&["--backend", "kvm"][..], "any", "kvm"),
+        (&[][..], "auto", "podman"),
+        (&["--engine", "auto", "--check"][..], "auto", "podman"),
+        (&["--engine", "native", "--nocheck"][..], "auto", "podman"),
+        (&["--backend", "podman"][..], "auto", "podman"),
+        (&[][..], "podman", "podman"),
+        (&[][..], "kvm", "kvm"),
+        (&["--backend", "kvm"][..], "auto", "kvm"),
     ] {
         let mut steps = vec![
             ScriptedStep::new("GET", "/build/P/standard/_buildconfig", 200, "Type: spec\n"),
@@ -228,7 +229,7 @@ async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Resu
                 "GET",
                 "/ubs/v1/projects/P/packages/pkg/build-isolation",
                 200,
-                format!(r#"{{"isolation_policy":"{policy}"}}"#),
+                format!(r#"{{"execution_provider":"{policy}"}}"#),
             ),
         ];
         if backend == "kvm" {
@@ -273,6 +274,44 @@ async fn backend_preflight_needs_no_qualification_and_never_falls_back() -> Resu
                 "{error}"
             );
         }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn disallowed_local_backends_stop_before_inputs_online_and_offline() -> Result<()> {
+    for (policy, backend, hint) in [
+        ("podman", "kvm", "select --backend podman"),
+        ("kvm", "podman", "select --backend kvm"),
+        ("k8s-userns", "podman", "ubsc rebuild"),
+        ("k8s-kata", "kvm", "ubsc rebuild"),
+    ] {
+        let server = ScriptedServer::start([
+            ScriptedStep::new("GET", "/build/P/standard/_buildconfig", 200, "Type: spec\n"),
+            ScriptedStep::new(
+                "GET",
+                "/ubs/v1/projects/P/packages/pkg/build-isolation",
+                200,
+                format!(r#"{{"execution_provider":"{policy}"}}"#),
+            ),
+        ])
+        .await;
+        let dir = setup(&server)?;
+        for flags in [&[][..], &["--offline"][..]] {
+            let output = command(&dir, &["build", "--backend", backend, "standard", "x86_64"])
+                .args(flags)
+                .env("OSC_ACCESS_TOKEN", "account-a")
+                .output()
+                .await?;
+            let error = String::from_utf8(output.stderr)?;
+            assert!(!output.status.success());
+            assert!(
+                error.contains(policy) && error.contains(hint),
+                "{policy} with {backend} {flags:?}: {error}"
+            );
+        }
+        server.verify().expect("must not request build inputs");
     }
     Ok(())
 }

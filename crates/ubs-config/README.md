@@ -165,8 +165,11 @@ uses `heartbeat_ttl / 3` as the heartbeat interval (`15s` by default).
 
 The dispatcher rejects the removed `dispatcher.secure_sandboxes` setting
 and its `UBS__DISPATCHER__SECURE_SANDBOXES` environment override. Remove
-both before upgrading. Use project or package `isolation_policy` to set
-worker isolation requirements.
+both before upgrading. Use the project or package Resource Policy's
+`execution_provider` to control provider selection. A package setting
+overrides the project setting. If neither is set, the effective policy
+is `auto`; set `kvm`, `podman`, `k8s-userns`, or `k8s-kata` to require
+that exact provider.
 
 `dispatcher.sizing.telemetry_retention_days` defaults to `90` and must be a
 positive integer no larger than `2147483647`.

@@ -7,7 +7,7 @@ use sqlx::{PgConnection, PgPool};
 use tokio::time::{sleep, timeout};
 use ubs_db::build::{BuildError, Target, policies};
 use ubs_db::testing::TestDb;
-use ubs_model::types::{IsolationPolicy, MultibuildName, ResourcePolicy};
+use ubs_model::types::{ExecutionProviderPolicy, MultibuildName, ResourcePolicy};
 
 struct Fixture {
     test: TestDb,
@@ -109,7 +109,7 @@ async fn policy_merge_uses_only_the_live_destination_package() {
         );
     }
     let project = ResourcePolicy {
-        isolation_policy: Some(IsolationPolicy::Kvm),
+        execution_provider: Some(ExecutionProviderPolicy::Kvm),
         worker_pool: Some("default".into()),
         capabilities: BTreeSet::from(["avx512".into()]),
         max_jobs: Some(8),
@@ -118,7 +118,7 @@ async fn policy_merge_uses_only_the_live_destination_package() {
         cap_disk: Some(3000),
     };
     let package = ResourcePolicy {
-        isolation_policy: Some(IsolationPolicy::Any),
+        execution_provider: Some(ExecutionProviderPolicy::Auto),
         worker_pool: Some("fast".into()),
         capabilities: BTreeSet::from(["gpu".into()]),
         max_jobs: Some(16),
@@ -181,7 +181,11 @@ async fn policy_merge_uses_only_the_live_destination_package() {
         .expect("load merged policies");
     let merged = effective.pop().expect("effective flavor policy");
     let project_only = effective.pop().expect("effective project policy");
-    assert_eq!(merged.isolation_policy, IsolationPolicy::Kvm);
+    assert_eq!(merged.execution_provider, ExecutionProviderPolicy::Auto);
+    assert_eq!(
+        project_only.execution_provider,
+        ExecutionProviderPolicy::Kvm
+    );
     assert_eq!(merged.worker_pool.as_deref(), Some("fast"));
     assert_eq!(
         merged.capabilities,
@@ -227,11 +231,76 @@ async fn policy_merge_uses_only_the_live_destination_package() {
 }
 
 #[tokio::test]
+async fn execution_provider_policies_round_trip_and_unset_packages_inherit() {
+    use ExecutionProviderPolicy::{Auto, K8sKata, K8sUserns, Kvm, Podman};
+
+    let fixture = Fixture::start().await;
+    let mut tx = fixture.pool().begin().await.expect("begin policy setup");
+    let package_id = Some(fixture.package);
+    let name = "pkg".parse().expect("valid package name");
+    let keys = [(fixture.target.repository_id, &name)];
+
+    policies::write(
+        &mut tx,
+        fixture.project,
+        None,
+        &ResourcePolicy {
+            execution_provider: Some(Kvm),
+            ..ResourcePolicy::default()
+        },
+        fixture.editor,
+    )
+    .await
+    .expect("set an explicit project provider");
+
+    for (provider, persisted) in [
+        (Some(Auto), Some("auto")),
+        (Some(Kvm), Some("kvm")),
+        (Some(Podman), Some("podman")),
+        (Some(K8sUserns), Some("k8s-userns")),
+        (Some(K8sKata), Some("k8s-kata")),
+        (None, None),
+    ] {
+        policies::write(
+            &mut tx,
+            fixture.project,
+            package_id,
+            &ResourcePolicy {
+                execution_provider: provider,
+                ..ResourcePolicy::default()
+            },
+            fixture.editor,
+        )
+        .await
+        .expect("replace the package provider");
+
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT execution_provider FROM resource_policies
+             WHERE project_id = $1 AND package_id = $2",
+        )
+        .bind(fixture.project)
+        .bind(package_id)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read the stored provider");
+        assert_eq!(stored.as_deref(), persisted);
+
+        let effective = policies::load_effective_batch(&mut tx, &keys)
+            .await
+            .expect("read the effective provider");
+        assert_eq!(effective[0].execution_provider, provider.unwrap_or(Kvm));
+    }
+
+    tx.commit().await.expect("commit provider writes");
+    fixture.test.close().await;
+}
+
+#[tokio::test]
 async fn locked_policy_decisions_see_concurrent_creation_and_deletion() {
     let fixture = Fixture::start().await;
     let pool = fixture.pool();
     let policy = ResourcePolicy {
-        isolation_policy: Some(IsolationPolicy::Kvm),
+        execution_provider: Some(ExecutionProviderPolicy::Kvm),
         ..ResourcePolicy::default()
     };
     let mut writer = pool.begin().await.expect("begin policy creation");

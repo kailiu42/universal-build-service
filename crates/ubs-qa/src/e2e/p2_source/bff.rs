@@ -218,7 +218,7 @@ impl Browser {
     pub(in crate::e2e) async fn set_worker_policy(
         run: &Run,
         projects: &[&str],
-        isolation: &str,
+        provider: &str,
         pool: &str,
     ) -> Result<()> {
         ensure!(
@@ -234,7 +234,7 @@ impl Browser {
             .artifacts
             .join(format!("{}.worker-policy.tsv", run.step));
         let result = browser
-            .set_policies(&evidence_path, projects, isolation, pool)
+            .set_policies(&evidence_path, projects, provider, pool)
             .await;
         let cleanup = browser.logout().await;
         result.and(cleanup)
@@ -244,7 +244,7 @@ impl Browser {
         &self,
         evidence_path: &Path,
         projects: &[&str],
-        isolation: &str,
+        provider: &str,
         pool: &str,
     ) -> Result<()> {
         use std::io::Write as _;
@@ -275,7 +275,7 @@ impl Browser {
                 Value::Object(policy) => policy,
                 _ => bail!("unexpected fixture policy document"),
             };
-            policy.insert("isolation_policy".into(), json!(isolation));
+            policy.insert("execution_provider".into(), json!(provider));
             policy.insert("worker_pool".into(), json!(pool));
             request(
                 self.request(Method::PUT, &path)
@@ -297,12 +297,12 @@ impl Browser {
             .await?;
             let effective = &saved["effective"];
             ensure!(
-                effective["isolation_policy"] == isolation && effective["worker_pool"] == pool,
-                "{project}: expected effective worker policy {isolation}/{pool}, got {:?}/{:?}",
-                effective["isolation_policy"],
+                effective["execution_provider"] == provider && effective["worker_pool"] == pool,
+                "{project}: expected effective worker policy {provider}/{pool}, got {:?}/{:?}",
+                effective["execution_provider"],
                 effective["worker_pool"]
             );
-            writeln!(evidence, "{project}\t{isolation}\t{pool}")?;
+            writeln!(evidence, "{project}\t{provider}\t{pool}")?;
         }
         Ok(())
     }
@@ -1023,10 +1023,10 @@ mod tests {
             "ubs-e2e:alpine",
         ];
         for (mode, expected, effective) in [
-            ("userns", "any", None),
-            ("kata", "vm", None),
-            ("kata", "vm", Some(("any", "fixture-pool"))),
-            ("kata", "vm", Some(("vm", "other-pool"))),
+            ("userns", "k8s-userns", None),
+            ("kata", "k8s-kata", None),
+            ("kata", "k8s-kata", Some(("k8s-userns", "fixture-pool"))),
+            ("kata", "k8s-kata", Some(("k8s-kata", "other-pool"))),
         ] {
             fs::write(work.path().join("mode"), mode)?;
             let runtime_class = if mode == "kata" {
@@ -1053,8 +1053,8 @@ mod tests {
                         let saved = policy.as_ref().map(|policy| {
                             effective.map_or_else(
                                 || policy.clone(),
-                                |(isolation, pool)| {
-                                    json!({"isolation_policy": isolation, "worker_pool": pool})
+                                |(provider, pool)| {
+                                    json!({"execution_provider": provider, "worker_pool": pool})
                                 },
                             )
                         });
@@ -1071,7 +1071,7 @@ mod tests {
                         assert_eq!(headers[header::IF_MATCH], "\"policy\"");
                         assert_eq!(
                             policy,
-                            json!({"isolation_policy": expected, "worker_pool": "fixture-pool"}),
+                            json!({"execution_provider": expected, "worker_pool": "fixture-pool"}),
                             "{project}"
                         );
                         policies
@@ -1095,7 +1095,12 @@ mod tests {
                 let evidence = work.path().join("policy.tsv");
                 fs::write(&evidence, "")?;
                 let result = browser
-                    .set_policies(&evidence, &[project], config.isolation(), config.pool())
+                    .set_policies(
+                        &evidence,
+                        &[project],
+                        config.execution_provider(),
+                        config.pool(),
+                    )
                     .await;
                 if let Some((isolation, pool)) = effective {
                     let detail = result

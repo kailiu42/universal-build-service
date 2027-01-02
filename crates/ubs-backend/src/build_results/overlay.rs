@@ -23,7 +23,7 @@ pub(super) fn job(status: &mut PackageStatus, job: &TargetJob) {
             } else if let Some(reason) = job.wait_reason {
                 let detail = match reason {
                     WaitReason::NoWorker => "no worker available for this architecture",
-                    WaitReason::Isolation => "no worker meets the isolation policy",
+                    WaitReason::Isolation => "no worker meets the execution provider policy",
                     WaitReason::WorkerPool => "no worker available in the required pool",
                     WaitReason::Capabilities => "no worker provides the required capabilities",
                     WaitReason::Capacity => "no worker has enough capacity for this build",

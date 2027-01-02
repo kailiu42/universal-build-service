@@ -73,7 +73,7 @@ function GrantValues({ grant }: { grant: Grant | null }) {
 
 const waitReasons: Record<string, string> = {
   no_worker: "No worker is available for this architecture.",
-  isolation: "No worker meets the isolation policy.",
+  isolation: "No worker matches the execution provider policy.",
   worker_pool: "No worker is in the required pool.",
   capabilities: "No worker provides the required capabilities.",
   capacity: "No worker has enough capacity for this build.",

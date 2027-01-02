@@ -45,7 +45,7 @@ async function tabTo(page: Page, control: Locator) {
   await expect(control).toBeFocused();
 }
 
-test("opens project resource policy and saves a worker pool by keyboard", async ({
+test("opens project resource policy and saves an execution provider and worker pool by keyboard", async ({
   page,
 }) => {
   await page.route("/ui-api/v1/session", (route) =>
@@ -70,6 +70,7 @@ test("opens project resource policy and saves a worker pool by keyboard", async 
         policy,
         effective: {
           ...document.effective,
+          execution_provider: policy.execution_provider ?? "auto",
           worker_pool: policy.worker_pool ?? null,
         },
       };
@@ -86,6 +87,20 @@ test("opens project resource policy and saves a worker pool by keyboard", async 
   const edit = page.getByRole("button", { name: "Edit resource policy" });
   await tabTo(page, edit);
   await page.keyboard.press("Enter");
+  const provider = page.getByLabel("Execution provider", { exact: true });
+  await expect(provider.locator("option")).toHaveText([
+    "Inherit",
+    "Automatic (scheduler selects)",
+    "Kubernetes (Kata VM)",
+    "Kubernetes (user namespaces)",
+    "KVM (virtual machine)",
+    "Podman (container)",
+  ]);
+  await tabTo(page, provider);
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(provider).toHaveValue("k8s-kata");
   const pool = page.getByLabel("Worker pool", { exact: true });
   await expect(pool).toBeEnabled();
   await expect(pool.locator("option")).toHaveText([
@@ -102,6 +117,9 @@ test("opens project resource policy and saves a worker pool by keyboard", async 
   await page.keyboard.press("Enter");
   await expect(edit).toBeVisible();
   await page.reload();
+  await expect(
+    page.getByText("Kubernetes (Kata VM)", { exact: true }),
+  ).toHaveCount(2);
   await expect(page.getByText("standby", { exact: true })).toHaveCount(2);
 });
 
@@ -261,7 +279,7 @@ test("a maintainer saves maximum jobs by keyboard at 320px without rewriting adm
   const fields = page.getByRole("group", editLimits);
   await expect(fields).toBeFocused();
 
-  const isolation = fields.getByLabel("Isolation policy", { exact: true });
+  const provider = fields.getByLabel("Execution provider", { exact: true });
   const jobs = fields.getByLabel(maxJobs, { exact: true });
   for (const field of [
     "Worker pool",
@@ -273,13 +291,17 @@ test("a maintainer saves maximum jobs by keyboard at 320px without rewriting adm
   await expect(
     fields.getByText(/only site administrators can change this/i).first(),
   ).toBeVisible();
-  await expect(isolation.locator("option[value='any']")).toBeDisabled();
+  await expect(provider).toHaveValue("kvm");
+  for (const value of ["", "auto", "podman", "k8s-userns", "k8s-kata"])
+    await expect(provider.locator(`option[value="${value}"]`)).toBeDisabled();
   await expect(
-    fields.getByText(/relaxing isolation requires a site administrator/i),
+    fields.getByText(
+      /switching from a specific execution provider.*requires a site administrator/i,
+    ),
   ).toBeVisible();
 
   await page.keyboard.press("Tab");
-  await expect(isolation).toBeFocused();
+  await expect(provider).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(jobs).toBeFocused();
   await expect(jobs).toHaveValue("8");

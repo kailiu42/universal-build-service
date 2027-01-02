@@ -53,21 +53,21 @@ async fn corrupt_resource_policy_aborts_pricing_without_assigning_the_job() {
     let id = fixture.schedule("corrupt-policy", false).await;
     let pool = fixture.test.db().pool();
     sqlx::query(
-        "ALTER TABLE resource_policies DROP CONSTRAINT resource_policies_isolation_policy_check",
+        "ALTER TABLE resource_policies DROP CONSTRAINT resource_policies_execution_provider_check",
     )
     .execute(pool)
     .await
     .expect("allow corruption in this isolated database");
     sqlx::query(
         "WITH editor AS (INSERT INTO users (login) VALUES ('editor') RETURNING id)
-         INSERT INTO resource_policies (project_id, isolation_policy, updated_by)
+         INSERT INTO resource_policies (project_id, execution_provider, updated_by)
          SELECT repository.project_id, 'invalid', editor.id
          FROM repositories repository CROSS JOIN editor WHERE repository.id = $1",
     )
     .bind(fixture.target.repository_id)
     .execute(pool)
     .await
-    .expect("seed an invalid project isolation policy");
+    .expect("seed an invalid project execution provider policy");
 
     let result = fixture
         .queue

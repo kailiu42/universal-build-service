@@ -289,10 +289,10 @@ case ${1:-} in
         project "$2"
         [[ $(bash "$UBS_DRAIN_HOOK" db fixture-policy "$2" kvm qa-drain-build) == '"qa-drain-build"' ]]
         ;;
-    project-vm)
+    project-kata)
         [[ $# == 2 ]]
         project "$2"
-        [[ $(bash "$UBS_DRAIN_HOOK" db fixture-policy "$2" vm qa-drain-protocol) == '"qa-drain-protocol"' ]]
+        [[ $(bash "$UBS_DRAIN_HOOK" db fixture-policy "$2" k8s-kata qa-drain-protocol) == '"qa-drain-protocol"' ]]
         ;;
     project-provider)
         [[ $# == 4 && $2 == ubs-e2e:qa-drain-* ]]

@@ -6,8 +6,9 @@ use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 use crate::wire::{
-    AssignJob, ExecutionClass, ExecutionDiskClass, ExecutionOffer, ExecutionProvider, Hello,
-    IsolationPolicy, PackageFormat, ResolveInputsRequest, ResourceGrant, ResourceVector,
+    AssignJob, ExecutionClass, ExecutionDiskClass, ExecutionOffer, ExecutionProvider,
+    ExecutionProviderPolicy, Hello, PackageFormat, ResolveInputsRequest, ResourceGrant,
+    ResourceVector,
 };
 
 use super::{
@@ -72,7 +73,7 @@ const KVM: Participant = Participant {
 
 struct Probe {
     pool: &'static str,
-    policy: IsolationPolicy,
+    policy: ExecutionProviderPolicy,
     rejected: &'static [Participant],
     control: Participant,
     decoys: Vec<ExecutionOffer>,
@@ -90,8 +91,8 @@ impl Probe {
 
     async fn exercise(self, lab: &Lab, project: &str) -> Result<()> {
         let policy = match self.policy {
-            IsolationPolicy::Vm => "vm",
-            IsolationPolicy::Kvm => "kvm",
+            ExecutionProviderPolicy::K8sKata => "k8s-kata",
+            ExecutionProviderPolicy::Kvm => "kvm",
             _ => unreachable!("provider fixture uses an isolated pool"),
         };
         call(&["lifecycle", "project-provider", project, policy, self.pool]).await?;
@@ -177,7 +178,7 @@ impl Probe {
             selection.provider == i32::from(self.control.provider)
                 && selection.execution_class == i32::from(self.control.class)
                 && selection.pool == self.pool
-                && selection.isolation == i32::from(self.policy)
+                && selection.execution_provider == i32::from(self.policy)
                 && selection.offer.as_ref() == Some(&complete)
                 && selection.required_features.is_empty(),
             "control did not select the single complete offer under the fixture policy: {selection:?}"
@@ -287,7 +288,7 @@ async fn check_boot_pin(lab: &Lab, job: &AssignJob, expected: &str) -> Result<()
 async fn vm_policy_rejects_podman_and_normal_pod() -> Result<()> {
     Probe {
         pool: "qa-drain-provider-vm",
-        policy: IsolationPolicy::Vm,
+        policy: ExecutionProviderPolicy::K8sKata,
         rejected: &[PODMAN, POD],
         control: KATA,
         decoys: Vec::new(),
@@ -312,7 +313,7 @@ async fn kvm_policy_rejects_podman_normal_pod_and_kata() -> Result<()> {
     );
     Probe {
         pool: "qa-drain-provider-kvm",
-        policy: IsolationPolicy::Kvm,
+        policy: ExecutionProviderPolicy::Kvm,
         rejected: &[PODMAN, POD, KATA],
         control: KVM,
         decoys: Vec::new(),
@@ -327,7 +328,7 @@ async fn kvm_policy_rejects_podman_normal_pod_and_kata() -> Result<()> {
 async fn architecture_and_format_must_match_in_one_offer() -> Result<()> {
     Probe {
         pool: "qa-drain-provider-offer",
-        policy: IsolationPolicy::Vm,
+        policy: ExecutionProviderPolicy::K8sKata,
         rejected: &[KATA],
         control: KATA,
         decoys: vec![

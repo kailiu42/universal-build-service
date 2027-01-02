@@ -1,9 +1,11 @@
-//! Resource accounting, isolation policy, and telemetry shared by build services.
+//! Resource accounting, execution provider policy, and telemetry shared by build services.
 
 use std::{collections::BTreeSet, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use super::execution::ExecutionProvider;
 
 /// Resources accounted against a worker's capacity.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -75,7 +77,7 @@ impl FromStr for ExecutionClass {
 pub enum WaitReason {
     /// No worker is available for the job's architecture.
     NoWorker,
-    /// No worker meets the minimum isolation policy.
+    /// No worker matches the required execution provider.
     Isolation,
     /// No worker is in the required pool.
     WorkerPool,
@@ -123,57 +125,78 @@ impl FromStr for WaitReason {
     }
 }
 
-/// Minimum isolation, ordered from least to most restrictive.
-#[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum IsolationPolicy {
-    /// Any supported execution technology.
-    Any,
-    /// A guest VM, whether KVM or Kata.
+/// Selects an exact execution engine independently of the worker pool.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionProviderPolicy {
+    /// Any authenticated execution engine that satisfies the other requirements.
     #[default]
-    Vm,
-    /// A KVM guest only.
+    Auto,
+    /// Native KVM.
     Kvm,
+    /// Rootless Podman.
+    Podman,
+    /// Kubernetes Pods with user namespaces.
+    K8sUserns,
+    /// Kubernetes Pods using Kata Containers.
+    K8sKata,
 }
 
-impl IsolationPolicy {
-    /// Whether an executor satisfies this policy without lowering isolation.
+impl ExecutionProviderPolicy {
+    /// Whether a session advertising this backend and execution class matches.
     #[must_use]
-    pub const fn admits(self, execution_class: ExecutionClass) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Vm => matches!(execution_class, ExecutionClass::Kvm | ExecutionClass::Kata),
-            Self::Kvm => matches!(execution_class, ExecutionClass::Kvm),
-        }
+    pub const fn admits(self, provider: ExecutionProvider, class: ExecutionClass) -> bool {
+        matches!(
+            (self, provider, class),
+            (
+                Self::Auto | Self::Kvm,
+                ExecutionProvider::Kvm,
+                ExecutionClass::Kvm
+            ) | (
+                Self::Auto | Self::Podman,
+                ExecutionProvider::Podman,
+                ExecutionClass::Container
+            ) | (
+                Self::Auto | Self::K8sUserns,
+                ExecutionProvider::Kubernetes,
+                ExecutionClass::Container
+            ) | (
+                Self::Auto | Self::K8sKata,
+                ExecutionProvider::Kubernetes,
+                ExecutionClass::Kata
+            )
+        )
     }
 
     /// Returns the exact spelling used on the wire.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Any => "any",
-            Self::Vm => "vm",
+            Self::Auto => "auto",
             Self::Kvm => "kvm",
+            Self::Podman => "podman",
+            Self::K8sUserns => "k8s-userns",
+            Self::K8sKata => "k8s-kata",
         }
     }
 }
 
-/// The supplied isolation policy is not a supported wire value.
+/// The supplied execution provider policy is not a supported wire value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("invalid isolation policy, expected any, vm, or kvm")]
-pub struct InvalidIsolationPolicy;
+#[error("invalid execution provider, expected auto, kvm, podman, k8s-userns, or k8s-kata")]
+pub struct InvalidExecutionProviderPolicy;
 
-impl FromStr for IsolationPolicy {
-    type Err = InvalidIsolationPolicy;
+impl FromStr for ExecutionProviderPolicy {
+    type Err = InvalidExecutionProviderPolicy;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "any" => Ok(Self::Any),
-            "vm" => Ok(Self::Vm),
+            "auto" => Ok(Self::Auto),
             "kvm" => Ok(Self::Kvm),
-            _ => Err(InvalidIsolationPolicy),
+            "podman" => Ok(Self::Podman),
+            "k8s-userns" => Ok(Self::K8sUserns),
+            "k8s-kata" => Ok(Self::K8sKata),
+            _ => Err(InvalidExecutionProviderPolicy),
         }
     }
 }
@@ -395,8 +418,8 @@ pub struct GrantRecord {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResourcePolicy {
-    /// An explicit minimum isolation; no value leaves this level unspecified.
-    pub isolation_policy: Option<IsolationPolicy>,
+    /// An explicit provider choice; no value inherits the enclosing policy.
+    pub execution_provider: Option<ExecutionProviderPolicy>,
     /// Required worker pool, if specified.
     pub worker_pool: Option<String>,
     /// Capabilities the executor must provide.
@@ -414,8 +437,8 @@ pub struct ResourcePolicy {
 /// Admission and hard limits after combining project and package policy.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectivePolicy {
-    /// Minimum required isolation, defaulting to VM if neither level specifies it.
-    pub isolation_policy: IsolationPolicy,
+    /// Required execution provider, defaulting to automatic selection.
+    pub execution_provider: ExecutionProviderPolicy,
     /// Required worker pool; the package can override the project.
     pub worker_pool: Option<String>,
     /// Union of required worker capabilities.
@@ -431,7 +454,7 @@ pub struct EffectivePolicy {
 }
 
 impl EffectivePolicy {
-    /// Combines explicit restrictions before applying the default isolation.
+    /// Inherits provider and pool choices while combining labels and limits.
     #[must_use]
     pub fn merge(project: Option<&ResourcePolicy>, package: Option<&ResourcePolicy>) -> Self {
         let policies = || project.into_iter().chain(package);
@@ -445,9 +468,9 @@ impl EffectivePolicy {
             (None, None) => BTreeSet::new(),
         };
         Self {
-            isolation_policy: policies()
-                .filter_map(|policy| policy.isolation_policy)
-                .max()
+            execution_provider: package
+                .and_then(|policy| policy.execution_provider)
+                .or_else(|| project.and_then(|policy| policy.execution_provider))
                 .unwrap_or_default(),
             worker_pool: package
                 .and_then(|policy| policy.worker_pool.as_ref())
@@ -464,8 +487,6 @@ impl EffectivePolicy {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
 
     #[test]
@@ -508,27 +529,34 @@ mod tests {
     }
 
     #[test]
-    fn explicit_any_is_not_overridden_by_an_unspecified_level() {
+    fn provider_defaults_to_auto_and_package_may_inherit_or_override() {
         let project = ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Any),
+            execution_provider: Some(ExecutionProviderPolicy::Podman),
             ..ResourcePolicy::default()
         };
         let package = ResourcePolicy::default();
-        assert!(
-            EffectivePolicy::merge(Some(&project), Some(&package))
-                .isolation_policy
-                .admits(ExecutionClass::Container)
+        assert_eq!(
+            EffectivePolicy::merge(Some(&project), Some(&package)).execution_provider,
+            ExecutionProviderPolicy::Podman
         );
-        let default = EffectivePolicy::merge(None, Some(&package)).isolation_policy;
-        assert!(default.admits(ExecutionClass::Kvm));
-        assert!(default.admits(ExecutionClass::Kata));
-        assert!(!default.admits(ExecutionClass::Container));
+        assert_eq!(
+            EffectivePolicy::merge(None, Some(&package)).execution_provider,
+            ExecutionProviderPolicy::Auto
+        );
+        let package = ResourcePolicy {
+            execution_provider: Some(ExecutionProviderPolicy::Auto),
+            ..package
+        };
+        assert_eq!(
+            EffectivePolicy::merge(Some(&project), Some(&package)).execution_provider,
+            ExecutionProviderPolicy::Auto
+        );
     }
 
     #[test]
-    fn package_pool_overrides_but_project_capabilities_and_limits_still_apply() {
+    fn package_provider_and_pool_override_but_project_capabilities_and_limits_still_apply() {
         let project = ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Vm),
+            execution_provider: Some(ExecutionProviderPolicy::K8sKata),
             worker_pool: Some("project".into()),
             capabilities: BTreeSet::from(["gpu".into(), "avx512".into()]),
             max_jobs: Some(8),
@@ -537,7 +565,7 @@ mod tests {
             ..ResourcePolicy::default()
         };
         let package = ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Kvm),
+            execution_provider: Some(ExecutionProviderPolicy::Kvm),
             worker_pool: Some("package".into()),
             capabilities: BTreeSet::from(["avx512".into(), "x86-64-v3".into()]),
             max_jobs: Some(16),
@@ -547,8 +575,7 @@ mod tests {
         };
         let merged = EffectivePolicy::merge(Some(&project), Some(&package));
         assert_eq!(merged.worker_pool.as_deref(), Some("package"));
-        assert!(!merged.isolation_policy.admits(ExecutionClass::Kata));
-        assert!(merged.isolation_policy.admits(ExecutionClass::Kvm));
+        assert_eq!(merged.execution_provider, ExecutionProviderPolicy::Kvm);
         assert_eq!(
             merged.capabilities,
             BTreeSet::from(["gpu".into(), "avx512".into(), "x86-64-v3".into()])
@@ -559,36 +586,27 @@ mod tests {
         assert_eq!(merged.cap_disk, Some(20 << 30));
     }
 
-    proptest! {
-        #[test]
-        fn tightening_explicit_package_isolation_cannot_add_an_executor(
-            project in isolation(),
-            package in isolation(),
-            added in isolation(),
-        ) {
-            let project = ResourcePolicy {
-                isolation_policy: Some(project),
-                ..ResourcePolicy::default()
-            };
-            let mut package = ResourcePolicy {
-                isolation_policy: Some(package),
-                ..ResourcePolicy::default()
-            };
-            let before = EffectivePolicy::merge(Some(&project), Some(&package));
-            package.isolation_policy = package.isolation_policy.max(Some(added));
-            let after = EffectivePolicy::merge(Some(&project), Some(&package));
-            for class in [ExecutionClass::Kvm, ExecutionClass::Kata, ExecutionClass::Container] {
-                prop_assert!(!after.isolation_policy.admits(class) || before.isolation_policy.admits(class));
-            }
-        }
-    }
+    #[test]
+    fn provider_policy_wire_roundtrip_rejects_retired_values() {
+        use ExecutionProviderPolicy as Policy;
 
-    fn isolation() -> impl Strategy<Value = IsolationPolicy> {
-        prop_oneof![
-            Just(IsolationPolicy::Any),
-            Just(IsolationPolicy::Vm),
-            Just(IsolationPolicy::Kvm),
-        ]
+        for (policy, name) in [
+            (Policy::Auto, "auto"),
+            (Policy::Kvm, "kvm"),
+            (Policy::Podman, "podman"),
+            (Policy::K8sUserns, "k8s-userns"),
+            (Policy::K8sKata, "k8s-kata"),
+        ] {
+            let json = format!("\"{name}\"");
+            assert_eq!(policy.as_str(), name);
+            assert_eq!(name.parse(), Ok(policy));
+            assert_eq!(serde_json::to_string(&policy).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Policy>(&json).unwrap(), policy);
+        }
+        for old in ["any", "vm"] {
+            assert!(old.parse::<Policy>().is_err());
+            assert!(serde_json::from_str::<Policy>(&format!("\"{old}\"")).is_err());
+        }
     }
 
     #[test]

@@ -4,6 +4,11 @@ Use Helm release `ubs` in the existing `ubs-staging` namespace. Use a
 short-lived, namespace-scoped kubeconfig for bootstrap and troubleshooting;
 normal releases run inside the cluster.
 
+When moving an existing installation to WorkerGateway revision 6, suspend
+nightly and follow the [execution provider cutover](../helm/ubs/README.md#cut-over-execution-provider-policy-and-workergateway-to-revision-6).
+Drain and stop workers on all hosts before migrating the database and
+upgrading the control plane.
+
 For the unified Check rollout, drain queued and running Yocto build jobs before
 upgrading an existing staging environment. Deploy the API, scheduler,
 dispatcher, workers, executor, and Web UI together rather than mixing releases.
@@ -650,8 +655,8 @@ existing installation, follow the [one-time bootstrap rollout](#roll-out-the-con
 instead of the commands below. Manage the existing `ubs-staging-site`
 ConfigMap through the site configuration workflow. Preserve both keys:
 `values.yaml` holds the Helm overlay, and `bootstrap-worker-pool` holds
-the approved container pool name (`staging-podman` for the physical-host
-Podman workers), distinct from `staging-kvm`.
+the approved rootless Podman pool name (`staging-podman`), distinct from
+`staging-kvm`.
 Keep credentials out of this ConfigMap.
 
 On first install, create `ubs-staging-site` and install both templates.
@@ -659,7 +664,7 @@ The base nightly manifest sets `spec.suspend: false`; to hold nightly
 until after the initial clean installation, apply a local copy with
 `spec.suspend: true` (`deployer-suspended.yaml` below). Keep the clean
 CronJob suspended. Set `UBS_SEED_BOOTSTRAP_POOL=staging-podman` for the
-physical-host Podman pool, or use another approved container pool from
+physical-host Podman pool, or use another approved Podman pool from
 [Prepare the Staging build pools](#prepare-the-staging-build-pools)
 before creating the ConfigMap:
 
@@ -789,7 +794,7 @@ Job is interrupted. Prepare the
 [two build pools](#prepare-the-staging-build-pools), set the final approved
 [pesign allowlist](#staging-pesign) in the site overlay, and confirm
 `ubs-staging-site` has `bootstrap-worker-pool` set to the approved
-container pool name. The clean CronJob supplies it to the seed as
+Podman pool name. The clean CronJob supplies it to the seed as
 `UBS_SEED_BOOTSTRAP_POOL`. Do not start clean until the desired `main`
 revision with the automatic seed and admin Bearer resource-policy
 support has all required images and will be selected ahead of any
@@ -1288,14 +1293,13 @@ Nightly does not upgrade seeded RPMs.
 ### Prepare the Staging build pools
 
 Have the platform owner approve an independent, certified RPM-capable
-user-namespace container pool for `UBS:Bootstrap`, separate from the
+rootless Podman pool for `UBS:Bootstrap`, separate from the
 native KVM pool `staging-kvm` used by Leap. Register the rootless Podman
 workers in `staging-podman` and set `ubs-staging-site.bootstrap-worker-pool`
 to the same name. A bootstrap worker must not require an existing boot
 RPM to run its container builds.
-Use the [native Pod pool guide](../helm/ubs/docs/k3s-pod-worker.md) for
-runtime certification, resource grants and registration, and the
-[Worker systemd guide](../worker/README.md) for native KVM. The seed
+Use the [Worker systemd guide](../worker/README.md) for runtime
+certification, resource grants, and registration of both pools. The seed
 and chart do not provision a new worker pool or credential for the
 bootstrap project.
 
@@ -1307,9 +1311,7 @@ The client ID and `ubs-staging-worker-oidc` Secret do not change with
 the worker pool name.
 Configure each worker with its own stable ID, the approved pool name and
 `x86_64` support. Do not reuse a worker ID bound to another subject.
-Confirm a compatible CPU, memory and disk grant for the container worker. For a
-native Kubernetes container pool, first configure its
-[certified pool resource shape](../helm/ubs/docs/k3s-pod-worker.md#route-builds-to-the-pool).
+Confirm a compatible CPU, memory and disk grant for the Podman worker.
 After clean reinstalls the services, reconnect both pools and verify
 that the dispatcher accepts the new registrations under their intended
 names; the new database has no old registrations. A browser
@@ -1326,20 +1328,22 @@ through `GET` and conditional `PUT` on
 `/ui-api/v1/projects/{project}/resource-policy`, preserving unrelated
 policy fields. No browser edit is needed. The intended policies are:
 
-| Project | `isolation_policy` | `worker_pool` |
+| Project | `execution_provider` | `worker_pool` |
 | --- | --- | --- |
-| `UBS:Bootstrap` | `any` | `staging-podman` via `UBS_SEED_BOOTSTRAP_POOL` (or another approved container pool) |
+| `UBS:Bootstrap` | `podman` | `staging-podman` via `UBS_SEED_BOOTSTRAP_POOL` (or another approved Podman pool) |
 | `openSUSE:Leap:16.0` | `kvm` | `staging-kvm` |
 
-The seed verifies both effective project values and the packages'
-effective isolation. A stale `ETag`, mismatched readback or conflicting
-package isolation stops the seed immediately; it retries only the
+The seed verifies both effective project values and reads back
+`execution_provider` for each package via
+`GET /ubs/v1/projects/{project}/packages/{package}/build-isolation`.
+A stale `ETag`, mismatched readback or conflicting package override
+stops the seed immediately; it retries only the
 missing-pool response, using the original `ETag`. To verify routing
 independently, a Staging browser administrator can read back both fields
 in `effective` from the project endpoint and
 `GET /ui-api/v1/projects/{project}/packages/{package}/resource-policy`
 for `kernel-ubs` and each Leap package. These checks are read-only.
-Do not relax Leap's isolation to fix scheduling.
+Do not relax Leap's `kvm` policy to fix scheduling.
 
 After verifying routing, the seed uploads the three local recipe
 sources, not a binary. It waits for a `succeeded` bootstrap build in a
@@ -1624,12 +1628,15 @@ and that an RPM build publishes downloadable artifacts. Provide compatible
 For Debian, Arch, or Alpine coverage, configure a separate certified
 [native Pod pool](../helm/ubs/docs/k3s-pod-worker.md), explicitly route the
 test projects to it, and verify that each publishes downloadable artifacts.
-Kata satisfies `vm` isolation, but not a strict `kvm` policy. Do not
-relax project isolation to move builds to that pool.
+Set `execution_provider` to `k8s-kata` for Kata or `k8s-userns` for user
+namespaces. Keep projects that require native KVM on `kvm`.
 
 ### Upgrade the physical Staging workers
 
-Upgrade `ci-k3s-1` and `ci-k3s-2` one at a time. Each host runs
+For upgrades within the same WorkerGateway revision, upgrade `ci-k3s-1` and
+`ci-k3s-2` one at a time. For a revision change, drain and stop the worker
+units on both hosts before upgrading the control plane; run the script
+only once the new control plane is ready. Each host runs
 `ubs-worker-kvm@staging-kvm.service` (pool `staging-kvm`, port `9464`)
 and `ubs-worker-podman@staging-podman.service` (pool `staging-podman`,
 port `9466`). The KVM unit is a site-local copy of `ubs-worker@.service`.
@@ -1664,8 +1671,8 @@ It validates the KVM config as root and the Podman config as
 host only when both local `/readyz` endpoints return HTTP `200`.
 
 If an upgrade fails after draining the units, do not continue to the
-next host. To roll back, stop and drain both units on the affected host,
-restore the previous verified binary with `install` and `restorecon`,
+next host. For a same-revision rollback, stop and drain both units on the
+affected host, restore the previous verified binary with `install` and `restorecon`,
 restore the saved Podman config, and repeat config validation, startup,
 and readiness checks.
 

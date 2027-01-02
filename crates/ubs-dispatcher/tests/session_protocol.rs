@@ -9,7 +9,9 @@ use ubs_db::testing::expire_build_job_lease;
 use ubs_dispatcher::testing::{
     FakeWorker, OTHER_WORKER_BEARER, WORKER_BEARER, free_resources, hello,
 };
-use ubs_model::types::{ExecutionClass, ExecutionProvider, OfferedWorkload, PackageFormat};
+use ubs_model::types::{
+    ExecutionClass, ExecutionProvider, ExecutionProviderPolicy, OfferedWorkload, PackageFormat,
+};
 use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::execution::Selection;
 use ubs_proto::worker::v1::session_request::Message as Request;
@@ -144,10 +146,11 @@ async fn a_free_slot_without_resource_credit_cannot_claim() {
             .as_ref()
             .is_some_and(|grant| grant.charged.is_some())
     );
-    let selection = Selection::from_wire(job.selection.as_ref().expect("rev4 selection"))
+    let selection = Selection::from_wire(job.selection.as_ref().expect("execution selection"))
         .expect("assign contains a valid execution selection");
     assert_eq!(selection.provider, ExecutionProvider::Kubernetes);
     assert_eq!(selection.execution_class, ExecutionClass::Container);
+    assert_eq!(selection.execution_provider, ExecutionProviderPolicy::Auto);
     assert_eq!(
         selection.offer.workload,
         OfferedWorkload::Package {

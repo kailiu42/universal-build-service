@@ -16,6 +16,8 @@ breaking:
     FIELD_NO_DELETE:
       - proto/ubs/worker/v1/session.proto
       - proto/ubs/worker/v1/gateway.proto
-    # LogSignal belonged only to the removed telemetry field.
     ENUM_NO_DELETE:
+      # IsolationPolicy belonged only to the retired selection field.
+      - proto/ubs/worker/v1/session.proto
+      # LogSignal belonged only to the removed telemetry field.
       - proto/ubs/worker/v1/gateway.proto

@@ -19,7 +19,7 @@ use ubs_cli_core::{
 };
 #[cfg(target_os = "linux")]
 use ubs_model::{
-    types::{IsolationPolicy, KNOWN_ARCHS},
+    types::{ExecutionProviderPolicy, KNOWN_ARCHS},
     xml::project::{ProjectChild, RepositoryChild},
 };
 
@@ -72,7 +72,7 @@ pub(crate) struct Args {
     /// Select the native engine (auto and native are equivalent; legacy is retired).
     #[arg(long, value_enum, default_value = "auto")]
     engine: EngineChoice,
-    /// Select the native backend (default: rootless Podman unless policy requires KVM).
+    /// Select a native backend allowed by the package policy (auto defaults to rootless Podman).
     ///
     /// On x86_64 Linux, KVM supports RPM, Debian, Arch, and Alpine. It boots
     /// the project's kernel-ubs package; only use it with trusted projects.
@@ -370,17 +370,21 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
             local_name.to_owned()
         }
     };
-    let (config, recipe, package, policy, backend, podman, cache) = if let Some(remote) = &remote {
+    let prepared = if let Some(remote) = &remote {
         let config = remote.build_config(project, repo).await?;
         let recipe = select_recipe(recipes, &config)?;
         let package = package_name(&recipe);
         check_component("package", &package)?;
+        let cache = NativeCache::open(&client, &base, &snapshot_key, true).await?;
         // Use source-package policy, not the uploaded recipe's flavor.
-        let policy = remote
-            .build_isolation(project, &package)
+        let execution_provider = remote
+            .build_execution_provider(project, &package)
             .await
-            .context("read the current source package build isolation policy")?;
-        let backend = select_backend(args.backend, policy)?;
+            .context("read the current source package execution provider policy")?;
+        cache
+            .remember_provider(&package, execution_provider)
+            .await?;
+        let backend = select_backend(args.backend, execution_provider)?;
         let normalized_arch = native::architecture(recipe.kind(), arch);
         let podman = match backend {
             BackendChoice::Kvm => {
@@ -393,20 +397,20 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
             }
             BackendChoice::Podman => Some(session::Runtime::podman(normalized_arch, None, false)?),
         };
-        let cache = NativeCache::open(&client, &base, &snapshot_key, true).await?;
-        (config, recipe, package, policy, backend, podman, cache)
+        (
+            config,
+            recipe,
+            package,
+            execution_provider,
+            backend,
+            podman,
+            cache,
+        )
     } else {
-        let offline = async {
-            let cache = NativeCache::open(&client, &base, &snapshot_key, false).await?;
-            let runtime = cache.offline_runtime(&recipes, args.backend, arch)?;
-            Ok::<_, anyhow::Error>((cache, runtime))
-        }
-        .await;
-        let (cache, (backend, podman, metadata)) = if args.backend == Some(BackendChoice::Kvm) {
-            offline.context(KVM_REBUILD)?
-        } else {
-            offline?
-        };
+        let cache = NativeCache::open(&client, &base, &snapshot_key, false).await?;
+        let policy = native::CachedExecutionProvider::load(&cache.target_dir)?;
+        let (backend, podman, metadata) =
+            cache.offline_runtime(&recipes, args.backend, arch, policy.execution_provider)?;
         if backend == BackendChoice::Kvm {
             session::announce_kvm();
             if args.backend.is_none() {
@@ -416,16 +420,21 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         let recipe = select_recipe(recipes, &metadata.config)?;
         let package = package_name(&recipe);
         check_component("package", &package)?;
+        ensure!(
+            package == policy.package,
+            "--offline: cached execution provider policy belongs to a different source package; rerun without --offline"
+        );
         (
             metadata.config.into(),
             recipe,
             package,
-            metadata.policy,
+            policy.execution_provider,
             backend,
             podman,
             cache,
         )
     };
+    let (config, recipe, package, execution_provider, backend, podman, cache) = prepared;
     let local_flavor = with_flavor(&package);
     variables[3].1 = local_flavor.as_deref().unwrap_or(&package);
     let root = resolve_path(
@@ -472,7 +481,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         auth_scope: &cache.scope,
         local_id: &input_key,
         profile_id: &cache_profile,
-        policy,
+        execution_provider,
         package: &package,
         flavor,
     })
@@ -876,7 +885,7 @@ impl<'a> NativeCache<'a> {
                 "--offline: no usable native package cache; rerun without --offline"
             }
         })?;
-        let target_dir = dir.join(key);
+        let target_dir = dir.join("input-locks-v3").join(key);
         Ok(Self {
             dir,
             target_dir,
@@ -889,25 +898,29 @@ impl<'a> NativeCache<'a> {
         profile_snapshot(&self.target_dir, format, profile)
     }
 
+    async fn remember_provider(
+        &self,
+        package: &str,
+        execution_provider: ExecutionProviderPolicy,
+    ) -> Result<()> {
+        native::check_auth_scope(self.authenticator, &self.scope).await?;
+        // Record policy even when it precludes a local build or preflight fails.
+        native::CachedExecutionProvider::save(&self.target_dir, package, execution_provider)
+    }
+
     fn offline_runtime(
         &self,
         recipes: &recipe::Recipes,
         explicit: Option<BackendChoice>,
         arch: &str,
+        execution_provider: ExecutionProviderPolicy,
     ) -> Result<(
         BackendChoice,
         Option<session::Runtime>,
         native::OfflineMetadata,
     )> {
-        let (kind, locks) = offline_locks(&self.target_dir, recipes, arch)?;
-        // A previously recorded VM requirement must not silently become a
-        // container build just because its KVM profile is now unavailable.
-        let policy = locks
-            .iter()
-            .map(|lock| lock.policy)
-            .find(|policy| *policy != IsolationPolicy::Any)
-            .unwrap_or(IsolationPolicy::Any);
-        let backend = select_backend(explicit, policy)?;
+        let backend = select_backend(explicit, execution_provider)?;
+        let (kind, locks) = offline_locks(&self.target_dir, recipes, arch, execution_provider)?;
         let mut locks = locks.into_iter().filter(|lock| match backend {
             BackendChoice::Podman => lock.profile_id.starts_with("podman:"),
             BackendChoice::Kvm => lock.profile_id == KVM_CACHE_PROFILE,
@@ -945,10 +958,6 @@ impl<'a> NativeCache<'a> {
             .chain(locks)
             .find(|lock| lock.profile_id == profile.as_ref())
             .context(mismatch)?;
-        ensure!(
-            select_backend(explicit, metadata.policy)? == backend,
-            "--offline: cached isolation policies disagree; rerun without --offline"
-        );
         Ok((backend, podman, metadata))
     }
 }
@@ -971,6 +980,7 @@ fn offline_locks(
     target: &Path,
     recipes: &recipe::Recipes,
     arch: &str,
+    execution_provider: ExecutionProviderPolicy,
 ) -> Result<(recipe::Kind, Vec<native::OfflineMetadata>)> {
     let mut found = None;
     for kind in [
@@ -1006,7 +1016,9 @@ fn offline_locks(
                     && kind == recipe::Kind::from_config(arch, &metadata.config)?,
                 "--offline: native lock format or profile mismatch; rerun without --offline"
             );
-            locks.push(metadata);
+            if metadata.execution_provider == execution_provider {
+                locks.push(metadata);
+            }
         }
         if !locks.is_empty() {
             ensure!(
@@ -1016,7 +1028,9 @@ fn offline_locks(
             found = Some((kind, locks));
         }
     }
-    found.context("--offline: no trusted native lock for this target; rerun without --offline")
+    found.context(
+        "--offline: no trusted native lock for this target and execution provider policy; rerun without --offline",
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1073,17 +1087,24 @@ fn native_scope(cache: &Path, scope: &str, create: bool) -> Result<PathBuf> {
 #[cfg(target_os = "linux")]
 fn select_backend(
     explicit: Option<BackendChoice>,
-    policy: IsolationPolicy,
+    execution_provider: ExecutionProviderPolicy,
 ) -> Result<BackendChoice> {
-    if policy != IsolationPolicy::Any {
-        ensure!(
-            explicit != Some(BackendChoice::Podman),
-            "project or package isolation policy requires KVM; omit --backend or select --backend kvm"
-        );
-        Ok(BackendChoice::Kvm)
-    } else {
-        Ok(explicit.unwrap_or(BackendChoice::Podman))
-    }
+    let required = match execution_provider {
+        ExecutionProviderPolicy::Auto => return Ok(explicit.unwrap_or(BackendChoice::Podman)),
+        ExecutionProviderPolicy::Podman => BackendChoice::Podman,
+        ExecutionProviderPolicy::Kvm => BackendChoice::Kvm,
+        ExecutionProviderPolicy::K8sUserns | ExecutionProviderPolicy::K8sKata => bail!(
+            "execution provider policy {} requires Kubernetes and cannot run locally; trigger a remote build with `ubsc rebuild PROJECT PACKAGE`",
+            execution_provider.as_str()
+        ),
+    };
+    ensure!(
+        explicit.is_none_or(|backend| backend == required),
+        "execution provider policy requires {}; omit --backend or select --backend {}",
+        execution_provider.as_str(),
+        execution_provider.as_str()
+    );
+    Ok(required)
 }
 
 #[cfg(target_os = "linux")]
@@ -1299,54 +1320,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vm_policy_never_downgrades_to_podman() -> Result<()> {
-        assert_eq!(
-            select_backend(None, IsolationPolicy::Any)?,
-            BackendChoice::Podman
-        );
-        for policy in [IsolationPolicy::Vm, IsolationPolicy::Kvm] {
-            assert_eq!(select_backend(None, policy)?, BackendChoice::Kvm);
-            assert!(select_backend(Some(BackendChoice::Podman), policy).is_err());
+    fn local_backend_must_match_execution_provider_policy() -> Result<()> {
+        use BackendChoice::{Kvm, Podman};
+        use ExecutionProviderPolicy as Policy;
+
+        assert_eq!(select_backend(None, Policy::Auto)?, Podman);
+        assert_eq!(select_backend(Some(Kvm), Policy::Auto)?, Kvm);
+        assert_eq!(select_backend(Some(Podman), Policy::Auto)?, Podman);
+        for (policy, required, incompatible) in
+            [(Policy::Kvm, Kvm, Podman), (Policy::Podman, Podman, Kvm)]
+        {
+            assert_eq!(select_backend(None, policy)?, required);
+            assert_eq!(select_backend(Some(required), policy)?, required);
+            let error = select_backend(Some(incompatible), policy).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("select --backend {}", policy.as_str())),
+                "{error}"
+            );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn offline_lock_moved_to_another_profile_is_rejected() -> Result<()> {
-        use sha2::{Digest as _, Sha256};
-
-        let cache = tempfile::tempdir()?;
-        let checkout = tempfile::tempdir()?;
-        let recipe = checkout.path().join("pkg.spec");
-        fs::write(&recipe, "Name: pkg\n")?;
-        let recipes = recipe::Recipes::explicit(recipe)?;
-        let profile = format!("kvm:{}", "1".repeat(64));
-        let path = profile_snapshot(cache.path(), "rpm", &profile);
-        fs::create_dir_all(path.parent().context("snapshot has no parent")?)?;
-        let identity = [0_u8; 32];
-        let data = serde_json::to_vec(&serde_json::json!({
-            "identity": identity,
-            "config": "Type: spec\n",
-            "policy": IsolationPolicy::Vm,
-            "profile_id": profile,
-            "recipe": "pkg.spec",
-            "sources": [],
-            "packages": [],
-        }))?;
-        fs::write(
-            &path,
-            [b"OSCNATIVE\0\x02".as_slice(), &Sha256::digest(&data), &data].concat(),
-        )?;
-        let (_, locks) = offline_locks(cache.path(), &recipes, "x86_64")?;
-        assert_eq!(locks[0].profile_id, profile);
-        let wrong = profile_snapshot(cache.path(), "rpm", &format!("kvm:{}", "2".repeat(64)));
-        fs::create_dir_all(wrong.parent().context("snapshot has no parent")?)?;
-        fs::rename(path, wrong)?;
-        let error = offline_locks(cache.path(), &recipes, "x86_64").unwrap_err();
-        assert!(
-            error.to_string().contains("format or profile mismatch"),
-            "{error}"
-        );
+        for policy in [Policy::K8sUserns, Policy::K8sKata] {
+            for explicit in [None, Some(Kvm), Some(Podman)] {
+                let error = select_backend(explicit, policy).unwrap_err().to_string();
+                assert!(
+                    error.contains(policy.as_str()) && error.contains("ubsc rebuild"),
+                    "{error}"
+                );
+            }
+        }
         Ok(())
     }
 

@@ -22,11 +22,11 @@ drain_db() {
             [[ $# == 3 && $1 =~ ^ubs-e2e:(qa-drain-|drain-)[a-z0-9-]+$ ]] ||
                 die 'invalid drain policy project'
             case $2/$3 in
-                vm/qa-drain-protocol|kvm/qa-drain-build|vm/qa-drain-provider-vm|\
-                    kvm/qa-drain-provider-kvm|vm/qa-drain-provider-offer) ;;
+                k8s-kata/qa-drain-protocol|kvm/qa-drain-build|k8s-kata/qa-drain-provider-vm|\
+                    kvm/qa-drain-provider-kvm|k8s-kata/qa-drain-provider-offer) ;;
                 *) die 'invalid drain fixture policy' ;;
             esac
-            vars=(-v "project=$1" -v "isolation=$2" -v "pool=$3")
+            vars=(-v "project=$1" -v "provider=$2" -v "pool=$3")
             options='-c statement_timeout=5000'
             ;;
         generation|availability)
@@ -77,8 +77,8 @@ drain_db() {
                   AND j.state IN ('dispatched', 'building') AND j.lease_id IS NOT NULL
             ));" ;;
         fixture-policy) sql="
-            INSERT INTO public.resource_policies (project_id, isolation_policy, worker_pool, updated_by)
-            SELECT p.id, :'isolation', :'pool', u.id
+            INSERT INTO public.resource_policies (project_id, execution_provider, worker_pool, updated_by)
+            SELECT p.id, :'provider', :'pool', u.id
             FROM public.projects p CROSS JOIN public.users u
             WHERE p.name = :'project' AND p.deleted_at IS NULL AND u.login = 'admin'
             RETURNING to_json(worker_pool);" ;;

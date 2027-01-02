@@ -71,7 +71,7 @@ pub fn steps(config: &str, recipe: &[u8], packages: &[(&Artifact<'_>, bool)]) ->
             "GET",
             "/ubs/v1/projects/P/packages/pkg/build-isolation",
             200,
-            r#"{"isolation_policy":"vm"}"#,
+            r#"{"execution_provider":"kvm"}"#,
         ),
         ScriptedStep::new("POST", BUILDINFO, 200, info).with_body(recipe, false),
     ];

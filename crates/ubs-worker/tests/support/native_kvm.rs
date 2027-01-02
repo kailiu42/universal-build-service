@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result, ensure};
 use prost::Message as _;
 use storage::ReplayInputs;
 use tempfile::TempDir;
-use ubs_model::types::{ExecutionFeature, IsolationPolicy};
+use ubs_model::types::{ExecutionFeature, ExecutionProviderPolicy};
 use ubs_proto::worker::v1::{
     ExecutionClass, JobOutcome, ResourceGrant, ResourceVector,
     session_response::Message as ToWorker,
@@ -209,7 +209,7 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
     worker.storage.require_lease(LEASE);
     worker.storage.require_input_capability(job, LEASE);
     let mut session = worker.connect().await?;
-    let selection = session.select_rpm(IsolationPolicy::Kvm, certificate.is_some())?;
+    let selection = session.select_rpm(ExecutionProviderPolicy::Kvm, certificate.is_some())?;
     ensure!(
         session.hello.execution_class() == ExecutionClass::Kvm
             && session.hello.capabilities.is_empty(),

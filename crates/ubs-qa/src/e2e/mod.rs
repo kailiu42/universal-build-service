@@ -306,12 +306,12 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         // The standalone package scenarios use the configured runtime of either deployment.
         match scenario {
             Scenario::PodWorkerVm => ensure!(
-                config.isolation() == "vm",
-                "{scenario:?} requires Pod isolation vm"
+                config.execution_provider() == "k8s-kata",
+                "{scenario:?} requires the k8s-kata provider"
             ),
             Scenario::Sizing | Scenario::PodWorker | Scenario::PodWorkerLifecycle => ensure!(
-                config.isolation() == "any",
-                "{scenario:?} requires Pod isolation any"
+                config.execution_provider() == "k8s-userns",
+                "{scenario:?} requires the k8s-userns provider"
             ),
             _ => {}
         }
