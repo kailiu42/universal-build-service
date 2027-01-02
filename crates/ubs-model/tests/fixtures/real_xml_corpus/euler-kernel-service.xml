@@ -1,0 +1,14 @@
+<services>
+  <service name="tar_scm_kernel_repo">
+    <param name="scm">repo</param>
+    <param name="url">next/openEuler-24.03-LTS/openEuler-kernel/</param>
+  </service>
+  <service name="recompress">
+    <param name="compression">gz</param>
+    <param name="file">*.tar</param>
+  </service>
+  <service name="tar_scm_kernel_repo">
+    <param name="scm">repo</param>
+    <param name="url">next/openEuler-24.03-LTS/kernel</param>
+  </service>
+</services>

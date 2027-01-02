@@ -1,6 +1,7 @@
 //! Yocto job preparation and publication inputs, independent of obs-build.
 
 pub(crate) mod cache;
+pub(crate) mod phase_log;
 mod prepare;
 pub(crate) mod results;
 pub(crate) mod workspace;
@@ -24,6 +25,7 @@ use tokio::{
     net::UnixListener,
     time::{self, Instant, MissedTickBehavior},
 };
+use ubs_builder::log_phase::Phase;
 use ubs_model::types::{ExecutionProvider, MultibuildName, ProjectName};
 use ubs_proto::{
     worker::v1::{
@@ -55,6 +57,7 @@ use crate::{
     },
     slot::{DrainCause, Job, Progress, SstateCounts},
 };
+use phase_log::PhaseLog;
 pub(crate) use results::MAX_REPORT_BYTES;
 #[cfg(test)]
 pub(crate) use tests::{host as test_host, task as test_task};
@@ -64,6 +67,37 @@ const GC_PERIOD: Duration = Duration::from_secs(600);
 const PROGRESS_LINE_BYTES: usize = 4096;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 const INPUT_COPY_CHUNK: u64 = 4 * 1024 * 1024;
+// Leave room for the host collection's start and end even if the streamed
+// runner output and the appended unit logs exhaust their respective caps.
+const ARTIFACT_PHASE_RESERVE: u64 = 512;
+const ARTIFACT_END_RESERVE: u64 = 160;
+const ARTIFACT_PHASE_MIN_LOG: u64 = 2 * ARTIFACT_PHASE_RESERVE;
+
+fn runner_log_limit(limit: u64) -> u64 {
+    if limit >= ARTIFACT_PHASE_MIN_LOG {
+        limit - ARTIFACT_PHASE_RESERVE
+    } else {
+        limit
+    }
+}
+
+fn artifact_phase<'a>(
+    root: &'a Path,
+    limit: u64,
+    provider: &'static str,
+) -> (Option<PhaseLog<'a>>, u64) {
+    if limit < ARTIFACT_PHASE_MIN_LOG {
+        return (None, limit);
+    }
+    let phase = PhaseLog::start(
+        root,
+        limit,
+        Phase::ArtifactsCollect,
+        provider,
+        "Verify and stage Yocto results for upload",
+    );
+    (Some(phase), limit - ARTIFACT_END_RESERVE)
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1078,6 +1112,13 @@ async fn execute_job(
         .charged
         .as_ref()
         .ok_or("missing Yocto resource limits")?;
+    let input_phase = PhaseLog::start(
+        &job.root,
+        config.build.logsizelimit,
+        Phase::InputsFetch,
+        "kvm",
+        "Fetch and stage pinned Yocto inputs",
+    );
     let directory = host.workspaces.join(job.slot.to_string());
     workspace::create(&directory).map_err(|error| {
         ExecuteFailure::with_error("yocto_workspace", "could not create Yocto workspace", error)
@@ -1143,6 +1184,7 @@ async fn execute_job(
         if previous.is_dir() {
             prepared.mounts.push(Mount { source: previous, destination: "/ubs/previous".into(), readonly: true });
         }
+        input_phase.finish(true);
         let memory_limit = charged.memory_bytes
             .checked_add(KVM_MEMORY_OVERHEAD)
             .ok_or("Yocto memory grant exceeds accounting")?;
@@ -1172,7 +1214,7 @@ async fn execute_job(
             kill_grace: config.build.kill_grace,
             reserve_bytes: settings.disk_reserve,
             reserve_inodes: settings.min_free_inodes,
-            log_limit: config.build.logsizelimit,
+            log_limit: runner_log_limit(config.build.logsizelimit),
         }, &channels, job.cancel.clone());
         tokio::pin!(run);
         let finished = tokio::select! {
@@ -1209,12 +1251,38 @@ async fn execute_job(
             return Ok(completion);
         }
         let Workload::Build(task) = task else {
-            return Ok(prepare::collect(job, stage, &work, finish.stdout, completion, charged.disk_bytes).await);
+            let phase = if completion.outcome == JobOutcome::Succeeded {
+                artifact_phase(&job.root, config.build.logsizelimit, "kvm").0
+            } else {
+                None
+            };
+            return Ok(prepare::collect(
+                job,
+                stage,
+                &work,
+                finish.stdout,
+                completion,
+                charged.disk_bytes,
+                phase,
+            )
+            .await);
         };
         if !finish.stdout.is_empty() {
-            match results::collect(task, &work, &job.root, &finish.stdout, settings.unit_log_bytes,
-                config.build.logsizelimit, charged.disk_bytes).await
-            {
+            let (phase, log_limit) = artifact_phase(&job.root, config.build.logsizelimit, "kvm");
+            let report = results::collect(
+                task,
+                &work,
+                &job.root,
+                &finish.stdout,
+                settings.unit_log_bytes,
+                log_limit,
+                charged.disk_bytes,
+            )
+            .await;
+            if let Some(phase) = phase {
+                phase.finish(report.is_ok());
+            }
+            match report {
                 Ok(report) => {
                     if !finish_cache(host, job, task, &work, &spool, settings.cache_object_bytes).await {
                         return Ok(Completion::failure(JobOutcome::Failed));
@@ -1302,6 +1370,14 @@ async fn execute_podman(
     if podman_yocto::cancellation(&job.cancel).is_some() {
         return Ok(Completion::failure(JobOutcome::Failed));
     }
+    // The final Podman log cap depends on the measured size of staged inputs.
+    let input_phase = PhaseLog::deferred(
+        &job.root,
+        config.build.logsizelimit,
+        Phase::InputsFetch,
+        "podman",
+        "Fetch and stage pinned Yocto inputs",
+    );
     let workspace_error = |error| {
         ExecuteFailure::with_error(
             "yocto_workspace",
@@ -1391,6 +1467,8 @@ async fn execute_podman(
         settings.cache_object_bytes,
         config.build.logsizelimit,
     );
+    let runner_log_limit = runner_log_limit(limits.log_bytes);
+    input_phase.finish_bounded(true, runner_log_limit);
     let finish = {
         let run = backend.run(podman_yocto::Run {
             stage,
@@ -1404,7 +1482,7 @@ async fn execute_podman(
             budget,
             stop: job.cancel.clone(),
             build_timeout: config.build.timeout,
-            log_limit: limits.log_bytes,
+            log_limit: runner_log_limit,
             reserve: podman_yocto::Reserve {
                 root: slot,
                 bytes: settings.disk_reserve,
@@ -1444,6 +1522,11 @@ async fn execute_podman(
         return Ok(completion);
     }
     let Workload::Build(task) = task else {
+        let phase = if completion.outcome == JobOutcome::Succeeded {
+            artifact_phase(&job.root, limits.log_bytes, "podman").0
+        } else {
+            None
+        };
         return Ok(prepare::collect(
             job,
             stage,
@@ -1451,20 +1534,25 @@ async fn execute_podman(
             finish.stdout,
             completion,
             limits.artifact_bytes,
+            phase,
         )
         .await);
     };
     if !finish.stdout.is_empty() {
+        let (phase, log_limit) = artifact_phase(&job.root, limits.log_bytes, "podman");
         let report = results::collect(
             task,
             &paths.work,
             &job.root,
             &finish.stdout,
             settings.unit_log_bytes,
-            limits.log_bytes,
+            log_limit,
             limits.artifact_bytes,
         )
         .await;
+        if let Some(phase) = phase {
+            phase.finish(report.is_ok());
+        }
         if podman_yocto::cancellation(&job.cancel).is_some() {
             completion.outcome = JobOutcome::Failed;
             return Ok(completion);

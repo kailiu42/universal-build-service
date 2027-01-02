@@ -1,0 +1,42 @@
+<constraints>
+  <overwrite>
+    <conditions>
+      <arch>i586</arch>
+      <arch>x86_64</arch>
+      <arch>riscv64</arch>
+<package>kernel-64kb</package>
+<package>kernel-source:kernel-64kb</package>
+<package>kernel-azure</package>
+<package>kernel-source:kernel-azure</package>
+<package>kernel-default</package>
+<package>kernel-source:kernel-default</package>
+<package>kernel-kvmsmall</package>
+<package>kernel-source:kernel-kvmsmall</package>
+<package>kernel-rt</package>
+<package>kernel-source:kernel-rt</package>
+<package>kernel-zfcpdump</package>
+<package>kernel-source:kernel-zfcpdump</package>
+    </conditions>
+    <hardware>
+      <jobs>8</jobs>
+    </hardware>
+  </overwrite>
+  <overwrite>
+    <conditions>
+      <arch>i586</arch>
+      <arch>x86_64</arch>
+      <package>kernel-obs-qa</package>
+      <package>kernel-source:kernel-obs-qa</package>
+    </conditions>
+    <sandbox>kvm</sandbox>
+  </overwrite>
+  <overwrite>
+    <conditions>
+      <arch>i586</arch>
+      <arch>x86_64</arch>
+      <package>kernel-obs-qa-xen</package>
+      <package>kernel-source:kernel-obs-qa-xen</package>
+    </conditions>
+    <sandbox>xen</sandbox>
+  </overwrite>
+</constraints>

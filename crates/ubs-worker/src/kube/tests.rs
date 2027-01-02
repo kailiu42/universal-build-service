@@ -637,6 +637,7 @@ async fn restart_and_reconnect_require_the_original_started_job_and_pod() -> Res
 enum PackageCase {
     RecipeFailure,
     Fenced,
+    FetchExit,
     BuildExit,
     BuildOom,
     TransferOom,
@@ -647,6 +648,7 @@ async fn package_adapter_preserves_build_peaks_and_honors_storage_fences() -> Re
     for scenario in [
         PackageCase::RecipeFailure,
         PackageCase::Fenced,
+        PackageCase::FetchExit,
         PackageCase::BuildExit,
         PackageCase::BuildOom,
         PackageCase::TransferOom,
@@ -693,13 +695,17 @@ async fn package_adapter_preserves_build_peaks_and_honors_storage_fences() -> Re
                 };
                 assert_eq!(JobOutcome::try_from(report.outcome)?, expected);
                 assert!(report.files.is_empty());
-                let telemetry = report.telemetry.as_ref().context("missing build sample")?;
-                assert_eq!(telemetry.memory_peak_bytes, Some(MEMORY_PEAK));
-                assert_eq!(telemetry.disk_peak_bytes, Some(DISK_PEAK));
-                assert_eq!(
-                    telemetry.oom_kills,
-                    matches!(scenario, PackageCase::BuildOom).then_some(1)
-                );
+                if matches!(scenario, PackageCase::FetchExit) {
+                    assert!(report.telemetry.is_none());
+                } else {
+                    let telemetry = report.telemetry.as_ref().context("missing build sample")?;
+                    assert_eq!(telemetry.memory_peak_bytes, Some(MEMORY_PEAK));
+                    assert_eq!(telemetry.disk_peak_bytes, Some(DISK_PEAK));
+                    assert_eq!(
+                        telemetry.oom_kills,
+                        matches!(scenario, PackageCase::BuildOom).then_some(1)
+                    );
+                }
                 assert_eq!(
                     fs::read(job.root.join(state::RESULT))?,
                     report.encode_to_vec()
@@ -711,23 +717,77 @@ async fn package_adapter_preserves_build_peaks_and_honors_storage_fences() -> Re
             _ => anyhow::bail!("unexpected Package completion"),
         }
         let archived = fs::read(job.root.join(".build.log"))?;
-        let expected = [LIVE_LOG, FINAL_LOG].concat();
-        if matches!(scenario, PackageCase::BuildExit | PackageCase::TransferOom) {
-            assert!(archived.starts_with(&expected));
+        let archived = String::from_utf8_lossy(&archived);
+        let records: Vec<_> = archived
+            .lines()
+            .filter_map(|line| line.strip_prefix("[ubs-phase] "))
+            .collect();
+        let fetch_exit = if matches!(scenario, PackageCase::FetchExit) {
+            format!(
+                "status=failed duration_ms=2000 exit_code={}",
+                crate::pod::PHASE_FAILED_EXIT_CODE
+            )
         } else {
-            assert_eq!(archived, expected);
-        }
-        api.assert_clean();
-        let state = api.state();
+            "status=ok duration_ms=2000 exit_code=0".to_owned()
+        };
+        assert!(records[0].starts_with(
+            "event=start phase=provider_prepare source=ubs-worker format=rpm provider=kubernetes"
+        ));
+        assert!(records[1].starts_with("event=end phase=provider_prepare source=ubs-worker format=rpm provider=kubernetes status=ok"));
+        assert!(records[2].starts_with(
+            "event=start phase=inputs_fetch source=ubs-worker format=rpm provider=kubernetes"
+        ));
         assert_eq!(
-            state.upload_projected,
-            matches!(
-                scenario,
-                PackageCase::RecipeFailure | PackageCase::Fenced | PackageCase::TransferOom
+            records[3],
+            format!(
+                "event=end phase=inputs_fetch source=ubs-worker format=rpm provider=kubernetes {fetch_exit}"
             )
         );
+        let transfer = matches!(
+            scenario,
+            PackageCase::RecipeFailure | PackageCase::Fenced | PackageCase::TransferOom
+        );
+        if matches!(scenario, PackageCase::FetchExit) {
+            assert!(!archived.contains("build running"));
+        } else {
+            let raw = "build running\nfinal build bytes \u{fffd}\n";
+            let raw_position = archived
+                .find(raw)
+                .context("missing contiguous build bytes")?;
+            assert!(archived.find(records[3]).unwrap() < raw_position);
+            if transfer {
+                assert!(records[4].starts_with("event=start phase=artifacts_collect source=ubs-worker format=rpm provider=kubernetes"));
+                assert!(raw_position + raw.len() <= archived.find(records[4]).unwrap());
+            }
+        }
+        match scenario {
+            PackageCase::RecipeFailure => assert_eq!(
+                records[5],
+                "event=end phase=artifacts_collect source=ubs-worker format=rpm provider=kubernetes status=ok duration_ms=2000 exit_code=0"
+            ),
+            PackageCase::TransferOom => assert_eq!(
+                records[5],
+                "event=end phase=artifacts_collect source=ubs-worker format=rpm provider=kubernetes status=failed"
+            ),
+            _ => {}
+        }
+        let transfer_complete = matches!(
+            scenario,
+            PackageCase::RecipeFailure | PackageCase::TransferOom
+        );
+        assert_eq!(
+            records.len(),
+            4 + usize::from(transfer) + usize::from(transfer_complete)
+        );
+        api.assert_clean();
+        let state = api.state();
+        assert_eq!(state.upload_projected, transfer);
         assert_eq!(state.creates, 1);
-        assert_eq!(state.log_requests, [(1, true), (2, false)]);
+        if matches!(scenario, PackageCase::FetchExit) {
+            assert!(state.log_requests.is_empty());
+        } else {
+            assert_eq!(state.log_requests, [(1, true), (2, false)]);
+        }
     }
     Ok(())
 }
@@ -760,10 +820,17 @@ fn yocto_task() -> YoctoTask {
 }
 
 fn yocto_succeeded_pod() -> Value {
+    let completed = |name: &str| {
+        let mut container = terminated(name, 0);
+        let state = &mut container["state"]["terminated"];
+        state["startedAt"] = json!("2026-12-31T11:59:59Z");
+        state["finishedAt"] = json!("2026-12-31T12:00:00Z");
+        container
+    };
     json!({
         "phase":"Succeeded",
-        "initContainerStatuses":[terminated("fetch", 0), terminated("build", 0)],
-        "containerStatuses":[terminated("transfer", 0)]
+        "initContainerStatuses":[completed("fetch"), completed("build")],
+        "containerStatuses":[completed("transfer")]
     })
 }
 
@@ -777,15 +844,32 @@ fn yocto_building_pod() -> Value {
 async fn wait_for_yocto_log(path: &Path, expected: &[u8]) -> Result<()> {
     loop {
         let bytes = tokio::fs::read(path).await?;
-        if bytes.as_slice() == expected {
+        let bytes = yocto_build_suffix(&bytes);
+        if bytes == expected {
             return Ok(());
         }
         assert!(
-            expected.starts_with(&bytes),
+            expected.starts_with(bytes),
             "unexpected live log: {bytes:?}, expected {expected:?}"
         );
         time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+fn yocto_build_suffix(log: &[u8]) -> &[u8] {
+    if !log.starts_with(b"\n") {
+        return log;
+    }
+    let marker = b"[ubs-phase] event=end phase=inputs_fetch ";
+    log.windows(marker.len())
+        .position(|window| window == marker)
+        .and_then(|start| {
+            log[start..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map(|end| &log[start + end + 1..])
+        })
+        .unwrap_or_default()
 }
 
 fn yocto_receipt_frame() -> Result<(Vec<u8>, Vec<u8>)> {
@@ -1006,12 +1090,19 @@ async fn yocto_reconciles_follow_replay_and_preserves_written_bytes_on_rotation(
         .await?;
         produced?;
         assert!(matches!(result, YoctoCompletion::Discard), "{result:?}");
-        assert_eq!(fs::read(&path)?.as_slice(), expected, "rotation: {rotated}");
+        assert_eq!(
+            yocto_build_suffix(&fs::read(&path)?),
+            expected,
+            "rotation: {rotated}"
+        );
         let cluster = api.state();
         let logs = cluster.yocto_logs.as_ref().context("raw log fixture")?;
         assert!(logs.requests.starts_with(&[true, true]));
         assert_eq!(logs.requests.last(), Some(&false));
-        assert_eq!(logs.at_delete.as_deref(), Some(expected));
+        assert_eq!(
+            logs.at_delete.as_deref().map(yocto_build_suffix),
+            Some(expected)
+        );
         drop(cluster);
         api.assert_clean();
     }
@@ -1068,6 +1159,26 @@ async fn yocto_first_observation_terminal_snapshots_without_following() -> Resul
                 .any(|bytes| bytes == FINAL_LOG),
             snapshot.is_ok()
         );
+        let text = String::from_utf8_lossy(at_delete);
+        let find = |marker: &str| {
+            text.find(marker)
+                .with_context(|| format!("missing {marker}"))
+        };
+        let provider = find(
+            "event=end phase=provider_prepare source=ubs-worker format=yocto provider=kubernetes status=ok",
+        )?;
+        let fetch = find(
+            "event=end phase=inputs_fetch source=ubs-worker format=yocto provider=kubernetes status=ok duration_ms=1000 exit_code=0",
+        )?;
+        let transfer_start = find("event=start phase=artifacts_collect")?;
+        let transfer = find(
+            "event=end phase=artifacts_collect source=ubs-worker format=yocto provider=kubernetes status=ok duration_ms=1000 exit_code=0",
+        )?;
+        assert!(provider < fetch && fetch < transfer_start && transfer_start < transfer);
+        if snapshot.is_ok() {
+            let build = find("final build bytes")?;
+            assert!(fetch < build && build < transfer_start);
+        }
         drop(cluster);
         api.assert_clean();
     }
@@ -1153,7 +1264,7 @@ async fn yocto_finalizes_build_log_on_local_deadline_api_deadline_and_eviction()
             .as_deref()
             .context("log observed at deletion")?;
         let tail = b"last pod bytes \xff\n";
-        assert!(at_delete.starts_with(LIVE_LOG));
+        assert!(yocto_build_suffix(at_delete).starts_with(LIVE_LOG));
         assert!(at_delete.windows(tail.len()).any(|bytes| bytes == tail));
         let reason = if matches!(stop, Stop::Eviction) {
             "evicted for exceeding its ephemeral storage budget"
@@ -1485,7 +1596,10 @@ async fn yocto_cancellation_never_returns_a_receipt() -> Result<()> {
         let cluster = api.state();
         let logs = cluster.yocto_logs.as_ref().context("raw log fixture")?;
         assert_eq!(logs.requests, [true, false]);
-        assert_eq!(logs.at_delete.as_deref(), Some(FINAL_LOG));
+        assert_eq!(
+            logs.at_delete.as_deref().map(yocto_build_suffix),
+            Some(FINAL_LOG)
+        );
         drop(cluster);
         api.assert_clean();
     }
@@ -2246,9 +2360,16 @@ impl Cluster {
             if !self.companions.contains_key(&format!("{MAPS}/{job}")) {
                 return StatusCode::BAD_REQUEST.into_response();
             }
+            let fetch = package_terminated("fetch", 0);
             match self.polls {
+                1 if matches!(package, PackageCase::FetchExit) => json!({
+                    "phase":"Failed", "initContainerStatuses":[package_terminated(
+                        "fetch",
+                        crate::pod::PHASE_FAILED_EXIT_CODE
+                    )]
+                }),
                 1 => json!({
-                    "phase":"Running", "initContainerStatuses":[{"name":"build","state":{"running":{}}}]
+                    "phase":"Running", "initContainerStatuses":[fetch, {"name":"build","state":{"running":{}}}]
                 }),
                 _ if matches!(package, PackageCase::BuildExit | PackageCase::BuildOom) => {
                     let mut build = terminated("build", 137);
@@ -2257,10 +2378,10 @@ impl Cluster {
                     } else {
                         build["state"]["terminated"]["message"] = json!("OOMKilled");
                     }
-                    json!({"phase":"Failed", "initContainerStatuses":[build]})
+                    json!({"phase":"Failed", "initContainerStatuses":[fetch, build]})
                 }
                 2 | 3 => json!({
-                    "phase":"Running", "initContainerStatuses":[terminated("build", 0)],
+                    "phase":"Running", "initContainerStatuses":[fetch, terminated("build", 0)],
                     "containerStatuses":[{"name":"transfer","state":{"running":{}}}]
                 }),
                 _ if !self.upload_projected => return StatusCode::BAD_REQUEST.into_response(),
@@ -2274,7 +2395,10 @@ impl Cluster {
                         "reason":"OOMKilled","exitCode":137
                     }}}]
                 }),
-                _ => json!({"phase":"Succeeded"}),
+                _ => json!({
+                    "phase":"Succeeded", "initContainerStatuses":[fetch, terminated("build", 0)],
+                    "containerStatuses":[package_terminated("transfer", 0)]
+                }),
             }
         } else if self.yocto_wait_for_upload
             && !self.companions.contains_key(&format!("{SECRETS}/{job}"))
@@ -2431,6 +2555,13 @@ impl Cluster {
             _ => StatusCode::BAD_REQUEST.into_response(),
         }
     }
+}
+
+fn package_terminated(name: &str, code: i32) -> Value {
+    let mut state = terminated(name, code);
+    state["state"]["terminated"]["startedAt"] = json!("2027-01-01T00:00:01Z");
+    state["state"]["terminated"]["finishedAt"] = json!("2027-01-01T00:00:03Z");
+    state
 }
 
 fn terminated(name: &str, code: i32) -> Value {

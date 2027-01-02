@@ -3,11 +3,13 @@
 """JSON entry point, shared by OCI and KVM executors."""
 
 import argparse
+from contextlib import nullcontext
 import importlib
 import json
 import os
 import sys
 
+from log_phase import build_transcript
 from session import Session, TOOL
 
 
@@ -45,7 +47,10 @@ def main():
             request = json.loads(payload, object_pairs_hook=unique_object,
                                  parse_constant=invalid_constant)
             release = (TOOL / "release").read_text(encoding="ascii").strip()
-            with Session(release, args.mode, request).activate() as session:
+            transcript = (build_transcript()
+                          if args.mode == "build" and os.environ.get("UBS_KUBERNETES_WORKSPACE") == "1"
+                          else nullcontext())
+            with transcript, Session(release, args.mode, request).activate() as session:
                 module, function = MODES[args.mode]
                 result = getattr(importlib.import_module(module), function)(session)
             json.dump(result, report, ensure_ascii=True, allow_nan=False, separators=(",", ":"))

@@ -27,10 +27,8 @@ use ubs_proto::builder::v1::{
 
 use order::Package;
 
-use super::{Context, WorkerControl, archive, tool_status};
-use crate::core::{
-    PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE, ValidatedSpec, validate_output_name,
-};
+use super::{Context, LogPhase, WorkerControl, archive, tool_status};
+use crate::core::{PESIGN_REPACKAGE_FEATURE, ValidatedSpec, validate_output_name};
 
 pub(super) const RPM_TOPDIR: &str = "/ubs-build";
 pub(super) const RPM_SOURCES: &str = "ubs-build/SOURCES";
@@ -51,15 +49,19 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
         transaction: order,
         payloads: bootstrap_order,
     } = context.with_heartbeat(|control| bootstrap(spec, root, work, control))?;
+    ensure!(
+        present(root, "usr/bin/rpm")?,
+        "project Preinstall must provide {RPM}"
+    );
     let scripts: BTreeSet<_> = spec.bootstrap().runscripts.iter().copied().collect();
-    let mut rpmdb = transaction_rpm(context);
+    let mut rpmdb = transaction_rpm(root);
     rpmdb.arg("--initdb");
     checked(context, &mut rpmdb, "initialize RPM database")?;
     if !order.is_empty() {
         // Validate the exact closed dependency set before executing any scriptlet.
-        let mut transaction = transaction_rpm(context);
+        let mut transaction = transaction_rpm(root);
         transaction.args(["--test", "--noscripts", "--notriggers"]);
-        install_args(context, &mut transaction, &packages, order.iter().copied())?;
+        install_args(root, &mut transaction, &packages, order.iter().copied())?;
         checked(context, &mut transaction, "check offline RPM transaction")?;
     }
 
@@ -68,11 +70,11 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
         .filter(|&index| scripts.contains(&packages[index].id))
         .collect();
     if !early.is_empty() {
-        let mut transaction = transaction_rpm(context);
+        let mut transaction = transaction_rpm(root);
         // The complete transaction was validated above; the temporary
         // bootstrap subset may have prerequisites installed only later.
         transaction.arg("--nodeps");
-        install_args(context, &mut transaction, &packages, early.iter().copied())?;
+        install_args(root, &mut transaction, &packages, early.iter().copied())?;
         checked_install(context, &mut transaction, "run bootstrap RPM scriptlets")?;
     }
     let early: BTreeSet<_> = early.into_iter().collect();
@@ -82,8 +84,8 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
         .filter(|index| !early.contains(index))
         .collect();
     if !rest.is_empty() {
-        let mut transaction = transaction_rpm(context);
-        install_args(context, &mut transaction, &packages, rest)?;
+        let mut transaction = transaction_rpm(root);
+        install_args(root, &mut transaction, &packages, rest)?;
         checked_install(
             context,
             &mut transaction,
@@ -96,9 +98,51 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
 pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     let spec = context.spec;
     let wire = spec.spec();
-    let requires = |feature: &str| wire.required_features.iter().any(|name| name == feature);
-    let repackage = requires(PESIGN_REPACKAGE_FEATURE);
+    let repackage = wire
+        .required_features
+        .iter()
+        .any(|name| name == PESIGN_REPACKAGE_FEATURE);
     let baselibs = wire.options.as_ref().and_then(|options| options.baselibs) == Some(true);
+    let mode = if repackage {
+        recipe::BuildMode::Repackage
+    } else {
+        recipe::BuildMode::Build
+    };
+    let mut build = context.internal_phase(
+        LogPhase::BuildrootInit,
+        "Prepare RPM build environment",
+        |context| prepare_build(context, mode, repackage, baselibs),
+    )?;
+    context.package_build("rpmbuild", "Build RPM packages", |context| {
+        let (status, stderr) = context.capture_stderr(&mut build)?;
+        if !status.success() {
+            if launcher_failure(status) {
+                bail!("cannot start isolated rpmbuild: {status}");
+            }
+            context.report.outcome = Outcome::RecipeFailure as i32;
+            if status.code() == Some(DYNAMIC_EXIT) {
+                context.report.unmet_dynamic_requirements = dynamic_requirements(context, &stderr)?;
+            }
+            bail!("rpmbuild {} failed: {status}", mode.arg());
+        }
+        Ok(())
+    })?;
+
+    if baselibs {
+        make_baselibs(context)?;
+    }
+    context.phase(Phase::Check)?;
+    run_checks(context)
+}
+
+fn prepare_build(
+    context: &mut Context<'_>,
+    mode: recipe::BuildMode,
+    repackage: bool,
+    baselibs: bool,
+) -> Result<Command> {
+    let spec = context.spec;
+    let wire = spec.spec();
     context.prepare_identity()?;
     context.phase(Phase::Build)?;
     if !repackage {
@@ -117,7 +161,7 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     } else {
         changelog(context, &inside_recipe)?
     };
-    if requires(PESIGN_HANDOFF_FEATURE) || repackage || baselibs {
+    if spec.pesign_handoff() || repackage || baselibs {
         let top = checked_path(context.root, Path::new(RPM_TOPDIR.trim_start_matches('/')))?;
         use std::io::Write;
         // BRP's rpm query and the repackage recipe's nested rpmbuild do not
@@ -131,11 +175,6 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
         return Err(error.context("prepare RPM recipe"));
     }
     let mut build = chroot(context.root, RPMBUILD, true);
-    let mode = if repackage {
-        recipe::BuildMode::Repackage
-    } else {
-        recipe::BuildMode::Build
-    };
     let suppress_checks =
         recipe::rpmbuild_argv(&mut build, wire, spec.budget().jobs, &inside_recipe, mode);
     context.log(if suppress_checks {
@@ -143,23 +182,7 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     } else {
         b"recipe_checks=enabled format=rpm action=tool-decides\n"
     })?;
-    let (status, stderr) = context.capture_stderr(&mut build)?;
-    if !status.success() {
-        if launcher_failure(status) {
-            bail!("cannot start isolated rpmbuild: {status}");
-        }
-        context.report.outcome = Outcome::RecipeFailure as i32;
-        if status.code() == Some(DYNAMIC_EXIT) {
-            context.report.unmet_dynamic_requirements = dynamic_requirements(context, &stderr)?;
-        }
-        bail!("rpmbuild {} failed: {status}", mode.arg());
-    }
-
-    if baselibs {
-        make_baselibs(context)?;
-    }
-    context.phase(Phase::Check)?;
-    run_checks(context)
+    Ok(build)
 }
 
 struct BootstrapOrder {
@@ -338,22 +361,11 @@ impl<R: Read> Read for Interruptible<'_, '_, R> {
     }
 }
 
-fn transaction_rpm(context: &Context<'_>) -> Command {
-    let root = context.root;
-    let mut command = if context.launcher.is_guest() {
-        // The project bootstrap payloads supply RPM and its dependencies.
-        // Run them inside the same root as the staged packages and RPM database.
-        let mut command = chroot(root, RPM, false);
-        command.arg("--noplugins");
-        command
-    } else {
-        let mut command = Command::new(RPM);
-        command.args(["--noplugins", "--root"]).arg(root);
-        command
-    };
-    command.envs([
+fn transaction_rpm(root: &Path) -> Command {
+    // Use the distribution's RPM database path and backend, just like rpmbuild.
+    let mut command = chroot(root, RPM, false);
+    command.arg("--noplugins").envs([
         ("HOME", "/"),
-        ("LC_ALL", "C"),
         ("SYSTEMD_OFFLINE", "1"),
         ("YAST_IS_RUNNING", "instsys"),
     ]);
@@ -361,7 +373,7 @@ fn transaction_rpm(context: &Context<'_>) -> Command {
 }
 
 fn install_args(
-    context: &Context<'_>,
+    root: &Path,
     command: &mut Command,
     packages: &[Package],
     indices: impl IntoIterator<Item = usize>,
@@ -369,13 +381,9 @@ fn install_args(
     // Bytes and package identities were pinned independently before RPM sees
     // them. Leave digest and dependency checking on; no keyring or fetching.
     command.args(["--install", "--nosignature", "--"]);
-    if context.launcher.is_guest() {
-        for index in indices {
-            let relative = packages[index].path.strip_prefix(context.root)?;
-            command.arg(Path::new("/").join(relative));
-        }
-    } else {
-        command.args(indices.into_iter().map(|index| &packages[index].path));
+    for index in indices {
+        let relative = packages[index].path.strip_prefix(root)?;
+        command.arg(Path::new("/").join(relative));
     }
     Ok(())
 }
@@ -486,8 +494,18 @@ fn make_baselibs(context: &mut Context<'_>) -> Result<()> {
     if pkgs.is_empty() {
         return Ok(());
     }
+    let has_global_config = present(context.root, "usr/lib/build/baselibs_global.conf")?;
+    // The global config requires baselibs generation. Never use a helper
+    // from outside the build root to satisfy it.
+    if !present(context.root, "usr/lib/build/mkbaselibs")? {
+        ensure!(
+            !has_global_config,
+            "/usr/lib/build/baselibs_global.conf is present but /usr/lib/build/mkbaselibs is missing in the build root"
+        );
+        return context.log(b"Warning: mkbaselibs missing in build root, skipping baselibs\n");
+    }
     let mut command = chroot(context.root, "/usr/lib/build/mkbaselibs", true);
-    if present(context.root, "usr/lib/build/baselibs_global.conf")? {
+    if has_global_config {
         command.args(["-c", "/usr/lib/build/baselibs_global.conf"]);
     }
     if present(context.root, "ubs-build/SOURCES/baselibs.conf")? {
@@ -570,8 +588,14 @@ fn run_checks(context: &mut Context<'_>) -> Result<()> {
             CheckKind::Postcheck => ("postcheck", postchecks(context)?),
             CheckKind::Rpmlint => ("rpmlint", rpmlint(context)?),
             CheckKind::FileValidation => {
-                let success = match validate_files(context) {
+                let validated = context.internal_phase(
+                    LogPhase::PostCheck,
+                    "Validate RPM file metadata",
+                    |context| validate_files(context),
+                );
+                let success = match validated {
                     Ok(()) => CheckOutcome::Passed,
+                    Err(error) if context.data_failed => return Err(error),
                     Err(error) => {
                         context.log(format!("RPM file validation: {error:#}\n").as_bytes())?;
                         CheckOutcome::Failed
@@ -624,7 +648,11 @@ fn postchecks(context: &mut Context<'_>) -> Result<Check> {
                 true,
             );
             command.envs([("BUILD_ROOT", "/"), ("TOPDIR", RPM_TOPDIR)]);
-            let status = context.command(&mut command)?;
+            let status = context.internal_phase(
+                LogPhase::PostCheck,
+                "Run RPM post-build check script",
+                |context| context.command(&mut command),
+            )?;
             if !status.success() {
                 return Ok((CheckOutcome::Failed, Some(status)));
             }
@@ -657,7 +685,13 @@ fn rpmlint(context: &mut Context<'_>) -> Result<Check> {
     command
         .arg("--info")
         .args(packages.iter().map(|path| Path::new("/").join(path)));
-    let status = context.command(&mut command)?;
+    let status = context.log_phase(
+        LogPhase::PostCheck,
+        "ubs-builder",
+        Some("rpmlint"),
+        "Run rpmlint",
+        |context| context.command(&mut command),
+    )?;
     Ok((
         if status.success() {
             CheckOutcome::Passed
@@ -798,8 +832,8 @@ fn output_role(metadata: &rpm::PackageMetadata, main_package: &str) -> Result<Fi
 ///
 /// # Errors
 /// Rejects missing, non-regular, or malformed artifacts, names that disagree with
-/// their headers, and manifests without exactly one source RPM and at least one
-/// binary RPM.
+/// their headers, and manifests without exactly one source RPM. Binary RPMs
+/// are optional.
 pub(super) fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> Result<()> {
     let directory = open(
         staging,
@@ -844,7 +878,6 @@ pub(super) fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> R
         );
         meta.get_name()?.to_owned()
     };
-    let mut has_binary = false;
     for entry in manifest.files.iter().filter(|entry| !is_source(entry)) {
         let role = output_role(&inspect(entry)?, &main)?;
         ensure!(
@@ -852,9 +885,7 @@ pub(super) fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> R
             "staged RPM role disagrees with header: {:?}",
             entry.relative_name
         );
-        has_binary = true;
     }
-    ensure!(has_binary, "missing staged binary RPM");
     Ok(())
 }
 
@@ -908,6 +939,104 @@ mod tests {
         driver::Cancellation,
     };
 
+    fn with_test_context(
+        spec: &crate::core::ValidatedSpec,
+        root: &Path,
+        test: impl FnOnce(&mut Context<'_>, &Cancellation) -> Result<()>,
+    ) -> Result<()> {
+        let mut control = io::sink();
+        let mut wire = Wire {
+            outputs: Outputs {
+                control: &mut control,
+                data: None,
+                control_seq: 0,
+            },
+            run_id: RUN,
+            minor: PROTOCOL_MINOR,
+            scratch: Vec::new(),
+            data_scratch: Vec::new(),
+            sequences: [0; 3],
+            digest: [0; 32],
+        };
+        let cancellation = Cancellation::default();
+        let now = Instant::now();
+        let mut context = Context {
+            spec,
+            root,
+            cgroup: None,
+            procfs: "/proc",
+            launcher: guest::ToolLauncher::Direct,
+            work: root,
+            objects: &tempfile::tempfile()?,
+            report: v1::BuildReport::default(),
+            wire: &mut wire,
+            cancellation: &cancellation,
+            credits: &Credits {
+                log_end: Default::default(),
+                files: Mutex::default(),
+                verified: Default::default(),
+                inbox: Mutex::new(Inbox::Open(0)),
+                log_limit: 0,
+                file_limit: 0,
+                byte_limit: 0,
+            },
+            started: now,
+            deadline: now + Duration::from_secs(1),
+            idle: Duration::from_secs(1),
+            log_limit: 0,
+            log_offset: 0,
+            data_failed: false,
+            log_tool_status: None,
+            current: None,
+            peak_disk: disk::DiskPeak::new(disk::DiskSource::SharedFilesystem),
+            last_heartbeat: now,
+            heartbeat_interval: Duration::from_secs(1),
+        };
+        test(&mut context, &cancellation)
+    }
+
+    #[test]
+    fn rpm_install_reports_missing_preinstall_rpm() -> Result<()> {
+        let spec = validate(&start(spec().encode_to_vec()), RUN, &profile(), 2)?;
+        let root = tempfile::tempdir()?;
+        with_test_context(&spec, root.path(), |context, _| {
+            let error = super::install(context).expect_err("missing bootstrap RPM");
+            assert_eq!(
+                error.to_string(),
+                "project Preinstall must provide /usr/bin/rpm"
+            );
+            Ok(())
+        })
+    }
+
+    fn with_baselibs_context(test: impl FnOnce(&mut Context<'_>) -> Result<()>) -> Result<()> {
+        let spec = validate(&start(spec().encode_to_vec()), RUN, &profile(), 2)?;
+        let root = tempfile::tempdir()?;
+        let rpms = root.path().join(super::RPM_RPMS);
+        fs::create_dir_all(&rpms)?;
+        File::create(rpms.join("demo-1-1.x86_64.rpm"))?;
+        fs::create_dir_all(root.path().join("usr/lib/build"))?;
+        with_test_context(&spec, root.path(), |context, _| test(context))
+    }
+
+    #[test]
+    fn baselibs_skips_when_helper_and_global_config_are_missing() -> Result<()> {
+        with_baselibs_context(super::make_baselibs)
+    }
+
+    #[test]
+    fn baselibs_fails_when_global_config_exists_without_helper() -> Result<()> {
+        with_baselibs_context(|context| {
+            File::create(context.root.join("usr/lib/build/baselibs_global.conf"))?;
+            let error = super::make_baselibs(context).expect_err("missing mkbaselibs");
+            assert_eq!(
+                error.to_string(),
+                "/usr/lib/build/baselibs_global.conf is present but /usr/lib/build/mkbaselibs is missing in the build root"
+            );
+            Ok(())
+        })
+    }
+
     #[test]
     fn changelog_prepares_rpm_spec_without_guest_converter() -> Result<()> {
         let mut spec = spec();
@@ -943,98 +1072,55 @@ mod tests {
               Wed Jan  1 12:34:56 UTC 2025 - Author Name <a@b.com>\n\n\
               - Mention %{name} literally.\n",
         )?;
-        let mut control = io::sink();
-        let mut wire = Wire {
-            outputs: Outputs {
-                control: &mut control,
-                data: None,
-                control_seq: 0,
-            },
-            run_id: RUN,
-            minor: PROTOCOL_MINOR,
-            scratch: Vec::new(),
-            data_scratch: Vec::new(),
-            sequences: [0; 3],
-            digest: [0; 32],
-        };
-        let cancellation = Cancellation::default();
-        let now = Instant::now();
-        let mut context = Context {
-            spec: &disabled,
-            root: root.path(),
-            cgroup: None,
-            procfs: "/proc",
-            launcher: guest::ToolLauncher::Direct,
-            work: root.path(),
-            objects: &tempfile::tempfile()?,
-            report: v1::BuildReport::default(),
-            wire: &mut wire,
-            cancellation: &cancellation,
-            credits: &Credits {
-                log_end: Default::default(),
-                files: Mutex::default(),
-                verified: Default::default(),
-                inbox: Mutex::new(Inbox::Open(0)),
-                log_limit: 0,
-                file_limit: 0,
-                byte_limit: 0,
-            },
-            started: now,
-            deadline: now + Duration::from_secs(1),
-            idle: Duration::from_secs(1),
-            log_limit: 0,
-            log_offset: 0,
-            data_failed: false,
-            current: None,
-            peak_disk: disk::DiskPeak::new(disk::DiskSource::SharedFilesystem),
-            last_heartbeat: now,
-            heartbeat_interval: Duration::from_secs(1),
-        };
-        assert_eq!(super::changelog(&mut context, inside_recipe)?, None);
-        context.spec = &spec;
-        let changelog = super::changelog(&mut context, inside_recipe)?;
-        super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
-        assert_eq!(
-            fs::read(&recipe)?,
-            b"Name: demo\n%files\n/usr/bin/demo\n\n%changelog\n\
-              * Wed Jan  1 2025 Author Name <a@b.com>\n\
-              - Mention %%{name} literally.\n"
-        );
+        with_test_context(&disabled, root.path(), |context, _| {
+            assert_eq!(super::changelog(context, inside_recipe)?, None);
+            Ok(())
+        })?;
+        with_test_context(&spec, root.path(), |context, cancellation| {
+            let changelog = super::changelog(context, inside_recipe)?;
+            super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
+            assert_eq!(
+                fs::read(&recipe)?,
+                b"Name: demo\n%files\n/usr/bin/demo\n\n%changelog\n\
+                  * Wed Jan  1 2025 Author Name <a@b.com>\n\
+                  - Mention %%{name} literally.\n"
+            );
 
-        fs::write(&recipe, original)?;
-        fs::remove_file(&changes)?;
-        assert_eq!(super::changelog(&mut context, inside_recipe)?, None);
-        File::create(&changes)?;
-        let changelog = super::changelog(&mut context, inside_recipe)?;
-        super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
-        assert_eq!(fs::read(&recipe)?, original);
+            fs::write(&recipe, original)?;
+            fs::remove_file(&changes)?;
+            assert_eq!(super::changelog(context, inside_recipe)?, None);
+            File::create(&changes)?;
+            let changelog = super::changelog(context, inside_recipe)?;
+            super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
+            assert_eq!(fs::read(&recipe)?, original);
 
-        File::create(&changes)?.set_len(super::changelog::MAX_CHANGELOG_BYTES as u64 + 1)?;
-        let error =
-            super::changelog(&mut context, inside_recipe).expect_err("oversized native changelog");
-        assert!(
-            format!("{error:#}")
-                .contains("/ubs-build/SOURCES/demo.changes: input exceeds size limit")
-        );
+            File::create(&changes)?.set_len(super::changelog::MAX_CHANGELOG_BYTES as u64 + 1)?;
+            let error =
+                super::changelog(context, inside_recipe).expect_err("oversized native changelog");
+            assert!(
+                format!("{error:#}")
+                    .contains("/ubs-build/SOURCES/demo.changes: input exceeds size limit")
+            );
 
-        fs::remove_file(&changes)?;
-        std::os::unix::fs::symlink(&recipe, &changes)?;
-        let error =
-            super::changelog(&mut context, inside_recipe).expect_err("symlinked native changelog");
-        assert!(
-            format!("{error:#}")
-                .contains("/ubs-build/SOURCES/demo.changes: symlink in RPM work path")
-        );
+            fs::remove_file(&changes)?;
+            std::os::unix::fs::symlink(&recipe, &changes)?;
+            let error =
+                super::changelog(context, inside_recipe).expect_err("symlinked native changelog");
+            assert!(
+                format!("{error:#}")
+                    .contains("/ubs-build/SOURCES/demo.changes: symlink in RPM work path")
+            );
 
-        // A present converter still takes the command path, even when the
-        // native path would reject the source. Stop before spawning chroot.
-        let converter = root.path().join("usr/lib/build");
-        fs::create_dir_all(&converter)?;
-        File::create(converter.join("changelog2spec"))?;
-        cancellation.stop(v1::StopReason::Canceled);
-        let error = super::changelog(&mut context, inside_recipe).expect_err("stopped guest tool");
-        assert_eq!(error.to_string(), "build was stopped");
-        Ok(())
+            // A present converter still takes the command path, even when the
+            // native path would reject the source. Stop before spawning chroot.
+            let converter = root.path().join("usr/lib/build");
+            fs::create_dir_all(&converter)?;
+            File::create(converter.join("changelog2spec"))?;
+            cancellation.stop(v1::StopReason::Canceled);
+            let error = super::changelog(context, inside_recipe).expect_err("stopped guest tool");
+            assert_eq!(error.to_string(), "build was stopped");
+            Ok(())
+        })
     }
 
     fn stage_rpm(staging: &Path, name: &str, role: FileRole) -> Result<FileEntry> {
@@ -1118,22 +1204,22 @@ mod tests {
     }
 
     #[test]
-    fn staged_rpm_requires_one_source_and_at_least_one_binary() -> Result<()> {
+    fn staged_rpm_requires_exactly_one_source() -> Result<()> {
         let staging = tempfile::tempdir()?;
         let staging = staging.path();
         let source = stage_rpm(staging, "zlib", FileRole::SourcePackage)?;
+        let mut manifest = Manifest {
+            files: vec![source],
+        };
+        verify_rpm_artifacts(staging, &manifest)?;
+        manifest
+            .files
+            .push(stage_rpm(staging, "other", FileRole::SourcePackage)?);
+        assert_staged_rpm_error(staging, &manifest, "expected exactly one staged source RPM");
         let binary = stage_rpm(staging, "libz1", FileRole::Package)?;
-        let other_source = stage_rpm(staging, "other", FileRole::SourcePackage)?;
-        for (files, diagnostic) in [
-            (vec![source.clone()], "missing staged binary RPM"),
-            (vec![binary.clone()], "missing staged source RPM"),
-            (
-                vec![source, binary, other_source],
-                "expected exactly one staged source RPM",
-            ),
-        ] {
-            assert_staged_rpm_error(staging, &Manifest { files }, diagnostic);
-        }
+        manifest.files.clear();
+        manifest.files.push(binary);
+        assert_staged_rpm_error(staging, &manifest, "missing staged source RPM");
         Ok(())
     }
 

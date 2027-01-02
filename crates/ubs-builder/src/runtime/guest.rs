@@ -110,10 +110,6 @@ pub(super) enum ToolLauncher {
 }
 
 impl ToolLauncher {
-    pub(super) fn is_guest(&self) -> bool {
-        matches!(self, Self::Guest(_))
-    }
-
     pub(super) fn wrap(&self, command: &Command, alpine: bool) -> Option<Command> {
         match (self, alpine) {
             (Self::Direct, false) => None,

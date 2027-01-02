@@ -84,6 +84,9 @@ const BUILDROOT: &str = "/buildroot:rw,exec,nosuid,nodev,size=1073741824,mode=07
 const CANCEL_MARKER: &str = "ubs-fixture-ready-for-cancel";
 const FAILURE_MARKER: &str = "ubs-fixture-exiting-with-42";
 const DYNAMIC_REQUIREMENT: &str = "ubs-fixture-no-such-package";
+const TESTSUITE_RECIPE: &str = include_str!("fixtures/leap_patch/testsuite-only.spec");
+const TESTSUITE_PACKAGE: &str = "ubs-testsuite-only";
+const TESTSUITE_MARKER: &str = "ubs-fixture-testsuite-ran";
 
 #[derive(Copy, Clone)]
 enum Variant {
@@ -91,6 +94,8 @@ enum Variant {
     Capacity,
     FileAttributes,
     InvalidFileOwner,
+    TestsuiteOnly,
+    TestsuiteCheckFailure,
     RecipeFailure,
     DynamicRequirement,
     Cancel,
@@ -106,6 +111,10 @@ impl Variant {
             }
             Self::InvalidFileOwner => {
                 input.replace("%attr(0751,root,root)", "%attr(0751,root,ubsbuild)")
+            }
+            Self::TestsuiteOnly => return Cow::Borrowed(TESTSUITE_RECIPE),
+            Self::TestsuiteCheckFailure => {
+                format!("{TESTSUITE_RECIPE}\necho {FAILURE_MARKER}\nexit 42\n")
             }
             Self::RecipeFailure => input.replacen(
                 "\n%build\n",
@@ -257,6 +266,25 @@ fn run(fixture: &mut Fixture, variant: Variant) -> Result<Run> {
             |recipe| variant.recipe(recipe),
         )?,
     };
+    if matches!(
+        variant,
+        Variant::TestsuiteOnly | Variant::TestsuiteCheckFailure
+    ) {
+        let old_recipe = std::mem::replace(&mut spec.recipe, "testsuite-only.spec".into());
+        spec.target.as_mut().context("fixture target")?.package = TESTSUITE_PACKAGE.into();
+        let recipe = spec
+            .inputs
+            .as_mut()
+            .and_then(|inputs| inputs.sources.as_mut())
+            .and_then(|sources| {
+                sources
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.name == old_recipe)
+            })
+            .context("fixture recipe source")?;
+        recipe.name = spec.recipe.clone();
+    }
     spec.identity = Some(Identity::Server(ServerIdentity {
         job_id: 1,
         attempt: 1,
@@ -659,6 +687,44 @@ fn leap_patch_offline_file_attributes() -> Result<()> {
                 .contains("build user or group owns RPM file ubs-file-attributes-helper"),
         "subpackage with the build group was not rejected by the fatal file check:\n{}",
         log_tail(&invalid.log)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicit Leap RPM fixture setup, Docker, and cgroup v2"]
+fn leap_patch_offline_testsuite_only() -> Result<()> {
+    let mut fixture = Fixture::prepare(true)?;
+    let built = run(&mut fixture, Variant::TestsuiteOnly)?;
+    expect_outcome(&built, Outcome::Success)?;
+    let manifest = built
+        .report
+        .manifest
+        .as_ref()
+        .context("missing RPM manifest")?;
+    ensure!(
+        manifest.files.len() == 1,
+        "expected only a source RPM, got {:?}",
+        manifest.files
+    );
+    artifact(
+        &built,
+        &format!("{TESTSUITE_PACKAGE}-1-1.src.rpm"),
+        FileRole::SourcePackage,
+    )?;
+    ensure!(
+        has_log_line(&built.log, TESTSUITE_MARKER),
+        "successful build did not run %check:\n{}",
+        log_tail(&built.log)
+    );
+
+    let failed = run(&mut fixture, Variant::TestsuiteCheckFailure)?;
+    expect_outcome(&failed, Outcome::RecipeFailure)?;
+    ensure!(
+        failed.report.failure_stage == Some(Phase::Build.into())
+            && has_log_line(&failed.log, FAILURE_MARKER),
+        "expected the deliberate %check failure during rpmbuild:\n{}",
+        log_tail(&failed.log)
     );
     Ok(())
 }

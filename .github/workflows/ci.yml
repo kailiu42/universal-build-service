@@ -34,9 +34,13 @@ jobs:
       loom: ${{ steps.plan.outputs.loom }}
       miri: ${{ steps.plan.outputs.miri }}
       asan_solv: ${{ steps.plan.outputs.asan_solv }}
+      solver_corpus: ${{ steps.plan.outputs.solver_corpus }}
       recipe_corpus: ${{ steps.plan.outputs.recipe_corpus }}
       source_corpus: ${{ steps.plan.outputs.source_corpus }}
       builder_corpus: ${{ steps.plan.outputs.builder_corpus }}
+      binary_corpus: ${{ steps.plan.outputs.binary_corpus }}
+      podman_smoke: ${{ steps.plan.outputs.podman_smoke }}
+      xml_corpus: ${{ steps.plan.outputs.xml_corpus }}
     steps:
       - &merge-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -189,6 +193,17 @@ jobs:
           cargo test --locked -p ubs-source -p ubs-scheduler -p ubs-publisher
           --features ubs-publisher/testing,ubs-source/testing
 
+  xml-corpus:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.xml_corpus != 'false') }}
+    runs-on: *test-runner
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-cache
+      - run: cargo test --locked -p ubs-model --test real_xml_corpus
+      - run: cargo test --locked -p ubs-source --lib real_xml_corpus
+
   test-rest:
     needs: changes
     if: *run-full-tests
@@ -213,6 +228,42 @@ jobs:
       - uses: ./.github/actions/sync-qa-schemas
       - run: cargo run --locked -p ubs-qa -- check-contracts
       - run: cargo run -p ubs-qa --locked -- mcp inventory
+
+  binary-corpus:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.binary_corpus != 'false') }}
+    runs-on: *test-runner
+    env: *test-env
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - name: Install native corpus test tools
+        run: >-
+          bash .github/scripts/apt-install.sh
+          cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
+          binutils curl rpm sbsigntool pesign libnss3-tools dpkg-dev gpgv openssl zstd xz-utils
+      - *test-cache
+      - name: Pull corpus test images
+        run: bash .github/scripts/pull-test-images.sh .github/corpus-images.txt
+      - name: Check the curated corpus
+        run: bash testdata/binary-corpus/refresh.sh --check
+      - name: Run the native corpus and APK tests
+        run: >-
+          cargo test --locked -p ubs-repostore -p ubs-publisher -p ubs-signer
+          --features ubs-publisher/testing --lib --test publish_round --test service_pg
+          -- --ignored corpus_ apk_native_verifies apk_and_openssl_verify
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: &run-expanded-corpus github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          path: ${{ runner.temp }}/ubs-binary-corpus
+          key: binary-corpus-v1-${{ hashFiles('testdata/binary-corpus/full.lock', 'testdata/binary-corpus/manifest.tsv') }}
+      - name: Verify and publish the expanded corpus
+        if: *run-expanded-corpus
+        env:
+          UBS_BINARY_CORPUS_DIR: ${{ runner.temp }}/ubs-binary-corpus
+        run: |
+          bash testdata/binary-corpus/refresh.sh --full
+          cargo test --locked -p ubs-publisher --features testing --test publish_round -- --ignored corpus_
 
   test-ui-contracts:
     needs: changes
@@ -324,6 +375,22 @@ jobs:
         with:
           mode: asan-solv
 
+  solver-corpus:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.solver_corpus == 'true') }}
+    runs-on: *test-runner
+    env: *test-env
+    timeout-minutes: 30
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-deps
+      - *test-cache
+      - *test-images
+      - run: cargo test --locked -p ubs-solv --test real_corpus -- --ignored
+      - run: cargo test --locked -p ubs-scheduler --lib expand::real_corpus::curated_graph -- --ignored --exact
+      - run: cargo test --locked -p ubs-scheduler --test real_graph -- --ignored
+
   source-corpus:
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.source_corpus != 'false') }}
@@ -360,10 +427,46 @@ jobs:
           bash crates/ubs-builder/tests/corpus/fetch.sh "$D" curated
           UBS_BUILDER_CORPUS="$D" cargo test --locked -p ubs-builder --lib runtime::rpm::corpus -- --ignored
 
+  podman-smoke:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.podman_smoke != 'false') }}
+    # The production launch uses --no-hostname, absent from Ubuntu 24.04's Podman 4.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - *test-checkout
+      - uses: ./.github/actions/build-image
+        with:
+          target: worker
+          arch: amd64
+          version: sha-${{ github.sha }}
+      - *test-toolchain
+      - run: bash .github/scripts/apt-install.sh podman crun uidmap rpm rpm2cpio cpio cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
+      - *test-cache
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ubs-leap-patch-fixture
+          key: leap-patch-rpms-${{ hashFiles('crates/ubs-builder/tests/fixtures/leap_patch/*.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ubs-openeuler-zlib-fixture
+          key: openeuler-zlib-rpms-${{ hashFiles('crates/ubs-builder/tests/fixtures/openeuler_zlib/rpms.lock') }}
+      - name: Build Leap and openEuler RPMs under rootless Podman
+        run: bash .github/scripts/worker-podman-smoke.sh ubs-worker:smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: rootless-podman-smoke-log
+          path: ${{ runner.temp }}/ubs-worker-podman-smoke.log
+          if-no-files-found: ignore
+
   test:
     name: test
     if: ${{ always() }}
-    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, source-corpus, builder-corpus]
+    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, solver-corpus, source-corpus, builder-corpus, binary-corpus, xml-corpus, podman-smoke]
     runs-on: *test-runner
     steps:
       - *test-checkout

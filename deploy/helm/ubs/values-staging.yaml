@@ -72,7 +72,7 @@ routing:
 
 mcp:
   enabled: true
-  endpoints: readonly
+  endpoints: both
   listenerTls:
     existingSecret: ubs-api-mcp-listener
   apiTls:

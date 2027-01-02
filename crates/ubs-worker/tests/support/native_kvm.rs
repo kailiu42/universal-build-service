@@ -2,6 +2,10 @@
 
 include!("mod.rs");
 
+#[path = "leap_rpm.rs"]
+mod leap_rpm;
+#[path = "rpm.rs"]
+mod rpm;
 #[path = "worker.rs"]
 mod worker;
 
@@ -14,17 +18,14 @@ use anyhow::{Context as _, Result, ensure};
 use prost::Message as _;
 use storage::ReplayInputs;
 use tempfile::TempDir;
-use ubs_model::types::ExecutionFeature;
+use ubs_model::types::{ExecutionFeature, IsolationPolicy};
 use ubs_proto::worker::v1::{
-    BinaryInput, ExecutionClass, JobOutcome, ResourceGrant, ResourceVector,
+    ExecutionClass, JobOutcome, ResourceGrant, ResourceVector,
     session_response::Message as ToWorker,
 };
-use worker::{MIB, Settings, Worker};
+use worker::{KvmSettings, MIB, ProviderSettings, Settings, Worker};
 
-use crate::fixture::{
-    ARCH, DISK, IMAGE, LOCK, MEMORY, docker, has_log_line, install_and_apply, log_tail,
-    mount_readonly,
-};
+use crate::fixture::{ARCH, DISK, LOCK, MEMORY, has_log_line, install_and_apply, log_tail};
 use crate::{BOOT_FILENAME, BOOT_NAME, FrozenBoot};
 
 const PROJECT_CERTIFICATE: &[u8] = include_bytes!("../fixtures/project-certificate.pem");
@@ -37,11 +38,8 @@ const PUBLIC_KEY_FILENAME: &str = "ubs-native-project-public-key.spec";
 const PATCH_PACKAGE: &str = "patch";
 const PATCH_SPEC: &str = "patch.spec";
 const PATCH_TESTS: &[&str] = &["# TOTAL: 45", "# FAIL:  0"];
-const PROJECT: &str = "openSUSE:Leap:16.0";
-const REPOSITORY: &str = "standard";
 const CERT_CHECKED: &str = "ubs-native-project-certificate-verified";
 const PUBLIC_KEY_CHECKED: &str = "ubs-native-project-public-key-verified";
-const BUILD_CONFIG: &str = "Type: spec";
 const RPM_MAGIC: [u8; 4] = [0xed, 0xab, 0xee, 0xdb];
 
 pub(super) async fn check_native_project_certificate(boot: &FrozenBoot) -> Result<()> {
@@ -138,7 +136,13 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
         recipe_log,
     } = case;
     let revision = source_revision(sources);
-    let (binaries, dependencies) = native_rpms(boot)?;
+    let boot_sha256 = hex::encode(boot.sha256);
+    let (binaries, dependencies) = leap_rpm::locked_rpms(Some(leap_rpm::BootRpm {
+        path: &boot.path,
+        sha256: &boot_sha256,
+        name: BOOT_NAME,
+        filename: BOOT_FILENAME,
+    }))?;
     let capture = if package == PATCH_PACKAGE {
         std::env::var_os("UBS_NATIVE_KVM_RAW_CAPTURE")
             .map(tempfile::tempdir_in)
@@ -159,19 +163,12 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
             )?;
         }
     }
-    let buildinfo = format!(
-        r#"<buildinfo project="{PROJECT}" package="{package}" repository="{REPOSITORY}">
-  <arch>{ARCH}</arch>
-  <srcmd5>{revision}</srcmd5>
-  <verifymd5>{revision}</verifymd5>
-  <file>{spec}</file>
-  <config>{BUILD_CONFIG}</config>{debug}
-{dependencies}</buildinfo>"#,
-        debug = if package == PATCH_PACKAGE {
-            "\n  <debuginfo>1</debuginfo>"
-        } else {
-            ""
-        },
+    let buildinfo = leap_rpm::buildinfo(
+        package,
+        spec,
+        &revision,
+        &dependencies,
+        package == PATCH_PACKAGE,
     );
     let grant = ResourceGrant {
         charged: Some(ResourceVector {
@@ -183,21 +180,23 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
         cpu_limit_millis: 1_000,
     };
     let mut worker = Worker::start(
-        ReplayInputs { sources, binaries },
+        ReplayInputs::from_static(sources, binaries),
         ProjectServices {
             certificate: certificate.is_some(),
             public_key: public_key.is_some(),
         },
         &Settings {
-            memory_mib: MEMORY / MIB,
-            root_mib: DISK / MIB,
-            input_mib: 1024,
-            output_mib: 32,
-            filesystem_mib: 272,
-            guest_reserved_mib: 128,
-            max_output_files: 4,
+            provider: ProviderSettings::Kvm(KvmSettings {
+                memory_mib: MEMORY / MIB,
+                root_mib: DISK / MIB,
+                input_mib: 1024,
+                output_mib: 32,
+                filesystem_mib: 272,
+                guest_reserved_mib: 128,
+                max_output_files: 4,
+                pesign: certificate.is_some(),
+            }),
             cache_mib: 512,
-            pesign: certificate.is_some(),
         },
     )
     .await?;
@@ -210,7 +209,7 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
     worker.storage.require_lease(LEASE);
     worker.storage.require_input_capability(job, LEASE);
     let mut session = worker.connect().await?;
-    let selection = session.select_rpm(certificate.is_some())?;
+    let selection = session.select_rpm(IsolationPolicy::Kvm, certificate.is_some())?;
     ensure!(
         session.hello.execution_class() == ExecutionClass::Kvm
             && session.hello.capabilities.is_empty(),
@@ -252,7 +251,6 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
         "native worker did not succeed and commit: {finished:?}\n{daemon_log}\n{}",
         log_tail(&worker.gateway.live_log(job)),
     );
-    let boot_sha256 = hex::encode(boot.sha256);
     ensure!(
         daemon_log.lines().any(|line| {
             line.contains("selected native KVM boot inputs")
@@ -306,29 +304,8 @@ async fn check_build(boot: &FrozenBoot, case: BuildCase<'_>) -> Result<()> {
         .map_or(worker.root.path(), TempDir::path)
         .join("native");
     fs::create_dir(&outputs)?;
-    assert_eq!(worker.gateway.starts(job), 1);
-    assert_eq!(worker.gateway.begin_count(), 1);
-    let mut expected = vec!["_buildenv", "_statistics", "logfile", "meta"];
-    expected.extend(artifacts.iter().map(String::as_str));
-    expected.sort_unstable();
-    assert_eq!(worker.storage.staged_names(job, 1), expected);
-    worker.gateway.check_publication(job, 1, |calls| {
-        let commit = calls[0];
-        assert_eq!(commit.request.outcome(), JobOutcome::Succeeded);
-        assert_eq!(commit.access_generation, session.access_generation);
-        assert_eq!(commit.capability_generation, LEASE);
-        assert_eq!(
-            (commit.request.attempt, commit.request.lease_id),
-            (1, LEASE)
-        );
-        let mut published: Vec<_> = commit
-            .request
-            .files
-            .iter()
-            .map(|file| file.name.as_str())
-            .collect();
-        published.sort_unstable();
-        assert_eq!(published, expected);
+    let artifact_names: Vec<_> = artifacts.iter().map(String::as_str).collect();
+    worker.check_package_publication(active_lease[0], &artifact_names, |commit, expected| {
         let (log, _) = replay::verified_upload(&worker.storage, commit, "logfile");
         assert!(
             recipe_log.iter().all(|marker| has_log_line(&log, marker)),
@@ -463,122 +440,4 @@ fn patch_sources() -> Result<(&'static str, String, &'static [SourceView])> {
             .collect()
     });
     Ok((digest, version_release, views))
-}
-
-fn native_rpms(boot: &FrozenBoot) -> Result<(Vec<storage::LockedBinary>, String)> {
-    let cache = fs::canonicalize(
-        std::env::var_os("UBS_LEAP_PATCH_FIXTURE").context("set UBS_LEAP_PATCH_FIXTURE")?,
-    )?;
-    let mut container = docker();
-    mount_readonly(&mut container, &cache, "/rpms")?;
-    mount_readonly(&mut container, &boot.path, "/project-boot.rpm")?;
-    container.args([
-        "--entrypoint",
-        "/usr/bin/rpm",
-        IMAGE,
-        "-qp",
-        "--nodigest",
-        "--nosignature",
-        "--qf",
-        "%|SIGMD5?{%{SIGMD5}}:{%{SHA256HEADER}}|\n",
-    ]);
-    let mut rpms = Vec::new();
-    for line in LOCK.lines() {
-        let mut columns = line.split_ascii_whitespace();
-        let [
-            Some(sha256),
-            Some(name),
-            Some(epoch),
-            Some(version),
-            Some(release),
-            Some(arch),
-            None,
-        ] = std::array::from_fn(|_| columns.next())
-        else {
-            anyhow::bail!("malformed Leap RPM lock row: {line}");
-        };
-        if arch == "src" {
-            continue;
-        }
-        let filename = format!("{name}-{version}-{release}.{arch}.rpm");
-        container.arg(format!("/rpms/{filename}"));
-        rpms.push((sha256, name, epoch, version, release, arch, filename));
-    }
-    let boot_sha256 = hex::encode(boot.sha256);
-    container.arg("/project-boot.rpm");
-    rpms.push((
-        boot_sha256.as_str(),
-        BOOT_NAME,
-        "-",
-        "1",
-        "1",
-        ARCH,
-        BOOT_FILENAME.into(),
-    ));
-    // The whole-file SHA-256 pins come from the lock and test input; RPM supplies
-    // just the separate OBS header identifiers needed in buildinfo.
-    let headers = container
-        .output()
-        .context("query locked Leap RPM headers")?;
-    ensure!(
-        headers.status.success(),
-        "could not query locked Leap RPM headers: {}",
-        String::from_utf8_lossy(&headers.stderr)
-    );
-    let headers = std::str::from_utf8(&headers.stdout)?;
-    ensure!(
-        headers.lines().count() == rpms.len(),
-        "RPM header count differs from lock"
-    );
-
-    let mut dependencies = String::new();
-    let mut binaries = Vec::with_capacity(rpms.len());
-    for ((sha256, name, epoch, version, release, arch, filename), header) in
-        rpms.into_iter().zip(headers.lines())
-    {
-        ensure!(
-            matches!(header.len(), 32 | 64) && header.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "invalid OBS header identifier for {filename}"
-        );
-        let hdrmd5 = header[..32].to_ascii_lowercase();
-        let path = if name == BOOT_NAME {
-            boot.path.clone()
-        } else {
-            cache.join(&filename)
-        };
-        let size = path.metadata()?.len();
-        let mut digest = [0; 32];
-        hex::decode_to_slice(sha256, &mut digest)?;
-        write!(
-            &mut dependencies,
-            r#"  <bdep name="{name}" version="{version}" release="{release}" arch="{arch}" project="{PROJECT}" repository="{REPOSITORY}" repoarch="{ARCH}" package="{name}" binary="{filename}" hdrmd5="{hdrmd5}""#
-        )?;
-        if epoch != "-" {
-            write!(&mut dependencies, r#" epoch="{epoch}""#)?;
-        }
-        if name == BOOT_NAME {
-            dependencies.push_str(r#" vminstall="1""#);
-        }
-        if name == "filesystem" {
-            dependencies.push_str(r#" preinstall="1" runscripts="1""#);
-        }
-        dependencies.push_str("/>\n");
-        binaries.push(storage::LockedBinary {
-            record: BinaryInput {
-                project: PROJECT.into(),
-                repository: REPOSITORY.into(),
-                arch: ARCH.into(),
-                package: name.into(),
-                name: name.into(),
-                filename,
-                hdrmd5,
-                sha256: sha256.into(),
-                size,
-                url: String::new(),
-            },
-            path,
-            sha256: digest,
-        });
-    }
-    Ok((binaries, dependencies))
 }

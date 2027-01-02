@@ -83,6 +83,8 @@ pub struct Expanded {
     /// In these cases `packages` still contains the rebuild inputs required for
     /// blocking and metadata comparison; it is not safe to queue that buildinfo.
     pub build_errors: BTreeMap<MultibuildName, String>,
+    #[cfg(test)]
+    tracked: BTreeMap<MultibuildName, Result<Vec<BString>, ExpandError>>,
 }
 
 impl Expanded {
@@ -577,7 +579,7 @@ fn expand_package(
     recipe: &PreparedRecipe,
     previous_subpacks: &[String],
     add: &[String],
-) -> Result<Pending, String> {
+) -> Result<Pending, ExpandError> {
     let subpacks: Vec<_> = previous_subpacks
         .iter()
         .map(|name| BString::from(name.as_str()))
@@ -592,10 +594,7 @@ fn expand_package(
             request.direct.push(root.into());
         }
     }
-    let tracked = env
-        .get_deps(&subpacks, &request)
-        .map_err(|error| details(&error))?
-        .packages;
+    let tracked = env.get_deps(&subpacks, &request)?.packages;
     let installs = state.installs.get_or_insert_with(|| {
         let (system, error) = match env.get_sysbuild(None, &[]) {
             Ok(system) => (system.unwrap_or_default(), None),
@@ -679,6 +678,15 @@ fn expand_with(input: &Prepared, candidate: Option<&CandidateOverlay<'_>>) -> Re
         effective_format(&input.config).map_err(|error| anyhow!("project config: {error}"))?;
     let mut pool = pool_for(format);
     load_repositories(input, &mut pool, candidate)?;
+    expand_loaded(input, candidate, format, pool)
+}
+
+fn expand_loaded(
+    input: &Prepared,
+    candidate: Option<&CandidateOverlay<'_>>,
+    format: RepositoryFormat,
+    mut pool: Pool,
+) -> Result<Expanded> {
     let hashes = pool.prepare_full_hashes(&input.target.prp().to_string(), &Default::default());
     let (excluded, only) = build_filters(&input.config);
     let target = &input.target;
@@ -786,6 +794,19 @@ fn expand_with(input: &Prepared, candidate: Option<&CandidateOverlay<'_>>) -> Re
     let project_debug = project_debuginfo(input);
     let mut build_errors = BTreeMap::new();
     let mut buildtime = BTreeMap::new();
+    #[cfg(test)]
+    let tracked = pending
+        .iter()
+        .map(|(&name, result)| {
+            (
+                name.clone(),
+                result
+                    .as_ref()
+                    .map(|pending| pending.tracked.clone())
+                    .map_err(Clone::clone),
+            )
+        })
+        .collect();
     let packages = pending
         .into_iter()
         .map(|(name, result)| {
@@ -797,7 +818,7 @@ fn expand_with(input: &Prepared, candidate: Option<&CandidateOverlay<'_>>) -> Re
             if !recipe.buildtime.is_empty() {
                 buildtime.insert(name.clone(), recipe.buildtime);
             }
-            let result = result.and_then(|pending| {
+            let result = result.map_err(|error| details(&error)).and_then(|pending| {
                 if boot_declared && is_boot_package(name) {
                     return Err(format!(
                         "VMinstall: {BOOT_PACKAGE} is not allowed in its own bootstrap build"
@@ -865,6 +886,8 @@ fn expand_with(input: &Prepared, candidate: Option<&CandidateOverlay<'_>>) -> Re
         unresolved: order.unresolved,
         packages,
         build_errors,
+        #[cfg(test)]
+        tracked,
     })
 }
 
@@ -1047,7 +1070,7 @@ fn solve_buildinfo(
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
         );
     }
-    let pending = pending.map_err(BuildInfoIssue::Unresolvable)?;
+    let pending = pending.map_err(|error| BuildInfoIssue::Unresolvable(details(&error)))?;
     let build = pending.build.map_err(BuildInfoIssue::Unresolvable)?;
     let installs = &state
         .installs
@@ -1264,7 +1287,7 @@ fn sort<'a>(
     pool: &Pool,
     format: RepositoryFormat,
     hashes: &PreparedHashes,
-    pending: &BTreeMap<&MultibuildName, Result<Pending, String>>,
+    pending: &BTreeMap<&MultibuildName, Result<Pending, ExpandError>>,
     producers: &HashMap<&str, Option<&'a MultibuildName>>,
 ) -> Sorted<'a> {
     let packages: Vec<_> = input.packages.keys().map(MultibuildName::as_str).collect();
@@ -1379,6 +1402,9 @@ fn sort<'a>(
         unresolved,
     }
 }
+
+#[cfg(test)]
+mod real_corpus;
 
 #[cfg(test)]
 mod tests {
@@ -1540,7 +1566,7 @@ mod tests {
         body: &str,
         config: &[u8],
         providers: &[&str],
-    ) -> Result<Pending, String> {
+    ) -> Result<Pending, ExpandError> {
         let config = read_config(b"x86_64", config);
         let file = format!("{name}.spec");
         let spec = format!("Name: {name}\nVersion: 1\nRelease: 1\n{body}\n");
@@ -1675,7 +1701,10 @@ mod tests {
             b"Type: spec",
             &[],
         );
-        assert_eq!(result.err().as_deref(), Some("nothing provides missing"));
+        assert_eq!(
+            result.err().expect("unresolved recipe").diagnostics,
+            [BString::from("nothing provides missing")]
+        );
     }
 
     #[test]
@@ -1785,7 +1814,7 @@ mod tests {
             let mut env = BuildEnv::new(&config, adapter);
             let mut state = ExpansionState::default();
             let pending = expand_package(&mut env, &config, &hashes, &mut state, &recipe, &[], &[])
-                .map_err(anyhow::Error::msg)?;
+                .map_err(|error| anyhow!(details(&error)))?;
             let build = pending.build.map_err(anyhow::Error::msg)?;
             let lists = state.installs.expect("install lists").lists;
             let deps = BinaryInputs::new(&pool, &hashes, &target, HashMap::new(), [])

@@ -1,0 +1,18 @@
+<multibuild>
+  <flavor>kvm-and-xen</flavor>
+  <!-- <flavor>kvm-encrypt</flavor> -->
+  <flavor>kvm</flavor>
+  <flavor>VMware</flavor>
+  <flavor>Vagrant</flavor>
+  <flavor>MS-HyperV</flavor>
+  <flavor>Cloud</flavor>
+  <flavor>RaspberryPi</flavor>
+  <flavor>s390x-kvm</flavor>
+  <flavor>s390x-Cloud</flavor>
+  <flavor>s390x-dasd</flavor>
+  <flavor>s390x-dasd-Cloud</flavor>
+  <flavor>s390x-fcp</flavor>
+  <flavor>s390x-fcp-Cloud</flavor>
+  <flavor>ppc64le-4096-raw</flavor>
+  <flavor>ppc64le-4096-qcow2</flavor>
+</multibuild>

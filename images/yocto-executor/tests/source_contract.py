@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -95,6 +96,15 @@ def source_contract(contract, stock):
     selection = {pn: [required]}
     fetched, log = invoke("source-old-fetch", "fetch", downloads=selection)
     assert not fetched["failures"], (fetched, log)
+    phases = [line for line in log.splitlines() if line.startswith("[ubs-phase] ")]
+    assert phases[-2].partition(" msg=")[0] == (
+        "[ubs-phase] event=start phase=inputs_fetch source=bitbake format=yocto "
+        'command="bitbake -b -f -c fetch"'
+    ), phases
+    assert re.fullmatch(
+        r"\[ubs-phase\] event=end phase=inputs_fetch source=bitbake format=yocto "
+        r"status=ok duration_ms=[0-9]+ exit_code=0", phases[-1],
+    ), phases
     [original] = fetched["downloads"]
     assert original["filename"] == filename, fetched
     shutil.copyfile(contract.scratch / "source-old-fetch/downloads" / filename, mirror / filename)

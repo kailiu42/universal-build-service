@@ -6883,7 +6883,9 @@ name = "ubs-scheduler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "bstr",
+ "flate2",
  "futures-util",
  "md-5",
  "metrics",
@@ -6995,6 +6997,7 @@ dependencies = [
 name = "ubs-solv"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "flate2",
  "proptest",
  "serde",
@@ -7167,6 +7170,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-stream",

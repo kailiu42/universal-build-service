@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use axum::http::StatusCode;
 use md5::Digest as _;
 use sqlx::{PgConnection, PgTransaction};
+use ubs_config::sections::SourceServicePolicy;
 use ubs_db::advisory;
 use ubs_db::source::packages::{PackageError, PackageRepository, PgPackages};
 use ubs_db::source::project_services::{PgProjectServices, ProjectServiceRepository};
@@ -214,9 +215,11 @@ impl Scan {
         Ok(())
     }
 
-    pub(super) fn selects_server_steps(&self, state: &SrcstoreState) -> Result<bool, ApiError> {
-        Ok(state
-            .policy()
+    pub(super) fn selects_server_steps(
+        &self,
+        policy: &SourceServicePolicy,
+    ) -> Result<bool, ApiError> {
+        Ok(policy
             .select_server_steps(&self.plan)
             .map_err(invalid_plan)?
             .next()
@@ -909,4 +912,39 @@ fn invalid_plan(error: impl std::fmt::Display) -> ApiError {
         "invalid_service_plan",
         error.to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_xml_corpus_service_plan_keeps_buildtime_steps_out_of_the_source_queue() {
+        let input = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ubs-model/tests/fixtures/real_xml_corpus/slfo-glib2-service.xml"
+        ));
+        let scan = Scan {
+            plan: Services::parse(input)
+                .expect("valid OBS services")
+                .into_plan(),
+            ..Scan::default()
+        };
+        assert!(
+            !scan
+                .selects_server_steps(&SourceServicePolicy::default())
+                .expect("manual and build-time steps do not need source execution")
+        );
+
+        let policy = serde_json::from_value(serde_json::json!({
+            "disabled_programs": ["recompress"]
+        }))
+        .expect("valid source service policy");
+        let (status, body) = scan
+            .selects_server_steps(&policy)
+            .expect_err("the build-time recompress step is still subject to policy")
+            .into_parts();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.error, "invalid_service_plan");
+    }
 }

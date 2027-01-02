@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 from urllib.parse import urlsplit, urlunsplit
 
+from log_phase import Phase
 from source_transport import reject_url_credentials
 
 
@@ -515,7 +516,8 @@ def _fetch_uninative(s, d, expected):
     url = f'{expected["source_uri"]};sha256sum={expected["sha256"]}'
     cwd = Path.cwd()
     try:
-        Fetch([url], local, cache=False).download()
+        with Phase("inputs_fetch", "bitbake", "Fetch the uninative archive"):
+            Fetch([url], local, cache=False).download()
     except BBFetchException:
         raise ValueError("uninative fetch failed; see BitBake log") from None
     finally:
@@ -584,10 +586,14 @@ def _fetch_recipe(s, recipe, urls, skip_inherited, config_dir):
             if pattern in line:
                 causes.add(cause)
 
-    result = s.run("-R", str(config), "-b", recipe, "-f", "-c", "fetch", on_output=diagnose)
-    if result.returncode != 0:
+    with Phase("inputs_fetch", "bitbake", "Fetch selected recipe sources",
+               command="bitbake -b -f -c fetch") as phase:
+        returncode = s.run("-R", str(config), "-b", recipe, "-f", "-c", "fetch",
+                           on_output=diagnose).returncode
+        phase.returncode = returncode
+    if returncode != 0:
         details = ", ".join(sorted(causes)) or "see BitBake log"
-        raise ValueError(f"BitBake do_fetch failed (exit {result.returncode}): {details}")
+        raise ValueError(f"BitBake do_fetch failed (exit {returncode}): {details}")
 
 
 def _report(s, requirement):

@@ -15,7 +15,7 @@ import { queryClient, sessionOptions, type Schema } from "../api/client";
 import { packageOptions } from "../api/queries/packages";
 import { createAppRouter } from "../router";
 import { anonymous, authenticated } from "../test/fixtures";
-import { liveLog } from "../test/fixtures/logs";
+import { liveLog, phasedLog } from "../test/fixtures/logs";
 import { pkg } from "../test/fixtures/p1";
 import { server } from "../test/server";
 import { appendChunk, appendSnapshot, restartLog } from "./logBuffer";
@@ -154,6 +154,123 @@ function mountLog() {
     scroll,
   };
 }
+
+function mountPhasedLog(text = phasedLog.text) {
+  const buffer = appendSnapshot(restartLog(phasedLog.attempt), {
+    ...phasedLog,
+    text,
+    end_offset: new TextEncoder().encode(text).length,
+  });
+  render(
+    <LogViewer
+      target={target}
+      log={{ buffer, job: phasedLog.job, mode: "live" }}
+    />,
+  );
+  const viewport = screen.getByRole("log", { name: "Build output" });
+  fireEvent.scroll(viewport);
+  return viewport;
+}
+
+function phaseDisclosure(name: string) {
+  return screen.getByRole("button", { name: new RegExp(`\\b${name}\\b`) });
+}
+
+test("groups completed and running phases without hiding ungrouped output", () => {
+  viewportHeight = 40 * rowHeight;
+  const running = phasedLog.text.slice(
+    0,
+    phasedLog.text.indexOf("[ubs-phase] event=end phase=artifacts_collect"),
+  );
+  const viewport = mountPhasedLog(running);
+  const provider = phaseDisclosure("provider_prepare");
+  const build = phaseDisclosure("package_build");
+  const artifacts = phaseDisclosure("artifacts_collect");
+  expect(provider).toHaveAttribute("aria-expanded", "false");
+  expect(provider).toHaveAttribute("data-status", "ok");
+  expect(build).toHaveAttribute("aria-expanded", "true");
+  expect(build).toHaveAttribute("data-status", "failed");
+  expect(artifacts).toHaveAttribute("aria-expanded", "true");
+  expect(artifacts).toHaveAttribute("data-status", "running");
+  expect(viewport.querySelector("[data-phase-failed]")).toHaveTextContent(
+    "error: RPM build failed",
+  );
+  expect(viewport).toHaveTextContent("Collecting build results");
+
+  fireEvent.click(provider);
+  expect(provider).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText("Waiting for the builder")).toBeVisible();
+  fireEvent.click(provider);
+  expect(screen.queryByText("Waiting for the builder")).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
+  expect(screen.getByText("Fetching hello.spec")).toBeVisible();
+  expect(screen.getByText("Installing build dependencies")).toBeVisible();
+  expect(viewport).not.toHaveTextContent("========");
+  fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+  expect(build).toHaveAttribute("aria-expanded", "false");
+  expect(artifacts).toHaveAttribute("aria-expanded", "false");
+  expect(viewport).toHaveTextContent("Starting build");
+  expect(viewport).toHaveTextContent("Worker selected");
+  expect(viewport).not.toHaveTextContent("error: RPM build failed");
+  expect(viewport).not.toHaveTextContent("Collecting build results");
+
+  const download =
+    "/ui-api/v1/projects/Factory/packages/example/repositories/standard/x86_64/log/download?which=current";
+  for (const name of ["Raw log", "Download full log"]) {
+    expect(screen.getByRole("link", { name })).toHaveAttribute(
+      "href",
+      download,
+    );
+  }
+});
+
+test("jumping to a phase opens it and scrolls away from the followed tail", async () => {
+  const viewport = mountPhasedLog(
+    phasedLog.text + "Output after the build\n".repeat(40),
+  );
+  const followedTop = viewport.scrollTop;
+  expect(followedTop).toBeGreaterThan(0);
+  expect(followButton("Pause")).toBeVisible();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("combobox", { name: "Jump to phase" }));
+  frame();
+  await user.click(
+    await screen.findByRole("option", {
+      name: "2. provider_prepare (ubs-worker) — ok",
+    }),
+  );
+  frame();
+  fireEvent.scroll(viewport);
+  expect(followButton("Follow")).toBeVisible();
+  expect(viewport.scrollTop).toBeLessThan(followedTop);
+  expect(phaseDisclosure("provider_prepare")).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
+  expect(screen.getByText("Waiting for the builder")).toBeVisible();
+});
+
+test("jumping to an error opens its collapsed phase before scrolling", () => {
+  const viewport = mountPhasedLog(
+    phasedLog.text + "Output after the build\n".repeat(40),
+  );
+  const followedTop = viewport.scrollTop;
+  fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+  expect(viewport).not.toHaveTextContent("error: RPM build failed");
+  fireEvent.click(screen.getByRole("button", { name: "Previous error" }));
+  frame();
+  fireEvent.scroll(viewport);
+  expect(followButton("Follow")).toBeVisible();
+  expect(viewport.scrollTop).toBeLessThan(followedTop);
+  expect(phaseDisclosure("package_build")).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
+  expect(viewport.querySelector("[data-error-selected]")).toHaveTextContent(
+    "error: RPM build failed",
+  );
+});
 
 const flavoredPackage = "hello:debug";
 const packagesApi = "/ui-api/v1/projects/Factory/packages";

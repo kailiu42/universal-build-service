@@ -1,8 +1,8 @@
 FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates cmake gcc git libc6-dev liblzma-dev libperl-dev \
-        libzstd-dev make perl zlib1g-dev \
+        ca-certificates cmake gcc git libc6-dev libexpat1-dev liblzma-dev libperl-dev \
+        libzstd-dev make perl xz-utils zlib1g-dev zstd \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/bssolv
@@ -21,13 +21,13 @@ RUN set -eu; \
 # Keep the format and sorting options in sync with ubs-solv-sys/build.rs.
 RUN cmake -S libsolv -B libsolv/build \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-        -DDISABLE_SHARED=ON -DENABLE_RPMPKG=ON -DENABLE_DEBIAN=ON \
+        -DDISABLE_SHARED=ON -DENABLE_RPMPKG=ON -DENABLE_RPMMD=ON -DENABLE_DEBIAN=ON \
         -DENABLE_ARCHREPO=ON -DENABLE_APK=ON -DENABLE_ZLIB_COMPRESSION=ON \
         -DENABLE_LZMA_COMPRESSION=ON -DENABLE_ZSTD_COMPRESSION=ON \
         -DENABLE_COMPLEX_DEPS=ON -DMULTI_SEMANTICS=ON \
         -DHAVE_QSORT_R=OFF -DHAVE___QSORT_R=OFF \
     && cmake --build libsolv/build --parallel 4 \
-        --target rpms2solv deb2solv archpkgs2solv apk2solv \
+        --target rpms2solv deb2solv archpkgs2solv apk2solv rpmmd2solv repo2solv archrepo2solv \
     && perl Makefile.PL --bundled-libsolv \
     && make
 

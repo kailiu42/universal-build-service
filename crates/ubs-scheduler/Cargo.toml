@@ -38,6 +38,8 @@ tonic = { workspace = true, features = ["router", "server"] }
 tracing.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+flate2.workspace = true
 metrics-exporter-prometheus.workspace = true
 ubs-db = { workspace = true, features = ["testing"] }
 proptest.workspace = true

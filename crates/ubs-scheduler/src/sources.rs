@@ -118,6 +118,37 @@ pub struct PreparedPackage {
 }
 
 impl PreparedPackage {
+    #[cfg(test)]
+    pub(crate) fn from_corpus(
+        origin_project: ProjectName,
+        kind: RecipeType,
+        file: FileName,
+        info: RecipeInfo,
+    ) -> Result<Self> {
+        Ok(Self {
+            origin_project,
+            origin: LinkOrigin::Own,
+            flags: Vec::new(),
+            revision: None,
+            srcmd5: Some("11111111111111111111111111111111".parse()?),
+            verifymd5: None,
+            vrev: None,
+            selected_file: None,
+            recipe: Some(PreparedRecipe {
+                kind,
+                file,
+                info: Arc::new(info),
+                buildtime: buildtime::Selected::default(),
+            }),
+            aggregate: None,
+            source_ids: None,
+            expansion: None,
+            source_error: None,
+            missing_base_spec: false,
+            error: None,
+        })
+    }
+
     /// Returns the scheduler diagnostic for a source or link failure.
     #[must_use]
     pub fn source_error(&self) -> Option<&str> {

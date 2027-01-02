@@ -13,12 +13,13 @@ use std::process::{Command as HostCommand, Output, Stdio};
 use anyhow::{Context as _, Result, ensure};
 use storage::ReplayInputs;
 use tls::Pki;
+use ubs_model::types::IsolationPolicy;
 use ubs_model::xml::{self, BuildInfo};
 use ubs_proto::worker::v1::{
     BinaryInput, ExecutionClass, JobOutcome, ResourceGrant, ResourceVector,
     session_response::Message as ToWorker,
 };
-use worker::{MIB, Settings, Worker};
+use worker::{KvmSettings, MIB, ProviderSettings, Settings, Worker};
 
 const JOB: u64 = 41;
 const LEASE: u64 = 11;
@@ -350,21 +351,23 @@ impl StageFixture {
         info.followupfile = followup.then_some(FOLLOWUP_SPEC.parse()?);
         info.followupsteps = followup.then_some(1);
         let mut worker = Worker::start(
-            ReplayInputs { sources, binaries },
+            ReplayInputs::from_static(sources, binaries),
             ProjectServices {
                 certificate: true,
                 public_key: false,
             },
             &Settings {
-                memory_mib: MEMORY,
-                root_mib: DISK,
-                input_mib: 4096,
-                output_mib: 128,
-                filesystem_mib: 256,
-                guest_reserved_mib: 512,
-                max_output_files: 16,
+                provider: ProviderSettings::Kvm(KvmSettings {
+                    memory_mib: MEMORY,
+                    root_mib: DISK,
+                    input_mib: 4096,
+                    output_mib: 128,
+                    filesystem_mib: 256,
+                    guest_reserved_mib: 512,
+                    max_output_files: 16,
+                    pesign: true,
+                }),
                 cache_mib: 4096,
-                pesign: true,
             },
         )
         .await?;
@@ -373,7 +376,9 @@ impl StageFixture {
         worker.storage.require_input_capability(JOB, lease);
         let mut session = worker.connect().await.context(label)?;
         assert_eq!(session.hello.execution_class(), ExecutionClass::Kvm);
-        let selection = session.select_rpm(true).context(label)?;
+        let selection = session
+            .select_rpm(IsolationPolicy::Kvm, true)
+            .context(label)?;
         assert!(session.hello.capabilities.is_empty());
         session.welcome().await;
         assert_eq!(session.ready().await.free_slots, 1);

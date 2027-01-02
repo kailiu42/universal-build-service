@@ -1,4 +1,4 @@
-//! A real native KVM daemon with isolated loopback peers and a delegated cgroup.
+//! A real worker daemon with isolated loopback peers.
 
 use std::{
     fs::{self, File},
@@ -14,9 +14,10 @@ use ubs_builder::kvm::{
     PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES, PROJECT_BOOT_OVERLAY_MAX_BYTES,
     PROJECT_BOOT_PAIR_MAX_BYTES,
 };
+use ubs_proto::worker::v1::JobOutcome;
 
 use super::{
-    GatewayServer, ProjectServices, StoreServer,
+    GatewayServer, ProjectServices, Published, StoreServer,
     gateway::Session,
     idp::{CLIENT_ID, Idp, SECRET},
     storage::ReplayInputs,
@@ -27,7 +28,21 @@ use super::{
 pub(super) const MIB: u64 = 1024 * 1024;
 const LOG_LIMIT: u64 = 8 * MIB;
 
-pub(super) struct Settings {
+pub(super) struct Settings<'a> {
+    pub(super) provider: ProviderSettings<'a>,
+    pub(super) cache_mib: u64,
+}
+
+pub(super) enum ProviderSettings<'a> {
+    Kvm(KvmSettings),
+    Podman {
+        image: &'a str,
+        memory_mib: u64,
+        disk_mib: u64,
+    },
+}
+
+pub(super) struct KvmSettings {
     pub(super) memory_mib: u64,
     pub(super) root_mib: u64,
     pub(super) input_mib: u64,
@@ -35,11 +50,10 @@ pub(super) struct Settings {
     pub(super) filesystem_mib: u64,
     pub(super) guest_reserved_mib: u64,
     pub(super) max_output_files: u32,
-    pub(super) cache_mib: u64,
     pub(super) pesign: bool,
 }
 
-impl Settings {
+impl Settings<'_> {
     fn write(
         &self,
         root: &Path,
@@ -48,13 +62,56 @@ impl Settings {
         issuer: &str,
         storage: &str,
     ) -> Result<PathBuf> {
-        let boot_memory = (self.input_mib * MIB)
-            .min(PROJECT_BOOT_PAIR_MAX_BYTES + PROJECT_BOOT_OVERLAY_MAX_BYTES + 3)
-            + PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES;
-        let overhead = 256;
-        let memory_capacity =
-            self.memory_mib + self.guest_reserved_mib + overhead + boot_memory.div_ceil(MIB);
-        let disk_capacity = self.root_mib + self.input_mib + self.output_mib + self.filesystem_mib;
+        let (memory_capacity, disk_capacity, provider) = match &self.provider {
+            ProviderSettings::Kvm(kvm) => {
+                let boot_memory = (kvm.input_mib * MIB)
+                    .min(PROJECT_BOOT_PAIR_MAX_BYTES + PROJECT_BOOT_OVERLAY_MAX_BYTES + 3)
+                    + PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES;
+                let overhead = 256;
+                let memory_capacity =
+                    kvm.memory_mib + kvm.guest_reserved_mib + overhead + boot_memory.div_ceil(MIB);
+                let disk_capacity =
+                    kvm.root_mib + kvm.input_mib + kvm.output_mib + kvm.filesystem_mib;
+                let provider = format!(
+                    r#"provider:
+  kind: kvm
+  kvm:
+    vm: {{memory: {memory}MiB, disk: {disk}MiB, overhead: {overhead}MiB}}
+    budget:
+      input: {input}MiB
+      output: {output}MiB
+      filesystem: {filesystem}MiB
+      guest_reserved: {reserved}MiB
+      max_output_files: {max_output_files}
+      root_overcommit_ratio: 1
+workloads:
+  package: {{formats: [rpm], pesign: {pesign}}}"#,
+                    pesign = kvm.pesign,
+                    memory = kvm.memory_mib,
+                    disk = kvm.root_mib,
+                    input = kvm.input_mib,
+                    output = kvm.output_mib,
+                    filesystem = kvm.filesystem_mib,
+                    reserved = kvm.guest_reserved_mib,
+                    max_output_files = kvm.max_output_files,
+                );
+                (memory_capacity, disk_capacity, provider)
+            }
+            ProviderSettings::Podman {
+                image,
+                memory_mib,
+                disk_mib,
+            } => (
+                *memory_mib,
+                *disk_mib,
+                format!(
+                    r#"provider: {{kind: podman, podman: {{userns_size: 65536}}}}
+workloads:
+  package: {{formats: [rpm], images: {{rpm: {image}}}}}"#,
+                    image = serde_json::to_string(image)?,
+                ),
+            ),
+        };
         fs::write(root.join("ca.pem"), &pki.ca)?;
         fs::write(root.join("client.pem"), &pki.client_cert)?;
         write_private(&root.join("client.key"), &pki.client_key);
@@ -91,19 +148,7 @@ build:
   logidlelimit: 5m
   logsizelimit: {LOG_LIMIT}B
   kill_grace: 3s
-provider:
-  kind: kvm
-  kvm:
-    vm: {{memory: {memory}MiB, disk: {disk}MiB, overhead: {overhead}MiB}}
-    budget:
-      input: {input}MiB
-      output: {output}MiB
-      filesystem: {filesystem}MiB
-      guest_reserved: {reserved}MiB
-      max_output_files: {max_output_files}
-      root_overcommit_ratio: 1
-workloads:
-  package: {{formats: [rpm], pesign: {pesign}}}
+{provider}
 cache:
   dir: "{root}/cache"
   size: {cache}MiB
@@ -111,14 +156,6 @@ telemetry:
   listen: "127.0.0.1:0"
 "#,
                 root = root.display(),
-                pesign = self.pesign,
-                memory = self.memory_mib,
-                disk = self.root_mib,
-                input = self.input_mib,
-                output = self.output_mib,
-                filesystem = self.filesystem_mib,
-                reserved = self.guest_reserved_mib,
-                max_output_files = self.max_output_files,
                 cache = self.cache_mib,
             ),
         )?;
@@ -129,7 +166,8 @@ telemetry:
 pub(super) struct Worker {
     child: Child,
     pub(super) root: TempDir,
-    cgroup: PathBuf,
+    cgroup: Option<PathBuf>,
+    diagnose_job: Option<u64>,
     pub(super) gateway: GatewayServer,
     pub(super) storage: StoreServer,
     _idp: Idp,
@@ -139,15 +177,22 @@ impl Worker {
     pub(super) async fn start(
         inputs: ReplayInputs,
         services: ProjectServices,
-        settings: &Settings,
+        settings: &Settings<'_>,
     ) -> Result<Self> {
-        let delegated = fs::canonicalize(
-            std::env::var_os("UBS_NATIVE_KVM_CGROUP").context("set UBS_NATIVE_KVM_CGROUP")?,
-        )?;
-        ensure!(
-            delegated.join("cgroup.type").is_file(),
-            "UBS_NATIVE_KVM_CGROUP must name a dedicated writable cgroup v2 directory"
-        );
+        let delegated = match &settings.provider {
+            ProviderSettings::Kvm(_) => {
+                let delegated = fs::canonicalize(
+                    std::env::var_os("UBS_NATIVE_KVM_CGROUP")
+                        .context("set UBS_NATIVE_KVM_CGROUP")?,
+                )?;
+                ensure!(
+                    delegated.join("cgroup.type").is_file(),
+                    "UBS_NATIVE_KVM_CGROUP must name a dedicated writable cgroup v2 directory"
+                );
+                Some(delegated)
+            }
+            ProviderSettings::Podman { .. } => None,
+        };
         let pki = Pki::new();
         let storage = StoreServer::start(&pki, Some(inputs)).await;
         let idp = Idp::start(&pki, 1800).await;
@@ -181,16 +226,24 @@ impl Worker {
         );
         let stdout = File::create(root.path().join("worker.log"))?;
         let stderr = File::create(root.path().join("worker.err"))?;
-        let cgroup = delegated.join(root.path().file_name().context("unnamed fixture root")?);
-        fs::create_dir(&cgroup).with_context(|| format!("create {}", cgroup.display()))?;
-        let child = Command::new("/bin/sh")
-            .args([
-                "-ec",
-                "printf '%s\\n' \"$$\" > \"$1/cgroup.procs\"; shift; exec \"$@\"",
-                "native-worker",
-            ])
-            .arg(&cgroup)
-            .arg(executable)
+        let (mut command, cgroup) = if let Some(delegated) = delegated {
+            let cgroup = delegated.join(root.path().file_name().context("unnamed fixture root")?);
+            fs::create_dir(&cgroup).with_context(|| format!("create {}", cgroup.display()))?;
+            let mut command = Command::new("/bin/sh");
+            command
+                .args([
+                    "-ec",
+                    "printf '%s\\n' \"$$\" > \"$1/cgroup.procs\"; shift; exec \"$@\"",
+                    "native-worker",
+                ])
+                .arg(&cgroup)
+                .arg(executable);
+            (command, Some(cgroup))
+        } else {
+            // Podman inherits the delegated supervisor cgroup supplied by systemd.
+            (Command::new(executable), None)
+        };
+        let child = command
             .args(["run", "--config"])
             .arg(config)
             .env("TOKIO_WORKER_THREADS", "2")
@@ -206,6 +259,7 @@ impl Worker {
             child,
             root,
             cgroup,
+            diagnose_job: None,
             gateway,
             storage,
             _idp: idp,
@@ -231,6 +285,44 @@ impl Worker {
         format!("{}\n{}", read("worker.log"), read("worker.err"))
     }
 
+    pub(super) fn diagnose_job_on_failure(&mut self, job: u64) {
+        self.diagnose_job = Some(job);
+    }
+
+    pub(super) fn check_package_publication(
+        &self,
+        active_lease: (u64, u32, u64, u64),
+        artifacts: &[&str],
+        check: impl FnOnce(&Published, &[&str]),
+    ) {
+        let (job, attempt, access, lease) = active_lease;
+        assert_eq!(self.gateway.starts(job), 1);
+        assert_eq!(self.gateway.begin_count(), 1);
+        let mut expected = vec!["_buildenv", "_statistics", "logfile", "meta"];
+        expected.extend_from_slice(artifacts);
+        expected.sort_unstable();
+        assert_eq!(self.storage.staged_names(job, attempt), expected);
+        self.gateway.check_publication(job, 1, |calls| {
+            let commit = calls[0];
+            assert_eq!(commit.request.outcome(), JobOutcome::Succeeded);
+            assert_eq!(commit.access_generation, access);
+            assert_eq!(commit.capability_generation, lease);
+            assert_eq!(
+                (commit.request.attempt, commit.request.lease_id),
+                (attempt, lease)
+            );
+            let mut published: Vec<_> = commit
+                .request
+                .files
+                .iter()
+                .map(|file| file.name.as_str())
+                .collect();
+            published.sort_unstable();
+            assert_eq!(published, expected);
+            check(commit, &expected);
+        });
+    }
+
     pub(super) async fn stop(mut self, mut session: Session) -> Result<()> {
         let pid = self.child.id().context("worker has no process ID")?;
         let pid = Pid::from_raw(i32::try_from(pid)?).context("worker process ID is zero")?;
@@ -246,13 +338,28 @@ impl Worker {
             "worker did not stop cleanly ({status}): {}",
             self.output()
         );
-        for child in fs::read_dir(&self.cgroup)? {
-            let child = child?;
-            if child.file_type()?.is_dir() {
-                fs::remove_dir(child.path())?;
+        if let Some(cgroup) = &self.cgroup {
+            for child in fs::read_dir(cgroup)? {
+                let child = child?;
+                if child.file_type()?.is_dir() {
+                    fs::remove_dir(child.path())?;
+                }
             }
+            fs::remove_dir(cgroup)?;
         }
-        fs::remove_dir(self.cgroup)?;
+        self.diagnose_job = None;
         Ok(())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(job) = self.diagnose_job {
+            eprintln!(
+                "Worker log:\n{}\nBuild log tail:\n{}",
+                self.output(),
+                self.gateway.live_log_tail(job),
+            );
+        }
     }
 }

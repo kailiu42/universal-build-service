@@ -1,0 +1,17 @@
+<project name="openEuler:24.03:LTS:selfbuild:BaseOS">
+  <title/>
+  <description/>
+  <person userid="Admin" role="maintainer"/>
+  <repository name="openeuler_24.03_lts_standard_aarch64">
+    <arch>aarch64</arch>
+  </repository>
+  <repository name="openeuler_24.03_lts_standard_x86_64">
+    <arch>x86_64</arch>
+  </repository>
+  <repository name="openeuler_24.03_lts_epol_aarch64">
+    <arch>aarch64</arch>
+  </repository>
+  <repository name="openeuler_24.03_lts_epol_x86_64">
+    <arch>x86_64</arch>
+  </repository>
+</project>

@@ -39,6 +39,7 @@ use crate::{
     core::{Budget, TrustedProfile},
     driver::{self, Cancellation, RunPlan, RunRequest},
     kvm::{self, BootPlan, VmBudget},
+    log_phase::{Label, Phase as LogPhase, format_name},
 };
 
 use inputs::Inputs;
@@ -242,6 +243,15 @@ pub enum Backend<'a> {
     Container(&'a mut dyn ContainerLauncher),
 }
 
+impl Backend<'_> {
+    fn phase_name(&self) -> &'static str {
+        match self {
+            Self::Kvm(_) => "kvm",
+            Self::Container(_) => "oci",
+        }
+    }
+}
+
 impl std::fmt::Debug for Backend<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -443,7 +453,7 @@ impl LocalRun {
     ///
     /// # Errors
     /// Never returns a clean credential on cancellation, failure or uncertain cleanup.
-    pub fn install(&self, root: FreshRoot<'_>, session: Session<'_>) -> Result<CleanInstall> {
+    pub fn install(&self, root: FreshRoot<'_>, mut session: Session<'_>) -> Result<CleanInstall> {
         self.profile.check(self.budget, &session.backend)?;
         session.cancellation.check()?;
         let (spec, disk, owned);
@@ -451,7 +461,7 @@ impl LocalRun {
             spec = prepared.spec.clone();
             disk = &prepared.disk;
         } else {
-            let prepared = self.inputs.prepare(LocalMode::Install, &session)?;
+            let prepared = self.prepare_inputs(LocalMode::Install, &mut session)?;
             spec = prepared.spec;
             owned = prepared.disk;
             disk = &owned;
@@ -465,14 +475,14 @@ impl LocalRun {
     ///
     /// # Errors
     /// Rejects invalid roots, failed builds, bad artifacts, cancellation or failed cleanup.
-    pub fn build(&self, root: WorkRoot<'_>, session: Session<'_>) -> Result<VerifiedOutputs> {
+    pub fn build(&self, root: WorkRoot<'_>, mut session: Session<'_>) -> Result<VerifiedOutputs> {
         self.profile.check(self.budget, &session.backend)?;
         root.check(&self.profile, self.budget)?;
         ensure!(
             root.identity.stamp.key == self.inputs.key,
             "installation key mismatch"
         );
-        let prepared = self.inputs.prepare(LocalMode::Build, &session)?;
+        let prepared = self.prepare_inputs(LocalMode::Build, &mut session)?;
         let result = self.run(
             root.target,
             root.identity,
@@ -493,6 +503,28 @@ impl LocalRun {
             &self.profile.trusted.architecture,
         )?;
         Ok(VerifiedOutputs(staging))
+    }
+
+    fn prepare_inputs(
+        &self,
+        mode: LocalMode,
+        session: &mut Session<'_>,
+    ) -> Result<inputs::Prepared> {
+        let (phase, record) = Label {
+            phase: LogPhase::InputsFetch,
+            source: "ubs-builder",
+            format: format_name(self.inputs.format),
+            provider: Some(session.backend.phase_name()),
+            command: None,
+            message: "Stage and verify local build inputs",
+        }
+        .start();
+        (session.events)(LocalEvent::Log(record.as_bytes()));
+        let result = self.inputs.prepare(mode, session);
+        (session.events)(LocalEvent::Log(
+            phase.finish(result.is_ok(), None, None).as_bytes(),
+        ));
+        result
     }
 
     fn run(
@@ -527,7 +559,26 @@ impl LocalRun {
         } else {
             RunPlan::BuildOnRoot
         };
-        let callback = |event: &Body| emit(event, session.events);
+        let (phase, record) = Label {
+            phase: LogPhase::ProviderPrepare,
+            source: "ubs-builder",
+            format: format_name(self.inputs.format),
+            provider: Some(session.backend.phase_name()),
+            command: None,
+            message: "Launch and initialize the local builder",
+        }
+        .start();
+        (session.events)(LocalEvent::Log(record.as_bytes()));
+        let mut starting = Some(phase);
+        let callback = |event: &Body| {
+            // The first validated phase proves the guest has passed its preflight.
+            if matches!(event, Body::PhaseStarted(_))
+                && let Some(phase) = starting.take()
+            {
+                (session.events)(LocalEvent::Log(phase.finish(true, None, None).as_bytes()));
+            }
+            emit(event, session.events);
+        };
         let result = match (target, session.backend) {
             (Target::Raw(root), Backend::Kvm(bundle)) => driver::execute_plan(
                 request,
@@ -566,8 +617,14 @@ impl LocalRun {
                 callback,
                 plan,
             ),
-            _ => bail!("root representation does not match its local backend"),
-        }?;
+            _ => Err(anyhow::anyhow!(
+                "root representation does not match its local backend"
+            )),
+        };
+        if let Some(phase) = starting {
+            (session.events)(LocalEvent::Log(phase.finish(false, None, None).as_bytes()));
+        }
+        let result = result?;
         ensure!(
             result.report.outcome() == Outcome::Success,
             "local {} failed: {}",

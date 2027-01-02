@@ -9,10 +9,11 @@ def pr_skip($output):
     "miri": "miri",
     "asan-solv": "asan_solv",
     "source-corpus": "source_corpus",
-    "builder-corpus": "builder_corpus"
+    "builder-corpus": "builder_corpus",
+    "podman-smoke": "podman_smoke"
   } as $pr_checks
 | . as $jobs
-| keys == (["changes", "test-ui-contracts", "recipe-corpus"] + $shards + ($pr_checks | keys) | sort)
+| keys == (["changes", "test-ui-contracts", "recipe-corpus", "binary-corpus", "solver-corpus", "xml-corpus"] + $shards + ($pr_checks | keys) | sort)
   and (
     if pr_skip("rust_tests") then
       .["test-ui-contracts"].result == "success"
@@ -23,6 +24,17 @@ def pr_skip($output):
     end
   )
   and .["recipe-corpus"].result == (if pr_skip("recipe_corpus") then "skipped" else "success" end)
+  and .["binary-corpus"].result == (if pr_skip("binary_corpus") then "skipped" else "success" end)
+  and .["xml-corpus"].result == (if pr_skip("xml_corpus") then "skipped" else "success" end)
+  and (
+    .["solver-corpus"].result as $result
+    | if $event != "pull_request" or .changes.result != "success" then
+        $result == "success"
+      else
+        (.changes.outputs.solver_corpus == "true" and $result == "success")
+        or (.changes.outputs.solver_corpus == "false" and $result == "skipped")
+      end
+  )
   and all($pr_checks | to_entries[];
     $jobs[.key].result == (
       if $event == "pull_request"

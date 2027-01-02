@@ -48,6 +48,7 @@ const PROFILE: &str = "ubs-rootless-podman";
 const BOOTSTRAP: &str = "ubs-rootless-podman-bootstrap-v1";
 const GENERATED: &str = "_generated_buildreqs";
 const GENERATED_MAX_BYTES: usize = 100_000;
+const PROVIDER: &str = "podman";
 
 pub(super) fn validate<'a>(
     config: &WorkerConfig,
@@ -341,9 +342,8 @@ fn build(
         .objects
         .keep()
         .context(HostFailure("retaining frozen Podman object file"))?;
-    let mut log =
-        log::open_append(&attempt.root).context(HostFailure("opening Podman build log"))?;
-    let mut log_error = None;
+    let mut log = log::ProviderLog::start(&attempt.root, plan.format(), PROVIDER)
+        .context(HostFailure("starting Podman build log"))?;
     let mut startup_diagnosis = None;
     let mut started = false;
     let run = execute_container(
@@ -363,22 +363,20 @@ fn build(
             startup_diagnosis = Some(diagnosis);
             Ok(connection)
         },
-        |event| match event {
-            Body::Log(entry) if log_error.is_none() => {
-                if let Err(error) = log.write_all(&entry.data) {
-                    log_error = Some(error);
-                    cancellation.stop(StopReason::Canceled);
+        |event| {
+            log.record(event, cancellation);
+            match event {
+                Body::Sample(sample) => {
+                    samples.record(sample);
                 }
+                Body::PhaseStarted(event) if event.phase() == Phase::Prepare => {
+                    started = true;
+                }
+                _ => {}
             }
-            Body::Sample(sample) => {
-                samples.record(sample);
-            }
-            Body::PhaseStarted(event) if event.phase == Phase::Prepare as i32 => {
-                started = true;
-            }
-            _ => {}
         },
     );
+    let log_result = log.finish();
     let run = if let Some(diagnosis) = startup_diagnosis.filter(|_| !started) {
         // The trusted runner checks isolation and capacity before entering
         // Prepare, where it first unpacks or executes assignment inputs.
@@ -396,10 +394,27 @@ fn build(
     } else {
         run?
     };
-    if let Some(error) = log_error {
-        return Err(error).context(HostFailure("writing Podman build log"));
+    let mut log = log_result.context(HostFailure("writing Podman build log"))?;
+    let span = if run.report.outcome() == Outcome::Success
+        || !run.report.unmet_dynamic_requirements.is_empty()
+    {
+        let (span, line) = log::artifacts(plan.format(), PROVIDER);
+        if let Err(error) = log.write_all(line.as_bytes()) {
+            tracing::warn!(%error, "could not write artifact collection start marker");
+            None
+        } else {
+            Some(span)
+        }
+    } else {
+        None
+    };
+    let result = collect(run, &plan, &profile.architecture, &attempt.root);
+    if let Some(span) = span
+        && let Err(error) = log.write_all(span.finish(result.is_ok(), None, None).as_bytes())
+    {
+        tracing::warn!(%error, "could not write artifact collection end marker");
     }
-    let result = collect(run, &plan, &profile.architecture, &attempt.root)?;
+    let result = result?;
     let recipe = (result.outcome == JobOutcome::Succeeded).then(|| plan.name.to_owned());
     Ok((result, recipe))
 }

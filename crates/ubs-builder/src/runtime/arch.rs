@@ -17,7 +17,7 @@ use anyhow::{Context as _, Result, ensure};
 use rustix::fs::{Gid, Uid, chown};
 use ubs_proto::builder::v1::{FileRole, Outcome, Phase};
 
-use super::{BUILD_GID, BUILD_UID, Context};
+use super::{BUILD_GID, BUILD_UID, Context, LogPhase};
 use crate::core::{arch::PackageInfo, is_arch_binary, validate_output_name};
 
 pub(super) use install::install;
@@ -46,6 +46,20 @@ SRCEXT='.src.tar.gz'
 "#;
 
 pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
+    let mut command = context.internal_phase(
+        LogPhase::BuildrootInit,
+        "Prepare Arch build environment and sources",
+        prepare_build,
+    )?;
+    context.package_build("makepkg", "Build Arch packages", |context| {
+        let status = context.command(&mut command)?;
+        checked(context, status, "--noextract")?;
+        collect_packages(context)
+    })?;
+    context.phase(Phase::Check)
+}
+
+fn prepare_build(context: &mut Context<'_>) -> Result<Command> {
     context.prepare_identity()?;
     context.phase(Phase::Build)?;
     for path in [RECIPE_DIR, BUILD_DIR, HOME, TEMP, GNUPGHOME] {
@@ -99,11 +113,13 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
         preflight.inspect_err(|_| context.report.outcome = Outcome::RecipeFailure as i32)?;
     import_pgp_keys(context, &declared.pgp_keys, &supplied)?;
 
-    for mode in ["--nobuild", "--noextract"] {
-        let mut command = makepkg(context, mode)?;
-        let status = context.command(&mut command)?;
-        checked(context, status, mode)?;
-    }
+    let mut command = makepkg(context, "--nobuild")?;
+    let status = context.command(&mut command)?;
+    checked(context, status, "--nobuild")?;
+    makepkg(context, "--noextract")
+}
+
+fn collect_packages(context: &mut Context<'_>) -> Result<()> {
     let mut command = makepkg(context, "--packagelist")?;
     let (status, output) = context.capture(&mut command)?;
     checked(context, status, "--packagelist")?;
@@ -125,7 +141,7 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
             anyhow::bail!("Arch binary not listed by makepkg --packagelist: {name}");
         }
     }
-    context.phase(Phase::Check)
+    Ok(())
 }
 
 fn expected_outputs(output: &[u8]) -> Result<BTreeSet<&str>> {

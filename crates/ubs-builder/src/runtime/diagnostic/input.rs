@@ -195,7 +195,7 @@ impl Input {
                 },
             );
         }
-        if main != 1 {
+        if main > 1 || (main == 0 && self.format != Format::Rpm) {
             return Err(Reason::InvalidManifest);
         }
         let mut inventory = Dir::read_from(&self.dir).map_err(errno)?;

@@ -1,0 +1,28 @@
+file	format	distro	license	sha256	name	epoch	version	release	arch	source	payload	features
+alpine/musl-1.2.5-r14.apk	apk	alpine	MIT	627fa9e84b65c37fad2bfd705c36d095f49ffb9acd3eaa6d04f75524a7a03d92	musl	0	1.2.5	r14	x86_64	musl	gz	upstream-sig
+alpine/py3-six-1.17.0-r0.apk	apk	alpine	MIT	7315d0dd0b166ca50168c4e7b28969357f79f7fae54c400c3eefefe37c19bc21	py3-six	0	1.17.0	r0	noarch	py3-six	gz	noarch,upstream-sig
+alpine/zstd-1.6.0-r1.apk	apk	alpine	BSD-3-Clause	efd970d6bc3992b199bda2601928454dc333732cfaf77074aa7f3e87e8c8e93b	zstd	0	1.6.0	r1	x86_64	zstd	gz	split,upstream-sig
+alpine/zstd-libs-1.6.0-r1.apk	apk	alpine	BSD-3-Clause	104620bbdad7095d3849b79c6b3acdff656c4699b83a6fba79adbe26e1cc65b6	zstd-libs	0	1.6.0	r1	x86_64	zstd	gz	split,upstream-sig
+arch/minizip-1:1.3.1-2-x86_64.pkg.tar.zst	arch	arch	Zlib	2850d15ec0701f36b1afcb68bae5ccf50a554409b746a5c03c36b0c1982cc7ab	minizip	1	1.3.1	2	x86_64	zlib	zst	epoch,split
+arch/python-six-1.17.0-1-any.pkg.tar.zst	arch	arch	MIT	07613c92eb1a54e6d49eba7f3f56323417498988ba375d6734aae62687b1ac4e	python-six	0	1.17.0	1	any	python-six	zst	noarch
+arch/zlib-1:1.3.1-2-x86_64.pkg.tar.zst	arch	arch	Zlib	4e44ca417663fbdbadd2aa975cb5f56c2fe771ca76bc1462f63760d813fe2458	zlib	1	1.3.1	2	x86_64	zlib	zst	epoch,split
+arch/zstd-1.6.0-1-x86_64.pkg.tar.zst	arch	arch	BSD-3-Clause	db992d0d45957537d9839328060eea985cb30981622f3f9f71b70092ec203b7e	zstd	0	1.6.0	1	x86_64	zstd	zst	split,upstream-sig
+arch/zstd-debug-1.6.0-1-x86_64.pkg.tar.zst	arch	arch	BSD-3-Clause	4b746feccd66f922e6ef654062a23d1964154e356efd8f35124f1acc718b93a5	zstd-debug	0	1.6.0	1	x86_64	zstd	zst	debuginfo,split
+debian/libjpeg62-turbo_2.1.5-4_amd64.deb	deb	debian	IJG AND BSD-3-Clause AND Zlib	5504299ad0e3c0a9ca9f962a68a650a040db52f9f416a109e74df48d55601d3f	libjpeg62-turbo	1	2.1.5	4	amd64	libjpeg-turbo	xz	epoch
+debian/libzstd1-dbgsym_1.5.7+dfsg-1_amd64.deb	deb	debian	BSD-3-Clause AND MIT	07010c073977f362c4f92eaf87a1430dd6bd561fb164234b21594975c347682e	libzstd1-dbgsym	0	1.5.7+dfsg	1	amd64	libzstd	xz	debuginfo,split
+debian/libzstd1_1.5.7+dfsg-1_amd64.deb	deb	debian	BSD-3-Clause AND MIT	2f6a2aeacfc925eba8b00ac9139bc4bfccf8cacb09eb93de067074b26948eef9	libzstd1	0	1.5.7+dfsg	1	amd64	libzstd	xz	multiarch,split
+debian/libzstd1_1.5.7+dfsg-1_arm64.deb	deb	debian	BSD-3-Clause AND MIT	924540bd59fdbfa77a0604360efdaca54411a43daf11c7e002a3c64791b67448	libzstd1	0	1.5.7+dfsg	1	arm64	libzstd	xz	multiarch,split
+debian/python3-six_1.17.0-1_all.deb	deb	debian	MIT	cd1caa92b2860d1de83311cb77f9fab1ee66034ef997cc436d41a1707458666d	python3-six	0	1.17.0	1	all	six	xz	noarch
+debian/zstd_1.5.7+dfsg-1_amd64.deb	deb	debian	BSD-3-Clause AND MIT	6da09b6aad171ef9b50d6a2bb4c62f756b3561aac5e05b452b80516223e5e0f5	zstd	0	1.5.7+dfsg	1	amd64	libzstd	xz	split
+openeuler/libpng-1.6.40-1.oe2403.x86_64.rpm	rpm	openeuler	libpng-2.0	92bc5134c2ef90118008353892b8cbf02d320e17717bfbf517e8c008f2aed9ab	libpng	2	1.6.40	1.oe2403	x86_64	libpng	xz	epoch,rpm-v4,split,upstream-sig
+openeuler/libpng-debuginfo-1.6.40-1.oe2403.x86_64.rpm	rpm	openeuler	libpng-2.0	582a12204d8d6cc76d1c78a904f4bf5f3953605268995643c6a985b2d142dcd5	libpng-debuginfo	2	1.6.40	1.oe2403	x86_64	libpng	xz	debuginfo,epoch,rpm-v4,split,upstream-sig
+openeuler/libpng-devel-1.6.40-1.oe2403.x86_64.rpm	rpm	openeuler	libpng-2.0	cd6784653cf25936ed500a57bdc6f29fed341cec8ad1128d991ebddaaba5c07b	libpng-devel	2	1.6.40	1.oe2403	x86_64	libpng	xz	epoch,rpm-v4,split,upstream-sig
+openeuler/python3-six-1.16.0-3.oe2403.noarch.rpm	rpm	openeuler	MIT	96552178fa7fc2ac5d46911de4ecf5add49fb13356c84732f22f1867a3f05d32	python3-six	0	1.16.0	3.oe2403	noarch	python-six	xz	noarch,rpm-v4,upstream-sig
+openeuler/shim-15.7-13.oe2403.x86_64.rpm	rpm	openeuler	BSD-2-Clause	9ac098dd5feb1c673c6136f0885c1414fe35e97e8de7348c848fd2b7eae2c4e0	shim	0	15.7	13.oe2403	x86_64	shim	xz	efi,rpm-v4,upstream-sig
+opensuse/libzstd1-1.5.7-160000.2.2.x86_64.rpm	rpm	opensuse	BSD-3-Clause	9fff91f8c533f763e848133a7a671baa75a6a90daec4c156c419c210c1d8de8d	libzstd1	0	1.5.7	160000.2.2	x86_64	zstd	zstd	rpm-v4,split,upstream-sig
+opensuse/libzstd1-debuginfo-1.5.7-160000.2.2.x86_64.rpm	rpm	opensuse	BSD-3-Clause	25794f5bd8da60833704bd477f8ac20be05a79036367f8f3ba233f314482e6bc	libzstd1-debuginfo	0	1.5.7	160000.2.2	x86_64	zstd	zstd	debuginfo,rpm-v4,split,upstream-sig
+opensuse/python313-six-1.17.0-160000.2.2.noarch.rpm	rpm	opensuse	MIT	75ddbc8ca14de4ce50202e2e9c2a9b3da46f629acc97b90fcf7454091b024812	python313-six	0	1.17.0	160000.2.2	noarch	python-six	zstd	noarch,rpm-v4,upstream-sig
+opensuse/shim-15.8-160000.2.2.x86_64.rpm	rpm	opensuse	BSD-2-Clause	c24599960fac9356dc852b09fcf68a74fd36c1e91dc6f4d65e9e654c519645fc	shim	0	15.8	160000.2.2	x86_64	shim	zstd	efi,rpm-v4,upstream-sig
+opensuse/zstd-1.5.7-160000.2.2.x86_64.rpm	rpm	opensuse	BSD-3-Clause	ce59c331409ced3ed0965165f6c41dbc579dc0f1a14d46ce6a4dcdd9b2b06260	zstd	0	1.5.7	160000.2.2	x86_64	zstd	zstd	rpm-v4,split,upstream-sig
+pesign/openeuler/tcp_bbr.ko.xz	module	openeuler	BSD-3-Clause	7888caa5a68cbb5bb4046c8494a2c6926df0710e9b77919ffd300d74cd7079e2	tcp_bbr	0	6.6.0	28.0.0.34.oe2403.x86_64	x86_64	kernel	xz	kernel-module,upstream-sig
+pesign/opensuse/tcp_bbr.ko.zst	module	opensuse	BSD-3-Clause	66647e220a8ac60fc016cf12a58e227e1e4cf515ce22a50434403645bc3c2032	tcp_bbr	0	6.12.0	160000.5-default	x86_64	kernel-default	zst	kernel-module,upstream-sig

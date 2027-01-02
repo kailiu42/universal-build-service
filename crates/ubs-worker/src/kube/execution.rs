@@ -2,7 +2,9 @@
 
 use std::{
     collections::HashSet,
-    io, str,
+    io,
+    path::Path,
+    str,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -15,6 +17,10 @@ use tokio::{
     io::AsyncWriteExt as _,
     sync::{mpsc, watch},
     time::{self, Instant},
+};
+use ubs_builder::{
+    core::recipe_format,
+    log_phase::{Label, Phase, format_name},
 };
 use ubs_kube::PodLogs;
 use ubs_proto::{
@@ -204,8 +210,7 @@ impl Controller {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(job_id = job.id, %error, "Kubernetes execution did not complete");
-                let _ =
-                    crate::executor::note(&job.root, "Kubernetes execution did not complete").await;
+                let _ = recovery_note(job, "Kubernetes execution did not complete").await;
                 Completion::Report(Report::failure(JobOutcome::Badhost))
             }
         };
@@ -257,19 +262,41 @@ impl Controller {
             .context("missing Kubernetes charged resources")?;
         let config = &job.runtime.config;
         let build = &config.build;
+        let mut log = BuildLogs::open(&job.root, progress, build.logsizelimit).await?;
         let Ok(info) = crate::pod::parse_buildinfo(xml) else {
-            return report_note(job, JobOutcome::Failed, "invalid buildinfo").await;
+            return log
+                .report(job, progress, JobOutcome::Failed, "invalid buildinfo")
+                .await;
         };
         let Ok(plan) = crate::executor::args::validate_pod_for_arch(&config.worker.hostarch, &info)
         else {
-            return report_note(job, JobOutcome::Failed, "invalid or unsupported buildinfo").await;
+            return log
+                .report(
+                    job,
+                    progress,
+                    JobOutcome::Failed,
+                    "invalid or unsupported buildinfo",
+                )
+                .await;
         };
         if !config.admits_package(plan.package_format()) {
-            return report_note(job, JobOutcome::Failed, "package format is not admitted").await;
+            return log
+                .report(
+                    job,
+                    progress,
+                    JobOutcome::Failed,
+                    "package format is not admitted",
+                )
+                .await;
         }
+        log.format = format_name(recipe_format(plan.name).context("missing native recipe format")?);
         let meta = match crate::executor::meta::render(&info) {
             Ok(meta) => meta,
-            Err(_) => return report_note(job, JobOutcome::Failed, "invalid buildinfo").await,
+            Err(_) => {
+                return log
+                    .report(job, progress, JobOutcome::Failed, "invalid buildinfo")
+                    .await;
+            }
         };
         state::atomic(&job.root, ".build.meta", meta.as_bytes())?;
         if progress.deadline == 0 {
@@ -280,24 +307,13 @@ impl Controller {
             progress.last_log = progress.began;
             progress.save(&job.root)?;
         }
-        let log = fs::OpenOptions::new()
-            .write(true)
-            .append(true)
-            .open(job.root.join(".build.log"))
-            .await?;
-        log.set_len(progress.log_bytes).await?;
-        let mut log = BuildLogs {
-            log,
-            stream: None,
-            frame: Vec::new(),
-        };
-        {
+        let execution: Result<Completion> = async {
             if job.current_lease().is_none() {
                 return Ok(Completion::Discard);
             }
             let remaining = progress.deadline.saturating_sub(clock());
             if remaining == 0 {
-                return report_note(job, JobOutcome::Failed, "Kubernetes build timed out").await;
+                return log.report(job, progress, JobOutcome::Failed, "Kubernetes build timed out").await;
             }
             let current = job_name(job.id, job.attempt);
             let disk_bytes = charged
@@ -325,6 +341,8 @@ impl Controller {
                         .is_some_and(|id| id.uid.is_some() && id.pod_uid.is_some()),
                 "started Kubernetes execution has no durable Job and Pod UIDs"
             );
+            log.phase_start(progress, PackagePhase::Provider).await?;
+            log.checkpoint(&job.root, progress).await?;
             // Do not drop a POST in flight on cancellation: finish recording
             // its UID before issuing foreground deletion.
             let object = self
@@ -354,7 +372,7 @@ impl Controller {
                     return Ok(Completion::Discard);
                 }
                 if monitor::deadline_exceeded(&object) {
-                    return report_note(job, JobOutcome::Failed, "Kubernetes build timed out")
+                    return log.report(job, progress, JobOutcome::Failed, "Kubernetes build timed out")
                         .await;
                 }
                 {
@@ -362,8 +380,9 @@ impl Controller {
                         Ok(resolved) => resolved,
                         Err(Failure::Fenced) => return Ok(Completion::Discard),
                         Err(_) => {
-                            return report_note(
+                            return log.report(
                                 job,
+                                progress,
                                 JobOutcome::Badhost,
                                 "cannot resolve Kubernetes build inputs",
                             )
@@ -398,8 +417,9 @@ impl Controller {
                             let encoded = match input.encode() {
                                 Ok(encoded) => encoded,
                                 Err(_) => {
-                                    return report_note(
+                                    return log.report(
                                         job,
+                                        progress,
                                         JobOutcome::Failed,
                                         "Kubernetes build inputs exceed the ConfigMap limit",
                                     )
@@ -426,22 +446,24 @@ impl Controller {
                     }
                     let now = clock();
                     if now >= progress.deadline {
-                        return report_note(job, JobOutcome::Failed, "Kubernetes build timed out")
+                        return log.report(job, progress, JobOutcome::Failed, "Kubernetes build timed out")
                             .await;
                     }
                     let (pod_object, status) =
                         match self.observe_job(&job.root, &object, PACKAGE_PHASES).await? {
                             Observation::Missing => {
-                                return report_note(
+                                return log.report(
                                     job,
+                                    progress,
                                     JobOutcome::Badhost,
                                     "Kubernetes Job disappeared",
                                 )
                                 .await;
                             }
                             Observation::DeadlineExceeded => {
-                                return report_note(
+                                return log.report(
                                     job,
+                                    progress,
                                     JobOutcome::Failed,
                                     "Kubernetes build timed out",
                                 )
@@ -449,8 +471,9 @@ impl Controller {
                             }
                             Observation::WaitingForPod => {
                                 if progress.started || progress.transfer_started {
-                                    return report_note(
+                                    return log.report(
                                         job,
+                                        progress,
                                         JobOutcome::Badhost,
                                         "Kubernetes Pod disappeared",
                                     )
@@ -458,8 +481,9 @@ impl Controller {
                                 }
                                 let waiting_since = *progress.wait_since.get_or_insert(now);
                                 if now.saturating_sub(waiting_since) >= SCHEDULE_SECONDS {
-                                    return report_note(
+                                    return log.report(
                                         job,
+                                        progress,
                                         JobOutcome::Badhost,
                                         "Kubernetes Job did not create a Pod",
                                     )
@@ -472,18 +496,34 @@ impl Controller {
                             Observation::Pod(pod_object, status) => (pod_object, status),
                         };
                     let pod_name = name(&pod_object)?;
-                    let PhaseState {
-                        started: transfer_started,
-                        exit_code: transfer_exit,
-                        ..
-                    } = phase_state(&pod_object, PACKAGE_PHASES, TRANSFER);
+                    let transfer = phase_state(&pod_object, PACKAGE_PHASES, TRANSFER);
                     let fetch = phase_state(&pod_object, PACKAGE_PHASES, FETCH);
                     // A storage fence also takes precedence over a node failure.
                     if fetch.exit_code == Some(pod::PHASE_FENCED_EXIT_CODE)
-                        || transfer_exit == Some(pod::PHASE_FENCED_EXIT_CODE)
+                        || transfer.exit_code == Some(pod::PHASE_FENCED_EXIT_CODE)
                     {
                         return Ok(Completion::Discard);
                     }
+                    if job.current_lease().is_none() {
+                        return Ok(Completion::Discard);
+                    }
+                    if fetch.started
+                        || fetch.exit_code.is_some()
+                        || status.outcome == (Outcome::OomKilled { phase: FETCH })
+                    {
+                        log.phase_end(
+                            progress,
+                            PackagePhase::Provider,
+                            PhaseEnd {
+                                success: true,
+                                duration: Some(Duration::from_secs(clock().saturating_sub(progress.began))),
+                                ..PhaseEnd::FAILED
+                            },
+                        )
+                        .await?;
+                    }
+                    log.observe_phase(progress, &pod_object, PackagePhase::Fetch, &fetch, status.outcome)
+                        .await?;
                     let ticket = job.cap.borrow().clone();
                     if projected.as_ref().is_none_or(|(previous, enabled)| {
                         previous != &ticket || *enabled != progress.transfer_started
@@ -497,8 +537,9 @@ impl Controller {
                             Err(Failure::Fenced) => return Ok(Completion::Discard),
                             Err(Failure::Retry) => {}
                             Err(Failure::Outcome(outcome)) => {
-                                return report_note(
+                                return log.report(
                                     job,
+                                    progress,
                                     outcome,
                                     "could not project Kubernetes job ticket",
                                 )
@@ -509,28 +550,43 @@ impl Controller {
                     if status.scheduled && !progress.started {
                         progress.started = true;
                         progress.last_log = now;
-                        progress.save(&job.root)?;
+                        log.checkpoint(&job.root, progress).await?;
                         let _ = events.send(Event::Started(job.slot, job.id, job.attempt));
                     }
-                    progress.transfer_started |= transfer_started;
-                    let build_terminated = progress.transfer_started
-                        || phase_state(&pod_object, PACKAGE_PHASES, BUILD).terminated;
+                    progress.transfer_started |= transfer.started;
+                    let build_state = phase_state(&pod_object, PACKAGE_PHASES, BUILD);
+                    let build_terminated = progress.transfer_started || build_state.terminated;
                     let decision = decide(status.outcome, progress, now);
                     match decision {
                         Decision::Wait if build_terminated => {
                             if !std::mem::replace(&mut attempted_final_snapshot, true) {
-                                log.finish(self, pod_name, progress, job).await?;
+                                log.finish(self, pod_name, progress).await?;
                             }
                         }
-                        Decision::Wait if progress.started && !attempted_final_snapshot => {
-                            log.follow(self, pod_name, progress, job).await?;
+                        Decision::Wait if build_state.started && !attempted_final_snapshot => {
+                            log.follow(self, pod_name, progress).await?;
                         }
-                        Decision::Report(_) | Decision::Manifest | Decision::NodeFailure => {
-                            log.finish(self, pod_name, progress, job).await?;
+                        Decision::Report(_) | Decision::Manifest | Decision::NodeFailure
+                            if build_state.started || build_terminated || progress.source_offset != 0 =>
+                        {
+                            log.finish(self, pod_name, progress).await?;
                         }
                         _ => {}
                     }
-                    progress.save(&job.root)?;
+                    if progress.log_finalized || !matches!(decision, Decision::Wait) {
+                        log.observe_phase(
+                            progress, &pod_object, PackagePhase::Transfer, &transfer, status.outcome,
+                        )
+                        .await?;
+                        if progress.package_log_phases & PackagePhase::Transfer.start_bit() != 0 {
+                            // Never insert a recovered build snapshot after transfer records.
+                            progress.log_finalized = true;
+                        }
+                    }
+                    if !matches!(decision, Decision::Wait | Decision::Manifest) {
+                        log.close_unfinished(progress).await?;
+                    }
+                    log.checkpoint(&job.root, progress).await?;
                     match decision {
                         Decision::Wait => {
                             if progress.log_bytes >= build.logsizelimit
@@ -539,8 +595,9 @@ impl Controller {
                                     && now.saturating_sub(progress.last_log)
                                         >= build.logidlelimit.as_secs().max(1))
                             {
-                                return report_note(
+                                return log.report(
                                     job,
+                                    progress,
                                     JobOutcome::Failed,
                                     "Kubernetes build log limit reached",
                                 )
@@ -554,8 +611,9 @@ impl Controller {
                                     phase: BUILD,
                                     code: pod::NATIVE_ISOLATION_EXIT_CODE,
                                 } => {
-                                    return report_note(
+                                    return log.report(
                                         job,
+                                        progress,
                                         outcome,
                                         "Kubernetes build sandbox verification failed",
                                     )
@@ -566,16 +624,18 @@ impl Controller {
                                 | Outcome::Failed
                                     if outcome == JobOutcome::Badhost =>
                                 {
-                                    return report_note(
+                                    return log.report(
                                         job,
+                                        progress,
                                         outcome,
                                         "Kubernetes build phase infrastructure failed",
                                     )
                                     .await;
                                 }
                                 Outcome::Exited { .. } => {
-                                    return report_note(
+                                    return log.report(
                                         job,
+                                        progress,
                                         outcome,
                                         "Kubernetes build phase failed",
                                     )
@@ -604,8 +664,9 @@ impl Controller {
                         }
                         Decision::Manifest => {
                             if progress.log_bytes >= build.logsizelimit {
-                                return report_note(
+                                return log.report(
                                     job,
+                                    progress,
                                     JobOutcome::Failed,
                                     "Kubernetes build log limit reached",
                                 )
@@ -663,8 +724,8 @@ impl Controller {
                             }));
                         }
                         Decision::NodeFailure => {
-                            return report_note(
-                            job, JobOutcome::Badhost,
+                            return log.report(
+                            job, progress, JobOutcome::Badhost,
                             "Kubernetes node failed; a dispatcher retry requires a fresh attempt",
                         ).await;
                         }
@@ -678,6 +739,16 @@ impl Controller {
                 result = monitor => result,
             }
         }
+        .await;
+        let reported_stop = matches!(&execution, Ok(Completion::Report(_)))
+            && matches!(*job.cancel.borrow(), CancelMode::Kill | CancelMode::Badhost);
+        if (execution.is_err() || reported_stop)
+            && log.log.metadata().await?.len() == progress.log_bytes
+        {
+            log.close_unfinished(progress).await?;
+            log.checkpoint(&job.root, progress).await?;
+        }
+        execution
     }
 
     pub(super) async fn companion(
@@ -868,9 +939,17 @@ async fn input_manifest(job: &Job) -> Result<ResolveInputsResponse, Failure> {
     Ok(response)
 }
 
-async fn report_note(job: &Job, outcome: JobOutcome, note: &str) -> Result<Completion> {
-    crate::executor::note(&job.root, note).await?;
-    Ok(Completion::Report(Report::failure(outcome)))
+async fn recovery_note(job: &Job, note: &str) -> Result<()> {
+    let file = fs::OpenOptions::new()
+        .append(true)
+        .open(job.root.join(".build.log"))
+        .await?;
+    let mut progress = Progress::default();
+    progress.log_bytes = file.metadata().await?.len();
+    let mut log = BuildLogs::new(file, job.runtime.config.build.logsizelimit);
+    log.note(&mut progress, note).await?;
+    log.log.sync_data().await?;
+    Ok(())
 }
 
 fn persist_completion(root: &std::path::Path, result: &Completion) -> Result<()> {
@@ -925,19 +1004,210 @@ fn line<'a>(frame: &'a mut Vec<u8>, part: &[u8]) -> Result<Option<&'a str>> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PackagePhase {
+    Provider,
+    Fetch,
+    Transfer,
+}
+
+impl PackagePhase {
+    const ALL: [Self; 3] = [Self::Provider, Self::Fetch, Self::Transfer];
+
+    fn label(self, format: &'static str) -> Label {
+        let (phase, message) = match self {
+            Self::Provider => (Phase::ProviderPrepare, "Prepare the Kubernetes build Pod"),
+            Self::Fetch => (Phase::InputsFetch, "Fetch and stage native build inputs"),
+            Self::Transfer => (
+                Phase::ArtifactsCollect,
+                "Check and stage artifacts for transfer",
+            ),
+        };
+        Label {
+            phase,
+            source: "ubs-worker",
+            format,
+            provider: Some("kubernetes"),
+            command: None,
+            message,
+        }
+    }
+
+    const fn start_bit(self) -> u8 {
+        1 << (2 * self as u8)
+    }
+
+    const fn end_bit(self) -> u8 {
+        self.start_bit() << 1
+    }
+}
+
+struct PhaseEnd {
+    success: bool,
+    duration: Option<Duration>,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+}
+
+impl PhaseEnd {
+    const FAILED: Self = Self {
+        success: false,
+        duration: None,
+        exit_code: None,
+        signal: None,
+    };
+}
+
 struct BuildLogs {
     log: fs::File,
+    limit: u64,
+    format: &'static str,
     stream: Option<PodLogs>,
     frame: Vec<u8>,
 }
 
 impl BuildLogs {
+    fn new(log: fs::File, limit: u64) -> Self {
+        Self {
+            log,
+            limit,
+            format: "unknown",
+            stream: None,
+            frame: Vec::new(),
+        }
+    }
+
+    async fn open(root: &Path, progress: &Progress, limit: u64) -> Result<Self> {
+        let log = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".build.log"))
+            .await?;
+        log.set_len(progress.log_bytes).await?;
+        Ok(Self::new(log, limit))
+    }
+
+    async fn checkpoint(&self, root: &Path, progress: &Progress) -> Result<()> {
+        // A recovering controller rolls uncommitted bytes back to log_bytes.
+        // Persist the marker bits together with that length and the raw cursor.
+        self.log.sync_data().await?;
+        progress.save(root)
+    }
+
+    async fn phase_start(&mut self, progress: &mut Progress, phase: PackagePhase) -> Result<()> {
+        if progress.package_log_phases & phase.start_bit() != 0
+            || (!matches!(phase, PackagePhase::Transfer) && progress.source_offset != 0)
+        {
+            // On recovery of an older attempt, never insert a missing prefix
+            // after raw builder output already committed to the log.
+            return Ok(());
+        }
+        let (_, record) = phase.label(self.format).start();
+        if self.append_record(progress, &record).await? {
+            progress.package_log_phases |= phase.start_bit();
+        }
+        Ok(())
+    }
+
+    async fn phase_end(
+        &mut self,
+        progress: &mut Progress,
+        phase: PackagePhase,
+        end: PhaseEnd,
+    ) -> Result<()> {
+        let mask = phase.start_bit() | phase.end_bit();
+        if progress.package_log_phases & mask != phase.start_bit() {
+            return Ok(());
+        }
+        let record = phase.label(self.format).finish_after(
+            end.success,
+            end.duration,
+            end.exit_code,
+            end.signal,
+        );
+        self.append_record(progress, &record).await?;
+        progress.package_log_phases |= phase.end_bit();
+        Ok(())
+    }
+
+    async fn observe_phase(
+        &mut self,
+        progress: &mut Progress,
+        pod: &Value,
+        phase: PackagePhase,
+        state: &PhaseState,
+        outcome: Outcome,
+    ) -> Result<()> {
+        if progress.package_log_phases & phase.end_bit() != 0 {
+            return Ok(());
+        }
+        let index = match phase {
+            PackagePhase::Fetch => FETCH,
+            PackagePhase::Transfer => TRANSFER,
+            PackagePhase::Provider => unreachable!("provider is not a container"),
+        };
+        let oom = outcome == (Outcome::OomKilled { phase: index });
+        let (duration, signal) = if state.terminated {
+            monitor::container_measurements(pod, PACKAGE_PHASES, index)
+        } else {
+            (None, None)
+        };
+        if state.started || state.exit_code.is_some() || signal.is_some() || oom {
+            self.phase_start(progress, phase).await?;
+        }
+        if state.terminated || oom {
+            self.phase_end(
+                progress,
+                phase,
+                PhaseEnd {
+                    success: state.exit_code == Some(0) && !oom,
+                    duration,
+                    exit_code: state.exit_code,
+                    signal,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn close_unfinished(&mut self, progress: &mut Progress) -> Result<()> {
+        if progress.transfer_started {
+            // A transfer is known to have run even if a final build snapshot
+            // was unavailable before the attempt was interrupted.
+            progress.log_finalized = true;
+            self.phase_start(progress, PackagePhase::Transfer).await?;
+        }
+        for phase in PackagePhase::ALL {
+            self.phase_end(progress, phase, PhaseEnd::FAILED).await?;
+        }
+        Ok(())
+    }
+
+    async fn note(&mut self, progress: &mut Progress, note: &str) -> Result<()> {
+        self.append(progress, b"\nubs-worker: ").await?;
+        self.append(progress, note.as_bytes()).await?;
+        self.append(progress, b"\n").await?;
+        Ok(())
+    }
+
+    async fn report(
+        &mut self,
+        job: &Job,
+        progress: &mut Progress,
+        outcome: JobOutcome,
+        note: &str,
+    ) -> Result<Completion> {
+        self.close_unfinished(progress).await?;
+        self.note(progress, note).await?;
+        self.checkpoint(&job.root, progress).await?;
+        Ok(Completion::Report(Report::failure(outcome)))
+    }
+
     async fn follow(
         &mut self,
         controller: &Controller,
         pod_name: &str,
         progress: &mut Progress,
-        job: &Job,
     ) -> Result<()> {
         if progress.log_finalized {
             return Ok(());
@@ -949,20 +1219,17 @@ impl BuildLogs {
                 .await
                 .ok();
         }
-        self.drain_follow(progress, job).await?;
-        self.log.sync_data().await?;
-        Ok(())
+        self.drain_follow(progress).await
     }
 
-    async fn drain_follow(&mut self, progress: &mut Progress, job: &Job) -> Result<()> {
+    async fn drain_follow(&mut self, progress: &mut Progress) -> Result<()> {
         let deadline = Instant::now() + LOG_POLL;
-        while let Some(stream) = &mut self.stream {
+        while progress.log_bytes < self.limit
+            && let Some(stream) = &mut self.stream
+        {
             match time::timeout_at(deadline, stream.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
-                    self.chunk(chunk.as_ref(), progress, job).await?;
-                    if progress.log_bytes >= job.runtime.config.build.logsizelimit {
-                        break;
-                    }
+                    self.chunk(chunk.as_ref(), progress).await?;
                 }
                 Ok(_) => {
                     self.stream = None;
@@ -979,13 +1246,12 @@ impl BuildLogs {
         controller: &Controller,
         pod_name: &str,
         progress: &mut Progress,
-        job: &Job,
     ) -> Result<()> {
         if progress.log_finalized {
             return Ok(());
         }
         // The live stream can still carry bytes from an older, rotated log.
-        self.drain_follow(progress, job).await?;
+        self.drain_follow(progress).await?;
         self.stream = None;
         self.frame.clear();
         let Ok(mut stream) = controller
@@ -993,26 +1259,24 @@ impl BuildLogs {
             .snapshot_pod_logs(&controller.cfg.namespace, pod_name, "build")
             .await
         else {
-            self.log.sync_data().await?;
             return Ok(());
         };
         let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
         let complete = loop {
-            if progress.log_bytes >= job.runtime.config.build.logsizelimit {
+            if progress.log_bytes >= self.limit {
                 break true;
             }
             match time::timeout_at(deadline, stream.chunk()).await {
-                Ok(Ok(Some(chunk))) => self.chunk(chunk.as_ref(), progress, job).await?,
+                Ok(Ok(Some(chunk))) => self.chunk(chunk.as_ref(), progress).await?,
                 Ok(Ok(None)) => break true,
                 Ok(Err(_)) | Err(_) => break false,
             }
         };
-        self.log.sync_data().await?;
         progress.log_finalized = complete;
         Ok(())
     }
 
-    async fn chunk(&mut self, chunk: &[u8], progress: &mut Progress, job: &Job) -> Result<()> {
+    async fn chunk(&mut self, chunk: &[u8], progress: &mut Progress) -> Result<()> {
         for part in chunk.split_inclusive(|byte| *byte == b'\n') {
             if let Some(text) = line(&mut self.frame, part)? {
                 let log = pod::BuildLog::decode(text)?;
@@ -1031,15 +1295,7 @@ impl BuildLogs {
                             .await?;
                     }
                     let from = progress.source_offset.saturating_sub(log.offset) as usize;
-                    let limit = job
-                        .runtime
-                        .config
-                        .build
-                        .logsizelimit
-                        .saturating_sub(progress.log_bytes);
-                    let bytes = &log.bytes[from..];
-                    self.append(progress, &bytes[..bytes.len().min(limit as usize)])
-                        .await?;
+                    self.append(progress, &log.bytes[from..]).await?;
                     progress.source_offset = end;
                     progress.last_log = state::now();
                 }
@@ -1052,15 +1308,104 @@ impl BuildLogs {
     }
 
     async fn append(&mut self, progress: &mut Progress, bytes: &[u8]) -> io::Result<()> {
-        self.log.write_all(bytes).await?;
-        progress.log_bytes += bytes.len() as u64;
+        let remaining =
+            usize::try_from(self.limit.saturating_sub(progress.log_bytes)).unwrap_or(usize::MAX);
+        let bytes = &bytes[..bytes.len().min(remaining)];
+        if !bytes.is_empty() {
+            self.log.write_all(bytes).await?;
+            progress.log_bytes += bytes.len() as u64;
+        }
         Ok(())
+    }
+
+    async fn append_record(&mut self, progress: &mut Progress, record: &str) -> io::Result<bool> {
+        if record.len() as u64 > self.limit.saturating_sub(progress.log_bytes) {
+            return Ok(false);
+        }
+        self.append(progress, record.as_bytes()).await?;
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw_frame(offset: u64, bytes: &[u8]) -> String {
+        format!("UBS_WORKER_LOG_V1 {offset} {}\n", STANDARD.encode(bytes))
+    }
+
+    #[tokio::test]
+    async fn package_log_recovers_phase_records_and_replays_only_unseen_raw_bytes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(".build.log");
+        fs::File::create(&path).await?;
+        let mut progress = Progress::default();
+        let mut log = BuildLogs::open(root.path(), &progress, 4_096).await?;
+        log.phase_start(&mut progress, PackagePhase::Provider)
+            .await?;
+        log.phase_end(&mut progress, PackagePhase::Provider, PhaseEnd::FAILED)
+            .await?;
+        log.chunk(raw_frame(0, b"abc").as_bytes(), &mut progress)
+            .await?;
+        log.checkpoint(root.path(), &progress).await?;
+        // Uncommitted bytes can reach the file before the durable checkpoint.
+        log.chunk(raw_frame(3, b"uncommitted").as_bytes(), &mut progress)
+            .await?;
+        log.log.sync_data().await?;
+        drop(log);
+
+        let mut progress = Progress::load(root.path())?;
+        let mut log = BuildLogs::open(root.path(), &progress, 4_096).await?;
+        log.phase_start(&mut progress, PackagePhase::Provider)
+            .await?;
+        log.phase_end(&mut progress, PackagePhase::Provider, PhaseEnd::FAILED)
+            .await?;
+        log.chunk(raw_frame(0, b"abc").as_bytes(), &mut progress)
+            .await?;
+        log.chunk(raw_frame(2, b"c\xffx").as_bytes(), &mut progress)
+            .await?;
+        log.phase_start(&mut progress, PackagePhase::Transfer)
+            .await?;
+        log.checkpoint(root.path(), &progress).await?;
+        drop(log);
+
+        let mut progress = Progress::load(root.path())?;
+        let mut log = BuildLogs::open(root.path(), &progress, 4_096).await?;
+        log.phase_start(&mut progress, PackagePhase::Transfer)
+            .await?;
+        log.phase_end(&mut progress, PackagePhase::Transfer, PhaseEnd::FAILED)
+            .await?;
+        log.checkpoint(root.path(), &progress).await?;
+        let archived = fs::read(path).await?;
+        assert_eq!(progress.source_offset, 5);
+        assert!(archived.windows(5).any(|bytes| bytes == b"abc\xffx"));
+        let archived = String::from_utf8_lossy(&archived);
+        assert!(!archived.contains("uncommitted"));
+        assert_eq!(archived.matches("phase=provider_prepare").count(), 2);
+        assert_eq!(archived.matches("phase=artifacts_collect").count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn package_log_gap_and_terminal_notes_cannot_exceed_cap() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(".build.log");
+        fs::File::create(&path).await?;
+        let mut progress = Progress::default();
+        let mut log = BuildLogs::open(root.path(), &progress, 8).await?;
+        log.chunk(raw_frame(20, b"payload").as_bytes(), &mut progress)
+            .await?;
+        log.phase_start(&mut progress, PackagePhase::Transfer)
+            .await?;
+        log.note(&mut progress, "Kubernetes build log limit reached")
+            .await?;
+        log.checkpoint(root.path(), &progress).await?;
+        assert_eq!(fs::read(path).await?.as_slice(), b"\n[worker");
+        assert_eq!(progress.source_offset, 27);
+        assert_eq!(progress.package_log_phases, 0);
+        Ok(())
+    }
 
     #[test]
     fn only_pending_pods_are_rejected_after_the_schedule_deadline() {

@@ -69,6 +69,7 @@ pub(super) fn select<'a>(
     let asan_solv = closure(workspace, ["ubs-solv-sys", "ubs-solv"])?;
     let source_corpus = closure(workspace, ["ubs-source"])?;
     let builder_corpus = closure(workspace, ["ubs-builder"])?;
+    let binary_corpus = closure(workspace, ["ubs-publisher", "ubs-repostore", "ubs-signer"])?;
     let mut reasons = BTreeMap::new();
     for path in input.split_terminator('\0') {
         ensure!(
@@ -83,6 +84,19 @@ pub(super) fn select<'a>(
         }
         if affects_recipe_corpus(path) {
             reasons.entry("recipe_corpus").or_insert(path);
+        }
+        if path.starts_with("crates/ubs-model/")
+            || path.starts_with("crates/ubs-source/")
+            || path.starts_with(".github/actions/ci-changes/")
+            || matches!(
+                path,
+                "xtask/src/ci_changes.rs"
+                    | "xtask/src/architecture/changes.rs"
+                    | "xtask/src/architecture/changes/tests.rs"
+                    | ".github/workflows/ci.yml"
+            )
+        {
+            reasons.entry("xml_corpus").or_insert(path);
         }
         let file = Path::new(path);
         let member = file.ancestors().find_map(|dir| members.get(dir));
@@ -139,11 +153,67 @@ pub(super) fn select<'a>(
         if verify_solv || affected(&asan_solv) {
             reasons.entry("asan_solv").or_insert(path);
         }
+        if path.starts_with("crates/ubs-solv/")
+            || path.starts_with("crates/ubs-solv-sys/")
+            || path.starts_with("crates/ubs-scheduler/")
+            || path.starts_with(".github/actions/ci-changes/")
+            || matches!(
+                path,
+                "deploy/staging/seed/slfo.prjconf"
+                    | ".github/workflows/ci.yml"
+                    | ".github/workflows/solv.yml"
+                    | "xtask/src/ci_changes.rs"
+                    | "xtask/src/architecture/changes.rs"
+                    | "xtask/src/architecture/changes/tests.rs"
+            )
+        {
+            reasons.entry("solver_corpus").or_insert(path);
+        }
         if ci || affected(&source_corpus) {
             reasons.entry("source_corpus").or_insert(path);
         }
         if ci || affected(&builder_corpus) {
             reasons.entry("builder_corpus").or_insert(path);
+        }
+        if ci
+            || affected(&binary_corpus)
+            || path.starts_with("testdata/binary-corpus/")
+            || path == ".github/corpus-images.txt"
+        {
+            reasons.entry("binary_corpus").or_insert(path);
+        }
+        if ci
+            || path.starts_with("crates/ubs-worker/src/provider/podman")
+            || path.starts_with("crates/ubs-builder/src/runtime/")
+            || path.starts_with("crates/ubs-builder/tests/fixtures/openeuler_zlib/")
+            || matches!(
+                path,
+                "crates/ubs-worker/src/executor/podman.rs"
+                    | "crates/ubs-builder/src/bin/ubs-builder-runner.rs"
+                    | "deploy/container/Containerfile"
+                    | "deploy/container/smoke.sh"
+                    | ".github/scripts/worker-podman-smoke.sh"
+                    | "crates/ubs-worker/tests/rootless_podman.rs"
+                    | "crates/ubs-worker/tests/fixtures/podman-smoke.spec"
+                    | "crates/ubs-worker/tests/fixtures/project-public-key.asc"
+                    | "crates/ubs-worker/tests/support/gateway.rs"
+                    | "crates/ubs-worker/tests/support/idp.rs"
+                    | "crates/ubs-worker/tests/support/leap_rpm.rs"
+                    | "crates/ubs-worker/tests/support/mod.rs"
+                    | "crates/ubs-worker/tests/support/openeuler_rpm.rs"
+                    | "crates/ubs-worker/tests/support/replay.rs"
+                    | "crates/ubs-worker/tests/support/rpm.rs"
+                    | "crates/ubs-worker/tests/support/storage.rs"
+                    | "crates/ubs-worker/tests/support/tls.rs"
+                    | "crates/ubs-worker/tests/support/worker.rs"
+                    | "crates/ubs-builder/tests/fixtures/leap_patch/file-attributes.spec"
+                    | "crates/ubs-builder/tests/fixtures/leap_patch/inspection-rpms.lock"
+                    | "crates/ubs-builder/tests/fixtures/leap_patch/prepare.sh"
+                    | "crates/ubs-builder/tests/fixtures/leap_patch/rpms.lock"
+                    | "crates/ubs-builder/tests/fixtures/leap_patch/support.rs"
+            )
+        {
+            reasons.entry("podman_smoke").or_insert(path);
         }
     }
 
@@ -156,10 +226,14 @@ pub(super) fn select<'a>(
         loom: reasons.contains_key("loom"),
         miri: reasons.contains_key("miri"),
         asan_solv: reasons.contains_key("asan_solv"),
+        solver_corpus: reasons.contains_key("solver_corpus"),
         source_corpus: reasons.contains_key("source_corpus"),
         builder_corpus: reasons.contains_key("builder_corpus"),
+        podman_smoke: reasons.contains_key("podman_smoke"),
         rust_tests: reasons.contains_key("rust_tests"),
         recipe_corpus: reasons.contains_key("recipe_corpus"),
+        binary_corpus: reasons.contains_key("binary_corpus"),
+        xml_corpus: reasons.contains_key("xml_corpus"),
         reasons,
     })
 }

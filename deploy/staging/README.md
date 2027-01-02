@@ -1173,7 +1173,8 @@ cause and advance to a compatible release.
 
 ### Enable and verify MCP
 
-Staging enables only `https://api.ubs-stag.jcsmt.com/mcp/readonly`. Its
+Staging enables `https://api.ubs-stag.jcsmt.com/mcp` for read/write calls and
+`https://api.ubs-stag.jcsmt.com/mcp/readonly` for read-only calls. The
 shared resource audience is `https://api.ubs-stag.jcsmt.com/mcp`. Discovery
 is at `/.well-known/oauth-protected-resource/mcp` on the same API hostname.
 Use the `ubs-mcp-agent` client with issuer
@@ -1207,10 +1208,12 @@ to be withdrawn.
 Apply both updated Job templates with nightly still suspended. After building
 the selected revision's image set, run a non-destructive release Job. From a
 workstation that can reach the API hostname, run
-`bash deploy/staging/check-mcp.sh` to verify discovery, the anonymous
-challenge and the absence of the write endpoint. Verify a read-only tool call
-with a fresh MCP token, that a public API audience is rejected, and that Web,
-API, CLI and seed builds still work.
+`bash deploy/staging/check-mcp.sh` to verify shared discovery and the anonymous
+Bearer challenge on both endpoints. With a fresh MCP token, verify a read
+tool call on `/mcp/readonly` and a write tool call on `/mcp` in a disposable
+package. Write permissions are still enforced by the API. Verify that a
+public API audience is rejected and that Web, API, CLI and seed builds still work.
+To withdraw only the read/write endpoint, set `mcp.endpoints: readonly`.
 
 The deployer creates the two internal workload TLS Secrets when needed.
 Clean deploy and normal releases retain them. If preflight reports a missing
@@ -1616,3 +1619,52 @@ For Debian, Arch, or Alpine coverage, configure a separate certified
 test projects to it, and verify that each publishes downloadable artifacts.
 Kata satisfies `vm` isolation, but not a strict `kvm` policy. Do not
 relax project isolation to move builds to that pool.
+
+### Upgrade the physical Staging workers
+
+Upgrade `ci-k3s-1` and `ci-k3s-2` one at a time. Each host runs
+`ubs-worker-kvm@staging-kvm.service` (pool `staging-kvm`, port `9464`)
+and `ubs-worker-podman@staging-podman.service` (pool `staging-podman`,
+port `9466`). The KVM unit is a site-local copy of `ubs-worker@.service`.
+Both units read `/etc/ubs/worker-<instance>.yaml`.
+
+On each Leap 16.0 host, run [upgrade-worker.sh](upgrade-worker.sh) from
+the repository checkout. Record the previous verified binary and save
+the Podman config for [rollback](../release/README.md#upgrade-or-roll-back).
+Set `commit` to the target 40-character commit SHA or pass the verified
+tagged image or digest directly (not `latest`).
+
+```sh
+deploy/staging/upgrade-worker.sh --dry-run "${commit:?set the release commit}"
+sudo deploy/staging/upgrade-worker.sh "$commit"
+```
+
+Dry run prints the plan without pulling an image, reading host configs,
+or changing the host. The upgrade retries the pull before taking either
+unit offline. It then stops and drains both units, installs the new
+binary with `install -m 0755`, and uses `restorecon` if available
+(required on SELinux Enforcing hosts). Never `mv` the binary from `/tmp`
+or `podman cp` it directly into `/usr/bin`: a leftover
+`container_var_run_t` label can cause systemd `203/EXEC Permission denied`.
+
+The script replaces `ghcr.io/kailiu42/ubs-worker:sha-…` image values under
+the block-style `workloads.package.images` map in the Podman config.
+If you use a different tag or registry, retain the saved config with
+the standard image pins for a later upgrade to a different release. See
+[Podman worker upgrades](../worker/README.md#upgrade-an-existing-podman-worker).
+It validates the KVM config as root and the Podman config as
+`staging-podman` before starting either service. Continue to the next
+host only when both local `/readyz` endpoints return HTTP `200`.
+
+If an upgrade fails after draining the units, do not continue to the
+next host. To roll back, stop and drain both units on the affected host,
+restore the previous verified binary with `install` and `restorecon`,
+restore the saved Podman config, and repeat config validation, startup,
+and readiness checks.
+
+Check script changes from the repository root:
+
+```sh
+bash -n deploy/staging/upgrade-worker.sh
+shellcheck deploy/staging/upgrade-worker.sh
+```

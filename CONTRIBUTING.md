@@ -114,7 +114,7 @@ dependencies through normal and build dependencies.
 
 | Runs | Changed inputs |
 | --- | --- |
-| All conditional jobs except `recipe-corpus` | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, or any path under `crates/` that no longer maps to a workspace member |
+| All conditional jobs except `recipe-corpus` and `xml-corpus` | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, or any path under `crates/` that no longer maps to a workspace member |
 | `helm` | `deploy/helm/**`, `deploy/kind/**`, `deploy/staging/**`, `deploy/container/*.sh`, or the `ubs-admin` dependency closure |
 | `proto` | `crates/ubs-proto/**` |
 | `fuzz-smoke` | Dependency closures of the packages in `verify-plan.fuzz`; changes under a crate's `fuzz/` count as changes to that crate |
@@ -125,6 +125,7 @@ dependencies through normal and build dependencies.
 | `fuzz-smoke`, `loom`, `miri`, and `asan-solv` | `architecture.toml`, `.github/verify-tools.env`, or `.github/scripts/verify-plan.jq` |
 | `source-corpus` | `ubs-source` dependency closure, including `crates/ubs-source/tests/fixtures/source-corpus/**` |
 | `recipe-corpus` | `crates/ubs-buildrecipe/**`, `crates/ubs-worker/src/executor/native_inputs.rs`, `crates/ubs-worker/src/executor/native_inputs/**`, `deploy/staging/seed/slfo.prjconf`, `deploy/staging/seed/prjconf`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, `xtask/src/architecture/changes/tests.rs`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, `.github/scripts/test-gate.jq`, or `.github/scripts/test-gate-test.sh` |
+| `xml-corpus` | `crates/ubs-model/**`, `crates/ubs-source/**`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, `xtask/src/architecture/changes/tests.rs`, `.github/actions/ci-changes/**`, or `.github/workflows/ci.yml` |
 
 `fuzz-smoke` reports the combined result of the `fuzz-smoke-run (<package>)`
 matrix, with one job per fuzz project. Each target gets `480s / target count`

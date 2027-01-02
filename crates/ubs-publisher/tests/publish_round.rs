@@ -2,7 +2,11 @@
 mod apk;
 #[path = "publish_round/arch.rs"]
 mod arch;
+#[path = "../../../testdata/binary-corpus/corpus.rs"]
+mod binary_corpus;
 pub mod common;
+#[path = "publish_round/corpus.rs"]
+mod corpus;
 #[path = "publish_round/transfer.rs"]
 mod transfer;
 #[path = "publish_round/unsupported_policy.rs"]
