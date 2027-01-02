@@ -65,6 +65,14 @@ pub(crate) struct Capacity {
     #[serde(default, deserialize_with = "size_text::optional_mib_u64")]
     #[schemars(schema_with = "size_text::optional_mib_u64_schema")]
     pub(crate) disk: Option<u64>,
+    /// Local aggregate CPU multiplier; does not increase a single build's limit.
+    #[serde(default = "one_f64")]
+    #[schemars(range(min = 1, max = 4))]
+    pub(crate) cpu_overcommit_ratio: f64,
+    /// Local aggregate memory multiplier; does not increase a single build's limit.
+    #[serde(default = "one_f64")]
+    #[schemars(range(min = 1, max = 2))]
+    pub(crate) memory_overcommit_ratio: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -241,6 +249,10 @@ const fn one() -> u32 {
     1
 }
 
+const fn one_f64() -> f64 {
+    1.0
+}
+
 const fn seconds<const N: u64>() -> Duration {
     Duration::from_secs(N)
 }
@@ -346,6 +358,15 @@ impl WorkerConfig {
 
     pub(crate) fn vm(&self) -> &Vm {
         self.provider.vm()
+    }
+
+    pub(crate) fn overcommit(&self) -> (f64, f64) {
+        self.capacity.as_ref().map_or((1.0, 1.0), |capacity| {
+            (
+                capacity.cpu_overcommit_ratio,
+                capacity.memory_overcommit_ratio,
+            )
+        })
     }
 
     pub(crate) fn native_kvm(&self) -> Option<&NativeKvm> {
@@ -541,6 +562,14 @@ impl WorkerConfig {
                 capacity.cpu_millis != Some(0),
                 "capacity.cpu_millis must be positive"
             );
+            ensure!(
+                (1.0..=4.0).contains(&capacity.cpu_overcommit_ratio),
+                "capacity.cpu_overcommit_ratio must be between 1 and 4"
+            );
+            ensure!(
+                (1.0..=2.0).contains(&capacity.memory_overcommit_ratio),
+                "capacity.memory_overcommit_ratio must be between 1 and 2"
+            );
         }
         ensure!(
             !self.oidc.scope.trim().is_empty() && !self.oidc.scope.chars().any(char::is_control),
@@ -602,6 +631,10 @@ impl WorkerConfig {
         validate_https("oidc.issuer", &self.oidc.issuer)?;
         self.storage.trusted()?;
         if self.vm_type() == VmType::Kube {
+            ensure!(
+                self.overcommit() == (1.0, 1.0),
+                "Kubernetes workers cannot overcommit CPU or memory capacity"
+            );
             ensure!(
                 self.storage.client_identity_file.is_none(),
                 "Kubernetes workers cannot use storage.client_identity_file"
@@ -1414,6 +1447,45 @@ cache: {dir: /var/cache/ubs-worker}
 "#;
 
     #[test]
+    fn local_capacity_overcommit_validates_ratios() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(load_test_config(dir.path(), YAML)?.overcommit(), (1.0, 1.0));
+        for (settings, expected) in [
+            ("", (1.0, 1.0)),
+            (
+                "cpu_overcommit_ratio: 1, memory_overcommit_ratio: 1",
+                (1.0, 1.0),
+            ),
+            (
+                "cpu_overcommit_ratio: 2.5, memory_overcommit_ratio: 1.5",
+                (2.5, 1.5),
+            ),
+            (
+                "cpu_overcommit_ratio: 4, memory_overcommit_ratio: 2",
+                (4.0, 2.0),
+            ),
+        ] {
+            let yaml = format!("{YAML}\ncapacity: {{{settings}}}\n");
+            assert_eq!(load_test_config(dir.path(), &yaml)?.overcommit(), expected);
+        }
+        for (field, max, above) in [
+            ("cpu_overcommit_ratio", 4, "4.01"),
+            ("memory_overcommit_ratio", 2, "2.01"),
+        ] {
+            for invalid in ["0", "-1", "0.5", ".nan", ".inf", above] {
+                let yaml = format!("{YAML}\ncapacity: {{{field}: {invalid}}}\n");
+                let error = load_test_config(dir.path(), &yaml).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("capacity.{field} must be between 1 and {max}"),
+                    "{invalid}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn kube_uses_runtime_class_presence_and_rejects_legacy_fields() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let image = format!("registry.example/worker@sha256:{}", "a".repeat(64));
@@ -1428,6 +1500,17 @@ cache: {dir: /var/cache/ubs-worker}
             )
         };
         let userns = load_test_config(dir.path(), &yaml)?;
+        for field in ["cpu_overcommit_ratio", "memory_overcommit_ratio"] {
+            let unit_ratio = yaml.replace("capacity: {", &format!("capacity: {{{field}: 1, "));
+            load_test_config(dir.path(), &unit_ratio)?;
+            let overcommitted = yaml.replace("capacity: {", &format!("capacity: {{{field}: 1.5, "));
+            assert_eq!(
+                load_test_config(dir.path(), &overcommitted)
+                    .unwrap_err()
+                    .to_string(),
+                "Kubernetes workers cannot overcommit CPU or memory capacity"
+            );
+        }
         let kube = userns.kubernetes().context("missing Kubernetes settings")?;
         assert!(!kube.is_kata());
         assert_eq!(kube.input_bytes(), 1024 * crate::resources::MIB);

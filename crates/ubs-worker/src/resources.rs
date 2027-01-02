@@ -29,7 +29,10 @@ pub(crate) enum Execution {
 }
 
 pub(crate) struct Resources {
+    // Aggregate budget shared by concurrent slots.
     capacity: ResourceVector,
+    // Unscaled budget for any single grant, including its overhead.
+    ceiling: ResourceVector,
     // Disk budget for offer geometry. For Podman it is also the grant budget.
     certified_disk_budget: u64,
     overhead: ResourceVector,
@@ -88,6 +91,7 @@ impl Resources {
             };
             return Ok(Self {
                 capacity,
+                ceiling: capacity,
                 certified_disk_budget: capacity.disk_bytes,
                 overhead: ResourceVector {
                     disk_bytes: kube.disk_overhead_bytes(),
@@ -208,8 +212,22 @@ impl Resources {
             memory_overhead: crate::executor::native::memory_overhead(config, profile),
             root_overcommit_ratio: profile.root_overcommit_ratio,
         });
+        let ceiling = capacity;
+        let (cpu_ratio, memory_ratio) = config.overcommit();
+        if (cpu_ratio, memory_ratio) != (1.0, 1.0) {
+            capacity.cpu_millis = overcommit(ceiling.cpu_millis, cpu_ratio, 1);
+            capacity.memory_bytes = overcommit(ceiling.memory_bytes, memory_ratio, MIB);
+            tracing::info!(
+                base_cpu_millis = ceiling.cpu_millis,
+                base_memory_bytes = ceiling.memory_bytes,
+                aggregate_cpu_millis = capacity.cpu_millis,
+                aggregate_memory_bytes = capacity.memory_bytes,
+                "local build CPU and memory overcommit enabled"
+            );
+        }
         Ok(Self {
             capacity,
+            ceiling,
             certified_disk_budget,
             overhead: if config.yocto().is_some() {
                 ResourceVector {
@@ -340,7 +358,7 @@ impl Resources {
                 self.overhead
             }
         };
-        let available = subtract(self.capacity, overhead);
+        let available = subtract(self.cap_grant(self.capacity), overhead);
         if !fits(charge, available)
             || (self.vm == VmType::Kube && grant.cpu_limit_millis > available.cpu_millis)
         {
@@ -361,6 +379,7 @@ impl Resources {
 
     pub(crate) fn advertised(&self, remaining: ResourceVector) -> ResourceVector {
         // Wire quantities are the largest grant we can still accept, excluding overhead.
+        let remaining = self.cap_grant(remaining);
         let mut available = subtract(remaining, self.overhead);
         if let Some(native) = &self.native {
             let native_disk =
@@ -376,6 +395,12 @@ impl Resources {
         if let Some(slot) = self.podman_slot_disk {
             available.disk_bytes = available.disk_bytes / slot * slot;
         }
+        available
+    }
+
+    fn cap_grant(&self, mut available: ResourceVector) -> ResourceVector {
+        available.cpu_millis = available.cpu_millis.min(self.ceiling.cpu_millis);
+        available.memory_bytes = available.memory_bytes.min(self.ceiling.memory_bytes);
         available
     }
 
@@ -407,7 +432,7 @@ impl Resources {
         self.overhead.cpu_millis = overhead.cpu_millis;
         self.overhead.memory_bytes = overhead.memory_bytes;
         ensure!(
-            fits(self.overhead, self.capacity),
+            fits(self.overhead, self.ceiling),
             "Kubernetes overhead exceeds worker capacity"
         );
         Ok(())
@@ -417,6 +442,7 @@ impl Resources {
     pub(crate) fn fixture(capacity: ResourceVector) -> Self {
         Self {
             capacity,
+            ceiling: capacity,
             certified_disk_budget: capacity.disk_bytes,
             overhead: ResourceVector::default(),
             native: Some(NativeCharge {
@@ -444,6 +470,7 @@ impl Resources {
     pub(crate) fn pod_fixture(capacity: ResourceVector, overhead: ResourceVector) -> Self {
         Self {
             capacity,
+            ceiling: capacity,
             certified_disk_budget: capacity.disk_bytes,
             overhead,
             native: None,
@@ -452,6 +479,15 @@ impl Resources {
             delegated: false,
         }
     }
+}
+
+fn overcommit(base: u64, ratio: f64, unit: u64) -> u64 {
+    if ratio == 1.0 {
+        return base;
+    }
+    // Scale whole accounting units and keep the result aligned even at saturation.
+    let scaled_units = ((base / unit) as f64 * ratio) as u64;
+    scaled_units.min(u64::MAX / unit) * unit
 }
 
 fn dynamic_disk_class(min: u64, max: u64) -> Option<DiskClass> {
@@ -613,6 +649,56 @@ provider:
                 );
             }
         }
+    }
+
+    #[test]
+    fn podman_limits_each_grant_and_accounts_for_aggregate_overcommit() -> Result<()> {
+        let yaml = PODMAN_WORKER.replace("slots: 2", "slots: 4");
+        let base = vector(4000, 7 * MIB + 1, 0);
+        let resources =
+            |config: &WorkerConfig| Resources::with_local_disk(config, base, 40 * GIB, 0, 0, true);
+        let default = resources(&serde_saphyr::from_str(&format!("{yaml}{PODMAN_RPM}"))?)?;
+        let fixed_disk = 34 * GIB / 4;
+        let at_rest = vector(4000, 7 * MIB + 1, 34 * GIB);
+        assert_eq!(default.remaining([]), at_rest);
+        assert_eq!(default.advertised(default.remaining([])), at_rest);
+
+        let config = serde_saphyr::from_str(&format!(
+            "{yaml}{PODMAN_RPM}capacity: {{cpu_overcommit_ratio: 2, memory_overcommit_ratio: 1.5}}\n"
+        ))?;
+        let scaled = resources(&config)?;
+        assert_eq!(scaled.remaining([]), vector(8000, 10 * MIB, 34 * GIB));
+        assert_eq!(scaled.advertised(scaled.remaining([])), at_rest);
+
+        let grant = ResourceGrant {
+            charged: Some(vector(1000, 2 * MIB, fixed_disk)),
+            jobs: 2,
+            cpu_limit_millis: 2000,
+        };
+        let charge = scaled.charge(&grant, Execution::RootlessPodman).unwrap();
+        assert_eq!(charge, vector(2000, 2 * MIB, fixed_disk));
+        assert!(!fits(charge, default.remaining([charge; 2])));
+        for running in 0..4 {
+            assert!(fits(
+                charge,
+                scaled.remaining([charge; 4].into_iter().take(running))
+            ));
+        }
+        let free = scaled.remaining([charge; 4]);
+        assert_eq!(scaled.advertised(free), vector(0, 2 * MIB, 0));
+        assert!(!fits(charge, free));
+        assert!(fits(charge, scaled.remaining([charge; 3])));
+        assert_eq!(
+            scaled.charge(
+                &ResourceGrant {
+                    cpu_limit_millis: 4001,
+                    ..grant
+                },
+                Execution::RootlessPodman
+            ),
+            Err(RejectReason::ExceedsCapacity)
+        );
+        Ok(())
     }
 
     #[test]
@@ -814,6 +900,46 @@ cache: {{dir: {root}/cache}}
                 );
             }
         }
+        fs::write(
+            &config_path,
+            format!("{yaml}capacity: {{cpu_overcommit_ratio: 2, memory_overcommit_ratio: 1.5}}\n"),
+        )?;
+        let overcommitted = WorkerConfig::load(&config_path)?;
+        let (resources, hello, _) = qualify(&overcommitted, 64 * GIB, 48 * GIB, 2 * GIB)?;
+        let native = resources.native.as_ref().unwrap();
+        let memory = 16 * GIB - native.memory_overhead;
+        let available = resources.remaining([]);
+        assert_eq!(available.cpu_millis, 8000);
+        assert_eq!(available.memory_bytes, 24 * GIB);
+        let advertised = hello.capacity.unwrap();
+        assert_eq!(advertised.cpu_millis, 4000);
+        assert_eq!(advertised.memory_bytes, memory);
+        let grant_memory = memory / MIB * MIB;
+        let mut grant = ResourceGrant {
+            charged: Some(vector(1000, grant_memory, GIB)),
+            cpu_limit_millis: 4000,
+            jobs: 4,
+        };
+        let charge = resources.charge(&grant, Execution::NativeKvm).unwrap();
+        assert_eq!(charge.cpu_millis, 4000);
+        assert_eq!(charge.memory_bytes, grant_memory + native.memory_overhead);
+        let free = resources.remaining([charge]);
+        assert_eq!(
+            resources.advertised(free).memory_bytes,
+            available.memory_bytes - charge.memory_bytes - native.memory_overhead
+        );
+        assert!(!fits(charge, free));
+        grant.cpu_limit_millis += 1;
+        assert_eq!(
+            resources.charge(&grant, Execution::NativeKvm),
+            Err(RejectReason::ExceedsCapacity)
+        );
+        grant.cpu_limit_millis -= 1;
+        grant.charged.as_mut().unwrap().memory_bytes += MIB;
+        assert_eq!(
+            resources.charge(&grant, Execution::NativeKvm),
+            Err(RejectReason::ExceedsCapacity)
+        );
         Ok(())
     }
 
@@ -1029,7 +1155,8 @@ cache: {{dir: {root}/cache}}
     #[test]
     fn kube_checks_enforceable_cpu_limit_against_capacity() {
         let capacity = vector(2000, 4 * MIB, 31 * MIB);
-        let mut resources = Resources::pod_fixture(capacity, vector(250, MIB, MIB));
+        let overhead = vector(250, MIB, MIB);
+        let resources = Resources::pod_fixture(capacity, overhead);
         let grant = ResourceGrant {
             cpu_limit_millis: 2000,
             charged: Some(vector(1000, 2 * MIB, 4 * MIB)),
@@ -1039,7 +1166,13 @@ cache: {{dir: {root}/cache}}
             resources.charge(&grant, Execution::NativePod),
             Err(RejectReason::ExceedsCapacity)
         );
-        resources.capacity.cpu_millis = 2250;
+        let resources = Resources::pod_fixture(
+            ResourceVector {
+                cpu_millis: 2250,
+                ..capacity
+            },
+            overhead,
+        );
         assert_eq!(
             resources.charge(&grant, Execution::NativePod),
             Ok(vector(1250, 3 * MIB, 5 * MIB))
