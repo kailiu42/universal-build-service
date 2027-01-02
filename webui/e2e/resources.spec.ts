@@ -52,7 +52,9 @@ test("opens project resource policy and saves a worker pool by keyboard", async 
     route.fulfill({ json: admin }),
   );
   await page.route(optionsPath, (route) =>
-    route.fulfill({ json: { capabilities: [], worker_pools: ["standby"] } }),
+    route.fulfill({
+      json: { capabilities: [], worker_pools: ["standby", "archive"] },
+    }),
   );
   let document = { ...resourcePolicy("admin"), project_policy: null };
   let etag = '"project-policy-1"';
@@ -86,6 +88,12 @@ test("opens project resource policy and saves a worker pool by keyboard", async 
   await page.keyboard.press("Enter");
   const pool = page.getByLabel("Worker pool", { exact: true });
   await expect(pool).toBeEnabled();
+  await expect(pool.locator("option")).toHaveText([
+    "Inherit",
+    "archive",
+    "builders",
+    "standby",
+  ]);
   await tabTo(page, pool);
   await page.keyboard.press("End");
   await expect(pool).toHaveValue("standby");

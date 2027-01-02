@@ -102,7 +102,7 @@ async function addRow(group: Locator, producer: string) {
   await button(group, "Add row").press("Enter");
   const targetField = group.getByLabel("Target", { exact: true }).last();
   await expect(targetField).toBeFocused();
-  await targetField.press("ArrowDown");
+  await targetField.press("End");
   await expect(targetField).toHaveValue(target);
   await targetField.press("Tab");
   const producerField = group.getByLabel("Producer", { exact: true }).last();

@@ -1,6 +1,6 @@
 import { QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { RouterProvider, createMemoryHistory } from "@tanstack/react-router";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, test } from "vitest";
@@ -70,14 +70,17 @@ function RetainX86Request() {
   return null;
 }
 
-function openResources(retainX86Request = false) {
+function openResources(
+  retainX86Request = false,
+  initialUrl = `${route}?repository=standard&arch=x86_64`,
+) {
   server.use(
     http.get(`${api}/resource-policy`, () =>
       HttpResponse.json(policy, { headers: { ETag: '"v1"' } }),
     ),
   );
   const history = createMemoryHistory({
-    initialEntries: [`${route}?repository=standard&arch=x86_64`],
+    initialEntries: [initialUrl],
   });
   render(
     <QueryClientProvider client={queryClient}>
@@ -88,7 +91,7 @@ function openResources(retainX86Request = false) {
   return history;
 }
 
-test("tracks the URL build target without showing a late response from the previous target", async () => {
+test("sorts target options without changing the configured default or tracking a stale target", async () => {
   let release!: () => void;
   const blocked = new Promise<void>((resolve) => {
     release = resolve;
@@ -102,11 +105,16 @@ test("tracks the URL build target without showing a late response from the previ
       HttpResponse.json(resources(attempt("arm-only outcome"))),
     ),
   );
-  const history = openResources(true);
+  const history = openResources(true, route);
   try {
     const select = await screen.findByRole("combobox", {
       name: "Build target",
     });
+    expect(
+      within(select)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["standard / aarch64", "standard / x86_64"]);
     expect(select).toHaveDisplayValue("standard / x86_64");
 
     const late = queryClient.fetchQuery(buildResourcesOptions(x86Target, null));

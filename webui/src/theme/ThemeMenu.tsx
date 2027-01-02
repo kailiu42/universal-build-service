@@ -10,9 +10,9 @@ import {
 import { useTheme } from "./themeContext";
 
 const options = {
-  light: { label: "Light", icon: Sun },
-  dark: { label: "Dark", icon: Moon },
   system: { label: "System", icon: Monitor },
+  dark: { label: "Dark", icon: Moon },
+  light: { label: "Light", icon: Sun },
 };
 const menuOptions = Object.entries(options);
 

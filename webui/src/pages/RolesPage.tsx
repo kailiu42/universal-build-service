@@ -23,20 +23,21 @@ import {
   TableRow,
 } from "../components/ui/table";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { compareOptionLabels } from "../lib/compareOptionLabels";
 import { useClientPagination } from "../pagination/usePagination";
 
 type Bindings = Schema["RoleBindings"];
 type Role = Schema["EditableRole"];
 type UpdateBindings = (change: (body: Bindings) => Bindings) => void;
-const principalKinds = { user: "User", group: "Group" } satisfies Record<
+const principalKinds = { group: "Group", user: "User" } satisfies Record<
   RolePrincipalKind,
   string
 >;
 
 const roles = {
-  maintainer: "Maintainer",
   bugowner: "Bugowner",
   downloader: "Downloader",
+  maintainer: "Maintainer",
   reader: "Reader",
 } satisfies Record<Role, string>;
 
@@ -288,8 +289,13 @@ function AddBinding({
   const debouncedSearch = useDebouncedValue(search);
   const q = search === debouncedSearch ? prefix : "";
   const matches = useQuery(rolePrincipalsOptions(project, pkg, kind, q, login));
-  const suggestions =
-    q !== "" && matches.isSuccess && !matches.isFetching ? matches.data : [];
+  const suggestions = useMemo(
+    () =>
+      q !== "" && matches.isSuccess && !matches.isFetching
+        ? [...matches.data].sort(compareOptionLabels)
+        : [],
+    [matches.data, matches.isFetching, matches.isSuccess, q],
+  );
   let status: string | undefined;
   if (q) {
     if (matches.isFetching) status = "Searching for suggestions…";

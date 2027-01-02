@@ -9,6 +9,7 @@ import { Autocomplete } from "../../components/ui/autocomplete";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { useDebouncedValue } from "../../hooks/useDebouncedValue";
+import { compareOptionLabels } from "../../lib/compareOptionLabels";
 import { pageSizes } from "../../pagination/pageSizePreference";
 import { useClientPagination } from "../../pagination/usePagination";
 
@@ -229,9 +230,14 @@ function RepositoryFields({
   const pathPage = useClientPagination(paths);
   // The API preserves settings outside this form only for unchanged names.
   const existing = draft.id <= 0;
-  const unlisted = archs.filter(
-    (name) => !catalog?.some((architecture) => architecture.name === name),
-  );
+  const architectureChoices = [
+    ...(catalog ?? []),
+    ...archs
+      .filter(
+        (name) => !catalog?.some((architecture) => architecture.name === name),
+      )
+      .map((name) => ({ name, available: undefined })),
+  ].sort((a, b) => compareOptionLabels(a.name, b.name));
 
   const nameError = duplicateName ? "Choose a different repository name." : "";
   useLayoutEffect(() => {
@@ -316,7 +322,7 @@ function RepositoryFields({
           </p>
         )}
         <div className="tw:flex tw:flex-wrap tw:gap-x-4 tw:gap-y-2 tw:[&_input]:m-0 tw:[&_input]:size-4 tw:[&_input]:shrink-0 tw:[&_input]:accent-primary tw:[&_input]:focus-visible:outline-2 tw:[&_input]:focus-visible:outline-offset-2 tw:[&_input]:focus-visible:outline-focus tw:[&_label]:inline-flex tw:[&_label]:min-h-7 tw:[&_label]:flex-wrap tw:[&_label]:items-center tw:[&_label]:gap-1.5 tw:[&_label]:text-sm">
-          {catalog?.map(({ name, available }) => (
+          {architectureChoices.map(({ name, available }) => (
             <label key={name}>
               <input
                 type="checkbox"
@@ -326,24 +332,12 @@ function RepositoryFields({
                 onChange={(event) => toggleArch(name, event.target.checked)}
               />
               <span className="tw:font-mono">{name}</span>
-              {!available && (
+              {available === false && (
                 <span className="tw:text-muted-foreground">
                   {" (unavailable for scheduling)"}
                 </span>
               )}
-            </label>
-          ))}
-          {unlisted.map((name) => (
-            <label key={name}>
-              <input
-                type="checkbox"
-                name="architecture"
-                value={name}
-                checked
-                onChange={() => toggleArch(name, false)}
-              />
-              <span className="tw:font-mono">{name}</span>
-              {catalog && (
+              {catalog && available === undefined && (
                 <span className="tw:text-muted-foreground">
                   {" (not in catalog)"}
                 </span>
@@ -457,7 +451,9 @@ function PathFields({
 
   const projectNames =
     searching && project === debounced && projects.isSuccess
-      ? projects.data.pages[0]?.items.map(({ name }) => name)
+      ? projects.data.pages[0]?.items
+          .map(({ name }) => name)
+          .sort(compareOptionLabels)
       : undefined;
   const projectStatus = searching
     ? project !== debounced || projects.isPending
@@ -471,7 +467,8 @@ function PathFields({
   const repositoryQuery = path.repository.trim().toLowerCase();
   const repositoryNames = repositories
     ?.filter(({ name }) => name.toLowerCase().includes(repositoryQuery))
-    .map(({ name }) => name);
+    .map(({ name }) => name)
+    .sort(compareOptionLabels);
   const repositoryStatus = selectedProject
     ? detail.isPending
       ? "Loading repositories…"

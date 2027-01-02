@@ -15,6 +15,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "../components/ui/dialog";
+import { compareOptionLabels } from "../lib/compareOptionLabels";
 import "./build-workflow.css";
 
 export function RebuildButton({
@@ -38,11 +39,18 @@ export function RebuildButton({
   const rebuild = useRebuild(project);
   const repositories = show ? details.data?.repositories : undefined;
   const needsRepositories = canRebuild && !repositories;
+  const repositoryNames = repositories
+    ?.map(({ name }) => name)
+    .sort(compareOptionLabels);
   const archs =
     repositories &&
     (repository
-      ? repositories.find(({ name }) => name === repository)?.archs
-      : [...new Set(repositories.flatMap((repo) => repo.archs))]);
+      ? repositories
+          .find(({ name }) => name === repository)
+          ?.archs.toSorted(compareOptionLabels)
+      : [...new Set(repositories.flatMap((repo) => repo.archs))].sort(
+          compareOptionLabels,
+        ));
 
   const unavailable = !canRebuild || rebuild.isPending;
   const error = rebuild.isError
@@ -126,7 +134,7 @@ export function RebuildButton({
                 }}
               >
                 <option value="">All repositories</option>
-                {repositories?.map(({ name }) => (
+                {repositoryNames?.map((name) => (
                   <option key={name} value={name}>
                     {name}
                   </option>

@@ -11,8 +11,8 @@ import { usePageSize } from "../pagination/pageSizePreference";
 
 const route = getRouteApi(places.search.to);
 const categories = [
-  { kind: "project", label: "Projects" },
   { kind: "package", label: "Packages" },
+  { kind: "project", label: "Projects" },
 ] as const;
 
 function invalidName(q: string): boolean {

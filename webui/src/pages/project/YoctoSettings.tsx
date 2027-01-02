@@ -23,9 +23,9 @@ import { ProjectTrustDomain } from "../admin/ProjectTrustDomain";
 
 type Role = Schema["YoctoRoleName"];
 const roleLabels = {
-  layer: "Layer",
   bitbake: "BitBake",
   composition: "Composition",
+  layer: "Layer",
 } satisfies Record<Role, string>;
 const roles = Object.keys(roleLabels) as Role[];
 

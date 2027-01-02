@@ -9,6 +9,7 @@ import {
 import { Pagination } from "../../components/Pagination";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
+import { compareOptionLabels } from "../../lib/compareOptionLabels";
 import { useClientPagination } from "../../pagination/usePagination";
 import {
   ConfirmSourceChange,
@@ -236,6 +237,7 @@ function DomainForm({
           <option value="">No parent</option>
           {domains
             .filter(({ name }) => name !== domain?.name)
+            .sort((a, b) => compareOptionLabels(a.name, b.name))
             .map(({ name }) => (
               <option key={name} value={name}>
                 {name}

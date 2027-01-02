@@ -22,6 +22,7 @@ import {
   AlertDialogTrigger,
 } from "../../components/ui/alert-dialog";
 import { Button } from "../../components/ui/button";
+import { compareOptionLabels } from "../../lib/compareOptionLabels";
 import { useClientPagination } from "../../pagination/usePagination";
 import {
   formatBytes,
@@ -490,14 +491,17 @@ export function ResourcesPage({
     repo.archs.map((architecture) => ({
       repository: repo.name,
       arch: architecture,
+      label: `${repo.name} / ${architecture}`,
       value: JSON.stringify([repo.name, architecture]),
     })),
   );
+  // Preserve the configured default target independently of display order.
   const selected = targets?.find(
     (target) =>
       (repository === undefined || target.repository === repository) &&
       (arch === undefined || target.arch === arch),
   );
+  targets?.sort((a, b) => compareOptionLabels(a.label, b.label));
   const user = session.data?.user;
   const login = user?.login ?? null;
 
@@ -526,9 +530,9 @@ export function ResourcesPage({
                   Select a build target
                 </option>
               )}
-              {targets.map(({ value, repository, arch }) => (
+              {targets.map(({ value, label }) => (
                 <option key={value} value={value}>
-                  {repository} / {arch}
+                  {label}
                 </option>
               ))}
             </select>
