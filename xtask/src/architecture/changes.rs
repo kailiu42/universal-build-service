@@ -211,6 +211,7 @@ pub(super) fn select<'a>(
                     | "crates/ubs-builder/tests/fixtures/leap_patch/prepare.sh"
                     | "crates/ubs-builder/tests/fixtures/leap_patch/rpms.lock"
                     | "crates/ubs-builder/tests/fixtures/leap_patch/support.rs"
+                    | "crates/ubs-builder/tests/fixtures/rpm-fetch.sh"
             )
         {
             reasons.entry("podman_smoke").or_insert(path);

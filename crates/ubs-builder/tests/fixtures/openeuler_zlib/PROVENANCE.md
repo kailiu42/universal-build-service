@@ -15,9 +15,10 @@ closure, not a new dependency resolution or a hand-pruned zlib subset.
 print its `UBS_OPENEULER_ZLIB_FIXTURE` setting. The script checks each
 locked SHA-256, including for cached files, and verifies the RPM signatures
 in the pinned openEuler amd64 [container][images] using an empty RPM
-database with only this key imported. The documented [Huawei Cloud
-mirror][mirror] is a fallback for failed downloads of the same locked
-paths; neither check is relaxed for mirror downloads.
+database with only this key imported. Downloads try the [official
+European mirror][eu], the [official repository][repo], [Huawei
+Cloud][huawei], and [Tencent Cloud][tencent] in that order. Every mirror
+uses the same locked paths, SHA-256 hashes, and signature checks.
 
 UBS-853 uses these inputs to rebuild the unmodified SRPM through the
 production Podman executor. Its bootstrap list includes the locked
@@ -34,4 +35,6 @@ on the QA harness at runtime.
 [key]: https://github.com/kailiu42/universal-build-service/blob/edc15575891b5ae2cf9df8f1d8e99e30abf111ad/crates/ubs-qa/e2e/corpus/openeuler/keys/RPM-GPG-KEY-openEuler.asc
 [images]: https://github.com/kailiu42/universal-build-service/blob/edc15575891b5ae2cf9df8f1d8e99e30abf111ad/crates/ubs-qa/e2e/images.toml
 [repo]: https://repo.openeuler.org/openEuler-24.03-LTS-SP5/
-[mirror]: https://www.openeuler.org/en/blog/2024-10-15-boostYum/2024-10-15-boostYum
+[eu]: https://de-repo.openeuler.org/openEuler-24.03-LTS-SP5/
+[huawei]: https://mirrors.huaweicloud.com/openeuler/openEuler-24.03-LTS-SP5/
+[tencent]: https://mirrors.tencent.com/openeuler/openEuler-24.03-LTS-SP5/

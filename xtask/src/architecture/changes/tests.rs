@@ -133,6 +133,10 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("deploy/container/source-services/rpms.tsv", ""),
         ("deploy/container/source-services/smoke.sh", ""),
         (".github/scripts/worker-podman-smoke.sh", "podman_smoke"),
+        (
+            "crates/ubs-builder/tests/fixtures/rpm-fetch.sh",
+            "builder_corpus podman_smoke",
+        ),
         ("crates/ubs-worker/tests/rootless_podman.rs", "podman_smoke"),
         (
             "crates/ubs-worker/tests/fixtures/podman-smoke.spec",
