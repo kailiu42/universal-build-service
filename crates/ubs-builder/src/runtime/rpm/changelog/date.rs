@@ -47,10 +47,12 @@ impl Date {
 }
 
 pub(super) fn parse(mut line: &[u8]) -> Option<(Date, &[u8])> {
-    let mut first = token(&mut line)?;
-    if first == b"*" {
-        first = token(&mut line)?;
+    // An indented date (including a quoted RPM entry) belongs to the body.
+    line = line.strip_prefix(b"* ").unwrap_or(line);
+    if !line.first().is_some_and(u8::is_ascii_alphabetic) {
+        return None;
     }
+    let first = token(&mut line)?;
     let known_weekday = WEEKDAYS.iter().any(|name| name.eq_ignore_ascii_case(first));
     let month = if known_weekday {
         month_index(token(&mut line)?)
@@ -62,9 +64,8 @@ pub(super) fn parse(mut line: &[u8]) -> Option<(Date, &[u8])> {
         return None;
     };
     let day_text = token(&mut line)?;
-    let day = decimal(day_text);
+    let day = decimal(day_text)?;
     let next = token(&mut line)?;
-    let has_clock = next.contains(&b':');
     let (year, seconds, offset) = parse_tail(next, &mut line)?;
     let mut author = trim_start(line);
     let has_separator = author
@@ -75,21 +76,15 @@ pub(super) fn parse(mut line: &[u8]) -> Option<(Date, &[u8])> {
     }
     let last = author.iter().rposition(|byte| !is_space(byte))?;
     let author = &author[..=last];
-    if author == b"-" {
-        return None;
-    }
-    // Be stricter when the month or day is unrecognizable: otherwise an
-    // ordinary line containing a weekday/month and a year can look like a header.
-    let recognizable_fallback =
-        known_weekday && (has_clock || (has_separator && (month.is_some() || day.is_some())));
-    if (month.is_none() || day.is_none()) && !recognizable_fallback {
+    // Like OBS, require @ in the author field, not in the date or time zone.
+    if !author.contains(&b'@') {
         return None;
     }
 
     let year_start = days_before_year(year);
-    let calendar = month.zip(day).filter(|&(month, day)| {
-        day_text.len() <= 2 && (1..=month_length(year, month)).contains(&day)
-    });
+    let calendar = month
+        .filter(|&month| day_text.len() <= 2 && (1..=month_length(year, month)).contains(&day))
+        .map(|month| (month, day));
     let day = calendar.map_or(year_start, |(month, day)| {
         let preceding_days: i32 = (0..month).map(|index| month_length(year, index)).sum();
         year_start + preceding_days + day - 1
@@ -293,29 +288,29 @@ mod tests {
         assert_eq!(author, b"Gr\xfcne Name <a@b>");
         assert_eq!(date.rpm_date(0), *b"Thu Jan  1 2004");
 
-        let (date, author) = parse(b"Feb 29 2000 - Leap Day").unwrap();
-        assert_eq!(author, b"Leap Day");
+        let (date, author) = parse(b"Feb 29 2000 - Leap Day <a@b>").unwrap();
+        assert_eq!(author, b"Leap Day <a@b>");
         assert_eq!(date.rpm_date(0), *b"Tue Feb 29 2000");
 
-        let (date, _) = parse(b"Thr Feb 29 2024 - Typo").unwrap();
+        let (date, _) = parse(b"Thr Feb 29 2024 - Typo <a@b>").unwrap();
         assert_eq!(date.rpm_date(0), *b"Thu Feb 29 2024");
     }
 
     #[test]
     fn falls_back_only_for_recognizable_changelog_headers() {
         for header in [
-            b"Wed Unknown 22 2025 - A".as_slice(),
-            b"Wed Unknown 22 10:00:00 2025 A",
-            b"Wed Feb 29 2025 - A",
-            b"Wed Mar 32 2025 A",
+            b"Wed Unknown 22 2025 - A <a@b>".as_slice(),
+            b"Wed Unknown 22 10:00:00 2025 A <a@b>",
+            b"Wed Feb 29 2025 - A <a@b>",
+            b"Wed Mar 32 2025 A <a@b>",
         ] {
             let (date, author) = parse(header).unwrap();
-            assert_eq!(author, b"A");
+            assert_eq!(author, b"A <a@b>");
             assert_eq!(date.rpm_date(0), *b"Wed Jan  1 2025");
         }
         for header in [
-            b"Wed Mar 22 25:00:00 UTC 2025 - A".as_slice(),
-            b"Wed Mar 22 not-a-time UTC 2025 - A",
+            b"Wed Mar 22 25:00:00 UTC 2025 - A <a@b>".as_slice(),
+            b"Wed Mar 22 not-a-time UTC 2025 - A <a@b>",
         ] {
             let (date, _) = parse(header).unwrap();
             assert_eq!(date.rpm_date(0), *b"Sat Mar 22 2025");
@@ -326,6 +321,10 @@ mod tests {
             b"Mon Jan 12 notes on 2025 - details",
             b"Mon notes release 2025 - details",
             b"Mon Jan 12 2025 -",
+            b"Mon Jan 12 2025 - Author without email",
+            b" * Mon Jan 12 2025 - Quoted <a@b>",
+            b"  Mon Jan 12 2025 - Quoted <a@b>",
+            b"*\tMon Jan 12 2025 - Not a header <a@b>",
         ] {
             assert!(parse(body).is_none());
         }
@@ -333,31 +332,31 @@ mod tests {
 
     #[test]
     fn shifts_changelog_dates_to_the_first_offset_before_clamping() {
-        let (first, _) = parse(b"Sat Mar 1 00:30:00 PST 2025 First").unwrap();
+        let (first, _) = parse(b"Sat Mar 1 00:30:00 PST 2025 First <a@b>").unwrap();
         assert_eq!(first.offset(), -8 * 3600);
-        let (east, _) = parse(b"Sat Mar 1 00:30:00 CETdst 2025 - East").unwrap();
+        let (east, _) = parse(b"Sat Mar 1 00:30:00 CETdst 2025 - East <a@b>").unwrap();
         assert_eq!(east.offset(), 2 * 3600);
         assert_eq!(east.rpm_date(first.offset()), *b"Fri Feb 28 2025");
 
-        let (west, _) = parse(b"Tue Dec 31 23:30:00 -0930 2024 - West").unwrap();
+        let (west, _) = parse(b"Tue Dec 31 23:30:00 -0930 2024 - West <a@b>").unwrap();
         assert_eq!(west.offset(), -(9 * 3600 + 30 * 60));
         assert_eq!(west.rpm_date(first.offset()), *b"Wed Jan  1 2025");
 
-        let (no_clock, _) = parse(b"Sun Jan 1 +1400 2023 - Noon in offset").unwrap();
+        let (no_clock, _) = parse(b"Sun Jan 1 +1400 2023 - Noon in offset <a@b>").unwrap();
         assert_eq!(no_clock.rpm_date(0), *b"Sat Dec 31 2022");
-        let (unknown, _) = parse(b"Wed Jan 1 23:00:00 XYZ 2025 Author").unwrap();
+        let (unknown, _) = parse(b"Wed Jan 1 23:00:00 XYZ 2025 Author <a@b>").unwrap();
         assert_eq!(unknown.offset(), 0);
         assert_eq!(unknown.rpm_date(3600), *b"Wed Jan  1 2025");
 
-        let (early, _) = parse(b"Thu Jan 2 00:30:00 GMT 1997 Early").unwrap();
+        let (early, _) = parse(b"Thu Jan 2 00:30:00 GMT 1997 Early <a@b>").unwrap();
         assert_eq!(early.rpm_date(first.offset()), *b"Thu Jan  2 1997");
-        let (old, _) = parse(b"Jan 1 1900 - Old").unwrap();
+        let (old, _) = parse(b"Jan 1 1900 - Old <a@b>").unwrap();
         assert_eq!(old.rpm_date(first.offset()), *b"Thu Jan  2 1997");
     }
 
     #[test]
     fn keep_changelog_time_shift_within_rpm_year_range() {
-        let (date, _) = parse(b"Dec 31 23:30:00 -2300 2999 - A").unwrap();
+        let (date, _) = parse(b"Dec 31 23:30:00 -2300 2999 - A <a@b>").unwrap();
         assert_eq!(date.rpm_date(23 * 3600), *b"Tue Dec 31 2999");
     }
 }
