@@ -54,7 +54,10 @@ const REPOSITORY_TEST_ETAG: &str =
 #[tokio::test]
 async fn scheduler_scc_rejects_old_readiness_and_does_not_replay_fenced_publication() {
     use ubs_model::scc::Generation;
-    use ubs_storage_client::scc::{Guard, RunVersion, SchedulerEpoch};
+    use ubs_storage_client::scc::{
+        Guard, MAX_INPUT_OPERATION_BYTES, MAX_SCC_SCHEDULER_REQUEST_BYTES, RunVersion,
+        SchedulerEpoch,
+    };
 
     let server = MockServer::start().await;
     let fixture = Fixture::new([vec![repository_endpoint(&server.uri())]]);
@@ -69,6 +72,7 @@ async fn scheduler_scc_rejects_old_readiness_and_does_not_replay_fenced_publicat
         Err(ClientError::SccUnsupported)
     ));
 
+    let config = "# imported distro config\n".repeat(MAX_INPUT_OPERATION_BYTES / 20);
     Mock::given(method("POST"))
         .and(path("/v1/scc/promote"))
         .and(header("authorization", "Bearer first-token"))
@@ -77,7 +81,7 @@ async fn scheduler_scc_rejects_old_readiness_and_does_not_replay_fenced_publicat
             "epoch": {"arch": "x86_64", "epoch": 9},
             "operation": {
                 "guard": {"run": {"id": 51, "generation": 4, "revision": 3}, "stable": null},
-                "repositories": {"51": 0}, "source_heads": {}, "configs": {}
+                "repositories": {"51": 0}, "source_heads": {}, "configs": {"51": config}
             }
         })))
         .respond_with(ResponseTemplate::new(409).set_body_json(json!({
@@ -100,17 +104,24 @@ async fn scheduler_scc_rejects_old_readiness_and_does_not_replay_fenced_publicat
         },
         stable: None,
     };
-    let promotion = ubs_storage_client::scc::Promotion {
+    let mut promotion = ubs_storage_client::scc::Promotion {
         guard,
         repositories: [(51, 0)].into(),
         source_heads: Default::default(),
-        configs: Default::default(),
+        configs: [(51, Some(config))].into(),
     };
     let result = fixture.client.promote_scc(&prpa, &epoch, &promotion).await;
     assert!(matches!(
         result,
         Err(ClientError::Http(error)) if error.status() == StatusCode::CONFLICT
             && error.body().is_some_and(|body| body.error == "scc_fenced")
+    ));
+    promotion
+        .configs
+        .insert(51, Some("x".repeat(MAX_SCC_SCHEDULER_REQUEST_BYTES)));
+    assert!(matches!(
+        fixture.client.promote_scc(&prpa, &epoch, &promotion).await,
+        Err(ClientError::RequestTooLarge)
     ));
 }
 

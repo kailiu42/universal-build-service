@@ -239,6 +239,39 @@ fn selects_only_affected_jobs() -> Result<()> {
 }
 
 #[test]
+fn selects_solver_corpus_only_for_its_own_inputs() -> Result<()> {
+    let (workspace, plan) = fixture();
+    for (path, expected) in [
+        ("crates/ubs-solv/difftest/real/manifest.toml", true),
+        ("crates/ubs-solv-sys/build.rs", true),
+        ("crates/ubs-scheduler/tests/real_graph.rs", true),
+        ("deploy/staging/seed/slfo.prjconf", true),
+        (".github/actions/ci-changes/action.yml", true),
+        (".github/workflows/ci.yml", true),
+        (".github/workflows/solv.yml", true),
+        ("xtask/src/ci_changes.rs", true),
+        ("xtask/src/architecture/changes.rs", true),
+        ("xtask/src/architecture/changes/tests.rs", true),
+        ("crates/ubs-source/src/lib.rs", false),
+        ("crates/helper/src/lib.rs", false),
+        ("crates/ubs-solv-other/src/lib.rs", false),
+        ("deploy/staging/seed/other.prjconf", false),
+        ("docs/overview.md", false),
+        ("Cargo.lock", false),
+        ("xtask/src/main.rs", false),
+    ] {
+        let result = select(&workspace, &plan, path)?;
+        assert_eq!(result.solver_corpus, expected, "{path}");
+        assert_eq!(
+            result.reasons.get("solver_corpus").copied(),
+            expected.then_some(path),
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn selects_loom_models_and_their_production_dependencies() -> Result<()> {
     let (workspace, mut plan) = fixture();
     plan.loom.push("ubs-admin".into());
@@ -314,6 +347,10 @@ fn solver_checks_keep_independent_first_reasons_for_renamed_files() -> Result<()
         "crates/ubs-solv/src/copied.rs\0crates/ubs-solv-sys/src/copied.rs\0Cargo.lock\0",
     )?;
     assert_eq!(result.reasons["asan_solv"], "crates/ubs-solv/src/copied.rs");
+    assert_eq!(
+        result.reasons["solver_corpus"],
+        "crates/ubs-solv/src/copied.rs"
+    );
     assert_eq!(result.reasons["miri"], "crates/ubs-solv-sys/src/copied.rs");
     assert_eq!(result.reasons["loom"], "Cargo.lock");
     Ok(())

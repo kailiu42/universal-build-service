@@ -34,6 +34,7 @@ jobs:
       loom: ${{ steps.plan.outputs.loom }}
       miri: ${{ steps.plan.outputs.miri }}
       asan_solv: ${{ steps.plan.outputs.asan_solv }}
+      solver_corpus: ${{ steps.plan.outputs.solver_corpus }}
       recipe_corpus: ${{ steps.plan.outputs.recipe_corpus }}
       source_corpus: ${{ steps.plan.outputs.source_corpus }}
       builder_corpus: ${{ steps.plan.outputs.builder_corpus }}
@@ -374,6 +375,22 @@ jobs:
         with:
           mode: asan-solv
 
+  solver-corpus:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.solver_corpus == 'true') }}
+    runs-on: *test-runner
+    env: *test-env
+    timeout-minutes: 30
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-deps
+      - *test-cache
+      - *test-images
+      - run: cargo test --locked -p ubs-solv --test real_corpus -- --ignored
+      - run: cargo test --locked -p ubs-scheduler --lib expand::real_corpus::curated_graph -- --ignored --exact
+      - run: cargo test --locked -p ubs-scheduler --test real_graph -- --ignored
+
   source-corpus:
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.source_corpus != 'false') }}
@@ -439,7 +456,7 @@ jobs:
   test:
     name: test
     if: ${{ always() }}
-    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, source-corpus, builder-corpus, binary-corpus, xml-corpus]
+    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, solver-corpus, source-corpus, builder-corpus, binary-corpus, xml-corpus]
     runs-on: *test-runner
     steps:
       - *test-checkout

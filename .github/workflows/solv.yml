@@ -87,15 +87,65 @@ jobs:
 
   differential:
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash .github/scripts/apt-install.sh --install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev zstd xz-utils
+      - run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/solv-difftest/real-full/downloads
+          key: solver-indexes-${{ hashFiles('crates/ubs-solv/difftest/real/manifest.toml') }}
+      - run: bash crates/ubs-solv/difftest/nightly.sh --compare
+      - if: ${{ !cancelled() }}
+        run: bash crates/ubs-solv/difftest/nightly.sh --full
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: solver-differential
+          path: |
+            target/solv-difftest/**/report.json
+            target/solv-difftest/real-full/index-digests.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && hashFiles('target/solv-difftest/real-full/alpine.graph-golden.json') != '' }}
+        with:
+          name: scheduler-full-input
+          path: |
+            target/solv-difftest/real-full/*.graph.json
+            target/solv-difftest/real-full/*.graph-golden.json
+            target/solv-difftest/real-full/*.prjconf
+            target/solv-difftest/real-full/*.solv
+          if-no-files-found: error
+          retention-days: 2
+
+  scheduler-full-graph:
+    needs: differential
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      UBS_SCHED_FULL_GRAPH: ${{ github.workspace }}/target/solv-difftest/real-full
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: bash .github/scripts/apt-install.sh --install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - run: rustup toolchain install
-      - run: bash crates/ubs-solv/difftest/nightly.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scheduler-full-input
+          path: ${{ env.UBS_SCHED_FULL_GRAPH }}
+      - run: bash .github/scripts/pull-test-images.sh
+      - run: >-
+          cargo --config 'profile.test.package.ubs-solv.opt-level=2'
+          --config 'profile.test.package.ubs-solv-sys.opt-level=2'
+          test --locked -p ubs-scheduler --lib expand::real_corpus::full_graph:: -- --ignored --nocapture
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p ubs-scheduler --test real_graph -- --ignored --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: solver-differential
-          path: target/solv-difftest/report.json
+          name: scheduler-full-report
+          path: ${{ env.UBS_SCHED_FULL_GRAPH }}/scheduler-*.json

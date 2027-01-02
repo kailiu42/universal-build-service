@@ -1,0 +1,5 @@
+Repotype: rpm-md
+Type: spec
+Preinstall: bash coreutils filesystem glibc rpm
+Required: gcc gcc-c++ make
+Prefer: bash coreutils

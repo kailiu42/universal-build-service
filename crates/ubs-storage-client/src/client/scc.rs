@@ -72,7 +72,9 @@ impl StorageClient {
         epoch: &SchedulerEpoch,
         run: Option<RunVersion>,
     ) -> Result<Snapshot, ClientError> {
-        let (shard, response) = self.scheduler_request(prpa, epoch, "snapshot", run).await?;
+        let (shard, response) = self
+            .scheduler_request(prpa, epoch, "snapshot", run, MAX_INPUT_OPERATION_BYTES)
+            .await?;
         let snapshot: Snapshot = decode_json(response, MAX_SCC_SNAPSHOT_BYTES).await?;
         if snapshot.shard != shard {
             return Err(ClientError::ShardIdentityMismatch);
@@ -94,7 +96,13 @@ impl StorageClient {
         expected: Option<ViewRevision>,
     ) -> Result<RunVersion, ClientError> {
         let (_, response) = self
-            .scheduler_request(prpa, epoch, "rebase", (run, expected))
+            .scheduler_request(
+                prpa,
+                epoch,
+                "rebase",
+                (run, expected),
+                MAX_INPUT_OPERATION_BYTES,
+            )
             .await?;
         decode_json(response, MAX_INPUT_OPERATION_BYTES).await
     }
@@ -112,7 +120,13 @@ impl StorageClient {
         promotion: &Promotion,
     ) -> Result<ViewRevision, ClientError> {
         let (_, response) = self
-            .scheduler_request(prpa, epoch, "promote", promotion)
+            .scheduler_request(
+                prpa,
+                epoch,
+                "promote",
+                promotion,
+                MAX_SCC_SCHEDULER_REQUEST_BYTES,
+            )
             .await?;
         decode_json(response, MAX_INPUT_OPERATION_BYTES).await
     }
@@ -127,7 +141,9 @@ impl StorageClient {
         prpa: &Prpa,
         epoch: &SchedulerEpoch,
     ) -> Result<u64, ClientError> {
-        let (_, response) = self.scheduler_request(prpa, epoch, "rollback", ()).await?;
+        let (_, response) = self
+            .scheduler_request(prpa, epoch, "rollback", (), MAX_INPUT_OPERATION_BYTES)
+            .await?;
         decode_json(response, MAX_INPUT_OPERATION_BYTES).await
     }
 
@@ -223,6 +239,7 @@ impl StorageClient {
         epoch: &SchedulerEpoch,
         name: &'static str,
         operation: T,
+        limit: usize,
     ) -> Result<(ShardId, Response), ClientError> {
         self.scc_project_operation(
             prpa,
@@ -232,7 +249,7 @@ impl StorageClient {
                 epoch,
                 operation,
             },
-            MAX_INPUT_OPERATION_BYTES,
+            limit,
         )
         .await
     }
