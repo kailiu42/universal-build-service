@@ -13,12 +13,12 @@ use ubs_proto::worker::v1::{
     ResolveInputsResponse, ResourceGrant, ResourceTelemetry, ResourceVector, ResultFile, ResumeJob,
     SessionRequest, SessionResponse, SlotState, SlotStatus, SourceInput, StreamLogRequest,
     StreamLogResponse, Sysrq, UpgradeRequired, Welcome, YoctoBitbakeSnapshot, YoctoBlocked,
-    YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution, YoctoFailed, YoctoInputKind,
-    YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease, YoctoSucceeded, YoctoTask,
-    YoctoUnitResult, session_request::Message as RequestMessage,
+    YoctoBuildArtifact, YoctoBuildOutput, YoctoCheckOverride, YoctoCheckPolicy, YoctoExecution,
+    YoctoFailed, YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoRelease,
+    YoctoSucceeded, YoctoTask, YoctoUnitResult, session_request::Message as RequestMessage,
     session_response::Message as ResponseMessage, yocto_unit_result::Status as UnitStatus,
 };
-use ubs_proto::yocto::{YoctoTaskError, validate_task, validate_task_payload};
+use ubs_proto::yocto::{YoctoTaskError, validate_task};
 
 const JOB_ID: u64 = 1 << 40;
 const ATTEMPT: u32 = 2;
@@ -536,13 +536,15 @@ fn assignment_requires_exactly_one_payload() {
         Err(AssignmentPayloadError::Missing)
     ));
 
-    let yocto = AssignJob::decode(&b"\x4a\x02\x08\x01"[..]).expect("Yocto envelope decodes");
+    let yocto =
+        AssignJob::decode(&b"\x4a\x04\x52\x02\x08\x01"[..]).expect("Yocto envelope decodes");
     assert!(matches!(
         assignment_payload(&yocto),
-        Ok(AssignmentPayload::Yocto(task)) if task.schema_version == 1
+        Ok(AssignmentPayload::Yocto(task)) if task.check_policy
+            .as_ref().and_then(|policy| policy.project_enabled) == Some(true)
     ));
 
-    let conflicting = AssignJob::decode(&b"\x32\x0c<buildinfo/>\x4a\x02\x08\x01"[..])
+    let conflicting = AssignJob::decode(&b"\x32\x0c<buildinfo/>\x4a\x04\x52\x02\x08\x01"[..])
         .expect("conflicting envelope decodes");
     assert!(matches!(
         assignment_payload(&conflicting),
@@ -587,7 +589,6 @@ fn yocto_task_is_an_additive_assign_job_field() {
             cpu_limit_millis: 10,
         }),
         yocto_task: Some(YoctoTask {
-            schema_version: 1,
             plan_id: 24,
             mode: YoctoMode::Batch.into(),
             units: vec!["f".into(), "g".into()],
@@ -605,15 +606,19 @@ fn yocto_task_is_an_additive_assign_job_field() {
             }],
             execution: None,
             ignore_sstate: Vec::new(),
-            check_disabled_units: Vec::new(),
+            check_policy: Some(YoctoCheckPolicy {
+                project_enabled: Some(true),
+                overrides: Vec::new(),
+            }),
         }),
         selection: None,
         yocto_prepare: None,
     };
     let fields = [
-        &b"\x4a\x61\x08\x01\x10\x18\x18\x01\x22\x01f\x22\x01g\
+        &b"\x4a\x63\x10\x18\x18\x01\x22\x01f\x22\x01g\
            \x2a\x08\x0a\x01p\x12\x01g\x18\x17\x32\x49\x08\x07\x10\x03\x1a\x01a\x22\x40"[..],
         SHA256.as_bytes(),
+        b"\x52\x02\x08\x01",
     ]
     .concat();
     assert_additive_wire_fields::<_, legacy::AssignJob>(&assignment, legacy, &fields);
@@ -624,13 +629,11 @@ fn yocto_task_is_an_additive_assign_job_field() {
 }
 
 #[test]
-fn yocto_recipe_check_schema_versions_have_fixed_wire_layouts() {
-    const V1: &[u8] = b"\x08\x01\x10\x18\x18\x01\x22\x08f:flavor\x22\x01g\
-                        \x3a\x02\x08\x02\x42\x04zlib";
-    const V2: &[u8] = b"\x08\x02\x10\x18\x18\x01\x22\x08f:flavor\x22\x01g\
-                        \x3a\x02\x08\x02\x42\x04zlib\x4a\x08f:flavor\x4a\x01g";
-    let mut task = YoctoTask {
-        schema_version: 1,
+fn yocto_recipe_check_policy_has_fixed_wire_layout() {
+    const WIRE: &[u8] = b"\x10\x18\x18\x01\x22\x08f:flavor\x22\x01g\
+                         \x3a\x02\x08\x02\x42\x04zlib\x52\x0f\x08\x00\
+                         \x12\x0b\x0a\x01p\x12\x04r.bb\x18\x01";
+    let task = YoctoTask {
         plan_id: 24,
         mode: YoctoMode::Batch.into(),
         units: vec!["f:flavor".into(), "g".into()],
@@ -639,31 +642,24 @@ fn yocto_recipe_check_schema_versions_have_fixed_wire_layouts() {
             ..Default::default()
         }),
         ignore_sstate: vec!["zlib".into()],
+        check_policy: Some(YoctoCheckPolicy {
+            project_enabled: Some(false),
+            overrides: vec![YoctoCheckOverride {
+                layer: "p".into(),
+                recipe_path: "r.bb".into(),
+                enabled: true,
+            }],
+        }),
         ..Default::default()
     };
-    assert_eq!(YoctoTask::decode(V1).expect("decode schema 1"), task);
-    assert_eq!(task.encode_to_vec(), V1);
-
-    task.schema_version = 2;
-    task.check_disabled_units = vec!["f:flavor".into(), "g".into()];
-    assert_eq!(YoctoTask::decode(V2).expect("decode schema 2"), task);
-    assert_eq!(task.encode_to_vec(), V2);
-
-    // An immediately prior reader skips tag 9, but sees schema 2 rather
-    // than silently treating the assignment as runnable schema 1.
-    let mut old = legacy::YoctoTaskBeforeRecipeChecks::decode(V1).expect("old reader decodes v1");
-    assert_eq!(old.encode_to_vec(), V1);
-    old.schema_version = 2;
-    assert_eq!(
-        legacy::YoctoTaskBeforeRecipeChecks::decode(V2).expect("old reader skips tag 9"),
-        old
-    );
+    assert_eq!(YoctoTask::decode(WIRE).expect("decode policy"), task);
+    assert_eq!(task.encode_to_vec(), WIRE);
 }
 
 #[test]
 fn yocto_execution_is_additive() {
-    // Revision 3 task with tags 1–6 and a layer with tags 1–3.
-    let old = b"\x08\x01\x10\x18\x18\x01\x22\x01f\x2a\x08\x0a\x01p\x12\x01g\x18\x17\x32\x00";
+    // Fields retained from revision 3, with a layer using tags 1–3.
+    let old = b"\x10\x18\x18\x01\x22\x01f\x2a\x08\x0a\x01p\x12\x01g\x18\x17\x32\x00";
     let mut task = YoctoTask::decode(old.as_slice()).expect("decode old rev 3 task");
     assert!(task.execution.is_none());
     assert!(task.layers[0].mount.is_empty());
@@ -726,7 +722,6 @@ fn yocto_execution_fixture() -> YoctoTask {
     const COMMIT: &str = "1234567890abcdef1234567890abcdef12345678";
 
     YoctoTask {
-        schema_version: 1,
         plan_id: 24,
         mode: YoctoMode::Batch.into(),
         units: vec!["core-image-minimal".into()],
@@ -769,20 +764,24 @@ fn yocto_execution_fixture() -> YoctoTask {
             feed_enabled: false,
         }),
         ignore_sstate: vec!["core-image-minimal".into()],
-        check_disabled_units: Vec::new(),
+        check_policy: Some(YoctoCheckPolicy {
+            project_enabled: Some(true),
+            overrides: Vec::new(),
+        }),
     }
 }
 
 #[test]
-fn yocto_task_schemas_validate_independently_of_the_session_revision() {
-    let v1 = yocto_execution_fixture();
-    let v2 = YoctoTask {
-        schema_version: 2,
-        check_disabled_units: vec!["core-image-minimal".into()],
-        ..v1.clone()
-    };
-    assert_eq!(validate_task_payload(&v1), Ok(()));
-    assert_eq!(validate_task_payload(&v2), Ok(()));
+fn old_yocto_task_tags_cannot_supply_the_required_check_policy() {
+    let mut task = yocto_execution_fixture();
+    task.check_policy = None;
+    let mut old = task.encode_to_vec();
+    old.extend_from_slice(b"\x08\x02\x4a\x03sdk");
+    let decoded = YoctoTask::decode(old.as_slice()).expect("decode past reserved fields");
+    assert_eq!(
+        validate_task(&decoded),
+        Err(YoctoTaskError::MissingCheckPolicy)
+    );
 }
 
 #[test]
@@ -1318,7 +1317,7 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
     const SECRET: &str = "private yocto value";
     const LAYER_URL: &str = "https://private-layer.example/prefix";
     const BITBAKE_URL: &str = "https://private-bitbake.example/prefix";
-    const CHECK_DISABLED_UNIT: &str = "private-recipe:flavor";
+    const CHECK_RECIPE_PATH: &str = "private/recipe-path.bb";
     let layer = YoctoLayerSnapshot {
         project: SECRET.into(),
         commit: SECRET.into(),
@@ -1398,12 +1397,18 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
         ),
     ];
     let task = YoctoTask {
-        schema_version: 2,
         units: vec![SECRET.into()],
         layers: vec![layer],
         inputs: vec![input],
         execution: Some(execution),
-        check_disabled_units: vec![CHECK_DISABLED_UNIT.into()],
+        check_policy: Some(YoctoCheckPolicy {
+            project_enabled: Some(true),
+            overrides: vec![YoctoCheckOverride {
+                layer: SECRET.into(),
+                recipe_path: CHECK_RECIPE_PATH.into(),
+                enabled: false,
+            }],
+        }),
         ..Default::default()
     };
     let task_debug = format!("{task:?}");
@@ -1440,7 +1445,7 @@ fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
         format!("{progress:?}"),
         format!("{commit:?}"),
     ]) {
-        for value in [SECRET, LAYER_URL, BITBAKE_URL, CHECK_DISABLED_UNIT] {
+        for value in [SECRET, LAYER_URL, BITBAKE_URL, CHECK_RECIPE_PATH] {
             assert!(!debug.contains(value), "Yocto Debug leaked an input field");
         }
     }
@@ -1452,7 +1457,7 @@ mod legacy {
     use prost::{Message, Oneof};
     use ubs_proto::worker::v1::{
         BootFailure, CrateVersion, Hardware, Heartbeat, JobFinished, JobOutcome, JobStarted, Linux,
-        ResourceTelemetry, ResultFile, YoctoExecution, YoctoInputRef, YoctoMode,
+        ResourceTelemetry, ResultFile, YoctoInputRef, YoctoMode,
     };
 
     #[derive(Clone, PartialEq, Message)]
@@ -1535,26 +1540,6 @@ mod legacy {
         layers: Vec<YoctoLayerSnapshot>,
         #[prost(message, repeated, tag = "6")]
         inputs: Vec<YoctoInputRef>,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub(super) struct YoctoTaskBeforeRecipeChecks {
-        #[prost(uint32, tag = "1")]
-        pub(super) schema_version: u32,
-        #[prost(int64, tag = "2")]
-        plan_id: i64,
-        #[prost(enumeration = "YoctoMode", tag = "3")]
-        mode: i32,
-        #[prost(string, repeated, tag = "4")]
-        units: Vec<String>,
-        #[prost(message, repeated, tag = "5")]
-        layers: Vec<ubs_proto::worker::v1::YoctoLayerSnapshot>,
-        #[prost(message, repeated, tag = "6")]
-        inputs: Vec<YoctoInputRef>,
-        #[prost(message, optional, tag = "7")]
-        execution: Option<YoctoExecution>,
-        #[prost(string, repeated, tag = "8")]
-        ignore_sstate: Vec<String>,
     }
 
     #[derive(Clone, PartialEq, Message)]

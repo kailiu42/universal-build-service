@@ -42,7 +42,6 @@ async function mockProjection<
     if (request.method() === "PUT") {
       const headers = request.headers();
       expect(headers["x-csrf-token"]).toBe(authenticated.csrf_token);
-      if (path === flagsPath) expect(headers["x-ubs-flags-schema"]).toBe("2");
       const received = request.postDataJSON() as T;
       writes.push({ etag: headers["if-match"], body: received });
       if (headers["if-match"] !== etag) {

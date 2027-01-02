@@ -851,15 +851,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "X-UBS-Flags-Schema",
-            "in": "header",
-            "description": "Send 2 to intentionally remove all check rules",
-            "required": false,
-            "schema": {
-              "type": ["string", "null"]
-            }
           }
         ],
         "requestBody": {
@@ -885,16 +876,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BuildRules"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Existing check rules were omitted without flags schema 2 (flag_schema_outdated)",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -3006,15 +2987,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "X-UBS-Flags-Schema",
-            "in": "header",
-            "description": "Send 2 to intentionally remove all check rules",
-            "required": false,
-            "schema": {
-              "type": ["string", "null"]
-            }
           }
         ],
         "requestBody": {
@@ -3040,16 +3012,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BuildRules"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Existing check rules were omitted without flags schema 2 (flag_schema_outdated)",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -7530,253 +7492,6 @@
           },
           "404": {
             "description": "Project or domain not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "default": {
-            "$ref": "#/components/responses/Problem"
-          }
-        },
-        "security": [
-          {
-            "sessionCookie": []
-          }
-        ]
-      }
-    },
-    "/ui-api/v1/projects/{project}/yocto/packages/{package}/flags": {
-      "get": {
-        "summary": "Read the explicit check rules for a composition's logical package.",
-        "operationId": "getYoctoPackageFlags",
-        "parameters": [
-          {
-            "name": "project",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "package",
-            "in": "path",
-            "description": "Logical package without a flavor",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "X-UBS-Check-Unmatched": {
-                "schema": {
-                  "type": "boolean"
-                },
-                "description": "Present when saved rules have no unique current logical package mapping"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BuildRules"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "The project is not a composition",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "The source or a reference is not readable",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Project or logical package not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "default": {
-            "$ref": "#/components/responses/Problem"
-          }
-        },
-        "security": [
-          {},
-          {
-            "sessionCookie": []
-          }
-        ]
-      },
-      "put": {
-        "summary": "Replace ordered rules of kind `check` only; an empty list restores inheritance.",
-        "operationId": "putYoctoPackageFlags",
-        "parameters": [
-          {
-            "name": "project",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "package",
-            "in": "path",
-            "description": "Logical package without a flavor",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "If-Match",
-            "in": "header",
-            "description": "The strong ETag from the last read",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "X-CSRF-Token",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/BuildRules"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "X-UBS-Check-Unmatched": {
-                "schema": {
-                  "type": "boolean"
-                },
-                "description": "Present when saved rules have no unique current logical package mapping"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BuildRules"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid check rules or logical package mapping",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Session required",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Access, edit permission, lock or CSRF validation failed",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Project or logical package not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "ETag does not match",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            },
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "Request body too large",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "428": {
-            "description": "Missing If-Match",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -13514,6 +13229,7 @@
           "layer",
           "commit",
           "recipe_path",
+          "composition_package",
           "appends",
           "signature"
         ],
@@ -13526,6 +13242,10 @@
           },
           "commit": {
             "type": "string"
+          },
+          "composition_package": {
+            "type": ["string", "null"],
+            "description": "Local package bound to this recipe in the current composition, if readable."
           },
           "dependencies": {
             "oneOf": [

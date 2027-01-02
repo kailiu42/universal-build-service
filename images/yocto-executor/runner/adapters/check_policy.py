@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Apply the frozen unit policy through BitBake's native noexec path."""
+"""Apply the frozen recipe policy through BitBake's native noexec path."""
 
 from os.path import join, normpath
 from pathlib import PurePosixPath
 
 from build_observations import recipe_unit, task_unit
-from plan import TASK, UNIT
+from plan import TASK, UNIT, _source
 
 
 TEST_TASKS = frozenset(("do_check", "do_test", "do_ptest"))
@@ -16,15 +16,6 @@ _ARTIFACT_ROOTS = (
     "DEPLOY_DIR", "DEPLOY_DIR_IMAGE", "DEPLOY_DIR_RPM", "DEPLOY_DIR_IPK",
     "DEPLOY_DIR_DEB", "DEPLOY_DIR_TAR", "DEPLOY_DIR_TOOLS",
 )
-
-
-def disabled_units(value):
-    if (not isinstance(value, list) or not value
-            or any(not isinstance(unit, str) or len(unit) > 255 or not UNIT.fullmatch(unit)
-                   for unit in value)
-            or any(left >= right for left, right in zip(value, value[1:]))):
-        raise ValueError("check_disabled_units must be nonempty, sorted, unique OBS unit names")
-    return tuple(value)
 
 
 def _declares_artifact_directory(data, task):
@@ -46,15 +37,20 @@ def _declares_artifact_directory(data, task):
     return False
 
 
-def _bind(runqueue, disabled):
+def _bind(runqueue, project_enabled, overrides, layers):
     from bb.cache import virtualfn2realfn
 
-    owners, recipes, selected = {}, {}, {}
-    applicable = set()
+    owners, recipes, decisions, selected = {}, {}, {}, {}
+    disabled, applicable = set(), set()
     for tid in runqueue.runtaskentries:
         fn, task = tid.rsplit(":", 1)
         if fn not in recipes:
-            _, variant, mc = virtualfn2realfn(fn)
+            realfile, variant, mc = virtualfn2realfn(fn)
+            # The runqueue has already selected its providers. Variants of
+            # that file share a policy even when their BitBake PNs differ.
+            if realfile not in decisions:
+                decisions[realfile] = (overrides.get(_source(layers, realfile), project_enabled)
+                                       if overrides else project_enabled)
             cache = runqueue.dataCaches[mc]
             task_deps = cache.task_deps[fn]
             bpn, output_tasks = task_deps[_METADATA]
@@ -62,14 +58,17 @@ def _bind(runqueue, disabled):
             inherits = {name for name in ("native", "nativesdk")
                         if any(path.endswith(f"/{name}.bbclass") for path in inherited)}
             recipes[fn] = (recipe_unit(cache.pkg_fn[fn], variant, inherits, bpn, mc),
-                           task_deps, output_tasks)
-        base, task_deps, output_tasks = recipes[fn]
+                           task_deps, output_tasks, decisions[realfile])
+        base, task_deps, output_tasks, enabled = recipes[fn]
         unit = task_unit(base, task)
         if not UNIT.fullmatch(unit) or not TASK.fullmatch(task):
             raise ValueError(f"BitBake unit or task cannot be represented: {unit}:{task}")
         if owners.setdefault(unit, fn) != fn:
             raise ValueError(f"multiple BitBake recipes map to OBS unit {unit}")
-        if unit not in disabled or task not in TEST_TASKS:
+        if enabled:
+            continue
+        disabled.add(unit)
+        if task not in TEST_TASKS:
             continue
         applicable.add(unit)
         if tid in runqueue.target_tids:
@@ -79,12 +78,10 @@ def _bind(runqueue, disabled):
         if task not in task_deps.get("noexec", ()):
             selected[tid] = (task_deps, task)
 
-    if missing := disabled - owners.keys():
-        raise ValueError(f"check_disabled_units missing from BitBake graph: {sorted(missing)}")
     return selected, disabled - applicable
 
 
-def install(disabled):
+def install(project_enabled, overrides, layers):
     from bb.build import _task_data
     from bb.cache import CoreRecipeInfo
     from bb.runqueue import RunQueue, RunQueueExecute, runQueuePrepare
@@ -116,7 +113,7 @@ def install(disabled):
         # not yet initialized setscene. The cooker owns the only task flag we
         # change; BitBake still decides setscene coverage, stamps and execution.
         try:
-            selected, inapplicable = _bind(queue.rqdata, disabled)
+            selected, inapplicable = _bind(queue.rqdata, project_enabled, overrides, layers)
         except (KeyError, ValueError) as error:
             # Both cookers turn SystemExit into a failed build command.
             raise SystemExit(f"UBS check policy: {error}") from error

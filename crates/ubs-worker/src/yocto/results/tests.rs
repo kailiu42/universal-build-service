@@ -42,7 +42,6 @@ impl Slot {
 
 fn task(units: &[&str]) -> YoctoTask {
     YoctoTask {
-        schema_version: 1,
         units: units.iter().map(|unit| (*unit).to_owned()).collect(),
         ..YoctoTask::default()
     }
@@ -167,11 +166,13 @@ async fn validates_schema_and_exact_typed_membership() -> Result<()> {
 }
 
 #[tokio::test]
-async fn accepts_v1_result_with_artifact_from_v2_check_policy_task() -> Result<()> {
+async fn accepts_result_with_artifact_when_project_checks_are_disabled() -> Result<()> {
     let slot = Slot::new()?;
     let mut task = task(&["image"]);
-    task.schema_version = 2;
-    task.check_disabled_units.push("image".into());
+    task.check_policy = Some(ubs_proto::worker::v1::YoctoCheckPolicy {
+        project_enabled: Some(false),
+        overrides: Vec::new(),
+    });
     let body = b"deploy payload\n";
     fs::write(slot.work.join("artifacts/image.wic.zst"), body)?;
     let report = json!({

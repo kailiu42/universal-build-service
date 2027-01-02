@@ -155,8 +155,6 @@ class Cell:
         package = quote(self.target["package"], safe="")
         if scope == "project":
             return base + "/_meta"
-        if self.yocto:
-            return base + "/_yocto/check/" + package
         return base + f"/{package}/_meta"
 
     def rules(self, scope):
@@ -168,7 +166,7 @@ class Cell:
         before, etag = self.rules(scope)
         require(etag, f"GET {scope} metadata did not return an ETag for conditional write")
         document = ET.fromstring(before)
-        section = document if document.tag == "check" else document.find("check")
+        section = document.find("check")
         if section is None:
             if enabled is None:
                 return None
@@ -182,7 +180,7 @@ class Cell:
             section.clear()
         if enabled is not None:
             ET.SubElement(section, "enable" if enabled else "disable")
-        if enabled is None and section is not document:
+        if enabled is None:
             document.remove(section)
         body = ET.tostring(document, encoding="utf-8")
         self.serial += 1
@@ -210,18 +208,15 @@ class Cell:
         require(200 <= status < 300, f"{scope} check write HTTP {status}")
         commit = self.wait("write_committed", ticket=ticket)
         after, _ = self.rules(scope)
-        if scope == "package" and self.yocto:
-            cursor = self.mutate("scan")["cursor"]
-        else:
-            kind = "project.changed" if scope == "project" else "source.changed"
-            cursor = only(
-                (e["cursor"] for e in self.db()["events"]
-                 if e["cursor"][0] == commit["tx_id"] and e["kind"] == kind
-                 and e["payload"]["project"] == self.target["project"]
-                 and e["payload"]["change"] == "meta"
-                 and (scope == "project" or e["payload"]["package"] == self.target["package"])),
-                f"metadata event for {ticket}",
-            )
+        kind = "project.changed" if scope == "project" else "source.changed"
+        cursor = only(
+            (e["cursor"] for e in self.db()["events"]
+             if e["cursor"][0] == commit["tx_id"] and e["kind"] == kind
+             and e["payload"]["project"] == self.target["project"]
+             and e["payload"]["change"] == "meta"
+             and (scope == "project" or e["payload"]["package"] == self.target["package"])),
+            f"metadata event for {ticket}",
+        )
         return dict(scope=scope, begin=commit["began"], committed=commit["committed"],
                     write_tx_id=commit["tx_id"], rules_before=before, rules_after=after), cursor
 
@@ -248,7 +243,8 @@ class Cell:
         self.write(scope, old, required=False)
 
     def rebuild(self):
-        query = urlencode(dict(cmd="rebuild", package=self.target["package"],
+        package = self.target["consumer_unit"] if self.yocto else self.target["package"]
+        query = urlencode(dict(cmd="rebuild", package=package,
                               repository=self.target["repository"], arch=self.cell["arch"]))
         self.serial += 1
         ticket = f"rebuild-{self.serial}"
@@ -263,10 +259,8 @@ class Cell:
         if not self.yocto:
             return dict(kind="ordinary", buildinfo=row["buildinfo"])
         task = row["task_spec"]
-        disabled = task.get("check_disabled_units", [])
         closure = self.wait("task_closure", job_id=row["id"], plan_id=task["plan_id"])["units"]
-        return dict(kind="yocto", task_spec=task, schema=2 if disabled else 1,
-                    disabled=disabled, closure=sorted(closure))
+        return dict(kind="yocto", task_spec=task, closure=sorted(closure))
 
     def project_row(self, row):
         return dict(**fields(row, "id", "attempt", "state", "lease_id"),
@@ -280,7 +274,7 @@ class Cell:
         assignment = None
         if expected == "building":
             wire = self.wait("assignment", job_id=job, lease_id=row["lease_id"])
-            policy = (fields(wire, "schema", "disabled") if self.yocto
+            policy = (fields(wire, "check_policy") if self.yocto
                       else fields(wire, "buildinfo"))
             assignment = dict(**fields(wire, "job_id", "attempt", "lease_id"),
                               policy=dict(kind="yocto" if self.yocto else "ordinary", **policy))
@@ -362,10 +356,11 @@ class Cell:
         session = self.mutate("connect_worker", identity="worker", revision=self.revision)["session"]
         require(session, "worker did not establish a session")
         ready = self.wait("worker_ready", session=session)
-        require(ready["worker"] and ready["ready"] > 0 and ready["revision"] > 0,
+        require(ready["worker"] and ready["ready"] > 0,
                 "worker session did not reach Ready")
+        require(ready["revision"] == 5, "worker did not negotiate revision 5")
         if self.yocto:
-            require(ready["revision"] >= 3 and "yocto" in ready["capabilities"],
+            require("yocto" in ready["capabilities"],
                     "worker session is not eligible for Yocto")
 
     def disconnect(self, session):
@@ -525,6 +520,7 @@ class Cell:
                 self.mutate("install_fixture", materializer=str(
                     self.lab.fixtures / "recipes/materialize.sh")),
                 "project", "repository", "package", "dependency_project", "consumer_layer",
+                "consumer_recipe_path", "consumer_unit",
             )
             require(self.target["project"].startswith("QA-Check-"), "require QA-Check-* fixture")
             self.connect_worker()
@@ -545,25 +541,29 @@ def malformed(lab, cell, revision):
     call = lambda op, **args: lab.call(cell_id, op, case="malformed", **args)
     seed = call("mutate", action="prepare_protocol_peer", revision=revision, matrix_cell=cell)
     try:
-        closure = sorted(seed["closure"])
-        disabled = sorted(seed["disabled"])
-        require(len(disabled) == 2 and set(disabled) <= set(closure)
-                and seed["outside_unit"] not in closure, "invalid paired-probe seed")
-        good = dict(schema=2, disabled=disabled)
+        overrides = sorted(seed["overrides"], key=lambda rule: (rule["layer"], rule["recipe_path"]))
+        require(len(overrides) == 2 and
+                (overrides[0]["layer"], overrides[0]["recipe_path"]) !=
+                (overrides[1]["layer"], overrides[1]["recipe_path"]), "invalid paired-probe seed")
+        policy = dict(project_enabled=True, overrides=overrides)
+        good = dict(check_policy=policy)
+        invalid_origin = [overrides[0] | {"recipe_path": "/absolute.bb"}, overrides[1]]
         for case, delta, response in (
             ("budget", dict(min_task_bytes=TASK_BUDGET + 1), "budget"),
-            ("unordered", dict(disabled=disabled[::-1]), "order"),
-            ("outside_closure", dict(disabled=sorted([disabled[0], seed["outside_unit"]])), "closure"),
-            ("unknown_schema", dict(schema=99), "schema"),
+            ("unordered", dict(check_policy=policy | dict(overrides=overrides[::-1])), "order"),
+            ("duplicate", dict(check_policy=policy | dict(overrides=[overrides[0]] * 2)), "order"),
+            ("invalid_origin", dict(check_policy=policy | dict(overrides=invalid_origin)), "identity"),
+            ("missing_policy", dict(check_policy=None), "policy"),
+            ("missing_project_default", dict(check_policy=dict(overrides=overrides)), "policy"),
         ):
             boundary = "scheduler" if case == "budget" else "worker"
             bad = call("probe", boundary=boundary, envelope=good | delta)
             control = call("probe", boundary=boundary, envelope=good)
             require(bad["refused"] and not control["refused"] and bad["reason"] == response,
                     f"{case} did not yield a matched acceptance and refusal")
-            payload = ("schema", "disabled", "task_bytes")
+            payload = ("check_policy", "task_bytes")
             yield dict(case=case, bad=fields(bad, *payload), control=fields(control, *payload),
-                       closure=closure, response=bad["reason"], receipt=bad["receipt"],
+                       response=bad["reason"], receipt=bad["receipt"],
                        jobs_created=bad["jobs_created"], executor_starts=bad["executor_starts"],
                        accepted_control_starts=control["executor_starts"])
     finally:

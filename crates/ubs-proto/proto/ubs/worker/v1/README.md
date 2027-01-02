@@ -15,20 +15,18 @@ authenticate OIDC, look up leases, or read or write storage.
 
 ## Versioning
 
-- Within v1, only add fields, messages, enum values, `oneof` branches, or RPCs.
-  Do not renumber, rename, retype, or reinterpret existing fields. If a field
-  is removed in an incompatible version, reserve both its number and its name;
-  reservation does not make removal compatible with v1. Buf lint, format, and
-  `FILE` breaking checks guard the protobuf definitions in CI.
-- Introduce breaking changes in `ubs.worker.v2` under `ubs/worker/v2/`.
-  Serve v1 and v2 in parallel during migration. The worker-facing HTTP
-  contract is versioned with the worker protocol.
+- Do not renumber, rename, retype, or reinterpret existing fields. Buf lint,
+  format, and `FILE` breaking checks guard the protobuf definitions in CI.
+  The WorkerGateway rolls out atomically: fields removed from its session or
+  gateway messages must reserve both their names and numbers, and an
+  incompatible session contract requires a new session revision. This does
+  not change the version of the storage HTTP contract.
 - Protobuf readers tolerate unknown fields and unknown `oneof` branches. A
   required understood value cannot be replaced by unknown content. In
   particular, unknown or unspecified execution discriminants are invalid.
   Do not log raw messages or credentials when reporting unknown content.
 - Both `Hello.protocol_revision` and `Welcome.protocol_revision` must equal
-  `ubs_proto::WORKER_PROTOCOL_REVISION` (4). This is an atomic deployment
+  `ubs_proto::WORKER_PROTOCOL_REVISION` (5). This is an atomic deployment
   cutover, not a negotiated minimum. Preserving existing protobuf field
   numbers does not authorize mixed-revision sessions.
 
@@ -53,7 +51,7 @@ and dependency lists can make an assignment several MiB.
    attempt and, within that attempt, the highest lease ID is considered for
    resume. The dispatcher discards older attempts and ignores duplicate entries
    for the same attempt. A successful handshake returns `Welcome` with the
-   session ID, revision 4, and heartbeat interval in seconds.
+   session ID, revision 5, and heartbeat interval in seconds.
    `UpgradeRequired` gives a minimum worker version and reason if an upgrade
    is required.
 2. **Advertise capacity.** An active worker sends `Ready` with its free slots
@@ -108,9 +106,9 @@ build requirements changed).
 
 Each offer identifies one architecture, one workload, features and disk
 allocation classes. A Package offer names one of RPM, DEB, Arch or APK.
-A Yocto offer names its exact executor release and OCI manifest digest,
-plus its supported worker task schemas, not a Package
-format. Match a single complete offer; do not combine attributes from
+A Yocto offer names its exact executor release and OCI manifest digest
+and may advertise preparation schemas; it does not specify a package format.
+Match a single complete offer; do not combine attributes from
 different offers. The `sandbox` name is informational and does not determine
 isolation. Reserved legacy workload labels, including `yocto` and
 `pesign-followup-v1`, are not valid policy labels. PESIGN is a feature of
@@ -171,12 +169,11 @@ replace worker authentication, job or lease fencing, or storage authorization.
 ## Yocto
 
 Yocto additionally requires a matching typed Yocto offer, including on
-resume. The worker task schema is distinct from the session revision.
-The offer authorizes no task with a different
-executor identity or an unlisted task schema.
+resume. A build requires the exact executor identity. Preparation also
+requires the worker to independently advertise the preparation schema.
 
 - `AssignJob.yocto_task` replaces, and must not accompany, ordinary `buildinfo`.
-  It identifies the schema version, positive plan ID, execution mode, OBS
+  It identifies the positive plan ID, execution mode, OBS
   build units (including flavors), ordered immutable layer snapshots, and
   immutable cache inputs. Its `execution` field carries the frozen build
   context selected by the dispatcher, not values inferred from a plan report.
@@ -222,11 +219,11 @@ ordinary single-package publication for a Yocto job.
 ### Yocto execution context
 
 Dispatcher and worker check the payload with
-`ubs_proto::yocto::validate_task_payload` and match the fixed executor and task
-schema against the selection. A Yocto task without `execution` or any required
-snapshot `storage_url` is incomplete. For any invalid or unsupported task, the worker sends
-`RejectJob(REJECT_REASON_INVALID_GRANT)` before `JobStarted`; do not run the
-runner or call `CommitResult`.
+`ubs_proto::yocto::validate_task` and match the fixed executor against the
+selection. A Yocto build task without `execution`, `check_policy` or any
+required snapshot `storage_url` is incomplete. For any invalid or unsupported
+task, the worker sends `RejectJob(REJECT_REASON_INVALID_GRANT)` before
+`JobStarted`; do not run the runner or call `CommitResult`.
 
 - The encoded `SessionResponse` carrying `AssignJob` must not exceed
   `MAX_MESSAGE_BYTES` (16 MiB). The scheduler budgets for the longest
@@ -234,11 +231,9 @@ runner or call `CommitResult`.
   The dispatcher checks the exact response size before sending; if it is
   too large, it releases the lease as `InvalidGrant` without sending the
   assignment.
-- `schema_version` must be `1` or `2` and obey the
-  [recipe check policy](#recipe-check-policy). `plan_id` must be positive,
-  and `mode` must be `BATCH`. The `units` list must be nonempty,
-  with nonempty, distinct entries. Units are OBS identifiers, not BitBake
-  targets.
+- `plan_id` must be positive, and `mode` must be `BATCH`. The `units` list must
+  be nonempty, with nonempty, distinct entries. Units are OBS identifiers, not
+  BitBake targets.
 - `release` must be `SCARTHGAP`. `PRECISE` and `KIRKSTONE` remain on the
   wire for compatibility but are rejected in new work. `executor_image` is an OCI
   **manifest** digest (`sha256:` followed by 64 lowercase hex digits).
@@ -284,13 +279,13 @@ in the runner JSON. Construct the runner's `build` request as follows:
 
 | Runner field | Source |
 | --- | --- |
-| `schema_version` | `YoctoTask.schema_version` |
+| `schema_version` | `1` (runner JSON, independent of the session revision) |
 | `bitbake_commit` | `execution.bitbake.commit` |
 | `core_project` | `execution.core_project` when present; otherwise omit |
 | `machine`, `distro`, `targets`, `local_conf`, `revisions` | Corresponding `execution` fields, unchanged |
 | `layers` | `{project, mount, subdir, commit}` for each `YoctoTask.layers` entry in order; convert an empty `subdir` to `"."` |
 | `units` | `YoctoTask.units` |
-| `check_disabled_units` | Nonempty `YoctoTask.check_disabled_units` |
+| `check_policy` | `YoctoTask.check_policy` as `{project_enabled, overrides: [{layer, recipe_path, enabled}]}` |
 | `jobs` | `AssignJob.grant.jobs`, or the worker's local static configuration if the grant is absent |
 
 Stage cache objects in a local sstate mirror. The runner uses BitBake-native
@@ -321,23 +316,18 @@ checks-enabled default, `0` disables checks, and `1` enables them.
 Reject all other values. A prior protobuf decoder still reads the same
 opaque XML bytes; that does not mean the prior worker can honor `0`.
 
-Yocto carries the exact excluded units in `YoctoTask.check_disabled_units`
-(repeated string, tag 9). Use schema `1` if and only if the list is empty
-(tag omitted), and schema `2` if and only if it is nonempty. Reject any
-other version and either noncanonical version/list combination. Each
-entry is an OBS multibuild name, including its flavor when present. The
-list is strictly ascending by the full name, with no duplicates. Each
-entry must belong to the frozen execution closure; exclusions can name
-dependencies outside the assignment's `units` list. Do not widen an
-exclusion to other flavors or treat it as an `ignore_sstate` entry.
-A prior protobuf decoder skips tag 9 but still sees schema `2`, which a
-schema-1-only worker must reject, not run with checks enabled.
+Yocto build assignments carry the required `YoctoTask.check_policy` at tag 10.
+The project default `project_enabled` must be present, including when false.
+A recipe override gives its layer project and selected recipe path relative to
+the snapshot tree, plus an explicit `enabled` value. Order overrides strictly by
+`(layer, recipe_path)`; duplicate identities are invalid. An override applies to
+that recipe's tasks, not to recipes with the same PN in another layer or path.
+The project default applies to recipes without an override, including
+dependencies. Preparation assignments do not carry check policy.
 
-Both Yocto schemas use the same [session requirements](#revision-3-yocto).
-Recipe check policy adds no revision or capability requirement. Do not
-strip `<check>0</check>`, clear the exclusions, or downgrade the Yocto
-schema. Reject missing, conflicting, or invalid payloads rather than
-inferring their job type or treating them as checks enabled.
+Do not strip `<check>0</check>` or substitute an enabled default for a missing
+Yocto policy. Reject missing, conflicting, or invalid payloads. The same Yocto
+executor offer supports builds with and without recipe overrides.
 
 ## Job RPCs
 
@@ -602,8 +592,8 @@ it has no storage capability.
 
 Before execution, the worker seeds the local mirror and hash equivalences
 from the allowed lookups. Keep `ignore_sstate` recipes out of the mirror.
-For `check_disabled_units`, the runner keeps affected tasks and their
-dependents out of shared cache reuse and reports only eligible changes.
+When check policy disables a recipe's checks, the runner keeps affected tasks
+and their dependents out of shared cache reuse and reports only eligible changes.
 
 ### Resumable upload
 

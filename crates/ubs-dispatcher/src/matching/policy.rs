@@ -9,7 +9,7 @@ use ubs_model::{
     types::{
         Arch, DiskClass, EffectivePolicy, ExecutionFeature, ExecutionOffer, ExecutionRejection,
         ExecutionRequirement, ExecutionSession, FrozenWorkload, GrantRecord, OfferedWorkload,
-        PackageFormat, ResourceVector, WaitReason, YoctoExecutor, YoctoTaskSchema,
+        PackageFormat, ResourceVector, WaitReason, YoctoExecutor,
     },
     xml::BuildInfo,
     yocto::{YoctoExecution, YoctoJobMode, YoctoRelease},
@@ -207,12 +207,9 @@ pub(crate) fn admit_yocto(
         _ => return Err(RouteError::UnfrozenBootstrap),
     };
     let executor = executor(release, &context.executor_image)?;
-    let schema = YoctoTaskSchema::try_from(task.schema_version)
-        .map_err(|_| RouteError::UnfrozenBootstrap)?;
     admit_active_yocto(
         FrozenWorkload::Yocto {
             executor: &executor,
-            task_schema: schema,
         },
         target,
         policy,
@@ -326,11 +323,6 @@ impl<'a> Query<'a, '_> {
                     .ok_or(RouteError::UnfrozenBootstrap)?;
                 self.check(FrozenWorkload::Yocto {
                     executor: &executor(context.release, &context.executor_image)?,
-                    task_schema: if spec.check_disabled_units.is_empty() {
-                        YoctoTaskSchema::V1
-                    } else {
-                        YoctoTaskSchema::V2
-                    },
                 })
             }
             YoctoDispatchSpec::Prepare(spec) => self.check(FrozenWorkload::YoctoPrepare {

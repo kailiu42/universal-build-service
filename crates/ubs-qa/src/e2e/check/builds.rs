@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use super::{BuildCell, Matrix, evidence_file, read_json};
+use super::{BuildCell, CheckPolicy, Matrix, evidence_file, read_json};
 use crate::checksum::lowercase_hex;
 
 #[path = "builds_debian.rs"]
@@ -932,8 +932,7 @@ struct Frozen {
     mode: String,
     units: Vec<String>,
     targets: Vec<String>,
-    #[serde(default)]
-    check_disabled_units: Vec<String>,
+    check_policy: CheckPolicy,
     #[serde(default)]
     ignore_sstate: Vec<String>,
 }
@@ -1004,7 +1003,7 @@ struct Toggle {
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct JobState {
-    check_enabled: bool,
+    check_policy: CheckPolicy,
     jobs: BTreeSet<String>,
     plan_sha256: String,
     successful_signatures: BTreeMap<String, String>,
@@ -1017,6 +1016,7 @@ struct JobState {
 struct Yocto {
     cell: String,
     bitbake_version: String,
+    layer_project: String,
     attempts: Vec<YoctoAttempt>,
     toggle: Toggle,
 }
@@ -1421,11 +1421,29 @@ fn check_receipt(
     Ok(())
 }
 
+fn policy_matches(policy: &CheckPolicy, layer: &str, disabled_recipe: Option<&str>) -> bool {
+    policy.project_enabled
+        && match (disabled_recipe, policy.overrides.as_slice()) {
+            (None, []) => true,
+            (Some(recipe), [rule]) => {
+                rule.layer == layer
+                    && !rule.enabled
+                    && rule
+                        .recipe_path
+                        .strip_prefix("recipes-qa/probes/")
+                        .and_then(|path| path.strip_suffix(".bb"))
+                        == Some(recipe)
+            }
+            _ => false,
+        }
+}
+
 fn verify_yocto(scope: &Scope<'_>, cell: &BuildCell, ids: &mut BTreeSet<String>) -> Result<()> {
     let evidence: Yocto = read_json(scope.root, &format!("{}/evidence.json", scope.dir))?;
     let bitbake = "2.8";
     ensure!(
         evidence.cell == cell.id()
+            && !evidence.layer_project.is_empty()
             && (evidence.bitbake_version == bitbake
                 || evidence
                     .bitbake_version
@@ -1458,20 +1476,21 @@ fn verify_yocto(scope: &Scope<'_>, cell: &BuildCell, ids: &mut BTreeSet<String>)
         );
         let scope = scope.child(name);
         let frozen: Frozen = decode(&observation.frozen, &scope)?;
-        let (disabled, outcome) = match name {
+        let (disabled, disabled_recipe, outcome) = match name {
             "a-disabled" | "bad-qa" => (
                 &[A, NATIVE][..],
+                Some(A),
                 if name == "bad-qa" {
                     Outcome::Failed
                 } else {
                     Outcome::Succeeded
                 },
             ),
-            "b-disabled" => (&[B][..], Outcome::Succeeded),
-            "enabled-pass" => (&[][..], Outcome::Succeeded),
-            "manual-fail" => (&[][..], Outcome::Failed),
-            "explicit-conflict" => (&[A][..], Outcome::Failed),
-            "output-conflict" => (&[PRODUCER][..], Outcome::Failed),
+            "b-disabled" => (&[B][..], Some(B), Outcome::Succeeded),
+            "enabled-pass" => (&[][..], None, Outcome::Succeeded),
+            "manual-fail" => (&[][..], None, Outcome::Failed),
+            "explicit-conflict" => (&[A][..], Some(A), Outcome::Failed),
+            "output-conflict" => (&[PRODUCER][..], Some(PRODUCER), Outcome::Failed),
             _ => bail!("unexpected Yocto scenario"),
         };
         ensure!(
@@ -1479,8 +1498,12 @@ fn verify_yocto(scope: &Scope<'_>, cell: &BuildCell, ids: &mut BTreeSet<String>)
                 && attempt.buildinfo.is_none()
                 && attempt.outcome == outcome
                 && frozen.mode == cell.wave
-                && frozen.check_disabled_units == disabled,
-            "wrong frozen unit policy or outcome for {name}"
+                && policy_matches(
+                    &frozen.check_policy,
+                    &evidence.layer_project,
+                    disabled_recipe
+                ),
+            "wrong frozen recipe policy or outcome for {name}"
         );
         attempt.check_origin(cell, ids, true)?;
         let log = attempt.log.read(&scope, &attempt.id, false)?;
@@ -1700,6 +1723,7 @@ fn verify_yocto(scope: &Scope<'_>, cell: &BuildCell, ids: &mut BTreeSet<String>)
     verify_toggle(
         &scope.child("toggle"),
         &evidence.toggle,
+        &evidence.layer_project,
         base,
         manual,
         &signature,
@@ -1709,6 +1733,7 @@ fn verify_yocto(scope: &Scope<'_>, cell: &BuildCell, ids: &mut BTreeSet<String>)
 fn verify_toggle(
     scope: &Scope<'_>,
     toggle: &Toggle,
+    layer: &str,
     base: &Attempt,
     manual: &Attempt,
     signature: &str,
@@ -1731,8 +1756,8 @@ fn verify_toggle(
         .find(|artifact| artifact.file.name == "ubs-check-root.txt")
         .context("missing baseline root artifact")?;
     ensure!(
-        !before.check_enabled
-            && after.check_enabled
+        policy_matches(&before.check_policy, layer, Some(A))
+            && policy_matches(&after.check_policy, layer, None)
             && before.jobs.contains(&base.id)
             && !before.jobs.contains(&manual.id)
             && sha(&before.plan_sha256)
@@ -1746,7 +1771,7 @@ fn verify_toggle(
                 == Some(signature),
         "missing successful baseline or confirmed enable write"
     );
-    before.check_enabled = true;
+    before.check_policy.overrides.clear();
     ensure!(
         before == after,
         "policy-only change altered jobs, plan, artifacts or publications"

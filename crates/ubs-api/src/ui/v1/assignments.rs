@@ -273,7 +273,7 @@ struct BuildRule {
 
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BuildRules {
+struct BuildRules {
     /// Rules in evaluation order within each kind. Omit a rule to restore inheritance.
     flags: Vec<BuildRule>,
 }
@@ -351,7 +351,7 @@ impl Section for RoleBindings {
 }
 
 impl BuildRules {
-    pub(super) fn from_flags(mut flags: Vec<FlagSpec>) -> Self {
+    fn from_flags(mut flags: Vec<FlagSpec>) -> Self {
         // Editable FlagKind variants follow XML order. Within a kind, rule order is semantic.
         flags.sort_by_key(|flag| flag.kind);
         Self {
@@ -372,7 +372,7 @@ impl BuildRules {
         }
     }
 
-    pub(super) fn replace_flags(self, flags: &mut Vec<FlagSpec>) {
+    fn replace_flags(self, flags: &mut Vec<FlagSpec>) {
         flags.retain(|f| BuildFlag::from_kind(f.kind).is_none());
         flags.extend(self.flags.into_iter().map(|f| FlagSpec {
             kind: f.kind.into(),
@@ -398,12 +398,6 @@ impl Section for BuildRules {
     }
 }
 
-pub(super) fn flags_schema_v2(headers: &HeaderMap) -> bool {
-    let versions = headers.get_all("x-ubs-flags-schema");
-    let mut versions = versions.iter();
-    versions.next().is_some_and(|value| value == "2") && versions.next().is_none()
-}
-
 #[derive(Deserialize)]
 struct Owner {
     project: ProjectName,
@@ -415,27 +409,19 @@ impl Owner {
         &self,
         state: &AppState,
         principal: &Principal,
-        update: Option<(ConditionalEdit<'_>, bool, T)>,
+        update: Option<(ConditionalEdit<'_>, T)>,
     ) -> Result<Response, UiError> {
         let project = &self.project;
         let (xml, section) = if let Some(package) = &self.package {
-            let (spec, xml) = if let Some((edit, schema_v2, replacement)) = update {
-                meta::edit_package_spec(
-                    state,
-                    principal,
-                    project,
-                    package,
-                    edit,
-                    schema_v2,
-                    |spec| {
-                        let c = &mut spec.children;
-                        replacement.replace(Fields {
-                            users: &mut c.people,
-                            groups: &mut c.groups,
-                            flags: &mut c.flags,
-                        });
-                    },
-                )
+            let (spec, xml) = if let Some((edit, replacement)) = update {
+                meta::edit_package_spec(state, principal, project, package, edit, |spec| {
+                    let c = &mut spec.children;
+                    replacement.replace(Fields {
+                        users: &mut c.people,
+                        groups: &mut c.groups,
+                        flags: &mut c.flags,
+                    });
+                })
                 .await
                 .map_err(T::conflict_response)?
             } else {
@@ -448,8 +434,8 @@ impl Owner {
             let c = spec.children;
             (xml, T::extract(c.people, c.groups, c.flags))
         } else {
-            let (spec, xml) = if let Some((edit, schema_v2, replacement)) = update {
-                meta::edit_project_spec(state, principal, project, edit, schema_v2, |spec| {
+            let (spec, xml) = if let Some((edit, replacement)) = update {
+                meta::edit_project_spec(state, principal, project, edit, |spec| {
                     let c = &mut spec.children;
                     replacement.replace(Fields {
                         users: &mut c.people,
@@ -475,10 +461,8 @@ impl Owner {
 
 // Each projection has the same conditional request and response contract.
 macro_rules! section_routes {
-    (@schema_v2 $headers:ident) => { true };
-    (@schema_v2 $headers:ident, $schema_header:literal) => { flags_schema_v2(&$headers) };
     ($path:literal, $section:ident, $read:ident, $read_id:literal, $write:ident, $write_id:literal,
-        $($param:literal),+ $(; $schema_header:literal, $conflict:literal, $validator:literal)?) => {
+        $($param:literal),+ $(; $validator:literal)?) => {
         #[utoipa::path(get, path = $path, operation_id = $read_id,
             params($(($param = String, Path)),+), security((), ("sessionCookie" = [])),
             responses((status = 200, body = $section, headers(("ETag" = String)))))]
@@ -487,17 +471,14 @@ macro_rules! section_routes {
         }
 
         #[utoipa::path(put, path = $path, operation_id = $write_id,
-            params($(($param = String, Path),)+ ("If-Match" = String, Header), ("X-CSRF-Token" = String, Header)
-                $(, ($schema_header = Option<String>, Header, description = "Send 2 to intentionally remove all check rules"))?),
+            params($(($param = String, Path),)+ ("If-Match" = String, Header), ("X-CSRF-Token" = String, Header)),
             security(("sessionCookie" = [])), request_body = $section,
             responses((status = 200, body = $section, headers(("ETag" = String))),
-                $((status = 409, description = $conflict, body = Problem<'_>, content_type = "application/problem+json"),)?
                 (status = 412, description = "Stale or weak ETag", body = Problem<'_>, content_type = "application/problem+json" $(, headers(($validator = String)))?),
                 (status = 428, description = "Missing If-Match", body = Problem<'_>, content_type = "application/problem+json")))]
         async fn $write(State(state): State<AppState>, Extension(principal): Extension<Principal>, Path(owner): Path<Owner>, headers: HeaderMap, Json(body): Json<$section>) -> Result<Response, UiError> {
             let edit = ConditionalEdit { expected: required_if_match(&headers)?, comment: None };
-            let schema_v2 = section_routes!(@schema_v2 headers $(, $schema_header)?);
-            owner.section(&state, &principal, Some((edit, schema_v2, body))).await
+            owner.section(&state, &principal, Some((edit, body))).await
         }
     };
 }
@@ -519,7 +500,7 @@ section_routes!(
     put_project_flags,
     "putProjectFlags",
     "project";
-    "X-UBS-Flags-Schema", "Existing check rules were omitted without flags schema 2 (flag_schema_outdated)", "ETag"
+    "ETag"
 );
 section_routes!(
     "/ui-api/v1/projects/{project}/packages/{package}/roles",
@@ -540,5 +521,5 @@ section_routes!(
     "putPackageFlags",
     "project",
     "package";
-    "X-UBS-Flags-Schema", "Existing check rules were omitted without flags schema 2 (flag_schema_outdated)", "ETag"
+    "ETag"
 );

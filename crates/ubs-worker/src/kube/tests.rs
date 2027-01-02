@@ -794,7 +794,10 @@ async fn package_adapter_preserves_build_peaks_and_honors_storage_fences() -> Re
 
 fn yocto_task() -> YoctoTask {
     YoctoTask {
-        schema_version: 1,
+        check_policy: Some(ubs_proto::worker::v1::YoctoCheckPolicy {
+            project_enabled: Some(true),
+            overrides: Vec::new(),
+        }),
         mode: YoctoMode::Batch.into(),
         plan_id: 7,
         units: vec!["hello".into()],

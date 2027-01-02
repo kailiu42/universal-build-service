@@ -54,7 +54,9 @@ use ubs_db::sign::{
 use ubs_db::testing::{TestDb, expire_build_job_lease};
 use ubs_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use ubs_model::types::{Attempt, BuildOutcome, JobId, Md5, MultibuildName, SrcMd5};
-use ubs_model::yocto::{YoctoJobMode, YoctoJobSpec, YoctoSchemaVersion};
+use ubs_model::yocto::{
+    YoctoCheckOverride, YoctoCheckPolicy, YoctoJobMode, YoctoJobSpec, YoctoSchemaVersion,
+};
 
 use paused_runtime::run_with_paused_queue_cleanup;
 
@@ -77,7 +79,14 @@ async fn yocto_jobs_are_typed_and_isolated_from_package_dispatch_and_import() {
         execution: Some(ubs_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
-        check_disabled_units: vec!["recipe:variant".parse().expect("valid unit")],
+        check_policy: YoctoCheckPolicy {
+            project_enabled: true,
+            overrides: vec![YoctoCheckOverride {
+                layer: "Layer".parse().expect("valid layer project"),
+                recipe_path: "recipes/recipe.bb".parse().expect("valid recipe path"),
+                enabled: false,
+            }],
+        },
     };
     let plan_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         .parse()
@@ -98,15 +107,17 @@ async fn yocto_jobs_are_typed_and_isolated_from_package_dispatch_and_import() {
         task_spec: &spec,
         dispatch_score: 100.0,
     };
-    let legacy = serde_json::from_str(r#"{"version":1,"plan_id":1,"mode":"batch"}"#)
-        .expect("decode legacy Yocto spec");
+    let missing_execution = YoctoJobSpec {
+        execution: None,
+        ..spec.clone()
+    };
     assert!(matches!(
         PgBuildJobs
             .create_yocto(
                 &mut tx,
                 &fixture.epoch,
                 NewYoctoBuildJob {
-                    task_spec: &legacy,
+                    task_spec: &missing_execution,
                     ..new_job
                 }
             )

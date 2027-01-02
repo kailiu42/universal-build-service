@@ -485,7 +485,7 @@ async fn pending(api: &SourceApi, (target, plan): &(Target, i64)) -> JobId {
         execution: Some(yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
-        check_disabled_units: Vec::new(),
+        check_policy: Default::default(),
     };
     let job = results::enqueue_wave(
         &mut tx,

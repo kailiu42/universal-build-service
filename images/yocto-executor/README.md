@@ -98,13 +98,18 @@ connectivity; only use it for source stages whose inputs are locally available.
 - `build` passes the configured targets to one `bitbake -k`, keeping
   independent targets running if one fails. Optional `units` restricts which UBS units the job
   may report. Artifact paths are relative to `/ubs/work/artifacts`.
-  Build request schema v2 requires a nonempty, sorted, duplicate-free
-  `check_disabled_units` list of exact UBS unit names, including any variant
-  suffix (for example, `foo:native`), present in the build graph. A v1 request
-  cannot set this field. In those units the runner uses BitBake's native
-  `noexec` for independent `do_check`, `do_test`, and `do_ptest` tasks,
-  skipping both the task body and its pre- and post-functions. It leaves other
-  variants, package QA, and normal ptest build and install tasks alone.
+  Build requires a `check_policy` object, for example
+  `{"project_enabled":true,"overrides":[{"layer":"Test:meta-demo","recipe_path":"recipes-demo/foo/foo.bb","enabled":false}]}`.
+  Use an empty `overrides` array to apply the project setting everywhere.
+  Each override identifies the selected recipe by layer project and path
+  relative to its source mount root (including any layer `subdir`). All variants
+  of that recipe share the decision. The policy also applies to dependencies;
+  a virtual target uses the recipe BitBake selected to provide it. Unmatched
+  overrides have no effect. Preparation requests do not take `check_policy`.
+  For excluded recipes the runner uses BitBake's native `noexec` for independent
+  `do_check`, `do_test`, and `do_ptest` tasks, skipping both the task body and its
+  pre- and post-functions. Package QA and normal ptest build and install tasks
+  are unaffected.
   An explicit target for an excluded test task (for example, `foo:check`)
   or an output-producing test task conflicts with the exclusion.
   Native signatures, hash equivalence, and sstate reuse are unchanged.

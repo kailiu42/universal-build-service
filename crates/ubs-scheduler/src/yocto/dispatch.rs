@@ -7,10 +7,9 @@ use anyhow::{Context as _, Result};
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use serde::Deserialize as _;
 use sqlx::{PgConnection, PgPool, PgTransaction};
-use ubs_db::build::scheduling::SchedulingTarget;
-use ubs_db::build::{SchedulerEpoch, prpa_state::PrpaStateUpdate};
+use ubs_db::build::scheduling::{SchedulingTarget, load_yocto_check_rules};
+use ubs_db::build::{BuildError, SchedulerEpoch, prpa_state::PrpaStateUpdate};
 use ubs_db::yocto::{
-    check_rules::{self, CheckRules, CheckRulesError},
     config, domains,
     planning::{self, InputAction, InstalledPlan, Reconcile, Snapshot, TaskState},
     projects, rebuilds,
@@ -21,12 +20,11 @@ use ubs_model::types::{
     FlagKind, FlagState, MultibuildName, PackageCode, PackageName, RepoStateCode, Sha256,
 };
 use ubs_model::yocto::{
-    LayerPath, YoctoConfig, YoctoExecution, YoctoInputKind, YoctoInputRef, YoctoJobMode,
-    YoctoJobSpec, YoctoLayerRef, YoctoPlanUnit, YoctoSchemaVersion, YoctoSnapshotRef,
+    LayerPath, YoctoCheckOverride, YoctoCheckPolicy, YoctoConfig, YoctoExecution, YoctoInputKind,
+    YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef, YoctoPackageRecipe, YoctoPlanUnit,
+    YoctoSchemaVersion, YoctoSnapshotRef,
 };
-use ubs_proto::yocto::{
-    YoctoTaskError, grant_budget, task_budget, validate_check_disabled_units_in_closure,
-};
+use ubs_proto::yocto::{YoctoTaskError, grant_budget, task_budget};
 use ubs_storage_client::{
     StorageClient,
     cache::{CacheClass, CacheKey},
@@ -164,17 +162,15 @@ impl Dispatch<'_> {
             let revision = config::get(&mut conn, self.target.project_id, Some(input.config_rev))
                 .await?
                 .context("missing frozen Yocto configuration revision")?;
-            let feed_enabled = YoctoConfig::parse(&revision.content)?
-                .feed
-                .is_some_and(|feed| feed.enabled);
             Some((
                 domain_chain(&mut conn, input.domain_id).await?,
-                feed_enabled,
+                YoctoConfig::parse(&revision.content)?,
             ))
         };
         drop(conn);
-        let write = if let Some((chain, feed_enabled)) = build {
+        let write = if let Some((chain, config)) = build {
             let domain = input.domain_id;
+            let feed_enabled = config.feed.is_some_and(|feed| feed.enabled);
             let execution = execution(input, installed.context_digest.clone(), chain, feed_enabled);
             if grant_budget(&execution).is_err() {
                 failure = Some("exceeds capability limits");
@@ -196,7 +192,14 @@ impl Dispatch<'_> {
                         path: format!("{blob}.json.zst"),
                         sha256: blob.clone(),
                     });
-                    let job = build_job(installed.id, execution, plan, &impact, downloads.inputs);
+                    let job = build_job(
+                        installed.id,
+                        execution,
+                        plan,
+                        &impact,
+                        downloads.inputs,
+                        config.package_recipes,
+                    );
                     activity.extend(
                         job.units
                             .iter()
@@ -268,7 +271,7 @@ impl Dispatch<'_> {
             }
         }
         if let Write::Enqueue(job) = &mut write {
-            match freeze_checks(&mut tx, self.target, plan, job).await {
+            match freeze_checks(&mut tx, self.target, job).await {
                 Ok(()) => {}
                 Err(FreezeError::Rejected(details)) => {
                     reject(&mut state, job.units.iter(), details);
@@ -360,6 +363,7 @@ fn reject<'a>(
 struct FrozenJob {
     units: Vec<MultibuildName>,
     spec: YoctoJobSpec,
+    package_recipes: BTreeMap<PackageName, YoctoPackageRecipe>,
 }
 
 fn required_downloads(unit: &YoctoPlanUnit, forced: bool) -> impl Iterator<Item = &LayerPath> {
@@ -376,6 +380,7 @@ fn build_job(
     plan: &ValidatedPlan,
     impact: &impact::Impact<'_>,
     inputs: Vec<YoctoInputRef>,
+    package_recipes: BTreeMap<PackageName, YoctoPackageRecipe>,
 ) -> FrozenJob {
     let units = plan
         .topological()
@@ -393,6 +398,7 @@ fn build_job(
         .collect();
     FrozenJob {
         units,
+        package_recipes,
         spec: YoctoJobSpec {
             version: YoctoSchemaVersion::V1,
             plan_id,
@@ -401,7 +407,7 @@ fn build_job(
             execution: Some(execution),
             inputs,
             ignore_sstate,
-            check_disabled_units: Vec::new(),
+            check_policy: YoctoCheckPolicy::default(),
         },
     }
 }
@@ -411,89 +417,59 @@ enum FreezeError {
     #[error("{0}")]
     Rejected(&'static str),
     #[error(transparent)]
-    Rules(CheckRulesError),
+    Rules(#[from] BuildError),
 }
 
-const INVALID_CLOSURE: &str = "invalid Yocto execution closure";
 const INVALID_SPEC: &str = "invalid Yocto job specification";
 
 async fn freeze_checks(
     tx: &mut PgTransaction<'_>,
     target: &SchedulingTarget,
-    plan: &ValidatedPlan,
     job: &mut FrozenJob,
 ) -> std::result::Result<(), FreezeError> {
-    let packages = logical_mothers(plan).map_err(FreezeError::Rejected)?;
-    let rules = check_rules::snapshot(tx, target.project_id, &packages)
-        .await
-        .map_err(|error| match error {
-            CheckRulesError::Metadata(_) | CheckRulesError::InvalidPackageName(_) => {
-                FreezeError::Rejected("invalid Yocto check rules")
-            }
-            error => FreezeError::Rules(error),
-        })?;
-    if !rules.unmatched.is_empty() {
-        return Err(FreezeError::Rejected("unmatched Yocto package check rules"));
-    }
-    let closure = job.units.iter().collect::<BTreeSet<_>>();
-    job.spec.check_disabled_units = check_exclusions(target, &rules, &closure);
+    let packages: Vec<_> = job
+        .package_recipes
+        .keys()
+        .map(PackageName::as_str)
+        .collect();
+    let rules = load_yocto_check_rules(tx, target.project_id, &packages).await?;
+    let repository = &target.repository;
+    let arch = &target.target.arch;
+    let project_enabled = flags::enabled(
+        &rules.project,
+        FlagKind::Check,
+        repository,
+        arch,
+        FlagState::Enable,
+    );
+    let mut overrides: Vec<_> = std::mem::take(&mut job.package_recipes)
+        .into_iter()
+        .filter_map(|(package, recipe)| {
+            let enabled = flags::explicit(
+                rules.packages.get(&package)?,
+                FlagKind::Check,
+                repository,
+                arch,
+            )?;
+            Some(YoctoCheckOverride {
+                layer: recipe.layer,
+                recipe_path: recipe.recipe_path,
+                enabled,
+            })
+        })
+        .collect();
+    overrides.sort_unstable_by(|a, b| (&a.layer, &a.recipe_path).cmp(&(&b.layer, &b.recipe_path)));
+    job.spec.check_policy = YoctoCheckPolicy {
+        project_enabled,
+        overrides,
+    };
     job.spec
         .validate()
         .map_err(|_| FreezeError::Rejected(INVALID_SPEC))?;
-    validate_check_disabled_units_in_closure(&job.spec, |unit| closure.contains(unit))
-        .map_err(|_| FreezeError::Rejected(INVALID_CLOSURE))?;
     task_budget(&job.spec, &job.units).map_err(|error| match error {
         YoctoTaskError::TooLarge(_) => FreezeError::Rejected("exceeds worker message limit"),
         _ => FreezeError::Rejected(INVALID_SPEC),
     })
-}
-
-fn logical_mother(unit: &MultibuildName) -> &str {
-    let name = unit.as_str();
-    name.split_once(':').map_or(name, |(mother, _)| mother)
-}
-
-fn logical_mothers(plan: &ValidatedPlan) -> std::result::Result<Vec<PackageName>, &'static str> {
-    let mut recipes = BTreeMap::new();
-    for unit in &plan.output().units {
-        let mother = logical_mother(&unit.unit);
-        let recipe = (&unit.layer, &unit.recipe_path);
-        if *recipes.entry(mother).or_insert(recipe) != recipe {
-            return Err("ambiguous Yocto logical package mother");
-        }
-    }
-    recipes
-        .into_keys()
-        .map(|mother| mother.parse().map_err(|_| INVALID_CLOSURE))
-        .collect()
-}
-
-fn check_exclusions(
-    target: &SchedulingTarget,
-    rules: &CheckRules,
-    closure: &BTreeSet<&MultibuildName>,
-) -> Vec<MultibuildName> {
-    let enabled = |rules, default| {
-        flags::enabled(
-            rules,
-            FlagKind::Check,
-            &target.repository,
-            &target.target.arch,
-            default,
-        )
-    };
-    let inherited = enabled(rules.project.as_slice(), FlagState::Enable);
-    closure
-        .iter()
-        .copied()
-        .filter(|name| {
-            !rules
-                .packages
-                .get(logical_mother(name))
-                .map_or(inherited, |rules| enabled(rules, flags::state(inherited)))
-        })
-        .cloned()
-        .collect()
 }
 
 fn waiting_for_fetch(

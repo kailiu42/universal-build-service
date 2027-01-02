@@ -1,7 +1,6 @@
 //! PostgreSQL persistence for Yocto projects, sources, and trust domains.
 
 pub mod cache_commit;
-pub mod check_rules;
 pub mod config;
 pub mod domains;
 pub mod downloads;

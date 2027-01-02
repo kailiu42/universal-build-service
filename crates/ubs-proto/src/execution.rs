@@ -1,4 +1,4 @@
-//! Revision 4 execution declarations and lease selections.
+//! Worker execution declarations and lease selections.
 
 use std::fmt;
 
@@ -6,14 +6,14 @@ use thiserror::Error;
 use ubs_model::types::{
     DiskClass, ExecutionCapabilities, ExecutionClass, ExecutionFeature, ExecutionOffer,
     ExecutionProvider, InvalidExecutionCapabilities, IsolationPolicy, OfferedWorkload,
-    PackageFormat, YoctoExecutor, YoctoTaskSchema,
+    PackageFormat, YoctoExecutor,
 };
 use ubs_model::yocto::YoctoRelease;
 
 use crate::worker::v1 as wire;
 use crate::{WORKER_PROTOCOL_REVISION, YOCTO_CAPABILITY};
 
-/// Why a revision 4 execution declaration or selection is invalid.
+/// Why a worker execution declaration or selection is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ExecutionWireError {
@@ -94,7 +94,7 @@ impl Selection {
     }
 }
 
-/// Decode the single provider, isolation class and offers for a revision 4 session.
+/// Decode the single provider, isolation class and offers for a worker session.
 ///
 /// # Errors
 ///
@@ -208,7 +208,6 @@ pub fn encode_offer(offer: &ExecutionOffer) -> wire::ExecutionOffer {
         ),
         OfferedWorkload::Yocto {
             executor,
-            task_schemas,
             prepare_schemas,
         } => (
             wire::ExecutionWorkload::Yocto,
@@ -216,7 +215,6 @@ pub fn encode_offer(offer: &ExecutionOffer) -> wire::ExecutionOffer {
             Some(wire::YoctoOffer {
                 release: encode_release(executor.release).into(),
                 manifest_digest: executor.manifest_digest.as_str().into(),
-                task_schemas: task_schemas.iter().copied().map(u32::from).collect(),
                 prepare_schemas: prepare_schemas.clone(),
             }),
         ),
@@ -277,14 +275,6 @@ fn decode_offer(value: &wire::ExecutionOffer) -> Result<ExecutionOffer, Executio
                         .parse()
                         .map_err(|_| E::InvalidField("yocto.manifest_digest"))?,
                 },
-                task_schemas: yocto
-                    .task_schemas
-                    .iter()
-                    .map(|&v| {
-                        YoctoTaskSchema::try_from(v)
-                            .map_err(|_| E::InvalidField("yocto.task_schemas"))
-                    })
-                    .collect::<Result<_, _>>()?,
                 prepare_schemas: yocto.prepare_schemas.clone(),
             }
         }

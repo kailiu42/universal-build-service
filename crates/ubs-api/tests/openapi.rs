@@ -434,10 +434,6 @@ fn management_operations_document_browser_guards_and_conflicts() {
             write(&path, "put");
         }
     }
-    let yocto_flags = "projects/{project}/yocto/packages/{package}/flags";
-    let yocto_read = operation(yocto_flags, "get");
-    assert!(yocto_read["responses"]["200"]["headers"]["X-UBS-Check-Unmatched"].is_object());
-    write(yocto_flags, "put");
     operation(
         "projects/{project}/packages/{package}/repositories/{repository}/{arch}/binaries",
         "get",
@@ -452,39 +448,40 @@ fn management_operations_document_browser_guards_and_conflicts() {
 }
 
 #[test]
-fn check_rule_contract_documents_legacy_client_conflicts_and_baseline() {
+fn check_rules_use_standard_conditional_metadata_endpoints() {
     let api = contract();
     for path in [
         "/ui-api/v1/projects/{project}/flags",
         "/ui-api/v1/projects/{project}/packages/{package}/flags",
     ] {
         let put = &api["paths"][path]["put"];
-        let schema_header = put["parameters"]
-            .as_array()
-            .expect("flags parameters")
-            .iter()
-            .find(|param| param["name"] == "X-UBS-Flags-Schema")
-            .expect("flags schema header");
-        assert_eq!(schema_header["in"], "header");
-        assert_ne!(schema_header["required"], true);
-        assert!(put["responses"]["412"]["headers"]["ETag"].is_object());
-        let conflict = &put["responses"]["409"];
-        assert!(
-            conflict["description"]
-                .as_str()
-                .is_some_and(|description| description.contains("flag_schema_outdated"))
-        );
+        let params = put["parameters"].as_array().expect("flags parameters");
         assert_eq!(
-            conflict["content"]["application/problem+json"]["schema"]["$ref"],
-            "#/components/schemas/Problem"
+            params
+                .iter()
+                .filter(|param| param["in"] == "header")
+                .map(|param| param["name"].as_str().expect("header parameter name"))
+                .collect::<Vec<_>>(),
+            ["If-Match", "X-CSRF-Token"]
         );
+        assert!(put["responses"]["412"]["headers"]["ETag"].is_object());
+        assert!(put["responses"]["428"].is_object());
+        assert!(put["responses"].get("409").is_none());
     }
-    let yocto_put = &api["paths"]["/ui-api/v1/projects/{project}/yocto/packages/{package}/flags"]["put"]
-        ["responses"];
-    assert!(yocto_put.get("409").is_none());
-    assert!(yocto_put["412"]["headers"]["ETag"].is_object());
-    assert!(yocto_put["428"].is_object());
+    assert!(
+        api["paths"]
+            .get("/ui-api/v1/projects/{project}/yocto/packages/{package}/flags")
+            .is_none()
+    );
     let schemas = &api["components"]["schemas"];
+    let detail = &schemas["YoctoUnitDetail"];
+    assert!(detail["properties"]["composition_package"].is_object());
+    assert!(
+        detail["required"]
+            .as_array()
+            .expect("required unit detail fields")
+            .contains(&json!("composition_package"))
+    );
     assert!(
         schemas["BuildFlag"]["enum"]
             .as_array()

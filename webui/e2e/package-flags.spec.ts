@@ -14,9 +14,9 @@ const packageRule = { kind: "build", state: "disable" } as const;
 async function mockPackageFlags(
   page: Page,
   {
-    olderSchema = false,
+    missingPrecondition = false,
     beforeWrite,
-  }: { olderSchema?: boolean; beforeWrite?: Promise<void> } = {},
+  }: { missingPrecondition?: boolean; beforeWrite?: Promise<void> } = {},
 ) {
   let rules: Schema["BuildRules"] = { flags: [] };
   let version = 1;
@@ -30,20 +30,19 @@ async function mockPackageFlags(
     if (request.method() === "PUT") {
       const headers = request.headers();
       expect(headers["x-csrf-token"]).toBe(authenticated.csrf_token);
-      expect(headers["x-ubs-flags-schema"]).toBe("2");
       const body = request.postDataJSON() as Schema["BuildRules"];
       const etag = headers["if-match"];
       writes.push({ etag, body });
       await beforeWrite;
-      if (olderSchema) {
+      if (missingPrecondition) {
         return route.fulfill({
-          status: 409,
+          status: 428,
           contentType: "application/problem+json",
           json: {
             type: "about:blank",
-            status: 409,
-            title: "Save rejected",
-            code: "flag_schema_outdated",
+            status: 428,
+            title: "Missing If-Match",
+            code: "precondition_required",
           },
         });
       }
@@ -131,10 +130,10 @@ test("rechecks a changed project baseline before writing with the unchanged pack
   ]);
 });
 
-test("keeps the Check draft when the server rejects the flags schema", async ({
+test("keeps the Check draft and blocks saving after a 428", async ({
   page,
 }) => {
-  const state = await mockPackageFlags(page, { olderSchema: true });
+  const state = await mockPackageFlags(page, { missingPrecondition: true });
   await page.goto(packageFlags);
   await page.getByRole("button", { name: "Edit flags" }).click();
   const check = page.getByRole("combobox", {
@@ -142,10 +141,12 @@ test("keeps the Check draft when the server rejects the flags schema", async ({
     exact: true,
   });
   await check.selectOption("disable");
-  await page.getByRole("button", { name: "Save flags" }).click();
+  const save = page.getByRole("button", { name: "Save flags" });
+  await save.click();
   await expect(
-    page.getByRole("alert").filter({ hasText: /older flags schema/ }),
+    page.getByRole("button", { name: "Reload latest flags" }),
   ).toBeVisible();
+  await expect(save).toBeDisabled();
   await expect(check).toHaveValue("disable");
   expect(state.writes).toHaveLength(1);
 });

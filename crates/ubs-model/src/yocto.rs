@@ -4,7 +4,7 @@ mod download;
 mod job;
 mod plan;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
@@ -15,16 +15,16 @@ use serde_saphyr::granit_parser::{Event, Parser};
 use thiserror::Error;
 
 use crate::scm::CommitSha;
-use crate::types::{ProjectName, RepoName};
+use crate::types::{PackageName, ProjectName, RepoName};
 
 pub use self::download::{
     DownloadObjectError, PlannedDownload, SCM_MIRROR_PREFIX, download_mirror_path,
     download_object_path_is_valid, is_scm_mirror_name,
 };
 pub use self::job::{
-    YoctoBuildArtifact, YoctoBuildOutput, YoctoExecution, YoctoInputKind, YoctoInputRef,
-    YoctoJobMode, YoctoJobSpec, YoctoJobSpecError, YoctoLayerRef, YoctoModeReason,
-    YoctoSnapshotRef, YoctoUnitResult, YoctoUnitStatus,
+    YoctoBuildArtifact, YoctoBuildOutput, YoctoCheckOverride, YoctoCheckPolicy, YoctoExecution,
+    YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoJobSpecError, YoctoLayerRef,
+    YoctoModeReason, YoctoSnapshotRef, YoctoUnitResult, YoctoUnitStatus,
 };
 pub use self::plan::{
     YoctoAppend, YoctoCause, YoctoChangeOrigin, YoctoDirectCause, YoctoDownloadRequirement,
@@ -267,6 +267,16 @@ pub struct YoctoFeed {
     pub format: YoctoFeedFormat,
 }
 
+/// A recipe selected from a layer in the composition's plan.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(deny_unknown_fields)]
+pub struct YoctoPackageRecipe {
+    /// Source-layer project, not a BitBake collection name.
+    pub layer: ProjectName,
+    /// Recipe path in the Layer source tree, using the plan's path convention.
+    pub recipe_path: LayerPath,
+}
+
 /// A validated Yocto composition document.
 #[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -288,6 +298,9 @@ pub struct YoctoConfig {
     /// Project-level overrides of source commits.
     #[serde(default)]
     pub pins: BTreeMap<ProjectName, CommitSha>,
+    /// Explicit bindings from the composition's real packages to selected recipes.
+    #[serde(default)]
+    pub package_recipes: BTreeMap<PackageName, YoctoPackageRecipe>,
     /// Literal BitBake configuration text, passed through without validation.
     pub conf: Option<String>,
 }
@@ -344,6 +357,9 @@ pub enum YoctoConfigError {
     /// There are too many pins.
     #[error("Yocto configuration exceeds 256 pins")]
     Pins,
+    /// Each binding must identify a distinct recipe file.
+    #[error("Yocto package bindings must reference distinct .bb recipe paths")]
+    PackageRecipes,
 }
 
 impl YoctoConfig {
@@ -391,6 +407,14 @@ impl YoctoConfig {
         if config.pins.len() > MAX_PINS {
             return Err(Error::Pins);
         }
+        let mut recipes = BTreeSet::new();
+        if config
+            .package_recipes
+            .values()
+            .any(|recipe| !recipe.recipe_path.as_str().ends_with(".bb") || !recipes.insert(recipe))
+        {
+            return Err(Error::PackageRecipes);
+        }
         if !bitbake_name(&config.distro) {
             return Err(Error::Distro);
         }
@@ -405,6 +429,19 @@ impl YoctoConfig {
             return Err(Error::Target);
         }
         Ok(config)
+    }
+
+    /// Finds the configured package for an actual recipe, independent of its PN
+    /// or selected variant. The caller must still verify local package ownership.
+    #[must_use]
+    pub fn package_for_recipe(
+        &self,
+        layer: &ProjectName,
+        path: &LayerPath,
+    ) -> Option<&PackageName> {
+        self.package_recipes.iter().find_map(|(package, recipe)| {
+            (&recipe.layer == layer && &recipe.recipe_path == path).then_some(package)
+        })
     }
 }
 

@@ -99,8 +99,8 @@ class BuildResultsTests(unittest.TestCase):
 
             session = SimpleNamespace(
                 request={"targets": ["broken:compile", "independent:compile"]},
-                top=top, mirror=top / "mirror", artifacts=top / "artifacts", check_disabled_units=[],
-                run=bitbake, tinfoil=tinfoil,
+                top=top, mirror=top / "mirror", artifacts=top / "artifacts",
+                check_policy=(True, {}), layers=(), run=bitbake, tinfoil=tinfoil,
             )
             with (redirect_stderr(log), patch("sources.preflight"),
                   patch("build.target_argument", side_effect=lambda target: target),
@@ -135,7 +135,7 @@ class BuildResultsTests(unittest.TestCase):
             result = SimpleNamespace(returncode=-signal.SIGTERM)
             session = SimpleNamespace(
                 request={"targets": ["target"]}, top=top, mirror=top / "mirror",
-                check_disabled_units=[], run=lambda *_args, **_kwargs: result,
+                check_policy=(True, {}), layers=(), run=lambda *_args, **_kwargs: result,
             )
             with (redirect_stderr(log), patch("sources.preflight"),
                   patch("build.target_argument", side_effect=lambda target: target),

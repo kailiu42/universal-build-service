@@ -48,6 +48,7 @@ EXTRA = {
     ),
 }
 A, B, ROOT = "ubs-check-a", "ubs-check-b", "ubs-check-root"
+BINDINGS = {name: f"policy-{name}" for name in (A, B, "ubs-check-artifact")}
 REPORT = f"{ROOT}:ubs_report"
 YOCTO = (
     ("a-disabled", "qa-a-fail.inc", (A,), REPORT, "UBS_PROBE_NATIVE_SKIP_A"),
@@ -383,6 +384,11 @@ class CellRun:
     def yocto(self):
         layer = self.scratch / "yocto"
         shutil.copytree(self.fixtures / "recipes/yocto", layer)
+        layer_project = self.target["layer_project"]
+        package_recipes = {
+            package: {"layer": layer_project, "recipe_path": f"recipes-qa/probes/{recipe}.bb"}
+            for recipe, package in BINDINGS.items()
+        }
         attempts = []
         toggle_scope = self.scope / "toggle"
         toggle_scope.mkdir()
@@ -392,8 +398,10 @@ class CellRun:
             scope.mkdir()
             manual = name == "manual-fail"
             if not manual:
-                self.target_call("stage-yocto", layer=str(layer), fragment=fragment)
-                self.target_call("set-check", disabled=list(disabled))
+                self.target_call("stage-yocto", layer=str(layer), fragment=fragment,
+                                 package_recipes=package_recipes)
+                self.target_call("set-check", project_enabled=True,
+                                 package_overrides={BINDINGS[recipe]: False for recipe in disabled})
             workspace = self.yocto_workspace(name, layer, fragment, "worker")
             attempt, observed = self.run_server(
                 scope, name, workspace=workspace, targets=[target],
@@ -419,7 +427,7 @@ class CellRun:
                 toggle["source_job"] = id
                 toggle["before"] = write_json(toggle_scope / "before.json",
                                               self.target_call("snapshot"))
-                change = self.target_call("set-check", disabled=[])["event"]
+                change = self.target_call("set-check", project_enabled=True, package_overrides={})["event"]
                 barriers = self.target_call("wait-evaluation", event=change)
                 toggle.update(change_event=change, **{
                     key: barriers[key] for key in ("consumed_event", "quick_event", "full_event")
@@ -429,6 +437,7 @@ class CellRun:
             if manual:
                 toggle["rebuild_job"] = id
         return {"cell": self.id, "bitbake_version": self.target["bitbake_version"],
+                "layer_project": layer_project,
                 "attempts": attempts, "toggle": toggle}
 
 

@@ -126,10 +126,12 @@ message ExecutionDiskRange {
 }
 
 message YoctoOffer {
+  reserved 3;
+  reserved "task_schemas";
+
   YoctoRelease release = 1;
   // Lowercase hexadecimal SHA-256 of the OCI manifest, without `sha256:`.
   string manifest_digest = 2;
-  repeated uint32 task_schemas = 3;
   // Supported preparation assignment schemas. Empty advertises build only.
   repeated uint32 prepare_schemas = 4;
 }
@@ -277,7 +279,7 @@ enum JobOutcome {
 
 message Welcome {
   string session_id = 1;
-  // Must match Hello.protocol_revision exactly (currently 4).
+  // Must match Hello.protocol_revision exactly (currently 5).
   uint32 protocol_revision = 2;
   // Interval in seconds.
   uint32 heartbeat_interval = 3;
@@ -303,7 +305,7 @@ message AssignJob {
   ResourceGrant grant = 8;
   // A Yocto assignment uses this field instead of buildinfo, never both.
   YoctoTask yocto_task = 9;
-  // Required in every revision 4 assignment, including reassignment.
+  // Required in every assignment, including reassignment.
   ExecutionSelection selection = 10;
   // Mutually exclusive with buildinfo and yocto_task.
   YoctoPrepareTask yocto_prepare = 12;
@@ -344,8 +346,9 @@ enum YoctoPrepareStage {
 }
 
 message YoctoTask {
-  // Independent of the session revision.
-  uint32 schema_version = 1;
+  reserved 1, 9;
+  reserved "schema_version", "check_disabled_units";
+
   int64 plan_id = 2;
   YoctoMode mode = 3;
   // OBS build units, including their flavors if applicable.
@@ -353,13 +356,25 @@ message YoctoTask {
   // Pinned snapshots in layer order.
   repeated YoctoLayerSnapshot layers = 5;
   repeated YoctoInputRef inputs = 6;
-  // Required for schema versions 1 and 2.
+  // Required.
   YoctoExecution execution = 7;
   // BitBake PNs for which the worker's sstate relay must report cache misses.
   repeated string ignore_sstate = 8;
-  // Strictly ascending OBS units in the execution closure. Must be omitted in
-  // schema 1 and nonempty in schema 2.
-  repeated string check_disabled_units = 9;
+  // Required and frozen at enqueue.
+  YoctoCheckPolicy check_policy = 10;
+}
+
+message YoctoCheckPolicy {
+  // Required, including when set to false.
+  optional bool project_enabled = 1;
+  // Strictly ordered by (layer, recipe_path).
+  repeated YoctoCheckOverride overrides = 2;
+}
+
+message YoctoCheckOverride {
+  string layer = 1;
+  string recipe_path = 2;
+  bool enabled = 3;
 }
 
 enum YoctoMode {
@@ -382,7 +397,7 @@ message YoctoLayerSnapshot {
   string subdir = 5;
   // Gateway base URL (possibly with a path prefix) of the src shard for
   // project: storage_shards.external_url via projects.src_shard_id.
-  // Required for schema version 1. Check against local trusted origins before
+  // Required. Check against local trusted origins before
   // attaching a capability. Do not log.
   string storage_url = 6;
 }

@@ -24,9 +24,9 @@ UNIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*(?::[A-Za-z0-9_.+-]+)?")
 TASK = re.compile(r"do_[A-Za-z0-9_]+")
 
 
-def _source(s, path):
+def _source(layers, path):
     path = Path(path)
-    for project, root, layer in sorted(s.layers, key=lambda item: -len(item[2].parts)):
+    for project, root, layer in sorted(layers, key=lambda item: -len(item[2].parts)):
         if path.is_relative_to(layer) and path.resolve().is_relative_to(root):
             return project, path.relative_to(root).as_posix()
     raise ValueError(f"BitBake source is not in a configured layer: {path}")
@@ -93,7 +93,7 @@ def _event_graph(t, s, targets, default_task):
         if dangling:
             origins = []
             for append in dangling:
-                project, path = _source(s, append)
+                project, path = _source(s.layers, append)
                 package = Path(path).stem.split("_", 1)[0]
                 origins.append(f"{project}/{package}: {path}")
             raise ValueError("dangling .bbappend files:\n  " + "\n  ".join(origins))
@@ -274,14 +274,14 @@ def _recipes(s, t, tree, deps, details):
     for fn, tasks in files.items():
         pn, bpn, appended, sources, pr_series = metadata[fn]
         realfile, variant, mc = virtualfn2realfn(fn)
-        project, path = _source(s, realfile)
+        project, path = _source(s.layers, realfile)
         inherits = {Path(name).stem for name in by_file[fn]["inherits"] or ()}
         base = _identity(pn, variant, inherits, bpn)
         if mc:
             base = _flavor(base, f"mc-{mc}")
         appends = [
             {"layer": layer, "path": append}
-            for layer, append in (_source(s, name) for name in appended)
+            for layer, append in (_source(s.layers, name) for name in appended)
         ]
         needed = download_requirements(s, sources, download_checksums) if sources else []
         for task in tasks:
@@ -397,7 +397,7 @@ def _attribution(s, reports, sigdata, inputs, edges):
                     filename = next(value for value in match.groups() if value is not None)
                     if Path(filename).is_absolute():
                         try:
-                            files.add(_source(s, filename))
+                            files.add(_source(s.layers, filename))
                         except ValueError:
                             continue
                     else:
@@ -483,7 +483,7 @@ def snapshot(s, targets=None, *, details=False):
                 for tid, files in checksums.items():
                     for filename in files:
                         try:
-                            inputs[tids[tid][0]].add(_source(s, filename))
+                            inputs[tids[tid][0]].add(_source(s.layers, filename))
                         except ValueError:
                             continue  # Some checksums are for downloads or workspace files.
             mappings = _target_units(t, targets, task, tree, tids, skips)

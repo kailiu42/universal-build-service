@@ -16,15 +16,23 @@ pub fn enabled(
     arch: &Arch,
     default: FlagState,
 ) -> bool {
-    resolve(
-        rules.iter().map(|rule| Match {
-            kind: rule.kind == kind,
-            repository: rule.repository.as_ref().map(|scope| scope == repository),
-            arch: rule.arch.as_ref().map(|scope| scope == arch),
-            enabled: rule.state == FlagState::Enable,
-        }),
-        default == FlagState::Enable,
-    )
+    explicit(rules, kind, repository, arch).unwrap_or(default == FlagState::Enable)
+}
+
+/// Resolve matching rules without substituting an inherited default.
+#[must_use]
+pub(crate) fn explicit(
+    rules: &[FlagSpec],
+    kind: FlagKind,
+    repository: &RepoName,
+    arch: &Arch,
+) -> Option<bool> {
+    resolve(rules.iter().map(|rule| Match {
+        kind: rule.kind == kind,
+        repository: rule.repository.as_ref().map(|scope| scope == repository),
+        arch: rule.arch.as_ref().map(|scope| scope == arch),
+        enabled: rule.state == FlagState::Enable,
+    }))
 }
 
 /// Resolve recipe checks independently of prjconf and build eligibility.
@@ -51,7 +59,7 @@ struct Match {
     enabled: bool,
 }
 
-fn resolve(rules: impl Iterator<Item = Match>, default: bool) -> bool {
+fn resolve(rules: impl Iterator<Item = Match>) -> Option<bool> {
     rules
         .filter(|r| r.kind && r.repository != Some(false) && r.arch != Some(false))
         .max_by_key(|r| {
@@ -59,7 +67,7 @@ fn resolve(rules: impl Iterator<Item = Match>, default: bool) -> bool {
                 + 2 * u8::from(r.arch.is_some())
                 + u8::from(!r.enabled)
         })
-        .map_or(default, |r| r.enabled)
+        .map(|r| r.enabled)
 }
 
 /// Convert a resolved flag into the inherited default for the next scope.

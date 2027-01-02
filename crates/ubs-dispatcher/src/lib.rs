@@ -160,9 +160,7 @@ impl Gateway {
 async fn check_routing_policies(db: &Db) -> anyhow::Result<()> {
     let mut conn = db.pool().acquire().await?;
     if let Some(label) = policies::capability_in_use(&mut conn, RESERVED_WORKLOAD_LABELS).await? {
-        anyhow::bail!(
-            "active resource policy still requires retired routing label {label}; aborting revision 4 cutover"
-        );
+        anyhow::bail!("active resource policy still requires retired routing label {label}");
     }
     Ok(())
 }

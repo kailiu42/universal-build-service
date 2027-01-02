@@ -225,7 +225,7 @@ async fn enqueue(
         execution: Some(execution),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
-        check_disabled_units: Vec::new(),
+        check_policy: Default::default(),
     };
     let mut tx = pool.begin().await?;
     let jobs = results::enqueue_wave(

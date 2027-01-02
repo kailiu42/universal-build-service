@@ -97,6 +97,8 @@ class Contract:
         request = self.request | overrides
         if mode != "plan" and "cache" not in overrides:
             request["cache"] = {}
+        if mode == "build":
+            request.setdefault("check_policy", {"project_enabled": True, "overrides": []})
         command = [
             "podman", "run", "--rm", "-i", "--pull=never", "--network=none",
             "--read-only", "--cap-drop=ALL",
@@ -422,7 +424,7 @@ class Contract:
 
     def check_dependency_receipts(self, layer):
         root, dependency = "ubs-check-root", "ubs-check-dependency"
-        args = dict(schema_version=2, check_disabled_units=[dependency],
+        args = dict(check_policy={"project_enabled": False, "overrides": []},
                     targets=[f"{root}:ubs_report"], units=[root])
         marker = f"UBS check policy: [{dependency}:do_check]"
         cold, log = self.invoke("check-dependency-cold", layer, "build", **args)
@@ -441,14 +443,17 @@ class Contract:
         args = {
             "units": [target, native],
             "local_conf": self.request["local_conf"] + '\nPACKAGE_CLASSES = "package_deb"\n',
-            "targets": ["ubs-check:ubs_report", "ubs-check:package_qa",
-                        "ubs-check:ubs_ptest_archive",
-                        "ubs-check-native:check", "ubs-check-native:deploy"],
+            "targets": ["virtual/ubs-check:ubs_report", "ubs-check:package_qa",
+                        "ubs-check:ubs_ptest_archive", "ubs-check-native:ubs_report"],
         }
-        policy = {"schema_version": 2, "check_disabled_units": [target]}
-        self.invoke("check-v1-field", layer, "build", **args, check_disabled_units=[target],
-                    error=r"unknown request field: check_disabled_units")
-        self.invoke("check-explicit-conflict", layer, "build", **policy, units=args["units"],
+        binding = {"layer": "Test:Layer", "recipe_path": "recipes-test/leaf/ubs-check.bb"}
+        excluded = {"project_enabled": True, "overrides": [binding | {"enabled": False}]}
+        reenabled = {"project_enabled": False, "overrides": [binding | {"enabled": True}]}
+        unrelated = {"project_enabled": True, "overrides": [
+            binding | {"layer": "Test:Other", "enabled": False},
+            binding | {"recipe_path": "recipes-test/other/ubs-check.bb", "enabled": False},
+        ]}
+        self.invoke("check-explicit-conflict", layer, "build", check_policy=excluded,
                     targets=["virtual/ubs-check:check"],
                     error=r"conflicts with explicitly requested ubs-check:do_check")
 
@@ -470,7 +475,7 @@ class Contract:
         assert keyed(missing)[producer]["status"]["code"] == "succeeded", missing
         assert not missing["artifacts"], missing
         self.invoke("check-artifact-rejected", layer, "build", **artifact_args,
-                    schema_version=2, check_disabled_units=[producer],
+                    check_policy={"project_enabled": False, "overrides": []},
                     error=rf"check policy cannot skip output-producing {producer}:do_check")
 
         def inspect(name, report, disabled, warm=False):
@@ -482,9 +487,9 @@ class Contract:
             if not disabled:
                 assert statuses[target]["details"].startswith("do_check failed"), statuses
             work = self.scratch / name
-            for phase in ("pre", "body", "post"):
-                assert (work / f"ubs-check-native.check-{phase}").is_file(), (name, phase)
-                assert (work / f"ubs-check.check-{phase}").is_file() == (not disabled), (name, phase)
+            for pn in ("ubs-check", "ubs-check-native"):
+                for phase in ("pre", "body", "post"):
+                    assert (work / f"{pn}.check-{phase}").is_file() == (not disabled), (name, pn, phase)
             runner = work / "ptest-archive/opt/ubs-check/ptest/run-ptest"
             assert runner.read_bytes() == b'#!/bin/sh\necho "PASS: ubs-check"\n', name
             assert runner.stat().st_mode & 0o111, name
@@ -492,14 +497,14 @@ class Contract:
             assert (work / "ubs-check.package-qa").is_file() or (
                 warm and "[do_package_qa] setscene completed\n" in logs[target]
             ), logs[target]
-            assert [line for line in logs[target].splitlines() if "skipped_by_policy" in line] == (
-                ["[do_check] skipped_by_policy"] if disabled else []
-            ), logs[target]
-            assert "[do_check] completed\n" in logs[native], logs[native]
-            assert "skipped_by_policy" not in logs[native], logs[native]
             for unit, log in logs.items():
+                assert [line for line in log.splitlines() if "skipped_by_policy" in line] == (
+                    ["[do_check] skipped_by_policy"] if disabled else []
+                ), (unit, log)
                 deploy = "setscene completed" if warm else "completed"
                 assert f"[do_deploy] {deploy}\n" in log, (unit, log)
+            if not disabled:
+                assert "[do_check] completed\n" in logs[native], logs[native]
             outputs = {(item["unit"], Path(item["path"]).name) for item in report["artifacts"]}
             expected_deployments = {(native, "ubs-check-native.txt")}
             if disabled:
@@ -512,17 +517,17 @@ class Contract:
             assert outputs == expected_deployments, report
             return {unit: status["actual_signature"] for unit, status in statuses.items()}
 
-        enabled, _ = self.invoke("check-v1-cold", layer, "build", **args)
-        expected = inspect("check-v1-cold", enabled, disabled=False)
-        disabled, _ = self.invoke("check-v2-cold", layer, "build", **args, **policy)
-        assert inspect("check-v2-cold", disabled, disabled=True) == expected
+        enabled, _ = self.invoke("check-enabled-cold", layer, "build", **args, check_policy=unrelated)
+        expected = inspect("check-enabled-cold", enabled, disabled=False)
+        disabled, _ = self.invoke("check-excluded-cold", layer, "build", **args, check_policy=excluded)
+        assert inspect("check-excluded-cold", disabled, disabled=True) == expected
         # Cross the policy boundary in both directions. do_check is independent
         # of deploy, so restoring deploy cannot cover it with native setscene.
         for producer, name, profile, skip, cold in (
-            ("check-v1-cold", "check-v2-warm", policy, True, disabled),
-            ("check-v2-cold", "check-v1-warm", {}, False, enabled),
+            ("check-enabled-cold", "check-excluded-warm", excluded, True, disabled),
+            ("check-excluded-cold", "check-reenabled-warm", reenabled, False, enabled),
         ):
-            warm, _ = self.invoke(name, layer, "build", **args, **profile, sstate=producer)
+            warm, _ = self.invoke(name, layer, "build", **args, check_policy=profile, sstate=producer)
             assert inspect(name, warm, disabled=skip, warm=True) == expected
             assert warm["artifacts"] == cold["artifacts"], (warm, cold)
 
@@ -592,6 +597,9 @@ if __name__ == "__main__":
         layer = contract.snapshot(HERE / "meta-ubs-test", "layer-original")
         if cases == ["cache"]:
             contract.cache_contract(layer)
+        elif cases == ["check"]:
+            contract.check_policy(layer)
+            contract.check_dependency_receipts(layer)
         elif cases == ["pr"]:
             contract.private_pr(layer)
         elif cases == ["source"]:
@@ -600,7 +608,7 @@ if __name__ == "__main__":
         elif cases == ["https"]:
             authenticated_archive_contract(contract, layer)
         else:
-            raise ValueError("expected cache, pr, source, or https fixture")
+            raise ValueError("expected cache, check, pr, source, or https fixture")
     else:
         contract.execute()
     print("Offline Yocto executor contract passed")

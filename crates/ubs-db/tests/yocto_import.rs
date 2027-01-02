@@ -1736,7 +1736,7 @@ impl Composition {
             execution: Some(ubs_db::testing::yocto_execution()),
             inputs: Vec::new(),
             ignore_sstate: Vec::new(),
-            check_disabled_units: Vec::new(),
+            check_policy: Default::default(),
         };
         let ids = enqueue_wave(&mut tx, &self.epoch, &self.target, &spec, &wave)
             .await

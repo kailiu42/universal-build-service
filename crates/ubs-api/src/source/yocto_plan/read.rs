@@ -235,6 +235,9 @@ pub(crate) struct UnitDetail {
     layer: String,
     commit: String,
     recipe_path: String,
+    /// Local package bound to this recipe in the current composition, if readable.
+    #[schema(required = true)]
+    composition_package: Option<String>,
     pub(crate) appends: Vec<Append>,
     signature: String,
     last_success_signature: Option<String>,
@@ -490,8 +493,31 @@ pub(crate) async fn unit(
     arch: &Arch,
     name: &MultibuildName,
 ) -> Result<UnitDetail, ApiError> {
-    let (plan, row) = load_unit(state, principal, project, repository, arch, name).await?;
-    let mut detail = unit_detail(&plan.context, row)?;
+    let (mut tx, actor) = read_snapshot(state, principal).await?;
+    let mut memo = ReferenceMemo::default();
+    let id = composition_id(&mut tx, &actor, &mut memo, project).await?;
+    let (allowed, config) = memo.current_config(&mut tx, &actor, id).await?;
+    if !allowed {
+        return Err(references_forbidden());
+    }
+    let plan = select_plan(&mut tx, &actor, &mut memo, id, repository, arch, None)
+        .await?
+        .plan;
+    let row = require_unit(&mut tx, plan.id, name).await?;
+    let composition_package = if let Some(package) = config
+        .as_ref()
+        .and_then(|config| config.package_for_recipe(&row.layer, &row.recipe_path))
+        && actor
+            .readable_package(&mut tx, project, package)
+            .await?
+            .is_some()
+    {
+        Some(package.to_string())
+    } else {
+        None
+    };
+    tx.commit().await.map_err(ApiError::internal)?;
+    let mut detail = unit_detail(&plan.context, row, composition_package)?;
     if let (Some(cache), Some(blob)) = (&state.yocto_artifacts, &plan.blob_sha256) {
         let (graph, diffs) = tokio::join!(
             cache.plan_graph(plan.domain_id, blob),
@@ -528,7 +554,22 @@ pub(crate) async fn unit_attribution(
     name: &MultibuildName,
 ) -> Result<UnitDetail, ApiError> {
     let (plan, row) = load_unit(state, principal, project, repository, arch, name).await?;
-    unit_detail(&plan.context, row)
+    unit_detail(&plan.context, row, None)
+}
+
+async fn load_unit(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    repository: &RepoName,
+    arch: &Arch,
+    name: &MultibuildName,
+) -> Result<(PlanView, views::UnitDetail), ApiError> {
+    let (mut tx, actor) = read_snapshot(state, principal).await?;
+    let plan = target_plan(&mut tx, &actor, project, repository, arch, None).await?;
+    let row = require_unit(&mut tx, plan.id, name).await?;
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok((plan, row))
 }
 
 pub(crate) async fn graph(
@@ -688,6 +729,19 @@ async fn authorize_composition(
     memo: &mut ReferenceMemo,
     project: &ProjectName,
 ) -> Result<i64, ApiError> {
+    let id = composition_id(conn, actor, memo, project).await?;
+    if !memo.current(conn, actor, id).await? {
+        return Err(references_forbidden());
+    }
+    Ok(id)
+}
+
+async fn composition_id(
+    conn: &mut PgConnection,
+    actor: &Subject,
+    memo: &mut ReferenceMemo,
+    project: &ProjectName,
+) -> Result<i64, ApiError> {
     let id = match memo.access(conn, actor, project).await? {
         ReferenceAccess::Readable(id) => id,
         ReferenceAccess::Missing | ReferenceAccess::Hidden => {
@@ -700,9 +754,6 @@ async fn authorize_composition(
         ReferenceAccess::Protected => return Err(Denial::SourceAccess.into()),
     };
     require_role(conn, id, YoctoRole::Composition).await?;
-    if !memo.current(conn, actor, id).await? {
-        return Err(references_forbidden());
-    }
     Ok(id)
 }
 
@@ -1252,21 +1303,6 @@ async fn authorized_plan(
     Ok(plan)
 }
 
-async fn load_unit(
-    state: &AppState,
-    principal: &Principal,
-    project: &ProjectName,
-    repository: &RepoName,
-    arch: &Arch,
-    name: &MultibuildName,
-) -> Result<(PlanView, views::UnitDetail), ApiError> {
-    let (mut tx, actor) = read_snapshot(state, principal).await?;
-    let plan = target_plan(&mut tx, &actor, project, repository, arch, None).await?;
-    let row = require_unit(&mut tx, plan.id, name).await?;
-    tx.commit().await.map_err(ApiError::internal)?;
-    Ok((plan, row))
-}
-
 async fn consumer_visible(
     conn: &mut PgConnection,
     actor: &Subject,
@@ -1295,6 +1331,7 @@ async fn consumer_visible(
 fn unit_detail(
     context: &views::PlanContext,
     row: views::UnitDetail,
+    composition_package: Option<String>,
 ) -> Result<UnitDetail, ApiError> {
     let commit = layer_commit(context, &row.layer)?;
     let reason = row.reason.map(|reason| {
@@ -1326,6 +1363,7 @@ fn unit_detail(
         layer: row.layer.to_string(),
         commit: commit.to_string(),
         recipe_path: row.recipe_path.to_string(),
+        composition_package,
         appends,
         signature: row.signature.to_string(),
         last_success_signature: row.last_success_signature.map(|digest| digest.to_string()),

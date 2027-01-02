@@ -494,7 +494,7 @@ pub fn free_resources(slots: u32) -> ResourceVector {
     }
 }
 
-/// Returns a revision-4 x86_64 RPM container worker with the requested slot count.
+/// Returns a current-revision x86_64 RPM container worker with the requested slot count.
 pub fn hello(worker: &str, slots: u32) -> Hello {
     Hello {
         worker_id: worker.into(),

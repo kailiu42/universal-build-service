@@ -1,4 +1,4 @@
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useBlocker, useParams } from "@tanstack/react-router";
 import { useCallback, useState } from "react";
 import { packageOptions } from "../../api/queries/packages";
@@ -9,8 +9,24 @@ export function PackageFlagsPage() {
   const { project, package: packageName } = useParams({
     from: "/package/flags/$project/$package",
   });
-  const { data: parent } = useSuspenseQuery(projectOptions(project));
-  const source = useSuspenseQuery(packageOptions(project, packageName));
+  return (
+    <PackageFlags
+      key={JSON.stringify([project, packageName])}
+      project={project}
+      packageName={packageName}
+    />
+  );
+}
+
+export function PackageFlags({
+  project,
+  packageName,
+}: {
+  project: string;
+  packageName: string;
+}) {
+  const { data: parent } = useQuery(projectOptions(project));
+  const source = useQuery(packageOptions(project, packageName));
   const [editing, setEditing] = useState(false);
   const [blocked, setBlocked] = useState(false);
   const onEditingChange = useCallback((active: boolean) => {
@@ -34,12 +50,11 @@ export function PackageFlagsPage() {
         </p>
       )}
       <FlagMatrix
-        key={JSON.stringify([project, packageName])}
         project={project}
         packageName={packageName}
-        repositories={parent.repositories}
+        repositories={parent?.repositories ?? []}
         showCheck
-        mayEdit={!source.isRefetchError && source.data.permissions.edit_meta}
+        mayEdit={source.isSuccess && source.data.permissions.edit_meta}
         refreshPermissions={async () => {
           const latest = await source.refetch();
           return latest.isSuccess

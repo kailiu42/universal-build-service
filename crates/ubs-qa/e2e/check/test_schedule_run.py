@@ -17,13 +17,16 @@ class ScheduleRunTest(unittest.TestCase):
         fixture = dict.fromkeys(schedule_run["PARTS"], "fixture") | {"format": "yocto"}
         cell = Cell(lab, None, fixture, "current")
 
-        for revision, capabilities in ((2, ["yocto"]), (3, [])):
+        for revision, capabilities, message in (
+            (4, ["yocto"], "did not negotiate revision 5"),
+            (5, [], "not eligible for Yocto"),
+        ):
             with self.subTest(revision=revision, capabilities=capabilities):
                 lab.call.side_effect = [
                     {"session": "session"},
                     dict(worker="worker", revision=revision, capabilities=capabilities, ready=1),
                 ]
-                with self.assertRaisesRegex(ValueError, "not eligible for Yocto"):
+                with self.assertRaisesRegex(ValueError, message):
                     cell.connect_worker()
 
     def test_mixed_trigger_keeps_policy_write_separate_from_ordered_inputs(self):

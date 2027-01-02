@@ -120,19 +120,11 @@ fn xml_flags(body: &str, root: &str) -> Result<Value> {
     let mut flags = Vec::new();
     for node in element.children().filter(roxmltree::Node::is_element) {
         let name = node.tag_name().name();
-        if root != "check" && !XML_KINDS.contains(&name) {
+        if !XML_KINDS.contains(&name) {
             continue;
         }
-        let kind = if root == "check" { root } else { name };
-        let rules = if root == "check" {
-            vec![node]
-        } else {
-            ensure!(seen.insert(name), "duplicate XML flag section {name}");
-            node.children()
-                .filter(roxmltree::Node::is_element)
-                .collect()
-        };
-        for rule in rules {
+        ensure!(seen.insert(name), "duplicate XML flag section {name}");
+        for rule in node.children().filter(roxmltree::Node::is_element) {
             let state = rule.tag_name().name();
             ensure!(
                 matches!(state, "enable" | "disable"),
@@ -144,7 +136,7 @@ fn xml_flags(body: &str, root: &str) -> Result<Value> {
                     && !rule.children().any(|child| child.is_element()),
                 "unexpected XML rule attributes or children"
             );
-            flags.push(json!({"kind":kind,"state":state,
+            flags.push(json!({"kind":name,"state":state,
                 "repository":rule.attribute("repository"),"arch":rule.attribute("arch")}));
         }
     }
@@ -494,8 +486,7 @@ struct Edit {
     invalid_json: Rejection,
     unauthorized: Rejection,
     csrf: Rejection,
-    omitted_schema: Rejection,
-    unchanged_without_schema: Reply,
+    unchanged: Reply,
     missing_match: Rejection,
     locked_before: Snapshot,
     locked: Rejection,
@@ -557,11 +548,11 @@ fn verify_edit(edit: &Edit, scope: &str, maintainer: &str, reader: &str) -> Resu
     );
 
     edit.stale_roles.problem(412, Some("precondition_failed"))?;
-    edit.unchanged_without_schema.ok()?;
+    edit.unchanged.ok()?;
     ensure!(
-        edit.unchanged_without_schema.tag()? == edit.current.xml.tag()?
-            && edit.unchanged_without_schema.json()? == edit.current.flags.json()?,
-        "no-op without a schema header changed document"
+        edit.unchanged.tag()? == edit.current.xml.tag()?
+            && edit.unchanged.json()? == edit.current.flags.json()?,
+        "no-op changed document"
     );
     let denied = match scope {
         "project" => "change_project_no_permission",
@@ -578,12 +569,6 @@ fn verify_edit(edit: &Edit, scope: &str, maintainer: &str, reader: &str) -> Resu
         (&edit.invalid_json, &edit.current, 400, None),
         (&edit.unauthorized, &edit.current, 403, Some(denied)),
         (&edit.csrf, &edit.current, 403, Some("csrf_failed")),
-        (
-            &edit.omitted_schema,
-            &edit.current,
-            409,
-            Some("flag_schema_outdated"),
-        ),
         (
             &edit.missing_match,
             &edit.current,
@@ -702,7 +687,7 @@ fn verify_combo(combo: &Combo) -> Result<()> {
         (&combo.after_clear, [&empty, &on]),
     ] {
         for (saved, expected) in stage.iter().zip(expected) {
-            saved.verify("check", expected)?;
+            saved.verify("project", expected)?;
         }
     }
     ensure!(
@@ -713,7 +698,8 @@ fn verify_combo(combo: &Combo) -> Result<()> {
     );
     ensure!(
         combo.before[0].xml.tag()? != combo.after_first[0].xml.tag()?
-            && combo.before[1].xml.tag()? != combo.after_second[1].xml.tag()?,
+            && combo.before[1].xml.tag()? != combo.after_second[1].xml.tag()?
+            && combo.after_second[0].xml.tag()? != combo.after_clear[0].xml.tag()?,
         "composition ETag did not track its rules"
     );
     combo.stale.problem(412, Some("precondition_failed"))?;
@@ -734,7 +720,6 @@ struct BrowserWrite {
     path: String,
     status: u16,
     if_match: String,
-    schema: String,
     flags: Value,
 }
 
@@ -822,7 +807,6 @@ fn verify_browser(ui: &Browser) -> Result<()> {
         ensure!(
             write.path == *path
                 && write.status == status
-                && write.schema == "2"
                 && write.flags == expect
                 && write.if_match.starts_with('"')
                 && write.if_match.ends_with('"'),
@@ -856,24 +840,16 @@ fn verify_openapi(openapi: &Value) -> Result<()> {
         openapi.pointer("/components/schemas/BuildFlag/enum") == Some(&json!(OPENAPI_KINDS)),
         "unexpected flag OpenAPI enum"
     );
-    for (path, get, put, schema_header) in [
+    for (path, get, put) in [
         (
             format!("{PROJECT}/flags"),
             "getProjectFlags",
             "putProjectFlags",
-            true,
         ),
         (
             format!("{PROJECT}/packages/{{package}}/flags"),
             "getPackageFlags",
             "putPackageFlags",
-            true,
-        ),
-        (
-            format!("{PROJECT}/yocto/packages/{{package}}/flags"),
-            "getYoctoPackageFlags",
-            "putYoctoPackageFlags",
-            false,
         ),
     ] {
         let route = &openapi["paths"][path.as_str()];
@@ -882,34 +858,19 @@ fn verify_openapi(openapi: &Value) -> Result<()> {
             "unexpected flag operation ID for {path}"
         );
         let put = &route["put"];
-        let schema = put["parameters"]
+        let precondition = put["parameters"]
             .as_array()
             .with_context(|| format!("missing PUT parameters for {path}"))?
             .iter()
-            .find(|param| param["name"] == "X-UBS-Flags-Schema");
+            .find(|param| param["name"] == "If-Match");
         ensure!(
-            if schema_header {
-                schema.is_some_and(|param| param["in"] == "header" && param["required"] != true)
-            } else {
-                schema.is_none()
-            },
-            "unexpected flags schema negotiation for {path}"
+            precondition.is_some_and(|param| param["in"] == "header"),
+            "missing flags write precondition for {path}"
         );
         for status in ["412", "428"] {
             ensure!(
                 put["responses"][status]["content"]["application/problem+json"].is_object(),
                 "missing OpenAPI error {status} for {path}"
-            );
-        }
-        if schema_header {
-            let conflict = &put["responses"]["409"];
-            ensure!(
-                conflict["content"]["application/problem+json"]["schema"]["$ref"]
-                    == "#/components/schemas/Problem"
-                    && conflict["description"]
-                        .as_str()
-                        .is_some_and(|description| description.contains("flag_schema_outdated")),
-                "missing OpenAPI schema conflict for {path}"
             );
         }
         ensure!(
@@ -1317,7 +1278,13 @@ mod tests {
         let xml = r#"<package><check><disable repository="zeta" arch="x86_64"/><enable arch="x86_64"/></check></package>"#;
         assert_eq!(xml_flags(xml, "package")?, flags("dt,ea")?);
         assert_ne!(xml_flags(xml, "package")?, flags("ea,dt")?);
-        assert!(xml_flags("<check><enable repo='a'/></check>", "check").is_err());
+        assert!(
+            xml_flags(
+                "<package><check><enable repo='a'/></check></package>",
+                "package"
+            )
+            .is_err()
+        );
         Ok(())
     }
 

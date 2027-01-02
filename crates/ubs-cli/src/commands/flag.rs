@@ -1,8 +1,10 @@
 use std::env;
 
 use anyhow::Result;
+use reqwest::StatusCode;
+use ubs_cli_core::api::ApiError;
 use ubs_cli_core::remote::Remote;
-use ubs_cli_core::remote::check::{CheckState, Scope};
+use ubs_cli_core::remote::check::{CheckError, CheckState, Scope};
 use ubs_cli_core::store::Store;
 
 use crate::args::project;
@@ -70,7 +72,7 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
     if let Some(package) = &package {
         package.parse::<ubs_model::types::PackageName>()?;
         if package == "_meta" || package == "_project" || package == "_yocto" {
-            return Err(wrong_args("Expected a source or logical package name"));
+            return Err(wrong_args("Expected a source package name"));
         }
     }
     if repo.as_deref() == Some("") || arch.as_deref() == Some("") {
@@ -85,9 +87,19 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
         repository: repo.as_deref(),
         arch: arch.as_deref(),
     };
-    let mut flags = remote
-        .check_rules(&project_name, package.as_deref())
-        .await?;
+    let mut flags = match remote.check_rules(&project_name, package.as_deref()).await {
+        Err(CheckError::Api(
+            error @ ApiError::Http {
+                code: StatusCode::NOT_FOUND,
+                ..
+            },
+        )) if package.is_some() && error.error_code() == Some("unknown_package") => {
+            return Err(anyhow::Error::new(error).context(
+                "For an inherited recipe without its own source package, explicitly target its composition project: ubsc flag check COMPOSITION",
+            ));
+        }
+        result => result?,
+    };
     if let Some(change) = set {
         let state = match change {
             Change::Enable => Some(CheckState::Enable),

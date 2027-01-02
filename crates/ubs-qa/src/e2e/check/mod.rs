@@ -17,6 +17,27 @@ const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const ORDINARY: [&str; 4] = ["rpm", "debian", "arch", "alpine"];
 const CACHES: [&str; 2] = ["cold", "warm"];
 
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CheckPolicy {
+    project_enabled: bool,
+    overrides: Vec<CheckOverride>,
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CheckOverride {
+    layer: String,
+    recipe_path: String,
+    enabled: bool,
+}
+
+impl CheckOverride {
+    fn origin(&self) -> (&str, &str) {
+        (&self.layer, &self.recipe_path)
+    }
+}
+
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
     /// Run the QA workflows against an isolated lab and validate their captures.

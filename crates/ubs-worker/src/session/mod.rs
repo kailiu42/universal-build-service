@@ -24,7 +24,7 @@ use ubs_model::{
     types::{
         EffectivePolicy, ExecutionCapabilities, ExecutionFeature, ExecutionProvider,
         ExecutionRequirement, ExecutionSession, FrozenWorkload, OfferedWorkload, PackageFormat,
-        YoctoExecutor, YoctoTaskSchema,
+        YoctoExecutor,
     },
     xml::BuildInfo,
     yocto::YoctoRelease,
@@ -1883,11 +1883,9 @@ fn validate_selection(
             (
                 Execution::Yocto,
                 &selection.offer.arch,
-                if let Some(task) = &assign.yocto_task {
+                if assign.yocto_task.is_some() {
                     FrozenWorkload::Yocto {
                         executor: &executor,
-                        task_schema: YoctoTaskSchema::try_from(task.schema_version)
-                            .map_err(anyhow::Error::msg)?,
                     }
                 } else {
                     FrozenWorkload::YoctoPrepare {
@@ -2185,7 +2183,7 @@ pub(crate) mod tests {
             protocol_revision: WORKER_PROTOCOL_REVISION,
             heartbeat_interval: 1,
         };
-        for revision in [0, 1, 2, 3, WORKER_PROTOCOL_REVISION + 1] {
+        for revision in (0..WORKER_PROTOCOL_REVISION).chain([WORKER_PROTOCOL_REVISION + 1]) {
             welcome.protocol_revision = revision;
             assert!(validate_welcome(&welcome).is_err());
         }
@@ -2391,7 +2389,6 @@ workloads:
                 release: YoctoRelease::Scarthgap,
                 manifest_digest: "a".repeat(64).try_into().expect("fixture SHA-256"),
             },
-            task_schemas: vec![YoctoTaskSchema::V1, YoctoTaskSchema::V2],
             prepare_schemas: Vec::new(),
         };
         selection
@@ -3262,7 +3259,7 @@ workloads:
     }
 
     #[tokio::test]
-    async fn yocto_reconnect_keeps_frozen_check_exclusions() -> Result<()> {
+    async fn yocto_reconnect_keeps_frozen_check_policy() -> Result<()> {
         let resources = resource_fixture();
         {
             let vm = VmType::Kvm;
@@ -3279,8 +3276,10 @@ workloads:
             };
             let (mut slots, observed) = fixture()?;
             let mut task = crate::yocto::test_task();
-            task.schema_version = 2;
-            task.check_disabled_units.push("hello".into());
+            task.check_policy
+                .as_mut()
+                .context("missing fixture check policy")?
+                .project_enabled = Some(false);
             let entry = slots.at(0, JOB, ATTEMPT).context("missing running slot")?;
             entry.selection = Some(selection.clone());
             entry.yocto_task = Some(Arc::new(task.clone()));
@@ -3306,8 +3305,10 @@ workloads:
                 "resume must not report another start"
             );
 
-            task.schema_version = 1;
-            task.check_disabled_units.clear();
+            task.check_policy
+                .as_mut()
+                .context("missing fixture check policy")?
+                .project_enabled = Some(true);
             renewed.yocto_task = Some(task);
             renewed.lease_id += 1;
             slots.assign(
@@ -3455,47 +3456,39 @@ workloads:
     }
 
     #[test]
-    fn reconnect_requires_the_same_yocto_offer_for_both_schemas() -> Result<()> {
+    fn reconnect_requires_the_same_yocto_executor_offer() -> Result<()> {
         let selection = yocto_selection();
         let original = capabilities(&selection);
         let mut changed_selection = selection.clone();
-        let OfferedWorkload::Yocto { task_schemas, .. } = &mut changed_selection.offer.workload
-        else {
+        let OfferedWorkload::Yocto { executor, .. } = &mut changed_selection.offer.workload else {
             bail!("missing fixture Yocto offer");
         };
-        task_schemas.pop();
+        executor.manifest_digest = "b".repeat(64).try_into()?;
         let changed = capabilities(&changed_selection);
-        for schema_version in [1, 2] {
-            for (capabilities, resumes) in [(&original, true), (&changed, false)] {
-                let (mut slots, observed) = fixture()?;
-                let mut task = crate::yocto::test_task();
-                task.schema_version = schema_version;
-                if schema_version == 2 {
-                    task.check_disabled_units.push("hello".into());
-                }
-                let entry = slots.at(0, JOB, ATTEMPT).unwrap();
-                entry.yocto_task = Some(Arc::new(task));
-                entry.selection = Some(selection.clone());
-                slots.disconnected();
-                let mut opening = slots.queue_hello(
-                    Hello {
-                        slots: 1,
-                        pool: "test".into(),
-                        protocol_revision: WORKER_PROTOCOL_REVISION,
-                        ..Hello::default()
-                    },
-                    capabilities,
-                )?;
-                let Some(Outgoing::Hello(hello)) = opening.requests.try_recv()?.body.message else {
-                    bail!("expected Hello");
-                };
-                if resumes {
-                    assert_eq!(hello.resume, [resume_tuple()]);
-                    assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
-                } else {
-                    assert!(hello.resume.is_empty());
-                    assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
-                }
+        for (capabilities, resumes) in [(&original, true), (&changed, false)] {
+            let (mut slots, observed) = fixture()?;
+            let entry = slots.at(0, JOB, ATTEMPT).unwrap();
+            entry.yocto_task = Some(Arc::new(crate::yocto::test_task()));
+            entry.selection = Some(selection.clone());
+            slots.disconnected();
+            let mut opening = slots.queue_hello(
+                Hello {
+                    slots: 1,
+                    pool: "test".into(),
+                    protocol_revision: WORKER_PROTOCOL_REVISION,
+                    ..Hello::default()
+                },
+                capabilities,
+            )?;
+            let Some(Outgoing::Hello(hello)) = opening.requests.try_recv()?.body.message else {
+                bail!("expected Hello");
+            };
+            if resumes {
+                assert_eq!(hello.resume, [resume_tuple()]);
+                assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
+            } else {
+                assert!(hello.resume.is_empty());
+                assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
             }
         }
         Ok(())

@@ -8,8 +8,6 @@ use axum::{
 use serde_json::{Value, json};
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 
-const FLAGS_SCHEMA: &str = "x-ubs-flags-schema";
-
 struct Browser {
     cookie: String,
     csrf: String,
@@ -72,14 +70,6 @@ impl Browser {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .expect("conditional PUT")
-    }
-
-    fn put_flags_v2(&self, path: &str, tag: &str, body: &Value) -> Request<Body> {
-        let mut request = self.put(path, tag, body);
-        request
-            .headers_mut()
-            .insert(FLAGS_SCHEMA, header::HeaderValue::from_static("2"));
-        request
     }
 }
 
@@ -507,7 +497,7 @@ fn project_flag(state: &str, repository: Option<&str>, arch: Option<&str>) -> Va
 }
 
 #[tokio::test]
-async fn check_flags_round_trip_and_guard_legacy_replacements_at_both_scopes() {
+async fn check_flags_round_trip_and_clear_with_a_current_etag_at_both_scopes() {
     let api = SourceApi::start().await;
     let admin = Browser::login(&api, ADMIN).await;
     let original = json!({"flags": [
@@ -541,17 +531,6 @@ async fn check_flags_round_trip_and_guard_legacy_replacements_at_both_scopes() {
         missing.headers_mut().remove(header::IF_MATCH);
         problem(&api.send(missing).await, StatusCode::PRECONDITION_REQUIRED);
 
-        for version in [None, Some("1"), Some("02")] {
-            let mut legacy = admin.put(path, tag(&initial), &empty);
-            if let Some(version) = version {
-                legacy
-                    .headers_mut()
-                    .insert(FLAGS_SCHEMA, header::HeaderValue::from_static(version));
-            }
-            let response = api.send(legacy).await;
-            problem(&response, StatusCode::CONFLICT);
-            assert_eq!(json_body(&response)["code"], "flag_schema_outdated");
-        }
         let unchanged = api.send(admin.put(path, tag(&initial), &original)).await;
         unchanged.assert_status(StatusCode::OK);
         assert_eq!(tag(&unchanged), tag(&initial));
@@ -601,9 +580,7 @@ async fn check_flags_round_trip_and_guard_legacy_replacements_at_both_scopes() {
         assert_eq!(tag(&unchanged), tag(&changed));
         assert_eq!(json_body(&unchanged), replacement);
 
-        let cleared = api
-            .send(admin.put_flags_v2(path, tag(&changed), &empty))
-            .await;
+        let cleared = api.send(admin.put(path, tag(&changed), &empty)).await;
         cleared.assert_status(StatusCode::OK);
         assert_eq!(json_body(&cleared), empty);
         let read = admin.get(&api, path).await;
@@ -1031,7 +1008,7 @@ async fn flag_baseline_refreshes_upstream_config_without_affecting_package_etags
     assert_eq!(read_baseline(&api, &alice, CORE_BASELINE).await, baseline);
     let project = admin.get(&api, PROJECT_FLAGS).await;
     let check = json!({"flags":[{"kind":"check","state":"disable"}]});
-    api.send(admin.put_flags_v2(PROJECT_FLAGS, tag(&project), &check))
+    api.send(admin.put(PROJECT_FLAGS, tag(&project), &check))
         .await
         .assert_status(StatusCode::OK);
     let changed = read_baseline(&api, &alice, CORE_BASELINE).await;

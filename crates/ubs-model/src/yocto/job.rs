@@ -40,9 +40,45 @@ pub struct YoctoJobSpec {
     /// BitBake PNs for which the job must ignore existing sstate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignore_sstate: Vec<String>,
-    /// Strictly ascending units in the job's execution closure whose checks are disabled.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub check_disabled_units: Vec<MultibuildName>,
+    /// Check policy frozen at enqueue for the selected recipes.
+    pub check_policy: YoctoCheckPolicy,
+}
+
+/// Frozen project default and recipe-specific check settings for a build.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct YoctoCheckPolicy {
+    pub project_enabled: bool,
+    /// Overrides strictly ordered by `(layer, recipe_path)`.
+    pub overrides: Vec<YoctoCheckOverride>,
+}
+
+impl YoctoCheckPolicy {
+    /// Returns whether each recipe has at most one override, in canonical order.
+    #[must_use]
+    pub fn overrides_are_ordered(&self) -> bool {
+        self.overrides.windows(2).all(|pair| {
+            (&pair[0].layer, &pair[0].recipe_path) < (&pair[1].layer, &pair[1].recipe_path)
+        })
+    }
+}
+
+impl Default for YoctoCheckPolicy {
+    fn default() -> Self {
+        Self {
+            project_enabled: true,
+            overrides: Vec::new(),
+        }
+    }
+}
+
+/// Explicit check setting for a recipe, identified by its source rather than PN.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct YoctoCheckOverride {
+    pub layer: ProjectName,
+    pub recipe_path: LayerPath,
+    pub enabled: bool,
 }
 
 impl YoctoJobSpec {
@@ -54,7 +90,7 @@ impl YoctoJobSpec {
     /// # Errors
     ///
     /// Rejects missing execution, invalid or duplicate identifiers where
-    /// uniqueness is required, unordered check exclusions, invalid limits, and
+    /// uniqueness is required, unordered check overrides, invalid limits, and
     /// invalid cache references.
     pub fn validate(&self) -> Result<(), YoctoJobSpecError> {
         let execution = self
@@ -96,12 +132,8 @@ impl YoctoJobSpec {
         {
             return Err(YoctoJobSpecError::IgnoreSstate);
         }
-        if self
-            .check_disabled_units
-            .windows(2)
-            .any(|pair| pair[0] >= pair[1])
-        {
-            return Err(YoctoJobSpecError::CheckDisabledUnits);
+        if !self.check_policy.overrides_are_ordered() {
+            return Err(YoctoJobSpecError::CheckOverrideOrder);
         }
         if execution.local_conf.len() > MAX_CONF_BYTES {
             return Err(YoctoJobSpecError::LocalConf);
@@ -195,9 +227,9 @@ pub enum YoctoJobSpecError {
     /// The PN list exceeds its limit or contains an invalid or duplicate PN.
     #[error("invalid Yocto ignore_sstate list")]
     IgnoreSstate,
-    /// Check-disabled units are repeated or not strictly ascending.
-    #[error("Yocto check_disabled_units must be strictly ascending")]
-    CheckDisabledUnits,
+    /// Recipe check overrides are repeated or not strictly ascending.
+    #[error("Yocto check overrides must be unique and sorted by (layer, recipe_path)")]
+    CheckOverrideOrder,
     /// The literal configuration is larger than the execution limit.
     #[error("Yocto local.conf exceeds the size limit")]
     LocalConf,

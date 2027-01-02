@@ -18,6 +18,9 @@ def request(**fields):
             "bitbake_commit": "a" * 40, **fields}
 
 
+CHECK_POLICY = {"project_enabled": True, "overrides": []}
+
+
 class RequestTests(unittest.TestCase):
     def test_podman_workspace_must_be_a_writable_mount_but_need_not_be_ext4_or_xfs(self):
         work = Path("/ubs/work")
@@ -34,11 +37,35 @@ class RequestTests(unittest.TestCase):
                 check_workspace(work, podman=True)
 
     def test_invalid_versions_and_duplicate_json(self):
-        for version in [0, 2, True, "1", None]:
-            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "schema"):
-                Session("scarthgap", "plan", request(schema_version=version))
+        for mode in ("plan", "build"):
+            for version in [0, 2, True, "1", None]:
+                with self.subTest(mode=mode, version=version), \
+                        self.assertRaisesRegex(ValueError, "schema"):
+                    Session("scarthgap", mode, request(schema_version=version))
         with self.assertRaisesRegex(ValueError, "duplicate"):
             unique_object([("targets", []), ("targets", ["different"])])
+
+    def test_only_build_requires_check_policy(self):
+        with self.assertRaisesRegex(ValueError, "check_policy"):
+            Session("scarthgap", "build", request())
+        for mode in ("resolve", "plan", "fetch"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "unknown.*check_policy"):
+                Session("scarthgap", mode, request(check_policy=CHECK_POLICY))
+        with self.assertRaisesRegex(ValueError, "unknown.*check_disabled_units"):
+            Session("scarthgap", "build", request(check_policy=CHECK_POLICY,
+                                                  check_disabled_units=["ubs-leaf"]))
+
+    def test_check_policy_rejects_ambiguous_or_invalid_values(self):
+        override = {"layer": "Test:Layer", "recipe_path": "recipes-test/ubs-leaf.bb", "enabled": False}
+        for policy in (
+            {"overrides": []},
+            CHECK_POLICY | {"project_enabled": 0},
+            CHECK_POLICY | {"overrides": [override, override | {"enabled": True}]},
+            CHECK_POLICY | {"overrides": [override | {"recipe_path": "../ubs-leaf.bb"}]},
+            CHECK_POLICY | {"overrides": [override | {"enabled": "false"}]},
+        ):
+            with self.subTest(policy=policy), self.assertRaisesRegex(ValueError, "check_policy"):
+                Session("scarthgap", "build", request(check_policy=policy))
 
     def test_kubernetes_rejects_memory_backed_or_xattr_incapable_workspace(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -64,7 +91,8 @@ class RequestTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unknown request field: proxy"):
                     Session("scarthgap", mode, request(proxy="http://proxy.example:8080"))
                 with self.assertRaisesRegex(ValueError, "invalid cache configuration"):
-                    Session("scarthgap", mode, request(cache={"hashserv": {"vsock": 1234}}))
+                    fields = {"check_policy": CHECK_POLICY} if mode == "build" else {}
+                    Session("scarthgap", mode, request(cache={"hashserv": {"vsock": 1234}}, **fields))
 
     def test_rejects_user_assignment_to_managed_override(self):
         for variable in ["BB_NO_NETWORK", "BB_CHECK_SSL_CERTS", "TMPDIR:append", "SRCREV:pn-ubs-leaf",
@@ -77,7 +105,8 @@ class RequestTests(unittest.TestCase):
         for mode in ("plan", "build", "resolve", "fetch"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
                 online = mode in ("resolve", "fetch")
-                session = Session("scarthgap", mode, request(local_conf=fallback))
+                fields = {"check_policy": CHECK_POLICY} if mode == "build" else {}
+                session = Session("scarthgap", mode, request(local_conf=fallback, **fields))
                 session.conf = Path(temp) / "conf/ubs-managed.conf"
                 session.write_configuration()
                 managed = session.conf.read_text(encoding="utf-8")

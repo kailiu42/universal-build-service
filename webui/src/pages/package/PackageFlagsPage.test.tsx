@@ -300,29 +300,6 @@ test("can remove a draft override for a target removed by a baseline refresh", a
   ]);
 });
 
-test("shows Check as unavailable and read-only when an older baseline omits it", async () => {
-  server.use(
-    http.get(`${projectPath}/flag-baseline`, () =>
-      HttpResponse.json({
-        ...flagBaseline,
-        targets: flagBaseline.targets.map((target) => ({
-          ...target,
-          check: undefined,
-        })),
-      }),
-    ),
-    http.get(flagsPath, () =>
-      HttpResponse.json({ flags: [] }, { headers: { ETag: '"pkg-v1"' } }),
-    ),
-  );
-  const { user } = open();
-  await user.click(await screen.findByRole("button", { name: "Edit flags" }));
-  const row = within(screen.getByRole("row", { name: /^standard \/ x86_64/ }));
-  expect(row.getByText("Final: Unknown (Unavailable)")).toBeVisible();
-  expect(row.queryByRole("combobox", { name: /^Check for / })).toBeNull();
-  expect(row.getByRole("combobox", { name: /^Build for / })).toBeEnabled();
-});
-
 test.each(["layer", "bitbake"])(
   "redirects a %s package to its overview without loading flags",
   async (role) => {

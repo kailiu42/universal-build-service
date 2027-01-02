@@ -1290,7 +1290,7 @@ async fn enqueue_view_wave(
         execution: Some(ubs_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
-        check_disabled_units: Vec::new(),
+        check_policy: Default::default(),
     };
     let mut tx = pool.begin().await.expect("begin wave enqueue");
     let ids = results::enqueue_wave(&mut tx, epoch, target, &spec, &jobs)
@@ -1314,7 +1314,7 @@ async fn seed_cancelled_precise_job(
         execution: Some(ubs_db::testing::yocto_execution()),
         inputs: Vec::new(),
         ignore_sstate: Vec::new(),
-        check_disabled_units: Vec::new(),
+        check_policy: Default::default(),
     };
     let id = sqlx::query_scalar(
         "WITH historical AS (

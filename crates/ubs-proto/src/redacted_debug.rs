@@ -54,7 +54,6 @@ impl fmt::Debug for JobProgress {
 impl fmt::Debug for YoctoTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("YoctoTask")
-            .field("schema_version", &self.schema_version)
             .field("plan_id", &self.plan_id)
             .field("mode", &self.mode())
             .field("unit_count", &self.units.len())
