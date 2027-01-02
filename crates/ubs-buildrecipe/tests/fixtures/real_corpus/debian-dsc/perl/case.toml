@@ -1,0 +1,2 @@
+arches = ["x86_64", "s390x"]
+input = "perl_5.40.1-6+deb13u1.dsc"

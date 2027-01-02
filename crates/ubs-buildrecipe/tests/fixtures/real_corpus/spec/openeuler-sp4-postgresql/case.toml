@@ -1,0 +1,6 @@
+arches = ["x86_64", "riscv64"]
+configs = ["project.conf"]
+profiles = ["default"]
+recipe_name = "postgresql.spec"
+obspackage = "postgresql"
+buildflavor = ""

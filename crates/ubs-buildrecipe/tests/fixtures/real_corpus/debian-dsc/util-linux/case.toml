@@ -1,0 +1,2 @@
+arches = ["x86_64", "s390x"]
+input = "util-linux_2.41.5-0+deb13u1.dsc"

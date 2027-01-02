@@ -1,0 +1,5 @@
+arches = ["x86_64", "s390x"]
+input = "input.spec"
+recipe_name = "zlib.spec"
+obspackage = "zlib"
+profiles = ["backend"]

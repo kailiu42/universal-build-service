@@ -1,0 +1,2 @@
+arches = ["x86_64", "armv7l"]
+input = "binutils_2.44-3.dsc"

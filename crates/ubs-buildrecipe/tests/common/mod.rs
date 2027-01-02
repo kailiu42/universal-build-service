@@ -167,6 +167,68 @@ pub(crate) fn dump(kind: Kind, path: &Path) -> Result<Value> {
     .with_context(|| path.display().to_string())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Golden {
+    obs_build: String,
+    commit: String,
+    result: Value,
+}
+
+/// Compare every canonical field with the pinned upstream oracle.
+pub(crate) fn check_golden(kind: Kind, path: &Path) -> Result<()> {
+    let expected_path = path.join("expected.json");
+    let expected: Golden = serde_json::from_slice(&fs::read(&expected_path)?)
+        .with_context(|| expected_path.display().to_string())?;
+    let mut reference = include_str!("../../oracle/OBS_BUILD_REF").split_ascii_whitespace();
+    ensure!(
+        Some(expected.obs_build.as_str()) == reference.next()
+            && Some(expected.commit.as_str()) == reference.next(),
+        "{}: golden uses a different obs-build revision",
+        path.display()
+    );
+    let actual = dump(kind, path)?;
+    if let Some(pointer) = first_difference(&expected.result, &actual) {
+        anyhow::bail!(
+            "{}{pointer}: upstream {:?}, Rust {:?}",
+            path.display(),
+            expected.result.pointer(&pointer),
+            actual.pointer(&pointer)
+        );
+    }
+    Ok(())
+}
+
+fn first_difference(expected: &Value, actual: &Value) -> Option<String> {
+    match (expected, actual) {
+        (Value::Object(expected), Value::Object(actual)) => {
+            let escape = |key: &str| key.replace('~', "~0").replace('/', "~1");
+            for (key, value) in expected {
+                let Some(actual) = actual.get(key) else {
+                    return Some(format!("/{}", escape(key)));
+                };
+                if let Some(pointer) = first_difference(value, actual) {
+                    return Some(format!("/{}{pointer}", escape(key)));
+                }
+            }
+            actual
+                .keys()
+                .find(|key| !expected.contains_key(*key))
+                .map(|key| format!("/{}", escape(key)))
+        }
+        (Value::Array(expected), Value::Array(actual)) => {
+            for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+                if let Some(pointer) = first_difference(expected, actual) {
+                    return Some(format!("/{index}{pointer}"));
+                }
+            }
+            (expected.len() != actual.len())
+                .then(|| format!("/{}", expected.len().min(actual.len())))
+        }
+        _ => (expected != actual).then(String::new),
+    }
+}
+
 /// Computes the canonical batch output without file I/O.
 pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]) -> Result<Value> {
     if kind == Kind::Spec {

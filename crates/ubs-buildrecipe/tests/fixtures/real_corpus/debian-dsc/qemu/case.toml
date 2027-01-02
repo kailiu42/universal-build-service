@@ -1,0 +1,2 @@
+arches = ["x86_64", "aarch64"]
+input = "qemu_10.0.13+ds-0+deb13u1.dsc"

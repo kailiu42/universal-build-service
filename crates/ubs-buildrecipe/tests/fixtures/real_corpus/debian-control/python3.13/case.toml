@@ -1,0 +1,3 @@
+arches = ["x86_64", "armv7l"]
+input = "debian/control"
+configs = ["target.conf"]

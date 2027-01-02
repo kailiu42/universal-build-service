@@ -1,0 +1,3 @@
+arches = ["x86_64", "s390x"]
+configs = ["base.conf"]
+probe_macros = true

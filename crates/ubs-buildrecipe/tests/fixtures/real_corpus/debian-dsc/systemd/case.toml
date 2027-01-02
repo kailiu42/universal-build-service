@@ -1,0 +1,3 @@
+arches = ["x86_64", "armv7l"]
+input = "systemd_257.13-1~deb13u1.dsc"
+configs = ["target.conf"]

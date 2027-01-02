@@ -1,0 +1,2 @@
+arches = ["x86_64", "ppc64le"]
+input = "llvm-toolchain-19_19.1.7-3.dsc"

@@ -1,0 +1,128 @@
+Source: util-linux
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-exec,
+ dh-package-notes,
+ dh-sequence-installsysusers,
+ dh-sequence-zz-debputy-rrr (>= 0.1.23~),
+ asciidoctor <!stage1 !nodoc>,
+ bc <!stage1 !nocheck>,
+ bison,
+ flex,
+ gettext,
+ libaudit-dev [linux-any] <!stage1>,
+ libcap-ng-dev [linux-any] <!stage1>,
+ libcrypt-dev <!stage1>,
+ libcryptsetup-dev [linux-any] <!pkg.util-linux.noverity>,
+ libncurses-dev,
+ libpam0g-dev <!stage1>,
+ libreadline-dev,
+ libselinux1-dev [linux-any],
+ libsqlite3-dev,
+ libsystemd-dev [linux-any] <!stage1>,
+ libtool,
+ libudev-dev [linux-any] <!stage1>,
+ netbase <!stage1 !nocheck>,
+ pkgconf,
+ po-debconf,
+ po4a,
+ socat <!stage1 !nocheck>,
+ systemd [linux-any] <!stage1>,
+ systemd-dev [linux-any] <!stage1>,
+ zlib1g-dev,
+Build-Conflicts:
+ libedit-dev,
+Section: utils
+Priority: required
+Maintainer: Chris Hofstaedtler <zeha@debian.org>
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Vcs-Browser: https://salsa.debian.org/debian/util-linux
+Vcs-Git: https://salsa.debian.org/debian/util-linux.git
+Homepage: https://github.com/util-linux/util-linux
+X-Style: black
+
+Package: util-linux
+Architecture: any
+Build-Profiles: <!stage1>
+Essential: yes
+Recommends:
+ sensible-utils,
+Suggests:
+ dosfstools,
+ kbd,
+ util-linux-extra,
+ util-linux-locales,
+ wtmpdb,
+Provides:
+ hardlink,
+Conflicts:
+ hardlink,
+Replaces:
+ hardlink,
+Pre-Depends:
+# (Pre-)Depend on libpam-*, so runuser/su work.
+ libpam-modules,
+ libpam-runtime,
+ ${misc:Pre-Depends},
+Multi-Arch: foreign
+Description: miscellaneous system utilities
+ This package contains a number of important utilities, most of which
+ are oriented towards maintenance of your system. Some of the more
+ important utilities included in this package allow you to view kernel
+ messages, create new filesystems, view block device information,
+ interface with real time clock, etc.
+
+Package: util-linux-locales
+Architecture: all
+Build-Profiles: <!stage1>
+Section: localization
+Priority: optional
+Depends:
+ util-linux (>= ${source:Upstream-Version}),
+Breaks:
+ manpages-cs (<< 4.19.0-7~),
+ manpages-da (<< 4.19.0-7~),
+ manpages-de (<< 4.19.0-7~),
+ manpages-de-dev (<< 4.19.0-7~),
+ manpages-es (<< 4.19.0-7~),
+ manpages-fi (<< 4.19.0-7~),
+ manpages-fr (<< 4.19.0-7~),
+ manpages-fr-dev (<< 4.19.0-7~),
+ manpages-hu (<< 4.19.0-7~),
+ manpages-id (<< 4.19.0-7~),
+ manpages-it (<< 4.19.0-7~),
+ manpages-nl (<< 4.19.0-7~),
+ manpages-pl (<< 1:4.25.1-1~),
+ manpages-ro (<< 4.19.0-7~),
+ manpages-ro-dev (<< 4.19.0-7~),
+ manpages-sr (<< 4.19.0-7~),
+ manpages-uk (<< 4.19.0-7~),
+ manpages-uk-dev (<< 4.19.0-7~),
+Replaces:
+ manpages-cs (<< 4.19.0-7~),
+ manpages-da (<< 4.19.0-7~),
+ manpages-de (<< 4.19.0-7~),
+ manpages-de-dev (<< 4.19.0-7~),
+ manpages-es (<< 4.19.0-7~),
+ manpages-fi (<< 4.19.0-7~),
+ manpages-fr (<< 4.19.0-7~),
+ manpages-fr-dev (<< 4.19.0-7~),
+ manpages-hu (<< 4.19.0-7~),
+ manpages-id (<< 4.19.0-7~),
+ manpages-it (<< 4.19.0-7~),
+ manpages-nl (<< 4.19.0-7~),
+ manpages-pl (<< 1:4.25.1-1~),
+ manpages-ro (<< 4.19.0-7~),
+ manpages-ro-dev (<< 4.19.0-7~),
+ manpages-sr (<< 4.19.0-7~),
+ manpages-uk (<< 4.19.0-7~),
+ manpages-uk-dev (<< 4.19.0-7~),
+Multi-Arch: foreign
+Description: locales files for util-linux
+ This package contains the internationalization files for the util-linux
+ package.
+ .
+ They are needed when you want the programs in util-linux to print their
+ messages in other languages than English, or read manual pages in another
+ language than English.

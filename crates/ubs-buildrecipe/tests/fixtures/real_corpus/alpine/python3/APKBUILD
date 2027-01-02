@@ -1,0 +1,53 @@
+pkgname=python3
+pkgver=3.12.16
+_basever="${pkgver%.*}"
+pkgrel=0
+arch="all"
+subpackages="
+	$pkgname-dbg
+	$pkgname-dev
+	$pkgname-doc
+	$pkgname-tests::noarch
+	$pkgname-pyc:_default_pyc
+	$pkgname-pycache-pyc2
+	$pkgname-pycache-pyc1
+	$pkgname-pycache-pyc0
+	$pkgname-gdbm
+	pyc:_pyc_meta:noarch
+	"
+depends="libssl3>=3.3.0 libexpat>=2.9.0"
+makedepends="
+	!gettext-dev
+	bluez-headers
+	bzip2-dev
+	expat-dev>=2.9.0
+	gdbm-dev
+	libffi-dev
+	linux-headers
+	mpdecimal-dev
+	musl-libintl
+	ncurses-dev
+	openssl-dev
+	readline-dev
+	sqlite-dev
+	tcl-dev
+	xz-dev
+	zlib-dev
+	"
+source="https://www.python.org/ftp/python/$pkgver/Python-$pkgver.tar.xz
+	externally-managed
+	musl-find_library.patch
+	test_posix-nodev-disable.patch
+	fix-run_fileexflags-test.patch
+	fix-test-suite-hang.patch
+	"
+options="net" # Required for tests
+builddir="$srcdir/Python-$pkgver"
+sha512sums="
+adc13563d138248e5049e3d71f6497ff645e5fb3713fc14146fef8809608f447c7d205a6fa468434239504e56b9f826554e1a02c31c9e123e65b17030a7c2afc  Python-3.12.16.tar.xz
+46dd8230ee2ab66e9c4157c10b2bd9c414fd7f30be0bee73e21a9eea88f63fff362d47828e0fc77ddc59df097b414b21505f8b5f98bc866381115c58ae3f4862  externally-managed
+ab8eaa2858d5109049b1f9f553198d40e0ef8d78211ad6455f7b491af525bffb16738fed60fc84e960c4889568d25753b9e4a1494834fea48291b33f07000ec2  musl-find_library.patch
+606cf7b3df0c81c90571c6bc65e4f07e065867739fa0d36e9c8e1ad2d6bcd64d265f90c4a7881880fc7e0c85eed94d1f72655a5c70d92ca63e5cc4bd3be8f145  test_posix-nodev-disable.patch
+0e1155b1976be46d68fe50161b9644ac272d95c51f44ada51a0fd67a0154df89833752e97cfc85e977b384fca82b58907c30405a103f3a33a1483b9f76ce632f  fix-run_fileexflags-test.patch
+f9116607b9629e1ba2783c7f1608a93c706d70e819eb5e829eebdecc9a5bc8d3b665d83b24f7b6b83e071f6ce59c29ff4d1829732befa73af9f392a08595efd5  fix-test-suite-hang.patch
+"

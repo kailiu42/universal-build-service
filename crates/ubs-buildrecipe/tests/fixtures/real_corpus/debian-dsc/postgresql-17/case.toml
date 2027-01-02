@@ -1,0 +1,2 @@
+arches = ["x86_64", "riscv64"]
+input = "postgresql-17_17.12-0+deb13u1.dsc"

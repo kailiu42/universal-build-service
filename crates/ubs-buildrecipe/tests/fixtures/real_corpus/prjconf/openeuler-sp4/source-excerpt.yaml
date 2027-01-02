@@ -1,0 +1,41 @@
+preinstall:
+- selinux-policy
+- openEuler-rpm-config
+- selinux-policy-targeted
+- digest-list-tools
+- glibc
+- bash
+- rpm
+- rpm-libs
+- libcap
+- libacl
+- libdb
+- bzip2
+- lua
+- zlib
+- xz-libs
+- zstd
+- popt
+- openssl-libs
+- attr
+- libselinux
+- pcre2
+- dbus-libs
+- systemd-libs
+- lz4
+- libgcrypt
+- libgpg-error
+- filesystem
+- chkconfig
+- util-linux
+- rpm-build
+- make
+prefer:
+- java-1.8.0-openjdk
+- java-1.8.0-openjdk-devel
+- protobuf-java
+- protobuf-devel
+macros:
+- "%vendorversion openEuler-24.03-LTS-SP4"
+- "%_vendor openEuler"
+- "%dist .oe2403sp4"

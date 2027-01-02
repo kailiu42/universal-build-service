@@ -1,0 +1,5 @@
+arches = ["x86_64"]
+profiles = ["full"]
+recipe_name = "opensc.spec"
+obspackage = "opensc"
+buildflavor = ""

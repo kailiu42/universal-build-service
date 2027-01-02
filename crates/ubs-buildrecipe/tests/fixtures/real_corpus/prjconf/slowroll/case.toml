@@ -1,0 +1,2 @@
+arches = ["x86_64", "i586"]
+probe_macros = true

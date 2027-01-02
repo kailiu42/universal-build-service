@@ -1,0 +1,3 @@
+arches = ["x86_64", "ppc64le"]
+input = "apt_3.0.4.dsc"
+configs = ["target.conf"]

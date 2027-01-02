@@ -168,23 +168,7 @@ fn check_kind(kind: Kind, name: &str) -> Result<()> {
     entries.sort_unstable();
     ensure!(!entries.is_empty(), "{} has no fixtures", root.display());
     for path in entries {
-        let expected: Value = serde_json::from_slice(&fs::read(path.join("expected.json"))?)
-            .with_context(|| path.display().to_string())?;
-        let mut reference = include_str!("../oracle/OBS_BUILD_REF").split_ascii_whitespace();
-        assert_eq!(
-            expected["obs_build"].as_str(),
-            reference.next(),
-            "{}",
-            path.display()
-        );
-        assert_eq!(
-            expected["commit"].as_str(),
-            reference.next(),
-            "{}",
-            path.display()
-        );
-        let actual = common::dump(kind, &path)?;
-        assert_eq!(&actual, &expected["result"], "{}", path.display());
+        common::check_golden(kind, &path)?;
     }
     Ok(())
 }

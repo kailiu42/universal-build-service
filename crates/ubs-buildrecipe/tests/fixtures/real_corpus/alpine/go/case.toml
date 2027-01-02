@@ -1,0 +1,2 @@
+arches = ["x86_64", "armv7", "riscv64"]
+input = "APKBUILD"

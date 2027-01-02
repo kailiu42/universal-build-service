@@ -1,0 +1,6 @@
+arches = ["x86_64"]
+configs = ["project.conf"]
+profiles = ["default"]
+recipe_name = "virtualbox.spec"
+obspackage = "virtualbox"
+buildflavor = "kmp"
