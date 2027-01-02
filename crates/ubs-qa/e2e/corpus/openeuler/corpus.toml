@@ -1,0 +1,120 @@
+# Official openEuler 24.03 LTS SP5 source repository. SHA-256 and RPM
+# signatures verified against keys/RPM-GPG-KEY-openEuler.asc.
+
+[[package]]
+name = "zlib"
+
+[[package.source]]
+kind = "srpm"
+url = "https://repo.openeuler.org/openEuler-24.03-LTS-SP5/source/Packages/zlib-1.2.13-7.oe2403sp5.src.rpm"
+sha256 = "89eb2add71494045c8bfdd1c0d4001ae4e46e5e931dd4d9fa4918e87ecda8965"
+
+[[package.install]]
+name = "minizip"
+
+[[package]]
+name = "libpng"
+after = ["zlib"]
+
+[[package.source]]
+kind = "srpm"
+url = "https://repo.openeuler.org/openEuler-24.03-LTS-SP5/source/Packages/libpng-1.6.59-1.oe2403sp5.src.rpm"
+sha256 = "eb2ebe342cf7d88be9750b3cbaeba425d01b5f1246eca15d50d7543ff7d5530b"
+
+[[package.install]]
+name = "libpng"
+
+[[package.install]]
+name = "libpng-tools"
+probe = 'status=0; pngfix --help 2>&1 || status=$?; test "$status" -eq 255'
+contains = "Usage: pngfix"
+
+[[package]]
+name = "diffutils"
+
+[[package.source]]
+kind = "srpm"
+url = "https://repo.openeuler.org/openEuler-24.03-LTS-SP5/source/Packages/diffutils-3.10-3.oe2403sp5.src.rpm"
+sha256 = "9bc684cf56bc7ced9dd1bc2cfdb0f72cd4462be37af5b5aa69daa784e166ad60"
+
+[[package.install]]
+name = "diffutils"
+probe = "diff --version"
+contains = "diff (GNU diffutils) 3.10"
+
+[[package]]
+name = "dos2unix"
+
+[[package.source]]
+kind = "srpm"
+url = "https://repo.openeuler.org/openEuler-24.03-LTS-SP5/source/Packages/dos2unix-7.5.6-1.oe2403sp5.src.rpm"
+sha256 = "48dcb0d8f10dc47de253c284ffe4bb043147403ecd6d1363c397fdf9f6c387f8"
+
+[[package.install]]
+name = "dos2unix"
+probe = "dos2unix --version"
+contains = "dos2unix 7.5.6"
+
+[[package]]
+name = "ed"
+
+[[package.source]]
+kind = "srpm"
+url = "https://repo.openeuler.org/openEuler-24.03-LTS-SP5/source/Packages/ed-1.22.6-1.oe2403sp5.src.rpm"
+sha256 = "8ce1d0e980341cb6d2e6c9d093b52d5ee6565f3e49357b9c346ca80d1d638278"
+
+[[package.install]]
+name = "ed"
+probe = "ed --version"
+contains = "GNU ed 1.22.6"
+
+[[package]]
+name = "oniguruma"
+
+[[package.source]]
+kind = "srpm"
+url = "https://repo.openeuler.org/openEuler-24.03-LTS-SP5/source/Packages/oniguruma-6.9.9-1.oe2403sp5.src.rpm"
+sha256 = "ca0ec9741b05d05dbac909b2e39598723bc89db273f7c2a20388b7ab67bdb290"
+
+[[package.install]]
+name = "oniguruma"
+
+[[package]]
+name = "jq"
+after = ["oniguruma"]
+
+[[package.source]]
+kind = "srpm"
+url = "https://repo.openeuler.org/openEuler-24.03-LTS-SP5/source/Packages/jq-1.8.2-2.oe2403sp5.src.rpm"
+sha256 = "042f31949782e446daa3db29863a49a3fd446f38e2d1348f8866faf2c68e0af7"
+
+[[package.install]]
+name = "jq"
+probe = "jq --version"
+contains = "jq-1.8.2"
+
+[[package]]
+name = "tree"
+
+[[package.source]]
+kind = "srpm"
+url = "https://repo.openeuler.org/openEuler-24.03-LTS-SP5/source/Packages/tree-2.1.1-2.oe2403sp5.src.rpm"
+sha256 = "b45ca2a8d0e782c032c8ed7cad018a09aa12908bd39569dfbc94915934d1bf64"
+
+[[package.install]]
+name = "tree"
+probe = "tree --version"
+contains = "tree v2.1.1"
+
+[[package]]
+name = "which"
+
+[[package.source]]
+kind = "srpm"
+url = "https://repo.openeuler.org/openEuler-24.03-LTS-SP5/source/Packages/which-2.25-1.oe2403sp5.src.rpm"
+sha256 = "131dabd3f269680ca12dc40834b26baeb833717728da09dc51e54ce297464b95"
+
+[[package.install]]
+name = "which"
+probe = "which --version"
+contains = "GNU which v2.25"

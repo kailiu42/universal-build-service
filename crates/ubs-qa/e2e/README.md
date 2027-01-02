@@ -691,6 +691,78 @@ Keycloak checks daily at 04:41 UTC. It is not native-build evidence.
    pins API and dispatcher replicas, and retains the storage smoke account
    on the repostore allowlist.
 
+### Nightly native package installs (rootless Podman)
+
+The [Nightly native package install workflow](../../../.github/workflows/e2e-native-install.yml)
+runs at 19:17 UTC. It builds real upstream packages on a disposable UBS
+instance with one rootless host Podman worker per lane. The harness verifies
+publication and uses the distribution's native package manager to install
+from the UBS repository and run the corpus probes. Docker hosts the kind
+control plane; the build worker runs on the host, not in kind. This is not a
+KVM or Kubernetes build-worker test.
+
+Each lane runs independently: `opensuse` and `openeuler` use `rpm`,
+`debian` uses `deb`, `arch` uses `arch`, and `alpine` uses `apk`. To run only
+some lanes, use **Run workflow** with a comma-separated list of distinct lane
+names and no spaces (for example, `debian,alpine`). Leave the input empty for
+all five. Before GitHub can dispatch the workflow from `main`, a push to the
+same-repository delivery branch `ubs-834-nightly-native-install` runs all
+five lanes for the delivery PR. Fork pushes and arbitrary PRs do not trigger
+it.
+
+To reproduce a lane locally, use a disposable Linux x86_64 host with cgroup
+v2, Docker, rootless Podman with `crun` and subordinate UID/GID ranges,
+systemd 254 or newer, passwordless `sudo`, and Rust. Ubuntu 26.04 is the
+hosted baseline. Install the host package tools (`rpm`, including `rpmkeys`,
+`rpm2cpio`, `cpio`, `bsdtar`, `dpkg-deb`, and `gpg`). Point
+`api.ubs.localhost`, `build.ubs.localhost`, `id.ubs.localhost`,
+`storage.ubs.localhost`, `download.ubs.localhost`, and `worker.ubs.localhost`
+at IPv4 loopback. Use a clean checkout: do not reuse a shared deployment,
+an existing `ubs-dev` cluster, or its kind state.
+
+```bash
+set -eu
+qa=crates/ubs-qa/e2e
+lane=debian
+family=deb
+export UBS_E2E_WORKER=podman KIND_EXPERIMENTAL_PROVIDER=docker
+export UBS_E2E_WORK="$PWD/target/compat/e2e-native-install"
+report="$UBS_E2E_WORK/report"
+bash "$qa/env.sh" tools
+export PATH="$UBS_E2E_WORK/bin:$PATH"
+cargo build --locked -p ubs-qa -p ubs-cli
+bash "$qa/env.sh" images
+trap 'bash "$qa/env.sh" down' EXIT
+bash "$qa/env.sh" up
+bash "$qa/env.sh" deploy
+bash "$qa/podman-worker.sh" up "$family"
+target/debug/ubs-qa --report-dir "$report" e2e run \
+  --scenario corpus --lane "$lane" --engine podman \
+  --api https://api.ubs.localhost:8443 \
+  --download-url https://download.ubs.localhost:8443/repositories \
+  --token-url https://id.ubs.localhost:8443/realms/ubs/protocol/openid-connect/token \
+  --ca deploy/kind/.state/ca.crt --secret-file "$UBS_E2E_WORK/private/client-secret" \
+  --cache "$UBS_E2E_WORK/cache" --osc "$PWD/target/debug/ubsc"
+```
+
+The harness exits nonzero on a failed check. Inspect `report.json` or
+`report.md`; the Actions lane summary also reports setup failures if the
+harness never starts. The workflow collects redacted kind and Podman
+diagnostics before teardown, uploads only the lane's `report/` directory,
+and retains it for 14 days. Never upload `private/`, the cache, or kind
+state.
+
+Each `corpus/<lane>/corpus.toml` records exact upstream HTTPS inputs and
+their SHA-256 hashes. Consult that lane's `PROVENANCE.md` for release and key
+information. When an upstream object disappears or the snapshot changes,
+verify replacement inputs against the official signed repository or recipe,
+update the manifest and applicable seed lock together, and rerun that lane.
+The manifest is an ordered build list: a dependent must follow its producer
+and resolve a build dependency from the same UBS project.
+To regenerate an additive seed lock, the existing Leap `scripts/refresh-base-lock.sh`
+and Arch `fixtures/arch/seed-lock.py` both accept `--output FILE PACKAGE...`.
+Pass the extra build-root packages, not the packages that UBS will build.
+
 ## Resource sizing
 
 Run `bash crates/ubs-qa/e2e/sizing.sh run` from the repository root using the

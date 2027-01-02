@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-use super::{Run, Scenario, alpine, arch, debian, p2_source, pod_worker, report::Report};
+use super::{Run, Scenario, alpine, arch, corpus, debian, p2_source, pod_worker, report::Report};
 
 // Only block consumers of a failed check. In particular, missing build APIs
 // must not prevent the Rust CLI or the source HTTP probes from running.
@@ -31,10 +31,21 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("install.dnf", &["publish.repomd-sig", "sign.rpm-k"]),
 ];
 
+const CORPUS_STEPS: Steps = &[
+    ("auth.token", &[]),
+    ("osc.whois", &["auth.token"]),
+    ("corpus.lifecycle", &["osc.whois"]),
+];
+
 fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
     match id {
         // Let the inner deadline report the last package status first.
         "build.wait" => build_timeout.saturating_add(Duration::from_secs(60)),
+        // Each package has its own build deadline; leave room for base seeding,
+        // source staging, publication and native client checks as well.
+        "corpus.lifecycle" => build_timeout
+            .saturating_mul(8)
+            .saturating_add(Duration::from_secs(10_800)),
         "pod.arch.seed" => Duration::from_secs(7200),
         id if id.starts_with("pod.") => build_timeout.saturating_mul(3) + Duration::from_secs(240),
         "arch.build-v1" | "arch.build-v2" | "debian.build-v1" | "debian.build-v2"
@@ -59,13 +70,18 @@ fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
 }
 
 impl Run {
-    pub(super) async fn execute(&mut self, scenario: Scenario) -> Result<ExitCode> {
-        let mut report = Report::default();
+    pub(super) async fn execute(
+        &mut self,
+        scenario: Scenario,
+        lane: Option<corpus::Lane>,
+    ) -> Result<ExitCode> {
+        let mut report = Report::new(lane);
         let steps = match scenario {
             Scenario::Rpm => STEPS,
             Scenario::Arch => arch::STEPS,
             Scenario::Debian => debian::STEPS,
             Scenario::Alpine => alpine::STEPS,
+            Scenario::Corpus => CORPUS_STEPS,
             Scenario::Sizing => pod_worker::SIZING_STEPS,
             Scenario::P2Source => p2_source::STEPS,
             Scenario::P2Search => p2_source::SEARCH_STEPS,
@@ -80,7 +96,7 @@ impl Run {
                 report.skip(id, dep);
             } else {
                 println!("Running {id}");
-                let result = timeout(step_timeout(id, self.build_timeout), self.perform())
+                let result = timeout(step_timeout(id, self.build_timeout), self.perform(lane))
                     .await
                     .context("step timed out")
                     .and_then(|result| result);
@@ -106,7 +122,8 @@ impl Run {
                     self.diagnose(alpine::PROJECT, &["ubs-lib", "ubs-app"])
                         .await?
                 }
-                Scenario::Sizing
+                Scenario::Corpus
+                | Scenario::Sizing
                 | Scenario::P2Source
                 | Scenario::P2Search
                 | Scenario::PodWorker
@@ -118,11 +135,16 @@ impl Run {
         Ok(ExitCode::SUCCESS)
     }
 
-    async fn perform(&mut self) -> Result<()> {
+    async fn perform(&mut self, lane: Option<corpus::Lane>) -> Result<()> {
         self.refresh().await?;
         match self.step {
             "auth.token" => self.write_osc_config(),
             "osc.whois" => self.whois().await,
+            "corpus.lifecycle" => {
+                let lane = lane.context("corpus lifecycle requires --lane")?;
+                self.login_admin().await?;
+                self.corpus(lane).await
+            }
             "p2.search" => {
                 self.login_admin().await?;
                 self.p2_search().await

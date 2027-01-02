@@ -10,6 +10,7 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 use super::BASE;
+use crate::e2e::base::{CORPUS_BUILD_PATH, read_seed_lock};
 use crate::e2e::exec::{self, Commands, read_admin_token};
 use crate::e2e::{PrepareDebianBaseArgs, Run, SeedDebianBaseArgs, obs};
 use crate::http;
@@ -351,7 +352,6 @@ fn missing_packages<'a>(listing: &str, packages: &[Package<'a>]) -> Result<Vec<&
 struct Seed<'a> {
     cache: PathBuf,
     packages: Vec<Package<'a>>,
-    repository: String,
 }
 
 impl<'a> Seed<'a> {
@@ -364,7 +364,6 @@ impl<'a> Seed<'a> {
         let seed = Self {
             cache: cache_root.join(CACHE),
             packages: parse_lock(lock)?,
-            repository: format!("/build/{BASE}/standard/x86_64/_repository"),
         };
         fs::create_dir_all(&seed.cache)?;
         let mirrors = Client::builder()
@@ -470,6 +469,7 @@ impl<'a> Seed<'a> {
     async fn upload_batch(
         &self,
         commands: &Commands<'_>,
+        repository: &str,
         put: &impl Fn(&str) -> RequestBuilder,
         packages: &[Package<'_>],
         batch: usize,
@@ -488,7 +488,7 @@ impl<'a> Seed<'a> {
                     .current_dir(&self.cache),
             )
             .await?;
-        let path = format!("{}/seed-{batch}.cpio", self.repository);
+        let path = format!("{repository}/seed-{batch}.cpio");
         let status = put(&path)
             .header("Content-Type", "application/x-cpio")
             .body(fs::read(archive.path())?)
@@ -502,6 +502,7 @@ impl<'a> Seed<'a> {
     async fn upload(
         &self,
         commands: &Commands<'_>,
+        repository: &str,
         put: impl Fn(&str) -> RequestBuilder,
     ) -> Result<()> {
         let mut remaining = self.packages.as_slice();
@@ -520,7 +521,8 @@ impl<'a> Seed<'a> {
                 })
                 .count();
             let (entries, rest) = remaining.split_at(count);
-            self.upload_batch(commands, &put, entries, batch).await?;
+            self.upload_batch(commands, repository, &put, entries, batch)
+                .await?;
             remaining = rest;
         }
         Ok(())
@@ -528,13 +530,14 @@ impl<'a> Seed<'a> {
 
     async fn wait(
         &self,
+        repository: &str,
         poll: Duration,
         mut get: impl AsyncFnMut(&str) -> Result<String>,
     ) -> Result<()> {
         let mut missing = self.packages.iter().map(|p| p.filename).collect::<Vec<_>>();
         timeout(READY_TIMEOUT, async {
             loop {
-                let listing = get(&self.repository).await?;
+                let listing = get(repository).await?;
                 missing = missing_packages(&listing, &self.packages)?;
                 if missing.is_empty() {
                     return Ok(());
@@ -599,9 +602,10 @@ pub(in crate::e2e) async fn seed_debian_base(args: SeedDebianBaseArgs, root: &Pa
             .status();
         ensure!(status.is_success(), "PUT {path}: {status}");
     }
-    seed.upload(&commands, |path| request(Method::PUT, path))
+    let repository = format!("/build/{BASE}/standard/x86_64/_repository");
+    seed.upload(&commands, &repository, |path| request(Method::PUT, path))
         .await?;
-    seed.wait(DEFAULT_POLL, async |path| {
+    seed.wait(&repository, DEFAULT_POLL, async |path| {
         obs::get(request(Method::GET, path), path).await
     })
     .await
@@ -610,17 +614,31 @@ pub(in crate::e2e) async fn seed_debian_base(args: SeedDebianBaseArgs, root: &Pa
 impl Run {
     /// Verifies, imports and waits for the locked Debian build root.
     pub(in crate::e2e) async fn debian_seed(&mut self) -> Result<()> {
+        let repository = format!("/build/{BASE}/standard/x86_64/_repository");
+        self.seed_debian_repository(&repository, None).await
+    }
+
+    pub(in crate::e2e) async fn corpus_debian_seed(&mut self, corpus: &Path) -> Result<()> {
+        self.seed_debian_repository(CORPUS_BUILD_PATH, Some(corpus))
+            .await
+    }
+
+    async fn seed_debian_repository(
+        &mut self,
+        repository: &str,
+        corpus: Option<&Path>,
+    ) -> Result<()> {
         let fixture = self.root.join(FIXTURE);
-        let lock =
-            fs::read_to_string(fixture.join("lock.tsv")).context("reading Debian seed lock")?;
+        let additive = corpus.map(|corpus| corpus.join("lock.tsv"));
+        let lock = read_seed_lock(&fixture.join("lock.tsv"), additive.as_deref())?;
         let seed = Seed::prepare(&Commands::Nightly(self), &fixture, &self.cache, &lock).await?;
         // Downloads and cache verification can outlive the project setup token.
         self.login_admin().await?;
-        seed.upload(&Commands::Nightly(self), |path| {
+        seed.upload(&Commands::Nightly(self), repository, |path| {
             self.admin_request(Method::PUT, path)
         })
         .await?;
-        seed.wait(self.poll, async |path| {
+        seed.wait(repository, self.poll, async |path| {
             self.refresh().await?;
             self.get(path).await
         })

@@ -1,0 +1,7 @@
+# Applied after fixtures/base/prjconf. Podman does not boot a guest kernel.
+VMinstall: !kernel-ubs
+
+# Native x86_64, not QEMU user-mode emulation (jq's %check tests this).
+Macros:
+%qemu_user_space_build 0
+:Macros

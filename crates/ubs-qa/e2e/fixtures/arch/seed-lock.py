@@ -5,8 +5,13 @@ Run `python3 seed-lock.py > /tmp/arch-lock.tsv`, then replace the lock after
 reviewing the diff. GnuPG uses only the supplied release keys. If updating
 the snapshot introduces new packagers, review their keys against the official
 archlinux-keyring release before adding them to seed-keyring.asc.
+
+To write only the additional closure for corpus packages, run
+`python3 seed-lock.py --output /tmp/arch-overlay.tsv PACKAGE...`.
+Use `--keyring FILE` for a separately reviewed release-key export.
 """
 
+import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -24,6 +29,7 @@ from urllib.request import urlopen
 ARCHIVE = "https://archive.archlinux.org/repos/2026/12/01/"
 SNAPSHOT_END = "1796169600"  # 2026-12-02 00:00 UTC
 HERE = Path(__file__).resolve().parent
+SEED_LOCK = HERE / "lock.tsv"
 
 
 def repo_metadata(repo):
@@ -38,12 +44,12 @@ def repo_metadata(repo):
                 yield fields["%NAME%"], (directory, fields)
 
 
-def closure(packages):
+def closure(packages, roots):
     config = {}
     for line in (HERE / "prjconf").read_text().splitlines():
         key, value = line.split(":", 1)
         config[key] = value.split()
-    pending = config["Preinstall"] + config["VMinstall"] + config["Support"]
+    pending = list(roots) if roots else config["Preinstall"] + config["VMinstall"] + config["Support"]
     provides = {}
     for name, (_, fields) in packages.items():
         for entry in fields.get("%PROVIDES%", "").splitlines():
@@ -68,6 +74,28 @@ def closure(packages):
             selected.add(name)
             pending.extend(packages[name][1].get("%DEPENDS%", "").splitlines())
     return sorted(selected)
+
+
+def overlay_names(packages, names):
+    pinned = {}
+    for line in SEED_LOCK.read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        path, size, digest, sig_size, sig_digest, _ = line.split("\t")
+        name = path.rsplit("/", 1)[1].rsplit("-", 3)[0]
+        pinned[name] = (path, int(size), digest, int(sig_size), sig_digest)
+    for name in names:
+        if name not in pinned:
+            yield name
+            continue
+        directory, fields = packages[name]
+        signature = base64.b64decode(fields["%PGPSIG%"], validate=True)
+        row = (
+            directory + fields["%FILENAME%"], int(fields["%CSIZE%"]), fields["%SHA256SUM%"],
+            len(signature), hashlib.sha256(signature).hexdigest(),
+        )
+        if row != pinned[name]:
+            raise ValueError(f"archive package differs from the base lock: {name}")
 
 
 def fetch(url, *args):
@@ -110,15 +138,42 @@ def verify(gpg, work, package):
     return path, size, digest, len(signature), hashlib.sha256(signature).hexdigest(), valid[0][-1]
 
 
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--output", type=Path, help="write an overlay without changing lock.tsv")
+    parser.add_argument("--keyring", type=Path, help="reviewed Arch release-key export")
+    parser.add_argument("packages", nargs="*", metavar="PACKAGE",
+                        help="overlay package roots; without --output, an optional legacy keyring path")
+    args = parser.parse_intermixed_args()
+    if args.output is not None:
+        if not args.packages:
+            parser.error("--output requires at least one package root")
+        if args.output.resolve() == SEED_LOCK.resolve() or (
+            args.output.exists() and args.output.samefile(SEED_LOCK)
+        ):
+            parser.error("overlay output must not be the base lock")
+    elif args.packages:
+        if len(args.packages) != 1 or args.keyring is not None:
+            parser.error("package roots require --output")
+        args.keyring = Path(args.packages.pop())
+    return args
+
+
 def main():
+    args = arguments()
     packages = dict(repo_metadata("extra"))
     packages.update(repo_metadata("core"))
-    names = closure(packages)
+    unknown = sorted(set(args.packages) - packages.keys())
+    if unknown:
+        raise ValueError(f"packages not in the pinned Arch snapshot: {', '.join(unknown)}")
+    names = closure(packages, args.packages)
+    if args.output is not None:
+        names = list(overlay_names(packages, names))
     with TemporaryDirectory() as directory:
         work = Path(directory)
         home = work / "gnupg"
         home.mkdir(mode=0o700)
-        keyring = Path(sys.argv[1]) if len(sys.argv) == 2 else HERE / "seed-keyring.asc"
+        keyring = args.keyring if args.keyring is not None else HERE / "seed-keyring.asc"
         gpg = [
             "gpg", "--no-options", "--batch", "--no-autostart", "--homedir", str(home),
             "--no-auto-key-retrieve", "--faked-system-time", SNAPSHOT_END,
@@ -126,11 +181,19 @@ def main():
         subprocess.run(gpg + ["--import", str(keyring)], check=True)
         with ThreadPoolExecutor(max_workers=4) as downloads:
             rows = list(downloads.map(lambda name: verify(gpg, work, packages[name]), names))
-    print(f"# Arch Archive snapshot: {ARCHIVE}")
-    print("# Release keys: archlinux-keyring 20260909; see seed-keyring.tsv")
-    print("# package_path\tbytes\tsha256\t.sig bytes\t.sig sha256\tprimary fingerprint")
-    for row in rows:
-        print(*row, sep="\t")
+
+    def write_lock(output):
+        print(f"# Arch Archive snapshot: {ARCHIVE}", file=output)
+        print("# Release keys: archlinux-keyring 20260909; see seed-keyring.tsv", file=output)
+        print("# package_path\tbytes\tsha256\t.sig bytes\t.sig sha256\tprimary fingerprint", file=output)
+        for row in rows:
+            print(*row, sep="\t", file=output)
+
+    if args.output is None:
+        write_lock(sys.stdout)
+    else:
+        with args.output.open("w", encoding="utf-8") as output:
+            write_lock(output)
 
 
 if __name__ == "__main__":

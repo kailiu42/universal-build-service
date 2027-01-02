@@ -1,0 +1,235 @@
+# Unmodified Alpine 3.22 main recipes, at the aports commit recorded for
+# each package in signed x86_64 APKINDEX v3.22.8-179-g99a107dd682.
+# Distfiles and commit-pinned patches match the recipes' SHA-512 lists.
+
+[[package]]
+name = "zlib"
+
+[[package.source]]
+kind = "recipe-file"
+name = "APKBUILD"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/a01d2885b6dc5443913a4a40f3689984ab66e7bb/main/zlib/APKBUILD"
+sha256 = "4f36ca092f06125076baff75624deb977a1ecbd3deda6e1bbdc7ebc02802ce21"
+
+[[package.source]]
+kind = "file"
+name = "zlib-1.4.tar.gz"
+url = "https://distfiles.alpinelinux.org/distfiles/v3.22/zlib-1.4.tar.gz"
+sha256 = "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+
+[[package.install]]
+name = "zlib"
+
+[[package.install]]
+name = "zlib-static"
+
+[[package]]
+name = "libpng"
+after = ["zlib"]
+
+[[package.source]]
+kind = "recipe-file"
+name = "APKBUILD"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/e95748873fa2f7e0e54cf27557fe0deff27b6c80/main/libpng/APKBUILD"
+sha256 = "957dc62b39722b1dbe9a9047b3100378a46123711bb2a2e8cf1a15ab77fd58d9"
+
+[[package.source]]
+kind = "file"
+name = "libpng-1.6.59.tar.gz"
+url = "https://distfiles.alpinelinux.org/distfiles/v3.22/libpng-1.6.59.tar.gz"
+sha256 = "2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5"
+
+[[package.source]]
+kind = "file"
+name = "libpng-1.6.58-apng.patch.gz"
+url = "https://distfiles.alpinelinux.org/distfiles/v3.22/libpng-1.6.58-apng.patch.gz"
+sha256 = "eee7dea22ed502868017971c86c63c4ed1e6085de0baebfdcc3d3322f00f3eb0"
+
+[[package.source]]
+kind = "file"
+name = "libpng-fix-arm-neon.patch"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/e95748873fa2f7e0e54cf27557fe0deff27b6c80/main/libpng/libpng-fix-arm-neon.patch"
+sha256 = "7a9ba0b862155cda2089fd7306eb2a7b75ca083afa51201cc5bf49ee2039a65a"
+
+[[package.install]]
+name = "libpng"
+
+[[package.install]]
+name = "libpng-static"
+
+[[package.install]]
+name = "libpng-utils"
+probe = "test -x /usr/bin/pngfix && printf '%s\\n' pngfix"
+contains = "pngfix"
+
+[[package]]
+name = "bzip2"
+
+[[package.source]]
+kind = "recipe-file"
+name = "APKBUILD"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/33283848034c9885d984c8e8697c645c57324938/main/bzip2/APKBUILD"
+sha256 = "7e046e9c4b1c265af9791a790049ed864c361c0949b9cd68564a48bc0f672de2"
+
+[[package.source]]
+kind = "file"
+name = "bzip2-1.0.8.tar.gz"
+url = "https://distfiles.alpinelinux.org/distfiles/v3.22/bzip2-1.0.8.tar.gz"
+sha256 = "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269"
+
+[[package.source]]
+kind = "file"
+name = "bzip2-1.0.4-makefile-CFLAGS.patch"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/33283848034c9885d984c8e8697c645c57324938/main/bzip2/bzip2-1.0.4-makefile-CFLAGS.patch"
+sha256 = "f8cc63dcebef734154cc36c3ef963158ff2be6fc2d183cff49b627d570336628"
+
+[[package.source]]
+kind = "file"
+name = "bzip2-1.0.4-man-links.patch"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/33283848034c9885d984c8e8697c645c57324938/main/bzip2/bzip2-1.0.4-man-links.patch"
+sha256 = "1fc9d91f3f7bd3eecd86149b9c95b3162d9d7956f7de543aa8bc41cbcd04f88b"
+
+[[package.source]]
+kind = "file"
+name = "bzip2-1.0.2-progress.patch"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/33283848034c9885d984c8e8697c645c57324938/main/bzip2/bzip2-1.0.2-progress.patch"
+sha256 = "a76f6d082a1a1fef2eff111177d7c7568e1d457fb2b98cde71bbbe6ea1c7c787"
+
+[[package.source]]
+kind = "file"
+name = "bzip2-1.0.3-no-test.patch"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/33283848034c9885d984c8e8697c645c57324938/main/bzip2/bzip2-1.0.3-no-test.patch"
+sha256 = "3478e797662d85996c03d3b7612d548d2d377fe7efc3dc190332741a11082ef6"
+
+[[package.source]]
+kind = "file"
+name = "saneso.patch"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/33283848034c9885d984c8e8697c645c57324938/main/bzip2/saneso.patch"
+sha256 = "0d6e3221c3db90ccbaec2c3c44afdfdd055093f4650a4e2f1a9b97cf48b69671"
+
+[[package.source]]
+kind = "file"
+name = "bzip2.pc.in"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/33283848034c9885d984c8e8697c645c57324938/main/bzip2/bzip2.pc.in"
+sha256 = "eca9d8cd6376df1fb5442667c603032023fb21d8d183684550da0b96ade39654"
+
+[[package.install]]
+name = "bzip2"
+probe = "bzip2 --help 2>&1"
+contains = "Version 1.0.8"
+
+[[package.install]]
+name = "libbz2"
+
+[[package.install]]
+name = "bzip2-static"
+
+[[package]]
+name = "ed"
+
+[[package.source]]
+kind = "recipe-file"
+name = "APKBUILD"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/e35aad58a7ed9efe5deffd9915876182f86cb1ef/main/ed/APKBUILD"
+sha256 = "0f8feb771fa25207f04f575d6fcd3bbae147cede7b81e5d4dac8d91463c0555a"
+
+[[package.source]]
+kind = "file"
+name = "ed-1.21.tar.lz"
+url = "https://distfiles.alpinelinux.org/distfiles/v3.22/ed-1.21.tar.lz"
+sha256 = "60e24998727d453a5cf02c54664b97536de46a2b34cd1f4f67c1c1a61bbbad75"
+
+[[package.install]]
+name = "ed"
+probe = "ed --version"
+contains = "GNU ed 1.21"
+
+[[package]]
+name = "diffutils"
+
+[[package.source]]
+kind = "recipe-file"
+name = "APKBUILD"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/9ec020208a8c26f5321dd82eb48a184ea9809ab4/main/diffutils/APKBUILD"
+sha256 = "778c2c9e748c08c0013bd6df58a3c8663410f5617e3c3ddb6e0206e7d9cd7731"
+
+[[package.source]]
+kind = "file"
+name = "diffutils-3.12.tar.xz"
+url = "https://distfiles.alpinelinux.org/distfiles/v3.22/diffutils-3.12.tar.xz"
+sha256 = "7c8b7f9fc8609141fdea9cece85249d308624391ff61dedaf528fcb337727dfd"
+
+[[package.install]]
+name = "diffutils"
+probe = "diff --version"
+contains = "diff (GNU diffutils) 3.12"
+
+[[package]]
+name = "lz4"
+after = ["diffutils"]
+
+[[package.source]]
+kind = "recipe-file"
+name = "APKBUILD"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/a886e2e46171e6d5991dc91c492ae748a83b40e4/main/lz4/APKBUILD"
+sha256 = "8ee90d625c0b4be0732750b7547f8d5f6d70023eb6a234f33665e3d10d26e7f9"
+
+[[package.source]]
+kind = "file"
+name = "lz4-1.10.0.tar.gz"
+url = "https://distfiles.alpinelinux.org/distfiles/v3.22/lz4-1.10.0.tar.gz"
+sha256 = "537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b"
+
+[[package.install]]
+name = "lz4"
+probe = "lz4 --version 2>&1"
+contains = "1.10.0"
+
+[[package.install]]
+name = "lz4-libs"
+
+[[package.install]]
+name = "lz4-static"
+
+[[package]]
+name = "xxhash"
+
+[[package.source]]
+kind = "recipe-file"
+name = "APKBUILD"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/6e7967375f3dc136a45daa394d61ff677d9485f3/main/xxhash/APKBUILD"
+sha256 = "ba9fe747f27e9f7c914db9c8a44686cb20a0cada802189fb7c54a06e5873ed60"
+
+[[package.source]]
+kind = "file"
+name = "xxhash-0.8.3.tar.gz"
+url = "https://distfiles.alpinelinux.org/distfiles/v3.22/xxhash-0.8.3.tar.gz"
+sha256 = "aae608dfe8213dfd05d909a57718ef82f30722c392344583d3f39050c7f29a80"
+
+[[package.install]]
+name = "xxhash"
+probe = "xxhsum --version 2>&1"
+contains = "0.8.3"
+
+[[package.install]]
+name = "libxxhash"
+
+[[package]]
+name = "which"
+
+[[package.source]]
+kind = "recipe-file"
+name = "APKBUILD"
+url = "https://raw.githubusercontent.com/alpinelinux/aports/8bd3158171e372964be3baa30fb75fc6bf1e7a99/main/which/APKBUILD"
+sha256 = "2e0ae288334fa625f1662e706ac878d8eceefa2d83dc9eedfe49900b171b8ff6"
+
+[[package.source]]
+kind = "file"
+name = "which-2.23.tar.gz"
+url = "https://distfiles.alpinelinux.org/distfiles/v3.22/which-2.23.tar.gz"
+sha256 = "a2c558226fc4d9e4ce331bd2fd3c3f17f955115d2c00e447618a4ef9978a2a73"
+
+[[package.install]]
+name = "which"
+probe = "which --version"
+contains = "GNU which v2.23"

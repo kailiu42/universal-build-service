@@ -1,0 +1,234 @@
+# Unmodified Bookworm main sources. The snapshot's signed Release authenticates
+# Sources.xz; the manifest pins every .dsc and every file it names.
+
+[[package]]
+name = "zlib"
+
+[[package.source]]
+kind = "recipe-file"
+name = "zlib_1.2.13.dfsg-1.dsc"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/z/zlib/zlib_1.2.13.dfsg-1.dsc"
+sha256 = "3fa1e6b2fc525062aa88207dda52fed8e045373c809d362fe8a2bfbf7cf515a8"
+
+[[package.source]]
+kind = "file"
+name = "zlib_1.2.13.dfsg.orig.tar.bz2"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/z/zlib/zlib_1.2.13.dfsg.orig.tar.bz2"
+sha256 = "71feb7947e3c00ef125f83b79a4e529bde31171e5babe48b391f06758d1ab0a1"
+
+[[package.source]]
+kind = "file"
+name = "zlib_1.2.13.dfsg-1.debian.tar.xz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/z/zlib/zlib_1.2.13.dfsg-1.debian.tar.xz"
+sha256 = "f66cf3d4f2d7defcd4d1fd1fb0a11ee39f1e01b42ec7d059c9dc5c1695133c44"
+
+[[package.install]]
+name = "zlib1g"
+
+[[package]]
+name = "libpng1.6"
+after = ["zlib"]
+
+[[package.source]]
+kind = "recipe-file"
+name = "libpng1.6_1.6.39-2+deb12u5.dsc"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/libp/libpng1.6/libpng1.6_1.6.39-2+deb12u5.dsc"
+sha256 = "7b86211030a34deb6b0a2cd7e1d9db0fe92443fd30cab537fb89b1e7f7c9f188"
+
+[[package.source]]
+kind = "file"
+name = "libpng1.6_1.6.39.orig.tar.gz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/libp/libpng1.6/libpng1.6_1.6.39.orig.tar.gz"
+sha256 = "a00e9d2f2f664186e4202db9299397f851aea71b36a35e74910b8820e380d441"
+
+[[package.source]]
+kind = "file"
+name = "libpng1.6_1.6.39-2+deb12u5.debian.tar.xz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/libp/libpng1.6/libpng1.6_1.6.39-2+deb12u5.debian.tar.xz"
+sha256 = "ab14906eda9fddf14cbb1e589b9ba7439c22e233dc3c5e3cf9356c9625565a82"
+
+[[package.install]]
+name = "libpng16-16"
+
+[[package.install]]
+name = "libpng-tools"
+probe = "test -x /usr/bin/pngfix && printf '%s\\n' pngfix"
+contains = "pngfix"
+
+[[package]]
+name = "attr"
+
+[[package.source]]
+kind = "recipe-file"
+name = "attr_2.5.1-4.dsc"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/a/attr/attr_2.5.1-4.dsc"
+sha256 = "0e1486bff1649602cb5cbb6224dbb641436dc8cd28d5c336ad85d650e07d23dd"
+
+[[package.source]]
+kind = "file"
+name = "attr_2.5.1.orig.tar.xz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/a/attr/attr_2.5.1.orig.tar.xz"
+sha256 = "db448a626f9313a1a970d636767316a8da32aede70518b8050fa0de7947adc32"
+
+[[package.source]]
+kind = "file"
+name = "attr_2.5.1.orig.tar.xz.asc"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/a/attr/attr_2.5.1.orig.tar.xz.asc"
+sha256 = "67bc632e754efbadba846d0b40138b3fc3e306c3b909a9ba868c6dba1e2689d0"
+
+[[package.source]]
+kind = "file"
+name = "attr_2.5.1-4.debian.tar.xz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/a/attr/attr_2.5.1-4.debian.tar.xz"
+sha256 = "aea02a3c980a82804a5a333bf02e9e2737a8c5808671625595511290863d6791"
+
+[[package.install]]
+name = "libattr1"
+
+[[package.install]]
+name = "attr"
+probe = "getfattr --version"
+contains = "2.5.1"
+
+[[package]]
+name = "ed"
+
+[[package.source]]
+kind = "recipe-file"
+name = "ed_1.19-1.dsc"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/e/ed/ed_1.19-1.dsc"
+sha256 = "01c795ded42ae21c3e6d15a20640422e21f4769eb9b2e796aeef6e75342cbf5c"
+
+[[package.source]]
+kind = "file"
+name = "ed_1.19.orig.tar.gz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/e/ed/ed_1.19.orig.tar.gz"
+sha256 = "8e5c3e7c84972e73957ff396b8318a21795f86547dd1fe4ec4232a9e6e44ca1d"
+
+[[package.source]]
+kind = "file"
+name = "ed_1.19-1.debian.tar.xz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/e/ed/ed_1.19-1.debian.tar.xz"
+sha256 = "cf83ae1ae31ca91f7d5c34a574f26e3ca8f213ee44cd49c49b284b57d910d4d5"
+
+[[package.install]]
+name = "ed"
+probe = "ed --version"
+contains = "GNU ed 1.19"
+
+[[package]]
+name = "patch"
+after = ["ed"]
+
+[[package.source]]
+kind = "recipe-file"
+name = "patch_2.7.6-7.dsc"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/p/patch/patch_2.7.6-7.dsc"
+sha256 = "d954fd576d935ac54b7d44d4976eb52d0da84a57f7bad90c6e5bd5e33595030a"
+
+[[package.source]]
+kind = "file"
+name = "patch_2.7.6.orig.tar.xz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/p/patch/patch_2.7.6.orig.tar.xz"
+sha256 = "ac610bda97abe0d9f6b7c963255a11dcb196c25e337c61f94e4778d632f1d8fd"
+
+[[package.source]]
+kind = "file"
+name = "patch_2.7.6-7.debian.tar.xz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/p/patch/patch_2.7.6-7.debian.tar.xz"
+sha256 = "7725f30b042d8cf63516e480036e93ca2ff0ce5ad3754db4a4e69d33e96a2624"
+
+[[package.install]]
+name = "patch"
+probe = "patch --version"
+contains = "GNU patch 2.7.6"
+
+[[package]]
+name = "tree"
+
+[[package.source]]
+kind = "recipe-file"
+name = "tree_2.1.0-1.dsc"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/t/tree/tree_2.1.0-1.dsc"
+sha256 = "57da9be8a9c455077bae9e4909fab01cc62b25dbdea64042b4afbc403d599410"
+
+[[package.source]]
+kind = "file"
+name = "tree_2.1.0.orig.tar.gz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/t/tree/tree_2.1.0.orig.tar.gz"
+sha256 = "0160c535bff2b0dc6a830b9944e981e3427380f63e748da96ced7071faebabf6"
+
+[[package.source]]
+kind = "file"
+name = "tree_2.1.0-1.debian.tar.xz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/t/tree/tree_2.1.0-1.debian.tar.xz"
+sha256 = "0ae973a28a78f2cb490d98d92897d1582ef9aac7ecd61cae91a6fdb0fea61db6"
+
+[[package.install]]
+name = "tree"
+probe = "tree --version"
+contains = "tree v2.1.0"
+
+[[package]]
+name = "xxhash"
+
+[[package.source]]
+kind = "recipe-file"
+name = "xxhash_0.8.1-1.dsc"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/x/xxhash/xxhash_0.8.1-1.dsc"
+sha256 = "4a961627c06efc8fa3bc4b06ee9dba6cfaf092f2550b88d63e9218a2728721b4"
+
+[[package.source]]
+kind = "file"
+name = "xxhash_0.8.1.orig.tar.gz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/x/xxhash/xxhash_0.8.1.orig.tar.gz"
+sha256 = "3bb6b7d6f30c591dd65aaaff1c8b7a5b94d81687998ca9400082c739a690436c"
+
+[[package.source]]
+kind = "file"
+name = "xxhash_0.8.1-1.debian.tar.xz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/x/xxhash/xxhash_0.8.1-1.debian.tar.xz"
+sha256 = "d40aa223e90b85435082857b64573541ba9a995841717496e8975aed97241550"
+
+[[package.install]]
+name = "xxhash"
+probe = "xxhsum --version 2>&1"
+contains = "0.8.1"
+
+[[package.install]]
+name = "libxxhash0"
+
+[[package.install]]
+name = "libxxhash-dev"
+
+[[package]]
+name = "lz4"
+
+[[package.source]]
+kind = "recipe-file"
+name = "lz4_1.9.4-1.dsc"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/l/lz4/lz4_1.9.4-1.dsc"
+sha256 = "e16302bca544d08d106efc216541f4a0403c8f8a5fad5eaac7588223a55af263"
+
+[[package.source]]
+kind = "file"
+name = "lz4_1.9.4.orig.tar.gz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/l/lz4/lz4_1.9.4.orig.tar.gz"
+sha256 = "0b0e3aa07c8c063ddf40b082bdf7e37a1562bda40a0ff5272957f3e987e0e54b"
+
+[[package.source]]
+kind = "file"
+name = "lz4_1.9.4-1.debian.tar.xz"
+url = "https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main/l/lz4/lz4_1.9.4-1.debian.tar.xz"
+sha256 = "47ceec5b95f42598f7b9280b03df9659f2ee6852720ec181488e83bd643f0e5f"
+
+[[package.install]]
+name = "lz4"
+probe = "lz4 --version 2>&1"
+contains = "1.9.4"
+
+[[package.install]]
+name = "liblz4-1"
+
+[[package.install]]
+name = "liblz4-dev"

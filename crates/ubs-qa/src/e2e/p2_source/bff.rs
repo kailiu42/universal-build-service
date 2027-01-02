@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
-use crate::e2e::Run;
+use crate::e2e::{Placement, Run};
 
 const PROJECT: &str = "ubs-e2e:p2-bff";
 const USER: &str = "alice";
@@ -331,9 +331,11 @@ impl Browser {
 }
 
 fn fixture_password(run: &Run, key: &str) -> Result<String> {
-    let path = match &run.pod_worker {
-        Some(config) => config.work().join("private/credentials.env"),
-        None => run.root.join("../../deploy/kind/.state/credentials.env"),
+    let path = match &run.placement {
+        Placement::Pod(config) => config.work().join("private/credentials.env"),
+        Placement::Kind | Placement::HostPodman => {
+            run.root.join("../../deploy/kind/.state/credentials.env")
+        }
     };
     let file = File::open(path).context("open disposable cluster credentials")?;
     for line in BufReader::new(file).lines() {

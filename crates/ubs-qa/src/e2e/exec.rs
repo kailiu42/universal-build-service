@@ -4,11 +4,11 @@ use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use super::Run;
+use super::{Placement, Run};
 
 pub(super) fn read_admin_token() -> Result<String> {
     let stdin = io::stdin();
@@ -96,18 +96,13 @@ impl Run {
         self.kind_token("reader-login").await
     }
 
-    pub(super) async fn require_pod_policy(&self, projects: &[&str]) -> Result<()> {
-        let config = self
-            .pod_worker
-            .as_ref()
-            .context("native Pod worker policy requires a disposable Pod deployment")?;
-        super::p2_source::bff::Browser::set_worker_policy(
-            self,
-            projects,
-            config.isolation(),
-            config.pool(),
-        )
-        .await
+    pub(super) async fn require_worker_policy(&self, projects: &[&str]) -> Result<()> {
+        let (isolation, pool) = match &self.placement {
+            Placement::Kind => bail!("worker policy requires a Pod or host Podman deployment"),
+            Placement::Pod(config) => (config.isolation(), config.pool()),
+            Placement::HostPodman => ("any", "qa-podman"),
+        };
+        super::p2_source::bff::Browser::set_worker_policy(self, projects, isolation, pool).await
     }
 
     pub(super) async fn require_kvm(&self, projects: &[&str]) -> Result<()> {
@@ -121,12 +116,18 @@ impl Run {
 
     fn environment(&self, action: &str) -> Command {
         let mut cmd = Command::new("bash");
-        if let Some(config) = &self.pod_worker {
-            cmd.arg(self.root.join("e2e/pod-worker.sh"))
-                .arg(action)
-                .arg(config.work());
-        } else {
-            cmd.arg(self.root.join("e2e/env.sh")).arg(action);
+        match &self.placement {
+            Placement::Pod(config) => {
+                cmd.arg(self.root.join("e2e/pod-worker.sh"))
+                    .arg(action)
+                    .arg(config.work());
+            }
+            Placement::Kind | Placement::HostPodman => {
+                cmd.arg(self.root.join("e2e/env.sh")).arg(action);
+                if matches!(self.placement, Placement::HostPodman) {
+                    cmd.env("UBS_E2E_WORKER", "podman");
+                }
+            }
         }
         cmd.arg(&self.api);
         cmd
