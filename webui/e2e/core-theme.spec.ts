@@ -22,6 +22,7 @@ const buildLog =
 const code = "Name: hello\nVersion: 1.0\nSummary: A greeting\n";
 const output =
   "Building hello-1.0\nCompiling main.c\nerror: missing dependency\n";
+const homeTitle = "Welcome to Universal Build Service";
 
 for (const visual of visualCases) {
   test.describe(visual.name, () => {
@@ -199,9 +200,24 @@ for (const visual of visualCases) {
 
     test("homepage and theme menu", async ({ page }, info) => {
       await page.goto("/");
-      await expect(
-        page.getByRole("heading", { name: "Welcome to UBS" }),
-      ).toBeVisible();
+      const title = page.getByRole("heading", { name: homeTitle, level: 1 });
+      await expect(title).toBeVisible();
+      const initials = title.locator(".core-dashboard-initial");
+      await expect(initials).toHaveText(["U", "B", "S"]);
+      const paint = await initials.evaluateAll((letters) =>
+        letters.map((letter) => ({
+          color: getComputedStyle(letter).color,
+          background: getComputedStyle(letter.closest("header")!)
+            .backgroundColor,
+          surroundingText: getComputedStyle(letter.parentElement!).color,
+        })),
+      );
+      for (const { color, background, surroundingText } of paint) {
+        expect(color).not.toBe(surroundingText);
+        expect(
+          await contrastRatio(page, color, background, background),
+        ).toBeGreaterThanOrEqual(4.5);
+      }
       await expect(
         page
           .getByRole("region", { name: "Public Projects" })
@@ -557,14 +573,47 @@ for (const visual of visualCases) {
   });
 }
 
+test("dashboard title sweeps once when motion is enabled", async ({ page }) => {
+  await page.goto("/");
+  const title = page.getByRole("heading", { name: homeTitle, level: 1 });
+  const sweep = await title.evaluateHandle((heading) => ({
+    finished: new Promise<number[]>((resolve) => {
+      heading.addEventListener(
+        "animationstart",
+        async () => {
+          const animations = heading.getAnimations({ subtree: true });
+          await Promise.all(animations.map((animation) => animation.finished));
+          resolve(
+            animations.map((animation) =>
+              Number(animation.effect?.getTiming().delay),
+            ),
+          );
+        },
+        { once: true },
+      );
+    }),
+  }));
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const delays = await sweep.evaluate(({ finished }) => finished);
+  expect(delays).toHaveLength(5);
+  expect(delays.every((delay, i) => i === 0 || delay > delays[i - 1]!)).toBe(
+    true,
+  );
+  expect(
+    await title.evaluate((h) => h.getAnimations({ subtree: true })),
+  ).toEqual([]);
+});
+
 test("dashboard keeps its links usable on narrow screens with reduced motion", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 360, height: 780 });
   await page.goto("/");
-  await expect(
-    page.getByRole("heading", { name: "Welcome to UBS" }),
-  ).toBeVisible();
+  const title = page.getByRole("heading", { name: homeTitle, level: 1 });
+  await expect(title).toBeVisible();
+  expect(
+    await title.evaluate((h) => h.getAnimations({ subtree: true }).length),
+  ).toBe(0);
   await expect(
     page.getByRole("link", { name: "Browse Projects", exact: true }),
   ).toHaveAttribute("href", "/project");

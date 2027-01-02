@@ -21,7 +21,18 @@ export function HomePage() {
         <div aria-hidden="true" className="core-dashboard-mark">
           <Layers3 />
         </div>
-        <h1>Welcome to UBS</h1>
+        <h1 className="core-dashboard-title">
+          <span>Welcome</span> <span>to</span>{" "}
+          <span>
+            <span className="core-dashboard-initial">U</span>niversal
+          </span>{" "}
+          <span>
+            <span className="core-dashboard-initial">B</span>uild
+          </span>{" "}
+          <span>
+            <span className="core-dashboard-initial">S</span>ervice
+          </span>
+        </h1>
         <p className="core-muted">
           Build and distribute software packages across Linux distributions.
           Start with a project to find its packages, build results, and logs.

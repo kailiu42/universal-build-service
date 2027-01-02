@@ -25,6 +25,17 @@ function sidebar() {
   return within(screen.getByRole("complementary"));
 }
 
+test("introduces the full service name only in the home heading", async () => {
+  renderShell();
+
+  const heading = await screen.findByRole("heading", {
+    level: 1,
+    name: "Welcome to Universal Build Service",
+  });
+  expect(heading).toHaveTextContent(/^Welcome to Universal Build Service$/);
+  expect(document.title).toBe("Welcome to UBS – UBS");
+});
+
 test("offers Components in global navigation but no personal home to visitors", async () => {
   server.use(
     http.get("/ui-api/v1/components", () =>
