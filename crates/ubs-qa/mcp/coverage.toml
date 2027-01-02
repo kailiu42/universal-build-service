@@ -139,6 +139,14 @@ ref = "openapi:GET /ui-api/v1/projects/{project}/packages/{package}/repositories
 entries = ["openapi:GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/jobs/{job_id}/attempts/{attempt}/log"]
 
 [[exclusions]]
+reason = "Browser repository binaries view; MCP and osc read _repository via the OBS build route."
+ref = "openapi:GET /ui-api/v1/projects/{project}/repositories/{repository}/{arch}/binaries"
+entries = [
+    "openapi:GET /ui-api/v1/projects/{project}/repositories/{repository}/{arch}/binaries",
+    "openapi:GET /ui-api/v1/projects/{project}/repositories/{repository}/{arch}/binaries/{filename}",
+]
+
+[[exclusions]]
 reason = "API rejects modification of the IdP-managed identity mirror."
 ref = "variants:DELETE /group/{title}"
 entries = [
