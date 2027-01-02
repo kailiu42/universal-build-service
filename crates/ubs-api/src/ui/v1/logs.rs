@@ -13,7 +13,12 @@ use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep_until, timeout};
 use ubs_backend::{BackendErrorKind, ByteRange, LogSelect, LogService, ResultQuery};
-use ubs_db::build::{history::history_attempt, jobs::JobAttempt};
+use ubs_db::build::{
+    diagnostic_queue::{AttemptEvidence, AttemptSource},
+    history::{history_attempt, lastbuild_results},
+    jobs::{BuildJobRepository, BuildJobState, JobAttempt, PgBuildJobs},
+    resolve_target,
+};
 use ubs_model::types::{Arch, Attempt, JobId, MultibuildName, ProjectName, Prpa, RepoName};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -125,6 +130,7 @@ impl Target {
             details: cell.details,
             worker: cell.worker,
             started_at: cell.started_at,
+            finished_at: None,
         })
     }
 
@@ -141,7 +147,7 @@ impl Target {
     }
 }
 
-#[derive(Default, Eq, PartialEq, Serialize, ToSchema)]
+#[derive(Clone, Default, Eq, PartialEq, Serialize, ToSchema)]
 pub(crate) struct LogStatus {
     #[schema(required)]
     code: Option<PackageCode>,
@@ -152,6 +158,99 @@ pub(crate) struct LogStatus {
     /// Unix time in seconds, when the worker reported a start.
     #[schema(required)]
     started_at: Option<u64>,
+    /// Unix time in seconds, when the build attempt finished.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_at: Option<u64>,
+}
+
+fn unix_seconds(time: time::OffsetDateTime) -> Option<u64> {
+    time.unix_timestamp().try_into().ok()
+}
+
+async fn attempt_evidence(
+    state: &AppState,
+    prpa: &Prpa,
+    package: &MultibuildName,
+    job: JobAttempt,
+) -> Result<Option<AttemptEvidence>, ApiError> {
+    let Some(jobs) = &state.log_jobs else {
+        return Ok(None);
+    };
+    Ok(jobs
+        .diagnostic_attempt(job)
+        .await
+        .map_err(ApiError::internal)?
+        .filter(|row| &row.prpa == prpa && &row.package_name == package))
+}
+
+impl LogStatus {
+    fn apply_attempt(&mut self, row: AttemptEvidence) {
+        self.started_at = row.started_at.and_then(unix_seconds);
+        self.finished_at = row.finished_at.and_then(unix_seconds);
+        self.worker = row.worker_id;
+        if let Some(outcome) = row.outcome {
+            let code = log_outcome(outcome.as_str());
+            if self.code != Some(code) {
+                self.details = None;
+            }
+            self.code = Some(code);
+        } else if matches!(
+            row.source,
+            AttemptSource::Current {
+                state: BuildJobState::Building,
+                ..
+            }
+        ) {
+            self.code = Some(PackageCode::Building);
+        }
+    }
+}
+
+fn log_outcome(code: &str) -> PackageCode {
+    match code {
+        "unchanged" => PackageCode::Succeeded,
+        code => PackageCode::from(ubs_model::types::PackageCode::from(code)),
+    }
+}
+
+async fn distribution_archive_status(
+    state: &AppState,
+    target: &Target,
+    mut job: LogStatus,
+) -> Result<LogStatus, ApiError> {
+    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    let committed = if state.log_jobs.is_some()
+        && let Some(resolved) = resolve_target(&mut conn, &target.prpa)
+            .await
+            .map_err(ApiError::internal)?
+    {
+        PgBuildJobs
+            .committed_for_package(&mut conn, &resolved, &target.package)
+            .await
+            .map_err(ApiError::internal)?
+    } else {
+        None
+    };
+    if let Some(attempt) = committed {
+        drop(conn);
+        if let Some(row) = attempt_evidence(state, &target.prpa, &target.package, attempt).await? {
+            job.details = None;
+            job.apply_attempt(row);
+        }
+    } else if let Some(row) = lastbuild_results(&mut conn, &target.prpa, [&target.package])
+        .await
+        .map_err(ApiError::internal)?
+        .pop()
+    {
+        job = LogStatus {
+            code: Some(log_outcome(&row.code)),
+            worker: row.worker_id,
+            started_at: row.started_at.and_then(unix_seconds),
+            finished_at: unix_seconds(row.finished_at),
+            ..LogStatus::default()
+        };
+    }
+    Ok(job)
 }
 
 #[derive(Serialize, ToSchema)]
@@ -265,7 +364,7 @@ async fn log(
             selection.archived,
         );
         return Ok(Json(
-            archive(&log, query, limit, LogStatus::default()).await?,
+            archive(&log, query, limit, LogStatus::default(), None).await?,
         ));
     }
     let mut scope = ResultQuery::new(target.prpa.project().clone());
@@ -273,7 +372,7 @@ async fn log(
     scope.arch = Some(target.prpa.arch().clone());
     scope.packages.push(target.package.clone());
     let results = build::reads(&state)?.status(&scope).await?;
-    let job = target.status(&Snapshot::new(results)).unwrap_or_default();
+    let mut job = target.status(&Snapshot::new(results)).unwrap_or_default();
     let mut live = if query.tail_bytes.is_some() {
         // Probe without downloading the head. A new attempt may replace this
         // one between the probe and the actual read, invalidating the offset.
@@ -305,6 +404,9 @@ async fn log(
         live = target.live(&state, 0, limit).await?;
     }
     if let Some(log) = live {
+        if let Some(row) = attempt_evidence(&state, &target.prpa, &target.package, log.job).await? {
+            job.apply_attempt(row);
+        }
         // A short contiguous read with more bytes beyond it ends at a gap.
         // An incomplete scalar there cannot be completed; do not stall polling.
         let before_gap = log.data.len() < limit
@@ -325,7 +427,9 @@ async fn log(
         )));
     }
     let log = LogArchive::distribution(&state, &target.prpa, &target.package, LogSelect::Last);
-    Ok(Json(archive(&log, query, limit, job).await?))
+    Ok(Json(
+        archive(&log, query, limit, job, Some((&state, &target))).await?,
+    ))
 }
 
 /// Authorize distribution log policy or the exact historical Yocto unit.
@@ -411,12 +515,16 @@ async fn attempt_log(
             .await
             .map_err(ApiError::internal)?
     };
+    let mut status = LogStatus::default();
+    if let Some(row) = attempt_evidence(&state, &prpa, &package, job).await? {
+        status.apply_attempt(row);
+    }
     Ok(Json(archived_page(
         Some(path.attempt),
         start,
         entry.len,
         &bytes,
-        LogStatus::default(),
+        status,
     )))
 }
 
@@ -424,7 +532,8 @@ async fn archive(
     archive: &LogArchive<'_>,
     query: LogQuery,
     limit: usize,
-    job: LogStatus,
+    mut job: LogStatus,
+    distribution: Option<(&AppState, &Target)>,
 ) -> Result<BuildLog, ApiError> {
     let entry = match archive.entry().await {
         Ok(entry) => entry,
@@ -433,6 +542,9 @@ async fn archive(
         }
         Err(error) => return Err(error.into()),
     };
+    if let Some((state, target)) = distribution {
+        job = distribution_archive_status(state, target, job).await?;
+    }
     let start = query.start(entry.len);
     let len = (entry.len - start).min(limit as u64);
     if len == 0 {
@@ -793,7 +905,7 @@ impl Feed {
                 tokio::select! {
                     snapshot = self.results.changed() => {
                         let Some(snapshot) = snapshot else { return Ok(None) };
-                        self.update_status(&snapshot)?;
+                        self.update_status(&snapshot).await?;
                         continue;
                     }
                     () = sleep_until(self.due) => {}
@@ -815,24 +927,30 @@ impl Feed {
                         },
                     )?);
                 }
-                Some(log) => self.consume(log, offset)?,
+                Some(log) => self.consume(log, offset).await?,
             }
         }
     }
 
-    fn update_status(&mut self, snapshot: &Snapshot) -> Result<(), ApiError> {
+    async fn update_status(&mut self, snapshot: &Snapshot) -> Result<(), ApiError> {
         let status = self.target.status(snapshot);
         if status != self.status {
-            self.pending.push_back(
-                self.cursor
-                    .event("status", status.as_ref().unwrap_or(&LogStatus::default()))?,
-            );
+            let mut event_status = status.clone().unwrap_or_default();
+            if let Some(job) = self.cursor.job
+                && let Some(row) =
+                    attempt_evidence(&self.state, &self.target.prpa, &self.target.package, job)
+                        .await?
+            {
+                event_status.apply_attempt(row);
+            }
+            self.pending
+                .push_back(self.cursor.event("status", &event_status)?);
             self.status = status;
         }
         Ok(())
     }
 
-    fn consume(&mut self, mut log: LiveChunk, requested: u64) -> Result<(), ApiError> {
+    async fn consume(&mut self, mut log: LiveChunk, requested: u64) -> Result<(), ApiError> {
         let attempt = log.job.attempt.get();
         let previous = self.cursor.job.replace(log.job);
         let base = self.state.sse.options().log_poll_interval;
@@ -841,13 +959,15 @@ impl Feed {
             self.cursor.offset = 0;
             self.suffix.clear();
             self.delay = base;
+            self.status = None;
             self.pending
                 .push_back(self.cursor.event("restart", LogRestart { attempt })?);
             // This read was positioned in a different attempt.
             return Ok(());
         }
         if self.status.is_none() {
-            self.update_status(&self.results.current())?;
+            let snapshot = self.results.current();
+            self.update_status(&snapshot).await?;
         }
         self.delay = if log.data.is_empty() {
             (self.delay * 2).min(Duration::from_secs(2))

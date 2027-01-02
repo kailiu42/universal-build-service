@@ -105,6 +105,7 @@ impl Build {
         let backend = Arc::new(backend);
         Ok(
             Api::new(config, db.pool().clone(), redis.cloned(), Arc::new(sources))?
+                .with_log_jobs(db)
                 .with_build_reads(backend.clone())
                 .with_workers(backend.clone())
                 .with_build_control(backend)

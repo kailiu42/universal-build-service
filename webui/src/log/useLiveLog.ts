@@ -127,7 +127,10 @@ export function useLiveLog(
               ) {
                 // An attempt can change between the snapshot and first stream.
                 unsubscribe();
-                update({ buffer: restartLog(chunk.attempt) });
+                update({
+                  buffer: restartLog(chunk.attempt),
+                  job: { ...current.job, started_at: null, finished_at: null },
+                });
                 follow();
                 break;
               }
@@ -145,6 +148,7 @@ export function useLiveLog(
                 buffer: restartLog(
                   (JSON.parse(data) as Schema["LogRestart"]).attempt,
                 ),
+                job: { ...current.job, started_at: null, finished_at: null },
               });
               break;
             case "status":

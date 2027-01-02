@@ -12,7 +12,14 @@ import {
   Play,
   X,
 } from "lucide-react";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { logUrl, type LogTarget } from "../api/queries/logs";
 import { getBuildStatus } from "../build/status";
 import { Button } from "../components/ui/button";
@@ -110,6 +117,31 @@ function renderLine(line: string, highlight: boolean) {
     ) : (
       text
     ),
+  );
+}
+
+function formatElapsed(seconds: number) {
+  if (seconds < 60) return `${seconds}s`;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const remainder = String(seconds % 60).padStart(2, "0");
+  return hours
+    ? `${hours}h ${String(minutes).padStart(2, "0")}m ${remainder}s`
+    : `${minutes}m ${remainder}s`;
+}
+
+function RunningElapsed({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNow(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <span role="timer" aria-live="off" className="log-elapsed">
+      Elapsed {formatElapsed(Math.max(0, now - startedAt))}
+    </span>
   );
 }
 
@@ -310,15 +342,23 @@ export function LogViewer({
 
   const which = mode === "archived" ? "last" : "current";
   const download = `${logUrl(target)}/download?which=${which}`;
-  const status = exactArchive
-    ? "Archived output"
-    : job.code === "building"
-      ? mode === "archived"
-        ? "Build finished"
-        : "Building"
-      : job.code
-        ? `Build ${job.code}`
-        : "Build status unavailable";
+  const status =
+    exactArchive && job.code == null
+      ? "Archived output"
+      : job.code === "building"
+        ? mode === "archived"
+          ? "Build finished"
+          : "Building"
+        : job.code
+          ? `Build ${job.code}`
+          : "Build status unavailable";
+  const startedAt = job.started_at;
+  const finishedAt = job.finished_at;
+  const running =
+    !exactArchive &&
+    job.code === "building" &&
+    (mode === "live" || mode === "polling") &&
+    finishedAt == null;
   return (
     <div className="log-viewer">
       <dl className="core-toolbar log-target">
@@ -337,6 +377,38 @@ export function LogViewer({
           </div>
         )}
       </dl>
+      <div
+        className="log-status build-status-tone"
+        data-code={job.code ?? undefined}
+        data-tone={getBuildStatus(job.code ?? "").tone}
+      >
+        <div className="log-status-message" role="status">
+          <strong>{status}</strong>
+          {job.details && <span>{job.details}</span>}
+          {updating && !following && <span>Following paused</span>}
+          {selected !== -1 && (
+            <span>
+              Error {selected + 1} of {errors.length}
+            </span>
+          )}
+          {mode === "polling" && <span>Polling every 2 seconds</span>}
+          {mode === "catching-up" && <span>Reading archived output</span>}
+          {error && <span className="log-stream-error">{error}</span>}
+        </div>
+        {startedAt != null &&
+          (running ? (
+            <RunningElapsed key={startedAt} startedAt={startedAt} />
+          ) : (
+            finishedAt != null &&
+            finishedAt >= startedAt && (
+              <span className="log-elapsed">
+                <span aria-hidden="true">· </span>
+                <span className="tw:sr-only">Elapsed </span>
+                {formatElapsed(finishedAt - startedAt)}
+              </span>
+            )
+          ))}
+      </div>
       {mode !== "none" && (
         <div className="core-toolbar log-actions">
           {updating && (
@@ -468,24 +540,6 @@ export function LogViewer({
           Earlier output is hidden. Download the full log to see it.
         </p>
       )}
-      <div
-        className="log-status build-status-tone"
-        role="status"
-        data-code={job.code ?? undefined}
-        data-tone={getBuildStatus(job.code ?? "").tone}
-      >
-        <strong>{status}</strong>
-        {job.details && <span>{job.details}</span>}
-        {updating && !following && <span>Following paused</span>}
-        {selected !== -1 && (
-          <span>
-            Error {selected + 1} of {errors.length}
-          </span>
-        )}
-        {mode === "polling" && <span>Polling every 2 seconds</span>}
-        {mode === "catching-up" && <span>Reading archived output</span>}
-        {error && <span className="log-stream-error">{error}</span>}
-      </div>
       {mode === "none" ? (
         <p className="core-muted">No build log is available for this target.</p>
       ) : (
