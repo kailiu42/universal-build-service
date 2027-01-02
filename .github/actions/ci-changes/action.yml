@@ -41,6 +41,9 @@ outputs:
   binary_corpus:
     description: Whether to run the native binary corpus tests
     value: ${{ steps.plan.outputs.binary_corpus }}
+  xml_corpus:
+    description: Whether to run the real XML corpus tests
+    value: ${{ steps.plan.outputs.xml_corpus }}
 
 runs:
   using: composite
@@ -55,7 +58,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        gates='["helm","seed","proto","fuzz","loom","miri","asan_solv","source_corpus","rust_tests","recipe_corpus","builder_corpus","binary_corpus","podman_smoke"]'
+        gates='["helm","seed","proto","fuzz","loom","miri","asan_solv","source_corpus","rust_tests","recipe_corpus","builder_corpus","binary_corpus","podman_smoke","xml_corpus"]'
         plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
           | jq -ces --argjson gates "$gates" '
               def valid:

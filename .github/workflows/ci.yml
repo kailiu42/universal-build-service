@@ -39,6 +39,7 @@ jobs:
       builder_corpus: ${{ steps.plan.outputs.builder_corpus }}
       binary_corpus: ${{ steps.plan.outputs.binary_corpus }}
       podman_smoke: ${{ steps.plan.outputs.podman_smoke }}
+      xml_corpus: ${{ steps.plan.outputs.xml_corpus }}
     steps:
       - &merge-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -190,6 +191,17 @@ jobs:
       - run: >-
           cargo test --locked -p ubs-source -p ubs-scheduler -p ubs-publisher
           --features ubs-publisher/testing,ubs-source/testing
+
+  xml-corpus:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.xml_corpus != 'false') }}
+    runs-on: *test-runner
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-cache
+      - run: cargo test --locked -p ubs-model --test real_xml_corpus
+      - run: cargo test --locked -p ubs-source --lib real_xml_corpus
 
   test-rest:
     needs: changes
@@ -427,7 +439,7 @@ jobs:
   test:
     name: test
     if: ${{ always() }}
-    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, source-corpus, builder-corpus, binary-corpus]
+    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, source-corpus, builder-corpus, binary-corpus, xml-corpus]
     runs-on: *test-runner
     steps:
       - *test-checkout

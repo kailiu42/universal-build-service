@@ -785,7 +785,7 @@ impl Commit<'_> {
         result?;
         drop(conn);
         let active = matches!(preparation, ServicePreparation::Revision(_))
-            && scan.selects_server_steps(self.state)?;
+            && scan.selects_server_steps(self.state.policy())?;
         let linked = if let Some((approval, kind)) = approval {
             if let ServicePreparation::Revision(previous) = preparation
                 && active
@@ -1855,7 +1855,7 @@ pub(super) async fn prepare_collaboration(
         (Some(config.rev), Some(config.content))
     });
     let config = Arc::new(commitinfo::config(config).await?);
-    let active = scan.selects_server_steps(state)?;
+    let active = scan.selects_server_steps(state.policy())?;
     let has_link = has_link(&entries);
     let info = commitinfo::probe(state, &target.package, &entries, &config).await?;
     let mut expanded = None;

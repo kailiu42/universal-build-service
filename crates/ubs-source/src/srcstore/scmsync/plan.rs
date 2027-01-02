@@ -455,6 +455,18 @@ mod tests {
     }
 
     #[test]
+    fn real_xml_corpus_scm_link_normalizes_a_local_link() {
+        let input = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ubs-model/tests/fixtures/real_xml_corpus/tools-python-pbr-doc-link.xml"
+        ));
+        assert_eq!(
+            parse_link(input).expect("valid local OBS link"),
+            b"<link package=\"python-pbr\" cicount=\"copy\"/>\n"
+        );
+    }
+
+    #[test]
     fn canonical_local_link_matches_the_obs_backend_writer() {
         // Captured with BSUtil::toxml(BSUtil::fromxml(input, $BSXML::link), $BSXML::link)
         // in the upstream OBS oracle backend image.

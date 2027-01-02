@@ -104,6 +104,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn real_xml_corpus_link_parses_a_project_branch() {
+        let input = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ubs-model/tests/fixtures/real_xml_corpus/leap-box2d-link.xml"
+        ));
+        let link = parse(input).expect("valid OBS branch link");
+        assert_eq!(
+            link.project.as_ref().map(|name| name.as_str()),
+            Some("openSUSE:Factory")
+        );
+        assert!(
+            link.package.is_none(),
+            "the target uses the current package"
+        );
+        assert_eq!(
+            link.baserev.as_ref().map(|rev| rev.as_str()),
+            Some("005c98abd4b855f27d498a7a13410bdb")
+        );
+        assert!(matches!(
+            operations(&link).collect::<Vec<_>>().as_slice(),
+            [LinkPatch::Branch]
+        ));
+    }
+
+    #[test]
     fn rejects_invalid_links_without_silently_discarding_patches() {
         for xml in [
             r#"<link/>"#,

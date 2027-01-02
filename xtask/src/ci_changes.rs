@@ -24,6 +24,7 @@ pub(crate) struct ChangePlan<'a> {
     pub(crate) rust_tests: bool,
     pub(crate) recipe_corpus: bool,
     pub(crate) binary_corpus: bool,
+    pub(crate) xml_corpus: bool,
     pub(crate) reasons: BTreeMap<&'static str, &'a str>,
 }
 

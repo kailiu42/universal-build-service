@@ -1,0 +1,24 @@
+<project name="openSUSE:Backports:SLE-16.0">
+  <title>Community packages for SLE-16.0</title>
+  <description>Community packages for SLE-16.0</description>
+  <group groupid="backports-reviewers" role="maintainer"/>
+  <group groupid="backports-reviewers" role="reviewer"/>
+  <publish>
+    <disable/>
+    <enable repository="product"/>
+  </publish>
+  <debuginfo>
+    <enable/>
+  </debuginfo>
+  <repository name="standard" rebuild="local">
+    <path project="SUSE:SLFO:1.2" repository="standard"/>
+    <arch>x86_64</arch>
+    <arch>aarch64</arch>
+  </repository>
+  <repository name="product">
+    <path project="openSUSE:Backports:SLE-16.0" repository="standard"/>
+    <path project="SUSE:SLFO:1.2" repository="standard"/>
+    <arch>x86_64</arch>
+    <arch>aarch64</arch>
+  </repository>
+</project>

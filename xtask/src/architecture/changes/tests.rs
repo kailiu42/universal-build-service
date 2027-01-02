@@ -12,6 +12,7 @@ fn fixture() -> (Workspace, Plan) {
         ("ubs-admin", &[("config", "normal")][..]),
         ("ubs-api", &[]),
         ("ubs-builder", &[("ubs-proto", "normal")]),
+        ("ubs-model", &[]),
         ("ubs-proto", &[("model", "normal")]),
         ("ubs-publisher", &[]),
         ("ubs-qa", &[]),
@@ -249,6 +250,57 @@ fn selects_loom_models_and_their_production_dependencies() -> Result<()> {
     ] {
         assert_eq!(select(&workspace, &plan, path)?.loom, run, "{path}");
     }
+    Ok(())
+}
+
+#[test]
+fn selects_xml_corpus_only_for_corpus_crates_and_ci_wiring() -> Result<()> {
+    let (workspace, plan) = fixture();
+    for (path, run) in [
+        ("crates/ubs-model/tests/real_xml_corpus.rs", true),
+        ("crates/ubs-model/tests/fixtures/upstream/result.xml", true),
+        ("crates/ubs-source/src/lib.rs", true),
+        ("crates/ubs-source/Cargo.toml", true),
+        ("xtask/src/ci_changes.rs", true),
+        ("xtask/src/architecture/changes.rs", true),
+        ("xtask/src/architecture/changes/tests.rs", true),
+        (".github/actions/ci-changes/action.yml", true),
+        (".github/workflows/ci.yml", true),
+        ("crates/ubs-model-old/tests/real_xml_corpus.rs", false),
+        ("crates/ubs-source-old/src/lib.rs", false),
+        ("crates/ubs-api/src/lib.rs", false),
+        ("xtask/src/main.rs", false),
+        ("xtask/src/architecture.rs", false),
+        ("xtask/src/architecture/changes/other.rs", false),
+        (".github/actions/ci-changes-old/action.yml", false),
+        (".github/workflows/images.yml", false),
+        ("Cargo.toml", false),
+        ("Cargo.lock", false),
+        ("rust-toolchain.toml", false),
+        (".cargo/config.toml", false),
+        ("docs/overview.md", false),
+    ] {
+        let result = select(&workspace, &plan, path)?;
+        assert_eq!(result.xml_corpus, run, "{path}");
+        assert_eq!(
+            result.reasons.get("xml_corpus").copied(),
+            run.then_some(path),
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn xml_corpus_keeps_the_first_matching_reason() -> Result<()> {
+    let (workspace, plan) = fixture();
+    let result = select(
+        &workspace,
+        &plan,
+        "Cargo.lock\0crates/ubs-source/src/lib.rs\0crates/ubs-model/src/lib.rs\0",
+    )?;
+    assert_eq!(result.reasons["rust_tests"], "Cargo.lock");
+    assert_eq!(result.reasons["xml_corpus"], "crates/ubs-source/src/lib.rs");
     Ok(())
 }
 
