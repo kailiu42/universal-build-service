@@ -3,7 +3,7 @@ import { createServer, request } from "node:http";
 import type { Page, Route } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { anonymous, authenticated } from "../src/test/fixtures";
-import { liveLog } from "../src/test/fixtures/logs";
+import { liveLog, phasedLog } from "../src/test/fixtures/logs";
 import { checkA11y, expect, test } from "./support/mockApi";
 import { computedColors } from "./support/visual";
 
@@ -686,6 +686,116 @@ test("highlights virtual rows and jumps among retained errors without following 
   await send(sse("end", { attempt: liveLog.attempt, offset }, id()));
   await expect(page.getByText("Build succeeded")).toBeVisible();
   await expect(selected).toContainText("later diagnostic");
+});
+
+test("groups streamed phases and jumps to the failed package build", async ({
+  page,
+}) => {
+  const marker = "[ubs-phase] event=start phase=artifacts_collect";
+  const start = phasedLog.text.indexOf(marker);
+  const initial = phasedLog.text.slice(0, start);
+  const cut = start + marker.length;
+  const initialEnd = bytes(initial);
+  let offset = initialEnd;
+  const connections: Route[] = [];
+  await page.route(
+    (url) => url.pathname === logPath,
+    (route) =>
+      route.fulfill({
+        json: { ...phasedLog, text: initial, end_offset: initialEnd },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === `${logPath}/events`,
+    (route) => {
+      connections.push(route);
+    },
+  );
+  async function send(text: string) {
+    await expect.poll(() => connections.length).toBe(1);
+    const data = { attempt: phasedLog.attempt, offset, text };
+    offset += bytes(text);
+    await connections.shift()!.fulfill({
+      contentType: "text/event-stream",
+      body: `retry: 50\n${sse("chunk", data, `42:${phasedLog.attempt}:${offset}`)}`,
+    });
+  }
+
+  await page.goto(logPage);
+  const log = page.getByRole("log");
+  const provider = log.getByRole("button", { name: /provider_prepare/ });
+  const build = log.getByRole("button", { name: /package_build/ });
+  const artifacts = log.getByRole("button", { name: /artifacts_collect/ });
+  await expect(provider).toHaveAttribute("aria-expanded", "false");
+  await expect(build).toHaveAttribute("aria-expanded", "true");
+  await expect(build).toHaveAttribute("data-status", "failed");
+
+  await send(phasedLog.text.slice(start, cut));
+  await expect(log).toContainText(marker);
+  await expect(artifacts).toHaveCount(0);
+  const end = phasedLog.text.indexOf(
+    "[ubs-phase] event=end phase=artifacts_collect",
+  );
+  await send(phasedLog.text.slice(cut, end));
+  await expect(artifacts).toHaveAttribute("data-status", "running");
+  await expect(artifacts).toHaveAttribute("aria-expanded", "true");
+  await expect(log).toContainText("Collecting build results");
+
+  const expand = page.getByRole("button", { name: "Expand all" });
+  const collapse = page.getByRole("button", { name: "Collapse all" });
+  await expand.click();
+  await expect(provider).toHaveAttribute("aria-expanded", "true");
+  await expect(log).toContainText("Waiting for the builder");
+  await collapse.click();
+  await expect(provider).toHaveAttribute("aria-expanded", "false");
+  await expect(build).toHaveAttribute("aria-expanded", "false");
+  await expect(log).not.toContainText("error: RPM build failed");
+  await expect(log).toContainText("Worker selected");
+  await checkA11y(page);
+
+  const jump = page.getByRole("combobox", { name: "Jump to phase" });
+  await jump.click();
+  const failedPhase = page.getByRole("option", {
+    name: "4. package_build (rpmbuild) — failed",
+  });
+  await expect(failedPhase).toBeVisible();
+  await failedPhase.click();
+  await expect(build).toBeInViewport();
+  await expect(build).toHaveAttribute("aria-expanded", "true");
+  await expect(
+    log.locator("[data-phase-failed]").filter({
+      hasText: "error: RPM build failed",
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Follow", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Download full log" }),
+  ).toHaveAttribute("href", `${logPath}/download?which=current`);
+});
+
+test("groups phases on an exact archived attempt", async ({ page }) => {
+  const archivePath = logPath.replace(/\/log$/, "/jobs/42/attempts/1/log");
+  await page.route(
+    (url) => url.pathname === archivePath,
+    (route) =>
+      route.fulfill({
+        json: { ...phasedLog, state: "archived", job: failed },
+      }),
+  );
+  await page.goto(`${logPage}?jobId=42&attempt=1`);
+  await expect(
+    page.getByRole("heading", { name: "Archived Build Log" }),
+  ).toBeVisible();
+  const log = page.getByRole("log");
+  const artifacts = log.getByRole("button", { name: /artifacts_collect/ });
+  await expect(artifacts).toHaveAttribute("aria-expanded", "false");
+  await expect(
+    log.getByRole("button", { name: /package_build/ }),
+  ).toHaveAttribute("aria-expanded", "true");
+  await artifacts.click();
+  await expect(log.getByText("Collecting build results")).toBeVisible();
 });
 
 test("discards output on an SSE restart even when the new job reuses the attempt number", async ({

@@ -1,24 +1,100 @@
+import { CSPProvider } from "@base-ui/react/csp-provider";
 import { elementScroll, useVirtualizer } from "@tanstack/react-virtual";
 import {
+  Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Download,
   ExternalLink,
+  LoaderCircle,
   Pause,
   Play,
+  X,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { logUrl, type LogTarget } from "../api/queries/logs";
 import { getBuildStatus } from "../build/status";
 import { Button } from "../components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../components/ui/select";
 import { logLine, maxLogErrors, type LogBuffer } from "./logBuffer";
 import { highlightLogLine } from "./logHighlight";
+import type { LogPhase } from "./logPhase";
+import { phaseRows } from "./phaseRows";
 import type { LiveLog } from "./useLiveLog";
 import "../build/build-workflow.css";
 
 const lineHeight = 22;
 const scrollEndThreshold = 2;
 type ErrorSelection = { generation: LogBuffer["generation"]; line: number };
+type PhaseOverrides = {
+  generation: LogBuffer["generation"];
+  values: ReadonlyMap<number, boolean>;
+};
+type LogJump = { kind: "phase" | "error"; line: number };
+
+function PhaseHeader({
+  phase,
+  expanded,
+  clipped,
+  top,
+  toggle,
+}: {
+  phase: LogPhase;
+  expanded: boolean;
+  clipped: boolean;
+  top: number;
+  toggle: () => void;
+}) {
+  const Disclosure = expanded ? ChevronDown : ChevronRight;
+  const Status =
+    phase.status === "ok"
+      ? Check
+      : phase.status === "failed"
+        ? X
+        : LoaderCircle;
+  const message = phase.message?.slice(0, 200);
+  const duration =
+    phase.durationMs === undefined
+      ? undefined
+      : `${phase.durationMs.toLocaleString()} ms`;
+  return (
+    <button
+      type="button"
+      className="log-phase-header"
+      aria-expanded={expanded}
+      data-status={phase.status}
+      style={{ transform: `translateY(${top}px)`, height: lineHeight }}
+      onClick={toggle}
+    >
+      <Disclosure aria-hidden="true" />
+      <strong>{phase.phase}</strong>{" "}
+      <span className="log-phase-source">{phase.source}</span>{" "}
+      <span className="log-phase-status">
+        <Status aria-hidden="true" />
+        {phase.status}
+      </span>{" "}
+      {duration && <span>{duration}</span>}{" "}
+      {clipped && <span className="log-phase-meta">Start truncated</span>}{" "}
+      {(phase.provider || phase.format) && (
+        <span className="log-phase-meta">
+          {[phase.provider, phase.format].filter(Boolean).join(" / ")}
+        </span>
+      )}{" "}
+      {message && (
+        <span className="log-phase-meta" title={message}>
+          {message}
+        </span>
+      )}
+    </button>
+  );
+}
 
 function renderLine(line: string, highlight: boolean) {
   const output = highlight ? highlightLogLine(line) : line;
@@ -51,12 +127,49 @@ export function LogViewer({
   const [following, setFollowing] = useState(!exactArchive);
   const [highlight, setHighlight] = useState(true);
   const [selection, setSelection] = useState<ErrorSelection | null>(null);
-  const jumpPending = useRef(false);
+  const [overrides, setOverrides] = useState<PhaseOverrides | null>(null);
+  const [jump, setJump] = useState<LogJump | null>(null);
+  const lastJump = useRef<LogJump | null>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const recoveryFrame = useRef<number | null>(null);
   const writtenScrollTop = useRef<number | null>(null);
-  const { count, offset, firstLine, generation, errorLines, tailError } =
-    buffer;
+  const {
+    count,
+    offset,
+    firstLine,
+    generation,
+    errorLines,
+    tailError,
+    phases,
+  } = buffer;
+  const values = overrides?.generation === generation ? overrides.values : null;
+  const isExpanded = useCallback(
+    (phase: LogPhase) =>
+      values?.get(phase.line) ??
+      (phase.status !== "ok" || phase.phase === "package_build"),
+    [values],
+  );
+  const mapping = useMemo(
+    () => phaseRows({ count, firstLine, phases }, isExpanded),
+    [count, firstLine, phases, isExpanded],
+  );
+  const setPhaseExpanded = (phase: LogPhase, expanded: boolean) => {
+    // Only copy overrides for retained phases so repeated live updates cannot
+    // keep overrides for discarded phases indefinitely.
+    const next = new Map<number, boolean>();
+    for (const item of phases) {
+      const value =
+        item.line === phase.line ? expanded : values?.get(item.line);
+      if (value !== undefined) next.set(item.line, value);
+    }
+    setOverrides({ generation, values: next });
+  };
+  const setAllExpanded = (expanded: boolean) => {
+    setOverrides({
+      generation,
+      values: new Map(phases.map(({ line }) => [line, expanded])),
+    });
+  };
   const errors = useMemo(
     () =>
       tailError === null
@@ -73,7 +186,6 @@ export function LogViewer({
   const selectedLine = errors[selected];
   const previousError = selected === -1 ? errors.at(-1) : errors[selected - 1];
   const nextError = errors[selected + 1];
-  const rowKey = useCallback((index: number) => firstLine + index, [firstLine]);
   const cancelRecovery = useCallback(() => {
     if (recoveryFrame.current === null) return;
     window.cancelAnimationFrame(recoveryFrame.current);
@@ -86,10 +198,10 @@ export function LogViewer({
   }
 
   const rows = useVirtualizer({
-    count,
+    count: mapping.count,
     getScrollElement: () => viewport.current,
     estimateSize: () => lineHeight,
-    getItemKey: rowKey,
+    getItemKey: mapping.keyAt,
     anchorTo: "end",
     followOnAppend: following,
     scrollEndThreshold,
@@ -139,7 +251,7 @@ export function LogViewer({
     ) {
       rows.scrollToEnd();
     }
-  }, [rows, following, count, offset]);
+  }, [rows, following, mapping.count, offset]);
 
   useLayoutEffect(() => {
     if (!following) return;
@@ -165,19 +277,35 @@ export function LogViewer({
   }, [rows, following, cancelRecovery]);
 
   useLayoutEffect(() => {
-    if (!jumpPending.current) return;
-    jumpPending.current = false;
-    if (!following && selectedLine !== undefined) {
-      rows.scrollToIndex(selectedLine - firstLine, { align: "center" });
+    if (!jump || lastJump.current === jump) return;
+    lastJump.current = jump;
+    const index =
+      jump.kind === "phase"
+        ? mapping.indexOfPhase(jump.line)
+        : mapping.indexOfLine(jump.line);
+    if (index !== -1) {
+      rows.scrollToIndex(index, {
+        align: jump.kind === "phase" ? "start" : "center",
+      });
     }
-  }, [rows, following, selection, selectedLine, firstLine]);
+  }, [rows, mapping, jump]);
 
   function jumpToError(line: number | undefined) {
     if (line === undefined) return;
-    jumpPending.current = true;
     // Let the virtualizer commit followOnAppend=false before starting the jump.
     pauseFollowing();
+    const phase = mapping.phaseAtLine(line);
+    if (phase && !isExpanded(phase)) setPhaseExpanded(phase, true);
     setSelection({ generation, line });
+    setJump({ kind: "error", line });
+  }
+
+  function jumpToPhase(line: number) {
+    const phase = phases.find((entry) => entry.line === line);
+    if (!phase) return;
+    pauseFollowing();
+    if (!isExpanded(phase)) setPhaseExpanded(phase, true);
+    setJump({ kind: "phase", line });
   }
 
   const which = mode === "archived" ? "last" : "current";
@@ -289,6 +417,52 @@ export function LogViewer({
           )}
         </div>
       )}
+      {mode !== "none" && phases.length > 0 && (
+        <div className="core-toolbar" role="group" aria-label="Build phases">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={phases.every(isExpanded)}
+            focusableWhenDisabled
+            onClick={() => setAllExpanded(true)}
+          >
+            Expand all
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={!phases.some(isExpanded)}
+            focusableWhenDisabled
+            onClick={() => setAllExpanded(false)}
+          >
+            Collapse all
+          </Button>
+          <CSPProvider disableStyleElements>
+            <Select
+              modal={false}
+              value={null}
+              onValueChange={(value) => {
+                if (value !== null) jumpToPhase(Number(value));
+              }}
+            >
+              <SelectTrigger aria-label="Jump to phase">
+                <SelectValue placeholder="Jump to phase" />
+              </SelectTrigger>
+              <SelectContent
+                align="start"
+                alignItemWithTrigger={false}
+                className="tw:w-max"
+              >
+                {phases.map((phase, index) => (
+                  <SelectItem key={phase.line} value={String(phase.line)}>
+                    {`${index + 1}. ${phase.phase} (${phase.source}) — ${phase.status}`}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </CSPProvider>
+        </div>
+      )}
       {buffer.truncated && !exactArchive && (
         <p className="core-muted">
           Earlier output is hidden. Download the full log to see it.
@@ -324,21 +498,43 @@ export function LogViewer({
           ref={viewport}
         >
           <div className="log-lines" style={{ height: rows.getTotalSize() }}>
-            {rows.getVirtualItems().map((row) => (
-              <div
-                key={row.key}
-                className="log-line"
-                data-error-selected={
-                  firstLine + row.index === selectedLine || undefined
-                }
-                style={{
-                  transform: `translateY(${row.start}px)`,
-                  lineHeight: `${row.size}px`,
-                }}
-              >
-                {renderLine(logLine(buffer, row.index), highlight)}
-              </div>
-            ))}
+            {rows.getVirtualItems().map((row) => {
+              const item = mapping.rowAt(row.index);
+              if (!item) return null;
+              if (item.kind === "header") {
+                const { phase } = item;
+                const expanded = isExpanded(phase);
+                return (
+                  <PhaseHeader
+                    key={row.key}
+                    phase={phase}
+                    expanded={expanded}
+                    clipped={phase.line < firstLine}
+                    top={row.start}
+                    toggle={() => setPhaseExpanded(phase, !expanded)}
+                  />
+                );
+              }
+              return (
+                <div
+                  key={row.key}
+                  className="log-line"
+                  data-phase-failed={
+                    item.phase?.status === "failed" || undefined
+                  }
+                  data-error-selected={item.line === selectedLine || undefined}
+                  style={{
+                    transform: `translateY(${row.start}px)`,
+                    lineHeight: `${row.size}px`,
+                  }}
+                >
+                  {renderLine(
+                    logLine(buffer, item.line - firstLine),
+                    highlight,
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

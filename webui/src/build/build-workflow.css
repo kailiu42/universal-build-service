@@ -474,10 +474,87 @@
   inline-size: max-content;
 }
 
-.core-live-log .log-line[data-error-selected] {
-  min-inline-size: 100%;
+.core-live-log .log-phase-header {
+  position: absolute;
+  inset: 0 auto auto 0;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  inline-size: 100%;
+  padding-inline: 0.75rem;
+  white-space: nowrap;
+  overflow: hidden;
+  background: var(--muted);
+  border-block-end: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.core-live-log .log-phase-header:hover {
+  border-block-end-color: currentColor;
+}
+
+.core-live-log .log-phase-header:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  z-index: 1;
+}
+
+.core-live-log .log-phase-header svg {
+  flex: none;
+  inline-size: 0.875rem;
+  block-size: 0.875rem;
+}
+
+.core-live-log .log-phase-source {
+  padding-inline: 0.25rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+}
+
+.core-live-log .log-phase-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--status-active-text);
+}
+
+.core-live-log [data-status="ok"] > .log-phase-status {
+  color: var(--status-success-text);
+}
+
+.core-live-log .log-phase-header[data-status="failed"] {
+  background: var(--status-failure);
+}
+
+.core-live-log [data-status="failed"] > .log-phase-status {
+  color: var(--status-failure-text);
+}
+
+.core-live-log .log-phase-meta {
+  color: var(--muted-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.core-live-log .log-phase-header > :is(strong, .log-phase-source) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.core-live-log
+  :is(
+    .log-phase-header[data-status="failed"],
+    .log-line[data-phase-failed],
+    .log-line[data-error-selected]
+  ) {
   border-inline-start: 3px solid var(--status-failure-text);
   padding-inline-start: calc(0.75rem - 3px);
+}
+
+.core-live-log .log-line[data-error-selected] {
+  min-inline-size: 100%;
   background: var(--status-failure);
 }
 
@@ -553,7 +630,16 @@
 }
 
 @media (forced-colors: active) {
-  .core-live-log .log-line[data-error-selected] {
+  .core-live-log
+    :is(
+      .log-phase-header[data-status="failed"],
+      .log-line[data-phase-failed],
+      .log-line[data-error-selected]
+    ) {
     border-inline-start-color: Highlight;
+  }
+
+  .core-live-log .log-phase-header:focus-visible {
+    outline-color: Highlight;
   }
 }
