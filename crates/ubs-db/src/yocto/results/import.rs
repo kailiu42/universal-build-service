@@ -118,7 +118,7 @@ pub async fn begin_import<'a>(
     if !report.matches_members(&members) || !report.artifacts_have_successful_owners() {
         return Err(BuildError::InvalidInput);
     }
-    let pinned_id = row.task_spec.0.plan_id;
+    let pinned_id = row.plan_id()?;
     let current_id: Option<i64> = sqlx::query_scalar(
         "SELECT current_plan_id FROM yocto_targets WHERE repository_id = $1 AND arch = $2",
     )

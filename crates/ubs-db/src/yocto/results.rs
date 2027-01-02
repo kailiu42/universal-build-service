@@ -497,7 +497,7 @@ pub async fn settle_lost(
         .execute(&mut *lost)
         .await?;
     }
-    let plan_id = row.task_spec.plan_id;
+    let plan_id = row.plan_id()?;
     write_results(&mut lost, target, job, row.attempt, &applied).await?;
     record_settlement(&mut lost, target, job.id, row.attempt, plan_id, None, false).await?;
     lost.commit().await?;
@@ -522,7 +522,16 @@ struct LockedJob {
     state: String,
     committed_lease_id: Option<i64>,
     repo_shard_id: i64,
-    task_spec: Json<YoctoJobSpec>,
+    pinned_plan_id: Option<Json<i64>>,
+}
+
+impl LockedJob {
+    fn plan_id(&self) -> Result<i64, BuildError> {
+        self.pinned_plan_id
+            .as_ref()
+            .map(|id| id.0)
+            .ok_or(BuildError::InvalidInput)
+    }
 }
 
 async fn lock_job(
@@ -531,8 +540,10 @@ async fn lock_job(
     job: JobAttempt,
 ) -> Result<LockedJob, BuildError> {
     let attempt = i32::try_from(job.attempt.get()).map_err(|_| BuildError::Fenced)?;
+    // Recovery and settlement need the job identity, not its execution payload.
     sqlx::query_as(
-        "SELECT attempt, max_attempts, state, committed_lease_id, repo_shard_id, task_spec
+        "SELECT attempt, max_attempts, state, committed_lease_id, repo_shard_id,
+                task_spec -> 'plan_id' AS pinned_plan_id
          FROM build_jobs
          WHERE id = $1 AND attempt = $2 AND repository_id = $3 AND arch = $4
            AND kind = 'yocto_build' FOR UPDATE",
