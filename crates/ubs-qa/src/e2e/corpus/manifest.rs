@@ -54,11 +54,11 @@ pub(super) fn filename(name: &str) -> bool {
         && !matches!(name, "." | "..")
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._+-~".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-~:@".contains(&b))
 }
 
 fn package_name(name: &str) -> bool {
-    filename(name) && name.as_bytes()[0].is_ascii_alphanumeric()
+    filename(name) && name.as_bytes()[0].is_ascii_alphanumeric() && !name.contains([':', '@'])
 }
 
 fn field(value: &str) -> bool {

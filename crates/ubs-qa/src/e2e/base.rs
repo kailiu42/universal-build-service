@@ -280,8 +280,19 @@ async fn build_archive(
                     .downcast_ref::<reqwest::Error>()
                     .is_some_and(reqwest::Error::is_timeout)
             {
-                eprintln!("RPM download timed out; retrying once: {url}");
-                download = fetch_base_rpm(&client, &url, tmp.path()).await;
+                let retry = if repository == OPENEULER_REPOSITORY {
+                    // The project CDN can stall on larger RPMs from hosted
+                    // runners. This distribution mirror is checked against
+                    // the same release lock and signing keys.
+                    Cow::Owned(format!(
+                        "https://mirrors.huaweicloud.com/openeuler/openEuler-24.03-LTS-SP5/everything/x86_64/{}",
+                        package.path
+                    ))
+                } else {
+                    Cow::Borrowed(url.as_str())
+                };
+                eprintln!("RPM download timed out; retrying once: {retry}");
+                download = fetch_base_rpm(&client, &retry, tmp.path()).await;
             }
             if let Err(error) = &download
                 && let Some(http_error) = error.downcast_ref::<reqwest::Error>()
