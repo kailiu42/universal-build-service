@@ -17,11 +17,11 @@ use ubs_buildrecipe::expand::{BuildExpander, ExpandRequest, IntrepoOptions, MemR
 use ubs_buildrecipe::macros::{ExpansionBudget, MacroError, MacroTable};
 use ubs_buildrecipe::prjconf::{BuildConfig, combine_configs, read_config};
 use ubs_buildrecipe::recipe::{
-    PackageIncludes, RecipeContext, RecipeError, RecipeInfo, RecipeType, RecipeUsage, apk, arch,
-    deb,
+    PackageIncludes, RecipeContext, RecipeError, RecipeInfo, RecipeUsage, apk, arch, deb,
 };
 use ubs_buildrecipe::spec::{SpecError, SpecOptions, SpecParser, SpecUsage};
 use ubs_buildrecipe::version::{self, VersionMode};
+use ubs_model::types::RecipeType;
 
 const BINARY_VERSIONS_INPUT: &str = "input.versions";
 

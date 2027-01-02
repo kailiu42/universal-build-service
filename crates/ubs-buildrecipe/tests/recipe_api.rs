@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 use ubs_buildrecipe::{
     prjconf::{BuildConfig, read_config},
     recipe::{
-        RecipeContext, RecipeError, RecipeInfo, RecipeParser, RecipeType, RecipeUsage, apk, arch,
-        deb, parse_typed,
+        RecipeContext, RecipeError, RecipeInfo, RecipeParser, RecipeUsage, apk, arch, deb,
+        parse_typed,
     },
 };
+use ubs_model::types::RecipeType;
 
 type Parse = fn(&BuildConfig, &[u8]) -> Result<RecipeInfo, RecipeError>;
 type MeasuredParse = fn(&BuildConfig, &[u8]) -> (Result<RecipeInfo, RecipeError>, RecipeUsage);

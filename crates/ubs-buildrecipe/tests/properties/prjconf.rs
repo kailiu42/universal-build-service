@@ -2,9 +2,8 @@
 
 use bstr::BString;
 use proptest::prelude::*;
-use ubs_buildrecipe::prjconf::{
-    BuildConfig, RepositoryFormat, combine_configs, effective_format, read_config,
-};
+use ubs_buildrecipe::prjconf::{BuildConfig, combine_configs, effective_format, read_config};
+use ubs_model::types::RepositoryFormat;
 
 use crate::strategies::{
     prjconf::{

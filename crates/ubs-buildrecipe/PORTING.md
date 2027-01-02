@@ -11,7 +11,7 @@ repository query caches in caller-owned objects rather than process globals.
 | `Build::Rpm::expr`, `expandmacros` | `expr::evaluate`, `macros::MacroTable::expand_line` |
 | `Build::Rpm::parse` line preprocessing | `preprocess::Preprocessor` in `Mode::Config` or `Mode::Spec` |
 | `Build::Rpm::parse` metadata | `spec::SpecParser::parse` |
-| `Build::recipe2buildtype`, `Build::parse_typed` | `recipe::RecipeType::from_recipe_name`, `recipe::parse_typed` |
+| `Build::recipe2buildtype`, `Build::parse_typed` | `ubs_model::types::RecipeType::from_recipe_name`, `recipe::parse_typed` |
 | `bs_srcserver::rpm_includecallback` | `recipe::PackageIncludes` with a revision-scoped reader |
 | `Build::Deb::parse`, `basearch`, `obsarch` | `recipe::deb::{parse, basearch, obsarch}` |
 | `Build::Arch::parse` | `recipe::arch::parse` |

@@ -6,14 +6,14 @@ use crate::{
     core::{flags, score::dispatch_score},
     expand::{is_boot_package, tracks_project_boot},
     meta::JobMeta,
-    sources::{Prepared, PreparedPackage, recipe_format},
+    sources::{Prepared, PreparedPackage},
 };
 use anyhow::{Context, Result, anyhow};
 use md5::{Digest, Md5};
 use serde::Serialize;
 use sha2::Sha256;
 use sqlx::PgTransaction;
-use ubs_buildrecipe::prjconf::{BuildConfig, RepositoryFormat};
+use ubs_buildrecipe::prjconf::BuildConfig;
 use ubs_db::build::{
     SchedulerEpoch,
     history::next_bcnt,
@@ -23,7 +23,7 @@ use ubs_db::build::{
 };
 use ubs_model::{
     scc::{ArtifactRef, ViewRevision},
-    types::{JobId, MultibuildName, ProjectName, Prp, RevSpec, SrcMd5},
+    types::{JobId, MultibuildName, ProjectName, Prp, RepositoryFormat, RevSpec, SrcMd5},
     xml::{
         self, BuildInfo,
         buildinfo::{BuildDependency, BuildPath},
@@ -242,7 +242,10 @@ impl Writer<'_> {
         let buildinfo = xml::to_string(info)?;
         info.config = None;
         let job = NewBuildJob {
-            recipe_type: recipe_format(recipe.kind).map(RepositoryFormat::recipe),
+            recipe_type: recipe
+                .kind
+                .repository_format()
+                .map(RepositoryFormat::recipe),
             recipe_max_jobs: self.config.max_jobs,
             target: &self.target.target,
             package_name: name,

@@ -8,10 +8,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, HDR, NEW_SOURCE, REPO, binary, newc};
-use ubs_buildrecipe::prjconf::RepositoryFormat;
 use ubs_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
 use ubs_model::{
-    types::{BuildOutcome, MultibuildName, PackageCode},
+    types::{BuildOutcome, MultibuildName, PackageCode, RepositoryFormat},
     xml::{self, BuildInfo, buildinfo::BuildDependency},
 };
 use ubs_solv::{BinRef, BinaryInfo, DistType, Pool};

@@ -1,4 +1,4 @@
-//! Validated OBS identifiers and shared wire values.
+//! Validated OBS identifiers and shared domain values.
 
 mod enums;
 mod execution;
@@ -6,6 +6,7 @@ mod hash;
 mod name;
 mod producer;
 mod prpa;
+mod recipe;
 mod resources;
 mod rev;
 mod sysrq;
@@ -27,6 +28,7 @@ pub use name::{
 };
 pub use producer::Producer;
 pub use prpa::{Prp, Prpa};
+pub use recipe::{RecipeType, RepositoryFormat};
 pub use resources::{
     EffectivePolicy, ExecutionClass, FailureClass, FailureResolution, GrantRecord,
     InvalidExecutionClass, InvalidFailureClass, InvalidIsolationPolicy, InvalidWaitReason,

@@ -1,8 +1,8 @@
 use bstr::BString;
 use ubs_buildrecipe::prjconf::{
-    RepositoryFormat, add_distmacro, combine_configs, effective_format, get_target_arch_os,
-    read_config,
+    add_distmacro, combine_configs, effective_format, get_target_arch_os, read_config,
 };
+use ubs_model::types::RepositoryFormat;
 
 fn words(values: &[&str]) -> Vec<BString> {
     values.iter().copied().map(BString::from).collect()

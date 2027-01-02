@@ -20,7 +20,6 @@ use progress::{Progress, Stalled};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgTransaction;
-use ubs_buildrecipe::prjconf::RepositoryFormat;
 use ubs_db::build::scc::{
     SccError,
     ledger::{self, Guard, Run, RunVersion, SpentSlot},
@@ -29,6 +28,7 @@ use ubs_db::build::scc::{
 };
 use ubs_db::transitions::StateMachine;
 use ubs_model::scc::{PolicyMode, RunState, ViewRevision};
+use ubs_model::types::RepositoryFormat;
 use ubs_storage_client::{ClientError, PreparedInputs, ShardId, scc as wire};
 
 #[derive(Default)]
@@ -248,8 +248,7 @@ fn components(input: &Evaluation<'_, '_>) -> Result<Vec<Component>> {
                 && members.iter().all(|name| {
                     prepared.packages.get(name).is_some_and(|package| {
                         package.recipe.as_ref().is_some_and(|recipe| {
-                            crate::sources::recipe_format(recipe.kind)
-                                == Some(RepositoryFormat::Rpm)
+                            recipe.kind.repository_format() == Some(RepositoryFormat::Rpm)
                         }) && !input.imports.contains_key(name)
                             && flags::enabled(
                                 &package.flags,

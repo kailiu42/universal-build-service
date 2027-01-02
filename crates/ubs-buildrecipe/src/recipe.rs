@@ -11,131 +11,13 @@ use std::{collections::BTreeMap, fmt};
 use bstr::BString;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use thiserror::Error;
+use ubs_model::types::RecipeType;
 
 use crate::{
     macros::IncludeResolver,
     prjconf::BuildConfig,
     spec::{SpecError, SpecOptions, SpecParser},
 };
-
-/// Types recognized by the pinned obs-build `Build::recipe2buildtype`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum RecipeType {
-    /// RPM spec.
-    Spec,
-    /// Debian source descriptor or control file.
-    Dsc,
-    /// KIWI image definition.
-    Kiwi,
-    /// Product compose definition.
-    ProductCompose,
-    /// Debian live-build definition.
-    LiveBuild,
-    /// Arch Linux PKGBUILD.
-    Arch,
-    /// Alpine APKBUILD.
-    Apk,
-    /// Collax build definition.
-    Collax,
-    /// Snapcraft configuration.
-    Snapcraft,
-    /// AppImage configuration.
-    Appimage,
-    /// Dockerfile.
-    Docker,
-    /// Fissile configuration.
-    Fissile,
-    /// OBS preinstall image.
-    PreinstallImage,
-    /// OBS simple image.
-    SimpleImage,
-    /// Helm chart.
-    Helm,
-    /// Flatpak manifest.
-    Flatpak,
-    /// mkosi configuration.
-    Mkosi,
-}
-
-impl RecipeType {
-    /// Classifies a recipe by its original path, without accessing files.
-    #[must_use]
-    pub fn from_recipe_name(path: &[u8]) -> Option<Self> {
-        if let Some((_, extension)) = split_last(path, b'.') {
-            let ty = match extension {
-                b"spec" => Some(Self::Spec),
-                b"dsc" => Some(Self::Dsc),
-                b"kiwi" => Some(Self::Kiwi),
-                b"productcompose" => Some(Self::ProductCompose),
-                b"livebuild" => Some(Self::LiveBuild),
-                _ => None,
-            };
-            if ty.is_some() {
-                return ty;
-            }
-        }
-
-        let file = basename(path);
-        let name = file
-            .strip_prefix(b"_service:")
-            .and_then(|rest| split_last(rest, b':'))
-            .map_or(file, |(_, name)| name);
-        match name {
-            b"PKGBUILD" => Some(Self::Arch),
-            b"APKBUILD" => Some(Self::Apk),
-            b"build.collax" => Some(Self::Collax),
-            b"snapcraft.yaml" => Some(Self::Snapcraft),
-            b"appimage.yml" => Some(Self::Appimage),
-            b"Dockerfile" => Some(Self::Docker),
-            b"fissile.yml" => Some(Self::Fissile),
-            b"_preinstallimage" => Some(Self::PreinstallImage),
-            b"simpleimage" => Some(Self::SimpleImage),
-            b"Chart.yaml" => Some(Self::Helm),
-            b"debian.control" => Some(Self::Dsc),
-            b"control"
-                if split_last(path, b'/').is_some_and(|(dir, _)| basename(dir) == b"debian") =>
-            {
-                Some(Self::Dsc)
-            }
-            _ if name.starts_with(b"Dockerfile.") => Some(Self::Docker),
-            _ if [b"flatpak.yaml".as_slice(), b"flatpak.yml", b"flatpak.json"]
-                .iter()
-                .any(|suffix| name.ends_with(suffix)) =>
-            {
-                Some(Self::Flatpak)
-            }
-            _ if name
-                .strip_prefix(b"mkosi.")
-                .is_some_and(|suffix| suffix == b"conf" || suffix.ends_with(b".conf")) =>
-            {
-                Some(Self::Mkosi)
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether this type has passed the production compatibility gate.
-    #[must_use]
-    pub const fn is_enabled(self) -> bool {
-        match self {
-            Self::Spec | Self::Dsc | Self::Apk | Self::Arch => true,
-            Self::Kiwi
-            | Self::ProductCompose
-            | Self::LiveBuild
-            | Self::Collax
-            | Self::Snapcraft
-            | Self::Appimage
-            | Self::Docker
-            | Self::Fissile
-            | Self::PreinstallImage
-            | Self::SimpleImage
-            | Self::Helm
-            | Self::Flatpak
-            | Self::Mkosi => false,
-        }
-    }
-}
 
 /// Bytes and include resolution associated with one recipe invocation.
 #[derive(Clone, Copy, Default)]
@@ -516,43 +398,6 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn names_follow_upstream_dispatch() {
-        use RecipeType::*;
-        let cases = [
-            ("p/_service:gen:p.spec", Some(Spec)),
-            ("p.dsc", Some(Dsc)),
-            ("p.kiwi", Some(Kiwi)),
-            ("p.productcompose", Some(ProductCompose)),
-            ("p.livebuild", Some(LiveBuild)),
-            ("p/_service:gen:PKGBUILD", Some(Arch)),
-            ("APKBUILD", Some(Apk)),
-            ("build.collax", Some(Collax)),
-            ("snapcraft.yaml", Some(Snapcraft)),
-            ("appimage.yml", Some(Appimage)),
-            ("Dockerfile.", Some(Docker)),
-            ("fissile.yml", Some(Fissile)),
-            ("_preinstallimage", Some(PreinstallImage)),
-            ("simpleimage", Some(SimpleImage)),
-            ("Chart.yaml", Some(Helm)),
-            ("p-flatpak.json", Some(Flatpak)),
-            ("debian.control", Some(Dsc)),
-            ("p/debian/control", Some(Dsc)),
-            ("mkosi.debug.conf", Some(Mkosi)),
-            ("mkosi..conf", Some(Mkosi)),
-            ("Containerfile", None),
-            ("control", None),
-            ("r/p.SPEC", None),
-        ];
-        for (name, expected) in cases {
-            assert_eq!(
-                RecipeType::from_recipe_name(name.as_bytes()),
-                expected,
-                "{name}"
-            );
-        }
-    }
 
     #[test]
     fn package_flavor_is_split_except_for_special_packages() {

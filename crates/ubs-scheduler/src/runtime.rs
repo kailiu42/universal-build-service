@@ -12,7 +12,6 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 use tokio::time::{self, Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
-use ubs_buildrecipe::prjconf::RepositoryFormat;
 use ubs_db::build::diagnostics::prune_decisions;
 use ubs_db::build::jobs::{BuildJobRepository, BuildJobState, FailureStage, PgBuildJobs};
 use ubs_db::build::prpa_state::{PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate};
@@ -22,7 +21,7 @@ use ubs_db::build::{BuildError, SchedulerEpoch, lock_repository_writer};
 use ubs_db::pool::Db;
 use ubs_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
 use ubs_db::yocto::tasks::parse_scheduler_hint;
-use ubs_model::types::{Arch, PackageCode};
+use ubs_model::types::{Arch, PackageCode, RepositoryFormat};
 use ubs_model::yocto::YoctoRole;
 use ubs_storage_client::StorageClient;
 

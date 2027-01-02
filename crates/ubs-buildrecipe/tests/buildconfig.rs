@@ -7,9 +7,10 @@ use anyhow::{Context as _, Result, ensure};
 use bstr::BString;
 use proptest::prelude::*;
 use ubs_buildrecipe::prjconf::{
-    BuildConfigContext, ConfigLayer, RepositoryFormat, SearchPath, concat_configs,
-    concat_configs_for_arches, effective_format, merged_config, read_config,
+    BuildConfigContext, ConfigLayer, SearchPath, concat_configs, concat_configs_for_arches,
+    effective_format, merged_config, read_config,
 };
+use ubs_model::types::RepositoryFormat;
 
 #[test]
 fn srcserver_buildconfigs_match_the_oracle() -> Result<()> {

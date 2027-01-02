@@ -9,7 +9,6 @@ use anyhow::{Context, Result};
 use common::{ARCH, Fixture, HDR, NEW_SOURCE, OLD_SOURCE, binary};
 use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
-use ubs_buildrecipe::prjconf::RepositoryFormat;
 use ubs_db::{
     build::{
         ReaperEpoch,
@@ -30,7 +29,9 @@ use ubs_db::{
     testing::expire_build_job_lease,
 };
 use ubs_model::{
-    types::{Arch, BuildOutcome, JobId, MultibuildName, PackageCode, RepoStateCode},
+    types::{
+        Arch, BuildOutcome, JobId, MultibuildName, PackageCode, RepoStateCode, RepositoryFormat,
+    },
     xml::{self, BuildInfo},
 };
 use ubs_scheduler::{

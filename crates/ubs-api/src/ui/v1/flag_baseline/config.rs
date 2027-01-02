@@ -2,15 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Serialize, Serializer};
 use ubs_backend::source::{SourceErrorKind, SourceServiceError};
-use ubs_buildrecipe::prjconf::{
-    RepositoryFormat, SearchPath, effective_format, merged_config, read_ubs_config,
-};
+use ubs_buildrecipe::prjconf::{SearchPath, effective_format, merged_config, read_ubs_config};
 use ubs_db::source::{
     meta::{RepositoryPathKind, RepositorySpec},
     prjconf::ProjectConfigRevision,
     projects::ProjectMetaSpec,
 };
-use ubs_model::types::{Arch, KNOWN_ARCHS, ProjectName, Prp, RepoName};
+use ubs_model::types::{Arch, KNOWN_ARCHS, ProjectName, Prp, RepoName, RepositoryFormat};
 
 use crate::{
     app::AppState,

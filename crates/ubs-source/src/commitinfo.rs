@@ -8,13 +8,13 @@ use regex::bytes::Regex;
 use sha2::{Digest as _, Sha256 as Sha256Hasher};
 use ubs_buildrecipe::findfile::find_recipe;
 use ubs_buildrecipe::prjconf::{BuildConfig, read_config};
-use ubs_buildrecipe::recipe::{RecipeContext, RecipeError, RecipeInfo, RecipeParser, RecipeType};
+use ubs_buildrecipe::recipe::{RecipeContext, RecipeError, RecipeInfo, RecipeParser};
 use ubs_buildrecipe::spec::MAX_INPUT_BYTES;
 #[cfg(any(test, feature = "testing"))]
 use ubs_buildrecipe::spec::{SpecOptions, SpecParser};
 use ubs_db::source::revisions::TreeEntry;
 use ubs_filestore::Volume;
-use ubs_model::types::{FileName, Md5, PackageName, Sha256};
+use ubs_model::types::{FileName, Md5, PackageName, RecipeType, Sha256};
 use ubs_storage_client::server::response::ApiError;
 
 use crate::revision::cmp_decimal;

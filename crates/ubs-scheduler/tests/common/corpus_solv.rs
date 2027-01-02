@@ -3,7 +3,7 @@ use std::{fs, io::Read, path::Path};
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
-use ubs_buildrecipe::prjconf::RepositoryFormat;
+use ubs_model::types::RepositoryFormat;
 use ubs_solv::{DistType, Pool};
 
 pub(super) fn snapshot_bytes(path: &Path) -> Result<Vec<u8>> {

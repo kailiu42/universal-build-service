@@ -7,8 +7,7 @@ use std::{collections::BTreeMap, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
-use ubs_buildrecipe::prjconf::RepositoryFormat;
-use ubs_model::types::{MultibuildName, Prpa};
+use ubs_model::types::{MultibuildName, Prpa, RepositoryFormat};
 
 use super::{Expanded, Prepared, PreparedPackage, RepoOrder, expand, expand_loaded, solv_list};
 use crate::solv::RepositorySolv;

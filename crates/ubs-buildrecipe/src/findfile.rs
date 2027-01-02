@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::recipe::RecipeType;
+use ubs_model::types::RecipeType;
 
 /// Selects a recipe from a source manifest without reading file contents.
 ///
@@ -82,7 +82,7 @@ pub fn find_recipe<'a>(
         Collax => b".collax",
         PreinstallImage => b".preinstallimage",
         SimpleImage => b".simpleimage",
-        Helm | Appimage | Arch | Apk | Fissile => return None,
+        _ => return None,
     };
 
     if let Some(repo) = repo
@@ -170,7 +170,9 @@ fn by_suffix<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{RecipeType::*, find_recipe};
+    use ubs_model::types::RecipeType::*;
+
+    use super::find_recipe;
 
     type Name = &'static [u8];
     type Files = &'static [Name];

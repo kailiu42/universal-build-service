@@ -1,6 +1,5 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use ubs_db::build::{
     jobs::{PricedCandidate, WaitingJob, WaitingYoctoJob, YoctoDispatchSpec},
     scheduling::WaitDiagnostic,
@@ -9,7 +8,7 @@ use ubs_model::{
     types::{
         Arch, DiskClass, EffectivePolicy, ExecutionFeature, ExecutionOffer, ExecutionRejection,
         ExecutionRequirement, ExecutionSession, FrozenWorkload, GrantRecord, OfferedWorkload,
-        PackageFormat, ResourceVector, WaitReason, YoctoExecutor,
+        PackageFormat, RecipeType, RepositoryFormat, ResourceVector, WaitReason, YoctoExecutor,
     },
     xml::BuildInfo,
     yocto::{YoctoExecution, YoctoJobMode, YoctoRelease},

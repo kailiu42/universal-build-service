@@ -1,66 +1,9 @@
+use ubs_model::types::RepositoryFormat;
+
 use super::combine::trim_space;
 use super::{BuildConfig, trim_space_start};
 use crate::perl::split_ws;
 use crate::preprocess::needed_for_build;
-
-/// A supported combination of recipe, dependency, and repository formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RepositoryFormat {
-    /// RPM spec recipes, RPM dependencies, and RPM metadata.
-    Rpm,
-    /// Debian source recipes, DEB dependencies, and Debian metadata.
-    Debian,
-    /// PKGBUILD recipes, Arch dependencies, and Arch metadata.
-    Arch,
-    /// APKBUILD recipes, APK dependencies, and Alpine repository metadata.
-    Apk,
-}
-
-impl RepositoryFormat {
-    /// Canonical project `Type`.
-    #[must_use]
-    pub const fn recipe(self) -> &'static str {
-        match self {
-            Self::Rpm => "spec",
-            Self::Debian => "dsc",
-            Self::Arch => "arch",
-            Self::Apk => "apk",
-        }
-    }
-
-    /// Canonical dependency `Binarytype`.
-    #[must_use]
-    pub const fn binary(self) -> &'static str {
-        match self {
-            Self::Rpm => "rpm",
-            Self::Debian => "deb",
-            Self::Arch => "arch",
-            Self::Apk => "apk",
-        }
-    }
-
-    /// Canonical publication `Repotype`.
-    #[must_use]
-    pub const fn repository(self) -> &'static str {
-        match self {
-            Self::Rpm => "rpm-md",
-            Self::Debian => "debian",
-            Self::Arch => "arch",
-            Self::Apk => "apk",
-        }
-    }
-
-    /// Supported binary package filename suffixes, including the leading dot.
-    #[must_use]
-    pub const fn binary_suffixes(self) -> &'static [&'static str] {
-        match self {
-            Self::Rpm => &[".rpm"],
-            Self::Debian => &[".deb"],
-            Self::Arch => &[".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"],
-            Self::Apk => &[".apk"],
-        }
-    }
-}
 
 /// Validates the format triplet of a parsed, architecture-specific project config.
 ///

@@ -5,12 +5,13 @@ use ubs_buildrecipe::{
     expand::{BuildExpander, ExpandRequest, IntrepoOptions, MemRepo},
     macros::MacroTable,
     prjconf::{
-        BuildConfig, BuildConfigContext, ConfigLayer, RepositoryFormat, SearchPath,
-        concat_configs_for_arches, effective_format, merged_config, read_config, read_ubs_config,
+        BuildConfig, BuildConfigContext, ConfigLayer, SearchPath, concat_configs_for_arches,
+        effective_format, merged_config, read_config, read_ubs_config,
     },
     recipe::RecipeContext,
     spec::{SpecOptions, SpecParser},
 };
+use ubs_model::types::RepositoryFormat;
 
 const SLFO_CONFIG: &str = include_str!("../../../deploy/staging/seed/slfo.prjconf");
 const BACKPORTS_CONFIG: &str = include_str!("../../../deploy/staging/seed/backports.prjconf");

@@ -13,14 +13,15 @@ use serde_json::Value;
 use sha2::Sha256;
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
-use ubs_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use ubs_db::build::jobs::{BuildJobRepository, JobAttempt, PgBuildJobs};
 use ubs_db::build::meta::{
     BuildMetaContents, BuildMetaRepository, BuildMetaSummary, PgBuildMeta, meta_md5,
 };
 use ubs_db::build::scheduling::SchedulingTarget;
 use ubs_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository};
-use ubs_model::types::{Attempt, JobId, Md5, MultibuildName, Prpa, RebuildMode, SrcMd5};
+use ubs_model::types::{
+    Attempt, JobId, Md5, MultibuildName, Prpa, RebuildMode, RecipeType, RepositoryFormat, SrcMd5,
+};
 use ubs_model::xml::{self, buildinfo::BuildDependency};
 use ubs_solv::meta::{GenMetaAlgo, MetaInput, add_meta, diffdepth_meta, gen_meta};
 use ubs_storage_client::{
@@ -32,7 +33,6 @@ use ubs_storage_client::{
 use crate::conflict::{CheckConflict, ConflictCause};
 use crate::core::rebuild::{ChangeKind, MetaComparison, PackageChange, retry_due};
 use crate::expand::is_boot_package;
-use crate::sources::recipe_format;
 
 // Large, immutable metadata objects may be shared across all packages of an architecture.
 const EXTERNAL_CACHE_BYTES: u64 = 64 * 1024 * 1024;
@@ -671,7 +671,7 @@ pub(super) async fn read_job_format(
         .file
         .as_deref()
         .and_then(|file| RecipeType::from_recipe_name(file.as_bytes()))
-        .and_then(recipe_format))
+        .and_then(RecipeType::repository_format))
 }
 
 fn verify_external(bytes: &[u8], expected: &Md5) -> Result<()> {

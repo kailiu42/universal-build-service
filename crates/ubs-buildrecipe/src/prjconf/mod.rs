@@ -18,7 +18,7 @@ pub use concat::{
     split_reset,
 };
 pub use directives::{read_config, read_ubs_config};
-pub use format::{RepositoryFormat, effective_format};
+pub use format::effective_format;
 pub use search_path::SearchPath;
 pub(crate) use substitute::default_substitute;
 

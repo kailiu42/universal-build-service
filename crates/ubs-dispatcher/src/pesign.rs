@@ -5,10 +5,7 @@ use std::time::Duration;
 
 use md5::{Digest as _, Md5 as Md5Digest};
 use tonic::Status;
-use ubs_buildrecipe::{
-    prjconf::{self, RepositoryFormat},
-    recipe::RecipeType,
-};
+use ubs_buildrecipe::prjconf;
 use ubs_db::build::jobs::{BuildJobRepository, DispatchInputs, JobAttempt, JobLease, PgBuildJobs};
 use ubs_db::build::workers::WorkerHello;
 use ubs_db::sign::{
@@ -16,7 +13,7 @@ use ubs_db::sign::{
 };
 use ubs_model::types::{
     BuildOutcome, ExecutionFeature, ExecutionProvider, FileName, Md5, OfferedWorkload,
-    PackageFormat, SrcMd5,
+    PackageFormat, RecipeType, RepositoryFormat, SrcMd5,
 };
 use ubs_model::xml::{self, BuildInfo};
 use ubs_proto::execution::Selection;

@@ -8,12 +8,12 @@ use common::Kind;
 use ubs_buildrecipe::{
     macros::MacroTable,
     prjconf::{
-        BuildConfig, FlagValue, RepositoryFormat, add_distmacro, effective_format, merged_config,
-        read_ubs_config,
+        BuildConfig, FlagValue, add_distmacro, effective_format, merged_config, read_ubs_config,
     },
-    recipe::{RecipeContext, RecipeInfo, RecipeType, parse_typed},
+    recipe::{RecipeContext, RecipeInfo, parse_typed},
     spec::{SpecOptions, SpecParser},
 };
+use ubs_model::types::{RecipeType, RepositoryFormat};
 
 const X86: &[u8] = b"x86_64";
 const SLFO: (&str, &str) = (
