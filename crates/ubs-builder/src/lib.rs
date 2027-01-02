@@ -10,5 +10,6 @@ pub mod driver;
 pub mod kvm;
 #[cfg(target_os = "linux")]
 pub mod local;
+pub mod log_phase;
 #[cfg(target_os = "linux")]
 pub mod runtime;

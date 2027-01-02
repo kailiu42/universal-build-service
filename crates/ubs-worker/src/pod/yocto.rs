@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File, Permissions},
+    fs::{self, File, OpenOptions, Permissions},
     future::Future,
     io::{self, Read as _, Write},
     os::unix::fs::{PermissionsExt as _, symlink},
@@ -13,6 +13,7 @@ use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use prost::Message as _;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::watch;
+use ubs_builder::log_phase::{Label, Phase as LogPhase};
 use ubs_model::types::{MultibuildName, ProjectName};
 use ubs_proto::{
     capability::CapabilityToken,
@@ -45,6 +46,12 @@ const DOWNLOADS: &str = "/ubs/downloads";
 const SSTATE: &str = "/ubs/sstate-mirror";
 const WORK: &str = "/ubs/work";
 const REPORT: &str = "ubs-result.json";
+const RUNNER_PHASES: &str = "ubs-phases.log";
+const FETCH_PHASES: &str = "ubs-fetch-phases.log";
+// Match the runner's transcript limit. The archive also charges its overall log budget.
+const MAX_PHASE_TRANSCRIPT_BYTES: usize = 4096;
+const PHASE_BANNER: &str =
+    "========================================================================";
 const SEED: &str = "cache-seed.json";
 const RESULT_PREFIX: &str = "UBS_YOCTO_RESULT_V1 ";
 const MAX_JOB_GZIP_BYTES: usize = 768 * 1024;
@@ -502,6 +509,8 @@ fn write_read_only(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 pub(super) async fn fetch() -> Result<(), PhaseError> {
+    let (phase, mut record) =
+        phase_label(LogPhase::InputsFetch, "Fetch and verify Yocto inputs").start();
     let (mut payload, task) = YoctoPayload::read()
         .map_err(|_| PhaseError::Infrastructure("reading projected Yocto job payload"))?;
     let client = cache_client(&payload)?;
@@ -632,7 +641,12 @@ pub(super) async fn fetch() -> Result<(), PhaseError> {
     };
     publish().map_err(|_| PhaseError::Infrastructure("writing offline Yocto runner inputs"))?;
     temp.close()
-        .map_err(|_| PhaseError::Infrastructure("removing Yocto fetch scratch"))
+        .map_err(|_| PhaseError::Infrastructure("removing Yocto fetch scratch"))?;
+    record.push_str(&phase.finish(true, None, None));
+    // Only fetch and transfer mount this volume, so build code cannot forge
+    // the fetch transcript. Output publication does not depend on this note.
+    let _ = write_read_only(Path::new(OUTPUT), FETCH_PHASES, record.as_bytes());
+    Ok(())
 }
 
 fn ensure_seed_fits_workspace(staging: &Path, allowance: u64) -> Result<(), PhaseError> {
@@ -652,29 +666,118 @@ struct TransferResults {
     diagnostics: [(&'static str, PathBuf); 2],
 }
 
-async fn collect_transfer_results(
-    task: &YoctoTask,
-    work: &Path,
-    staging: &Path,
-    report: &[u8],
+struct TransferLimits {
     unit_log_bytes: u64,
     log_bytes: u64,
     output_bytes: u64,
+}
+
+const fn phase_label(phase: LogPhase, message: &'static str) -> Label {
+    Label {
+        phase,
+        source: "ubs-worker",
+        format: "yocto",
+        provider: Some("kubernetes"),
+        command: None,
+        message,
+    }
+}
+
+fn append_phase_transcript(
+    log: &mut File,
+    root: &Path,
+    name: &str,
+    remaining: u64,
+) -> io::Result<u64> {
+    let limit = remaining.min(MAX_PHASE_TRANSCRIPT_BYTES as u64) as usize;
+    if limit == 0 {
+        return Ok(0);
+    }
+    let Ok(bytes) = open_phase_file(root, name).and_then(|file| bounded(file, limit)) else {
+        return Ok(0);
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(0);
+    };
+    // Generated metadata is ASCII. Reject arbitrary output, missing line
+    // terminators and controls (including Unicode line and bidi controls).
+    if !bytes
+        .iter()
+        .all(|&byte| byte == b'\n' || (b' '..=b'~').contains(&byte))
+        || !text.ends_with('\n')
+        || !text.lines().all(|line| {
+            line.is_empty()
+                || line == PHASE_BANNER
+                || line.starts_with("[ubs-phase] event=start ")
+                || line.starts_with("[ubs-phase] event=end ")
+        })
+    {
+        return Ok(0);
+    }
+    log.write_all(&bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+async fn collect_transfer_results(
+    task: &YoctoTask,
+    work: &Path,
+    fetch_output: &Path,
+    staging: &Path,
+    report: &[u8],
+    limits: TransferLimits,
 ) -> Result<TransferResults, PhaseError> {
     let log = staging.join(".build.log");
-    File::create_new(&log)
+    let mut archive_log = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&log)
         .map_err(|_| PhaseError::Infrastructure("opening private Yocto log staging"))?;
+    let mut stage_prefix = || -> io::Result<()> {
+        let fetch_bytes = append_phase_transcript(
+            &mut archive_log,
+            fetch_output,
+            FETCH_PHASES,
+            limits.log_bytes,
+        )?;
+        append_phase_transcript(
+            &mut archive_log,
+            work,
+            RUNNER_PHASES,
+            limits.log_bytes - fetch_bytes,
+        )?;
+        Ok(())
+    };
+    stage_prefix().map_err(|_| PhaseError::Infrastructure("staging Yocto phase logs"))?;
+
+    let (stage_phase, start) = phase_label(
+        LogPhase::ArtifactsCollect,
+        "Verify and stage Yocto artifacts",
+    )
+    .start();
     let collected = results::collect(
         task,
         work,
         staging,
         report,
-        unit_log_bytes,
-        log_bytes,
-        output_bytes,
+        limits.unit_log_bytes,
+        limits.log_bytes,
+        limits.output_bytes,
     )
     .await
     .map_err(|_| PhaseError::MalformedYoctoReport)?;
+    let end = stage_phase.finish(true, None, None);
+    let mut append_staging_phase = || -> io::Result<()> {
+        // Append after indexed unit ranges; this records staging only, not an
+        // upload or receipt that has yet to complete.
+        let used = archive_log.metadata()?.len();
+        if limits.log_bytes.saturating_sub(used) >= (start.len() + end.len()) as u64 {
+            archive_log.write_all(start.as_bytes())?;
+            archive_log.write_all(end.as_bytes())?;
+        }
+        Ok(())
+    };
+    append_staging_phase()
+        .map_err(|_| PhaseError::Infrastructure("appending Yocto artifact staging phase"))?;
     Ok(TransferResults {
         collected,
         diagnostics: [("meta", staging.join(".build.meta")), ("logfile", log)],
@@ -696,11 +799,14 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
     } = collect_transfer_results(
         &task,
         work,
+        Path::new(OUTPUT),
         staging,
         &report,
-        payload.unit_log_bytes,
-        payload.log_bytes,
-        payload.output_bytes,
+        TransferLimits {
+            unit_log_bytes: payload.unit_log_bytes,
+            log_bytes: payload.log_bytes,
+            output_bytes: payload.output_bytes,
+        },
     )
     .await?;
     drop(report);
@@ -812,7 +918,7 @@ mod tests {
     #[tokio::test]
     async fn transfer_receipt_keeps_collected_unit_log_and_its_index_together() -> Result<()> {
         let work = tempfile::tempdir()?;
-        let staging = tempfile::tempdir()?;
+        let fetch_output = tempfile::tempdir()?;
         fs::create_dir(work.path().join("logs"))?;
         fs::create_dir(work.path().join("artifacts"))?;
         let artifact_name = "image.bin";
@@ -837,51 +943,155 @@ mod tests {
                 {"unit": "image", "path": artifact_name, "size": artifact.size, "sha256": &artifact.sha256}
             ]
         }))?;
-        let TransferResults {
-            collected,
-            diagnostics,
-        } = collect_transfer_results(
-            &task,
-            work.path(),
-            staging.path(),
-            &report,
-            5,
-            9,
-            artifact.size,
-        )
-        .await?;
-        let staged_artifact = receipt(artifact_name, &fs::read(&collected.files[artifact_name])?);
-        let paths: BTreeMap<_, _> = diagnostics.into_iter().collect();
-        let log = fs::read(&paths["logfile"])?;
-        let meta = fs::read(&paths["meta"])?;
-        let index: Value = serde_json::from_slice(&meta)?;
-        assert_eq!(
-            index,
-            json!({
-                "version": 1,
-                "logs": [
-                    {"unit": "image", "offset": 0, "size": 5},
-                    {"unit": "sdk", "offset": 5, "size": 4}
-                ]
-            })
-        );
-        assert_eq!(log, b"\xffbootsdk ");
-        let mut manifest = YoctoManifest {
-            outcome: collected.outcome as i32,
-            files: vec![staged_artifact, receipt("logfile", &log)],
-            output: collected.output.encode_to_vec(),
+        let completed_phase = |label: Label| {
+            let (span, mut record) = label.start();
+            record.push_str(&span.finish(true, None, None));
+            record
         };
-        assert!(manifest.validate().is_err());
-        manifest.files.push(receipt("meta", b""));
-        assert!(manifest.validate().is_err());
-        manifest.files[2] = receipt("meta", &meta);
-        let mut frame = Vec::new();
-        manifest.write_frame(&mut frame)?;
-        let decoded = YoctoManifest::parse_logs(&frame)?;
+        let runner = completed_phase(Label {
+            phase: LogPhase::PackageBuild,
+            source: "bitbake",
+            format: "yocto",
+            provider: None,
+            command: Some("bitbake -k --write-log"),
+            message: "Build Yocto targets",
+        });
+        let fetch = completed_phase(phase_label(LogPhase::InputsFetch, "Fetch Yocto inputs"));
+        for (runner, fetch, staging_notes) in [
+            ("", "", false),
+            (runner.as_str(), "", false),
+            (runner.as_str(), fetch.as_str(), true),
+        ] {
+            if !runner.is_empty() {
+                fs::write(work.path().join(RUNNER_PHASES), runner)?;
+            }
+            if !fetch.is_empty() {
+                fs::write(fetch_output.path().join(FETCH_PHASES), fetch)?;
+            }
+            let staging = tempfile::tempdir()?;
+            let prefix = format!("{fetch}{runner}");
+            let log_bytes = if staging_notes {
+                4096
+            } else {
+                prefix.len() + 9
+            };
+            let TransferResults {
+                collected,
+                diagnostics,
+            } = collect_transfer_results(
+                &task,
+                work.path(),
+                fetch_output.path(),
+                staging.path(),
+                &report,
+                TransferLimits {
+                    unit_log_bytes: 5,
+                    log_bytes: log_bytes as u64,
+                    output_bytes: artifact.size,
+                },
+            )
+            .await?;
+            let staged_artifact =
+                receipt(artifact_name, &fs::read(&collected.files[artifact_name])?);
+            let paths: BTreeMap<_, _> = diagnostics.into_iter().collect();
+            let log = fs::read(&paths["logfile"])?;
+            let meta = fs::read(&paths["meta"])?;
+            let index: Value = serde_json::from_slice(&meta)?;
+            let sdk: &[u8] = if staging_notes { b"sdk f" } else { b"sdk " };
+            let offset = prefix.len();
+            let sdk_offset = offset + 5;
+            assert_eq!(
+                index,
+                json!({
+                    "version": 1,
+                    "logs": [
+                        {"unit": "image", "offset": offset, "size": 5},
+                        {"unit": "sdk", "offset": sdk_offset, "size": sdk.len()}
+                    ]
+                })
+            );
+            assert_eq!(&log[..offset], prefix.as_bytes());
+            assert_eq!(&log[offset..sdk_offset], b"\xffboot");
+            let (sdk_bytes, suffix) = log[sdk_offset..].split_at(sdk.len());
+            assert_eq!(sdk_bytes, sdk);
+            if staging_notes {
+                let suffix = std::str::from_utf8(suffix)?;
+                assert!(suffix.contains("[ubs-phase] event=start phase=artifacts_collect"));
+                assert!(suffix.contains(
+                    "[ubs-phase] event=end phase=artifacts_collect source=ubs-worker \
+                     format=yocto provider=kubernetes status=ok duration_ms="
+                ));
+                assert!(log.len() <= log_bytes);
+            } else {
+                assert!(suffix.is_empty());
+                assert_eq!(log.len(), log_bytes);
+            }
+
+            let mut manifest = YoctoManifest {
+                outcome: collected.outcome as i32,
+                files: vec![staged_artifact, receipt("logfile", &log)],
+                output: collected.output.encode_to_vec(),
+            };
+            assert!(manifest.validate().is_err());
+            manifest.files.push(receipt("meta", b""));
+            assert!(manifest.validate().is_err());
+            manifest.files[2] = receipt("meta", &meta);
+            let mut frame = Vec::new();
+            manifest.write_frame(&mut frame)?;
+            let decoded = YoctoManifest::parse_logs(&frame)?;
+            assert_eq!(
+                decoded.files,
+                [
+                    artifact.clone(),
+                    receipt("logfile", &log),
+                    receipt("meta", &meta)
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_omits_unsafe_incomplete_or_over_budget_phase_transcripts() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let path = work.path().join(RUNNER_PHASES);
+        let mut log = tempfile::tempfile()?;
+        let limit = MAX_PHASE_TRANSCRIPT_BYTES as u64 * 2;
+        for bytes in [
+            &b"[ubs-phase] event=start phase=package_build \xff\n"[..],
+            b"[ubs-phase] event=start phase=package_build \x1b\n",
+            b"[ubs-phase] event=start phase=package_build \xe2\x80\xa8\n",
+            b"[ubs-phase] event=start phase=package_build",
+            b"unrelated tool output\n",
+            &vec![b'\n'; MAX_PHASE_TRANSCRIPT_BYTES + 1],
+        ] {
+            fs::write(&path, bytes)?;
+            assert_eq!(
+                append_phase_transcript(&mut log, work.path(), RUNNER_PHASES, limit)?,
+                0
+            );
+        }
+        let (span, mut record) =
+            phase_label(LogPhase::BuildrootInit, "Configure workspace").start();
+        record.push_str(&span.finish(true, None, None));
+        fs::write(&path, &record)?;
         assert_eq!(
-            decoded.files,
-            [artifact, receipt("logfile", &log), receipt("meta", &meta)]
+            append_phase_transcript(
+                &mut log,
+                work.path(),
+                RUNNER_PHASES,
+                record.len() as u64 - 1,
+            )?,
+            0
         );
+        let target = work.path().join("other");
+        fs::rename(&path, &target)?;
+        symlink(&target, &path)?;
+        assert_eq!(
+            append_phase_transcript(&mut log, work.path(), RUNNER_PHASES, limit)?,
+            0
+        );
+        assert_eq!(log.metadata()?.len(), 0);
         Ok(())
     }
 

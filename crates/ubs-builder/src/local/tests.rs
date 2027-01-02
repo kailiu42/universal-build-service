@@ -318,18 +318,28 @@ fn build_rejects_mutated_input_before_launch_without_modifying_the_work_root() -
     let identity =
         FreshRoot::directory(&baseline).prepare(&profile, budget(), run.install_key())?;
     fs::write(&source, b"tampered")?;
+    let mut log = Vec::new();
     let error = run
         .build(
             WorkRoot::directory(&work, identity),
             Session {
                 backend: Backend::Container(&mut MustNotLaunch),
                 cancellation: &LocalCancellation::default(),
-                events: &mut |_| {},
+                events: &mut |event| {
+                    if let LocalEvent::Log(bytes) = event {
+                        log.extend_from_slice(bytes);
+                    }
+                },
                 staging: staging.path(),
             },
         )
         .expect_err("modified recipe must not be admitted");
     assert!(error.to_string().contains("SHA-256 changed"));
+    let log = std::str::from_utf8(&log)?;
+    assert!(log.contains(
+        "event=end phase=inputs_fetch source=ubs-builder format=rpm provider=oci status=failed duration_ms="
+    ));
+    assert!(!log.contains("phase=provider_prepare"));
     assert_eq!(fs::read(work.join("marker"))?, b"unchanged");
     assert_eq!(fs::read_dir(work)?.count(), 1);
     Ok(())
@@ -570,19 +580,42 @@ fn install_disconnect_reports_failed_reap_instead_of_clean_credential() -> Resul
     fs::write(&source, b"expected")?;
     let run = LocalRun::new(public_inputs(&source, b"expected")?, profile(1), budget())?;
     let reaped = Rc::new(Cell::new(false));
+    let mut log = Vec::new();
     let error = run
         .install(
             FreshRoot::directory(target.path()),
             Session {
                 backend: Backend::Container(&mut DisconnectedRunner(Rc::clone(&reaped))),
                 cancellation: &LocalCancellation::default(),
-                events: &mut |_| {},
+                events: &mut |event| {
+                    if let LocalEvent::Log(bytes) = event {
+                        log.extend_from_slice(bytes);
+                    }
+                },
                 staging: staging.path(),
             },
         )
         .expect_err("lost transport must prevent a clean install");
     assert!(reaped.get());
     assert!(error.is::<ReapError>());
+    let log = std::str::from_utf8(&log)?;
+    let phases: Vec<_> = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("[ubs-phase] "))
+        .filter_map(|line| line.split_once(" source=").map(|(label, _)| label))
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "event=start phase=inputs_fetch",
+            "event=end phase=inputs_fetch",
+            "event=start phase=provider_prepare",
+            "event=end phase=provider_prepare",
+        ]
+    );
+    assert!(log.contains(
+        "event=end phase=provider_prepare source=ubs-builder format=rpm provider=oci status=failed duration_ms="
+    ));
     assert!(fs::read_dir(target.path())?.next().is_none());
     Ok(())
 }

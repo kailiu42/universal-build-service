@@ -27,10 +27,8 @@ use ubs_proto::builder::v1::{
 
 use order::Package;
 
-use super::{Context, WorkerControl, archive, tool_status};
-use crate::core::{
-    PESIGN_HANDOFF_FEATURE, PESIGN_REPACKAGE_FEATURE, ValidatedSpec, validate_output_name,
-};
+use super::{Context, LogPhase, WorkerControl, archive, tool_status};
+use crate::core::{PESIGN_REPACKAGE_FEATURE, ValidatedSpec, validate_output_name};
 
 pub(super) const RPM_TOPDIR: &str = "/ubs-build";
 pub(super) const RPM_SOURCES: &str = "ubs-build/SOURCES";
@@ -96,9 +94,51 @@ pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
 pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     let spec = context.spec;
     let wire = spec.spec();
-    let requires = |feature: &str| wire.required_features.iter().any(|name| name == feature);
-    let repackage = requires(PESIGN_REPACKAGE_FEATURE);
+    let repackage = wire
+        .required_features
+        .iter()
+        .any(|name| name == PESIGN_REPACKAGE_FEATURE);
     let baselibs = wire.options.as_ref().and_then(|options| options.baselibs) == Some(true);
+    let mode = if repackage {
+        recipe::BuildMode::Repackage
+    } else {
+        recipe::BuildMode::Build
+    };
+    let mut build = context.internal_phase(
+        LogPhase::BuildrootInit,
+        "Prepare RPM build environment",
+        |context| prepare_build(context, mode, repackage, baselibs),
+    )?;
+    context.package_build("rpmbuild", "Build RPM packages", |context| {
+        let (status, stderr) = context.capture_stderr(&mut build)?;
+        if !status.success() {
+            if launcher_failure(status) {
+                bail!("cannot start isolated rpmbuild: {status}");
+            }
+            context.report.outcome = Outcome::RecipeFailure as i32;
+            if status.code() == Some(DYNAMIC_EXIT) {
+                context.report.unmet_dynamic_requirements = dynamic_requirements(context, &stderr)?;
+            }
+            bail!("rpmbuild {} failed: {status}", mode.arg());
+        }
+        Ok(())
+    })?;
+
+    if baselibs {
+        make_baselibs(context)?;
+    }
+    context.phase(Phase::Check)?;
+    run_checks(context)
+}
+
+fn prepare_build(
+    context: &mut Context<'_>,
+    mode: recipe::BuildMode,
+    repackage: bool,
+    baselibs: bool,
+) -> Result<Command> {
+    let spec = context.spec;
+    let wire = spec.spec();
     context.prepare_identity()?;
     context.phase(Phase::Build)?;
     if !repackage {
@@ -117,7 +157,7 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     } else {
         changelog(context, &inside_recipe)?
     };
-    if requires(PESIGN_HANDOFF_FEATURE) || repackage || baselibs {
+    if spec.pesign_handoff() || repackage || baselibs {
         let top = checked_path(context.root, Path::new(RPM_TOPDIR.trim_start_matches('/')))?;
         use std::io::Write;
         // BRP's rpm query and the repackage recipe's nested rpmbuild do not
@@ -131,11 +171,6 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
         return Err(error.context("prepare RPM recipe"));
     }
     let mut build = chroot(context.root, RPMBUILD, true);
-    let mode = if repackage {
-        recipe::BuildMode::Repackage
-    } else {
-        recipe::BuildMode::Build
-    };
     let suppress_checks =
         recipe::rpmbuild_argv(&mut build, wire, spec.budget().jobs, &inside_recipe, mode);
     context.log(if suppress_checks {
@@ -143,23 +178,7 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     } else {
         b"recipe_checks=enabled format=rpm action=tool-decides\n"
     })?;
-    let (status, stderr) = context.capture_stderr(&mut build)?;
-    if !status.success() {
-        if launcher_failure(status) {
-            bail!("cannot start isolated rpmbuild: {status}");
-        }
-        context.report.outcome = Outcome::RecipeFailure as i32;
-        if status.code() == Some(DYNAMIC_EXIT) {
-            context.report.unmet_dynamic_requirements = dynamic_requirements(context, &stderr)?;
-        }
-        bail!("rpmbuild {} failed: {status}", mode.arg());
-    }
-
-    if baselibs {
-        make_baselibs(context)?;
-    }
-    context.phase(Phase::Check)?;
-    run_checks(context)
+    Ok(build)
 }
 
 struct BootstrapOrder {
@@ -580,8 +599,14 @@ fn run_checks(context: &mut Context<'_>) -> Result<()> {
             CheckKind::Postcheck => ("postcheck", postchecks(context)?),
             CheckKind::Rpmlint => ("rpmlint", rpmlint(context)?),
             CheckKind::FileValidation => {
-                let success = match validate_files(context) {
+                let validated = context.internal_phase(
+                    LogPhase::PostCheck,
+                    "Validate RPM file metadata",
+                    |context| validate_files(context),
+                );
+                let success = match validated {
                     Ok(()) => CheckOutcome::Passed,
+                    Err(error) if context.data_failed => return Err(error),
                     Err(error) => {
                         context.log(format!("RPM file validation: {error:#}\n").as_bytes())?;
                         CheckOutcome::Failed
@@ -634,7 +659,11 @@ fn postchecks(context: &mut Context<'_>) -> Result<Check> {
                 true,
             );
             command.envs([("BUILD_ROOT", "/"), ("TOPDIR", RPM_TOPDIR)]);
-            let status = context.command(&mut command)?;
+            let status = context.internal_phase(
+                LogPhase::PostCheck,
+                "Run RPM post-build check script",
+                |context| context.command(&mut command),
+            )?;
             if !status.success() {
                 return Ok((CheckOutcome::Failed, Some(status)));
             }
@@ -667,7 +696,13 @@ fn rpmlint(context: &mut Context<'_>) -> Result<Check> {
     command
         .arg("--info")
         .args(packages.iter().map(|path| Path::new("/").join(path)));
-    let status = context.command(&mut command)?;
+    let status = context.log_phase(
+        LogPhase::PostCheck,
+        "ubs-builder",
+        Some("rpmlint"),
+        "Run rpmlint",
+        |context| context.command(&mut command),
+    )?;
     Ok((
         if status.success() {
             CheckOutcome::Passed
@@ -965,6 +1000,7 @@ mod tests {
             log_limit: 0,
             log_offset: 0,
             data_failed: false,
+            log_tool_status: None,
             current: None,
             peak_disk: disk::DiskPeak::new(disk::DiskSource::SharedFilesystem),
             last_heartbeat: now,

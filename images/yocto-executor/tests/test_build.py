@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, redirect_stderr
 import hashlib
+import io
 import json
 from pathlib import Path
+import signal
 import socket
 import sys
 from tempfile import TemporaryDirectory
@@ -12,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
-from build import _artifacts, _units
+from build import _artifacts, _units, run
 from build_observations import UnitLogs, _Progress, _Sstate, install_progress
 
 
@@ -72,6 +74,82 @@ def _incoming(listener):
 
 
 class BuildResultsTests(unittest.TestCase):
+    def test_run_logs_the_bitbake_exit_and_reports_partial_results(self):
+        graph = {
+            "tids": {"bad": ("broken", "do_compile"), "good": ("independent", "do_compile")},
+            "deps": {"bad": set(), "good": set()},
+        }
+        log = io.StringIO()
+        with TemporaryDirectory() as raw:
+            top = Path(raw)
+
+            def bitbake(*args, extra_conf):
+                (extra_conf[0].parent / "runqueue.json").write_text(json.dumps({
+                    "deps": {"bad": [], "good": []}, "check_inapplicable": [], "check_tasks": [],
+                    "unihashes": {"bad": "a" * 64, "good": "b" * 64},
+                }), encoding="utf-8")
+                print("native BitBake output", file=sys.stderr)
+                return SimpleNamespace(returncode=23)
+
+            def tinfoil():
+                print("read configured graph", file=sys.stderr)
+                return nullcontext(SimpleNamespace(config_data=SimpleNamespace(
+                    getVar=lambda key: str(top / key),
+                )))
+
+            session = SimpleNamespace(
+                request={"targets": ["broken:compile", "independent:compile"]},
+                top=top, mirror=top / "mirror", artifacts=top / "artifacts", check_disabled_units=[],
+                run=bitbake, tinfoil=tinfoil,
+            )
+            with (redirect_stderr(log), patch("sources.preflight"),
+                  patch("build.target_argument", side_effect=lambda target: target),
+                  patch("build._identity_graph", return_value=(graph, {
+                      "broken": "broken", "independent": "independent",
+                  })),
+                  patch("build._read_outcomes", return_value=({"good"}, {"bad": 7}))):
+                report = run(session)
+        self.assertEqual({unit["unit"]: unit["status"]["code"] for unit in report["units"]},
+                         {"broken": "failed", "independent": "succeeded"})
+        self.assertIn("exit 7", report["units"][0]["status"]["details"])
+        lines = [line for line in log.getvalue().splitlines() if line and not line.startswith("=")]
+        self.assertEqual([line.split()[1:3] if line.startswith("[ubs-phase]") else line
+                          for line in lines], [
+            ["event=start", "phase=package_build"],
+            "native BitBake output",
+            ["event=end", "phase=package_build"],
+            ["event=start", "phase=post_check"],
+            "read configured graph",
+            ["event=end", "phase=post_check"],
+            ["event=start", "phase=artifacts_collect"],
+            ["event=end", "phase=artifacts_collect"],
+        ])
+        self.assertIn('command="bitbake -k --write-log"', lines[0])
+        self.assertNotIn("independent", lines[0])
+        self.assertRegex(lines[2], r"status=failed duration_ms=\d+ exit_code=23$")
+
+    def test_signaled_bitbake_logs_its_signal_before_missing_runqueue_error(self):
+        log = io.StringIO()
+        with TemporaryDirectory() as raw:
+            top = Path(raw)
+            result = SimpleNamespace(returncode=-signal.SIGTERM)
+            session = SimpleNamespace(
+                request={"targets": ["target"]}, top=top, mirror=top / "mirror",
+                check_disabled_units=[], run=lambda *_args, **_kwargs: result,
+            )
+            with (redirect_stderr(log), patch("sources.preflight"),
+                  patch("build.target_argument", side_effect=lambda target: target),
+                  self.assertRaisesRegex(RuntimeError,
+                                         f"status {-signal.SIGTERM} without a final runqueue")):
+                run(session)
+        self.assertRegex(
+            log.getvalue(),
+            r"(?m)^\[ubs-phase\] event=end phase=package_build source=bitbake format=yocto "
+            rf"status=failed duration_ms=\d+ signal={signal.SIGTERM}$",
+        )
+        self.assertRegex(log.getvalue(), r"event=end phase=post_check .*status=failed")
+        self.assertNotIn("phase=artifacts_collect", log.getvalue())
+
     def test_partial_failure_keeps_independent_success_and_identifies_transitive_blocker(self):
         names = ("broken", "middle", "leaf", "independent")
         hashes = {unit: str(i) * 64 for i, unit in enumerate(names)}

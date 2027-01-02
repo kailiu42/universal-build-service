@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+from log_phase import Phase
 from source_transport import AUTH_DIR, load_grants
 
 
@@ -330,8 +331,7 @@ class Session:
         revisions = self.request.get("revisions", {}) if self.mode != "resolve" else {}
         validate_datastore(data, self.expected, self.top, revisions, recipe=recipe)
 
-    @contextlib.contextmanager
-    def activate(self):
+    def _prepare_environment(self):
         if os.geteuid() == 0:
             raise RuntimeError("the runner must not run as root")
         check_workspace(self.top, podman=os.environ.get("UBS_PODMAN_WORKSPACE") == "1",
@@ -364,17 +364,18 @@ class Session:
         if tuple(__version__.split(".")[:2]) != ("2", "8"):
             raise ValueError("BitBake snapshot is not compatible with scarthgap")
         self.adapter = importlib.import_module("adapters.scarthgap")
-        if self.mode not in ("plan", "build"):
-            self.write_configuration()
-            yield self
-            return
 
-        from job_cache import JobCache
+    @contextlib.contextmanager
+    def activate(self):
+        with contextlib.ExitStack() as stack:
+            with Phase("buildroot_init", "yocto-runner", "Configure the BitBake workspace"):
+                self._prepare_environment()
+                if self.mode in ("plan", "build"):
+                    from job_cache import JobCache
 
-        cache = JobCache(self.top, Path(self.expected["PERSISTENT_DIR"]), self.mode)
-        with cache.activate() as pr_host:
-            self.expected["PRSERV_HOST"] = pr_host
-            self.write_configuration()
+                    cache = JobCache(self.top, Path(self.expected["PERSISTENT_DIR"]), self.mode)
+                    self.expected["PRSERV_HOST"] = stack.enter_context(cache.activate())
+                self.write_configuration()
             yield self
         if self.mode == "build":
             cache.write_delta()

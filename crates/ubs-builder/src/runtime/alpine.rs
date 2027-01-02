@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result, ensure};
 use rustix::fs::{Gid, Uid, chown};
 use ubs_proto::builder::v1::{FileRole, Outcome, Phase};
 
-use super::{BUILD_GID, BUILD_UID, Context};
+use super::{BUILD_GID, BUILD_UID, Context, LogPhase};
 use crate::core::validate_output_name;
 
 const TOP: &str = "/ubs-build";
@@ -75,6 +75,55 @@ pub(super) struct Expected {
 }
 
 pub(super) fn build(context: &mut Context<'_>) -> Result<Expected> {
+    let epoch = context.internal_phase(
+        LogPhase::BuildrootInit,
+        "Prepare Alpine build environment",
+        prepare_build,
+    )?;
+    let mut command = abuild(context, &epoch);
+    command.args([
+        "check_arch",
+        "validate",
+        "verify",
+        "unpack",
+        "prepare",
+        "build",
+    ]);
+    context.package_build("abuild", "Build Alpine packages", |context| {
+        let status = context.command(&mut command)?;
+        checked(context, status, "build")
+    })?;
+
+    context.phase(Phase::Check)?;
+    let spec = context.spec;
+    if spec.spec().checks.as_ref().and_then(|c| c.recipe_checks) == Some(false) {
+        context.log(b"recipe_checks=disabled format=alpine action=skip-ubs_check\n")?;
+    } else {
+        context.log(b"recipe_checks=enabled format=alpine action=ubs_check-tool-decides\n")?;
+        let mut check = abuild(context, &epoch);
+        check.arg("ubs_check");
+        context.log_phase(
+            LogPhase::PostCheck,
+            "ubs-builder",
+            Some("abuild"),
+            "Run Alpine recipe checks",
+            |context| {
+                let status = context.command(&mut check)?;
+                checked(context, status, "check")
+            },
+        )?;
+    }
+
+    let (status, output) = context.capture(abuild(context, &epoch).arg("listpkg"))?;
+    checked(context, status, "listpkg")?;
+    let limit = spec.spec().limits.as_ref().context("missing limits")?;
+    let expected = expected_outputs(&output, limit.max_output_files)
+        .inspect_err(|_| context.report.outcome = Outcome::RecipeFailure as i32)?;
+    rootpkg(context, &epoch)?;
+    Ok(expected)
+}
+
+fn prepare_build(context: &mut Context<'_>) -> Result<String> {
     context.prepare_identity()?;
     context.phase(Phase::Build)?;
     let root = context.root;
@@ -115,42 +164,16 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<Expected> {
         }
     }
 
-    let epoch = match spec.spec().options.as_ref().and_then(|o| o.buildtime) {
-        Some(time) => time.to_string(),
-        None => fs::metadata(&recipe)?
-            .modified()?
-            .duration_since(UNIX_EPOCH)?
-            .as_secs()
-            .to_string(),
-    };
-    let mut command = abuild(context, &epoch);
-    command.args([
-        "check_arch",
-        "validate",
-        "verify",
-        "unpack",
-        "prepare",
-        "build",
-    ]);
-    let status = context.command(&mut command)?;
-    checked(context, status, "build")?;
-
-    context.phase(Phase::Check)?;
-    if spec.spec().checks.as_ref().and_then(|c| c.recipe_checks) == Some(false) {
-        context.log(b"recipe_checks=disabled format=alpine action=skip-ubs_check\n")?;
-    } else {
-        context.log(b"recipe_checks=enabled format=alpine action=ubs_check-tool-decides\n")?;
-        let status = context.command(abuild(context, &epoch).arg("ubs_check"))?;
-        checked(context, status, "check")?;
-    }
-
-    let (status, output) = context.capture(abuild(context, &epoch).arg("listpkg"))?;
-    checked(context, status, "listpkg")?;
-    let limit = spec.spec().limits.as_ref().context("missing limits")?;
-    let expected = expected_outputs(&output, limit.max_output_files)
-        .inspect_err(|_| context.report.outcome = Outcome::RecipeFailure as i32)?;
-    rootpkg(context, &epoch)?;
-    Ok(expected)
+    Ok(
+        match spec.spec().options.as_ref().and_then(|o| o.buildtime) {
+            Some(time) => time.to_string(),
+            None => fs::metadata(&recipe)?
+                .modified()?
+                .duration_since(UNIX_EPOCH)?
+                .as_secs()
+                .to_string(),
+        },
+    )
 }
 
 fn inside(root: &Path, absolute: &str) -> PathBuf {
@@ -241,8 +264,10 @@ rm "$1.pub"
         command
             .env("PACKAGER_PRIVKEY", key_home.join("signing.rsa"))
             .arg("rootpkg");
-        let status = context.command(&mut command)?;
-        checked(context, status, "rootpkg")
+        context.package_build("abuild", "Package Alpine build outputs", |context| {
+            let status = context.command(&mut command)?;
+            checked(context, status, "rootpkg")
+        })
     })();
     // Context::command stops and reaps tool descendants before returning.
     key.close().context("remove Alpine temporary signing key")?;

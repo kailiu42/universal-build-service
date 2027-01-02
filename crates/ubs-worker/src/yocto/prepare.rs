@@ -29,7 +29,7 @@ use ubs_storage_client::{
     worker::CapabilitySource,
 };
 
-use super::{Completion, Host, Job, Request, Stage, Workload, cache, executor, request};
+use super::{Completion, Host, Job, PhaseLog, Request, Stage, Workload, cache, executor, request};
 
 const REPORT_LIMIT: u64 = 16 * 1024 * 1024;
 const ARCHIVE_LIMIT: usize = 64 * 1024 * 1024;
@@ -294,15 +294,19 @@ pub(super) async fn collect(
     report: Vec<u8>,
     mut completion: Completion,
     limit: u64,
+    phase: Option<PhaseLog<'_>>,
 ) -> Completion {
     if completion.outcome != JobOutcome::Succeeded {
         return completion;
     }
     let work = work.to_owned();
     let dest = job.root.join("prepare-results");
-    match tokio::task::spawn_blocking(move || stage_files(stage, &work, &dest, &report, limit))
-        .await
-    {
+    let result =
+        tokio::task::spawn_blocking(move || stage_files(stage, &work, &dest, &report, limit)).await;
+    if let Some(phase) = phase {
+        phase.finish(matches!(&result, Ok(Ok(_))));
+    }
+    match result {
         Ok(Ok(files)) => completion.files = files,
         _ => {
             completion.outcome = JobOutcome::Failed;

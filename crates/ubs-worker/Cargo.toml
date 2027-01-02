@@ -41,6 +41,7 @@ socket2 = { workspace = true, features = ["all"] }
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+time = { workspace = true, features = ["parsing"] }
 tokio = { workspace = true, features = ["fs", "process", "signal", "io-util", "sync"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }

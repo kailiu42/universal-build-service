@@ -16,7 +16,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use rustix::fs::{Gid, Mode, OFlags, Uid, chown, open, openat};
 use ubs_proto::builder::v1::{self, FileRole, Outcome, Phase};
 
-use super::{BUILD_GID, BUILD_UID, Context};
+use super::{BUILD_GID, BUILD_UID, Context, LogPhase};
 use crate::core::{debian as declarations, debian_arch};
 
 pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
@@ -32,6 +32,18 @@ const OUTPUT: &str = "/ubs-build/DEBS";
 const HOME: &str = "/ubs-build/home";
 
 pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
+    let mut build = context.internal_phase(
+        LogPhase::BuildrootInit,
+        "Prepare and unpack Debian sources",
+        prepare_build,
+    )?;
+    context.package_build("dpkg-buildpackage", "Build Debian packages", |context| {
+        checked(context, &mut build, "dpkg-buildpackage")
+    })?;
+    context.phase(Phase::Check)
+}
+
+fn prepare_build(context: &mut Context<'_>) -> Result<Command> {
     context.prepare_identity()?;
     context.phase(Phase::Build)?;
     let home = context.root.join(HOME.trim_start_matches('/'));
@@ -112,8 +124,7 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     } else {
         b"recipe_checks=enabled format=debian action=tool-decides\n"
     })?;
-    checked(context, &mut build, "dpkg-buildpackage")?;
-    context.phase(Phase::Check)
+    Ok(build)
 }
 
 fn configure_build_environment(

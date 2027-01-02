@@ -589,10 +589,10 @@ impl Job {
                 )
                 .await);
         };
-        let execution = if input.is_some() {
-            Execution::RootlessPodman
+        let (execution, provider) = if input.is_some() {
+            (Execution::RootlessPodman, "podman")
         } else {
-            Execution::NativeKvm
+            (Execution::NativeKvm, "kvm")
         };
         let plan = executor::validate(&self.runtime.config, &info, self.pesign_admitted, execution);
         let plan = match plan {
@@ -631,12 +631,26 @@ impl Job {
             )));
             return Ok(result);
         }
+        let (fetch, line) = executor::input_fetch(&plan, provider);
+        let fetch = match executor::append_log(&self.root, line.as_bytes()).await {
+            Ok(()) => Some(fetch),
+            Err(error) => {
+                tracing::warn!(%error, "could not write build input start marker");
+                None
+            }
+        };
         let mut cancel = self.cancel.clone();
         let inputs = tokio::select! {
             biased;
             _ = cancel.wait_for(|mode| *mode != CancelMode::Unspecified) => None,
             result = self.prepare(&plan, input) => Some(result),
         };
+        if let Some(fetch) = fetch {
+            let line = fetch.finish(matches!(&inputs, Some(Ok(_))), None, None);
+            if let Err(error) = executor::append_log(&self.root, line.as_bytes()).await {
+                tracing::warn!(%error, "could not write build input end marker");
+            }
+        }
         let inputs = match inputs {
             None => {
                 return Ok(self
