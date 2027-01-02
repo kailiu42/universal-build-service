@@ -17,7 +17,7 @@ their recipes.
 | lzop | `1.04-4` | Links against the pinned base `lzo` package; compression round trip |
 | oniguruma | `6.9.10-1` | Source basename differs from package name |
 | uthash | `2.3.0-1` | Architecture-independent headers; source renamed by PKGBUILD |
-| which | `2.25-1` | GNU release tarball and executable version probe |
+| which | `2.25-1` | GNU release tarball from the kernel.org mirror and executable version probe |
 
 The libpng tarball comes from the direct download path for the
 [libpng 1.6.43 release](https://sourceforge.net/projects/libpng/files/libpng16/1.6.43/).

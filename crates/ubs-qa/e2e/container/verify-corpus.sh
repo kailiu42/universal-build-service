@@ -66,7 +66,8 @@ rpm_version() {
 }
 
 zypp() {
-    zypper --non-interactive --reposd-dir "$scratch/repos" --cache-dir "$scratch/cache" "$@"
+    zypper --non-interactive --reposd-dir "$scratch/repos" \
+        --servicesd-dir "$scratch/services" --cache-dir "$scratch/cache" "$@"
 }
 
 dnf_repo() {
@@ -98,7 +99,7 @@ apk_checked() {
 
 case "$client" in
     zypper)
-        mkdir "$scratch/repos"
+        mkdir "$scratch/repos" "$scratch/services"
         cp "$input/ca.crt" /etc/pki/trust/anchors/ubs-e2e.crt
         update-ca-certificates
         rpm_project_key
