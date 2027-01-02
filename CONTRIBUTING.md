@@ -40,7 +40,11 @@ invariant.
 
 Reimplement upstream behavior from its contracts and compatibility tests,
 rather than translating upstream code line by line. Review license terms when
-adopting source or adding dependencies.
+adopting source or adding dependencies. The GPL-2.0-or-later
+[solver oracle](tools/solver-oracle) is only a black-box test tool, not part
+of any crate or production binary. Vendored
+[libsolv](third_party/libsolv/libsolv) retains its BSD-3-Clause license;
+see [NOTICE](NOTICE) for the full list of exceptions.
 
 ## PR checks
 
@@ -105,7 +109,7 @@ changes to `webui/security-headers.json` run the `ubs-webui` Rust tests.
 Any path outside this allowlist, a non-PR run, or a missing or failed
 change plan requires all Rust test shards to pass.
 On PRs, `test` also requires each selected `recipe-corpus`, `loom`, `miri`,
-`asan-solv`, and `source-corpus` job to pass. Unselected verification jobs
+`asan-solv`, `solver-corpus`, and `source-corpus` job to pass. Unselected verification jobs
 are skipped before a runner is allocated.
 
 Paths in the table are relative to the repository root. A crate's
@@ -114,16 +118,17 @@ dependencies through normal and build dependencies.
 
 | Runs | Changed inputs |
 | --- | --- |
-| All conditional jobs except `recipe-corpus` and `xml-corpus` | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, or any path under `crates/` that no longer maps to a workspace member |
+| All conditional jobs except `recipe-corpus`, `solver-corpus`, and `xml-corpus` | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, or any path under `crates/` that no longer maps to a workspace member |
 | `helm` | `deploy/helm/**`, `deploy/kind/**`, `deploy/staging/**`, `deploy/container/*.sh`, or the `ubs-admin` dependency closure |
 | `proto` | `crates/ubs-proto/**` |
 | `fuzz-smoke` | Dependency closures of the packages in `verify-plan.fuzz`; changes under a crate's `fuzz/` count as changes to that crate |
 | `loom` | Dependency closures of the packages in `verify-plan.loom` |
 | `miri` | `ubs-solv-sys` dependency closure |
 | `asan-solv` | `ubs-solv-sys` and `ubs-solv` dependency closures |
-| `miri` and `asan-solv` | `.github/actions/verify-solv/**` |
+| `miri` and `asan-solv` | `.github/actions/verify-solv/**` or `third_party/libsolv/**` |
 | `fuzz-smoke`, `loom`, `miri`, and `asan-solv` | `architecture.toml`, `.github/verify-tools.env`, or `.github/scripts/verify-plan.jq` |
 | `source-corpus` | `ubs-source` dependency closure, including `crates/ubs-source/tests/fixtures/source-corpus/**` |
+| `solver-corpus` | `crates/ubs-solv/**`, `crates/ubs-solv-sys/**`, `crates/ubs-scheduler/**`, `testdata/solver/**`, `third_party/libsolv/**`, `tools/solver-oracle/**`, `deploy/staging/seed/slfo.prjconf`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, `.github/workflows/solv.yml`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, or `xtask/src/architecture/changes/tests.rs` |
 | `recipe-corpus` | `crates/ubs-buildrecipe/**`, `crates/ubs-worker/src/executor/native_inputs.rs`, `crates/ubs-worker/src/executor/native_inputs/**`, `deploy/staging/seed/slfo.prjconf`, `deploy/staging/seed/prjconf`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, `xtask/src/architecture/changes/tests.rs`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, `.github/scripts/test-gate.jq`, or `.github/scripts/test-gate-test.sh` |
 | `xml-corpus` | `crates/ubs-model/**`, `crates/ubs-source/**`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, `xtask/src/architecture/changes/tests.rs`, `.github/actions/ci-changes/**`, or `.github/workflows/ci.yml` |
 
@@ -133,8 +138,9 @@ across the full plan; the plan fails if that would give any target less than 20s
 
 The filters fail open: if `changes` fails or is skipped, eligible jobs run
 without path filtering. An absent verification output also runs the
-corresponding job on a PR. CI runs `helm`, `proto`, `fuzz-smoke`, and
-`recipe-corpus` on pushes to `main`, scheduled runs, and manual runs.
+corresponding job on a PR. CI runs `helm`, `proto`, `fuzz-smoke`,
+`recipe-corpus`, and `solver-corpus` on pushes to `main`, scheduled runs,
+and manual runs.
 CI's `loom`, `miri`, `asan-solv`, and `source-corpus` jobs run only on
 PRs; Loom reports a skip if no crate declares a model package. A new
 commit cancels superseded PR runs in both **CI** and **Base images**.
@@ -212,6 +218,13 @@ cargo +"$NIGHTLY_TOOLCHAIN" miri setup
 cargo +"$NIGHTLY_TOOLCHAIN" miri test --locked -p ubs-solv-sys
 CC=clang UBS_SOLV_SANITIZE=address,undefined RUSTFLAGS=-Zsanitizer=address \
   cargo +"$NIGHTLY_TOOLCHAIN" test --locked -p ubs-solv-sys -p ubs-solv --target x86_64-unknown-linux-gnu
+```
+
+Use the [solver corpus](testdata/solver) to compare against the committed
+golden results without running the oracle:
+
+```sh
+bash testdata/solver/tools/run-golden.sh cargo run --locked -q -p ubs-solv --example case-runner --
 ```
 
 If a verification tool found the defect your commit fixes, add

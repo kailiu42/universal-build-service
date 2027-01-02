@@ -1,7 +1,8 @@
 use std::{env, path::PathBuf};
 
 fn main() {
-    let source = PathBuf::from("vendor/libsolv");
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../third_party/libsolv/libsolv");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed=native.c");

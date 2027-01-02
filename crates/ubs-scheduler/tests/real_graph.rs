@@ -17,7 +17,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use common::{Fixture, Package, Project, REPO, corpus_repo};
-use corpus::{ARCH, Corpus, Golden, Graph, PackageResult};
+use corpus::{ARCH, Corpus, Golden, Graph};
 use serde_json::json;
 use ubs_buildrecipe::prjconf::{BuildConfig, RepositoryFormat};
 use ubs_db::build::{
@@ -59,10 +59,9 @@ const MAX_WAVES: u8 = 4;
 const LARGE: usize = 3000;
 
 fn dependencies<'a>(golden: &'a Golden, name: &str) -> &'a [String] {
-    match &golden.packages[name] {
-        PackageResult::Deps { deps } => deps,
-        PackageResult::Errors { errors } => panic!("{name}: cannot schedule unresolved {errors:?}"),
-    }
+    let result = &golden.packages[name];
+    assert!(result.ok, "{name}: cannot schedule unresolved package");
+    &result.packages
 }
 
 fn closure<'a, 's>(
@@ -237,8 +236,7 @@ async fn real_graph() -> Result<()> {
             .filter(|members| {
                 members.len() > 1
                     && members.iter().all(|name| {
-                        !name.contains(':')
-                            && matches!(golden.packages.get(name), Some(PackageResult::Deps { .. }))
+                        !name.contains(':') && golden.packages.get(name).is_some_and(|pkg| pkg.ok)
                     })
             })
             .collect::<Vec<_>>();
@@ -785,10 +783,7 @@ async fn large_check(corpus: &Corpus) -> Result<serde_json::Value> {
         .iter()
         .filter(|source| {
             !source.name.contains(':')
-                && matches!(
-                    golden.packages.get(&source.name),
-                    Some(PackageResult::Deps { .. })
-                )
+                && golden.packages.get(&source.name).is_some_and(|pkg| pkg.ok)
         })
         .take(LARGE)
         .map(|source| source.name.as_str())

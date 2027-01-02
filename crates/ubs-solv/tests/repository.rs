@@ -10,7 +10,7 @@ use ubs_solv::{BinRef, BinaryInfo, DistType, Pool, PrpNotReady, RepoOrder, SolvE
 
 const BUSYBOX: &str = "busybox-1.37.0-r24.apk";
 const BUSYBOX_BINSH: &str = "busybox-binsh-1.37.0-r24.apk";
-const APK_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/difftest/corpus");
+const APK_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/solver/corpus");
 
 struct FixtureDirectory(std::path::PathBuf);
 
@@ -501,7 +501,7 @@ fn apk_full_snapshots_keep_remote_origin_and_group_only_local_catalog_owners() {
 fn apk_v2_ingestion_rejects_bad_control_and_keeps_repository_on_failed_update() {
     let fixtures = FixtureDirectory::new();
     let dir = &fixtures.0;
-    let apk = include_bytes!("../difftest/corpus/busybox-binsh-1.37.0-r24.apk");
+    let apk = include_bytes!("../../../testdata/solver/corpus/busybox-binsh-1.37.0-r24.apk");
     // First two gzip members of this pinned fixture: 725 signature bytes,
     // then 561 control bytes. Header ingestion does not inspect the payload.
     let control_end = 725 + 561;

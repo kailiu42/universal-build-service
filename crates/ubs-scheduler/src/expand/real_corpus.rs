@@ -10,9 +10,9 @@ use serde_json::json;
 use ubs_buildrecipe::prjconf::RepositoryFormat;
 use ubs_model::types::{MultibuildName, Prpa};
 
-use super::{Expanded, Prepared, PreparedPackage, RepoOrder, expand, expand_loaded, solv_list};
+use super::{Expanded, Prepared, PreparedPackage, RepoOrder, expand, expand_loaded, solv_text};
 use crate::solv::RepositorySolv;
-use corpus::{ARCH, Corpus, Graph, PackageResult};
+use corpus::{ARCH, Corpus, Graph};
 use corpus_solv::{new_pool, snapshot_bytes};
 
 fn prepared(corpus: &Corpus, graph: &Graph) -> Result<(Prepared, RepositoryFormat)> {
@@ -168,21 +168,17 @@ fn compare_graph(corpus: &Corpus, distro: &str) -> Result<()> {
             .tracked
             .get(name.as_str())
             .with_context(|| format!("{distro}/{name}: no expansion result"))?;
-        match (expected, actual) {
-            (PackageResult::Deps { deps }, Ok(actual)) => {
-                assert_eq!(
-                    *deps,
-                    solv_list(actual).map_err(anyhow::Error::msg)?,
-                    "{distro}/{name}"
-                );
+        match (expected.ok, actual) {
+            (true, Ok(actual)) => {
+                let mut packages = actual
+                    .iter()
+                    .map(solv_text)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(anyhow::Error::msg)?;
+                packages.sort_unstable();
+                assert_eq!(packages, expected.packages, "{distro}/{name}");
             }
-            (PackageResult::Errors { errors }, Err(actual)) => {
-                assert_eq!(
-                    *errors,
-                    solv_list(&actual.diagnostics).map_err(anyhow::Error::msg)?,
-                    "{distro}/{name}"
-                );
-            }
+            (false, Err(_)) => {}
             _ => anyhow::bail!("{distro}/{name}: expected {expected:?}, got {actual:?}"),
         }
     }
@@ -193,7 +189,12 @@ fn compare_graph(corpus: &Corpus, distro: &str) -> Result<()> {
     );
     assert_eq!(names(&expanded.order), golden.order, "{distro}: order");
     assert_eq!(groups(&expanded.cycles), golden.cycles, "{distro}: cycles");
-    assert_eq!(groups(&expanded.sccs), golden.sccs, "{distro}: SCCs");
+    let mut sccs = groups(&expanded.sccs);
+    for scc in &mut sccs {
+        scc.sort_unstable();
+    }
+    sccs.sort_unstable();
+    assert_eq!(sccs, golden.sccs, "{distro}: SCCs");
     println!(
         "{distro}: {} packages; {} SCCs (largest {}); expand/sort {:?}",
         graph.packages.len(),

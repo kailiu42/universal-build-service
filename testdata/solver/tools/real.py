@@ -24,7 +24,8 @@ import xml.etree.ElementTree as ET
 
 
 HERE = Path(__file__).resolve().parent
-CORPUS = HERE / "real"
+ROOT = HERE.parents[2]
+CORPUS = HERE.parent / "real"
 COMMON = "{http://linux.duke.edu/metadata/common}"
 RPM = "{http://linux.duke.edu/metadata/rpm}"
 FILELISTS = "{http://linux.duke.edu/metadata/filelists}"
@@ -97,7 +98,7 @@ def fetch(specs, workspace, full=False):
 
 def oracle(workspace, mode, data):
     return json.loads(subprocess.check_output(
-        ["bash", str(HERE / "oracle/run.sh"), mode],
+        ["bash", str(ROOT / "tools/solver-oracle/run.sh"), mode],
         input=json.dumps(data).encode(),
         env={**os.environ, "UBS_SOLV_WORKDIR": str(workspace)},
     ))
@@ -497,7 +498,7 @@ def project_config(spec, target, downloads):
             "-c", 'exec cat "$OBS_BUILD/configs/$1.conf"', "project-config", name,
         ]))
     else:
-        source = HERE.parents[2] / config if "/" in config else CORPUS / config
+        source = ROOT / config if "/" in config else CORPUS / config
         if source.resolve() != target.resolve():
             shutil.copyfile(source, target)
     if overlay := spec.get("prjconf_overlay"):
@@ -517,7 +518,7 @@ def case_specs(spec):
         order = repositories[::-1] if data.pop("reverse_repositories", False) else repositories
         yield {
             **data, "name": f"{spec['name']}/{case['name']}",
-            "kind": "whatprovides" if "queries" in case else "expand",
+            "kind": "providers" if "queries" in case else "expand",
             "pool": {"dist": spec["dist"], "repositories": order},
         }
 

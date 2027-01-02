@@ -50,11 +50,11 @@ async fn alpine_dependencies_download_as_one_batch_and_report_offline_cache_dama
     for (name, body) in [
         (
             BUSYBOX,
-            include_bytes!("../../ubs-solv/difftest/corpus/busybox-1.37.0-r24.apk").as_slice(),
+            include_bytes!("../../../testdata/solver/corpus/busybox-1.37.0-r24.apk").as_slice(),
         ),
         (
             BINSH,
-            include_bytes!("../../ubs-solv/difftest/corpus/busybox-binsh-1.37.0-r24.apk")
+            include_bytes!("../../../testdata/solver/corpus/busybox-binsh-1.37.0-r24.apk")
                 .as_slice(),
         ),
         ("TRAILER!!!", &[]),

@@ -82,7 +82,7 @@ fn alpine_headers() -> Result<Vec<BinaryInfo>> {
         ("busybox-binsh-1.37.0-r24.apk", BINSH_HDR),
         ("coreutils-9.7-r1.apk", COREUTILS_HDR),
     ];
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ubs-solv/difftest/corpus");
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/solver/corpus");
     let bins = PACKAGES.map(|(path, hdr)| BinRef {
         path: Path::new(path),
         id: hdr,
@@ -153,7 +153,7 @@ fn assert_dependencies(info: &BuildInfo, view: View, binsh: &str, coreutils: &st
     // Preinstall/Support tokens unless explicitly named: the qualified busybox
     // request resolves it for installation but doesn't make it a metadata input.
     // Build::Apk::parse translates ~ to =~. The reference provider relation and
-    // diagnostic spellings are in the BSSolv/libsolv pins in difftest/oracle.
+    // diagnostic spellings are from the BSSolv/libsolv pins in tools/solver-oracle.
     let bdep = |name, source, version, release, arch, checksum, flags| {
         // The on-disk jobs additionally pin UBS's catalog producer and filename.
         let pin = match view {

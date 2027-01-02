@@ -5,11 +5,16 @@ Unless explicitly stated otherwise in a crate or subdirectory, source code
 and assets in this repository are licensed under the Apache License,
 Version 2.0 (see LICENSE).
 
-Exceptions (GPL-licensed components and fixtures):
+Exceptions (components and fixtures with other licenses):
 - crates/ubs-solv (GPL-2.0-or-later; see crates/ubs-solv/LICENSE)
-- crates/ubs-solv-sys (GPL-2.0-or-later AND BSD-3-Clause; vendored libsolv
-  is BSD-3-Clause; see crates/ubs-solv-sys/LICENSE)
+- crates/ubs-solv-sys (GPL-2.0-or-later Rust and native shim, statically linked
+  with BSD-3-Clause libsolv; see crates/ubs-solv-sys/LICENSE)
 - crates/ubs-buildrecipe (GPL-2.0-only OR GPL-3.0-only; see crates/ubs-buildrecipe/LICENSE)
+- third_party/libsolv/libsolv (BSD-3-Clause; see third_party/libsolv/libsolv/LICENSE.BSD)
+- tools/solver-oracle (GPL-2.0-or-later; black-box oracle used only by tests,
+  not included in any crate or production binary)
+- testdata/solver (UBS-authored fixtures are Apache-2.0; distribution fixtures
+  retain their upstream licenses; see testdata/solver/PROVENANCE.md)
 - images/yocto-executor (GPL-2.0-only; standalone BitBake subprocess runner)
 - crates/ubs-qa/fixtures/pesign (GPL-2.0-only; Linux kernel module test fixture)
 - deploy/worker/obs-build-podman-dsc.patch (GPL-2.0-only OR GPL-3.0-only; upstream obs-build patch)

@@ -27,7 +27,7 @@ impl Corpus {
         Self {
             full: full.is_some(),
             root: full.map_or_else(
-                || Path::new(env!("CARGO_MANIFEST_DIR")).join("../ubs-solv/difftest/real"),
+                || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/solver/real"),
                 PathBuf::from,
             ),
         }
@@ -202,8 +202,8 @@ pub(super) struct Golden {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(super) enum PackageResult {
-    Deps { deps: Vec<String> },
-    Errors { errors: Vec<String> },
+pub(super) struct PackageResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub packages: Vec<String>,
 }

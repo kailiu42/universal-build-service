@@ -110,6 +110,8 @@ Exceptions:
   GPL-2.0-or-later (see each crate's `LICENSE`).
 - [`crates/ubs-buildrecipe`](crates/ubs-buildrecipe) remains under
   GPL-2.0-only OR GPL-3.0-only (see its `LICENSE`).
+- [`tools/solver-oracle`](tools/solver-oracle) is GPL-2.0-or-later and used
+  only as a black box in tests; no crate or production binary includes it.
 - [`images/yocto-executor`](images/yocto-executor) remains under
   GPL-2.0-only (standalone BitBake subprocess runner).
 - [`deploy/worker/kernel-ubs`](deploy/worker/kernel-ubs) packaging
@@ -117,7 +119,7 @@ Exceptions:
   `GPL-2.0-or-later` / `GPL-2+` for the packaged Linux kernel and initramfs
   payloads.
 - Vendored third-party source keeps its own license, including libsolv in
-  [`crates/ubs-solv-sys/vendor/libsolv`](crates/ubs-solv-sys/vendor/libsolv)
+  [`third_party/libsolv/libsolv`](third_party/libsolv/libsolv)
   (BSD-3-Clause).
 
 Distributed binaries that link the GPL-licensed crates (`ubs-backend`,

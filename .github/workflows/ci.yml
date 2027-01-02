@@ -392,9 +392,16 @@ jobs:
       - *test-deps
       - *test-cache
       - *test-images
-      - run: cargo test --locked -p ubs-solv --test real_corpus -- --ignored
+      - run: bash testdata/solver/tools/run-golden.sh cargo run --locked -q -p ubs-solv --example case-runner --
+      - run: python3 -m unittest testdata/solver/tools/test_diff.py
       - run: cargo test --locked -p ubs-scheduler --lib expand::real_corpus::curated_graph -- --ignored --exact
       - run: cargo test --locked -p ubs-scheduler --test real_graph -- --ignored
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: solver-golden-report
+          path: target/solv-difftest/golden/report.json
+          if-no-files-found: ignore
 
   source-corpus:
     needs: changes

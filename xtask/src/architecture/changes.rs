@@ -171,15 +171,19 @@ pub(super) fn select<'a>(
             reasons.entry("loom").or_insert(path);
         }
         let verify_solv = verify || path.starts_with(".github/actions/verify-solv/");
-        if verify_solv || affected(&miri) {
+        let vendored_libsolv = path.starts_with("third_party/libsolv/");
+        if verify_solv || vendored_libsolv || affected(&miri) {
             reasons.entry("miri").or_insert(path);
         }
-        if verify_solv || affected(&asan_solv) {
+        if verify_solv || vendored_libsolv || affected(&asan_solv) {
             reasons.entry("asan_solv").or_insert(path);
         }
         if path.starts_with("crates/ubs-solv/")
             || path.starts_with("crates/ubs-solv-sys/")
             || path.starts_with("crates/ubs-scheduler/")
+            || path.starts_with("testdata/solver/")
+            || vendored_libsolv
+            || path.starts_with("tools/solver-oracle/")
             || path.starts_with(".github/actions/ci-changes/")
             || matches!(
                 path,

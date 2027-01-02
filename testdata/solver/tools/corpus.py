@@ -44,7 +44,7 @@ def acquire(workdir, pkg, cache):
 
 
 def main(mode, workdir, cache):
-    testdir = Path(__file__).resolve().parent
+    testdir = Path(__file__).resolve().parents[1]
     with (testdir / "corpus.toml").open("rb") as manifest:
         repos = tomllib.load(manifest)["repository"]
     if mode == "snapshot":

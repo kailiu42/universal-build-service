@@ -9,6 +9,8 @@
 !build/**
 !crates/
 !crates/**
+!third_party/
+!third_party/**
 !xtask/
 !xtask/**
 !webui/

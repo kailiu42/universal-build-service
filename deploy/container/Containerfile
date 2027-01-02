@@ -118,7 +118,7 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     && install -m644 deploy/container/licenses/GPL-3.0.txt /out/ \
     && cargo about generate --workspace --locked --fail --config deploy/container/about.toml \
          --output-file /out/THIRD-PARTY-LICENSES.html deploy/container/about.hbs \
-    && install -m644 crates/ubs-solv-sys/vendor/libsolv/LICENSE.BSD /out/libsolv-LICENSE.BSD
+    && install -m644 third_party/libsolv/libsolv/LICENSE.BSD /out/libsolv-LICENSE.BSD
 
 FROM guest-agent-builder AS release-build
 ARG BUILDARCH

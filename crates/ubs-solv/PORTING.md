@@ -1,6 +1,6 @@
 # OBS solver compatibility
 
-The reference is [perl-BSSolv `9c0a99d7`](https://github.com/openSUSE/perl-BSSolv/tree/9c0a99d71b50760f4375f6d6a3066b9e13089895). `ubs-solv` runs without Perl. The Perl build is only used by the differential test runner.
+The reference is [perl-BSSolv `9c0a99d7`](https://github.com/openSUSE/perl-BSSolv/tree/9c0a99d71b50760f4375f6d6a3066b9e13089895). `ubs-solv` runs without Perl. The Perl build is only used by the [black-box test oracle](../../tools/solver-oracle).
 
 The port and adapted test cases use the GPL option of perl-BSSolv's license. The upstream XS source is copyright © 2009–2017 SUSE Linux Products GmbH; the upstream README credits Michael Schroeder.
 
@@ -15,6 +15,6 @@ The port and adapted test cases use the GPL option of perl-BSSolv's license. The
 
 Select the distribution before importing packages. Load repositories in OBS path order, then build the provider index. `Pool::whatprovides` reads the same testcase dependency format as `pkg2data`; `ExpandRequest::from_args` reads OBS build arguments. Package and repository IDs are pool-local. Metadata functions operate on bytes; the ordering of dependencies and the spelling of metadata lines can affect rebuild decisions.
 
-The port fails closed instead of keeping partially read `.solv` caches. A caller can regenerate a rejected cache from binaries. The scheduler does not use repositories requiring modules or download-on-demand, and header import rejects `.obsbinlnk` rather than silently omitting those packages. See the [differential registry](difftest/known-differences.toml) for tested differences.
+The port fails closed instead of keeping partially read `.solv` caches. A caller can regenerate a rejected cache from binaries. The scheduler does not use repositories requiring modules or download-on-demand, and header import rejects `.obsbinlnk` rather than silently omitting those packages. The [differential registry](../../testdata/solver/known-differences.toml) records any exceptions to golden comparison.
 
-The integration tests map the upstream expansion fixtures to `tests/expander.rs` and the cycle and diff-depth fixtures to `tests/graph_meta.rs`. `tests/repository.rs` covers the cache and header-import contract. Run both crates with `cargo test --locked -p ubs-solv-sys -p ubs-solv`. See [difftest](difftest/README.md) for the five-distribution corpus and oracle.
+The integration tests map the upstream expansion fixtures to `tests/expander.rs` and the cycle and diff-depth fixtures to `tests/graph_meta.rs`. `tests/repository.rs` covers the cache and header-import contract. Run both crates with `cargo test --locked -p ubs-solv-sys -p ubs-solv`. See the [solver corpus](../../testdata/solver) for the five-distribution corpus and instructions for running the oracle.

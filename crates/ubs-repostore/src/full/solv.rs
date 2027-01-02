@@ -399,7 +399,7 @@ mod tests {
     #[test]
     fn alpine_full_cache_keeps_header_origin_and_exact_producer_after_rebuild() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let apk = include_bytes!("../../../ubs-solv/difftest/corpus/busybox-binsh-1.37.0-r24.apk");
+        let apk = include_bytes!("../../../../testdata/solver/corpus/busybox-binsh-1.37.0-r24.apk");
         std::fs::write(directory.path().join("busybox-binsh.apk"), apk)?;
         let entries = || -> Result<Vec<SolvEntry>> {
             Ok(vec![SolvEntry {
