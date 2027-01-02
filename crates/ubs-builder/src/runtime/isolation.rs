@@ -69,7 +69,7 @@ pub(super) fn preflight(
     objects: Option<&File>,
     budget: Budget,
     local: Option<LocalStart>,
-    arch_install: bool,
+    dependency_install: bool,
 ) -> Result<()> {
     ensure!(
         root == Path::new("/buildroot") && std::process::id() == 1,
@@ -86,15 +86,17 @@ pub(super) fn preflight(
         status_value("NoNewPrivs:") == Some("1"),
         "no_new_privs is not active"
     );
-    // CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID and SYS_CHROOT only.
+    // CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID and SYS_CHROOT.
+    // Dependency installation also needs SETFCAP to restore file capabilities.
     const ALLOWED: u64 = 0x4_00eb;
     const SETFCAP: u64 = 1 << 31;
-    let allowed = ALLOWED | if arch_install { SETFCAP } else { 0 };
+    let allowed = ALLOWED | if dependency_install { SETFCAP } else { 0 };
     for key in ["CapPrm:", "CapEff:", "CapBnd:", "CapAmb:", "CapInh:"] {
         let caps = u64::from_str_radix(status_value(key).context("missing capability state")?, 16)?;
+        let needs_setfcap = dependency_install && matches!(key, "CapPrm:" | "CapEff:");
         ensure!(
             caps & !allowed == 0
-                && (caps & SETFCAP != 0 || !arch_install || !matches!(key, "CapPrm:" | "CapEff:"))
+                && (!needs_setfcap || caps & SETFCAP != 0)
                 && (!matches!(key, "CapAmb:" | "CapInh:") || caps & SETFCAP == 0),
             "unexpected runner capability in {key}"
         );

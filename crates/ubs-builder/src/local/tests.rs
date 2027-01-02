@@ -551,7 +551,7 @@ impl PtyIo for UnusedTerminal {
 }
 
 #[test]
-fn container_requests_setfcap_only_for_arch_install() -> Result<()> {
+fn container_requests_setfcap_only_for_install() -> Result<()> {
     let staging = tempfile::tempdir()?;
     let source = staging.path().join("recipe");
     fs::write(&source, b"fixture")?;
@@ -560,7 +560,7 @@ fn container_requests_setfcap_only_for_arch_install() -> Result<()> {
     let cancellation = LocalCancellation::default();
     let mut launcher = RecordCapabilities::default();
 
-    for (recipe, expected) in [("PKGBUILD", true), ("patch.dsc", false)] {
+    for recipe in ["patch.spec", "patch.dsc", "PKGBUILD", "APKBUILD"] {
         let baseline = tempfile::tempdir()?;
         let work = tempfile::tempdir()?;
         let mut inputs = public_inputs(&source, b"fixture")?;
@@ -577,7 +577,7 @@ fn container_requests_setfcap_only_for_arch_install() -> Result<()> {
             },
         )
         .expect_err("recording launcher stops install");
-        assert_eq!(launcher.0.take(), Some(expected), "{recipe} install");
+        assert_eq!(launcher.0.take(), Some(true), "{recipe} install");
 
         let identity =
             FreshRoot::directory(baseline.path()).prepare(&profile, budget, run.install_key())?;

@@ -68,9 +68,8 @@ payload in either repository uses only UTF-8. The archive unit test
 
 ## Curated RPMs
 
-Leap has 31 distinct RPMs and openEuler has 27. Leap `zlib-devel` is both a
-bootstrap sample and a member of the Leap `zlib` manifest group; the same
-checksummed file serves both roles.
+Leap `zlib-devel` is both a bootstrap sample and a member of the Leap `zlib`
+manifest group; the same checksummed file serves both roles.
 
 ### openSUSE Leap 16.0
 
@@ -92,6 +91,7 @@ checksummed file serves both roles.
 | [`terminfo-base-0:6.5.20250531-160000.2.2.x86_64`](https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/terminfo-base-6.5.20250531-160000.2.2.x86_64.rpm) | `65cb1f945e53f74f7070d90b39c607017d8bb3e0d5ebabe2d47ccecb8ad3c6fb` | MIT | Terminfo file tree; no hardlink group in this sample. |
 | [`timezone-0:2025b-160000.2.2.x86_64`](https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/timezone-2025b-160000.2.2.x86_64.rpm) | `17c78cc2e952d63ecffd5bd82c0267cfe2be2076c2da6a52b11544f7f88696ab` | BSD-3-Clause AND SUSE-Public-Domain | Hardlinked `/usr/share/zoneinfo/Etc/UTC` and `/usr/share/zoneinfo/UTC`. |
 | [`util-linux-0:2.41.1-160000.2.2.x86_64`](https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/util-linux-2.41.1-160000.2.2.x86_64.rpm) | `9b4086cb99ffffcee3c44e42630f109db7f436ee92c53fa6816404a1b64e672f` | GPL-2.0-or-later | Setuid `mount` and `su`; ghost `/etc/blkid.conf`. |
+| [`wireshark-0:4.4.7-160000.2.2.x86_64`](https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/wireshark-4.4.7-160000.2.2.x86_64.rpm) | `7404e37a5072e1615464a4f0bfb3c353afb05313e953f3a47e54db5757078416` | GPL-2.0-or-later AND GPL-3.0-or-later | `/usr/bin/dumpcap` declares `cap_net_admin,cap_net_raw=ep`; bootstrap must not apply the xattr. |
 | [`zlib-devel-0:1.2.13-160000.2.2.x86_64`](https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/zlib-devel-1.2.13-160000.2.2.x86_64.rpm) | `f850c6a4cf988db039f744216c0618e276b1d814a8e46e38becf18f63bc168e5` | Zlib | Development package header and library/header payload. |
 | [`zstd-0:1.5.7-160000.2.2.x86_64`](https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/zstd-1.5.7-160000.2.2.x86_64.rpm) | `ce59c331409ced3ed0965165f6c41dbc579dc0f1a14d46ce6a4dcdd9b2b06260` | BSD-3-Clause AND GPL-2.0-only | `zstd` manifest group with a same-name main RPM. |
 | [`libpcre2-8-0-0:10.45-160000.2.2.x86_64`](https://download.opensuse.org/distribution/leap/16.0/repo/oss/x86_64/libpcre2-8-0-10.45-160000.2.2.x86_64.rpm) | `15d362fc1d52df7123c411273e967d54745c20dd230728c7d8e8ed57602006ee` | BSD-3-Clause WITH PCRE2-exception AND BSD-2-Clause | `pcre2` manifest group without a same-name main RPM. |
@@ -125,6 +125,7 @@ checksummed file serves both roles.
 | [`libxml2-devel-0:2.11.9-13.oe2403sp4.x86_64`](https://repo.openeuler.org/openEuler-24.03-LTS-SP4/OS/x86_64/Packages/libxml2-devel-2.11.9-13.oe2403sp4.x86_64.rpm) | `991665ea8b245a2d973e8cc04af5605612c60f436615fa124314bd9c2d51492b` | MIT | Developer header and unversioned library link. |
 | [`ncurses-base-0:6.4-13.oe2403sp4.noarch`](https://repo.openeuler.org/openEuler-24.03-LTS-SP4/OS/x86_64/Packages/ncurses-base-6.4-13.oe2403sp4.noarch.rpm) | `70f6173f2490dd97a3acf8dcd9905b9afed667fa7fbe578bd0ce1b3e82eff187` | MIT | Hardlinked `Eterm` and `Eterm-color` under `/usr/share/terminfo/E/`. |
 | [`openEuler-rpm-config-0:30-65.oe2403sp4.x86_64`](https://repo.openeuler.org/openEuler-24.03-LTS-SP4/OS/x86_64/Packages/openEuler-rpm-config-30-65.oe2403sp4.x86_64.rpm) | `92adfdbe523c3e2fc847ec784db003884c161ba8fb67ddc71022bc9f76a70ee2` | GPL+ | RPM macros and IMA digest list files. |
+| [`policycoreutils-0:3.5-4.oe2403sp4.x86_64`](https://repo.openeuler.org/openEuler-24.03-LTS-SP4/everything/x86_64/Packages/policycoreutils-3.5-4.oe2403sp4.x86_64.rpm) | `0d1a4d8c845e3f04b77424b957e5bb282f2d9d362af8c6d7ce7f084a4f35e48a` | GPLv2 | `/usr/bin/newrole` declares file capabilities in the RPM header; bootstrap must not apply the xattr. |
 | [`rpm-0:4.18.2-34.oe2403sp4.x86_64`](https://repo.openeuler.org/openEuler-24.03-LTS-SP4/OS/x86_64/Packages/rpm-4.18.2-34.oe2403sp4.x86_64.rpm) | `5c471edf960917d8b2620b4d408f450e139e1ff519ea089a43719f7df90d0973` | GPL-2.0-or-later | xz payload, RPM configuration and IMA digest list files. |
 | [`setup-0:2.14.5-3.oe2403sp4.noarch`](https://repo.openeuler.org/openEuler-24.03-LTS-SP4/OS/x86_64/Packages/setup-2.14.5-3.oe2403sp4.noarch.rpm) | `fcef73d09a09725072b147cd287ade90d945003195559b731c70a677fa25f400` | Public Domain | Actual `/run/motd` and `/run/motd.d` entries; mode-000 `/etc/shadow`. |
 | [`shadow-2:4.14.3-8.oe2403sp4.x86_64`](https://repo.openeuler.org/openEuler-24.03-LTS-SP4/OS/x86_64/Packages/shadow-4.14.3-8.oe2403sp4.x86_64.rpm) | `49ea9d38ddfc89bf9cf410144bc9d0acd7a6656b851e7cdcbc763c7fde81669f` | BSD and GPLv2+ | Nonzero epoch (`2`) and account tools/configuration. |

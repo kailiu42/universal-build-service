@@ -115,11 +115,10 @@ pub fn run_pod(runtime: PodRuntime, profile: &TrustedProfile) -> Result<()> {
             cgroup: cgroup.as_deref(),
             procfs: PROC,
             local: None,
-            preflight: |budget: Budget, arch_install, _: &mut dyn FnMut() -> Result<()>| {
+            preflight: |budget: Budget, _, _: &mut dyn FnMut() -> Result<()>| {
                 if let Some(cgroup) = cgroup.as_deref() {
                     check_cgroup(cgroup, budget)?;
                 }
-                drop_setup_capabilities(arch_install)?;
                 Ok(guest::ToolLauncher::Direct)
             },
         },
@@ -188,8 +187,7 @@ fn prepare(runtime: PodRuntime, profile: &TrustedProfile) -> Result<Option<Strin
     );
     mount_root()?;
     guest::restrict_vsock()?;
-    // Keep SETFCAP only until Start determines whether Arch needs it.
-    drop_setup_capabilities(true)?;
+    drop_setup_capabilities()?;
     Ok(cgroup)
 }
 
@@ -235,7 +233,7 @@ fn status_caps(status: &str, name: &str) -> Result<u64> {
 // Only capabilities already admitted for the legacy Pod launcher, and no
 // inheritable/ambient capabilities. SETPCAP is deliberately not required.
 const POD_CAPS: u64 = 0x8024_10fb;
-const TOOL_CAPS: u64 = 0x0004_00eb;
+const INSTALL_TOOL_CAPS: u64 = 0x8004_00eb;
 
 fn check_profile(runtime: PodRuntime) -> Result<()> {
     let status = fs::read_to_string("/proc/self/status")?;
@@ -412,8 +410,8 @@ fn child_status(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn drop_setup_capabilities(arch_install: bool) -> Result<()> {
-    let mut tools: CapSet = [
+fn drop_setup_capabilities() -> Result<()> {
+    let tools: CapSet = [
         Cap::CHOWN,
         Cap::DAC_OVERRIDE,
         Cap::FOWNER,
@@ -421,12 +419,10 @@ fn drop_setup_capabilities(arch_install: bool) -> Result<()> {
         Cap::SETGID,
         Cap::SETUID,
         Cap::SYS_CHROOT,
+        Cap::SETFCAP,
     ]
     .into_iter()
     .collect();
-    if arch_install {
-        tools.add(Cap::SETFCAP);
-    }
     let initial = CapState::get_current()?;
     ensure!(
         initial.effective & tools == tools,
@@ -444,7 +440,7 @@ fn drop_setup_capabilities(arch_install: bool) -> Result<()> {
     let status = child_status(&mut Command::new(STATUS_TOOL))?;
     for name in ["CapPrm", "CapEff"] {
         ensure!(
-            status_caps(&status, name)? == TOOL_CAPS | if arch_install { 1 << 31 } else { 0 },
+            status_caps(&status, name)? == INSTALL_TOOL_CAPS,
             "build tool exec has wrong {name}"
         );
     }

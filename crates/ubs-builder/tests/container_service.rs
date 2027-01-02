@@ -352,11 +352,10 @@ impl Cleanup {
     }
 }
 
-fn launch_arguments(request: ContainerLaunch<'_>, format: RecipeFormat) -> Result<()> {
+fn launch_arguments(request: ContainerLaunch<'_>) -> Result<()> {
     let digest = hex::encode(BOOTSTRAP_HASH);
     assert_eq!(request.args, [PROFILE, BOOTSTRAP, digest.as_str()]);
     assert_eq!(request.run_id, RUN);
-    assert_eq!(request.setfcap, format == RecipeFormat::Arch);
     assert_eq!(
         request.budget,
         Budget {
@@ -433,7 +432,7 @@ fn serves_all_four_formats_and_verifies_artifacts_over_pipes() -> Result<()> {
             let result = execute_container(
                 request,
                 |launch| {
-                    launch_arguments(launch, format)?;
+                    launch_arguments(launch)?;
                     Ok(connection)
                 },
                 |event| {

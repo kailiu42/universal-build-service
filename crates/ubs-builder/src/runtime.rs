@@ -173,8 +173,8 @@ pub fn run_once(
             cgroup: Some(isolation::CGROUP),
             procfs: "/proc",
             local: None,
-            preflight: |budget, arch_install, _: &mut dyn FnMut() -> Result<()>| {
-                isolation::preflight(root, Some(objects), budget, None, arch_install)?;
+            preflight: |budget, dependency_install, _: &mut dyn FnMut() -> Result<()>| {
+                isolation::preflight(root, Some(objects), budget, None, dependency_install)?;
                 Ok(guest::ToolLauncher::Direct)
             },
         },
@@ -252,8 +252,14 @@ pub fn run_local_container(mode: &str, profile: &TrustedProfile) -> Result<()> {
             cgroup: Some(isolation::CGROUP),
             procfs: "/proc",
             local: Some(local),
-            preflight: |budget, arch_install, _: &mut dyn FnMut() -> Result<()>| {
-                isolation::preflight(root, Some(&objects), budget, Some(local), arch_install)?;
+            preflight: |budget, dependency_install, _: &mut dyn FnMut() -> Result<()>| {
+                isolation::preflight(
+                    root,
+                    Some(&objects),
+                    budget,
+                    Some(local),
+                    dependency_install,
+                )?;
                 Ok(guest::ToolLauncher::Direct)
             },
         },
@@ -538,9 +544,9 @@ fn run_session_with_identity(
         )
     };
     let format = spec.spec().format();
-    let arch_install = format == RecipeFormat::Arch && mode != Some(LocalMode::Build);
+    let dependency_install = mode != Some(LocalMode::Build);
     let launcher =
-        match preflight(spec.budget(), arch_install, &mut progress).and_then(|launcher| {
+        match preflight(spec.budget(), dependency_install, &mut progress).and_then(|launcher| {
             if format == RecipeFormat::Alpine {
                 alpine_preflight(root)?;
             }
@@ -613,7 +619,7 @@ fn run_session_with_identity(
         }
         isolation::link_process_descriptors(root)?;
         context.materialize(mode)?;
-        if mode != Some(LocalMode::Build) {
+        if dependency_install {
             context.internal_phase(
                 LogPhase::BuildrootInit,
                 "Bootstrap buildroot and install dependencies",
@@ -1081,17 +1087,16 @@ struct Context<'a> {
 
 impl Context<'_> {
     fn initialize_buildroot(&mut self, mode: Option<LocalMode>) -> Result<()> {
-        match self.spec.spec().format() {
-            RecipeFormat::Rpm => rpm::install(self)?,
-            RecipeFormat::Debian => debian::install(self)?,
-            RecipeFormat::Arch => {
-                let installed = arch::install(self);
-                drop_arch_install_capability().inspect_err(|_| self.log_tool_status = None)?;
-                installed?;
-            }
-            RecipeFormat::Alpine => alpine::install::install(self)?,
+        let installed = match self.spec.spec().format() {
+            RecipeFormat::Rpm => rpm::install(self),
+            RecipeFormat::Debian => debian::install(self),
+            RecipeFormat::Arch => arch::install(self),
+            RecipeFormat::Alpine => alpine::install::install(self),
             _ => unreachable!("validated recipe format"),
-        }
+        };
+        // With no_new_privs, subsequent tools cannot regain SETFCAP on exec.
+        drop_install_capability().inspect_err(|_| self.log_tool_status = None)?;
+        installed?;
         if mode == Some(LocalMode::Install) {
             self.prepare_identity()?;
         }
@@ -1686,11 +1691,12 @@ impl Context<'_> {
     }
 }
 
-fn drop_arch_install_capability() -> Result<()> {
+fn drop_install_capability() -> Result<()> {
     let mut caps = CapState::get_current()?;
     caps.effective.drop(Cap::SETFCAP);
     caps.permitted.drop(Cap::SETFCAP);
-    caps.set_current().context("drop Arch install capability")
+    caps.set_current()
+        .context("drop dependency install capability")
 }
 
 struct WorkerControl<'a> {
@@ -1860,7 +1866,7 @@ mod tests {
                         cgroup: Some(super::isolation::CGROUP),
                         procfs: "/proc",
                         local: None,
-                        preflight: |_budget, _arch_install, progress: &mut dyn FnMut() -> Result<()>| loop {
+                        preflight: |_budget, _, progress: &mut dyn FnMut() -> Result<()>| loop {
                             progress()?;
                             match released.recv_timeout(Duration::from_millis(2)) {
                                 Err(mpsc::RecvTimeoutError::Timeout) => {}

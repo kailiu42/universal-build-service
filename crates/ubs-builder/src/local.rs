@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use ubs_proto::builder::{
     MAX_FRAME_BYTES,
-    v1::{self, Outcome, RecipeFormat, StopReason, envelope::Body},
+    v1::{self, Outcome, StopReason, envelope::Body},
 };
 
 use crate::{
@@ -674,7 +674,7 @@ impl LocalRun {
                         run_id,
                         root,
                         Some(&disk.path),
-                        mode == LocalMode::Install && self.inputs.format == RecipeFormat::Arch,
+                        mode == LocalMode::Install,
                         &session.cancellation.0,
                     )
                 },

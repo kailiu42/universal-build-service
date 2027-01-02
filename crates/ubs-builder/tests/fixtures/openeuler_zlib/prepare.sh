@@ -9,10 +9,10 @@ cache=$(cd -- "$1" && pwd -P)
 engine=${CONTAINER_ENGINE:-docker}
 image=docker.io/openeuler/openeuler@sha256:82f9624469a259459832d3154d2fcabc044e9c4173a189e34a6316195f9566aa
 repos=(
-    https://de-repo.openeuler.org/openEuler-24.03-LTS-SP5
-    https://repo.openeuler.org/openEuler-24.03-LTS-SP5
-    https://mirrors.huaweicloud.com/openeuler/openEuler-24.03-LTS-SP5
-    https://mirrors.tencent.com/openeuler/openEuler-24.03-LTS-SP5
+    https://de-repo.openeuler.org
+    https://repo.openeuler.org
+    https://mirrors.huaweicloud.com/openeuler
+    https://mirrors.tencent.com/openeuler
 )
 # shellcheck source-path=SCRIPTDIR source=../rpm-fetch.sh
 source "$fixture_dir/../rpm-fetch.sh"
@@ -21,6 +21,9 @@ fixture_init "$cache"
 rpms=()
 while read -r nevra path digest; do
     [[ -n $nevra && $nevra != \#* ]] || continue
+    if [[ $path != openEuler-*/* ]]; then
+        path=openEuler-24.03-LTS-SP5/$path
+    fi
     rpms+=("/rpms/${path##*/}")
     fixture_spawn "$cache/${path##*/}" "$path" "$digest" "${repos[@]}"
 done < "$fixture_dir/rpms.lock"

@@ -123,6 +123,10 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn prepare(attributes: bool) -> Result<Self> {
+        Self::prepare_with_extra_rpms(attributes, "")
+    }
+
+    pub(super) fn prepare_with_extra_rpms(attributes: bool, extra_rpms: &str) -> Result<Self> {
         let cache = fixture_cache()?;
         let work = tempdir()?;
         let mut store = File::create(work.path().join("objects"))?;
@@ -133,7 +137,7 @@ impl Fixture {
         let mut deps = Vec::new();
         let mut preinstall = BootstrapList::default();
         let mut source = None;
-        for row in LOCK.lines() {
+        for row in LOCK.lines().chain(extra_rpms.lines()) {
             let rpm = LockedRpm::parse(row)?;
             let filename = rpm.filename(rpm.arch);
             let path = cache.join(&filename);

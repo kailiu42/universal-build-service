@@ -572,8 +572,8 @@ fn run_authenticated(profile: &TrustedProfile, tools: &EarlyTools, disks: BootDi
             cgroup: Some(BUILD_CGROUP),
             procfs: "/proc",
             local,
-            preflight: |budget, arch_install, progress: &mut dyn FnMut() -> Result<()>| {
-                prepare(&scratch, tools, budget, local, arch_install, progress)
+            preflight: |budget, dependency_install, progress: &mut dyn FnMut() -> Result<()>| {
+                prepare(&scratch, tools, budget, local, dependency_install, progress)
             },
         },
     )
@@ -646,7 +646,7 @@ fn prepare(
     tools: &EarlyTools,
     budget: Budget,
     local: Option<LocalStart>,
-    arch_install: bool,
+    dependency_install: bool,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ToolLauncher> {
     let procs = setup_cgroup(budget)?;
@@ -724,7 +724,7 @@ fn prepare(
         c"",
     )
     .context("make guest tooling mount read-only")?;
-    restrict_privileges(local.is_some(), arch_install)?;
+    restrict_privileges(local.is_some(), dependency_install)?;
     Ok(ToolLauncher::Guest(procs))
 }
 
@@ -890,7 +890,7 @@ fn mount_devices(path: &str, build_root: bool) -> Result<()> {
     Ok(())
 }
 
-fn restrict_privileges(local: bool, arch_install: bool) -> Result<()> {
+fn restrict_privileges(local: bool, dependency_install: bool) -> Result<()> {
     let mut tools: CapSet = [
         Cap::CHOWN,
         Cap::DAC_OVERRIDE,
@@ -902,7 +902,7 @@ fn restrict_privileges(local: bool, arch_install: bool) -> Result<()> {
     ]
     .into_iter()
     .collect();
-    if arch_install {
+    if dependency_install {
         tools.add(Cap::SETFCAP);
     }
     restrict_bounding(tools)?;

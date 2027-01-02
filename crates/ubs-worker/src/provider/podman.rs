@@ -223,7 +223,6 @@ impl Podman {
             image: id,
             objects: objects_path,
             budget: launch.budget,
-            setfcap: launch.setfcap,
             argv: &launch.args,
             deadline: launch.deadline,
         })?;
@@ -267,7 +266,6 @@ impl Podman {
             image,
             objects,
             budget,
-            setfcap,
             argv,
             deadline,
         } = start;
@@ -281,12 +279,9 @@ impl Podman {
             .arg(format!("--userns=auto:size={}", self.inner.userns_size))
             .args([
                 "--user=0:0",
-                "--cap-add=CHOWN,DAC_OVERRIDE,FOWNER,KILL,SETGID,SETUID,SYS_CHROOT,SYS_ADMIN,SETPCAP",
+                "--cap-add=CHOWN,DAC_OVERRIDE,FOWNER,KILL,SETGID,SETUID,SYS_CHROOT,SYS_ADMIN,SETPCAP,SETFCAP",
                 "--entrypoint=/usr/bin/sh",
             ]);
-        if setfcap {
-            command.arg("--cap-add=SETFCAP");
-        }
         bind(
             &mut command,
             &root,
@@ -379,7 +374,6 @@ struct PackageStart<'a> {
     image: &'a str,
     objects: &'a Path,
     budget: Budget,
-    setfcap: bool,
     argv: &'a [&'a str],
     deadline: Instant,
 }
