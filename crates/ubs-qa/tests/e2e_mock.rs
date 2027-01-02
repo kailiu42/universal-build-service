@@ -33,6 +33,14 @@ const SEED_DOWNLOAD_URL: &str = "https://download.example.test/packages";
 const CLI_TIMEOUT: Duration = Duration::from_secs(10);
 const SPEC: &str = include_str!("../e2e/fixtures/hello/ubs-e2e-hello.spec");
 const POLICY_PATH: &str = "/ui-api/v1/projects/ubs-e2e:hello/resource-policy";
+const CORPUS_ARGS: &[&str] = &[
+    "--scenario",
+    "corpus",
+    "--lane",
+    "opensuse",
+    "--engine",
+    "podman",
+];
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -42,6 +50,7 @@ enum Mode {
     Unresolvable,
     WrongWorkerPool,
     MissingRpmAfterRedirect,
+    PendingCorpusReset,
     SeedArchive,
     SeedFallback,
 }
@@ -57,6 +66,7 @@ struct Server {
     readonly_log_requests: Arc<AtomicUsize>,
     downloads: Arc<AtomicUsize>,
     corrupt_download: Arc<AtomicBool>,
+    corpus_reset_started: Arc<AtomicBool>,
     seed_requests: Arc<Mutex<Vec<(Method, String)>>>,
     worker_policy: Arc<Mutex<Option<Value>>>,
 }
@@ -113,13 +123,20 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if request.method() == axum::http::Method::DELETE {
+        if matches!(server.mode, Mode::PendingCorpusReset) && path == "/source/ubs-e2e:corpus" {
+            server.corpus_reset_started.store(true, Ordering::SeqCst);
+            return std::future::pending().await;
+        }
         return StatusCode::NOT_FOUND.into_response();
     }
     if path == "/configuration" && request.method() == axum::http::Method::PUT {
-        let expected = format!(
-            "<configuration><download_url>{}</download_url></configuration>",
-            server.origin
-        );
+        let origin = if matches!(server.mode, Mode::PendingCorpusReset) {
+            &server.secure_origin
+        } else {
+            &server.origin
+        };
+        let expected =
+            format!("<configuration><download_url>{origin}</download_url></configuration>");
         let body = axum::body::to_bytes(request.into_body(), 4096)
             .await
             .expect("configuration");
@@ -487,6 +504,7 @@ async fn server(mode: Mode) -> Result<Server> {
         readonly_log_requests: Arc::new(AtomicUsize::new(0)),
         downloads: Arc::new(AtomicUsize::new(0)),
         corrupt_download: Arc::new(AtomicBool::new(false)),
+        corpus_reset_started: Arc::new(AtomicBool::new(false)),
         seed_requests: Arc::new(Mutex::new(Vec::new())),
         worker_policy: Arc::new(Mutex::new(None)),
     };
@@ -733,6 +751,19 @@ esac
         fail_whois: bool,
         extra_args: &[&str],
     ) -> Result<Output> {
+        let output = self
+            .run_cli(server, &server.origin, fail_whois)?
+            .args(["--engine", "docker"])
+            .args(extra_args)
+            .output()
+            .context("running e2e command")?;
+        if self.report.exists() {
+            assert_redacted(&self.report)?;
+        }
+        Ok(output)
+    }
+
+    fn run_cli(&self, server: &Server, endpoint: &str, fail_whois: bool) -> Result<Command> {
         let path = format!(
             "{}:{}",
             self.bin.display(),
@@ -740,7 +771,8 @@ esac
         );
         let ca = self.root.join("mock-ca.pem");
         fs::write(&ca, &server.ca)?;
-        let output = Command::new(env!("CARGO_BIN_EXE_ubs-qa"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ubs-qa"));
+        command
             .args(["--root"])
             .arg(&self.root)
             .arg("--report-dir")
@@ -751,19 +783,18 @@ esac
                 "--api",
                 &server.secure_origin,
                 "--download-url",
-                &server.origin,
+                endpoint,
                 "--token-url",
-                &format!("{}/token", server.origin),
+                &format!("{endpoint}/token"),
                 "--secret-file",
             ])
             .arg(&self.secret)
             .arg("--ca")
             .arg(ca)
-            .args(["--engine", "docker", "--osc"])
+            .arg("--osc")
             .arg(self.bin.join("osc"))
             .arg("--cache")
             .arg(&self.cache)
-            .args(extra_args)
             .env("PATH", path)
             .env("MOCK_FAIL_WHOIS", if fail_whois { "1" } else { "0" })
             .env("MOCK_BAD_SIGNATURE", self.root.join("bad-signature"))
@@ -774,13 +805,8 @@ esac
             .env_remove("UBS_E2E_KVM_BOOT_SHA256")
             .env_remove("OSC_ACCESS_TOKEN")
             .env_remove("OSC_OIDC_CLIENT_SECRET")
-            .env_remove("GITHUB_STEP_SUMMARY")
-            .output()
-            .context("running e2e command")?;
-        if self.report.exists() {
-            assert_redacted(&self.report)?;
-        }
-        Ok(output)
+            .env_remove("GITHUB_STEP_SUMMARY");
+        Ok(command)
     }
 
     fn report(&self) -> Result<Value> {
@@ -818,6 +844,18 @@ fn assert_exit(output: &Output, code: i32) {
             "credentials leaked in CLI output"
         );
     }
+}
+
+async fn bounded_run(command: Command) -> Result<Output> {
+    tokio::time::timeout(
+        CLI_TIMEOUT,
+        tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("timed out waiting for e2e run")?
+    .context("running e2e command")
 }
 
 fn assert_redacted(path: &Path) -> Result<()> {
@@ -966,6 +1004,78 @@ async fn unexpected_failure_collects_diagnostics() -> Result<()> {
     assert_eq!(status(&fixture.report()?, "osc.whois"), "fail");
     assert!(fixture.report.join("diagnostics.log").is_file());
     assert_redacted(&fixture.report)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn corpus_lifecycle_deadline_reports_phase_and_diagnostics() -> Result<()> {
+    let server = server(Mode::PendingCorpusReset).await?;
+    let fixture = Fixture::new()?;
+    let mut command = fixture.run_cli(&server, &server.secure_origin, false)?;
+    command
+        .args(CORPUS_ARGS)
+        .args(["--build-timeout-secs", "1", "--corpus-deadline-secs", "2"]);
+    assert_exit(&bounded_run(command).await?, 1);
+    assert!(
+        server.corpus_reset_started.load(Ordering::SeqCst),
+        "deadline expired before the pending reset request reached the server"
+    );
+    let report = fixture.report()?;
+    let lifecycle = step(&report, "corpus.lifecycle");
+    assert_eq!(lifecycle["status"], "fail");
+    let detail = lifecycle["detail"]
+        .as_str()
+        .context("corpus.lifecycle detail")?;
+    assert!(
+        detail
+            .starts_with("corpus lifecycle deadline of 2s expired while creating corpus projects:"),
+        "{detail}"
+    );
+    let diagnostics = fs::read_to_string(fixture.report.join("diagnostics.log"))?;
+    assert!(diagnostics.contains("/build/ubs-e2e:corpus/_result:"));
+    assert_redacted(&fixture.report)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn corpus_deadline_cli_rejects_invalid_values() -> Result<()> {
+    let server = server(Mode::PendingCorpusReset).await?;
+    let fixture = Fixture::new()?;
+    for (corpus, deadline, diagnostic) in [
+        (true, None, "required"),
+        (true, Some("0"), "invalid value '0'"),
+        (
+            false,
+            Some("3"),
+            "--corpus-deadline-secs requires --scenario corpus",
+        ),
+        (
+            true,
+            Some("2"),
+            "--build-timeout-secs must be less than --corpus-deadline-secs",
+        ),
+        (
+            true,
+            Some("1"),
+            "--build-timeout-secs must be less than --corpus-deadline-secs",
+        ),
+    ] {
+        let mut command = fixture.run_cli(&server, &server.secure_origin, false)?;
+        if corpus {
+            command.args(CORPUS_ARGS);
+        }
+        command.args(["--build-timeout-secs", "2"]);
+        if let Some(deadline) = deadline {
+            command.args(["--corpus-deadline-secs", deadline]);
+        }
+        let output = bounded_run(command).await?;
+        assert_exit(&output, 2);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--corpus-deadline-secs") && stderr.contains(diagnostic),
+            "corpus={corpus}, deadline={deadline:?}: expected {diagnostic:?}, got {stderr}"
+        );
+    }
     Ok(())
 }
 

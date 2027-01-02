@@ -66,6 +66,7 @@ jobs:
       REPORT_DIR: ${{ github.workspace }}/target/compat/e2e-native-install/report
       NATIVE_LANE: ${{ matrix.lane }}
       PACKAGE_FAMILY: ${{ matrix.family }}
+      HARNESS_TIMEOUT_MINUTES: '100'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       SQLX_OFFLINE: 'true'
@@ -122,10 +123,12 @@ jobs:
 
       - name: Build, publish and install the native corpus
         id: harness
-        timeout-minutes: 100
+        timeout-minutes: ${{ fromJSON(env.HARNESS_TIMEOUT_MINUTES) }}
         run: |
           target/debug/ubs-qa --report-dir "$REPORT_DIR" e2e run \
             --scenario corpus --lane "$NATIVE_LANE" --engine podman \
+            --build-timeout-secs 1800 \
+            --corpus-deadline-secs "$(( HARNESS_TIMEOUT_MINUTES * 60 - 600 ))" \
             --api https://api.ubs.localhost:8443 \
             --download-url https://download.ubs.localhost:8443/repositories \
             --token-url https://id.ubs.localhost:8443/realms/ubs/protocol/openid-connect/token \

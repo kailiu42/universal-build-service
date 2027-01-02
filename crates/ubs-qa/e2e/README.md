@@ -735,6 +735,7 @@ bash "$qa/env.sh" deploy
 bash "$qa/podman-worker.sh" up "$family"
 target/debug/ubs-qa --report-dir "$report" e2e run \
   --scenario corpus --lane "$lane" --engine podman \
+  --build-timeout-secs 1800 --corpus-deadline-secs 5400 \
   --api https://api.ubs.localhost:8443 \
   --download-url https://download.ubs.localhost:8443/repositories \
   --token-url https://id.ubs.localhost:8443/realms/ubs/protocol/openid-connect/token \
@@ -748,6 +749,16 @@ harness never starts. The workflow collects redacted kind and Podman
 diagnostics before teardown, uploads only the lane's `report/` directory,
 and retains it for 14 days. Never upload `private/`, the cache, or kind
 state.
+
+`--corpus-deadline-secs` is required for `--scenario corpus` and must
+exceed the per-package `--build-timeout-secs`. It covers project setup,
+seeding, all builds, publication, and native install. If it expires,
+`report.json` records `corpus.lifecycle` as failed and names the stalled
+phase. The outer harness step allows 90 seconds for diagnostics and
+another 60 seconds of margin after the corpus deadline. In Actions, the
+corpus deadline is the workflow step timeout minus 600 seconds, leaving
+time for startup, report writes, and two authentication probes limited
+to 180 seconds each.
 
 Each `corpus/<lane>/corpus.toml` records exact upstream HTTPS inputs and
 their SHA-256 hashes. Consult that lane's `PROVENANCE.md` for release and key
@@ -1089,6 +1100,8 @@ is separate from the HTTP-only compatibility contract; passing one does not
 provide evidence for the other.
 
 `--build-timeout-secs` sets the `build.wait` limit (default 1800, minimum 1).
+For the native corpus it sets the per-package build limit, not the
+[total corpus deadline](#nightly-native-package-installs-rootless-podman).
 Timeouts include the last package status and details, if available. A continuous
 `unresolvable` or `broken` status fails early after five minutes or half the
 limit, whichever is shorter. A status change restarts that grace period.

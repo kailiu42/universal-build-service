@@ -166,6 +166,9 @@ pub(crate) struct Args {
     /// Maximum time to wait for the latest build.
     #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..))]
     build_timeout_secs: u64,
+    /// Total budget for seeding, all builds, publication and native install, excluding diagnostics.
+    #[arg(long, required_if_eq("scenario", "corpus"), value_parser = clap::value_parser!(u64).range(1..))]
+    corpus_deadline_secs: Option<u64>,
     #[arg(long, default_value = "target/compat/e2e/cache")]
     cache: PathBuf,
     #[arg(long, default_value = "ubsc")]
@@ -199,6 +202,7 @@ struct Run {
     step: &'static str,
     poll: Duration,
     build_timeout: Duration,
+    corpus_deadline: Duration,
 }
 
 fn source_archive(p2_source: bool, requested: Option<&str>) -> Result<Option<Url>> {
@@ -256,14 +260,27 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
     } else {
         args.scenario
     };
-    if matches!(scenario, Scenario::Corpus) {
+    let corpus_deadline = if matches!(scenario, Scenario::Corpus) {
         ensure!(
             args.engine == "podman",
             "--scenario corpus requires --engine podman"
         );
+        let deadline = args
+            .corpus_deadline_secs
+            .context("missing corpus deadline")?;
+        ensure!(
+            args.build_timeout_secs < deadline,
+            "--build-timeout-secs must be less than --corpus-deadline-secs"
+        );
+        Duration::from_secs(deadline)
     } else {
         ensure!(args.lane.is_none(), "--lane requires --scenario corpus");
-    }
+        ensure!(
+            args.corpus_deadline_secs.is_none(),
+            "--corpus-deadline-secs requires --scenario corpus"
+        );
+        Duration::ZERO
+    };
     if !matches!(scenario, Scenario::Rpm) {
         ensure!(args.ca.is_some(), "{scenario:?} requires --ca");
     }
@@ -337,6 +354,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         step: "auth.token",
         poll: Duration::from_millis(args.poll_ms),
         build_timeout: Duration::from_secs(args.build_timeout_secs),
+        corpus_deadline,
         cache: std::path::absolute(args.cache)?,
     };
     run.execute(scenario, args.lane).await
@@ -371,6 +389,7 @@ mod tests {
             step: "auth.token",
             poll: Duration::ZERO,
             build_timeout: Duration::from_secs(2),
+            corpus_deadline: Duration::ZERO,
         };
         run.write_osc_config()?;
         let path = run.private.join("ubs.oscrc");
