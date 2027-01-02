@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -87,7 +88,7 @@ impl Kind {
     }
 }
 
-/// A generic batch case manifest; see `oracle/CANONICAL.md`.
+/// A generic batch case manifest; see `tools/recipe-parity/CANONICAL.md`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Case {
@@ -167,6 +168,30 @@ pub(crate) fn dump(kind: Kind, path: &Path) -> Result<Value> {
     .with_context(|| path.display().to_string())
 }
 
+/// Golden cases shared with the driver and legacy-only obs-build derivatives.
+pub(crate) fn golden_cases(kind: Kind) -> Result<Vec<PathBuf>> {
+    let legacy = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let shared = legacy
+        .join("../../testdata/recipe/golden")
+        .join(kind.name());
+    let mut cases = Vec::new();
+    let mut append = |root: &Path| -> Result<()> {
+        let mut entries = fs::read_dir(root)
+            .with_context(|| root.display().to_string())?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        ensure!(!entries.is_empty(), "{} has no fixtures", root.display());
+        entries.sort_unstable();
+        cases.append(&mut entries);
+        Ok(())
+    };
+    append(&shared)?;
+    if matches!(kind, Kind::Prjconf | Kind::Macros) {
+        append(&legacy.join("tests/golden").join(kind.name()))?;
+    }
+    Ok(cases)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Golden {
@@ -180,7 +205,8 @@ pub(crate) fn check_golden(kind: Kind, path: &Path) -> Result<()> {
     let expected_path = path.join("expected.json");
     let expected: Golden = serde_json::from_slice(&fs::read(&expected_path)?)
         .with_context(|| expected_path.display().to_string())?;
-    let mut reference = include_str!("../../oracle/OBS_BUILD_REF").split_ascii_whitespace();
+    let mut reference = include_str!("../../../../tools/recipe-parity/oracle/OBS_BUILD_REF")
+        .split_ascii_whitespace();
     ensure!(
         Some(expected.obs_build.as_str()) == reference.next()
             && Some(expected.commit.as_str()) == reference.next(),
@@ -231,6 +257,16 @@ fn first_difference(expected: &Value, actual: &Value) -> Option<String> {
 
 /// Computes the canonical batch output without file I/O.
 pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]) -> Result<Value> {
+    evaluate_with_recipe_measurements(kind, case, input, layers, None)
+}
+
+fn evaluate_with_recipe_measurements(
+    kind: Kind,
+    case: &Case,
+    input: &[u8],
+    layers: &[Vec<u8>],
+    mut measurements: Option<&mut RecipeMeasurements>,
+) -> Result<Value> {
     if kind == Kind::Spec {
         return match evaluate_spec(case, input, layers) {
             Err(error) if error.is::<SpecError>() => Ok(json!({"error": error.to_string()})),
@@ -357,7 +393,7 @@ pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]
             Kind::Recipe => {
                 let name = case.recipe_path.as_deref().context("missing recipe path")?;
                 let config = read_config(arch.as_bytes(), config_input);
-                recipe_outcome(&config, name, input, None)?
+                recipe_outcome(&config, name, input, measurements.as_deref_mut())?
             }
             Kind::Spec => unreachable!("spec evaluates all architectures together"),
         };
@@ -414,17 +450,19 @@ fn load_recipe_manifest(path: &Path, manifest: RecipeManifest) -> Result<LoadedC
 
 enum RecipeBatchOutput {
     Canonical,
-    Measured,
+    Measured { include_single: bool },
 }
 
-struct RecipeBatchMeasurements {
-    usage: Vec<RecipeUsage>,
-    resource_limits: Vec<usize>,
+#[derive(Default)]
+struct RecipeMeasurements {
+    usage: RecipeUsage,
+    resource_limits: usize,
+    elapsed_ns: u64,
 }
 
-/// Dumps a recipe case with Rust measurements for multi-recipe manifests only.
-pub(crate) fn dump_recipe_measured(path: &Path) -> Result<Value> {
-    dump_recipe_manifest(path, RecipeBatchOutput::Measured)
+/// Dumps a recipe case with measurements, optionally also for a single recipe.
+pub(crate) fn dump_recipe_measured(path: &Path, include_single: bool) -> Result<Value> {
+    dump_recipe_manifest(path, RecipeBatchOutput::Measured { include_single })
         .with_context(|| path.display().to_string())
 }
 
@@ -432,7 +470,31 @@ fn dump_recipe_manifest(path: &Path, output: RecipeBatchOutput) -> Result<Value>
     let case: RecipeManifest = read_manifest(path)?;
     if case.recipes.is_empty() {
         let loaded = load_recipe_manifest(path, case)?;
-        return evaluate(Kind::Recipe, &loaded.case, &loaded.input, &loaded.layers);
+        let mut sample = RecipeMeasurements::default();
+        let measure = matches!(
+            output,
+            RecipeBatchOutput::Measured {
+                include_single: true
+            }
+        );
+        let result = evaluate_with_recipe_measurements(
+            Kind::Recipe,
+            &loaded.case,
+            &loaded.input,
+            &loaded.layers,
+            measure.then_some(&mut sample),
+        )?;
+        return if measure {
+            let mut envelope = json!({
+                "usage": sample.usage,
+                "resource_limits": sample.resource_limits,
+                "elapsed_ns": sample.elapsed_ns,
+            });
+            envelope["result"] = result;
+            Ok(envelope)
+        } else {
+            Ok(result)
+        };
     }
     ensure!(!case.arches.is_empty(), "no arches");
     ensure!(
@@ -447,43 +509,35 @@ fn dump_recipe_manifest(path: &Path, output: RecipeBatchOutput) -> Result<Value>
     let layers = read_layers(path, &case.configs)?;
     let parts: Vec<_> = layers.iter().map(Vec::as_slice).collect();
     let config_input = combine_configs(&parts);
-    let mut measurements =
-        matches!(output, RecipeBatchOutput::Measured).then(|| RecipeBatchMeasurements {
-            usage: vec![RecipeUsage::default(); names.len()],
-            resource_limits: vec![0; names.len()],
-        });
+    let mut measurements = matches!(output, RecipeBatchOutput::Measured { .. }).then(|| {
+        (0..names.len())
+            .map(|_| RecipeMeasurements::default())
+            .collect::<Vec<_>>()
+    });
     let mut arches = Map::new();
     for arch in &case.arches {
         let config = read_config(arch.as_bytes(), &config_input);
         let mut outcomes = Vec::with_capacity(names.len());
         for (index, (name, input)) in names.iter().zip(&inputs).enumerate() {
-            let measurement = measurements
-                .as_mut()
-                .map(|m| (&mut m.usage[index], &mut m.resource_limits[index]));
+            let measurement = measurements.as_mut().map(|samples| &mut samples[index]);
             outcomes.push(recipe_outcome(&config, name, input, measurement)?);
         }
         let mut value = Map::new();
         value.insert("recipes".to_owned(), Value::Array(outcomes));
-        let value = Value::Object(value);
         ensure!(
-            arches.insert(arch.clone(), value).is_none(),
+            arches.insert(arch.clone(), Value::Object(value)).is_none(),
             "duplicate arch {arch}"
         );
     }
     let result = Value::Object(arches);
-    if let Some(RecipeBatchMeasurements {
-        usage,
-        resource_limits,
-    }) = measurements
-    {
-        let mut envelope = Map::new();
-        envelope.insert("result".to_owned(), result);
-        envelope.insert("usage".to_owned(), serde_json::to_value(usage)?);
-        envelope.insert(
-            "resource_limits".to_owned(),
-            serde_json::to_value(resource_limits)?,
-        );
-        Ok(Value::Object(envelope))
+    if let Some(samples) = measurements {
+        let mut envelope = json!({
+            "usage": samples.iter().map(|sample| &sample.usage).collect::<Vec<_>>(),
+            "resource_limits": samples.iter().map(|sample| sample.resource_limits).collect::<Vec<_>>(),
+            "elapsed_ns": samples.iter().map(|sample| sample.elapsed_ns).collect::<Vec<_>>(),
+        });
+        envelope["result"] = result;
+        Ok(envelope)
     } else {
         Ok(result)
     }
@@ -493,7 +547,7 @@ fn recipe_outcome(
     config: &BuildConfig,
     name: &str,
     input: &[u8],
-    measurement: Option<(&mut RecipeUsage, &mut usize)>,
+    measurement: Option<&mut RecipeMeasurements>,
 ) -> Result<Value> {
     let (buildtype, parse): (_, fn(&BuildConfig, &[u8]) -> _) =
         match RecipeType::from_recipe_name(name.as_bytes()) {
@@ -502,13 +556,17 @@ fn recipe_outcome(
             Some(RecipeType::Apk) => ("apk", apk::parse_measured),
             _ => anyhow::bail!("{name} is not a dsc, PKGBUILD, or APKBUILD recipe"),
         };
-    let (result, sample) = parse(config, input);
-    if let Some((usage, resource_limits)) = measurement {
-        usage.accumulate_max(sample);
-        if matches!(result, Err(RecipeError::ResourceLimit)) {
-            *resource_limits += 1;
-        }
-    }
+    let result = if let Some(measurement) = measurement {
+        let start = Instant::now();
+        let (result, sample) = parse(config, input);
+        measurement.elapsed_ns += start.elapsed().as_nanos() as u64;
+        measurement.usage.accumulate_max(sample);
+        measurement.resource_limits +=
+            usize::from(matches!(result, Err(RecipeError::ResourceLimit)));
+        result
+    } else {
+        parse(config, input).0
+    };
     Ok(match result {
         Ok(info) => json!({"buildtype": buildtype, "result": canonical_recipe(&info)}),
         Err(RecipeError::Malformed(_)) => json!({"buildtype": buildtype, "died": true}),
@@ -516,7 +574,7 @@ fn recipe_outcome(
     })
 }
 
-/// Canonical form of a dsc, PKGBUILD, or APKBUILD result; see `oracle/CANONICAL.md`.
+/// Canonical form of a dsc, PKGBUILD, or APKBUILD result; see `tools/recipe-parity/CANONICAL.md`.
 fn canonical_recipe(info: &RecipeInfo) -> Value {
     let mut result = Map::new();
     for (key, value) in [
@@ -740,6 +798,33 @@ fn dump_spec_manifest(path: &Path) -> Result<Value> {
 }
 
 fn evaluate_spec(case: &Case, input: &[u8], layers: &[Vec<u8>]) -> Result<Value> {
+    evaluate_spec_with_measurements(case, input, layers, None)
+}
+
+#[derive(Default)]
+struct SpecMeasurements {
+    usage: SpecUsage,
+    elapsed_ns: Option<u64>,
+}
+
+pub(crate) fn dump_spec_measured(path: &Path) -> Result<Value> {
+    let loaded = load_spec_manifest(path)?;
+    let mut measurements = SpecMeasurements::default();
+    let result = evaluate_spec_with_measurements(
+        &loaded.case,
+        &loaded.input,
+        &loaded.layers,
+        Some(&mut measurements),
+    );
+    spec_envelope(result, &measurements)
+}
+
+fn evaluate_spec_with_measurements(
+    case: &Case,
+    input: &[u8],
+    layers: &[Vec<u8>],
+    measurements: Option<&mut SpecMeasurements>,
+) -> Result<Value> {
     let default = SpecRequest::default();
     let spec = case.spec.as_ref().unwrap_or(&default);
     let parsed_profiles;
@@ -765,14 +850,14 @@ fn evaluate_spec(case: &Case, input: &[u8], layers: &[Vec<u8>]) -> Result<Value>
             buildflavor: spec.buildflavor.as_deref(),
         },
         &mut SpecConfigs::new(layers),
-        None,
+        measurements,
     )
 }
 
 fn dump_spec(
     case: SpecInput<'_>,
     configs: &mut SpecConfigs,
-    mut usage: Option<&mut SpecUsage>,
+    mut measurements: Option<&mut SpecMeasurements>,
 ) -> Result<Value> {
     ensure!(
         !case.arches.is_empty() && !case.profiles.is_empty(),
@@ -809,9 +894,13 @@ fn dump_spec(
         let mut results = Map::new();
         for &profile in case.profiles {
             let options = profile.options();
-            let spec = if let Some(usage) = usage.as_deref_mut() {
+            let spec = if let Some(measurements) = measurements.as_deref_mut() {
+                let start = matches!(profile, SpecProfile::Backend).then(Instant::now);
                 let (result, sample) = parser.parse_measured(case.input, &context, options);
-                usage.accumulate_max(sample);
+                if let Some(start) = start {
+                    *measurements.elapsed_ns.get_or_insert(0) += start.elapsed().as_nanos() as u64;
+                }
+                measurements.usage.accumulate_max(sample);
                 result
             } else {
                 parser.parse(case.input, &context, options)
@@ -995,7 +1084,11 @@ fn decode_configs(configs: &[String]) -> Result<SpecConfigs> {
     Ok(SpecConfigs::new(&layers))
 }
 
-fn dump_wire_spec(row: Value, configs: &mut BatchConfigs, usage: &mut SpecUsage) -> Result<Value> {
+fn dump_wire_spec(
+    row: Value,
+    configs: &mut BatchConfigs,
+    measurements: &mut SpecMeasurements,
+) -> Result<Value> {
     ensure!(
         row.get("timeout_seconds").is_none_or(|value| value
             .as_u64()
@@ -1028,8 +1121,23 @@ fn dump_wire_spec(row: Value, configs: &mut BatchConfigs, usage: &mut SpecUsage)
             buildflavor: case.buildflavor.as_deref(),
         },
         configs.get(case.configs, case.config_set.as_deref())?,
-        Some(usage),
+        Some(measurements),
     )
+}
+
+fn spec_envelope(result: Result<Value>, measurements: &SpecMeasurements) -> Result<Value> {
+    let mut response = json!({"usage": measurements.usage});
+    match result {
+        Ok(result) => response["result"] = result,
+        Err(error) if error.is::<SpecError>() => {
+            response["error"] = json!(error.to_string());
+        }
+        Err(error) => return Err(error),
+    }
+    if let Some(elapsed_ns) = measurements.elapsed_ns {
+        response["elapsed_ns"] = json!(elapsed_ns);
+    }
+    Ok(response)
 }
 
 pub(crate) fn spec_batch(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
@@ -1043,18 +1151,14 @@ pub(crate) fn spec_batch(mut input: impl BufRead, mut output: impl Write) -> Res
             )?;
         } else {
             let id = row.get("id").and_then(Value::as_str).map(str::to_owned);
-            let mut usage = SpecUsage::default();
+            let mut measurements = SpecMeasurements::default();
             let result = match &id {
-                Some(_) => dump_wire_spec(row, &mut configs, &mut usage),
+                Some(_) => dump_wire_spec(row, &mut configs, &mut measurements),
                 None => Err(anyhow::anyhow!("invalid spec case request")),
             };
-            let response = match result {
-                Ok(result) => json!({"id": id, "result": result, "usage": usage}),
-                Err(error) if error.is::<SpecError>() => {
-                    json!({"id": id, "error": error.to_string(), "usage": usage})
-                }
-                Err(error) => json!({"id": id, "error": error.to_string()}),
-            };
+            let mut response = spec_envelope(result, &measurements)
+                .unwrap_or_else(|error| json!({"error": error.to_string()}));
+            response["id"] = json!(id);
             serde_json::to_writer(&mut output, &response)?;
             output.write_all(b"\n")?;
             output.flush()?;

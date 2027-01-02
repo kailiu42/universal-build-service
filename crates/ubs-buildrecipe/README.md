@@ -42,72 +42,36 @@ The golden tests and fuzz regression replay run offline:
 cargo test -p ubs-buildrecipe --locked --test golden --test fuzz_regressions
 ```
 
-Use `oracle/regen-golden.sh` after changing a golden input. It uses Docker or
+From the workspace root, use `tools/recipe-parity/oracle/regen-golden.sh`
+after changing a golden input. It uses Docker or
 Podman and a pinned obs-build checkout in a container. `CONTAINER_RUNTIME=podman`
 selects Podman explicitly. If containers cannot run locally, set
 `OBS_BUILD_CHECKOUT` to a clean checkout of the pinned tag to opt into direct
 host Perl execution. Do not set this variable in shared automation.
 
-Run `oracle/corpus-diff.sh` to compare both implementations on the pinned
-distribution and OBS project snapshots. It writes a Markdown report and copies
-differing JSON pairs under `target/recipe-oracle/` at the workspace root. New
-differences fail the run; an unused known difference is marked stale.
-`oracle/corpus-diff.sh --case prjconf tests/golden/prjconf/lists` compares one
-case without fetching the corpus.
-
-`oracle/corpus-diff.sh --kind spec --jobs 4 --out target/recipe-oracle` compares
-the rolling Factory and Rawhide spec snapshots. Keep the report and snapshot lock
-together; the source sets change over time.
-
-`oracle/corpus-diff.sh --recipes FAMILY` compares the pinned Debian, Arch, or
-Alpine recipe corpus (`debian-dsc`, `debian-control`, `arch`, `alpine`) or the
-version pairs collected from them (`versions`). Sources are pinned in
-`corpus/recipes.toml` and cached by content under `target/recipe-corpus-cache`;
-`--limit COUNT` samples a family for a quick local check.
-These runs require the container oracle. `report.md` records snapshot pins,
-the input fingerprint and separate timeout and runner failure counts. Recipe
-reports also show per-parse budget peaks and their case IDs. A stale recipe
-difference or a resource limit on a corpus recipe fails the run.
-
-The nightly Recipe oracle uses one job to fill the pinned Arch cache. It
-reuses a complete cache for the current corpus inputs, resumes from saved
-progress if that cache is still available, or starts from an empty cache.
-The job allows 300 minutes for the fetch and 320 minutes in total. If the
-fetch hits its budget (exit 75), the job saves progress, uploads the fetch
-log, and fails. Other fetch failures also save progress; check the fetch
-log before rerunning.
-
-Only a successful fetch publishes the complete cache. The `arch` and
-`versions` comparisons require that cache, while the other recipe families
-run independently. Filling the cache does not run the oracle or verify
-compatibility.
-
-To fill the pinned Arch cache locally in stages, run from the workspace root:
+Use [recipe-parity](../../tools/recipe-parity/README.md) to compare against the
+pinned obs-build oracle on curated and full distribution corpora. To compare a
+single curated case without fetching a full corpus, run:
 
 ```sh
-cache="$HOME/.cache/ubs/recipe-corpus-cache"
-python3 -B crates/ubs-buildrecipe/corpus/recipes fetch arch "$cache" --max-seconds 540
+cargo run --locked --manifest-path tools/recipe-parity/Cargo.toml -- \
+  run --case prjconf testdata/recipe/golden/prjconf/lists
 ```
 
-Exit 75 means the next request would exceed the time window. Repeat the
-command until it returns 0; investigate other failures. Completed downloads
-and the pinned package index survive interruptions. Use the same `--cache
-"$cache"` for both `--recipes arch` and `--recipes versions`. Fetching alone
-does not run the oracle or qualify a sample as a full comparison.
-
-See [the canonical format](oracle/CANONICAL.md) for inputs and comparison rules.
+See [the canonical format](../../tools/recipe-parity/CANONICAL.md) for inputs
+and comparison rules.
 
 ## Generative differences
 
-`oracle/gen-diff.sh` generates inputs with the strategies in
+`tools/recipe-parity/oracle/gen-diff.sh` generates inputs with the strategies in
 `tests/strategies/`, evaluates them in one long-running oracle process and in
 Rust, and compares the canonical output. It needs Docker or Podman (or
 `OBS_BUILD_CHECKOUT`, as above). From the workspace root:
 
 ```sh
-crates/ubs-buildrecipe/oracle/gen-diff.sh --seed 1 --out target/recipe-gen-diff
-crates/ubs-buildrecipe/oracle/gen-diff.sh --seed 1 --cases 500 --inject-difference rpm-tilde
-crates/ubs-buildrecipe/oracle/gen-diff.sh --seed 1 --kinds spec,dsc,pkgbuild,apkbuild --inject-difference deps-order
+tools/recipe-parity/oracle/gen-diff.sh --seed 1 --out target/recipe-gen-diff
+tools/recipe-parity/oracle/gen-diff.sh --seed 1 --cases 500 --inject-difference rpm-tilde
+tools/recipe-parity/oracle/gen-diff.sh --seed 1 --kinds spec,dsc,pkgbuild,apkbuild --inject-difference deps-order
 ```
 
 By default `--cases` requests 2000 inputs **each** for `prjconf`, `macros`,
@@ -125,17 +89,25 @@ registered, 1 for new differences, and 2 if the run is unreliable: the
 self-check fails, more than 1% of oracle calls fail, a new process disagrees,
 or any target runs fewer than 25% of its requested inputs.
 
+To write just the inputs for recipe-parity, without starting the oracle, run:
+
+```sh
+cargo run --locked -p ubs-buildrecipe --example recipe-gen-diff -- \
+  --emit-cases target/recipe-gen-cases --seed 1 --cases 2000
+```
+
 To triage a group, rerun it with the `--replay TARGET:INDEX` command from the
 report. Then either
 - fix the Rust code, or open an issue and add a `tracked` `[[generated]]`
   entry naming it, or
-- for an intended difference, add a fixture under `oracle/limits/` with a
+- for an intended difference, add a fixture under `testdata/recipe/limits/` with a
   `[[difference]]` and an `intended` `[[generated]]` entry that refers to it.
 
 A useful case can become a golden test: move `cases/<group>/` without
-`perl.json` and `rust.json` to `tests/golden/<kind>/<name>/` (use `recipe`
+`perl.json` and `rust.json` to `testdata/recipe/golden/<kind>/<name>/` (use `recipe`
 for `dsc`, `pkgbuild` and `apkbuild`) and run
-`oracle/regen-golden.sh`. `cargo run --example recipe-gen-diff -- --in-process`
+`tools/recipe-parity/oracle/regen-golden.sh`.
+`cargo run --example recipe-gen-diff -- --in-process`
 runs the harness without Perl, which only checks the protocol and generators.
 
 ## Fuzzing
@@ -145,12 +117,12 @@ From this crate directory, with `cargo-fuzz` 0.13.2 installed:
 ```sh
 mkdir -p fuzz/corpus/macro_expand
 cargo fuzz run --sanitizer none macro_expand \
-  fuzz/corpus/macro_expand fuzz/regressions/macro_expand \
+  fuzz/corpus/macro_expand ../../testdata/recipe/fuzz/macro_expand \
   -- -max_total_time=60 -seed=1 -timeout=10 -rss_limit_mb=2048
 ```
 
 The checked-in samples are initial edge-case inputs. Put minimized crash
-inputs in `fuzz/regressions/<target>/` to replay them offline and seed that
+inputs in `testdata/recipe/fuzz/<target>/` to replay them offline and seed that
 target in CI.
 
 ## Verification

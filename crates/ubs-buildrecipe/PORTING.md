@@ -53,7 +53,7 @@ selected packages from native requirements and `ExpandError` preserves diagnosti
 
 The [test mapping](tests/upstream/PROVENANCE.md) identifies the replayed upstream
 assertions. Deliberate parser limits and corresponding oracle outcomes are
-recorded in [`known-differences.toml`](known-differences.toml).
+recorded in [`known-differences.toml`](../../tools/recipe-parity/known-differences.toml).
 
 In obs-build `20261204`, the `%[...]` delimiter matcher consumes the rest of
 the expansion fragment. An inline suffix or second `%[...]` can therefore
@@ -84,7 +84,7 @@ the ports return `RecipeError::Malformed`.
 
 Inside an APKBUILD `case`, comment lines neither match patterns nor end an
 arm. Upstream can mistake them for patterns and fail to parse the recipe;
-see `apk-case-comment` in `known-differences.toml`.
+see `apk-case-comment` in the parity registry.
 
 The ports reject recipes over 4 MiB with `RecipeError::ResourceLimit`.
 PKGBUILD and APKBUILD each have a budget of 33,554,432 work units per
@@ -106,7 +106,7 @@ or APKBUILD expansion deeper than 64 levels returns `ResourceLimit`;
 upstream has no equivalent budget. Like upstream, APKBUILD stops replaying
 each loop after 100 iterations. Unclosed references and quoted spans are
 scanned in linear time rather than repeatedly scanning the same text.
-The corresponding oracle cases are in `oracle/limits/recipe/`.
+The corresponding oracle cases are in [`testdata/recipe/limits/recipe/`](../../testdata/recipe/limits/recipe/).
 `deb::parse_measured`, `arch::parse_measured` and `apk::parse_measured`
 return `RecipeUsage` even on errors. Input size applies to all three formats;
 `expansion_bytes` reports work units for Arch and Alpine. Alpine tracks peak nesting,

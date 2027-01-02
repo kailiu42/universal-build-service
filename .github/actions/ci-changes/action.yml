@@ -39,7 +39,7 @@ outputs:
     description: Whether to run the heavy Rust test partitions
     value: ${{ steps.plan.outputs.rust_tests }}
   recipe_corpus:
-    description: Whether to run the real recipe corpus tests
+    description: Whether to check the real recipe corpus, parity driver, and dataset fetcher
     value: ${{ steps.plan.outputs.recipe_corpus }}
   binary_corpus:
     description: Whether to run the native binary corpus tests
@@ -59,7 +59,7 @@ runs:
   steps:
     - shell: bash
       run: rustup toolchain install
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ci-changes
     - name: Plan checks

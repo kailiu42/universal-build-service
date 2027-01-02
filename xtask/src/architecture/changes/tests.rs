@@ -58,6 +58,7 @@ fn fixture() -> (Workspace, Plan) {
     plan.fuzz.push(FuzzTarget {
         package: "recipe".into(),
         dir: "crates/recipe/fuzz".into(),
+        regressions: "testdata/recipe/fuzz".into(),
         target: "parse".into(),
     });
     (workspace, plan)
@@ -524,6 +525,17 @@ fn recipe_corpus_runs_only_for_its_inputs_and_ci_controls() -> Result<()> {
         ("crates/ubs-buildrecipe/Cargo.toml", true),
         ("crates/ubs-buildrecipe/tests/real_corpus.rs", true),
         ("crates/ubs-buildrecipe-old/tests/real_corpus.rs", false),
+        ("testdata/recipe/real-corpus/spec/input.spec", true),
+        ("testdata/recipe/golden/spec/result.json", true),
+        ("testdata/recipe/limits/prjconf/input.conf", true),
+        ("testdata/recipe/fuzz/parse/input", true),
+        ("testdata/recipe/datasets/lock.toml", true),
+        ("testdata/recipe-old/golden/spec/result.json", false),
+        ("tools/recipe-parity/src/main.rs", true),
+        ("tools/recipe-parity/oracle/run.sh", true),
+        ("tools/recipe-parity-old/src/main.rs", false),
+        ("tools/recipe-corpus/fetch.py", true),
+        ("tools/recipe-corpus-old/fetch.py", false),
         ("crates/ubs-worker/src/executor/native_inputs.rs", true),
         (
             "crates/ubs-worker/src/executor/native_inputs/tests/real_corpus.rs",
@@ -546,6 +558,7 @@ fn recipe_corpus_runs_only_for_its_inputs_and_ci_controls() -> Result<()> {
         (".github/actions/ci-changes/scripts/plan.sh", true),
         (".github/actions/ci-changes-other/action.yml", false),
         (".github/workflows/ci.yml", true),
+        (".github/workflows/recipe-parity.yml", true),
         (".github/scripts/test-gate.jq", true),
         (".github/scripts/test-gate-test.sh", true),
         (".github/workflows/images.yml", false),
@@ -560,6 +573,21 @@ fn recipe_corpus_runs_only_for_its_inputs_and_ci_controls() -> Result<()> {
             run.then_some(path),
             "{path}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn fuzz_smoke_selects_shared_regression_changes() -> Result<()> {
+    let (workspace, plan) = fixture();
+    for (path, run) in [
+        ("testdata/recipe/fuzz/parse/input", true),
+        ("testdata/recipe/fuzz-old/parse/input", false),
+        ("testdata/recipe/real-corpus/spec/input.spec", false),
+    ] {
+        let result = select(&workspace, &plan, path)?;
+        assert_eq!(result.fuzz, run, "{path}");
+        assert_eq!(result.reasons.get("fuzz").copied(), run.then_some(path));
     }
     Ok(())
 }

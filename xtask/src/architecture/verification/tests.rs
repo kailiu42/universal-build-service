@@ -123,7 +123,14 @@ fn fuzz_policy_checks_both_directions_and_regression_inputs() -> Result<()> {
             .path()
             .join("parser/fuzz/regressions/empty_regressions"),
     )?;
-    let (_, violations) = fixture.check();
+    let (plan, violations) = fixture.check();
+    assert_eq!(
+        plan.fuzz
+            .iter()
+            .find(|target| target.target == "ready")
+            .map(|target| target.regressions.as_path()),
+        Some(Path::new("parser/fuzz/regressions"))
+    );
     for message in [
         "unlisted: fuzz directory needs a verification policy",
         "absent has no [[bin]]",
@@ -135,6 +142,44 @@ fn fuzz_policy_checks_both_directions_and_regression_inputs() -> Result<()> {
         assert_violation(&violations, message);
     }
     assert_eq!(violations.len(), 6, "{violations:#?}");
+    Ok(())
+}
+
+#[test]
+fn shared_fuzz_regressions_resolve_from_workspace_root() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let policy = "[verification]\nfuzz-targets = ['parse']";
+    fixture.add(
+        "parser",
+        &format!("{policy}\nfuzz-regressions = 'testdata/recipe/fuzz'"),
+    )?;
+    fixture.write(
+        "parser/fuzz/Cargo.toml",
+        "[[bin]]\nname = 'parse'\npath = 'target.rs'",
+    )?;
+    fixture.write("parser/fuzz/target.rs", "fn main() {}")?;
+    fixture.write("parser/fuzz/regressions/parse/default", "input")?;
+
+    let (_, violations) = fixture.check();
+    assert_violation(&violations, "needs a nonempty testdata/recipe/fuzz/parse/");
+    fixture.write("testdata/recipe/fuzz/parse/input", "input")?;
+    let (plan, violations) = fixture.check();
+    assert!(violations.is_empty(), "{violations:#?}");
+    assert_eq!(
+        serde_json::to_value(plan)?["fuzz"],
+        json!([{
+            "package": "parser",
+            "dir": "parser/fuzz",
+            "regressions": "testdata/recipe/fuzz",
+            "target": "parse"
+        }])
+    );
+
+    for path in ["", ".", "../fuzz", "testdata/../fuzz", "/fuzz"] {
+        fixture.add("parser", &format!("{policy}\nfuzz-regressions = '{path}'"))?;
+        let (_, violations) = fixture.check();
+        assert_violation(&violations, "fuzz-regressions must be");
+    }
     Ok(())
 }
 

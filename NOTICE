@@ -15,6 +15,8 @@ Exceptions (components and fixtures with other licenses):
   not included in any crate or production binary)
 - testdata/solver (UBS-authored fixtures are Apache-2.0; distribution fixtures
   retain their upstream licenses; see testdata/solver/PROVENANCE.md)
+- tools/recipe-parity/oracle (GPL-2.0-only OR GPL-3.0-only; temporary, not
+  part of any UBS binary; removed by UBS-877; see tools/recipe-parity/oracle/LICENSE)
 - images/yocto-executor (GPL-2.0-only; standalone BitBake subprocess runner)
 - crates/ubs-qa/fixtures/pesign (GPL-2.0-only; Linux kernel module test fixture)
 - deploy/worker/obs-build-podman-dsc.patch (GPL-2.0-only OR GPL-3.0-only; upstream obs-build patch)

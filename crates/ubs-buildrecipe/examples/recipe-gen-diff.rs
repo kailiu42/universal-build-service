@@ -6,12 +6,12 @@
 mod common;
 #[path = "../tests/gen_diff/mod.rs"]
 mod gen_diff;
-#[path = "../tests/oracle_diff/mod.rs"]
+#[path = "../../../tools/recipe-parity/src/registry.rs"]
 mod oracle_diff;
 #[path = "../tests/strategies/mod.rs"]
 mod strategies;
 
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
+use proptest::strategy::ValueTree;
 
 use gen_diff::generate::Target;
 use gen_diff::inject::Injection;
@@ -36,6 +37,9 @@ struct Args {
     /// Inputs per target.
     #[arg(long, default_value_t = 2000)]
     cases: u64,
+    /// Write generated inputs to an empty directory without running either parser.
+    #[arg(long, conflicts_with_all = ["replay", "inject_difference", "in_process", "oracle_cmd"])]
+    emit_cases: Option<PathBuf>,
     #[arg(long, value_enum, value_delimiter = ',', default_values_t = generate::TARGETS)]
     kinds: Vec<Target>,
     /// Seconds for generation and comparison; shrinking comes after.
@@ -48,7 +52,7 @@ struct Args {
     out: PathBuf,
     #[arg(long)]
     known_differences: Option<PathBuf>,
-    /// Oracle command, split on whitespace; default `oracle/run.sh --batch`.
+    /// Oracle command, split on whitespace; default `tools/recipe-parity/oracle/run.sh --batch`.
     #[arg(long, conflicts_with = "in_process")]
     oracle_cmd: Option<String>,
     /// Compare Rust with itself through the batch protocol (no Perl).
@@ -88,11 +92,12 @@ fn run() -> Result<u8> {
     let args = Args::parse();
     let seed = args.seed.unwrap_or_else(rand_seed);
     eprintln!("recipe-gen-diff: seed {seed}");
-    let registry = Registry::load(
-        &args
-            .known_differences
-            .unwrap_or_else(|| Path::new(CRATE).join("known-differences.toml")),
-    )?;
+    if let Some(directory) = args.emit_cases {
+        return emit_cases(&directory, &args.kinds, seed, args.cases).map(|()| 0);
+    }
+    let registry = Registry::load(&args.known_differences.unwrap_or_else(|| {
+        Path::new(CRATE).join("../../tools/recipe-parity/known-differences.toml")
+    }))?;
     for rule in &registry.generated {
         ensure!(
             generate::TARGETS
@@ -103,7 +108,7 @@ fn run() -> Result<u8> {
             rule.kind
         );
     }
-    std::fs::create_dir_all(&args.out)?;
+    fs::create_dir_all(&args.out)?;
     let log_path = args.out.join("oracle-stderr.log");
     let log = Arc::new(Mutex::new(
         OpenOptions::new()
@@ -115,7 +120,10 @@ fn run() -> Result<u8> {
     ));
     let command: Vec<String> = match &args.oracle_cmd {
         Some(command) => command.split_whitespace().map(str::to_owned).collect(),
-        None => vec![format!("{CRATE}/oracle/run.sh"), "--batch".to_owned()],
+        None => vec![
+            format!("{CRATE}/../../tools/recipe-parity/oracle/run.sh"),
+            "--batch".to_owned(),
+        ],
     };
     let timeout = Duration::from_secs(args.oracle_timeout);
     let in_process = args.in_process;
@@ -137,7 +145,7 @@ fn run() -> Result<u8> {
         max_shrink_iters: args.max_shrink_iters,
         injection: args.inject_difference,
         replay: args.replay,
-        golden: Some(Path::new(CRATE).join("tests/golden")),
+        golden: true,
         ..Options::new(seed)
     };
     let summary = gen_diff::run(&options, &registry, &mut factory)?;
@@ -150,6 +158,25 @@ fn run() -> Result<u8> {
         args.out.join("report.md").display()
     );
     Ok(code)
+}
+
+fn emit_cases(directory: &Path, targets: &[Target], seed: u64, cases: u64) -> Result<()> {
+    fs::create_dir_all(directory).with_context(|| directory.display().to_string())?;
+    ensure!(
+        fs::read_dir(directory)?.next().is_none(),
+        "{} must be empty to emit generated cases",
+        directory.display()
+    );
+    for &target in targets {
+        let root = directory.join(target.kind().name());
+        for index in 0..cases {
+            let generated = generate::tree(target, seed, index)?.current();
+            let case = root.join(format!("{}-{index}", target.name()));
+            gen_diff::report::export_input(&case, target, &generated)
+                .with_context(|| case.display().to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// A seed from the system clock and the process id; it is printed and

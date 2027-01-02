@@ -26,16 +26,19 @@ const LEAP: (&str, &str) = (
 );
 const OPENEULER: (&str, &str) = (
     "openEuler-24.03-LTS-SP4:everything",
-    include_str!("fixtures/real_corpus/prjconf/openeuler-sp4/input.conf"),
+    include_str!("../../../testdata/recipe/real-corpus/prjconf/openeuler-sp4/input.conf"),
 );
-const DEBIAN: &str = include_str!("fixtures/real_corpus/prjconf/debian-12/input.conf");
-const ARCH: &str = include_str!("fixtures/real_corpus/prjconf/arch-core/input.conf");
+const DEBIAN: &str =
+    include_str!("../../../testdata/recipe/real-corpus/prjconf/debian-12/input.conf");
+const ARCH: &str =
+    include_str!("../../../testdata/recipe/real-corpus/prjconf/arch-core/input.conf");
 const ALPINE: &str = include_str!("upstream/configs/alpine.conf");
-const ALMALINUX: &str = include_str!("fixtures/real_corpus/prjconf/almalinux-8-module/input.conf");
+const ALMALINUX: &str =
+    include_str!("../../../testdata/recipe/real-corpus/prjconf/almalinux-8-module/input.conf");
 
 fn check_family(kind: Kind, family: &str) -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/real_corpus")
+        .join("../../testdata/recipe/real-corpus")
         .join(family);
     let mut cases = Vec::new();
     for entry in fs::read_dir(&root)? {
@@ -59,13 +62,27 @@ fn check_family(kind: Kind, family: &str) -> Result<()> {
 #[test]
 #[ignore = "real distribution corpus; run in the dedicated recipe-corpus CI job"]
 fn upstream_prjconf() -> Result<()> {
-    check_family(Kind::Prjconf, "prjconf")
+    check_family(Kind::Prjconf, "prjconf")?;
+    let legacy = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/obs-build-configs");
+    for name in [
+        "alp",
+        "alpine-obs-bridge",
+        "amazonlinux-2023",
+        "sle-15-sp7-layered",
+    ] {
+        common::check_golden(Kind::Prjconf, &legacy.join(name))?;
+    }
+    Ok(())
 }
 
 #[test]
 #[ignore = "real distribution corpus; run in the dedicated recipe-corpus CI job"]
 fn upstream_spec() -> Result<()> {
-    check_family(Kind::Spec, "spec")
+    check_family(Kind::Spec, "spec")?;
+    common::check_golden(
+        Kind::Spec,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opensc/suse-opensc-latin1"),
+    )
 }
 
 #[test]
@@ -193,7 +210,7 @@ fn rpm_recipes_preserve_split_packages_flavors_and_non_utf8() {
         &config,
         RecipeType::Spec,
         "zlib",
-        include_bytes!("fixtures/real_corpus/spec/opensuse-zlib/input.spec"),
+        include_bytes!("../../../testdata/recipe/real-corpus/spec/opensuse-zlib/input.spec"),
     );
     assert_eq!(zlib.name, Some("zlib".into()));
     assert_eq!(zlib.version, Some("1.3.1".into()));
@@ -213,7 +230,7 @@ fn rpm_recipes_preserve_split_packages_flavors_and_non_utf8() {
         ]
         .map(BString::from),
     );
-    let baselibs = include_str!("fixtures/real_corpus/baselibs.conf");
+    let baselibs = include_str!("../../../testdata/recipe/real-corpus/baselibs.conf");
     let companion_packages: Vec<_> = baselibs
         .lines()
         .filter(|line| !line.starts_with(char::is_whitespace))
@@ -228,9 +245,10 @@ fn rpm_recipes_preserve_split_packages_flavors_and_non_utf8() {
             .all(|package| has(&zlib.subpacks[1..], package))
     );
 
-    let multi = include_str!("fixtures/real_corpus/_multibuild");
-    let python =
-        include_bytes!("fixtures/real_corpus/spec/opensuse-python313-nogil-base/input.spec");
+    let multi = include_str!("../../../testdata/recipe/real-corpus/_multibuild");
+    let python = include_bytes!(
+        "../../../testdata/recipe/real-corpus/spec/opensuse-python313-nogil-base/input.spec"
+    );
     let flavors: Vec<_> = multi
         .lines()
         .filter_map(|line| {
@@ -271,7 +289,7 @@ fn rpm_recipes_preserve_split_packages_flavors_and_non_utf8() {
         &openeuler,
         RecipeType::Spec,
         "zlib",
-        include_bytes!("fixtures/real_corpus/spec/openeuler-sp4-zlib/input.spec"),
+        include_bytes!("../../../testdata/recipe/real-corpus/spec/openeuler-sp4-zlib/input.spec"),
     );
     assert_eq!(sp4.name, Some("zlib".into()));
     assert_eq!(sp4.version, Some("1.2.13".into()));
@@ -279,7 +297,7 @@ fn rpm_recipes_preserve_split_packages_flavors_and_non_utf8() {
     assert!(has(&sp4.deps, "autoconf"));
     assert!(has(&sp4.subpacks, "minizip-devel"));
 
-    let latin1 = include_bytes!("fixtures/real_corpus/spec/suse-opensc-latin1/input.spec");
+    let latin1 = include_bytes!("fixtures/opensc/suse-opensc-latin1/input.spec");
     assert!(!latin1.is_utf8());
     let opensc = recipe(&config, RecipeType::Spec, "opensc", latin1);
     assert_eq!(opensc.name, Some("opensc".into()));
@@ -315,10 +333,12 @@ fn non_rpm_recipes_use_the_distribution_format_and_dependencies() {
     assert_eq!(deb.order.get(b"user-setup:base-files".as_slice()), Some(&1));
     assert!(deb.preferh.contains(b"build-essential:make".as_slice()));
     assert!(deb.ignoreh.contains(b"pwdutils:openslp".as_slice()));
-    let dsc =
-        include_bytes!("fixtures/real_corpus/debian-dsc/bookworm-zlib/zlib_1.2.13.dfsg-1.dsc");
-    let control =
-        include_bytes!("fixtures/real_corpus/debian-control/bookworm-zlib/debian/control");
+    let dsc = include_bytes!(
+        "../../../testdata/recipe/real-corpus/debian-dsc/bookworm-zlib/zlib_1.2.13.dfsg-1.dsc"
+    );
+    let control = include_bytes!(
+        "../../../testdata/recipe/real-corpus/debian-control/bookworm-zlib/debian/control"
+    );
     for (input, version) in [
         (dsc.as_slice(), Some("1:1.2.13.dfsg")),
         (control.as_slice(), None),
@@ -346,7 +366,7 @@ fn non_rpm_recipes_use_the_distribution_format_and_dependencies() {
         &arch,
         RecipeType::Arch,
         "zlib",
-        include_bytes!("fixtures/real_corpus/arch/zlib-1.4/PKGBUILD"),
+        include_bytes!("../../../testdata/recipe/real-corpus/arch/zlib-1.4/PKGBUILD"),
     );
     assert_eq!(zlib.name, Some("zlib".into()));
     assert_eq!(zlib.version, Some("1.4".into()));
@@ -381,7 +401,7 @@ fn non_rpm_recipes_use_the_distribution_format_and_dependencies() {
             &alpine,
             RecipeType::Apk,
             "curl",
-            include_bytes!("fixtures/real_corpus/alpine/curl/APKBUILD"),
+            include_bytes!("../../../testdata/recipe/real-corpus/alpine/curl/APKBUILD"),
         );
         assert_eq!(curl.name, Some("curl".into()));
         assert_eq!(curl.version, Some("8.14.1".into()));

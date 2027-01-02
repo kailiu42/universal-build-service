@@ -40,6 +40,12 @@ fn resource_limit_usage(
     usage
 }
 
+macro_rules! golden_recipe {
+    ($path:literal) => {
+        include_bytes!(concat!("../../../testdata/recipe/golden/recipe/", $path))
+    };
+}
+
 #[test]
 fn production_dispatch_matches_module_parsers() {
     let config = read_config(b"x86_64", b"");
@@ -48,27 +54,27 @@ fn production_dispatch_matches_module_parsers() {
         (
             RecipeType::Arch,
             arch::parse,
-            include_bytes!("golden/recipe/pkgbuild-basic/PKGBUILD"),
+            golden_recipe!("pkgbuild-basic/PKGBUILD"),
         ),
         (
             RecipeType::Arch,
             arch::parse,
-            include_bytes!("golden/recipe/pkgbuild-split/PKGBUILD"),
+            golden_recipe!("pkgbuild-split/PKGBUILD"),
         ),
         (
             RecipeType::Dsc,
             deb::parse,
-            include_bytes!("golden/recipe/dsc-basic/demo.dsc"),
+            golden_recipe!("dsc-basic/demo.dsc"),
         ),
         (
             RecipeType::Dsc,
             deb::parse,
-            include_bytes!("golden/recipe/control-basic/debian/control"),
+            golden_recipe!("control-basic/debian/control"),
         ),
         (
             RecipeType::Apk,
             apk::parse,
-            include_bytes!("golden/recipe/apkbuild-basic/APKBUILD"),
+            golden_recipe!("apkbuild-basic/APKBUILD"),
         ),
     ];
     for (ty, parse, input) in cases {
@@ -81,7 +87,7 @@ fn production_dispatch_matches_module_parsers() {
 
 #[test]
 fn production_apkbuild_parses_helm_case_comments() {
-    let input = include_bytes!("../oracle/limits/recipe/apk-case-comment/APKBUILD");
+    let input = include_bytes!("../../../testdata/recipe/limits/recipe/apk-case-comment/APKBUILD");
     let ctx = RecipeContext::default();
     let digest = "sha512:099feb87d6270cc003f35010d567d8fc46054899824c788c962b7be15e1fa094cd\
                   01b07d05704e45b87217ecd8681f5548cb79298177620b2cd49569ed65d719";
@@ -234,17 +240,17 @@ fn measured_parsing_preserves_successful_results() {
         (
             deb::parse,
             deb::parse_measured,
-            include_bytes!("golden/recipe/dsc-basic/demo.dsc"),
+            golden_recipe!("dsc-basic/demo.dsc"),
         ),
         (
             arch::parse,
             arch::parse_measured,
-            include_bytes!("golden/recipe/pkgbuild-basic/PKGBUILD"),
+            golden_recipe!("pkgbuild-basic/PKGBUILD"),
         ),
         (
             apk::parse,
             apk::parse_measured,
-            include_bytes!("golden/recipe/apkbuild-basic/APKBUILD"),
+            golden_recipe!("apkbuild-basic/APKBUILD"),
         ),
     ];
     for (parse, measure, input) in cases {
@@ -316,7 +322,7 @@ fn expansion_limit_errors_retain_consumed_bytes_and_peak_depth() {
         "PKGBUILD expansion bytes",
         arch::parse_measured,
         &config,
-        include_bytes!("../oracle/limits/recipe/pkgbuild-expansion-bytes/PKGBUILD"),
+        include_bytes!("../../../testdata/recipe/limits/recipe/pkgbuild-expansion-bytes/PKGBUILD"),
     );
     assert!(
         (EXPANSION_LIMIT - 65_536 + 1..=EXPANSION_LIMIT).contains(&usage.expansion_bytes),
@@ -327,7 +333,7 @@ fn expansion_limit_errors_retain_consumed_bytes_and_peak_depth() {
         "APKBUILD replayed condition capture work",
         apk::parse_measured,
         &config,
-        include_bytes!("../oracle/limits/recipe/apk-capture-work/APKBUILD"),
+        include_bytes!("../../../testdata/recipe/limits/recipe/apk-capture-work/APKBUILD"),
     );
     assert!(
         (EXPANSION_LIMIT - (1 << 20)..=EXPANSION_LIMIT).contains(&usage.expansion_bytes),
@@ -338,7 +344,7 @@ fn expansion_limit_errors_retain_consumed_bytes_and_peak_depth() {
         "APKBUILD expansion depth",
         apk::parse_measured,
         &config,
-        include_bytes!("../oracle/limits/recipe/apk-expansion-depth/APKBUILD"),
+        include_bytes!("../../../testdata/recipe/limits/recipe/apk-expansion-depth/APKBUILD"),
     );
     assert_eq!(usage.max_depth, 64);
 }
@@ -377,7 +383,7 @@ fn apkbuild_counts_line_visits_at_the_limit_and_in_replayed_loops() {
     );
     assert_eq!(usage.line_visits, MAX_LINE_VISITS);
 
-    let input = include_bytes!("../oracle/limits/recipe/apk-line-visits/APKBUILD");
+    let input = include_bytes!("../../../testdata/recipe/limits/recipe/apk-line-visits/APKBUILD");
     let usage = resource_limit_usage(
         "APKBUILD loop line visits",
         apk::parse_measured,
@@ -399,7 +405,7 @@ fn apkbuild_counts_glob_compilations_at_the_limit() {
         "APKBUILD glob compilations",
         apk::parse_measured,
         &config,
-        include_bytes!("../oracle/limits/recipe/apk-glob-compilations/APKBUILD"),
+        include_bytes!("../../../testdata/recipe/limits/recipe/apk-glob-compilations/APKBUILD"),
     );
     assert_eq!(usage.glob_compilations, 512);
 }
@@ -434,7 +440,7 @@ fn upstream_failures_are_reported_as_malformed() {
 #[test]
 fn parsing_is_deterministic_across_threads() {
     let config = read_config(b"x86_64", b"");
-    let recipe = include_bytes!("golden/recipe/apkbuild-basic/APKBUILD");
+    let recipe = golden_recipe!("apkbuild-basic/APKBUILD");
     let expected = apk::parse(&config, recipe).expect("parses");
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..4)

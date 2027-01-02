@@ -2,7 +2,7 @@
 
 The upstream oracle is obs-build tag `20261204`, commit
 `a1d70618b41ab5bc2f31985ae20d9af106060745` (see
-[`OBS_BUILD_REF`](../../../../ubs-buildrecipe/oracle/OBS_BUILD_REF)).
+[`OBS_BUILD_REF`](../../../../../tools/recipe-parity/oracle/OBS_BUILD_REF)).
 Run `./crates/ubs-builder/tests/fixtures/changelogs/regen.sh` from the
 repository root to reproduce the goldens using the sandboxed oracle. The
 normal Rust acceptance test does not need Perl or a container.

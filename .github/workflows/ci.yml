@@ -331,6 +331,14 @@ jobs:
           }
           run_corpus cargo test --locked -p ubs-buildrecipe --test real_corpus -- --ignored
           run_corpus cargo test --locked -p ubs-worker --lib executor::native_inputs::tests::real_corpus:: -- --ignored
+      - name: Check the parity driver
+        run: |
+          manifest=tools/recipe-parity/Cargo.toml
+          cargo fmt --manifest-path "$manifest" -- --check
+          cargo clippy --locked --manifest-path "$manifest" -- -D warnings
+          cargo test --locked --manifest-path "$manifest"
+      - name: Test the recipe dataset fetcher
+        run: python3 -m unittest discover tools/recipe-corpus
 
   loom:
     needs: changes
@@ -641,7 +649,8 @@ jobs:
               "$count" "$budget" "$minimum"
             exit 1
           fi
-          matrix=$(jq -ce '.fuzz | group_by(.dir) | map({package: .[0].package, dir: .[0].dir, targets: map(.target)})' "$plan")
+          matrix=$(jq -ce '.fuzz | group_by(.dir) | map(.[0] as $project
+            | {package: $project.package, dir: $project.dir, regressions: $project.regressions, targets: map(.target)})' "$plan")
           printf 'has_targets=true\nseconds=%s\nmatrix=%s\n' \
             "$((budget / count))" "$matrix" >> "$GITHUB_OUTPUT"
 
@@ -681,6 +690,7 @@ jobs:
         shell: bash
         env:
           FUZZ_DIR: ${{ matrix.dir }}
+          FUZZ_REGRESSIONS: ${{ matrix.regressions }}
           FUZZ_TARGETS: ${{ toJSON(matrix.targets) }}
           FUZZ_SECONDS: ${{ needs.fuzz-plan.outputs.seconds }}
         run: |
@@ -690,7 +700,7 @@ jobs:
             printf 'Fuzzing %s/%s for %s seconds\n' "$FUZZ_DIR" "$target" "$FUZZ_SECONDS"
             mkdir -p -- "$FUZZ_DIR/corpus/$target"
             cargo fuzz run --fuzz-dir="$FUZZ_DIR" --sanitizer none "$target" \
-              "./$FUZZ_DIR/corpus/$target" "./$FUZZ_DIR/regressions/$target" \
+              "./$FUZZ_DIR/corpus/$target" "./$FUZZ_REGRESSIONS/$target" \
               -- "-max_total_time=$FUZZ_SECONDS" -seed=1 -timeout=10 -rss_limit_mb=2048
           done <<< "$targets"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -85,7 +85,7 @@ BuildRequires: bar > 1,baz
 #[test]
 fn build_requires_with_colons_and_no_space() {
     // Local regression: the pinned obs-build drops the last BuildRequires line.
-    let input = include_bytes!("../oracle/limits/spec/tag-first-colon/input.spec");
+    let input = include_bytes!("../../../testdata/recipe/limits/spec/tag-first-colon/input.spec");
     for options in [SpecOptions::obs_build(), SpecOptions::obs_backend()] {
         check_with(input, &RecipeContext::default(), options, |expected| {
             expected.name = Some("perl-Locale-Codes".into());

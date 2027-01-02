@@ -42,7 +42,7 @@ fn repeated_input(prefix: &str, unit: &str, count: usize, suffix: &str) -> Strin
 fn ci_unclosed_references_exhaust_work_without_deep_expansion() {
     let (result, usage) = parse(
         "CI unclosed references",
-        include_bytes!("../fuzz/regressions/recipe_apkbuild/unclosed-references"),
+        include_bytes!("../../../testdata/recipe/fuzz/recipe_apkbuild/unclosed-references"),
     );
     assert_eq!(result, Err(RecipeError::ResourceLimit));
     assert!(usage.max_depth <= 1, "{usage:?}");
@@ -52,7 +52,7 @@ fn ci_unclosed_references_exhaust_work_without_deep_expansion() {
 fn ci_pattern_replacement_loop_stays_linear() {
     let (result, usage) = parse(
         "CI pattern replacement loop",
-        include_bytes!("../fuzz/regressions/recipe_apkbuild/pattern-replacement-loop"),
+        include_bytes!("../../../testdata/recipe/fuzz/recipe_apkbuild/pattern-replacement-loop"),
     );
     let mut info = result.expect("replacing a pattern in an unset variable is within budget");
     // The last arithmetic assignment yields zero; no other metadata is set.

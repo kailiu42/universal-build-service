@@ -2,7 +2,7 @@
 set -euo pipefail
 
 fixtures=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-runner="$fixtures/../../../../ubs-buildrecipe/oracle/run.sh"
+runner="$fixtures/../../../../../tools/recipe-parity/oracle/run.sh"
 
 usage() {
     echo "Usage: $0 [convert INPUT.changes OUTPUT.expected | select RECIPE.spec [CANDIDATES...]]" >&2

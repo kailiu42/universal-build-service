@@ -3,6 +3,7 @@
 
 mod common;
 mod gen_diff;
+#[path = "../../../tools/recipe-parity/src/registry.rs"]
 mod oracle_diff;
 #[path = "strategies/mod.rs"]
 mod strategies;
@@ -22,7 +23,10 @@ use oracle_diff::{Field, Registry};
 const SEED: u64 = 0x0b5_2026;
 
 fn registry() -> Result<Registry> {
-    Registry::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("known-differences.toml"))
+    Registry::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/recipe-parity/known-differences.toml"),
+    )
 }
 
 fn run(options: &Options) -> Result<Summary> {
@@ -34,7 +38,7 @@ fn run(options: &Options) -> Result<Summary> {
 fn in_process_oracle_agrees() -> Result<()> {
     let options = Options {
         cases: 300,
-        golden: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")),
+        golden: true,
         ..Options::new(SEED)
     };
     let summary = run(&options)?;
@@ -399,7 +403,11 @@ fn real_oracle_smoke() -> Result<()> {
 
     let log = Arc::new(Mutex::new(tempfile_log()?));
     let command = vec![
-        concat!(env!("CARGO_MANIFEST_DIR"), "/oracle/run.sh").to_owned(),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/recipe-parity/oracle/run.sh"
+        )
+        .to_owned(),
         "--batch".to_owned(),
     ];
     let mut factory = || -> Result<Box<dyn Oracle>> {
@@ -411,7 +419,7 @@ fn real_oracle_smoke() -> Result<()> {
     };
     let options = Options {
         cases: 100,
-        golden: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")),
+        golden: true,
         ..Options::new(SEED)
     };
     let summary = gen_diff::run(&options, &registry()?, &mut factory)?;
