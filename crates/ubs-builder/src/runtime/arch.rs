@@ -25,6 +25,8 @@ pub(super) use install::install;
 const TOP: &str = "/ubs-build";
 const SOURCES: &str = "/ubs-build/SOURCES";
 const RECIPE_DIR: &str = "/ubs-build/arch-recipe";
+const KEYS_DIR: &str = "/ubs-build/arch-recipe/keys";
+const PGP_DIR: &str = "/ubs-build/arch-recipe/keys/pgp";
 const BUILD_DIR: &str = "/ubs-build/arch-build";
 const OUTPUT_DIR: &str = "/ubs-build/ARCHPKGS";
 const HOME: &str = "/ubs-build/arch-home";
@@ -80,7 +82,7 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     let mut command = makepkg(context, "--printsrcinfo")?;
     let (status, output) = context.capture(&mut command)?;
     checked(context, status, "--printsrcinfo")?;
-    let preflight = (|| -> Result<()> {
+    let preflight = (|| -> Result<package::SourceInfo> {
         let declared = package::parse_srcinfo(std::str::from_utf8(&output)?)?;
         for name in &declared.sources {
             ensure!(
@@ -91,9 +93,11 @@ pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
         for package in &declared.packages {
             declared.output_arch(Some(package), &spec.spec().target_arch)?;
         }
-        Ok(())
+        Ok(declared)
     })();
-    preflight.inspect_err(|_| context.report.outcome = Outcome::RecipeFailure as i32)?;
+    let declared =
+        preflight.inspect_err(|_| context.report.outcome = Outcome::RecipeFailure as i32)?;
+    import_pgp_keys(context, &declared.pgp_keys, &supplied)?;
 
     for mode in ["--nobuild", "--noextract"] {
         let mut command = makepkg(context, mode)?;
@@ -154,17 +158,149 @@ fn build_owner(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn makepkg(context: &mut Context<'_>, mode: &str) -> Result<Command> {
-    let spec = context.spec.spec();
-    let jobs = context.spec.budget().jobs.to_string();
-    let parallel = format!("-j{jobs}");
+fn builder_command(context: &Context<'_>, program: &str) -> Command {
     let mut command = Command::new("/usr/bin/chroot");
     command
         .arg(format!("--userspec={BUILD_UID}:{BUILD_GID}"))
         .arg(format!("--groups={BUILD_GID}"))
         .arg(context.root)
+        .arg(program)
+        .env("HOME", HOME)
+        .env("XDG_CONFIG_HOME", format!("{HOME}/.config"))
+        .env("TMPDIR", TEMP)
+        .env("GNUPGHOME", GNUPGHOME);
+    command
+}
+
+fn gpg(context: &Context<'_>) -> Command {
+    let mut command = builder_command(context, "/usr/bin/gpg");
+    command.args(["--batch", "--no-tty"]);
+    command
+}
+
+fn import_pgp_keys(
+    context: &mut Context<'_>,
+    declared: &BTreeSet<String>,
+    supplied: &BTreeSet<&str>,
+) -> Result<()> {
+    let keys: Vec<_> = declared
+        .iter()
+        .filter_map(|fingerprint| {
+            let name = format!("{fingerprint}.asc");
+            supplied
+                .contains(name.as_str())
+                .then(|| (fingerprint.as_str(), Path::new(SOURCES).join(name)))
+        })
+        .collect();
+    if keys.is_empty() {
+        return context.log(b"pgp_keys=none\n");
+    }
+
+    // Inspect each immutable input before importing the batch. A union of
+    // fingerprints alone would also accept keys swapped between input files.
+    for (fingerprint, path) in &keys {
+        let mut show = gpg(context);
+        let (status, output) =
+            context.capture(show.args(["--with-colons", "--show-keys", "--"]).arg(path))?;
+        let output = std::str::from_utf8(&output)?;
+        if !status.success() || !contains_only_public_key(output, fingerprint) {
+            context.report.outcome = Outcome::RecipeFailure as i32;
+            anyhow::bail!(
+                "Arch PGP key file {fingerprint}.asc does not contain exactly key {fingerprint}"
+            );
+        }
+    }
+    let mut import = gpg(context);
+    let status = context.command(
+        import
+            .args(["--import", "--"])
+            .args(keys.iter().map(|(_, path)| path)),
+    )?;
+    if !status.success() {
+        context.report.outcome = Outcome::RecipeFailure as i32;
+        anyhow::bail!("Arch PGP key import failed: {status}");
+    }
+    let mut list = gpg(context);
+    let (listed, output) = context.capture(list.args(["--with-colons", "--list-keys"]))?;
+    let fingerprints: BTreeSet<_> = primary_fingerprints(std::str::from_utf8(&output)?).collect();
+    if !listed.success() || fingerprints.len() > keys.len() {
+        context.report.outcome = Outcome::RecipeFailure as i32;
+        anyhow::bail!("Arch PGP keyring differs from the supplied keys: {listed}");
+    }
+    for (fingerprint, _) in &keys {
+        if !fingerprints.contains(fingerprint) {
+            context.report.outcome = Outcome::RecipeFailure as i32;
+            anyhow::bail!(
+                "Arch PGP key file {fingerprint}.asc does not contain exactly key {fingerprint}"
+            );
+        }
+    }
+
+    // --printsrcinfo already ran the recipe. Operate on the recipe directory
+    // as the build user in the chroot, not via host-side path traversal.
+    let mut mkdir = builder_command(context, "/usr/bin/mkdir");
+    let status = context.command(mkdir.args(["-m", "0700", "--", KEYS_DIR, PGP_DIR]))?;
+    if !status.success() {
+        context.report.outcome = Outcome::RecipeFailure as i32;
+        anyhow::bail!("cannot prepare Arch PGP keys directory: {status}");
+    }
+    for (fingerprint, input) in &keys {
+        let name = format!("{fingerprint}.asc");
+        let mut ln = builder_command(context, "/usr/bin/ln");
+        let status = context.command(
+            ln.args(["-sT", "--"])
+                .arg(input)
+                .arg(Path::new(PGP_DIR).join(&name)),
+        )?;
+        if !status.success() {
+            context.report.outcome = Outcome::RecipeFailure as i32;
+            anyhow::bail!("cannot stage Arch PGP key file {name}: {status}");
+        }
+    }
+
+    let fingerprints: Vec<_> = keys.iter().map(|(fingerprint, _)| *fingerprint).collect();
+    context.log(
+        format!(
+            "pgp_keys=imported fingerprints={}\n",
+            fingerprints.join(",")
+        )
+        .as_bytes(),
+    )
+}
+
+fn contains_only_public_key(output: &str, fingerprint: &str) -> bool {
+    let mut primary = primary_fingerprints(output);
+    primary
+        .next()
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(fingerprint))
+        && primary.next().is_none()
+        && !output.lines().any(|line| line.starts_with("sec:"))
+}
+
+fn primary_fingerprints(output: &str) -> impl Iterator<Item = &str> {
+    let mut primary = false;
+    output.lines().filter_map(move |line| {
+        let mut fields = line.split(':');
+        match fields.next()? {
+            "pub" => primary = true,
+            "sub" | "sec" | "ssb" => primary = false,
+            "fpr" if primary => {
+                primary = false;
+                return fields.nth(8);
+            }
+            _ => {}
+        }
+        None
+    })
+}
+
+fn makepkg(context: &mut Context<'_>, mode: &str) -> Result<Command> {
+    let spec = context.spec.spec();
+    let jobs = context.spec.budget().jobs.to_string();
+    let parallel = format!("-j{jobs}");
+    let mut command = builder_command(context, "/usr/bin/makepkg");
+    command
         .args([
-            "/usr/bin/makepkg",
             "--dir",
             RECIPE_DIR,
             "--config",
@@ -175,10 +311,6 @@ fn makepkg(context: &mut Context<'_>, mode: &str) -> Result<Command> {
             context.spec.recipe(),
             mode,
         ])
-        .env("HOME", HOME)
-        .env("XDG_CONFIG_HOME", format!("{HOME}/.config"))
-        .env("TMPDIR", TEMP)
-        .env("GNUPGHOME", GNUPGHOME)
         .env("UBS_ARCH", &spec.target_arch)
         .env("UBS_JOBS", &jobs)
         .env("BUILDDIR", BUILD_DIR)
@@ -336,6 +468,43 @@ fn binary_roles<'a>(
 mod tests {
     use super::*;
     use crate::core::arch::parse_pkginfo;
+
+    #[test]
+    fn gpg_fingerprints_exclude_subkeys() {
+        // GnuPG --with-colons output for the Arch zlib source signing key.
+        let output = "\
+tru::1:1798854254:0:3:1:5
+pub:-:1024:17:783FCD8E58BCAFBA:999663784:::-:::scESC::::::::0:
+fpr:::::::::5ED46A6721D365587791E2AA783FCD8E58BCAFBA:
+uid:-::::999663784::B8BDC3EF7D55B96A997590270863878B06875C56::Mark Adler <madler@alumni.caltech.edu>::::::::::0:
+sub:-:2048:16:02A40AD323F6079E:999663785::::::e:::::::
+fpr:::::::::2690B83B8DFCFC59A85A722202A40AD323F6079E:
+";
+        // A second primary and one of its subkeys from Arch's pacman keyring.
+        let extra = "\
+pub:-:2048:1:A6234074498E9CEE:1313153691:::-:::scESC::::::23::0:
+fpr:::::::::02FD1C7A934E614545849F19A6234074498E9CEE:
+sub:-:2048:1:51F0013467F1E8BF:1313153691::::::e::::::23:
+fpr:::::::::9269AECCA0E1AF211A785CFB51F0013467F1E8BF:
+";
+        let multiple = format!("{output}{extra}");
+        let fingerprints: Vec<_> = primary_fingerprints(&multiple).collect();
+        assert_eq!(
+            fingerprints,
+            [
+                "5ED46A6721D365587791E2AA783FCD8E58BCAFBA",
+                "02FD1C7A934E614545849F19A6234074498E9CEE",
+            ]
+        );
+        let fingerprint = "5ed46a6721d365587791e2aa783fcd8e58bcafba";
+        assert!(contains_only_public_key(output, fingerprint));
+        assert!(!contains_only_public_key("", fingerprint));
+        assert!(!contains_only_public_key(&multiple, fingerprint));
+        assert!(!contains_only_public_key(
+            output,
+            "2690B83B8DFCFC59A85A722202A40AD323F6079E",
+        ));
+    }
 
     #[test]
     fn only_binary_build_can_suppress_recipe_checks() {

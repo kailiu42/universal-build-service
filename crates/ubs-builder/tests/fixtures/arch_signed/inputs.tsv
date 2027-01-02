@@ -1,0 +1,13 @@
+# kind	cache filename	bytes	sha256	URL or member of zlib-recipe.tar.gz
+download	zlib-recipe.tar.gz	3888	340a43ff5b7848f54c4b71c9b53d869a48998f2f873bf793bbc20f2904d31794	https://gitlab.archlinux.org/archlinux/packaging/packages/zlib/-/archive/1-1.4-1/zlib-1-1.4-1.tar.gz
+extract	zlib-PKGBUILD	2500	7a52614fda47d0552992197f3db85f51d9937ae9e905f48eab08ed6a6224b947	zlib-1-1.4-1/PKGBUILD
+extract	5ED46A6721D365587791E2AA783FCD8E58BCAFBA.asc	1648	2bf3acfc0e77cdfe27ef2cc41daaf97a5d960d48f375858e9d456f12677a428f	zlib-1-1.4-1/keys/pgp/5ED46A6721D365587791E2AA783FCD8E58BCAFBA.asc
+download	zlib-1.4.tar.xz	1320316	4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c	https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz
+download	zlib-1.4.tar.xz.asc	272	d9e83b6fb915d0bbe81e6b54e3321367caa9df5f1d18e55fa1a0feeb9397ac59	https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz.asc
+download	zlib-1.3.2.tar.xz.asc	235	03ce710347e2f84fa7ed0a6ae6a93467b08031a3022fc296da40220a83b96667	https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.xz.asc
+download	3690C240CE51B4670D30AD1C38EE757D69184620.asc	3151	29565307553a9fab5a3ca22fd6f04d4306bce2bf4f67ab087acc4bbb843c92be	https://gitlab.archlinux.org/archlinux/packaging/packages/xz/-/raw/5.8.4-1/keys/pgp/3690C240CE51B4670D30AD1C38EE757D69184620.asc
+package	autoconf-2.73-1-any.pkg.tar.zst	668651	70be528019e04291fe52125c59121a99a3d39da8f1b89826f323ab81a92f492e	core/os/x86_64/autoconf-2.73-1-any.pkg.tar.zst
+package	automake-1.20-1-any.pkg.tar.zst	669806	88ee75770ae9a70272f566d4c0425a05bac8ade9083e99676ee5d72663de234e	core/os/x86_64/automake-1.20-1-any.pkg.tar.zst
+package	diffutils-3.12-2-x86_64.pkg.tar.zst	350156	53830e09d46ceccde48a0fc1dcee026902e2a639a1b8a5e2a091d2a9d90b6967	core/os/x86_64/diffutils-3.12-2-x86_64.pkg.tar.zst
+package	libtool-2.6.2-5-x86_64.pkg.tar.zst	439406	75da3b1ff54182ba18061714996943cb04d59b5206adfc76241ebb33934984cc	core/os/x86_64/libtool-2.6.2-5-x86_64.pkg.tar.zst
+package	m4-1.4.21-2-x86_64.pkg.tar.zst	281037	d33224f8f2aad6a4f38cf997f88c23b2a4e4dffba20348a80a50805f98455934	core/os/x86_64/m4-1.4.21-2-x86_64.pkg.tar.zst
