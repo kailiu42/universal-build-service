@@ -1173,7 +1173,8 @@ cause and advance to a compatible release.
 
 ### Enable and verify MCP
 
-Staging enables only `https://api.ubs-stag.jcsmt.com/mcp/readonly`. Its
+Staging enables `https://api.ubs-stag.jcsmt.com/mcp` for read/write calls and
+`https://api.ubs-stag.jcsmt.com/mcp/readonly` for read-only calls. The
 shared resource audience is `https://api.ubs-stag.jcsmt.com/mcp`. Discovery
 is at `/.well-known/oauth-protected-resource/mcp` on the same API hostname.
 Use the `ubs-mcp-agent` client with issuer
@@ -1207,10 +1208,12 @@ to be withdrawn.
 Apply both updated Job templates with nightly still suspended. After building
 the selected revision's image set, run a non-destructive release Job. From a
 workstation that can reach the API hostname, run
-`bash deploy/staging/check-mcp.sh` to verify discovery, the anonymous
-challenge and the absence of the write endpoint. Verify a read-only tool call
-with a fresh MCP token, that a public API audience is rejected, and that Web,
-API, CLI and seed builds still work.
+`bash deploy/staging/check-mcp.sh` to verify shared discovery and the anonymous
+Bearer challenge on both endpoints. With a fresh MCP token, verify a read
+tool call on `/mcp/readonly` and a write tool call on `/mcp` in a disposable
+package. Write permissions are still enforced by the API. Verify that a
+public API audience is rejected and that Web, API, CLI and seed builds still work.
+To withdraw only the read/write endpoint, set `mcp.endpoints: readonly`.
 
 The deployer creates the two internal workload TLS Secrets when needed.
 Clean deploy and normal releases retain them. If preflight reports a missing
