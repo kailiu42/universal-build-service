@@ -8,6 +8,7 @@ import {
   type LogBuffer,
 } from "./logBuffer";
 import * as highlight from "./logHighlight";
+import { PHASE_BANNER } from "./logPhase";
 
 function bytes(text: string) {
   return new TextEncoder().encode(text).length;
@@ -193,4 +194,102 @@ test("classifies only the open tail and new lines when appending at capacity", (
   } finally {
     classify.mockRestore();
   }
+});
+
+const phaseStart =
+  '[ubs-phase] event=start phase=package_build source=bitbake format=yocto provider=podman command="bitbake -k" msg="Build the Yocto image"';
+const phaseEnd =
+  "[ubs-phase] event=end phase=package_build source=bitbake format=yocto provider=podman status=failed duration_ms=9 exit_code=7";
+
+test("indexes phase records and adjacent banners identically at every byte split", () => {
+  // ASCII records let each UTF-16 slice also exercise an exact wire byte split.
+  const text = `${PHASE_BANNER}\r\n${phaseStart}\r\n${PHASE_BANNER}\r\noutput\r\n${phaseEnd}\r\n`;
+  const complete = append(restartLog(1), text);
+  expect(complete.phases).toMatchObject([
+    {
+      line: 1,
+      bannerLines: [0, 2],
+      endLine: 4,
+      status: "failed",
+      durationMs: 9,
+      exitCode: 7,
+    },
+  ]);
+  for (let split = 0; split <= text.length; split++) {
+    const prefix = append(restartLog(1), text.slice(0, split));
+    const next = append(prefix, text.slice(split));
+    expect(next.phases, `split at byte ${split}`).toEqual(complete.phases);
+    expect(lines(next)).toEqual(lines(complete));
+  }
+});
+
+test("deduplicates overlapping phase bytes without mutating earlier snapshots", () => {
+  const start = append(restartLog(1), `${phaseStart}\n`);
+  const end = append(start, `${phaseStart}\n${phaseEnd}\n`, 0);
+  expect(end.phases).toMatchObject([{ line: 0, endLine: 1, status: "failed" }]);
+  expect(start.phases).toMatchObject([{ line: 0, status: "running" }]);
+  expect(append(end, "ordinary line\n").phases).toBe(end.phases);
+});
+
+test("a gap's synthetic newline cannot commit a start or end record", () => {
+  const start = append(restartLog(1), phaseStart);
+  const next = append(start, `${phaseStart}\n${phaseEnd}`, start.offset + 3);
+  expect(next.phases).toMatchObject([{ line: 2, status: "running" }]);
+  const end = append(next, `${phaseEnd}\n`, next.offset + 3);
+  expect(end.phases).toMatchObject([{ line: 2, endLine: 5, status: "failed" }]);
+  expect(lines(end)).toEqual([
+    phaseStart,
+    "[… 3 bytes missing …]",
+    phaseStart,
+    phaseEnd,
+    "[… 3 bytes missing …]",
+    phaseEnd,
+  ]);
+});
+
+test("pairs ends to the most recent matching running phase and preserves unmatched or malformed records", () => {
+  const unmatched = phaseEnd.replace("source=bitbake", "source=other");
+  const malformed = phaseEnd.replace("status=failed", "status=unknown");
+  const text = [
+    phaseStart,
+    phaseStart,
+    unmatched,
+    malformed,
+    phaseEnd,
+    phaseEnd,
+  ];
+  const buffer = append(restartLog(1), text.join("\n") + "\n");
+  expect(buffer.phases).toMatchObject([
+    { line: 0, endLine: 5 },
+    { line: 1, endLine: 4 },
+  ]);
+  expect(lines(buffer)).toEqual(text);
+});
+
+test("drops fully trimmed phases but retains absolute coordinates of a surviving phase", () => {
+  const buffer = append(
+    restartLog(1),
+    `${phaseStart}\n${phaseEnd}\n${phaseStart}\n` + "output\n".repeat(100_000),
+  );
+  expect(buffer.firstLine).toBe(3);
+  expect(buffer.phases).toMatchObject([{ line: 2, status: "running" }]);
+  const end = append(buffer, `${phaseEnd}\n`);
+  expect(end.phases).toMatchObject([
+    { line: 2, endLine: 100_003, status: "failed" },
+  ]);
+});
+
+test("limits phase metadata without losing evicted marker lines, then resets on a new attempt", () => {
+  const buffer = append(restartLog(1), `${phaseStart}\n`.repeat(1001));
+  expect(buffer.phases.map(({ line }) => line)).toEqual(
+    Array.from({ length: 1000 }, (_, i) => i + 1),
+  );
+  expect(logLine(buffer, 0)).toBe(phaseStart);
+  const restarted = appendChunk(
+    buffer,
+    { attempt: 2, offset: 0, text: "new\n" },
+    4,
+  );
+  expect(restarted.phases).toEqual([]);
+  expect(lines(restarted)).toEqual(["new"]);
 });
