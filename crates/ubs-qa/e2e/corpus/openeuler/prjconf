@@ -3,6 +3,8 @@ Preinstall: filesystem setup glibc glibc-common bash coreutils rpm rpm-libs
 Preinstall: attr bzip2 elfutils-libelf elfutils-libs file-libs ima-evm-utils-libs
 Preinstall: libacl libarchive libcap libgomp libselinux libxml2 lua lz4
 Preinstall: ncurses-libs openssl-libs pcre2 popt readline xz-libs zlib zstd
+# The native RPM bootstrap needs these before it can run the transaction.
+Preinstall: gmp tpm2-tss
 Required: tar gcc-c++ openEuler-rpm-config openEuler-release which xz sed make bzip2 gzip
 Required: gcc coreutils unzip diffutils cpio bash gawk rpm-build info patch util-linux findutils grep
 # The RPM transaction checks these file requirements even when build expansion omits them.

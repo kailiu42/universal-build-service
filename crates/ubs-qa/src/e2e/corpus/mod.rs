@@ -197,16 +197,22 @@ impl Run {
             ),
             (PROJECT, r#"<person userid="ubs-e2e" role="maintainer"/>"#),
         ] {
-            let path = if project == BASE {
-                String::new()
+            let (rebuild, path) = if project == BASE {
+                ("", String::new())
             } else {
-                format!(r#"<path project="{BASE}" repository="standard"/>"#)
+                // The corpus submits producer revisions before their consumers.
+                // Rebuilding earlier recipes on every output change can cycle
+                // when those outputs also provide tools in the build root.
+                (
+                    r#" rebuild="local""#,
+                    format!(r#"<path project="{BASE}" repository="standard"/>"#),
+                )
             };
             let meta = format!(
                 r#"<project name="{project}"><title>Nightly native install corpus</title>
                 <description>Disposable black-box QA fixture</description>
                 <person userid="admin" role="maintainer"/>{extra}
-                <repository name="standard">{path}<arch>x86_64</arch></repository></project>"#
+                <repository name="standard"{rebuild}>{path}<arch>x86_64</arch></repository></project>"#
             );
             self.admin_request(Method::PUT, &format!("/source/{project}/_meta"))
                 .header("Content-Type", "application/xml")
