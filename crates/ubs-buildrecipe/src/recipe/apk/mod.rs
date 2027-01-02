@@ -352,6 +352,9 @@ fn parse_preamble(shell: &mut Shell, reader: &mut Reader<'_>) -> Result<RecipeIn
                 case = None;
                 continue;
             }
+            if COMMENT.is_match(line) {
+                continue;
+            }
             if let Some(Case::Pending(word)) = &case {
                 let Some(close) = line.iter().position(|&b| b == b')') else {
                     continue;

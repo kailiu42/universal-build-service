@@ -79,6 +79,107 @@ fn production_dispatch_matches_module_parsers() {
 }
 
 #[test]
+fn production_apkbuild_parses_helm_case_comments() {
+    let input = include_bytes!("../oracle/limits/recipe/apk-case-comment/APKBUILD");
+    let ctx = RecipeContext::default();
+    let digest = "sha512:099feb87d6270cc003f35010d567d8fc46054899824c788c962b7be15e1fa094cd\
+                  01b07d05704e45b87217ecd8681f5548cb79298177620b2cd49569ed65d719";
+
+    for arch in [
+        "x86_64",
+        "aarch64",
+        "armv7",
+        "armhf",
+        "riscv64",
+        "loongarch64",
+    ] {
+        let config = read_config(arch.as_bytes(), b"");
+        let info = parse_typed(RecipeType::Apk, &config, input, &ctx)
+            .unwrap_or_else(|err| panic!("helm APKBUILD on {arch}: {err:?}"));
+
+        assert_eq!(info.name, Some("helm".into()), "{arch}");
+        assert_eq!(info.version, Some("3.18.0".into()), "{arch}");
+        assert_eq!(info.release, Some("r0".into()), "{arch}");
+        assert_eq!(info.deps, ["bash", "go"], "{arch}");
+        assert_eq!(
+            info.subpacks,
+            [
+                "helm",
+                "helm-bash-completion",
+                "helm-fish-completion",
+                "helm-zsh-completion",
+            ],
+            "{arch}"
+        );
+        let [asset] = info.remote_assets.as_slice() else {
+            panic!(
+                "expected one remote asset on {arch}: {:?}",
+                info.remote_assets
+            );
+        };
+        assert_eq!(
+            asset.url,
+            Some("https://github.com/helm/helm/archive/v3.18.0.tar.gz".into()),
+            "{arch}"
+        );
+        assert_eq!(asset.file, Some("helm-3.18.0.tar.gz".into()), "{arch}");
+        assert_eq!(asset.digest, Some(digest.into()), "{arch}");
+    }
+}
+
+#[test]
+fn production_apkbuild_case_comments_preserve_arch_checkdepends() {
+    let ctx = RecipeContext::default();
+    for (pending_comment, matched_comment) in [
+        ("  # x86_64) bogus", ""),
+        ("  # got []x(nil)", ""),
+        ("", "    # not an arm terminator ;;"),
+    ] {
+        let input = format!(
+            r#"pkgname=example
+depends=runtime
+checkdepends=check-tool
+case "$CARCH" in
+{pending_comment}
+  x86_64)
+{matched_comment}
+    options="!check"
+    ;;
+esac
+"#
+        );
+        for (arch, expected_deps) in [
+            ("x86_64", &["runtime"][..]),
+            ("aarch64", &["runtime", "check-tool"][..]),
+        ] {
+            let config = read_config(arch.as_bytes(), b"");
+            let info = parse_typed(RecipeType::Apk, &config, input.as_bytes(), &ctx)
+                .unwrap_or_else(|err| panic!("{arch}: {err:?}\n{input}"));
+            assert_eq!(info.deps.as_slice(), expected_deps, "{arch}:\n{input}");
+        }
+    }
+}
+
+#[test]
+fn production_apkbuild_rejects_malformed_case_glob_after_comment() {
+    let ctx = RecipeContext::default();
+    let input = br#"pkgname=example
+case "$CARCH" in
+  # A comment before the actual pattern.
+  x86_64|[z-a]) options="!check" ;;
+esac
+"#;
+    for arch in ["x86_64", "aarch64"] {
+        let config = read_config(arch.as_bytes(), b"");
+        let result = parse_typed(RecipeType::Apk, &config, input, &ctx);
+        assert!(
+            matches!(result, Err(RecipeError::Malformed(_))),
+            "{arch}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn production_spec_dispatch_uses_backend_conflicts_and_package_context() {
     let config = read_config(b"x86_64", b"Type: spec\n");
     let ctx = RecipeContext {

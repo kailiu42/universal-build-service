@@ -82,6 +82,10 @@ character classes keep Perl's meaning, including `[]` and literal `!` and `^`.
 A glob Perl cannot compile, like an `elif` without `if`, makes upstream die;
 the ports return `RecipeError::Malformed`.
 
+Inside an APKBUILD `case`, comment lines neither match patterns nor end an
+arm. Upstream can mistake them for patterns and fail to parse the recipe;
+see `apk-case-comment` in `known-differences.toml`.
+
 The ports reject recipes over 4 MiB with `RecipeError::ResourceLimit`.
 PKGBUILD and APKBUILD each have a budget of 33,554,432 work units per
 parse. PKGBUILD charges each line read (including a separator), bytes
