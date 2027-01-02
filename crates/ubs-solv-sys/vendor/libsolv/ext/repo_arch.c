@@ -119,6 +119,8 @@ repo_add_arch_pkg(Repo *repo, const char *fn, int flags)
 	    continue;
 	  if (!strncmp(line, "pkgname = ", 10))
 	    s->name = pool_str2id(pool, line + 10, 1);
+	  else if (!strncmp(line, "pkgbase = ", 10) && line[10])
+	    repodata_set_id(data, s - pool->solvables, SOLVABLE_SOURCENAME, pool_str2id(pool, line + 10, 1));
 	  else if (!strncmp(line, "pkgver = ", 9))
 	    s->evr = pool_str2id(pool, line + 9, 1);
 	  else if (!strncmp(line, "pkgdesc = ", 10))

@@ -42,13 +42,15 @@ arch_package() {
     filename=$1 name=$2 version=$3 arch=$4
     cat >"$work/arch/.PKGINFO" <<EOF
 pkgname = $name
-pkgbase = arch-header-base
 pkgver = $version
 pkgdesc = UBS Arch binary fixture
 builddate = $SOURCE_DATE_EPOCH
 size = 0
 arch = $arch
 EOF
+    if [ "$#" -ge 5 ]; then
+        sed -i "1a pkgbase = $5" "$work/arch/.PKGINFO"
+    fi
     if [ "$name" = ubs-fixture-arch ]; then
         printf '%s\n' 'depend = ubs-fixture-split' >>"$work/arch/.PKGINFO"
     fi
@@ -59,6 +61,7 @@ EOF
         *.zst) zstd -q -c "$work/arch.tar" >"$filename";;
     esac
 }
-arch_package fixture-1.pkg.tar.gz ubs-fixture-arch 1.9-1 x86_64
-arch_package fixture-2.pkg.tar.xz ubs-fixture-arch 1.10-2 x86_64
-arch_package fixture-split.pkg.tar.zst ubs-fixture-split 1.10-2 any
+arch_package fixture-1.pkg.tar.gz ubs-fixture-arch 1.9-1 x86_64 arch-header-base
+arch_package fixture-2.pkg.tar.xz ubs-fixture-arch 1.10-2 x86_64 arch-header-base
+arch_package fixture-split.pkg.tar.zst ubs-fixture-split 1.10-2 any arch-header-base
+arch_package no-base-1-1-x86_64.pkg.tar.gz no-base 1-1 x86_64
