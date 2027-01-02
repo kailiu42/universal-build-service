@@ -3,11 +3,10 @@
 use std::collections::HashSet;
 
 use axum::http::StatusCode;
-use serde::{Deserialize, Serialize};
 use ubs_db::source::revisions::TreeEntry;
 use ubs_model::{
     types::{MultibuildName, PackageName},
-    xml,
+    xml::{self, Multibuild},
 };
 use ubs_storage_client::server::response::ApiError;
 
@@ -15,17 +14,6 @@ use super::{SrcstoreState, expand};
 
 pub(super) const FILE_NAME: &str = "_multibuild";
 pub(super) const MAX_BYTES: usize = 1024 * 1024;
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename = "multibuild")]
-struct Manifest {
-    #[serde(rename = "@buildemptyflavor", skip_serializing_if = "Option::is_none")]
-    build_empty: Option<String>,
-    #[serde(default)]
-    flavor: Vec<String>,
-    #[serde(default)]
-    package: Vec<String>,
-}
 
 /// Validates an authored manifest without normalizing its bytes or flavor order.
 pub(super) fn validate_manifest(package: &PackageName, bytes: &[u8]) -> Result<(), ApiError> {
@@ -43,7 +31,7 @@ fn names(
         ));
     }
     let text = str::from_utf8(bytes).map_err(|_| invalid("_multibuild must be UTF-8"))?;
-    let manifest: Manifest =
+    let manifest: Multibuild =
         xml::from_str_strict(text).map_err(|_| invalid("Invalid _multibuild XML"))?;
     if !matches!(
         manifest.build_empty.as_deref(),
@@ -51,13 +39,13 @@ fn names(
     ) {
         return Err(invalid("_multibuild buildemptyflavor must be a boolean"));
     }
-    if !manifest.flavor.is_empty() && !manifest.package.is_empty() {
+    if !manifest.flavors.is_empty() && !manifest.packages.is_empty() {
         return Err(invalid(
             "_multibuild cannot contain both flavor and package elements",
         ));
     }
     // Duplicate declarations are valid; the scheduler deduplicates them in order.
-    for flavor in manifest.flavor.into_iter().chain(manifest.package) {
+    for flavor in manifest.flavors.into_iter().chain(manifest.packages) {
         flavor_name(
             MultibuildName::try_from(format!("{package}:{flavor}"))
                 .map_err(|_| invalid("Invalid _multibuild flavor name"))?,
@@ -157,16 +145,16 @@ mod tests {
         );
         let base = "base".parse().unwrap();
         for (path, _, bytes) in fixtures {
-            let expected: Manifest = quick_xml::de::from_reader(bytes.as_slice()).unwrap();
+            let expected: Multibuild = quick_xml::de::from_reader(bytes.as_slice()).unwrap();
             let mut actual = Vec::new();
             let include_base = names(&base, &bytes, |name| actual.push(name))
                 .unwrap_or_else(|error| panic!("{path}: {:?}", error.into_parts()));
             assert_eq!(
                 actual.iter().map(|name| name.as_str()).collect::<Vec<_>>(),
                 expected
-                    .flavor
+                    .flavors
                     .iter()
-                    .chain(&expected.package)
+                    .chain(&expected.packages)
                     .map(|flavor| format!("{base}:{flavor}"))
                     .collect::<Vec<_>>(),
                 "{path}",
@@ -183,6 +171,31 @@ mod tests {
     }
 
     #[test]
+    fn real_xml_corpus_multibuild_validates_and_extracts_producers_in_order() {
+        let base = "ImageMagick".parse().expect("valid package");
+        let input = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ubs-model/tests/fixtures/real_xml_corpus/slfo-imagemagick-multibuild.xml"
+        ));
+        validate_manifest(&base, input).expect("valid OBS manifest");
+
+        let mut flavors = Vec::new();
+        assert!(names(&base, input, |name| flavors.push(name)).expect("valid OBS flavors"));
+        assert_eq!(
+            flavors
+                .iter()
+                .map(MultibuildName::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "ImageMagick:config_open",
+                "ImageMagick:config_limited",
+                "ImageMagick:config_secure",
+                "ImageMagick:config_websafe",
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_invalid_manifests_with_validation_failed() {
         let base = "pkg".parse().expect("valid package");
         for input in [
@@ -190,6 +203,8 @@ mod tests {
             b"<multibuild><flavor>a</flavor><package>b</package></multibuild>",
             b"<multibuild><flavor></flavor></multibuild>",
             b"<multibuild buildemptyflavor=\"yes\"><flavor>a</flavor></multibuild>",
+            b"<multibuild unknown=\"true\"><flavor>a</flavor></multibuild>",
+            b"<multibuild><flavor>a</flavor><unknown/></multibuild>",
         ] {
             let (status, body) = validate_manifest(&base, input)
                 .expect_err("invalid manifest")

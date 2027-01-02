@@ -85,6 +85,19 @@ pub(super) fn select<'a>(
         if affects_recipe_corpus(path) {
             reasons.entry("recipe_corpus").or_insert(path);
         }
+        if path.starts_with("crates/ubs-model/")
+            || path.starts_with("crates/ubs-source/")
+            || path.starts_with(".github/actions/ci-changes/")
+            || matches!(
+                path,
+                "xtask/src/ci_changes.rs"
+                    | "xtask/src/architecture/changes.rs"
+                    | "xtask/src/architecture/changes/tests.rs"
+                    | ".github/workflows/ci.yml"
+            )
+        {
+            reasons.entry("xml_corpus").or_insert(path);
+        }
         let file = Path::new(path);
         let member = file.ancestors().find_map(|dir| members.get(dir));
         let affected =
@@ -200,6 +213,7 @@ pub(super) fn select<'a>(
         rust_tests: reasons.contains_key("rust_tests"),
         recipe_corpus: reasons.contains_key("recipe_corpus"),
         binary_corpus: reasons.contains_key("binary_corpus"),
+        xml_corpus: reasons.contains_key("xml_corpus"),
         reasons,
     })
 }

@@ -1,0 +1,18 @@
+<buildinfo project="SUSE:SLFO:1.2" repository="standard" package="ImageMagick" downloadurl="https://download.opensuse.org/repositories">
+  <arch>x86_64</arch>
+  <srcmd5>07d91f563da221f33f0783c735b8d538</srcmd5>
+  <verifymd5>07d91f563da221f33f0783c735b8d538</verifymd5>
+  <rev>15</rev>
+  <vcs>https://src.opensuse.org/pool/ImageMagick?trackingbranch=slfo-1.2#6ef1b892a5c4776b04e63718e51cdf4c81072fa1442dce66b6cf6d536030d40d</vcs>
+  <specfile>ImageMagick.spec</specfile>
+  <file>ImageMagick.spec</file>
+  <versrel>7.1.2.0-15</versrel>
+  <bcnt>1</bcnt>
+  <release>160000.15.1</release>
+  <debuginfo>0</debuginfo>
+  <subpack>ImageMagick</subpack>
+  <subpack>ImageMagick-config-7-SUSE</subpack>
+  <bdep name="liblua5_4-5" preinstall="1" notmeta="1" version="5.4.7" release="160000.2.2" arch="x86_64" hdrmd5="ad81acc27c5efe60dde8e8b33c4801f8" project="SUSE:SLFO:1.2" repository="standard"/>
+  <bdep name="util-linux" vminstall="1" version="2.41.1" release="160000.6.1" arch="x86_64" hdrmd5="74635e6d27e4fa441acbae67c90c1945" project="SUSE:SLFO:1.2" repository="standard"/>
+  <path project="SUSE:SLFO:1.2" repository="standard" url="https://download.opensuse.org/repositories/SUSE:/SLFO:/1.2/standard/"/>
+</buildinfo>
