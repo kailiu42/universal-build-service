@@ -64,15 +64,12 @@ destination; it never substitutes a newer revision. For openEuler it tries
 the official European mirror, release repository and CDN in that order,
 using the same release path and pin on each. A successful transfer with a
 mismatching size or digest is rejected rather than retried elsewhere.
-Leap, openEuler and
-Alpine repository URLs are not timestamped snapshots. If an upstream package
+Leap, openEuler and Alpine repository URLs are not timestamped snapshots. If an upstream package
 is retired, select and independently inspect a named replacement instead of
 loosening the hash check.
 
-The openEuler build image in `../images.toml` pins the OCI index resolved from
-`docker.io/openeuler/openeuler:24.03-lts` using
-`docker buildx imagetools inspect`. Its Linux/amd64 manifest digest is
-`sha256:02532e5314c8d3a026f660b2ac0ac0cb2db84a337cf08a54d278dd7ddd864526`.
+The openEuler samples come from the locked upstream artifacts, not a
+container build. The RPM fixture build uses the shared pinned Leap image.
 
 [leap]: https://download.opensuse.org/distribution/leap/16.0/repo/oss/
 [leap-debug]: https://download.opensuse.org/debug/distribution/leap/16.0/repo/oss/
