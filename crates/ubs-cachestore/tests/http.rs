@@ -30,6 +30,7 @@ use ubs_db::{
     yocto::{domains, hashequiv},
 };
 use ubs_filestore::{Volume, VolumeIdentity, VolumeOptions};
+use ubs_model::yocto::YoctoCheckPolicy;
 use ubs_proto::{
     capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken},
     dataplane::REPR_DIGEST,
@@ -204,6 +205,7 @@ impl PublicationFixture {
             "version": 1,
             "plan_id": 1,
             "mode": "batch",
+            "check_policy": YoctoCheckPolicy::default(),
             "execution": {
                 "release": "scarthgap",
                 "executor_image": format!("sha256:{}", "a".repeat(64)),

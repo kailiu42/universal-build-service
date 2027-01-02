@@ -1,25 +1,18 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Value, from_value, json, to_value};
 use ubs_model::yocto::{
-    YoctoBuildOutput, YoctoChangeOrigin, YoctoDirectCause, YoctoFetchOutput, YoctoJobMode,
-    YoctoJobSpec, YoctoJobSpecError, YoctoPlanOutput, YoctoResolveOutput, YoctoSkipReason,
-    YoctoUnitStatus, download_mirror_path, download_object_path_is_valid,
+    YoctoBuildOutput, YoctoChangeOrigin, YoctoDirectCause, YoctoFetchOutput, YoctoJobSpec,
+    YoctoJobSpecError, YoctoPlanOutput, YoctoResolveOutput, YoctoSkipReason, YoctoUnitStatus,
+    download_mirror_path, download_object_path_is_valid,
 };
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const SIGNATURE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-#[test]
-fn legacy_job_spec_reencodes_identically_but_is_not_assignable() {
-    let wire = r#"{"version":1,"plan_id":17,"mode":"batch"}"#;
-    let spec: YoctoJobSpec = serde_json::from_str(wire).expect("old spec decodes");
-    assert_eq!(serde_json::to_string(&spec).expect("encode old spec"), wire);
-    assert_eq!(spec.validate(), Err(YoctoJobSpecError::Execution));
-}
-
 fn dispatch_spec_wire() -> Value {
     json!({
         "version": 1, "plan_id": 17, "mode": "batch",
+        "check_policy": {"project_enabled": true, "overrides": []},
         "execution": {
             "release": "scarthgap",
             "executor_image": format!("sha256:{SIGNATURE}"),
@@ -427,12 +420,6 @@ fn plan_preserves_flavored_units_dependencies_and_change_attribution() {
 
 #[test]
 fn batch_job_reports_success_failure_and_blocking_independently() {
-    let spec_wire = json!({"version": 1, "plan_id": 17, "mode": "batch"});
-    let spec: YoctoJobSpec = from_value(spec_wire.clone()).expect("decode job spec");
-    assert_eq!(spec.plan_id, 17);
-    assert_eq!(spec.mode, YoctoJobMode::Batch);
-    assert_eq!(to_value(spec).expect("encode job spec"), spec_wire);
-
     let wire = json!({
         "schema_version": 1,
         "units": [
@@ -491,10 +478,7 @@ fn all_documents_require_numeric_schema_version_one() {
         json!({"schema_version": 1, "downloads": []}),
         "schema_version",
     );
-    assert_version::<YoctoJobSpec>(
-        json!({"version": 1, "plan_id": 17, "mode": "precise"}),
-        "version",
-    );
+    assert_version::<YoctoJobSpec>(dispatch_spec_wire(), "version");
     assert_version::<YoctoBuildOutput>(json!({"schema_version": 1, "units": []}), "schema_version");
 }
 
