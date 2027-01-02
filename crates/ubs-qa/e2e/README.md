@@ -547,10 +547,13 @@ on the trusted node, and admits jobs only on the dedicated build node. Only
 fixture projects use the `qa-pod-worker` pool with its configured CPU and
 memory shape and per-attempt workspace budgets.
 Each attempt gets a Job and three disk-backed `emptyDir` volumes: work,
-input, and output. The Job namespace is `ubs-builds`. Helm configures
-`podWorker.config.kubernetes.mode` (`userns` or `kata`), `runtime_class` (Kata
-only), and optional `input_budget` and `output_budget` size strings (each
-defaults to `1GiB`). It refuses
+input, and output. Before installing Helm, the fixture creates the Job
+namespace `ubs-builds` with `pod-security.kubernetes.io/enforce=privileged`.
+The chart still enforces its fail-closed admission policies and storage-only
+network access. Helm configures `podWorker.config.kubernetes.mode` (`userns`
+or `kata`), selects `apparmor_profile=ubs-pod-build` for userns only, and sets
+`runtime_class` for Kata only. The optional `input_budget` and `output_budget`
+size strings each default to `1GiB`. The runner refuses
 to substitute kind, TCG, a privileged Pod, or host user namespaces. Use a
 fresh `UBS_QA_POD_REPORT` directory for each rerun. The runner keeps
 credentials and verbose logs private and archives only step statuses,

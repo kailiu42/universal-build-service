@@ -33,6 +33,8 @@ if [[ $mode == kata ]]; then
         die 'Kata requires a DNS-label RuntimeClass name'
     provider+=(--set-string "podWorker.config.kubernetes.runtime_class=$KATA_RUNTIME_CLASS")
     k get runtimeclass "$KATA_RUNTIME_CLASS" >/dev/null
+else
+    provider+=(--set-string "podWorker.config.kubernetes.apparmor_profile=ubs-pod-build")
 fi
 # shellcheck source=/dev/null
 source "$kind/versions.env"
@@ -164,10 +166,12 @@ render() {
         -e "s|@@KEYCLOAK_IMAGE@@|$KEYCLOAK_IMAGE|g" "$1"
 }
 
-printf '%s\n' 'Preparing trusted namespaces and short-lived QA credentials' >&2
+printf '%s\n' 'Preparing fixture namespaces and short-lived QA credentials' >&2
 k create namespace ubs
 k create namespace ubs-deps
+k create namespace ubs-builds
 k label namespace ubs pod-security.kubernetes.io/enforce=baseline
+k label namespace ubs-builds pod-security.kubernetes.io/enforce=privileged
 k label namespace ubs ubs-deps ubs.dev/gateway-access=true
 k apply -f "$here/deploy-placement.yaml"
 # Mutation must be live before any UBS or CNPG Pods are created.
