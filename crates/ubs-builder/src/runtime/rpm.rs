@@ -3,6 +3,8 @@
 mod buildtime;
 mod changelog;
 mod check_files;
+#[cfg(test)]
+mod corpus;
 mod header;
 
 pub(crate) use header::read_boot_rpm;

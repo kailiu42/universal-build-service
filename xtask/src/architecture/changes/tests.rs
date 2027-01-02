@@ -11,7 +11,8 @@ fn fixture() -> (Workspace, Plan) {
     for (name, edges) in [
         ("ubs-admin", &[("config", "normal")][..]),
         ("ubs-api", &[]),
-        ("ubs-proto", &[]),
+        ("ubs-builder", &[("ubs-proto", "normal")]),
+        ("ubs-proto", &[("model", "normal")]),
         ("ubs-qa", &[]),
         ("ubs-solv", &[("ubs-solv-sys", "normal")]),
         ("ubs-solv-sys", &[("helper", "build"), ("unrelated", "dev")]),
@@ -56,11 +57,19 @@ fn fixture() -> (Workspace, Plan) {
 #[test]
 fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
-    let all_ci = "helm seed proto fuzz loom miri asan_solv source_corpus";
+    let all_ci = "helm seed proto fuzz loom miri asan_solv source_corpus builder_corpus";
     for (path, jobs) in [
         ("README.md", ""),
         ("crates/unrelated/lib.rs", ""),
         ("crates/ubs-api/src/lib.rs", ""),
+        (
+            "crates/ubs-builder/tests/corpus/rpms.lock",
+            "builder_corpus",
+        ),
+        (
+            "crates/ubs-builder/tests/corpus/full.lock",
+            "builder_corpus",
+        ),
         ("crates/ubs-qa/src/main.rs", ""),
         (
             "crates/config/src/lib.rs",
@@ -68,7 +77,7 @@ fn selects_only_affected_jobs() -> Result<()> {
         ),
         (
             "crates/model/src/lib.rs",
-            "helm fuzz miri asan_solv source_corpus",
+            "helm fuzz miri asan_solv source_corpus builder_corpus",
         ),
         ("crates/helper/src/lib.rs", "miri asan_solv"),
         ("crates/recipe/fuzz/Cargo.toml", "fuzz"),
@@ -80,7 +89,7 @@ fn selects_only_affected_jobs() -> Result<()> {
             "crates/ubs-source/tests/fixtures/source-corpus/index.json",
             "source_corpus",
         ),
-        ("crates/ubs-proto/x.proto", "proto"),
+        ("crates/ubs-proto/x.proto", "proto builder_corpus"),
         ("crates/unrelated/Cargo.toml", ""),
         ("build/component.rs", ""),
         ("deploy/container/Containerfile", ""),
@@ -126,6 +135,7 @@ fn selects_only_affected_jobs() -> Result<()> {
             ("miri", result.miri),
             ("asan_solv", result.asan_solv),
             ("source_corpus", result.source_corpus),
+            ("builder_corpus", result.builder_corpus),
         ]
         .into_iter()
         .filter_map(|(name, run)| run.then_some(name))

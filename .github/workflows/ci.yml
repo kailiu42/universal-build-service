@@ -36,6 +36,7 @@ jobs:
       asan_solv: ${{ steps.plan.outputs.asan_solv }}
       recipe_corpus: ${{ steps.plan.outputs.recipe_corpus }}
       source_corpus: ${{ steps.plan.outputs.source_corpus }}
+      builder_corpus: ${{ steps.plan.outputs.builder_corpus }}
     steps:
       - &merge-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -339,10 +340,30 @@ jobs:
           --test source_corpus --test srcmd5_golden --test source_corpus_pg
       - run: cargo test --locked -p ubs-source --lib corpus_tests
 
+  builder-corpus:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.builder_corpus != 'false') }}
+    runs-on: *test-runner
+    timeout-minutes: 30
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-cache
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ubs-builder-corpus
+          key: builder-corpus-curated-v1-${{ hashFiles('crates/ubs-builder/tests/corpus/*.lock') }}
+      - name: Verify curated builder RPM corpus
+        shell: bash
+        run: |
+          D="$RUNNER_TEMP/ubs-builder-corpus"
+          bash crates/ubs-builder/tests/corpus/fetch.sh "$D" curated
+          UBS_BUILDER_CORPUS="$D" cargo test --locked -p ubs-builder --lib runtime::rpm::corpus -- --ignored
+
   test:
     name: test
     if: ${{ always() }}
-    needs: [changes, test-api, test-backend, test-db, test-storage, test-rest, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, source-corpus]
+    needs: [changes, test-api, test-backend, test-db, test-rest, test-storage, test-ui-contracts, recipe-corpus, loom, miri, asan-solv, source-corpus, builder-corpus]
     runs-on: *test-runner
     steps:
       - *test-checkout

@@ -1109,6 +1109,16 @@ test -p /proc/self/fd/0
 test -p /proc/self/fd/1
 test -p /proc/self/fd/2
 mount --make-rprivate /
+# The slot directory belongs to the unmapped worker UID. RPMs that carry
+# a root directory entry must be able to set metadata on the buildroot.
+mkdir -m 0755 /buildroot/rootfs
+# Stage the bind on the writable shm mount, not on the read-only /dev.
+mkdir -m 0700 /dev/shm/.ubs-buildroot
+mount --bind /buildroot/rootfs /dev/shm/.ubs-buildroot
+umount /buildroot
+mount --move /dev/shm/.ubs-buildroot /buildroot
+mount -o remount,bind,rw,exec,nosuid,nodev /buildroot
+rmdir /dev/shm/.ubs-buildroot
 for dir in /buildroot/proc /buildroot/run /buildroot/dev; do
     mkdir -- "$dir"
 done
@@ -1190,10 +1200,22 @@ mod tests {
             .lines()
             .position(|line| line.trim() == "mount --make-rprivate /")
             .expect("missing recursive private mount propagation setup");
+        let replace_root = ROOT_SETUP
+            .lines()
+            .position(|line| line == "umount /buildroot")
+            .expect("missing unmount of the slot directory");
+        assert_eq!(
+            ROOT_SETUP.lines().nth(replace_root + 1),
+            Some("mount --move /dev/shm/.ubs-buildroot /buildroot")
+        );
         let first_buildroot_mount = ROOT_SETUP
             .lines()
             .position(|line| {
-                line.trim_start().starts_with("mount ") && line.contains(" /buildroot/")
+                let mut fields = line.split_ascii_whitespace();
+                fields.next() == Some("mount")
+                    && fields
+                        .last()
+                        .is_some_and(|dest| dest.starts_with("/buildroot/"))
             })
             .expect("missing buildroot mount");
         let drop_privileges = ROOT_SETUP
@@ -1201,7 +1223,8 @@ mod tests {
             .position(|line| line.trim_start().starts_with("exec /usr/bin/setpriv "))
             .expect("missing privilege drop");
 
-        assert!(private < first_buildroot_mount && first_buildroot_mount < drop_privileges);
+        assert!(private < replace_root && replace_root + 1 < first_buildroot_mount);
+        assert!(first_buildroot_mount < drop_privileges);
     }
 
     #[test]
