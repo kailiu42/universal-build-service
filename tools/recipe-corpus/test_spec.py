@@ -89,6 +89,14 @@ class OpenEulerTest(unittest.TestCase):
                 ("input.spec", b"valid"), ("input.spec", b"duplicate"),
             ]), self.directory)
 
+    def test_extract_accepts_the_rfc_spec_limit_without_truncating(self):
+        spec = b"#" * openeuler.SPEC_LIMIT
+        openeuler.extract(tar_stream([("kernel.spec", spec)]), self.directory)
+        self.assertEqual(openeuler.cached_members(self.directory)[0], {"kernel.spec": spec})
+        with TemporaryDirectory(dir=self.directory) as separate:
+            with self.assertRaisesRegex(ValueError, "spec exceeds 4194304 bytes"):
+                openeuler.extract(tar_stream([("kernel.spec", spec + b"\n")]), Path(separate))
+
     def test_extract_drops_unneeded_small_sources(self):
         openeuler.extract(tar_stream([
             ("macros.inc", b"unused"), ("input.spec", b"Name: sample\n"),

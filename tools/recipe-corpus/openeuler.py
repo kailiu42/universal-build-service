@@ -15,7 +15,7 @@ import tomllib
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
-from recipes.common import LimitedReader, RECIPE_LIMIT
+from recipes.common import LimitedReader, SPEC_LIMIT
 
 INCLUDE_BYTES = 100_000
 INCLUDE_USE = re.compile(rb"%(?:\{(?:!?\?)?)?(?:include|load)\b")
@@ -216,8 +216,8 @@ def extract(stream, destination):
             sizes[name] = member.size
             is_spec = name.endswith(".spec")
             if is_spec:
-                if member.size > RECIPE_LIMIT:
-                    raise ValueError(f"{name}: spec exceeds {RECIPE_LIMIT} bytes")
+                if member.size > SPEC_LIMIT:
+                    raise ValueError(f"{name}: spec exceeds {SPEC_LIMIT} bytes")
                 spec_names.append(name)
             elif member.size > INCLUDE_BYTES:
                 continue

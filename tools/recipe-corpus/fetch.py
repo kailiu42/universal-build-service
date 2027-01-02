@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 import openeuler
 from openeuler import INCLUDE_BYTES, INCLUDE_USE, digest
-from recipes.common import Excluded, FetchDeadline, RECIPE_LIMIT
+from recipes.common import Excluded, FetchDeadline, SPEC_LIMIT
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
@@ -291,8 +291,8 @@ def obs_files(project, cache, key, fallbacks):
         checksum, size = entries[name]
         dest = directory / checksum
         file_url = f"{package_url}/{quote(name, safe='')}"
-        if name.endswith(".spec") and size > RECIPE_LIMIT:
-            raise ValueError(f"{file_url}: spec exceeds {RECIPE_LIMIT} bytes")
+        if name.endswith(".spec") and size > SPEC_LIMIT:
+            raise ValueError(f"{file_url}: spec exceeds {SPEC_LIMIT} bytes")
 
         def verified_bytes(path):
             if path.stat().st_size != size:
@@ -384,8 +384,8 @@ def rawhide_cases(archive, shard):
                 raise ValueError(f"duplicate Rawhide spec {entry.name!r}")
             seen.add(name)
             if in_shard(f"rawhide:{name}", shard):
-                if entry.size > RECIPE_LIMIT:
-                    raise ValueError(f"{name}: spec exceeds {RECIPE_LIMIT} bytes")
+                if entry.size > SPEC_LIMIT:
+                    raise ValueError(f"{name}: spec exceeds {SPEC_LIMIT} bytes")
                 with source.extractfile(entry) as stream:
                     yield name.stem, "", str(name), stream.read(), {}, {}
     if not seen:

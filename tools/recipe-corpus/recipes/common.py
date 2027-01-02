@@ -33,6 +33,7 @@ import tomllib
 
 HERE = Path(__file__).resolve().parents[1]
 RECIPE_LIMIT = 1 << 20
+SPEC_LIMIT = 4 << 20  # RFC-0013 single spec input limit.
 WORKERS = 24
 FAMILIES = ("debian-dsc", "debian-control", "arch", "alpine")
 
