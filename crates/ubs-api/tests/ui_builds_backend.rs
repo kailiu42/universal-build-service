@@ -69,6 +69,9 @@ async fn live_offsets_resume_across_replicas_and_into_the_archive() -> Result<()
     assert_eq!(live["start_offset"], 0);
     assert_eq!(live["end_offset"], end);
     assert_eq!(live["text"], prefix);
+    assert_eq!(live["job"]["code"], "building");
+    let started_at = live["job"]["started_at"].as_u64().expect("worker start");
+    assert!(live["job"]["finished_at"].is_null());
     assert_eq!(json(&second, &format!("{LOG}?offset=0")).await?, live);
 
     let live_end = redis.append_log(&id, attempt, end, next.as_bytes()).await?;
@@ -88,6 +91,13 @@ async fn live_offsets_resume_across_replicas_and_into_the_archive() -> Result<()
     assert_eq!(archived["start_offset"], live_end);
     assert_eq!(archived["end_offset"], complete.len());
     assert_eq!(archived["text"], "failed\n");
+    assert_eq!(archived["job"]["code"], "failed");
+    assert_eq!(archived["job"]["started_at"], started_at);
+    let finished_at = archived["job"]["finished_at"]
+        .as_u64()
+        .expect("build finish");
+    assert!(finished_at >= started_at);
+    assert_eq!(json(&second, LOG).await?["job"], archived["job"]);
     for which in ["current", "last"] {
         let download = bytes(
             &second,

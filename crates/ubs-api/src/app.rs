@@ -82,6 +82,7 @@ pub(crate) struct AppState {
     pub(crate) workers: Option<Arc<dyn WorkerStatusReads>>,
     pub(crate) component_probes: Option<Arc<Probes>>,
     pub(crate) worker_components: Option<Arc<ubs_backend::Backend>>,
+    pub(crate) log_jobs: Option<PgBuildJobQueue>,
     pub(crate) repository_uploads: Option<Arc<dyn RepositoryUploads>>,
     pub(crate) signing_keys: Option<Arc<dyn ProjectKeys>>,
     pub(crate) layers: Option<Arc<BackendSourceService>>,
@@ -200,6 +201,7 @@ impl Api {
             workers: None,
             component_probes: None,
             worker_components: None,
+            log_jobs: None,
             repository_uploads: None,
             signing_keys: None,
             layers: None,
@@ -381,6 +383,13 @@ impl Api {
     #[must_use]
     pub fn with_worker_components(mut self, builds: Arc<ubs_backend::Backend>) -> Self {
         self.0.worker_components = Some(builds);
+        self
+    }
+
+    /// Supplies durable build attempt timing for the UI log endpoints.
+    #[must_use]
+    pub fn with_log_jobs(mut self, db: &Db) -> Self {
+        self.0.log_jobs = Some(PgBuildJobQueue::new(db));
         self
     }
 

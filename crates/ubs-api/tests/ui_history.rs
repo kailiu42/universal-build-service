@@ -362,9 +362,10 @@ async fn history_visibility_and_exact_attempt_logs_are_authorized_independently(
     sqlx::query(
         "INSERT INTO build_job_history (
             project_name, repository_name, arch, package_name, job_id, attempt,
-            srcmd5, versrel, bcnt, ready_at, finished_at, code
+            srcmd5, versrel, bcnt, ready_at, started_at, finished_at, code
          )
          SELECT project, repo, arch, package, job, attempt, $2, '7-3', 1, $1::timestamptz,
+                $1::timestamptz - attempt * interval '1 minute',
                 $1::timestamptz + us * interval '1 microsecond', 'failed'
          FROM (VALUES
             ('Core',   'standard', 'x86_64',  'app:debug',   20, 1, 0),
@@ -388,6 +389,7 @@ async fn history_visibility_and_exact_attempt_logs_are_authorized_independently(
     );
     let router = api
         .replica(&api.trigger_config(None))
+        .with_log_jobs(api.db())
         .with_worker_components(backend)
         .router();
 
@@ -461,7 +463,11 @@ async fn history_visibility_and_exact_attempt_logs_are_authorized_independently(
         json!({
             "state": "archived", "attempt": 1, "start_offset": 10, "end_offset": 14,
             "text": "雪\n", "truncated_before": true,
-            "job": {"code": null, "details": null, "worker": null, "started_at": null},
+            "job": {
+                "code": "failed", "details": null, "worker": null,
+                "started_at": stamp().unix_timestamp() - 60,
+                "finished_at": stamp().unix_timestamp(),
+            },
         })
     );
     let reply = SourceApi::send_to(&router, request(&format!("{old}?offset=5"), &bob)).await;
@@ -473,6 +479,7 @@ async fn history_visibility_and_exact_attempt_logs_are_authorized_independently(
     let new = page(reply);
     assert_eq!(new["state"], "archived");
     assert_eq!(new["attempt"], 2);
+    assert_eq!(new["job"]["started_at"], stamp().unix_timestamp() - 120);
     assert_eq!(new["text"], "new build\n");
     problem(
         &get(&api, &old, &bob).await,

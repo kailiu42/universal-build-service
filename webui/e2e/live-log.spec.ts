@@ -553,6 +553,94 @@ logDownloadTest(
   },
 );
 
+test("keeps elapsed time across reconnect and reload, then shows the recorded total", async ({
+  page,
+}) => {
+  const startedAt = 1_800_000_000;
+  const setElapsed = (seconds: number) =>
+    page.clock.setFixedTime(new Date((startedAt + seconds) * 1_000));
+  const snapshot = {
+    ...liveLog,
+    job: { ...noStatus, code: "building", started_at: startedAt },
+  } satisfies Schema["BuildLog"];
+  const completed = {
+    ...succeeded,
+    started_at: startedAt,
+    finished_at: startedAt + 247,
+  } satisfies Schema["LogStatus"];
+  const streams: Route[] = [];
+  let archived = false;
+  await page.route(
+    (url) => url.pathname === logPath,
+    (route) => {
+      const offset = new URL(route.request().url()).searchParams.get("offset");
+      return route.fulfill({
+        json: archived
+          ? {
+              ...snapshot,
+              attempt: null,
+              state: "archived",
+              job: completed,
+              ...(offset === null
+                ? {}
+                : { text: "", start_offset: snapshot.end_offset }),
+            }
+          : snapshot,
+      });
+    },
+  );
+  await page.route(
+    (url) => url.pathname === `${logPath}/events`,
+    (route) => {
+      streams.push(route);
+    },
+  );
+
+  await setElapsed(138);
+  await page.goto(logPage);
+  const elapsed = page.getByRole("timer");
+  await expect(elapsed).toHaveText("Elapsed 2m 18s");
+  await setElapsed(139);
+  await expect(elapsed).toHaveText("Elapsed 2m 19s");
+
+  await expect.poll(() => streams.length).toBe(1);
+  const cursor = `42:${snapshot.attempt}:${snapshot.end_offset}`;
+  await streams[0]!.fulfill({
+    contentType: "text/event-stream",
+    body: `retry: 50\n${sse("status", snapshot.job, cursor)}`,
+  });
+  await expect.poll(() => streams.length).toBe(2);
+  expect(await streams[1]!.request().headerValue("last-event-id")).toBe(cursor);
+  await setElapsed(140);
+  await expect(elapsed).toHaveText("Elapsed 2m 20s");
+
+  await setElapsed(360);
+  await page.reload();
+  await expect(elapsed).toHaveText("Elapsed 6m 00s");
+  await expect.poll(() => streams.length).toBe(3);
+  archived = true;
+  await streams[2]!.fulfill({
+    contentType: "text/event-stream",
+    body:
+      sse("status", completed, cursor) +
+      sse(
+        "end",
+        { attempt: snapshot.attempt, offset: snapshot.end_offset },
+        cursor,
+      ),
+  });
+  const completedStatus = page
+    .getByRole("status")
+    .filter({ hasText: "Build succeeded" })
+    .locator("..");
+  await expect(completedStatus).toContainText("· Elapsed 4m 07s");
+  await expect(page.getByText("Elapsed 6m 00s")).toHaveCount(0);
+
+  await setElapsed(600);
+  await page.reload();
+  await expect(completedStatus).toContainText("· Elapsed 4m 07s");
+});
+
 test("highlights virtual rows and jumps among retained errors without following new output", async ({
   page,
 }) => {

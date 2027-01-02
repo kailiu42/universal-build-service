@@ -10726,6 +10726,12 @@
           "details": {
             "type": ["string", "null"]
           },
+          "finished_at": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "description": "Unix time in seconds, when the build attempt finished.",
+            "minimum": 0
+          },
           "started_at": {
             "type": ["integer", "null"],
             "format": "int64",

@@ -440,6 +440,7 @@ async fn stream_defers_partial_utf8_resumes_by_byte_and_restarts_after_trim() {
 
     fixture.reads.set_live(2, 0, b"next");
     assert_eq!(resumed.next("restart").await.data["attempt"], 2);
+    assert_eq!(resumed.next("status").await.data["code"], "building");
     assert_eq!(
         resumed.next("chunk").await.data,
         json!({"attempt":2,"offset":0,"text":"next"})

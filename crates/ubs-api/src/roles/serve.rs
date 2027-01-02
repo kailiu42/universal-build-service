@@ -86,6 +86,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .with_diagnostics_backend(builds.clone(), &db)
         .with_layers(sources)
         .with_worker_components(builds.clone())
+        .with_log_jobs(&db)
         .with_source_service_wakeups(&db)
         .with_signing_keys(keys)
         .with_build_reads(builds.clone())

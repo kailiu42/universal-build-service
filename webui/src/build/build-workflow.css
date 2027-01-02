@@ -433,12 +433,22 @@
 }
 
 .core-live-log .log-status {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem 0.875rem;
   padding: 0.5rem 0.75rem;
   border-radius: var(--radius);
   overflow-wrap: anywhere;
+}
+
+.core-live-log :is(.log-status, .log-status-message) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.875rem;
+}
+
+.core-live-log .log-elapsed {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .core-live-log .log-stream-error {

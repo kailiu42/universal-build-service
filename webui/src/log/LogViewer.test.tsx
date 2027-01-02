@@ -20,6 +20,7 @@ import { pkg } from "../test/fixtures/p1";
 import { server } from "../test/server";
 import { appendChunk, appendSnapshot, restartLog } from "./logBuffer";
 import { LogViewer } from "./LogViewer";
+import type { LiveLog } from "./useLiveLog";
 
 const target = {
   project: "Factory",
@@ -116,6 +117,97 @@ function visibilityChange(isHidden: boolean) {
 function followButton(name: "Pause" | "Follow") {
   return screen.getByRole("button", { name });
 }
+
+function timingLog(job: LiveLog["job"], mode: LiveLog["mode"]) {
+  return (
+    <LogViewer
+      target={target}
+      log={{ buffer: restartLog(snapshot.attempt), job, mode }}
+    />
+  );
+}
+
+test("updates the elapsed time from the server start without log batches", () => {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  vi.setSystemTime((snapshot.job.started_at + 138) * 1000);
+  const { rerender } = render(timingLog(snapshot.job, "live"));
+  const timer = screen.getByRole("timer");
+  const status = screen.getByRole("status");
+  expect(status).toHaveTextContent("Building");
+  expect(status).not.toContainElement(timer);
+  expect(timer).toHaveAttribute("aria-live", "off");
+  expect(timer).toHaveTextContent("Elapsed 2m 18s");
+
+  act(() => vi.advanceTimersByTime(1000));
+  expect(timer).toHaveTextContent("Elapsed 2m 19s");
+
+  // A delayed tick or reconnect should not count from the last rendered value.
+  vi.setSystemTime((snapshot.job.started_at + 200) * 1000);
+  rerender(timingLog(snapshot.job, "polling"));
+  act(() => vi.advanceTimersByTime(1000));
+  expect(timer).toHaveTextContent("Elapsed 3m 21s");
+
+  rerender(
+    timingLog(
+      {
+        ...snapshot.job,
+        code: "succeeded",
+        finished_at: snapshot.job.started_at + 247,
+      },
+      "archived",
+    ),
+  );
+  expect(screen.queryByRole("timer")).not.toBeInTheDocument();
+  expect(status).toHaveTextContent("Build succeeded");
+  act(() => vi.advanceTimersByTime(5000));
+  expect(screen.getByText("4m 07s")).toBeVisible();
+});
+
+test.each([
+  [0, "0s"],
+  [42, "42s"],
+  [60, "1m 00s"],
+  [247, "4m 07s"],
+  [3600, "1h 00m 00s"],
+  [3912, "1h 05m 12s"],
+])("formats a completed build of %i seconds as %s", (seconds, elapsed) => {
+  render(
+    timingLog(
+      {
+        ...snapshot.job,
+        code: "failed",
+        finished_at: snapshot.job.started_at + seconds,
+      },
+      "archived",
+    ),
+  );
+  expect(screen.getByRole("status")).toHaveTextContent("Build failed");
+  expect(screen.getByText(elapsed)).toBeVisible();
+});
+
+test("does not invent elapsed time without the required timestamps", () => {
+  const { rerender } = render(
+    timingLog({ ...snapshot.job, started_at: null }, "live"),
+  );
+  expect(screen.queryByRole("timer")).not.toBeInTheDocument();
+  expect(screen.queryByText(/Elapsed/)).not.toBeInTheDocument();
+
+  // Older archives can report a stale building code and no finish time.
+  rerender(timingLog(snapshot.job, "archived"));
+  expect(screen.getByRole("status")).toHaveTextContent("Build finished");
+  expect(screen.queryByRole("timer")).not.toBeInTheDocument();
+  expect(screen.queryByText(/Elapsed/)).not.toBeInTheDocument();
+
+  rerender(
+    timingLog(
+      { ...snapshot.job, code: "failed", finished_at: null },
+      "archived",
+    ),
+  );
+  expect(screen.getByRole("status")).toHaveTextContent("Build failed");
+  expect(screen.queryByText(/Elapsed/)).not.toBeInTheDocument();
+});
 
 function mountLog() {
   let buffer = appendSnapshot(restartLog(snapshot.attempt), snapshot);
