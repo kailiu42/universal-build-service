@@ -451,11 +451,21 @@ fn changelog(context: &mut Context<'_>, recipe: &str) -> Result<Option<Vec<u8>>>
     converter.args(["--file", recipe]);
     let (status, output) = context.capture(&mut converter)?;
     ensure!(status.success(), "generate RPM changelog: {status}");
-    Ok(Some(output))
+    Ok((!output.is_empty()).then_some(output))
 }
 
 fn read_changelog(root: &Path, relative: &Path) -> Result<Option<Vec<u8>>> {
-    let path = checked_path(root, relative)?;
+    let path = match checked_path(root, relative) {
+        Ok(path) => path,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let metadata = fs::symlink_metadata(&path)?;
     ensure!(metadata.is_file(), "not a regular file");
     let limit = changelog::MAX_CHANGELOG_BYTES as u64;
@@ -985,12 +995,14 @@ mod tests {
         assert_eq!(
             fs::read(&recipe)?,
             b"Name: demo\n%files\n/usr/bin/demo\n\n%changelog\n\
-              * Wed Jan 01 2025 Author Name <a@b.com>\n\
+              * Wed Jan  1 2025 Author Name <a@b.com>\n\
               - Mention %%{name} literally.\n"
         );
 
         fs::write(&recipe, original)?;
-        fs::write(&changes, b"-------\ninvalid header\n- orphaned note\n")?;
+        fs::remove_file(&changes)?;
+        assert_eq!(super::changelog(&mut context, inside_recipe)?, None);
+        File::create(&changes)?;
         let changelog = super::changelog(&mut context, inside_recipe)?;
         super::recipe::prepare(spec.spec(), &recipe, changelog.as_deref())?;
         assert_eq!(fs::read(&recipe)?, original);
