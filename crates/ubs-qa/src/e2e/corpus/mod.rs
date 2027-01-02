@@ -145,14 +145,21 @@ impl Run {
             _ => None,
         };
         let fetch = Fetch::new(self, keys.as_deref()).await?;
-        let mut versions = String::new();
-        let mut probes = String::new();
         for package in &manifest.package {
             let name = &package.name;
             println!("{}: building {name}", lane.name());
             self.corpus_build(lane, &fetch, package)
                 .await
                 .with_context(|| format!("building {name}"))?;
+        }
+        // A package submitted later can cause an earlier package to rebuild.
+        // Capture the native releases of the final published generation.
+        let repo_url = self.wait_corpus_publication(lane).await?;
+        let mut versions = String::new();
+        let mut probes = String::new();
+        for package in &manifest.package {
+            self.refresh().await?;
+            let name = &package.name;
             let output = self.get(&format!("{TARGET}/{name}")).await?;
             let list = Document::parse(&output)?;
             ensure!(
@@ -178,7 +185,7 @@ impl Run {
         fs::write(input.join("packages.list"), &versions)?;
         fs::write(input.join("probes.tsv"), probes)?;
         fs::write(self.artifacts.join("corpus-versions.tsv"), versions)?;
-        self.corpus_publish_install(lane, &input).await
+        self.corpus_install(lane, &input, &repo_url).await
     }
 
     async fn corpus_projects(&mut self, lane: Lane, corpus: &Path, fixture: &Path) -> Result<()> {
@@ -432,7 +439,7 @@ impl Run {
         Ok(version)
     }
 
-    async fn corpus_publish_install(&mut self, lane: Lane, input: &Path) -> Result<()> {
+    async fn wait_corpus_publication(&mut self, lane: Lane) -> Result<String> {
         let url = publish::repository_url(&self.get("/configuration").await?, PROJECT)?;
         let repo_url = if matches!(lane, Lane::Arch) {
             format!("{url}/x86_64")
@@ -464,7 +471,10 @@ impl Run {
         })
         .await
         .context("waiting for signed repository publication")??;
+        Ok(repo_url)
+    }
 
+    async fn corpus_install(&self, lane: Lane, input: &Path, repo_url: &str) -> Result<()> {
         fs::write(input.join("repository.url"), format!("{repo_url}\n"))?;
         fs::copy(
             self.root.join("e2e/container/verify-corpus.sh"),
