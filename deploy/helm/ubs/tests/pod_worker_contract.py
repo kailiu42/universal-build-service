@@ -247,10 +247,39 @@ def check_yocto_admission(policy, worker_image, executor_image):
         assert ('"/job"' in mount_rule) == ('"/ticket"' in mount_rule) == (phase != "build")
 
 
+def check_standalone_example(path):
+    name = "check-pod-worker"
+    sandbox = "ubs-builds"
+    cluster_name = f"ubs-build-{sandbox}"
+    expected = {
+        ("Deployment", name),
+        ("ConfigMap", f"{name}-config"),
+        ("PersistentVolumeClaim", name),
+        ("ServiceAccount", name),
+        ("Role", name),
+        ("RoleBinding", name),
+        ("ClusterRole", cluster_name),
+        ("ClusterRoleBinding", cluster_name),
+        ("NetworkPolicy", "check-default-deny"),
+        ("NetworkPolicy", sandbox),
+    } | {
+        (kind, f"{cluster_name}-{scope}")
+        for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")
+        for scope in ("job", "pod", "input", "ticket", "access")
+    }
+    actual = load(path).keys()
+    assert actual == expected, (
+        f"{path}: missing resources: {sorted(expected - actual)}; "
+        f"unexpected resources: {sorted(actual - expected)}"
+    )
+
+
 if __name__ == "__main__":
-    default, userns, kata, yocto_userns, yocto_kata = sys.argv[1:]
+    default, userns, kata, yocto_userns, yocto_kata, example_userns, example_kata = sys.argv[1:]
     assert all("pod-worker" not in name and not name.startswith("ubs-build-") for _, name in load(default))
     check(load(userns), "ubs-builds")
     check(load(kata), "ci-kata-builds", "ci-build-vm")
     check(load(yocto_userns), "ci-yocto-builds", yocto=True)
     check(load(yocto_kata), "ci-kata-builds", "ci-build-vm", yocto=True, ca=True)
+    check_standalone_example(example_userns)
+    check_standalone_example(example_kata)

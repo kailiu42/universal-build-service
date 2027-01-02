@@ -1,0 +1,133 @@
+# Standalone Pod worker for Kubernetes 1.36+. Copy this file and replace the
+# example registry, digest, endpoints, Secret names and pool/node settings.
+# See ../../worker/README.md for namespace and runtime prerequisites.
+# From the repository root, after preparing both namespaces:
+# helm upgrade --install ubs-pod deploy/helm/ubs -n ubs-worker \
+#   -f ./pod-worker-values.yaml --wait --timeout 5m
+
+# The control plane runs elsewhere. Do not layer control-plane values on top.
+migrations:
+  enabled: false
+routing:
+  mode: none
+componentStatus:
+  enabled: false
+api:
+  enabled: false
+mcp:
+  enabled: false
+webui:
+  enabled: false
+srcstore:
+  enabled: false
+repostore:
+  enabled: false
+cachestore:
+  enabled: false
+scheduler:
+  enabled: false
+dispatcher:
+  enabled: false
+signer:
+  enabled: false
+publisher:
+  enabled: false
+worker:
+  enabled: false
+serviceRunner:
+  enabled: false
+
+networkPolicy:
+  # Required: deny ingress to the controller; allow build Jobs to reach only
+  # the storage IP on TCP 443.
+  enabled: true
+  egress:
+    # Controller egress is managed separately. If enabling chart-managed
+    # release egress restrictions, populate allow.podWorker.egress under
+    # networkPolicy for the Kubernetes API, DNS, WorkerGateway, OIDC and storage.
+    enabled: false
+
+global:
+  image:
+    # Fully qualified registry and optional path; chart appends ubs-pod-worker.
+    registry: registry.example.invalid/ubs
+  # Optional public trust bundle: existing release-namespace ConfigMap with
+  # key ca.crt for private CAs serving the gateway, issuer or storage.
+  trustedCA: ""
+
+podWorker:
+  enabled: true
+  image:
+    # Required: use the published SHA-256 digest (64 lowercase hex digits).
+    # The controller and Package Job phases use this same pinned image.
+    digest: "sha256:<published-64-hex-digits>"
+  # Schedule the trusted controller separately from the dedicated build nodes.
+  nodeSelector:
+    ops.example.invalid/pool: trusted-services
+  workspace:
+    # ReadWriteOnce state/cache for this controller, never mounted by Jobs.
+    size: 32Gi
+    # Empty uses the cluster default. Use a class that can reattach on
+    # another controller node if recovery after node loss is required.
+    storageClassName: ""
+  oidc:
+    # Required existing Secret in the release namespace, not global oidc.
+    # Use a dedicated OIDC client with the worker audience and role.
+    existingSecret: example-pod-worker-oidc
+    key: client-secret
+  gatewayMtls:
+    # Optional existing Secret in the release namespace if the WorkerGateway
+    # requires client TLS. Set the name here; do not put PEM data in values.
+    existingSecret: ""
+    certKey: tls.crt
+    keyKey: tls.key
+  # No podWorker.storageMtls.existingSecret: Pod workers use job-scoped
+  # storage tickets, not client keys. storageMtls is for the non-Pod worker.
+  config:
+    worker:
+      # Match the dispatcher pool and its fixed Package Job resource grants.
+      pool: example-pod-builds
+      slots: 2
+    gateway:
+      # External WorkerGateway HTTPS endpoint with long-lived HTTP/2 gRPC.
+      url: https://worker.example.invalid
+    oidc:
+      # Issuer URL and client ID of the Secret's OIDC client.
+      issuer: https://id.example.invalid/realms/ubs
+      client_id: example-pod-worker
+    storage:
+      # Exactly one origin: https://<storage_hostname> (no port or path).
+      trusted_origins: [https://storage-build.example.invalid]
+    # Aggregate Job budget, not per-Job grants or controller Pod resources.
+    # CPU is in millicores; memory and disk are binary sizes aligned to MiB.
+    capacity:
+      cpu_millis: 4000
+      memory: "8GiB"
+      disk: "64GiB"
+    # The chart generates provider.kind: kubernetes and provider.kubernetes
+    # from this block. Do not add a provider key to Helm values.
+    kubernetes:
+      # Pre-created dedicated Job namespace, different from the Helm release
+      # namespace. Use one controller per Job namespace.
+      namespace: ubs-builds
+      # Stable worker ID; keep it unique across the gateway's pools.
+      owner: example-pod-worker-controller
+      # Userns (below): enforce this AppArmor profile on the build nodes and
+      # leave runtime_class unset. To switch to Kata, set mode: kata, remove
+      # apparmor_profile, uncomment runtime_class and select the Kata nodes.
+      mode: userns
+      apparmor_profile: ubs-pod-build
+      # runtime_class: kata
+      # Reserved IPv4 reachable by Jobs without DNS, serving only storage on
+      # TCP 443. The storage TLS certificate must cover storage_hostname.
+      storage_ip: 192.0.2.17
+      storage_hostname: storage-build.example.invalid
+      node_selector:
+        # Set this administrator-managed NodeRestriction label on dedicated
+        # build nodes. Change its value to the Kata node pool when using Kata.
+        ubs.io.node-restriction.kubernetes.io/build: userns
+      # Per-Job allowances for inputs, outputs, and writable layers/logs.
+      # input_budget must be at least 2MiB; capacity.disk must exceed their sum.
+      input_budget: "1GiB"
+      output_budget: "1GiB"
+      disk_overhead: "4GiB"
