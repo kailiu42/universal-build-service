@@ -1,6 +1,9 @@
 //! Classify Kubernetes observations without deriving results from log text.
 
+use std::time::Duration;
+
 use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// The Job and its Pod are independently observable through the API.
 #[derive(Debug)]
@@ -62,6 +65,37 @@ pub(crate) fn phase_state(pod: &Value, phases: &[&str], index: usize) -> PhaseSt
         terminated: termination.is_some(),
         exit_code: termination.and_then(process_exit),
     }
+}
+
+/// Timing and signal from the current container termination, when observable.
+pub(super) fn container_measurements(
+    pod: &Value,
+    phases: &[&str],
+    index: usize,
+) -> (Option<Duration>, Option<i32>) {
+    let Some(termination) =
+        container_status(&pod["status"], phases, index).and_then(current_termination)
+    else {
+        return (None, None);
+    };
+    if synthetic_termination(termination) {
+        return (None, None);
+    }
+    let timestamp = |field: &str| {
+        let text = termination[field].as_str()?;
+        if text == "0001-01-01T00:00:00Z" {
+            return None;
+        }
+        OffsetDateTime::parse(text, &Rfc3339).ok()
+    };
+    let elapsed = timestamp("startedAt")
+        .zip(timestamp("finishedAt"))
+        .and_then(|(start, end)| Duration::try_from(end - start).ok());
+    let signal = termination["signal"]
+        .as_i64()
+        .and_then(|signal| i32::try_from(signal).ok())
+        .filter(|&signal| signal > 0);
+    (elapsed, signal)
 }
 
 /// The Job controller can exceed its deadline before the Pod becomes terminal.
@@ -229,6 +263,38 @@ fn container_started(container: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn container_measurements_only_use_current_termination_and_valid_time_ranges() {
+        for (state, started, reason, expected) in [
+            (
+                "state",
+                "2026-12-30T23:59:59.750Z",
+                "OOMKilled",
+                (Some(Duration::from_millis(1_250)), Some(9)),
+            ),
+            ("state", "2027-01-01T00:00:00Z", "Error", (None, Some(9))),
+            ("state", "0001-01-01T00:00:00Z", "Error", (None, Some(9))),
+            (
+                "state",
+                "2026-12-30T23:59:59Z",
+                "ContainerCannotRun",
+                (None, None),
+            ),
+            ("lastState", "2026-12-30T23:59:59Z", "Error", (None, None)),
+        ] {
+            let pod = json!({"status": {"containerStatuses": [{
+                "name": "upload",
+                (state): {"terminated": {
+                    "startedAt": started,
+                    "finishedAt": "2026-12-31T00:00:01Z",
+                    "reason": reason,
+                    "signal": 9
+                }}
+            }]}});
+            assert_eq!(container_measurements(&pod, &["upload"], 0), expected);
+        }
+    }
 
     #[test]
     fn only_expected_current_process_exits_are_reported() {

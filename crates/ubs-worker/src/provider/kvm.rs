@@ -27,13 +27,14 @@ use tokio::{
     sync::watch,
     time::{self, Instant},
 };
+use ubs_builder::log_phase::Phase;
 use ubs_proto::worker::v1::{CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry};
 
 use crate::{
     cgroup::JobCgroup,
     resources::MIB,
     slot::DrainCause,
-    yocto::{Release, workspace},
+    yocto::{Release, phase_log::PhaseLog, workspace},
 };
 use supervision::{End, cancelled, finish, monitor_disk, open_log, stream_log};
 
@@ -308,6 +309,13 @@ impl Kvm {
         let host_oom_before = spec.group.oom_kills();
         let mut stats = ResourceTelemetry::default();
         let result = async {
+            let readiness = PhaseLog::start(
+                spec.root,
+                spec.log_limit,
+                Phase::ProviderPrepare,
+                "kvm",
+                "Prepare and start Yocto virtual machine",
+            );
             let inputs = workspace::usage(spec.workspace)?;
             let Some((disk, output)) = budget.disk_split(inputs) else {
                 return Ok(End::DiskLimit);
@@ -323,6 +331,7 @@ impl Kvm {
             drop(qemu); // Only the child should own the attached TAP queue now.
             let serial = vm.stdout.take().context("missing QEMU serial console")?;
             let stderr = vm.stderr.take().context("missing QEMU stderr")?;
+            let log_budget = log_budget.saturating_sub(readiness.finish(true));
             let diagnostics = (log_budget / 4).min(16 * 1024);
             let workspace = spec.workspace;
             let stage = spec.stage;

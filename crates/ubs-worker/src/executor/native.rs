@@ -5,7 +5,6 @@ pub(crate) mod boot;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    io::Write,
     os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
     sync::Arc,
@@ -52,6 +51,7 @@ const GENERATED: &str = "_generated_buildreqs";
 const GENERATED_MAX_BYTES: usize = 100_000;
 const HANDSHAKE_MS: u64 = 30_000;
 const HEARTBEAT_MS: u64 = 15_000;
+const PROVIDER: &str = "kvm";
 
 #[derive(Debug, thiserror::Error)]
 #[error("creating native KVM job cgroup")]
@@ -176,7 +176,7 @@ pub(crate) async fn execute(
             let resource_failure = observed.resource_failure();
             let telemetry = observed.guest.into_telemetry();
             let mut result = match build {
-                Ok(report) => {
+                Ok((report, format)) => {
                     if let Some(settlement) =
                         rejected_report(&report, resource_failure, observed.guest_started)
                     {
@@ -190,7 +190,15 @@ pub(crate) async fn execute(
                         )
                         .await
                     } else {
-                        match collect(&mut attempt, report, clock, telemetry.as_ref()).await {
+                        match collect_logged(
+                            &mut attempt,
+                            report,
+                            clock,
+                            telemetry.as_ref(),
+                            format,
+                        )
+                        .await
+                        {
                             Ok(result) => result,
                             Err(error) => {
                                 let settlement = boot::classify(&error);
@@ -328,7 +336,7 @@ fn build(
     attempt: &Attempt,
     cancellation: &Cancellation,
     observed: &mut Observed,
-) -> Result<RunResult> {
+) -> Result<(RunResult, wire::RecipeFormat)> {
     let runtime = &attempt.runtime;
     let config = &runtime.config;
     let native = config
@@ -373,69 +381,65 @@ fn build(
         .memory_bytes
         .checked_add(host_memory_overhead(config, native))
         .context("native cgroup limit exceeds admitted memory")?;
-    let group = runtime
-        .cgroups
-        .as_ref()
-        .context(CgroupSetup)?
-        .create(
-            attempt.slot,
-            Some(attempt.grant.cpu_limit_millis),
-            Some(host_memory),
-        )
-        .context(CgroupSetup)?;
-    let mut log = log::open_append(&attempt.root).inspect_err(|_| {
+    let format = plan.format();
+    let mut log = log::ProviderLog::start(&attempt.root, format, PROVIDER).inspect_err(|_| {
         observed.log_failed = true;
     })?;
-    let mut log_error = None;
-    let request = RunRequest {
-        run_id: &run_id,
-        start: packed.start,
-        objects: packed.objects.as_file(),
-        profile,
-        staging: &attempt.root,
-        cancellation,
-    };
-    let qemu_oom_before = Cell::new(None);
-    let group_path = Some(group.path());
-    let result = kvm::execute_selected_in_cgroup(
-        profile,
-        vm,
-        &execution,
-        group_path,
-        request,
-        |objects, spec| {
-            let selected = boot::select(spec, objects, remaining, cancellation, group_path)?;
-            boot::record(&run_id, spec, &selected);
-            super::record_package_budget(&run_id, spec.budget());
-            qemu_oom_before.set(group.oom_kills());
-            Ok(selected)
-        },
-        |body| {
-            observed.record_event(body);
-            if let Body::Log(entry) = body
-                && log_error.is_none()
-                && let Err(error) = log.write_all(&entry.data)
-            {
-                log_error = Some(error);
-                cancellation.stop(StopReason::Canceled);
-            }
-        },
-    );
-    // Host accounting is kept separate from the guest measurements.
-    if let Some(peak) = read_counter(&group.path().join("memory.peak")) {
-        metrics::gauge!("ubs_worker_native_qemu_memory_peak_bytes").set(peak as f64);
-    }
-    observed.host_oom = qemu_oom_before
-        .get()
-        .zip(group.oom_kills())
-        .and_then(|(before, after)| after.checked_sub(before))
-        .is_some_and(|count| count > 0);
-    observed.log_failed = log_error.is_some();
+    let result = (|| {
+        let group = runtime
+            .cgroups
+            .as_ref()
+            .context(CgroupSetup)?
+            .create(
+                attempt.slot,
+                Some(attempt.grant.cpu_limit_millis),
+                Some(host_memory),
+            )
+            .context(CgroupSetup)?;
+        let request = RunRequest {
+            run_id: &run_id,
+            start: packed.start,
+            objects: packed.objects.as_file(),
+            profile,
+            staging: &attempt.root,
+            cancellation,
+        };
+        let qemu_oom_before = Cell::new(None);
+        let group_path = Some(group.path());
+        let result = kvm::execute_selected_in_cgroup(
+            profile,
+            vm,
+            &execution,
+            group_path,
+            request,
+            |objects, spec| {
+                let selected = boot::select(spec, objects, remaining, cancellation, group_path)?;
+                boot::record(&run_id, spec, &selected);
+                super::record_package_budget(&run_id, spec.budget());
+                qemu_oom_before.set(group.oom_kills());
+                Ok(selected)
+            },
+            |body| {
+                observed.record_event(body);
+                log.record(body, cancellation);
+            },
+        );
+        // Host accounting is kept separate from the guest measurements.
+        if let Some(peak) = read_counter(&group.path().join("memory.peak")) {
+            metrics::gauge!("ubs_worker_native_qemu_memory_peak_bytes").set(peak as f64);
+        }
+        observed.host_oom = qemu_oom_before
+            .get()
+            .zip(group.oom_kills())
+            .and_then(|(before, after)| after.checked_sub(before))
+            .is_some_and(|count| count > 0);
+        result
+    })();
+    let log_result = log.finish();
+    observed.log_failed = log_result.is_err();
     let result = result?;
-    if let Some(error) = log_error {
-        return Err(error).context("writing native KVM log");
-    }
-    Ok(result)
+    log_result.context("writing native KVM log")?;
+    Ok((result, format))
 }
 
 fn read_counter(path: &Path) -> Option<u64> {
@@ -513,6 +517,36 @@ fn limits(
             jobs: grant.jobs,
         },
     ))
+}
+
+async fn collect_logged(
+    attempt: &mut Attempt,
+    run: RunResult,
+    clock: BuildClock,
+    telemetry: Option<&ResourceTelemetry>,
+    format: wire::RecipeFormat,
+) -> Result<BuildResult> {
+    let span = if run.report.outcome() == Outcome::Success
+        || !run.report.unmet_dynamic_requirements.is_empty()
+    {
+        let (span, line) = log::artifacts(format, PROVIDER);
+        if let Err(error) = log::append_log(&attempt.root, line.as_bytes()).await {
+            tracing::warn!(%error, "could not write artifact collection start marker");
+            None
+        } else {
+            Some(span)
+        }
+    } else {
+        None
+    };
+    let result = collect(attempt, run, clock, telemetry).await;
+    if let Some(span) = span {
+        let line = span.finish(result.is_ok(), None, None);
+        if let Err(error) = log::append_log(&attempt.root, line.as_bytes()).await {
+            tracing::warn!(%error, "could not write artifact collection end marker");
+        }
+    }
+    result
 }
 
 async fn collect(

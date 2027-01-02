@@ -18,7 +18,7 @@ use tokio::{
     sync::watch,
     time::{self, Instant, MissedTickBehavior},
 };
-use ubs_builder::{core::Budget, driver::ReapError};
+use ubs_builder::{core::Budget, driver::ReapError, log_phase::Phase};
 use ubs_proto::worker::v1::{CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry};
 
 use super::{
@@ -26,7 +26,10 @@ use super::{
     kvm::{RunResult, Stage},
     podman::{Podman, YoctoAttached, YoctoMount},
 };
-use crate::{slot::DrainCause, yocto::workspace};
+use crate::{
+    slot::DrainCause,
+    yocto::{phase_log::PhaseLog, workspace},
+};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -73,7 +76,14 @@ impl PodmanYocto {
             return Ok(finish(End::Cancelled(mode), Instant::now()));
         }
         let started = Instant::now();
-        let log = match open_log(spec.root, spec.log_limit) {
+        let readiness = PhaseLog::start(
+            spec.root,
+            spec.log_limit,
+            Phase::ProviderPrepare,
+            "podman",
+            "Prepare and launch rootless Podman Yocto executor",
+        );
+        let (log, log_budget) = match open_log(spec.root, spec.log_limit) {
             Ok(log) => log,
             Err(error) if space_exhausted(&error) => return Ok(finish(End::HostReserve, started)),
             Err(error) => return Err(error),
@@ -112,10 +122,11 @@ impl PodmanYocto {
             }
             result => result?,
         };
+        let log_budget = log_budget.saturating_sub(readiness.finish(true));
         let (result, clean) = drive(
             &mut attached,
             spec.request,
-            log,
+            (log, log_budget),
             &mut stop,
             spec.build_timeout.saturating_sub(started.elapsed()),
             spec.reserve,
@@ -469,6 +480,38 @@ mod tests {
         assert!(space_exhausted(&error(Errno::NOSPC)));
         assert!(space_exhausted(&Errno::NOSPC.into()));
         assert!(!space_exhausted(&error(Errno::ACCESS)));
+    }
+
+    #[tokio::test]
+    async fn provider_records_precede_bounded_guest_stderr_without_touching_report() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(".build.log");
+        fs::write(&path, b"staged inputs")?;
+        let limit = 1024;
+        let phase = PhaseLog::start(
+            dir.path(),
+            limit,
+            Phase::ProviderPrepare,
+            "podman",
+            "Prepare and launch rootless Podman Yocto executor",
+        );
+        let (file, budget) = open_log(dir.path(), limit)?;
+        let budget = budget - phase.finish(true);
+        let stderr = b"guest stderr\n".repeat(limit as usize);
+        let ((), report) = tokio::try_join!(
+            copy_log(&stderr[..], (file, budget)),
+            read_report(&b"{\"artifacts\":[]}"[..], 1024)
+        )?;
+        let log = fs::read_to_string(path)?;
+        assert_eq!(log.len(), limit as usize);
+        let (_, guest) = log
+            .split_once("status=ok duration_ms=")
+            .context("missing provider preparation end record")?;
+        assert!(log.starts_with("staged inputs\n"));
+        assert!(guest.contains("\nguest stderr\n"));
+        assert!(!log.contains("exit_code="));
+        assert_eq!(report.as_deref(), Some(&b"{\"artifacts\":[]}"[..]));
+        Ok(())
     }
 
     #[tokio::test]

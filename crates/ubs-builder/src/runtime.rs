@@ -43,6 +43,7 @@ use crate::{
     core::{Budget, SessionState, TrustedProfile, ValidatedSpec, validate, validate_install_start},
     driver::{Cancellation, envelope, read_frame, write_frame},
     local::{LocalMode, LocalStart, RootStamp},
+    log_phase::{Label, Phase as LogPhase, format_name},
 };
 
 mod alpine;
@@ -579,6 +580,7 @@ fn run_session_with_identity(
         log_limit: limits.max_log_bytes,
         log_offset: 0,
         data_failed: false,
+        log_tool_status: None,
         current: None,
         peak_disk: disk::DiskPeak::new(disk),
         last_heartbeat,
@@ -605,23 +607,13 @@ fn run_session_with_identity(
         isolation::link_process_descriptors(root)?;
         context.materialize(mode)?;
         if mode != Some(LocalMode::Build) {
-            match format {
-                RecipeFormat::Rpm => rpm::install(&mut context)?,
-                RecipeFormat::Debian => debian::install(&mut context)?,
-                RecipeFormat::Arch => {
-                    let installed = arch::install(&mut context);
-                    let mut caps = CapState::get_current()?;
-                    caps.effective.drop(Cap::SETFCAP);
-                    caps.permitted.drop(Cap::SETFCAP);
-                    caps.set_current().context("drop Arch install capability")?;
-                    installed?;
-                }
-                RecipeFormat::Alpine => alpine::install::install(&mut context)?,
-                _ => unreachable!("validated recipe format"),
-            }
+            context.internal_phase(
+                LogPhase::BuildrootInit,
+                "Bootstrap buildroot and install dependencies",
+                |context| context.initialize_buildroot(mode),
+            )?;
         }
         if mode == Some(LocalMode::Install) {
-            context.prepare_identity()?;
             return context.end_phase();
         }
         let alpine_expected = match format {
@@ -632,23 +624,27 @@ fn run_session_with_identity(
             RecipeFormat::Debian => {
                 // Do not give package installation scripts a writable copy of
                 // the verified recipe or its attachments.
-                context.materialize_sources(&["SOURCES", "DEBS"])?;
+                context.stage_sources(&["SOURCES", "DEBS"])?;
                 debian::build(&mut context)?;
                 None
             }
             RecipeFormat::Arch => {
-                context.materialize_sources(&["SOURCES", "ARCHPKGS"])?;
+                context.stage_sources(&["SOURCES", "ARCHPKGS"])?;
                 arch::build(&mut context)?;
                 None
             }
             RecipeFormat::Alpine => {
-                context.materialize_sources(&["SOURCES", "APKS"])?;
+                context.stage_sources(&["SOURCES", "APKS"])?;
                 Some(alpine::build(&mut context)?)
             }
             _ => unreachable!("validated recipe format"),
         };
         context.phase(Phase::Collect)?;
-        let manifest = outputs::collect(&mut context, &credits, alpine_expected.as_ref())?;
+        let manifest = context.internal_phase(
+            LogPhase::ArtifactsCollect,
+            "Collect and transfer build artifacts",
+            |context| outputs::collect(context, &credits, alpine_expected.as_ref()),
+        )?;
         state.verified()?;
         context.phase(Phase::Finish)?;
         context.end_phase()?;
@@ -1061,6 +1057,7 @@ struct Context<'a> {
     log_limit: u64,
     log_offset: u64,
     data_failed: bool,
+    log_tool_status: Option<ExitStatus>,
     current: Option<Phase>,
     peak_disk: disk::DiskPeak,
     last_heartbeat: Instant,
@@ -1068,6 +1065,95 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    fn initialize_buildroot(&mut self, mode: Option<LocalMode>) -> Result<()> {
+        match self.spec.spec().format() {
+            RecipeFormat::Rpm => rpm::install(self)?,
+            RecipeFormat::Debian => debian::install(self)?,
+            RecipeFormat::Arch => {
+                let installed = arch::install(self);
+                drop_arch_install_capability().inspect_err(|_| self.log_tool_status = None)?;
+                installed?;
+            }
+            RecipeFormat::Alpine => alpine::install::install(self)?,
+            _ => unreachable!("validated recipe format"),
+        }
+        if mode == Some(LocalMode::Install) {
+            self.prepare_identity()?;
+        }
+        Ok(())
+    }
+
+    fn internal_phase<T>(
+        &mut self,
+        phase: LogPhase,
+        message: &'static str,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.log_phase(phase, "ubs-builder", None, message, work)
+    }
+
+    fn package_build<T>(
+        &mut self,
+        tool: &'static str,
+        message: &'static str,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.log_phase(LogPhase::PackageBuild, tool, Some(tool), message, work)
+    }
+
+    fn log_phase<T>(
+        &mut self,
+        phase: LogPhase,
+        source: &'static str,
+        command: Option<&'static str>,
+        message: &'static str,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.log_offset == self.log_limit {
+            return work(self);
+        }
+        let (span, start) = Label {
+            phase,
+            source,
+            format: format_name(self.spec.spec().format()),
+            provider: None,
+            command,
+            message,
+        }
+        .start();
+        if start.len() as u64 > self.log_limit - self.log_offset {
+            return work(self);
+        }
+        self.log(start.as_bytes())?;
+        self.log_tool_status = None;
+        let result = work(self);
+        let status = self.log_tool_status.take();
+        if !self.data_failed
+            && self.cancellation.reason().is_none()
+            && self.log_offset < self.log_limit
+        {
+            // GNU chroot reserves these codes for launcher failures. Do not
+            // attribute them to the command named by the text marker.
+            let tool = status.filter(|status| {
+                !matches!(status.code(), Some(125..=127))
+                    && (!status.success() || (command.is_some() && result.is_ok()))
+            });
+            let success = result.is_ok() && status.is_none_or(|status| status.success());
+            let end = span.finish(
+                success,
+                tool.and_then(|status| status.code()),
+                tool.and_then(|status| status.signal()),
+            );
+            if end.len() as u64 <= self.log_limit - self.log_offset {
+                let logged = self.log(end.as_bytes());
+                if success {
+                    logged?;
+                }
+            }
+        }
+        result
+    }
+
     fn phase(&mut self, phase: Phase) -> Result<()> {
         self.heartbeat()?;
         self.end_phase()?;
@@ -1195,11 +1281,11 @@ impl Context<'_> {
     }
 
     fn send_data(&mut self, body: Body) -> Result<()> {
-        if self.wire.outputs.data.is_none() {
-            self.wire.send(body)?;
-            return Ok(());
-        }
-        let result = self.send_guest_data(body);
+        let result = if self.wire.outputs.data.is_none() {
+            self.wire.send(body).map(|_| ())
+        } else {
+            self.send_guest_data(body)
+        };
         self.data_failed |= result.is_err();
         result
     }
@@ -1259,6 +1345,7 @@ impl Context<'_> {
         command: &mut Command,
         mut capture: Option<Capture<'_>>,
     ) -> Result<ExitStatus> {
+        self.log_tool_status = None;
         self.check_running()?;
         ensure!(
             Path::new(command.get_program()).is_absolute(),
@@ -1343,6 +1430,9 @@ impl Context<'_> {
                     }
                 }
                 if let Some(status) = status {
+                    // Cleanup can kill a tool after a transport failure. Only
+                    // a normally observed completion describes the text span.
+                    self.log_tool_status = Some(status);
                     self.report.tool_status = Some(tool_status(status));
                     return Ok(status);
                 }
@@ -1367,6 +1457,27 @@ impl Context<'_> {
     }
 
     fn materialize(&mut self, mode: Option<LocalMode>) -> Result<()> {
+        let inputs = self.spec.spec().inputs.as_ref().context("missing inputs")?;
+        let copy_sources =
+            mode != Some(LocalMode::Install) && self.spec.spec().format() == RecipeFormat::Rpm;
+        let copy_dependencies = mode != Some(LocalMode::Build)
+            && (inputs.expanded_config_object_id.is_some()
+                || inputs
+                    .dependencies
+                    .as_ref()
+                    .is_some_and(|list| !list.entries.is_empty()));
+        if copy_sources || copy_dependencies {
+            self.internal_phase(
+                LogPhase::InputsFetch,
+                "Verify and stage build inputs",
+                |context| context.materialize_inputs(mode, copy_sources),
+            )
+        } else {
+            self.materialize_inputs(mode, copy_sources)
+        }
+    }
+
+    fn materialize_inputs(&mut self, mode: Option<LocalMode>, copy_sources: bool) -> Result<()> {
         let spec = self.spec;
         let inputs = spec.spec().inputs.as_ref().context("missing inputs")?;
         let extension = match spec.spec().format() {
@@ -1380,7 +1491,7 @@ impl Context<'_> {
             fs::DirBuilder::new().mode(0o700).create(self.work)?;
             fs::create_dir(self.work.join("objects"))?;
         }
-        if mode != Some(LocalMode::Install) && spec.spec().format() == RecipeFormat::Rpm {
+        if copy_sources {
             self.materialize_sources(&["SOURCES", "SPECS", "RPMS", "SRPMS", "BUILD", "BUILDROOT"])?;
         }
         let deps = inputs
@@ -1419,6 +1530,14 @@ impl Context<'_> {
         }
         ensure!(seen.len() == inputs.objects.len(), "unreferenced objects");
         Ok(())
+    }
+
+    fn stage_sources(&mut self, directories: &[&str]) -> Result<()> {
+        self.internal_phase(
+            LogPhase::InputsFetch,
+            "Verify and stage recipe sources",
+            |context| context.materialize_sources(directories),
+        )
     }
 
     fn materialize_sources(&mut self, directories: &[&str]) -> Result<()> {
@@ -1552,6 +1671,13 @@ impl Context<'_> {
     }
 }
 
+fn drop_arch_install_capability() -> Result<()> {
+    let mut caps = CapState::get_current()?;
+    caps.effective.drop(Cap::SETFCAP);
+    caps.permitted.drop(Cap::SETFCAP);
+    caps.set_current().context("drop Arch install capability")
+}
+
 struct WorkerControl<'a> {
     cancellation: &'a Cancellation,
     output_failed: AtomicBool,
@@ -1662,27 +1788,31 @@ fn tool_status(status: ExitStatus) -> ToolStatus {
 mod tests {
     use std::{
         fs,
-        io::Cursor,
+        io::{self, Cursor, Write},
         os::unix::{fs::symlink, net::UnixStream},
         sync::mpsc,
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use anyhow::{Context as _, Result, bail, ensure};
     use prost::Message;
-    use ubs_proto::builder::v1::{
-        Accepted, BuildLane, BuildSpec, IsolationClass, Outcome, ServerIdentity, Start,
-        build_spec::Identity, envelope::Body,
+    use ubs_proto::builder::{
+        PROTOCOL_MINOR,
+        v1::{
+            Accepted, BuildLane, BuildSpec, IsolationClass, Outcome, Phase, RecipeFormat,
+            ServerIdentity, Start, build_spec::Identity, envelope::Body,
+        },
     };
 
     use super::{
-        Outputs, ROOT_STAMP, StartContext, check_stamp, complete_install, read_local_start,
-        run_once, run_session, validate_start,
+        Context, Credits, Inbox, LogPhase, Outputs, ROOT_STAMP, StartContext, Wire, check_stamp,
+        complete_install, disk, guest, outputs, read_local_start, run_once, run_session,
+        validate_start,
     };
     use crate::{
         core::tests::{RUN, profile, spec, start},
-        driver::{envelope, read_frame, write_frame},
+        driver::{Cancellation, envelope, read_frame, write_frame},
         local::{LocalMode, LocalStart, RootStamp},
     };
 
@@ -1774,6 +1904,191 @@ mod tests {
         limits.heartbeat_timeout_ms = 250;
         limits.wall_timeout_ms = 2_000;
         candidate
+    }
+
+    fn with_log_context<T>(
+        recipe: BuildSpec,
+        output: &mut dyn Write,
+        work: impl FnOnce(&mut Context<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let spec = validate_start(&start(recipe.encode_to_vec()), RUN, &profile(), 1, None)?;
+        let log_limit = recipe.limits.context("test limits")?.max_log_bytes;
+        let credits = Credits {
+            log_end: log_limit.into(),
+            files: Default::default(),
+            verified: Default::default(),
+            inbox: Inbox::Open(0).into(),
+            log_limit,
+            file_limit: 0,
+            byte_limit: 0,
+        };
+        let mut wire = Wire {
+            outputs: Outputs {
+                control: output,
+                data: None,
+                control_seq: 0,
+            },
+            run_id: RUN,
+            minor: PROTOCOL_MINOR,
+            scratch: Vec::new(),
+            data_scratch: Vec::new(),
+            sequences: [0; 3],
+            digest: [0; 32],
+        };
+        let root = tempfile::tempdir()?;
+        let objects = tempfile::tempfile()?;
+        objects.set_len(1)?;
+        let started = Instant::now();
+        work(&mut Context {
+            spec: &spec,
+            root: root.path(),
+            cgroup: None,
+            procfs: "/proc",
+            launcher: guest::ToolLauncher::Direct,
+            work: &root.path().join(".ubs"),
+            objects: &objects,
+            report: Default::default(),
+            wire: &mut wire,
+            cancellation: &Cancellation::default(),
+            credits: &credits,
+            started,
+            deadline: started + Duration::from_secs(2),
+            idle: Duration::from_secs(2),
+            log_limit,
+            log_offset: 0,
+            data_failed: false,
+            log_tool_status: None,
+            current: None,
+            peak_disk: disk::DiskPeak::new(disk::DiskSource::SharedFilesystem),
+            last_heartbeat: started,
+            heartbeat_interval: Duration::from_secs(1),
+        })
+    }
+
+    #[test]
+    fn late_alpine_recipe_digest_failure_follows_install_without_an_early_fetch() -> Result<()> {
+        let mut recipe = candidate();
+        recipe.format = RecipeFormat::Alpine.into();
+        recipe.recipe = "APKBUILD".into();
+        recipe
+            .inputs
+            .as_mut()
+            .and_then(|inputs| inputs.sources.as_mut())
+            .context("test sources")?
+            .entries[0]
+            .name
+            .clone_from(&recipe.recipe);
+        let mut frames = Vec::new();
+        let error = with_log_context(recipe, &mut frames, |context| {
+            context.phase(Phase::Prepare)?;
+            context.materialize(None)?;
+            context.internal_phase(
+                LogPhase::BuildrootInit,
+                "Bootstrap buildroot and install dependencies",
+                |context| context.initialize_buildroot(None),
+            )?;
+            context.stage_sources(&["SOURCES", "APKS"])
+        })
+        .expect_err("corrupt recipe object was accepted");
+        assert_eq!(error.to_string(), "object 1 digest mismatch");
+
+        let mut events = Vec::new();
+        let mut text = String::new();
+        let mut frames = frames.as_slice();
+        while !frames.is_empty() {
+            match read_frame(&mut frames)?.body.context("missing body")? {
+                Body::PhaseStarted(phase) => {
+                    events.push(Phase::try_from(phase.phase)?.as_str_name())
+                }
+                Body::Log(log) => {
+                    assert_eq!(log.offset, text.len() as u64);
+                    let chunk = std::str::from_utf8(&log.data)?;
+                    text.push_str(chunk);
+                    for line in chunk.lines() {
+                        if line.starts_with("[ubs-phase]") {
+                            let event = line
+                                .split_ascii_whitespace()
+                                .nth(1)
+                                .context("missing text phase event")?;
+                            events.push(match event {
+                                "event=start" if line.contains("phase=buildroot_init") => {
+                                    "root start"
+                                }
+                                "event=end" if line.contains("phase=buildroot_init") => "root end",
+                                "event=start" if line.contains("phase=inputs_fetch") => {
+                                    "inputs start"
+                                }
+                                "event=end" if line.contains("phase=inputs_fetch") => "inputs end",
+                                _ => bail!("unexpected text phase: {line}"),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            events,
+            [
+                Phase::Prepare.as_str_name(),
+                "root start",
+                Phase::Bootstrap.as_str_name(),
+                Phase::Install.as_str_name(),
+                "root end",
+                "inputs start",
+                "inputs end",
+            ]
+        );
+        assert!(text.contains("phase=buildroot_init source=ubs-builder format=alpine status=ok"));
+        assert!(text.contains("phase=inputs_fetch source=ubs-builder format=alpine status=failed"));
+        assert!(!text.contains("exit_code=") && !text.contains("signal="));
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_error_survives_transport_failure_while_closing_its_marker() -> Result<()> {
+        #[derive(Default)]
+        struct BreakAfterStart {
+            frames: Vec<u8>,
+            writes: usize,
+        }
+
+        impl Write for BreakAfterStart {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes == 1 {
+                    self.frames.write(bytes)
+                } else {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut output = BreakAfterStart::default();
+        let result = with_log_context(candidate(), &mut output, |context| {
+            let credits = context.credits;
+            context.internal_phase(
+                LogPhase::ArtifactsCollect,
+                "Collect and transfer build artifacts",
+                |context| outputs::collect(context, credits, None),
+            )
+        });
+        let error = result.expect_err("artifact collection succeeded with missing build output");
+        assert_eq!(
+            error.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::NOENT)
+        );
+        assert_eq!(output.writes, 2, "failed end marker was not attempted");
+        let frame = read_frame(&mut output.frames.as_slice())?;
+        let Some(Body::Log(log)) = frame.body else {
+            bail!("expected artifact collection start marker");
+        };
+        assert!(std::str::from_utf8(&log.data)?.contains("event=start phase=artifacts_collect"));
+        Ok(())
     }
 
     fn local_build_header(recipe: &BuildSpec) -> Result<LocalStart> {

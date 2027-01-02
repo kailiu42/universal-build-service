@@ -22,7 +22,7 @@ use ubs_proto::worker::v1::{BootFailure, JobOutcome, ResourceTelemetry};
 use crate::{config::WorkerConfig, resources::Execution, slot::DrainCause};
 
 pub(crate) use args::BuildPlan;
-pub(crate) use log::note;
+pub(crate) use log::{append_log, input_fetch, note};
 pub(crate) use result_metadata::BuildClock;
 pub(crate) use vm::{VmType, clear_root};
 

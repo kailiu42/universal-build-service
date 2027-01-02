@@ -15,6 +15,7 @@ use tokio::{
     sync::{mpsc, watch},
     time::{self, Instant},
 };
+use ubs_builder::log_phase::{Label, Phase, Span};
 use ubs_kube::PodLogs;
 use ubs_proto::worker::v1::{CancelMode, JobOutcome, ResourceTelemetry};
 
@@ -27,7 +28,9 @@ use crate::{
 use super::{
     Controller, JobLayout, JobSpec, Observation, Outcome, POLL,
     execution::{PULL_SECONDS, SCHEDULE_SECONDS, SNAPSHOT_TIMEOUT},
-    has_owner, job_name, manifest, name, phase_state, state, uid,
+    has_owner, job_name, manifest,
+    monitor::{PhaseState, container_measurements},
+    name, phase_state, state, uid,
 };
 
 const PHASES: &[&str] = &["fetch", "build", "transfer"];
@@ -35,6 +38,62 @@ const FETCH: usize = 0;
 const BUILD: usize = 1;
 const TRANSFER: usize = 2;
 const FOLLOW_DRAIN: Duration = Duration::from_millis(250);
+
+const fn label(phase: Phase, message: &'static str) -> Label {
+    Label {
+        phase,
+        source: "ubs-worker",
+        format: "yocto",
+        provider: Some("kubernetes"),
+        command: None,
+        message,
+    }
+}
+
+struct ObservedPhase {
+    label: Label,
+    open: Option<Span>,
+    ended: bool,
+}
+
+impl ObservedPhase {
+    const fn new(label: Label) -> Self {
+        Self {
+            label,
+            open: None,
+            ended: false,
+        }
+    }
+
+    fn observe(&mut self, pod: &Value, index: usize, state: &PhaseState) -> [Option<String>; 2] {
+        if !state.started || self.ended {
+            return [None, None];
+        }
+        let start = if self.open.is_none() {
+            let (span, record) = self.label.start();
+            self.open = Some(span);
+            Some(record)
+        } else {
+            None
+        };
+        let end = state.terminated.then(|| {
+            self.open = None;
+            self.ended = true;
+            let (duration, signal) = container_measurements(pod, PHASES, index);
+            self.label.finish_after(
+                state.exit_code == Some(0),
+                duration,
+                state.exit_code,
+                signal,
+            )
+        });
+        [start, end]
+    }
+
+    fn interrupted(&mut self) -> Option<String> {
+        self.open.take().map(|span| span.finish(false, None, None))
+    }
+}
 
 struct LogTarget {
     job: String,
@@ -59,6 +118,11 @@ struct YoctoLogs<'a> {
     follow_gap: bool,
     // Keep worker notes out of the contiguous byte range used for replay.
     diagnostic: Option<&'static str>,
+    provider: Option<Span>,
+    fetch: ObservedPhase,
+    fetch_logged: bool,
+    transfer: ObservedPhase,
+    transfer_records: [Option<String>; 2],
 }
 
 impl<'a> YoctoLogs<'a> {
@@ -75,6 +139,14 @@ impl<'a> YoctoLogs<'a> {
             live: false,
             follow_gap: false,
             diagnostic: None,
+            provider: None,
+            fetch: ObservedPhase::new(label(Phase::InputsFetch, "Fetch and verify Yocto inputs")),
+            fetch_logged: false,
+            transfer: ObservedPhase::new(label(
+                Phase::ArtifactsCollect,
+                "Verify and stage Yocto artifacts",
+            )),
+            transfer_records: [None, None],
         }
     }
 
@@ -101,6 +173,81 @@ impl<'a> YoctoLogs<'a> {
             self.file = Some(file);
         }
         Ok(())
+    }
+
+    async fn write_records(&mut self, job: &Job, records: &[&str], prefix: bool) -> bool {
+        let bytes = records.iter().map(|line| line.len() as u64).sum::<u64>();
+        let result = async {
+            if self.remaining < bytes || (prefix && self.written != 0) {
+                return Ok(false);
+            }
+            self.open_file(&job.root).await?;
+            if self.remaining < bytes {
+                return Ok(false);
+            }
+            let file = self.file.as_mut().context("missing Yocto log file")?;
+            for record in records {
+                file.write_all(record.as_bytes()).await?;
+            }
+            file.flush().await?;
+            self.remaining -= bytes;
+            if prefix {
+                self.start += bytes;
+            }
+            Ok::<_, anyhow::Error>(true)
+        }
+        .await;
+        match result {
+            Ok(written) => written,
+            Err(error) => {
+                tracing::warn!(job_id = job.id, %error, "could not append Kubernetes Yocto phase");
+                self.remaining = 0;
+                false
+            }
+        }
+    }
+
+    async fn provider_start(&mut self, job: &Job) {
+        let (span, record) =
+            label(Phase::ProviderPrepare, "Start the Kubernetes Yocto Pod").start();
+        if self.write_records(job, &[&record], true).await {
+            self.provider = Some(span);
+        }
+    }
+
+    async fn provider_end(&mut self, job: &Job, success: bool) {
+        if let Some(span) = self.provider.take() {
+            let record = span.finish(success, None, None);
+            self.write_records(job, &[&record], true).await;
+        }
+    }
+
+    async fn observe_phases(
+        &mut self,
+        job: &Job,
+        pod: &Value,
+        fetch: &PhaseState,
+        (build, transfer): (&PhaseState, &PhaseState),
+    ) {
+        if fetch.started || build.started || transfer.started {
+            self.provider_end(job, true).await;
+        }
+        let [start, end] = self.fetch.observe(pod, FETCH, fetch);
+        if let Some(record) = start {
+            self.fetch_logged = self.write_records(job, &[&record], true).await;
+        }
+        if self.fetch_logged
+            && let Some(record) = end
+        {
+            self.write_records(job, &[&record], true).await;
+        }
+        let [start, end] = self.transfer.observe(pod, TRANSFER, transfer);
+        if start.is_some() {
+            self.transfer_records[0] = start;
+        }
+        if end.is_some() {
+            self.transfer_records[1] = end;
+        }
     }
 
     // Each new response starts at the oldest available byte, which need not
@@ -230,8 +377,20 @@ impl<'a> YoctoLogs<'a> {
     }
 
     async fn finish(&mut self, controller: &Controller, job: &Job) {
+        self.provider_end(job, false).await;
+        if self.fetch_logged
+            && let Some(record) = self.fetch.interrupted()
+        {
+            self.write_records(job, &[&record], true).await;
+        }
         if let Err(error) = self.finish_inner(controller, job).await {
             tracing::warn!(job_id = job.id, %error, "could not finish Kubernetes Yocto build log");
+        }
+        // These controller records are not part of the build-container stream.
+        // Append after its last replay so neither offsets nor ordering change.
+        let [start, end] = std::mem::take(&mut self.transfer_records);
+        if let (Some(start), Some(end)) = (start, end.or_else(|| self.transfer.interrupted())) {
+            self.write_records(job, &[&start, &end], false).await;
         }
         if let Some(file) = &self.file
             && let Err(error) = file.sync_data().await
@@ -502,6 +661,7 @@ impl Controller {
         };
         let layout = JobLayout::Yocto { executor: image };
         let began = clock();
+        logs.provider_start(job).await;
         // Complete all Kubernetes mutations before issuing foreground deletion,
         // even if cancellation or lease loss occurs during the API request.
         let object = self
@@ -588,6 +748,8 @@ impl Controller {
                 logs.diagnostic = Some("Kubernetes Yocto attempt was fenced by storage");
                 return Ok(YoctoCompletion::Discard);
             }
+            logs.observe_phases(job, &pod_object, &fetch, (&build, &transfer))
+                .await;
             if status.scheduled && !started {
                 started = true;
                 let _ = events.send(Event::Started(job.slot, job.id, job.attempt));

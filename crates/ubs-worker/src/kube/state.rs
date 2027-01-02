@@ -122,6 +122,8 @@ pub(super) struct Progress {
     pub(super) log_bytes: u64,
     #[serde(default)]
     pub(super) log_finalized: bool,
+    #[serde(default)]
+    pub(super) package_log_phases: u8,
     pub(super) sample_seq: Option<u64>,
     sample: Vec<u8>,
 }

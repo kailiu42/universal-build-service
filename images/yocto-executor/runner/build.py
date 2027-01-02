@@ -3,6 +3,7 @@
 
 import base64
 from collections import defaultdict, deque
+from contextlib import ExitStack
 import hashlib
 import io
 import json
@@ -14,6 +15,7 @@ import sys
 import tempfile
 
 from build_observations import UnitLogs, install_progress, recipe_unit, task_unit
+from log_phase import Phase
 from plan import TASK, UNIT, _source, target_argument, unit_signature
 
 
@@ -479,17 +481,22 @@ def run(s):
         raise ValueError("build units must be distinct OBS unit names")
     preflight(s)
     targets = s.request["targets"]
-    with tempfile.TemporaryDirectory(prefix="bitbake-receipts-", dir=s.top) as directory:
+    with tempfile.TemporaryDirectory(prefix="bitbake-receipts-", dir=s.top) as directory, \
+            ExitStack() as stack:
         root = Path(directory)
         log = root / "events.json"
         queue = root / "runqueue.json"
         config, licenses = _instrument(s, root, queue, assigned)
-        result = s.run("-k", "--write-log", str(log), "--", *(target_argument(t) for t in targets),
-                       extra_conf=(config,))
-        if not queue.is_file():
-            raise RuntimeError(f"BitBake exited with status {result.returncode} without a final runqueue")
-        runtime = json.loads(queue.read_text(encoding="utf-8"))
-        with s.tinfoil() as handle:
+        args = ("-k", "--write-log", str(log), "--", *(target_argument(t) for t in targets))
+        with Phase("package_build", "bitbake", "Build Yocto targets",
+                   command="bitbake -k --write-log") as phase:
+            returncode = s.run(*args, extra_conf=(config,)).returncode
+            phase.returncode = returncode
+        with Phase("post_check", "yocto-runner", "Check BitBake runqueue outcomes"):
+            if not queue.is_file():
+                raise RuntimeError(f"BitBake exited with status {returncode} without a final runqueue")
+            runtime = json.loads(queue.read_text(encoding="utf-8"))
+            handle = stack.enter_context(s.tinfoil())
             graph, pns = _identity_graph(s, handle, runtime["deps"])
             reported = frozenset(assigned or ())
             parts = UnitLogs(s.top, s.tmp, graph["tids"], reported) if assigned else None
@@ -508,8 +515,8 @@ def run(s):
             for unit in runtime["check_inapplicable"]:
                 if unit not in reported:
                     print(f"UBS check policy: [{unit}] not_applicable", file=sys.stderr)
-            units = _units(graph, runtime["unihashes"], assigned,
-                           completed, failed, result.returncode)
+            units = _units(graph, runtime["unihashes"], assigned, completed, failed, returncode)
             succeeded = {unit["unit"] for unit in units if unit["status"]["code"] == "succeeded"}
+        with Phase("artifacts_collect", "yocto-runner", "Stage artifacts from successful units"):
             artifacts = _artifacts(s, handle.config_data, pns, graph, succeeded, licenses)
     return {"schema_version": 1, "units": units, "artifacts": artifacts}

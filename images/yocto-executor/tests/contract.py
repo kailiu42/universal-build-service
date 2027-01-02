@@ -45,6 +45,27 @@ def unix_server(directory, name, handler):
             serve.join()
 
 
+def assert_build_phases(log, exit_code, artifacts="ok"):
+    def record(event, phase, source="yocto-runner"):
+        return f"[ubs-phase] event={event} phase={phase} source={source} format=yocto"
+
+    phases = re.findall(r"^\[ubs-phase\].*$", log, re.M)
+    assert [re.sub(r" duration_ms=[0-9]+", "", line.partition(" msg=")[0])
+            for line in phases] == [
+        record("start", "buildroot_init"),
+        record("end", "buildroot_init") + " status=ok",
+        record("start", "package_build", "bitbake") + ' command="bitbake -k --write-log"',
+        record("end", "package_build", "bitbake")
+        + f" status={'failed' if exit_code else 'ok'} exit_code={exit_code}",
+        record("start", "post_check"),
+        record("end", "post_check") + " status=ok",
+        record("start", "artifacts_collect"),
+        record("end", "artifacts_collect") + f" status={artifacts}",
+    ], phases
+    build_output = log[log.index(phases[2]):log.index(phases[3])]
+    assert "Tasks Summary:" in build_output, build_output
+
+
 class Contract:
     def __init__(self, image, scratch, mirror, bitbake_commit):
         self.image = image
@@ -206,7 +227,10 @@ class Contract:
                     error=r"ubs-threads.*do_ubs_immediate_threads:.*BB_NUMBER_THREADS",
                     targets=["ubs-threads:ubs_immediate_threads"])
         self.invoke("invalid-version", layer, error=r"schema_version", schema_version=2)
-        self.invoke("missing-bitbake", layer, error=r"mount the selected BitBake", mount_bitbake=False)
+        _, log = self.invoke("missing-bitbake", layer, error=r"mount the selected BitBake",
+                             mount_bitbake=False)
+        assert re.search(r"^\[ubs-phase\] event=end phase=buildroot_init source=yocto-runner "
+                         r"format=yocto status=failed duration_ms=[0-9]+$", log, re.M), log
         self.invoke("wrong-bitbake", layer, error=r"does not match bitbake_commit",
                     bitbake_commit="0" * 40)
         self.invoke("invalid-path", layer, error=r"layer subdir",
@@ -228,11 +252,14 @@ class Contract:
         socket_dir = self.scratch / "build-sockets"
         socket_dir.mkdir()
         with unix_server(socket_dir, "progress", ProgressHandler) as records:
-            built, _ = self.invoke(
+            built, log = self.invoke(
                 "partial", layer, "build", socket_dir=socket_dir,
                 targets=[f"ubs-{name}:ubs_report" for name in ("leaf", "leaf-native", "fail", "blocked")],
                 units=["ubs-leaf:native", "ubs-fail", "ubs-blocked"],
             )
+        # invoke requires a zero runner status and validates JSON from stdout.
+        # BitBake's separate, nonzero exit belongs only to the stderr phase.
+        assert_build_phases(log, exit_code=1)
         statuses = {unit["unit"]: unit["status"]["code"] for unit in built["units"]}
         assert statuses == {"ubs-leaf:native": "succeeded", "ubs-fail": "failed",
                             "ubs-blocked": "blocked"}, statuses
@@ -254,8 +281,9 @@ class Contract:
         self.native_pair(layer)
         self.check_policy(layer)
         self.check_dependency_receipts(layer)
-        self.invoke("unowned", layer, "build", targets=["ubs-unowned:ubs_report"],
-                    error=r"unattributed|unowned|ownership|not-in-a-manifest")
+        _, log = self.invoke("unowned", layer, "build", targets=["ubs-unowned:ubs_report"],
+                             error=r"unattributed|unowned|ownership|not-in-a-manifest")
+        assert_build_phases(log, exit_code=0, artifacts="failed")
 
         self.autorev(layer)
         source_contract(self, layer)
@@ -293,8 +321,9 @@ class Contract:
                 for artifact in partial["artifacts"]} == {
             ("ubs-image", "license.manifest"), ("ubs-image", "package.manifest"),
         }, partial
-        complete, _ = self.invoke("image-complete", layer, "build", local_conf="",
-                                  targets=["ubs-image:populate_lic_deploy"])
+        complete, log = self.invoke("image-complete", layer, "build", local_conf="",
+                                    targets=["ubs-image:populate_lic_deploy"])
+        assert_build_phases(log, exit_code=0)
         assert all(unit["status"]["code"] == "succeeded" for unit in complete["units"]), complete
         names = {Path(artifact["path"]).name for artifact in complete["artifacts"]}
         assert names >= {"license.manifest", "package.manifest", "image_license.manifest"}, names
