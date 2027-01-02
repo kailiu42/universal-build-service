@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod date;
+
 use std::path::Path;
 
 use anyhow::{Result, ensure};
@@ -10,19 +12,34 @@ pub(super) fn select<'a>(
     recipe: &str,
     sources: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'a str> {
-    let recipe_stem = Path::new(recipe).file_stem().and_then(|stem| stem.to_str());
-    let mut fallback = None;
-    let mut ambiguous = false;
-    for source in sources {
-        let Some(stem) = source.strip_suffix(".changes") else {
-            continue;
-        };
-        if Some(stem) == recipe_stem {
-            return Some(source);
-        }
-        ambiguous |= fallback.replace(source).is_some();
-    }
-    if ambiguous { None } else { fallback }
+    let recipe = Path::new(recipe).file_name()?.to_str()?;
+    let recipe = service_basename(recipe);
+    let stem = recipe.strip_suffix(".spec").unwrap_or(recipe);
+    sources
+        .into_iter()
+        .filter_map(|source| {
+            let name = service_basename(source);
+            let candidate = name.strip_suffix(".changes")?;
+            // Of all exact and ancestor matches, the longest is the closest.
+            let matched = !candidate.is_empty()
+                && stem
+                    .strip_prefix(candidate)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.']));
+            Some((source, name, matched.then_some(candidate.len())))
+        })
+        .min_by(|(a, an, am), (b, bn, bm)| {
+            bm.cmp(am)
+                .then_with(|| (an.len(), an).cmp(&(bn.len(), bn)))
+                // Upstream picks the last alias after sorting raw names.
+                .then_with(|| (b.len(), b).cmp(&(a.len(), a)))
+        })
+        .map(|(source, _, _)| source)
+}
+
+fn service_basename(name: &str) -> &str {
+    name.strip_prefix("_service:")
+        .and_then(|name| name.rsplit_once(':'))
+        .map_or(name, |(_, basename)| basename)
 }
 
 pub(super) fn convert(input: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -31,148 +48,129 @@ pub(super) fn convert(input: &[u8]) -> Result<Option<Vec<u8>>> {
         "OBS changelog exceeds {MAX_CHANGELOG_BYTES} bytes"
     );
 
-    let mut output = Vec::new();
+    let mut entries = Vec::new();
+    let mut current = None::<(Entry<'_>, usize)>;
+    let mut first_offset = None;
     let mut offset = 0;
-    let mut record_start = None;
-    for raw_line in input.split_inclusive(|&byte| byte == b'\n') {
-        let line_start = offset;
-        offset += raw_line.len();
-        let line = line_content(raw_line);
-        if line.len() >= 5
-            && line.iter().all(|&byte| byte == b'-')
-            && let Some(start) = record_start.replace(offset)
-        {
-            append_record(&input[start..line_start], &mut output)?;
+    for raw in input.split_inclusive(|&byte| byte == b'\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = trim_end(raw);
+        if line.is_empty() || line.contains(&0) {
+            continue;
+        }
+        if let Some((date, author)) = date::parse(line) {
+            let zone = *first_offset.get_or_insert_with(|| date.offset());
+            let entry = Entry {
+                day: date.rpm_day(zone),
+                date: date.rpm_date(zone),
+                author,
+                body: &[],
+            };
+            if let Some((mut previous, body_start)) = current.replace((entry, offset)) {
+                previous.body = &input[body_start..start];
+                entries.push(previous);
+            }
         }
     }
-    if let Some(start) = record_start {
-        append_record(&input[start..], &mut output)?;
+    if let Some((mut entry, start)) = current {
+        entry.body = &input[start..];
+        entries.push(entry);
     }
 
+    // RPM rejects ascending calendar dates. Preserve all entries and keep the
+    // source order within each day, even when the original times are out of order.
+    if !entries.is_sorted_by(|a, b| a.day >= b.day) {
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.day));
+    }
+    let mut output = Vec::new();
+    for entry in entries {
+        entry.append_to(&mut output)?;
+    }
     Ok((!output.is_empty()).then_some(output))
 }
 
-fn append_record(record: &[u8], output: &mut Vec<u8>) -> Result<()> {
-    let mut parts = record.splitn(2, |&byte| byte == b'\n');
-    let Some([weekday, month, day, year, author]) = parts.next().and_then(header_fields) else {
-        return Ok(());
-    };
-    let Some(body) = parts.next().and_then(trim_blank_lines) else {
-        return Ok(());
-    };
-    // RPM reads the spec as C strings, so a NUL would truncate a line.
-    if author.contains(&0) || body.contains(&0) {
-        return Ok(());
-    }
+struct Entry<'a> {
+    day: i32,
+    date: [u8; 15],
+    author: &'a [u8],
+    body: &'a [u8],
+}
 
-    append(output, b"*")?;
-    for field in [weekday, month] {
-        append(output, b" ")?;
-        append(output, field)?;
-    }
-    append(output, if day.len() == 1 { b" 0" } else { b" " })?;
-    append(output, day)?;
-    append(output, b" ")?;
-    append(output, year)?;
-    append(output, b" ")?;
-    append_escaped(output, author)?;
-    end_line(output, author)?;
-
-    for raw_line in body.split_inclusive(|&byte| byte == b'\n') {
-        let line = line_content(raw_line);
-        let content = trim_start(line);
-        if content.starts_with(b"#") || starts_rpm_statement(content) {
-            // RPM recognizes statements even if indented and after expanding %%.
-            // A text prefix also keeps RPM from discarding comment-only lines.
-            append(output, &line[..line.len() - content.len()])?;
-            append(output, b"- ")?;
-            append_escaped(output, content)?;
-            end_line(output, content)?;
-        } else {
-            if line.starts_with(b"*") || starts_rpm_section(line) {
-                // RPM recognizes entry and section headers in column one.
-                append(output, b" ")?;
+impl Entry<'_> {
+    fn append_to(self, output: &mut Vec<u8>) -> Result<()> {
+        let mut body = self.body.split(|&byte| byte == b'\n').filter_map(|line| {
+            if line.starts_with(b"--------------") || line.starts_with(b"========================")
+            {
+                return None;
             }
-            append_escaped(output, line)?;
-            end_line(output, line)?;
+            let line = trim_end(line);
+            (!line.is_empty() && !line.contains(&0)).then_some(line)
+        });
+        let Some(first) = body.next() else {
+            return Ok(()); // RPM requires a description.
+        };
+        append(output, b"* ")?;
+        append(output, &self.date)?;
+        append(output, b" ")?;
+        append_text_line(output, self.author)?;
+        append_body(output, first, true)?;
+        for line in body {
+            append_body(output, line, false)?;
         }
+        Ok(())
     }
-    Ok(())
 }
 
-fn header_fields(mut header: &[u8]) -> Option<[&[u8]; 5]> {
-    let weekday = token(&mut header)?;
-    if !matches!(
-        weekday,
-        b"Sun" | b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat"
-    ) {
-        return None;
+fn append_body(output: &mut Vec<u8>, line: &[u8], first: bool) -> Result<()> {
+    let content = trim_start(line);
+    let indent = &line[..line.len() - content.len()];
+    if let Some(bullet) = content.strip_prefix(b"*") {
+        append(output, b"  * ")?;
+        append_text_line(output, trim_start(bullet))
+    } else if let Some(bullet) = content.strip_prefix(b"-") {
+        if indent.is_empty() || first {
+            append_text_line(output, content)
+        } else {
+            append(output, b"  - ")?;
+            append_text_line(output, trim_start(bullet))
+        }
+    } else {
+        append(
+            output,
+            if indent.starts_with(b"    ") {
+                b"    "
+            } else {
+                b"  "
+            },
+        )?;
+        append_body_text(output, content)
     }
-    let month = token(&mut header)?;
-    let max_day = match month {
-        b"Feb" => 29,
-        b"Apr" | b"Jun" | b"Sep" | b"Nov" => 30,
-        b"Jan" | b"Mar" | b"May" | b"Jul" | b"Aug" | b"Oct" | b"Dec" => 31,
-        _ => return None,
+}
+
+fn append_body_text(output: &mut Vec<u8>, text: &[u8]) -> Result<()> {
+    // RPM expands %% before examining section directives. Protect every
+    // leading token, not just the first line of an entry.
+    let escaped_prefix = if text.starts_with(b"%") {
+        text.iter().position(is_space).unwrap_or(text.len())
+    } else if let Some(rest) = text.strip_prefix(b"#") {
+        1 + rest.iter().take_while(|byte| byte.is_ascii_digit()).count()
+    } else {
+        0
     };
-    let day = token(&mut header)?;
-    if day.len() > 2 || !(1..=max_day).contains(&decimal(day)?) {
-        return None;
+    if escaped_prefix == 0 {
+        return append_text_line(output, text);
     }
-    let mut time = token(&mut header)?.split(|&byte| byte == b':');
-    for limit in [23, 59, 60] {
-        let part = time.next()?;
-        if part.len() != 2 || decimal(part)? > limit {
-            return None;
-        }
-    }
-    if time.next().is_some() {
-        return None;
-    }
-    token(&mut header)?; // Time zone is not emitted.
-    let year = token(&mut header)?;
-    if year.len() != 4 || !(1990..3000).contains(&decimal(year)?) || token(&mut header)? != b"-" {
-        return None;
-    }
-    let author = trim_start(header);
-    let end = author.iter().rposition(|byte| !is_space(byte))?;
-    Some([weekday, month, day, year, &author[..=end]])
+    let (prefix, rest) = text.split_at(escaped_prefix);
+    append(output, b"[")?;
+    append_escaped(output, prefix)?;
+    append(output, b"]")?;
+    append_text_line(output, rest)
 }
 
-fn token<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let bytes = trim_start(input);
-    let end = bytes.iter().position(is_space).unwrap_or(bytes.len());
-    let (token, rest) = bytes.split_at(end);
-    *input = rest;
-    (!token.is_empty()).then_some(token)
-}
-
-fn decimal(digits: &[u8]) -> Option<u16> {
-    digits.iter().try_fold(0, |value, &byte| {
-        byte.is_ascii_digit()
-            .then(|| value * 10 + u16::from(byte - b'0'))
-    })
-}
-
-fn trim_blank_lines(body: &[u8]) -> Option<&[u8]> {
-    let first_content = body.iter().position(|byte| !is_space(byte))?;
-    let last_content = body.iter().rposition(|byte| !is_space(byte))?;
-    // Keep indentation and trailing spaces on the first and last content lines.
-    let start = body[..first_content]
-        .iter()
-        .rposition(|&byte| byte == b'\n')
-        .map_or(0, |index| index + 1);
-    let end = body[last_content..]
-        .iter()
-        .position(|&byte| byte == b'\n')
-        .map_or(body.len(), |index| last_content + index + 1);
-    Some(&body[start..end])
-}
-
-fn line_content(raw_line: &[u8]) -> &[u8] {
-    raw_line
-        .strip_suffix(b"\n")
-        .map_or(raw_line, |line| line.strip_suffix(b"\r").unwrap_or(line))
+fn append_text_line(output: &mut Vec<u8>, text: &[u8]) -> Result<()> {
+    append_escaped(output, text)?;
+    end_line(output, text)
 }
 
 fn is_space(byte: &u8) -> bool {
@@ -187,35 +185,12 @@ fn trim_start(bytes: &[u8]) -> &[u8] {
     &bytes[start..]
 }
 
-fn starts_rpm_statement(content: &[u8]) -> bool {
-    let Some(statement) = content.strip_prefix(b"%") else {
-        return false;
-    };
-    // RPM recognizes these statement names if the next byte is not alphabetic.
-    let end = statement
+fn trim_end(bytes: &[u8]) -> &[u8] {
+    let end = bytes
         .iter()
-        .position(|byte| !byte.is_ascii_alphabetic())
-        .unwrap_or(statement.len());
-    matches!(
-        &statement[..end],
-        b"if"
-            | b"ifarch"
-            | b"ifnarch"
-            | b"ifos"
-            | b"ifnos"
-            | b"elif"
-            | b"elifarch"
-            | b"elifos"
-            | b"else"
-            | b"endif"
-            | b"include"
-    )
-}
-
-fn starts_rpm_section(line: &[u8]) -> bool {
-    // Section names begin with a percent and a letter; indentation is enough
-    // here, and avoids depending on a particular RPM version's section list.
-    matches!(line, [b'%', byte, ..] if byte.is_ascii_alphabetic())
+        .rposition(|byte| !is_space(byte))
+        .map_or(0, |i| i + 1);
+    &bytes[..end]
 }
 
 fn check_capacity(output: &[u8], additional: usize) -> Result<()> {
@@ -232,7 +207,26 @@ fn append(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn append_escaped(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+fn append_escaped(output: &mut Vec<u8>, mut bytes: &[u8]) -> Result<()> {
+    // RPM validates packaged metadata as UTF-8. Keep valid UTF-8 spans and
+    // translate only invalid bytes from historical Latin-1.
+    while let Err(error) = std::str::from_utf8(bytes) {
+        let (valid, rest) = bytes.split_at(error.valid_up_to());
+        append_escaped_utf8(output, valid)?;
+        let (latin1, remaining) = rest.split_at(error.error_len().unwrap_or(rest.len()));
+        for &byte in latin1 {
+            let mut encoded = [0; 2];
+            append(
+                output,
+                char::from(byte).encode_utf8(&mut encoded).as_bytes(),
+            )?;
+        }
+        bytes = remaining;
+    }
+    append_escaped_utf8(output, bytes)
+}
+
+fn append_escaped_utf8(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     let percents = bytes.iter().filter(|&&byte| byte == b'%').count();
     if percents == 0 {
         return append(output, bytes);
@@ -249,132 +243,112 @@ fn append_escaped(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
 
 fn end_line(output: &mut Vec<u8>, line: &[u8]) -> Result<()> {
     let backslashes = line.iter().rev().take_while(|&&byte| byte == b'\\').count();
-    if backslashes % 2 != 0 {
-        // Leave trailing backslashes literal rather than continuing a spec line.
-        append(output, b" \n")
-    } else {
-        append(output, b"\n")
-    }
+    // Keep backslashes literal rather than continuing a spec line.
+    append(output, if backslashes % 2 == 0 { b"\n" } else { b" \n" })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{MAX_CHANGELOG_BYTES, convert, select};
 
-    const DIVIDER: &[u8] = b"-------------------------------------------------------------------\n";
     const HEADER: &[u8] = b"Wed Jan 01 12:34:56 UTC 2025 - Author Name <a@b.com>\n";
-    const RPM_HEADER: &[u8] = b"* Wed Jan 01 2025 Author Name <a@b.com>\n";
+    const RPM_HEADER: &[u8] = b"* Wed Jan  1 2025 Author Name <a@b.com>\n";
 
     #[test]
-    fn selects_exact_stem_even_when_other_candidates_precede_it() {
+    fn selects_exact_then_closest_ancestor_after_stripping_service_prefixes() {
+        let sources = [
+            "a.changes",
+            "_service:src:glibc.changes",
+            "glibc-utils.changes",
+        ];
         assert_eq!(
-            select(
-                "/ubs-build/SOURCES/demo.extra.spec",
-                ["demo.changes", "other.changes", "demo.extra.changes"]
-            ),
-            Some("demo.extra.changes")
+            select("/tmp/_service:src:glibc-utils.spec", sources),
+            Some("glibc-utils.changes")
         );
+        assert_eq!(
+            select("glibc-utils-devel.flavor.spec", sources),
+            Some("glibc-utils.changes")
+        );
+        assert_eq!(
+            select("glibc-i686.spec", sources),
+            Some("_service:src:glibc.changes")
+        );
+        assert_eq!(select("glibcutils.spec", sources), Some("a.changes"));
     }
 
     #[test]
-    fn selects_unique_fallback() {
+    fn selects_fallback_by_normalized_length_then_name() {
         assert_eq!(
-            select("demo.spec", ["demo.changes.bak", "shared.changes"]),
+            select("demo.spec", ["demo.changes.bak", "aa.changes", "z.changes"]),
+            Some("z.changes")
+        );
+        assert_eq!(
+            select("demo.spec", ["b.changes", "_service:tar_scm:a.changes"]),
+            Some("_service:tar_scm:a.changes")
+        );
+        assert_eq!(select("demo.spec", ["demo.spec", "demo.changes.bak"]), None);
+        assert_eq!(
+            select("demo.spec", ["shared.changes"]),
             Some("shared.changes")
         );
     }
 
     #[test]
-    fn rejects_ambiguous_or_missing_candidates() {
-        assert_eq!(select("demo.spec", ["one.changes", "two.changes"]), None);
-        assert_eq!(select("demo.spec", ["demo.spec", "demo.changes.bak"]), None);
-    }
-
-    #[test]
-    fn converts_crlf_records_with_single_and_double_digit_days_in_order() -> anyhow::Result<()> {
-        let input = b"preamble\r\n\
-            -------------------------------------------------------------------\r\n\
-            Sun\tJan  12\t01:02:03 CET 2025\x0b-\tNewer <new@example.com>\r\n\
-            \r\n\
-            - first  \r\n\
-            \r\n\
-            \x20\x20continued\t\r\n\
-            \r\n\
-            -------------------------------------------------------------------\r\n\
-            Wed Jan 1 12:34:56 -0800 2025 - Older\r\n\
-            - second";
-        let expected = b"* Sun Jan 12 2025 Newer <new@example.com>\n\
-            - first  \n\n\x20\x20continued\t\n\
-            * Wed Jan 01 2025 Older\n- second\n";
-        assert_eq!(convert(input)?.as_deref(), Some(expected.as_slice()));
-        Ok(())
-    }
-
-    #[test]
-    fn skips_whole_malformed_blocks_and_only_uses_pure_dash_dividers() -> anyhow::Result<()> {
+    fn normalizes_lines_and_protects_all_rpm_body_syntax() -> anyhow::Result<()> {
         let input = [
             HEADER,
-            b"- preamble entry\n",
-            DIVIDER,
-            b"broken header\n",
-            HEADER,
-            b"- not a record without a divider\n",
-            DIVIDER,
-            b"Wed Jan 32 12:34:56 UTC 2025 - Invalid Day\n- bad entry\n",
-            DIVIDER,
-            b"Wed Jan 01 not-a-time UTC 2025 - Invalid Time\n- bad entry\n",
-            DIVIDER,
-            HEADER,
-            b"- first line\n-------------------- not a divider\n-\n- last line\n",
-        ]
-        .concat();
+            b"\r\n-------------- dash separator\r\n======================== equals separator\r\n",
+            b"  - first  \r\n- 100% and %{name}\r\n\r\n*subitem\r\n    *   nested\r\n",
+            b"  -   continuation\r\ntext here\r\n      keep four\r\n",
+            b"%prep\r\n   %build  arguments \t\r\n    %changelog\r\n\t%include file\r\n#42 bug\r\n    # issue\r\n",
+            b"- trailing backslash \\\n",
+        ].concat();
         let expected = [
             RPM_HEADER,
-            b"- first line\n-------------------- not a divider\n-\n- last line\n",
-        ]
-        .concat();
+            b"- first\n- 100%% and %%{name}\n  * subitem\n  * nested\n",
+            b"  - continuation\n  text here\n    keep four\n",
+            b"  [%%prep]\n  [%%build]  arguments\n    [%%changelog]\n  [%%include] file\n  [#42] bug\n    [#] issue\n",
+            b"- trailing backslash \\ \n",
+        ].concat();
         assert_eq!(convert(&input)?, Some(expected));
         Ok(())
     }
 
     #[test]
-    fn escapes_percents_without_recoding_author_or_body() -> anyhow::Result<()> {
-        let input = [
-            DIVIDER,
-            b"Wed Jan 01 12:34:56 UTC 2025 - Caf\xc3\xa9 \xff %packager\n",
-            b"- invalid \xfe and 100%%; test %(echo unsafe)\n",
-            b"% prep notes\n%prep\n\t%include /tmp/other.spec\n* subitem\n# issue\n- path ends in \\\n",
+    fn retains_latin1_and_orders_days_without_reordering_entries_on_the_same_day()
+    -> anyhow::Result<()> {
+        let input = b"------------------------\r\n\
+            * Fri Jan  1 01:00:00 CET 2025 - M\xfcller %packager <m@example.com>\r\n\
+            - first: Bj\xf8rn\n\
+            Wed Jan 1 23:45:00 UTC 2025 - Bj\xf8rn <b@example.com>\n\
+            - newer timestamp in an older entry\n\
+            Wed Jan  1 00:00:00 CET 2025 - Same Day <s@example.com>\n\
+            - d\xc3\xa9j\xc3\xa0 vu on January 1\n";
+        let expected = [
+            "* Thu Jan  2 2025 Bjørn <b@example.com>\n- newer timestamp in an older entry\n"
+                .as_bytes(),
+            "* Wed Jan  1 2025 Müller %%packager <m@example.com>\n- first: Bjørn\n".as_bytes(),
+            "* Wed Jan  1 2025 Same Day <s@example.com>\n- déjà vu on January 1\n".as_bytes(),
         ]
         .concat();
-        let expected = b"* Wed Jan 01 2025 Caf\xc3\xa9 \xff %%packager\n\
-            - invalid \xfe and 100%%%%; test %%(echo unsafe)\n\
-            %% prep notes\n\x20%%prep\n\t- %%include /tmp/other.spec\n\
-            \x20* subitem\n- # issue\n- path ends in \\ \n";
-        assert_eq!(convert(&input)?.as_deref(), Some(expected.as_slice()));
+        assert_eq!(convert(input)?, Some(expected));
         Ok(())
     }
 
     #[test]
-    fn returns_none_without_a_complete_entry() -> anyhow::Result<()> {
+    fn returns_none_for_empty_or_headerless_input() -> anyhow::Result<()> {
         assert_eq!(convert(b"")?, None);
-        assert_eq!(convert(&[HEADER, b"- lacks a divider\n"].concat())?, None);
-        let input = [
-            DIVIDER,
-            HEADER,
-            b" \n\t\n",
-            DIVIDER,
-            b"Thu Jan 02 13:37:42 UTC 2025 - \n- lacks an author\n",
-            DIVIDER,
-            b"Wed Jan 01 12:34:56 UTC 2025 - Author\0Name\n- unrepresentable header\n",
-        ]
-        .concat();
-        assert_eq!(convert(&input)?, None);
+        assert_eq!(
+            convert(b"\t\r\n--------------------\r\nnot a header\n")?,
+            None
+        );
+        assert_eq!(convert(HEADER)?, None);
         Ok(())
     }
 
     #[test]
     fn enforces_input_and_expanded_output_limits() -> anyhow::Result<()> {
-        let mut input = [DIVIDER, HEADER, b"- "].concat();
+        let mut input = [HEADER, b"- "].concat();
         let percent_count = 128;
         input.resize(input.len() + percent_count, b'%');
         let remaining = MAX_CHANGELOG_BYTES - RPM_HEADER.len() - b"- \n".len() - 2 * percent_count;
