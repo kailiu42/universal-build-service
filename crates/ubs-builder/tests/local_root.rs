@@ -1920,18 +1920,17 @@ fn rpm_service_entry_matches_local() -> Result<()> {
         }
     }
     assert_artifacts(&comparison.local, &[&fixture.binary, &fixture.source_rpm])?;
-    let mut has_debuginfo = false;
-    for entry in fs::read_dir(comparison.local.path())? {
-        if entry?
-            .file_name()
-            .to_string_lossy()
-            .starts_with("patch-debuginfo-")
-        {
-            has_debuginfo = true;
-            break;
+    for output in [comparison.local.path(), comparison.service.path()] {
+        for entry in fs::read_dir(output)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            ensure!(
+                !name.starts_with("patch-debuginfo-") && !name.starts_with("patch-debugsource-"),
+                "unexpected debug RPM {name} in {}",
+                output.display()
+            );
         }
     }
-    ensure!(has_debuginfo, "missing GNU patch debuginfo package");
 
     let inspect = |root: &OciRoot, outputs: &Path| {
         inspect_offline(

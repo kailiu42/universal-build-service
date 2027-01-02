@@ -317,6 +317,7 @@ impl Fixture {
             recipe: recipe_name.into(),
             inputs: Some(inputs),
             options: Some(BuildOptions {
+                debug: (!self.attributes).then_some(true),
                 buildtime: Some(1_735_689_600),
                 tools: Some(BuildToolConfig {
                     max_jobs: Some(2),

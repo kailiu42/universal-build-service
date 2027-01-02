@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fmt::Write as _, path::PathBuf, process::Command};
+use std::{
+    fmt::Write as _,
+    fs,
+    io::Read as _,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::{Context as _, Result, ensure};
+use axum::body::Bytes;
+use sha2::{Digest as _, Sha256};
 use ubs_proto::worker::v1::BinaryInput;
 
-use super::storage::LockedBinary;
-use crate::fixture::ARCH;
+use super::{
+    source_revision,
+    storage::{LockedBinary, ReplayInputs},
+};
+use crate::fixture::{ARCH, extract_srpm};
 
 pub(super) struct Repository {
     pub(super) project: &'static str,
@@ -36,6 +47,51 @@ pub(super) fn header_query(command: &mut Command) {
         "%{EPOCHNUM}\t%|SIGMD5?{%{SIGMD5}}:{%{SHA256HEADER}}|\n",
         "--",
     ]);
+}
+
+pub(super) fn replay_srpm(
+    path: &Path,
+    sha256: &str,
+    binaries: Vec<LockedBinary>,
+) -> Result<(ReplayInputs, String)> {
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let len = file.read(&mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        digest.update(&buffer[..len]);
+    }
+    ensure!(
+        hex::encode(digest.finalize()) == sha256,
+        "bad digest for {}",
+        path.display()
+    );
+
+    let extracted = tempfile::tempdir()?;
+    extract_srpm(path, extracted.path()).with_context(|| format!("extract {}", path.display()))?;
+    let mut sources = Vec::new();
+    for entry in fs::read_dir(extracted.path())? {
+        let entry = entry?;
+        ensure!(
+            entry.file_type()?.is_file(),
+            "unexpected SRPM member: {:?}",
+            entry.path()
+        );
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|name| anyhow::anyhow!("non-UTF-8 SRPM member: {name:?}"))?;
+        sources.push((name, Bytes::from(fs::read(entry.path())?)));
+    }
+    let views: Vec<_> = sources
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_ref()))
+        .collect();
+    let revision = source_revision(&views);
+    Ok((ReplayInputs { sources, binaries }, revision))
 }
 
 impl Repository {
