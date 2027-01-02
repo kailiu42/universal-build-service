@@ -38,6 +38,7 @@ jobs:
       source_corpus: ${{ steps.plan.outputs.source_corpus }}
       builder_corpus: ${{ steps.plan.outputs.builder_corpus }}
       binary_corpus: ${{ steps.plan.outputs.binary_corpus }}
+      podman_smoke: ${{ steps.plan.outputs.podman_smoke }}
     steps:
       - &merge-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -396,6 +397,31 @@ jobs:
           D="$RUNNER_TEMP/ubs-builder-corpus"
           bash crates/ubs-builder/tests/corpus/fetch.sh "$D" curated
           UBS_BUILDER_CORPUS="$D" cargo test --locked -p ubs-builder --lib runtime::rpm::corpus -- --ignored
+
+  podman-smoke:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.podman_smoke != 'false') }}
+    runs-on: *test-runner
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - *test-checkout
+      - uses: ./.github/actions/build-image
+        with:
+          target: worker
+          arch: amd64
+          version: sha-${{ github.sha }}
+      - *test-toolchain
+      - run: bash .github/scripts/apt-install.sh podman crun uidmap cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
+      - *test-cache
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ubs-leap-patch-fixture
+          key: leap-patch-rpms-${{ hashFiles('crates/ubs-builder/tests/fixtures/leap_patch/*.lock') }}
+      - name: Build RPM under rootless Podman
+        run: bash .github/scripts/worker-podman-smoke.sh ubs-worker:smoke
 
   test:
     name: test

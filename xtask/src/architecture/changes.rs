@@ -153,6 +153,36 @@ pub(super) fn select<'a>(
         {
             reasons.entry("binary_corpus").or_insert(path);
         }
+        if ci
+            || path.starts_with("crates/ubs-worker/src/provider/podman")
+            || path.starts_with("crates/ubs-builder/src/runtime/")
+            || matches!(
+                path,
+                "crates/ubs-worker/src/executor/podman.rs"
+                    | "crates/ubs-builder/src/bin/ubs-builder-runner.rs"
+                    | "deploy/container/Containerfile"
+                    | "deploy/container/smoke.sh"
+                    | ".github/scripts/worker-podman-smoke.sh"
+                    | "crates/ubs-worker/tests/rootless_podman.rs"
+                    | "crates/ubs-worker/tests/fixtures/podman-smoke.spec"
+                    | "crates/ubs-worker/tests/fixtures/project-public-key.asc"
+                    | "crates/ubs-worker/tests/support/gateway.rs"
+                    | "crates/ubs-worker/tests/support/idp.rs"
+                    | "crates/ubs-worker/tests/support/leap_rpm.rs"
+                    | "crates/ubs-worker/tests/support/mod.rs"
+                    | "crates/ubs-worker/tests/support/replay.rs"
+                    | "crates/ubs-worker/tests/support/storage.rs"
+                    | "crates/ubs-worker/tests/support/tls.rs"
+                    | "crates/ubs-worker/tests/support/worker.rs"
+                    | "crates/ubs-builder/tests/fixtures/leap_patch/file-attributes.spec"
+                    | "crates/ubs-builder/tests/fixtures/leap_patch/inspection-rpms.lock"
+                    | "crates/ubs-builder/tests/fixtures/leap_patch/prepare.sh"
+                    | "crates/ubs-builder/tests/fixtures/leap_patch/rpms.lock"
+                    | "crates/ubs-builder/tests/fixtures/leap_patch/support.rs"
+            )
+        {
+            reasons.entry("podman_smoke").or_insert(path);
+        }
     }
 
     Ok(ChangePlan {
@@ -166,6 +196,7 @@ pub(super) fn select<'a>(
         asan_solv: reasons.contains_key("asan_solv"),
         source_corpus: reasons.contains_key("source_corpus"),
         builder_corpus: reasons.contains_key("builder_corpus"),
+        podman_smoke: reasons.contains_key("podman_smoke"),
         rust_tests: reasons.contains_key("rust_tests"),
         recipe_corpus: reasons.contains_key("recipe_corpus"),
         binary_corpus: reasons.contains_key("binary_corpus"),

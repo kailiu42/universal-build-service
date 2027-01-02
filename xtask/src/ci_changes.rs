@@ -20,6 +20,7 @@ pub(crate) struct ChangePlan<'a> {
     pub(crate) asan_solv: bool,
     pub(crate) source_corpus: bool,
     pub(crate) builder_corpus: bool,
+    pub(crate) podman_smoke: bool,
     pub(crate) rust_tests: bool,
     pub(crate) recipe_corpus: bool,
     pub(crate) binary_corpus: bool,

@@ -68,15 +68,25 @@ if [[ $target == ubs-publisher ]]; then
   "${run[@]}" --entrypoint /usr/bin/createrepo_c "$image" --version
 elif [[ $target == ubs-worker ]]; then
   "${run[@]}" --entrypoint /bin/sh "$image" -ec \
-    'test -x /usr/local/bin/ubs-builder-runner'
+    'test -x /usr/bin/ubs-worker && test -x /usr/local/bin/ubs-builder-runner'
 elif [[ $target == ubs-pod-worker ]]; then
   "${run[@]}" --entrypoint /bin/sh "$image" -ec \
-    'test -x /usr/lib/build/build && command -v unshare'
+    'test -x /usr/local/bin/ubs-worker && test -x /usr/local/bin/ubs-builder-runner &&
+     test -x /usr/lib/build/build && command -v unshare'
 elif [[ $target == ubs-mcp ]]; then
   "${run[@]}" --entrypoint /bin/sh "$image" -ec \
     'cd /usr/share/licenses/ubs; test -s Apache-2.0.txt && test -s NOTICE; cat THIRD-PARTY-LICENSES.html' |
     awk '/<li>rmcp / { found = 1 }
          END { if (!found) { print "Missing rmcp license notice" > "/dev/stderr"; exit 1 } }'
+fi
+if [[ $binary == ubs-worker ]]; then
+  status=0
+  usage=$("${run[@]}" --entrypoint /usr/local/bin/ubs-builder-runner "$image" 2>&1) || status=$?
+  printf '%s\n' "$usage"
+  if [[ $status != 1 || $usage != *"usage: ubs-builder-runner "* ]]; then
+    printf 'Expected builder runner usage and exit 1, got exit %s\n' "$status" >&2
+    exit 1
+  fi
 fi
 help_text=$("${run[@]}" "$image" "${command[@]:1}" --help)
 printf '%s\n' "$help_text"

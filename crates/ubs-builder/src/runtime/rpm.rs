@@ -486,6 +486,11 @@ fn make_baselibs(context: &mut Context<'_>) -> Result<()> {
     if pkgs.is_empty() {
         return Ok(());
     }
+    // Internal baselibs generation is optional when the build root does not
+    // ship the tool. Never substitute a helper from outside the build root.
+    if !present(context.root, "usr/lib/build/mkbaselibs")? {
+        return context.log(b"Warning: mkbaselibs missing in build root, skipping baselibs\n");
+    }
     let mut command = chroot(context.root, "/usr/lib/build/mkbaselibs", true);
     if present(context.root, "usr/lib/build/baselibs_global.conf")? {
         command.args(["-c", "/usr/lib/build/baselibs_global.conf"]);
