@@ -12,7 +12,7 @@ from itertools import islice
 import json
 from pathlib import Path, PurePosixPath
 import re
-from subprocess import SubprocessError, TimeoutExpired, check_output, run
+from subprocess import CalledProcessError, SubprocessError, TimeoutExpired, check_output, run
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
@@ -70,26 +70,31 @@ def checkout(out):
 
 
 def download(url, dest, limit, *, large=False, deadline=None):
-    remaining = None if deadline is None else deadline - monotonic()
-    if remaining is not None and remaining <= 0:
-        raise FetchDeadline
     time_limits = (
         ["--max-time", "1800", "--speed-limit", "10240", "--speed-time", "60"]
         if large else ["--max-time", "180"]
     )
-    try:
-        run(
-            [
-                "curl", "--disable", "--fail", "--silent", "--show-error", "--location",
-                "--proto", "=https", "--proto-redir", "=https",
-                "--user-agent", USER_AGENT, "--retry", "6",
-                "--connect-timeout", "10", *time_limits,
-                "--max-filesize", str(max(1, limit)), "--output", dest, url,
-            ],
-            check=True, timeout=remaining,
-        )
-    except TimeoutExpired as error:
-        raise FetchDeadline from error
+    args = [
+        "curl", "--disable", "--fail", "--silent", "--show-error", "--location",
+        "--proto", "=https", "--proto-redir", "=https",
+        "--user-agent", USER_AGENT, "--retry", "6",
+        "--connect-timeout", "10", *time_limits,
+        "--max-filesize", str(max(1, limit)), "--output", dest, url,
+    ]
+    for attempt in range(2):
+        remaining = None if deadline is None else deadline - monotonic()
+        if remaining is not None and remaining <= 0:
+            raise FetchDeadline
+        try:
+            run(args, check=True, timeout=remaining)
+            break
+        except TimeoutExpired as error:
+            raise FetchDeadline from error
+        except CalledProcessError as error:
+            # curl --retry does not retry a dropped TLS handshake (35).
+            # Reopen it once; don't retry HTTP errors or trust failures here.
+            if error.returncode != 35 or attempt != 0:
+                raise
     if dest.stat().st_size > limit:
         raise ValueError(f"{url} exceeded {limit} bytes")
 

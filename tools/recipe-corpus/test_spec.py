@@ -145,6 +145,31 @@ class ObsSpecTest(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
 
+    def test_retry_dropped_tls_handshake_but_not_http_failure(self):
+        path = self.directory / "download"
+        url = "https://example.org/pinned.spec"
+
+        def write(args, **_):
+            self.assertEqual(args[-1], url)
+            path.write_bytes(b"spec")
+
+        for code in (35, 22):
+            with self.subTest(code=code), patch.object(fetch, "run") as curl:
+                def request(args, **kwargs):
+                    if curl.call_count == 1:
+                        raise CalledProcessError(code, args)
+                    write(args, **kwargs)
+
+                curl.side_effect = request
+                if code == 35:
+                    fetch.download(url, path, 4)
+                    self.assertEqual(path.read_bytes(), b"spec")
+                    self.assertEqual(curl.call_count, 2)
+                else:
+                    with self.assertRaises(CalledProcessError):
+                        fetch.download(url, path, 4)
+                    curl.assert_called_once()
+
     def test_link_fallback_uses_expanded_revision_and_checks_file_bytes(self):
         spec = b"Name: sample\n%include extra.inc\n"
         include = b"Requires: example\n"
