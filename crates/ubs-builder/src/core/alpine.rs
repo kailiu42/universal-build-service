@@ -87,10 +87,12 @@ pub(crate) fn parse_pkginfo(input: &str) -> Result<PackageInfo<'_>> {
             continue;
         }
         let (key, value) = line.split_once(" = ").context("invalid .PKGINFO field")?;
+        // abuild leaves commit empty when the APKBUILD is outside Git.
+        let empty_commit = key == "commit" && value.is_empty();
         ensure!(
             !key.is_empty()
                 && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                && !value.trim().is_empty(),
+                && (empty_commit || !value.trim().is_empty()),
             "invalid .PKGINFO field"
         );
         // apk-tools consumes these as lists. In particular, abuild emits one
@@ -162,6 +164,7 @@ datahash = 7d3351ac6c3ebaf18182efb5390061f50d077ce5ade60a15909d91278f70ada7
         let text = format!(
             "{INFO}\
 maintainer = Sören Tempel <st@example.org>
+commit = \n\
 depend = busybox
 depend = so:libc.musl-x86_64.so.1
 provides = /bin/sh
@@ -187,6 +190,8 @@ install_if = b
             "origin = other",
             "arch = x86_64",
             "license = MIT\nlicense = GPL-2.0-only",
+            "commit = \ncommit = abc",
+            "commit =  ",
             "depend =  ",
             "pkgdesc = bad\ttext",
             "# hidden\r",
@@ -202,6 +207,7 @@ install_if = b
             ("1.37.0-r14", "1.37.0"),
             ("1.37.0-r14", "1.37.0_foo-r14"),
             ("1.37.0-r14", "1..37-r14"),
+            ("arch = noarch", "arch = "),
             ("size = 0", "size = +0"),
             ("size = 0", "size = 18446744073709551616"),
             ("7d3351ac", "xd3351ac"),

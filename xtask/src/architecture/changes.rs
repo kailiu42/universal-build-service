@@ -178,7 +178,16 @@ pub(super) fn select<'a>(
         if ci
             || affected(&binary_corpus)
             || path.starts_with("testdata/binary-corpus/")
-            || path == ".github/corpus-images.txt"
+            || path.starts_with("crates/ubs-builder/src/runtime/diagnostic/")
+            || path.starts_with("crates/ubs-builder/tests/package_diff/")
+            || matches!(
+                path,
+                ".github/corpus-images.txt"
+                    | "crates/ubs-builder/src/bin/ubs-package-diff.rs"
+                    | "crates/ubs-builder/src/core/alpine.rs"
+                    | "crates/ubs-builder/src/runtime/diagnostic.rs"
+                    | "crates/ubs-builder/tests/package_diff.rs"
+            )
         {
             reasons.entry("binary_corpus").or_insert(path);
         }

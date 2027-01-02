@@ -253,17 +253,20 @@ jobs:
           cargo test --locked -p ubs-repostore -p ubs-publisher -p ubs-signer
           --features ubs-publisher/testing --lib --test publish_round --test service_pg
           -- --ignored corpus_ apk_native_verifies apk_and_openssl_verify
+      - name: Diagnose the curated binary corpus
+        run: cargo test --locked -p ubs-builder --test package_diff -- --ignored corpus_
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: &run-expanded-corpus github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         with:
           path: ${{ runner.temp }}/ubs-binary-corpus
           key: binary-corpus-v1-${{ hashFiles('testdata/binary-corpus/full.lock', 'testdata/binary-corpus/manifest.tsv') }}
-      - name: Verify and publish the expanded corpus
+      - name: Verify, diagnose and publish the expanded corpus
         if: *run-expanded-corpus
         env:
           UBS_BINARY_CORPUS_DIR: ${{ runner.temp }}/ubs-binary-corpus
         run: |
           bash testdata/binary-corpus/refresh.sh --full
+          cargo test --locked -p ubs-builder --test package_diff -- --ignored corpus_
           cargo test --locked -p ubs-publisher --features testing --test publish_round -- --ignored corpus_
 
   test-ui-contracts:

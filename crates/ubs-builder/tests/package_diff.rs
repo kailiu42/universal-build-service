@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
+#[path = "package_diff/corpus.rs"]
+mod corpus_tests;
 #[path = "package_diff/rpm.rs"]
 mod rpm_fixture;
 
@@ -318,6 +320,7 @@ fn manifest(
     side: &str,
     format: Format,
     stage: &str,
+    arch: &str,
     artifacts: &[Artifact<'_>],
     limits: &Value,
 ) -> PathBuf {
@@ -344,7 +347,7 @@ fn manifest(
         "format": format.as_str(),
         "stage": stage,
         "profile": "fixture-v1",
-        "arch": format.arch(),
+        "arch": arch,
         "root": root,
         "files": files,
     });
@@ -406,6 +409,11 @@ struct Comparison<'a> {
 
 impl Comparison<'_> {
     fn expect(self, class: &str, reason: &str) -> Value {
+        let arch = self.format.arch();
+        self.expect_for_arch(arch, class, reason)
+    }
+
+    fn expect_for_arch(self, arch: &str, class: &str, reason: &str) -> Value {
         let tmp = tempfile::Builder::new()
             .prefix(PRIVATE_DIR)
             .tempdir()
@@ -414,7 +422,15 @@ impl Comparison<'_> {
         let scratch = root.join("scratch");
         fs::create_dir(&scratch).expect("create work directory for the diagnostic");
         let side = |name, artifacts| {
-            manifest(root, name, self.format, self.stage, artifacts, &self.limits)
+            manifest(
+                root,
+                name,
+                self.format,
+                self.stage,
+                arch,
+                artifacts,
+                &self.limits,
+            )
         };
         let left = side("left", self.left);
         let right = side("right", self.right);
@@ -750,6 +766,307 @@ fn arch_mtree_expansion_and_entries_use_the_shared_budget() {
 #[test]
 fn apk_acceptance() {
     format_acceptance(Format::Apk);
+}
+
+const APK_SIGNATURE_PATH: &str = ".SIGN.RSA.fixture.rsa.pub";
+const APK_PAX_TIMES: &[u8] = b"11 ctime=0\n11 atime=0\n";
+
+fn apk_pax_records(records: &[(&str, &str)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (key, value) in records {
+        // The byte count includes its own decimal digits and " key=value\n".
+        let base = key.len() + value.len() + 3;
+        let mut length = base + 1;
+        loop {
+            let next = base + length.ilog10() as usize + 1;
+            if next == length {
+                break;
+            }
+            length = next;
+        }
+        writeln!(body, "{length} {key}={value}").expect("write fixture PAX record");
+    }
+    body
+}
+
+fn apk_pax_header(tar: &mut tar::Builder<Vec<u8>>, path: &str, body: &[u8]) {
+    let mut header = tar::Header::new_ustar();
+    // Write the wire name directly to preserve GNU tar's leading "./".
+    let name = format!("./PaxHeaders/{path}");
+    header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+    header.set_entry_type(tar::EntryType::new(b'x'));
+    header.set_mode(0o644);
+    header.set_size(body.len() as u64);
+    header.set_cksum();
+    tar.append(&header, body).expect("write fixture PAX header");
+}
+
+fn apk_segment(write: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    let mut bytes = tar_archive(write);
+    // abuild strips the two tar end blocks from signature and control.
+    bytes.truncate(bytes.len() - 1024);
+    bytes
+}
+
+fn apk_checksum(tar: &mut tar::Builder<Vec<u8>>, path: &str, hashed_bytes: &[u8]) {
+    let checksum = hex::encode(Sha1::digest(hashed_bytes));
+    let pax = apk_pax_records(&[("APK-TOOLS.checksum.SHA1", &checksum)]);
+    apk_pax_header(tar, path, &pax);
+}
+
+struct SignedApk<'a> {
+    fixture: Fixture<'a>,
+    name: &'a str,
+    version: &'a str,
+    signature: &'a [u8],
+}
+
+const SIGNED_APK: SignedApk<'static> = SignedApk {
+    fixture: Fixture {
+        link: Some("fixture"),
+        script: Some("#!/bin/sh\nexit 0\n"),
+        ..BASE
+    },
+    name: MAIN_NAME,
+    version: "1-r0",
+    signature: b"opaque fixture signature",
+};
+
+impl SignedApk<'_> {
+    fn segments(&self, [signature_pax, control_pax]: [&[&[u8]]; 2]) -> [Vec<u8>; 3] {
+        let input = self.fixture;
+        let data = gzip(
+            &tar_archive(|tar| {
+                let path = "usr/bin/fixture";
+                let contents = input.content.as_bytes();
+                apk_checksum(tar, path, contents);
+                regular(tar, path, contents, input.mode);
+                if let Some(target) = input.link {
+                    let path = "usr/bin/fixture-link";
+                    apk_checksum(tar, path, target.as_bytes());
+                    link(tar, path, target, tar::EntryType::Symlink, 0o777);
+                }
+            }),
+            0,
+        );
+        let name = self.name;
+        let metadata = format!(
+            "pkgname = {name}\npkgver = {}\narch = x86_64\norigin = {MAIN_NAME}\nsize = {}\npkgdesc = {}\ncommit = \ndatahash = {}\n",
+            self.version,
+            input.content.len(),
+            input.description,
+            hex::encode(Sha256::digest(&data))
+        );
+        let signature = apk_segment(|tar| {
+            for body in signature_pax {
+                apk_pax_header(tar, APK_SIGNATURE_PATH, body);
+            }
+            regular(tar, APK_SIGNATURE_PATH, self.signature, 0o644);
+        });
+        let control = apk_segment(|tar| {
+            for body in control_pax {
+                apk_pax_header(tar, ".PKGINFO", body);
+            }
+            regular(tar, ".PKGINFO", metadata.as_bytes(), 0o644);
+            if let Some(script) = input.script {
+                apk_pax_header(tar, ".post-install", APK_PAX_TIMES);
+                regular(tar, ".post-install", script.as_bytes(), 0o755);
+            }
+        });
+        [signature, control, data]
+    }
+
+    fn package(self) -> Vec<u8> {
+        assemble_signed_apk(self.segments([&[APK_PAX_TIMES]; 2]), self.fixture.mtime)
+    }
+}
+
+fn assemble_signed_apk([signature, control, data]: [Vec<u8>; 3], mtime: u32) -> Vec<u8> {
+    let mut package = gzip(&signature, mtime);
+    package.extend(gzip(&control, 0));
+    package.extend(data);
+    package
+}
+
+fn compare_signed_apks(left: &[u8], right: &[u8], class: &str, reason: &str) -> Value {
+    Comparison {
+        format: Format::Apk,
+        stage: "signed",
+        left: &[Format::Apk.main(left)],
+        right: &[Format::Apk.main(right)],
+        limits: Value::Null,
+    }
+    .expect(class, reason)
+}
+
+#[test]
+fn signed_abuild_apk_classifies_signature_wrapper_and_pax_changes() {
+    let base = SIGNED_APK.package();
+    compare_signed_apks(&base, &base, "Exact", "exact");
+
+    let mtime = SignedApk {
+        fixture: Fixture {
+            mtime: 17,
+            ..SIGNED_APK.fixture
+        },
+        ..SIGNED_APK
+    }
+    .package();
+    let report = compare_signed_apks(&base, &mtime, "ContainerOnly", "gzip_mtime");
+    assert_ne!(report["left"]["original"], report["right"]["original"]);
+    for field in ["container", "metadata", "tree"] {
+        assert_eq!(report["left"][field], report["right"][field]);
+    }
+
+    let signature = SignedApk {
+        signature: b"different opaque signature",
+        ..SIGNED_APK
+    }
+    .package();
+    compare_signed_apks(&base, &signature, "Changed", "signature_changed");
+
+    let records = apk_pax_records(&[("ctime", "1"), ("atime", "0")]);
+    let pax = assemble_signed_apk(SIGNED_APK.segments([&[&records], &[APK_PAX_TIMES]]), 0);
+    compare_signed_apks(&base, &pax, "Changed", "signature_changed");
+}
+
+#[test]
+fn signed_abuild_apk_classifies_metadata_and_install_tree_changes() {
+    let base = SIGNED_APK.package();
+    let records = apk_pax_records(&[("ctime", "0"), ("atime", "0"), ("uid", "1")]);
+    let pax = assemble_signed_apk(SIGNED_APK.segments([&[APK_PAX_TIMES], &[&records]]), 0);
+    compare_signed_apks(&base, &pax, "Changed", "metadata_changed");
+
+    for changed in [
+        SignedApk {
+            fixture: Fixture {
+                description: "Changed package description",
+                ..SIGNED_APK.fixture
+            },
+            ..SIGNED_APK
+        },
+        SignedApk {
+            fixture: Fixture {
+                script: Some("#!/bin/sh\n: > \"$TMPDIR/executed-script\"\n"),
+                ..SIGNED_APK.fixture
+            },
+            ..SIGNED_APK
+        },
+    ] {
+        compare_signed_apks(&base, &changed.package(), "Changed", "metadata_changed");
+    }
+
+    for fixture in [
+        Fixture {
+            content: OTHER_PAYLOAD,
+            ..SIGNED_APK.fixture
+        },
+        Fixture {
+            mode: 0o755,
+            ..SIGNED_APK.fixture
+        },
+        Fixture {
+            link: Some("../lib/fixture"),
+            ..SIGNED_APK.fixture
+        },
+    ] {
+        let changed = SignedApk {
+            fixture,
+            ..SIGNED_APK
+        }
+        .package();
+        compare_signed_apks(&base, &changed, "Changed", "tree_changed");
+    }
+}
+
+#[test]
+fn signed_abuild_apk_classifies_version_and_split_set_changes() {
+    let base = SIGNED_APK.package();
+    let version = SignedApk {
+        version: "1-r1",
+        ..SIGNED_APK
+    }
+    .package();
+    // Keep the inventory name fixed so the embedded version is the difference.
+    compare_signed_apks(&base, &version, "Changed", "identity_changed");
+
+    let format = Format::Apk;
+    let split = SignedApk {
+        name: "fixture-tools",
+        ..SIGNED_APK
+    }
+    .package();
+    Comparison {
+        format,
+        stage: "signed",
+        left: &[format.main(&base)],
+        right: &[
+            format.main(&base),
+            Artifact {
+                role: "package",
+                name: format.artifact("fixture-tools"),
+                bytes: &split,
+                owner: None,
+            },
+        ],
+        limits: Value::Null,
+    }
+    .expect("Changed", "set_changed");
+}
+
+#[test]
+fn signed_abuild_apk_rejects_bad_local_pax_records_in_signature_and_control() {
+    let other = apk_pax_records(&[("mtime", "1")]);
+    let valid = [APK_PAX_TIMES];
+    let unsupported = [
+        ("path", ".PKGINFO"),
+        ("linkpath", "fixture"),
+        ("size", "1"),
+        (
+            "APK-TOOLS.checksum.SHA1",
+            "0123456789012345678901234567890123456789",
+        ),
+        ("foo", "1"),
+    ]
+    .map(|record| apk_pax_records(&[record]));
+    let duplicate_key = apk_pax_records(&[("ctime", "0"), ("ctime", "1")]);
+    let empty_value = apk_pax_records(&[("ctime", "")]);
+    let over_limit = apk_pax_records(&[("comment", &"a".repeat(64 * 1024))]);
+
+    for segment in 0..2 {
+        let check = |records: &[&[u8]], reason| {
+            let mut pax = [valid.as_slice(); 2];
+            pax[segment] = records;
+            let package = assemble_signed_apk(SIGNED_APK.segments(pax), 0);
+            compare_signed_apks(&package, &package, "Unknown", reason);
+        };
+        for invalid in &unsupported {
+            check(&[invalid], "unsupported");
+        }
+        check(&[b""], "unsupported");
+        check(&[&duplicate_key], "duplicate_key");
+        check(&[valid[0], &other], "duplicate_key");
+        check(&[b"99 ctime=0\n"], "malformed");
+        check(&[&empty_value], "malformed");
+        check(&[&over_limit], "limit_bytes");
+    }
+}
+
+#[test]
+fn signed_abuild_apk_rejects_dangling_local_pax_in_signature_and_control() {
+    for (segment, path) in [APK_SIGNATURE_PATH, ".PKGINFO"].into_iter().enumerate() {
+        for (end_blocks, reason) in [(false, "truncated"), (true, "malformed")] {
+            let mut segments = SIGNED_APK.segments([&[APK_PAX_TIMES]; 2]);
+            let write = |tar: &mut tar::Builder<Vec<u8>>| apk_pax_header(tar, path, APK_PAX_TIMES);
+            segments[segment] = if end_blocks {
+                tar_archive(write)
+            } else {
+                apk_segment(write)
+            };
+            let package = assemble_signed_apk(segments, 0);
+            compare_signed_apks(&package, &package, "Unknown", reason);
+        }
+    }
 }
 
 #[test]
@@ -1250,8 +1567,19 @@ fn unlisted_and_linked_inputs_cannot_supply_evidence() {
     let format = Format::Arch;
     let bytes = format.package(MAIN_NAME, BASE);
     let files = [format.main(&bytes)];
-    let left = manifest(dir.path(), "left", format, "build", &files, &Value::Null);
-    let right = manifest(dir.path(), "right", format, "build", &files, &Value::Null);
+    let manifest_side = |side| {
+        manifest(
+            dir.path(),
+            side,
+            format,
+            "build",
+            format.arch(),
+            &files,
+            &Value::Null,
+        )
+    };
+    let left = manifest_side("left");
+    let right = manifest_side("right");
     let left_dir = dir.path().join("left-private-artifacts");
     let right_file = dir
         .path()
@@ -1290,8 +1618,19 @@ fn inherited_descriptor_is_rejected_before_inspecting_inputs() {
     let format = Format::Arch;
     let bytes = format.package(MAIN_NAME, BASE);
     let files = [format.main(&bytes)];
-    let left = manifest(dir.path(), "left", format, "build", &files, &Value::Null);
-    let right = manifest(dir.path(), "right", format, "build", &files, &Value::Null);
+    let manifest_side = |side| {
+        manifest(
+            dir.path(),
+            side,
+            format,
+            "build",
+            format.arch(),
+            &files,
+            &Value::Null,
+        )
+    };
+    let left = manifest_side("left");
+    let right = manifest_side("right");
     let output = Command::new("/bin/bash")
         .env_clear()
         .args([
