@@ -1449,8 +1449,10 @@ mod tests {
         extract_cpio_preserving_mounts, extract_cpio_with_quota, extract_obscpio, extract_tar,
         extract_tar_preserving_mounts, extract_tar_with_quota, validate_obscpio,
     };
+    use std::ffi::OsStr;
     use std::fs::{self, File};
     use std::io::{self, Read};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     use tempfile::{TempDir, tempdir};
@@ -1496,10 +1498,11 @@ mod tests {
         archive: &mut Vec<u8>,
         identity: (u32, u32),
         mode: u32,
-        name: &str,
+        name: impl AsRef<[u8]>,
         body: &[u8],
         crc: bool,
     ) {
+        let name = name.as_ref();
         let (inode, links) = identity;
         let magic = if crc { "070702" } else { "070701" };
         let checksum = if crc {
@@ -1516,7 +1519,7 @@ mod tests {
             name.len() + 1
         );
         archive.extend_from_slice(header.as_bytes());
-        archive.extend_from_slice(name.as_bytes());
+        archive.extend_from_slice(name);
         archive.resize((archive.len() + 1).next_multiple_of(4), 0);
         archive.extend_from_slice(body);
         archive.resize(archive.len().next_multiple_of(4), 0);
@@ -1889,6 +1892,29 @@ mod tests {
                 & 0o7777,
             0o755,
         );
+    }
+
+    #[test]
+    fn cpio_preserves_non_utf8_names_and_link_targets() -> io::Result<()> {
+        let (dir, root) = sandbox();
+        let mut archive = Vec::new();
+        let name = b"data-\xff";
+        cpio_entry(&mut archive, (1, 1), 0o100644, name, b"payload", false);
+        cpio_entry(&mut archive, (2, 1), 0o120777, "link", name, false);
+        cpio_end(&mut archive);
+
+        extract_cpio(archive.as_slice(), &root, LIMITS)?;
+        assert_eq!(
+            fs::read(dir.path().join(OsStr::from_bytes(name)))?,
+            b"payload"
+        );
+        assert_eq!(
+            fs::read_link(dir.path().join("link"))?
+                .as_os_str()
+                .as_bytes(),
+            name
+        );
+        Ok(())
     }
 
     #[test]

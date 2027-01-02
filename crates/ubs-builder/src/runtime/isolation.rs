@@ -177,6 +177,11 @@ pub(super) fn preflight(
             && fs::read_link("/buildroot/proc/1/ns/pid")? == pid_namespace,
         "proc mounts do not expose the runner PID namespace"
     );
+    let meta = fs::symlink_metadata(root)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw(),
+        "buildroot root directory is not owned by the runner (unmapped owner?)"
+    );
     if local.is_none_or(|start| start.mode == LocalMode::Install) {
         require_fresh_root(root)?;
     }
@@ -185,12 +190,9 @@ pub(super) fn preflight(
             local.stamp.root_bytes == budget.disk_bytes,
             "local container root size disagrees with the build budget"
         );
-        let meta = fs::symlink_metadata(root)?;
         ensure!(
-            meta.is_dir()
-                && meta.uid() == rustix::process::geteuid().as_raw()
-                && meta.mode() & 0o022 == 0,
-            "local container root must have trusted directory ownership"
+            meta.mode() & 0o022 == 0,
+            "local container root must not be group- or world-writable"
         );
     }
     ensure!(

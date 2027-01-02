@@ -3,12 +3,13 @@ set -euo pipefail
 
 gate="$(dirname -- "${BASH_SOURCE[0]}")/test-gate.jq"
 full='{
-  "changes":{"result":"success","outputs":{"rust_tests":"true","recipe_corpus":"true","loom":"true","miri":"true","asan_solv":"true","source_corpus":"true"}},
+  "changes":{"result":"success","outputs":{"rust_tests":"true","recipe_corpus":"true","loom":"true","miri":"true","asan_solv":"true","source_corpus":"true","builder_corpus":"true"}},
   "loom":{"result":"success"},
   "miri":{"result":"success"},
   "asan-solv":{"result":"success"},
   "recipe-corpus":{"result":"success"},
   "source-corpus":{"result":"success"},
+  "builder-corpus":{"result":"success"},
   "test-api":{"result":"success"},
   "test-backend":{"result":"success"},
   "test-db":{"result":"success"},
@@ -39,7 +40,7 @@ expect true pull_request "$light"
 expect false push "$light"
 expect false pull_request "$(jq '.changes.outputs.rust_tests = "false"' <<< "$full")"
 
-for check in loom:loom miri:miri asan-solv:asan_solv recipe-corpus:recipe_corpus source-corpus:source_corpus; do
+for check in loom:loom miri:miri asan-solv:asan_solv recipe-corpus:recipe_corpus source-corpus:source_corpus builder-corpus:builder_corpus; do
   job=${check%:*}
   output=${check#*:}
   enabled=$(jq --arg job "$job" --arg output "$output" '
@@ -72,12 +73,12 @@ for status in failure cancelled skipped; do
     .changes.result = $status | .changes.outputs |= map_values("false")
   ' <<< "$full")
   expect true pull_request "$fallback"
-  for job in loom miri asan-solv recipe-corpus source-corpus; do
+  for job in loom miri asan-solv recipe-corpus source-corpus builder-corpus; do
     expect false pull_request "$(jq --arg job "$job" '.[$job].result = "skipped"' <<< "$fallback")"
   done
 done
 
-non_pr=$(jq '(.loom.result, .miri.result, .["asan-solv"].result, .["source-corpus"].result) = "skipped"' <<< "$full")
+non_pr=$(jq '(.loom.result, .miri.result, .["asan-solv"].result, .["source-corpus"].result, .["builder-corpus"].result) = "skipped"' <<< "$full")
 for event in push schedule workflow_dispatch; do
   expect true "$event" "$non_pr"
   expect true "$event" "$(jq '.changes.outputs.recipe_corpus = "false"' <<< "$non_pr")"
@@ -89,12 +90,12 @@ for event in push schedule workflow_dispatch; do
       .["recipe-corpus"].result = $status
     ' <<< "$skipped_changes")"
   done
-  for job in loom miri asan-solv source-corpus; do
+  for job in loom miri asan-solv source-corpus builder-corpus; do
     expect false "$event" "$(jq --arg job "$job" '.[$job].result = "success"' <<< "$non_pr")"
   done
 done
 
-for job in test-api test-backend test-db test-rest test-storage test-ui-contracts loom miri asan-solv recipe-corpus source-corpus; do
+for job in test-api test-backend test-db test-rest test-storage test-ui-contracts loom miri asan-solv recipe-corpus source-corpus builder-corpus; do
   expect false pull_request "$(jq --arg job "$job" 'del(.[$job])' <<< "$full")"
   for status in failure cancelled; do
     for input in "$full" "$light"; do

@@ -19,6 +19,7 @@ pub(crate) struct ChangePlan<'a> {
     pub(crate) miri: bool,
     pub(crate) asan_solv: bool,
     pub(crate) source_corpus: bool,
+    pub(crate) builder_corpus: bool,
     pub(crate) rust_tests: bool,
     pub(crate) recipe_corpus: bool,
     pub(crate) reasons: BTreeMap<&'static str, &'a str>,

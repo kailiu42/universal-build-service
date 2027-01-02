@@ -136,6 +136,20 @@ jobs:
         with:
           mode: asan-solv
 
+  builder-corpus-full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *solv-checkout
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Verify full builder RPM corpus
+        run: |
+          D="$RUNNER_TEMP/ubs-builder-corpus"
+          bash crates/ubs-builder/tests/corpus/fetch.sh "$D" full
+          UBS_BUILDER_CORPUS="$D" UBS_BUILDER_CORPUS_SET=full \
+            cargo test --locked -p ubs-builder --lib runtime::rpm::corpus -- --ignored
+
   fuzz-long:
     name: fuzz-long (${{ matrix.package }}/${{ matrix.target }})
     needs: plan

@@ -68,6 +68,7 @@ pub(super) fn select<'a>(
     let miri = closure(workspace, ["ubs-solv-sys"])?;
     let asan_solv = closure(workspace, ["ubs-solv-sys", "ubs-solv"])?;
     let source_corpus = closure(workspace, ["ubs-source"])?;
+    let builder_corpus = closure(workspace, ["ubs-builder"])?;
     let mut reasons = BTreeMap::new();
     for path in input.split_terminator('\0') {
         ensure!(
@@ -141,6 +142,9 @@ pub(super) fn select<'a>(
         if ci || affected(&source_corpus) {
             reasons.entry("source_corpus").or_insert(path);
         }
+        if ci || affected(&builder_corpus) {
+            reasons.entry("builder_corpus").or_insert(path);
+        }
     }
 
     Ok(ChangePlan {
@@ -153,6 +157,7 @@ pub(super) fn select<'a>(
         miri: reasons.contains_key("miri"),
         asan_solv: reasons.contains_key("asan_solv"),
         source_corpus: reasons.contains_key("source_corpus"),
+        builder_corpus: reasons.contains_key("builder_corpus"),
         rust_tests: reasons.contains_key("rust_tests"),
         recipe_corpus: reasons.contains_key("recipe_corpus"),
         reasons,
