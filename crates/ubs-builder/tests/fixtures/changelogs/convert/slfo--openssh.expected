@@ -1,0 +1,8 @@
+* Thu Apr  4 2024 Antonio Larrosa <alarrosa@suse.com>
+- Add patch from SLE which was missing in Factory:
+  * Mon Jun  7 20:54:09 UTC 2021 - Hans Petter Jansson <hpj@suse.com>
+- Add openssh-mitigate-lingering-secrets.patch (bsc#1186673), which
+  attempts to mitigate instances of secrets lingering in memory
+  after a session exits. (bsc#1213004 bsc#1213008)
+- Rebase patch:
+  * openssh-6.6p1-privsep-selinux.patch

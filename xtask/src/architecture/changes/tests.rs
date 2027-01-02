@@ -68,7 +68,7 @@ fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
     let all_ci = concat!(
         "helm seed proto fuzz loom miri asan_solv source_corpus builder_corpus ",
-        "binary_corpus podman_smoke",
+        "binary_corpus podman_smoke rpm_changelog",
     );
     for (path, jobs) in [
         ("README.md", ""),
@@ -227,6 +227,38 @@ fn selects_only_affected_jobs() -> Result<()> {
         (".cargo/config.toml", all_ci),
         ("crates/model-old/src/lib.rs", all_ci),
         ("xtask/src/main.rs", all_ci),
+        (
+            "crates/ubs-builder/src/runtime/rpm/changelog.rs",
+            "builder_corpus podman_smoke rpm_changelog",
+        ),
+        (
+            "crates/ubs-builder/src/runtime/rpm/changelog/date.rs",
+            "builder_corpus podman_smoke rpm_changelog",
+        ),
+        (
+            "crates/ubs-builder/src/runtime/rpm.rs",
+            "builder_corpus podman_smoke",
+        ),
+        (
+            "crates/ubs-builder/tests/changelog_corpus.rs",
+            "builder_corpus rpm_changelog",
+        ),
+        (
+            "crates/ubs-builder/tests/fixtures/changelogs/convert/zlib.changes",
+            "builder_corpus rpm_changelog",
+        ),
+        (
+            "crates/ubs-builder/tests/changelog-dataset/fetch.py",
+            "builder_corpus rpm_changelog",
+        ),
+        (
+            "crates/ubs-builder/tests/fixtures/changelogs-old/a",
+            "builder_corpus",
+        ),
+        (
+            "crates/ubs-builder/tests/changelog-dataset-old/fetch.py",
+            "builder_corpus",
+        ),
     ] {
         let result = select(&workspace, &plan, path)?;
         let selected = [
@@ -241,6 +273,7 @@ fn selects_only_affected_jobs() -> Result<()> {
             ("builder_corpus", result.builder_corpus),
             ("binary_corpus", result.binary_corpus),
             ("podman_smoke", result.podman_smoke),
+            ("rpm_changelog", result.rpm_changelog),
         ]
         .into_iter()
         .filter_map(|(name, run)| run.then_some(name))
@@ -381,7 +414,9 @@ fn preserves_first_reason_across_nul_delimited_paths() -> Result<()> {
     let paths = format!(
         "deploy/helm/a\nb\0crates/ubs-proto/x.proto\0deploy/helm/c\0\
          deploy/container/Containerfile\0deploy/container/smoke.sh\0\
-         {fixture_path}\0{seed_path}\0deploy/staging/seed/seed.sh\0Cargo.lock\0"
+         {fixture_path}\0{seed_path}\0deploy/staging/seed/seed.sh\0\
+         crates/ubs-builder/src/runtime/rpm.rs\0\
+         crates/ubs-builder/tests/changelog_corpus.rs\0Cargo.lock\0"
     );
     let result = select(&workspace, &plan, &paths)?;
     assert_eq!(result.reasons["helm"], "deploy/helm/a\nb");
@@ -391,6 +426,10 @@ fn preserves_first_reason_across_nul_delimited_paths() -> Result<()> {
     assert_eq!(
         result.reasons["podman_smoke"],
         "deploy/container/Containerfile"
+    );
+    assert_eq!(
+        result.reasons["rpm_changelog"],
+        "crates/ubs-builder/tests/changelog_corpus.rs"
     );
     Ok(())
 }

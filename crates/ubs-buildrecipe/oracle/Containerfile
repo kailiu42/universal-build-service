@@ -17,10 +17,12 @@ RUN set -eu; \
 
 FROM leap
 RUN zypper --non-interactive --reposd-dir /oracle-repos --servicesd-dir /oracle-services \
-      install --no-recommends perl && zypper clean --all
+      install --no-recommends perl perl-TimeDate && zypper clean --all
 COPY --from=upstream /upstream/Build.pm /upstream/Build.pm
 COPY --from=upstream /upstream/Build /upstream/Build
+COPY --from=upstream /upstream/changelog2spec /upstream/changelog2spec
 COPY dump.pl /oracle/dump.pl
+COPY changelog-batch.pl /oracle/changelog-batch.pl
 ENV LC_ALL=C PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0
 USER 65534:65534
 ENTRYPOINT ["/usr/bin/perl", "-I/upstream", "/oracle/dump.pl"]

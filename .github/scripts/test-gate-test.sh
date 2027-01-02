@@ -3,8 +3,9 @@ set -euo pipefail
 
 gate="$(dirname -- "${BASH_SOURCE[0]}")/test-gate.jq"
 full='{
-  "changes":{"result":"success","outputs":{"rust_tests":"true","recipe_corpus":"true","loom":"true","miri":"true","asan_solv":"true","solver_corpus":"true","source_corpus":"true","builder_corpus":"true","binary_corpus":"true","xml_corpus":"true","podman_smoke":"true"}},
+  "changes":{"result":"success","outputs":{"rust_tests":"true","recipe_corpus":"true","loom":"true","miri":"true","asan_solv":"true","solver_corpus":"true","source_corpus":"true","builder_corpus":"true","binary_corpus":"true","xml_corpus":"true","podman_smoke":"true","rpm_changelog":"true"}},
   "xml-corpus":{"result":"success"},
+  "rpm-changelog":{"result":"success"},
   "binary-corpus":{"result":"success"},
   "loom":{"result":"success"},
   "miri":{"result":"success"},
@@ -44,7 +45,7 @@ expect true pull_request "$light"
 expect false push "$light"
 expect false pull_request "$(jq '.changes.outputs.rust_tests = "false"' <<< "$full")"
 
-for check in loom:loom miri:miri asan-solv:asan_solv recipe-corpus:recipe_corpus source-corpus:source_corpus builder-corpus:builder_corpus binary-corpus:binary_corpus xml-corpus:xml_corpus podman-smoke:podman_smoke; do
+for check in loom:loom miri:miri asan-solv:asan_solv recipe-corpus:recipe_corpus source-corpus:source_corpus builder-corpus:builder_corpus binary-corpus:binary_corpus xml-corpus:xml_corpus podman-smoke:podman_smoke rpm-changelog:rpm_changelog; do
   job=${check%:*}
   output=${check#*:}
   enabled=$(jq --arg job "$job" --arg output "$output" '
@@ -91,7 +92,7 @@ for status in failure cancelled skipped; do
     .changes.result = $status | .changes.outputs |= map_values("false")
   ' <<< "$full")
   expect true pull_request "$fallback"
-  for job in loom miri asan-solv solver-corpus recipe-corpus source-corpus builder-corpus binary-corpus xml-corpus podman-smoke; do
+  for job in loom miri asan-solv solver-corpus recipe-corpus source-corpus builder-corpus binary-corpus xml-corpus podman-smoke rpm-changelog; do
     expect false pull_request "$(jq --arg job "$job" '.[$job].result = "skipped"' <<< "$fallback")"
   done
 done
@@ -99,10 +100,10 @@ done
 non_pr=$(jq '(.loom.result, .miri.result, .["asan-solv"].result, .["source-corpus"].result, .["builder-corpus"].result, .["podman-smoke"].result) = "skipped"' <<< "$full")
 for event in push schedule workflow_dispatch; do
   expect true "$event" "$non_pr"
-  expect true "$event" "$(jq '(.changes.outputs.recipe_corpus, .changes.outputs.binary_corpus, .changes.outputs.solver_corpus, .changes.outputs.xml_corpus) = "false"' <<< "$non_pr")"
+  expect true "$event" "$(jq '(.changes.outputs.recipe_corpus, .changes.outputs.binary_corpus, .changes.outputs.solver_corpus, .changes.outputs.xml_corpus, .changes.outputs.rpm_changelog) = "false"' <<< "$non_pr")"
   skipped_changes=$(jq '.changes |= {"result":"skipped"}' <<< "$non_pr")
   expect true "$event" "$skipped_changes"
-  for job in recipe-corpus binary-corpus solver-corpus xml-corpus; do
+  for job in recipe-corpus binary-corpus solver-corpus xml-corpus rpm-changelog; do
     expect false "$event" "$(jq --arg job "$job" 'del(.[$job])' <<< "$skipped_changes")"
     for status in failure cancelled skipped; do
       expect false "$event" "$(jq --arg job "$job" --arg status "$status" '
@@ -115,7 +116,7 @@ for event in push schedule workflow_dispatch; do
   done
 done
 
-for job in test-api test-backend test-db test-rest test-storage test-ui-contracts loom miri asan-solv solver-corpus recipe-corpus source-corpus builder-corpus binary-corpus xml-corpus podman-smoke; do
+for job in test-api test-backend test-db test-rest test-storage test-ui-contracts loom miri asan-solv solver-corpus recipe-corpus source-corpus builder-corpus binary-corpus xml-corpus podman-smoke rpm-changelog; do
   expect false pull_request "$(jq --arg job "$job" 'del(.[$job])' <<< "$full")"
   for status in failure cancelled; do
     for input in "$full" "$light"; do

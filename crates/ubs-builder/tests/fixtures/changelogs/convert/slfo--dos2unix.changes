@@ -1,0 +1,27 @@
+-------------------------------------------------------------------
+Mon Aug  4 15:31:58 CEST 2014 - pth@suse.de
+
+- Update to 6.0.6:
+  * Bugfix: mac2unix conversion produced corrupted output from
+            UTF-16 input file.
+  * New options -b (keep BOM) and -r (remove BOM).
+  * New translation of the UI messages: Norwegian Bokmaal.
+
+-------------------------------------------------------------------
+Tue Apr 22 22:09:20 UTC 2014 - tabraham@suse.com
+
+- Update to 6.0.5
+  * Dos2unix is part of the Translation Project (TP).
+    All translations go via the Translation Project.
+    See http://translationproject.org/
+  * New translations of UI messages: Brazilian Portuguese, Chinese (traditional),
+    Danish, French, Hungarian, Polish, Serbian, Ukrainian, Vietnamese.
+  * New translations of the manual: Brazilian Portuguese, French, German,
+    Polish, Ukrainian.
+  * Generated man pages are included in the source package to prevent
+    compilation problems with very old or very new perl/pod2man versions.
+  * Manuals are now generated from gettext PO files with po4a for easier
+    translation.
+  * All manuals are now in UTF-8 encoding.
+  * Skip symbolic links on Windows by default (same as on Unix).
+

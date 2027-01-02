@@ -1,0 +1,12 @@
+qemu-linux-user.spec
+README.PACKAGING
+_constraints
+_multibuild
+_service
+_servicedata
+common.inc
+qemu-11.1.3.tar.xz
+qemu-linux-user.spec
+qemu-rpmlintrc
+qemu.changes
+qemu.spec

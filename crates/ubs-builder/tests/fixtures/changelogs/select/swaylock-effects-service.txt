@@ -1,0 +1,9 @@
+swaylock.spec
+_service
+_service:obs_scm:_servicedata
+_service:obs_scm:swaylock-1.6.11+0~git.a7691b8.obscpio
+_service:obs_scm:swaylock.changes
+_service:obs_scm:swaylock.obsinfo
+swaylock.changes
+swaylock.obsinfo
+swaylock.spec

@@ -1,0 +1,9 @@
+* Mon Sep 17 2012 hillwood@linuxfans.org
+- Fix ibus-googlepinyin working in 64bit for openSUSE
+* Sun Jun 24 2012 i@marguerite.su
+- fix builds on fedora.
+* Fri Jan 27 2012 i@marguerite.su
+- Update Source to latest git
+  Fix builds, merge changelog
+* Wed Sep  7 2011 hillwood@linuxfans.org
+- first build

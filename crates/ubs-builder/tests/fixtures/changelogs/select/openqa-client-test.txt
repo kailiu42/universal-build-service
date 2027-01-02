@@ -1,0 +1,12 @@
+openQA-client-test.spec
+_multibuild
+_service
+node_modules.obscpio
+node_modules.spec.inc
+openQA-5.1798531922.d73882d4.obscpio
+openQA-client-test.spec
+openQA-test.spec
+openQA-worker-test.spec
+openQA.changes
+openQA.obsinfo
+openQA.spec

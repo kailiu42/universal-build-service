@@ -1,0 +1,11 @@
+-------------------------------------------------------------------
+Sun Feb 13 16:54:53 MET 2000 - mge@suse.de
+
+- update to 3.1
+- group tag
+
+-------------------------------------------------------------------
+Mon Oct 25 23:38:47 MEST 1999 - mge@suse.de
+
+- initial SuSE-RPM: changed Makefile to install into /usr
+

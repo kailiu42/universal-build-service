@@ -1,0 +1,15 @@
+* Sun Apr 11 2010 dmueller@suse.de
+- fix dependencies of libserf-devel package
+* Sun Apr 11 2010 dmueller@suse.de
+- created .changes:
+  * Sun Jun 21 2009 Pascal Bleser <pascal.bleser@opensuse.org> 0.3.0
+  - update to 0.3.0:
+  * fix small race condition in OpenSSL initialization (Issue 39)
+  * handle content streams larger than 4GB on 32-bit OSes (Issue 41)
+  * fix conn close segfault by explicitly closing conn when pool is destroyed
+  * expose the depth of the SSL certificate so the validator can use that info
+  * fix socket address family issue when opening a connection to a proxy
+  * provide new API to take snapshots of buckets
+  * implement snapshot API for simple and aggregate buckets
+  * Mon Aug  4 2008 Pascal Bleser <guru@unixtech.be> 0.2.0
+  - new package

@@ -1,0 +1,14 @@
+* Sat May  9 2009 bitshuffler #suse@irc.freenode.org
+- Updated to 1.06.33
+  * Mon Aug  4 00:00:00 UTC 2008 - Peter Nixon
+- Add xmlrpc-c-gcc43.patch from Gentoo project to placate newer GCC
+  version on openSUSE 11.0
+- Add Packager tag
+- Update group for -devel package
+- replace %%%%%%%%run_ldconfig with %%%%post(un) -p /sbin/ldconfig
+  * Tue Jun 12 00:00:00 UTC 2007 - Peter Nixon
+- Updated to 1.06.14
+- Enabled all options
+- Fixed 64bit build problems
+  Tue Mar 14 00:00:00 UTC 2006 - Peter Nixon
+- enabled abyss-server

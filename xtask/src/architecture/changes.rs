@@ -216,6 +216,20 @@ pub(super) fn select<'a>(
         {
             reasons.entry("podman_smoke").or_insert(path);
         }
+        if ci
+            || path
+                .strip_prefix("crates/ubs-builder/")
+                .is_some_and(|path| {
+                    matches!(
+                        path,
+                        "src/runtime/rpm/changelog.rs" | "tests/changelog_corpus.rs"
+                    ) || path.starts_with("src/runtime/rpm/changelog/")
+                        || path.starts_with("tests/fixtures/changelogs/")
+                        || path.starts_with("tests/changelog-dataset/")
+                })
+        {
+            reasons.entry("rpm_changelog").or_insert(path);
+        }
     }
 
     Ok(ChangePlan {
@@ -235,6 +249,7 @@ pub(super) fn select<'a>(
         recipe_corpus: reasons.contains_key("recipe_corpus"),
         binary_corpus: reasons.contains_key("binary_corpus"),
         xml_corpus: reasons.contains_key("xml_corpus"),
+        rpm_changelog: reasons.contains_key("rpm_changelog"),
         reasons,
     })
 }
