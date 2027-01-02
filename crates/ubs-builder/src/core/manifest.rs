@@ -81,8 +81,9 @@ pub(crate) fn optional_empty_pesign_handoff(name: &str) -> bool {
 
 /// Validate a successful result manifest before verifying any file bytes.
 ///
-/// Ordinary RPM builds may produce only subpackages. Their source RPM and
-/// package identities are checked by the format-specific verifier.
+/// Ordinary RPM builds require exactly one nonempty source RPM and may produce
+/// zero or more binary RPMs. The format-specific verifier checks RPM identities.
+/// Other builds require a nonempty main package.
 ///
 /// # Errors
 /// Rejects unsafe/duplicate names, duplicate or zero IDs, bad digest sizes,
@@ -100,14 +101,15 @@ pub fn validate_manifest(
     let mut ids = BTreeSet::new();
     let mut total = 0;
     let wire_spec = spec.spec();
-    let allow_subpackages = wire_spec.format() == v1::RecipeFormat::Rpm
+    let ordinary_rpm = wire_spec.format() == v1::RecipeFormat::Rpm
         && !wire_spec.required_features.iter().any(|feature| {
             matches!(
                 feature.as_str(),
                 PESIGN_HANDOFF_FEATURE | PESIGN_REPACKAGE_FEATURE
             )
         });
-    let mut has_required_package = false;
+    let mut has_main = false;
+    let mut has_source = false;
     for entry in &manifest.files {
         validate_output_name(&entry.relative_name)?;
         if !insert_entry_id(entry.id, |id| ids.insert(id))
@@ -123,13 +125,21 @@ pub fn validate_manifest(
                 if entry.size_bytes == 0 {
                     return Err(ValidationError::Manifest("empty main package"));
                 }
-                has_required_package = true;
+                has_main = true;
             }
-            Ok(v1::FileRole::Package) if allow_subpackages => {
+            Ok(v1::FileRole::Package) if ordinary_rpm => {
                 if entry.size_bytes == 0 {
                     return Err(ValidationError::Manifest("empty binary RPM"));
                 }
-                has_required_package = true;
+            }
+            Ok(v1::FileRole::SourcePackage) if ordinary_rpm => {
+                if entry.size_bytes == 0 {
+                    return Err(ValidationError::Manifest("empty source RPM"));
+                }
+                if has_source {
+                    return Err(ValidationError::Manifest("duplicate source RPM"));
+                }
+                has_source = true;
             }
             Ok(v1::FileRole::Package | v1::FileRole::SourcePackage | v1::FileRole::Auxiliary) => {}
             Ok(v1::FileRole::Unspecified) | Err(_) => {
@@ -139,12 +149,11 @@ pub fn validate_manifest(
         total = checked_span(total, entry.size_bytes, max_bytes)
             .ok_or(ValidationError::Limit("output bytes"))?;
     }
-    if !has_required_package {
-        return Err(ValidationError::Manifest(if allow_subpackages {
-            "missing binary RPM"
-        } else {
-            "missing main package"
-        }));
+    if ordinary_rpm && !has_source {
+        return Err(ValidationError::Manifest("missing source RPM"));
+    }
+    if !ordinary_rpm && !has_main {
+        return Err(ValidationError::Manifest("missing main package"));
     }
     Ok(())
 }

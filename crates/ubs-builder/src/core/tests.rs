@@ -1003,15 +1003,12 @@ fn file(id: u64, name: &str, size_bytes: u64, role: v1::FileRole) -> v1::FileEnt
 }
 
 #[test]
-fn rpm_output_manifest_requires_binary_and_checks_total_before_staging() {
+fn rpm_output_manifest_accepts_source_only_and_checks_total_before_staging() {
     let spec = validate_spec(&spec()).unwrap();
     let mut manifest = v1::Manifest {
         files: vec![file(1, "demo.src.rpm", 2, v1::FileRole::SourcePackage)],
     };
-    assert!(matches!(
-        validate_manifest(&manifest, &spec, 3, 2),
-        Err(ValidationError::Manifest("missing binary RPM"))
-    ));
+    assert!(validate_manifest(&manifest, &spec, 2, 1).is_ok());
     manifest
         .files
         .push(file(2, "demo.rpm", 1, v1::FileRole::MainPackage));
@@ -1046,27 +1043,58 @@ fn rpm_output_manifest_requires_binary_and_checks_total_before_staging() {
 }
 
 #[test]
-fn rpm_output_manifest_rejects_empty_or_auxiliary_only_results_and_empty_binaries() {
+fn rpm_output_manifest_rejects_missing_duplicate_or_empty_source() {
     let spec = validate_spec(&spec()).unwrap();
     for files in [
         vec![],
         vec![file(1, "auxiliary", 1, v1::FileRole::Auxiliary)],
+        vec![file(1, "demo.rpm", 1, v1::FileRole::MainPackage)],
     ] {
         assert!(matches!(
             validate_manifest(&v1::Manifest { files }, &spec, 3, 3),
-            Err(ValidationError::Manifest("missing binary RPM"))
+            Err(ValidationError::Manifest("missing source RPM"))
         ));
     }
-    let manifest = v1::Manifest {
-        files: vec![
-            file(1, "zlib.src.rpm", 1, v1::FileRole::SourcePackage),
-            file(2, "libz1.rpm", 1, v1::FileRole::Package),
-            file(3, "zlib-devel.rpm", 0, v1::FileRole::Package),
-        ],
+    let mut manifest = v1::Manifest {
+        files: vec![file(1, "demo.src.rpm", 0, v1::FileRole::SourcePackage)],
     };
     assert!(matches!(
         validate_manifest(&manifest, &spec, 3, 3),
+        Err(ValidationError::Manifest("empty source RPM"))
+    ));
+    manifest.files[0].size_bytes = 1;
+    manifest
+        .files
+        .push(file(2, "other.src.rpm", 1, v1::FileRole::SourcePackage));
+    assert!(matches!(
+        validate_manifest(&manifest, &spec, 3, 3),
+        Err(ValidationError::Manifest("duplicate source RPM"))
+    ));
+}
+
+#[test]
+fn rpm_output_manifest_rejects_empty_binaries_and_invalid_digest() {
+    let spec = validate_spec(&spec()).unwrap();
+    let mut manifest = v1::Manifest {
+        files: vec![
+            file(1, "demo.src.rpm", 1, v1::FileRole::SourcePackage),
+            file(2, "sub.rpm", 0, v1::FileRole::Package),
+        ],
+    };
+    assert!(matches!(
+        validate_manifest(&manifest, &spec, 2, 2),
         Err(ValidationError::Manifest("empty binary RPM"))
+    ));
+    manifest.files[1] = file(2, "demo.rpm", 0, v1::FileRole::MainPackage);
+    assert!(matches!(
+        validate_manifest(&manifest, &spec, 2, 2),
+        Err(ValidationError::Manifest("empty main package"))
+    ));
+    manifest.files.pop();
+    manifest.files[0].sha256.clear();
+    assert!(matches!(
+        validate_manifest(&manifest, &spec, 2, 2),
+        Err(ValidationError::Manifest("digest length"))
     ));
 }
 
@@ -1180,7 +1208,7 @@ proptest! {
         let mut manifest = v1::Manifest {
             files: vec![
                 file(id, "demo.rpm", 2, v1::FileRole::MainPackage),
-                file(id ^ 1, "sub.rpm", 1, v1::FileRole::Package),
+                file(id ^ 1, "demo.src.rpm", 1, v1::FileRole::SourcePackage),
             ],
         };
         if manifest.files[1].id == 0 {

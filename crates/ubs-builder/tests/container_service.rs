@@ -255,7 +255,7 @@ impl Runner {
         }))
     }
 
-    fn collect(&mut self, artifact: &str) -> Result<v1::Manifest> {
+    fn collect(&mut self, artifact: &str, role: v1::FileRole) -> Result<v1::Manifest> {
         for phase in [
             Phase::Prepare,
             Phase::Bootstrap,
@@ -274,7 +274,7 @@ impl Runner {
                 size_bytes: ARTIFACT.len() as u64,
                 sha256: Sha256::digest(ARTIFACT).to_vec(),
                 md5: Md5::digest(ARTIFACT).to_vec(),
-                role: v1::FileRole::MainPackage.into(),
+                role: role.into(),
             }],
         };
         self.control(Body::Manifest(manifest.clone()))?;
@@ -375,11 +375,22 @@ fn launch_arguments(request: ContainerLaunch<'_>, format: RecipeFormat) -> Resul
 
 #[test]
 fn serves_all_four_formats_and_verifies_artifacts_over_pipes() -> Result<()> {
-    for (format, recipe, artifact) in [
-        (RecipeFormat::Rpm, "demo.spec", "demo.rpm"),
-        (RecipeFormat::Debian, "demo.dsc", "demo.deb"),
-        (RecipeFormat::Arch, "PKGBUILD", "demo.pkg.tar.zst"),
-        (RecipeFormat::Alpine, "APKBUILD", "demo.apk"),
+    use v1::FileRole::{MainPackage, SourcePackage};
+    for (format, recipe, artifact, role) in [
+        (
+            RecipeFormat::Rpm,
+            "demo.spec",
+            "demo.src.rpm",
+            SourcePackage,
+        ),
+        (RecipeFormat::Debian, "demo.dsc", "demo.deb", MainPackage),
+        (
+            RecipeFormat::Arch,
+            "PKGBUILD",
+            "demo.pkg.tar.zst",
+            MainPackage,
+        ),
+        (RecipeFormat::Alpine, "APKBUILD", "demo.apk", MainPackage),
     ] {
         let fixture = Fixture::new(format, recipe)?;
         let cleanup = Cleanup::default();
@@ -406,7 +417,7 @@ fn serves_all_four_formats_and_verifies_artifacts_over_pipes() -> Result<()> {
                         }),
                     ),
                 )?;
-                let manifest = runner.collect(artifact)?;
+                let manifest = runner.collect(artifact, role)?;
                 runner.expect(3, window(Stream::FileId(1), ARTIFACT.len() as u64))?;
                 runner.file(ARTIFACT)?;
                 runner.expect(
@@ -657,7 +668,7 @@ fn invalid_output_digest_never_earns_verified_ack_or_returns_artifacts() -> Resu
         Ok(())
     }))?;
     runner.control(accepted(&start))?;
-    let manifest = runner.collect("demo.rpm")?;
+    let manifest = runner.collect("demo.src.rpm", v1::FileRole::SourcePackage)?;
     let mut corrupted = ARTIFACT.to_vec();
     corrupted[0] ^= 1;
     runner.file(&corrupted)?;
@@ -737,7 +748,7 @@ fn stop_during_reap_discards_even_verified_success_and_reap_error_wins() -> Resu
             }))?;
             let request = fixture.request();
             runner.control(accepted(&request.start))?;
-            let manifest = runner.collect("demo.rpm")?;
+            let manifest = runner.collect("demo.src.rpm", v1::FileRole::SourcePackage)?;
             runner.file(ARTIFACT)?;
             runner.success(manifest)?;
             let result = execute_container(request, |_| Ok(connection), |_| {});

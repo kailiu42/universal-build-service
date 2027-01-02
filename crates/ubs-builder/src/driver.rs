@@ -1063,7 +1063,9 @@ mod tests {
         }
 
         fn artifacts(&mut self) -> Manifest {
-            let manifest = manifest(ARTIFACT_DATA);
+            let manifest = Manifest {
+                files: vec![source_entry(1)],
+            };
             self.stream_artifacts(&manifest);
             manifest
         }
@@ -1305,7 +1307,7 @@ mod tests {
         })?;
         let artifacts = result.artifacts.context("expected verified artifacts")?;
         assert_eq!(
-            std::fs::read(artifacts.path().join("patch.rpm"))?,
+            std::fs::read(artifacts.path().join("patch.src.rpm"))?,
             b"rpm fixture"
         );
         assert_eq!(*trace.sent.borrow(), [2, 3, 4, 5]);
@@ -1516,6 +1518,17 @@ mod tests {
         }
     }
 
+    fn source_entry(id: u64) -> FileEntry {
+        FileEntry {
+            id,
+            relative_name: "patch.src.rpm".into(),
+            size_bytes: ARTIFACT_DATA.len() as u64,
+            sha256: Sha256::digest(ARTIFACT_DATA).to_vec(),
+            md5: Md5::digest(ARTIFACT_DATA).to_vec(),
+            role: FileRole::SourcePackage.into(),
+        }
+    }
+
     fn pesign_handoff_spec() -> (v1::BuildSpec, TrustedProfile) {
         let (mut spec, profile) = project_material_spec(&["_projectcert.crt"]);
         spec.required_features.push(PESIGN_HANDOFF_FEATURE.into());
@@ -1667,7 +1680,9 @@ mod tests {
             let trace = Trace::default();
             let error = execute_replay_with_spec(staging.path(), &trace, spec, |run| {
                 run.end(v1::Phase::Bootstrap);
-                run.stream_artifacts(&empty_sidecar_manifest(name, role));
+                let mut manifest = empty_sidecar_manifest(name, role);
+                manifest.files.push(source_entry(3));
+                run.stream_artifacts(&manifest);
             })
             .expect_err("zero-byte artifact outside the sidecar exception must be rejected");
             assert!(error.to_string().contains("empty output artifact"));

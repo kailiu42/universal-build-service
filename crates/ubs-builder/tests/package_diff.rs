@@ -582,8 +582,46 @@ fn rpm_acceptance() {
 }
 
 #[test]
+fn rpm_manifest_accepts_only_a_source_package() {
+    let mut source = rpm_fixture::package(MAIN_NAME, BASE);
+    // The RPM lead stores the package type as a big-endian u16: 1 means source.
+    source[6..8].copy_from_slice(&1_u16.to_be_bytes());
+    let artifacts = [Artifact {
+        role: "source_package",
+        name: "fixture-1-1.src.rpm".into(),
+        bytes: &source,
+        owner: None,
+    }];
+    Comparison {
+        format: Format::Rpm,
+        stage: "build",
+        left: &artifacts,
+        right: &artifacts,
+        limits: Value::Null,
+    }
+    .expect("Exact", "exact");
+}
+
+#[test]
 fn deb_acceptance() {
     format_acceptance(Format::Deb);
+}
+
+#[test]
+fn deb_manifest_rejects_missing_main_package() {
+    let format = Format::Deb;
+    let binary = format.package(MAIN_NAME, BASE);
+    Comparison {
+        format,
+        stage: "build",
+        left: &[Artifact {
+            role: "package",
+            ..format.main(&binary)
+        }],
+        right: &[format.main(&binary)],
+        limits: Value::Null,
+    }
+    .expect("Unknown", "invalid_manifest");
 }
 
 #[test]

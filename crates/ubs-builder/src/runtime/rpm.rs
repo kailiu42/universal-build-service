@@ -843,8 +843,8 @@ fn output_role(metadata: &rpm::PackageMetadata, main_package: &str) -> Result<Fi
 ///
 /// # Errors
 /// Rejects missing, non-regular, or malformed artifacts, names that disagree with
-/// their headers, and manifests without exactly one source RPM and at least one
-/// binary RPM.
+/// their headers, and manifests without exactly one source RPM. Binary RPMs
+/// are optional.
 pub(super) fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> Result<()> {
     let directory = open(
         staging,
@@ -889,7 +889,6 @@ pub(super) fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> R
         );
         meta.get_name()?.to_owned()
     };
-    let mut has_binary = false;
     for entry in manifest.files.iter().filter(|entry| !is_source(entry)) {
         let role = output_role(&inspect(entry)?, &main)?;
         ensure!(
@@ -897,9 +896,7 @@ pub(super) fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> R
             "staged RPM role disagrees with header: {:?}",
             entry.relative_name
         );
-        has_binary = true;
     }
-    ensure!(has_binary, "missing staged binary RPM");
     Ok(())
 }
 
@@ -1204,22 +1201,22 @@ mod tests {
     }
 
     #[test]
-    fn staged_rpm_requires_one_source_and_at_least_one_binary() -> Result<()> {
+    fn staged_rpm_requires_exactly_one_source() -> Result<()> {
         let staging = tempfile::tempdir()?;
         let staging = staging.path();
         let source = stage_rpm(staging, "zlib", FileRole::SourcePackage)?;
+        let mut manifest = Manifest {
+            files: vec![source],
+        };
+        verify_rpm_artifacts(staging, &manifest)?;
+        manifest
+            .files
+            .push(stage_rpm(staging, "other", FileRole::SourcePackage)?);
+        assert_staged_rpm_error(staging, &manifest, "expected exactly one staged source RPM");
         let binary = stage_rpm(staging, "libz1", FileRole::Package)?;
-        let other_source = stage_rpm(staging, "other", FileRole::SourcePackage)?;
-        for (files, diagnostic) in [
-            (vec![source.clone()], "missing staged binary RPM"),
-            (vec![binary.clone()], "missing staged source RPM"),
-            (
-                vec![source, binary, other_source],
-                "expected exactly one staged source RPM",
-            ),
-        ] {
-            assert_staged_rpm_error(staging, &Manifest { files }, diagnostic);
-        }
+        manifest.files.clear();
+        manifest.files.push(binary);
+        assert_staged_rpm_error(staging, &manifest, "missing staged source RPM");
         Ok(())
     }
 
