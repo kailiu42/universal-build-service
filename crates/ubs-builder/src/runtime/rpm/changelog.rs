@@ -57,9 +57,15 @@ pub fn convert(input: &[u8]) -> Result<Option<Vec<u8>>> {
     convert_with(input, Render::Obs)
 }
 
-// The injected text must also satisfy RPM's UTF-8, ordering and spec grammar
-// requirements. Keep those transformations out of the OBS oracle output.
-pub(super) fn convert_for_spec(input: &[u8]) -> Result<Option<Vec<u8>>> {
+/// Convert an OBS changelog for injection into an RPM spec.
+///
+/// Unlike the OBS oracle output, this must satisfy RPM's UTF-8, ordering,
+/// and spec grammar requirements.
+///
+/// # Errors
+/// Rejects changelogs that exceed the input or output size limit.
+#[doc(hidden)]
+pub fn convert_for_spec(input: &[u8]) -> Result<Option<Vec<u8>>> {
     convert_with(input, Render::Spec)
 }
 
