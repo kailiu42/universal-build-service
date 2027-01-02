@@ -1,0 +1,29 @@
+Repotype: debian
+Preinstall: base-passwd
+Preinstall: user-setup
+Preinstall: perl
+ExpandFlags: preinstallexpand
+Preinstall: init-system-helpers debianutils dpkg libc-bin dash coreutils diffutils
+Preinstall: sed gawk grep gzip debconf bash base-files base-passwd libsystemd0 xz-utils
+Preinstall: findutils util-linux
+
+Runscripts: base-passwd user-setup base-files gawk
+VMinstall: binutils libblkid1 libuuid1 mount libmount1 libsmartcols1
+%ifarch armv7l armv7hl
+%if "0%{?_obs_feature_exclude_cpu_constraints}"
+Constraint: hardware:cpu:flag exclude=true EL0
+%endif
+%endif
+Order: user-setup:base-files
+Required: build-essential
+Prefer: build-essential:make
+Ignore: pwdutils:openslp
+Ignore: pam-modules:resmgr
+
+%define debian 12
+%define debian_version 1200
+
+Macros:
+%debian 12
+%debian_version 1200
+

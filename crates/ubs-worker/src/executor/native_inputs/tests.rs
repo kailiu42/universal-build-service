@@ -24,6 +24,8 @@ use crate::{
     session::tests::slfo_project_configs,
 };
 
+mod real_corpus;
+
 const CERTIFICATE: &[u8] = include_bytes!("../../../tests/fixtures/project-certificate.pem");
 const PUBLIC_KEY: &[u8] = include_bytes!("../../../tests/fixtures/project-public-key.asc");
 const CERT_RECIPE: &[u8] = b"Name: sample\n \tObs:\tneedssslcertforbuild\r\n";
@@ -264,15 +266,23 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
 }
 
 fn rpm_inputs(root: &Path, recipe: &[u8]) -> Result<(BuildInfo, PreparedInputs)> {
-    let path = root.join("sample.spec");
+    recipe_inputs(root, "sample.spec", recipe)
+}
+
+fn stage_source(root: &Path, name: &str, recipe: &[u8]) -> Result<PreparedSource> {
+    let path = root.join(name);
     fs::write(&path, recipe)?;
-    let source = PreparedSource {
-        name: "sample.spec".into(),
+    Ok(PreparedSource {
+        name: name.into(),
         path,
         md5: hex::encode(Md5::digest(recipe)),
         size: recipe.len() as u64,
         sha256: hex::encode(Sha256::digest(recipe)),
-    };
+    })
+}
+
+fn recipe_inputs(root: &Path, name: &str, recipe: &[u8]) -> Result<(BuildInfo, PreparedInputs)> {
+    let source = stage_source(root, name, recipe)?;
     let listing = format!("{}  {}\n", source.md5, source.name);
     let mut info = BuildInfo::default();
     info.file = Some(source.name.clone());

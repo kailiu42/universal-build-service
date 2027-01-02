@@ -1,0 +1,15 @@
+Repotype: rpm-md
+ExpandFlags: module:common
+Preinstall: acl attr bash coreutils diffutils
+Preinstall: filesystem glibc grep libacl libattr
+Preinstall: libgcc m4 ncurses pam file-libs libdb
+Preinstall: popt readline rpm sed tar zlib ncurses-libs libcap
+Preinstall: rpm-libs pcre info libselinux sqlite lua-libs libzstd
+Preinstall: elfutils-libelf findutils neon libxcrypt openssl-libs krb5-libs
+Preinstall: e2fsprogs-libs expat bzip2-libs libstdc++ setup libsepol
+Preinstall: perl-interpreter policycoreutils nspr xz-libs
+Preinstall: perl-constant audit-libs libcap-ng
+Preinstall: perl-Exporter perl-Getopt-Long
+Preinstall: perl-Data-Dumper perl-Carp perl-Digest-MD5
+Preinstall: chkconfig
+VMinstall: util-linux perl-libs device-mapper libblkid libuuid libmount pcre2 libsmartcols

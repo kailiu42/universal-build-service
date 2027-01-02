@@ -211,6 +211,70 @@ fn rust_tests_run_for_cross_directory_renames_in_no_renames_diff() -> Result<()>
 }
 
 #[test]
+fn recipe_corpus_runs_only_for_its_inputs_and_ci_controls() -> Result<()> {
+    let (workspace, plan) = fixture();
+    for (path, run) in [
+        ("crates/ubs-buildrecipe/Cargo.toml", true),
+        ("crates/ubs-buildrecipe/tests/real_corpus.rs", true),
+        ("crates/ubs-buildrecipe-old/tests/real_corpus.rs", false),
+        ("crates/ubs-worker/src/executor/native_inputs.rs", true),
+        (
+            "crates/ubs-worker/src/executor/native_inputs/tests/real_corpus.rs",
+            true,
+        ),
+        (
+            "crates/ubs-worker/src/executor/native_inputs_extra.rs",
+            false,
+        ),
+        ("crates/ubs-worker/src/executor/native.rs", false),
+        ("deploy/staging/seed/slfo.prjconf", true),
+        ("deploy/staging/seed/prjconf", true),
+        ("deploy/staging/seed/slfo.prjconf.bak", false),
+        ("deploy/staging/seed/seed.sh", false),
+        ("xtask/src/ci_changes.rs", true),
+        ("xtask/src/architecture/changes.rs", true),
+        ("xtask/src/architecture/changes/tests.rs", true),
+        ("xtask/src/main.rs", false),
+        (".github/actions/ci-changes/action.yml", true),
+        (".github/actions/ci-changes/scripts/plan.sh", true),
+        (".github/actions/ci-changes-other/action.yml", false),
+        (".github/workflows/ci.yml", true),
+        (".github/scripts/test-gate.jq", true),
+        (".github/scripts/test-gate-test.sh", true),
+        (".github/workflows/images.yml", false),
+        ("crates/ubs-api/src/lib.rs", false),
+        ("docs/overview.md", false),
+        ("Cargo.lock", false),
+    ] {
+        let result = select(&workspace, &plan, path)?;
+        assert_eq!(result.recipe_corpus, run, "{path}");
+        assert_eq!(
+            result.reasons.get("recipe_corpus").copied(),
+            run.then_some(path),
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn recipe_corpus_keeps_its_own_first_reason_in_mixed_diffs() -> Result<()> {
+    let (workspace, plan) = fixture();
+    let result = select(
+        &workspace,
+        &plan,
+        "docs/overview.md\0Cargo.lock\0deploy/staging/seed/prjconf\0crates/ubs-buildrecipe/src/lib.rs\0",
+    )?;
+    assert!(result.recipe_corpus);
+    assert_eq!(
+        result.reasons["recipe_corpus"],
+        "deploy/staging/seed/prjconf"
+    );
+    assert_eq!(result.reasons["rust_tests"], "Cargo.lock");
+    Ok(())
+}
+
+#[test]
 fn rejects_invalid_paths_even_after_a_full_run_trigger() {
     let (workspace, plan) = fixture();
     for input in [

@@ -34,6 +34,24 @@ fn closure<'a, 'r>(
     Ok(seen)
 }
 
+fn affects_recipe_corpus(path: &str) -> bool {
+    path.starts_with("crates/ubs-buildrecipe/")
+        || path.starts_with("crates/ubs-worker/src/executor/native_inputs/")
+        || path.starts_with(".github/actions/ci-changes/")
+        || matches!(
+            path,
+            "crates/ubs-worker/src/executor/native_inputs.rs"
+                | "deploy/staging/seed/slfo.prjconf"
+                | "deploy/staging/seed/prjconf"
+                | "xtask/src/ci_changes.rs"
+                | "xtask/src/architecture/changes.rs"
+                | "xtask/src/architecture/changes/tests.rs"
+                | ".github/workflows/ci.yml"
+                | ".github/scripts/test-gate.jq"
+                | ".github/scripts/test-gate-test.sh"
+        )
+}
+
 pub(super) fn select<'a>(
     workspace: &Workspace,
     plan: &Plan,
@@ -60,6 +78,9 @@ pub(super) fn select<'a>(
             || (path.starts_with("docs/") && path.ends_with(".md")))
         {
             reasons.entry("rust_tests").or_insert(path);
+        }
+        if affects_recipe_corpus(path) {
+            reasons.entry("recipe_corpus").or_insert(path);
         }
         let file = Path::new(path);
         let member = file.ancestors().find_map(|dir| members.get(dir));
@@ -115,6 +136,7 @@ pub(super) fn select<'a>(
         miri: reasons.contains_key("miri"),
         asan_solv: reasons.contains_key("asan_solv"),
         rust_tests: reasons.contains_key("rust_tests"),
+        recipe_corpus: reasons.contains_key("recipe_corpus"),
         reasons,
     })
 }

@@ -23,6 +23,9 @@ outputs:
   rust_tests:
     description: Whether to run the heavy Rust test partitions
     value: ${{ steps.plan.outputs.rust_tests }}
+  recipe_corpus:
+    description: Whether to run the real recipe corpus tests
+    value: ${{ steps.plan.outputs.recipe_corpus }}
 
 runs:
   using: composite
@@ -37,7 +40,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        gates='["helm","proto","fuzz","loom","miri","asan_solv","rust_tests"]'
+        gates='["helm","proto","fuzz","loom","miri","asan_solv","rust_tests","recipe_corpus"]'
         plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
           | jq -ces --argjson gates "$gates" '
               def valid:
