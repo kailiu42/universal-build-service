@@ -478,6 +478,7 @@ impl Api {
                             .make_span_with(api_middleware::trace::span)
                             .on_response(api_middleware::trace::response),
                     )
+                    .layer(api_middleware::compression::layer())
                     .layer(middleware::from_fn_with_state(
                         state.clone(),
                         api_middleware::audit::log,

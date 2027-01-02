@@ -1,3 +1,5 @@
+#[path = "support/compression.rs"]
+mod compression;
 #[path = "support/ui_builds.rs"]
 pub mod support;
 #[path = "support/ui_session.rs"]
@@ -10,6 +12,7 @@ use axum::{
     http::{Request, StatusCode, header},
     response::Response,
 };
+use compression::{CODINGS, assert_compressed};
 use serde_json::json;
 use support::{Events, Fixture, LOG, RESULTS, options, problem, snapshot};
 use ubs_api::build::{BuildReadError, LiveChunk};
@@ -65,6 +68,60 @@ fn live_chunk(job: i64, attempt: u32, offset: u64, data: Vec<u8>) -> LiveChunk {
         end: Some(offset + data.len() as u64),
         data,
     }
+}
+
+#[tokio::test]
+async fn response_compression_round_trips_ui_snapshots_and_raw_downloads_but_not_sse() {
+    let fixture = Fixture::start().await;
+    let raw = b"Compiling package \xe9\xff\n".repeat(128);
+    fixture.reads.set_archive(LogSelect::Last, &raw);
+    let api = fixture.replica(None, options());
+    let download = format!("{LOG}/download");
+    let plain = api.get(LOG).await;
+    assert_eq!(plain.status(), StatusCode::OK);
+    let json = to_bytes(plain.into_body(), 1 << 20)
+        .await
+        .expect("log JSON");
+    assert!(json.len() > 1024);
+    for coding in CODINGS {
+        let snapshot = api
+            .send(Request::get(LOG).header(header::ACCEPT_ENCODING, coding))
+            .await;
+        assert_eq!(snapshot.headers()[header::CONTENT_TYPE], "application/json");
+        assert_compressed(snapshot, coding, &json).await;
+
+        let raw_download = api
+            .send(Request::get(&download).header(header::ACCEPT_ENCODING, coding))
+            .await;
+        assert_eq!(
+            raw_download.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            raw_download.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        assert_eq!(
+            raw_download.headers()[header::CONTENT_SECURITY_POLICY],
+            "sandbox"
+        );
+        assert_compressed(raw_download, coding, &raw).await;
+    }
+
+    fixture.reads.set_live(1, 0, b"ready\n");
+    let sse = api
+        .send(
+            Request::get(format!("{LOG}/events?offset=0"))
+                .header(header::ACCEPT_ENCODING, "gzip, br, zstd"),
+        )
+        .await;
+    assert!(!sse.headers().contains_key(header::CONTENT_ENCODING));
+    let mut events = Events::new(sse);
+    assert_eq!(events.next("status").await.data["code"], "building");
+    assert_eq!(events.next("chunk").await.data["text"], "ready\n");
+    drop(events);
+    api.stop().await;
+    fixture.db.close().await;
 }
 
 #[tokio::test]

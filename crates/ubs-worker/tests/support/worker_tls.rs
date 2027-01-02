@@ -23,7 +23,8 @@ use ubs_proto::capability::{CAPABILITY_METADATA_KEY, CapabilityToken};
 use ubs_proto::worker::v1::{
     BeginUploadRequest, CommitResultRequest, CommitResultStatus, Heartbeat, Hello, JobOutcome,
     ProjectCertificateGetRequest, ProjectPublicKeyGetRequest, ResolveInputsRequest, SessionRequest,
-    SessionResponse, session_request::Message as FromWorker, session_response::Message as ToWorker,
+    SessionResponse, StreamLogRequest, session_request::Message as FromWorker,
+    session_response::Message as ToWorker,
 };
 use ubs_storage_client::worker::{DataPlaneError, InputFile};
 
@@ -131,6 +132,13 @@ async fn open(
         client.session(ReceiverStream::new(frames)),
     )
     .await?;
+    assert_eq!(
+        response
+            .metadata()
+            .get("grpc-encoding")
+            .context("Session response encoding")?,
+        "zstd",
+    );
     Ok((send, response.into_inner()))
 }
 
@@ -193,6 +201,30 @@ async fn mtls_carries_oidc_authorized_control_and_job_rpcs() -> Result<()> {
     .into_inner();
     assert_eq!(inputs.sources[0].name, support::RECIPE_NAME);
     assert_eq!(fixture.server.resolve_requests(), [(31, 1, 1, 17)]);
+
+    let log = b"compiler output\n".repeat(128);
+    let split = log.len() / 2;
+    let chunks =
+        [(0, &log[..split]), (split, &log[split..])].map(|(offset, data)| StreamLogRequest {
+            job_id: request.job_id,
+            attempt: request.attempt,
+            offset: offset as u64,
+            data: data.to_vec(),
+        });
+    let response = within(
+        "StreamLog over mTLS",
+        client.stream_log(job_request(tokio_stream::iter(chunks), &cap)?),
+    )
+    .await?;
+    assert_eq!(
+        response
+            .metadata()
+            .get("grpc-encoding")
+            .context("StreamLog response encoding")?,
+        "zstd",
+    );
+    assert_eq!(response.into_inner().received_offset, log.len() as u64);
+    assert_eq!(fixture.server.live_log(request.job_id), log);
     Ok(())
 }
 

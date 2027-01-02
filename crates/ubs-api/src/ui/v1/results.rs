@@ -137,7 +137,12 @@ async fn results(
         } else {
             format!("\"{}\"", snapshot.cursor())
         };
-        let validators = [(header::ETAG, etag.as_str())];
+        // The 304 has no body for the compression layer to negotiate, but
+        // must carry the same Vary as the cacheable response.
+        let validators = [
+            (header::ETAG, etag.as_str()),
+            (header::VARY, "accept-encoding"),
+        ];
         if not_modified(&headers, &etag) {
             return (StatusCode::NOT_MODIFIED, validators).into_response();
         }

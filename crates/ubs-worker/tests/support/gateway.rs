@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tonic::codec::CompressionEncoding;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 use ubs_model::types::{ExecutionFeature, IsolationPolicy, OfferedWorkload, PackageFormat};
@@ -318,7 +319,11 @@ impl GatewayServer {
                         .public_key
                         .then(|| ProjectPublicKeyServer::new(gateway.clone())),
                 )
-                .add_service(WorkerGatewayServer::new(gateway))
+                .add_service(
+                    WorkerGatewayServer::new(gateway)
+                        .send_compressed(CompressionEncoding::Zstd)
+                        .accept_compressed(CompressionEncoding::Zstd),
+                )
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .expect("serve test gateway");
@@ -544,6 +549,18 @@ impl Gateway {
     }
 }
 
+fn require_zstd<T>(request: &Request<T>) -> Result<(), Status> {
+    if request
+        .metadata()
+        .get("grpc-encoding")
+        .is_some_and(|encoding| encoding == "zstd")
+    {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument("expected zstd-compressed request"))
+    }
+}
+
 #[tonic::async_trait]
 impl ProjectCertificate for Gateway {
     async fn get(
@@ -586,6 +603,7 @@ impl WorkerGateway for Gateway {
         &self,
         request: Request<Streaming<SessionRequest>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
+        require_zstd(&request)?;
         let access_generation = self
             .access_generation(&request)
             .ok_or_else(|| Status::unauthenticated("unissued worker access token"))?;
@@ -642,6 +660,7 @@ impl WorkerGateway for Gateway {
         &self,
         request: Request<Streaming<StreamLogRequest>>,
     ) -> Result<Response<StreamLogResponse>, Status> {
+        require_zstd(&request)?;
         let auth = self.access_generation(&request);
         let capability = request.metadata().get(CAPABILITY_METADATA_KEY).cloned();
         let mut inbound = request.into_inner();
