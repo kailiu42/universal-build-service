@@ -1,0 +1,3 @@
+arches = ["x86_64", "i586"]
+input = "rustc_1.85.1+dfsg1-1+deb13u1.dsc"
+configs = ["target.conf"]

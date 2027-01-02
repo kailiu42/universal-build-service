@@ -1,0 +1,6 @@
+arches = ["x86_64", "aarch64"]
+configs = ["project.conf"]
+profiles = ["backend"]
+recipe_name = "ffmpeg-4.spec"
+obspackage = "ffmpeg-4"
+buildflavor = ""

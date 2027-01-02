@@ -1,0 +1,3 @@
+arches = ["x86_64", "ppc64le"]
+input = "debian/control"
+configs = ["target.conf"]

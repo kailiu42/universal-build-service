@@ -1,0 +1,3 @@
+arches = ["x86_64", "ppc64le"]
+input = "dpkg_1.22.22.dsc"
+configs = ["target.conf"]

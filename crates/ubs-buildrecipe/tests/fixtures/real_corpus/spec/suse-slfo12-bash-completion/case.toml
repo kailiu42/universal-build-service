@@ -1,0 +1,6 @@
+arches = ["x86_64"]
+configs = ["project.conf"]
+profiles = ["default"]
+recipe_name = "bash-completion.spec"
+obspackage = "bash-completion"
+buildflavor = "doc"

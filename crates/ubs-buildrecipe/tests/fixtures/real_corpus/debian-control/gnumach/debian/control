@@ -1,0 +1,34 @@
+Source: gnumach
+Section: kernel
+Priority: optional
+Maintainer: GNU Hurd Maintainers <debian-hurd@lists.debian.org>
+Uploaders: Samuel Thibault <sthibault@debian.org>
+Homepage: https://www.gnu.org/software/hurd/microkernel/mach/gnumach.html
+Vcs-Browser: https://salsa.debian.org/hurd-team/gnumach
+Vcs-Git: https://salsa.debian.org/hurd-team/gnumach.git
+Build-Depends: debhelper-compat (= 13), mig-for-host (>= 1.8+git20231217~) <!stage1>, sharutils,
+ autoconf, automake, texinfo,
+ parallel [i386 amd64] <!nocheck>,
+ qemu-system-i386 [i386] <!nocheck>, qemu-system-amd64 [amd64] <!nocheck>,
+ grub-pc-bin [any-i386 any-amd64] <!nocheck>, grub-common [any-i386 any-amd64] <!nocheck>, xorriso [any-i386 any-amd64] <!nocheck>
+Rules-Requires-Root: no
+Standards-Version: 4.6.1
+#Note: XXX this file is generated from .in files, see debian/rules
+
+Package: gnumach-image-1-486
+Architecture: any-i386
+Multi-Arch: foreign
+Build-Profiles: <!stage1>
+Depends: ${misc:Depends}, gnumach-image-1.8-486-up
+Description: GNU version of the Mach microkernel
+ This package depends on the latest GNU Mach kernel for use on PCs
+ with a 486, Pentium or compatible processor.
+
+Package: gnumach-image-1-amd64
+Architecture: any-amd64
+Multi-Arch: foreign
+Build-Profiles: <!stage1>
+Depends: ${misc:Depends}, gnumach-image-1.8-amd64-up
+Description: GNU version of the Mach microkernel
+ This package depends on the latest GNU Mach kernel for use on PCs
+ with an AMD 64 or Intel 64 compatible processor.

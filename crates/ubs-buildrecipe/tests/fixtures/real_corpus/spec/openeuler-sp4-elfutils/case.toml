@@ -1,0 +1,6 @@
+arches = ["aarch64"]
+configs = ["project.conf"]
+profiles = ["default"]
+recipe_name = "elfutils.spec"
+obspackage = "elfutils"
+buildflavor = ""

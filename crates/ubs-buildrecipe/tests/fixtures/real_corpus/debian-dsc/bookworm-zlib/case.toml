@@ -1,0 +1,2 @@
+arches = ["x86_64", "i586", "aarch64", "s390x"]
+input = "zlib_1.2.13.dfsg-1.dsc"

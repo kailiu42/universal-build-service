@@ -1,0 +1,6 @@
+arches = ["aarch64"]
+configs = ["project.conf"]
+profiles = ["default"]
+recipe_name = "openldap.spec"
+obspackage = "openldap"
+buildflavor = ""

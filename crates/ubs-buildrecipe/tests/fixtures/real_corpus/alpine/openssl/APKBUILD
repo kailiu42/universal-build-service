@@ -1,0 +1,26 @@
+pkgname=openssl
+pkgver=3.5.10
+_abiver=${pkgver%.*.*}
+pkgrel=0
+arch="all"
+provider_priority=100  # highest
+makedepends_build="perl"
+makedepends_host="linux-headers"
+makedepends="$makedepends_host $makedepends_build"
+subpackages="
+	$pkgname-dbg
+	$pkgname-libs-static
+	$pkgname-dev
+	$pkgname-doc
+	$pkgname-misc::noarch
+	libcrypto$_abiver:_libcrypto
+	libssl$_abiver:_libssl
+	"
+source="https://github.com/openssl/openssl/releases/download/openssl-$pkgver/openssl-$pkgver.tar.gz
+	auxv.patch
+	"
+builddir="$srcdir/openssl-$pkgver"
+sha512sums="
+49493c3a39e46275140dba404d6f0130a5c9a55523284ac2982954fb4797eeb04ae5bccd01efc86f97444cff2416b3a1f684a664be8d7ca098455d9a741987dd  openssl-3.5.10.tar.gz
+b2541075148fd5af4552d34158deb1a325f5adced90626dc03fd126f47323cde949b15b2657523c34b26530b322312a43bd42ada7295b4f2dd1d3b5d11892c62  auxv.patch
+"

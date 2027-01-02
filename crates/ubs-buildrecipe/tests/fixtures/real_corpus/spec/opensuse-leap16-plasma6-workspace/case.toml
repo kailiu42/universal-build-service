@@ -1,0 +1,6 @@
+arches = ["x86_64"]
+configs = ["project.conf"]
+profiles = ["default"]
+recipe_name = "plasma6-workspace.spec"
+obspackage = "plasma6-workspace"
+buildflavor = ""

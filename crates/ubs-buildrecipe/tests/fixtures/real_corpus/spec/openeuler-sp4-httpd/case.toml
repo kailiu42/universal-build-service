@@ -1,0 +1,6 @@
+arches = ["aarch64"]
+configs = ["project.conf"]
+profiles = ["backend"]
+recipe_name = "httpd.spec"
+obspackage = "httpd"
+buildflavor = ""

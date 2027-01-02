@@ -1,0 +1,6 @@
+arches = ["x86_64", "s390x"]
+configs = ["project.conf"]
+profiles = ["backend"]
+recipe_name = "systemd.spec"
+obspackage = "systemd"
+buildflavor = ""

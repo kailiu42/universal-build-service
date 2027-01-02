@@ -1,0 +1,6 @@
+arches = ["x86_64"]
+configs = ["project.conf"]
+profiles = ["backend"]
+recipe_name = "gimp.spec"
+obspackage = "gimp"
+buildflavor = ""

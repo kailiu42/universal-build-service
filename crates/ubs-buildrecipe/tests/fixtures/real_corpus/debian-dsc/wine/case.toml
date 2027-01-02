@@ -1,0 +1,2 @@
+arches = ["x86_64", "armv7l"]
+input = "wine_10.0~repack-6.dsc"
