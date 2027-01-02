@@ -13,7 +13,7 @@ use std::process::{Command as HostCommand, Output, Stdio};
 use anyhow::{Context as _, Result, ensure};
 use storage::ReplayInputs;
 use tls::Pki;
-use ubs_model::types::IsolationPolicy;
+use ubs_model::types::ExecutionProviderPolicy;
 use ubs_model::xml::{self, BuildInfo};
 use ubs_proto::worker::v1::{
     BinaryInput, ExecutionClass, JobOutcome, ResourceGrant, ResourceVector,
@@ -377,7 +377,7 @@ impl StageFixture {
         let mut session = worker.connect().await.context(label)?;
         assert_eq!(session.hello.execution_class(), ExecutionClass::Kvm);
         let selection = session
-            .select_rpm(IsolationPolicy::Kvm, true)
+            .select_rpm(ExecutionProviderPolicy::Kvm, true)
             .context(label)?;
         assert!(session.hello.capabilities.is_empty());
         session.welcome().await;

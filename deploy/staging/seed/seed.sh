@@ -499,7 +499,7 @@ policy_etag() {
 }
 
 ensure_project_policy() {
-    local project=$1 isolation=$2 pool=$3 endpoint=/ui-api/v1/projects/$1/resource-policy
+    local project=$1 provider=$2 pool=$3 endpoint=/ui-api/v1/projects/$1/resource-policy
     local headers=$work/policy.headers body=$work/policy.json
     local stored etag remaining deadline wrote=false
     api_request GET "$endpoint" --max-time 10 --dump-header "$headers"
@@ -507,8 +507,8 @@ ensure_project_policy() {
     stored=$(jq -ce 'objects | select(has("policy")) | .policy |
         if . == null then {} else objects end' "$response") ||
         die "$project: invalid stored resource policy"
-    jq -ce --arg isolation "$isolation" --arg pool "$pool" \
-        '. + {isolation_policy: $isolation, worker_pool: $pool}' <<< "$stored" > "$body" ||
+    jq -ce --arg provider "$provider" --arg pool "$pool" \
+        '. + {execution_provider: $provider, worker_pool: $pool}' <<< "$stored" > "$body" ||
         die "$project: could not prepare resource policy"
     if [[ $stored != "$(<"$body")" ]]; then
         etag=$(policy_etag "$headers") || die "$project: missing or invalid resource policy ETag"
@@ -540,9 +540,9 @@ ensure_project_policy() {
         api_request GET "$endpoint" --max-time 10
         require_success "GET $endpoint"
     fi
-    jq -e --arg isolation "$isolation" --arg pool "$pool" '
-        [.policy, .effective] | all(.isolation_policy == $isolation and .worker_pool == $pool)
-    ' "$response" >/dev/null || die "$project: stored or effective resource policy disagrees with $isolation + $pool"
+    jq -e --arg provider "$provider" --arg pool "$pool" '
+        [.policy, .effective] | all(.execution_provider == $provider and .worker_pool == $pool)
+    ' "$response" >/dev/null || die "$project: stored or effective resource policy disagrees with $provider + $pool"
     if "$wrote"; then
         # The API serializes unset limits as null and unset capabilities as [].
         jq -e --slurpfile desired "$body" '
@@ -550,17 +550,17 @@ ensure_project_policy() {
                 with_entries(select(.value != null and (.key != "capabilities" or .value != [])));
             (.policy | without_defaults) == ($desired[0] | without_defaults)
         ' "$response" >/dev/null || die "$project: stored resource policy changed after PUT"
-        changed "set resource policy for $project to $isolation + $pool"
+        changed "set resource policy for $project to $provider + $pool"
     fi
 }
 
-check_isolation() {
+check_execution_provider() {
     local expected=$3
     local endpoint=/ubs/v1/projects/$1/packages/$2/build-isolation
     api_request GET "$endpoint" --max-time 10
     require_success "GET $endpoint"
-    jq -e --arg expected "$expected" '.isolation_policy == $expected' "$response" >/dev/null ||
-        die "$1/$2 effective isolation is not $expected"
+    jq -e --arg expected "$expected" '.execution_provider == $expected' "$response" >/dev/null ||
+        die "$1/$2 effective execution provider is not $expected"
 }
 
 boot_ready() {
@@ -678,11 +678,11 @@ ensure_package "$bootstrap" "$boot_package"
 for package in "${packages[@]}"; do
     ensure_package "$leap" "$package"
 done
-ensure_project_policy "$bootstrap" any "$bootstrap_pool"
+ensure_project_policy "$bootstrap" podman "$bootstrap_pool"
 ensure_project_policy "$leap" kvm "$leap_pool"
-check_isolation "$bootstrap" "$boot_package" any
+check_execution_provider "$bootstrap" "$boot_package" podman
 for package in "${packages[@]}"; do
-    check_isolation "$leap" "$package" kvm
+    check_execution_provider "$leap" "$package" kvm
 done
 boot_target=/source/$bootstrap/$boot_package
 if ! has_history "$boot_target"; then

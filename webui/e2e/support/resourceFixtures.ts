@@ -110,7 +110,7 @@ export const kvmFailureResources = {
 } satisfies Schema["BuildResources"];
 
 const packagePolicy = {
-  isolation_policy: "kvm",
+  execution_provider: "kvm",
   capabilities: ["fast-storage"],
   worker_pool: "builders",
   max_jobs: 8,
@@ -124,13 +124,17 @@ export function resourcePolicy(
 ): Schema["ResourcePolicyDocument"] {
   return {
     policy: packagePolicy,
-    project_policy: { isolation_policy: "vm", max_jobs: 12 },
+    project_policy: { execution_provider: "k8s-kata", max_jobs: 12 },
     effective: packagePolicy,
     permissions: {
       edit: access !== "reader",
       admin_fields: access === "admin",
-      allowed_isolation:
-        access === "admin" ? [null, "any", "vm", "kvm"] : ["kvm"],
+      allowed_execution_providers:
+        access === "admin"
+          ? [null, "auto", "kvm", "podman", "k8s-userns", "k8s-kata"]
+          : access === "maintainer"
+            ? ["kvm"]
+            : [],
     },
     updated_by: "alice",
     updated_at: "2026-12-20T10:00:00Z",

@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::wire::{
     AssignJob, BeginUploadRequest, CommitResultRequest, CommitResultResponse, CommitResultStatus,
     ExecutionClass, ExecutionDiskClass, ExecutionDiskRange, ExecutionOffer, ExecutionProvider,
-    ExecutionWorkload, Hardware, Heartbeat, Hello, IsolationPolicy, JobFinished, JobOutcome,
-    JobStarted, LeaseRenewed, PackageFormat, Ready, ResourceVector, SessionRequest,
+    ExecutionProviderPolicy, ExecutionWorkload, Hardware, Heartbeat, Hello, JobFinished,
+    JobOutcome, JobStarted, LeaseRenewed, PackageFormat, Ready, ResourceVector, SessionRequest,
     SessionResponse, SlotState, SlotStatus, session_request::Message as Request,
     session_response::Message as Reply, worker_gateway_client::WorkerGatewayClient,
 };
@@ -37,7 +37,7 @@ mod upload;
 
 // Worker protocol v1: session and leases, authentication and fencing.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
-const SESSION_REVISION: u32 = 5;
+const SESSION_REVISION: u32 = 6;
 const CAPABILITY_METADATA_KEY: &str = "ubs-capability";
 
 const WIRE_POOL: &str = "qa-drain-protocol";
@@ -325,7 +325,7 @@ impl Worker {
         ensure!(
             selection.provider == i32::from(ExecutionProvider::Kubernetes)
                 && selection.execution_class == i32::from(ExecutionClass::Kata)
-                && selection.isolation == i32::from(IsolationPolicy::Vm)
+                && selection.execution_provider == i32::from(ExecutionProviderPolicy::K8sKata)
                 && selection.pool == WIRE_POOL
                 && selection.offer.as_ref() == Some(&wire_offer())
                 && selection.required_features.is_empty(),
@@ -993,7 +993,7 @@ async fn active_case(lab: &Lab, project: &str) -> Result<()> {
         down: &down,
         baseline,
     };
-    call(&["lifecycle", "project-vm", project]).await?;
+    call(&["lifecycle", "project-kata", project]).await?;
     call(&["lifecycle", "submit", project, MAIN_PACKAGE, "fast"]).await?;
     let first = lab.queued(project, MAIN_PACKAGE).await?;
     let mut a = lab.worker(&lab.a, &id).await?;
@@ -1304,7 +1304,7 @@ async fn generations_fence_delayed_intake_across_replicas() -> Result<()> {
 }
 
 async fn generation_case(lab: &Lab, project: &str) -> Result<()> {
-    call(&["lifecycle", "project-vm", project]).await?;
+    call(&["lifecycle", "project-kata", project]).await?;
     let id = worker_id("generation");
     let label = |stage| format!("{id}-{stage}");
     let baseline = lab.api.snapshot(&label("baseline")).await?.clients;
@@ -1466,7 +1466,7 @@ async fn staged_attempt(
     project: &str,
     case: &str,
 ) -> Result<(Worker, AssignJob, JobRow, CommitResultRequest)> {
-    call(&["lifecycle", "project-vm", project]).await?;
+    call(&["lifecycle", "project-kata", project]).await?;
     call(&["lifecycle", "submit", project, RESULT_PACKAGE, "fast"]).await?;
     let queued = lab.queued(project, RESULT_PACKAGE).await?;
     let mut worker = lab.worker(&lab.a, &worker_id(case)).await?;

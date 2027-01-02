@@ -159,10 +159,10 @@ impl JobLane {
         policy: &EffectivePolicy,
         worker: &SessionProfile,
     ) -> Result<(), RouteError> {
-        if !policy
-            .isolation_policy
-            .admits(worker.execution.execution_class())
-        {
+        if !policy.execution_provider.admits(
+            worker.execution.provider(),
+            worker.execution.execution_class(),
+        ) {
             return Err(RouteError::Policy(WaitReason::Isolation));
         }
         if policy
@@ -404,7 +404,7 @@ fn selection(
         execution_class: worker.execution.execution_class(),
         offer: offer.clone(),
         required_features: features.to_vec(),
-        isolation: policy.isolation_policy,
+        execution_provider: policy.execution_provider,
         pool: worker.pool.clone(),
     }
 }

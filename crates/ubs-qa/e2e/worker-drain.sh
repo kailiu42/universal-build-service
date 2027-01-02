@@ -134,7 +134,7 @@ roles=(admin backend api publisher)
 control_tag=drain-${revision:0:12}
 control_values=$repo/deploy/kind
 if (( expect_kvm )); then roles+=(worker); fi
-printf 'test=%s\ntest_tree=%s\nworktree=clean\ncontrol=%s\nmode=%s\nprotocol_revision=5\n' \
+printf 'test=%s\ntest_tree=%s\nworktree=clean\ncontrol=%s\nmode=%s\nprotocol_revision=6\n' \
     "$revision" "$tree" "$revision" "$mode" >"$UBS_DRAIN_REPORT/revisions.txt"
 if (( expect_kvm )); then printf 'worker=%s\n' "$revision" >>"$UBS_DRAIN_REPORT/revisions.txt"; fi
 cargo build --locked -p ubs-qa -p ubs-admin

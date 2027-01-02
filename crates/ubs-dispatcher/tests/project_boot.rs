@@ -17,7 +17,7 @@ use ubs_dispatcher::testing::{
     FakeWorker, WORKER_BEARER, free_resources, hello, lane_hooks, offer, rpc_request, set_provider,
 };
 use ubs_model::types::{
-    BuildOutcome, ExecutionProvider, FailureClass, IsolationPolicy, JobId, PackageFormat,
+    BuildOutcome, ExecutionProvider, ExecutionProviderPolicy, FailureClass, JobId, PackageFormat,
     ResourcePolicy, WaitReason,
 };
 use ubs_proto::execution::{Selection, encode_offer};
@@ -351,7 +351,7 @@ async fn project_boot_settles_before_build_start_without_telemetry() -> anyhow::
     fixture
         .jobs
         .set_policy(&ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Kvm),
+            execution_provider: Some(ExecutionProviderPolicy::Kvm),
             ..ResourcePolicy::default()
         })
         .await?;
@@ -378,7 +378,7 @@ async fn project_boot_settles_before_build_start_without_telemetry() -> anyhow::
     assert_eq!(job.job_id, id.get().cast_unsigned());
     let selection = Selection::from_wire(job.selection.as_ref().expect("KVM selection"))?;
     assert_eq!(selection.provider, ExecutionProvider::Kvm);
-    assert_eq!(selection.isolation, IsolationPolicy::Kvm);
+    assert_eq!(selection.execution_provider, ExecutionProviderPolicy::Kvm);
     assert_eq!(fixture.location(id).await.state, BuildJobState::Dispatched);
     let request = CommitResultRequest {
         files: vec![file("logfile"), file("meta")],

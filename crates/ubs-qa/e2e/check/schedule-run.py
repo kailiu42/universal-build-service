@@ -358,7 +358,7 @@ class Cell:
         ready = self.wait("worker_ready", session=session)
         require(ready["worker"] and ready["ready"] > 0,
                 "worker session did not reach Ready")
-        require(ready["revision"] == 5, "worker did not negotiate revision 5")
+        require(ready["revision"] == 6, "worker did not negotiate revision 6")
         if self.yocto:
             require("yocto" in ready["capabilities"],
                     "worker session is not eligible for Yocto")

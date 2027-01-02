@@ -38,15 +38,17 @@ The Web UI supports browsing and editing metadata and project configuration;
 submit source files with `ubsc`.
 
 For qualified Linux RPM targets, `ubsc build` uses the local native builder.
-It defaults to rootless Podman only when the source package's effective
-isolation policy permits it. Use `--backend kvm` to require a VM. Native
+With effective `execution_provider: auto`, local native builds prefer
+rootless Podman. An explicit `podman` or `kvm` policy selects that backend;
+the Kubernetes providers are not available for local builds. Use
+`--backend kvm` to request native KVM when the policy permits it. Native
 execution requires replay evidence for the exact executable and backend
 profile; without it, automatic selection stays on the legacy path and an
 explicit `--backend` is rejected.
 
-An online native build records verified inputs and the effective isolation
-policy for `ubsc build --offline`. The offline build does not recheck policy
-over the network; run online after policy or inputs change. `ubsc chroot`
+An online native build records verified inputs and the effective execution
+provider policy for `ubsc build --offline`. Offline builds do not recheck
+policy over the network; run online after policy or inputs change. `ubsc chroot`
 reenters the last registered working root, or the one selected with `--root`,
 without downloading inputs. Native Podman requires a preloaded digest-pinned
 image, a verified `ubs-builder-runner`, and a dedicated size-capped filesystem

@@ -13,7 +13,7 @@ use ubs_cli_core::local_build::deps::{BuildDependencies, DependencyOptions};
 use ubs_cli_core::local_build::recipe::Kind;
 use ubs_cli_core::remote::Remote;
 use ubs_cli_core::remote::build::{LogTarget, ResultsQuery, validate_binary_name};
-use ubs_model::types::IsolationPolicy;
+use ubs_model::types::ExecutionProviderPolicy;
 use url::Url;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -191,7 +191,7 @@ async fn alpine_dependencies_download_as_one_batch_and_report_offline_cache_dama
 }
 
 #[tokio::test]
-async fn build_isolation_fetches_each_current_policy_with_bearer_auth() {
+async fn build_execution_provider_fetches_each_current_policy_with_bearer_auth() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let (client, url) = client_with_config(
@@ -209,32 +209,36 @@ async fn build_isolation_fetches_each_current_policy_with_bearer_auth() {
         .and(|request: &Request| request.url.query().is_none() && request.body.is_empty())
         .respond_with(move |_: &Request| {
             let body = match requests.fetch_add(1, Ordering::Relaxed) {
-                0 => r#"{"isolation_policy":"any"}"#,
-                1 => r#"{"isolation_policy":"vm"}"#,
-                2 => r#"{"isolation_policy":"kvm"}"#,
+                0 => r#"{"execution_provider":"auto"}"#,
+                1 => r#"{"execution_provider":"kvm"}"#,
+                2 => r#"{"execution_provider":"podman"}"#,
+                3 => r#"{"execution_provider":"k8s-userns"}"#,
+                4 => r#"{"execution_provider":"k8s-kata"}"#,
                 _ => return ResponseTemplate::new(500),
             };
             ResponseTemplate::new(200).set_body_raw(body, "application/json")
         })
-        .expect(3)
+        .expect(5)
         .mount(&server)
         .await;
 
     for expected in [
-        IsolationPolicy::Any,
-        IsolationPolicy::Vm,
-        IsolationPolicy::Kvm,
+        ExecutionProviderPolicy::Auto,
+        ExecutionProviderPolicy::Kvm,
+        ExecutionProviderPolicy::Podman,
+        ExecutionProviderPolicy::K8sUserns,
+        ExecutionProviderPolicy::K8sKata,
     ] {
         let actual = remote
-            .build_isolation("P", "pkg")
+            .build_execution_provider("P", "pkg")
             .await
-            .expect("fetch current build isolation");
+            .expect("fetch current build execution provider");
         assert_eq!(actual, expected);
     }
 }
 
 #[tokio::test]
-async fn build_isolation_propagates_http_errors_without_a_policy() {
+async fn build_execution_provider_propagates_http_errors_without_a_policy() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let (client, url) = client_with_config(
@@ -254,13 +258,13 @@ async fn build_isolation_propagates_http_errors_without_a_policy() {
             )))
             .respond_with(
                 ResponseTemplate::new(status.as_u16())
-                    .set_body_raw(r#"{"isolation_policy":"any"}"#, "application/json"),
+                    .set_body_raw(r#"{"execution_provider":"auto"}"#, "application/json"),
             )
             .expect(1)
             .mount(&server)
             .await;
 
-        let result = remote.build_isolation("P", package).await;
+        let result = remote.build_execution_provider("P", package).await;
         assert!(
             matches!(result, Err(ApiError::Http { code, .. }) if code == status),
             "expected HTTP {status}, got {result:?}"
@@ -269,21 +273,24 @@ async fn build_isolation_propagates_http_errors_without_a_policy() {
 }
 
 #[tokio::test]
-async fn build_isolation_rejects_invalid_policy_json() {
+async fn build_execution_provider_rejects_invalid_policy_json() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let (client, url) = client(&server, &dir, 0);
     let remote = Remote::new(&client, &url).expect("make remote");
     for (package, body) in [
-        ("unknown", r#"{"isolation_policy":"VM"}"#),
+        ("unknown", r#"{"execution_provider":"KVM"}"#),
+        ("legacy-field", r#"{"isolation_policy":"kvm"}"#),
+        ("legacy-any", r#"{"execution_provider":"any"}"#),
+        ("legacy-vm", r#"{"execution_provider":"vm"}"#),
         ("missing", "{}"),
-        ("wrong-type", r#"{"isolation_policy":null}"#),
-        ("enum-object", r#"{"isolation_policy":{"any":null}}"#),
-        ("array", r#"["any"]"#),
-        ("extra", r#"{"isolation_policy":"any","extra":true}"#),
+        ("wrong-type", r#"{"execution_provider":null}"#),
+        ("enum-object", r#"{"execution_provider":{"auto":null}}"#),
+        ("array", r#"["auto"]"#),
+        ("extra", r#"{"execution_provider":"auto","extra":true}"#),
         (
             "duplicate",
-            r#"{"isolation_policy":"any","isolation_policy":"kvm"}"#,
+            r#"{"execution_provider":"auto","execution_provider":"kvm"}"#,
         ),
     ] {
         Mock::given(method("GET"))
@@ -295,7 +302,7 @@ async fn build_isolation_rejects_invalid_policy_json() {
             .mount(&server)
             .await;
 
-        let result = remote.build_isolation("P", package).await;
+        let result = remote.build_execution_provider("P", package).await;
         assert!(
             matches!(&result, Err(ApiError::Io(error)) if error.kind() == io::ErrorKind::InvalidData),
             "expected invalid policy data for {body}, got {result:?}"
@@ -304,7 +311,7 @@ async fn build_isolation_rejects_invalid_policy_json() {
 }
 
 #[tokio::test]
-async fn build_isolation_encodes_project_and_package_path_components() {
+async fn build_execution_provider_encodes_project_and_package_path_components() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let (client, url) = client(&server, &dir, 0);
@@ -316,17 +323,17 @@ async fn build_isolation_encodes_project_and_package_path_components() {
         })
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_raw(r#"{"isolation_policy":"kvm"}"#, "application/json"),
+                .set_body_raw(r#"{"execution_provider":"kvm"}"#, "application/json"),
         )
         .expect(1)
         .mount(&server)
         .await;
 
     let policy = remote
-        .build_isolation("home:foo+bar", "pkg+sub")
+        .build_execution_provider("home:foo+bar", "pkg+sub")
         .await
-        .expect("fetch build isolation with encoded identifiers");
-    assert_eq!(policy, IsolationPolicy::Kvm);
+        .expect("fetch build execution provider with encoded identifiers");
+    assert_eq!(policy, ExecutionProviderPolicy::Kvm);
 }
 
 #[test]

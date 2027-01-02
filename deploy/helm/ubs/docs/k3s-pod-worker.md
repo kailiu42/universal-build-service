@@ -238,19 +238,20 @@ all.
 Keep separately deployed, authorized KVM or Podman workers able to run Yocto
 resolve, plan, and fetch. For each build relying on this controller, those
 preparation offers must be in the same eligible dispatcher pool, meet the
-build's effective isolation policy and other routing requirements, and match
-the architecture, Scarthgap release, and executor digest. Kubernetes workers
+build's other routing requirements, and match the architecture, Scarthgap
+release, and executor digest. Kubernetes workers
 do not advertise preparation support; without an eligible preparation worker,
 the build cannot progress to this pool's Kubernetes execution stage.
-Kata can satisfy VM isolation; user namespaces require policy permitting them.
+Use `execution_provider: auto` for this mixed-provider workflow: a
+Kubernetes-only policy would exclude the native preparation workers.
 Kubernetes Jobs do not provide a hard disk sizing contract. Route Yocto
 workloads requiring hard disk sizing only to native KVM, not to Kata, user
 namespaces, or Podman.
 
 ### Route builds to the pool
 
-Use the revision-5 dispatcher and follow the
-[rollout procedure](../README.md#yocto-check-policy-and-workergateway-revision-5)
+Use the revision-6 dispatcher and follow the
+[rollout procedure](../README.md#cut-over-execution-provider-policy-and-workergateway-to-revision-6)
 if replacing older workers. Native Kubernetes Package workers require an
 explicit `AssignJob.grant`. For each native Package pool, set
 `dispatcher.sizing.pools.<pool>.fixed_package_resources` in standalone
@@ -284,12 +285,13 @@ builds to the pool. Do not treat an absent or incompatible grant as
 permission to use static worker defaults. Drain the pool before changing
 its approved resource shape.
 
-Group repositories by intended pool and set `worker_pool` and any
-required policy labels on their project or package policies. The dispatcher
-matches the frozen package format within the permitted pool. Kata
-satisfies the default VM requirement; user namespaces do not. A strict
-`kvm` policy does not select Kata. Do not automatically relax isolation
-to migrate a project; see [Build workers](../README.md#build-workers).
+Group repositories by intended pool and set `worker_pool` and any required
+policy labels on their project or package policies. For package builds,
+set `execution_provider: k8s-kata` for a Kata pool or
+`execution_provider: k8s-userns` for a user-namespace pool. The dispatcher
+matches the frozen package format within the permitted pool. A `kvm`
+policy does not select Kata. Do not automatically broaden policy to
+migrate a project; see [Build workers](../README.md#build-workers).
 Debian builds require `.dsc` and its declared sources; convert standalone
 `debian.control` recipes before migrating. `debbuild` is not supported.
 
@@ -312,10 +314,10 @@ scheduling or admission events; do not bypass the admission checks or
 change the isolation mode to get it running.
 
 For a Package controller, use a test project with a small known-good package,
-select the pilot pool and an isolation policy that permits that runtime, and
-request a rebuild. Roll out the dispatcher that sends
-`AssignJob.grant` before using the Kubernetes worker for builds. Verify
-via the UBS CLI (`ubsc results`) and the OBS build log that the build
+select the pilot pool and set `execution_provider` to `k8s-kata` or
+`k8s-userns` to match that runtime, then request a rebuild. Roll out the
+dispatcher that sends `AssignJob.grant` before using the Kubernetes worker
+for builds. Verify via the UBS CLI (`ubsc results`) and the OBS build log that the build
 completed and the resulting package arrived in repository storage. Watch the
 Job Pod by its owner label:
 it should show `fetch` and `build` as init containers and `transfer` as

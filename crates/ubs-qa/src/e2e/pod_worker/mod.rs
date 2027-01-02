@@ -131,11 +131,11 @@ impl Config {
         &self.pool
     }
 
-    pub(super) fn isolation(&self) -> &str {
+    pub(super) fn execution_provider(&self) -> &str {
         if self.runtime_class.is_some() {
-            "vm"
+            "k8s-kata"
         } else {
-            "any"
+            "k8s-userns"
         }
     }
 

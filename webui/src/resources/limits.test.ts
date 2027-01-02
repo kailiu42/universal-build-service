@@ -19,7 +19,7 @@ function draft(
       cap_memory: null,
       cap_disk: null,
       worker_pool: null,
-      isolation_policy: "vm",
+      execution_provider: "k8s-kata",
       capabilities: [],
     },
     updated_at: null,
@@ -27,9 +27,9 @@ function draft(
     permissions: {
       edit: true,
       admin_fields: adminFields,
-      allowed_isolation: adminFields
-        ? [null, "any", "vm", "kvm"]
-        : ["vm", "kvm"],
+      allowed_execution_providers: adminFields
+        ? [null, "auto", "kvm", "podman", "k8s-userns", "k8s-kata"]
+        : ["k8s-kata"],
     },
     changes,
   };
@@ -149,17 +149,16 @@ it("preserves locked fields and permits capability edits that retain older tags"
   ).toEqual({ ...policy, max_jobs: 2, capabilities: ["retired-tag", "gpu"] });
 });
 
-it("uses the server's allowed isolation values, including when restoring inheritance", () => {
-  const policy = { isolation_policy: "vm" } as const;
-  expect(() =>
-    serializeResourcePolicy(draft(policy, { isolation_policy: null }, false)),
-  ).toThrow("Relaxing isolation requires a site administrator.");
+it("uses server permissions for provider switches and for restoring inheritance", () => {
+  const policy = { execution_provider: "k8s-kata" } as const;
+  for (const execution_provider of [null, "auto", "kvm"] as const) {
+    expect(() =>
+      serializeResourcePolicy(draft(policy, { execution_provider }, false)),
+    ).toThrow(/requires a site administrator/);
+  }
   expect(
-    serializeResourcePolicy(draft(policy, { isolation_policy: "kvm" }, false)),
-  ).toEqual({ isolation_policy: "kvm" });
-  expect(
-    serializeResourcePolicy(draft(policy, { isolation_policy: null })),
-  ).toEqual({ isolation_policy: null });
+    serializeResourcePolicy(draft(policy, { execution_provider: null })),
+  ).toEqual({ execution_provider: null });
 });
 
 it("does not send draft changes to caps or the pool after admin permissions are withdrawn", () => {

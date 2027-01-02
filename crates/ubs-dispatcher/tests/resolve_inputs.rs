@@ -31,7 +31,7 @@ use ubs_dispatcher::testing::{
     rpc_request, set_provider, settings,
 };
 use ubs_model::types::{
-    Attempt, ExecutionProvider, IsolationPolicy, JobId, PackageFormat, Producer, Prpa,
+    Attempt, ExecutionProvider, ExecutionProviderPolicy, JobId, PackageFormat, Producer, Prpa,
     ResourcePolicy, Rev,
 };
 use ubs_model::xml::{self, BuildInfo};
@@ -466,7 +466,7 @@ async fn deb_kernel_rebuild_binds_expanded_dependencies() -> anyhow::Result<()> 
     let db = TestDb::start().await;
     let jobs = JobFixture::seed(db.db()).await?;
     jobs.set_policy(&ResourcePolicy {
-        isolation_policy: Some(IsolationPolicy::Any),
+        execution_provider: Some(ExecutionProviderPolicy::Auto),
         ..ResourcePolicy::default()
     })
     .await?;
@@ -667,7 +667,7 @@ async fn resolve_fixture(
     let db = TestDb::start().await;
     let jobs = JobFixture::seed(db.db()).await?;
     jobs.set_policy(&ResourcePolicy {
-        isolation_policy: Some(IsolationPolicy::Any),
+        execution_provider: Some(ExecutionProviderPolicy::Auto),
         ..ResourcePolicy::default()
     })
     .await?;

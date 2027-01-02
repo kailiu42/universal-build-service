@@ -30,9 +30,9 @@ pub use producer::Producer;
 pub use prpa::{Prp, Prpa};
 pub use recipe::{RecipeType, RepositoryFormat};
 pub use resources::{
-    EffectivePolicy, ExecutionClass, FailureClass, FailureResolution, GrantRecord,
-    InvalidExecutionClass, InvalidFailureClass, InvalidIsolationPolicy, InvalidWaitReason,
-    IsolationPolicy, ResourceGrant, ResourcePolicy, ResourceProfile, ResourceTelemetry,
+    EffectivePolicy, ExecutionClass, ExecutionProviderPolicy, FailureClass, FailureResolution,
+    GrantRecord, InvalidExecutionClass, InvalidExecutionProviderPolicy, InvalidFailureClass,
+    InvalidWaitReason, ResourceGrant, ResourcePolicy, ResourceProfile, ResourceTelemetry,
     ResourceVector, RetryState, TelemetryMetadata, WaitReason,
 };
 pub use rev::{

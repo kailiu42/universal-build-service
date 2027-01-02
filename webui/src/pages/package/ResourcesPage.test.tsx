@@ -24,7 +24,7 @@ const policy = {
   policy: null,
   project_policy: null,
   effective: {
-    isolation_policy: "any",
+    execution_provider: "auto",
     worker_pool: null,
     capabilities: [],
     max_jobs: null,
@@ -34,7 +34,11 @@ const policy = {
   },
   updated_at: null,
   updated_by: null,
-  permissions: { edit: false, admin_fields: false, allowed_isolation: [] },
+  permissions: {
+    edit: false,
+    admin_fields: false,
+    allowed_execution_providers: [],
+  },
 } satisfies Schema["ResourcePolicyDocument"];
 
 function attempt(outcome: string): Schema["CompletedAttempt"] {

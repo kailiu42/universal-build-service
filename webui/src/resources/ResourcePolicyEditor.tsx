@@ -14,6 +14,7 @@ import { Input } from "../components/ui/input";
 import { compareOptionLabels } from "../lib/compareOptionLabels";
 import { noData } from "./format";
 import {
+  executionProviderRestriction,
   formatResourceLimit,
   type NumericLimit,
   numericLimits,
@@ -22,22 +23,30 @@ import {
   unsafeResourceLimit,
 } from "./limits";
 
-type Isolation = Schema["ResourceIsolation"];
+type ExecutionProvider = Schema["ResourceExecutionProvider"];
 type Permissions = Schema["ResourcePolicyPermissions"];
 type Changes = NonNullable<ResourcePolicyDraft["changes"]>;
 type Update = (
   change: (body: ResourcePolicyDraft) => ResourcePolicyDraft,
 ) => void;
 
-const isolationLabels: Record<Isolation, string> = {
-  any: "Any",
-  kvm: "KVM",
-  vm: "VM",
+const executionProviderLabels: Record<ExecutionProvider, string> = {
+  auto: "Automatic (scheduler selects)",
+  "k8s-kata": "Kubernetes (Kata VM)",
+  "k8s-userns": "Kubernetes (user namespaces)",
+  kvm: "KVM (virtual machine)",
+  podman: "Podman (container)",
 };
-const isolationChoices = [null, "any", "kvm", "vm"] as const;
+const executionProviderChoices = [
+  null,
+  "auto",
+  "k8s-kata",
+  "k8s-userns",
+  "kvm",
+  "podman",
+] as const;
 const noOverride = "No override";
 const adminOnly = "Only site administrators can change this";
-const isolationRestricted = "Relaxing isolation requires a site administrator";
 const unsafeValue = "Exceeds safe precision";
 const selectClass =
   "tw:h-9 tw:w-full tw:min-w-0 tw:rounded-md tw:border tw:border-input tw:bg-background tw:px-2 tw:text-sm tw:text-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-1 tw:focus-visible:outline-focus tw:disabled:opacity-50";
@@ -155,10 +164,10 @@ function PolicyFields({
         ]),
       ].sort(compareOptionLabels)
     : [];
-  const isolation =
-    changes?.isolation_policy === undefined
-      ? policy?.isolation_policy
-      : changes.isolation_policy;
+  const executionProvider =
+    changes?.execution_provider === undefined
+      ? policy?.execution_provider
+      : changes.execution_provider;
 
   function set<K extends keyof Changes>(field: K, value: Changes[K]) {
     update?.((body) => ({
@@ -206,10 +215,10 @@ function PolicyFields({
     );
   }
 
-  const isolationHelp = isolationChoices.some(
-    (value) => !permissions.allowed_isolation.includes(value),
+  const executionProviderHelp = executionProviderChoices.some(
+    (value) => !permissions.allowed_execution_providers.includes(value),
   )
-    ? isolationRestricted
+    ? executionProviderRestriction
     : undefined;
   const poolHelp = !permissions.admin_fields ? adminOnly : undefined;
 
@@ -255,45 +264,49 @@ function PolicyFields({
       )}
       <div className="tw:divide-y tw:divide-border tw:rounded-lg tw:border tw:border-border tw:bg-card">
         <PolicyRow
-          label="Isolation policy"
-          inputId={editing ? `${id}-isolation` : undefined}
+          label="Execution provider"
+          inputId={editing ? `${id}-execution-provider` : undefined}
           storedValue={
-            policy?.isolation_policy
-              ? isolationLabels[policy.isolation_policy]
+            policy?.execution_provider
+              ? executionProviderLabels[policy.execution_provider]
               : noOverride
           }
           projectValue={
             packageScope
-              ? project?.isolation_policy
-                ? isolationLabels[project.isolation_policy]
+              ? project?.execution_provider
+                ? executionProviderLabels[project.execution_provider]
                 : noOverride
               : undefined
           }
-          effectiveValue={isolationLabels[effective.isolation_policy]}
-          help={editing ? isolationHelp : undefined}
+          effectiveValue={executionProviderLabels[effective.execution_provider]}
+          help={editing ? executionProviderHelp : undefined}
           control={
             editing && (
               <select
                 className={selectClass}
-                id={`${id}-isolation`}
+                id={`${id}-execution-provider`}
                 aria-describedby={
-                  isolationHelp ? `${id}-isolation-help` : undefined
+                  executionProviderHelp
+                    ? `${id}-execution-provider-help`
+                    : undefined
                 }
-                value={isolation ?? ""}
+                value={executionProvider ?? ""}
                 onChange={(event) => {
-                  const value = isolationChoices.find(
+                  const value = executionProviderChoices.find(
                     (choice) => (choice ?? "") === event.currentTarget.value,
                   );
-                  if (value !== undefined) set("isolation_policy", value);
+                  if (value !== undefined) set("execution_provider", value);
                 }}
               >
-                {isolationChoices.map((value) => (
+                {executionProviderChoices.map((value) => (
                   <option
                     key={value ?? ""}
                     value={value ?? ""}
-                    disabled={!permissions.allowed_isolation.includes(value)}
+                    disabled={
+                      !permissions.allowed_execution_providers.includes(value)
+                    }
                   >
-                    {value ? isolationLabels[value] : "Inherit"}
+                    {value ? executionProviderLabels[value] : "Inherit"}
                   </option>
                 ))}
               </select>

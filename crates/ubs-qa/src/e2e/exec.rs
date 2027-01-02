@@ -97,12 +97,12 @@ impl Run {
     }
 
     pub(super) async fn require_worker_policy(&self, projects: &[&str]) -> Result<()> {
-        let (isolation, pool) = match &self.placement {
+        let (provider, pool) = match &self.placement {
             Placement::Kind => bail!("worker policy requires a Pod or host Podman deployment"),
-            Placement::Pod(config) => (config.isolation(), config.pool()),
-            Placement::HostPodman => ("any", "qa-podman"),
+            Placement::Pod(config) => (config.execution_provider(), config.pool()),
+            Placement::HostPodman => ("podman", "qa-podman"),
         };
-        super::p2_source::bff::Browser::set_worker_policy(self, projects, isolation, pool).await
+        super::p2_source::bff::Browser::set_worker_policy(self, projects, provider, pool).await
     }
 
     pub(super) async fn require_kvm(&self, projects: &[&str]) -> Result<()> {

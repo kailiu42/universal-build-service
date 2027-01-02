@@ -20,7 +20,7 @@ pub struct StoredPolicy {
 #[derive(sqlx::FromRow)]
 struct PolicyRow {
     package_id: Option<i64>,
-    isolation_policy: Option<String>,
+    execution_provider: Option<String>,
     worker_pool: Option<String>,
     capabilities: Vec<String>,
     max_jobs: Option<i32>,
@@ -37,8 +37,8 @@ impl TryFrom<PolicyRow> for StoredPolicy {
     fn try_from(row: PolicyRow) -> Result<Self, BuildError> {
         Ok(Self {
             policy: ResourcePolicy {
-                isolation_policy: row
-                    .isolation_policy
+                execution_provider: row
+                    .execution_provider
                     .as_deref()
                     .map(str::parse)
                     .transpose()
@@ -126,7 +126,7 @@ pub async fn read(
     package_id: Option<i64>,
 ) -> Result<(Option<StoredPolicy>, Option<StoredPolicy>), BuildError> {
     let rows = sqlx::query_as::<_, PolicyRow>(
-        "SELECT package_id, isolation_policy, worker_pool, capabilities, max_jobs,
+        "SELECT package_id, execution_provider, worker_pool, capabilities, max_jobs,
                 cap_cpu, cap_memory, cap_disk, updated_by, updated_at
          FROM resource_policies
          WHERE project_id = $1 AND (package_id IS NULL OR package_id = $2)",
@@ -206,11 +206,11 @@ pub async fn write(
         }
     }
     sqlx::query(
-        "INSERT INTO resource_policies (project_id, package_id, isolation_policy, worker_pool,
+        "INSERT INTO resource_policies (project_id, package_id, execution_provider, worker_pool,
              capabilities, max_jobs, cap_cpu, cap_memory, cap_disk, updated_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (project_id, package_id) DO UPDATE SET
-             isolation_policy = EXCLUDED.isolation_policy, worker_pool = EXCLUDED.worker_pool,
+             execution_provider = EXCLUDED.execution_provider, worker_pool = EXCLUDED.worker_pool,
              capabilities = EXCLUDED.capabilities, max_jobs = EXCLUDED.max_jobs,
              cap_cpu = EXCLUDED.cap_cpu, cap_memory = EXCLUDED.cap_memory,
              cap_disk = EXCLUDED.cap_disk, updated_by = EXCLUDED.updated_by,
@@ -218,7 +218,7 @@ pub async fn write(
     )
     .bind(project_id)
     .bind(package_id)
-    .bind(policy.isolation_policy.map(|value| value.as_str()))
+    .bind(policy.execution_provider.map(|value| value.as_str()))
     .bind(&policy.worker_pool)
     .bind(&capabilities)
     .bind(max_jobs)
@@ -287,7 +287,7 @@ pub(super) async fn load_effective_scopes<'a>(
         .map(|(repository, name)| (repository, name.map(producer_base_name)))
         .unzip();
     let rows = sqlx::query_as::<_, IndexedPolicy>(
-        "SELECT k.ord, policy.package_id, policy.isolation_policy, policy.worker_pool,
+        "SELECT k.ord, policy.package_id, policy.execution_provider, policy.worker_pool,
                 policy.capabilities, policy.max_jobs, policy.cap_cpu, policy.cap_memory,
                 policy.cap_disk, policy.updated_by, policy.updated_at
          FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY k(repository_id, name, ord)

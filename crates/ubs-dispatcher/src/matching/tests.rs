@@ -6,7 +6,7 @@ use ubs_db::build::scheduling::WaitDiagnostic;
 use ubs_model::{
     types::{
         DiskClass, EffectivePolicy, ExecutionClass, ExecutionFeature, ExecutionOffer,
-        ExecutionProvider, IsolationPolicy, OfferedWorkload, PackageFormat, ResourceVector,
+        ExecutionProvider, ExecutionProviderPolicy, OfferedWorkload, PackageFormat, ResourceVector,
         WaitReason, YoctoExecutor,
     },
     xml::BuildInfo,
@@ -91,13 +91,6 @@ fn container(offers: &[ExecutionOffer]) -> SessionProfile {
     .expect("fixture Hello")
 }
 
-fn any_isolation() -> EffectivePolicy {
-    EffectivePolicy {
-        isolation_policy: IsolationPolicy::Any,
-        ..EffectivePolicy::default()
-    }
-}
-
 fn charged(bytes: u64) -> ResourceVector {
     ResourceVector {
         disk_bytes: bytes,
@@ -136,7 +129,7 @@ fn detects_same_offer_without_combining_format_arch_feature_or_disk() {
     assert_eq!(
         route.admit(
             &target,
-            &any_isolation(),
+            &EffectivePolicy::default(),
             &session,
             charged(128),
             false,
@@ -180,7 +173,68 @@ fn detects_same_offer_without_combining_format_arch_feature_or_disk() {
 }
 
 #[test]
-fn kvm_requires_frozen_project_boot_even_for_default_vm_policy() {
+fn provider_policy_routes_only_to_the_selected_variant_and_pool() {
+    use ExecutionProviderPolicy as Policy;
+
+    let target = "x86_64".parse().expect("fixture architecture");
+    let offers = [package("x86_64", PackageFormat::Rpm, 128)];
+    let route = rpm_route("x86_64", true);
+    for (provider, class, matching) in [
+        (ExecutionProvider::Kvm, ExecutionClass::Kvm, Policy::Kvm),
+        (
+            ExecutionProvider::Podman,
+            ExecutionClass::Container,
+            Policy::Podman,
+        ),
+        (
+            ExecutionProvider::Kubernetes,
+            ExecutionClass::Container,
+            Policy::K8sUserns,
+        ),
+        (
+            ExecutionProvider::Kubernetes,
+            ExecutionClass::Kata,
+            Policy::K8sKata,
+        ),
+    ] {
+        let worker = session_profile(&hello(provider, class, &offers)).expect("fixture Hello");
+        for execution_provider in [
+            Policy::Auto,
+            Policy::Kvm,
+            Policy::Podman,
+            Policy::K8sUserns,
+            Policy::K8sKata,
+        ] {
+            let policy = EffectivePolicy {
+                execution_provider,
+                ..EffectivePolicy::default()
+            };
+            let admit = |policy: &EffectivePolicy| {
+                route.admit(&target, policy, &worker, charged(128), false, false)
+            };
+            let result = admit(&policy);
+            if execution_provider == Policy::Auto || execution_provider == matching {
+                let selection = result.expect("matching worker");
+                assert_eq!(selection.provider, provider);
+                assert_eq!(selection.execution_class, class);
+                assert_eq!(selection.execution_provider, execution_provider);
+                let other_pool = EffectivePolicy {
+                    worker_pool: Some("other".into()),
+                    ..policy
+                };
+                assert_eq!(
+                    admit(&other_pool),
+                    Err(RouteError::Policy(WaitReason::WorkerPool)),
+                );
+            } else {
+                assert_eq!(result, Err(RouteError::Policy(WaitReason::Isolation)));
+            }
+        }
+    }
+}
+
+#[test]
+fn kvm_requires_frozen_project_boot_even_with_auto_policy() {
     for arch in ["x86_64", "aarch64"] {
         let target = arch.parse().expect("fixture architecture");
         let session = session_profile(&Hello {
@@ -257,7 +311,7 @@ fn a_container_cannot_ignore_declared_unfrozen_boot_or_mismatched_recipe() {
         assert_eq!(
             PackageRoute::from_info(&info, &target).admit(
                 &target,
-                &any_isolation(),
+                &EffectivePolicy::default(),
                 &session,
                 charged(128),
                 false,
@@ -290,7 +344,7 @@ fn mixed_worker_is_eligible_for_both_lanes_but_yocto_requires_exact_executor() {
         admit_yocto(
             task,
             &target,
-            &any_isolation(),
+            &EffectivePolicy::default(),
             &session,
             charged(128),
             false,
@@ -313,7 +367,7 @@ fn preparation_matching_requires_the_independently_advertised_schema() {
     let execution = ubs_db::testing::yocto_execution();
     let mut offer = yocto("x86_64");
     let build_only = container(&[offer.clone()]);
-    let policy = any_isolation();
+    let policy = EffectivePolicy::default();
     let admit = |session: &SessionProfile| {
         admit_preparation(&execution, &target, &policy, session, charged(128), false)
     };
@@ -341,7 +395,7 @@ fn recovery_uses_current_offer_and_respects_current_pool_and_badhost() {
     let target = "x86_64".parse().expect("fixture architecture");
     let mut offer = package("x86_64", PackageFormat::Rpm, 128);
     let route = rpm_route("x86_64", false);
-    let policy = any_isolation();
+    let policy = EffectivePolicy::default();
     offer.disk_classes.push(DiskClass::Fixed { bytes: 256 });
     let changed = container(&[offer]);
     assert!(
@@ -374,8 +428,12 @@ fn rejects_legacy_revision_and_workload_labels_and_never_trusts_sandbox() {
     );
     hello.sandbox = "kvm".into();
     let session = session_profile(&hello).expect("fixture Hello");
+    let kvm = EffectivePolicy {
+        execution_provider: ExecutionProviderPolicy::Kvm,
+        ..EffectivePolicy::default()
+    };
     assert_eq!(
-        JobLane::Package.admit(&target, &EffectivePolicy::default(), &session),
+        JobLane::Package.admit(&target, &kvm, &session),
         Err(RouteError::Policy(WaitReason::Isolation)),
     );
     for label in [
@@ -388,7 +446,7 @@ fn rejects_legacy_revision_and_workload_labels_and_never_trusts_sandbox() {
         assert!(session_profile(&hello).is_none());
         let policy = EffectivePolicy {
             capabilities: [label.into()].into(),
-            ..any_isolation()
+            ..EffectivePolicy::default()
         };
         assert_eq!(
             JobLane::Package.admit(&target, &policy, &session),
@@ -496,7 +554,7 @@ proptest! {
             snapshot(worker)
         }).collect::<Vec<_>>();
         excluded.insert("offline".into(), 99);
-        let policy = EffectivePolicy { capabilities: ["trusted".into()].into(), ..any_isolation() };
+        let policy = EffectivePolicy { capabilities: ["trusted".into()].into(), ..EffectivePolicy::default() };
         let result = classify_wait(&target, &excluded, &workers, |worker| {
             JobLane::Package.admit(&target, &policy, &worker.profile)
         });

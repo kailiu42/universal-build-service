@@ -361,7 +361,7 @@ async fn vanished_worker_pool_can_only_be_preserved_at_its_stored_scope() {
 
     let initial = json!({
         "worker_pool": POOL,
-        "isolation_policy": "vm",
+        "execution_provider": "auto",
         "max_jobs": 8,
         "capabilities": [],
         "cap_cpu": null,
@@ -393,20 +393,19 @@ async fn vanished_worker_pool_can_only_be_preserved_at_its_stored_scope() {
         StatusCode::BAD_REQUEST,
     );
 
-    // Tighten the package first so the project's isolation does not mask that change.
     for path in [PACKAGE, PROJECT] {
         let current = get(&api, path, Some(&maintainer)).await;
-        assert_eq!(success(&current)["effective"]["isolation_policy"], "vm");
+        assert_eq!(success(&current)["effective"]["execution_provider"], "auto");
         let mut updated = initial.clone();
         updated["max_jobs"] = json!(4);
         let saved = replace(&api, path, &maintainer, &current, &updated).await;
         assert_eq!(success(&saved)["policy"], updated, "{path}: change limit");
 
-        updated["isolation_policy"] = json!("kvm");
+        updated["execution_provider"] = json!("kvm");
         let saved = replace(&api, path, &maintainer, &saved, &updated).await;
         let view = success(&saved);
-        assert_eq!(view["policy"], updated, "{path}: tighten isolation");
-        assert_eq!(view["effective"]["isolation_policy"], "kvm", "{path}");
+        assert_eq!(view["policy"], updated, "{path}: pin provider");
+        assert_eq!(view["effective"]["execution_provider"], "kvm", "{path}");
 
         updated["worker_pool"] = json!(AUX_POOL);
         problem(
@@ -432,7 +431,7 @@ async fn policy_fields_are_enforced_for_each_role_at_both_scopes() {
             .assert_status(StatusCode::NO_CONTENT);
     }
     let initial_policy = json!({
-        "isolation_policy": "vm",
+        "execution_provider": "k8s-kata",
         "worker_pool": POOL,
         "capabilities": ["fast-build"],
         "max_jobs": 8,
@@ -446,7 +445,10 @@ async fn policy_fields_are_enforced_for_each_role_at_both_scopes() {
         assert_eq!(body.get("policy"), Some(&Value::Null));
         assert_eq!(body.get("updated_by"), Some(&Value::Null));
         assert_eq!(body.get("updated_at"), Some(&Value::Null));
-        assert_eq!(body["effective"]["isolation_policy"], "vm");
+        assert_eq!(
+            body["effective"]["execution_provider"],
+            if path == PROJECT { "auto" } else { "k8s-kata" },
+        );
         for (browser, edit, admin_fields) in [
             (Some(&admin), true, true),
             (Some(&maintainer), true, false),
@@ -470,7 +472,7 @@ async fn policy_fields_are_enforced_for_each_role_at_both_scopes() {
         assert_eq!(success(&seeded)["policy"], initial_policy);
 
         for (field, value, admin_only) in [
-            ("isolation_policy", json!("kvm"), false),
+            ("execution_provider", json!("kvm"), true),
             ("worker_pool", json!(AUX_POOL), true),
             ("capabilities", json!(["large-build"]), false),
             ("max_jobs", json!(2), false),
@@ -506,7 +508,7 @@ async fn policy_fields_are_enforced_for_each_role_at_both_scopes() {
             };
             assert_eq!(success(&changed)["policy"], replacement, "{path}: {field}");
             let attempt = replace(&api, path, &maintainer, &changed, &clear).await;
-            let cleared = if admin_only || field == "isolation_policy" {
+            let cleared = if admin_only {
                 let rejection = problem(&attempt, StatusCode::FORBIDDEN);
                 assert!(rejection.to_string().contains(field), "{path}: {rejection}");
                 replace(&api, path, &admin, &changed, &clear).await
@@ -550,62 +552,78 @@ async fn policy_fields_are_enforced_for_each_role_at_both_scopes() {
 }
 
 #[tokio::test]
-async fn clearing_isolation_cannot_relax_an_inheriting_package() {
+async fn execution_provider_permissions_follow_the_effective_policy() {
     let (api, admin, maintainer, _) = fixture().await;
-    let project = get(&api, PROJECT, Some(&admin)).await;
-    let project = replace(
-        &api,
-        PROJECT,
-        &admin,
-        &project,
-        &json!({"isolation_policy":"vm"}),
-    )
-    .await;
-    let package = get(&api, PACKAGE, Some(&admin)).await;
-    let package = replace(
-        &api,
-        PACKAGE,
-        &admin,
-        &package,
-        &json!({"isolation_policy":"any"}),
-    )
-    .await;
-    let inherited = success(&package);
-    assert_eq!(inherited["policy"]["isolation_policy"], "any");
-    assert_eq!(inherited["project_policy"]["isolation_policy"], "vm");
-    assert_eq!(inherited["effective"]["isolation_policy"], "vm");
-    let allowed = success(&get(&api, PROJECT, Some(&maintainer)).await);
-    let allowed = allowed["permissions"]["allowed_isolation"]
-        .as_array()
-        .expect("isolation choices");
-    assert_eq!(allowed.len(), 2);
-    assert!(allowed.contains(&json!("vm")) && allowed.contains(&json!("kvm")));
-
-    let clear = json!({});
-    problem(
-        &replace(&api, PROJECT, &maintainer, &project, &clear).await,
-        StatusCode::FORBIDDEN,
+    let project = get(&api, PROJECT, Some(&maintainer)).await;
+    assert_eq!(
+        success(&project)["permissions"]["allowed_execution_providers"],
+        json!([null, "auto", "kvm", "podman", "k8s-userns", "k8s-kata"]),
     );
-    let cleared = replace(&api, PROJECT, &admin, &project, &clear).await;
-    assert_eq!(success(&cleared)["effective"]["isolation_policy"], "vm");
+    let kata = json!({"execution_provider": "k8s-kata"});
+    let project = replace(&api, PROJECT, &maintainer, &project, &kata).await;
+    let view = success(&project);
+    assert_eq!(view["effective"]["execution_provider"], "k8s-kata");
+    assert_eq!(
+        view["permissions"]["allowed_execution_providers"],
+        json!(["k8s-kata"]),
+    );
+
     let package = get(&api, PACKAGE, Some(&maintainer)).await;
-    assert_eq!(success(&package)["effective"]["isolation_policy"], "any");
+    let inherited = success(&package);
+    assert_eq!(inherited["policy"], Value::Null);
+    assert_eq!(
+        inherited["project_policy"]["execution_provider"],
+        "k8s-kata"
+    );
+    assert_eq!(inherited["effective"]["execution_provider"], "k8s-kata");
+    assert_eq!(
+        inherited["permissions"]["allowed_execution_providers"],
+        json!([null, "k8s-kata"]),
+    );
+    let package = replace(&api, PACKAGE, &maintainer, &package, &kata).await;
+    assert_eq!(
+        success(&package)["policy"]["execution_provider"],
+        "k8s-kata"
+    );
+    let inherit = json!({"execution_provider": null});
+    let package = replace(&api, PACKAGE, &maintainer, &package, &inherit).await;
+    assert_eq!(
+        success(&package)["effective"]["execution_provider"],
+        "k8s-kata",
+    );
 
-    let tightened = replace(
-        &api,
-        PACKAGE,
-        &maintainer,
-        &package,
-        &json!({"isolation_policy":"kvm"}),
-    )
-    .await;
-    assert_eq!(success(&tightened)["effective"]["isolation_policy"], "kvm");
+    let auto = json!({"execution_provider": "auto"});
+    let podman = json!({"execution_provider": "podman"});
+    for (path, current) in [(PROJECT, &project), (PACKAGE, &package)] {
+        for replacement in [&auto, &podman] {
+            let response = replace(&api, path, &maintainer, current, replacement).await;
+            let rejection = problem(&response, StatusCode::FORBIDDEN);
+            assert!(rejection.to_string().contains("execution_provider"));
+        }
+    }
     problem(
-        &replace(&api, PACKAGE, &maintainer, &tightened, &clear).await,
+        &replace(&api, PROJECT, &maintainer, &project, &inherit).await,
         StatusCode::FORBIDDEN,
     );
-    let cleared = replace(&api, PACKAGE, &admin, &tightened, &clear).await;
-    assert_eq!(success(&cleared)["effective"]["isolation_policy"], "vm");
+
+    let package = replace(&api, PACKAGE, &admin, &package, &auto).await;
+    assert_eq!(success(&package)["effective"]["execution_provider"], "auto");
+    let package = replace(&api, PACKAGE, &maintainer, &package, &podman).await;
+    assert_eq!(
+        success(&package)["effective"]["execution_provider"],
+        "podman",
+    );
+    problem(
+        &replace(&api, PACKAGE, &maintainer, &package, &inherit).await,
+        StatusCode::FORBIDDEN,
+    );
+    let cleared = replace(&api, PACKAGE, &admin, &package, &inherit).await;
+    assert_eq!(
+        success(&cleared)["effective"]["execution_provider"],
+        "k8s-kata",
+    );
+    let project = replace(&api, PROJECT, &admin, &project, &inherit).await;
+    assert_eq!(success(&project)["effective"]["execution_provider"], "auto");
     api.close().await;
 }
 

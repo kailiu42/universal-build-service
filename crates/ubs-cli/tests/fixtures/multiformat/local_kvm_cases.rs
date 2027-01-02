@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use sha2::{Digest as _, Sha256};
-use ubs_cli_core::testing::ScriptedServer;
+use ubs_cli_core::testing::{ScriptedServer, ScriptedStep};
 
 use super::local_kvm_fixture::{
     DEB, DEB_CONFIG, DSC, SELECTED, artifacts, build, selected, steps, workspace,
@@ -73,8 +73,43 @@ fn cached_entry(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
 }
 
 #[tokio::test]
+async fn latest_kubernetes_policy_blocks_a_previously_trusted_local_build() -> Result<()> {
+    let artifacts = artifacts(DEB)?;
+    let [kernel, ..] = artifacts.as_slice() else {
+        anyhow::bail!("missing Debian kernel fixture");
+    };
+    let mut script = steps(DEB_CONFIG, DSC, &[(kernel, true)]);
+    script.extend([
+        ScriptedStep::new("GET", "/build/P/standard/_buildconfig", 200, DEB_CONFIG),
+        ScriptedStep::new(
+            "GET",
+            "/ubs/v1/projects/P/packages/pkg/build-isolation",
+            200,
+            r#"{"execution_provider":"k8s-kata"}"#,
+        ),
+    ]);
+    let server = ScriptedServer::start(script).await;
+    let dir = workspace(&server, "pkg.dsc", DSC)?;
+    selected(&build(&dir, false).await?)?;
+    selected(&build(&dir, true).await?)?;
+    for offline in [false, true] {
+        let stderr = build(&dir, offline).await?;
+        assert!(
+            stderr.contains("k8s-kata")
+                && stderr.contains("ubsc rebuild")
+                && !stderr.contains(SELECTED),
+            "{stderr}"
+        );
+    }
+    server
+        .verify()
+        .expect("Kubernetes policy must not request local inputs");
+    Ok(())
+}
+
+#[tokio::test]
 async fn offline_rejects_stale_or_changed_kernel_objects() -> Result<()> {
-    const MAGIC: &[u8] = b"OSCNATIVE\0\x02";
+    const MAGIC: &[u8] = b"OSCNATIVE\0\x03";
     let artifacts = artifacts(DEB)?;
     let [kernel, _, _, _, agent_without_protocol] = artifacts.as_slice() else {
         panic!("unexpected Debian fixture contents");
@@ -101,7 +136,7 @@ async fn offline_rejects_stale_or_changed_kernel_objects() -> Result<()> {
     let data = original
         .strip_prefix(MAGIC)
         .and_then(|bytes| bytes.get(32..))
-        .context("the native input lock epoch must be unchanged")?;
+        .context("expected the current native input lock format")?;
     let mut snapshot: serde_json::Value = serde_json::from_slice(data)?;
     let fields = snapshot.as_object().context("native input lock map")?;
     assert_eq!(
@@ -138,7 +173,8 @@ async fn offline_rejects_stale_or_changed_kernel_objects() -> Result<()> {
             fields.remove("boot_kernel_object_sha256");
         }
         let data = serde_json::to_vec(&snapshot)?;
-        fs::write(&lock, [MAGIC, &Sha256::digest(&data), &data].concat())?;
+        let digest = Sha256::digest(&data);
+        fs::write(&lock, [MAGIC, &digest[..], data.as_slice()].concat())?;
         let stderr = build(&dir, true).await?;
         assert!(
             stderr.contains(expected) && !stderr.contains(SELECTED),

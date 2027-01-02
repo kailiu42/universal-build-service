@@ -1,7 +1,8 @@
 use prost::Message;
 use ubs_model::types::{
     DiskClass, ExecutionClass, ExecutionFeature, ExecutionOffer, ExecutionProvider,
-    InvalidExecutionCapabilities, IsolationPolicy, OfferedWorkload, PackageFormat, YoctoExecutor,
+    ExecutionProviderPolicy, InvalidExecutionCapabilities, OfferedWorkload, PackageFormat,
+    YoctoExecutor,
 };
 use ubs_model::yocto::YoctoRelease;
 use ubs_proto::WORKER_PROTOCOL_REVISION;
@@ -30,7 +31,7 @@ fn package() -> Selection {
             ],
         },
         required_features: vec![ExecutionFeature::PesignFollowup],
-        isolation: IsolationPolicy::Vm,
+        execution_provider: ExecutionProviderPolicy::Kvm,
         pool: "pool".into(),
     }
 }
@@ -157,7 +158,7 @@ fn capabilities_preserve_full_offers_and_reject_invalid_session_declarations() {
 
 #[test]
 fn selection_requires_a_valid_workload_and_self_consistent_policy() {
-    use ExecutionWireError::{Capabilities, InvalidField, Isolation, RequiredFeatures};
+    use ExecutionWireError::{Capabilities, InvalidField, ProviderPolicy, RequiredFeatures};
     use InvalidExecutionCapabilities::{DiskClasses, PrepareSchemas};
 
     let valid = package().to_wire();
@@ -189,8 +190,13 @@ fn selection_requires_a_valid_workload_and_self_consistent_policy() {
     candidate.pool = "pool".into();
     candidate.provider = wire::ExecutionProvider::Kubernetes.into();
     candidate.execution_class = wire::ExecutionClass::Kata.into();
-    candidate.isolation = wire::IsolationPolicy::Kvm.into();
-    assert_eq!(Selection::from_wire(&candidate), Err(Isolation));
+    candidate.execution_provider = wire::ExecutionProviderPolicy::Kvm.into();
+    assert_eq!(Selection::from_wire(&candidate), Err(ProviderPolicy));
+    candidate.execution_provider = i32::MAX;
+    assert_eq!(
+        Selection::from_wire(&candidate),
+        Err(InvalidField("execution_provider"))
+    );
 
     let mut candidate = yocto().to_wire();
     let offer = candidate.offer.as_mut().expect("offer");
@@ -223,6 +229,20 @@ fn selection_requires_a_valid_workload_and_self_consistent_policy() {
     assert_eq!(
         Selection::from_wire(&candidate),
         Err(Capabilities(DiskClasses))
+    );
+}
+
+#[test]
+fn legacy_assignment_cannot_supply_the_execution_provider_policy() {
+    let mut selection = package().to_wire();
+    selection.execution_provider = wire::ExecutionProviderPolicy::Unspecified.into();
+    let mut legacy = selection.encode_to_vec();
+    // Old field 5 held ISOLATION_POLICY_VM (2), now the value for explicit KVM.
+    legacy.extend_from_slice(&[5 << 3, 2]);
+    let decoded = wire::ExecutionSelection::decode(legacy.as_slice()).expect("decode old message");
+    assert_eq!(
+        Selection::from_wire(&decoded),
+        Err(ExecutionWireError::InvalidField("execution_provider"))
     );
 }
 

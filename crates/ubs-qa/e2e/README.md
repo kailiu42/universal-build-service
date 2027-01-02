@@ -376,7 +376,7 @@ worker container's previous state. A failed setup, port-forward, fixture
 import, or build is not evidence that a regression was reproduced. Do not
 share kubeconfig, credentials, tokens, raw Secret output, or unreviewed logs.
 
-This launcher uses WorkerGateway revision 5 and never mixes current and
+This launcher uses WorkerGateway revision 6 and never mixes current and
 historical artifacts. To reproduce a historical comparison, first
 check out an explicitly pinned legacy revision that contains the original
 pre-cutover drain launcher and its matching wire client. Run the legacy
@@ -614,8 +614,8 @@ matrix. To run the full distro-specific workflow on Kata instead, append
 `--scenario arch`, `--scenario debian`, or `--scenario alpine`. These runs
 cover package compatibility and are not independent isolation reviews.
 Use a fresh VM work directory and report for each invocation. Kata projects
-must read back policy `vm` and the configured native Pod pool; the userns
-lane requires `any`. The run fails if the effective policy differs.
+must read back provider `k8s-kata` and the configured native Pod pool; the userns
+lane requires `k8s-userns`. The run fails if the effective policy differs.
 
 Review the full Kata report with the same independent-evidence gate. The runner
 destroys both VMs on exit; if you stop before invoking it, use
@@ -1287,12 +1287,13 @@ the project boot package `kernel-ubs`.
 
 `capture.json` contains:
 
-- `schema: 2`, `scope: "staging Verify"`, and `images` with keys `worker`
+- `schema: 3`, `scope: "staging Verify"`, and `images` with keys `worker`
   and `pod-worker` mapped to deployed `name@sha256:…` manifest references.
 - `cases`: one row per `format` (`rpm`, `deb`, `arch`, `apk`), with
   `project`, `repository`, `package`, `source_revision` (source MD5), `arch`,
   `job_id`, `attempt`, `committed: true`, `outcome: "succeeded"`,
-  `isolation` (`kvm`, `vm` or `any`), `backend` (`kvm`, `kata` or `userns`),
+  `execution_provider` (`kvm`, `k8s-kata` or `k8s-userns`),
+  `backend` (`kvm`, `kata` or `userns`),
   `worker_image`, `build_log_sha256`, `install_image` (Docker image ID),
   `version` (full package version), `primary` (binary basename), and
   `manifest` (map of committed filenames to SHA-256, including `_buildenv`

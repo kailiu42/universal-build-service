@@ -1,4 +1,4 @@
-//! Bearer-authenticated access to a source package's effective build isolation.
+//! Bearer-authenticated access to a source package's effective execution provider.
 
 use axum::{
     Extension, Json, Router,
@@ -12,7 +12,7 @@ use ubs_db::{
     build::policies,
     source::packages::{PackageRepository, PgPackages},
 };
-use ubs_model::types::{EffectivePolicy, IsolationPolicy, PackageName, ProjectName};
+use ubs_model::types::{EffectivePolicy, ExecutionProviderPolicy, PackageName, ProjectName};
 
 use crate::{
     app::AppState,
@@ -30,8 +30,8 @@ pub(super) fn router() -> Router<AppState> {
 }
 
 #[derive(Serialize)]
-struct BuildIsolation {
-    isolation_policy: IsolationPolicy,
+struct BuildExecutionProvider {
+    execution_provider: ExecutionProviderPolicy,
 }
 
 async fn get_isolation(
@@ -74,8 +74,8 @@ async fn get_isolation(
     tx.commit().await.map_err(ApiError::internal)?;
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
-        Json(BuildIsolation {
-            isolation_policy: effective.isolation_policy,
+        Json(BuildExecutionProvider {
+            execution_provider: effective.execution_provider,
         }),
     )
         .into_response())

@@ -1813,7 +1813,9 @@ fn offer_is_current(
     selection.pool == pool
         && selection.provider == capabilities.provider()
         && selection.execution_class == capabilities.execution_class()
-        && selection.isolation.admits(capabilities.execution_class())
+        && selection
+            .execution_provider
+            .admits(capabilities.provider(), capabilities.execution_class())
         && selection
             .required_features
             .iter()
@@ -1836,7 +1838,7 @@ fn validate_selection(
     let pool = cfg.worker.pool.as_str();
     ensure!(
         offer_is_current(selection, capabilities, pool, Some(disk_bytes)),
-        "selection does not match the local provider, pool, isolation or qualified offer",
+        "selection does not match the local provider, provider policy, pool or qualified offer",
     );
     let executor;
     let (execution, arch, workload) = match (
@@ -1902,7 +1904,7 @@ fn validate_selection(
         _ => bail!("invalid execution assignment payload"),
     };
     let policy = EffectivePolicy {
-        isolation_policy: selection.isolation,
+        execution_provider: selection.execution_provider,
         ..Default::default()
     };
     let requirement = ExecutionRequirement {
@@ -2168,7 +2170,7 @@ pub(crate) mod tests {
     use std::borrow::Cow;
     use std::sync::LazyLock;
     use ubs_buildrecipe::prjconf::{BuildConfigContext, ConfigLayer, concat_configs_for_arches};
-    use ubs_model::types::{DiskClass, ExecutionClass, ExecutionOffer, IsolationPolicy};
+    use ubs_model::types::{DiskClass, ExecutionClass, ExecutionOffer, ExecutionProviderPolicy};
 
     const JOB: u64 = 27;
     const ATTEMPT: u32 = 2;
@@ -2323,11 +2325,11 @@ workloads:
     }
 
     pub(super) fn package_selection(vm: VmType, pool: &str) -> Selection {
-        let (provider, execution_class, isolation, disk_class) = match vm {
+        let (provider, execution_class, execution_provider, disk_class) = match vm {
             VmType::Kvm => (
                 ExecutionProvider::Kvm,
                 ExecutionClass::Kvm,
-                IsolationPolicy::Kvm,
+                ExecutionProviderPolicy::Kvm,
                 DiskClass::Dynamic {
                     min_bytes: resources::MIB,
                     max_bytes: 4 * resources::MIB,
@@ -2337,7 +2339,7 @@ workloads:
             VmType::Kube => (
                 ExecutionProvider::Kubernetes,
                 ExecutionClass::Container,
-                IsolationPolicy::Any,
+                ExecutionProviderPolicy::Auto,
                 DiskClass::Dynamic {
                     min_bytes: resources::MIB,
                     max_bytes: 68 * resources::MIB,
@@ -2347,7 +2349,7 @@ workloads:
             VmType::Podman => (
                 ExecutionProvider::Podman,
                 ExecutionClass::Container,
-                IsolationPolicy::Any,
+                ExecutionProviderPolicy::Auto,
                 DiskClass::Fixed {
                     bytes: 15 * 1024 * resources::MIB,
                 },
@@ -2356,7 +2358,7 @@ workloads:
         Selection {
             provider,
             execution_class,
-            isolation,
+            execution_provider,
             pool: pool.into(),
             required_features: Vec::new(),
             offer: ExecutionOffer {
@@ -3379,8 +3381,12 @@ workloads:
             &config.worker.pool,
             None,
         ));
-        for policy in [IsolationPolicy::Vm, IsolationPolicy::Kvm] {
-            selection.isolation = policy;
+        for policy in [
+            ExecutionProviderPolicy::Kvm,
+            ExecutionProviderPolicy::K8sUserns,
+            ExecutionProviderPolicy::K8sKata,
+        ] {
+            selection.execution_provider = policy;
             assert!(!offer_is_current(
                 &selection,
                 &capabilities,
@@ -3388,7 +3394,13 @@ workloads:
                 None,
             ));
         }
-        selection.isolation = IsolationPolicy::Any;
+        selection.execution_provider = ExecutionProviderPolicy::Podman;
+        assert!(offer_is_current(
+            &selection,
+            &capabilities,
+            &config.worker.pool,
+            None,
+        ));
         selection.required_features = vec![ExecutionFeature::PesignFollowup];
         assert!(!offer_is_current(
             &selection,
@@ -3537,7 +3549,7 @@ workloads:
         )?;
         assert_eq!(*observed.lease.borrow(), None);
         let mut changed_selection = parse_selection(&duplicate)?;
-        changed_selection.isolation = IsolationPolicy::Vm;
+        changed_selection.execution_provider = ExecutionProviderPolicy::Auto;
         let mut changed_offer = parse_selection(&duplicate)?;
         changed_offer.offer.disk_classes.push(DiskClass::Fixed {
             bytes: 2 * vector(1).disk_bytes,

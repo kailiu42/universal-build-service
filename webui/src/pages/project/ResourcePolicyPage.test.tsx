@@ -21,7 +21,7 @@ const cpu = "CPU cap (cores)";
 const memory = "Memory cap (GiB)";
 const disk = "Disk cap (GiB)";
 const pool = "Worker pool";
-const isolation = "Isolation policy";
+const provider = "Execution provider";
 const edit = { name: "Edit resource policy" };
 const save = { name: "Save resource policy" };
 const reload = { name: "Reload latest resource policy" };
@@ -30,7 +30,7 @@ type Document = Schema["ResourcePolicyDocument"];
 type Policy = Schema["ResourcePolicyFields"];
 
 const bootstrapPolicy = {
-  isolation_policy: "any",
+  execution_provider: "auto",
   worker_pool: "container",
   capabilities: ["network"],
   max_jobs: 4,
@@ -41,7 +41,7 @@ const bootstrapPolicy = {
 
 const leapPolicy = {
   ...bootstrapPolicy,
-  isolation_policy: "kvm",
+  execution_provider: "kvm",
   worker_pool: "staging-primary",
   max_jobs: 9,
 } satisfies Policy;
@@ -49,17 +49,24 @@ const leapPolicy = {
 const adminPermissions = {
   edit: true,
   admin_fields: true,
-  allowed_isolation: [null, "any", "vm", "kvm"],
+  allowed_execution_providers: [
+    null,
+    "auto",
+    "kvm",
+    "podman",
+    "k8s-userns",
+    "k8s-kata",
+  ],
 } satisfies Document["permissions"];
 const maintainerPermissions = {
   edit: true,
   admin_fields: false,
-  allowed_isolation: ["vm", "kvm"],
+  allowed_execution_providers: adminPermissions.allowed_execution_providers,
 } satisfies Document["permissions"];
 const readerPermissions = {
   edit: false,
   admin_fields: false,
-  allowed_isolation: [],
+  allowed_execution_providers: [],
 } satisfies Document["permissions"];
 
 function response(
@@ -67,7 +74,7 @@ function response(
   etag: string | null = firstTag,
   permissions: Document["permissions"] = adminPermissions,
   effective: Document["effective"] = {
-    isolation_policy: policy?.isolation_policy ?? "any",
+    execution_provider: policy?.execution_provider ?? "auto",
     worker_pool: policy?.worker_pool ?? null,
     capabilities: policy?.capabilities ?? [],
     max_jobs: policy?.max_jobs ?? null,
@@ -175,7 +182,7 @@ test("shows the project and effective policy without requesting edit options for
   expect(
     screen.queryByText("Package", { exact: true }),
   ).not.toBeInTheDocument();
-  expect(screen.getAllByText("Any")[0]).toBeVisible();
+  expect(screen.getAllByText("Automatic (scheduler selects)")[0]).toBeVisible();
   expect(screen.getAllByText("container")[0]).toBeVisible();
   expect(screen.queryByRole("button", edit)).not.toBeInTheDocument();
   expect(read).toHaveBeenCalled();
@@ -204,15 +211,15 @@ test("saves project overrides with the version and CSRF token, then displays the
     "staging-primary",
   );
   await user.selectOptions(
-    screen.getByRole("combobox", { name: isolation }),
-    "kvm",
+    screen.getByRole("combobox", { name: provider }),
+    "k8s-userns",
   );
   await user.click(screen.getByRole("checkbox", { name: "gpu" }));
   await user.click(screen.getByRole("button", save));
   expect(await screen.findByText(/resource policy saved/i)).toBeVisible();
   expect(writes).toHaveBeenCalledExactlyOnceWith(
     ...writeArgs(bootstrap, {
-      isolation_policy: "kvm",
+      execution_provider: "k8s-userns",
       worker_pool: "staging-primary",
       capabilities: ["network", "gpu"],
       max_jobs: 6,
@@ -232,7 +239,7 @@ test("saves project overrides with the version and CSRF token, then displays the
     ...writeArgs(
       bootstrap,
       {
-        isolation_policy: "kvm",
+        execution_provider: "k8s-userns",
         worker_pool: "staging-primary",
         capabilities: ["network", "gpu"],
         max_jobs: 7,
@@ -245,14 +252,17 @@ test("saves project overrides with the version and CSRF token, then displays the
   );
 });
 
-test("a maintainer can tighten isolation and change jobs without dropping admin overrides", async () => {
+test("a maintainer can pin an automatic provider and change jobs without dropping admin overrides", async () => {
   server.use(
     http.get(policyPath, () =>
       response(bootstrapPolicy, firstTag, maintainerPermissions),
     ),
   );
   const writes = watchWrites((body) =>
-    response(body, nextTag, maintainerPermissions),
+    response(body, nextTag, {
+      ...maintainerPermissions,
+      allowed_execution_providers: ["kvm"],
+    }),
   );
   const { user } = open(false);
   await begin(user);
@@ -262,23 +272,42 @@ test("a maintainer can tighten isolation and change jobs without dropping admin 
   const workerPool = screen.getByRole("combobox", { name: pool });
   expect(workerPool).toBeDisabled();
   expect(workerPool).toHaveValue("container");
-  const isolationSelect = screen.getByRole("combobox", { name: isolation });
-  expect(isolationSelect).toHaveValue("any");
-  expect(screen.getByRole("option", { name: "Any" })).toBeDisabled();
-  expect(
-    within(isolationSelect).getByRole("option", { name: "Inherit" }),
-  ).toBeDisabled();
-  expect(screen.getByRole("option", { name: "KVM" })).toBeEnabled();
-  await user.selectOptions(isolationSelect, "kvm");
+  const selector = screen.getByRole("combobox", { name: provider });
+  expect(selector).toHaveValue("auto");
+  const choices = within(selector).getAllByRole<HTMLOptionElement>("option");
+  expect(choices.map((choice) => choice.value)).toEqual([
+    "",
+    "auto",
+    "k8s-kata",
+    "k8s-userns",
+    "kvm",
+    "podman",
+  ]);
+  for (const choice of choices) expect(choice).toBeEnabled();
+  await user.selectOptions(selector, "kvm");
   await setText(user, jobs, "5");
   await user.click(screen.getByRole("button", save));
   await screen.findByText(/resource policy saved/i);
   expect(writes).toHaveBeenCalledExactlyOnceWith(
     ...writeArgs(bootstrap, {
       ...bootstrapPolicy,
-      isolation_policy: "kvm",
+      execution_provider: "kvm",
       max_jobs: 5,
     }),
+  );
+  await begin(user);
+  const pinnedSelector = screen.getByRole("combobox", { name: provider });
+  expect(pinnedSelector).toHaveValue("kvm");
+  const options = within(pinnedSelector);
+  expect(options.getByRole("option", { name: "Inherit" })).toBeDisabled();
+  expect(
+    options.getByRole("option", { name: "Automatic (scheduler selects)" }),
+  ).toBeDisabled();
+  expect(
+    options.getByRole("option", { name: "Podman (container)" }),
+  ).toBeDisabled();
+  expect(pinnedSelector).toHaveAccessibleDescription(
+    /requires a site administrator/i,
   );
 });
 
@@ -289,7 +318,7 @@ test("clears every project override and displays inherited policy from a null re
   await begin(user);
   await screen.findByRole("option", { name: "staging-primary" });
   await user.selectOptions(
-    screen.getByRole("combobox", { name: isolation }),
+    screen.getByRole("combobox", { name: provider }),
     "",
   );
   await user.selectOptions(screen.getByRole("combobox", { name: pool }), "");
@@ -299,7 +328,7 @@ test("clears every project override and displays inherited policy from a null re
   await screen.findByText(/resource policy saved/i);
   expect(writes).toHaveBeenCalledExactlyOnceWith(
     ...writeArgs(bootstrap, {
-      isolation_policy: null,
+      execution_provider: null,
       worker_pool: null,
       capabilities: [],
       max_jobs: null,
@@ -309,7 +338,7 @@ test("clears every project override and displays inherited policy from a null re
     }),
   );
   expect(screen.queryByText("container")).not.toBeInTheDocument();
-  expect(screen.getAllByText("Any")).toHaveLength(1);
+  expect(screen.getAllByText("Automatic (scheduler selects)")).toHaveLength(1);
   await begin(user);
   expect(screen.getByRole("textbox", { name: jobs })).toHaveValue("");
   expect(screen.getByRole("combobox", { name: pool })).toHaveValue("");
@@ -432,7 +461,7 @@ test("switching projects discards the other project's draft and version", async 
   expect((await screen.findAllByText("staging-primary"))[0]).toBeVisible();
   await begin(user);
   expect(screen.getByRole("textbox", { name: jobs })).toHaveValue("9");
-  expect(screen.getByRole("combobox", { name: isolation })).toHaveValue("kvm");
+  expect(screen.getByRole("combobox", { name: provider })).toHaveValue("kvm");
   await setText(user, jobs, "12");
   await user.click(screen.getByRole("button", save));
   await screen.findByText(/resource policy saved/i);

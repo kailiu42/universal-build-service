@@ -64,21 +64,24 @@ READY = {"status": "ready", "fingerprint": FINGERPRINT, "certificate_sha256": DI
 REPOS = {name: f"/build/{name}/standard/x86_64/_repository" for name in (SLFO_NAME, BACKPORTS_NAME)}
 PACKAGES = ("glibc", "kernel", "zlib", "gawk", "hello")
 PACKAGE_ROUTES = {BOOT_SOURCE: BOOT_PACKAGE} | {f"{LEAP}/{pkg}": pkg for pkg in PACKAGES}
-POLICIES = {
-    f"/ubs/v1/projects/{project}/packages/{pkg}/build-isolation": isolation
-    for project, packages, isolation in ((BOOTSTRAP_NAME, (BOOT_PACKAGE,), "any"), (LEAP_NAME, PACKAGES, "kvm"))
-    for pkg in packages
-}
-BOOTSTRAP_POOL = "staging-container-fixture"
+BOOTSTRAP_POOL = "staging-podman-fixture"
 LEAP_POOL = "staging-kvm"
 BOOTSTRAP_POLICY = f"/ui-api/v1/projects/{BOOTSTRAP_NAME}/resource-policy"
 LEAP_POLICY = f"/ui-api/v1/projects/{LEAP_NAME}/resource-policy"
 PROJECT_POLICIES = {
-    BOOTSTRAP_POLICY: {"isolation_policy": "any", "worker_pool": BOOTSTRAP_POOL},
-    LEAP_POLICY: {"isolation_policy": "kvm", "worker_pool": LEAP_POOL},
+    BOOTSTRAP_POLICY: {"execution_provider": "podman", "worker_pool": BOOTSTRAP_POOL},
+    LEAP_POLICY: {"execution_provider": "kvm", "worker_pool": LEAP_POOL},
+}
+POLICIES = {
+    f"/ubs/v1/projects/{project}/packages/{pkg}/build-isolation": (project_route, provider)
+    for project, packages, project_route, provider in (
+        (BOOTSTRAP_NAME, (BOOT_PACKAGE,), BOOTSTRAP_POLICY, "podman"),
+        (LEAP_NAME, PACKAGES, LEAP_POLICY, "kvm"),
+    )
+    for pkg in packages
 }
 POLICY_DEFAULTS = {
-    "isolation_policy": None, "worker_pool": None, "capabilities": [],
+    "execution_provider": None, "worker_pool": None, "capabilities": [],
     "max_jobs": None, "cap_cpu": None, "cap_memory": None, "cap_disk": None,
 }
 UNKNOWN_POOL = {"code": "invalid_resource_policy", "detail": "Select an existing worker_pool"}
@@ -185,8 +188,8 @@ def stored_policy(fields):
 
 def policy_document(policy, effective_override=None):
     effective = dict(POLICY_DEFAULTS if policy is None else policy)
-    if effective["isolation_policy"] is None:
-        effective["isolation_policy"] = "vm"
+    if effective["execution_provider"] is None:
+        effective["execution_provider"] = "auto"
     effective.update(effective_override or {})
     return {
         "policy": policy,
@@ -195,7 +198,8 @@ def policy_document(policy, effective_override=None):
         "updated_by": None if policy is None else "admin",
         "updated_at": None if policy is None else "2026-01-01T00:00:00Z",
         "permissions": {
-            "edit": True, "admin_fields": True, "allowed_isolation": [None, "any", "vm", "kvm"],
+            "edit": True, "admin_fields": True,
+            "allowed_execution_providers": [None, "auto", "kvm", "podman", "k8s-userns", "k8s-kata"],
         },
     }
 
@@ -218,7 +222,7 @@ class State:
         self.committed = {}
         self.staged = {}
         self.writes = []
-        self.policies = POLICIES.copy()
+        self.package_provider_overrides = {}
         self.project_policies = {route: stored_policy(policy) for route, policy in PROJECT_POLICIES.items()}
         self.policy_etags = {route: f'"opaque:{i}=+_"' for i, route in enumerate(PROJECT_POLICIES)}
         self.effective_policies = {}
@@ -386,12 +390,14 @@ class State:
             assert not query and all(f"{target}/_meta" in self.objects for target in PACKAGE_ROUTES)
             for project_route in PROJECT_POLICIES:
                 calls = [method for method, policy_route, _ in self.policy_calls if policy_route == project_route]
-                assert calls and calls[-1] == "GET", "isolation check before policy verification"
+                assert calls and calls[-1] == "GET", "execution provider check before policy verification"
             self.gate_probes.append(route)
-            policy = self.policies.get(route)
-            if policy == POLICIES[route]:
+            project_route, expected = POLICIES[route]
+            project_policy = self.project_policies[project_route] or {}
+            provider = self.package_provider_overrides.get(route, project_policy.get("execution_provider") or "auto")
+            if provider == expected:
                 self.policies_verified.add(route)
-            return 200, json.dumps({} if policy is None else {"isolation_policy": policy}).encode()
+            return 200, json.dumps({} if provider is None else {"execution_provider": provider}).encode()
         if route == BOOT_RESULT:
             assert self.policies_verified == POLICIES.keys()
             assert BOOT_PACKAGE in self.committed
@@ -681,7 +687,7 @@ class SeedPolicyContract(unittest.TestCase):
         schemas = openapi["components"]["schemas"]
         route = openapi["paths"]["/ui-api/v1/projects/{project}/resource-policy"]
         inherited = stored_policy({"worker_pool": "prior-pool"})
-        custom = stored_policy({"isolation_policy": "any", "capabilities": ["z", "a", "z"],
+        custom = stored_policy({"execution_provider": "k8s-kata", "capabilities": ["z", "a", "z"],
                                 "max_jobs": 5, "cap_cpu": 2500, "cap_memory": 64000, "cap_disk": 128000})
         for method, policies in (("get", (None, inherited, custom)), ("put", (inherited, custom))):
             schema = route[method]["responses"]["200"]["content"]["application/json"]["schema"]
@@ -692,7 +698,7 @@ class SeedPolicyContract(unittest.TestCase):
                     self.assertIsNone(document["project_policy"])
                     self.assertEqual(document["effective"], {
                         **(POLICY_DEFAULTS if policy is None else policy),
-                        "isolation_policy": "any" if policy is custom else "vm",
+                        "execution_provider": "k8s-kata" if policy is custom else "auto",
                         "capabilities": ["a", "z"] if policy is custom else [],
                     })
                     if policy is None:
@@ -703,7 +709,7 @@ class SeedPolicyContract(unittest.TestCase):
                         self.assertIsInstance(document["updated_by"], str)
                         self.assertIsInstance(document["updated_at"], str)
                         if policy is inherited:
-                            self.assertIsNone(document["policy"]["isolation_policy"])
+                            self.assertIsNone(document["policy"]["execution_provider"])
                         else:
                             self.assertEqual(document["policy"]["capabilities"], ["a", "z"])
 
@@ -1033,7 +1039,7 @@ curl() {
     def test_full_seed_sets_project_policies_and_does_not_rotate_on_rerun(self):
         custom = {
             BOOTSTRAP_POLICY: stored_policy({
-                "isolation_policy": "kvm", "worker_pool": "prior-pool",
+                "execution_provider": "kvm", "worker_pool": "prior-pool",
                 "capabilities": ['literal "worker_pool": 42', "large-2026"],
                 "max_jobs": 5, "cap_disk": 9223372036854775807,
             }),
@@ -1220,19 +1226,19 @@ curl() {
                 self.assertEqual(self.state.policy_calls[-1][:2], ("GET", BOOTSTRAP_POLICY))
                 self.assertEqual(self.state.committed, {})
 
-    def test_isolation_must_be_confirmed_for_bootstrap_and_every_leap_package(self):
+    def test_execution_provider_must_be_confirmed_for_bootstrap_and_every_leap_package(self):
         bootstrap_policy, *leap_policies = POLICIES
-        for route, policy in ((bootstrap_policy, "kvm"), (leap_policies[-1], None)):
-            with self.subTest(route=route, policy=policy):
+        for route, provider in ((bootstrap_policy, "kvm"), (leap_policies[-1], "auto"), (leap_policies[-1], None)):
+            with self.subTest(route=route, provider=provider):
                 self.reset_state()
-                self.state.policies[route] = policy
-                self.seed(f"effective isolation is not {POLICIES[route]}")
+                self.state.package_provider_overrides[route] = provider
+                self.seed(f"effective execution provider is not {POLICIES[route][1]}")
                 self.assertEqual(self.state.writes, INITIAL_WRITES + PACKAGE_WRITES)
                 self.assertEqual(self.state.downloads, RPM_ROUTES)
                 self.assertEqual(self.state.committed, {})
                 self.assertNotIn(BOOT_RESULT, self.state.gate_probes)
 
-                self.state.policies[route] = POLICIES[route]
+                del self.state.package_provider_overrides[route]
                 self.state.writes.clear()
                 self.state.downloads.clear()
                 self.seed()

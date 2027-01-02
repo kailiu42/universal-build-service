@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use md5::Md5;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use ubs_builder::core::is_arch_binary;
@@ -19,10 +19,10 @@ use ubs_builder::local::{
 use ubs_cli_core::auth::Authenticator;
 use ubs_cli_core::local_build::{deps, recipe};
 use ubs_cli_core::remote::build::LogTarget;
-use ubs_model::types::IsolationPolicy;
+use ubs_model::types::ExecutionProviderPolicy;
 use ubs_model::xml::{BuildInfo, buildinfo::BuildDependency};
 
-const LOCK_MAGIC: &[u8] = b"OSCNATIVE\0\x02";
+const LOCK_MAGIC: &[u8] = b"OSCNATIVE\0\x03";
 const MAX_LOCK_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INPUTS: usize = 8_192;
@@ -92,7 +92,7 @@ pub(super) struct InputRequest<'a> {
     pub options: deps::DependencyOptions<'a>,
     pub snapshot: &'a Path,
     pub local_id: &'a str,
-    pub policy: IsolationPolicy,
+    pub execution_provider: ExecutionProviderPolicy,
     pub profile_id: &'a str,
     pub package: &'a str,
     pub flavor: Option<&'a str>,
@@ -104,7 +104,7 @@ pub(super) struct InputRequest<'a> {
 struct Snapshot {
     identity: [u8; 32],
     config: String,
-    policy: IsolationPolicy,
+    execution_provider: ExecutionProviderPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     check: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,8 +155,38 @@ struct PackagePin {
 #[derive(Debug)]
 pub(super) struct OfflineMetadata {
     pub(super) config: Vec<u8>,
-    pub(super) policy: IsolationPolicy,
+    pub(super) execution_provider: ExecutionProviderPolicy,
     pub(super) profile_id: String,
+}
+
+/// The latest online policy observation is independent of any one local profile's lock.
+#[derive(Serialize, Deserialize)]
+pub(super) struct CachedExecutionProvider<P = String> {
+    pub(super) package: P,
+    pub(super) execution_provider: ExecutionProviderPolicy,
+}
+
+impl CachedExecutionProvider {
+    pub(super) fn load(target: &Path) -> Result<Self> {
+        read_metadata(&target.join("execution-provider")).context(
+            "--offline: no trusted native lock policy for this target; rerun without --offline",
+        )
+    }
+
+    pub(super) fn save(
+        target: &Path,
+        package: &str,
+        execution_provider: ExecutionProviderPolicy,
+    ) -> Result<()> {
+        write_metadata(
+            &target.join("execution-provider"),
+            &CachedExecutionProvider {
+                package,
+                execution_provider,
+            },
+        )
+        .context("cache the current execution provider policy")
+    }
 }
 
 /// Read the pinned metadata without resolving sources or cached packages.
@@ -164,7 +194,7 @@ pub(super) fn offline_metadata(path: &Path) -> Result<OfflineMetadata> {
     let snapshot = load_lock(path)?;
     Ok(OfflineMetadata {
         config: snapshot.config.into_bytes(),
-        policy: snapshot.policy,
+        execution_provider: snapshot.execution_provider,
         profile_id: snapshot.profile_id,
     })
 }
@@ -276,7 +306,7 @@ pub(super) async fn inputs(
             let snapshot = Snapshot {
                 identity,
                 config: config.to_owned(),
-                policy: request.policy,
+                execution_provider: request.execution_provider,
                 check,
                 buildtime,
                 profile_id: request.profile_id.to_owned(),
@@ -295,10 +325,10 @@ pub(super) async fn inputs(
     } else {
         let snapshot = load_lock(request.snapshot)?;
         ensure!(
-            snapshot.policy == request.policy,
-            "--offline: native input lock isolation policy is {}, expected {}; rerun without --offline",
-            snapshot.policy.as_str(),
-            request.policy.as_str()
+            snapshot.execution_provider == request.execution_provider,
+            "--offline: native input lock execution provider policy is {}, expected {}; rerun without --offline",
+            snapshot.execution_provider.as_str(),
+            request.execution_provider.as_str()
         );
         ensure!(
             snapshot.profile_id == request.profile_id,
@@ -425,7 +455,7 @@ fn bound_buildtime(
     validate_buildtime(info.buildtime)
 }
 
-async fn check_auth_scope(authenticator: &Authenticator, expected: &str) -> Result<()> {
+pub(super) async fn check_auth_scope(authenticator: &Authenticator, expected: &str) -> Result<()> {
     ensure!(
         authenticator.build_cache_scope().await? == expected,
         "API login changed while preparing native build inputs; retry with the intended account already authenticated"
@@ -446,7 +476,7 @@ fn identity(request: &InputRequest<'_>) -> [u8; 32] {
         request.target.arch.as_bytes(),
         request.target.package.as_bytes(),
         request.local_id.as_bytes(),
-        request.policy.as_str().as_bytes(),
+        request.execution_provider.as_str().as_bytes(),
         request.profile_id.as_bytes(),
         request.package.as_bytes(),
         request.flavor.unwrap_or_default().as_bytes(),
@@ -954,30 +984,7 @@ impl PackagePin {
 }
 
 fn load_lock(path: &Path) -> Result<Snapshot> {
-    (|| -> Result<Snapshot> {
-        let file = open_regular(path)?;
-        let length = file.metadata()?.len();
-        ensure!(
-            length <= MAX_LOCK_BYTES,
-            "native input lock exceeds the size limit"
-        );
-        let mut buffer = Vec::with_capacity(usize::try_from(length)?);
-        file.take(MAX_LOCK_BYTES + 1).read_to_end(&mut buffer)?;
-        ensure!(
-            buffer.len() as u64 == length,
-            "native input lock changed size"
-        );
-        let (expected, data) = buffer
-            .strip_prefix(LOCK_MAGIC)
-            .and_then(|bytes| bytes.split_first_chunk::<32>())
-            .context("incompatible native input lock format")?;
-        ensure!(
-            &<[u8; 32]>::from(Sha256::digest(data)) == expected,
-            "native input lock SHA-256 mismatch"
-        );
-        Ok(serde_json::from_slice(data)?)
-    })()
-    .with_context(|| {
+    read_metadata(path).with_context(|| {
         format!(
             "--offline: cannot use native input lock {}; rerun without --offline",
             path.display()
@@ -985,11 +992,39 @@ fn load_lock(path: &Path) -> Result<Snapshot> {
     })
 }
 
+fn read_metadata<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = open_regular(path)?;
+    let length = file.metadata()?.len();
+    ensure!(
+        length <= MAX_LOCK_BYTES,
+        "native input lock exceeds the size limit"
+    );
+    let mut buffer = Vec::with_capacity(usize::try_from(length)?);
+    file.take(MAX_LOCK_BYTES + 1).read_to_end(&mut buffer)?;
+    ensure!(
+        buffer.len() as u64 == length,
+        "native input lock changed size"
+    );
+    let (expected, data) = buffer
+        .strip_prefix(LOCK_MAGIC)
+        .and_then(|bytes| bytes.split_first_chunk::<32>())
+        .context("incompatible native input lock format")?;
+    ensure!(
+        &<[u8; 32]>::from(Sha256::digest(data)) == expected,
+        "native input lock SHA-256 mismatch"
+    );
+    Ok(serde_json::from_slice(data)?)
+}
+
 fn save_lock(path: &Path, snapshot: &Snapshot) -> Result<()> {
+    write_metadata(path, snapshot)
+}
+
+fn write_metadata(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path
         .parent()
         .context("native input lock has no parent directory")?;
-    let data = serde_json::to_vec(snapshot)?;
+    let data = serde_json::to_vec(value)?;
     ensure!(
         (LOCK_MAGIC.len() + 32 + data.len()) as u64 <= MAX_LOCK_BYTES,
         "native input lock exceeds the size limit"
@@ -1109,7 +1144,7 @@ mod tests {
             },
             snapshot: &snapshot,
             local_id: "local",
-            policy: IsolationPolicy::Any,
+            execution_provider: ExecutionProviderPolicy::Auto,
             profile_id: "podman:fixture",
             package: "pkg",
             flavor: None,
@@ -1179,7 +1214,7 @@ mod tests {
         let spec = checkout.path().join("pkg.spec");
         fs::write(&spec, "Name: pkg\n")?;
         let recipes = recipe::Recipes::explicit(spec)?;
-        let profiles = ["podman:fixture", "kvm:fixture"];
+        let profiles = ["podman:fixture", super::super::KVM_CACHE_PROFILE];
         for order in [[0, 1], [1, 0]] {
             let target = tempfile::tempdir()?;
             for index in order {
@@ -1189,7 +1224,7 @@ mod tests {
                     &Snapshot {
                         identity: [0; 32],
                         config: format!("Type: spec\n# {profile}"),
-                        policy: IsolationPolicy::Any,
+                        execution_provider: ExecutionProviderPolicy::Auto,
                         check: None,
                         buildtime: None,
                         profile_id: profile.into(),
@@ -1200,7 +1235,12 @@ mod tests {
                     },
                 )?;
             }
-            let (_, locks) = offline_locks(target.path(), &recipes, "x86_64")?;
+            let (_, locks) = offline_locks(
+                target.path(),
+                &recipes,
+                "x86_64",
+                ExecutionProviderPolicy::Auto,
+            )?;
             for profile in profiles {
                 let locked = locks
                     .iter()
@@ -1208,7 +1248,74 @@ mod tests {
                     .context("the other backend's write replaced this profile")?;
                 assert_eq!(locked.config, format!("Type: spec\n# {profile}").as_bytes());
             }
+
+            // A provider policy refresh must not resurrect a different policy's profile lock.
+            let kvm = profile_snapshot(target.path(), "rpm", super::super::KVM_CACHE_PROFILE);
+            let mut lock = load_lock(&kvm)?;
+            lock.execution_provider = ExecutionProviderPolicy::Kvm;
+            save_lock(&kvm, &lock)?;
+            for (policy, expected) in [
+                (ExecutionProviderPolicy::Auto, "podman:fixture"),
+                (
+                    ExecutionProviderPolicy::Kvm,
+                    super::super::KVM_CACHE_PROFILE,
+                ),
+            ] {
+                let (_, mut locks) = offline_locks(target.path(), &recipes, "x86_64", policy)?;
+                assert_eq!(locks.remove(0).profile_id, expected);
+                assert!(
+                    locks.is_empty(),
+                    "old policy's lock also matched {policy:?}"
+                );
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn offline_lock_moved_to_another_profile_is_rejected() -> Result<()> {
+        use super::super::{offline_locks, profile_snapshot};
+
+        let cache = tempfile::tempdir()?;
+        let checkout = tempfile::tempdir()?;
+        let recipe = checkout.path().join("pkg.spec");
+        fs::write(&recipe, "Name: pkg\n")?;
+        let recipes = recipe::Recipes::explicit(recipe)?;
+        let profile = format!("kvm:{}", "1".repeat(64));
+        let path = profile_snapshot(cache.path(), "rpm", &profile);
+        save_lock(
+            &path,
+            &Snapshot {
+                identity: [0; 32],
+                config: "Type: spec\n".into(),
+                execution_provider: ExecutionProviderPolicy::Kvm,
+                check: None,
+                buildtime: None,
+                profile_id: profile.clone(),
+                recipe: "pkg.spec".into(),
+                sources: Vec::new(),
+                packages: Vec::new(),
+                boot_kernel_object_sha256: None,
+            },
+        )?;
+        let load_locks = || {
+            offline_locks(
+                cache.path(),
+                &recipes,
+                "x86_64",
+                ExecutionProviderPolicy::Kvm,
+            )
+        };
+        let (_, locks) = load_locks()?;
+        assert_eq!(locks[0].profile_id, profile);
+        let wrong = profile_snapshot(cache.path(), "rpm", &format!("kvm:{}", "2".repeat(64)));
+        fs::create_dir_all(wrong.parent().context("snapshot has no parent")?)?;
+        fs::rename(path, wrong)?;
+        let error = load_locks().unwrap_err();
+        assert!(
+            error.to_string().contains("format or profile mismatch"),
+            "{error}"
+        );
         Ok(())
     }
 
@@ -1270,13 +1377,13 @@ mod tests {
     }
 
     #[test]
-    fn offline_rejects_missing_policy_and_version_one_locks() -> Result<()> {
+    fn offline_rejects_missing_provider_and_old_locks() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let lock = workspace.path().join("native.lock");
         let snapshot = Snapshot {
             identity: [0; 32],
             config: "BinaryType: rpm\n".into(),
-            policy: IsolationPolicy::Any,
+            execution_provider: ExecutionProviderPolicy::Auto,
             check: None,
             buildtime: None,
             profile_id: "test-profile".into(),
@@ -1287,7 +1394,7 @@ mod tests {
         };
         let mut value = serde_json::to_value(snapshot)?;
         let fields = value.as_object_mut().context("lock must be an object")?;
-        fields.remove("policy");
+        fields.remove("execution_provider");
         let write_lock = |magic: &[u8], value: &serde_json::Value| -> Result<()> {
             let data = serde_json::to_vec(value)?;
             let mut file = File::create(&lock)?;
@@ -1298,23 +1405,28 @@ mod tests {
         };
 
         write_lock(LOCK_MAGIC, &value)?;
-        let error = offline_metadata(&lock).expect_err("a v2 lock must contain a policy");
+        let error = offline_metadata(&lock).expect_err("a current lock must contain a provider");
         let error = format!("{error:#}");
-        assert!(error.contains("missing field `policy`"), "{error}");
+        assert!(
+            error.contains("missing field `execution_provider`"),
+            "{error}"
+        );
         assert!(error.contains("rerun without --offline"), "{error}");
 
         value
             .as_object_mut()
             .context("lock must be an object")?
-            .remove("profile_id");
-        write_lock(b"OSCNATIVE\0\x01", &value)?;
-        let error = offline_metadata(&lock).expect_err("a v1 lock has no isolation metadata");
-        let error = format!("{error:#}");
-        assert!(
-            error.contains("incompatible native input lock format"),
-            "{error}"
-        );
-        assert!(error.contains("rerun without --offline"), "{error}");
+            .insert("policy".into(), serde_json::json!("kvm"));
+        for magic in [b"OSCNATIVE\0\x01", b"OSCNATIVE\0\x02"] {
+            write_lock(magic, &value)?;
+            let error = offline_metadata(&lock).expect_err("old locks lack provider metadata");
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("incompatible native input lock format"),
+                "{error}"
+            );
+            assert!(error.contains("rerun without --offline"), "{error}");
+        }
         Ok(())
     }
 
@@ -1372,7 +1484,7 @@ mod tests {
             },
             snapshot: &lock,
             local_id: "test",
-            policy: IsolationPolicy::Vm,
+            execution_provider: ExecutionProviderPolicy::Kvm,
             profile_id: "test-profile",
             package: "pkg",
             flavor: None,
@@ -1383,7 +1495,7 @@ mod tests {
         let mut snapshot = Snapshot {
             identity: identity(&request()),
             config: str::from_utf8(config)?.to_owned(),
-            policy: IsolationPolicy::Vm,
+            execution_provider: ExecutionProviderPolicy::Kvm,
             check: Some(false),
             buildtime: None,
             profile_id: "test-profile".into(),
@@ -1395,7 +1507,7 @@ mod tests {
         save_lock(&lock, &snapshot)?;
         let metadata = offline_metadata(&lock)?;
         assert_eq!(metadata.config.as_slice(), config);
-        assert_eq!(metadata.policy, IsolationPolicy::Vm);
+        assert_eq!(metadata.execution_provider, ExecutionProviderPolicy::Kvm);
         assert_eq!(metadata.profile_id, "test-profile");
         let (input, _, checks) = inputs(request()).await?;
         assert_eq!(input.recipe, "pkg.spec");
@@ -1433,18 +1545,18 @@ mod tests {
             .expect_err("a different kernel-ubs object cannot use the lock");
         assert!(error.to_string().contains("differs from the trusted lock"));
 
-        snapshot.policy = IsolationPolicy::Any;
+        snapshot.execution_provider = ExecutionProviderPolicy::Auto;
         save_lock(&lock, &snapshot)?;
         let error = inputs(request())
             .await
             .expect_err("different policy must be rejected even with the original identity")
             .to_string();
         assert!(
-            error.contains("isolation policy is any, expected vm"),
+            error.contains("execution provider policy is auto, expected kvm"),
             "{error}"
         );
         let error = inputs(InputRequest {
-            policy: IsolationPolicy::Any,
+            execution_provider: ExecutionProviderPolicy::Auto,
             ..request()
         })
         .await
@@ -1452,7 +1564,7 @@ mod tests {
         .to_string();
         assert!(error.contains("no longer matches this target"), "{error}");
 
-        snapshot.policy = IsolationPolicy::Vm;
+        snapshot.execution_provider = ExecutionProviderPolicy::Kvm;
         snapshot.profile_id.push_str("-other");
         save_lock(&lock, &snapshot)?;
         let error = inputs(request())

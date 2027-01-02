@@ -46,7 +46,7 @@ fn assert_isolation(response: &TestResponse, expected: &str) {
     assert_eq!(response.headers[header::CACHE_CONTROL], "private, no-store");
     assert!(!response.headers.contains_key(header::ETAG));
     let body: Value = serde_json::from_slice(&response.body).expect("build isolation JSON");
-    assert_eq!(body, json!({"isolation_policy": expected}));
+    assert_eq!(body, json!({"execution_provider": expected}));
 }
 
 #[tokio::test]
@@ -73,7 +73,10 @@ async fn build_isolation_requires_bearer_and_conceals_inaccessible_targets() {
     .await;
 
     for (target, reader) in [(PRIVATE, ALICE), (PROTECTED, ALICE), (OPEN, BOB)] {
-        assert_isolation(&api.call(Method::GET, target, Some(reader), "").await, "vm");
+        assert_isolation(
+            &api.call(Method::GET, target, Some(reader), "").await,
+            "auto",
+        );
     }
 
     let absent = api.call(Method::GET, MISSING_PACKAGE, Some(BOB), "").await;
@@ -126,7 +129,7 @@ async fn build_isolation_requires_bearer_and_conceals_inaccessible_targets() {
                 .expect("conditional build isolation request"),
         )
         .await;
-    assert_isolation(&conditional, "vm");
+    assert_isolation(&conditional, "auto");
     api.close().await;
 }
 
@@ -161,20 +164,39 @@ async fn build_isolation_reads_live_project_and_package_policy() {
     set_meta(&api, "/source/Core/_meta", "<project/>").await;
     set_meta(&api, PACKAGE_META, "<package/>").await;
 
-    assert_isolation(&api.call(Method::GET, OPEN, Some(BOB), "").await, "vm");
+    assert_isolation(&api.call(Method::GET, OPEN, Some(BOB), "").await, "auto");
     for (path, payload, expected) in [
         (
             PROJECT_POLICY,
-            json!({"isolation_policy": "any", "max_jobs": 7}),
-            "any",
+            json!({"execution_provider": "auto", "max_jobs": 7}),
+            "auto",
         ),
         (
             PROJECT_POLICY,
-            json!({"isolation_policy": "vm", "max_jobs": 7}),
-            "vm",
+            json!({"execution_provider": "k8s-kata", "max_jobs": 7}),
+            "k8s-kata",
         ),
-        (PACKAGE_POLICY, json!({"isolation_policy": "any"}), "vm"),
-        (PACKAGE_POLICY, json!({"isolation_policy": "kvm"}), "kvm"),
+        (
+            PACKAGE_POLICY,
+            json!({"execution_provider": "auto"}),
+            "auto",
+        ),
+        (
+            PACKAGE_POLICY,
+            json!({"execution_provider": null}),
+            "k8s-kata",
+        ),
+        (
+            PACKAGE_POLICY,
+            json!({"execution_provider": "k8s-userns"}),
+            "k8s-userns",
+        ),
+        (
+            PACKAGE_POLICY,
+            json!({"execution_provider": "podman"}),
+            "podman",
+        ),
+        (PACKAGE_POLICY, json!({"execution_provider": "kvm"}), "kvm"),
     ] {
         replace_policy(&api, path, &cookie, csrf, payload).await;
         assert_isolation(&api.call(Method::GET, OPEN, Some(BOB), "").await, expected);
@@ -187,6 +209,9 @@ async fn build_isolation_reads_live_project_and_package_policy() {
         .await
         .assert_error_summary(StatusCode::NOT_FOUND, "not_found", "Not found");
     set_meta(&api, PACKAGE_META, "<package/>").await;
-    assert_isolation(&api.call(Method::GET, OPEN, Some(BOB), "").await, "vm");
+    assert_isolation(
+        &api.call(Method::GET, OPEN, Some(BOB), "").await,
+        "k8s-kata",
+    );
     api.close().await;
 }

@@ -10,7 +10,7 @@ use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::codec::CompressionEncoding;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
-use ubs_model::types::{ExecutionFeature, IsolationPolicy, OfferedWorkload, PackageFormat};
+use ubs_model::types::{ExecutionFeature, ExecutionProviderPolicy, OfferedWorkload, PackageFormat};
 use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::capability::CAPABILITY_METADATA_KEY;
 use ubs_proto::execution::{Selection, decode_capabilities};
@@ -64,7 +64,7 @@ impl Session {
 
     pub(crate) fn select_rpm(
         &self,
-        isolation: IsolationPolicy,
+        execution_provider: ExecutionProviderPolicy,
         require_pesign: bool,
     ) -> anyhow::Result<Selection> {
         let capabilities = decode_capabilities(&self.hello)?;
@@ -92,7 +92,7 @@ impl Session {
             execution_class: capabilities.execution_class(),
             offer: offer.clone(),
             required_features,
-            isolation,
+            execution_provider,
             pool: self.hello.pool.clone(),
         })
     }

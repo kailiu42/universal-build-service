@@ -221,13 +221,13 @@ async fn prepare_backlog(
             json!({
                 "action": "put_package_resource_policy", "project": project, "package": package,
                 "if_match": string(&policy, "/structuredContent/revision")?,
-                "body": json!({"isolation_policy": "kvm", "worker_pool": UNSTAFFED_POOL}).to_string()
+                "body": json!({"execution_provider": "kvm", "worker_pool": UNSTAFFED_POOL}).to_string()
             }),
         )
         .await?;
     ensure!(
         restricted
-            .pointer("/structuredContent/data/effective/isolation_policy")
+            .pointer("/structuredContent/data/effective/execution_provider")
             .and_then(Value::as_str)
             == Some("kvm")
             && restricted

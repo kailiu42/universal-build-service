@@ -5,7 +5,7 @@ use std::fmt;
 use thiserror::Error;
 use ubs_model::types::{
     DiskClass, ExecutionCapabilities, ExecutionClass, ExecutionFeature, ExecutionOffer,
-    ExecutionProvider, InvalidExecutionCapabilities, IsolationPolicy, OfferedWorkload,
+    ExecutionProvider, ExecutionProviderPolicy, InvalidExecutionCapabilities, OfferedWorkload,
     PackageFormat, YoctoExecutor,
 };
 use ubs_model::yocto::YoctoRelease;
@@ -23,8 +23,8 @@ pub enum ExecutionWireError {
     InvalidField(&'static str),
     #[error(transparent)]
     Capabilities(#[from] InvalidExecutionCapabilities),
-    #[error("selection does not satisfy its required isolation")]
-    Isolation,
+    #[error("selection does not satisfy its execution provider policy")]
+    ProviderPolicy,
     #[error("selection requires an absent or duplicate execution feature")]
     RequiredFeatures,
 }
@@ -39,7 +39,7 @@ pub struct Selection {
     pub execution_class: ExecutionClass,
     pub offer: ExecutionOffer,
     pub required_features: Vec<ExecutionFeature>,
-    pub isolation: IsolationPolicy,
+    pub execution_provider: ExecutionProviderPolicy,
     pub pool: String,
 }
 
@@ -49,15 +49,15 @@ impl Selection {
     /// # Errors
     ///
     /// Rejects missing or unsupported values, invalid offers, and selections
-    /// which do not satisfy their own feature or isolation requirements.
+    /// which do not satisfy their own feature or provider requirements.
     pub fn from_wire(value: &wire::ExecutionSelection) -> Result<Self, ExecutionWireError> {
         use ExecutionWireError as E;
 
         let provider = decode_provider(value.provider)?;
         let execution_class = decode_class(value.execution_class)?;
-        let isolation = decode_isolation(value.isolation)?;
-        if !isolation.admits(execution_class) {
-            return Err(E::Isolation);
+        let execution_provider = decode_provider_policy(value.execution_provider)?;
+        if !execution_provider.admits(provider, execution_class) {
+            return Err(E::ProviderPolicy);
         }
         if value.pool.is_empty() || value.pool.chars().any(char::is_control) {
             return Err(E::InvalidField("pool"));
@@ -75,7 +75,7 @@ impl Selection {
             execution_class,
             offer,
             required_features,
-            isolation,
+            execution_provider,
             pool: value.pool.clone(),
         })
     }
@@ -88,7 +88,7 @@ impl Selection {
             execution_class: encode_class(self.execution_class).into(),
             offer: Some(encode_offer(&self.offer)),
             required_features: encode_features(&self.required_features),
-            isolation: encode_isolation(self.isolation).into(),
+            execution_provider: encode_provider_policy(self.execution_provider).into(),
             pool: self.pool.clone(),
         }
     }
@@ -338,21 +338,29 @@ fn decode_format(value: i32) -> Result<PackageFormat, ExecutionWireError> {
     }
 }
 
-const fn encode_isolation(value: IsolationPolicy) -> wire::IsolationPolicy {
+const fn encode_provider_policy(value: ExecutionProviderPolicy) -> wire::ExecutionProviderPolicy {
+    use wire::ExecutionProviderPolicy as Wire;
+
     match value {
-        IsolationPolicy::Any => wire::IsolationPolicy::Any,
-        IsolationPolicy::Vm => wire::IsolationPolicy::Vm,
-        IsolationPolicy::Kvm => wire::IsolationPolicy::Kvm,
+        ExecutionProviderPolicy::Auto => Wire::Auto,
+        ExecutionProviderPolicy::Kvm => Wire::Kvm,
+        ExecutionProviderPolicy::Podman => Wire::Podman,
+        ExecutionProviderPolicy::K8sUserns => Wire::K8sUserns,
+        ExecutionProviderPolicy::K8sKata => Wire::K8sKata,
     }
 }
 
-fn decode_isolation(value: i32) -> Result<IsolationPolicy, ExecutionWireError> {
-    match wire::IsolationPolicy::try_from(value) {
-        Ok(wire::IsolationPolicy::Any) => Ok(IsolationPolicy::Any),
-        Ok(wire::IsolationPolicy::Vm) => Ok(IsolationPolicy::Vm),
-        Ok(wire::IsolationPolicy::Kvm) => Ok(IsolationPolicy::Kvm),
-        Ok(wire::IsolationPolicy::Unspecified) | Err(_) => {
-            Err(ExecutionWireError::InvalidField("isolation"))
+fn decode_provider_policy(value: i32) -> Result<ExecutionProviderPolicy, ExecutionWireError> {
+    use wire::ExecutionProviderPolicy as Wire;
+
+    match Wire::try_from(value) {
+        Ok(Wire::Auto) => Ok(ExecutionProviderPolicy::Auto),
+        Ok(Wire::Kvm) => Ok(ExecutionProviderPolicy::Kvm),
+        Ok(Wire::Podman) => Ok(ExecutionProviderPolicy::Podman),
+        Ok(Wire::K8sUserns) => Ok(ExecutionProviderPolicy::K8sUserns),
+        Ok(Wire::K8sKata) => Ok(ExecutionProviderPolicy::K8sKata),
+        Ok(Wire::Unspecified) | Err(_) => {
+            Err(ExecutionWireError::InvalidField("execution_provider"))
         }
     }
 }

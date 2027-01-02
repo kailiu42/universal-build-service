@@ -28,7 +28,7 @@ pub const MAX_PROJECT_PUBLIC_KEY_ARMORED_BYTES: usize = 65_536;
 pub const YOCTO_CAPABILITY: &str = "yocto";
 
 /// The only supported WorkerGateway session revision.
-pub const WORKER_PROTOCOL_REVISION: u32 = 5;
+pub const WORKER_PROTOCOL_REVISION: u32 = 6;
 
 pub mod worker {
     //! Dispatcher and worker wire protocols.

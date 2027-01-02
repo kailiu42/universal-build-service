@@ -29,7 +29,7 @@ mod support {
     use std::{env, fs, path::Component};
 
     use anyhow::{Context as _, Result, ensure};
-    use ubs_model::types::{ExecutionProvider, IsolationPolicy};
+    use ubs_model::types::{ExecutionProvider, ExecutionProviderPolicy};
     use ubs_proto::worker::v1::{
         ExecutionClass, JobOutcome, ResourceGrant, ResourceVector,
         session_response::Message as ToWorker,
@@ -171,7 +171,7 @@ mod support {
         worker.storage.require_lease(LEASE);
         worker.storage.require_input_capability(JOB, LEASE);
         let mut session = worker.connect().await?;
-        let selection = session.select_rpm(IsolationPolicy::Any, false)?;
+        let selection = session.select_rpm(ExecutionProviderPolicy::Auto, false)?;
         ensure!(
             selection.provider == ExecutionProvider::Podman
                 && session.hello.execution_class() == ExecutionClass::Container,

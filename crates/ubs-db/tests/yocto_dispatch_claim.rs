@@ -25,8 +25,8 @@ use ubs_db::lease::Claim;
 use ubs_db::testing::{TestDb, expire_build_job_lease, yocto_execution};
 use ubs_db::yocto::results::{YoctoWaveJob, enqueue_wave};
 use ubs_model::types::{
-    Attempt, BuildOutcome, ExecutionClass, GrantRecord, IsolationPolicy, JobId, MultibuildName,
-    ProjectName, ResourceGrant, ResourceVector,
+    Attempt, BuildOutcome, ExecutionClass, ExecutionProviderPolicy, GrantRecord, JobId,
+    MultibuildName, ProjectName, ResourceGrant, ResourceVector,
 };
 use ubs_model::yocto::{
     YoctoInputKind, YoctoInputRef, YoctoJobMode, YoctoJobSpec, YoctoLayerRef, YoctoSchemaVersion,
@@ -116,9 +116,9 @@ async fn queues_resume_and_retry_use_the_correct_kind_and_scope() {
          ), editor AS (
              INSERT INTO users (login) VALUES ('editor') RETURNING id
          )
-         INSERT INTO resource_policies (project_id, package_id, isolation_policy,
+         INSERT INTO resource_policies (project_id, package_id, execution_provider,
                                         worker_pool, updated_by)
-         SELECT $1, NULL, 'vm', 'composition-pool', id FROM editor
+         SELECT $1, NULL, 'k8s-kata', 'composition-pool', id FROM editor
          UNION ALL SELECT $1, pkg.id, 'kvm', 'package-pool', editor.id FROM pkg, editor",
     )
     .bind(f.project)
@@ -189,14 +189,23 @@ async fn queues_resume_and_retry_use_the_correct_kind_and_scope() {
                 let sibling = &page[1].candidate;
                 assert_eq!(sibling.id, other);
                 assert!(sibling.profile.is_none());
-                assert_eq!(first.candidate.policy.isolation_policy, IsolationPolicy::Vm);
+                assert_eq!(
+                    first.candidate.policy.execution_provider,
+                    ExecutionProviderPolicy::K8sKata,
+                );
                 assert_eq!(
                     first.candidate.policy.worker_pool.as_deref(),
                     Some("composition-pool"),
                 );
                 let domain = &first.domain;
                 assert_eq!((domain.id, domain.name.as_str()), (f.primary, "limited"));
-                Some((first.candidate.id, grant()))
+                Some((
+                    first.candidate.id,
+                    GrantRecord {
+                        execution_class: ExecutionClass::Kata,
+                        ..grant()
+                    },
+                ))
             },
         )
         .await
@@ -221,7 +230,10 @@ async fn queues_resume_and_retry_use_the_correct_kind_and_scope() {
     assert_eq!(retry.grant.attempt, 1);
     assert_eq!(retry.worker_id, "another-worker");
     assert!(retry.badhosts.contains(WORKER));
-    assert_eq!(retry.policy.isolation_policy, IsolationPolicy::Vm);
+    assert_eq!(
+        retry.policy.execution_provider,
+        ExecutionProviderPolicy::K8sKata,
+    );
     assert_eq!(
         retry.policy.worker_pool.as_deref(),
         Some("composition-pool")

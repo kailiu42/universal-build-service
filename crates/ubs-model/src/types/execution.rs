@@ -516,7 +516,7 @@ pub enum ExecutionRejection {
     PolicyLabels,
     #[error("session is excluded by badhost")]
     Badhost,
-    #[error("session does not meet the minimum isolation")]
+    #[error("session does not match the execution provider policy")]
     Isolation,
     #[error("KVM package execution requires a supported native architecture")]
     NonNativePackage,
@@ -557,7 +557,10 @@ impl<'a> ExecutionSession<'a> {
             return Err(Rejection::Badhost);
         }
         let capabilities = self.capabilities;
-        if !policy.isolation_policy.admits(capabilities.execution_class) {
+        if !policy
+            .execution_provider
+            .admits(capabilities.provider, capabilities.execution_class)
+        {
             return Err(Rejection::Isolation);
         }
         if let FrozenWorkload::Package {

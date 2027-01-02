@@ -38,10 +38,10 @@ for format in rpm deb arch apk; do
     dir=$capture/$format
     mkdir -- "$dir"
     primary=patch-1-1.$format
-    backend=userns isolation=any image=$pod
+    backend=userns provider=k8s-userns image=$pod
     case "$format" in
         rpm)
-            backend=kvm isolation=kvm image=$worker
+            backend=kvm provider=kvm image=$worker
             printf 'selected native KVM boot inputs run=%s.7.1\n' "$job" >"$dir/worker.log"
             ;;
         arch) primary=patch-1-1.pkg.tar.zst ;;
@@ -49,12 +49,12 @@ for format in rpm deb arch apk; do
     printf '[worker] native Pod (%s)\n' "$backend" >"$dir/build.log"
     manifest=$(write_artifacts "$dir" "$primary" 7)
     jq -n --arg format "$format" --arg primary "$primary" --arg backend "$backend" \
-        --arg isolation "$isolation" --arg image "$image" --arg install "sha256:$worker_digest" \
+        --arg provider "$provider" --arg image "$image" --arg install "sha256:$worker_digest" \
         --arg log "$(sha "$dir/build.log")" --argjson job "$job" --argjson manifest "$manifest" '
         {format: $format, project: "QA:Verify", repository: "standard", package: "patch",
          source_revision: "0123456789abcdef0123456789abcdef", arch: "x86_64",
          job_id: $job, attempt: 7, committed: true, outcome: "succeeded",
-         isolation: $isolation, backend: $backend, worker_image: $image,
+         execution_provider: $provider, backend: $backend, worker_image: $image,
          build_log_sha256: $log, install_image: $install, version: "1-1",
          primary: $primary, manifest: $manifest}
     ' >"$scratch/$format.json"
@@ -64,7 +64,7 @@ for format in rpm deb arch apk; do
         "$scratch/$format.json" >"$dir/committed.json"
 done
 jq -s --arg worker "$worker" --arg pod "$pod" '
-    {schema: 2, scope: "staging Verify", images: {worker: $worker, "pod-worker": $pod}, cases: .}
+    {schema: 3, scope: "staging Verify", images: {worker: $worker, "pod-worker": $pod}, cases: .}
 ' "$scratch"/{rpm,deb,arch,apk}.json >"$capture/capture.json"
 
 rejects() {

@@ -14,7 +14,7 @@ use ubs_dispatcher::testing::{
     FakeWorker, WORKER_BEARER, free_resources, hello, lane_hooks, offer, rpc_request, set_provider,
 };
 use ubs_model::types::{
-    BuildOutcome, DiskClass, ExecutionProvider, FailureClass, IsolationPolicy, JobId,
+    BuildOutcome, DiskClass, ExecutionProvider, ExecutionProviderPolicy, FailureClass, JobId,
     PackageFormat, ResourcePolicy,
 };
 use ubs_proto::worker::v1::{
@@ -315,7 +315,7 @@ async fn oom_retry_does_not_schedule_a_quota_above_policy_cap() -> anyhow::Resul
         .jobs
         .set_policy(&ResourcePolicy {
             cap_memory: Some(24 * GIB),
-            isolation_policy: Some(IsolationPolicy::Any),
+            execution_provider: Some(ExecutionProviderPolicy::Auto),
             ..ResourcePolicy::default()
         })
         .await?;

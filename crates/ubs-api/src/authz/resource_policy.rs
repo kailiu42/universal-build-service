@@ -1,6 +1,6 @@
 //! Field-level authorization for replacing an otherwise editable resource policy.
 
-use ubs_model::types::{IsolationPolicy, ResourcePolicy};
+use ubs_model::types::{ExecutionProviderPolicy, ResourcePolicy};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Editor {
@@ -8,18 +8,22 @@ pub(crate) enum Editor {
     Admin,
 }
 
-pub(crate) const ISOLATION_VALUES: [Option<IsolationPolicy>; 4] = [
+pub(crate) const EXECUTION_PROVIDER_VALUES: [Option<ExecutionProviderPolicy>; 6] = [
     None,
-    Some(IsolationPolicy::Any),
-    Some(IsolationPolicy::Vm),
-    Some(IsolationPolicy::Kvm),
+    Some(ExecutionProviderPolicy::Auto),
+    Some(ExecutionProviderPolicy::Kvm),
+    Some(ExecutionProviderPolicy::Podman),
+    Some(ExecutionProviderPolicy::K8sUserns),
+    Some(ExecutionProviderPolicy::K8sKata),
 ];
 
-/// The scope being edited and, for a package, its project's explicit isolation.
+/// The scope being edited and, for a package, its project's explicit provider.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Scope {
     Project,
-    Package { project: Option<IsolationPolicy> },
+    Package {
+        project: Option<ExecutionProviderPolicy>,
+    },
 }
 
 impl Scope {
@@ -35,8 +39,12 @@ impl Scope {
         }
         [
             (
-                "isolation_policy",
-                !self.may_set_isolation(editor, old.isolation_policy, new.isolation_policy),
+                "execution_provider",
+                !self.may_set_execution_provider(
+                    editor,
+                    old.execution_provider,
+                    new.execution_provider,
+                ),
             ),
             ("worker_pool", old.worker_pool != new.worker_pool),
             ("cap_cpu", old.cap_cpu != new.cap_cpu),
@@ -49,83 +57,52 @@ impl Scope {
     }
 
     /// Reports whether an editor may set an explicit value or restore inheritance.
-    pub(crate) fn may_set_isolation(
+    pub(crate) fn may_set_execution_provider(
         self,
         editor: Editor,
-        old: Option<IsolationPolicy>,
-        new: Option<IsolationPolicy>,
+        old: Option<ExecutionProviderPolicy>,
+        new: Option<ExecutionProviderPolicy>,
     ) -> bool {
         if matches!(editor, Editor::Admin) {
             return true;
         }
-        let preserves_isolation = |other| effective(new, other) >= effective(old, other);
-        match self {
-            // VM and KVM children cannot regress unless the Any child also regresses.
-            // The unset child must be checked separately because it uses the VM default.
-            Self::Project => {
-                preserves_isolation(None) && preserves_isolation(Some(IsolationPolicy::Any))
-            }
-            Self::Package { project } => preserves_isolation(project),
-        }
+        let fallback = match self {
+            Self::Project => ExecutionProviderPolicy::Auto,
+            Self::Package { project } => project.unwrap_or_default(),
+        };
+        let old = old.unwrap_or(fallback);
+        old == ExecutionProviderPolicy::Auto || old == new.unwrap_or(fallback)
     }
-}
-
-fn effective(a: Option<IsolationPolicy>, b: Option<IsolationPolicy>) -> IsolationPolicy {
-    a.max(b).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
-    use ubs_model::types::EffectivePolicy;
-
     use super::*;
-
-    fn merged(
-        project: Option<IsolationPolicy>,
-        package: Option<IsolationPolicy>,
-    ) -> IsolationPolicy {
-        let project = project.map(|isolation| ResourcePolicy {
-            isolation_policy: Some(isolation),
-            ..Default::default()
-        });
-        let package = package.map(|isolation| ResourcePolicy {
-            isolation_policy: Some(isolation),
-            ..Default::default()
-        });
-        EffectivePolicy::merge(project.as_ref(), package.as_ref()).isolation_policy
-    }
+    use ExecutionProviderPolicy::{Auto, K8sKata, K8sUserns, Kvm, Podman};
 
     #[test]
-    fn project_edits_preserve_effective_isolation_for_every_child() {
-        for old in ISOLATION_VALUES {
-            for new in ISOLATION_VALUES {
-                let preserves_all = ISOLATION_VALUES
-                    .into_iter()
-                    .all(|child| merged(new, child) >= merged(old, child));
-                assert_eq!(
-                    Scope::Project.may_set_isolation(Editor::Maintainer, old, new),
-                    preserves_all,
-                    "project {old:?} -> {new:?}",
-                );
-                assert!(Scope::Project.may_set_isolation(Editor::Admin, old, new));
-            }
-        }
-    }
-
-    #[test]
-    fn package_edits_preserve_effective_isolation_under_every_parent() {
-        for project in ISOLATION_VALUES {
-            let scope = Scope::Package { project };
-            for old in ISOLATION_VALUES {
-                for new in ISOLATION_VALUES {
-                    assert_eq!(
-                        scope.may_set_isolation(Editor::Maintainer, old, new),
-                        merged(project, new) >= merged(project, old),
-                        "package {old:?} -> {new:?} under {project:?}",
-                    );
-                    assert!(scope.may_set_isolation(Editor::Admin, old, new));
-                }
-            }
+    fn maintainers_can_pin_auto_but_cannot_switch_or_relax_concrete_providers() {
+        let package = Scope::Package {
+            project: Some(K8sKata),
+        };
+        for (scope, old, new, allowed) in [
+            (Scope::Project, None, Some(Kvm), true),
+            (Scope::Project, Some(Kvm), None, false),
+            (Scope::Project, Some(Kvm), Some(Podman), false),
+            (Scope::Project, Some(Podman), Some(Kvm), false),
+            (package, None, Some(K8sKata), true),
+            (package, Some(K8sKata), None, true),
+            (package, None, Some(Auto), false),
+            (package, None, Some(K8sUserns), false),
+            (package, Some(Kvm), None, false),
+            (package, Some(Auto), Some(K8sUserns), true),
+        ] {
+            assert_eq!(
+                scope.may_set_execution_provider(Editor::Maintainer, old, new),
+                allowed,
+                "{scope:?}: {old:?} -> {new:?}",
+            );
+            assert!(scope.may_set_execution_provider(Editor::Admin, old, new));
         }
     }
 
@@ -188,7 +165,7 @@ mod tests {
         }
 
         let edited = ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Kvm),
+            execution_provider: Some(Kvm),
             max_jobs: Some(4),
             capabilities: ["gpu".to_owned()].into(),
             ..filled.clone()
@@ -200,7 +177,7 @@ mod tests {
         );
         assert_eq!(
             Scope::Project.denied_fields(Editor::Maintainer, &edited, &filled),
-            ["isolation_policy"],
+            ["execution_provider"],
         );
     }
 }

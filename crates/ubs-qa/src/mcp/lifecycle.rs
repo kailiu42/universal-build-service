@@ -178,7 +178,7 @@ pub(super) async fn create_project(
     tools: &Tools<'_>,
     project: &str,
     base: &str,
-    isolation: &str,
+    provider: &str,
     pool: &str,
     config: Option<&str>,
 ) -> Result<()> {
@@ -218,7 +218,7 @@ pub(super) async fn create_project(
             .any(|node| node.has_tag_name("arch") && node.text() == Some(ARCH)),
         "MCP-created repository differs from requested base or architecture"
     );
-    project_worker(tools, project, isolation, pool).await?;
+    project_worker(tools, project, provider, pool).await?;
     if let Some(config) = config {
         let selector = json!({"action": "get_prjconf", "project": project});
         let before = tools.call("ubs_meta_read", selector.clone()).await?;
@@ -243,7 +243,7 @@ pub(super) async fn create_project(
 pub(super) async fn project_worker(
     tools: &Tools<'_>,
     project: &str,
-    isolation: &str,
+    provider: &str,
     pool: &str,
 ) -> Result<()> {
     let policy = tools
@@ -258,20 +258,20 @@ pub(super) async fn project_worker(
             json!({
                 "action": "put_project_resource_policy", "project": project,
                 "if_match": string(&policy, "/structuredContent/revision")?,
-                "body": json!({"isolation_policy": isolation, "worker_pool": pool}).to_string()
+                "body": json!({"execution_provider": provider, "worker_pool": pool}).to_string()
             }),
         )
         .await?;
     ensure!(
         policy
-            .pointer("/structuredContent/data/effective/isolation_policy")
+            .pointer("/structuredContent/data/effective/execution_provider")
             .and_then(Value::as_str)
-            == Some(isolation)
+            == Some(provider)
             && policy
                 .pointer("/structuredContent/data/effective/worker_pool")
                 .and_then(Value::as_str)
                 == Some(pool),
-        "MCP project resource policy did not select {isolation}/{pool}"
+        "MCP project resource policy did not select {provider}/{pool}"
     );
     Ok(())
 }
@@ -754,13 +754,13 @@ async fn lifecycle(
     output: &Path,
     checks: &mut ArtifactChecks<'_>,
 ) -> Result<()> {
-    let (config, isolation, pool) = if package == DEB {
-        (DEB_CONFIG, "any", "qa-pod-worker")
+    let (config, provider, pool) = if package == DEB {
+        (DEB_CONFIG, "k8s-userns", "qa-pod-worker")
     } else {
         (RPM_CONFIG, "kvm", "qa-kvm")
     };
     let built = async {
-        create_project(tools, project, base, isolation, pool, Some(config)).await?;
+        create_project(tools, project, base, provider, pool, Some(config)).await?;
         create_key(tools, project).await?;
         exercise(tools, project, package, files, output, checks).await
     }

@@ -858,11 +858,15 @@ without `worker.enabled: true`, `worker.privileged: true` and a nonempty
 worker ID is the node name, not the ephemeral Pod name. Keep the node
 selections disjoint across worker DaemonSets using the same gateway.
 
-Projects default to VM isolation (`vm`), which permits native KVM and
-certified Kata, not user namespaces. An explicit `kvm` policy permits
-only KVM, not Kata. Do not automatically relax isolation policies to move
-builds between pools. When no suitable worker matches the effective
-policy, the build stays `scheduled` and its `details` explains why.
+Resource Policy's `execution_provider` is resolved from the package
+setting first, then the project setting, then `auto`. An explicit
+package `auto` overrides a specific project provider; leave the package
+field unset to inherit. `auto` permits any otherwise eligible provider.
+Use `kvm`, `podman`, `k8s-userns`, or `k8s-kata` to require an exact
+provider. For example, `kvm` never selects Kata. Do not automatically
+relax policy when moving builds between pools. When no suitable worker
+matches the effective policy, the build stays `scheduled` and its
+`details` explains why.
 
 The dispatcher matches a frozen package format against offers in the
 requested pool. Use distinct KVM and Pod pools for packages. Group
@@ -870,9 +874,9 @@ repositories by intended pool and set the project or package resource
 policy's `worker_pool` and any required policy labels. Route PESIGN work
 only to its certified native KVM RPM pool. For build-only Yocto, the eligible
 pool must also include separately deployed, authorized KVM or Podman
-preparation workers that match the effective isolation policy and exact
-executor digest. Route Yocto hard disk contracts only to KVM. See
-[Build-only Yocto](docs/k3s-pod-worker.md#build-only-yocto).
+preparation workers that match the exact executor digest. Use `auto` for
+this mixed-provider workflow. Route Yocto hard disk contracts only to KVM.
+See [Build-only Yocto](docs/k3s-pod-worker.md#build-only-yocto).
 
 For Debian, convert legacy standalone `debian.control` recipes to `.dsc`
 with their declared sources. `debbuild` and other legacy recipe engines
@@ -912,12 +916,12 @@ Inventory policies that require `native-kvm-{rpm,deb,arch,apk}-v1`,
 constraint before cutover, or abort. A dedicated pool can replace a label only
 if you can keep that pool limited to the same certified capabilities as workers
 are added or changed. A pool name is not an authorization boundary. For native
-KVM, also preserve `kvm` isolation and frozen project boot input.
+KVM, also preserve `kvm` execution and frozen project boot input.
 For Yocto, preserve its dedicated pool and executor; for PESIGN,
 preserve the package allowlist and restrict both rounds to certified native
 KVM RPM. Keep custom labels, pool restrictions and resource limits. Do not
-simply remove a label or weaken `isolation_policy`. The dispatcher refuses to
-start while a live policy still references a retired routing label.
+simply remove a label or broaden `execution_provider`. The dispatcher refuses
+to start while a live policy still references a retired routing label.
 
 Stage the new worker binaries and configuration on the intended hosts. Run
 qualification there and independently verify each offer against the deployment's
@@ -1232,31 +1236,29 @@ an upgrade (expand/contract). Keep the database migration advisory lock
 enabled. For runtime database settings, `global.config` overrides chart
 defaults and `migrations.config` overrides both for the migration Job.
 
-### Upgrade for worker isolation
+### Cut over execution provider policy and WorkerGateway to revision 6
 
-Roll out this upgrade in stages. Keep component image tags unchanged
-until their turn and wait for each rollout to finish before proceeding:
+Drain leases and stop dispatch and all old workers before upgrading.
+Stop old schema consumers before running the database migration. Upgrade
+the API, Web UI, scheduler, dispatcher and other control-plane components
+together. Reconnect only revision-6 workers after the upgraded control plane
+is ready. Do not use an automatic rollback that would mix versions.
 
-1. Run the database migrations with the new migration image.
-2. Upgrade every repostore shard. An older repostore rejects result
-   commits that include the new telemetry field.
-3. Upgrade the scheduler for each architecture.
-4. Upgrade the dispatcher. Do not rely on isolation policies until all
-   old dispatcher replicas have exited; they do not enforce the policies.
-5. Upgrade the drained workers as described in [Build workers](#build-workers).
+Review project and package policies before reopening dispatch. The
+migration converts stored `any` to `auto`, `vm` to `k8s-kata`, and
+preserves `kvm`. Unset policies now default to `auto` if there is no
+project setting to inherit. Pin projects and packages that require native
+KVM to `kvm`, including any that relied on the former VM default.
+Scheduled jobs use the effective policy at dispatch; they do not need
+to be requeued for this cutover.
 
-Outside disposable kind, an administrator with a browser session can
-`GET /ui-api/v1/projects/{project}/resource-policy` and then `PUT` the
-replacement at the same URL. Keep the other stored policy fields
-unchanged, set `"isolation_policy": "any"` only for projects that should
-allow user-namespace builds, and send the GET response's `ETag` as
-`If-Match` and the session's CSRF token as `X-CSRF-Token`. Package-level
-restrictions may still require stronger isolation. Do not relax policy
-for projects that require VM isolation.
-
-Do not downgrade the dispatcher to a version that ignores isolation
-policies, or downgrade repostore while a newer dispatcher can send
-telemetry. Do not use an automatic rollback that would mix those versions.
+To edit a project as a browser administrator, `GET` and then `PUT`
+`/ui-api/v1/projects/{project}/resource-policy`. Set `execution_provider`
+in the replacement body, preserve the other stored fields, and send the
+GET response's `ETag` as `If-Match` and the session's CSRF token as
+`X-CSRF-Token`. Verify the effective package policy before reopening its
+pool: `GET /ubs/v1/projects/{project}/packages/{package}/build-isolation`
+returns it in `execution_provider`.
 
 ### Configure Yocto scheduling
 
@@ -1329,8 +1331,8 @@ field as unknown and will not start, even if the list is empty.
 
 Earlier dispatcher versions fall back to `[kvm, xen, zvm]` when the
 setting is removed. The scheduler never populated the legacy job
-constraints that used this list. Use project or package `isolation_policy`
-to set isolation requirements.
+constraints that used this list. Use project or package `execution_provider`
+to restrict builds to a specific provider.
 
 Before rollout, validate the rendered dispatcher configuration with the
 new `ubs-admin`, using the same environment overrides as the dispatcher:

@@ -1,4 +1,4 @@
-//! Build isolation, result, artifact, log, and rebuild endpoints.
+//! Build execution policy, result, artifact, log, and rebuild endpoints.
 
 use std::borrow::Cow;
 use std::io::{self, Write as _};
@@ -8,7 +8,7 @@ use bytes::Bytes;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use ubs_model::types::{IsolationPolicy, MultibuildName};
+use ubs_model::types::{ExecutionProviderPolicy, MultibuildName};
 use ubs_model::xml::{self, ApiStatus, BinaryList, Directory, ResultList};
 
 use super::Remote;
@@ -118,9 +118,9 @@ pub struct RebuildQuery<'a> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BuildIsolation<'a> {
+struct BuildExecutionProvider<'a> {
     #[serde(borrow)]
-    isolation_policy: Cow<'a, str>,
+    execution_provider: Cow<'a, str>,
 }
 
 #[derive(Deserialize)]
@@ -165,16 +165,16 @@ pub fn validate_binary_name(name: &str) -> Result<(), ApiError> {
 }
 
 impl Remote<'_> {
-    /// Fetch the current effective build isolation for a source package, not a build flavor.
+    /// Fetch the effective execution provider policy for a source package, not a build flavor.
     ///
     /// # Errors
     ///
     /// Returns request, authentication, or HTTP errors, or an error for an invalid policy response.
-    pub async fn build_isolation(
+    pub async fn build_execution_provider(
         &self,
         project: &str,
         package: &str,
-    ) -> Result<IsolationPolicy, ApiError> {
+    ) -> Result<ExecutionProviderPolicy, ApiError> {
         let path = [
             "ubs",
             "v1",
@@ -196,14 +196,14 @@ impl Remote<'_> {
         if !body.trim_ascii_start().starts_with(b"{") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "expected a JSON object in the build isolation response",
+                "expected a JSON object in the build execution provider response",
             )
             .into());
         }
-        let policy: BuildIsolation<'_> = serde_json::from_slice(&body)
+        let policy: BuildExecutionProvider<'_> = serde_json::from_slice(&body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         policy
-            .isolation_policy
+            .execution_provider
             .parse()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).into())
     }

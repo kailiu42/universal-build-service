@@ -10308,7 +10308,7 @@
       "EffectiveResourcePolicy": {
         "type": "object",
         "required": [
-          "isolation_policy",
+          "execution_provider",
           "worker_pool",
           "capabilities",
           "max_jobs",
@@ -10338,8 +10338,8 @@
               "type": "string"
             }
           },
-          "isolation_policy": {
-            "$ref": "#/components/schemas/ResourceIsolation"
+          "execution_provider": {
+            "$ref": "#/components/schemas/ResourceExecutionProvider"
           },
           "max_jobs": {
             "type": ["integer", "null"],
@@ -11436,9 +11436,9 @@
           }
         }
       },
-      "ResourceIsolation": {
+      "ResourceExecutionProvider": {
         "type": "string",
-        "enum": ["any", "vm", "kvm"]
+        "enum": ["auto", "kvm", "podman", "k8s-userns", "k8s-kata"]
       },
       "ResourceOptions": {
         "type": "object",
@@ -11531,10 +11531,10 @@
               "type": "string"
             }
           },
-          "isolation_policy": {
+          "execution_provider": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/ResourceIsolation"
+                "$ref": "#/components/schemas/ResourceExecutionProvider"
               },
               {
                 "type": "null"
@@ -11554,24 +11554,24 @@
       },
       "ResourcePolicyPermissions": {
         "type": "object",
-        "required": ["edit", "admin_fields", "allowed_isolation"],
+        "required": ["edit", "admin_fields", "allowed_execution_providers"],
         "properties": {
           "admin_fields": {
             "type": "boolean"
           },
-          "allowed_isolation": {
+          "allowed_execution_providers": {
             "type": "array",
             "items": {
               "oneOf": [
                 {
-                  "$ref": "#/components/schemas/ResourceIsolation"
+                  "$ref": "#/components/schemas/ResourceExecutionProvider"
                 },
                 {
                   "type": "null"
                 }
               ]
             },
-            "description": "Isolation overrides the caller may set; null restores inheritance."
+            "description": "Execution providers the caller may select; null restores inheritance."
           },
           "edit": {
             "type": "boolean"

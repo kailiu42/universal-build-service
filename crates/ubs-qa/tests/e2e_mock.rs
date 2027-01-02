@@ -408,7 +408,7 @@ async fn respond_bff(server: &Server, request: Request) -> Response {
         (&Method::GET, POLICY_PATH, Some("__Host-ubs_session=session")) => {
             let policy = server.worker_policy.lock().expect("mock policy");
             let effective = if matches!(server.mode, Mode::WrongWorkerPool) {
-                json!({"isolation_policy": "kvm", "worker_pool": "wrong-pool"})
+                json!({"execution_provider": "kvm", "worker_pool": "wrong-pool"})
             } else {
                 json!(&*policy)
             };
@@ -429,7 +429,7 @@ async fn respond_bff(server: &Server, request: Request) -> Response {
             let policy: Value = serde_json::from_slice(&bytes).expect("mock policy JSON");
             assert_eq!(
                 policy,
-                json!({"isolation_policy": "kvm", "worker_pool": "qa-kvm"})
+                json!({"execution_provider": "kvm", "worker_pool": "qa-kvm"})
             );
             *server.worker_policy.lock().expect("mock policy") = Some(policy.clone());
             // Deliberately return the requested policy even in WrongWorkerPool:

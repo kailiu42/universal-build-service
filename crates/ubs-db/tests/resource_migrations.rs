@@ -11,6 +11,73 @@ use ubs_model::types::WaitReason;
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 #[tokio::test]
+async fn execution_provider_upgrade_translates_explicit_policies_and_keeps_nulls() {
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(20270101041204, pool)
+        .await
+        .expect("apply the last migration before provider policies");
+    let (repository, _) = seed_repository(pool).await;
+    sqlx::query(
+        "WITH target AS (SELECT project_id FROM repositories WHERE id = $1),
+              editor AS (INSERT INTO users (login) VALUES ('editor') RETURNING id),
+              seeded AS (
+                  INSERT INTO packages (project_id, name)
+                  SELECT project_id, name FROM target CROSS JOIN
+                      (VALUES ('any'), ('kvm'), ('vm')) AS legacy(name)
+                  RETURNING id, project_id, name
+              )
+         INSERT INTO resource_policies (project_id, package_id, isolation_policy, updated_by)
+         SELECT project_id, seeded.id, name, editor.id FROM seeded CROSS JOIN editor
+         UNION ALL
+         SELECT project_id, NULL, NULL, editor.id FROM target CROSS JOIN editor",
+    )
+    .bind(repository)
+    .execute(pool)
+    .await
+    .expect("write legacy explicit and unset policies");
+
+    MIGRATOR
+        .run_to(20270102000100, pool)
+        .await
+        .expect("migrate to execution provider policies");
+    let policies: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(package.name, 'unset'), policy.execution_provider
+         FROM resource_policies AS policy
+         LEFT JOIN packages AS package ON package.id = policy.package_id
+         ORDER BY package.name NULLS LAST",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the migrated project and package provider policies");
+    assert_eq!(
+        policies,
+        [
+            ("any".into(), Some("auto".into())),
+            ("kvm".into(), Some("kvm".into())),
+            ("vm".into(), Some("k8s-kata".into())),
+            ("unset".into(), None),
+        ],
+    );
+
+    for obsolete in ["any", "vm"] {
+        let error = sqlx::query(
+            "UPDATE resource_policies SET execution_provider = $1 WHERE package_id IS NULL",
+        )
+        .bind(obsolete)
+        .execute(pool)
+        .await
+        .expect_err("the new constraint must reject obsolete policies");
+        assert_eq!(
+            error.as_database_error().and_then(|err| err.constraint()),
+            Some("resource_policies_execution_provider_check"),
+        );
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn retry_state_upgrade_preserves_in_flight_attempt_and_legacy_writes() {
     const CHECKS: &str = "SELECT convalidated FROM pg_constraint
                           WHERE conrelid = 'build_jobs'::regclass AND conname IN

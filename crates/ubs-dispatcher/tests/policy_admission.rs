@@ -19,8 +19,8 @@ use ubs_dispatcher::{
     },
 };
 use ubs_model::types::{
-    DiskClass, ExecutionClass as ModelClass, ExecutionProvider, IsolationPolicy, PackageFormat,
-    ResourcePolicy, WaitReason,
+    DiskClass, ExecutionClass as ModelClass, ExecutionProvider, ExecutionProviderPolicy,
+    PackageFormat, ResourcePolicy, WaitReason,
 };
 use ubs_proto::WORKER_PROTOCOL_REVISION;
 use ubs_proto::execution::{Selection, encode_offer};
@@ -29,7 +29,7 @@ use ubs_proto::worker::v1::{ExecutionClass, Heartbeat, Ready, session_request::M
 use common::{DEADLINE, Fixture, assign};
 
 #[tokio::test]
-async fn vm_job_waits_for_a_vm_and_clears_its_reason_when_claimed() {
+async fn kata_job_waits_for_kata_and_clears_its_reason_when_claimed() {
     let fixture = Fixture::start().await;
     let redis = TestRedis::start().await;
     let redis_client = redis.redis();
@@ -37,12 +37,12 @@ async fn vm_job_waits_for_a_vm_and_clears_its_reason_when_claimed() {
     fixture
         .jobs
         .set_policy(&ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Vm),
+            execution_provider: Some(ExecutionProviderPolicy::K8sKata),
             ..ResourcePolicy::default()
         })
         .await
         .unwrap();
-    let id = fixture.enqueue("requires-vm").await;
+    let id = fixture.enqueue("requires-kata").await;
     let (mut container, _) = replica.connect(WORKER_BEARER, hello("container", 1)).await;
     container
         .send(Message::Heartbeat(Heartbeat::default()))
@@ -74,7 +74,7 @@ async fn vm_job_waits_for_a_vm_and_clears_its_reason_when_claimed() {
         }
     })
     .await
-    .expect("leader classifies the unmatched VM job");
+    .expect("leader classifies the unmatched Kata job");
 
     // A claim scan can lock the row even when policy rejects the worker.
     // Offer credit only after maintenance has classified the unlocked row.
@@ -97,14 +97,17 @@ async fn vm_job_waits_for_a_vm_and_clears_its_reason_when_claimed() {
         ExecutionProvider::Kubernetes,
         ExecutionClass::Kata,
     );
-    let (mut vm, welcome) = replica.connect(WORKER_BEARER, profile).await;
+    let (mut kata, welcome) = replica.connect(WORKER_BEARER, profile).await;
     assert_eq!(welcome.protocol_revision, WORKER_PROTOCOL_REVISION);
-    let assignment = assign(&mut vm).await;
+    let assignment = assign(&mut kata).await;
     assert_eq!(assignment.job_id, u64::try_from(id.get()).unwrap());
     let selection = Selection::from_wire(assignment.selection.as_ref().unwrap()).unwrap();
     assert_eq!(selection.provider, ExecutionProvider::Kubernetes);
     assert_eq!(selection.execution_class, ModelClass::Kata);
-    assert_eq!(selection.isolation, IsolationPolicy::Vm);
+    assert_eq!(
+        selection.execution_provider,
+        ExecutionProviderPolicy::K8sKata
+    );
     let jobs = list_target_jobs(&mut conn, &fixture.jobs.target)
         .await
         .unwrap();
@@ -117,7 +120,7 @@ async fn vm_job_waits_for_a_vm_and_clears_its_reason_when_claimed() {
             .is_err()
     );
 
-    drop((conn, container, vm, replica));
+    drop((conn, container, kata, replica));
     leader.await.unwrap();
     redis.close().await;
     fixture.close().await;

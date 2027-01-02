@@ -25,7 +25,7 @@ use ubs_db::{
     },
 };
 use ubs_model::types::{
-    EffectivePolicy, IsolationPolicy, PackageName, ProjectName, ResourcePolicy,
+    EffectivePolicy, ExecutionProviderPolicy, PackageName, ProjectName, ResourcePolicy,
 };
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -35,7 +35,7 @@ use crate::{
     auth::Principal,
     authz::{
         Denial, LockMode, Subject,
-        resource_policy::{Editor, ISOLATION_VALUES, Scope},
+        resource_policy::{EXECUTION_PROVIDER_VALUES, Editor, Scope},
     },
     error::ApiError,
     mcp::{
@@ -69,18 +69,24 @@ pub(in crate::ui) fn router() -> OpenApiRouter<AppState> {
 
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
-enum ResourceIsolation {
-    Any,
-    Vm,
+enum ResourceExecutionProvider {
+    Auto,
     Kvm,
+    Podman,
+    #[serde(rename = "k8s-userns")]
+    K8sUserns,
+    #[serde(rename = "k8s-kata")]
+    K8sKata,
 }
 
-impl From<IsolationPolicy> for ResourceIsolation {
-    fn from(value: IsolationPolicy) -> Self {
+impl From<ExecutionProviderPolicy> for ResourceExecutionProvider {
+    fn from(value: ExecutionProviderPolicy) -> Self {
         match value {
-            IsolationPolicy::Any => Self::Any,
-            IsolationPolicy::Vm => Self::Vm,
-            IsolationPolicy::Kvm => Self::Kvm,
+            ExecutionProviderPolicy::Auto => Self::Auto,
+            ExecutionProviderPolicy::Kvm => Self::Kvm,
+            ExecutionProviderPolicy::Podman => Self::Podman,
+            ExecutionProviderPolicy::K8sUserns => Self::K8sUserns,
+            ExecutionProviderPolicy::K8sKata => Self::K8sKata,
         }
     }
 }
@@ -88,7 +94,7 @@ impl From<IsolationPolicy> for ResourceIsolation {
 #[derive(ToSchema)]
 #[expect(dead_code, reason = "schema for ubs_model::types::ResourcePolicy")]
 struct ResourcePolicyFields {
-    isolation_policy: Option<ResourceIsolation>,
+    execution_provider: Option<ResourceExecutionProvider>,
     worker_pool: Option<String>,
     #[schema(required = false)]
     capabilities: Vec<String>,
@@ -105,7 +111,7 @@ struct ResourcePolicyFields {
 #[derive(ToSchema)]
 #[expect(dead_code, reason = "schema for ubs_model::types::EffectivePolicy")]
 struct EffectiveResourcePolicy {
-    isolation_policy: ResourceIsolation,
+    execution_provider: ResourceExecutionProvider,
     #[schema(required)]
     worker_pool: Option<String>,
     capabilities: Vec<String>,
@@ -140,8 +146,8 @@ struct ResourcePolicyDocument {
 struct ResourcePolicyPermissions {
     edit: bool,
     admin_fields: bool,
-    /// Isolation overrides the caller may set; null restores inheritance.
-    allowed_isolation: Vec<Option<ResourceIsolation>>,
+    /// Execution providers the caller may select; null restores inheritance.
+    allowed_execution_providers: Vec<Option<ResourceExecutionProvider>>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -337,7 +343,7 @@ impl Snapshot {
     fn scope(&self) -> Scope {
         if self.target.package.is_some() {
             Scope::Package {
-                project: stored_policy(self.project.as_ref()).and_then(|p| p.isolation_policy),
+                project: stored_policy(self.project.as_ref()).and_then(|p| p.execution_provider),
             }
         } else {
             Scope::Project
@@ -384,14 +390,16 @@ impl Snapshot {
             (None, None)
         };
         let scope = self.scope();
-        let current = local.and_then(|r| r.policy.isolation_policy);
+        let current = local.and_then(|r| r.policy.execution_provider);
         let permissions = ResourcePolicyPermissions {
             edit: editor.is_some(),
             admin_fields: matches!(editor, Some(Editor::Admin)),
-            allowed_isolation: editor.map_or_else(Vec::new, |editor| {
-                ISOLATION_VALUES
+            allowed_execution_providers: editor.map_or_else(Vec::new, |editor| {
+                EXECUTION_PROVIDER_VALUES
                     .into_iter()
-                    .filter(|&candidate| scope.may_set_isolation(editor, current, candidate))
+                    .filter(|&candidate| {
+                        scope.may_set_execution_provider(editor, current, candidate)
+                    })
                     .map(|candidate| candidate.map(Into::into))
                     .collect()
             }),

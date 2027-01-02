@@ -92,11 +92,13 @@ enum ExecutionFeature {
   EXECUTION_FEATURE_PESIGN_FOLLOWUP = 1;
 }
 
-enum IsolationPolicy {
-  ISOLATION_POLICY_UNSPECIFIED = 0;
-  ISOLATION_POLICY_ANY = 1;
-  ISOLATION_POLICY_VM = 2;
-  ISOLATION_POLICY_KVM = 3;
+enum ExecutionProviderPolicy {
+  EXECUTION_PROVIDER_POLICY_UNSPECIFIED = 0;
+  EXECUTION_PROVIDER_POLICY_AUTO = 1;
+  EXECUTION_PROVIDER_POLICY_KVM = 2;
+  EXECUTION_PROVIDER_POLICY_PODMAN = 3;
+  EXECUTION_PROVIDER_POLICY_K8S_USERNS = 4;
+  EXECUTION_PROVIDER_POLICY_K8S_KATA = 5;
 }
 
 message ExecutionOffer {
@@ -137,12 +139,15 @@ message YoctoOffer {
 }
 
 message ExecutionSelection {
+  reserved 5;
+  reserved "isolation";
+
   ExecutionProvider provider = 1;
   ExecutionClass execution_class = 2;
   ExecutionOffer offer = 3;
   repeated ExecutionFeature required_features = 4;
-  IsolationPolicy isolation = 5;
   string pool = 6;
+  ExecutionProviderPolicy execution_provider = 7;
 }
 
 message ResourceVector {

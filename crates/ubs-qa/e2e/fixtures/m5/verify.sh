@@ -29,7 +29,7 @@ jq -es '
     def positive: type == "number" and . > 0 and . <= 9007199254740991 and floor == .;
     def role: if .backend == "kvm" then "worker" else "pod-worker" end;
     select(length == 1) | .[0] |
-    .schema == 2 and .scope == "staging Verify" and
+    .schema == 3 and .scope == "staging Verify" and
     (.images | type == "object" and keys == ["pod-worker", "worker"] and all(.[]; image)) and
     .images.worker != .images["pod-worker"] and
     (.images as $images | .cases |
@@ -42,9 +42,9 @@ jq -es '
             (.job_id | positive) and (.attempt | positive) and
             .committed == true and .outcome == "succeeded" and
             (.arch == "x86_64" or .arch == "aarch64") and
-            (if .format == "rpm" then .isolation == "kvm" and .backend == "kvm"
-             else .isolation == "vm" and .backend == "kata" or
-                  .isolation == "any" and .backend == "userns" end) and
+            (if .format == "rpm" then .execution_provider == "kvm" and .backend == "kvm"
+             else .execution_provider == "k8s-kata" and .backend == "kata" or
+                  .execution_provider == "k8s-userns" and .backend == "userns" end) and
             .worker_image == $images[role] and
             (.build_log_sha256 | sha) and
             (.install_image | type == "string" and test("^sha256:[a-f0-9]{64}$")) and

@@ -305,9 +305,10 @@ build queue, storage shards and signer. Override `worker.config.gateway.url` and
 Use the same kind provider for all commands, and do not enable privileged
 workloads on a shared cluster.
 
-This worker runs RPM builds only and satisfies default VM isolation (`vm`).
-Do not relax the project isolation policy. If no worker matches the
-effective policy, the build remains `scheduled`; read `details` in
+This worker runs RPM builds only and matches `execution_provider: kvm`
+or the default `auto`. Use `kvm` for tests that specifically require
+native KVM. If no worker matches the effective policy, the build remains
+`scheduled`; read `details` in
 `ubsc results --xml` for the reason. For a separate test of a certified
 native Pod worker, use the [Pod worker guide](../helm/ubs/docs/k3s-pod-worker.md).
 

@@ -32,8 +32,8 @@ use ubs_dispatcher::testing::{
     FakeWorker, WORKER_BEARER, hello, lane_hooks, offer, rpc_request, set_provider, settings,
 };
 use ubs_model::types::{
-    ExecutionProvider, IsolationPolicy, JobId, OfferedWorkload, PackageFormat, ProjectName, Prpa,
-    RepoName, ResourcePolicy, YoctoExecutor,
+    ExecutionProvider, ExecutionProviderPolicy, JobId, OfferedWorkload, PackageFormat, ProjectName,
+    Prpa, RepoName, ResourcePolicy, YoctoExecutor,
 };
 use ubs_model::yocto::{
     YoctoCheckOverride, YoctoCheckPolicy, YoctoExecution, YoctoInputKind, YoctoInputRef,
@@ -558,13 +558,14 @@ async fn preparation_resumes_across_replicas_and_fences_the_previous_lease() -> 
 }
 
 #[tokio::test]
-async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Result<()> {
+async fn typed_lane_enforces_executor_pool_labels_and_provider() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let composition = Composition::create(&fixture).await?;
     composition
         .set_policy(
             &fixture,
             &ResourcePolicy {
+                execution_provider: Some(ExecutionProviderPolicy::Kvm),
                 worker_pool: Some("fixture".into()),
                 capabilities: ["a-feature".to_owned()].into(),
                 ..ResourcePolicy::default()
@@ -583,7 +584,7 @@ async fn typed_lane_enforces_executor_pool_labels_and_isolation() -> anyhow::Res
             },
         ),
         (
-            "class",
+            "provider",
             yocto_worker("container", ExecutionClass::Container),
         ),
         (
@@ -1592,7 +1593,7 @@ async fn yocto_retries_only_the_oom_failure() -> anyhow::Result<()> {
         .set_policy(
             &fixture,
             &ResourcePolicy {
-                isolation_policy: Some(IsolationPolicy::Any),
+                execution_provider: Some(ExecutionProviderPolicy::Auto),
                 ..ResourcePolicy::default()
             },
         )

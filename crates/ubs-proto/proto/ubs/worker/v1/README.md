@@ -26,7 +26,7 @@ authenticate OIDC, look up leases, or read or write storage.
   particular, unknown or unspecified execution discriminants are invalid.
   Do not log raw messages or credentials when reporting unknown content.
 - Both `Hello.protocol_revision` and `Welcome.protocol_revision` must equal
-  `ubs_proto::WORKER_PROTOCOL_REVISION` (5). This is an atomic deployment
+  `ubs_proto::WORKER_PROTOCOL_REVISION` (6). This is an atomic deployment
   cutover, not a negotiated minimum. Preserving existing protobuf field
   numbers does not authorize mixed-revision sessions.
 
@@ -51,7 +51,7 @@ and dependency lists can make an assignment several MiB.
    attempt and, within that attempt, the highest lease ID is considered for
    resume. The dispatcher discards older attempts and ignores duplicate entries
    for the same attempt. A successful handshake returns `Welcome` with the
-   session ID, revision 5, and heartbeat interval in seconds.
+   session ID, protocol revision, and heartbeat interval in seconds.
    `UpgradeRequired` gives a minimum worker version and reason if an upgrade
    is required.
 2. **Advertise capacity.** An active worker sends `Ready` with its free slots
@@ -114,10 +114,12 @@ isolation. Reserved legacy workload labels, including `yocto` and
 `pesign-followup-v1`, are not valid policy labels. PESIGN is a feature of
 native KVM RPM offers only.
 
-Every assignment selects the provider and class, exact offer, required
-features, effective isolation and pool. The worker verifies that the
-selection agrees with its qualified offer, the assignment payload and the
-job's resources before execution. The selection is immutable for an attempt.
+Every assignment selects the actual provider and class, exact offer, required
+features, effective execution provider policy and pool. The policy is `auto`
+or requires one exact variant: `kvm`, `podman`, `k8s-userns`, or `k8s-kata`.
+The worker verifies that the selection agrees with its qualified offer, the
+assignment payload and the job's resources before execution. The selection is
+immutable for an attempt.
 On reconnect, the worker retains its selection and checks that it can still
 honor it. Any dispatcher replica can resume the attempt from PostgreSQL: it
 checks the authenticated worker and session generation, the current attempt and

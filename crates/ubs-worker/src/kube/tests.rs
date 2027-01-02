@@ -44,8 +44,8 @@ use ubs_proto::{
     worker::v1::{
         BeginUploadRequest, BeginUploadResponse, CancelMode, CommitResultRequest,
         CommitResultResponse, ExecutionClass, ExecutionDiskClass, ExecutionOffer,
-        ExecutionProvider, ExecutionSelection, ExecutionWorkload, IsolationPolicy, JobOutcome,
-        PackageFormat, ResolveInputsRequest, ResolveInputsResponse, ResourceGrant,
+        ExecutionProvider, ExecutionProviderPolicy, ExecutionSelection, ExecutionWorkload,
+        JobOutcome, PackageFormat, ResolveInputsRequest, ResolveInputsResponse, ResourceGrant,
         ResourceTelemetry, ResultFile, SessionRequest, SessionResponse, StreamLogRequest,
         StreamLogResponse, YoctoBitbakeSnapshot, YoctoBuildOutput, YoctoExecution, YoctoFailed,
         YoctoMode, YoctoRelease, YoctoTask, YoctoUnitResult,
@@ -533,7 +533,7 @@ async fn restart_and_reconnect_require_the_original_started_job_and_pod() -> Res
         selection: Some(ExecutionSelection {
             provider: ExecutionProvider::Kubernetes.into(),
             execution_class: ExecutionClass::Container.into(),
-            isolation: IsolationPolicy::Any.into(),
+            execution_provider: ExecutionProviderPolicy::Auto.into(),
             pool: "pool".into(),
             offer: Some(ExecutionOffer {
                 arch: "x86_64".into(),

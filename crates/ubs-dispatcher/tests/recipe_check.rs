@@ -7,7 +7,7 @@ use ubs_db::build::jobs::BuildJobState;
 use ubs_db::testing::expire_build_job_lease;
 use ubs_dispatcher::reaper;
 use ubs_dispatcher::testing::{WORKER_BEARER, hello, offer};
-use ubs_model::types::{IsolationPolicy, JobId, PackageFormat, ResourcePolicy};
+use ubs_model::types::{ExecutionProviderPolicy, JobId, PackageFormat, ResourcePolicy};
 use ubs_model::xml::BuildInfo;
 use ubs_proto::execution::encode_offer;
 use ubs_proto::worker::v1::{CancelMode, Hello, session_response::Message};
@@ -47,7 +47,7 @@ async fn disabled_checks_need_no_extra_capability_in_any_native_format() -> anyh
     fixture
         .jobs
         .set_policy(&ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Any),
+            execution_provider: Some(ExecutionProviderPolicy::Auto),
             ..ResourcePolicy::default()
         })
         .await?;
@@ -149,7 +149,7 @@ async fn a_format_mismatch_cannot_offer_or_resume_a_disabled_job() -> anyhow::Re
     fixture
         .jobs
         .set_policy(&ResourcePolicy {
-            isolation_policy: Some(IsolationPolicy::Any),
+            execution_provider: Some(ExecutionProviderPolicy::Auto),
             ..ResourcePolicy::default()
         })
         .await?;

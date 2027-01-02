@@ -3,7 +3,7 @@ use ubs_db::build::jobs::{
 };
 use ubs_db::build::{BuildError, profiles, telemetry};
 use ubs_model::types::{
-    BuildOutcome, ExecutionClass, GrantRecord, IsolationPolicy, JobId, ResourceGrant,
+    BuildOutcome, ExecutionClass, ExecutionProviderPolicy, GrantRecord, JobId, ResourceGrant,
     ResourceProfile, ResourceTelemetry, ResourceVector,
 };
 
@@ -45,7 +45,10 @@ async fn observations_commit_with_result_once_and_preserve_unknowns() {
             "worker",
             &mut MatchCursor::default(),
             |page| {
-                assert_eq!(page[0].policy.isolation_policy, IsolationPolicy::Vm);
+                assert_eq!(
+                    page[0].policy.execution_provider,
+                    ExecutionProviderPolicy::Auto
+                );
                 assert_eq!(page[0].package_name, package);
                 Some((id, expected.clone()))
             },

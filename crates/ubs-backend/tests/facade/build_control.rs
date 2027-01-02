@@ -1486,7 +1486,7 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
     for (reason, detail) in [
         (
             WaitReason::Isolation,
-            "no worker meets the isolation policy",
+            "no worker meets the execution provider policy",
         ),
         (
             WaitReason::Capacity,

@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use ubs_model::{
     types::{
         Arch, DiskClass, EffectivePolicy, ExecutionCapabilities, ExecutionClass, ExecutionFeature,
-        ExecutionOffer, ExecutionProvider, ExecutionRejection, ExecutionRequirement,
-        ExecutionSession, FrozenWorkload, InvalidExecutionCapabilities, IsolationPolicy,
+        ExecutionOffer, ExecutionProvider, ExecutionProviderPolicy, ExecutionRejection,
+        ExecutionRequirement, ExecutionSession, FrozenWorkload, InvalidExecutionCapabilities,
         OfferedWorkload, PackageFormat, ResourceVector, Sha256, YoctoExecutor,
     },
     yocto::YoctoRelease,
@@ -20,16 +20,34 @@ const FORMATS: [PackageFormat; 4] = [
     PackageFormat::Arch,
     PackageFormat::Apk,
 ];
-const POLICIES: [IsolationPolicy; 3] = [
-    IsolationPolicy::Any,
-    IsolationPolicy::Vm,
-    IsolationPolicy::Kvm,
+const POLICIES: [ExecutionProviderPolicy; 5] = [
+    ExecutionProviderPolicy::Auto,
+    ExecutionProviderPolicy::Kvm,
+    ExecutionProviderPolicy::Podman,
+    ExecutionProviderPolicy::K8sUserns,
+    ExecutionProviderPolicy::K8sKata,
 ];
-const ENVIRONMENTS: [(ExecutionProvider, ExecutionClass, usize); 4] = [
-    (ExecutionProvider::Kvm, ExecutionClass::Kvm, 3),
-    (ExecutionProvider::Podman, ExecutionClass::Container, 1),
-    (ExecutionProvider::Kubernetes, ExecutionClass::Container, 1),
-    (ExecutionProvider::Kubernetes, ExecutionClass::Kata, 2),
+const ENVIRONMENTS: [(ExecutionProvider, ExecutionClass, ExecutionProviderPolicy); 4] = [
+    (
+        ExecutionProvider::Kvm,
+        ExecutionClass::Kvm,
+        ExecutionProviderPolicy::Kvm,
+    ),
+    (
+        ExecutionProvider::Podman,
+        ExecutionClass::Container,
+        ExecutionProviderPolicy::Podman,
+    ),
+    (
+        ExecutionProvider::Kubernetes,
+        ExecutionClass::Container,
+        ExecutionProviderPolicy::K8sUserns,
+    ),
+    (
+        ExecutionProvider::Kubernetes,
+        ExecutionClass::Kata,
+        ExecutionProviderPolicy::K8sKata,
+    ),
 ];
 
 fn arch(value: &str) -> Arch {
@@ -115,15 +133,15 @@ fn requirement<'a>(
 }
 
 #[test]
-fn isolation_matrix_applies_to_every_workload() {
+fn provider_matrix_applies_to_every_workload() {
     let labels = BTreeSet::new();
     for (provider, class, allowed) in ENVIRONMENTS {
         let offers = FORMATS.into_iter().map(package).chain([yocto_offer()]);
         let caps = capabilities(provider, class, offers.collect());
         let worker = session(&caps, &labels);
-        for (index, isolation_policy) in POLICIES.into_iter().enumerate() {
+        for execution_provider in POLICIES {
             let policy = EffectivePolicy {
-                isolation_policy,
+                execution_provider,
                 ..EffectivePolicy::default()
             };
             for offer in caps.offers() {
@@ -137,11 +155,13 @@ fn isolation_matrix_applies_to_every_workload() {
                     *project_boot_verified = false;
                 }
                 let selection = worker.select(&job);
-                if index < allowed {
+                if execution_provider == ExecutionProviderPolicy::Auto
+                    || execution_provider == allowed
+                {
                     assert!(ptr::eq(selection.expect("matrix admits workload"), offer));
                 } else {
                     assert_eq!(
-                        selection.expect_err("isolation must not fall back"),
+                        selection.expect_err("specific providers must not fall back"),
                         ExecutionRejection::Isolation
                     );
                 }
@@ -661,7 +681,7 @@ proptest! {
         extra_label in any::<bool>(),
     ) {
         let mut any = BTreeSet::new();
-        let mut vm = BTreeSet::new();
+        let mut kata_only = BTreeSet::new();
         let mut kvm_only = BTreeSet::new();
         let mut tagged = BTreeSet::new();
         let mut more_tagged = BTreeSet::new();
@@ -669,8 +689,8 @@ proptest! {
         let untagged = BTreeSet::new();
         let trusted = BTreeSet::from(["trusted".to_owned()]);
         let both = BTreeSet::from(["trusted".to_owned(), "extra".to_owned()]);
-        let policy = |isolation_policy, capabilities| EffectivePolicy {
-            isolation_policy, capabilities, ..EffectivePolicy::default()
+        let policy = |execution_provider, capabilities| EffectivePolicy {
+            execution_provider, capabilities, ..EffectivePolicy::default()
         };
         for (env, (provider, class, _)) in ENVIRONMENTS.into_iter().enumerate() {
             // Each environment has two viable offers; only native KVM opts in to PESIGN.
@@ -702,12 +722,12 @@ proptest! {
             let worker = session(&caps, labels);
             for offer in caps.offers() {
                 for (matches, policy, features) in [
-                    (&mut any, policy(IsolationPolicy::Any, BTreeSet::new()), &[][..]),
-                    (&mut vm, policy(IsolationPolicy::Vm, BTreeSet::new()), &[][..]),
-                    (&mut kvm_only, policy(IsolationPolicy::Kvm, BTreeSet::new()), &[][..]),
-                    (&mut tagged, policy(IsolationPolicy::Any, trusted.clone()), &[][..]),
-                    (&mut more_tagged, policy(IsolationPolicy::Any, both.clone()), &[][..]),
-                    (&mut signing, policy(IsolationPolicy::Any, BTreeSet::new()), &[PESIGN][..]),
+                    (&mut any, policy(ExecutionProviderPolicy::Auto, BTreeSet::new()), &[][..]),
+                    (&mut kata_only, policy(ExecutionProviderPolicy::K8sKata, BTreeSet::new()), &[][..]),
+                    (&mut kvm_only, policy(ExecutionProviderPolicy::Kvm, BTreeSet::new()), &[][..]),
+                    (&mut tagged, policy(ExecutionProviderPolicy::Auto, trusted.clone()), &[][..]),
+                    (&mut more_tagged, policy(ExecutionProviderPolicy::Auto, both.clone()), &[][..]),
+                    (&mut signing, policy(ExecutionProviderPolicy::Auto, BTreeSet::new()), &[PESIGN][..]),
                 ] {
                     let mut job = requirement(offer, &policy);
                     job.required_features = features;
@@ -719,10 +739,11 @@ proptest! {
                 }
             }
         }
-        prop_assert!(kvm_only.is_subset(&vm) && vm.is_subset(&any));
+        prop_assert!(kvm_only.is_subset(&any) && kata_only.is_subset(&any));
+        prop_assert!(kvm_only.is_disjoint(&kata_only));
         prop_assert!(more_tagged.is_subset(&tagged) && tagged.is_subset(&any));
-        prop_assert!(any.contains(&(1, 0)) && !vm.contains(&(1, 0)));
-        prop_assert!(vm.contains(&(3, 0)) && !kvm_only.contains(&(3, 0)));
+        prop_assert!(any.contains(&(1, 0)) && !kata_only.contains(&(1, 0)));
+        prop_assert!(kata_only.contains(&(3, 0)) && !kvm_only.contains(&(3, 0)));
         prop_assert!(tagged.contains(&(0, 0)) && !tagged.contains(&(1, 0)));
         prop_assert_eq!(more_tagged.contains(&(0, 0)), extra_label);
         prop_assert!(signing.contains(&(0, 1)) && any.contains(&(0, 0)) && !signing.contains(&(0, 0)));
