@@ -210,6 +210,16 @@ async fn verify_rpm(
     Ok(())
 }
 
+async fn fetch_base_rpm(client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
+    let mut response = client.get(url).send().await?;
+    let mut file = fs::File::create(path)?;
+    response.error_for_status_ref()?;
+    while let Some(bytes) = response.chunk().await? {
+        file.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
 async fn build_archive(
     keys: &Path,
     repository: &str,
@@ -245,7 +255,8 @@ async fn build_archive(
     ensure!(key_count != 0, "no base repository signing keys");
     // Repository overrides can redirect, unlike authenticated OBS requests.
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .read_timeout(Duration::from_secs(45))
+        .timeout(Duration::from_secs(180))
         .build()?;
     for package in packages {
         let cached = cache.join(package.filename());
@@ -263,22 +274,28 @@ async fn build_archive(
             fs::copy(source, tmp.path()).context("reading the locked QA boot RPM")?;
         } else {
             let url = format!("{repository}{}", package.path);
-            let response = client
-                .get(&url)
-                .send()
-                .await
-                .context("downloading base RPM")?;
-            if response.status() == StatusCode::NOT_FOUND {
+            let mut download = fetch_base_rpm(&client, &url, tmp.path()).await;
+            if let Err(error) = &download
+                && error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout)
+            {
+                eprintln!("RPM download timed out; retrying once: {url}");
+                download = fetch_base_rpm(&client, &url, tmp.path()).await;
+            }
+            if let Err(error) = &download
+                && let Some(http_error) = error.downcast_ref::<reqwest::Error>()
+                && http_error.status() == Some(StatusCode::NOT_FOUND)
+            {
+                let missing = http_error.url().map_or(url.as_str(), reqwest::Url::as_str);
                 if repository == OPENEULER_REPOSITORY {
-                    bail!("locked base RPM not found at {} (HTTP 404)", response.url());
+                    bail!("locked base RPM not found at {missing} (HTTP 404)");
                 }
                 bail!(
-                    "locked base RPM not found at {} (HTTP 404); check the openSUSE CDN at {REPOSITORY} and run e2e/scripts/refresh-base-lock.sh only if the RPM has been removed there",
-                    response.url()
+                    "locked base RPM not found at {missing} (HTTP 404); check the openSUSE CDN at {REPOSITORY} and run e2e/scripts/refresh-base-lock.sh only if the RPM has been removed there"
                 );
             }
-            let bytes = response.error_for_status()?.bytes().await?;
-            fs::write(tmp.path(), bytes)?;
+            download.with_context(|| format!("downloading base RPM {url}"))?;
         }
         verify_rpm(&commands, package, tmp.path(), rpmdb_path).await?;
         tmp.persist(&cached)?;

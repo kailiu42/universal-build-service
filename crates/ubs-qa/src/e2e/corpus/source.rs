@@ -51,6 +51,11 @@ impl Fetch {
         Ok(Self {
             client: Client::builder()
                 .https_only(true)
+                .user_agent(concat!(
+                    "ubs-qa/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (+https://github.com/kailiu42/universal-build-service)"
+                ))
                 .redirect(redirect::Policy::limited(5))
                 .timeout(Duration::from_secs(180))
                 .build()?,
@@ -92,9 +97,12 @@ impl Fetch {
             digest.update(&bytes);
             tmp.write_all(&bytes)?;
         }
+        let actual = lowercase_hex(&digest.finalize());
         ensure!(
-            lowercase_hex(&digest.finalize()) == source.sha256,
-            "source SHA-256 mismatch"
+            actual == source.sha256,
+            "source SHA-256 mismatch: got {actual} ({} bytes), expected {}",
+            LIMIT - remaining,
+            source.sha256
         );
         tmp.persist(&path)?;
         Ok(path)

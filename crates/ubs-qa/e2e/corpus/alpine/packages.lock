@@ -4,8 +4,8 @@
 # dependencies; zlib-dev and lz4's check dependency come from the corpus.
 # APK signatures were verified with the pinned Alpine client's release keys.
 # URL path	name	version	APK architecture	bytes	SHA-256
-main/x86_64/autoconf-2.72-r1.apk	autoconf	2.72-r1	x86_64	591721	f72326357548229de7ef24266d10848dac00d9debed20afb9b9b0daa62873aec
-main/x86_64/automake-1.17-r1.apk	automake	1.17-r1	x86_64	408882	8347ebc1495bdd2125796ae14c70ed9b28ec9ea06fdd343af6a13ca83f29a5d2
+main/x86_64/autoconf-2.72-r1.apk	autoconf	2.72-r1	noarch	591721	f72326357548229de7ef24266d10848dac00d9debed20afb9b9b0daa62873aec
+main/x86_64/automake-1.17-r1.apk	automake	1.17-r1	noarch	408882	8347ebc1495bdd2125796ae14c70ed9b28ec9ea06fdd343af6a13ca83f29a5d2
 main/x86_64/gawk-5.3.2-r2.apk	gawk	5.3.2-r2	x86_64	298483	3662438569db9d5be7f183a71741ef685920e0096f9783bc92c051556762f5db
 main/x86_64/libltdl-2.5.4-r1.apk	libltdl	2.5.4-r1	x86_64	16632	decb17c1b67a20487ffde9e833c0163aca10fe5ede915cac207377e86bba9f7b
 main/x86_64/libtool-2.5.4-r1.apk	libtool	2.5.4-r1	x86_64	550115	2c397d50e7ce43ddbaa8a2c8dc65f017125a7ef64df4bc6c7718828211aeea17
