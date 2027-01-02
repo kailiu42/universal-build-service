@@ -25,6 +25,7 @@ const BASE: &str = "ubs-e2e:corpusbase";
 const TARGET: &str = "/build/ubs-e2e:corpus/standard/x86_64";
 const RESULT: &str = "/build/ubs-e2e:corpus/_result?repository=standard&arch=x86_64";
 const INPUT: &str = "corpus-client";
+pub(super) const DIAGNOSE_LIMIT: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub(super) enum Lane {
@@ -84,18 +85,30 @@ impl Run {
     pub(super) async fn corpus(&mut self, lane: Lane) -> Result<()> {
         let corpus = self.root.join("e2e/corpus").join(lane.name());
         let manifest = Manifest::load(&corpus, lane)?;
-        let result = self.corpus_lifecycle(lane, &corpus, &manifest).await;
+        let deadline = self.corpus_deadline;
+        let mut phase = String::from("authenticating as corpus administrator");
+        let result = timeout(
+            deadline,
+            self.corpus_lifecycle(lane, &corpus, &manifest, &mut phase),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "corpus lifecycle deadline of {}s expired while {phase}",
+                deadline.as_secs()
+            )
+        })
+        .and_then(|result| result);
         if result.is_err() {
             let packages: Vec<_> = manifest
                 .package
                 .iter()
                 .map(|pkg| pkg.name.as_str())
                 .collect();
-            if let Err(diagnostics) =
-                timeout(Duration::from_secs(90), self.diagnose(PROJECT, &packages))
-                    .await
-                    .context("diagnostics deadline")
-                    .and_then(|value| value)
+            if let Err(diagnostics) = timeout(DIAGNOSE_LIMIT, self.diagnose(PROJECT, &packages))
+                .await
+                .context("diagnostics deadline")
+                .and_then(|value| value)
             {
                 return result.with_context(|| {
                     format!("collecting diagnostics also failed: {diagnostics:#}")
@@ -110,11 +123,16 @@ impl Run {
         lane: Lane,
         corpus: &Path,
         manifest: &Manifest,
+        phase: &mut String,
     ) -> Result<()> {
+        self.refresh().await?;
+        self.login_admin().await?;
+        "creating corpus projects".clone_into(phase);
         let fixture = self.root.join("e2e/fixtures").join(lane.fixture());
         self.corpus_projects(lane, corpus, &fixture)
             .await
             .context("creating corpus projects")?;
+        "seeding verified build root".clone_into(phase);
         match lane {
             Lane::Opensuse | Lane::Openeuler => {
                 self.corpus_rpm_seed(corpus, matches!(lane, Lane::Openeuler))
@@ -147,6 +165,8 @@ impl Run {
         let fetch = Fetch::new(self, keys.as_deref()).await?;
         for package in &manifest.package {
             let name = &package.name;
+            "building ".clone_into(phase);
+            phase.push_str(name);
             println!("{}: building {name}", lane.name());
             self.corpus_build(lane, &fetch, package)
                 .await
@@ -154,7 +174,9 @@ impl Run {
         }
         // A package submitted later can cause an earlier package to rebuild.
         // Capture the native releases of the final published generation.
+        "waiting for publication".clone_into(phase);
         let repo_url = self.wait_corpus_publication(lane).await?;
+        "recording versions".clone_into(phase);
         let mut versions = String::new();
         let mut probes = String::new();
         for package in &manifest.package {
@@ -185,6 +207,7 @@ impl Run {
         fs::write(input.join("packages.list"), &versions)?;
         fs::write(input.join("probes.tsv"), probes)?;
         fs::write(self.artifacts.join("corpus-versions.tsv"), versions)?;
+        "native install".clone_into(phase);
         self.corpus_install(lane, &input, &repo_url).await
     }
 
@@ -578,6 +601,59 @@ fn selected_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corpus_holds_only_pins_and_metadata() -> Result<()> {
+        fn inspect(
+            lane: &Path,
+            dir: &Path,
+            violations: &mut Vec<std::path::PathBuf>,
+        ) -> Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    inspect(lane, &path, violations)?;
+                    continue;
+                }
+
+                let name = entry.file_name();
+                let allowed = kind.is_file()
+                    && if dir == lane {
+                        matches!(
+                            name.to_str(),
+                            Some("corpus.toml" | "PROVENANCE.md" | "prjconf" | "lock.tsv")
+                        ) || path.extension().is_some_and(|ext| ext == "lock")
+                    } else {
+                        dir.strip_prefix(lane)? == Path::new("keys")
+                            && path.extension().is_some_and(|ext| ext == "asc")
+                    };
+                if !allowed {
+                    violations.push(path);
+                }
+            }
+            Ok(())
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("e2e/corpus");
+        let mut violations = Vec::new();
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                inspect(&path, &path, &mut violations)?;
+            } else {
+                violations.push(path);
+            }
+        }
+        violations.sort_unstable();
+        ensure!(
+            violations.is_empty(),
+            "unexpected files under e2e/corpus: {violations:#?}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn catalogued_provider_must_match_the_built_inventory_and_project() -> Result<()> {

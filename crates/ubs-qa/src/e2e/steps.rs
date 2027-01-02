@@ -37,15 +37,17 @@ const CORPUS_STEPS: Steps = &[
     ("corpus.lifecycle", &["osc.whois"]),
 ];
 
-fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
+fn step_timeout(id: &str, build_timeout: Duration, corpus_deadline: Duration) -> Duration {
     match id {
         // Let the inner deadline report the last package status first.
         "build.wait" => build_timeout.saturating_add(Duration::from_secs(60)),
-        // Each package has its own build deadline; leave room for base seeding,
-        // source staging, publication and native client checks as well.
-        "corpus.lifecycle" => build_timeout
-            .saturating_mul(8)
-            .saturating_add(Duration::from_secs(10_800)),
+        // The inner deadline reports the stalled phase and runs diagnostics first.
+        "corpus.lifecycle" => {
+            corpus_deadline.saturating_add(corpus::DIAGNOSE_LIMIT + Duration::from_secs(60))
+        }
+        // Bound corpus preflight as well so it cannot use the workflow's
+        // remaining time for the lifecycle, diagnostics and report writes.
+        "auth.token" | "osc.whois" if !corpus_deadline.is_zero() => Duration::from_secs(180),
         "pod.arch.seed" => Duration::from_secs(7200),
         id if id.starts_with("pod.") => build_timeout.saturating_mul(3) + Duration::from_secs(240),
         "arch.build-v1" | "arch.build-v2" | "debian.build-v1" | "debian.build-v2"
@@ -96,10 +98,13 @@ impl Run {
                 report.skip(id, dep);
             } else {
                 println!("Running {id}");
-                let result = timeout(step_timeout(id, self.build_timeout), self.perform(lane))
-                    .await
-                    .context("step timed out")
-                    .and_then(|result| result);
+                let result = timeout(
+                    step_timeout(id, self.build_timeout, self.corpus_deadline),
+                    self.perform(lane),
+                )
+                .await
+                .context("step timed out")
+                .and_then(|result| result);
                 report.record(
                     id,
                     result.err().map(|error| self.scrub(&format!("{error:#}"))),
@@ -136,15 +141,15 @@ impl Run {
     }
 
     async fn perform(&mut self, lane: Option<corpus::Lane>) -> Result<()> {
+        if self.step == "corpus.lifecycle" {
+            return self
+                .corpus(lane.context("corpus lifecycle requires --lane")?)
+                .await;
+        }
         self.refresh().await?;
         match self.step {
             "auth.token" => self.write_osc_config(),
             "osc.whois" => self.whois().await,
-            "corpus.lifecycle" => {
-                let lane = lane.context("corpus lifecycle requires --lane")?;
-                self.login_admin().await?;
-                self.corpus(lane).await
-            }
             "p2.search" => {
                 self.login_admin().await?;
                 self.p2_search().await
@@ -273,5 +278,11 @@ fn pod_worker_lifecycle_never_reports_isolation_as_passed() -> Result<()> {
 #[test]
 fn build_step_leaves_time_for_timeout_diagnostics() {
     let limit = Duration::from_secs(3600);
-    assert!(step_timeout("build.wait", limit) > limit);
+    let deadline = Duration::from_secs(5400);
+    assert!(step_timeout("build.wait", limit, deadline) > limit);
+    let lifecycle = step_timeout("corpus.lifecycle", limit, deadline);
+    assert!(lifecycle >= deadline + corpus::DIAGNOSE_LIMIT);
+    let preflight =
+        step_timeout("auth.token", limit, deadline) + step_timeout("osc.whois", limit, deadline);
+    assert!(preflight + lifecycle < deadline + Duration::from_secs(600));
 }
