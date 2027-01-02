@@ -82,4 +82,12 @@ jobs:
           export UBS_PACKAGE_DIFF="$GITHUB_WORKSPACE/target/debug/ubs-package-diff"
           export UBS_DENOISE_UPSTREAM="$RUNNER_TEMP/denoise-upstream"
           bash "$COMPAT_ROOT/e2e/denoise/fetch.sh" "$UBS_DENOISE_UPSTREAM_TIER" "$UBS_DENOISE_UPSTREAM"
-          cargo test --locked -p ubs-qa --test denoise_classify -- --ignored
+          test_bin=$(cargo test --locked -p ubs-qa --test denoise_classify --no-run --message-format=json |
+            jq -ers '
+              map(select(.target.name == "denoise_classify" and .profile.test and .executable != null))
+              | if length == 1 then .[0].executable else error("expected one denoise_classify executable") end
+            ')
+          # Cargo can pass inheritable jobserver descriptors to tests. The
+          # diagnostic requires a launch with only stdio.
+          python3 -c 'import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], close_fds=True))' \
+            "$test_bin" --ignored
