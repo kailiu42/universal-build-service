@@ -1,8 +1,8 @@
-//! Package and flavor build artifacts for browser clients.
+//! Package, flavor and repository build artifacts for browser clients.
 
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::PathRejection},
     http::{HeaderMap, HeaderValue, Method, header},
     response::Response,
 };
@@ -18,7 +18,10 @@ use crate::{
     build::{self, access},
     error::ApiError,
     routes::build::{
-        binaries::{byte_range, package_content_type, stream_download, yocto_download},
+        binaries::{
+            ArtifactAccess, byte_range, open_repository_entry, package_content_type,
+            stream_download, visible_repository_entries, yocto_download,
+        },
         check_target,
     },
     source::invalid,
@@ -29,6 +32,8 @@ pub(in crate::ui) fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list))
         .routes(routes!(download))
+        .routes(routes!(list_repository))
+        .routes(routes!(download_repository))
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -44,6 +49,19 @@ struct BinaryPath {
     #[param(value_type = String)]
     arch: Arch,
 }
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Path)]
+struct RepositoryPath {
+    #[param(value_type = String)]
+    project: ProjectName,
+    #[param(value_type = String)]
+    repository: RepoName,
+    #[param(value_type = String)]
+    arch: Arch,
+}
+
+type RepositoryFilePath = (ProjectName, RepoName, Arch, FileName);
 
 enum Access {
     List,
@@ -200,7 +218,7 @@ async fn download(
         return Err(invalid("filename").into());
     }
     let target = Prpa::new(project, repository, arch);
-    let mut response = if let Some(files) =
+    let response = if let Some(files) =
         access::yocto_package_files(&state, &principal, &target, &package).await?
     {
         yocto_download(&state, &files, &name, &method, &headers).await?
@@ -217,6 +235,111 @@ async fn download(
             .await?;
         stream_download(download, package_content_type(name.as_str()))?
     };
+    Ok(sandbox_download(response))
+}
+
+/// List the visible artifacts at the configured repository target, by filename.
+#[utoipa::path(
+    get, operation_id = "listRepositoryBinaries",
+    path = "/ui-api/v1/projects/{project}/repositories/{repository}/{arch}/binaries",
+    params(RepositoryPath),
+    security((), ("sessionCookie" = [])),
+    responses(
+        (status = 200, body = [BuildBinary]),
+        (status = 400, description = "Invalid repository target path",
+            body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 404, description = "Project or build target not found",
+            body = Problem<'_>, content_type = "application/problem+json")
+    )
+)]
+async fn list_repository(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<RepositoryPath>, PathRejection>,
+) -> Result<Json<Vec<BuildBinary>>, UiError> {
+    let Path(path) = path.map_err(|_| invalid("path"))?;
+    let target = Prpa::new(path.project, path.repository, path.arch);
+    let subject = state.authz.subject(&principal).await?;
+    let (access, id, ()) =
+        ArtifactAccess::authorize(&state, &subject, &target, None, |_| Ok(())).await?;
+    check_target(&state, id, &target).await?;
+    let entries = build::reads(&state)?.list_repository(&target).await?;
+    let mut binaries = visible_repository_entries(&access, &entries, |entry| {
+        let name = entry.listed_name();
+        let file = &entry.binary.file;
+        is_artifact(name).then(|| BuildBinary::new(name.clone(), file.size, file.mtime))
+    })
+    .await?;
+    binaries.sort_unstable_by(|a, b| a.filename.cmp(&b.filename));
+    Ok(Json(binaries))
+}
+
+/// Stream an artifact by the filename advertised in the repository listing.
+#[utoipa::path(
+    get, operation_id = "downloadRepositoryBinary",
+    path = "/ui-api/v1/projects/{project}/repositories/{repository}/{arch}/binaries/{filename}",
+    params(
+        RepositoryPath,
+        ("filename" = String, Path, description = "A single artifact filename"),
+        ("Range" = Option<String>, Header, description = "A single byte range"),
+        ("If-Range" = Option<String>, Header, description = "Conditional ranges are served as full downloads")
+    ),
+    security((), ("sessionCookie" = [])),
+    responses(
+        (status = 200, description = "Complete binary",
+            content(("application/octet-stream",), ("application/x-rpm",), ("application/x-debian-package",)),
+            headers(("Accept-Ranges" = String), ("Content-Length" = u64), ("ETag" = String),
+                ("Last-Modified" = String), ("X-Content-Type-Options" = String),
+                ("Content-Security-Policy" = String))),
+        (status = 206, description = "Partial binary",
+            content(("application/octet-stream",), ("application/x-rpm",), ("application/x-debian-package",)),
+            headers(("Accept-Ranges" = String), ("Content-Length" = u64), ("Content-Range" = String),
+                ("ETag" = String), ("Last-Modified" = String), ("X-Content-Type-Options" = String),
+                ("Content-Security-Policy" = String))),
+        (status = 400, description = "Invalid artifact path",
+            body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, description = "Binary downloading is forbidden for this target",
+            body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 404, description = "Binary, project or build target not found",
+            body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 416, description = "Unsatisfiable range",
+            body = Problem<'_>, content_type = "application/problem+json", headers(("Content-Range" = String)))
+    )
+)]
+async fn download_repository(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<RepositoryFilePath>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, UiError> {
+    let Path((project, repository, arch, name)) = path.map_err(|_| invalid("path"))?;
+    if !is_artifact(&name) {
+        return Err(invalid("filename").into());
+    }
+    let target = Prpa::new(project, repository, arch);
+    let subject = state.authz.subject(&principal).await?;
+    let (access, id, ()) = ArtifactAccess::authorize(&state, &subject, &target, None, |scope| {
+        scope.download_binaries(Some(target.repository()), Some(target.arch()))?;
+        Ok(())
+    })
+    .await?;
+    check_target(&state, id, &target).await?;
+    let (download, filename) = open_repository_entry(
+        &access,
+        build::reads(&state)?,
+        &name,
+        byte_range(&headers),
+        |listed| listed == &name,
+    )
+    .await?
+    .ok_or_else(ApiError::missing)?;
+    Ok(sandbox_download(stream_download(
+        download,
+        package_content_type(filename.as_str()),
+    )?))
+}
+
+fn sandbox_download(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -226,5 +349,5 @@ async fn download(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("sandbox"),
     );
-    Ok(response)
+    response
 }

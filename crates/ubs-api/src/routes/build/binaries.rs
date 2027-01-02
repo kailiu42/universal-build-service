@@ -42,6 +42,7 @@ use crate::{
     auth::Principal,
     authz::{Denial, PackageScope, ProjectScope, Subject},
     build::{
+        BuildReads,
         access::{
             YoctoBinaries, YoctoBinary, package_file_visible, package_filter,
             package_source_access, source_package, visible_file, yocto_backend,
@@ -104,7 +105,7 @@ async fn with_visible_scope<T>(
     }
 }
 
-struct ArtifactAccess<'a> {
+pub(crate) struct ArtifactAccess<'a> {
     state: &'a AppState,
     subject: &'a Subject,
     target: &'a Prpa,
@@ -114,7 +115,7 @@ struct ArtifactAccess<'a> {
 }
 
 impl<'a> ArtifactAccess<'a> {
-    async fn authorize<T>(
+    pub(crate) async fn authorize<T>(
         state: &'a AppState,
         subject: &'a Subject,
         target: &'a Prpa,
@@ -501,17 +502,31 @@ async fn repository_files(
 ) -> Result<Vec<Binary>, ApiError> {
     // bs_repserver uses `sort keys %names`, not the suffixed :full names.
     entries.sort_by(|a, b| package_name(a).cmp(package_name(b)));
-    let built = built_paths(&entries);
+    visible_repository_entries(access, &entries, |entry| {
+        let file = &entry.binary.file;
+        Some(binary_metadata(
+            entry.listed_name().clone(),
+            file.size,
+            file.mtime,
+        ))
+    })
+    .await
+}
+
+pub(crate) async fn visible_repository_entries<T>(
+    access: &ArtifactAccess<'_>,
+    entries: &[FullBinary],
+    metadata: impl Fn(&FullBinary) -> Option<T>,
+) -> Result<Vec<T>, ApiError> {
+    let built = built_paths(entries);
     let mut sources = HashMap::new();
     let mut files = Vec::with_capacity(entries.len());
-    for entry in &entries {
-        if !shadowed(entry, &built) && access.visible(entry, &mut sources).await? {
-            let file = &entry.binary.file;
-            files.push(binary_metadata(
-                entry.listed_name().clone(),
-                file.size,
-                file.mtime,
-            ));
+    for entry in entries {
+        if !shadowed(entry, &built)
+            && access.visible(entry, &mut sources).await?
+            && let Some(file) = metadata(entry)
+        {
+            files.push(file);
         }
     }
     Ok(files)
@@ -637,17 +652,36 @@ pub(super) async fn download(
         return stream_download(download, build_content_type(name));
     }
 
+    let (download, name) = open_repository_entry(&access, backend, &file.file, range, |_| true)
+        .await?
+        .ok_or_else(missing)?;
+    stream_download(download, build_content_type(name.as_str()))
+}
+
+pub(crate) async fn open_repository_entry(
+    access: &ArtifactAccess<'_>,
+    backend: &dyn BuildReads,
+    name: &FileName,
+    range: Option<ByteRange>,
+    accept_name: impl FnOnce(&FileName) -> bool,
+) -> Result<Option<(Download, FileName)>, ApiError> {
     // Resolve against :full before contacting storage: a shard also serves
     // older uploads by filename, even when they no longer belong to :full.
-    let entries = backend.list_repository(&file.target).await?;
-    let entry = selected_file(&entries, &file.file).ok_or_else(missing)?;
-    if !access.visible(entry, &mut HashMap::new()).await? {
-        return Err(missing());
+    let entries = backend.list_repository(access.target).await?;
+    let Some(entry) = selected_file(&entries, name) else {
+        return Ok(None);
+    };
+    if !accept_name(entry.listed_name()) || !access.visible(entry, &mut HashMap::new()).await? {
+        return Ok(None);
     }
-    let resolved = backend
-        .open_repository_file(&file.target, entry.listed_name(), range)
+    let resolved = match backend
+        .open_repository_file(access.target, entry.listed_name(), range)
         .await
-        .map_err(map_error)?;
+    {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == BackendErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let download = resolved.download;
     let size = download
         .content_range
@@ -662,9 +696,9 @@ pub(super) async fn download(
         || size != entry.binary.file.size
         || digest != Some(entry.binary.file.sha256.as_str())
     {
-        return Err(missing());
+        return Ok(None);
     }
-    stream_download(download, build_content_type(resolved.name.as_str()))
+    Ok(Some((download, resolved.name)))
 }
 
 fn check_file_query(raw: Option<&str>) -> Result<(), ApiError> {
