@@ -19,6 +19,12 @@ their recipes.
 | uthash | `2.3.0-1` | Architecture-independent headers; source renamed by PKGBUILD |
 | which | `2.25-1` | GNU release tarball and executable version probe |
 
+The libpng tarball comes from the direct download path for the
+[libpng 1.6.43 release](https://sourceforge.net/projects/libpng/files/libpng16/1.6.43/).
+The legacy SourceForge URL returned a 139,146-byte response in hosted CI
+that failed the SHA-256 check. The direct URL returned the 1,044,076-byte
+release tarball and matched the existing pin. Only the download URL changed.
+
 `lock.tsv` adds base dependencies from the same
 [2026-12-01 Arch Linux Archive snapshot](https://archive.archlinux.org/repos/2026/12/01/)
 as [`fixtures/arch/lock.tsv`](../../fixtures/arch/lock.tsv). The original

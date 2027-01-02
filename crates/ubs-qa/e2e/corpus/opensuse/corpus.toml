@@ -69,32 +69,20 @@ probe = "ed --version"
 contains = "GNU ed 1.21.1"
 
 [[package]]
-name = "oniguruma"
+name = "bzip2"
 
 [[package.source]]
 kind = "srpm"
-url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/oniguruma-6.9.8-160000.2.2.src.rpm"
-sha256 = "073f284aba349b9534d5999661a504f3a840676f0dea8ad6970d109d41c2f32b"
+url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/bzip2-1.0.8-160000.3.1.src.rpm"
+sha256 = "c5873722bc5c024cdc1ed9843b0d8f870303f2568445f62ffee20cdb622cfe91"
 
 [[package.install]]
-name = "libonig5"
-
-[[package]]
-name = "jq"
-after = ["oniguruma"]
-
-[[package.source]]
-kind = "srpm"
-url = "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/jq-1.7.1-160000.2.2.src.rpm"
-sha256 = "7a539f5dcc8f4f5a72dfbd7497322e232c00e628051996a2eb151be76102e648"
+name = "bzip2"
+probe = "printf '%s\\n' 'Leap bzip2 round trip' | bzip2 -c | bzip2 -dc"
+contains = "Leap bzip2 round trip"
 
 [[package.install]]
-name = "jq"
-probe = "jq --version"
-contains = "jq-1.7.1"
-
-[[package.install]]
-name = "libjq1"
+name = "libbz2-1"
 
 [[package]]
 name = "tree"

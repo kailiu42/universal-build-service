@@ -5,4 +5,8 @@ Preinstall: libacl libarchive libcap libgomp libselinux libxml2 lua lz4
 Preinstall: ncurses-libs openssl-libs pcre2 popt readline xz-libs zlib zstd
 Required: tar gcc-c++ openEuler-rpm-config openEuler-release which xz sed make bzip2 gzip
 Required: gcc coreutils unzip diffutils cpio bash gawk rpm-build info patch util-linux findutils grep
+# The RPM transaction checks these file requirements even when build expansion omits them.
+Required: chkconfig chrpath digest-list-tools man-db
+# Pull in the interpreter only for packages that need it, such as Valgrind.
+FileProvides: /usr/bin/perl perl
 Prefer: rpm-build openEuler-rpm-config

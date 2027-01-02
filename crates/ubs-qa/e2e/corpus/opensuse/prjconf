@@ -3,8 +3,3 @@ VMinstall: !kernel-ubs
 
 # Run baselibs for SRPMs that ship baselibs.conf.
 Support: build-mkbaselibs
-
-# Native x86_64, not QEMU user-mode emulation (jq's %check tests this).
-Macros:
-%qemu_user_space_build 0
-:Macros
