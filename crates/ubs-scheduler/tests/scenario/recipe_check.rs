@@ -114,7 +114,6 @@ fn request(project: &str, subject: Subject) -> GetBuildInfoRequest {
 
 async fn assert_preview(f: &Fixture, project: &str, package: &str, check: bool) -> Result<()> {
     let info = f
-        .checker
         .buildinfo(request(project, Subject::Package(package.into())))
         .await?;
     assert_eq!(info.error, None, "{project}/{package}");
@@ -204,7 +203,6 @@ projects:
         (Subject::RepositoryFlavor("extra".into()), false),
     ] {
         let info = f
-            .checker
             .buildinfo(GetBuildInfoRequest {
                 upload: Some(b"Name: app\nVersion: 1\nRelease: 1\n".to_vec()),
                 ..request(target, subject)

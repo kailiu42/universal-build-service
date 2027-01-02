@@ -14,11 +14,14 @@ use futures_util::future::BoxFuture;
 use md5::{Digest as _, Md5 as DigestMd5};
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, PgTransaction, Postgres, Transaction};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use ubs_buildrecipe::{
-    prjconf::{BuildConfig, RepositoryFormat, effective_format, read_config},
+    prjconf::{
+        BuildConfig, BuildConfigContext, ConfigLayer, RepositoryFormat, concat_configs_for_arches,
+        effective_format, read_config,
+    },
     recipe::{RecipeContext, RecipeInfo, RecipeType, parse_typed},
 };
 use ubs_db::{
@@ -37,14 +40,19 @@ use ubs_db::{
         scheduling::{SchedulingTarget, list_scheduling_targets},
         success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository},
     },
+    config::{ConfigurationRepository, PgConfiguration},
     leader::{LeaderElector, Leadership},
-    source::revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry},
+    source::{
+        prjconf::{PgProjectConfigs, ProjectConfigRepository},
+        projects::{PgProjects, ProjectRepository},
+        revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry},
+    },
     testing::TestDb,
 };
 use ubs_model::{
     types::{
         Arch, Attempt, BuildOutcome, FileName, JobId, Md5, MultibuildName, PackageName, Producer,
-        ProjectName, Prpa, Sha256, SrcMd5,
+        ProjectName, Prpa, RepoName, Sha256, SrcMd5,
     },
     xml::{self, BuildInfo, buildinfo::BuildDependency},
 };
@@ -57,6 +65,7 @@ use ubs_solv::{BinRef, BinaryInfo, Pool, RepoOrder};
 use ubs_storage_client::{
     CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId, ShardKind,
     ShardRouter, StorageClient,
+    buildinfo::proto::GetBuildInfoRequest,
     v1::{ExpandResponse, transfer::TransferView},
 };
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -440,6 +449,46 @@ pub(super) struct Fixture {
     transfer_views: Arc<RwLock<BTreeMap<String, TransferView>>>,
 }
 
+// The fixture renders only the target's own layer, not source's path and
+// signing-key resolution.
+fn render_fixture_config<'a>(
+    tx: &'a mut PgTransaction<'_>,
+    project: &'a ProjectName,
+    repository: &'a RepoName,
+) -> BoxFuture<'a, Result<Option<String>>> {
+    Box::pin(async move {
+        let Some(row) = PgProjects.get_by_name(tx, project).await? else {
+            return Ok(None);
+        };
+        let meta = PgProjects.load_meta(tx, row.id).await?;
+        let repo = meta
+            .children
+            .repositories
+            .iter()
+            .find(|repo| &repo.name == repository)
+            .context("fixture repository missing")?;
+        let revision = PgProjectConfigs.get(tx, row.id, None).await?;
+        let instance = PgConfiguration.get(tx).await?;
+        let context = BuildConfigContext {
+            project: project.as_str(),
+            repository: repository.as_str(),
+            instance_name: &instance.name,
+            vendor_project: project.as_str(),
+            download_url: None,
+        };
+        let layer = ConfigLayer {
+            project: context.project,
+            repository: context.repository,
+            config: revision.as_ref().map_or("", |rev| rev.content.as_str()),
+        };
+        let arches = repo
+            .architectures
+            .iter()
+            .map(|arch| arch.as_str().as_bytes());
+        Ok(Some(concat_configs_for_arches(&context, &[layer], arches)))
+    })
+}
+
 impl Fixture {
     pub async fn start(name: &str) -> Result<Self> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -641,6 +690,13 @@ impl Fixture {
 
     pub fn pool(&self) -> &PgPool {
         self.db.db().pool()
+    }
+
+    pub async fn buildinfo(
+        &self,
+        request: GetBuildInfoRequest,
+    ) -> Result<BuildInfo, tonic::Status> {
+        self.checker.buildinfo(render_fixture_config, request).await
     }
 
     pub async fn check(&mut self, project: &str) -> Result<Checked> {

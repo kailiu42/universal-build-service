@@ -54,7 +54,7 @@ use crate::buildtime;
 use crate::conflict::{CheckConflict, ConflictCause};
 use crate::core::LinkOrigin;
 use crate::multibuild::{self, Flavors};
-use crate::ondemand::upload::Upload;
+use crate::ondemand::{BuildConfigRenderer, upload::Upload};
 use crate::solv::{CachedSolv, RepositorySolv, SolvProvider};
 
 const RECIPES: u64 = 4096;
@@ -785,6 +785,7 @@ impl Sources {
         mut tx: PgTransaction<'_>,
         path: &[SchedulingTarget],
         package: &MultibuildName,
+        render_config: BuildConfigRenderer,
         public: bool,
     ) -> Result<Preview> {
         let target = &path[0];
@@ -800,7 +801,13 @@ impl Sources {
             return Err(Status::invalid_argument("no such package").into());
         }
         let configs = repository_configs(target, path, &snapshot.configs)?;
-        let (buildtime, config) = preview_config(&mut tx, target, &configs.current, public).await?;
+        let (buildtime, config) = preview_config(
+            &mut tx,
+            target,
+            &configs.current,
+            public.then_some(render_config),
+        )
+        .await?;
         tx.commit().await?;
         let prepared = self
             .prepare_stored(pool, target, path, snapshot, configs, Some(package))
@@ -820,6 +827,7 @@ impl Sources {
         pool: &PgPool,
         mut tx: PgTransaction<'_>,
         path: &[SchedulingTarget],
+        render_config: BuildConfigRenderer,
         request: UploadRequest,
     ) -> Result<Preview> {
         let UploadRequest {
@@ -844,8 +852,13 @@ impl Sources {
             format,
             text,
         } = repository_configs(target, path, &snapshot.configs)?;
-        let (buildtime, public_config) =
-            preview_config(&mut tx, target, &config, public && !repository_upload).await?;
+        let (buildtime, public_config) = preview_config(
+            &mut tx,
+            target,
+            &config,
+            (public && !repository_upload).then_some(render_config),
+        )
+        .await?;
         tx.commit().await?;
 
         let project_flags = snapshot.take_project_flags(target.project_id)?;
@@ -1862,14 +1875,16 @@ async fn preview_config(
     tx: &mut PgTransaction<'_>,
     target: &SchedulingTarget,
     config: &BuildConfig,
-    public: bool,
+    render_config: Option<BuildConfigRenderer>,
 ) -> Result<(Option<u64>, Option<String>)> {
     // Keep the epoch, public config bytes and original source revision on the
     // same snapshot. Close it before source resolution can need another connection.
     let buildtime = build_epoch(config).map_err(|error| SetupError::ProjectConfig(error.into()))?;
-    let config = if public && buildtime.is_some() {
+    let config = if let Some(render_config) = render_config
+        && buildtime.is_some()
+    {
         Some(
-            ubs_source::buildconfig::build_config(tx, &target.project, &target.repository, None)
+            render_config(tx, &target.project, &target.repository)
                 .await?
                 .context("target project missing from build config snapshot")?,
         )

@@ -26,7 +26,7 @@ use ubs_storage_client::{
     },
 };
 
-use super::{compute, unavailable};
+use super::{BuildConfigRenderer, compute, unavailable};
 use crate::sources::Sources;
 
 // Leave half of the client's one-minute budget for computation and transport.
@@ -78,6 +78,7 @@ pub struct BuildInfoServer {
     sources: Sources,
     arch: Arch,
     capacity: Capacity,
+    render_config: BuildConfigRenderer,
 }
 
 impl BuildInfoServer {
@@ -86,12 +87,14 @@ impl BuildInfoServer {
         sources: Sources,
         arch: Arch,
         max_concurrency: NonZeroU32,
+        render_config: BuildConfigRenderer,
     ) -> Self {
         Self {
             pool,
             sources,
             arch,
             capacity: Capacity::new(max_concurrency),
+            render_config,
         }
     }
 
@@ -143,12 +146,13 @@ impl BuildInfoServer {
         let permit = self.capacity.enter().await?;
         let sources = self.sources.clone();
         let pool = self.pool.clone();
+        let render_config = self.render_config;
         // A cancelled RPC cannot cancel a running blocking solver. Keep the
         // permit in the task until that work actually finishes.
         tokio::spawn(async move {
             let _permit = permit;
             let _inflight = Inflight::new();
-            let info = compute(&pool, &sources, request).await?;
+            let info = compute(&pool, &sources, render_config, request).await?;
             let buildinfo_xml =
                 xml::to_string(&info).map_err(|_| Status::internal("invalid build information"))?;
             Ok(Response::new(GetBuildInfoResponse { buildinfo_xml }))

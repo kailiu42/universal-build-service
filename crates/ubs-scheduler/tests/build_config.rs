@@ -529,7 +529,6 @@ projects:
         let checked = fixture.check(project).await?;
         assert_eq!(checked.created, 2, "{format:?}: {:?}", checked.state);
         let public = fixture
-            .checker
             .buildinfo(GetBuildInfoRequest {
                 project: project.to_owned(),
                 repository: REPO.to_owned(),

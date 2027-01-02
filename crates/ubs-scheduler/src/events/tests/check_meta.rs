@@ -420,13 +420,16 @@ async fn check_only_outbox_edits_preserve_results_and_backoff() -> Result<()> {
         assert_eq!(lastcheck["quick"]["good"], quick);
         assert_eq!(&lastcheck["exhausted"]["exhausted"], guard);
         let preview = checker
-            .buildinfo(GetBuildInfoRequest {
-                project: "Project".into(),
-                repository: "standard".into(),
-                arch: "x86_64".into(),
-                subject: Some(Subject::Package(good.to_string())),
-                ..Default::default()
-            })
+            .buildinfo(
+                |_, _, _| panic!("buildinfo without buildtime must not render config"),
+                GetBuildInfoRequest {
+                    project: "Project".into(),
+                    repository: "standard".into(),
+                    arch: "x86_64".into(),
+                    subject: Some(Subject::Package(good.to_string())),
+                    ..Default::default()
+                },
+            )
             .await?;
         assert_eq!(preview.error, None);
         assert_eq!(preview.check, Some(flag == FlagState::Enable));

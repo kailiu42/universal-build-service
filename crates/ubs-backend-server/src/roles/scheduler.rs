@@ -308,7 +308,7 @@ async fn serve(
                 format!("bind scheduler buildinfo listener on {}", config.listen)
             })?;
             scheduler
-                .buildinfo_server(config.max_concurrency)
+                .buildinfo_server(config.max_concurrency, crate::buildinfo_config::render)
                 .prepare(
                     listener,
                     config.service_auth,

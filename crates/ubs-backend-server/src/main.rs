@@ -4,6 +4,7 @@
 //!
 //! RFC-0001 §§3–4; UBS-2 and UBS-6.
 
+mod buildinfo_config;
 mod roles;
 
 use anyhow::Context;

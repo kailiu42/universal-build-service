@@ -303,7 +303,7 @@ async fn alpine_jobs_and_buildinfo_use_only_apk_and_track_build_dependencies() -
         .update_solv_with_format(INPUTS, inputs.iter().cloned(), RepositoryFormat::Apk)
         .await?;
 
-    let info = fixture.checker.buildinfo(request(APP, None)).await?;
+    let info = fixture.buildinfo(request(APP, None)).await?;
     assert_eq!(info.error, None);
     assert_eq!(info.file.as_deref(), Some(SERVICE_RECIPE));
     assert_eq!(info.specfile.as_deref(), Some(SERVICE_RECIPE));
@@ -319,10 +319,7 @@ async fn alpine_jobs_and_buildinfo_use_only_apk_and_track_build_dependencies() -
             (SERVICE_RECIPE, APKBUILD.as_bytes()),
         ]),
     ] {
-        let info = fixture
-            .checker
-            .buildinfo(request(APP, Some(upload)))
-            .await?;
+        let info = fixture.buildinfo(request(APP, Some(upload))).await?;
         assert_eq!(info.error, None);
         assert_eq!(info.file, None);
         assert_eq!(info.specfile, None);
@@ -344,7 +341,6 @@ async fn alpine_jobs_and_buildinfo_use_only_apk_and_track_build_dependencies() -
         ),
     ] {
         let info = fixture
-            .checker
             .buildinfo(GetBuildInfoRequest {
                 subject: Some(subject),
                 ..request(APP, Some(no_splits.as_bytes().to_vec()))
@@ -359,7 +355,7 @@ async fn alpine_jobs_and_buildinfo_use_only_apk_and_track_build_dependencies() -
         ("conflict", "busybox-binsh is in conflict"),
     ];
     for (package, error) in errors {
-        let info = fixture.checker.buildinfo(request(package, None)).await?;
+        let info = fixture.buildinfo(request(package, None)).await?;
         assert_eq!(
             info.error,
             Some(format!("unresolvable: {error}")),
@@ -389,7 +385,7 @@ async fn alpine_jobs_and_buildinfo_use_only_apk_and_track_build_dependencies() -
     fixture
         .update_solv_with_format(INPUTS, inputs.iter().cloned(), RepositoryFormat::Apk)
         .await?;
-    let updated = fixture.checker.buildinfo(request(APP, None)).await?;
+    let updated = fixture.buildinfo(request(APP, None)).await?;
     assert_dependencies(&updated, View::Public, BINSH_HDR, CHANGED_HDR)?;
     let result = fixture.check(ROOT).await?;
     assert_eq!(

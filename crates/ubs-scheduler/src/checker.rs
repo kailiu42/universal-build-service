@@ -522,9 +522,10 @@ impl Checker {
     /// Returns a protocol status for invalid input, missing targets and service failures.
     pub async fn buildinfo(
         &self,
+        render_config: crate::BuildConfigRenderer,
         request: ubs_storage_client::buildinfo::proto::GetBuildInfoRequest,
     ) -> Result<BuildInfo, tonic::Status> {
-        crate::ondemand::compute(&self.pool, &self.sources, request).await
+        crate::ondemand::compute(&self.pool, &self.sources, render_config, request).await
     }
 
     pub fn invalidate_links(&self) {

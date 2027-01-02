@@ -37,6 +37,8 @@ use ubs_storage_client::buildinfo::{
 };
 use ubs_storage_client::{BlobInfo, StorageClient};
 
+#[path = "../src/buildinfo_config.rs"]
+mod buildinfo_config;
 #[path = "support/server.rs"]
 mod fixture_server;
 #[path = "support/storage.rs"]
@@ -54,9 +56,11 @@ const AUDIENCE: &str = "ubs-buildinfo";
 const PROJECT: &str = "Test:BuildInfo";
 const REPO: &str = "standard";
 const ARCH: &str = "x86_64";
+const ARM_ARCH: &str = "aarch64";
 const PACKAGE: &str = "test";
 const RECIPE: &str = "test.spec";
 const EPOCH: u64 = 1_767_225_600;
+const ARM_EPOCH: u64 = EPOCH + 1;
 const STORAGE_TOKEN: &str = "fixture-storage-token";
 const SPEC: &[u8] = b"Name: test\nVersion: 1\nRelease: 1\nSummary: Test\nLicense: MIT\n";
 
@@ -79,18 +83,20 @@ async fn standby_rpc_authenticates_callers_and_limits_messages() -> Result<()> {
     let max_concurrency = NonZeroU32::MIN;
     let startup = time::timeout(
         DEADLINE,
-        scheduler.buildinfo_server(max_concurrency).prepare(
-            TcpListener::bind(("127.0.0.1", 0)).await?,
-            auth(&review, &missing)?,
-            pending(),
-        ),
+        scheduler
+            .buildinfo_server(max_concurrency, buildinfo_config::render)
+            .prepare(
+                TcpListener::bind(("127.0.0.1", 0)).await?,
+                auth(&review, &missing)?,
+                pending(),
+            ),
     )
     .await?;
     assert!(startup.is_err(), "started without a reviewer credential");
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
-    let service = scheduler.buildinfo_server(max_concurrency);
+    let service = scheduler.buildinfo_server(max_concurrency, buildinfo_config::render);
     let config = auth(&review, &review.review_token)?;
     let server = Server::spawn(|shutdown| async move {
         service
@@ -144,7 +150,14 @@ async fn standby_rpc_authenticates_callers_and_limits_messages() -> Result<()> {
             Some(PACKAGE)
         );
         assert_eq!(info.buildtime, Some(EPOCH), "{method}");
-        assert_eq!(info.config.as_deref(), Some(config.as_str()), "{method}");
+        let rendered = info.config.as_deref().context("public buildinfo config")?;
+        assert_eq!(rendered, config.as_str(), "{method}");
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == "%define _obs_feature_exclude_cpu_constraints 1"),
+            "{method}: x86 buildinfo config must retain the ARM-only feature macro"
+        );
         assert_eq!(info.srcmd5.as_ref(), Some(&srcmd5), "{method}");
         assert_eq!(info.verifymd5.as_ref(), Some(&srcmd5), "{method}");
         assert_eq!(info.file.as_deref(), Some(RECIPE), "{method}");
@@ -185,7 +198,7 @@ async fn seed(db: &Db, dir: &Path) -> Result<(StorageClient, Server, Server, Src
                         block: None,
                         linked_build: None,
                         paths: vec![],
-                        architectures: vec![ARCH.parse()?],
+                        architectures: vec![ARCH.parse()?, ARM_ARCH.parse()?],
                     }],
                     ..Default::default()
                 },
@@ -197,8 +210,20 @@ async fn seed(db: &Db, dir: &Path) -> Result<(StorageClient, Server, Server, Src
         .create(&mut tx, project.id, &PACKAGE.parse()?)
         .await?;
     let actor = "buildinfo-fixture".parse()?;
-    let config =
-        format!("Type: spec\n# Explicit epoch <fixture> & config\nBuildFlags: buildtime:{EPOCH}\n");
+    let config = format!(
+        "\
+Type: spec
+# Explicit epoch <fixture> & config
+%ifarch {ARCH}
+BuildFlags: buildtime:{EPOCH}
+%endif
+%ifarch {ARM_ARCH}
+%if 0%{{?_obs_feature_exclude_cpu_constraints}}
+BuildFlags: buildtime:{ARM_EPOCH}
+%endif
+%endif
+"
+    );
     PgProjectConfigs
         .commit(
             &mut tx,

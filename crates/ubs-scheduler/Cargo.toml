@@ -20,7 +20,6 @@ ubs-db.workspace = true
 ubs-model.workspace = true
 ubs-proto.workspace = true
 ubs-solv.workspace = true
-ubs-source.workspace = true
 ubs-storage-client = { workspace = true, features = ["buildinfo", "grpc-server"] }
 ubs-yocto.workspace = true
 reqwest.workspace = true
