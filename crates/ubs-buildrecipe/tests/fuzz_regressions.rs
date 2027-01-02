@@ -11,7 +11,7 @@ use ubs_buildrecipe::spec::{SpecError, SpecOptions, SpecParser};
 
 #[test]
 fn replay_fuzz_cases() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/recipe/fuzz");
     for target in [
         "expr",
         "macro_expand",
@@ -39,7 +39,7 @@ fn replay_fuzz_cases() -> Result<()> {
 
 #[test]
 fn macro_nesting_does_not_reset_the_global_budget() -> Result<()> {
-    let deep = include_bytes!("../oracle/limits/macros/macro-nesting/input.macros");
+    let deep = include_bytes!("../../../testdata/recipe/limits/macros/macro-nesting/input.macros");
     let mut table = MacroTable::default();
     assert!(
         matches!(table.expand_line(deep), Err(MacroError::ResourceLimit)),

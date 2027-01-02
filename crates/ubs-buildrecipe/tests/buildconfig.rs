@@ -14,7 +14,8 @@ use ubs_model::types::RepositoryFormat;
 
 #[test]
 fn srcserver_buildconfigs_match_the_oracle() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/buildconfig");
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/recipe/golden/buildconfig");
     let mut cases = fs::read_dir(&root)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()?;

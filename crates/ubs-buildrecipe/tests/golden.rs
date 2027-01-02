@@ -1,9 +1,6 @@
 mod common;
 
-use std::fs;
-use std::path::Path;
-
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
@@ -11,27 +8,27 @@ use common::Kind;
 
 #[test]
 fn prjconf() -> Result<()> {
-    check_kind(Kind::Prjconf, "prjconf")
+    check_kind(Kind::Prjconf)
 }
 
 #[test]
 fn macros() -> Result<()> {
-    check_kind(Kind::Macros, "macros")
+    check_kind(Kind::Macros)
 }
 
 #[test]
 fn expand() -> Result<()> {
-    check_kind(Kind::Expand, "expand")
+    check_kind(Kind::Expand)
 }
 
 #[test]
 fn spec() -> Result<()> {
-    check_kind(Kind::Spec, "spec")
+    check_kind(Kind::Spec)
 }
 
 #[test]
 fn recipe() -> Result<()> {
-    check_kind(Kind::Recipe, "recipe")
+    check_kind(Kind::Recipe)
 }
 
 #[test]
@@ -85,6 +82,12 @@ fn spec_batch_keeps_config_and_package_context_separate() -> Result<()> {
             "BuildRequires: \n".len() + dependency.len()
         );
         assert_eq!(usage["line_steps"], 5);
+        assert!(
+            response
+                .remove("elapsed_ns")
+                .and_then(|value| value.as_u64())
+                .is_some()
+        );
     }
     let expected = |id: &str, choice: &str, extra: &str| {
         json!({"id": id, "result": {"x86_64": {"backend": {
@@ -150,24 +153,16 @@ fn spec_batch_uses_include_manifest_even_when_large_files_are_not_sent() -> Resu
 
 #[test]
 fn version() -> Result<()> {
-    check_kind(Kind::Version, "version")
+    check_kind(Kind::Version)
 }
 
 #[test]
 fn rich() -> Result<()> {
-    check_kind(Kind::Rich, "rich")
+    check_kind(Kind::Rich)
 }
 
-fn check_kind(kind: Kind, name: &str) -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/golden")
-        .join(name);
-    let mut entries = fs::read_dir(&root)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()?;
-    entries.sort_unstable();
-    ensure!(!entries.is_empty(), "{} has no fixtures", root.display());
-    for path in entries {
+fn check_kind(kind: Kind) -> Result<()> {
+    for path in common::golden_cases(kind)? {
         common::check_golden(kind, &path)?;
     }
     Ok(())

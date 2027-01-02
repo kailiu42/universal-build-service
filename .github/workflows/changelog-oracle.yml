@@ -35,7 +35,7 @@ jobs:
           set -o pipefail
           mkdir -p target/changelog-oracle
           {
-            ORACLE_IMAGE=$(crates/ubs-buildrecipe/oracle/run.sh --build) || exit $?
+            ORACLE_IMAGE=$(tools/recipe-parity/oracle/run.sh --build) || exit $?
             export ORACLE_IMAGE
             python3 crates/ubs-builder/tests/changelog-dataset/fetch.py \
               --out "$UBS_CHANGELOG_DATASET" --cache target/changelog-cache --jobs 4

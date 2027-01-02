@@ -19,7 +19,6 @@ pub(crate) mod shrink;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -46,8 +45,8 @@ pub(crate) struct Options {
     pub(crate) injection: Option<Injection>,
     /// Evaluate only this input.
     pub(crate) replay: Option<(Target, u64)>,
-    /// Check the oracle on `tests/golden` first.
-    pub(crate) golden: Option<PathBuf>,
+    /// Check the oracle against the golden cases first.
+    pub(crate) golden: bool,
     /// New groups minimized per kind.
     pub(crate) max_minimized: usize,
     /// New groups reported per kind.
@@ -64,7 +63,7 @@ impl Options {
             max_shrink_iters: 512,
             injection: None,
             replay: None,
-            golden: None,
+            golden: false,
             max_minimized: 10,
             max_reported: 50,
         }
@@ -73,7 +72,7 @@ impl Options {
     /// The command that regenerates and minimizes one input.
     pub(crate) fn replay_command(&self, kind: Target, index: u64) -> String {
         let mut command = format!(
-            "crates/ubs-buildrecipe/oracle/gen-diff.sh --seed {} --replay {}:{index}",
+            "tools/recipe-parity/oracle/gen-diff.sh --seed {} --replay {}:{index}",
             self.seed,
             kind.name()
         );
@@ -273,7 +272,9 @@ pub(crate) fn run(
     };
     let mut summary = Summary {
         seed: options.seed,
-        obs_build: include_str!("../../oracle/OBS_BUILD_REF").trim().to_owned(),
+        obs_build: include_str!("../../../../tools/recipe-parity/oracle/OBS_BUILD_REF")
+            .trim()
+            .to_owned(),
         injection: options.injection,
         replay: options
             .replay
@@ -293,9 +294,9 @@ pub(crate) fn run(
         .seconds
         .insert("oracle_start".to_owned(), phase.elapsed().as_secs_f64());
 
-    if let Some(golden) = &options.golden {
+    if options.golden {
         phase = Instant::now();
-        self_check(golden, oracle.as_mut(), &mut summary)?;
+        self_check(oracle.as_mut(), &mut summary)?;
         summary
             .seconds
             .insert("self_check".to_owned(), phase.elapsed().as_secs_f64());
@@ -471,20 +472,10 @@ pub(crate) fn run(
 
 /// Each golden case for a generic batch kind must give its `expected.json`
 /// result through the batch protocol.
-fn self_check(
-    golden: &std::path::Path,
-    oracle: &mut dyn Oracle,
-    summary: &mut Summary,
-) -> Result<()> {
+fn self_check(oracle: &mut dyn Oracle, summary: &mut Summary) -> Result<()> {
     let mut id = 1 << 62;
     for kind in Kind::BATCH {
-        let root = golden.join(kind.name());
-        let entries = fs::read_dir(&root).with_context(|| root.display().to_string())?;
-        let mut paths = entries
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<Result<Vec<_>, _>>()?;
-        paths.sort_unstable();
-        for path in paths {
+        for path in common::golden_cases(kind)? {
             let loaded = common::load(kind, &path)?;
             let expected: Value = serde_json::from_slice(&fs::read(path.join("expected.json"))?)
                 .with_context(|| path.display().to_string())?;

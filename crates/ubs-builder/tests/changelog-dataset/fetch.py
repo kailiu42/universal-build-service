@@ -21,7 +21,7 @@ from xml.etree import ElementTree
 
 API = "https://api.opensuse.org/public/source"
 PROJECTS = {"SUSE:SLFO:1.2": "slfo", "openSUSE:Leap:16.0": "leap"}
-ORACLE = Path(__file__).resolve().parents[3] / "ubs-buildrecipe/oracle/run.sh"
+ORACLE = Path(__file__).resolve().parents[4] / "tools/recipe-parity/oracle/run.sh"
 XML_LIMIT = 32 * 1024 * 1024
 FILE_LIMIT = 32 * 1024 * 1024
 

@@ -121,7 +121,7 @@ dependencies through normal and build dependencies.
 | All conditional jobs except `recipe-corpus`, `solver-corpus`, and `xml-corpus` | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, or any path under `crates/` that no longer maps to a workspace member |
 | `helm` | `deploy/helm/**`, `deploy/kind/**`, `deploy/staging/**`, `deploy/container/*.sh`, or the `ubs-admin` dependency closure |
 | `proto` | `crates/ubs-proto/**` |
-| `fuzz-smoke` | Dependency closures of the packages in `verify-plan.fuzz`; changes under a crate's `fuzz/` count as changes to that crate |
+| `fuzz-smoke` | Dependency closures of the packages in `verify-plan.fuzz`, and their configured regression directories (including `testdata/recipe/fuzz/**`) |
 | `loom` | Dependency closures of the packages in `verify-plan.loom` |
 | `miri` | `ubs-solv-sys` dependency closure |
 | `asan-solv` | `ubs-solv-sys` and `ubs-solv` dependency closures |
@@ -129,12 +129,15 @@ dependencies through normal and build dependencies.
 | `fuzz-smoke`, `loom`, `miri`, and `asan-solv` | `architecture.toml`, `.github/verify-tools.env`, or `.github/scripts/verify-plan.jq` |
 | `source-corpus` | `ubs-source` dependency closure, including `crates/ubs-source/tests/fixtures/source-corpus/**` |
 | `solver-corpus` | `crates/ubs-solv/**`, `crates/ubs-solv-sys/**`, `crates/ubs-scheduler/**`, `testdata/solver/**`, `third_party/libsolv/**`, `tools/solver-oracle/**`, `deploy/staging/seed/slfo.prjconf`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, `.github/workflows/solv.yml`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, or `xtask/src/architecture/changes/tests.rs` |
-| `recipe-corpus` | `crates/ubs-buildrecipe/**`, `crates/ubs-worker/src/executor/native_inputs.rs`, `crates/ubs-worker/src/executor/native_inputs/**`, `deploy/staging/seed/slfo.prjconf`, `deploy/staging/seed/prjconf`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, `xtask/src/architecture/changes/tests.rs`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, `.github/scripts/test-gate.jq`, or `.github/scripts/test-gate-test.sh` |
+| `recipe-corpus` | `testdata/recipe/**`, `tools/recipe-parity/**`, `tools/recipe-corpus/**`, `crates/ubs-buildrecipe/**`, `crates/ubs-worker/src/executor/native_inputs.rs`, `crates/ubs-worker/src/executor/native_inputs/**`, `deploy/staging/seed/slfo.prjconf`, `deploy/staging/seed/prjconf`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, `xtask/src/architecture/changes/tests.rs`, `.github/actions/ci-changes/**`, `.github/workflows/ci.yml`, `.github/workflows/recipe-parity.yml`, `.github/scripts/test-gate.jq`, or `.github/scripts/test-gate-test.sh` |
 | `xml-corpus` | `crates/ubs-model/**`, `crates/ubs-source/**`, `xtask/src/ci_changes.rs`, `xtask/src/architecture/changes.rs`, `xtask/src/architecture/changes/tests.rs`, `.github/actions/ci-changes/**`, or `.github/workflows/ci.yml` |
 
 `fuzz-smoke` reports the combined result of the `fuzz-smoke-run (<package>)`
 matrix, with one job per fuzz project. Each target gets `480s / target count`
 across the full plan; the plan fails if that would give any target less than 20s.
+
+`recipe-corpus` also checks formatting, Clippy, and tests for the standalone
+parity driver, and runs the dataset fetcher's Python unit tests.
 
 The filters fail open: if `changes` fails or is skipped, eligible jobs run
 without path filtering. An absent verification output also runs the
@@ -181,9 +184,10 @@ independent expectations in [`ubs-qa`](crates/ubs-qa/README.md).
 
 Every crate with a `fuzz/` project declares a verification policy. Shared
 fuzz targets must match the crate's `fuzz/Cargo.toml` and have nonempty
-directories under `fuzz/regressions/`. If an existing workflow runs the
-crate's fuzz project separately, set `fuzz-runner = "dedicated"` instead of
-listing `fuzz-targets`. These targets are not included in `verify-plan`;
+directories under `fuzz/regressions/`, unless the policy sets a
+workspace-relative `fuzz-regressions` directory. If an existing workflow runs
+the crate's fuzz project separately, set `fuzz-runner = "dedicated"` instead
+of listing `fuzz-targets`. These targets are not included in `verify-plan`;
 [`solv.yml`](.github/workflows/solv.yml) runs the `ubs-solv` fuzz targets with
 their native sanitizer and toolchain settings.
 
@@ -254,11 +258,11 @@ these fixtures but cannot replace them.
 - **Upstream parity.** Use upstream golden results or differential checks
   where available. Fix UBS when it disagrees on valid upstream input; do not
   change the fixture to match UBS behavior.
-- **CI selection.** Keep fixtures under the owning crate so edits to them
-  are included in that crate's path matching. Ensure the corpus tests run
-  when the fixtures or the code they exercise changes under
-  `cargo xtask ci-changes` (`.github/actions/ci-changes`). If you add a
-  dedicated job, wire it into path selection and update
+- **CI selection.** Keep fixtures under the owning crate or in an explicitly
+  matched shared directory such as [`testdata/recipe/`](testdata/recipe/).
+  Ensure `cargo xtask ci-changes` selects the corpus tests when either the
+  fixtures or the code they exercise changes. If you add a dedicated job,
+  wire it into path selection and update
   [CI path conditions](#ci-path-conditions).
 
 **Periodic full-dataset E2E (nightly or weekly).** Verify core pipelines on
@@ -268,6 +272,9 @@ mini-corpus does not substitute for any full-dataset run.
 
 - Run solver and scheduler checks against complete openSUSE and openEuler
   repodata.
+- [**Recipe parity**](.github/workflows/recipe-parity.yml) compares the
+  curated and full recipe datasets nightly or on demand. Each family and
+  shard publishes a Markdown and JSON report.
 - Build and publish real artifacts across supported formats, then install
   them from the published repositories with native clients (`zypper`, `dnf`,
   `apt`, `pacman`, and `apk`, as applicable).

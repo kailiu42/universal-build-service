@@ -12,7 +12,7 @@ use bstr::BStr;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::generate::Target;
+use super::generate::{Generated, Target};
 use super::{Example, Summary};
 use crate::common::Kind;
 use crate::oracle_diff::byte_string;
@@ -43,11 +43,22 @@ pub(crate) fn write(out: &Path, summary: &Summary) -> Result<()> {
     Ok(())
 }
 
-/// A case directory that `regen-golden.sh` accepts after moving it to
-/// `tests/golden/<kind>/`, plus both outputs.
 fn export(directory: &Path, target: Target, example: &Example) -> Result<()> {
+    export_input(directory, target, &example.generated)?;
+    fs::write(
+        directory.join("perl.json"),
+        serde_json::to_string(&example.perl)? + "\n",
+    )?;
+    fs::write(
+        directory.join("rust.json"),
+        serde_json::to_string(&example.rust)? + "\n",
+    )?;
+    Ok(())
+}
+
+/// Writes only the input and manifest, in the same format as a golden case.
+pub(crate) fn export_input(directory: &Path, target: Target, generated: &Generated) -> Result<()> {
     fs::create_dir_all(directory)?;
-    let generated = &example.generated;
     let case = &generated.case;
     let (input_name, manifest) = match target.kind() {
         Kind::Recipe => {
@@ -88,6 +99,7 @@ fn export(directory: &Path, target: Target, example: &Example) -> Result<()> {
             })?;
             (Kind::Spec.input_name(), manifest)
         }
+        Kind::Version if case.binary_versions => ("input.versions", toml::to_string(case)?),
         kind => (kind.input_name(), toml::to_string(case)?),
     };
     fs::write(directory.join("case.toml"), manifest)?;
@@ -95,14 +107,6 @@ fn export(directory: &Path, target: Target, example: &Example) -> Result<()> {
     for (name, layer) in case.configs.iter().zip(&generated.layers) {
         fs::write(directory.join(name), layer)?;
     }
-    fs::write(
-        directory.join("perl.json"),
-        serde_json::to_string(&example.perl)? + "\n",
-    )?;
-    fs::write(
-        directory.join("rust.json"),
-        serde_json::to_string(&example.rust)? + "\n",
-    )?;
     Ok(())
 }
 

@@ -1,0 +1,6 @@
+repomd = "https://repo.openeuler.org/openEuler-24.03-LTS-SP4/source/repodata/repomd.xml"
+sha256 = "47c09a510416e6eed181e873382146ed0a067b52ac45bf813fd0c93f9cde7896"
+mirrors = [
+    "https://de-repo.openeuler.org/openEuler-24.03-LTS-SP4/source/",
+    "https://archives.openeuler.openatom.cn/openEuler-24.03-LTS-SP4/source/",
+]

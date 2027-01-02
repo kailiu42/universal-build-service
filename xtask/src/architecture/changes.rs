@@ -36,6 +36,9 @@ fn closure<'a, 'r>(
 
 fn affects_recipe_corpus(path: &str) -> bool {
     path.starts_with("crates/ubs-buildrecipe/")
+        || path.starts_with("testdata/recipe/")
+        || path.starts_with("tools/recipe-parity/")
+        || path.starts_with("tools/recipe-corpus/")
         || path.starts_with("crates/ubs-worker/src/executor/native_inputs/")
         || path.starts_with(".github/actions/ci-changes/")
         || matches!(
@@ -47,6 +50,7 @@ fn affects_recipe_corpus(path: &str) -> bool {
                 | "xtask/src/architecture/changes.rs"
                 | "xtask/src/architecture/changes/tests.rs"
                 | ".github/workflows/ci.yml"
+                | ".github/workflows/recipe-parity.yml"
                 | ".github/scripts/test-gate.jq"
                 | ".github/scripts/test-gate-test.sh"
         )
@@ -164,7 +168,7 @@ pub(super) fn select<'a>(
         if ci || path.starts_with("crates/ubs-proto/") {
             reasons.entry("proto").or_insert(path);
         }
-        if verify || affected(&fuzz) {
+        if verify || affected(&fuzz) || plan.fuzz.iter().any(|f| file.starts_with(&f.regressions)) {
             reasons.entry("fuzz").or_insert(path);
         }
         if verify || affected(&loom) {

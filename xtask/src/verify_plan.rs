@@ -26,6 +26,7 @@ impl Default for Plan {
 pub(crate) struct FuzzTarget {
     pub(crate) package: String,
     pub(crate) dir: PathBuf,
+    pub(crate) regressions: PathBuf,
     pub(crate) target: String,
 }
 

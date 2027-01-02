@@ -1,0 +1,296 @@
+name: Recipe parity
+
+on:
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recipe-parity-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CONTAINER_RUNTIME: docker
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  arch-corpus-cache:
+    runs-on: ubuntu-24.04
+    # At 50 requests/minute, allow up to 15,000 starts, plus cache and log upload.
+    timeout-minutes: 320
+    env:
+      PREFETCH_FAMILY: arch
+      PREFETCH_DIR: target/recipe-corpus-cache/arch
+    steps: &prefetch-steps
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore complete corpus or latest progress
+        id: prefetch-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PREFETCH_DIR }}
+          key: recipe-corpus-v2-${{ env.PREFETCH_FAMILY }}-${{ hashFiles('tools/recipe-corpus/**', 'testdata/recipe/datasets/**') }}
+          restore-keys: recipe-corpus-progress-v2-${{ env.PREFETCH_FAMILY }}-${{ hashFiles('tools/recipe-corpus/**', 'testdata/recipe/datasets/**') }}-
+      - name: Install openEuler extraction tools
+        if: env.PREFETCH_FAMILY == 'spec-openeuler' && steps.prefetch-cache.outputs.cache-hit != 'true'
+        run: bash .github/scripts/apt-install.sh libarchive-tools zstd
+      - name: Fetch corpus
+        if: steps.prefetch-cache.outputs.cache-hit != 'true'
+        id: fetch
+        shell: bash
+        run: |
+          mkdir -p "$PREFETCH_DIR"
+          fetch_corpus() {
+            case "$PREFETCH_FAMILY" in
+              arch)
+                python3 -B tools/recipe-corpus/recipes fetch arch target/recipe-corpus-cache \
+                  --max-seconds 18000 ;;
+              spec-openeuler)
+                python3 -B tools/recipe-corpus/fetch.py --kind spec --family spec-openeuler \
+                  --cache-only --out target/recipe-corpus --jobs 4 --max-seconds 18000 ;;
+            esac
+          }
+          status=0
+          fetch_corpus > target/prefetch.log 2>&1 || status=$?
+          cat target/prefetch.log
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+      - name: Save complete corpus
+        if: steps.fetch.outputs.status == '0'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PREFETCH_DIR }}
+          key: ${{ steps.prefetch-cache.outputs.cache-primary-key }}
+      - name: Save corpus progress
+        if: steps.fetch.outputs.status != '' && steps.fetch.outputs.status != '0'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PREFETCH_DIR }}
+          key: recipe-corpus-progress-v2-${{ env.PREFETCH_FAMILY }}-${{ hashFiles('tools/recipe-corpus/**', 'testdata/recipe/datasets/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Report unsuccessful fetch
+        if: ${{ !cancelled() && steps.fetch.outputs.status != '' && steps.fetch.outputs.status != '0' }}
+        env:
+          FETCH_STATUS: ${{ steps.fetch.outputs.status }}
+        run: |
+          if [[ "$FETCH_STATUS" == 75 ]]; then
+            echo "::error::$PREFETCH_FAMILY fetch reached its time limit (exit 75); rerun to resume."
+          else
+            echo "::error::$PREFETCH_FAMILY fetch failed (exit $FETCH_STATUS); see the fetch log."
+          fi
+          exit "$FETCH_STATUS"
+      - name: Upload fetch log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recipe-${{ env.PREFETCH_FAMILY }}-fetch-${{ github.run_attempt }}
+          path: target/prefetch.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  openeuler-corpus-cache:
+    runs-on: ubuntu-24.04
+    # Stream about 31 GiB on a cold cache; persist only metadata and extracted inputs.
+    timeout-minutes: 320
+    env:
+      PREFETCH_FAMILY: spec-openeuler
+      PREFETCH_DIR: target/recipe-corpus/openeuler
+    steps: *prefetch-steps
+
+  parity:
+    name: Recipe parity (${{ matrix.family }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [curated, prjconf, debian-dsc, debian-control, alpine, gen]
+        shard: [1]
+        shards: [1]
+        jobs: [4]
+    steps: &parity-steps
+      - *checkout
+      - name: Select corpus and oracle cache keys
+        id: keys
+        env:
+          CORPUS_HASH: ${{ hashFiles('tools/recipe-corpus/**', 'testdata/recipe/datasets/**') }}
+          FAMILY: ${{ matrix.family }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
+        run: |
+          tree=$(git rev-parse HEAD:tools/recipe-parity/oracle)
+          printf 'oracle=recipe-obs-v1-%s-%s-%s-of-%s-\n' "$tree" "$FAMILY" "$SHARD" "$SHARDS" >> "$GITHUB_OUTPUT"
+          printf 'corpus-hash=%s\n' "$CORPUS_HASH" >> "$GITHUB_OUTPUT"
+          case "$FAMILY" in
+            arch|versions)
+              path=target/recipe-corpus-cache/arch
+              key=recipe-corpus-v2-arch
+              ;;
+            spec-openeuler)
+              path=target/recipe-corpus/openeuler
+              key=recipe-corpus-v2-spec-openeuler
+              ;;
+            spec-factory|spec-leap)
+              path=target/recipe-corpus/${FAMILY#spec-}
+              key="recipe-inputs-v2-$FAMILY-$SHARD-of-$SHARDS"
+              ;;
+            spec-rawhide)
+              path='target/recipe-corpus/rpm-specs-*.tar.xz'
+              key="recipe-inputs-v2-$FAMILY"
+              ;;
+            debian-dsc|debian-control|alpine)
+              path="target/recipe-corpus-cache/$FAMILY"
+              key="recipe-inputs-v2-$FAMILY"
+              ;;
+            *) exit 0 ;;
+          esac
+          printf 'path=%s\n' "$path" >> "$GITHUB_OUTPUT"
+          if [[ "$key" == recipe-corpus-* ]]; then
+            printf 'complete=%s-%s\n' "$key" "$CORPUS_HASH" >> "$GITHUB_OUTPUT"
+          else
+            printf 'input-prefix=%s-%s-\n' "$key" "$CORPUS_HASH" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore prefetched corpus
+        if: steps.keys.outputs.complete != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.path }}
+          key: ${{ steps.keys.outputs.complete }}
+          fail-on-cache-miss: true
+      - name: Restore previously downloaded inputs
+        if: steps.keys.outputs.input-prefix != ''
+        id: inputs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.path }}
+          key: ${{ steps.keys.outputs.input-prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.keys.outputs.input-prefix }}
+      - name: Restore Debian inputs for version comparisons
+        if: matrix.family == 'versions'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/recipe-corpus-cache/debian-dsc
+          key: recipe-inputs-v2-debian-dsc-${{ steps.keys.outputs.corpus-hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: recipe-inputs-v2-debian-dsc-${{ steps.keys.outputs.corpus-hash }}-
+      - name: Restore Alpine inputs for version comparisons
+        if: matrix.family == 'versions'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/recipe-corpus-cache/alpine
+          key: recipe-inputs-v2-alpine-${{ steps.keys.outputs.corpus-hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: recipe-inputs-v2-alpine-${{ steps.keys.outputs.corpus-hash }}-
+      - name: Restore obs-build results
+        id: obs-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/recipe-parity/cache/obs
+          key: ${{ steps.keys.outputs.oracle }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.keys.outputs.oracle }}
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            tools/recipe-parity -> target
+          cache-targets: false
+      - name: Install openEuler extraction tools
+        if: matrix.family == 'spec-openeuler'
+        run: bash .github/scripts/apt-install.sh libarchive-tools zstd
+      - name: Compare recipe implementations
+        id: compare
+        shell: bash
+        env:
+          FAMILY: ${{ matrix.family }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
+          JOBS: ${{ matrix.jobs }}
+          INPUT_PATH: ${{ steps.keys.outputs.path }}
+        run: |
+          args=()
+          if [[ "$FAMILY" == gen ]]; then
+            seed=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
+            printf 'Generated corpus seed: %s\n' "$seed"
+            args+=(--seed "$seed")
+          fi
+          status=0
+          cargo run --locked --manifest-path tools/recipe-parity/Cargo.toml -- \
+            run --family "$FAMILY" --shard "$SHARD" --jobs "$JOBS" \
+            --out target/recipe-parity-results "${args[@]}" || status=$?
+          if [[ -n "$INPUT_PATH" ]] && compgen -G "$INPUT_PATH" > /dev/null; then
+            echo 'inputs=true' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -d target/recipe-parity/cache/obs ]]; then
+            echo 'obs=true' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+      # A parity failure does not invalidate verified downloads or oracle results.
+      - name: Save downloaded inputs
+        if: ${{ !cancelled() && steps.compare.outputs.inputs == 'true' && steps.inputs.outcome == 'success' && steps.inputs.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.path }}
+          key: ${{ steps.inputs.outputs.cache-primary-key }}
+      - name: Save obs-build results
+        if: ${{ !cancelled() && steps.compare.outputs.obs == 'true' && steps.obs-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/recipe-parity/cache/obs
+          key: ${{ steps.obs-cache.outputs.cache-primary-key }}
+      - name: Upload parity reports and run data
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recipe-parity-${{ matrix.family }}-${{ matrix.shard }}-of-${{ matrix.shards }}-${{ github.run_attempt }}
+          path: target/recipe-parity-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  parity-spec:
+    name: Recipe parity (${{ matrix.family }}, ${{ matrix.shard }}/${{ matrix.shards }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # Four shards with one download worker each bound OBS request concurrency.
+      max-parallel: 4
+      matrix:
+        family: [spec-factory, spec-rawhide]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shards: [8]
+        jobs: [1]
+        include:
+          - {family: spec-leap, shard: 1, shards: 4, jobs: 1}
+          - {family: spec-leap, shard: 2, shards: 4, jobs: 1}
+          - {family: spec-leap, shard: 3, shards: 4, jobs: 1}
+          - {family: spec-leap, shard: 4, shards: 4, jobs: 1}
+    steps: *parity-steps
+
+  parity-arch:
+    name: Recipe parity (${{ matrix.family }})
+    needs: arch-corpus-cache
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [arch, versions]
+        shard: [1]
+        shards: [1]
+        jobs: [4]
+    steps: *parity-steps
+
+  parity-openeuler:
+    name: Recipe parity (spec-openeuler, ${{ matrix.shard }}/${{ matrix.shards }})
+    needs: openeuler-corpus-cache
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [spec-openeuler]
+        shard: [1, 2, 3, 4]
+        shards: [4]
+        jobs: [4]
+    steps: *parity-steps

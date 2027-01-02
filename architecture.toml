@@ -48,6 +48,7 @@ domain = "ubs-backend-core"
 allowed-dependencies = ["ubs-model"]
 
 [crates.ubs-buildrecipe.verification]
+fuzz-regressions = "testdata/recipe/fuzz"
 fuzz-targets = [
     "expand", "expr", "macro_expand", "prjconf",
     "recipe_apkbuild", "recipe_dsc", "recipe_pkgbuild",

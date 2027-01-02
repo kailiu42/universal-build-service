@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use super::{Architecture, CrateInfo, CrateRule, LintLevel, Workspace, read_toml};
@@ -16,6 +16,7 @@ pub(super) struct Verification {
     #[serde(default)]
     fuzz_targets: BTreeSet<String>,
     fuzz_runner: Option<FuzzRunner>,
+    fuzz_regressions: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +111,11 @@ fn validate_fuzz(
                 "{name}: fuzz-runner = \"dedicated\" cannot also list fuzz-targets"
             ));
         }
+        if policy.fuzz_regressions.is_some() {
+            violations.push(format!(
+                "{name}: fuzz-runner = \"dedicated\" cannot set fuzz-regressions"
+            ));
+        }
         if !manifest_path.is_file() {
             violations.push(format!(
                 "{name}: fuzz-runner = \"dedicated\" requires fuzz/Cargo.toml"
@@ -131,6 +137,19 @@ fn validate_fuzz(
     let relative_dir = dir
         .strip_prefix(root)
         .context("fuzz directory is outside the workspace")?;
+    let regression_dir = if let Some(path) = &policy.fuzz_regressions {
+        ensure!(
+            !path.as_os_str().is_empty()
+                && path
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))),
+            "fuzz-regressions must be a nonempty workspace-relative path: {}",
+            path.display()
+        );
+        path.clone()
+    } else {
+        relative_dir.join("regressions")
+    };
     let manifest: FuzzManifest = read_toml(&manifest_path)?;
     let mut bins = BTreeMap::new();
     for bin in &manifest.bin {
@@ -172,15 +191,16 @@ fn validate_fuzz(
                 path.display()
             ));
         }
-        let regressions = dir.join("regressions").join(target);
-        if !has_regression(&regressions)? {
+        if !has_regression(&root.join(&regression_dir).join(target))? {
             violations.push(format!(
-                "{name}: fuzz target {target} needs a nonempty fuzz/regressions/{target}/ directory"
+                "{name}: fuzz target {target} needs a nonempty {}/{target}/ directory",
+                regression_dir.display()
             ));
         }
         plan.fuzz.push(FuzzTarget {
             package: name.to_owned(),
             dir: relative_dir.to_path_buf(),
+            regressions: regression_dir.clone(),
             target: target.clone(),
         });
     }

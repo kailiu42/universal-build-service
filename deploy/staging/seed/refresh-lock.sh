@@ -3,7 +3,7 @@ set -euo pipefail
 
 seed=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 qa=$(cd -- "$seed/../../../crates/ubs-qa/e2e" && pwd)
-oracle=$seed/../../../crates/ubs-buildrecipe/oracle/concatconfigs.pl
+oracle=$seed/../../../tools/recipe-parity/oracle/concatconfigs.pl
 recipe=$(cd -- "$seed/../../worker/kernel-ubs/rpm" && pwd)
 image=$(sed -n 's/^leap = "\(.*\)"$/\1/p' "$qa/images.toml")
 engine=${CONTAINER_ENGINE:-docker}

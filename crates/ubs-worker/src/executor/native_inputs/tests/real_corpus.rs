@@ -22,7 +22,7 @@ macro_rules! corpus {
     ($file:literal) => {
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../ubs-buildrecipe/tests/fixtures/real_corpus/",
+            "/../../testdata/recipe/real-corpus/",
             $file
         ))
     };
