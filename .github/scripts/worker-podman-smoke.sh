@@ -222,7 +222,10 @@ unit_started=1
         fi
         "${podman[@]}" tag -- "$image_id" "$UBS_PODMAN_SMOKE_IMAGE"
         status=0
-        for test in rootless_podman_rpm_smoke rootless_podman_openeuler_rpm_smoke; do
+        for test in \
+            rootless_podman_rpm_smoke \
+            rootless_podman_leap_patch_rpm_smoke \
+            rootless_podman_openeuler_rpm_smoke; do
             "$2" --ignored --exact "$test" --nocapture || status=$?
         done
         exit "$status"

@@ -35,6 +35,7 @@ mod support {
         session_response::Message as ToWorker,
     };
 
+    use rpm::replay_srpm;
     use storage::ReplayInputs;
     use worker::{MIB, ProviderSettings, Settings, Worker};
 
@@ -76,6 +77,24 @@ mod support {
         .await
     }
 
+    pub(super) async fn run_leap_patch() -> Result<()> {
+        let image = podman_image()?;
+        let (source, digest, version_release) = leap_rpm::patch_srpm()?;
+        let (binaries, dependencies) = leap_rpm::locked_rpms(None)?;
+        let (inputs, revision) = replay_srpm(&source, digest, binaries)?;
+        let buildinfo = leap_rpm::buildinfo("patch", "patch.spec", &revision, &dependencies, false);
+        let binary = format!("patch-{version_release}.{}.rpm", crate::fixture::ARCH);
+        let srpm = format!("patch-{version_release}.src.rpm");
+        run(&image, inputs, buildinfo, &[&binary, &srpm], |log| {
+            assert!(
+                has_log_line(log, "# TOTAL: 45") && has_log_line(log, "# FAIL:  0"),
+                "the pinned GNU patch test suite did not run successfully:\n{}",
+                log_tail(log)
+            );
+        })
+        .await
+    }
+
     pub(super) async fn run_openeuler() -> Result<()> {
         // The upstream spec uses Release: 7; the distribution repository adds
         // .oe2403sp5 to its packages, but this build preserves the spec release.
@@ -84,8 +103,6 @@ mod support {
             "minizip-devel-1.2.13-7.x86_64.rpm",
             "zlib-1.2.13-7.src.rpm",
             "zlib-1.2.13-7.x86_64.rpm",
-            "zlib-debuginfo-1.2.13-7.x86_64.rpm",
-            "zlib-debugsource-1.2.13-7.x86_64.rpm",
             "zlib-devel-1.2.13-7.x86_64.rpm",
             "zlib-help-1.2.13-7.noarch.rpm",
         ];
@@ -208,6 +225,12 @@ mod support {
 #[ignore = "requires rootless Podman under a systemd delegated supervisor cgroup"]
 async fn rootless_podman_rpm_smoke() -> anyhow::Result<()> {
     support::run_leap().await
+}
+
+#[tokio::test]
+#[ignore = "requires the locked Leap patch fixture and rootless Podman in a delegated supervisor cgroup"]
+async fn rootless_podman_leap_patch_rpm_smoke() -> anyhow::Result<()> {
+    support::run_leap_patch().await
 }
 
 #[tokio::test]

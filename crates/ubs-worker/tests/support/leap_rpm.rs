@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context as _, Result};
 
@@ -22,10 +25,38 @@ pub(super) struct BootRpm<'a> {
     pub(super) filename: &'a str,
 }
 
-pub(super) fn locked_rpms(boot: Option<BootRpm<'_>>) -> Result<(Vec<LockedBinary>, String)> {
-    let cache = fs::canonicalize(
+fn fixture_cache() -> Result<PathBuf> {
+    fs::canonicalize(
         std::env::var_os("UBS_LEAP_PATCH_FIXTURE").context("set UBS_LEAP_PATCH_FIXTURE")?,
-    )?;
+    )
+    .context("resolve UBS_LEAP_PATCH_FIXTURE")
+}
+
+pub(super) fn patch_srpm() -> Result<(PathBuf, &'static str, String)> {
+    let row = LOCK
+        .lines()
+        .find(|row| row.ends_with(" src"))
+        .context("missing locked Leap patch SRPM")?;
+    let mut fields = row.split_ascii_whitespace();
+    let [
+        Some(sha256),
+        Some("patch"),
+        _,
+        Some(version),
+        Some(release),
+        Some("src"),
+        None,
+    ] = std::array::from_fn(|_| fields.next())
+    else {
+        anyhow::bail!("invalid locked Leap patch SRPM row: {row}");
+    };
+    let version_release = format!("{version}-{release}");
+    let path = fixture_cache()?.join(format!("patch-{version_release}.src.rpm"));
+    Ok((path, sha256, version_release))
+}
+
+pub(super) fn locked_rpms(boot: Option<BootRpm<'_>>) -> Result<(Vec<LockedBinary>, String)> {
+    let cache = fixture_cache()?;
     let mut container = docker();
     mount_readonly(&mut container, &cache, "/rpms")?;
     if let Some(boot) = &boot {

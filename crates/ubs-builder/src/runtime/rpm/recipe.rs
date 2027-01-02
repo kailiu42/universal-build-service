@@ -37,20 +37,27 @@ pub(super) fn rpmbuild_argv(
 ) -> bool {
     command.args([mode.arg(), "--target", &spec.target_arch]);
     command.env("RPM_BUILD_NCPUS", jobs.to_string());
+    let debug = matches!(mode, BuildMode::Build)
+        && spec.options.as_ref().and_then(|options| options.debug) == Some(true);
     if let Some(options) = &spec.options {
         for definition in &options.macros {
+            // RPM's --undefine pops one definition. Do not stack a project
+            // definition on top of the distributor's when turning this off.
+            if !debug && definition.name == "_enable_debug_packages" {
+                continue;
+            }
             define(command, &definition.name, &definition.value);
         }
         if let Some(disturl) = &options.disturl {
             define(command, "disturl", &disturl.replace('%', "%%"));
         }
-        match options.debug {
-            Some(true) => define(command, "_build_create_debug", "1"),
-            Some(false) => {
-                command.args(["--undefine", "_enable_debug_packages"]);
-            }
-            None => {}
-        }
+    }
+    if debug {
+        define(command, "_build_create_debug", "1");
+    } else {
+        // RPM distributions can inject debug subpackages through either macro.
+        command.args(["--undefine", "_enable_debug_packages"]);
+        define(command, "debug_package", "%{nil}");
     }
     if reproducibility::apply_epoch(command, spec) {
         define(command, "_source_date_epoch_from_changelog", "0");
@@ -67,7 +74,6 @@ pub(super) fn rpmbuild_argv(
     define(command, "jobs", &jobs.to_string());
     define(command, "_smp_mflags", &format!("-j{jobs}"));
     if matches!(mode, BuildMode::Repackage) {
-        define(command, "debug_package", "%{nil}");
         define(command, "_buildshell", "/bin/bash");
         // Use the PIN created by the upstream recipe for its own NSS database
         // on detached imports instead of prompting on a TTY.
@@ -304,6 +310,68 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use ubs_proto::builder::v1::{BuildOptions, BuildTarget, CheckPolicy, MacroDefinition};
+
+    #[test]
+    fn debug_package_policy_follows_project_macros() {
+        for (mode, mode_arg) in [(BuildMode::Build, "-ba"), (BuildMode::Repackage, "-bb")] {
+            for debug in [None, Some(None), Some(Some(false)), Some(Some(true))] {
+                let spec = BuildSpec {
+                    target_arch: "x86_64".into(),
+                    options: debug.map(|debug| BuildOptions {
+                        debug,
+                        macros: [
+                            ("_build_create_debug", "0"),
+                            ("_enable_debug_packages", "1"),
+                            ("debug_package", "project"),
+                        ]
+                        .into_iter()
+                        .map(|(name, value)| MacroDefinition {
+                            name: name.into(),
+                            value: value.into(),
+                        })
+                        .collect(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let mut command = Command::new("rpmbuild");
+                rpmbuild_argv(&mut command, &spec, 2, "debug.spec", mode);
+                assert_eq!(command.get_args().next(), Some(OsStr::new(mode_arg)));
+                let args: Vec<_> = command.get_args().collect();
+                let policy: Vec<_> = args
+                    .windows(2)
+                    .filter_map(|pair| {
+                        let value = pair[1].to_str()?;
+                        matches!(
+                            value.split_whitespace().next(),
+                            Some(
+                                "_build_create_debug" | "_enable_debug_packages" | "debug_package"
+                            )
+                        )
+                        .then_some((pair[0], value))
+                    })
+                    .collect();
+
+                let enabled = mode_arg == "-ba" && debug == Some(Some(true));
+                let define = OsStr::new("--define");
+                let mut expected = Vec::new();
+                if debug.is_some() {
+                    expected.push((define, "_build_create_debug 0"));
+                    if enabled {
+                        expected.push((define, "_enable_debug_packages 1"));
+                    }
+                    expected.push((define, "debug_package project"));
+                }
+                if enabled {
+                    expected.push((define, "_build_create_debug 1"));
+                } else {
+                    expected.push((OsStr::new("--undefine"), "_enable_debug_packages"));
+                    expected.push((define, "debug_package %{nil}"));
+                }
+                assert_eq!(policy, expected, "{mode_arg}: {debug:?}");
+            }
+        }
+    }
 
     #[test]
     fn disabling_recipe_checks_only_adds_nocheck() {

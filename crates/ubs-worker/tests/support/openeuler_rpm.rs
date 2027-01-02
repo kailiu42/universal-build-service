@@ -3,12 +3,9 @@
 use std::{env, fs, path::Path, process::Command};
 
 use anyhow::{Context as _, Result, ensure};
-use axum::body::Bytes;
 
 use super::{
-    hex_sha256,
-    rpm::{Repository, Rpm, header_query},
-    source_revision,
+    rpm::{Repository, Rpm, header_query, replay_srpm},
     storage::ReplayInputs,
 };
 
@@ -96,38 +93,10 @@ pub(super) fn build_inputs() -> Result<(ReplayInputs, String)> {
         );
     }
     let source = source.context("openEuler lock lacks the zlib source RPM")?;
-    let source_digest = hex_sha256(
-        &fs::read(&source.path).with_context(|| format!("read {}", source.path.display()))?,
-    );
-    ensure!(
-        source_digest == source.sha256,
-        "bad digest for {}",
-        source.filename
-    );
-    let extracted = tempfile::tempdir()?;
-    crate::fixture::extract_srpm(&source.path, extracted.path())?;
-    let mut sources = Vec::new();
-    for entry in fs::read_dir(extracted.path())? {
-        let entry = entry?;
-        ensure!(
-            entry.file_type()?.is_file(),
-            "unexpected SRPM member: {:?}",
-            entry.path()
-        );
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|name| anyhow::anyhow!("non-UTF-8 zlib SRPM member: {name:?}"))?;
-        sources.push((name, Bytes::from(fs::read(entry.path())?)));
-    }
-    let views: Vec<_> = sources
-        .iter()
-        .map(|(name, bytes)| (name.as_str(), bytes.as_ref()))
-        .collect();
-    let revision = source_revision(&views);
     let (binaries, dependencies) = REPOSITORY.dependencies(query, rpms)?;
+    let (inputs, revision) = replay_srpm(&source.path, source.sha256, binaries)?;
     let buildinfo = REPOSITORY.buildinfo("zlib", "zlib.spec", &revision, &dependencies, false);
-    Ok((ReplayInputs { sources, binaries }, buildinfo))
+    Ok((inputs, buildinfo))
 }
 
 fn locked_rpm<'a>(
